@@ -589,7 +589,7 @@ pub fn entity_update(
             != crate::q2_rerelease_entities::FlashlightTouch::None,
         relay_time < now,
         crate::q2_rerelease_entities::autosave_due(now, last_autosave, minimum),
-    );
+    )
 }
 
 /// Entities health-bar fraction helper (kernel).

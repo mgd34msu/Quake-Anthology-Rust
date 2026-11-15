@@ -233,13 +233,14 @@ pub fn drop_flag(game: &mut Q1EntityServices, carrier: u64) -> Option<u64> {
     let origin = game.entity(carrier).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
     emit(game, "announce", if team == "red" { "$qc_ks_blue_dropped" } else { "$qc_ks_red_dropped" }, Some(carrier), origin);
     emit(game, "log", "FLAG-DROP", Some(carrier), origin);
+    let now = game.time;
     if let Some(entity) = game.entity_mut(flag) {
         entity.count = 2.0;
         entity.movement = "toss".to_string();
         entity.solid = "trigger".to_string();
         entity.movement_flags = CTF_FLAG_MOVEMENT_FLAGS;
         entity.owner = None;
-        crate::q1_addon_context::Q1AddonContext::set_number(entity, "ctf.return", f(game.time + CTF_FLAG_RETURN_DELAY));
+        crate::q1_addon_context::Q1AddonContext::set_number(entity, "ctf.return", f(now + CTF_FLAG_RETURN_DELAY));
         entity.origin = vadd(origin, [0.0, 0.0, CTF_FLAG_DROP_Z]);
         entity.velocity = [0.0, 0.0, CTF_FLAG_DROP_VELOCITY_Z];
     }
@@ -412,6 +413,8 @@ pub fn rune_classname(rune: &str) -> String {
 pub fn dropped_rune(game: &mut Q1EntityServices, rune: &str, from_origin: [f64; 3]) -> u64 {
     let token = game.create(&rune_classname(rune), None, None);
     let origin = vadd(from_origin, [0.0, 0.0, CTF_RUNE_DROP_Z]);
+    let rand_x = game.host.random();
+    let rand_y = game.host.random();
     if let Some(entity) = game.entity_mut(token) {
         entity.model = rune_model(rune).to_string();
         entity.solid = "trigger".to_string();
@@ -420,8 +423,8 @@ pub fn dropped_rune(game: &mut Q1EntityServices, rune: &str, from_origin: [f64; 
         entity.fields.insert("ctf.rune".to_string(), rune.to_string());
         entity.origin = origin;
         entity.velocity = [
-            f(-500.0 + game.host.random() * 1000.0),
-            f(-500.0 + game.host.random() * 1000.0),
+            f(-500.0 + rand_x * 1000.0),
+            f(-500.0 + rand_y * 1000.0),
             400.0,
         ];
         entity.bounds_min = [-16.0, -16.0, 0.0];

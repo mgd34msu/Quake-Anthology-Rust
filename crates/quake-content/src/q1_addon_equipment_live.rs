@@ -178,6 +178,7 @@ impl ThreewaveGrappleLive {
         let direction = host.aim(actor, forward);
         let hook = game.create("ctf_hook", None, None);
         let shown_origin = vadd(vadd(origin, vscale(forward, 16.0)), [0.0, 0.0, 16.0]);
+        let now = game.time;
         if let Some(entity) = game.entity_mut(hook) {
             entity.owner = Some(actor);
             entity.movement = "fly".to_string();
@@ -191,7 +192,7 @@ impl ThreewaveGrappleLive {
             entity.bounds_max = [0.0, 0.0, 0.0];
             let (yaw, pitch) = threewave_fire_angles(direction);
             entity.angles = [pitch, yaw, 0.0];
-            entity.fields.insert("ctf.fired".to_string(), format!("{}", f(game.time)));
+            entity.fields.insert("ctf.fired".to_string(), format!("{}", f(now)));
         }
         emit(game, "sound", "weapons/chain1.wav", Some(actor), shown_origin);
         game.schedule(hook, HOOK_THINK, "ctf:hook_flying");
@@ -257,9 +258,11 @@ impl ThreewaveGrappleLive {
                 entity.origin = center;
                 entity.velocity = [0.0, 0.0, 0.0];
             }
-        } else if let Some(entity) = game.entity_mut(hook) {
+        } else {
             let velocity = game.entity(other).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
-            entity.velocity = velocity;
+            if let Some(entity) = game.entity_mut(hook) {
+                entity.velocity = velocity;
+            }
         }
         emit(game, "attach", &format!("{other}"), Some(hook), body_origin);
         if host.classic() {

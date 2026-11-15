@@ -194,8 +194,9 @@ pub fn hip_particle_touch(
     {
         return Ok(());
     }
+    let now = game.time;
     if let Some(actor) = game.entity_mut(entity) {
-        actor.attack_finished = f(game.time + PARTICLE_TOUCH_COOLDOWN);
+        actor.attack_finished = f(now + PARTICLE_TOUCH_COOLDOWN);
     }
     let _ = game.damage(other, entity, Some(entity), damage, "direct");
     Ok(())
@@ -516,8 +517,9 @@ pub fn hip_use_key(
     if attack_finished > game.time {
         return Ok(());
     }
+    let now = game.time;
     if let Some(actor) = game.entity_mut(entity) {
-        actor.attack_finished = f(game.time + 2.0);
+        actor.attack_finished = f(now + 2.0);
     }
     let spawnflags = game
         .entity(entity)
@@ -602,9 +604,11 @@ pub fn hip_waterfall_touch(
         .map(|e| e.movedir)
         .unwrap_or([0.0, 0.0, 0.0]);
     let count = game.entity(entity).map(|e| e.count).unwrap_or(0.0);
+    let roll_x = game.host.random();
+    let roll_y = game.host.random();
     if let Some(actor) = game.entity_mut(other) {
-        let jitter_x = count * (game.host.random() - 0.5);
-        let jitter_y = count * (game.host.random() - 0.5);
+        let jitter_x = count * (roll_x - 0.5);
+        let jitter_y = count * (roll_y - 0.5);
         actor.velocity = [
             f(actor.velocity[0] + movedir[0] + jitter_x),
             f(actor.velocity[1] + movedir[1] + jitter_y),
@@ -1058,6 +1062,7 @@ impl RogueRunes {
         for bit in RUNE_BITS {
             if (rune & bit) != 0 {
                 let item = game.create("rogue_rune", None, None);
+                let velocity = rune_velocity(game);
                 if let Some(entity) = game.entity_mut(item) {
                     entity.fields.insert("rune".to_string(), bit.to_string());
                     entity.movement_flags = 256;
@@ -1065,7 +1070,7 @@ impl RogueRunes {
                     entity.movement = "toss".to_string();
                     entity.model = rune_model(bit);
                     entity.origin = origin;
-                    entity.velocity = rune_velocity(game);
+                    entity.velocity = velocity;
                     entity.bounds_min = [-16.0, -16.0, 0.0];
                     entity.bounds_max = [16.0, 16.0, 56.0];
                     entity.touch = Some("rogue:rune_touch".to_string());
@@ -1257,9 +1262,10 @@ impl RogueRunes {
     /// Rune respawn think: relaunch from the rotating spawn point.
     pub fn respawn(&mut self, game: &mut Q1EntityServices, item: u64) -> Result<(), String> {
         let origin = rune_spawn_point(game)?;
+        let velocity = rune_velocity(game);
         if let Some(actor) = game.entity_mut(item) {
             actor.origin = origin;
-            actor.velocity = rune_velocity(game);
+            actor.velocity = velocity;
         }
         game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
         Ok(())
@@ -1271,6 +1277,7 @@ impl RogueRunes {
         game.remove(spawner)?;
         for bit in RUNE_BITS {
             let item = game.create("rogue_rune", None, None);
+            let velocity = rune_velocity(game);
             if let Some(entity) = game.entity_mut(item) {
                 entity.fields.insert("rune".to_string(), bit.to_string());
                 entity.movement_flags = 256;
@@ -1278,7 +1285,7 @@ impl RogueRunes {
                 entity.movement = "toss".to_string();
                 entity.model = rune_model(bit);
                 entity.origin = origin;
-                entity.velocity = rune_velocity(game);
+                entity.velocity = velocity;
                 entity.bounds_min = [-16.0, -16.0, 0.0];
                 entity.bounds_max = [16.0, 16.0, 56.0];
                 entity.touch = Some("rogue:rune_touch".to_string());
@@ -1382,9 +1389,10 @@ pub fn register_rogue_runes(game: &mut Q1EntityServices) -> Result<(), String> {
                     }
                 }
             };
+            let velocity = rune_velocity(game);
             if let Some(actor) = game.entity_mut(token) {
                 actor.origin = origin;
-                actor.velocity = rune_velocity(game);
+                actor.velocity = velocity;
             }
             game.schedule(token, RUNE_RESPAWN, "rogue:rune_respawn");
             Ok(())

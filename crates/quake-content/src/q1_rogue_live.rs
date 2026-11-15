@@ -390,10 +390,11 @@ pub fn fire_rogue_multi_rocket(
             vsub(vscale(forward, 1000.0), vscale(right, offset * crate::q1_rogue_weapons::MULTI_VELOCITY_FACTOR))
         };
         let rocket = missile(game, "MultiRocket", actor, origin, velocity, if multiplayer { "progs/rockup_d.mdl" } else { "progs/rockup.mdl" });
+        let now = game.time;
         if let Some(a) = game.entity_mut(rocket) {
             a.projectile_weapon = Some("rogue:multi-rocket".to_string());
             a.frame = frame;
-            a.delay = f(game.time + 4.0);
+            a.delay = f(now + 4.0);
             a.mangle = state.view_angles;
             a.touch = Some("rogue:rocket-touch".to_string());
         }
@@ -417,10 +418,11 @@ pub fn launch_rogue_plasma(
     direction: [f64; 3],
 ) -> u64 {
     let plasma = missile(game, "plasma", owner, origin, vscale(direction, 0.01), "progs/plasma.mdl");
+    let single_player = !game.coop && game.deathmatch == 0;
     if let Some(a) = game.entity_mut(plasma) {
         a.angular_velocity = [300.0, 300.0, 300.0];
         a.projectile_weapon = Some("rogue:plasma".to_string());
-        if !game.coop && game.deathmatch == 0 {
+        if single_player {
             a.effects = 4;
         }
         a.touch = Some("rogue:plasma-touch".to_string());

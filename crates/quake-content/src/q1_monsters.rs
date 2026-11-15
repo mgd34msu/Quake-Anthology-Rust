@@ -1824,7 +1824,8 @@ impl MonsterDriver {
         }
         match name {
             "knight_runatk1" => {
-                host.play_sound(self.entity, if host.random() > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
+                let roll = host.random();
+                host.play_sound(self.entity, if roll > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
                 self.ai_dispatch(host, "charge", 20, None);
             }
             "enf_atk6" | "enf_atk10" => {
@@ -1876,7 +1877,8 @@ impl MonsterDriver {
             "ogre_smash10" => self.chainsaw(host, ma::ogre_smash_side(name)),
             "ogre_smash11" => {
                 self.chainsaw(host, 0);
-                self.delay(host, ma::ogre_smash_delay(host.random()));
+                let roll = host.random();
+                self.delay(host, ma::ogre_smash_delay(roll));
             }
             "ogre_nail4" => self.launch_ogre_grenade(host),
             "ogre_die3" | "ogre_bdie3" => self.drop_backpack(host, 0, 0, 2, 0),
@@ -1905,7 +1907,8 @@ impl MonsterDriver {
                     self.attack_finished(3.0, host.time(), false, 1);
                     self.play(host, "hknight_run1", false).ok();
                 } else {
-                    host.play_sound(self.entity, if host.random() > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
+                    let roll = host.random();
+                    host.play_sound(self.entity, if roll > 0.5 { "knight/sword2.wav" } else { "knight/sword1.wav" });
                 }
                 self.ai_dispatch(host, "charge", 23, None);
                 self.ai_dispatch(host, "melee", 0, None);
@@ -2027,7 +2030,8 @@ impl MonsterDriver {
                 }
             }
             "zombie_cruc2" | "zombie_cruc3" | "zombie_cruc4" | "zombie_cruc5" | "zombie_cruc6" => {
-                self.delay(host, ma::zombie_cruc_delay(host.random()));
+                let roll = host.random();
+                self.delay(host, ma::zombie_cruc_delay(roll));
             }
             "zombie_run1" => {
                 self.in_pain = 0;

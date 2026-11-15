@@ -1254,14 +1254,17 @@ pub fn tarbaby_mitosis_spawn(game: &mut Q1EntityServices, token: u64) -> Option<
     }
     let classname = game.classname(token);
     let child = game.create(&classname, None, None);
+    let parent_skin = game.entity(token).map(|e| e.skin).unwrap_or(0);
+    let parent_max_health = game.entity(token).map(|e| e.max_health).unwrap_or(80.0);
+    let parent_origin = origin(game, token);
     if let Some(actor) = game.entity_mut(child) {
         actor.owner = Some(token);
         actor.model = "progs/tarbaby.mdl".to_string();
         actor.solid = "slidebox".to_string();
         actor.movement = "step".to_string();
-        actor.skin = game.entity(token).map(|e| e.skin).unwrap_or(0);
-        actor.max_health = game.entity(token).map(|e| e.max_health).unwrap_or(80.0);
-        actor.origin = origin(game, token);
+        actor.skin = parent_skin;
+        actor.max_health = parent_max_health;
+        actor.origin = parent_origin;
     }
     set_num(game, token, "rogue_mitosis", 0.0);
     emit(
@@ -1325,8 +1328,9 @@ pub fn gremlin_find_victim(game: &mut Q1EntityServices, token: u64) -> Option<u6
             best = Some(candidate);
         }
     }
+    let now = game.time;
     if let Some(actor) = game.entity_mut(token) {
-        actor.monster_search_until = game.time + 1.0;
+        actor.monster_search_until = now + 1.0;
         if let Some(best) = best {
             actor
                 .fields
@@ -1362,10 +1366,11 @@ pub fn gremlin_find_target(game: &mut Q1EntityServices, token: u64) -> Option<u6
         }
         if let Some(gorge) = gorge {
             if best < 700.0 * game.host.random() {
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(token) {
                     actor.monster_old_enemy = actor.monster_enemy;
                     actor.monster_enemy = Some(gorge);
-                    actor.monster_search_until = game.time + 4.0;
+                    actor.monster_search_until = now + 4.0;
                 }
                 set_num(game, token, "gorging", 1.0);
                 return Some(gorge);
@@ -1373,10 +1378,11 @@ pub fn gremlin_find_target(game: &mut Q1EntityServices, token: u64) -> Option<u6
         }
     } else if num(game, token, "stoleweapon") != 0.0 {
         if let Some(victim) = gremlin_find_victim(game, token) {
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_enemy = Some(victim);
-                actor.monster_attack_finished = game.time;
-                actor.monster_search_until = game.time + 2.0;
+                actor.monster_attack_finished = now;
+                actor.monster_search_until = now + 2.0;
             }
             return Some(victim);
         }

@@ -76,10 +76,11 @@ pub fn rogue_fire(game: &mut Q1EntityServices, actor: u64, view_angles: [f64; 3]
         entity.bounds_min = [0.0, 0.0, 0.0];
         entity.bounds_max = [0.0, 0.0, 0.0];
     }
+    let now = game.time;
     if let Some(entity) = game.entity_mut(actor) {
         entity.fields.insert("rogue.weaponFrame".to_string(), "1".to_string());
-        entity.fields.insert("rogue.weaponAnimationAt".to_string(), format!("{}", f(game.time)));
-        entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(game.time + ROGUE_FIRE_DELAY)));
+        entity.fields.insert("rogue.weaponAnimationAt".to_string(), format!("{}", f(now)));
+        entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(now + ROGUE_FIRE_DELAY)));
     }
     game.schedule(hook, ROGUE_RESET_DELAY, "rogue:grapple-reset");
     emit(game, "sound", "weapons/chain1.wav", Some(actor), origin);
@@ -90,9 +91,10 @@ pub fn rogue_fire(game: &mut Q1EntityServices, actor: u64, view_angles: [f64; 3]
 pub fn rogue_reset(game: &mut Q1EntityServices, hook: u64) {
     let owner = game.entity(hook).and_then(|e| e.owner);
     if let Some(actor) = owner {
+        let now = game.time;
         if let Some(entity) = game.entity_mut(actor) {
             entity.fields.insert("rogue.weaponFrame".to_string(), "0".to_string());
-            entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(game.time + 0.25)));
+            entity.fields.insert("rogue.attackFinished".to_string(), format!("{}", f(now + 0.25)));
             entity.fields.insert("rogue.weaponAnimationAt".to_string(), "-1".to_string());
         }
     }

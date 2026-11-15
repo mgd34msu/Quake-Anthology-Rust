@@ -281,6 +281,8 @@ pub fn gremlin_steal_live(
         return false;
     }
     let ammo = gremlin_steal_ammo(weapon, victim_ammo);
+    let roll = game.host.random();
+    let now = game.time;
     if let Some(a) = game.entity_mut(token) {
         a.fields.insert("gremlin:weapon".to_string(), weapon.to_string());
         a.fields.insert("stoleweapon".to_string(), "1".to_string());
@@ -293,13 +295,13 @@ pub fn gremlin_steal_live(
         };
         a.fields
             .insert(pool.to_string(), ammo.to_string());
-        let lastvictim = if game.host.random() > 0.65 {
+        let lastvictim = if roll > 0.65 {
             token
         } else {
             token
         };
         a.fields.insert("lastvictim".to_string(), lastvictim.to_string());
-        a.monster_attack_finished = f(game.time);
+        a.monster_attack_finished = f(now);
     }
     true
 }
@@ -579,6 +581,7 @@ pub fn launch_dragon_fireball(
 ) -> u64 {
     let shot = game.create("fireball", None, None);
     let speed = f(game.host.random() * 300.0 + 900.0);
+    let now = game.time;
     if let Some(a) = game.entity_mut(shot) {
         a.owner = Some(owner);
         a.model = "progs/fireball.mdl".to_string();
@@ -597,7 +600,7 @@ pub fn launch_dragon_fireball(
         a.angular_velocity = [0.0, 0.0, 300.0];
         a.bounds_min = [0.0, 0.0, 0.0];
         a.bounds_max = [0.0, 0.0, 0.0];
-        a.fields.insert("ltime".to_string(), f(game.time).to_string());
+        a.fields.insert("ltime".to_string(), f(now).to_string());
     }
     if let Some(source) = game.entity_mut(owner) {
         source.effects |= 2;
@@ -691,12 +694,13 @@ pub fn hipnotic_follow_touch(
     let found = game.find(&target);
     let next = found.into_iter().next();
     if let Some(next) = next {
+        let now = game.time;
         if let Some(a) = game.entity_mut(other) {
             a.monster_old_enemy = a.monster_enemy;
             a.monster_enemy = None;
             a.fields.insert("goalentity".to_string(), next.to_string());
             a.fields.insert("movetarget".to_string(), next.to_string());
-            a.fields.insert("wetsuit_time".to_string(), f(game.time + 2.0).to_string());
+            a.fields.insert("wetsuit_time".to_string(), f(now + 2.0).to_string());
         }
     }
     Ok(())

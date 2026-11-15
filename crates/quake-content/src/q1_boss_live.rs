@@ -574,9 +574,7 @@ pub fn restore_entities(game: &mut Q1EntityServices, states: &[CapturedState]) -
             // this crate. Captured targets are therefore restored into
             // `fields` as decimal tokens; the world host rebuilds the map.
             for (key, target) in &state.references {
-                if let Some(actor) = game.entity_mut(token) {
-                    actor.fields.insert(format!("ref:{key}"), target.to_string());
-                }
+                actor.fields.insert(format!("ref:{key}"), target.to_string());
             }
         }
     }
@@ -681,8 +679,9 @@ pub fn drop_mission_backpack(game: &mut Q1EntityServices, player: u64, shells: i
         return None;
     }
     let pack = game.create("backpack", None, None);
+    let player_at = origin(game, player);
     if let Some(actor) = game.entity_mut(pack) {
-        actor.origin = origin(game, player);
+        actor.origin = player_at;
         actor.owner = Some(player);
     }
     set_num(game, pack, "shells", shells as f64);

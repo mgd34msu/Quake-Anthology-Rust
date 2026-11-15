@@ -266,7 +266,7 @@ fn ammo_row(
 pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
     Some(match classname {
         "ammo_shells" => ammo_row(
-            classname,
+            "ammo_shells",
             "models/items/ammo/shells/medium/tris.md2",
             "a_shells",
             "Shells",
@@ -275,7 +275,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "ammo_bullets" => ammo_row(
-            classname,
+            "ammo_bullets",
             "models/items/ammo/bullets/medium/tris.md2",
             "a_bullets",
             "Bullets",
@@ -284,7 +284,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "ammo_cells" => ammo_row(
-            classname,
+            "ammo_cells",
             "models/items/ammo/cells/medium/tris.md2",
             "a_cells",
             "Cells",
@@ -293,7 +293,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "ammo_rockets" => ammo_row(
-            classname,
+            "ammo_rockets",
             "models/items/ammo/rockets/medium/tris.md2",
             "a_rockets",
             "Rockets",
@@ -302,7 +302,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "ammo_slugs" => ammo_row(
-            classname,
+            "ammo_slugs",
             "models/items/ammo/slugs/medium/tris.md2",
             "a_slugs",
             "Slugs",
@@ -311,7 +311,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "ammo_grenades" => ammo_row(
-            classname,
+            "ammo_grenades",
             "models/items/ammo/grenades/medium/tris.md2",
             "a_grenades",
             "Grenades",
@@ -319,51 +319,51 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             50,
             true,
         ),
-        "key_data_cd" => key_row(classname, "models/items/keys/data_cd/tris.md2", "k_datacd", "Data CD"),
+        "key_data_cd" => key_row("key_data_cd", "models/items/keys/data_cd/tris.md2", "k_datacd", "Data CD"),
         "key_power_cube" => key_row(
-            classname,
+            "key_power_cube",
             "models/items/keys/power/tris.md2",
             "k_powercube",
             "Power Cube",
         ),
         "key_pyramid" => key_row(
-            classname,
+            "key_pyramid",
             "models/items/keys/pyramid/tris.md2",
             "k_pyramid",
             "Pyramid Key",
         ),
         "key_data_spinner" => key_row(
-            classname,
+            "key_data_spinner",
             "models/items/keys/spinner/tris.md2",
             "k_dataspin",
             "Data Spinner",
         ),
         "key_pass" => key_row(
-            classname,
+            "key_pass",
             "models/items/keys/pass/tris.md2",
             "k_security",
             "Security Pass",
         ),
         "key_blue_key" => key_row(
-            classname,
+            "key_blue_key",
             "models/items/keys/key/tris.md2",
             "k_bluekey",
             "Blue Key",
         ),
         "key_red_key" => key_row(
-            classname,
+            "key_red_key",
             "models/items/keys/red_key/tris.md2",
             "k_redkey",
             "Red Key",
         ),
         "key_commander_head" => key_row(
-            classname,
+            "key_commander_head",
             "models/monsters/commandr/head/tris.md2",
             "k_comhead",
             "Commander's Head",
         ),
         "key_airstrike_target" => key_row(
-            classname,
+            "key_airstrike_target",
             "models/items/keys/target/tris.md2",
             "i_airstrike",
             "Airstrike Marker",
@@ -372,7 +372,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             full: false,
             respawn: 60,
             ..base_row(
-                classname,
+                "item_bandolier",
                 Q2ItemKind::AmmoPack,
                 "models/items/band/tris.md2",
                 "p_bandolier",
@@ -386,7 +386,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             full: true,
             respawn: 180,
             ..base_row(
-                classname,
+                "item_pack",
                 Q2ItemKind::AmmoPack,
                 "models/items/pack/tris.md2",
                 "i_pack",
@@ -397,7 +397,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             )
         },
         "item_health" => health_row(
-            classname,
+            "item_health",
             "models/items/healing/medium/tris.md2",
             "items/n_health.wav",
             10,
@@ -406,7 +406,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             30,
         ),
         "item_health_small" => health_row(
-            classname,
+            "item_health_small",
             "models/items/healing/stimpack/tris.md2",
             "items/s_health.wav",
             2,
@@ -415,7 +415,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             30,
         ),
         "item_health_large" => health_row(
-            classname,
+            "item_health_large",
             "models/items/healing/large/tris.md2",
             "items/l_health.wav",
             25,
@@ -424,7 +424,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             30,
         ),
         "item_health_mega" => health_row(
-            classname,
+            "item_health_mega",
             "models/items/mega_h/tris.md2",
             "items/m_health.wav",
             100,
@@ -433,7 +433,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             20,
         ),
         "item_armor_jacket" => armor_row(
-            classname,
+            "item_armor_jacket",
             "models/items/armor/jacket/tris.md2",
             "i_jacketarmor",
             "Jacket Armor",
@@ -443,7 +443,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             0.0,
         ),
         "item_armor_combat" => armor_row(
-            classname,
+            "item_armor_combat",
             "models/items/armor/combat/tris.md2",
             "i_combatarmor",
             "Combat Armor",
@@ -453,7 +453,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             0.3,
         ),
         "item_armor_body" => armor_row(
-            classname,
+            "item_armor_body",
             "models/items/armor/body/tris.md2",
             "i_bodyarmor",
             "Body Armor",
@@ -463,7 +463,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             0.6,
         ),
         "item_armor_shard" => base_row(
-            classname,
+            "item_armor_shard",
             Q2ItemKind::Shard,
             "models/items/armor/shard/tris.md2",
             "i_jacketarmor",
@@ -473,7 +473,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             20,
         ),
         "item_quad" => power_row(
-            classname,
+            "item_quad",
             "models/items/quaddama/tris.md2",
             "p_quad",
             "Quad Damage",
@@ -481,7 +481,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "item_invulnerability" => power_row(
-            classname,
+            "item_invulnerability",
             "models/items/invulner/tris.md2",
             "p_invulnerability",
             "Invulnerability",
@@ -489,7 +489,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "item_silencer" => power_row(
-            classname,
+            "item_silencer",
             "models/items/silencer/tris.md2",
             "p_silencer",
             "Silencer",
@@ -497,7 +497,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             false,
         ),
         "item_breather" => power_row(
-            classname,
+            "item_breather",
             "models/items/breather/tris.md2",
             "p_rebreather",
             "Rebreather",
@@ -505,7 +505,7 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             true,
         ),
         "item_enviro" => power_row(
-            classname,
+            "item_enviro",
             "models/items/enviro/tris.md2",
             "p_envirosuit",
             "Environment Suit",
@@ -513,19 +513,19 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             true,
         ),
         "item_power_screen" => power_armor_row(
-            classname,
+            "item_power_screen",
             "models/items/armor/screen/tris.md2",
             "i_powerscreen",
             "Power Screen",
         ),
         "item_power_shield" => power_armor_row(
-            classname,
+            "item_power_shield",
             "models/items/armor/shield/tris.md2",
             "i_powershield",
             "Power Shield",
         ),
         "item_adrenaline" => maximum_health_row(
-            classname,
+            "item_adrenaline",
             "models/items/adrenal/tris.md2",
             "p_adrenaline",
             "Adrenaline",
@@ -533,72 +533,72 @@ pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
             true,
         ),
         "item_ancient_head" => maximum_health_row(
-            classname,
+            "item_ancient_head",
             "models/items/c_head/tris.md2",
             "i_fixme",
             "Ancient Head",
             2,
             false,
         ),
-        "weapon_blaster" => weapon_row(classname, "", "w_blaster", "Blaster", None),
+        "weapon_blaster" => weapon_row("weapon_blaster", "", "w_blaster", "Blaster", None),
         "weapon_shotgun" => weapon_row(
-            classname,
+            "weapon_shotgun",
             "models/weapons/g_shotg/tris.md2",
             "w_shotgun",
             "Shotgun",
             Some("q2:ammo_shells"),
         ),
         "weapon_supershotgun" => weapon_row(
-            classname,
+            "weapon_supershotgun",
             "models/weapons/g_shotg2/tris.md2",
             "w_sshotgun",
             "Super Shotgun",
             Some("q2:ammo_shells"),
         ),
         "weapon_machinegun" => weapon_row(
-            classname,
+            "weapon_machinegun",
             "models/weapons/g_machn/tris.md2",
             "w_machinegun",
             "Machinegun",
             Some("q2:ammo_bullets"),
         ),
         "weapon_chaingun" => weapon_row(
-            classname,
+            "weapon_chaingun",
             "models/weapons/g_chain/tris.md2",
             "w_chaingun",
             "Chaingun",
             Some("q2:ammo_bullets"),
         ),
         "weapon_grenadelauncher" => weapon_row(
-            classname,
+            "weapon_grenadelauncher",
             "models/weapons/g_launch/tris.md2",
             "w_glauncher",
             "Grenade Launcher",
             Some("q2:ammo_grenades"),
         ),
         "weapon_rocketlauncher" => weapon_row(
-            classname,
+            "weapon_rocketlauncher",
             "models/weapons/g_rocket/tris.md2",
             "w_rlauncher",
             "Rocket Launcher",
             Some("q2:ammo_rockets"),
         ),
         "weapon_hyperblaster" => weapon_row(
-            classname,
+            "weapon_hyperblaster",
             "models/weapons/g_hyperb/tris.md2",
             "w_hyperblaster",
             "HyperBlaster",
             Some("q2:ammo_cells"),
         ),
         "weapon_railgun" => weapon_row(
-            classname,
+            "weapon_railgun",
             "models/weapons/g_rail/tris.md2",
             "w_railgun",
             "Railgun",
             Some("q2:ammo_slugs"),
         ),
         "weapon_bfg" => weapon_row(
-            classname,
+            "weapon_bfg",
             "models/weapons/g_bfg/tris.md2",
             "w_bfg",
             "BFG10K",
@@ -1218,10 +1218,10 @@ pub fn armor_pickup(
             energy: item_energy,
         });
     }
-    let maximum = match old_item {
-        "q2:item_armor_jacket" => 50,
-        "q2:item_armor_combat" => 100,
-        _ => 200,
+    let (maximum, item) = match old_item {
+        "q2:item_armor_jacket" => (50, "q2:item_armor_jacket"),
+        "q2:item_armor_combat" => (100, "q2:item_armor_combat"),
+        _ => (200, "q2:item_armor_body"),
     };
     let pad = (item_points as f64 * item_normal / old_normal) as i32;
     let points = (old_points + pad).min(maximum);
@@ -1229,7 +1229,7 @@ pub fn armor_pickup(
         None
     } else {
         Some(ArmorPickup {
-            item: old_item,
+            item,
             points,
             normal: old_normal,
             energy: 0.0,

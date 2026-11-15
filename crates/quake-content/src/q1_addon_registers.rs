@@ -1029,6 +1029,7 @@ pub fn register_addon_field_triggers(
     {
         let mut handlers = Q1CallbackHandlers::none();
         let prog = program.clone();
+        let prog_inner = prog.clone();
         handlers.use_ = Some(Arc::new(move |game, token, _other, _activator| {
             let _ = &prog;
             let is_trigger = game
@@ -1050,7 +1051,6 @@ pub fn register_addon_field_triggers(
         let use_handlers = handlers.use_.take();
         let mut combined = Q1CallbackHandlers::none();
         combined.use_ = use_handlers;
-        let prog_inner = prog.clone();
         combined.touch = Some(Arc::new(move |game, token, other, _normal| {
             let other_actor = match game.entity(other) {
                 Some(actor) => actor,
@@ -2341,8 +2341,9 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
             }
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(1.0);
             game.damage(other, token, Some(token), damage, "func_bob")?;
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
-                actor.attack_finished = f(game.time + BOB_BLOCKED_COOLDOWN);
+                actor.attack_finished = f(now + BOB_BLOCKED_COOLDOWN);
             }
             Ok(())
         }));
@@ -2650,13 +2651,14 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
                 set_alpha(game, token, 1.0);
                 let oldorigin = vec_field(game, token, "oldorigin");
                 game.set_origin(token, oldorigin);
+                let debris_velocity = [
+                    f((game.host.random() * 2.0 - 1.0) * 8.0),
+                    f((game.host.random() * 2.0 - 1.0) * 8.0),
+                    0.0,
+                ];
                 if let Some(actor) = game.entity_mut(token) {
                     actor.movement = "toss".to_string();
-                    actor.velocity = [
-                        f((game.host.random() * 2.0 - 1.0) * 8.0),
-                        f((game.host.random() * 2.0 - 1.0) * 8.0),
-                        0.0,
-                    ];
+                    actor.velocity = debris_velocity;
                 }
                 let delay = game.entity(token).map(|e| e.delay).unwrap_or(1.5);
                 game.schedule(token, delay, &debris_fade_inner.clone());
@@ -2681,12 +2683,13 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
                 .entity(token)
                 .map(|e| e.velocity)
                 .unwrap_or([0.0, 0.0, 0.0]);
+            let wake_velocity = [
+                f((game.host.random() * 2.0 - 1.0) * 8.0),
+                f((game.host.random() * 2.0 - 1.0) * 8.0),
+                velocity[2],
+            ];
             if let Some(actor) = game.entity_mut(token) {
-                actor.velocity = [
-                    f((game.host.random() * 2.0 - 1.0) * 8.0),
-                    f((game.host.random() * 2.0 - 1.0) * 8.0),
-                    velocity[2],
-                ];
+                actor.velocity = wake_velocity;
             }
             let delay = game.entity(token).map(|e| e.delay).unwrap_or(1.5);
             game.schedule(token, delay, &debris_fade.clone());
@@ -2827,8 +2830,9 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
             let world = game.world_token.unwrap_or(token);
             game.damage(other, token, Some(world), damage, "func_hurt")?;
             let wait = game.entity(token).map(|e| e.wait).unwrap_or(0.2);
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
-                actor.attack_finished = f(game.time + wait);
+                actor.attack_finished = f(now + wait);
             }
             Ok(())
         }));
@@ -4083,8 +4087,9 @@ pub fn register_addon_triggers(game: &mut Q1EntityServices, program: &str) -> Re
                     set_num(game, other, "health", healed);
                 }
                 let wait = game.entity(token).map(|e| e.wait).unwrap_or(0.1);
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.attack_finished = f(game.time + wait);
+                    actor.attack_finished = f(now + wait);
                 }
                 Ok(())
             }));

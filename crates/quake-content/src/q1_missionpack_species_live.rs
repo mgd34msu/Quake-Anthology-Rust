@@ -503,12 +503,13 @@ pub fn spawn_dragon(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
     set_field(game, token, "playerInTransit", 0.0);
     set_field(game, token, "dragonPainSequence", 1.0);
     spawn_default(game, token, spec(token, "monster_dragon")?)?;
+    let skill = game.skill;
     if let Some(a) = game.entity_mut(token) {
         a.solid = "slidebox".to_string();
         a.movement = "step".to_string();
         let yaw = a.number("yaw_speed");
         a.yaw_speed = if yaw != 0.0 { yaw } else { 10.0 };
-        a.max_health = dragon_health(game.skill);
+        a.max_health = dragon_health(skill);
         a.pain = Some("rogue:monster_pain".to_string());
         a.die = Some("rogue:monster_die".to_string());
         a.fields.insert("pack.frame".to_string(), "dragon_activate".to_string());
@@ -521,8 +522,10 @@ pub fn spawn_dragon(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
 
 /// `eel.ts` spawn: randomized think delay plus weapon word.
 pub fn spawn_eel(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let now = game.time;
+    let roll = game.host.random();
     if let Some(a) = game.entity_mut(token) {
-        a.delay = f(game.time + game.host.random() * 6.0);
+        a.delay = f(now + roll * 6.0);
     }
     set_field(game, token, "weapon", 0.0);
     spawn_default(game, token, spec(token, "monster_eel")?)
@@ -553,6 +556,7 @@ pub fn spawn_gremlin(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
 
 /// `lavaman.ts` `awake`: full body setup (`use` path and spawn path).
 pub fn lavaman_awake(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let skill = game.skill;
     if let Some(a) = game.entity_mut(token) {
         a.solid = "slidebox".to_string();
         a.movement = "step".to_string();
@@ -564,7 +568,7 @@ pub fn lavaman_awake(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
         a.yaw_speed = if yaw != 0.0 { yaw } else { 20.0 };
         a.model = "progs/lavaman.mdl".to_string();
         a.fields.insert("view_ofs".to_string(), "0 0 48".to_string());
-        a.max_health = lavaman_awake_health(game.skill);
+        a.max_health = lavaman_awake_health(skill);
         a.bounds_min = LARGE.0;
         a.bounds_max = LARGE.1;
     }
@@ -582,8 +586,9 @@ pub fn spawn_lavaman(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
     }
     lavaman_awake(game, token)?;
     spawn_default(game, token, spec(token, "monster_lava_man")?)?;
+    let skill = game.skill;
     if let Some(a) = game.entity_mut(token) {
-        a.max_health = lavaman_awake_health(game.skill);
+        a.max_health = lavaman_awake_health(skill);
         a.fields.insert("view_ofs".to_string(), "0 0 48".to_string());
     }
     Ok(())

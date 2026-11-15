@@ -245,8 +245,9 @@ fn door_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(),
     if attack_finished > game.time {
         return Ok(());
     }
+    let now = game.time;
     if let Some(actor) = game.entity_mut(master) {
-        actor.attack_finished = f(game.time + 2.0);
+        actor.attack_finished = f(now + 2.0);
     }
     if !message.is_empty() {
         emit(game, "message", &message, Some(other), [0.0, 0.0, 0.0]);
@@ -714,8 +715,9 @@ pub fn spawn_mover(game: &mut Q1EntityServices, token: u64) -> Result<(), String
                 actor.blocked = Some("fd_secret_blocked".to_string());
                 actor.touch = Some("fd_secret_touch".to_string());
             }
+            let shootable = secret_shootable(game, token);
             if let Some(actor) = game.entity_mut(token) {
-                actor.damageable = secret_shootable(game, token);
+                actor.damageable = shootable;
             }
         }
         "func_plat" => {
@@ -865,8 +867,9 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
         if attack_finished > game.time {
             return Ok(());
         }
+        let now = game.time;
         if let Some(actor) = game.entity_mut(token) {
-            actor.attack_finished = f(game.time + 1.0);
+            actor.attack_finished = f(now + 1.0);
         }
         if let Some(master) = owner {
             door_use(game, master, Some(other))
@@ -1030,9 +1033,10 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
     game.named.register("fd_secret_move6", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
+        let shootable = secret_shootable(game, token);
         if let Some(actor) = game.entity_mut(token) {
             actor.state = "bottom".to_string();
-            actor.damageable = secret_shootable(game, token);
+            actor.damageable = shootable;
         }
         let s = game.entity(token).map(|e| e.sounds as i32).unwrap_or(0);
         sound(game, token, secret_sound(s, false));
@@ -1045,8 +1049,9 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
         if attack_finished > game.time {
             return Ok(());
         }
+        let now = game.time;
         if let Some(actor) = game.entity_mut(token) {
-            actor.attack_finished = f(game.time + 0.5);
+            actor.attack_finished = f(now + 0.5);
         }
         let damage = game.entity(token).map(|e| e.damage).unwrap_or(2.0);
         game.damage(other, token, Some(token), damage, "crush")
@@ -1061,8 +1066,9 @@ pub fn register_mover_callbacks(game: &mut Q1EntityServices) -> Result<(), Strin
         if attack_finished > game.time {
             return Ok(());
         }
+        let now = game.time;
         if let Some(actor) = game.entity_mut(token) {
-            actor.attack_finished = f(game.time + 2.0);
+            actor.attack_finished = f(now + 2.0);
         }
         let message = game
             .entity(token)

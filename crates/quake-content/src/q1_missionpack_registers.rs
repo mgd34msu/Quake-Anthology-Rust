@@ -535,13 +535,14 @@ pub fn register_mission_hipnotic_hazards(game: &mut Q1EntityServices) -> Result<
         h
     })?;
     set_spawn(game, "trap_spike_mine", Arc::new(|game, token| {
+        let skill = game.skill;
         if let Some(actor) = game.entity_mut(token) {
             actor.fields.insert("deathtype".to_string(), "$qc_suicide_mine".to_string());
             actor.model = "progs/spikmine.mdl".to_string();
             actor.solid = "bbox".to_string();
             actor.movement = "flymissile".to_string();
             actor.angular_velocity = [-50.0, 100.0, 150.0];
-            actor.max_health = if game.skill <= 1 { 200.0 } else { 400.0 };
+            actor.max_health = if skill <= 1 { 200.0 } else { 400.0 };
             actor.frame = 0;
             actor.movement_flags |= 32;
             actor.touch = Some("hip:mine_explode".to_string());
@@ -585,7 +586,7 @@ pub fn register_mission_hipnotic_hazards(game: &mut Q1EntityServices) -> Result<
         h
     })?;
     for classname in ["trap_lightning", "trap_lightning_triggered", "trap_lightning_switched"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+        set_spawn(game, classname, Arc::new(move |game, token| {
             if let Some(actor) = game.entity_mut(token) {
                 actor.fields.insert("deathtype".to_string(), "$qc_suicide_electrocuted".to_string());
                 if actor.wait == 0.0 { actor.wait = 1.0; }
@@ -617,11 +618,12 @@ pub fn register_mission_hipnotic_hazards(game: &mut Q1EntityServices) -> Result<
         h
     })?;
     for classname in ["trap_tesla_coil", "trap_gods_wrath"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+        set_spawn(game, classname, Arc::new(move |game, token| {
+            let skill = game.skill;
             if let Some(actor) = game.entity_mut(token) {
                 actor.fields.insert("deathtype".to_string(), if classname == "trap_gods_wrath" { "$qc_suicide_wrath".to_string() } else { "$qc_suicide_electrocuted".to_string() });
                 if actor.wait == 0.0 { actor.wait = 2.0; }
-                if actor.damage == 0.0 { actor.damage = 2.0 + 5.0 * game.skill as f64; }
+                if actor.damage == 0.0 { actor.damage = 2.0 + 5.0 * skill as f64; }
             }
             if num(game, token, "duration") == 0.0 { set_num(game, token, "duration", -1.0); }
             if num(game, token, "distance") == 0.0 { set_num(game, token, "distance", 600.0); }
@@ -656,8 +658,9 @@ pub fn register_mission_hipnotic_hazards(game: &mut Q1EntityServices) -> Result<
             if finished > game.time { return Ok(()); }
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0);
             game.damage(other, token, Some(token), damage, "direct")?;
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
-                actor.attack_finished = f(game.time + 0.2);
+                actor.attack_finished = f(now + 0.2);
             }
             Ok(())
         }));
@@ -758,10 +761,11 @@ fn hip_multi_explode(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
     let explosion = game.create("hip_explosion", None, None);
     let owner = game.entity(token).and_then(|e| e.owner);
     let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0);
+    let token_origin = origin(game, token);
     if let Some(actor) = game.entity_mut(explosion) {
         actor.owner = owner;
         actor.damage = damage;
-        actor.origin = origin(game, token);
+        actor.origin = token_origin;
     }
     game.radius_damage(explosion, owner, damage, Some(token), "direct")?;
     hip_explode(game, explosion)
@@ -788,7 +792,7 @@ pub fn register_mission_hipnotic_misc(game: &mut Q1EntityServices) -> Result<(),
         h
     })?;
     for classname in ["play_sound", "play_sound_triggered", "random_thunder", "random_thunder_triggered"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+        set_spawn(game, classname, Arc::new(move |game, token| {
             if classname.starts_with("random_thunder") {
                 set_text(game, token, "noise", "ambience/thunder1.wav");
                 set_num(game, token, "impulse", 6.0);
@@ -868,7 +872,7 @@ pub fn register_mission_hipnotic_misc(game: &mut Q1EntityServices) -> Result<(),
         h
     })?;
     for classname in ["func_exploder", "func_multi_exploder"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+        set_spawn(game, classname, Arc::new(move |game, token| {
             let multi = classname == "func_multi_exploder";
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0);
             if let Some(actor) = game.entity_mut(token) {
@@ -917,17 +921,19 @@ pub fn register_mission_hipnotic_misc(game: &mut Q1EntityServices) -> Result<(),
                 let model = format!("progs/rubble{}.mdl", if which == 1 { 1 } else if which == 2 { 3 } else { 2 });
                 let piece = game.create("hip_rubble", None, None);
                 let base = origin(game, token);
+                let rubble_velocity = [
+                    f(70.0 * (game.host.random() * 2.0 - 1.0)),
+                    f(70.0 * (game.host.random() * 2.0 - 1.0)),
+                    f(140.0 + 70.0 * game.host.random()),
+                ];
+                let rubble_angular = [game.host.random() * 600.0, game.host.random() * 600.0, game.host.random() * 600.0];
                 if let Some(actor) = game.entity_mut(piece) {
                     actor.model = model;
                     actor.movement = "bounce".to_string();
                     actor.solid = "bbox".to_string();
                     actor.origin = base;
-                    actor.velocity = [
-                        f(70.0 * (game.host.random() * 2.0 - 1.0)),
-                        f(70.0 * (game.host.random() * 2.0 - 1.0)),
-                        f(140.0 + 70.0 * game.host.random()),
-                    ];
-                    actor.angular_velocity = [game.host.random() * 600.0, game.host.random() * 600.0, game.host.random() * 600.0];
+                    actor.velocity = rubble_velocity;
+                    actor.angular_velocity = rubble_angular;
                     actor.touch = Some("hip:rubble_touch".to_string());
                 }
                 set_num(game, piece, "ltime", game.time);
@@ -982,8 +988,8 @@ pub fn normalize_angles_live(angles: [f64; 3]) -> [f64; 3] {
 
 /// `linkRotateTargets`: stash oldorigin on targets, set rotate_type.
 fn link_rotate_targets(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    let origin = origin(game, token);
-    set_vec(game, token, "oldorigin", origin);
+    let center_origin = origin(game, token);
+    set_vec(game, token, "oldorigin", center_origin);
     let target = text(game, token, "target");
     let targets = game.find(&target);
     for target_token in targets {
@@ -997,7 +1003,7 @@ fn link_rotate_targets(game: &mut Q1EntityServices, token: u64) -> Result<(), St
         } else {
             body_origin
         };
-        let relative = vsub(center, origin);
+        let relative = vsub(center, center_origin);
         set_vec(game, target_token, "oldorigin", relative);
         set_vec(game, target_token, "neworigin", relative);
         set_num(game, target_token, "rotate_type", rotate_type(&classname) as f64);
@@ -1334,8 +1340,9 @@ pub fn register_mission_hipnotic_rotate(game: &mut Q1EntityServices) -> Result<(
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0).max(game.entity(owner_token).map(|e| e.damage).unwrap_or(0.0));
             if damage != 0.0 {
                 game.damage(other, token, Some(owner_token), damage, "direct")?;
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(owner_token) {
-                    actor.attack_finished = f(game.time + 0.5);
+                    actor.attack_finished = f(now + 0.5);
                 }
             }
             Ok(())
@@ -1345,8 +1352,9 @@ pub fn register_mission_hipnotic_rotate(game: &mut Q1EntityServices) -> Result<(
             let Some(owner_token) = owner else { return Ok(()); };
             let finished = game.entity(owner_token).map(|e| e.attack_finished).unwrap_or(0.0);
             if game.time < finished { return Ok(()); }
+            let now = game.time;
             if let Some(actor) = game.entity_mut(owner_token) {
-                actor.attack_finished = f(game.time + 0.5);
+                actor.attack_finished = f(now + 0.5);
             }
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0).max(game.entity(owner_token).map(|e| e.damage).unwrap_or(0.0));
             if damage != 0.0 {
@@ -1441,9 +1449,10 @@ pub fn register_mission_hipnotic_spawn(game: &mut Q1EntityServices) -> Result<()
                     game.create("monster_zombie", None, None),
                     game.create("monster_shambler", None, None),
                 );
+                let token_origin = origin(game, token);
                 for temp in [dog, ogre, demon, zombie, shambler] {
                     if let Some(actor) = game.entity_mut(temp) {
-                        actor.origin = origin(game, token);
+                        actor.origin = token_origin;
                         actor.solid = "none".to_string();
                         actor.model = String::new();
                     }
@@ -1497,8 +1506,8 @@ fn hip_train_next(game: &mut Q1EntityServices, token: u64) -> Result<(), String>
     let ltime = num(game, token, "ltime");
     let current = num(game, token, "cnt");
     if current == -1.0 {
+        let corner_origin = origin(game, corner);
         if let Some(actor) = game.entity_mut(token) {
-            let corner_origin = origin(game, corner);
             let min = actor.bounds_min;
             actor.origin = vsub(corner_origin, min);
         }
@@ -1533,8 +1542,9 @@ pub fn register_mission_hipnotic_train(game: &mut Q1EntityServices) -> Result<()
                 actor.fields.insert("goalentity".to_string(), corner.to_string());
             }
             set_num(game, token, "cnt", game.entity(corner).map(|e| e.speed).unwrap_or(0.0));
+            let corner_target = text(game, corner, "target");
             if let Some(actor) = game.entity_mut(token) {
-                actor.target = text(game, corner, "target");
+                actor.target = corner_target;
             }
             let targetname = game.entity(token).map(|e| e.targetname.clone()).unwrap_or_default();
             if targetname.is_empty() {
@@ -1576,8 +1586,9 @@ pub fn register_mission_hipnotic_train(game: &mut Q1EntityServices) -> Result<()
         h.blocked = Some(Arc::new(|game, token, other| {
             let finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
             if finished > game.time { return Ok(()); }
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
-                actor.attack_finished = f(game.time + TRAIN_BLOCKED);
+                actor.attack_finished = f(now + TRAIN_BLOCKED);
             }
             let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0);
             game.damage(other, token, Some(token), damage, "crush")
@@ -1787,14 +1798,16 @@ pub fn start_rogue_ending(game: &mut Q1EntityServices, player: u64) -> Result<bo
     }
     emit(game, "finale", "", None, [0.0; 3]);
     let actor = game.create("actor", None, None);
+    let player_origin = origin(game, player);
+    let player_angles = game.entity(player).map(|e| e.angles).unwrap_or([0.0; 3]);
     if let Some(entity) = game.entity_mut(actor) {
         entity.owner = Some(player);
         entity.max_health = 100.0;
         entity.solid = "slidebox".to_string();
         entity.movement = "step".to_string();
         entity.model = "progs/player.mdl".to_string();
-        entity.origin = origin(game, player);
-        entity.angles = game.entity(player).map(|e| e.angles).unwrap_or([0.0; 3]);
+        entity.origin = player_origin;
+        entity.angles = player_angles;
         entity.movement_flags |= 32;
         entity.ideal_yaw = entity.angles[1];
         entity.yaw_speed = 20.0;
@@ -1937,8 +1950,9 @@ pub fn register_mission_rogue_hazards(game: &mut Q1EntityServices) -> Result<(),
             let sf = spawnflags(game, token);
             let delay = game.entity(token).map(|e| e.delay).unwrap_or(20.0);
             let span = if (sf & 1) != 0 { game.host.random() * delay } else { delay };
+            let now = game.time;
             if let Some(actor) = game.entity_mut(token) {
-                actor.attack_finished = f(game.time + span);
+                actor.attack_finished = f(now + span);
             }
             emit(game, "sound", "equake/rumble.wav", Some(token), origin(game, token));
             later(game, token, 1.0, "rogue:quake_rumble");
@@ -1986,8 +2000,9 @@ pub fn register_mission_rogue_hazards(game: &mut Q1EntityServices) -> Result<(),
             let finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
             if finished < game.time {
                 emit(game, "sound", "equake/rumble.wav", Some(token), origin(game, token));
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.attack_finished = f(game.time + 1.0);
+                    actor.attack_finished = f(now + 1.0);
                 }
             }
             if game.host.is_player(other) {
@@ -2064,12 +2079,11 @@ pub fn register_mission_rogue_hazards(game: &mut Q1EntityServices) -> Result<(),
         }
         if num(game, token, "currentammo") == 0.0 { set_num(game, token, "currentammo", 10.0); }
         set_num(game, token, "pain_finished", game.time + game.host.random() * 2.0);
-        if let Some(actor) = game.entity_mut(token) {
-            if actor.targetname.is_empty() {
-                later(game, token, 0.2, "rogue:saw_start");
-            } else {
-                actor.use_ = Some("rogue:saw_start".to_string());
-            }
+        let saw_empty = game.entity(token).map(|e| e.targetname.is_empty());
+        if saw_empty == Some(true) {
+            later(game, token, 0.2, "rogue:saw_start");
+        } else if let Some(actor) = game.entity_mut(token) {
+            actor.use_ = Some("rogue:saw_start".to_string());
         }
         Ok(())
     }))?;
@@ -2099,8 +2113,9 @@ pub fn register_mission_rogue_hazards(game: &mut Q1EntityServices) -> Result<(),
             let finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
             if finished < game.time {
                 emit(game, "sound", "buzz/buzz.wav", Some(token), origin(game, token));
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.attack_finished = f(game.time + 2.0);
+                    actor.attack_finished = f(now + 2.0);
                 }
             }
             let amount = num(game, token, "currentammo");
@@ -2182,13 +2197,15 @@ pub fn register_mission_rogue_misc(game: &mut Q1EntityServices) -> Result<(), St
                 ],
                 RUBBLE_THROW_SPEED,
             );
+            let rubble_skin = if (spawnflags(game, token) & 1) != 0 { 1 } else { 0 };
+            let rubble_origin = origin(game, token);
             if let Some(actor) = game.entity_mut(rubble) {
                 actor.owner = Some(token);
                 actor.model = "progs/rubble.mdl".to_string();
                 actor.solid = "bbox".to_string();
                 actor.movement = "bounce".to_string();
-                actor.skin = if (spawnflags(game, token) & 1) != 0 { 1 } else { 0 };
-                actor.origin = origin(game, token);
+                actor.skin = rubble_skin;
+                actor.origin = rubble_origin;
                 actor.velocity = velocity;
                 actor.bounds_min = [-16.0; 3];
                 actor.bounds_max = [16.0; 3];
@@ -2328,8 +2345,9 @@ pub fn register_mission_rogue_pendulum(game: &mut Q1EntityServices) -> Result<()
             let finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
             if finished < game.time {
                 emit(game, "sound", "pendulum/hit.wav", Some(token), origin(game, token));
+                let now = game.time;
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.attack_finished = f(game.time + 1.0);
+                    actor.attack_finished = f(now + 1.0);
                 }
             }
             let amount = num(game, token, "currentammo");
@@ -2596,8 +2614,9 @@ pub fn register_mission_rogue_tag(game: &mut Q1EntityServices) -> Result<(), Str
                         rogue_tag_announce(game, "$qc_has_token", o);
                         set_num(game, token, "tag_message_time", game.time + TAG_ANNOUNCE);
                     }
+                    let owner_origin = origin(game, o);
                     if let Some(actor) = game.entity_mut(token) {
-                        actor.origin = vadd(origin(game, o), [0.0, 0.0, TAG_HOVER_Z]);
+                        actor.origin = vadd(owner_origin, [0.0, 0.0, TAG_HOVER_Z]);
                     }
                     later(game, token, TAG_THINK, "rogue:tag_think");
                     return Ok(());
@@ -2665,9 +2684,10 @@ pub fn register_mission_rogue_time(game: &mut Q1EntityServices) -> Result<(), St
             if game.host.random() < 0.4 {
                 set_num(game, token, "pain_finished", game.time + 2.0);
                 let explosion = game.create("time_machine_pain", None, None);
+                let token_origin = origin(game, token);
                 if let Some(actor) = game.entity_mut(explosion) {
                     actor.owner = Some(token);
-                    actor.origin = origin(game, token);
+                    actor.origin = token_origin;
                 }
                 later(game, explosion, 0.2 + game.host.random() * 0.3, "rogue:time_boom");
             }

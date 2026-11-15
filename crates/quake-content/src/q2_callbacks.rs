@@ -124,7 +124,10 @@ impl<T: Eq + Hash + Clone> Default for SourceCallbacks<T> {
 impl<T: Eq + Hash + Clone> SourceCallbacks<T> {
     /// Empty registry.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            functions: HashMap::new(),
+            names: HashMap::new(),
+        }
     }
 
     /// `register(definitions)`: every entry must agree with any
@@ -198,7 +201,9 @@ impl<P: Eq + Hash + Clone> Default for TrajectoryRegistry<P> {
 impl<P: Eq + Hash + Clone> TrajectoryRegistry<P> {
     /// Empty registry.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            projections: HashMap::new(),
+        }
     }
 
     /// `register` per-projection: touch must already be named in the
@@ -263,7 +268,15 @@ impl<T: Eq + Hash + Clone, P: Eq + Hash + Clone> Default for Q2SourceCallbacks<T
 impl<T: Eq + Hash + Clone, P: Eq + Hash + Clone> Q2SourceCallbacks<T, P> {
     /// Empty orchestrator.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            think: SourceCallbacks::new(),
+            use_: SourceCallbacks::new(),
+            touch: SourceCallbacks::new(),
+            pain: SourceCallbacks::new(),
+            die: SourceCallbacks::new(),
+            blocked: SourceCallbacks::new(),
+            trajectories: TrajectoryRegistry::new(),
+        }
     }
 
     /// Register one family slice (`think`/`use`/etc). Empty is no-op.
@@ -323,6 +336,14 @@ pub struct CallbackDefinitions<T, P> {
     pub trajectory: Vec<(T, P)>,
 }
 
+/// Borrowed view of one definition family for registration.
+fn definition_refs<'a, U: Clone>(entries: &'a [(String, U)]) -> Vec<(&'a str, U)> {
+    entries
+        .iter()
+        .map(|(name, callback)| (name.as_str(), callback.clone()))
+        .collect()
+}
+
 /// Register a full definition bundle into an orchestrator
 /// (mirrors `Q2SourceCallbacks::register` ordering: families first,
 /// then trajectories).
@@ -330,12 +351,7 @@ pub fn register_definitions<T: Eq + Hash + Clone, P: Eq + Hash + Clone>(
     target: &mut Q2SourceCallbacks<T, P>,
     definitions: CallbackDefinitions<T, P>,
 ) -> Result<(), String> {
-    let to_refs = |entries: &[(String, T)]| -> Vec<(&str, T)> {
-        entries
-            .iter()
-            .map(|(name, callback)| (name.as_str(), callback.clone()))
-            .collect()
-    };
+    let to_refs = definition_refs::<T>;
     target.think.register(&to_refs(&definitions.think))?;
     target.use_.register(&to_refs(&definitions.use_))?;
     target.touch.register(&to_refs(&definitions.touch))?;

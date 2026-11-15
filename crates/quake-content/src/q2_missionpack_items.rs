@@ -399,7 +399,7 @@ pub fn mission_item_spawn(
 ) -> ItemSpawn {
     let classic_rogue = pack == MissionPack::Rogue && !rerelease;
     let renamed = renamed_classname(classname, pack == MissionPack::Rogue, rerelease);
-    let descriptor = if classic_rogue { classic_rogue_descriptor(&renamed) } else { renamed };
+    let descriptor = if classic_rogue { classic_rogue_descriptor(&renamed) } else { renamed.clone() };
     if !descriptor_known {
         return ItemSpawn::Unknown;
     }

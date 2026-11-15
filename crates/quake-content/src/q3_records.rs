@@ -185,7 +185,7 @@ impl<H: Q3RecordHost> Q3EntityRecords<H> {
         };
         let actor = self.host.allocate_at_source(self.provider, slot, class);
         // body create is host-bound; the registry records the binding.
-        self.assign(slot, actor)?;
+        self.assign(slot, Some(actor))?;
         self.bind_owned_services(slot)?;
         Ok(actor)
     }

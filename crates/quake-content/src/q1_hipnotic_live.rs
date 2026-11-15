@@ -202,6 +202,7 @@ pub fn launch_hipnotic_laser(
     let velocity = vscale(vnorm(direction), crate::q1_hipnotic::LASER_SPEED);
     let laser = game.create("hiplaser", None, None);
     let (pitch, yaw, roll) = velocity_angles((velocity[0], velocity[1], velocity[2]));
+    let now = game.time;
     if let Some(actor) = game.entity_mut(laser) {
         actor.owner = Some(shooter);
         actor.activator = Some(shooter);
@@ -213,7 +214,7 @@ pub fn launch_hipnotic_laser(
         actor.angular_velocity = [0.0, 0.0, 400.0];
         actor.movedir = velocity;
         actor.speed = 1000.0;
-        actor.attack_finished = f(game.time + 5.0);
+        actor.attack_finished = f(now + 5.0);
         actor.projectile_weapon = Some(profile.weapon.to_string());
         actor.touch = Some("hipnotic:laser-touch".to_string());
         actor.origin = origin;
@@ -337,6 +338,9 @@ pub fn launch_hipnotic_proximity(
 ) -> u64 {
     let mine = game.create("proximity_grenade", None, None);
     let (pitch, yaw, roll) = velocity_angles((velocity[0], velocity[1], velocity[2]));
+    let now = game.time;
+    let roll_value = game.host.random();
+    let delay = f(now + 15.0 + 10.0 * roll_value);
     if let Some(actor) = game.entity_mut(mine) {
         actor.owner = Some(owner);
         actor.activator = Some(owner);
@@ -346,7 +350,7 @@ pub fn launch_hipnotic_proximity(
         actor.angular_velocity = [100.0, 600.0, 100.0];
         actor.projectile_weapon = Some("hipnotic:proximity".to_string());
         actor.damageable = false;
-        actor.delay = f(game.time + 15.0 + 10.0 * game.host.random());
+        actor.delay = delay;
         actor.touch = Some("hipnotic:proximity-touch".to_string());
         actor.die = Some("hipnotic:proximity-arm-explosion".to_string());
         actor.origin = origin;
@@ -533,8 +537,9 @@ fn hammer_strike(game: &mut Q1EntityServices, strike: u64) -> Result<(), String>
     }
     // Forward 32 + drop 50 trace branches (cell consume, water discharge,
     // hammer base spawn, melee) need the world trace seam.
+    let now = game.time;
     if let Some(a) = game.entity_mut(strike) {
-        a.attack_finished = f(game.time + weapon_attack_delay(0.4));
+        a.attack_finished = f(now + weapon_attack_delay(0.4));
     }
     game.remove(strike)
 }
@@ -560,11 +565,12 @@ pub fn spawn_hipnotic_hammer_base(
     emit(game, "sound", "hipweap/mjolhit.wav", Some(base), origin);
     for _ in 0..4 {
         let bolt = game.create("hipnotic_mjolnir_lightning", None, None);
+        let now = game.time;
         if let Some(a) = game.entity_mut(bolt) {
             a.owner = Some(base);
             a.activator = Some(actor);
             a.projectile_weapon = Some(weapon.to_string());
-            a.delay = f(game.time + 0.8);
+            a.delay = f(now + 0.8);
             a.mangle = [0.0, view_yaw, 0.0];
             a.origin = origin;
         }

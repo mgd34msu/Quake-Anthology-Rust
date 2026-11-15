@@ -18,15 +18,15 @@ pub fn laser_width(spawnflags: i32) -> i32 {
 /// Laser skin by color flag.
 pub fn laser_skin(spawnflags: i32) -> i32 {
     if (spawnflags & 2) != 0 {
-        0xf2f2f0f0
+        0xf2f2f0f0u32 as i32
     } else if (spawnflags & 4) != 0 {
-        0xd0d1d2d3
+        0xd0d1d2d3u32 as i32
     } else if (spawnflags & 8) != 0 {
-        0xf3f3f1f1
+        0xf3f3f1f1u32 as i32
     } else if (spawnflags & 16) != 0 {
-        0xdcdddedf
+        0xdcdddedfu32 as i32
     } else if (spawnflags & 32) != 0 {
-        0xe0e1e2e3
+        0xe0e1e2e3u32 as i32
     } else {
         0
     }
@@ -46,7 +46,7 @@ pub fn laser_spark_count(tracking: bool) -> i32 {
 }
 
 /// Laser tracking flag: a changed direction sets the high bit.
-pub const LASER_TRACK_FLAG: i32 = 0x80000000;
+pub const LASER_TRACK_FLAG: i32 = 0x80000000u32 as i32;
 /// Laser on flag.
 pub const LASER_ON_FLAG: i32 = 1;
 /// Laser render flags.
@@ -183,11 +183,11 @@ mod tests {
     fn laser_cases() {
         assert_eq!(laser_width(64), 16);
         assert_eq!(laser_width(0), 4);
-        assert_eq!(laser_skin(2), 0xf2f2f0f0);
-        assert_eq!(laser_skin(4), 0xd0d1d2d3);
-        assert_eq!(laser_skin(8), 0xf3f3f1f1);
-        assert_eq!(laser_skin(16), 0xdcdddedf);
-        assert_eq!(laser_skin(32), 0xe0e1e2e3);
+        assert_eq!(laser_skin(2), 0xf2f2f0f0u32 as i32);
+        assert_eq!(laser_skin(4), 0xd0d1d2d3u32 as i32);
+        assert_eq!(laser_skin(8), 0xf3f3f1f1u32 as i32);
+        assert_eq!(laser_skin(16), 0xdcdddedfu32 as i32);
+        assert_eq!(laser_skin(32), 0xe0e1e2e3u32 as i32);
         assert_eq!(laser_skin(0), 0);
         assert_eq!(laser_spark_count(true), 8);
         assert_eq!(laser_spark_count(false), 4);

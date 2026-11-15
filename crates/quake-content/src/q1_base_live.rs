@@ -672,8 +672,9 @@ pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String>
         if game.time < attack_finished {
             return Ok(());
         }
+        let now = game.time;
         if let Some(actor) = game.entity_mut(token) {
-            actor.attack_finished = f(game.time + 0.5);
+            actor.attack_finished = f(now + 0.5);
         }
         let damage = game.entity(token).map(|e| e.damage).unwrap_or(2.0);
         game.damage(other, token, Some(token), damage, "crush")
@@ -826,8 +827,9 @@ pub fn register_map_callbacks(game: &mut Q1EntityServices) -> Result<(), String>
         if attack_finished > game.time {
             return Ok(());
         }
+        let now = game.time;
         if let Some(actor) = game.entity_mut(token) {
-            actor.attack_finished = f(game.time + 2.0);
+            actor.attack_finished = f(now + 2.0);
         }
         // `registered` campaign state is host-side; the trigger asks
         // the host and falls through without firing when unregistered.
@@ -1001,12 +1003,13 @@ pub fn spawn_remaining_map_actor(game: &mut Q1EntityServices, token: u64) -> Res
         }
         "trap_spikeshooter" | "trap_shooter" => shooter(game, token),
         "misc_fireball" => {
+            let rerelease = game.edition_rerelease;
             if let Some(actor) = game.entity_mut(token) {
                 actor.classname = "fireball".to_string();
                 actor
                     .fields
                     .insert("killstring".to_string(), "$qc_ks_lavaball".to_string());
-                if game.edition_rerelease && actor.speed == 0.0 {
+                if rerelease && actor.speed == 0.0 {
                     actor.speed = 1000.0;
                 }
             }
@@ -1231,7 +1234,7 @@ pub fn register_base_monster_callbacks(
     let m = monsters.clone();
     h.action = Some(Arc::new(move |game, token| {
         let mut guard = m.lock().unwrap();
-        let Some(driver) = guard.drivers.get_mut(&token) else {
+        let Some(mut driver) = guard.drivers.remove(&token) else {
             return Err(format!(
                 "Missing Q1 monster controller for {}",
                 game.classname(token)
@@ -1244,6 +1247,7 @@ pub fn register_base_monster_callbacks(
             monsters: &mut *guard,
         };
         let _ = driver.play(&mut host, &next, classic);
+        guard.drivers.insert(token, driver);
         Ok(())
     }));
     out.push((
