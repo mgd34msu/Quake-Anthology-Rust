@@ -1,0 +1,11 @@
+[package]
+name = "quake-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core engine math, numerics, cvars, command parsing"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+serde_json = "1"

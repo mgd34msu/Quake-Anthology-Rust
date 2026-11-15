@@ -1,0 +1,15 @@
+[package]
+name = "quake-persistence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared QTSAVE5 save container and checkpoint value envelope"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-content = { path = "../quake-content" }
+serde_json = "1"
+base64 = "0.22"
+flate2 = "1"

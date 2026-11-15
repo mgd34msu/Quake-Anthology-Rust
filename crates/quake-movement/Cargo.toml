@@ -1,0 +1,11 @@
+[package]
+name = "quake-movement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Swappable player movement providers (Q1, Q2, Q3, QuakeWorld)"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }

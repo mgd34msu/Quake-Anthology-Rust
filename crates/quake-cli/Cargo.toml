@@ -1,0 +1,18 @@
+[package]
+name = "quake-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Quake Anthology executable (Rust port)"
+
+[[bin]]
+name = "quake-anthology"
+path = "src/main.rs"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-content = { path = "../quake-content" }
+quake-formats = { path = "../quake-formats" }
+quake-app = { path = "../quake-app" }

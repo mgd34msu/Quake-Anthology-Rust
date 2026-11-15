@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quake-foundation",
+    "crates/quake-contracts",
+    "crates/quake-core",
+    "crates/quake-formats",
+    "crates/quake-content",
+    "crates/quake-world",
+    "crates/quake-movement",
+    "crates/quake-persistence",
+    "crates/quake-network",
+    "crates/quake-guest",
+    "crates/quake-render",
+    "crates/quake-audio",
+    "crates/quake-platform",
+    "crates/quake-app",
+    "crates/quake-cli",
+    "crates/quake-bots",
+]
+
+[workspace.package]
+edition = "2021"
+version = "1.2.7-dev"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/mgd34msu/quake-anthology-ts"
+description = "Quake Anthology Rust port — Quake, Quake II, Quake III Arena in one engine"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"

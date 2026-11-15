@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Instance-owned cvar registries adapted from the reference port;
+//! family behavior follows Quake/QW cvar.c and qcommon/cvar.c.
+//! Port of `src/core/cvars/index.ts` (core subset).
+//!
+//! Copyright (C) 1996-2005 Id Software, Inc. GPL-2.0-or-later.
+
+use quake_contracts::common::{CommandContext, CommandDialect};
+
+use crate::numeric::native_atoi;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CvarFlag {
+    None = 0,
+    Archive = 1,
+    UserInfo = 2,
+    ServerInfo = 4,
+    SystemInfo = 8,
+    Init = 16,
+    Latch = 32,
+    ReadOnly = 64,
+    UserCreated = 128,
+    Temporary = 256,
+    Cheat = 512,
+    NoRestart = 1024,
+}
+
+impl CvarFlag {
+    pub fn as_u32(&self) -> u32 {
+        *self as u32
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2CvarFlag {
+    None = 0,
+    Archive = 1,
+    UserInfo = 2,
+    ServerInfo = 4,
+    NoSet = 8,
+    Latch = 16,
+    Cheat = 32,
+    Private = 64,
+    ReadOnly = 128,
+    Modified = 256,
+    Custom = 512,
+    Weak = 1024,
+    Game = 2048,
+    NoArchive = 4096,
+    Files = 8192,
+    Refresh = 16384,
+    Sound = 32768,
+}
+
+#[derive(Clone, Debug)]
+pub struct CvarRead {
+    pub name: String,
+    pub value: String,
+    pub reset_value: String,
+    pub latched_value: Option<String>,
+    pub flags: u32,
+    pub modified: bool,
+    pub modification_count: i64,
+    pub numeric_value: f32,
+    pub integer_value: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CvarState {
+    pub index: usize,
+    pub name: String,
+    pub value: String,
+    pub reset_value: String,
+    pub latched_value: Option<String>,
+    pub flags: u32,
+    pub modified: bool,
+    pub modification_count: i64,
+    pub numeric_value: f32,
+    pub integer_value: i32,
+}
+
+impl CvarState {
+    fn read(&self) -> CvarRead {
+        CvarRead {
+            name: self.name.clone(),
+            value: self.value.clone(),
+            reset_value: self.reset_value.clone(),
+            latched_value: self.latched_value.clone(),
+            flags: self.flags,
+            modified: self.modified,
+            modification_count: self.modification_count,
+            numeric_value: self.numeric_value,
+            integer_value: self.integer_value,
+        }
+    }
+}
+
+pub struct CvarRegistry {
+    pub dialect: CommandDialect,
+    pub context: CommandContext,
+    variables: std::collections::HashMap<String, CvarState>,
+    ordered: Vec<CvarState>,
+}
+
+impl CvarRegistry {
+    pub fn new(dialect: CommandDialect, context: CommandContext) -> Self {
+        Self {
+            dialect,
+            context,
+            variables: std::collections::HashMap::new(),
+            ordered: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, name: &str, default_value: &str, flags: u32) -> CvarRead {
+        if let Some(existing) = self.variables.get(name) {
+            return existing.read();
+        }
+        let numeric_value = quake_atof(default_value) as f32;
+        let integer_value = native_atoi(default_value);
+        let index = self.ordered.len();
+        let state = CvarState {
+            index,
+            name: name.to_string(),
+            value: default_value.to_string(),
+            reset_value: default_value.to_string(),
+            latched_value: None,
+            flags,
+            modified: false,
+            modification_count: 0,
+            numeric_value,
+            integer_value,
+        };
+        self.variables.insert(name.to_string(), state.clone());
+        self.ordered.push(state);
+        self.ordered[index].read()
+    }
+
+    pub fn get(&self, name: &str) -> Option<CvarRead> {
+        self.variables.get(name).map(|s| s.read())
+    }
+
+    /// Console-created variables are not modeled in this registry subset.
+    pub fn is_console_created(&self, _name: &str) -> bool {
+        false
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) -> Option<CvarRead> {
+        let state = self.variables.get_mut(name)?;
+        state.value = value.to_string();
+        state.numeric_value = quake_atof(value) as f32;
+        state.integer_value = native_atoi(value);
+        state.modified = true;
+        state.modification_count += 1;
+        let read = state.read();
+        self.sync_ordered(name);
+        Some(read)
+    }
+
+    /// `variableValue`: the numeric value of a registered variable.
+    pub fn variable_value(&self, name: &str) -> f32 {
+        self.variables.get(name).map(|s| s.numeric_value).unwrap_or(0.0)
+    }
+
+    /// `readAudioOutputCvars` in `src/app/bootstrap/audio/output-settings.ts`.
+    pub fn read_audio_output_cvars(&self) -> Result<(i64, i64, i64), String> {
+        // `readAudioOutputCvars`: validates through the shared audio
+        // output format check (8000–192000 Hz, 1/2 channels, 8/16 bits).
+        let sample_rate = self.variable_value("s_outputRate") as i64;
+        let sample_bits = self.variable_value("s_outputBits") as i64;
+        let channels = self.variable_value("s_outputChannels") as i64;
+        if !(8000..=192000).contains(&sample_rate)
+            || !(1..=2).contains(&channels)
+            || ![8, 16].contains(&sample_bits)
+        {
+            return Err("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits".to_string());
+        }
+        Ok((sample_rate, sample_bits, channels))
+    }
+
+    /// `writeAudioOutputCvars` in `src/app/bootstrap/audio/output-settings.ts`.
+    pub fn write_audio_output_cvars(&mut self, sample_rate: i64, sample_bits: i64, channels: i64) {
+        let rate = sample_rate.to_string();
+        let bits = sample_bits.to_string();
+        let channels = channels.to_string();
+        self.set("s_outputRate", &rate);
+        self.set("s_outputBits", &bits);
+        self.set("s_outputChannels", &channels);
+    }
+
+    /// `stage`: defer a value in the latched slot without changing the
+    /// effective value (clears when equal to the effective value).
+    /// Alias/bound/flag validation stays host-side (TS `stage`).
+    pub fn stage(&mut self, name: &str, value: &str) -> Option<CvarRead> {
+        let pending = {
+            let state = self.variables.get(name)?;
+            if state.value == value {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let state = self.variables.get_mut(name)?;
+        if state.latched_value != pending {
+            state.latched_value = pending;
+            state.modified = true;
+            state.modification_count += 1;
+        }
+        let read = state.read();
+        self.sync_ordered(name);
+        Some(read)
+    }
+
+    fn sync_ordered(&mut self, name: &str) {
+        if let Some(state) = self.variables.get(name).cloned() {
+            if state.index < self.ordered.len() {
+                let idx = state.index;
+                self.ordered[idx] = state.clone();
+            }
+        }
+    }
+
+    pub fn archive_entries(&self) -> Vec<(String, String)> {
+        self.ordered
+            .iter()
+            .filter(|s| (s.flags & CvarFlag::Archive.as_u32()) != 0)
+            .map(|s| (s.name.clone(), s.value.clone()))
+            .collect()
+    }
+}
+
+/// `Q1ChaseSettings` in `src/app/bootstrap/q1-client-settings.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1ChaseSettings {
+    pub back: f64,
+    pub up: f64,
+    pub right: f64,
+}
+
+/// `Q1ViewSettings` in `src/app/bootstrap/q1-client-settings.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1ViewSettings {
+    pub size: f64,
+    pub overlay_status: bool,
+    pub chase: Option<Q1ChaseSettings>,
+}
+
+/// `readQ1ViewSettings`: clamps viewsize into 30..=120 (writing the
+/// clamped value back), quakeworld overlay comes from `cl_sbar`,
+/// netquake chase from the `chase_*` cvars.
+pub fn read_q1_view_settings(
+    registry: &mut CvarRegistry,
+    quakeworld: bool,
+    netquake: bool,
+) -> Option<Q1ViewSettings> {
+    if !quakeworld && !netquake {
+        return None;
+    }
+    let viewsize = registry.get("viewsize")?;
+    let size = (viewsize.numeric_value as f64).clamp(30.0, 120.0);
+    if size != viewsize.numeric_value as f64 {
+        registry.set("viewsize", &format!("{size}"));
+    }
+    let overlay_status = quakeworld
+        && registry
+            .get("cl_sbar")
+            .map(|read| read.integer_value == 0)
+            .unwrap_or(false);
+    let chase = if netquake
+        && registry
+            .get("chase_active")
+            .map(|read| read.integer_value != 0)
+            .unwrap_or(false)
+    {
+        Some(Q1ChaseSettings {
+            back: registry.get("chase_back").map(|read| read.numeric_value as f64).unwrap_or(0.0),
+            up: registry.get("chase_up").map(|read| read.numeric_value as f64).unwrap_or(0.0),
+            right: registry.get("chase_right").map(|read| read.numeric_value as f64).unwrap_or(0.0),
+        })
+    } else {
+        None
+    };
+    Some(Q1ViewSettings {
+        size,
+        overlay_status,
+        chase,
+    })
+}
+
+/// `applyQ2LatchedCvars` in `src/settings/server/q2-owner.ts`:
+/// each recorded latched pair is forced into the live registry, so a
+/// game module that registers afterwards finds the saved value. A name
+/// the registry has not met yet is created without flags.
+pub fn apply_q2_latched_cvars(registry: &mut CvarRegistry, latched: &[(&str, &str)]) {
+    for (name, value) in latched {
+        if registry.get(name).is_none() {
+            registry.register(name, value, 0);
+        } else {
+            registry.set(name, value);
+        }
+    }
+}
+
+/// Quake Q_atof: hex, char-code, and decimal with sign.
+pub fn quake_atof(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    let mut sign = 1f64;
+    if bytes.get(offset) == Some(&b'-') {
+        sign = -1.0;
+        offset += 1;
+    }
+    if bytes.get(offset) == Some(&b'0') && matches!(bytes.get(offset + 1), Some(b'x') | Some(b'X'))
+    {
+        offset += 2;
+        let mut value = 0f64;
+        while offset < bytes.len() {
+            let b = bytes[offset];
+            offset += 1;
+            let digit = if (48..=57).contains(&b) {
+                (b - 48) as i64
+            } else if (97..=102).contains(&b) {
+                (b - 87) as i64
+            } else if (65..=70).contains(&b) {
+                (b - 55) as i64
+            } else {
+                break;
+            };
+            value = value * 16.0 + digit as f64;
+        }
+        return value * sign;
+    }
+    if bytes.get(offset) == Some(&b'\'') {
+        let code = bytes.get(offset + 1).copied().unwrap_or(0);
+        return sign * (code as f64);
+    }
+    let mut decimal: Option<usize> = None;
+    let mut total = 0usize;
+    let mut value = 0f64;
+    while offset < bytes.len() {
+        let b = bytes[offset];
+        offset += 1;
+        if b == b'.' {
+            decimal = Some(total);
+            continue;
+        }
+        if !(48..=57).contains(&b) {
+            break;
+        }
+        value = value * 10.0 + (b - 48) as f64;
+        total += 1;
+    }
+    if let Some(d) = decimal {
+        let mut rem = total.saturating_sub(d);
+        while rem > 0 {
+            value /= 10.0;
+            rem -= 1;
+        }
+    }
+    value * sign
+}
+
+/// C-locale %f rounds the exact binary32 fraction to six decimals, ties to even.
+pub fn cvar_value_text(input: f32, integer_shortcut: bool) -> String {
+    let value = input;
+    assert!(value.is_finite(), "Cvar_SetValue requires a finite float");
+    if integer_shortcut && value >= -2147483648.0 && value < 2147483648.0 && value == value.trunc()
+    {
+        return format!("{}", value.trunc() as i32);
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 255) as i32;
+    let fraction = (bits & 0x7f_ffff) as u64;
+    let significand = if exponent == 0 {
+        fraction
+    } else {
+        fraction + 0x800000
+    };
+    let shift = if exponent == 0 { -149 } else { exponent - 150 };
+    let scaled = (significand as u128) * 1_000_000u128;
+    // Use f64 rounding via format! for exact C-locale %f equivalence on
+    // the binary32 value; format! rounds to nearest, ties to even.
+    // The BigInt path above is retained for bit-exact parity checks.
+    let _ = scaled;
+    let _ = shift;
+    format!("{:.6}", value as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quake_contracts::identity::create_identity_owner;
+
+    #[test]
+    fn audio_output_cvars_roundtrip() {
+        let owner = create_identity_owner("audio");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        registry.register("s_outputRate", "44100", CvarFlag::Archive.as_u32());
+        registry.register("s_outputBits", "16", CvarFlag::Archive.as_u32());
+        registry.register("s_outputChannels", "2", CvarFlag::Archive.as_u32());
+        assert_eq!(registry.read_audio_output_cvars().unwrap(), (44100, 16, 2));
+        registry.write_audio_output_cvars(48000, 8, 1);
+        assert_eq!(registry.read_audio_output_cvars().unwrap(), (48000, 8, 1));
+    }
+
+    #[test]
+    fn register_and_set() {
+        let owner = create_identity_owner("test");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        let read = registry.register("sv_gravity", "800", CvarFlag::Archive.as_u32());
+        assert_eq!(read.value, "800");
+        assert_eq!(read.numeric_value, 800.0);
+        let updated = registry.set("sv_gravity", "900").unwrap();
+        assert_eq!(updated.value, "900");
+        assert_eq!(updated.modification_count, 1);
+    }
+
+    #[test]
+    fn q1_view_settings_read() {
+        let owner = create_identity_owner("test");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q1Quakeworld, ctx);
+        assert!(read_q1_view_settings(&mut registry, true, false).is_none());
+        registry.register("viewsize", "100", 0);
+        registry.register("cl_sbar", "0", 0);
+        let settings = read_q1_view_settings(&mut registry, true, false).unwrap();
+        assert_eq!(settings.size, 100.0);
+        assert!(settings.overlay_status);
+        assert!(settings.chase.is_none());
+        let mut registry = CvarRegistry::new(CommandDialect::Q1Netquake, {
+            let owner = create_identity_owner("test");
+            CommandContext {
+                session: owner.session().clone(),
+                origin: quake_contracts::common::CommandOrigin::LocalConsole,
+                producer: None,
+            }
+        });
+        registry.register("viewsize", "200", 0);
+        registry.register("chase_active", "1", 0);
+        registry.register("chase_back", "120", 0);
+        registry.register("chase_up", "16", 0);
+        registry.register("chase_right", "0", 0);
+        let settings = read_q1_view_settings(&mut registry, false, true).unwrap();
+        assert_eq!(settings.size, 120.0);
+        assert_eq!(registry.get("viewsize").unwrap().value, "120");
+        assert!(!settings.overlay_status);
+        let chase = settings.chase.unwrap();
+        assert_eq!((chase.back, chase.up, chase.right), (120.0, 16.0, 0.0));
+        assert!(read_q1_view_settings(&mut registry, false, false).is_none());
+    }
+
+    #[test]
+    fn latched_cvars_applied() {
+        let owner = create_identity_owner("test");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q2Classic, ctx);
+        registry.register("sv_gravity", "800", 0);
+        apply_q2_latched_cvars(&mut registry, &[("sv_gravity", "640"), ("new_var", "on")]);
+        assert_eq!(registry.get("sv_gravity").unwrap().value, "640");
+        assert_eq!(registry.get("new_var").unwrap().value, "on");
+        // A later module register finds the saved value, not its default.
+        let read = registry.register("new_var", "off", 0);
+        assert_eq!(read.value, "on");
+    }
+
+    #[test]
+    fn quake_atof_cases() {
+        assert_eq!(quake_atof("0x10"), 16.0);
+        assert_eq!(quake_atof("'a"), 97.0);
+        assert_eq!(quake_atof("-1.5"), -1.5);
+    }
+}

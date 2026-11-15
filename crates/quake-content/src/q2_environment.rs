@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q2 player environment effects + falling damage + landmark rotation.
+//! Port of `src/content/q2/base/player/environment.ts` and `landmarks.ts`
+//! (host callbacks parameterized; checkpoint.rs is types-only there).
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WaterEvent {
+    None,
+    /// Entered water: lava if water type bit 8, else water.
+    Enter {
+        lava: bool,
+    },
+    Exit,
+    /// Fully submerged (level 3).
+    UnderwaterIn,
+    /// Surfaced from level 3: gasp1 if air out, gasp2 if air low.
+    Surface {
+        gasp1: bool,
+        gasp2: bool,
+    },
+}
+
+/// Water level transition classification from `q2WorldEffects`.
+pub fn water_event(
+    old: i32,
+    level: i32,
+    water_type: i32,
+    air_finished: f64,
+    now: f64,
+) -> WaterEvent {
+    if old == 0 && level != 0 {
+        return WaterEvent::Enter {
+            lava: water_type & 8 != 0,
+        };
+    }
+    if old != 0 && level == 0 {
+        return WaterEvent::Exit;
+    }
+    if old != 3 && level == 3 {
+        return WaterEvent::UnderwaterIn;
+    }
+    if old == 3 && level != 3 {
+        if air_finished < now {
+            return WaterEvent::Surface {
+                gasp1: true,
+                gasp2: false,
+            };
+        }
+        if air_finished < now + 11.0 {
+            return WaterEvent::Surface {
+                gasp1: false,
+                gasp2: true,
+            };
+        }
+    }
+    WaterEvent::None
+}
+
+/// Drown tick: fires when air is out, the next-drown time passed, and alive.
+/// Returns the new drown damage (grows 2/tick, capped at 15).
+pub fn drown_tick(
+    air_finished: f64,
+    next_drown: f64,
+    now: f64,
+    health: f64,
+    damage: i32,
+) -> Option<i32> {
+    if air_finished < now && next_drown < now && health > 0.0 {
+        Some((damage + 2).min(15))
+    } else {
+        None
+    }
+}
+
+/// Breather/esoteric air refill while submerged (level 3 with a power helmet).
+pub fn air_refill(_air: f64, now: f64) -> f64 {
+    now + 10.0
+}
+
+/// Environment damage from lava (type 8) and slime (type 16) while wet.
+pub fn environment_damage(level: i32, water_type: i32, suit: bool) -> Option<(i32, i32)> {
+    // (amount, means) — lava 19, slime 18
+    if water_type & 8 != 0 {
+        Some(((if suit { 1 } else { 3 }) * level, 19))
+    } else if water_type & 16 != 0 && !suit {
+        Some((level, 18))
+    } else {
+        None
+    }
+}
+
+/// Fall-damage delta: squared velocity change * 0.0001, water-scaled.
+/// Mid-air upward break uses the old velocity; grounded uses the difference.
+pub fn fall_delta(old_vz: f64, velocity_vz: f64, grounded: bool, water_level: i32) -> Option<f64> {
+    let delta = if old_vz < 0.0 && velocity_vz > old_vz && !grounded {
+        old_vz
+    } else {
+        if !grounded {
+            return None;
+        }
+        velocity_vz - old_vz
+    };
+    let mut scaled = delta * delta * 0.0001;
+    match water_level {
+        3 => return None,
+        2 => scaled *= 0.25,
+        1 => scaled *= 0.5,
+        _ => {}
+    }
+    if scaled < 1.0 {
+        None
+    } else {
+        Some(scaled)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FallOutcome {
+    Footstep,
+    /// Short fall: fall value (capped 40), fall time offset 0.3.
+    ShortFall {
+        value: f64,
+    },
+    /// Heavy fall: fall value, damage (0 when deathmatch flag 8 blocks it), far flag.
+    HeavyFall {
+        value: f64,
+        damage: i32,
+        far: bool,
+    },
+}
+
+/// Classify a landed fall delta (post water scaling) with the landmark cap
+/// already applied by the caller. `in_deathmatch_noflag` mirrors the
+/// `mode !== deathmatch || (flags & 8) == 0` gate on the crater damage.
+pub fn fall_outcome(delta: f64, in_deathmatch_noflag: bool) -> Option<FallOutcome> {
+    if delta < 15.0 {
+        return Some(FallOutcome::Footstep);
+    }
+    let value = (delta * 0.5).min(40.0);
+    if delta > 30.0 {
+        let damage = if in_deathmatch_noflag {
+            (((delta - 30.0) / 2.0).trunc() as i32).max(1)
+        } else {
+            0
+        };
+        Some(FallOutcome::HeavyFall {
+            value,
+            damage,
+            far: delta >= 55.0,
+        })
+    } else {
+        Some(FallOutcome::ShortFall { value })
+    }
+}
+
+/// Footstep event name vs fall event names.
+pub fn fall_event(delta: f64) -> &'static str {
+    if delta < 15.0 {
+        "q2:footstep"
+    } else if delta > 30.0 {
+        if delta >= 55.0 {
+            "q2:fall-far"
+        } else {
+            "q2:fall"
+        }
+    } else {
+        "q2:fall-short"
+    }
+}
+
+/// Rotate a vector by angles (pitch X, roll Z, yaw Y, degrees).
+/// Port of `rotateQ2Landmark`.
+pub fn rotate_q2_landmark(vector: [f64; 3], angles: [f64; 3]) -> [f64; 3] {
+    let pitch = angles[0] * std::f64::consts::PI / 180.0;
+    let roll = angles[2] * std::f64::consts::PI / 180.0;
+    let yaw = angles[1] * std::f64::consts::PI / 180.0;
+    let x = [
+        vector[0],
+        vector[1] * pitch.cos() - vector[2] * pitch.sin(),
+        vector[1] * pitch.sin() + vector[2] * pitch.cos(),
+    ];
+    let y = [
+        x[0] * roll.cos() + x[2] * roll.sin(),
+        x[1],
+        -x[0] * roll.sin() + x[2] * roll.cos(),
+    ];
+    [
+        y[0] * yaw.cos() - y[1] * yaw.sin(),
+        y[0] * yaw.sin() + y[1] * yaw.cos(),
+        y[2],
+    ]
+}
+
+/// Face-probe sides in source order (z+/z-/x+/x-/y+/y-).
+pub const STUCK_SIDES: [(usize, f64); 6] = [
+    (2, 1.0),
+    (2, -1.0),
+    (0, 1.0),
+    (0, -1.0),
+    (1, 1.0),
+    (1, -1.0),
+];
+
+/// Landmark free-fall caps the delta at 30 (one-shot).
+pub fn landmark_fall_cap(delta: f64) -> f64 {
+    delta.min(30.0)
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn water_cases() {
+        assert_eq!(
+            water_event(0, 2, 8, 0.0, 0.0),
+            WaterEvent::Enter { lava: true }
+        );
+        assert_eq!(
+            water_event(0, 1, 0, 0.0, 0.0),
+            WaterEvent::Enter { lava: false }
+        );
+        assert_eq!(water_event(2, 0, 0, 0.0, 0.0), WaterEvent::Exit);
+        assert_eq!(
+            water_event(0, 3, 0, 0.0, 0.0),
+            WaterEvent::Enter { lava: false }
+        );
+        assert_eq!(water_event(1, 3, 0, 0.0, 0.0), WaterEvent::UnderwaterIn);
+        assert_eq!(
+            water_event(3, 1, 0, 0.0, 10.0),
+            WaterEvent::Surface {
+                gasp1: true,
+                gasp2: false
+            }
+        );
+        assert_eq!(
+            water_event(3, 1, 0, 15.0, 10.0),
+            WaterEvent::Surface {
+                gasp1: false,
+                gasp2: true
+            }
+        );
+        assert_eq!(water_event(3, 1, 0, 100.0, 10.0), WaterEvent::None);
+        assert_eq!(water_event(1, 1, 0, 0.0, 0.0), WaterEvent::None);
+    }
+
+    #[test]
+    fn drown_cases() {
+        assert_eq!(drown_tick(0.0, 0.0, 1.0, 100.0, 2), Some(4));
+        assert_eq!(drown_tick(0.0, 0.0, 1.0, 100.0, 14), Some(15));
+        assert_eq!(drown_tick(5.0, 0.0, 1.0, 100.0, 2), None);
+        assert_eq!(drown_tick(0.0, 2.0, 1.0, 100.0, 2), None);
+        assert_eq!(drown_tick(0.0, 0.0, 1.0, 0.0, 2), None);
+        assert!(near(air_refill(0.0, 3.0), 13.0));
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn fall_cases() {
+        // velocity change 1000 -> delta 100 (1000^2 * 1e-4)
+        assert!(near(fall_delta(-100.0, -1100.0, true, 0).unwrap(), 100.0));
+        // water 2 quarters it
+        assert!(near(fall_delta(-100.0, -1100.0, true, 2).unwrap(), 25.0));
+        // water 3: no fall damage
+        assert_eq!(fall_delta(-100.0, -1100.0, true, 3), None);
+        // mid-air upward break uses old velocity
+        assert!(near(fall_delta(-100.0, -50.0, false, 0).unwrap(), 1.0));
+        // mid-air other than break: no delta
+        assert_eq!(fall_delta(-50.0, -100.0, false, 0), None);
+        // tiny delta: none
+        assert_eq!(fall_delta(-10.0, -10.0, true, 0), None);
+        assert_eq!(landmark_fall_cap(50.0), 30.0);
+        assert_eq!(fall_event(10.0), "q2:footstep");
+        assert_eq!(fall_event(20.0), "q2:fall-short");
+        assert_eq!(fall_event(40.0), "q2:fall");
+        assert_eq!(fall_event(60.0), "q2:fall-far");
+        assert_eq!(fall_outcome(10.0, true), Some(FallOutcome::Footstep));
+        assert_eq!(
+            fall_outcome(20.0, true),
+            Some(FallOutcome::ShortFall { value: 10.0 })
+        );
+        match fall_outcome(40.0, true) {
+            Some(FallOutcome::HeavyFall { value, damage, far }) => {
+                assert!(near(value, 20.0) && damage == 5 && !far);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match fall_outcome(40.0, false) {
+            Some(FallOutcome::HeavyFall { damage, .. }) => assert_eq!(damage, 0),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rotate_cases() {
+        // identity
+        let out = rotate_q2_landmark([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]);
+        assert!(near(out[0], 1.0) && near(out[1], 2.0) && near(out[2], 3.0));
+        // yaw 90: x -> y
+        let out = rotate_q2_landmark([1.0, 0.0, 0.0], [0.0, 90.0, 0.0]);
+        assert!(near(out[0], 0.0) && near(out[1], 1.0));
+        // pitch 90: y -> z
+        let out = rotate_q2_landmark([0.0, 1.0, 0.0], [90.0, 0.0, 0.0]);
+        assert!(near(out[1], 0.0) && near(out[2], 1.0));
+        // roll 90: x -> -z
+        let out = rotate_q2_landmark([1.0, 0.0, 0.0], [0.0, 0.0, 90.0]);
+        assert!(near(out[0], 0.0) && near(out[2], -1.0));
+        // layering: pitch then roll then yaw on [1,1,0] with yaw 90
+        let out = rotate_q2_landmark([1.0, 1.0, 0.0], [0.0, 90.0, 0.0]);
+        assert!(near(out[0], -1.0) && near(out[1], 1.0));
+    }
+
+    #[test]
+    fn env_damage_cases() {
+        assert_eq!(environment_damage(3, 8, false), Some((9, 19)));
+        assert_eq!(environment_damage(3, 8, true), Some((3, 19)));
+        assert_eq!(environment_damage(2, 16, false), Some((2, 18)));
+        assert_eq!(environment_damage(2, 16, true), None);
+        assert_eq!(environment_damage(2, 1, false), None);
+        assert_eq!(STUCK_SIDES.len(), 6);
+    }
+}

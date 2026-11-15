@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q2 player view. Port of `src/content/q2/base/player/view.ts`.
+//!
+//! The TS module mixes pure view math with host callbacks (body, combat, sound).
+//! The host-dependent inputs are parameterized here; the sound/emit side effects
+//! are left to the caller and flagged at each kernel.
+
+use quake_core::math::{angle_vectors_rule, AngleMathRule};
+
+fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
+    value.max(minimum).min(maximum)
+}
+
+/// Port of `addQ2Blend`.
+pub fn add_q2_blend(blend: [f64; 4], color: [f64; 3], alpha: f64) -> [f64; 4] {
+    if alpha <= 0.0 {
+        return blend;
+    }
+    let total = blend[3] + (1.0 - blend[3]) * alpha;
+    let old = blend[3] / total;
+    [
+        blend[0] * old + color[0] * (1.0 - old),
+        blend[1] * old + color[1] * (1.0 - old),
+        blend[2] * old + color[2] * (1.0 - old),
+        total,
+    ]
+}
+
+/// Port of `q2PainAnimationFrames`.
+pub fn q2_pain_animation_frames(ducked: bool, index: i32) -> (i32, i32) {
+    if ducked {
+        (168, 172)
+    } else {
+        (53 + index * 4, 57 + index * 4)
+    }
+}
+
+/// Port of `q2DeathAnimationFrames`.
+pub fn q2_death_animation_frames(ducked: bool, index: i32) -> (i32, i32) {
+    if ducked {
+        (172, 177)
+    } else if index == 0 {
+        (177, 183)
+    } else if index == 1 {
+        (183, 189)
+    } else {
+        (189, 197)
+    }
+}
+
+/// Port of `angleDifference`.
+pub fn angle_difference(old: f64, current: f64) -> f64 {
+    let mut delta = old - current;
+    if delta > 180.0 {
+        delta -= 360.0;
+    }
+    if delta < -180.0 {
+        delta += 360.0;
+    }
+    clamp(delta, -45.0, 45.0)
+}
+
+/// Damage flash bits: blood 1, armor 2 (not god, invulnerability expired).
+pub fn damage_flashes(
+    damage_blood: i32,
+    damage_armor: i32,
+    god: bool,
+    invuln_until: f64,
+    now: f64,
+) -> i32 {
+    (if damage_blood != 0 { 1 } else { 0 })
+        | if damage_armor != 0 && !god && invuln_until <= now {
+            2
+        } else {
+            0
+        }
+}
+
+/// Pain-sound severity bucket from health.
+pub fn pain_severity(health: f64) -> i32 {
+    if health < 25.0 {
+        25
+    } else if health < 50.0 {
+        50
+    } else if health < 75.0 {
+        75
+    } else {
+        100
+    }
+}
+
+/// Damage blend ratios (blood+armor, powerarmor+armor, armor) / total.
+pub fn damage_blend(blood: f64, armor: f64, power_armor: f64, total: f64) -> [f64; 3] {
+    [
+        (power_armor * 0.0 + armor + blood) / total,
+        (power_armor + armor) / total,
+        armor / total,
+    ]
+}
+
+/// Damage alpha: clamped growth, floored at 0.2, capped at 0.6.
+pub fn damage_alpha(old: f64, count: f64) -> f64 {
+    clamp(old.max(0.0) + count * 0.01, 0.2, 0.6)
+}
+
+/// Knockback kick magnitude.
+pub fn damage_kick(count: f64, knockback: f64, health: f64) -> f64 {
+    (count * 0.5)
+        .max(knockback.abs() * 100.0 / health)
+        .min(50.0)
+}
+
+/// Damage roll/pitch from knockback direction.
+pub fn damage_roll_pitch(kick: f64, direction: [f64; 3], view_angles: [f64; 3]) -> (f64, f64) {
+    let vectors = angle_vectors_rule(
+        quake_contracts::math::Vec3 {
+            x: view_angles[0] as f32,
+            y: view_angles[1] as f32,
+            z: view_angles[2] as f32,
+        },
+        AngleMathRule::Native,
+    );
+    let right = [
+        vectors.right.x as f64,
+        vectors.right.y as f64,
+        vectors.right.z as f64,
+    ];
+    let forward = [
+        vectors.forward.x as f64,
+        vectors.forward.y as f64,
+        vectors.forward.z as f64,
+    ];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    (
+        kick * dot(direction, right) * 0.3,
+        kick * -dot(direction, forward) * 0.3,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2AnimState {
+    pub priority: i32,
+    pub duck: bool,
+    pub run: bool,
+    pub end: i32,
+}
+
+/// Port of `advanceQ2PlayerAnimation`. Returns through `frame`.
+pub fn advance_q2_player_animation(
+    state: &mut Q2AnimState,
+    frame: &mut i32,
+    grounded: bool,
+    duck: bool,
+    run: bool,
+) {
+    let changed = (duck != state.duck && state.priority < 5)
+        || (run != state.run && state.priority == 0)
+        || (!grounded && state.priority <= 1);
+    if !changed {
+        if state.priority == 6 {
+            if *frame > state.end {
+                *frame -= 1;
+                return;
+            }
+        } else if *frame < state.end {
+            *frame += 1;
+            return;
+        }
+        if state.priority == 5 {
+            return;
+        }
+        if state.priority == 2 {
+            if !grounded {
+                return;
+            }
+            state.priority = 1;
+            *frame = 68;
+            state.end = 71;
+            return;
+        }
+    }
+    state.priority = 0;
+    state.duck = duck;
+    state.run = run;
+    if !grounded {
+        state.priority = 2;
+        if *frame != 67 {
+            *frame = 66;
+        }
+        state.end = 67;
+    } else if run {
+        *frame = if duck { 154 } else { 40 };
+        state.end = if duck { 159 } else { 45 };
+    } else {
+        *frame = if duck { 135 } else { 0 };
+        state.end = if duck { 153 } else { 39 };
+    }
+}
+
+/// Bob phase: ducked games run the bob clock 4x.
+pub fn bob_time(ducked: bool, bob_time: f64) -> f64 {
+    if ducked {
+        bob_time * 4.0
+    } else {
+        bob_time
+    }
+}
+
+/// Bob amplitude from bob time.
+pub fn bob_amplitude(bob_time: f64) -> f64 {
+    (bob_time * std::f64::consts::PI).sin().abs()
+}
+
+/// Bob cycle index (truncated).
+pub fn bob_cycle(bob_time: f64) -> i64 {
+    bob_time.trunc() as i64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewRules {
+    pub run_pitch: f64,
+    pub run_roll: f64,
+    pub bob_pitch: f64,
+    pub bob_roll: f64,
+    pub bob_up: f64,
+    pub gun_offset: [f64; 3],
+}
+
+/// Toss/kick angles for the alive view. Inputs: kick angles (weapon or zero),
+/// damage/fall ratios, velocity dotted with native forward/right, bob, speed.
+/// `bob_phase` is the truncated bob clock (drives the roll sign flip).
+#[allow(clippy::too_many_arguments)]
+pub fn view_kick_angles(
+    kicks: [f64; 3],
+    view_angles: [f64; 3],
+    velocity: [f64; 3],
+    damage_ratio: f64,
+    damage_pitch: f64,
+    damage_roll: f64,
+    fall_ratio: f64,
+    fall_value: f64,
+    bob: f64,
+    bob_phase: i64,
+    speed: f64,
+    duck: f64,
+    rules: ViewRules,
+) -> [f64; 3] {
+    let vectors = angle_vectors_rule(
+        quake_contracts::math::Vec3 {
+            x: view_angles[0] as f32,
+            y: view_angles[1] as f32,
+            z: view_angles[2] as f32,
+        },
+        AngleMathRule::Native,
+    );
+    let forward = [
+        vectors.forward.x as f64,
+        vectors.forward.y as f64,
+        vectors.forward.z as f64,
+    ];
+    let right = [
+        vectors.right.x as f64,
+        vectors.right.y as f64,
+        vectors.right.z as f64,
+    ];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let roll_sign = if bob_phase & 1 != 0 { -1.0 } else { 1.0 };
+    [
+        kicks[0]
+            + damage_ratio * damage_pitch
+            + fall_ratio * fall_value
+            + dot(velocity, forward) * rules.run_pitch
+            + bob * rules.bob_pitch * speed * duck,
+        kicks[1],
+        kicks[2]
+            + damage_ratio * damage_roll
+            + dot(velocity, right) * rules.run_roll
+            + bob * rules.bob_roll * speed * duck * roll_sign,
+    ]
+}
+
+/// Eye offset (before gun offset is applied separately). `z`: view height,
+/// fall term, bob-up term capped at 6, weapon recoil; clamped to [-22, 30].
+/// `x`/`y` are the recoil clamped to [-14, 14].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EyeOffsetInput {
+    pub recoil: [f64; 3],
+    pub view_height: f64,
+    pub fall_time: f64,
+    pub fall_value: f64,
+    pub bob: f64,
+    pub speed: f64,
+    pub bob_up: f64,
+}
+
+pub fn eye_offset(input: EyeOffsetInput, now: f64) -> [f64; 3] {
+    let r = input.recoil;
+    [
+        clamp(r[0], -14.0, 14.0),
+        clamp(r[1], -14.0, 14.0),
+        clamp(
+            input.view_height - ((input.fall_time - now) / 0.3).max(0.0) * input.fall_value * 0.4
+                + (input.bob * input.speed * input.bob_up).min(6.0)
+                + r[2],
+            -22.0,
+            30.0,
+        ),
+    ]
+}
+
+/// Gun angles from bob and view-angle deltas.
+pub fn gun_angles(
+    speed: f64,
+    bob: f64,
+    bob_phase: i64,
+    old_angles: [f64; 3],
+    angles: [f64; 3],
+    yaw_delta: f64,
+) -> [f64; 3] {
+    let sign = if bob_phase & 1 != 0 { -1.0 } else { 1.0 };
+    [
+        speed * bob * 0.005 + angle_difference(old_angles[0], angles[0]) * 0.2,
+        speed * bob * 0.01 * sign + yaw_delta * 0.2,
+        speed * bob * 0.005 * sign
+            + angle_difference(old_angles[2], angles[2]) * 0.2
+            + yaw_delta * 0.1,
+    ]
+}
+
+/// Gun (weapon model) offset in world space from the ruleset gun offset.
+pub fn gun_offset(view_angles: [f64; 3], rules: ViewRules) -> [f64; 3] {
+    let vectors = angle_vectors_rule(
+        quake_contracts::math::Vec3 {
+            x: view_angles[0] as f32,
+            y: view_angles[1] as f32,
+            z: view_angles[2] as f32,
+        },
+        AngleMathRule::Native,
+    );
+    let forward = [
+        vectors.forward.x as f64,
+        vectors.forward.y as f64,
+        vectors.forward.z as f64,
+    ];
+    let right = [
+        vectors.right.x as f64,
+        vectors.right.y as f64,
+        vectors.right.z as f64,
+    ];
+    let up = [
+        vectors.up.x as f64,
+        vectors.up.y as f64,
+        vectors.up.z as f64,
+    ];
+    let scale = |v: [f64; 3], s: f64| [v[0] * s, v[1] * s, v[2] * s];
+    let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    add(
+        add(
+            scale(forward, rules.gun_offset[1]),
+            scale(right, rules.gun_offset[0]),
+        ),
+        scale(up, -rules.gun_offset[2]),
+    )
+}
+
+/// Contents blend color: (color, alpha) for the point contents, or None.
+pub fn contents_blend(contents: i32) -> Option<([f64; 3], f64)> {
+    if contents & 9 != 0 {
+        Some(([1.0, 0.3, 0.0], 0.6))
+    } else if contents & 16 != 0 {
+        Some(([0.0, 0.1, 0.05], 0.6))
+    } else if contents & 32 != 0 {
+        Some(([0.5, 0.3, 0.2], 0.4))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActivePower {
+    pub item: &'static str,
+    pub until: f64,
+    pub sound: &'static str,
+    pub color: [f64; 3],
+    pub alpha: f64,
+}
+
+/// Active powerup (priority: quad, invulnerability, enviro, breather).
+pub fn active_power(
+    quad_until: f64,
+    invuln_until: f64,
+    enviro_until: f64,
+    breather_until: f64,
+    now: f64,
+) -> Option<ActivePower> {
+    if quad_until > now {
+        Some(ActivePower {
+            item: "q2:item_quad",
+            until: quad_until,
+            sound: "items/damage2.wav",
+            color: [0.0, 0.0, 1.0],
+            alpha: 0.08,
+        })
+    } else if invuln_until > now {
+        Some(ActivePower {
+            item: "q2:item_invulnerability",
+            until: invuln_until,
+            sound: "items/protect2.wav",
+            color: [1.0, 1.0, 0.0],
+            alpha: 0.08,
+        })
+    } else if enviro_until > now {
+        Some(ActivePower {
+            item: "q2:item_enviro",
+            until: enviro_until,
+            sound: "items/airout.wav",
+            color: [0.0, 1.0, 0.0],
+            alpha: 0.08,
+        })
+    } else if breather_until > now {
+        Some(ActivePower {
+            item: "q2:item_breather",
+            until: breather_until,
+            sound: "items/airout.wav",
+            color: [0.4, 1.0, 0.4],
+            alpha: 0.04,
+        })
+    } else {
+        None
+    }
+}
+
+/// Power warning: beep a 3.0s before expiry; blend while remaining > 30 (ticks)
+/// or the blink bit (4) of the remaining tick count is set.
+pub fn power_warning(until: f64, now: f64) -> (bool, bool) {
+    let remaining = ((until - now) * 10.0).round() as i64;
+    (remaining == 30, remaining > 30 || remaining & 4 != 0)
+}
+
+/// Powerup timer shown when active.
+pub fn power_timer(power: Option<ActivePower>, now: f64) -> Option<(&'static str, i64)> {
+    power.map(|p| (p.item, (p.until - now).trunc() as i64))
+}
+
+/// Armor display: powered cells blink when regular points are 0 or the blink
+/// bit (8) of floor(now * 10) is set; otherwise the regular points.
+pub fn armor_display(has_powered: bool, powered_cells: i64, regular_points: i64, now: f64) -> i64 {
+    if has_powered && (regular_points == 0 || ((now * 10.0).round() as i64) & 8 != 0) {
+        powered_cells
+    } else {
+        regular_points
+    }
+}
+
+/// HUD layout bits: scores/help 1, inventory 2 (alive only).
+pub fn layout_bits(
+    mode_is_deathmatch: bool,
+    show_scores: bool,
+    health: f64,
+    intermission: bool,
+    show_help: bool,
+    show_inventory: bool,
+) -> i32 {
+    let scores_help = if mode_is_deathmatch {
+        show_scores || health <= 0.0 || intermission
+    } else {
+        show_scores || show_help
+    };
+    (if scores_help { 1 } else { 0 }) | (if show_inventory && health > 0.0 { 2 } else { 0 })
+}
+
+/// Effects bits from power armor / powerups / god. Inputs: health, power armor
+/// time and kind ("screen"/"shield"/"none"), quad/invuln until, invis until,
+/// god flag. Returns (effects, render_flags).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2EffectsInput {
+    pub health: f64,
+    pub power_armor_time: f64,
+    /// 0 = none, 1 = screen, 2 = shield.
+    pub power_armor_kind: u8,
+    pub quad_until: f64,
+    pub invuln_until: f64,
+    pub invis_until: f64,
+    pub god: bool,
+}
+
+pub fn q2_effects(input: Q2EffectsInput, now: f64) -> (i32, i32) {
+    let Q2EffectsInput {
+        health,
+        power_armor_time,
+        power_armor_kind,
+        quad_until,
+        invuln_until,
+        invis_until,
+        god,
+    } = input;
+    if health <= 0.0 {
+        return (0, 0);
+    }
+    let mut effects = 0i32;
+    let mut render_flags = 0i32;
+    let flashing = |until: f64| {
+        until > now && (until - now > 3.0 || (((until - now) * 10.0).round() as i64) & 4 != 0)
+    };
+    if power_armor_time > now && power_armor_kind != 0 {
+        if power_armor_kind == 1 {
+            effects |= 0x200;
+        } else {
+            effects |= 0x100;
+            render_flags |= 0x800;
+        }
+    }
+    if flashing(quad_until) {
+        effects |= 0x8000;
+    }
+    if flashing(invuln_until) {
+        effects |= 0x10000;
+    }
+    if invis_until > now {
+        render_flags |= 32;
+    }
+    if god {
+        effects |= 0x100;
+        render_flags |= 0x1c00;
+    }
+    (effects, render_flags)
+}
+
+/// Weapon/water loop sound path: fry in damaging water, then railgun/bfg hums,
+/// else the weapon's own loop (empty string when silent).
+pub fn q2_loop_sound<'a>(
+    water_level: i32,
+    water_type: i32,
+    weapon_name: Option<&str>,
+    weapon_loop: &'a str,
+) -> &'a str {
+    if water_level != 0 && water_type & 24 != 0 {
+        "player/fry.wav"
+    } else if weapon_name == Some("railgun") {
+        "weapons/rg_hum.wav"
+    } else if weapon_name == Some("bfg") {
+        "weapons/bfg_hum.wav"
+    } else {
+        weapon_loop
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn blend_cases() {
+        // alpha <= 0 passthrough
+        let b = [0.1, 0.2, 0.3, 0.4];
+        assert_eq!(add_q2_blend(b, [1.0, 0.0, 0.0], 0.0), b);
+        // total and weighted mix
+        let out = add_q2_blend([0.0, 0.0, 0.0, 0.0], [1.0, 0.3, 0.0], 0.6);
+        assert!(near(out[0], 1.0) && near(out[1], 0.3) && near(out[2], 0.0) && near(out[3], 0.6));
+        // stacking a second tint raises alpha toward 1
+        let out2 = add_q2_blend(out, [0.0, 1.0, 0.0], 0.5);
+        assert!(near(out2[3], 0.8));
+    }
+
+    #[test]
+    fn frame_tables() {
+        assert_eq!(q2_pain_animation_frames(true, 2), (168, 172));
+        assert_eq!(q2_pain_animation_frames(false, 1), (57, 61));
+        assert_eq!(q2_death_animation_frames(true, 0), (172, 177));
+        assert_eq!(q2_death_animation_frames(false, 0), (177, 183));
+        assert_eq!(q2_death_animation_frames(false, 2), (189, 197));
+    }
+
+    #[test]
+    fn angle_diff_cases() {
+        assert!(near(angle_difference(10.0, 0.0), 10.0));
+        assert!(near(angle_difference(300.0, 0.0), -45.0));
+        assert!(near(angle_difference(0.0, 300.0), 45.0));
+        assert!(near(angle_difference(200.0, 0.0), -45.0));
+    }
+
+    #[test]
+    fn animation_state_machine() {
+        // idle grounded: priority 0, ducked flag change triggers reset
+        let mut s = Q2AnimState {
+            priority: 0,
+            duck: false,
+            run: false,
+            end: 39,
+        };
+        let mut frame = 0i32;
+        advance_q2_player_animation(&mut s, &mut frame, true, true, false);
+        assert_eq!((s.priority, s.duck, frame, s.end), (0, true, 135, 153));
+        // airborne frame step toward end
+        let mut s = Q2AnimState {
+            priority: 2,
+            duck: false,
+            run: false,
+            end: 67,
+        };
+        let mut frame = 66i32;
+        advance_q2_player_animation(&mut s, &mut frame, false, false, false);
+        assert_eq!(frame, 67);
+        // hurt priority 5 blocks duck-change reset; frame still advances
+        let mut s = Q2AnimState {
+            priority: 5,
+            duck: false,
+            run: false,
+            end: 172,
+        };
+        let mut frame = 168i32;
+        advance_q2_player_animation(&mut s, &mut frame, true, true, false);
+        assert_eq!(frame, 169);
+        // dead (6) rewinds when past end
+        let mut s = Q2AnimState {
+            priority: 6,
+            duck: false,
+            run: false,
+            end: 177,
+        };
+        let mut frame = 178i32;
+        advance_q2_player_animation(&mut s, &mut frame, true, false, false);
+        assert_eq!(frame, 177);
+        // death landing transition 2 -> 1 on ground
+        let mut s = Q2AnimState {
+            priority: 2,
+            duck: false,
+            run: false,
+            end: 67,
+        };
+        let mut frame = 67i32;
+        advance_q2_player_animation(&mut s, &mut frame, true, false, false);
+        assert_eq!((s.priority, frame, s.end), (1, 68, 71));
+    }
+
+    #[test]
+    fn damage_cases() {
+        assert_eq!(damage_flashes(5, 0, false, 0.0, 1.0), 1);
+        assert_eq!(damage_flashes(0, 5, false, 0.0, 1.0), 2);
+        assert_eq!(damage_flashes(0, 5, true, 0.0, 1.0), 0);
+        assert_eq!(damage_flashes(0, 5, false, 9.0, 1.0), 0);
+        assert_eq!(damage_flashes(3, 3, false, 0.0, 1.0), 3);
+        assert_eq!(pain_severity(10.0), 25);
+        assert_eq!(pain_severity(30.0), 50);
+        assert_eq!(pain_severity(60.0), 75);
+        assert_eq!(pain_severity(90.0), 100);
+        let b = damage_blend(10.0, 20.0, 10.0, 40.0);
+        assert!(near(b[0], 0.75) && near(b[1], 0.75) && near(b[2], 0.5));
+        assert!(near(damage_alpha(0.0, 30.0), 0.3));
+        assert!(near(damage_alpha(0.9, 30.0), 0.6));
+        assert!(near(damage_alpha(0.0, 5.0), 0.2));
+        assert!(near(damage_kick(10.0, 10.0, 100.0), 10.0));
+        assert!(near(damage_kick(10.0, 0.0, 100.0), 5.0));
+        assert!(near(damage_kick(400.0, 0.0, 100.0), 50.0));
+    }
+
+    #[test]
+    fn view_math_cases() {
+        assert!(near(bob_time(true, 1.0), 4.0));
+        assert!(near(bob_time(false, 1.0), 1.0));
+        assert!(near(bob_amplitude(0.5), 1.0));
+        assert_eq!(bob_cycle(2.7), 2);
+        let off = eye_offset(
+            EyeOffsetInput {
+                recoil: [20.0, -20.0, 0.0],
+                view_height: 10.0,
+                fall_time: 0.0,
+                fall_value: 0.0,
+                bob: 0.0,
+                speed: 0.0,
+                bob_up: 1.0,
+            },
+            0.0,
+        );
+        assert!(near(off[0], 14.0) && near(off[1], -14.0) && near(off[2], 10.0));
+        let g = gun_angles(100.0, 1.0, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        assert!(near(g[0], 0.5) && near(g[1], 1.0) && near(g[2], 0.5));
+        let g2 = gun_angles(100.0, 1.0, 1, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        assert!(near(g2[1], -1.0) && near(g2[2], -0.5));
+    }
+
+    #[test]
+    fn presentation_cases() {
+        assert_eq!(contents_blend(1), Some(([1.0, 0.3, 0.0], 0.6)));
+        assert_eq!(contents_blend(16), Some(([0.0, 0.1, 0.05], 0.6)));
+        assert_eq!(contents_blend(32), Some(([0.5, 0.3, 0.2], 0.4)));
+        assert_eq!(contents_blend(64), None);
+        // priority: quad wins over breather
+        let p = active_power(10.0, 0.0, 0.0, 20.0, 5.0).unwrap();
+        assert_eq!(p.item, "q2:item_quad");
+        assert_eq!(power_timer(Some(p), 5.0), Some(("q2:item_quad", 5)));
+        assert_eq!(power_warning(8.0, 5.0), (true, true));
+        assert_eq!(power_warning(9.0, 5.0), (false, true));
+        assert_eq!(power_warning(5.0, 5.0), (false, false));
+        // armor blink bit
+        assert_eq!(armor_display(true, 75, 0, 0.0), 75);
+        assert_eq!(armor_display(true, 75, 10, 0.0), 10);
+        assert_eq!(armor_display(true, 75, 10, 0.8), 75);
+        assert_eq!(armor_display(false, 75, 10, 0.8), 10);
+        // layouts
+        assert_eq!(layout_bits(true, false, 100.0, false, false, false), 0);
+        assert_eq!(layout_bits(true, false, 0.0, false, false, false), 1);
+        assert_eq!(layout_bits(false, false, 100.0, false, true, true), 3);
+        assert_eq!(layout_bits(false, false, 0.0, false, false, true), 0);
+    }
+
+    #[test]
+    fn effect_and_loop_cases() {
+        let fx =
+            |health: f64, time: f64, kind: u8, quad: f64, invuln: f64, invis: f64, god: bool| {
+                q2_effects(
+                    Q2EffectsInput {
+                        health,
+                        power_armor_time: time,
+                        power_armor_kind: kind,
+                        quad_until: quad,
+                        invuln_until: invuln,
+                        invis_until: invis,
+                        god,
+                    },
+                    0.0,
+                )
+            };
+        assert_eq!(fx(0.0, 1e9, 1, 1e9, 1e9, 0.0, true), (0, 0));
+        // screen armor
+        let (e, r) = fx(100.0, 10.0, 1, 0.0, 0.0, 0.0, false);
+        assert!(e & 0x200 != 0 && r & 0x800 == 0);
+        // shield armor
+        let (e, r) = fx(100.0, 10.0, 2, 0.0, 0.0, 0.0, false);
+        assert!(e & 0x100 != 0 && r & 0x800 != 0);
+        // flashing quad far from expiry
+        let (e, _) = fx(100.0, 0.0, 0, 10.0, 0.0, 0.0, false);
+        assert!(e & 0x8000 != 0);
+        // god
+        let (e, r) = fx(100.0, 0.0, 0, 0.0, 0.0, 0.0, true);
+        assert!(e & 0x100 != 0 && r & 0x1c00 == 0x1c00);
+        // loops
+        assert_eq!(q2_loop_sound(1, 24, Some("railgun"), ""), "player/fry.wav");
+        assert_eq!(
+            q2_loop_sound(0, 0, Some("railgun"), ""),
+            "weapons/rg_hum.wav"
+        );
+        assert_eq!(q2_loop_sound(0, 0, Some("bfg"), ""), "weapons/bfg_hum.wav");
+        assert_eq!(q2_loop_sound(0, 0, Some("blaster"), "w.wav"), "w.wav");
+        assert_eq!(q2_loop_sound(0, 0, None, ""), "");
+    }
+}

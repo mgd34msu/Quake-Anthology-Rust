@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Oracle observations generated from the TypeScript tree; do not edit.
+#![allow(dead_code)]
+
+pub const OBS: &[(&str, &str)] = &[
+    ("packet-typical", "239,190,173,222,0,0,0,0,100,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,255,255,255,255,7,0,0,0,0,0,0,0"),
+    ("packet-empty", "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"),
+    ("packet-max", "1,0,0,0,0,0,0,0,255,255,255,255,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,255,255,255,255,255,255,31,0,251,255,255,255,255,255,255,255"),
+    ("info-ok", "33.333333333333336"),
+    ("info-ok3", "33.333333333333336"),
+    ("info-ok0", "33.333333333333336"),
+    ("info-rate", "33.36666666666667"),
+    ("info-err-w0", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-h0", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-big", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-ok-cap", "33.333333333333336"),
+    ("info-err-cropx", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-cropy", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-num0", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-den0", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-fmt1", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-fmt4", "ERR:Error:Unsupported Theora dimensions, rate or pixel format"),
+    ("info-err-slow", "ERR:Error:Theora frame rate outside supported limits"),
+    ("info-err-fast", "ERR:Error:Theora frame rate outside supported limits"),
+    ("conv-gray", "ERR:Error:Theora crop exceeds decoded planes"),
+    ("conv-mid", "130,130,130,255"),
+    ("conv-saturated", "51,255,255,255,0,54,255,255"),
+    ("conv-crop", "ERR:Error:Theora crop exceeds decoded planes"),
+    ("conv-fmt3", "0,0,0,255,1,1,1,255,2,2,2,255,3,3,3,255,5,5,5,255,6,6,6,255"),
+    ("conv-fmt0", "0,51,145,255,0,53,146,255,0,54,148,255,0,55,149,255"),
+    ("conv-stride", "0,0,0,255,130,130,130,255,255,255,255,255,0,0,0,255"),
+    ("conv-err-crop", "ERR:Error:Theora crop exceeds decoded planes"),
+    ("conv-err-chroma", "ERR:Error:Theora crop exceeds decoded planes"),
+    ("conv-err-oob", "ERR:Error:Theora crop exceeds decoded planes"),
+];

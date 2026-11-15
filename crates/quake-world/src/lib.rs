@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! World authority layer: actor registry, bodies, scheduler, spatial.
+//! Port of `src/world/`.
+
+pub mod actor_trace;
+pub mod adapt;
+pub mod aim;
+pub mod q1_aim;
+pub mod message_routing;
+pub mod rerelease_spatial;
+pub mod authority;
+pub mod body;
+pub mod brush;
+pub mod capsule;
+pub mod cells;
+pub mod clip_solids;
+pub mod clocks;
+pub mod client_outputs;
+pub mod event_target;
+pub mod damage_modifier;
+pub mod collision;
+pub mod collision2;
+pub mod feedback;
+pub mod gameplay;
+pub mod media;
+pub mod mod_callback_inputs;
+pub mod mod_client_applications;
+pub mod mod_client_command;
+pub mod mod_client_input;
+pub mod mod_client_input_values;
+pub mod mod_client_outputs;
+pub mod mod_commands;
+pub mod mod_match;
+pub mod mod_objectives;
+pub mod mod_operation;
+pub mod model;
+pub mod model_match;
+pub mod mutations;
+pub mod pipeline;
+pub mod pvs;
+pub mod q1_provider;
+pub mod q2_provider;
+pub mod q2_scene;
+pub mod q3_clip_models;
+pub mod q3_collision;
+pub mod q3_map;
+pub mod q3_world;
+pub mod q3_patch;
+pub mod q3_polylib;
+pub mod q3_settings;
+pub mod q3_topology;
+pub mod qc_link;
+pub mod scene_queries;
+
+pub mod placement_offsets;
+pub mod q3_model;
+pub mod registry;
+pub mod resources;
+pub mod rules;
+pub mod pickup_rules;
+pub mod callback_inputs;
+pub mod scheduler;
+pub mod skin;
+pub mod solid_space;
+pub mod source_slots;
+pub mod spatial;
+pub mod session;
+pub mod unified_events;
+pub mod unified_prediction;
+pub mod sweep;
+pub mod transitions;
+pub mod triangle;
+pub mod triggers;
+
+pub use aim::{aim_q1, Q1AimTargets};
+pub use authority::{apply_damage, require_policy, DamageOutcome, DamageRequest, PolicyRegistry};
+pub use body::{BodyAttachment, BodyState, BodyTable, FollowKind, LinkedBody};
+pub use clocks::{same_time_unit, validate_time, SourceClock};
+pub use collision::{
+    hull_point_contents, trace_hull, trace_point, Q1ClipChild, Q1ClipNode, Q1Hull, TraceResult,
+    TraceShape, Q1_CONTENTS_EMPTY, Q1_CONTENTS_SOLID,
+};
+pub use gameplay::{
+    absorb_native_armor, inventory_give, validate_armor_fallback, Arithmetic, ArmorDamageFlags,
+    ArmorState, CombatState, PoweredProtectionState, Q2ArmorProfile, Reaction, RegularArmorState,
+    SharedInventoryTable, VictimArmorContext,
+};
+pub use media::{trace_brush_media, MediaEndpoint, MediumBrush, TraceMedia};
+pub use mod_client_applications::{
+    ApplicationError, ApplicationEvent, ApplicationInput, ApplicationOutcome, ModClientApplications,
+};
+pub use mod_client_command::{
+    mod_client_command_aim, mod_client_command_impulse, mod_client_command_scalar,
+    mod_client_move_scale, mod_client_output_changes,
+};
+pub use mod_client_input_values::{
+    mod_client_input_values, ModClientAngleSpace, ModClientApplication, ModClientIdentity,
+    ModClientScope,
+};
+pub use mod_client_outputs::{
+    read_mod_client_outputs, validate_mod_client_outputs, ModClientOutputLease, ModClientOutputs,
+    SourceModClientOutputs,
+};
+pub use mod_commands::read_mod_command;
+pub use mod_match::ModMatchState;
+pub use qc_link::qc_link_bounds;
+pub use registry::{next_actor_generation, SessionActorRegistry};
+pub use resources::{CloseError, ResourceScope, SessionResource};
+pub use scheduler::think_callback_time;
+pub use source_slots::{
+    quake_edict_lifetime, ActorLifetimePolicy, LifetimeClear, LifetimeExhaustion, LifetimeReuse,
+    SourceActorSlots, SourceActorSlotsOptions, SourceSlotState, SourceSlotStorage,
+};
+pub use spatial::{
+    bounds_center, bounds_contain_point, bounds_intersect, bounds_overlap, ActorCollision,
+    ActorCollisionShape, CollisionRole, Q3Owner, SpatialActor, SpatialIndex, VisitAction,
+};
+pub use transitions::{
+    MissionGate, SharedTransitionCoordinator, TransitionDecision, TransitionIntent, TransitionMode,
+};
+pub use triggers::{touch_q1_triggers, Q1TriggerServices};
+
+pub use capsule::{bsp_trace_point, capsule_bounds, capsule_plane_offset, capsule_trace_q1};
+
+pub use rules::{check_damage, DamageCheck};
+
+pub use brush::{brush_contains_point, brush_trace, Brush};
+
+pub use model::{
+    bounds_overlap as model_bounds_overlap, point_in_bounds, sphere_overlap, ModelBounds,
+};
+
+pub use model_match::{match_trace, MatchModel};
+
+pub use triangle::{trace_triangle, Triangle, TriangleHit};
+
+pub use skin::{trace_mesh, trace_mesh_all, SkinMesh};
+
+pub use feedback::{feedback_kick, DamageFeedback, FeedbackKind};
+
+pub use mod_operation::{ModOperation, Registration, RegistrationKind};
+pub use pipeline::{
+    admit_damage, after_health, handled_outcome, run_pipeline, DamageEvent, Preparation,
+};
+
+pub mod debug_lines;
+pub mod world_text_store;
+
+pub mod actor_callbacks;
+
+pub mod q1_client_visibility;

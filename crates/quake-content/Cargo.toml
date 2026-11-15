@@ -1,0 +1,16 @@
+[package]
+name = "quake-content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Content discovery and catalog: game roots, products, mods"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-formats = { path = "../quake-formats" }
+quake-movement = { path = "../quake-movement" }
+
+serde_json = "1"
+flate2 = "1"

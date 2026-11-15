@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q2 nuke projectile kernels. Pure core of
+//! `src/content/q2/missionpacks/projectiles/nuke.ts`.
+
+/// Nuke fuse seconds.
+pub const FUSE: f64 = 10.0;
+/// Nuke base damage.
+pub const NUKE_DAMAGE: i32 = 400;
+/// Nuke base radius.
+pub const NUKE_RADIUS: i32 = 512;
+/// Nuke radius step per multiplier.
+pub const NUKE_RADIUS_STEP: i32 = 128;
+/// Nuke health.
+pub const NUKE_HEALTH: i32 = 10000;
+/// Nuke blast max.
+pub const BLAST_MAX: f64 = 10000.0;
+/// Nuke blast blind (direct).
+pub const BLIND_DIRECT: f64 = 2.0;
+/// Nuke blind mid-range.
+pub const BLIND_MID: f64 = 1.5;
+/// Nuke blind mid distance.
+pub const BLIND_MID_DISTANCE: f64 = 2048.0;
+/// Nuke blind far.
+pub const BLIND_FAR: f64 = 1.0;
+/// Nuke quake seconds.
+pub const QUAKE_SECONDS: f64 = 3.0;
+/// Nuke quake speed.
+pub const QUAKE_SPEED: f64 = 100.0;
+/// Nuke rumble volume.
+pub const RUMBLE_VOLUME: f64 = 0.75;
+/// Nuke rumble interval.
+pub const RUMBLE_INTERVAL: f64 = 0.5;
+/// Nuke quake push.
+pub const QUAKE_PUSH: f64 = 150.0;
+/// Nuke warn attenuation base.
+pub const WARN_ATTN_BASE: f64 = 1.8;
+/// Nuke warn interval near.
+pub const WARN_NEAR: f64 = 0.3;
+/// Nuke warn interval far.
+pub const WARN_FAR: f64 = 1.0;
+/// Nuke warn interval mid.
+pub const WARN_MID: f64 = 0.5;
+/// Nuke blast player flag.
+pub const BLAST_FLAG: i32 = 0x10000;
+/// Nuke warn sound threshold.
+pub const WARN_THRESHOLD: f64 = 6.0;
+/// Nuke blast damage sound threshold.
+pub const BLAST_SOUND_MIN: i32 = 400;
+
+/// Bomb damage for a multiplier.
+pub fn nuke_damage(multiplier: i32) -> i32 {
+    NUKE_DAMAGE * multiplier
+}
+
+/// Blast radius for a multiplier.
+pub fn nuke_radius(multiplier: i32) -> i32 {
+    if multiplier == 1 {
+        NUKE_RADIUS
+    } else {
+        NUKE_RADIUS + NUKE_RADIUS_STEP * multiplier
+    }
+}
+
+/// Blast points: full inside the radius, linear falloff to twice it.
+pub fn blast_points(distance: f64, damage: f64, radius: f64) -> f64 {
+    if distance <= radius {
+        BLAST_MAX
+    } else {
+        (damage / radius) * (2.0 * radius - distance)
+    }
+}
+
+/// Blast applies when points are positive.
+pub fn blast_hit(points: f64) -> bool {
+    points > 0.0
+}
+
+/// Blind duration: direct 2s, trace-miss 1.5s within 2048, else 1s.
+pub fn blind_duration(direct: bool, distance: f64) -> f64 {
+    if direct {
+        BLIND_DIRECT
+    } else if distance < BLIND_MID_DISTANCE {
+        BLIND_MID
+    } else {
+        BLIND_FAR
+    }
+}
+
+/// Damage sound threshold.
+pub fn blast_sound(damage: i32) -> bool {
+    damage > BLAST_SOUND_MIN
+}
+
+/// Upward quake velocity: speed * 100 / mass.
+pub fn quake_velocity(speed: f64, mass: f64) -> f64 {
+    (speed * 100.0) / mass
+}
+
+/// Warn divisor by multiplier.
+pub fn warn_divisor(multiplier: i32) -> f64 {
+    match multiplier {
+        1 => 1.4,
+        2 => 2.0,
+        4 => 3.0,
+        8 => 5.0,
+        _ => 1.0,
+    }
+}
+
+/// Warn attenuation.
+pub fn warn_attenuation(divisor: f64) -> f64 {
+    WARN_ATTN_BASE / divisor
+}
+
+/// Muzzle flash by multiplier.
+pub fn muzzle_flash(multiplier: i32) -> i32 {
+    match multiplier {
+        2 => 37,
+        4 => 38,
+        8 => 39,
+        _ => 36,
+    }
+}
+
+/// Warn interval near the fuse.
+pub fn warn_interval(wait: f64, now: f64) -> f64 {
+    if wait - now <= 3.0 {
+        WARN_NEAR
+    } else {
+        WARN_FAR
+    }
+}
+
+/// Blast player flag.
+pub const BLIND_TARGET_FLAG: i32 = 0x10000;
+/// Blast radius multiplier for nearby scan.
+pub const NEARBY_FACTOR: f64 = 2.0;
+
+#[cfg(test)]
+mod q2_nuke_tests {
+    use super::*;
+
+    #[test]
+    fn damage_and_blast() {
+        assert_eq!(NUKE_DAMAGE, 400);
+        assert_eq!(nuke_damage(2), 800);
+        assert_eq!(nuke_radius(1), 512);
+        assert_eq!(nuke_radius(4), 1024);
+        assert_eq!(blast_points(100.0, 400.0, 512.0), 10000.0);
+        assert_eq!(
+            blast_points(640.0, 400.0, 512.0),
+            (400.0 / 512.0) * (1024.0 - 640.0)
+        );
+        assert!(!blast_hit(blast_points(2000.0, 400.0, 512.0)));
+        assert_eq!(blind_duration(true, 5000.0), 2.0);
+        assert_eq!(blind_duration(false, 1000.0), 1.5);
+        assert_eq!(blind_duration(false, 3000.0), 1.0);
+        assert!(blast_sound(500));
+        assert!(!blast_sound(400));
+        assert_eq!(quake_velocity(100.0, 200.0), 50.0);
+        assert_eq!(NEARBY_FACTOR, 2.0);
+    }
+
+    #[test]
+    fn warn() {
+        assert_eq!(warn_divisor(1), 1.4);
+        assert_eq!(warn_divisor(2), 2.0);
+        assert_eq!(warn_divisor(4), 3.0);
+        assert_eq!(warn_divisor(8), 5.0);
+        assert_eq!(warn_attenuation(2.0), 0.9);
+        assert_eq!(muzzle_flash(1), 36);
+        assert_eq!(muzzle_flash(2), 37);
+        assert_eq!(muzzle_flash(4), 38);
+        assert_eq!(muzzle_flash(8), 39);
+        assert_eq!(warn_interval(10.0, 9.0), 0.3);
+        assert_eq!(warn_interval(10.0, 0.0), 1.0);
+        assert_eq!(NUKE_HEALTH, 10000);
+        assert_eq!(QUAKE_SPEED, 100.0);
+        assert_eq!(BLAST_FLAG, 0x10000);
+    }
+}

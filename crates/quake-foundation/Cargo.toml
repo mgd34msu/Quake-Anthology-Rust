@@ -1,0 +1,6 @@
+[package]
+name = "quake-foundation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared foundation primitives: event ring, bounded queue, string interning, id index, stamp sets, binary IO"

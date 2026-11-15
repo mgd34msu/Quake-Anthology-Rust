@@ -1,0 +1,14 @@
+[package]
+name = "quake-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Guest gameplay CPUs: QuakeC, QVM, and Q2 DLL hosts"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-world = { path = "../quake-world" }
+quake-persistence = { path = "../quake-persistence" }
+serde_json = "1"

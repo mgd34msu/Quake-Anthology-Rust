@@ -1,0 +1,15 @@
+[package]
+name = "quake-bots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bot behavior + navigation (pure planners; runtimes staged)"
+
+[dependencies]
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-foundation = { path = "../quake-foundation" }
+quake-persistence = { path = "../quake-persistence" }
+quake-world = { path = "../quake-world" }
+serde_json = "1.0"
+base64 = "0.22"

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use super::*;
+use crate::shadows::{LightCone, Q2FragmentLight, Q2ShadowKind};
+use quake_contracts::math::Vec3;
+
+// q3Lightmap: 128x128 RGB with shift, max-capping normalize.
+#[test]
+fn q3_lightmap_packing() {
+    let bytes = vec![100u8; 128 * 128 * 3];
+    let pixels = q3_lightmap(&bytes, 0).expect("pack");
+    assert_eq!(pixels.len(), 128 * 128 * 4);
+    assert_eq!(pixels[0], 100);
+    assert_eq!(pixels[1], 100);
+    assert_eq!(pixels[2], 100);
+    assert_eq!(pixels[3], 255);
+    // Empty input errors.
+    assert_eq!(
+        q3_lightmap(&[0u8; 4], 0),
+        Err("Q3 lightmap must contain 128x128 RGB samples".to_string())
+    );
+    // Shift scales: 1<<2 with cap at 255.
+    let bytes = vec![255u8; 128 * 128 * 3];
+    let pixels = q3_lightmap(&bytes, 2).expect("cap");
+    assert_eq!(pixels[0], 255, "1020 capped to 255 by max normalize");
+    let bytes = vec![8u8; 128 * 128 * 3];
+    let pixels = q3_lightmap(&bytes, 4).expect("shift");
+    assert_eq!(pixels[0], 128);
+}
+
+#[test]
+fn default_styles() {
+    let q1 = q1_default_styles();
+    assert_eq!(q1.len(), 256);
+    assert_eq!(q1[0], 256.0);
+    assert_eq!(q1[255], 256.0);
+    let q2 = q2_default_styles();
+    assert_eq!(q2.len(), 256);
+    assert_eq!((q2[0].rgb.x, q2[0].rgb.y, q2[0].rgb.z), (1.0, 1.0, 1.0));
+    assert_eq!(q2[0].white, 3.0);
+}
+
+#[test]
+fn fragment_lights_filter_modulate() {
+    let lights = vec![
+        Q2FragmentLight {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            radius: 100.0,
+            scale: 2.0,
+            cone: None,
+            shadow: Q2ShadowKind::None,
+        },
+        Q2FragmentLight {
+            origin: Vec3 {
+                x: 10.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            radius: 100.0,
+            scale: 0.5,
+            cone: Some(LightCone {
+                direction: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -1.0,
+                },
+                cos_half_angle: 0.5,
+            }),
+            shadow: Q2ShadowKind::None,
+        },
+        Q2FragmentLight {
+            origin: Vec3 {
+                x: 20.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            radius: 100.0,
+            scale: 3.0,
+            cone: None,
+            shadow: Q2ShadowKind::Project,
+        },
+    ];
+    let all: Vec<f64> = fragment_lights(&lights, 2.5, false)
+        .iter()
+        .map(|l| l.scale)
+        .collect();
+    assert_eq!(all, vec![5.0, 1.25, 7.5]);
+    let shaded: Vec<f64> = fragment_lights(&lights, 2.5, true)
+        .iter()
+        .map(|l| l.scale)
+        .collect();
+    assert_eq!(shaded, vec![1.25, 7.5]);
+    // q2LightModulate undefined defaults to 1.
+    let plain: Vec<f64> = fragment_lights(&lights, 1.0, false)
+        .iter()
+        .map(|l| l.scale)
+        .collect();
+    assert_eq!(plain, vec![2.0, 0.5, 3.0]);
+}
+
+#[test]
+fn surface_admission_empty() {
+    let admission = create_world_surface_admission();
+    assert!(admission.view_is_source_order);
+    assert!(admission.world_operations.is_empty());
+    assert!(admission.submitted_surfaces.is_empty());
+    assert_eq!(admission.world_visibility_empty_count, 0);
+}
+
+#[test]
+fn world_index_error() {
+    let values = vec![1, 2, 3];
+    assert_eq!(world_at(&values, 1), Ok(&2));
+    assert_eq!(
+        world_at(&values, 3),
+        Err("Scene world index 3 outside 3".to_string())
+    );
+}

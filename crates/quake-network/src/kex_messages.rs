@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! KEX message readers.
+//! Port of the message readers in `createKexContext` in
+//! `src/network/q2/codecs/kexdemo.ts`: damage indicators,
+//! POI, help path, muzzleflash3, achievement, locprint,
+//! splitclient, and sound. Compressed configstrings stay
+//! with the zlib dependency.
+
+use crate::coord::MessageReader;
+
+/// Max damage indicators retained.
+pub const MAX_DAMAGE_INDICATORS: usize = 4;
+/// Max localization args.
+pub const MAX_LOCALIZATION_ARGS: usize = 8;
+
+/// One damage indicator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageIndicator {
+    pub damage: i32,
+    pub health: bool,
+    pub armor: bool,
+    pub shield: bool,
+    pub direction: [f64; 3],
+}
+
+/// `readDamageKex`.
+pub fn read_damage_kex(reader: &mut MessageReader<'_>) -> Vec<DamageIndicator> {
+    let count = reader.byte() as usize;
+    let mut result = Vec::new();
+    for i in 0..count {
+        let encoded = reader.byte() as i32;
+        let direction = [reader.float() as f64, reader.float() as f64, reader.float() as f64];
+        if i >= MAX_DAMAGE_INDICATORS {
+            continue;
+        }
+        result.push(DamageIndicator {
+            damage: encoded & 0x1f,
+            health: encoded & 0x20 != 0,
+            armor: encoded & 0x40 != 0,
+            shield: encoded & 0x80 != 0,
+            direction,
+        });
+    }
+    result
+}
+
+/// `readPoiKex` output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Poi {
+    pub key: i32,
+    pub time: i32,
+    pub pos: [f64; 3],
+    pub image: i32,
+    pub color: i32,
+    pub flags: i32,
+}
+
+/// `readPoiKex`.
+pub fn read_poi_kex(reader: &mut MessageReader<'_>) -> Poi {
+    Poi {
+        key: reader.short() as u32 as i32 & 0xffff,
+        time: reader.short() as u32 as i32 & 0xffff,
+        pos: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
+        image: reader.short() as u32 as i32 & 0xffff,
+        color: reader.byte() as i32,
+        flags: reader.byte() as i32,
+    }
+}
+
+/// `readHelpPathKex` output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HelpPath {
+    pub start: bool,
+    pub pos: [f64; 3],
+    pub dir: [f64; 3],
+}
+
+/// `readHelpPathKex`.
+pub fn read_help_path_kex(reader: &mut MessageReader<'_>) -> HelpPath {
+    HelpPath {
+        start: reader.byte() != 0,
+        pos: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
+        dir: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
+    }
+}
+
+/// `readMuzzleflash3Kex`.
+pub fn read_muzzleflash3_kex(reader: &mut MessageReader<'_>) -> (i32, i32) {
+    (reader.short() as i32, reader.short() as u32 as i32 & 0xffff)
+}
+
+/// `readAchievementKex`.
+pub fn read_achievement_kex(reader: &mut MessageReader<'_>) -> String {
+    reader.string(2047)
+}
+
+/// `readLocprintKex` output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Locprint {
+    pub flags: i32,
+    pub base: String,
+    pub args: Vec<String>,
+}
+
+/// `readLocprintKex`.
+pub fn read_locprint_kex(reader: &mut MessageReader<'_>) -> Result<Locprint, String> {
+    let flags = reader.byte() as i32;
+    let base = reader.string(2047);
+    let num_args = reader.byte() as usize;
+    if num_args > MAX_LOCALIZATION_ARGS {
+        return Err(format!(
+            "kexdemo: svc_rr_locprint num_args {num_args} exceeds MAX_LOCALIZATION_ARGS ({MAX_LOCALIZATION_ARGS})"
+        ));
+    }
+    let mut args = Vec::new();
+    for _ in 0..num_args {
+        args.push(reader.string(2047));
+    }
+    Ok(Locprint { flags, base, args })
+}
+
+/// `readSplitclientKex`.
+pub fn read_splitclient_kex(reader: &mut MessageReader<'_>) -> i32 {
+    reader.byte() as i32
+}
+
+/// KEX sound bits.
+pub const SND_VOLUME: i32 = 1 << 0;
+pub const SND_ATTENUATION: i32 = 1 << 1;
+pub const SND_POS: i32 = 1 << 2;
+pub const SND_ENT: i32 = 1 << 3;
+pub const SND_OFFSET: i32 = 1 << 4;
+pub const SND_KEX_LARGE_ENT: i32 = 1 << 6;
+
+/// `readSoundKex` output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KexSound {
+    pub flags: i32,
+    pub index: i32,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub timeofs: f64,
+    pub entity: i32,
+    pub channel: i32,
+    pub pos: Option<[f64; 3]>,
+}
+
+/// `readSoundKex`.
+pub fn read_sound_kex(reader: &mut MessageReader<'_>, demo_protocol: bool) -> KexSound {
+    let flags = reader.byte() as i32;
+    let index = reader.short() as u32 as i32 & 0xffff;
+    let volume = if flags & SND_VOLUME != 0 {
+        reader.byte() as f64 / 255.0
+    } else {
+        1.0
+    };
+    let attenuation = if flags & SND_ATTENUATION != 0 {
+        reader.byte() as f64 / 64.0
+    } else {
+        1.0
+    };
+    let timeofs = if flags & SND_OFFSET != 0 {
+        reader.byte() as f64 / 1000.0
+    } else {
+        0.0
+    };
+    let mut entity = 0;
+    let mut channel = 0;
+    let mut pos = None;
+    if flags & SND_ENT != 0 {
+        let entchan = if flags & SND_KEX_LARGE_ENT != 0 {
+            reader.long() as u32 as i64
+        } else {
+            reader.short() as u32 as i64 & 0xffff
+        };
+        entity = (entchan >> 3) as i32;
+        channel = (entchan & 7) as i32;
+    }
+    if flags & SND_POS != 0 {
+        let _ = demo_protocol;
+        pos = Some([reader.float() as f64, reader.float() as f64, reader.float() as f64]);
+    }
+    KexSound {
+        flags,
+        index,
+        volume,
+        attenuation,
+        timeofs,
+        entity,
+        channel,
+        pos,
+    }
+}
+
+#[cfg(test)]
+mod kex_messages_tests {
+    use super::*;
+
+    #[test]
+    fn damage() {
+        let mut bytes = vec![1u8, 0b1100_1111];
+        for value in [1.0f32, 2.0, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut reader = MessageReader::new(&bytes);
+        let indicators = read_damage_kex(&mut reader);
+        assert_eq!(indicators.len(), 1);
+        assert_eq!(indicators[0].damage, 15);
+        assert!(indicators[0].shield);
+        assert_eq!(indicators[0].direction, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn poi_and_locprint() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&7i16.to_le_bytes());
+        bytes.extend_from_slice(&99i16.to_le_bytes());
+        for value in [1.0f32, 2.0, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&4i16.to_le_bytes());
+        bytes.push(1);
+        bytes.push(2);
+        let mut reader = MessageReader::new(&bytes);
+        let poi = read_poi_kex(&mut reader);
+        assert_eq!((poi.key, poi.time, poi.image), (7, 99, 4));
+        let mut bytes = vec![3u8];
+        bytes.extend_from_slice(b"key\0");
+        bytes.push(2);
+        bytes.extend_from_slice(b"a\0b\0");
+        let mut reader = MessageReader::new(&bytes);
+        let locprint = read_locprint_kex(&mut reader).unwrap();
+        assert_eq!(locprint.args, vec!["a", "b"]);
+        let mut bad = vec![0u8];
+        bad.extend_from_slice(b"k\0");
+        bad.push(9);
+        let mut reader = MessageReader::new(&bad);
+        assert!(read_locprint_kex(&mut reader).is_err());
+    }
+
+    #[test]
+    fn sound() {
+        let mut bytes = vec![1u8, 9, 0, 255];
+        let mut reader = MessageReader::new(&bytes);
+        let sound = read_sound_kex(&mut reader, false);
+        assert_eq!((sound.index, sound.volume), (9, 1.0));
+        assert_eq!(read_muzzleflash3_kex(&mut MessageReader::new(&[1, 0, 2, 0])), (1, 2));
+        assert_eq!(read_achievement_kex(&mut MessageReader::new(b"win\0")), "win");
+        assert_eq!(read_splitclient_kex(&mut MessageReader::new(&[3u8])), 3);
+    }
+}

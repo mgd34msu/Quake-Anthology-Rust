@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q3 missile kernels. Pure core of
+//! `src/content/q3/base/game/missile.ts` + `ballistics-math.ts` +
+//! `projectile.ts` + `movement/q3/grapple.ts`: missile parameter tables,
+//! snap vectors, launch timing, bounce and prox/nail/grapple terms.
+
+pub const MASK_SHOT: i32 = 0x1 | 0x200_0000 | 0x400_0000;
+pub const EF_BOUNCE_HALF: i32 = 0x20;
+pub const EF_NODRAW: i32 = 0x80;
+pub const EF_TICKING: i32 = 2;
+pub const SURF_METALSTEPS: i32 = 0x1000;
+pub const TR_GRAVITY: i32 = 1;
+pub const TR_LINEAR: i32 = 2;
+pub const WP_GRENADE_LAUNCHER: i32 = 4;
+pub const WP_ROCKET_LAUNCHER: i32 = 5;
+pub const WP_PLASMAGUN: i32 = 8;
+pub const WP_BFG: i32 = 9;
+pub const WP_GRAPPLING_HOOK: i32 = 10;
+pub const WP_NAILGUN: i32 = 11;
+pub const WP_PROX_LAUNCHER: i32 = 12;
+pub const PROX_SPEED: f64 = 700.0;
+pub const PROX_DURATION: i32 = 3000;
+pub const PROX_TRIGGER_DELAY: i32 = 500;
+pub const PROX_STUCK_DELAY: i32 = 2000;
+pub const PROX_STUCK_DELAY_INVULN: i32 = 10000;
+pub const PROX_JUICED_DAMAGE: i32 = 1000;
+pub const NAIL_DURATION: i32 = 10000;
+pub const NAIL_DIRECT: i32 = 20;
+pub const NAIL_METHOD: i32 = 23;
+pub const NAIL_SPREAD: f64 = 500.0;
+pub const NAIL_REACH_METERS: f64 = 8192.0;
+pub const NAIL_SPEED_BASE: f64 = 555.0;
+pub const NAIL_SPEED_RAND: f64 = 1800.0;
+pub const GRAPPLE_METHOD_BASE: i32 = 23;
+pub const GRAPPLE_METHOD_MISSIONPACK: i32 = 28;
+pub const GRAPPLE_SPEED: f64 = 800.0;
+pub const GRAPPLE_LIFETIME: i32 = 10000;
+pub const GRAPPLE_THINK_INTERVAL: i32 = 100;
+pub const GRAPPLE_PULL_OFFSET: f64 = 16.0;
+pub const BULLET_RANGE: f64 = 131072.0;
+pub const SHOTGUN_PELLETS: i32 = 11;
+pub const SHOTGUN_SPREAD: f64 = 700.0;
+pub const LAUNCH_BACKDATE: i32 = 50;
+
+pub fn f(x: f64) -> f64 {
+    (x as f32) as f64 as f32 as f64
+}
+
+pub type MissileParams = (f64, i32, bool, i32, i32, f64, i32, i32);
+
+/// Missile parameters (speed, duration, gravity, direct, splash, radius,
+/// method, splash method) for the four projectile weapons.
+pub fn missile_parameters(weapon: i32) -> Option<MissileParams> {
+    match weapon {
+        WP_GRENADE_LAUNCHER => Some((700.0, 2500, true, 100, 100, 150.0, 4, 5)),
+        WP_ROCKET_LAUNCHER => Some((900.0, 15000, false, 100, 100, 120.0, 6, 7)),
+        WP_PLASMAGUN => Some((2000.0, 10000, false, 20, 15, 20.0, 8, 9)),
+        WP_BFG => Some((2000.0, 10000, false, 100, 100, 120.0, 12, 13)),
+        _ => None,
+    }
+}
+
+/// Snap a vector to ints (truncation towards zero per axis).
+pub fn snap_vector(value: [f64; 3]) -> [f64; 3] {
+    [
+        value[0] as i32 as f64,
+        value[1] as i32 as f64,
+        value[2] as i32 as f64,
+    ]
+}
+
+/// Snap a vector towards another (truncation plus one unless descending).
+pub fn snap_vector_towards(value: [f64; 3], toward: [f64; 3]) -> [f64; 3] {
+    let axis = |v: f64, to: f64| -> f64 { ((v as i32) + if to <= v { 0 } else { 1 }) as f64 };
+    [
+        axis(value[0], toward[0]),
+        axis(value[1], toward[1]),
+        axis(value[2], toward[2]),
+    ]
+}
+
+/// Launch expiry: (time + duration) wrapping.
+pub fn launch_expires(time: i32, duration: i32) -> i32 {
+    time.wrapping_add(duration)
+}
+
+/// Launch trajectory time: (time - 50) wrapping.
+pub fn launch_time(time: i32) -> i32 {
+    time.wrapping_sub(LAUNCH_BACKDATE)
+}
+
+/// Launch trajectory delta: snapped direction * speed.
+pub fn launch_delta(direction: [f64; 3], speed: f64) -> [f64; 3] {
+    snap_vector([
+        direction[0] * speed,
+        direction[1] * speed,
+        direction[2] * speed,
+    ])
+}
+
+/// Trajectory type for a launch: gravity or linear.
+pub fn trajectory_type(gravity: bool) -> i32 {
+    if gravity {
+        TR_GRAVITY
+    } else {
+        TR_LINEAR
+    }
+}
+
+/// Bounce velocity: reflect off the plane, halvings at 0.65.
+pub fn bounce_velocity(velocity: [f64; 3], normal: [f64; 3], half: bool) -> [f64; 3] {
+    let dot = velocity[0] * normal[0] + velocity[1] * normal[1] + velocity[2] * normal[2];
+    let mut delta = [
+        velocity[0] + normal[0] * (-2.0 * dot),
+        velocity[1] + normal[1] * (-2.0 * dot),
+        velocity[2] + normal[2] * (-2.0 * dot),
+    ];
+    if half {
+        delta = [delta[0] * 0.65, delta[1] * 0.65, delta[2] * 0.65];
+    }
+    delta
+}
+
+/// Bounce rest gate: shallow planes with slow deltas settle.
+pub fn bounce_rests(plane_z: f64, delta_len: f64, half: bool) -> bool {
+    half && plane_z > f(0.2) && delta_len < 40.0
+}
+
+/// Bullet endpoint offset: sin/cos angle pairs times spread * 16.
+pub fn bullet_offsets(angle: f64, crandom_v: f64, crandom_h: f64, spread: f64) -> (f64, f64) {
+    let vertical = f(f(f(f(angle.sin()) * crandom_v) * spread) * 16.0);
+    let horizontal = f(f(f(f(angle.cos()) * crandom_h) * spread) * 16.0);
+    (horizontal, vertical)
+}
+
+/// Shotgun pellet offset: crandom * 700 * 16.
+pub fn shotgun_offset(crandom: f64) -> f64 {
+    f(f(crandom * SHOTGUN_SPREAD) * 16.0)
+}
+
+/// Nail velocity speed: 555 + random * 1800.
+pub fn nail_speed(unit: f64) -> f64 {
+    f(NAIL_SPEED_BASE + f(unit * NAIL_SPEED_RAND))
+}
+
+/// Nail endpoint offset: crandom * 500 * 16, reach 8192*16.
+pub fn nail_offsets(crandom_v: f64, crandom_h: f64) -> (f64, f64) {
+    let vertical = f(f(f(f(crandom_v) * NAIL_SPREAD)) * 16.0);
+    let horizontal = f(f(f(f(crandom_h) * NAIL_SPREAD)) * 16.0);
+    (horizontal, vertical)
+}
+
+/// Grapple pull speed: 10 * distance up to 100, else full grapple speed.
+pub fn grapple_pull_speed(distance: f64) -> f64 {
+    if distance <= 100.0 {
+        f(10.0 * distance)
+    } else {
+        GRAPPLE_SPEED
+    }
+}
+
+/// Prox mine splash radius stack factor on re-stick.
+pub fn prox_radius_stack(radius: f64) -> f64 {
+    f(radius * f(1.5))
+}
+
+#[cfg(test)]
+mod q3_missile_tests {
+    use super::*;
+
+    #[test]
+    fn parameters() {
+        assert_eq!(MASK_SHOT, 0x1 | 0x2000000 | 0x4000000);
+        assert_eq!(EF_BOUNCE_HALF, 0x20);
+        assert_eq!(EF_NODRAW, 0x80);
+        assert_eq!(EF_TICKING, 2);
+        assert_eq!(SURF_METALSTEPS, 0x1000);
+        assert_eq!(
+            missile_parameters(WP_GRENADE_LAUNCHER),
+            Some((700.0, 2500, true, 100, 100, 150.0, 4, 5))
+        );
+        assert_eq!(
+            missile_parameters(WP_ROCKET_LAUNCHER),
+            Some((900.0, 15000, false, 100, 100, 120.0, 6, 7))
+        );
+        assert_eq!(
+            missile_parameters(WP_PLASMAGUN),
+            Some((2000.0, 10000, false, 20, 15, 20.0, 8, 9))
+        );
+        assert_eq!(
+            missile_parameters(WP_BFG),
+            Some((2000.0, 10000, false, 100, 100, 120.0, 12, 13))
+        );
+        assert_eq!(missile_parameters(WP_NAILGUN), None);
+        assert_eq!(trajectory_type(true), TR_GRAVITY);
+        assert_eq!(trajectory_type(false), TR_LINEAR);
+    }
+
+    #[test]
+    fn snaps_and_launches() {
+        assert_eq!(snap_vector([1.9, -1.9, 3.0]), [1.0, -1.0, 3.0]);
+        assert_eq!(
+            snap_vector_towards([1.9, 5.0, 0.0], [3.0, 1.0, 0.0]),
+            [2.0, 5.0, 0.0]
+        );
+        assert_eq!(launch_expires(1000, 2500), 3500);
+        assert_eq!(launch_time(1000), 950);
+        assert_eq!(launch_delta([1.0, 0.0, 0.0], 700.0), [700.0, 0.0, 0.0]);
+        assert_eq!(launch_delta([0.0, 0.0, 1.0], 900.0), [0.0, 0.0, 900.0]);
+        // Bounce: falling straight onto the floor reflects up.
+        let bounced = bounce_velocity([0.0, 0.0, -100.0], [0.0, 0.0, 1.0], false);
+        assert_eq!(bounced, [0.0, 0.0, 100.0]);
+        let halved = bounce_velocity([0.0, 0.0, -100.0], [0.0, 0.0, 1.0], true);
+        assert!((halved[2] - 65.0).abs() < 1e-9);
+        assert!(bounce_rests(0.5, 30.0, true));
+        assert!(!bounce_rests(0.1, 30.0, true));
+        assert!(!bounce_rests(0.5, 50.0, true));
+        assert!(!bounce_rests(0.5, 30.0, false));
+    }
+
+    #[test]
+    fn spreads_and_special() {
+        let (h, v) = bullet_offsets(0.0, 1.0, -1.0, 200.0);
+        assert_eq!(h, -3200.0);
+        assert_eq!(v, 0.0);
+        assert_eq!(shotgun_offset(1.0), 11200.0);
+        assert_eq!(shotgun_offset(0.5), 5600.0);
+        assert_eq!(nail_speed(0.5), 1455.0);
+        assert_eq!(nail_speed(0.0), 555.0);
+        let (nh, nv) = nail_offsets(0.5, -0.5);
+        assert_eq!(nh, -4000.0);
+        assert_eq!(nv, 4000.0);
+        assert_eq!(grapple_pull_speed(50.0), 500.0);
+        assert_eq!(grapple_pull_speed(100.0), 1000.0);
+        assert_eq!(grapple_pull_speed(200.0), 800.0);
+        assert_eq!(prox_radius_stack(100.0), 150.0);
+        assert_eq!(GRAPPLE_SPEED, 800.0);
+        assert_eq!(GRAPPLE_LIFETIME, 10000);
+        assert_eq!(GRAPPLE_THINK_INTERVAL, 100);
+        assert_eq!(GRAPPLE_PULL_OFFSET, 16.0);
+        assert_eq!(PROX_SPEED, 700.0);
+        assert_eq!(PROX_DURATION, 3000);
+        assert_eq!(PROX_TRIGGER_DELAY, 500);
+        assert_eq!(PROX_STUCK_DELAY, 2000);
+        assert_eq!(PROX_STUCK_DELAY_INVULN, 10000);
+        assert_eq!(PROX_JUICED_DAMAGE, 1000);
+        assert_eq!(NAIL_DURATION, 10000);
+        assert_eq!(NAIL_DIRECT, 20);
+        assert_eq!(NAIL_METHOD, 23);
+        assert_eq!(BULLET_RANGE, 131072.0);
+        assert_eq!(SHOTGUN_PELLETS, 11);
+        assert_eq!(SHOTGUN_SPREAD, 700.0);
+        assert_eq!(LAUNCH_BACKDATE, 50);
+    }
+}

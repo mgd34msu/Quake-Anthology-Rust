@@ -1,0 +1,10 @@
+[package]
+name = "quake-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host platform: paths, native libraries, input, codecs"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }

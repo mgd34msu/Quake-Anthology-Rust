@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! PNG codec (port of `src/formats/images/png.ts` and
+//! `src/formats/images/png-encoder.ts`, from the reference port).
+//!
+//! zlib/DEFLATE (RFC 1950/1951) is implemented by hand: full inflate for
+//! decoding, stored-block deflate for encoding (valid zlib streams that
+//! any zlib reader accepts).
+
+use crate::tga::image_size_allowed;
+use quake_foundation::reader::BinaryError;
+
+/// CRC-32 (`crc32` in `formats/images/png.ts`).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+    end: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> BitReader<'a> {
+        BitReader {
+            data,
+            bit: 0,
+            end: 0,
+        }
+    }
+
+    fn read(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *self.data.get(self.bit >> 3)?;
+            value |= (((byte >> (self.bit & 7)) & 1) as u32) << i;
+            self.bit += 1;
+        }
+        Some(value)
+    }
+
+    fn align_byte(&mut self) {
+        if self.bit % 8 != 0 {
+            self.bit += 8 - (self.bit % 8);
+        }
+    }
+
+    fn skip_bits(&mut self, count: usize) {
+        self.bit += count;
+    }
+}
+
+struct Huffman {
+    counts: [u16; 15],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Huffman {
+        let mut counts = [0u16; 15];
+        for &length in lengths {
+            counts[length as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut offsets = [0u16; 15];
+        for index in 1..15 {
+            offsets[index] = offsets[index - 1] + counts[index - 1];
+        }
+        let mut symbols = vec![0u16; lengths.iter().filter(|&&length| length != 0).count()];
+        for (symbol, &length) in lengths.iter().enumerate() {
+            if length != 0 {
+                symbols[offsets[length as usize] as usize] = symbol as u16;
+                offsets[length as usize] += 1;
+            }
+        }
+        Huffman { counts, symbols }
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> Option<u16> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for length in 1..15 {
+            code |= reader.read(1)? as i32;
+            let count = self.counts[length] as i32;
+            if code - count < first {
+                return Some(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+const LENGTH_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [usize; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [usize; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn inflate_block(
+    reader: &mut BitReader,
+    output: &mut Vec<u8>,
+    literals: &Huffman,
+    distances: &Huffman,
+    final_block: bool,
+) -> Result<bool, String> {
+    let _ = final_block;
+    loop {
+        let symbol = literals
+            .decode(reader)
+            .ok_or_else(|| "invalid literal/length code".to_string())?;
+        if symbol < 256 {
+            output.push(symbol as u8);
+        } else if symbol == 256 {
+            return Ok(true);
+        } else {
+            let index = (symbol - 257) as usize;
+            if index >= LENGTH_BASE.len() {
+                return Err("invalid length symbol".to_string());
+            }
+            let length = LENGTH_BASE[index]
+                + reader
+                    .read(LENGTH_EXTRA[index])
+                    .ok_or_else(|| "truncated length".to_string())? as usize;
+            let distance_symbol = distances
+                .decode(reader)
+                .ok_or_else(|| "invalid distance code".to_string())?
+                as usize;
+            if distance_symbol >= DIST_BASE.len() {
+                return Err("invalid distance symbol".to_string());
+            }
+            let distance = DIST_BASE[distance_symbol]
+                + reader
+                    .read(DIST_EXTRA[distance_symbol])
+                    .ok_or_else(|| "truncated distance".to_string())? as usize;
+            if distance > output.len() {
+                return Err("distance too far back".to_string());
+            }
+            let start = output.len() - distance;
+            for i in 0..length {
+                let byte = output[start + i];
+                output.push(byte);
+            }
+        }
+    }
+}
+
+fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+    reader.align_byte();
+    let header = reader
+        .read(32)
+        .ok_or_else(|| "truncated stored block".to_string())?;
+    let length = (header & 0xffff) as usize;
+    let complement = ((header >> 16) & 0xffff) as usize;
+    if complement != (!length & 0xffff) as usize {
+        return Err("stored block complement mismatch".to_string());
+    }
+    let offset = reader.bit >> 3;
+    if offset + length > reader.data.len() {
+        return Err("truncated stored block".to_string());
+    }
+    output.extend_from_slice(&reader.data[offset..offset + length]);
+    reader.skip_bits(length * 8);
+    Ok(())
+}
+
+fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+    let count = reader
+        .read(5)
+        .ok_or_else(|| "truncated dynamic header".to_string())? as usize
+        + 257;
+    let distances = reader
+        .read(5)
+        .ok_or_else(|| "truncated dynamic header".to_string())? as usize
+        + 1;
+    let code_lengths = reader
+        .read(4)
+        .ok_or_else(|| "truncated dynamic header".to_string())? as usize
+        + 4;
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut lengths = vec![0u8; count + distances];
+    for index in 0..code_lengths {
+        lengths[ORDER[index]] = reader
+            .read(3)
+            .ok_or_else(|| "truncated code lengths".to_string())?
+            as u8;
+    }
+    let huffman = Huffman::new(&lengths[..19.min(lengths.len())]);
+    let mut total = 0usize;
+    while total < lengths.len() {
+        let symbol = huffman
+            .decode(reader)
+            .ok_or_else(|| "invalid code-length code".to_string())?;
+        match symbol {
+            0..=15 => {
+                lengths[total] = symbol as u8;
+                total += 1;
+            }
+            16 => {
+                let repeat = 3 + reader
+                    .read(2)
+                    .ok_or_else(|| "truncated repeat".to_string())?
+                    as usize;
+                let previous = lengths[total - 1];
+                for _ in 0..repeat {
+                    if total >= lengths.len() {
+                        return Err("code-length repeat overflow".to_string());
+                    }
+                    lengths[total] = previous;
+                    total += 1;
+                }
+            }
+            17 => {
+                let repeat = 3 + reader
+                    .read(3)
+                    .ok_or_else(|| "truncated repeat".to_string())?
+                    as usize;
+                for _ in 0..repeat {
+                    if total >= lengths.len() {
+                        return Err("code-length repeat overflow".to_string());
+                    }
+                    lengths[total] = 0;
+                    total += 1;
+                }
+            }
+            18 => {
+                let repeat = 11
+                    + reader
+                        .read(7)
+                        .ok_or_else(|| "truncated repeat".to_string())?
+                        as usize;
+                for _ in 0..repeat {
+                    if total >= lengths.len() {
+                        return Err("code-length repeat overflow".to_string());
+                    }
+                    lengths[total] = 0;
+                    total += 1;
+                }
+            }
+            _ => return Err("invalid code-length symbol".to_string()),
+        }
+    }
+    let literals = Huffman::new(&lengths[..count.max(count)]);
+    let distances_huffman = Huffman::new(&lengths[count..]);
+    inflate_block(reader, output, &literals, &distances_huffman, false).map(|_| ())
+}
+
+fn inflate_fixed(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<(), String> {
+    let mut literal_lengths = [0u8; 288];
+    for (index, length) in literal_lengths.iter_mut().enumerate() {
+        *length = match index {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    let literals = Huffman::new(&literal_lengths);
+    let distances = Huffman::new(&[5u8; 30]);
+    inflate_block(reader, output, &literals, &distances, false).map(|_| ())
+}
+
+/// zlib decompress (`zlib format + adler-32 tail`). Error text matches
+/// what `PNG inflate: ...` wraps.
+pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = BitReader::new(data);
+    let header = reader
+        .read(16)
+        .ok_or_else(|| "zlib header truncated".to_string())?;
+    let cmf = (header & 0xff) as u32;
+    let flg = (header >> 8) as u32;
+    if cmf & 0x0f != 8 || (cmf * 256 + flg) % 31 != 0 || flg & 0x20 != 0 {
+        return Err("bad zlib header".to_string());
+    }
+    let mut output = Vec::new();
+    let mut done = false;
+    while !done {
+        let block_type = reader
+            .read(3)
+            .ok_or_else(|| "truncated deflate stream".to_string())?;
+        let final_block = block_type & 1 != 0;
+        match (block_type >> 1) & 3 {
+            0 => inflate_stored(&mut reader, &mut output)?,
+            1 => inflate_fixed(&mut reader, &mut output)?,
+            2 => inflate_dynamic(&mut reader, &mut output)?,
+            _ => return Err("reserved deflate block type".to_string()),
+        }
+        done = final_block;
+    }
+    let _ = reader;
+    Ok(output)
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn chunk_data(type_name: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(type_name.as_bytes());
+    out.extend_from_slice(data);
+    let crc = crc32(&out[4..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+/// Stored-block zlib deflate output for the encoder.
+pub fn deflate_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut offset = 0;
+    while offset < data.len() || offset == 0 {
+        let len = (data.len() - offset).min(65535);
+        let last = offset + len >= data.len();
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + len]);
+        offset += len;
+        if last {
+            break;
+        }
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// `PngImage` in `formats/images/png.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PngImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub gamma: Option<f64>,
+    pub srgb_intent: Option<u8>,
+    pub indexed: Option<IndexedPng>,
+}
+
+/// Indexed detail in `formats/images/png.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedPng {
+    pub indices: Vec<u8>,
+    pub palette: Vec<u8>,
+    pub alpha: Vec<u8>,
+}
+
+fn fail(offset: usize, message: String) -> BinaryError {
+    BinaryError::new("<png>", offset, format!("PNG: {message}"))
+}
+
+fn u32_be(data: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ])
+}
+
+/// `decodePng` in `formats/images/png.ts`.
+pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
+    let fail = |offset: usize, message: String| {
+        BinaryError::new(source, offset, format!("PNG: {message}"))
+    };
+    if bytes.len() < 33 || u32_be(bytes, 0) != 0x8950_4e47 || u32_be(bytes, 4) != 0x0d0a_1a0a {
+        return Err(fail(0, "bad signature".to_string()));
+    }
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 255u8;
+    let mut interlace = 0u8;
+    let mut gamma: Option<f64> = None;
+    let mut srgb_intent: Option<u8> = None;
+    let mut palette: Option<Vec<u8>> = None;
+    let mut transparency: Option<Vec<u8>> = None;
+    let mut ended = false;
+    let mut compressed: Vec<u8> = Vec::new();
+    let mut offset = 8usize;
+    while offset + 12 <= bytes.len() {
+        let length = u32_be(bytes, offset) as usize;
+        let start = offset + 8;
+        let end = start + length;
+        if end + 4 > bytes.len() {
+            return Err(fail(offset, "truncated chunk".to_string()));
+        }
+        let type_name = String::from_utf8_lossy(&bytes[offset + 4..offset + 8]).to_string();
+        if u32_be(bytes, end) != crc32(&bytes[offset + 4..end]) {
+            return Err(fail(offset, format!("bad {type_name} CRC")));
+        }
+        match type_name.as_str() {
+            "IHDR" => {
+                if offset != 8 || length != 13 {
+                    return Err(fail(offset, "misplaced or malformed IHDR".to_string()));
+                }
+                width = u32_be(bytes, start) as usize;
+                height = u32_be(bytes, start + 4) as usize;
+                bit_depth = bytes[start + 8];
+                color_type = bytes[start + 9];
+                interlace = bytes[start + 12];
+                if bytes[start + 10] != 0 || bytes[start + 11] != 0 || interlace > 1 {
+                    return Err(fail(
+                        start + 10,
+                        "unsupported compression, filter or interlace method".to_string(),
+                    ));
+                }
+                let valid = match (color_type, bit_depth) {
+                    (0, 1 | 2 | 4 | 8 | 16) => true,
+                    (3, 1 | 2 | 4 | 8) => true,
+                    (2 | 4 | 6, 8 | 16) => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(fail(
+                        start + 8,
+                        format!("unsupported color type {color_type} at depth {bit_depth}"),
+                    ));
+                }
+            }
+            "PLTE" => {
+                if length == 0 || length > 768 || length % 3 != 0 {
+                    return Err(fail(start, "invalid palette".to_string()));
+                }
+                palette = Some(bytes[start..end].to_vec());
+            }
+            "tRNS" => transparency = Some(bytes[start..end].to_vec()),
+            "gAMA" => {
+                if length != 4 || u32_be(bytes, start) == 0 {
+                    return Err(fail(start, "invalid gamma".to_string()));
+                }
+                gamma = Some(u32_be(bytes, start) as f64 / 100000.0);
+            }
+            "sRGB" => {
+                if length != 1 || bytes[start] > 3 {
+                    return Err(fail(start, "invalid sRGB intent".to_string()));
+                }
+                srgb_intent = Some(bytes[start]);
+            }
+            "IDAT" => compressed.extend_from_slice(&bytes[start..end]),
+            "IEND" => {
+                if length != 0 {
+                    return Err(fail(start, "invalid IEND".to_string()));
+                }
+                ended = true;
+                break;
+            }
+            other => {
+                if bytes[offset + 4] & 32 == 0 {
+                    return Err(fail(offset, format!("unsupported critical chunk {other}")));
+                }
+            }
+        }
+        offset = end + 4;
+    }
+    if !ended
+        || width == 0
+        || height == 0
+        || !image_size_allowed(width as i64, height as i64)
+        || compressed.is_empty()
+    {
+        return Err(fail(8, "missing chunks or invalid dimensions".to_string()));
+    }
+    if color_type == 3 && palette.is_none() {
+        return Err(fail(8, "indexed image has no palette".to_string()));
+    }
+    let channels = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        _ => 4,
+    };
+    let bits_per_pixel = channels * bit_depth as usize;
+    let byte_stride = ((bits_per_pixel + 7) / 8).max(1);
+    let passes: [(usize, usize, usize, usize); 7] = if interlace == 0 {
+        [
+            (0, 0, 1, 1),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+            (0, 0, 0, 0),
+        ]
+    } else {
+        [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
+    };
+    let mut raw_length = 0usize;
+    for (x, y, dx, dy) in passes {
+        if dx == 0 {
+            continue;
+        }
+        let w = (width.saturating_sub(x)).div_ceil(dx);
+        let h = (height.saturating_sub(y)).div_ceil(dy);
+        if w != 0 && h != 0 {
+            raw_length += (((w * bits_per_pixel).div_ceil(8)) + 1) * h;
+        }
+    }
+    let mut raw = inflate(&compressed)
+        .map_err(|error| BinaryError::new(source, 8, format!("PNG inflate: {error}")))?;
+    if raw.len() != raw_length {
+        return Err(fail(8, "unexpected decompressed size".to_string()));
+    }
+    let mut pixels = vec![0u8; width * height * 4];
+    let mut indices: Option<Vec<u8>> = if color_type == 3 {
+        Some(vec![0u8; width * height])
+    } else {
+        None
+    };
+    if let Some(transparent) = &transparency {
+        let bad = match color_type {
+            0 => transparent.len() != 2,
+            2 => transparent.len() != 6,
+            3 => {
+                transparent.len()
+                    > palette
+                        .as_ref()
+                        .map(|palette| palette.len() / 3)
+                        .unwrap_or(0)
+            }
+            4 | 6 => true,
+            _ => false,
+        };
+        if bad {
+            return Err(fail(8, "invalid transparency chunk".to_string()));
+        }
+    }
+    let u16_at = |data: &[u8], offset: usize| -> u16 {
+        u16::from_be_bytes([data[offset], data[offset + 1]])
+    };
+    if bit_depth == 8 && interlace == 0 {
+        let stride = channels;
+        let row_length = width * stride;
+        let row_stride = row_length + 1;
+        for py in 0..height {
+            let row_start = py * row_stride;
+            let offset = row_start + 1;
+            let filter = raw[row_start];
+            if filter > 4 {
+                return Err(fail(8, format!("unknown scanline filter {filter}")));
+            }
+            match filter {
+                1 => {
+                    for byte in stride..row_length {
+                        raw[offset + byte] =
+                            raw[offset + byte].wrapping_add(raw[offset + byte - stride]);
+                    }
+                }
+                2 if py > 0 => {
+                    let up = offset - row_stride;
+                    for byte in 0..row_length {
+                        raw[offset + byte] = raw[offset + byte].wrapping_add(raw[up + byte]);
+                    }
+                }
+                3 => {
+                    let up = offset - row_stride;
+                    for byte in 0..row_length {
+                        let a = if byte >= stride {
+                            raw[offset + byte - stride]
+                        } else {
+                            0
+                        };
+                        let b = if py > 0 { raw[up + byte] } else { 0 };
+                        raw[offset + byte] =
+                            raw[offset + byte].wrapping_add(((a as u16 + b as u16) >> 1) as u8);
+                    }
+                }
+                4 => {
+                    let up = offset - row_stride;
+                    for byte in 0..row_length {
+                        let a = if byte >= stride {
+                            raw[offset + byte - stride]
+                        } else {
+                            0
+                        };
+                        let b = if py > 0 { raw[up + byte] } else { 0 };
+                        let c = if py > 0 && byte >= stride {
+                            raw[up + byte - stride]
+                        } else {
+                            0
+                        };
+                        raw[offset + byte] = raw[offset + byte].wrapping_add(paeth(a, b, c));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if color_type == 6 {
+            for py in 0..height {
+                let start = py * row_stride + 1;
+                pixels[py * row_length..py * row_length + row_length]
+                    .copy_from_slice(&raw[start..start + row_length]);
+            }
+        } else if color_type == 2 {
+            let transparent_red = transparency.as_ref().map(|data| u16_at(data, 0));
+            let transparent_green = transparency.as_ref().map(|data| u16_at(data, 2));
+            let transparent_blue = transparency.as_ref().map(|data| u16_at(data, 4));
+            let mut out = 0usize;
+            for py in 0..height {
+                let mut source = py * row_stride + 1;
+                for _ in 0..width {
+                    let r = raw[source];
+                    let g = raw[source + 1];
+                    let b = raw[source + 2];
+                    pixels[out] = r;
+                    pixels[out + 1] = g;
+                    pixels[out + 2] = b;
+                    pixels[out + 3] = if Some(r as u16) == transparent_red
+                        && Some(g as u16) == transparent_green
+                        && Some(b as u16) == transparent_blue
+                    {
+                        0
+                    } else {
+                        255
+                    };
+                    source += 3;
+                    out += 4;
+                }
+            }
+        } else if color_type == 0 || color_type == 4 {
+            let transparent_gray = if let Some(data) = &transparency {
+                if color_type == 0 {
+                    Some(u16_at(data, 0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut out = 0usize;
+            for py in 0..height {
+                let mut source = py * row_stride + 1;
+                for _ in 0..width {
+                    let value = raw[source];
+                    pixels[out] = value;
+                    pixels[out + 1] = value;
+                    pixels[out + 2] = value;
+                    pixels[out + 3] = if color_type == 4 {
+                        raw[source + 1]
+                    } else if Some(value as u16) == transparent_gray {
+                        0
+                    } else {
+                        255
+                    };
+                    source += stride;
+                    out += 4;
+                }
+            }
+        } else if let (Some(indices), Some(palette)) = (&mut indices, &palette) {
+            let palette_length = palette.len();
+            let mut out = 0usize;
+            let mut index = 0usize;
+            for py in 0..height {
+                let mut source = py * row_stride + 1;
+                for _ in 0..width {
+                    let value = raw[source];
+                    source += 1;
+                    if value as usize * 3 + 3 > palette_length {
+                        return Err(fail(8, "palette index out of range".to_string()));
+                    }
+                    indices[index] = value;
+                    index += 1;
+                    let value = value as usize * 3;
+                    pixels[out] = palette[value];
+                    pixels[out + 1] = palette[value + 1];
+                    pixels[out + 2] = palette[value + 2];
+                    pixels[out + 3] = if let Some(transparent) = &transparency {
+                        if (value / 3) < transparent.len() {
+                            transparent[value / 3]
+                        } else {
+                            255
+                        }
+                    } else {
+                        255
+                    };
+                    out += 4;
+                }
+            }
+        }
+        let indexed = if let (Some(index_values), Some(palette)) = (&indices, &palette) {
+            let mut alpha = vec![255u8; palette.len() / 3];
+            if let Some(transparent) = &transparency {
+                let limit = transparent.len().min(alpha.len());
+                alpha[..limit].copy_from_slice(&transparent[..limit]);
+            }
+            Some(IndexedPng {
+                indices: index_values.clone(),
+                palette: palette.clone(),
+                alpha,
+            })
+        } else {
+            None
+        };
+        return Ok(PngImage {
+            width,
+            height,
+            pixels,
+            bit_depth,
+            color_type,
+            gamma,
+            srgb_intent,
+            indexed,
+        });
+    }
+    let mut raw_offset = 0usize;
+    let transparent_gray = match &transparency {
+        Some(data) if color_type == 0 || color_type == 2 => Some(u16_at(data, 0)),
+        _ => None,
+    };
+    let transparent_green16 = match &transparency {
+        Some(data) if color_type == 2 => Some(u16_at(data, 2)),
+        _ => None,
+    };
+    let transparent_blue16 = match &transparency {
+        Some(data) if color_type == 2 => Some(u16_at(data, 4)),
+        _ => None,
+    };
+    for (x, y, dx, dy) in passes {
+        if dx == 0 {
+            continue;
+        }
+        let w = width.saturating_sub(x).div_ceil(dx);
+        let h = height.saturating_sub(y).div_ceil(dy);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let row_length = (w * bits_per_pixel).div_ceil(8);
+        let mut rows = vec![0u8; row_length * h];
+        for py in 0..h {
+            let filter = raw[raw_offset];
+            raw_offset += 1;
+            if filter > 4 {
+                return Err(fail(8, format!("unknown scanline filter {filter}")));
+            }
+            let row = py * row_length;
+            for byte in 0..row_length {
+                let a = if byte >= byte_stride {
+                    rows[row + byte - byte_stride]
+                } else {
+                    0
+                };
+                let b = if py > 0 {
+                    rows[row + byte - row_length]
+                } else {
+                    0
+                };
+                let c = if py > 0 && byte >= byte_stride {
+                    rows[row + byte - row_length - byte_stride]
+                } else {
+                    0
+                };
+                let prediction = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((a as u16 + b as u16) >> 1) as u8,
+                    _ => paeth(a, b, c),
+                };
+                rows[row + byte] = raw[raw_offset].wrapping_add(prediction);
+                raw_offset += 1;
+            }
+            let sample = |px: usize, channel: usize| -> u16 {
+                if bit_depth == 8 {
+                    rows[row + px * channels + channel] as u16
+                } else {
+                    let bit = (px * channels + channel) * bit_depth as usize;
+                    match bit_depth {
+                        16 => u16_at(&rows, row + bit / 8),
+                        _ => {
+                            let offset = row + bit / 8;
+                            ((rows[offset] >> (8 - bit_depth as usize - (bit % 8)))
+                                & ((1u8 << bit_depth) - 1)) as u16
+                        }
+                    }
+                }
+            };
+            let scale = |value: u16| -> u8 {
+                match bit_depth {
+                    16 => (value >> 8) as u8,
+                    8 => value as u8,
+                    _ => {
+                        ((value as u32 * 255 + ((1u32 << bit_depth) - 1) / 2)
+                            / ((1u32 << bit_depth) - 1)) as u8
+                    }
+                }
+            };
+            for px in 0..w {
+                let index = (y + py * dy) * width + x + px * dx;
+                let out = index * 4;
+                if let (Some(index_values), Some(palette)) = (&mut indices, &palette) {
+                    let value = sample(px, 0);
+                    if value as usize * 3 + 3 > palette.len() {
+                        return Err(fail(8, "palette index out of range".to_string()));
+                    }
+                    index_values[index] = value as u8;
+                    let offset = value as usize * 3;
+                    pixels[out] = palette[offset];
+                    pixels[out + 1] = palette[offset + 1];
+                    pixels[out + 2] = palette[offset + 2];
+                    pixels[out + 3] = if let Some(transparent) = &transparency {
+                        if (value as usize) < transparent.len() {
+                            transparent[value as usize]
+                        } else {
+                            255
+                        }
+                    } else {
+                        255
+                    };
+                } else if color_type == 0 || color_type == 4 {
+                    let value = sample(px, 0);
+                    pixels[out] = scale(value);
+                    pixels[out + 1] = scale(value);
+                    pixels[out + 2] = scale(value);
+                    pixels[out + 3] = if color_type == 4 {
+                        scale(sample(px, 1))
+                    } else if Some(value) == transparent_gray {
+                        0
+                    } else {
+                        255
+                    };
+                } else {
+                    let r = sample(px, 0);
+                    let g = sample(px, 1);
+                    let b = sample(px, 2);
+                    pixels[out] = scale(r);
+                    pixels[out + 1] = scale(g);
+                    pixels[out + 2] = scale(b);
+                    pixels[out + 3] = if color_type == 6 {
+                        scale(sample(px, 3))
+                    } else if Some(r) == transparent_gray
+                        && Some(g) == transparent_green16
+                        && Some(b) == transparent_blue16
+                    {
+                        0
+                    } else {
+                        255
+                    };
+                }
+            }
+        }
+    }
+    let alpha = if let Some(palette) = &palette {
+        let mut alpha = vec![255u8; palette.len() / 3];
+        if color_type == 3 {
+            if let Some(transparent) = &transparency {
+                let limit = transparent.len().min(alpha.len());
+                alpha[..limit].copy_from_slice(&transparent[..limit]);
+            }
+        }
+        alpha
+    } else {
+        Vec::new()
+    };
+    let indexed = match (&indices, &palette) {
+        (Some(index_values), Some(palette)) => Some(IndexedPng {
+            indices: index_values.clone(),
+            palette: palette.clone(),
+            alpha,
+        }),
+        _ => None,
+    };
+    Ok(PngImage {
+        width,
+        height,
+        pixels,
+        bit_depth,
+        color_type,
+        gamma,
+        srgb_intent,
+        indexed,
+    })
+}
+
+/// `encodePng` in `formats/images/png-encoder.ts`. Error kind: RangeError.
+pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || rgba.len() != width * height * 4
+    {
+        return Err("PNG dimensions do not match the RGBA framebuffer".to_string());
+    }
+    let mut header = Vec::new();
+    header.extend_from_slice(&(width as u32).to_be_bytes());
+    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let stride = width * 4;
+    let mut scanlines = vec![0u8; height * (stride + 1)];
+    for y in 0..height {
+        scanlines[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride]
+            .copy_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    out.extend_from_slice(&chunk_data("IHDR", &header));
+    out.extend_from_slice(&chunk_data("IDAT", &deflate_stored(&scanlines)));
+    out.extend_from_slice(&chunk_data("IEND", &[]));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,13 @@
+[package]
+name = "quake-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Audio: PCM mixing, WAV decoding, music streams"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-persistence = { path = "../quake-persistence" }
+serde_json = "1"

@@ -1,0 +1,13 @@
+[package]
+name = "quake-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native protocol codecs and mixed-game transport (qts://)"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+
+flate2 = "1"

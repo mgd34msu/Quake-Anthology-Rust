@@ -1,0 +1,20 @@
+[package]
+name = "quake-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Process bootstrap and frame loop"
+
+[dependencies]
+quake-foundation = { path = "../quake-foundation" }
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-world = { path = "../quake-world" }
+quake-content = { path = "../quake-content" }
+quake-persistence = { path = "../quake-persistence" }
+quake-network = { path = "../quake-network" }
+quake-formats = { path = "../quake-formats" }
+quake-movement = { path = "../quake-movement" }
+quake-guest = { path = "../quake-guest" }
+
+serde_json = "1"

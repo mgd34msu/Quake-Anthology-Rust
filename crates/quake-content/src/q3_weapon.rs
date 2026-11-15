@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Q3 weapon kernels. Pure core of
+//! `src/content/q3/base/game/weapon.ts`: damage factors, shot mask, ray
+//! sphere intersections, invulnerability pitch, per-weapon fire parameters,
+//! kamikaze radii and velocity terms.
+
+pub const MASK_SHOT: i32 = 0x600_0001;
+pub const AWARD_FLAGS: i32 = 0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000;
+pub const INVULN_RADIUS: f64 = 42.0;
+pub const GRENADE_PITCH_BIAS: f64 = 0.2;
+pub const NAILGUN_SHOTS: i32 = 15;
+pub const GAUNTLET_METHOD: i32 = 2;
+pub const SHOTGUN_METHOD: i32 = 1;
+pub const RAIL_METHOD: i32 = 10;
+pub const LIGHTNING_METHOD: i32 = 11;
+pub const KAMIKAZE_METHOD: i32 = 26;
+pub const KAMIKAZE_DELAY: i32 = 100;
+pub const KAMIKAZE_SELF_DAMAGE: i32 = 100_000;
+pub const KAMIKAZE_SHOCK_TIME: i32 = 3000;
+pub const KAMIKAZE_SHOCK_SPEED: f64 = 400.0;
+pub const KAMIKAZE_SHOCK_UP: f64 = 100.0;
+pub const KAMIKAZE_GROUND_SPREAD: f64 = 120.0;
+pub const KAMIKAZE_GROUND_UP: f64 = 30.0;
+pub const KAMIKAZE_GROUND_UP_RAND: f64 = 25.0;
+/// Bullet spread/amount pairs: (spread, amount team, amount else).
+pub const MACHINEGUN: (i32, i32, i32) = (200, 5, 7);
+pub const CHAINGUN: (i32, i32, i32) = (600, 7, 7);
+
+pub fn f(x: f64) -> f64 {
+    (x as f32) as f64 as f32 as f64
+}
+
+/// Quad factor: quad powerup gates the factor, doubler doubles it in
+/// missionpack.
+pub fn weapon_damage_factor(
+    has_quad: bool,
+    quad_factor: f64,
+    has_doubler: bool,
+    missionpack: bool,
+) -> f64 {
+    let mut factor = if has_quad { f(quad_factor) } else { 1.0 };
+    if missionpack && has_doubler {
+        factor = f(factor * 2.0);
+    }
+    factor
+}
+
+/// Damage scale with the attack quad factor (int cast towards zero).
+pub fn scaled_damage(amount: f64, quad: f64) -> i32 {
+    f(f(amount) * quad) as i32
+}
+
+/// Per-weapon accuracy shot increment: nailgun counts 15 in missionpack.
+pub fn accuracy_shots(weapon_is_nailgun: bool, missionpack: bool) -> i32 {
+    if missionpack && weapon_is_nailgun {
+        NAILGUN_SHOTS
+    } else {
+        1
+    }
+}
+
+/// Ray-sphere intersections: normalize the direction in place, retain
+/// intersection order, and do not reject negative ray times.
+pub fn ray_sphere_intersections(
+    origin: [f64; 3],
+    radius: f64,
+    point: [f64; 3],
+    direction: &mut [f64; 3],
+) -> Vec<[f64; 3]> {
+    let len =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
+    if len != 0.0 {
+        direction[0] /= len;
+        direction[1] /= len;
+        direction[2] /= len;
+    }
+    let offset = [
+        point[0] - origin[0],
+        point[1] - origin[1],
+        point[2] - origin[2],
+    ];
+    let b =
+        f(2.0 * (direction[0] * offset[0] + direction[1] * offset[1] + direction[2] * offset[2]));
+    let c = f(
+        (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+            - f(radius * radius),
+    );
+    let discriminant = f(f(b * b) - f(4.0 * c));
+    let at = |t: f64| -> [f64; 3] {
+        [
+            point[0] + direction[0] * t,
+            point[1] + direction[1] * t,
+            point[2] + direction[2] * t,
+        ]
+    };
+    if discriminant > 0.0 {
+        let root = f(discriminant.sqrt());
+        let first = f(f(-b + root) / 2.0);
+        let second = f(f(-b - root) / 2.0);
+        vec![at(first), at(second)]
+    } else if discriminant == 0.0 {
+        vec![at(f(-b / 2.0))]
+    } else {
+        vec![]
+    }
+}
+
+/// Invulnerability impact angle: pitch is angle.x + 90, wrapped past 360.
+pub fn invulnerability_pitch(angle_x: f64) -> f64 {
+    let mut pitch = f(angle_x + 90.0);
+    if pitch > 360.0 {
+        pitch = f(pitch - 360.0);
+    }
+    pitch
+}
+
+/// Kamikaze shock radius at a given count: count * 1320 / 2000 (trunc).
+pub fn kamikaze_shock_radius(count: i32) -> i32 {
+    count.wrapping_mul(1320) / 2000
+}
+
+/// Kamikaze main radius at a given count: (count-250) * 720 / 1750.
+pub fn kamikaze_radius(count: i32) -> i32 {
+    (count - 250).wrapping_mul(720) / 1750
+}
+
+/// Short angle conversion for delta angles.
+pub fn short_angle(angle: f64) -> i32 {
+    (f(f(angle * 65536.0) / 360.0) as i32) & 65535
+}
+
+#[cfg(test)]
+mod q3_weapon_tests {
+    use super::*;
+
+    #[test]
+    fn factors_and_masks() {
+        assert_eq!(MASK_SHOT, 0x6000001);
+        assert_eq!(AWARD_FLAGS, 0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000);
+        assert_eq!(weapon_damage_factor(false, 3.0, false, false), 1.0);
+        assert_eq!(weapon_damage_factor(true, 3.0, false, false), 3.0);
+        assert_eq!(weapon_damage_factor(true, 3.0, true, true), 6.0);
+        assert_eq!(weapon_damage_factor(true, 3.0, true, false), 3.0);
+        assert_eq!(weapon_damage_factor(false, 3.0, true, true), 2.0);
+        assert_eq!(scaled_damage(10.0, 3.0), 30);
+        assert_eq!(scaled_damage(7.5, 2.0), 15);
+        assert_eq!(accuracy_shots(true, true), 15);
+        assert_eq!(accuracy_shots(true, false), 1);
+        assert_eq!(accuracy_shots(false, true), 1);
+    }
+
+    #[test]
+    fn spheres_and_kamikaze() {
+        // Ray from origin towards +x passing through a sphere at x=10 r=2:
+        // intersections at t=8 and t=12 along the ray from the sphere center.
+        let mut dir = [1.0f64, 0.0, 0.0];
+        let hits = ray_sphere_intersections([0.0, 0.0, 0.0], 2.0, [10.0, 0.0, 0.0], &mut dir);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(dir, [1.0, 0.0, 0.0]);
+        assert!((hits[0][0] - 2.0).abs() < 1e-9);
+        assert!((hits[1][0] + 2.0).abs() < 1e-9);
+        // Miss: sphere off the ray line.
+        let mut dir2 = [1.0f64, 0.0, 0.0];
+        let miss = ray_sphere_intersections([0.0, 0.0, 0.0], 1.0, [10.0, 5.0, 0.0], &mut dir2);
+        assert!(miss.is_empty());
+        // Tangent: exactly one intersection.
+        let mut dir3 = [1.0f64, 0.0, 0.0];
+        let tangent = ray_sphere_intersections([0.0, 0.0, 0.0], 2.0, [10.0, 2.0, 0.0], &mut dir3);
+        assert_eq!(tangent.len(), 1);
+        assert_eq!(invulnerability_pitch(300.0), 390.0 - 360.0);
+        assert_eq!(invulnerability_pitch(10.0), 100.0);
+        assert_eq!(kamikaze_shock_radius(2000), 1320);
+        assert_eq!(kamikaze_radius(2000), 720);
+        assert_eq!(KAMIKAZE_DELAY, 100);
+        assert_eq!(KAMIKAZE_SELF_DAMAGE, 100_000);
+        assert_eq!(KAMIKAZE_SHOCK_TIME, 3000);
+        assert_eq!(KAMIKAZE_SHOCK_SPEED, 400.0);
+        assert_eq!(KAMIKAZE_SHOCK_UP, 100.0);
+        assert_eq!(MACHINEGUN, (200, 5, 7));
+        assert_eq!(CHAINGUN, (600, 7, 7));
+        assert_eq!(GRENADE_PITCH_BIAS, 0.2);
+        assert_eq!(INVULN_RADIUS, 42.0);
+        assert_eq!(short_angle(360.0), 0);
+        assert_eq!(short_angle(180.0), 32768);
+        // normalize helper keeps direction unit in place
+        let mut dir4 = [3.0f64, 4.0, 0.0];
+        let _ = ray_sphere_intersections([100.0, 100.0, 100.0], 1.0, [0.0, 0.0, 0.0], &mut dir4);
+        assert!((dir4[0] - 0.6).abs() < 1e-9);
+        assert!((dir4[1] - 0.8).abs() < 1e-9);
+    }
+}
