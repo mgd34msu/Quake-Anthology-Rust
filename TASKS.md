@@ -314,3 +314,13 @@ updated task-by-task with evidence links.
 - `CARGO_BUILD_JOBS=4`; full workspace runs only at milestones.
 - No phase-per-file doc churn; docs change only at milestones and
   must match measurements taken that day.
+
+## Progress log
+
+Interim goal % = Σ(task weight × Δ itself-done since Phase 0 audit),
+recomputed at each green wave commit; replaced by the 9-cluster
+re-audit after Wave 5.
+
+- 2026-11-15 after Waves 1–4 green (5,055 tests): A 62→75, B 78→90,
+  C 82→90, D1 18→70, D2 19→65, D3 26→60, E 25→45, F 0→40, G 74→85,
+  H 54→75, I 2→35, J 2→30 (itself-done %). Weighted Σ ≈ 29.8 → **30%**.
