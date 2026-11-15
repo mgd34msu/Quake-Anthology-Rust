@@ -290,3 +290,4 @@ pub mod q2_rerelease_public_state;
 pub mod q3_native_imports;
 pub mod q3_native_memory;
 pub mod qc_save_capture;
+pub mod qc_profile_live;

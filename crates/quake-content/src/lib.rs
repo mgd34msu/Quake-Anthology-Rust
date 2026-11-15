@@ -3036,3 +3036,4 @@ pub mod q2_grapple_hooks;
 pub mod q2_missionpack_state;
 pub mod q3_combat_bridge;
 pub mod q3_weapon_profile;
+pub mod q1_addon_registers;

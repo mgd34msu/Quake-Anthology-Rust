@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Main frame helpers. Port of `bots/behavior/q3/ai-main.ts` (pure
-//! frame helpers; team-leader/authoritative pick remains staged).
+//! Main frame helpers. Port of `bots/behavior/q3/ai-main.ts`
+//! (think loop, team-leader helpers, setup/lifecycle,
+//! startFrame, interbreeding).
 
 pub const AI_FRAMES_PER_SECOND: f64 = 20.0;
 
@@ -352,6 +353,580 @@ impl GameAi {
             &mut state.viewangles,
             state.viewangle_speed,
         );
+    }
+
+    /// `GameAi.setup` port: register the setup cvars, clear the
+    /// state store unless restarting, and initialize the
+    /// library. The `MISSIONPACK` global stays with the library
+    /// owner (`library.rs` exposes no mutable globals surface).
+    pub fn setup(&mut self, restart: bool) -> bool {
+        for (name, value) in SETUP_CVARS {
+            self.context.cvar(name).register(name, None);
+            let cell = self.context.cvar(name);
+            cell.value = value.to_string();
+            cell.integer_value = value.parse::<i32>().unwrap_or(0);
+        }
+        for (name, value) in INTERBREED_CVARS {
+            self.context.cvar(name).register(name, None);
+            let cell = self.context.cvar(name);
+            cell.value = value.to_string();
+            cell.integer_value = value.parse::<i32>().unwrap_or(0);
+        }
+        if restart {
+            return true;
+        }
+        self.context.states.clear();
+        self.initialize_library() == 0
+    }
+
+    /// `GameAi.initializeLibrary` port: forward the source
+    /// cvars into the library variables, then `library.setup()`.
+    pub fn initialize_library(&mut self) -> i32 {
+        let read = |context: &crate::behavior::q3::ai_context::GameAiContext, name: &str| -> String {
+            context
+                .cvars
+                .get(name)
+                .map(|cell| cell.value.chars().take(143).collect())
+                .unwrap_or_default()
+        };
+        let maxclients = read(&self.context, "sv_maxclients");
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("maxclients", if maxclients.is_empty() { "8" } else { &maxclients });
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("maxentities", &crate::behavior::q3::ai_state::MAX_GENTITIES.to_string());
+        for name in ["sv_mapChecksum", "max_aaslinks", "max_levelitems"] {
+            let value = read(&self.context, name);
+            if !value.is_empty() {
+                self.context
+                    .library
+                    .variables
+                    .borrow_mut()
+                    .set(name, &value);
+            }
+        }
+        let gametype = read(&self.context, "g_gametype");
+        let gametype = if gametype.is_empty() {
+            "0".to_string()
+        } else {
+            gametype
+        };
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("g_gametype", &gametype);
+        let developer = self.context.cvar("bot_developer").value.clone();
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("bot_developer", &developer);
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("log", &gametype);
+        if !read(&self.context, "bot_nochat").is_empty() {
+            self.context
+                .library
+                .variables
+                .borrow_mut()
+                .set("nochat", "0");
+        }
+        for (source, destination) in [
+            ("bot_visualizejumppads", "bot_visualizejumppads"),
+            ("bot_forceclustering", "forceclustering"),
+            ("bot_forcereachability", "forcereachability"),
+            ("bot_forcewrite", "forcewrite"),
+            ("bot_aasoptimize", "aasoptimize"),
+            ("bot_saveroutingcache", "saveroutingcache"),
+        ] {
+            let value = read(&self.context, source);
+            if !value.is_empty() {
+                self.context
+                    .library
+                    .variables
+                    .borrow_mut()
+                    .set(destination, &value);
+            }
+        }
+        let reload = read(&self.context, "bot_reloadcharacters");
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("bot_reloadcharacters", if reload.is_empty() { "0" } else { &reload });
+        for (source, destination) in [
+            ("fs_basepath", "basedir"),
+            ("fs_game", "gamedir"),
+            ("fs_cdpath", "cddir"),
+        ] {
+            let value = read(&self.context, source);
+            if !value.is_empty() {
+                self.context
+                    .library
+                    .variables
+                    .borrow_mut()
+                    .set(destination, &value);
+            }
+        }
+        self.context.library.setup()
+    }
+
+    /// `GameAi.captureSaveState` port.
+    pub fn capture_save_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "localTime": self.clock.local_time_ms,
+            "botlibResidual": self.clock.botlib_residual_ms,
+            "lastBotThinkTime": self.clock.last_bot_think_time,
+            "context": self.context.capture_save_state(),
+        })
+    }
+
+    /// `GameAi.restoreSaveState` port. The TS observation
+    /// remap callback is internal to
+    /// [`crate::behavior::q3::ai_context::GameAiContext::restore_save_state`].
+    pub fn restore_save_state(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        let reader = quake_persistence::save_value::SaveReader::with_path(value, "bot.ai");
+        let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
+        let number = |name: &str| {
+            reader
+                .field(name)
+                .map_err(err.clone())?
+                .number()
+                .map_err(err.clone())
+        };
+        self.clock.local_time_ms = number("localTime")? as i32;
+        self.clock.botlib_residual_ms = number("botlibResidual")? as i32;
+        self.clock.last_bot_think_time = number("lastBotThinkTime")? as i32;
+        let context = reader.field("context").map_err(err.clone())?.clone();
+        self.context.restore_save_state(&context)
+    }
+
+    /// `GameAi.interbreeding` port. Shutdowns run through the
+    /// [`LifecycleHost`]; console commands and level exits
+    /// through the frame host.
+    pub fn interbreeding<H: LifecycleHost + BotFrameHost>(&mut self, host: &mut H) {
+        let name = self.context.cvar("bot_interbreedchar").value.clone();
+        if name.is_empty() {
+            return;
+        }
+        if self.context.game_type() != crate::behavior::q3::ai_orders::GT_TOURNAMENT {
+            self.context.cvar("g_gametype").value = format!(
+                "{}",
+                crate::behavior::q3::ai_orders::GT_TOURNAMENT
+            );
+            host.exit_level();
+            return;
+        }
+        let clients: Vec<i32> = (0..crate::behavior::q3::ai_chat::MAX_CLIENTS)
+            .filter(|index| {
+                self.context
+                    .states
+                    .get(*index as usize)
+                    .is_some_and(|state| state.inuse)
+            })
+            .map(|index| index as i32)
+            .collect();
+        for client in clients {
+            shutdown_client(&mut self.context, host, client, false);
+        }
+        self.context
+            .library
+            .variables
+            .borrow_mut()
+            .set("bot_reloadcharacters", "1");
+        let count = self.context.cvar("bot_interbreedbots").integer_value;
+        for index in 0..count {
+            let offset = index.wrapping_mul(50);
+            host.insert_console_command(&format!("addbot {} 4 free {} {}{}\n", name, offset, name, index));
+        }
+        self.context.cvar("bot_interbreedchar").value = String::new();
+        self.context.interbreed = true;
+    }
+
+    /// `GameAi.interbreedEndMatch` port.
+    pub fn interbreed_end_match(&mut self) {
+        if !self.context.interbreed {
+            return;
+        }
+        self.context.interbreed_match_count = self
+            .context
+            .interbreed_match_count
+            .wrapping_add(1);
+        let cycle = self.context.cvar("bot_interbreedcycle").integer_value;
+        if self.context.interbreed_match_count < cycle {
+            return;
+        }
+        self.context.interbreed_match_count = 0;
+        let output = self.context.cvar("bot_interbreedwrite").value.clone();
+        if !output.is_empty() {
+            let mut best: Option<i32> = None;
+            let mut best_rank = 0f64;
+            for index in 0..crate::behavior::q3::ai_chat::MAX_CLIENTS {
+                let rank = interbreed_rank(self.context.states.get(index as usize));
+                if rank > best_rank {
+                    best_rank = rank;
+                    best = Some(index as i32);
+                }
+            }
+            if let Some(client) = best {
+                let gs = self
+                    .context
+                    .states
+                    .get(client as usize)
+                    .map(|state| state.gs)
+                    .unwrap_or(0);
+                self.context.library.goals.save_goal_fuzzy_logic(gs);
+            }
+            self.context.cvar("bot_interbreedwrite").value = String::new();
+        }
+        let ranks: Vec<f64> = interbreed_ranks(
+            &self.context.states,
+            crate::behavior::q3::ai_chat::MAX_CLIENTS as usize,
+        );
+        let selection = self
+            .context
+            .library
+            .genetic_selection(&crate::behavior::library::genetic::GeneticInput::Slice(&ranks));
+        if let crate::behavior::library::genetic::GeneticSelectionResult::Selected {
+            parent1,
+            parent2,
+            child,
+        } = selection
+        {
+            let (first_gs, second_gs, child_gs) = (
+                self.context
+                    .states
+                    .get(parent1)
+                    .map(|state| state.gs)
+                    .unwrap_or(0),
+                self.context
+                    .states
+                    .get(parent2)
+                    .map(|state| state.gs)
+                    .unwrap_or(0),
+                self.context
+                    .states
+                    .get(child)
+                    .map(|state| state.gs)
+                    .unwrap_or(0),
+            );
+            // TS throws when the selected state is unallocated;
+            // the goal library no-ops on an unknown handle, so
+            // guard the interbreed call on allocated states.
+            if self.context.states.get(parent1).is_some()
+                && self.context.states.get(parent2).is_some()
+                && self.context.states.get(child).is_some()
+            {
+                self.context
+                    .library
+                    .goals
+                    .interbreed_goal_fuzzy_logic(first_gs, second_gs, child_gs);
+                self.context
+                    .library
+                    .goals
+                    .mutate_goal_fuzzy_logic(child_gs);
+            }
+        }
+        for index in 0..self.context.states.slot_count() {
+            if let Some(state) = self.context.states.get_mut(index) {
+                state.num_kills = 0;
+                state.num_deaths = 0;
+            }
+        }
+    }
+}
+
+/// Host surface for `GameAi.startFrame` and interbreeding.
+/// The world host implements spawn checks, connections,
+/// navigation readiness, entity observations, and usercmd
+/// emission; the brain drives the existing kernels.
+pub trait BotFrameHost {
+    fn check_bot_spawn(&mut self);
+    fn connected(&self, client: i32) -> bool;
+    fn navigation_ready(&self) -> bool;
+    fn entity_observation(&self, index: i32) -> Option<crate::behavior::q3::observations::BotEntityUpdate>;
+    fn send_user_command(&mut self, client: i32, command: &crate::behavior::q3::ai_input::InputUserCommand);
+    /// `game.exitLevel()` for interbreeding.
+    fn exit_level(&mut self);
+    /// `host.insertConsoleCommand()` for interbreeding.
+    fn insert_console_command(&mut self, command: &str);
+}
+
+impl GameAi {
+    /// `GameAi.startFrame` port: spawn check, cvar updates,
+    /// report/pause, library cadence with observations and
+    /// goal items, per-bot think (`ai`), then `botUpdateInput`
+    /// usercmd emission for connected bots.
+    pub fn start_frame<
+        H: AiHost
+            + BotFrameHost
+            + crate::behavior::q3::ai_navigation::MovementHost
+            + crate::behavior::q3::ai_decision::LtgHost,
+    >(
+        &mut self,
+        host: &mut H,
+        time_ms: i32,
+    ) -> bool {
+        fn f(v: f64) -> f64 {
+            v as f32 as f64
+        }
+        host.check_bot_spawn();
+        for name in [
+            "bot_rocketjump",
+            "bot_grapple",
+            "bot_fastchat",
+            "bot_nochat",
+            "bot_testrchat",
+            "bot_thinktime",
+            "bot_memorydump",
+            "bot_saveroutingcache",
+            "bot_pause",
+            "bot_report",
+        ] {
+            self.context.cvar(name).update_from(None);
+        }
+        if self.context.cvar("bot_report").integer_value != 0 {
+            bot_update_info_config_strings(&mut self.context);
+        }
+        if self.context.cvar("bot_pause").integer_value != 0 {
+            let max = crate::behavior::q3::ai_chat::MAX_CLIENTS;
+            for index in 0..max {
+                let inuse = self
+                    .context
+                    .states
+                    .get(index as usize)
+                    .is_some_and(|state| state.inuse);
+                if !inuse || !host.connected(index) {
+                    continue;
+                }
+                let command = crate::behavior::q3::ai_input::InputUserCommand {
+                    server_time: time_ms,
+                    buttons: 0,
+                    weapon: 0,
+                    angles: quake_contracts::math::Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    forward_move: 0,
+                    right_move: 0,
+                    up_move: 0,
+                };
+                host.send_user_command(index, &command);
+            }
+            return true;
+        }
+        for name in ["bot_memorydump", "bot_saveroutingcache"] {
+            if self.context.cvar(name).integer_value == 0 {
+                continue;
+            }
+            if name == "bot_saveroutingcache" {
+                self.context
+                    .library
+                    .engine_print("bot_saveroutingcache: routing cache files are not supported by this build\n");
+            }
+            let key = name.strip_prefix("bot_").unwrap_or(name);
+            self.context
+                .library
+                .variables
+                .borrow_mut()
+                .set(key, "1");
+            let cell = self.context.cvar(name);
+            cell.value = "0".to_string();
+            cell.integer_value = 0;
+        }
+        let thinktime_raw = self.context.cvar("bot_thinktime").integer_value;
+        let thinktime = thinktime_raw.min(200);
+        if thinktime_raw > 200 {
+            let cell = self.context.cvar("bot_thinktime");
+            cell.value = "200".to_string();
+            cell.integer_value = 200;
+        }
+        self.clock.thinktime_ms = thinktime;
+        if thinktime != self.clock.last_bot_think_time {
+            self.clock.last_bot_think_time = thinktime;
+            self.schedule_think();
+        }
+        let window = self.clock.start_frame(time_ms);
+        if window.library_due {
+            self.context
+                .library
+                .start_frame(f(f(time_ms as f64) / 1000.0));
+            if !host.navigation_ready() {
+                return false;
+            }
+            self.context.observations.invalidate();
+            let library_time = self.context.library.time();
+            for index in 0..crate::behavior::q3::ai_state::MAX_GENTITIES as i32 {
+                let update = host.entity_observation(index);
+                self.context
+                    .observations
+                    .update(index, update.as_ref(), library_time);
+            }
+            if self.context.regular_update_time < self.context.time {
+                self.context.library.goals.update_entity_items();
+                self.context.regular_update_time = f(self.context.time + f(0.3));
+            }
+        }
+        self.context.time = self.context.library.time();
+        let think_seconds = f(f(window.think_time_ms as f64) / 1000.0);
+        let max = crate::behavior::q3::ai_chat::MAX_CLIENTS;
+        for index in 0..max {
+            let inuse = self
+                .context
+                .states
+                .get(index as usize)
+                .is_some_and(|state| state.inuse);
+            if !inuse {
+                continue;
+            }
+            // Per-bot residual lives on the state; the clock
+            // helper advances it by the frame elapsed.
+            let due = {
+                let Some(state) = self.context.states.get_mut(index as usize) else {
+                    continue;
+                };
+                let residual = state.bot_think_residual;
+                // Inline GameAiClock::bot_think_due over the
+                // owned residual cell.
+                let advanced = residual.wrapping_add(window.elapsed_ms);
+                if advanced < window.think_time_ms {
+                    state.bot_think_residual = advanced;
+                    false
+                } else {
+                    state.bot_think_residual = advanced.wrapping_sub(window.think_time_ms);
+                    true
+                }
+            };
+            if !due {
+                continue;
+            }
+            if !host.navigation_ready() {
+                return false;
+            }
+            if host.connected(index) {
+                self.ai(host, index, think_seconds);
+            }
+        }
+        self.emit_connected_inputs(host, time_ms, window.elapsed_ms);
+        true
+    }
+
+    /// `botUpdateInput` emission for connected bots: the
+    /// shared tail of `startFrame` (pause-zero and think-time
+    /// halves excluded). Extracted so the emission is testable
+    /// without the full world host.
+    pub fn emit_connected_inputs(
+        &mut self,
+        host: &mut impl BotFrameHost,
+        time_ms: i32,
+        elapsed_ms: i32,
+    ) {
+        fn f(v: f64) -> f64 {
+            v as f32 as f64
+        }
+        let max = crate::behavior::q3::ai_chat::MAX_CLIENTS;
+        for index in 0..max {
+            let inuse = self
+                .context
+                .states
+                .get(index as usize)
+                .is_some_and(|state| state.inuse);
+            if !inuse || !host.connected(index) {
+                continue;
+            }
+            // botUpdateInput kernel, then lift its command
+            // into the host emission (the kernel drops the
+            // usercmd; the host owns the mirror). The kernel
+            // takes `&mut context` + `&mut state`; the state
+            // lives in the store, so run it on a detached
+            // clone and write back the view angles (its only
+            // state write).
+            {
+                let cloned = self
+                    .context
+                    .states
+                    .get(index as usize)
+                    .cloned()
+                    .expect("inuse state");
+                let mut detached = cloned;
+                crate::behavior::q3::ai_input::bot_update_input(
+                    &mut self.context,
+                    &mut detached,
+                    f(f(time_ms as f64) / 1000.0),
+                    f(f(elapsed_ms as f64) / 1000.0),
+                );
+                if let Some(state) = self.context.states.get_mut(index as usize) {
+                    state.viewangles = detached.viewangles;
+                }
+            }
+            let command = {
+                let Some(state) = self.context.states.get(index as usize) else {
+                    continue;
+                };
+                let client = state.client;
+                let action = self.context.library.actions.get_input(
+                    client as usize,
+                    f(f(time_ms as f64) / 1000.0) as f32,
+                );
+                let input = crate::behavior::q3::ai_input::BotInput {
+                    action_flags: action.action_flags,
+                    weapon: state.weapon_num,
+                    view_angles: state.viewangles,
+                    direction: action.direction,
+                    speed: action.speed as f64,
+                };
+                crate::behavior::q3::ai_input::bot_input_to_user_command(
+                    &input,
+                    quake_contracts::math::Vec3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    time_ms,
+                )
+            };
+            host.send_user_command(index, &command);
+        }
+    }
+
+    /// `GameAi.scheduleThink` port.
+    pub fn schedule_think(&mut self) {
+        let thinktime = self
+            .context
+            .cvars
+            .get("bot_thinktime")
+            .map(|cell| cell.integer_value)
+            .unwrap_or(0);
+        let num_bots = self.context.num_bots;
+        let mut bot_number: i32 = 0;
+        for index in 0..self.context.states.slot_count() {
+            let inuse = self
+                .context
+                .states
+                .get(index)
+                .is_some_and(|state| state.inuse);
+            if !inuse {
+                continue;
+            }
+            if num_bots == 0 {
+                panic!("BotScheduleBotThink divides by zero with an active bot");
+            }
+            if let Some(state) = self.context.states.get_mut(index) {
+                state.bot_think_residual = ((thinktime.wrapping_mul(bot_number)) as f64
+                    / (num_bots as f64))
+                    .trunc() as i32;
+            }
+            bot_number = bot_number.wrapping_add(1);
+        }
     }
 }
 
@@ -2413,7 +2988,7 @@ pub fn bot_deathmatch_ai<H>(
     }
     bot_check_console_messages(context, state);
     if !bot_intermission(host, state) && !bot_is_observer(context, state) {
-        crate::behavior::q3::ai_team::bot_team_ai(context, state);
+        crate::behavior::q3::ai_team::bot_team_ai_hosted(host, context, state);
     }
     if state.ai_node.is_none() {
         ai_enter_seek_ltg(
@@ -2549,5 +3124,101 @@ pub fn bot_update_info_config_strings(
             CS_BOTINFO + client as usize,
             format!("l\\{leader}\\c\\{carried}\\a\\{action}"),
         );
+    }
+}
+
+#[cfg(test)]
+mod frame_emission_tests {
+    use super::*;
+
+    struct FrameFixture {
+        sent: Vec<(i32, crate::behavior::q3::ai_input::InputUserCommand)>,
+        connected_all: bool,
+        console: Vec<String>,
+        exited: bool,
+    }
+
+    impl BotFrameHost for FrameFixture {
+        fn check_bot_spawn(&mut self) {}
+        fn connected(&self, _client: i32) -> bool {
+            self.connected_all
+        }
+        fn navigation_ready(&self) -> bool {
+            true
+        }
+        fn entity_observation(
+            &self,
+            _index: i32,
+        ) -> Option<crate::behavior::q3::observations::BotEntityUpdate> {
+            None
+        }
+        fn send_user_command(
+            &mut self,
+            client: i32,
+            command: &crate::behavior::q3::ai_input::InputUserCommand,
+        ) {
+            self.sent.push((client, InputUserCommand {
+                server_time: command.server_time,
+                buttons: command.buttons,
+                weapon: command.weapon,
+                angles: command.angles,
+                forward_move: command.forward_move,
+                right_move: command.right_move,
+                up_move: command.up_move,
+            }));
+        }
+        fn exit_level(&mut self) {
+            self.exited = true;
+        }
+        fn insert_console_command(&mut self, command: &str) {
+            self.console.push(command.to_string());
+        }
+    }
+
+    fn two_bots() -> GameAi {
+        let mut ai = GameAi::new();
+        for client in [0, 2] {
+            let state = ai.context.states.acquire(client as usize);
+            state.inuse = true;
+            state.client = client;
+            state.entity_num = client;
+        }
+        ai.context.num_bots = 2;
+        ai
+    }
+
+    #[test]
+    fn emit_connected_inputs_emits_per_bot() {
+        let mut ai = two_bots();
+        let mut host = FrameFixture {
+            sent: Vec::new(),
+            connected_all: true,
+            console: Vec::new(),
+            exited: false,
+        };
+        ai.emit_connected_inputs(&mut host, 1000, 50);
+        assert_eq!(host.sent.len(), 2);
+        let clients: Vec<i32> = host.sent.iter().map(|(client, _)| *client).collect();
+        assert_eq!(clients, vec![0, 2]);
+        assert!(host.sent.iter().all(|(_, cmd)| cmd.server_time == 1000));
+        // Disconnected bots emit nothing.
+        host.connected_all = false;
+        host.sent.clear();
+        ai.emit_connected_inputs(&mut host, 2000, 50);
+        assert!(host.sent.is_empty());
+    }
+
+    #[test]
+    fn capture_restore_roundtrip() {
+        let mut ai = GameAi::new();
+        ai.clock.local_time_ms = 123;
+        ai.clock.botlib_residual_ms = 45;
+        ai.clock.last_bot_think_time = 100;
+        let saved = ai.capture_save_state();
+        let mut fresh = GameAi::new();
+        fresh.restore_save_state(&saved).unwrap();
+        assert_eq!(fresh.clock.local_time_ms, 123);
+        assert_eq!(fresh.clock.botlib_residual_ms, 45);
+        assert_eq!(fresh.clock.last_bot_think_time, 100);
     }
 }

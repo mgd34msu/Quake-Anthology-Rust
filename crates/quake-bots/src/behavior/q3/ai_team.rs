@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Team orders. Port of `bots/behavior/q3/ai-team.ts` (team state,
 //! team-mate queries, task preferences, say/voice orders, CTF /
-//! 1FCTF / obelisk / harvester issuers, team orders; the
-//! travel-time sort and team-AI orchestration remain staged).
+//! 1FCTF / obelisk / harvester issuers, team orders, travel-
+//! sorted mates, human-leader scan, and team-AI orchestration).
 
 pub const CS_PLAYERS: i32 = 544;
 pub const MAX_CLIENTS: i32 = 128;
@@ -290,21 +290,74 @@ pub fn bot_voice_chat_only(
     }
 }
 
-/// `sortedTeamMates`: base-travel sort needs the navigation host and
-/// per-client origins (entity observations), both staged; the
-/// task-preference sort is implemented here.
+/// `sortedTeamMates` without a navigation host: task-preference
+/// order only. The full TS order (base-travel sort, then
+/// task-preference sort) is [`sorted_team_mates_hosted`]; this
+/// host-free form is kept for callers without a nav host and
+/// documents that it omits the travel-time half.
 pub fn sorted_team_mates(context: &mut GameAiContext, state: &BotState) -> Vec<i32> {
     let mut teammates = team_mates(context, state, MAX_CLIENTS);
-    let count = teammates.len();
     if context.team.sort_team_mates_max_clients == 0 {
         context.team.sort_team_mates_max_clients = context.sv_maxclients();
     }
-    let mut preferences: Vec<i32> = (0..MAX_CLIENTS)
-        .map(|i| bot_get_team_mate_task_preference(context, i))
-        .collect();
-    let _ = &mut preferences;
-    let _ = count;
+    let count = teammates.len();
+    bot_sort_team_mates_by_task_preference(context, &mut teammates, count);
     teammates
+}
+
+/// `sortedTeamMates` full: base-travel sort via the nav host,
+/// then task-preference sort (TS `sortedTeamMates`).
+pub fn sorted_team_mates_hosted<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+) -> Vec<i32> {
+    let mut teammates: Vec<i32> = Vec::new();
+    bot_sort_team_mates_by_base_travel_time(host, context, state, &mut teammates, MAX_CLIENTS * 4);
+    let count = teammates.len();
+    bot_sort_team_mates_by_task_preference(context, &mut teammates, count);
+    teammates
+}
+
+/// `botCTFOrders` full-context form: computes `sortedTeamMates`
+/// internally (TS takes only context+state).
+pub fn bot_ctf_orders_full<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+) {
+    let teammates = sorted_team_mates_hosted(host, context, state);
+    bot_ctf_orders(context, state, &teammates);
+}
+
+/// `bot1FCTFOrders` full-context form.
+pub fn bot_1fctf_orders_full<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+) {
+    let teammates = sorted_team_mates_hosted(host, context, state);
+    bot_1fctf_orders(context, state, &teammates);
+}
+
+/// `botObeliskOrders` full-context form.
+pub fn bot_obelisk_orders_full<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+) {
+    let teammates = sorted_team_mates_hosted(host, context, state);
+    bot_obelisk_orders(context, state, &teammates);
+}
+
+/// `botHarvesterOrders` full-context form.
+pub fn bot_harvester_orders_full<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+) {
+    let teammates = sorted_team_mates_hosted(host, context, state);
+    bot_harvester_orders(context, state, &teammates);
 }
 
 /// `issue`: initial chat + optional voice + team order.
@@ -1237,17 +1290,88 @@ pub fn bot_harvester_orders(context: &mut GameAiContext, state: &BotState, teamm
     obelisk_or_harvester_orders(context, state, "cmd_harvest", teammates);
 }
 
-/// `findHumanTeamLeader`: first human teammate (game-entity
-/// present/bot probe staged with the world host; without it
-/// this always returns false).
+/// `findHumanTeamLeader`: first human teammate. The TS
+/// `entity.present && !entity.bot` probe is approximated with
+/// brain-side data: a present CS_PLAYERS name with no inuse bot
+/// state is a human; the world entity host (game-host.ts
+/// `SourceBotGame`) provides the exact probe when wired.
+/// The remembered-task restore uses the pure form; the hosted
+/// form below uses the nav-aware restore.
 pub fn find_human_team_leader(
-    _context: &mut GameAiContext,
-    _state: &mut crate::behavior::q3::ai_state::BotState,
+    context: &mut GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
 ) -> bool {
+    for i in 0..MAX_CLIENTS {
+        let info = context.client_info(i);
+        if info.is_empty() {
+            continue;
+        }
+        if crate::behavior::q3::ai_orders::info_value_for_key(&info, "n").is_empty() {
+            continue;
+        }
+        if context.command.is_not_leader(i as usize) {
+            continue;
+        }
+        if !crate::behavior::q3::ai_orders::bot_same_team_context(context, state, i) {
+            continue;
+        }
+        let is_bot = context
+            .states
+            .get(i as usize)
+            .is_some_and(|cell| cell.inuse);
+        if is_bot {
+            continue;
+        }
+        crate::behavior::q3::ai_orders::copy_client_name_to_team_leader(context, state, i);
+        if !crate::behavior::q3::ai_orders::bot_set_last_ordered_task(context, state) {
+            crate::behavior::q3::ai_voice::bot_voice_chat_defend(&*context, state, i);
+        }
+        return true;
+    }
+    false
+}
+
+/// `findHumanTeamLeader` with the nav-aware task restore.
+pub fn find_human_team_leader_hosted<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    for i in 0..MAX_CLIENTS {
+        let info = context.client_info(i);
+        if info.is_empty() {
+            continue;
+        }
+        if crate::behavior::q3::ai_orders::info_value_for_key(&info, "n").is_empty() {
+            continue;
+        }
+        if context.command.is_not_leader(i as usize) {
+            continue;
+        }
+        if !crate::behavior::q3::ai_orders::bot_same_team_context(context, state, i) {
+            continue;
+        }
+        let is_bot = context
+            .states
+            .get(i as usize)
+            .is_some_and(|cell| cell.inuse);
+        if is_bot {
+            continue;
+        }
+        crate::behavior::q3::ai_orders::copy_client_name_to_team_leader(context, state, i);
+        if !crate::behavior::q3::ai_orders::bot_set_last_ordered_task_with_nav(host, context, state)
+        {
+            crate::behavior::q3::ai_voice::bot_voice_chat_defend(&*context, state, i);
+        }
+        return true;
+    }
     false
 }
 
 /// `botTeamAI`: lone-brain team leadership orchestration.
+/// Host-free form: CTF/1FCTF dispatch uses the task-sorted
+/// mates; the full travel-sorted dispatch is
+/// [`bot_team_ai_hosted`].
 pub fn bot_team_ai(
     context: &mut GameAiContext,
     state: &mut crate::behavior::q3::ai_state::BotState,
@@ -1341,13 +1465,166 @@ pub fn bot_team_ai(
             if state.team_give_orders_time != 0.0
                 && state.team_give_orders_time < f(context.time - delay)
             {
-                let teammates = team_mates(context, state, MAX_CLIENTS);
+                let teammates = sorted_team_mates(context, state);
                 if context.game_type() == GT_CTF {
                     bot_ctf_orders(context, state, &teammates);
                 } else {
                     bot_1fctf_orders(context, state, &teammates);
                 }
                 state.team_give_orders_time = 0.0;
+            }
+        }
+        x if x == crate::behavior::q3::ai_orders::GT_OBELISK
+            || x == crate::behavior::q3::ai_orders::GT_HARVESTER =>
+        {
+            if state.product == "missionpack" {
+                if state.num_teammates != count || state.force_orders {
+                    state.team_give_orders_time = context.time;
+                    state.num_teammates = count;
+                    state.force_orders = false;
+                }
+                if state.team_give_orders_time != 0.0
+                    && state.team_give_orders_time < f(context.time - 5.0)
+                {
+                    let teammates = sorted_team_mates(context, state);
+                    if context.game_type() == crate::behavior::q3::ai_orders::GT_OBELISK {
+                        bot_obelisk_orders(context, state, &teammates);
+                    } else {
+                        bot_harvester_orders(context, state, &teammates);
+                    }
+                    state.team_give_orders_time = f(context.time + 30.0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `botTeamAI` with the navigation host: full travel-sorted
+/// dispatch plus the nav-aware human-leader restore.
+pub fn bot_team_ai_hosted<H: crate::behavior::q3::ai_navigation::MovementHost>(
+    host: &H,
+    context: &mut GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) {
+    use crate::behavior::q3::ai_definitions::BotCtfStrategy;
+    use crate::behavior::q3::ai_orders::{GT_1FCTF, GT_CTF, GT_TEAM};
+    fn f(v: f64) -> f64 {
+        v as f32 as f64
+    }
+    if context.game_type() < GT_TEAM {
+        return;
+    }
+    if !bot_valid_team_leader_context(context, state)
+        && !find_human_team_leader_hosted(host, context, state)
+    {
+        if state.ask_team_leader_time == 0.0 && state.become_team_leader_time == 0.0 {
+            if f(state.enter_game_time + 10.0) > context.time {
+                state.ask_team_leader_time = f(f(context.time + 5.0) + f(context.random() * 10.0));
+            } else {
+                state.become_team_leader_time =
+                    f(f(context.time + 5.0) + f(context.random() * 10.0));
+            }
+        }
+        if state.ask_team_leader_time != 0.0 && state.ask_team_leader_time < context.time {
+            crate::behavior::q3::ai_chat::bot_initial_chat(context, state, "whoisteamleader", &[]);
+            context.library.chat.enter_chat(
+                state.cs as usize,
+                0,
+                crate::behavior::q3::ai_decision::CHAT_TEAM,
+                None,
+            );
+            state.ask_team_leader_time = 0.0;
+            state.become_team_leader_time = f(f(context.time + 8.0) + f(context.random() * 10.0));
+        }
+        if state.become_team_leader_time != 0.0 && state.become_team_leader_time < context.time {
+            crate::behavior::q3::ai_chat::bot_initial_chat(context, state, "iamteamleader", &[]);
+            context.library.chat.enter_chat(
+                state.cs as usize,
+                0,
+                crate::behavior::q3::ai_decision::CHAT_TEAM,
+                None,
+            );
+            bot_say_voice_team_order(context, state, -1, "startleader");
+            let name = crate::behavior::q3::ai_orders::client_name(context, state.client, 36);
+            state.copy_team_leader_with_overflow(&name);
+            state.become_team_leader_time = 0.0;
+        }
+        return;
+    }
+    state.ask_team_leader_time = 0.0;
+    state.become_team_leader_time = 0.0;
+    let own = crate::behavior::q3::ai_orders::client_name(context, state.client, 128);
+    if own.to_lowercase() != state.team_leader.to_lowercase() {
+        return;
+    }
+    let count = bot_num_team_mates(context, state);
+    match context.game_type() {
+        x if x == GT_TEAM => {
+            if state.num_teammates != count || state.force_orders {
+                state.team_give_orders_time = context.time;
+                state.num_teammates = count;
+                state.force_orders = false;
+            }
+            if state.team_give_orders_time != 0.0
+                && state.team_give_orders_time < f(context.time - 5.0)
+            {
+                bot_team_orders(context, state);
+                state.team_give_orders_time = f(context.time + 120.0);
+            }
+        }
+        x if x == GT_CTF || x == GT_1FCTF => {
+            if context.game_type() == GT_1FCTF && state.product != "missionpack" {
+                return;
+            }
+            if state.num_teammates != count || state.flag_status_changed || state.force_orders {
+                state.team_give_orders_time = context.time;
+                state.num_teammates = count;
+                state.flag_status_changed = false;
+                state.force_orders = false;
+            }
+            if state.last_flag_capture_time < f(context.time - 240.0) {
+                state.last_flag_capture_time = context.time;
+                if context.random() < 0.4 {
+                    state.ctf_strategy ^= BotCtfStrategy::AGRESSIVE as i32;
+                    state.team_give_orders_time = context.time;
+                }
+            }
+            let delay = if context.game_type() == GT_CTF {
+                3.0
+            } else {
+                2.0
+            };
+            if state.team_give_orders_time != 0.0
+                && state.team_give_orders_time < f(context.time - delay)
+            {
+                if context.game_type() == GT_CTF {
+                    bot_ctf_orders_full(host, context, state);
+                } else {
+                    bot_1fctf_orders_full(host, context, state);
+                }
+                state.team_give_orders_time = 0.0;
+            }
+        }
+        x if x == crate::behavior::q3::ai_orders::GT_OBELISK
+            || x == crate::behavior::q3::ai_orders::GT_HARVESTER =>
+        {
+            if state.product == "missionpack" {
+                if state.num_teammates != count || state.force_orders {
+                    state.team_give_orders_time = context.time;
+                    state.num_teammates = count;
+                    state.force_orders = false;
+                }
+                if state.team_give_orders_time != 0.0
+                    && state.team_give_orders_time < f(context.time - 5.0)
+                {
+                    if context.game_type() == crate::behavior::q3::ai_orders::GT_OBELISK {
+                        bot_obelisk_orders_full(host, context, state);
+                    } else {
+                        bot_harvester_orders_full(host, context, state);
+                    }
+                    state.team_give_orders_time = f(context.time + 30.0);
+                }
             }
         }
         _ => {}
@@ -1430,4 +1707,70 @@ pub fn bot_sort_team_mates_by_base_travel_time<
         }
     }
     count as i32
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    #[test]
+    fn sorted_mates_applies_task_order() {
+        use crate::behavior::q3::ai_context::GameAiContext;
+        use crate::behavior::q3::ai_state::BotState;
+        let mut context = GameAiContext::new();
+        context.cvar("sv_maxclients").integer_value = 4;
+        context.deathmatch.gametype = 3;
+        context
+            .configstrings
+            .insert(544, "\\n\\A\\t\\1\\".to_string());
+        context
+            .configstrings
+            .insert(545, "\\n\\B\\t\\1\\".to_string());
+        let mut state = BotState::new();
+        state.client = 0;
+        // Mark client 1 as defender preference; client 0 roams.
+        bot_set_team_mate_task_preference(&mut context, 1, 1);
+        let mates = sorted_team_mates(&mut context, &state);
+        // Defender (1) sorts ahead of the roamer (0).
+        assert_eq!(mates, vec![1, 0]);
+    }
+
+    #[test]
+    fn human_leader_scan_finds_first_human() {
+        use crate::behavior::q3::ai_context::GameAiContext;
+        use crate::behavior::q3::ai_state::BotState;
+        let mut context = GameAiContext::new();
+        context.cvar("sv_maxclients").integer_value = 4;
+        context.deathmatch.gametype = 3;
+        // Bot at 0, human at 1 (no inuse state), bot at 2.
+        context
+            .configstrings
+            .insert(544, "\\n\\Bot\\t\\1\\".to_string());
+        context
+            .configstrings
+            .insert(545, "\\n\\Human\\t\\1\\".to_string());
+        context
+            .configstrings
+            .insert(546, "\\n\\Bot2\\t\\2\\".to_string());
+        let bot = context.states.acquire(0);
+        bot.inuse = true;
+        bot.client = 0;
+        bot.product = "baseq3".to_string();
+        let bot = context.states.acquire(2);
+        bot.inuse = true;
+        bot.client = 2;
+        let mut state = BotState::new();
+        state.client = 0;
+        state.team_leader = String::new();
+        state.product = "baseq3".to_string();
+        assert!(find_human_team_leader(&mut context, &mut state));
+        assert_eq!(state.team_leader, "Human");
+        // notLeader excludes the only human.
+        context.command.set_not_leader(1, true);
+        let mut state = BotState::new();
+        state.client = 0;
+        state.team_leader = String::new();
+        state.product = "baseq3".to_string();
+        assert!(!find_human_team_leader(&mut context, &mut state));
+    }
 }

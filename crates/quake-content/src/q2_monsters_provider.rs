@@ -8,7 +8,10 @@
 //! `q2_soldier_variants`, `q2_monster_moves` and `q2_runtime` (spawn budget
 //! and counters live on `Q2Foundation`).
 
+use crate::q2_foundation::{q2_builtin_monster_definitions, Q2MonsterDefinition};
 use crate::q2_monster_moves::MonsterMove;
+use crate::q2_runtime::{Q2Foundation, Q2Host};
+use crate::q2_soldier_variants::{variant_available, SOLDIER_VARIANTS};
 
 /// Turret driver: infantry with gib 0 and view height 24.
 pub const TURRET_DRIVER: &str = "turret_driver";
@@ -145,11 +148,7 @@ pub fn count_spawn(
 
 /// Good-guy copy: rerelease flag 524288 forces goodGuy; classic &4 becomes
 /// &1 unless already good.
-pub fn good_guy_copy(
-    rerelease: bool,
-    spawnflags: i32,
-    already_good: bool,
-) -> bool {
+pub fn good_guy_copy(rerelease: bool, spawnflags: i32, already_good: bool) -> bool {
     if rerelease {
         (spawnflags & SPAWNFLAG_GOOD_GUY) != 0
     } else if already_good {
@@ -248,14 +247,10 @@ pub fn commander_refund(
 ) -> CommanderRefund {
     match spawned_by {
         "carrier" if commander_classname == "monster_carrier" => CommanderRefund::CarrierSlots,
-        "medic"
-            if commander_classname == "monster_medic_commander" && !rerelease =>
-        {
+        "medic" if commander_classname == "monster_medic_commander" && !rerelease => {
             CommanderRefund::MedicSlots
         }
-        "widow"
-            if commander_classname.starts_with("monster_widow") && widow_used > 0 =>
-        {
+        "widow" if commander_classname.starts_with("monster_widow") && widow_used > 0 => {
             CommanderRefund::WidowUsed
         }
         _ => CommanderRefund::None,
@@ -505,6 +500,83 @@ pub fn move_by_name<'a>(moves: &'a [MonsterMove], name: &str) -> Option<&'a Mons
     moves.iter().find(|entry| entry.name == name)
 }
 
+// ---------------------------------------------------------------------------
+// Provider roster + registration. Port of the `Q2Monsters` built-in roster
+// (`builtIn`/`definition`), `register` guards, and `spawn` dispatch in
+// `foundation/monsters/index.ts`, registering into `Q2Foundation`.
+
+/// `Q2Monsters::definition` built-ins for an edition: infantry plus the
+/// available soldier variants, plus the turret-driver alias (infantry clone
+/// with gib 0; view height 24 is host presentation state).
+pub fn builtin_definition(classname: &str, rerelease: bool) -> Option<Q2MonsterDefinition> {
+    if classname == TURRET_DRIVER {
+        let infantry = q2_builtin_monster_definitions(rerelease)
+            .into_iter()
+            .find(|entry| entry.classname == "monster_infantry")?;
+        let mut driver = infantry;
+        driver.classname = TURRET_DRIVER;
+        driver.gib_health = TURRET_GIB;
+        return Some(driver);
+    }
+    q2_builtin_monster_definitions(rerelease)
+        .into_iter()
+        .find(|entry| entry.classname == classname)
+}
+
+/// `Q2Monsters::spawn` dispatch: the provider handles a classname when a
+/// built-in definition exists (externally registered species are host rows).
+pub fn provider_handles(classname: &str, rerelease: bool) -> bool {
+    builtin_definition(classname, rerelease).is_some()
+}
+
+/// Built-in roster classnames for an edition: infantry, available soldiers,
+/// and the turret-driver alias.
+pub fn provider_roster(rerelease: bool) -> Vec<&'static str> {
+    let edition = if rerelease { "rerelease" } else { "classic" };
+    let mut roster = vec!["monster_infantry"];
+    for variant in SOLDIER_VARIANTS {
+        if variant_available(variant, edition) {
+            roster.push(variant.classname);
+        }
+    }
+    roster.push(TURRET_DRIVER);
+    roster
+}
+
+/// `Q2Monsters::register` validation guards: duplicate classnames, incomplete
+/// move tables (missing AI or short frame tables), and missing callbacks are
+/// host-derived booleans over the definition's move/callback tables.
+pub fn register_monster(
+    existing: &[&str],
+    classname: &str,
+    moves_complete: bool,
+    callbacks_complete: bool,
+) -> Result<(), String> {
+    if existing.contains(&classname) {
+        return Err(format!("Duplicate Q2 monster definition {}", classname));
+    }
+    if !moves_complete {
+        return Err(format!(
+            "Q2 monster {} has an incomplete move table",
+            classname
+        ));
+    }
+    if !callbacks_complete {
+        return Err(format!(
+            "Q2 monster {} references a missing callback",
+            classname
+        ));
+    }
+    Ok(())
+}
+
+/// Register the built-in roster into `Q2Foundation`.
+pub fn register_monster_roster<H: Q2Host>(foundation: &mut Q2Foundation<H>, rerelease: bool) {
+    for classname in provider_roster(rerelease) {
+        foundation.register_classname(classname);
+    }
+}
+
 #[cfg(test)]
 mod provider_tests {
     use super::*;
@@ -566,7 +638,10 @@ mod provider_tests {
             commander_refund("widow", "monster_widow1", false, 2),
             CommanderRefund::WidowUsed
         );
-        assert_eq!(commander_refund("widow", "monster_widow1", false, 0), CommanderRefund::None);
+        assert_eq!(
+            commander_refund("widow", "monster_widow1", false, 0),
+            CommanderRefund::None
+        );
         assert!(medic_gib_refund(true, true, "medic", true));
         assert!(!medic_gib_refund(true, false, "medic", true));
         assert!(count_kill(false, false, false, true, 0));
@@ -610,12 +685,53 @@ mod provider_tests {
         assert!((path_wait_pause(5.0, 1.0, true) - 6.0).abs() < 1e-9);
         assert!((path_wait_pause(0.0, 1.0, true) - 0.0).abs() < 1e-9);
         assert!((power_armor_deadline(1.0) - 1.2).abs() < 1e-9);
-        assert_eq!(resurrect_effects(0, 0, true), (EFFECT_RESURRECT, RENDER_RESURRECT));
+        assert_eq!(
+            resurrect_effects(0, 0, true),
+            (EFFECT_RESURRECT, RENDER_RESURRECT)
+        );
         assert_eq!(armor_effects(0, 0, "screen").0, EFFECT_ARMOR);
         assert_eq!(armor_effects(0, 0, "shield").1, RENDER_SHIELD);
         assert!(duplicate_callback(Some(1), 2));
         assert!(!duplicate_callback(Some(1), 1));
         assert!(move_by_name(CLASSIC_SOLDIER_MOVES, "soldier_move_stand1").is_some());
         assert_eq!(RERELEASE_DODGE_KINDS, ["infantry", "soldier"]);
+    }
+
+    #[test]
+    fn roster_dispatch_and_register() {
+        let classic = provider_roster(false);
+        assert_eq!(
+            classic,
+            [
+                "monster_infantry",
+                "monster_soldier_light",
+                "monster_soldier",
+                "monster_soldier_ss",
+                "turret_driver"
+            ]
+        );
+        let rerelease = provider_roster(true);
+        assert_eq!(rerelease.len(), 8);
+        assert!(rerelease.contains(&"monster_soldier_ripper"));
+        assert!(rerelease.contains(&"monster_soldier_lasergun"));
+        let infantry = builtin_definition("monster_infantry", false).unwrap();
+        assert_eq!(infantry.kind, "infantry");
+        assert!((infantry.gib_health - -40.0).abs() < 1e-9);
+        let driver = builtin_definition("turret_driver", true).unwrap();
+        assert_eq!(driver.classname, "turret_driver");
+        assert_eq!(driver.kind, "infantry");
+        assert_eq!(driver.gib_health, 0.0);
+        let soldier = builtin_definition("monster_soldier", false).unwrap();
+        assert_eq!(soldier.kind, "soldier");
+        assert_eq!(soldier.skin, 2);
+        assert!(builtin_definition("monster_soldier_ripper", false).is_none());
+        assert!(builtin_definition("monster_soldier_ripper", true).is_some());
+        assert!(provider_handles("monster_infantry", false));
+        assert!(provider_handles("turret_driver", true));
+        assert!(!provider_handles("monster_berserk", false));
+        assert!(register_monster(&[], "monster_berserk", true, true).is_ok());
+        assert!(register_monster(&["monster_berserk"], "monster_berserk", true, true).is_err());
+        assert!(register_monster(&[], "monster_x", false, true).is_err());
+        assert!(register_monster(&[], "monster_x", true, false).is_err());
     }
 }

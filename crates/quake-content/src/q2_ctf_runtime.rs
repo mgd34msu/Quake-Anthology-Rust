@@ -3,13 +3,15 @@
 //! `src/content/q2/multiplayer/ctf/index.ts` (Q2Ctf source module over the
 //! shared player/game services). Host inventory/trace/schema wiring stays
 //! out; the spawn routing, skin, team, join, spawn-select and command
-//! kernels that the live module delegates to are exact. Reuses `q2_ctf`
-//! (rules/flags) and `q2_ctf_match` (match plumbing).
+//! kernels that the live module delegates to are exact. Flags/techs route
+//! to `q2_ctf`/`q2_ctf_techs` spawn parameters and register into
+//! `Q2Foundation` via [`register_ctf_classnames`]. Reuses `q2_ctf` (rules/
+//! flags) and `q2_ctf_match` (match plumbing).
 
-use crate::q2_ctf_match::{
-    DM_INSTANT_ITEMS, DM_QUAD_DROP, DM_WEAPONS_STAY,
-};
-use crate::q2_ctf::{create_q2_ctf_rules, Q2CtfRules};
+use crate::q2_ctf::{create_q2_ctf_rules, flag_effect, flag_team, Q2CtfRules, FLAG_FRAME_BASE};
+use crate::q2_ctf_match::{DM_INSTANT_ITEMS, DM_QUAD_DROP, DM_WEAPONS_STAY};
+use crate::q2_ctf_techs::TECHS;
+use crate::q2_runtime::{Q2Foundation, Q2Host};
 
 /// `misc_ctf_banner` model by classname.
 pub const BANNER_MODEL: &str = "models/ctf/banner/tris.md2";
@@ -50,24 +52,121 @@ pub fn teleport_origin(origin: [f64; 3]) -> [f64; 3] {
     [origin[0], origin[1], origin[2] + TELEPORT_LIFT]
 }
 
-/// `spawn` routing decision.
+/// CTF flag models (`CTF_FLAGS` in `types.ts`).
+pub const FLAG_MODEL_RED: &str = "players/male/flag1.md2";
+pub const FLAG_MODEL_BLUE: &str = "players/male/flag2.md2";
+/// Flag spawn render bit (`Q2CtfFlags::spawn` sets 512).
+pub const FLAG_RENDER: i32 = 512;
+/// Tech spawn sound (`Q2CtfTechs::register`).
+pub const TECH_SOUND: &str = "items/pkup.wav";
+
+/// Flag spawn parameters (`Q2CtfFlags::spawn`: model default, team effect,
+/// render 512, frame 173, then a setup trace).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CtfFlagSpawn {
+    pub team: i32,
+    pub model: &'static str,
+    pub effect: i32,
+    pub render: i32,
+    pub frame: i32,
+}
+
+/// Flag spawn parameters for a flag classname.
+pub fn flag_spawn(classname: &str) -> Option<CtfFlagSpawn> {
+    let team = flag_team(classname)?;
+    Some(CtfFlagSpawn {
+        team,
+        model: if team == 1 {
+            FLAG_MODEL_RED
+        } else {
+            FLAG_MODEL_BLUE
+        },
+        effect: flag_effect(team),
+        render: FLAG_RENDER,
+        frame: FLAG_FRAME_BASE,
+    })
+}
+
+/// Tech spawn parameters (`Q2CtfTechs::spawn`: the tech item definition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CtfTechSpawn {
+    pub model: &'static str,
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub sound: &'static str,
+}
+
+/// Tech spawn parameters for a tech classname.
+pub fn tech_spawn(classname: &str) -> Option<CtfTechSpawn> {
+    for (cls, model, icon, name) in TECHS {
+        if cls == classname {
+            let full = match model {
+                "resistance" => "models/ctf/resistance/tris.md2",
+                "strength" => "models/ctf/strength/tris.md2",
+                "haste" => "models/ctf/haste/tris.md2",
+                "regeneration" => "models/ctf/regeneration/tris.md2",
+                _ => "",
+            };
+            return Some(CtfTechSpawn {
+                model: full,
+                icon,
+                name,
+                sound: TECH_SOUND,
+            });
+        }
+    }
+    None
+}
+
+/// `spawn` routing decision (`Q2Ctf::spawn`: flags and techs delegate to
+/// `Q2CtfFlags`/`Q2CtfTechs` before the module switch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtfSpawnRoute {
     Banner,
     InfoTeleportDestination,
     TriggerTeleport,
     TeamSpawn,
+    Flag,
+    Tech,
     Unsupported,
 }
 
-/// Spawn routing: banners, destinations and teleporters are handled.
+/// Spawn routing: banners, destinations, teleporters, flags and techs are
+/// handled (`item_flag_team*`/`item_tech*` are the CTF item classnames).
 pub fn ctf_spawn_route(classname: &str) -> CtfSpawnRoute {
     match classname {
         "misc_ctf_banner" | "misc_ctf_small_banner" => CtfSpawnRoute::Banner,
         "info_teleport_destination" => CtfSpawnRoute::InfoTeleportDestination,
         "trigger_teleport" => CtfSpawnRoute::TriggerTeleport,
         "info_player_team1" | "info_player_team2" => CtfSpawnRoute::TeamSpawn,
+        "item_flag_team1" | "item_flag_team2" => CtfSpawnRoute::Flag,
+        "item_tech1" | "item_tech2" | "item_tech3" | "item_tech4" => CtfSpawnRoute::Tech,
         _ => CtfSpawnRoute::Unsupported,
+    }
+}
+
+/// Every classname the CTF spawn modules register, so `Q2Foundation` admits
+/// them without an "unsupported" diagnostic (`Q2CtfFlags::register`,
+/// `Q2CtfTechs::register`, plus the module-switch rows).
+pub const CTF_CLASSNAMES: &[&str] = &[
+    "item_flag_team1",
+    "item_flag_team2",
+    "item_tech1",
+    "item_tech2",
+    "item_tech3",
+    "item_tech4",
+    "misc_ctf_banner",
+    "misc_ctf_small_banner",
+    "info_teleport_destination",
+    "trigger_teleport",
+    "info_player_team1",
+    "info_player_team2",
+];
+
+/// Register every CTF classname into `Q2Foundation`.
+pub fn register_ctf_classnames<H: Q2Host>(foundation: &mut Q2Foundation<H>) {
+    for classname in CTF_CLASSNAMES {
+        foundation.register_classname(classname);
     }
 }
 
@@ -158,7 +257,10 @@ pub fn team_message(
     }
     match parsed {
         None => Some(format!("Unknown team {}.\n", word)),
-        Some(_) if same => Some(format!("You are already on the {} team.\n", team_name(team))),
+        Some(_) if same => Some(format!(
+            "You are already on the {} team.\n",
+            team_name(team)
+        )),
         Some(_) => None,
     }
 }
@@ -205,7 +307,12 @@ pub fn respawn_due(match_at: Option<f64>, player_time: f64, now: f64) -> bool {
 }
 
 /// `weaponInput` merge: CTF haste and instant-weapons OR into the base input.
-pub fn weapon_input(haste: bool, tech_haste: bool, instant: bool, instant_weapons: bool) -> (bool, bool) {
+pub fn weapon_input(
+    haste: bool,
+    tech_haste: bool,
+    instant: bool,
+    instant_weapons: bool,
+) -> (bool, bool) {
     (haste || tech_haste, instant || instant_weapons)
 }
 
@@ -320,7 +427,10 @@ mod ctf_runtime_tests {
     #[test]
     fn spawn_and_skin() {
         assert_eq!(banner_model("misc_ctf_banner"), Some(BANNER_MODEL));
-        assert_eq!(banner_model("misc_ctf_small_banner"), Some(SMALL_BANNER_MODEL));
+        assert_eq!(
+            banner_model("misc_ctf_small_banner"),
+            Some(SMALL_BANNER_MODEL)
+        );
         assert_eq!(banner_model("info_flag_red"), None);
         assert_eq!(banner_skin(1), 1);
         assert_eq!(banner_skin(0), 0);
@@ -328,7 +438,10 @@ mod ctf_runtime_tests {
         assert_eq!(banner_frame(15), 0);
         assert_eq!(teleport_origin([1.0, 2.0, 3.0]), [1.0, 2.0, 19.0]);
         assert_eq!(ctf_spawn_route("misc_ctf_banner"), CtfSpawnRoute::Banner);
-        assert_eq!(ctf_spawn_route("trigger_teleport"), CtfSpawnRoute::TriggerTeleport);
+        assert_eq!(
+            ctf_spawn_route("trigger_teleport"),
+            CtfSpawnRoute::TriggerTeleport
+        );
         assert_eq!(ctf_spawn_route("info_flag_red"), CtfSpawnRoute::Unsupported);
         assert_eq!(ctf_skin("male/andre", 1), "male/ctf_r");
         assert_eq!(ctf_skin("male/andre", 2), "male/ctf_b");
@@ -393,5 +506,37 @@ mod ctf_runtime_tests {
         assert_eq!(TEAM_SWITCH_MOD, 23);
         assert_eq!(TEAM_SWITCH_FLAGS, 32);
         assert_eq!(OBSERVER_SERVER_FLAG, 1);
+    }
+
+    #[test]
+    fn flag_tech_spawns_and_roster() {
+        assert_eq!(ctf_spawn_route("item_flag_team1"), CtfSpawnRoute::Flag);
+        assert_eq!(ctf_spawn_route("item_flag_team2"), CtfSpawnRoute::Flag);
+        assert_eq!(ctf_spawn_route("item_tech1"), CtfSpawnRoute::Tech);
+        assert_eq!(ctf_spawn_route("item_tech4"), CtfSpawnRoute::Tech);
+        assert_eq!(ctf_spawn_route("misc_ctf_banner"), CtfSpawnRoute::Banner);
+        let red = flag_spawn("item_flag_team1").unwrap();
+        assert_eq!(red.team, 1);
+        assert_eq!(red.model, FLAG_MODEL_RED);
+        assert_eq!(red.effect, 0x40000);
+        assert_eq!(red.render, 512);
+        assert_eq!(red.frame, 173);
+        let blue = flag_spawn("item_flag_team2").unwrap();
+        assert_eq!(blue.model, FLAG_MODEL_BLUE);
+        assert_eq!(blue.effect, 0x80000);
+        assert!(flag_spawn("item_tech1").is_none());
+        let tech = tech_spawn("item_tech3").unwrap();
+        assert_eq!(tech.model, "models/ctf/haste/tris.md2");
+        assert_eq!(tech.icon, "tech3");
+        assert_eq!(tech.name, "Time Accel");
+        assert_eq!(tech.sound, "items/pkup.wav");
+        let all = tech_spawn("item_tech1").unwrap();
+        assert_eq!(all.model, "models/ctf/resistance/tris.md2");
+        assert!(tech_spawn("item_flag_team1").is_none());
+        assert!(tech_spawn("unknown").is_none());
+        assert_eq!(CTF_CLASSNAMES.len(), 12);
+        for name in ["item_flag_team1", "item_tech2", "trigger_teleport"] {
+            assert!(CTF_CLASSNAMES.contains(&name));
+        }
     }
 }

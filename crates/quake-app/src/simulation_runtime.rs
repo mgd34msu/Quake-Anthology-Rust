@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Simulation composition: live dispatch over content and guest runtimes.
 //! Port of `src/app/bootstrap/simulation/runtime.ts`
-//! (`SharedSimulation`, `createSimulation`, `step` planning) plus
-//! `src/app/bootstrap/simulation/source-strategy.ts` subset
-//! (`createSourceStrategy`, `supplyFamily`) and `SimulationOptions`
-//! from `src/app/bootstrap/simulation/types.ts`.
+//! (`SharedSimulation`, `createSimulation`, `step` planning, `loadSimulation`
+//! map/BSP entity sourcing) plus `src/app/bootstrap/simulation/source-strategy.ts`
+//! subset (`createSourceStrategy`, `supplyFamily`, `stepRoute`) and
+//! `SimulationOptions` from `src/app/bootstrap/simulation/types.ts`.
 //!
 //! The previous 16 ms canned clock only advanced a frame counter.
 //! Tick now dispatches to the live runtimes landed in Waves 1-3:
@@ -19,6 +19,27 @@
 //! instruction accounting for QVM/native shells). Owned events are
 //! emitted every stepped frame and presentation snapshots are derived
 //! from the live entity counts and clocks, not canned rows.
+//!
+//! Map/BSP sourcing (`loadSimulation` depth): a mounted map source can be
+//! installed with [`SharedSimulation::install_map_entities`] (text entity
+//! lump), [`SharedSimulation::install_map_bsp`] (Q1/Q2/Q3 BSP bytes decoded
+//! via `quake-formats`), or [`SharedSimulation::install_map_from_archive`]
+//! (archive/Pak/Zip entry read through the read-only
+//! `quake-content::archive_open::decode_archive` path). The installed
+//! source rebuilds the live Q1/Q2 foundation so entity rows carry the
+//! authored classnames instead of the synthetic fallback.
+//!
+//! Strategy routing (`source-strategy.ts` depth): [`create_source_strategy`]
+//! maps each `SourceRuntimeKind` to its strategy class, [`supply_family`]
+//! names the supply family, and [`source_step_route`] names how a step is
+//! driven (`shared` / `native` / `awaited`, mirroring `stepRoute()`).
+//! [`SourceStrategyRoute`] binds all three per kind, and Q2-native ticks
+//! advance through [`crate::native_mod_shell`] when a mod is installed.
+//!
+//! Client physics (`players.ts` / movement depth): each 16 ms frame steps
+//! every admitted client record through the `quake-movement` player step
+//! (`swept_step` with the family `PhysicsPreset`), so `view_origin` tracks
+//! real gravity/friction instead of a static admission offset.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,6 +64,7 @@ use quake_guest::qvm_syscall_host::QvmSyscallHost;
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
 
+use crate::native_mod_shell::{native_mod_tick, prepare_native_mod_with_bytes, PreparedMod};
 use crate::network_family_hosts::{Q1EntityState, Q1SimulationSeam, q1_visual};
 use crate::network_hosts::PendingCommand;
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
@@ -104,7 +126,9 @@ pub const Q1_BASE_WEAPONS: [&str; 8] = [
 /// Per-client record owned by the composition shell: userinfo / colors /
 /// frags for the Q1 scoreboard, active weapon for client-data, view
 /// origin/angles for `player_view_origin`, and cheat flags set through
-/// `playerCommand` (`god`/`notarget`/`noclip`/`fly`).
+/// `playerCommand` (`god`/`notarget`/`noclip`/`fly`). `velocity` is the
+/// live movement-player state advanced each frame through
+/// `quake-movement` (see `tick`); `view_origin` is its integrated position.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimClientRecord {
     pub slot: u32,
@@ -125,6 +149,7 @@ pub struct SimClientRecord {
     pub fly: bool,
     pub view_origin: Vec3,
     pub view_angles: Vec3,
+    pub velocity: Vec3,
 }
 
 impl SimClientRecord {
@@ -150,6 +175,7 @@ impl SimClientRecord {
             fly: false,
             view_origin,
             view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
         }
     }
 
@@ -266,7 +292,11 @@ impl GuestRunner {
 }
 
 /// Composed simulation: options plus the selected runtime and the live
-/// content/guest state that `tick` advances.
+/// content/guest state that `tick` advances. `map_entities` is the
+/// installed map/BSP entity source (see `install_map_entities`); when
+/// present the live foundations were rebuilt from it instead of the
+/// synthetic fallback. `native_mod` is the installed Q2-native mod shell
+/// (see `install_native_mod`) advanced on native-route ticks.
 pub struct SharedSimulation {
     pub options: SimulationOptions,
     pub runtime: SourceRuntime,
@@ -285,6 +315,10 @@ pub struct SharedSimulation {
     owned: OwnedEvents,
     paused: bool,
     light_styles: Vec<String>,
+    map_entities: Option<String>,
+    map_source_name: Option<String>,
+    map_classnames: Vec<String>,
+    native_mod: Option<PreparedMod>,
 }
 
 fn spawn_synthetic_q1(map: &str, skill: u8, deathmatch: i32, max_clients: usize) -> Result<Q1Foundation, String> {
@@ -325,6 +359,67 @@ fn spawn_synthetic_q2(map: &str, mode: &str, skill: u8, max_clients: usize, seed
     let source = "{\nclassname \"worldspawn\"\n}\n{\nclassname \"monster_soldier\"\norigin \"0 0 0\"\n}\n";
     let _report = foundation.load(source)?;
     Ok(foundation)
+}
+
+/// Rebuild a Q1 foundation from authored entity text (the `loadSimulation`
+/// spawn path with a real entity lump instead of the synthetic fallback).
+fn build_q1_with_entities(
+    text: &str,
+    model_bounds: &[([f64; 3], [f64; 3])],
+    map: &str,
+    skill: u8,
+    deathmatch: i32,
+    max_clients: usize,
+) -> Result<Q1Foundation, String> {
+    let mut game = Q1EntityServices::default();
+    game.skill = skill as i32;
+    game.deathmatch = deathmatch;
+    game.max_clients = max_clients as u32;
+    register_foundation_callbacks(&mut game)?;
+    let mut foundation = Q1Foundation::new(game);
+    let parsed = quake_formats::parse_q1_entities(text)?;
+    foundation.spawn_map(&parsed, model_bounds, map)?;
+    Ok(foundation)
+}
+
+/// Rebuild a Q2 foundation from authored entity text.
+fn build_q2_with_text(
+    text: &str,
+    map: &str,
+    mode: &str,
+    skill: u8,
+    max_clients: usize,
+    seed: u64,
+) -> Result<Q2Foundation<MockQ2Host>, String> {
+    let edition = Q2Edition::Classic;
+    let game_mode = match mode {
+        "deathmatch" => Q2GameMode::Deathmatch,
+        "coop" => Q2GameMode::Coop,
+        _ => Q2GameMode::Singleplayer,
+    };
+    let options = Q2GameOptions {
+        edition,
+        mode: game_mode,
+        skill: skill as i32,
+        map_name: map.to_string(),
+        max_clients: max_clients as i32,
+        provider: "q2".to_string(),
+        deathmatch_flags: 0,
+    };
+    let host = MockQ2Host::new(0.0, seed);
+    let mut foundation = Q2Foundation::new(host, options);
+    let _report = foundation.load(text)?;
+    Ok(foundation)
+}
+
+/// Family `PhysicsPreset` for `quake-movement` client steps.
+fn preset_for_kind(kind: SourceRuntimeKind) -> quake_movement::PhysicsPreset {
+    match kind {
+        SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => quake_movement::PhysicsPreset::q1(),
+        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => quake_movement::PhysicsPreset::q2(),
+        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => quake_movement::PhysicsPreset::q3(),
+        SourceRuntimeKind::Loading => quake_movement::PhysicsPreset::q1(),
+    }
 }
 
 impl SharedSimulation {
@@ -385,6 +480,10 @@ impl SharedSimulation {
             owned: OwnedEvents::new(SourceTime::milliseconds(0.0)),
             paused: false,
             light_styles: vec![String::new(); 64],
+            map_entities: None,
+            map_source_name: None,
+            map_classnames: Vec::new(),
+            native_mod: None,
         })
     }
 
@@ -570,6 +669,254 @@ impl SharedSimulation {
     /// Convenience alias for `install_qvm_artifact` (byte-slice spelling).
     pub fn install_qvm_bytes(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
         self.install_qvm_artifact(qvm_bytes)
+    }
+
+    /// Install a mounted map entity source (`loadSimulation` depth): parse
+    /// the authored entity lump and rebuild the live Q1/Q2 foundation so
+    /// the spawned entities carry the real classnames instead of the
+    /// synthetic fallback. Returns the entity count. Q3/guest sims retain
+    /// the text for provenance (no content foundation to rebuild into).
+    pub fn install_map_entities(&mut self, text: &str) -> Result<usize, String> {
+        self.install_map_entities_with_bounds(text, &[], &self.options.map.clone())
+    }
+
+    /// Install the map entity lump with authored BSP model bounds for
+    /// inline `*N` brush models (the `q1-bsp` world path in TS).
+    pub fn install_map_entities_with_bounds(
+        &mut self,
+        text: &str,
+        model_bounds: &[([f64; 3], [f64; 3])],
+        source: &str,
+    ) -> Result<usize, String> {
+        if text.trim().is_empty() {
+            return Err("Map entity source is empty".to_string());
+        }
+        let deathmatch: i32 = if self.options.mode == "deathmatch" { 1 } else { 0 };
+        match self.runtime.kind {
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
+                let _ = quake_formats::parse_q1_entities(text)?;
+                let classnames = quake_formats::parse_q1_entities(text)?
+                    .iter()
+                    .map(|entity| {
+                        quake_formats::q1_entity_value(entity, "classname")
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>();
+                let foundation = build_q1_with_entities(
+                    text,
+                    model_bounds,
+                    source,
+                    self.options.skill,
+                    deathmatch,
+                    self.options.max_clients,
+                )?;
+                // Quakec sims keep the QC guest slot separate; the rebuilt
+                // foundation is the map world the strategy spawns into.
+                self.q1 = Some(foundation);
+                let count = classnames.len();
+                self.map_entities = Some(text.to_string());
+                self.map_source_name = Some(source.to_string());
+                self.map_classnames = classnames;
+                Ok(count)
+            }
+            SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                let fields = quake_content::q2_entities::parse_q2_entities(text, false)?;
+                let classnames = fields.iter().map(|f| f.classname.clone()).collect::<Vec<_>>();
+                let count = classnames.len();
+                if matches!(self.runtime.kind, SourceRuntimeKind::Q2) {
+                    let foundation = build_q2_with_text(
+                        text,
+                        source,
+                        &self.options.mode.clone(),
+                        self.options.skill,
+                        self.options.max_clients,
+                        self.options.seed,
+                    )?;
+                    self.q2 = Some(foundation);
+                }
+                self.map_entities = Some(text.to_string());
+                self.map_source_name = Some(source.to_string());
+                self.map_classnames = classnames;
+                Ok(count)
+            }
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => {
+                // Q3 entity text is validated for shape; the QVM/server
+                // shells carry no entity table to rebuild.
+                let _ = quake_formats::parse_q1_entities(text)?;
+                let classnames = quake_formats::parse_q1_entities(text)?
+                    .iter()
+                    .map(|entity| {
+                        quake_formats::q1_entity_value(entity, "classname")
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>();
+                let count = classnames.len();
+                self.map_entities = Some(text.to_string());
+                self.map_source_name = Some(source.to_string());
+                self.map_classnames = classnames;
+                Ok(count)
+            }
+            SourceRuntimeKind::Loading => Err("Simulation is loading".to_string()),
+        }
+    }
+
+    /// Install a BSP map source: decode the bytes with the family BSP
+    /// reader and spawn from its entity lump (the `q1-bsp` / `q2-bsp` /
+    /// `q3-bsp` worlds in TS). Inline-model bounds come from the BSP when
+    /// present. Returns the entity count.
+    pub fn install_map_bsp(&mut self, bsp_bytes: &[u8], source: &str) -> Result<usize, String> {
+        if bsp_bytes.is_empty() {
+            return Err("Map BSP source is empty".to_string());
+        }
+        let kind = quake_formats::classify_bsp(bsp_bytes)
+            .map_err(|e| format!("Map BSP {source}: {e}"))?;
+        match kind {
+            quake_formats::BspKind::Q1 => {
+                let map = quake_formats::q1_bsp::read_q1_bsp(bsp_bytes, source)?;
+                let text = String::from_utf8_lossy(&map.entities).into_owned();
+                let bounds = map
+                    .models
+                    .iter()
+                    .map(|model| {
+                        (
+                            [model.bounds.min.x as f64, model.bounds.min.y as f64, model.bounds.min.z as f64],
+                            [model.bounds.max.x as f64, model.bounds.max.y as f64, model.bounds.max.z as f64],
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.install_map_entities_with_bounds(&text, &bounds, source)
+            }
+            quake_formats::BspKind::Q2 => {
+                let map = quake_formats::q2_map::read_q2_bsp(bsp_bytes, source)?;
+                self.install_map_entities_with_bounds(&map.entities, &[], source)
+            }
+            quake_formats::BspKind::Q3 => {
+                let map = quake_formats::q3_bsp::parse_q3_bsp(bsp_bytes, source)
+                    .map_err(|e| format!("Map BSP {source}: {e}"))?;
+                self.install_map_entities_with_bounds(&map.entities, &[], source)
+            }
+        }
+    }
+
+    /// Install a map source from mounted archive bytes: open the archive
+    /// through the read-only `quake-content::archive_open::decode_archive`
+    /// path, resolve `entry_path` case-insensitively, and read its entry.
+    /// A BSP entry is decoded as a BSP; any other entry is read as a text
+    /// entity lump. Returns the entity count. Mounted-content priority
+    /// (`.ent` overrides) is the caller's `entry_path` choice, mirroring
+    /// `readQ1Bsp`'s `options.entities`.
+    pub fn install_map_from_archive(
+        &mut self,
+        archive_bytes: &[u8],
+        format: Option<&str>,
+        entry_path: &str,
+        archive_source: &str,
+    ) -> Result<usize, String> {
+        if archive_bytes.is_empty() {
+            return Err("Map archive source is empty".to_string());
+        }
+        let mut archive = quake_content::archive_open::decode_archive(archive_bytes, format, archive_source)
+            .map_err(|e| format!("Map archive {archive_source}: {e}"))?;
+        let matches = archive
+            .find_entries(entry_path, "case-insensitive")
+            .map_err(|e| format!("Map archive {archive_source}: {e}"))?;
+        let entry = matches
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Map entry not found: {entry_path}"))?;
+        let ordinal = entry.ordinal;
+        let bytes = archive
+            .read_entry(ordinal)
+            .map_err(|e| format!("Map archive entry {entry_path}: {e}"))?;
+        archive.close();
+        if quake_formats::classify_bsp(&bytes).is_ok() {
+            self.install_map_bsp(&bytes, entry_path)
+        } else {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.install_map_entities_with_bounds(&text, &[], entry_path)
+        }
+    }
+
+    /// Whether a map/BSP entity source has been installed.
+    pub fn has_map_source(&self) -> bool {
+        self.map_entities.is_some()
+    }
+
+    /// Installed map source label, when present.
+    pub fn map_source_name(&self) -> Option<&str> {
+        self.map_source_name.as_deref()
+    }
+
+    /// Authored classnames from the installed map source, in lump order.
+    pub fn map_classnames(&self) -> &[String] {
+        &self.map_classnames
+    }
+
+    /// Installed map entity count (0 before any install).
+    pub fn map_entity_count(&self) -> usize {
+        self.map_classnames.len()
+    }
+
+    /// Install a Q2-native mod (`native-mod.ts` `prepareNativeMod` via
+    /// `crate::native_mod_shell`): validates the PE artifact and ABI,
+    /// then native-route ticks advance it per frame.
+    pub fn install_native_mod(&mut self, name: String, library: String, bytes: Vec<u8>) -> Result<(), String> {
+        if !matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+        ) {
+            return Err("Native mod requires Q2-native runtime".to_string());
+        }
+        let prepared = prepare_native_mod_with_bytes(name, library, bytes)?;
+        self.native_mod = Some(prepared);
+        Ok(())
+    }
+
+    /// Whether a native mod shell is installed.
+    pub fn has_native_mod(&self) -> bool {
+        self.native_mod.is_some()
+    }
+
+    /// Native mod tick count, when installed.
+    pub fn native_mod_tick_count(&self) -> u64 {
+        self.native_mod.as_ref().map(|m| m.tick_count()).unwrap_or(0)
+    }
+
+    /// Step every admitted client's movement-player state through
+    /// `quake-movement` (`swept_step` with the family preset): gravity
+    /// integrates into `view_origin`, grounded friction decays velocity,
+    /// and the ground clamp keeps players above `z = 0`. Open-air (no
+    /// trace) matching the foundation's all-visible stub scene.
+    fn step_client_physics(&mut self, frame_seconds: f32) {
+        let preset = preset_for_kind(self.runtime.kind);
+        for record in self.client_records.iter_mut() {
+            if record.health <= 0.0 {
+                continue;
+            }
+            let on_ground = record.view_origin.z <= 0.25;
+            let wish = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+            let (next_origin, next_velocity) = quake_movement::swept_step(
+                record.view_origin,
+                record.velocity,
+                wish,
+                0.0,
+                &preset,
+                frame_seconds,
+                on_ground,
+                false,
+                &[],
+            );
+            let mut origin = next_origin;
+            let mut velocity = next_velocity;
+            if origin.z < 0.0 {
+                origin.z = 0.0;
+                velocity.z = 0.0;
+            }
+            record.view_origin = origin;
+            record.velocity = velocity;
+        }
     }
 
     /// Whether a guest runner is installed.
@@ -963,15 +1310,23 @@ impl SharedSimulation {
     /// Advance frames via live dispatch. Q1 steps `Q1EntityServices::step_time`
     /// (think scheduler); Q2 steps `Q2Foundation::step(1)`; Q3 advances the
     /// Q3 server shell and emits owned events; guests advance their runner
-    /// when installed. Clock and frame counter remain as bookkeeping, but
-    /// the frame is not the only state that moves.
+    /// when installed. Every frame also steps the admitted clients'
+    /// movement-player state through `quake-movement` (see
+    /// `step_client_physics`). Clock and frame counter remain as
+    /// bookkeeping, but the frame is not the only state that moves.
     pub fn tick(&mut self, frames: u64) -> Result<u64, String> {
         match self.runtime.kind {
             SourceRuntimeKind::Loading => Err("Simulation is loading".to_string()),
             SourceRuntimeKind::Quakec | SourceRuntimeKind::Q3Qvm | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
-                // Guest atomicity: no runner => fail closed; with a runner
-                // the tick drives the guest VM/callback accounting.
-                if self.guest.is_none() {
+                // Guest atomicity: no runner and no native mod => fail
+                // closed; with either installed the tick drives the guest
+                // VM/callback accounting and/or the native mod shell.
+                if self.guest.is_some() {
+                    // fall through to the stepped loop below
+                } else if self.native_mod.is_some() {
+                    // Native-route ticks advance through `native_mod_shell`
+                    // alone (Q2-native with no budget/QVM runner).
+                } else {
                     // Auto-install a stub runner for Q3Qvm/Q2Native only when
                     // the test explicitly calls `install_guest_runner`; the
                     // bare kind without a runner must still error so callers
@@ -981,7 +1336,13 @@ impl SharedSimulation {
                 for _ in 0..frames {
                     self.clock.advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
                     self.sim_ms += 16.0;
-                    self.advance_guest_frame()?;
+                    if self.guest.is_some() {
+                        self.advance_guest_frame()?;
+                    }
+                    if let Some(mod_shell) = &mut self.native_mod {
+                        native_mod_tick(mod_shell)?;
+                    }
+                    self.step_client_physics(0.016);
                     self.emit_owned_print("guest frame");
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -996,6 +1357,7 @@ impl SharedSimulation {
                         q1.game.step_time(now_s).map_err(|e| format!("Q1 step_time failed: {e}"))?;
                         q1.game.frame_seconds = 0.016;
                     }
+                    self.step_client_physics(0.016);
                     self.emit_owned_print(&format!("q1 frame {} entities {}", self.frame + 1, self.live_entity_count()));
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -1009,6 +1371,7 @@ impl SharedSimulation {
                         q2.host_mut().now = self.sim_ms / 1000.0;
                         q2.step(1);
                     }
+                    self.step_client_physics(0.016);
                     self.emit_owned_print(&format!("q2 frame {} entities {}", self.frame + 1, self.live_entity_count()));
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -1059,6 +1422,7 @@ impl SharedSimulation {
                         });
                         let _ = q3.tick();
                     }
+                    self.step_client_physics(0.016);
                     self.emit_owned_print(&format!("q3 frame {} entities {}", self.frame + 1, self.live_entity_count()));
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -1268,6 +1632,78 @@ pub fn supply_family(runtime: &SourceRuntime) -> Option<&'static str> {
         }
         SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => Some("q3"),
         SourceRuntimeKind::Loading => None,
+    }
+}
+
+/// How a step is driven (`SourceStrategy::stepRoute` in
+/// `source-strategy.ts`): the native frame loop (`Q2NativeStrategy`),
+/// an awaited guest step (`Q3QvmStrategy`), or the shared step (every
+/// other strategy, including `Loading`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepRoute {
+    Shared,
+    Native,
+    Awaited,
+}
+
+impl StepRoute {
+    /// TS spelling of the route.
+    pub fn name(self) -> &'static str {
+        match self {
+            StepRoute::Shared => "shared",
+            StepRoute::Native => "native",
+            StepRoute::Awaited => "awaited",
+        }
+    }
+}
+
+/// `stepRoute()` per runtime kind.
+pub fn source_step_route(runtime: &SourceRuntime) -> StepRoute {
+    match runtime.kind {
+        SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => StepRoute::Native,
+        SourceRuntimeKind::Q3Qvm => StepRoute::Awaited,
+        SourceRuntimeKind::Loading
+        | SourceRuntimeKind::Quakec
+        | SourceRuntimeKind::Q1
+        | SourceRuntimeKind::Q2
+        | SourceRuntimeKind::Q3 => StepRoute::Shared,
+    }
+}
+
+/// Whether the strategy admits guest monsters (`admitsGuestMonsters()`):
+/// QuakeC / Q2-native / Q3 / Q3-QVM strategies do; Loading / Q1 / Q2 do not.
+pub fn source_admits_guest_monsters(kind: SourceStrategyKind) -> bool {
+    matches!(
+        kind,
+        SourceStrategyKind::QuakeC
+            | SourceStrategyKind::Q3
+            | SourceStrategyKind::Q3Qvm
+            | SourceStrategyKind::Q2Native
+    )
+}
+
+/// Fuller strategy route: the `createSourceStrategy` class plus the
+/// `stepRoute()` drive, the `supplyFamily()` supply, and the guest-monster
+/// admission flag, bound per runtime kind (the TS factory's per-kind
+/// overrides, collapsed to the routing fields the sim shell consumes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceStrategyRoute {
+    pub kind: SourceStrategyKind,
+    pub step_route: StepRoute,
+    pub supply_family: Option<&'static str>,
+    pub admits_guest_monsters: bool,
+    pub is_guest: bool,
+}
+
+/// Bind the full per-kind route for `runtime`.
+pub fn source_strategy_route(runtime: &SourceRuntime) -> SourceStrategyRoute {
+    let kind = create_source_strategy(runtime);
+    SourceStrategyRoute {
+        kind,
+        step_route: source_step_route(runtime),
+        supply_family: supply_family(runtime),
+        admits_guest_monsters: source_admits_guest_monsters(kind),
+        is_guest: runtime.is_guest(),
     }
 }
 
@@ -1943,5 +2379,202 @@ mod tests {
         let q2_snap = q2_sim.capture_live_presentation();
         assert_eq!(q2_snap.kind, "q2");
         assert!(q2_snap.entity_count >= 1);
+    }
+
+    // --- W11-app-sim-depth: map source, strategy route, native mod, physics ---
+
+    fn pe_bytes_for_map(is_64bit: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; 320];
+        bytes[0] = 0x4d;
+        bytes[1] = 0x5a;
+        bytes[0x3c] = 0x80;
+        bytes[0x80] = b'P';
+        bytes[0x81] = b'E';
+        bytes[0x82] = 0;
+        bytes[0x83] = 0;
+        let optional = 0x98usize;
+        if is_64bit {
+            bytes[optional] = 0x0b;
+            bytes[optional + 1] = 0x02;
+        } else {
+            bytes[optional] = 0x0b;
+            bytes[optional + 1] = 0x01;
+        }
+        bytes
+    }
+
+    #[test]
+    fn installed_map_entities_spawn_real_classnames() {
+        let mut sim = q1_sim();
+        // Synthetic fallback carries only the authored-timer shapes.
+        let before = sim.live_entity_count();
+        assert!(before >= 3);
+        // Foundation-spawnable classnames only: monsters/pickups are owned
+        // by their workers and fail closed at the foundation boundary.
+        let text = r#"{"classname" "worldspawn"} {"classname" "func_timer" "wait" "2"} {"classname" "trigger_multiple" "targetname" "a" "target" "b"} {"classname" "info_player_start" "origin" "0 0 0"} {"classname" "info_null"}"#;
+        let count = sim.install_map_entities(text).unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(sim.map_entity_count(), 5);
+        assert!(sim.has_map_source());
+        // Real classnames land in lump order, including the compiler-only
+        // `info_null` which is tracked but not spawned.
+        assert_eq!(
+            sim.map_classnames(),
+            &[
+                "worldspawn".to_string(),
+                "func_timer".to_string(),
+                "trigger_multiple".to_string(),
+                "info_player_start".to_string(),
+                "info_null".to_string()
+            ]
+        );
+        // Live foundation reflects the authored spawn (worldspawn + timer
+        // + trigger + start spawned; `info_null` skipped by the compiler rule).
+        assert_eq!(sim.live_entity_count(), 4);
+        assert_eq!(sim.map_source_name(), Some("start"));
+        // Entity snapshot rows come from the rebuilt foundation.
+        let snap = sim.capture_live_presentation();
+        assert!(snap.entities.len() >= 4, "rebuilt foundation rows");
+        assert!(snap.entities.iter().any(|row| row.number == 0), "worldspawn row");
+        // Empty text fails closed without clobbering the installed source.
+        assert!(sim.install_map_entities("   ").is_err());
+        assert_eq!(sim.map_entity_count(), 5);
+        // Malformed lump fails closed.
+        assert!(sim.install_map_entities("{ \"classname\"").is_err());
+    }
+
+    #[test]
+    fn installed_q2_map_entities_rebuild_foundation() {
+        let q2_runtime = SourceRuntime {
+            kind: SourceRuntimeKind::Q2,
+            product: "baseq2".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), q2_runtime).unwrap();
+        let text = "{\nclassname \"worldspawn\"\n}\n{\nclassname \"monster_soldier\"\norigin \"0 0 0\"\n}\n{\nclassname \"item_armor_green\"\norigin \"32 0 0\"\n}\n";
+        let count = sim.install_map_entities(text).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            sim.map_classnames(),
+            &[
+                "worldspawn".to_string(),
+                "monster_soldier".to_string(),
+                "item_armor_green".to_string()
+            ]
+        );
+        assert_eq!(sim.live_entity_count(), 3);
+        assert_eq!(sim.tick(1).unwrap(), 1);
+        // Q3 retains provenance without a foundation rebuild.
+        let q3_runtime = SourceRuntime {
+            kind: SourceRuntimeKind::Q3,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut q3_sim = create_simulation(options(), q3_runtime).unwrap();
+        let q3_text = r#"{"classname" "worldspawn" "gridsize" "64 64 128"} {"classname" "info_camp" "origin" "0 0 0"}"#;
+        assert_eq!(q3_sim.install_map_entities(q3_text).unwrap(), 2);
+        assert_eq!(
+            q3_sim.map_classnames(),
+            &["worldspawn".to_string(), "info_camp".to_string()]
+        );
+        // Loading rejects installs.
+        let loading = SourceRuntime {
+            kind: SourceRuntimeKind::Loading,
+            product: String::new(),
+            edition: String::new(),
+        };
+        let mut loading_sim = create_simulation(options(), loading).unwrap();
+        assert!(loading_sim.install_map_entities(q3_text).is_err());
+    }
+
+    #[test]
+    fn strategy_routes_each_kind() {
+        let kinds = [
+            (SourceRuntimeKind::Loading, SourceStrategyKind::Loading, StepRoute::Shared, None, false),
+            (SourceRuntimeKind::Quakec, SourceStrategyKind::QuakeC, StepRoute::Shared, Some("q1"), true),
+            (SourceRuntimeKind::Q1, SourceStrategyKind::Q1, StepRoute::Shared, Some("q1"), false),
+            (SourceRuntimeKind::Q2, SourceStrategyKind::Q2, StepRoute::Shared, Some("q2"), false),
+            (SourceRuntimeKind::Q3, SourceStrategyKind::Q3, StepRoute::Shared, Some("q3"), true),
+            (SourceRuntimeKind::Q3Qvm, SourceStrategyKind::Q3Qvm, StepRoute::Awaited, Some("q3"), true),
+            (SourceRuntimeKind::Q2NativeClassic, SourceStrategyKind::Q2Native, StepRoute::Native, Some("q2"), true),
+            (SourceRuntimeKind::Q2NativeRerelease, SourceStrategyKind::Q2Native, StepRoute::Native, Some("q2"), true),
+        ];
+        for (kind, strategy, route, family, admits) in kinds {
+            let runtime = SourceRuntime {
+                kind,
+                product: "probe".to_string(),
+                edition: "classic".to_string(),
+            };
+            assert_eq!(create_source_strategy(&runtime), strategy, "kind {kind:?}");
+            assert_eq!(source_step_route(&runtime), route, "kind {kind:?}");
+            assert_eq!(supply_family(&runtime), family, "kind {kind:?}");
+            let bound = source_strategy_route(&runtime);
+            assert_eq!(bound.kind, strategy, "kind {kind:?}");
+            assert_eq!(bound.step_route, route, "kind {kind:?}");
+            assert_eq!(bound.supply_family, family, "kind {kind:?}");
+            assert_eq!(bound.admits_guest_monsters, admits, "kind {kind:?}");
+            assert_eq!(bound.is_guest, runtime.is_guest(), "kind {kind:?}");
+            assert_eq!(route.name(), match route {
+                StepRoute::Shared => "shared",
+                StepRoute::Native => "native",
+                StepRoute::Awaited => "awaited",
+            });
+        }
+    }
+
+    #[test]
+    fn native_mod_ticks_via_shell() {
+        let native = SourceRuntime {
+            kind: SourceRuntimeKind::Q2NativeClassic,
+            product: "baseq2".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), native).unwrap();
+        // No runner and no mod: fail closed.
+        assert!(sim.tick(1).is_err());
+        sim.install_native_mod("mod".to_string(), "lib.dll".to_string(), pe_bytes_for_map(false)).unwrap();
+        assert!(sim.has_native_mod());
+        assert_eq!(sim.tick(2).unwrap(), 2);
+        assert_eq!(sim.native_mod_tick_count(), 2);
+        // Wrong runtime rejects native mods.
+        let q1 = SourceRuntime {
+            kind: SourceRuntimeKind::Q1,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut q1_sim = create_simulation(options(), q1).unwrap();
+        assert!(q1_sim.install_native_mod("m".to_string(), "l".to_string(), pe_bytes_for_map(false)).is_err());
+        assert!(!q1_sim.has_native_mod());
+    }
+
+    #[test]
+    fn client_physics_steps_via_movement() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let before = sim.client_record(0).expect("record").view_origin;
+        // Spawn offset sits at ground level; velocity starts at zero.
+        assert_eq!(before.z, 0.0);
+        assert_eq!(sim.client_record(0).unwrap().velocity, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        // Airborne records fall under gravity: lift the record, tick, and
+        // the stepped origin must have moved down (quake-movement step).
+        let lifted = Vec3 { x: before.x, y: before.y, z: 64.0 };
+        if let Some(record) = sim.client_records.get_mut(0) {
+            record.view_origin = lifted;
+        }
+        sim.tick(2).unwrap();
+        let stepped = sim.client_record(0).expect("record").view_origin;
+        assert!(stepped.z < 64.0, "gravity must pull the record down, z={}", stepped.z);
+        assert!(stepped.z >= 0.0, "ground clamp holds, z={}", stepped.z);
+        // `player_view_origin` reflects the stepped position.
+        use quake_contracts::identity::create_identity_owner;
+        let owner = create_identity_owner("physics-view");
+        let foreign = owner.actor(0, 1);
+        let origin = sim.player_view_origin(&foreign).expect("view");
+        assert_eq!(origin, stepped);
+        // Dead records do not move.
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "kill", &[])]);
+        let frozen = sim.client_record(0).unwrap().view_origin;
+        sim.tick(1).unwrap();
+        assert_eq!(sim.client_record(0).unwrap().view_origin, frozen);
     }
 }

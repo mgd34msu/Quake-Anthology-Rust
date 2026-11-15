@@ -154,3 +154,5 @@ pub mod world_navigation;
 pub mod world_prediction;
 pub mod q3_allocation;
 pub mod session_mods;
+pub mod mods_host;
+pub mod movement_providers;

@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 net channel (`net_chan.c`).
-//! Port of `src/network/q2/channel.ts`. The zpacket compression
-//! path (`tryWrapZPacket`, server `compress`) is not ported:
-//! the `compress` option defaults off and is ignored.
+//! Port of `src/network/q2/channel.ts`, including the server
+//! `compress` leg (`tryWrapZPacket` via `crate::zpacket`) and
+//! `send` transport dispatch.
 //!
-//! Divergences: `send` (transport dispatch) is not ported — no
-//! `DatagramTransport` exists in Rust yet.
+//! Divergences: TS `send` is generic over `DatagramTransport<TAddress>`;
+//! here `send` takes an `emit` closure adapting that seam
+//! (`&NetworkAddress`, bytes, acceptance) since the crate's
+//! `UdpTransport` sends over `SocketAddr`. `UdpTransport` callers
+//! bridge with `transport::network_to_socket`.
 
 use crate::coord::{MessageReader, SizeBuf};
+use crate::endpoint::NetworkAddress;
+use crate::zpacket::try_wrap_z_packet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q2ChannelProtocolKind {
@@ -80,6 +85,8 @@ pub struct Q2ChannelOptions {
     pub payload_bytes: Option<usize>,
     pub message_bytes: Option<usize>,
     pub max_datagram_bytes: Option<usize>,
+    /// Server-side zpacket compression (`compress` in `channel.ts`).
+    pub compress: bool,
     pub sequence_recording: Option<SequenceRecording>,
 }
 
@@ -98,6 +105,7 @@ impl Q2ChannelOptions {
             payload_bytes: None,
             message_bytes: None,
             max_datagram_bytes: None,
+            compress: false,
             sequence_recording: None,
         }
     }
@@ -373,7 +381,7 @@ impl Q2Channel {
         now_milliseconds: u32,
     ) -> std::result::Result<Vec<u8>, String> {
         if self.options.protocol.is_kex() {
-            return Ok(self.kex_packet(unreliable, false, now_milliseconds));
+            return self.kex_packet(unreliable, false, now_milliseconds);
         }
         if let Some(fragment) = self.next_fragment(now_milliseconds) {
             return Ok(fragment);
@@ -381,7 +389,23 @@ impl Q2Channel {
         let mut send_reliable = self.incoming_ack > self.last_reliable
             && self.incoming_reliable_ack != self.reliable_bit;
         if self.reliable.is_empty() && !self.queued.is_empty() {
-            self.reliable = self.queued.clone();
+            let compressed = if self.options.side == ChannelSide::Server && self.options.compress
+            {
+                try_wrap_z_packet(&self.queued, self.capacity)
+            } else {
+                None
+            };
+            if let Some(mut wrapped) = compressed {
+                if matches!(
+                    self.options.protocol.kind,
+                    Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic
+                ) {
+                    wrapped[0] = 34;
+                }
+                self.reliable = wrapped;
+            } else {
+                self.reliable = self.queued.clone();
+            }
             self.queued.clear();
             self.reliable_bit ^= 1;
             send_reliable = true;
@@ -564,7 +588,15 @@ impl Q2Channel {
         }
     }
 
-    fn kex_packet(&mut self, payload: &[u8], reliable: bool, now: u32) -> Vec<u8> {
+    fn kex_packet(
+        &mut self,
+        payload: &[u8],
+        reliable: bool,
+        now: u32,
+    ) -> std::result::Result<Vec<u8>, String> {
+        if payload.len() > self.capacity {
+            return Err("KEX game message overflow".to_string());
+        }
         let mut bytes = Vec::with_capacity(payload.len() + 8);
         let sequence = if reliable {
             0x8000_0000
@@ -582,7 +614,39 @@ impl Q2Channel {
         bytes.extend_from_slice(&acknowledgment.to_le_bytes());
         bytes.extend_from_slice(payload);
         self.last_sent_milliseconds = now;
-        bytes
+        Ok(bytes)
+    }
+
+    /// `send` (`channel.ts` `Q2Channel.send`): dispatches `transmit`
+    /// output through the caller's datagram transport. `emit` adapts
+    /// the TS `DatagramTransport<TAddress>::send` seam (`to`, payload
+    /// bytes, acceptance); `UdpTransport` callers bridge via
+    /// `transport::network_to_socket`.
+    pub fn send(
+        &mut self,
+        to: &NetworkAddress,
+        unreliable: &[u8],
+        now_milliseconds: u32,
+        emit: &mut impl FnMut(&NetworkAddress, &[u8]) -> bool,
+    ) -> std::result::Result<bool, String> {
+        if self.options.protocol.is_kex() {
+            let mut sent = true;
+            if !self.queued.is_empty() {
+                let queued = self.queued.clone();
+                let packet = self.kex_packet(&queued, true, now_milliseconds)?;
+                sent = emit(to, &packet);
+                if sent {
+                    self.queued.clear();
+                }
+            }
+            if !unreliable.is_empty() {
+                let packet = self.kex_packet(unreliable, false, now_milliseconds)?;
+                sent = emit(to, &packet) && sent;
+            }
+            return Ok(sent);
+        }
+        let packet = self.transmit(unreliable, now_milliseconds)?;
+        Ok(emit(to, &packet))
     }
 }
 
@@ -720,6 +784,152 @@ mod tests {
             other => panic!("expected message, got {other:?}"),
         }
         assert!(server.acknowledgement_pending());
+    }
+
+    #[test]
+    fn server_compresses_reliable_with_zpacket() {
+        let data = vec![7u8; 100];
+        let mut server = Q2Channel::new({
+            let mut options = Q2ChannelOptions::new(
+                ChannelSide::Server,
+                Q2ChannelProtocol::classic(),
+                ChannelKind::Old,
+                27960,
+            );
+            options.compress = true;
+            options
+        })
+        .unwrap();
+        server.queue_reliable(&data).unwrap();
+        let packet = server.transmit(b"x", 500).unwrap();
+        assert_eq!(packet[8], 21);
+        let decoded = crate::zpacket::read_z_packet_payload(&packet[9..]).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn compress_gates_on_side_flag_and_rewrites_rerelease() {
+        let data = vec![7u8; 100];
+        // Client side never compresses.
+        let mut client = Q2Channel::new({
+            let mut options = Q2ChannelOptions::new(
+                ChannelSide::Client,
+                Q2ChannelProtocol::classic(),
+                ChannelKind::Old,
+                27960,
+            );
+            options.compress = true;
+            options
+        })
+        .unwrap();
+        client.queue_reliable(&data).unwrap();
+        let packet = client.transmit(b"", 500).unwrap();
+        assert_eq!(packet[10], 7);
+        // Server without the flag sends raw.
+        let mut server_raw = Q2Channel::new(Q2ChannelOptions::new(
+            ChannelSide::Server,
+            Q2ChannelProtocol::classic(),
+            ChannelKind::Old,
+            27960,
+        ))
+        .unwrap();
+        server_raw.queue_reliable(&data).unwrap();
+        let packet = server_raw.transmit(b"", 500).unwrap();
+        assert_eq!(packet[8], 7);
+        // Rerelease rewrites the wrapped opcode to 34.
+        let mut rerelease = Q2Channel::new({
+            let mut options = Q2ChannelOptions::new(
+                ChannelSide::Server,
+                Q2ChannelProtocol {
+                    kind: Q2ChannelProtocolKind::Rerelease,
+                    version: 1038,
+                },
+                ChannelKind::Old,
+                27960,
+            );
+            options.compress = true;
+            options
+        })
+        .unwrap();
+        rerelease.queue_reliable(&data).unwrap();
+        let packet = rerelease.transmit(b"", 500).unwrap();
+        assert_eq!(packet[8], 34);
+    }
+
+    #[test]
+    fn send_dispatches_through_emit() {
+        let to = NetworkAddress::Ipv4 {
+            host: [127, 0, 0, 1],
+            port: 27910,
+        };
+        let mut server = Q2Channel::new(Q2ChannelOptions::new(
+            ChannelSide::Server,
+            Q2ChannelProtocol::classic(),
+            ChannelKind::Old,
+            27910,
+        ))
+        .unwrap();
+        let mut captured: Vec<Vec<u8>> = Vec::new();
+        let mut emit = |_to: &NetworkAddress, bytes: &[u8]| {
+            captured.push(bytes.to_vec());
+            true
+        };
+        let sent = server.send(&to, b"hello", 600, &mut emit).unwrap();
+        assert!(sent);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(hex_bytes(&captured[0]), "010000000000000068656c6c6f");
+    }
+
+    #[test]
+    fn kex_send_flushes_queued_then_unreliable() {
+        let to = NetworkAddress::Ipv4 {
+            host: [127, 0, 0, 1],
+            port: 27910,
+        };
+        let mut client = Q2Channel::new(Q2ChannelOptions::new(
+            ChannelSide::Client,
+            Q2ChannelProtocol::kex(),
+            ChannelKind::New,
+            0,
+        ))
+        .unwrap();
+        client.queue_reliable(b"rel").unwrap();
+        let mut captured: Vec<Vec<u8>> = Vec::new();
+        let mut emit = |_to: &NetworkAddress, bytes: &[u8]| {
+            captured.push(bytes.to_vec());
+            true
+        };
+        let sent = client.send(&to, b"u", 700, &mut emit).unwrap();
+        assert!(sent);
+        assert_eq!(captured.len(), 2);
+        // Reliable first (0x80000000 sequence), then unreliable (sequence 1).
+        assert_eq!(hex_bytes(&captured[0]), "000000800000008072656c");
+        assert_eq!(hex_bytes(&captured[1]), "010000000000000075");
+        // Failed emit keeps the queued bytes.
+        client.queue_reliable(b"rel").unwrap();
+        let mut reject = |_to: &NetworkAddress, _bytes: &[u8]| false;
+        let sent = client.send(&to, b"", 800, &mut reject).unwrap();
+        assert!(!sent);
+        assert!(client.reliable_pending());
+    }
+
+    #[test]
+    fn kex_overflow_errors() {
+        let mut client = Q2Channel::new(Q2ChannelOptions::new(
+            ChannelSide::Client,
+            Q2ChannelProtocol::kex(),
+            ChannelKind::New,
+            0,
+        ))
+        .unwrap();
+        let huge = vec![0u8; 65528];
+        assert!(client.transmit(&huge, 900).is_err());
+        let to = NetworkAddress::Ipv4 {
+            host: [127, 0, 0, 1],
+            port: 27910,
+        };
+        let mut emit = |_to: &NetworkAddress, _bytes: &[u8]| true;
+        assert!(client.send(&to, &huge, 900, &mut emit).is_err());
     }
 
     #[test]

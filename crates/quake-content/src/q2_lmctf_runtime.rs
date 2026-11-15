@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 LMCTF runtime kernels. Pure core of
-//! `src/content/q2/multiplayer/lmctf/runtime.ts`: team balancing and
-//! switch gating.
+//! `src/content/q2/multiplayer/lmctf/runtime.ts`: team balancing and switch
+//! gating, plus flag/rune spawn dispatch registering into `Q2Foundation`
+//! via [`register_lmctf_classnames`].
 
 /// Team-switch block flag.
 pub const NO_TEAM_SWITCH: i32 = 8;
@@ -58,10 +59,13 @@ pub const TEAM_CHANGE_DEATHS: i32 = -1;
 // exact. Reuses `q2_lmctf_types::renormalized` and
 // `q2_lmctf_spawns::spawn_origin`.
 
+use crate::q2_lmctf_runes::rune_definition;
 use crate::q2_lmctf_spawns::spawn_origin as lmctf_spawn_origin;
 use crate::q2_lmctf_types::renormalized;
+use crate::q2_runtime::{Q2Foundation, Q2Host};
 
-/// Spawn routing decision (`Q2Lmctf::spawn`).
+/// Spawn routing decision (`Q2Lmctf::spawn`: renormalize, then flags, runes,
+/// and the invulnerability drop).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LmctfSpawnRoute {
     TeamSpawn,
@@ -77,14 +81,90 @@ pub fn lmctf_renormalize(classname: &str) -> &str {
     renormalized(classname)
 }
 
-/// Spawn routing after renormalization.
+/// `LmctfFlags::spawn` team from the entity `count` (`flag` classname only).
+pub fn flag_entity_team(count: i32) -> Option<i32> {
+    if count == 1 || count == 2 {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+/// Rune spawn parameters (`LmctfRunes::spawn`: model/count from the table,
+/// vampire aura bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LmctfRuneSpawn {
+    pub kind: &'static str,
+    pub bit: i32,
+    pub model: &'static str,
+    pub count: i32,
+    pub effects: i32,
+    pub render: i32,
+}
+
+/// Rune spawn parameters for a rune classname.
+pub fn rune_spawn(classname: &str) -> Option<LmctfRuneSpawn> {
+    let definition = rune_definition(classname)?;
+    let (effects, render) = if definition.kind == "vampire" {
+        (0x400, 1024)
+    } else {
+        (0, 0)
+    };
+    Some(LmctfRuneSpawn {
+        kind: definition.kind,
+        bit: definition.bit,
+        model: definition.model,
+        count: definition.bit,
+        effects,
+        render,
+    })
+}
+
+/// Spawn routing after renormalization: `flag` is the `LmctfFlags` entity,
+/// rune classnames go to `LmctfRunes`.
 pub fn lmctf_spawn_route(classname: &str) -> LmctfSpawnRoute {
     match classname {
         "info_player_red" | "info_player_blue" => LmctfSpawnRoute::TeamSpawn,
         "info_position" => LmctfSpawnRoute::Position,
-        "info_flag_red" | "info_flag_blue" => LmctfSpawnRoute::Flag,
+        "info_flag_red" | "info_flag_blue" | "flag" => LmctfSpawnRoute::Flag,
         "item_invulnerability" => LmctfSpawnRoute::DropInvulnerability,
-        _ => LmctfSpawnRoute::Unsupported,
+        _ => {
+            if rune_definition(classname).is_some() {
+                LmctfSpawnRoute::Rune
+            } else {
+                LmctfSpawnRoute::Unsupported
+            }
+        }
+    }
+}
+
+/// Every classname the LMCTF spawn modules register. Raw `item_flag_team*`
+/// and `info_player_team*` names renormalize at spawn, so both spellings are
+/// listed; `flag` is the `LmctfFlags` entity and the five runes are the
+/// `LmctfRunes` table.
+pub const LMCTF_CLASSNAMES: &[&str] = &[
+    "item_flag_team1",
+    "item_flag_team2",
+    "info_player_team1",
+    "info_player_team2",
+    "info_flag_red",
+    "info_flag_blue",
+    "info_player_red",
+    "info_player_blue",
+    "info_position",
+    "flag",
+    "item_invulnerability",
+    "damage_rune",
+    "haste_rune",
+    "resist_rune",
+    "regen_rune",
+    "vampire_rune",
+];
+
+/// Register every LMCTF classname into `Q2Foundation`.
+pub fn register_lmctf_classnames<H: Q2Host>(foundation: &mut Q2Foundation<H>) {
+    for classname in LMCTF_CLASSNAMES {
+        foundation.register_classname(classname);
     }
 }
 
@@ -123,10 +203,7 @@ pub fn admitted_observer(spectator: bool, requested: bool) -> bool {
 }
 
 /// `admitted` count without the new member.
-pub fn admitted_counts(
-    teams: &[i32],
-    new_team: i32,
-) -> (i32, i32) {
+pub fn admitted_counts(teams: &[i32], new_team: i32) -> (i32, i32) {
     let mut red = 0;
     let mut blue = 0;
     for team in teams {
@@ -150,12 +227,7 @@ pub enum JoinGate {
 }
 
 /// `join` gate evaluation.
-pub fn join_gate(
-    current_team: i32,
-    team: i32,
-    teams_locked: bool,
-    ctf_flags: i32,
-) -> JoinGate {
+pub fn join_gate(current_team: i32, team: i32, teams_locked: bool, ctf_flags: i32) -> JoinGate {
     if current_team == team {
         JoinGate::SameTeam
     } else if teams_locked {
@@ -294,8 +366,14 @@ mod q2_lmctf_live_tests {
         assert_eq!(lmctf_renormalize("item_flag_team1"), "info_flag_red");
         assert_eq!(lmctf_renormalize("info_player_team2"), "info_player_blue");
         assert_eq!(lmctf_renormalize("monster_soldier"), "monster_soldier");
-        assert_eq!(lmctf_spawn_route("info_player_red"), LmctfSpawnRoute::TeamSpawn);
-        assert_eq!(lmctf_spawn_route("item_invulnerability"), LmctfSpawnRoute::DropInvulnerability);
+        assert_eq!(
+            lmctf_spawn_route("info_player_red"),
+            LmctfSpawnRoute::TeamSpawn
+        );
+        assert_eq!(
+            lmctf_spawn_route("item_invulnerability"),
+            LmctfSpawnRoute::DropInvulnerability
+        );
         assert_eq!(spawn_solid("info_position"), Some("none"));
         assert_eq!(spawn_solid("info_flag_red"), None);
         assert!(drop_invulnerability(0, true));
@@ -347,6 +425,34 @@ mod q2_lmctf_live_tests {
         assert!(team_report(1).contains("red"));
         assert!(team_report(2).contains("blue"));
         assert_eq!(DEATH_STAT, "deaths");
+    }
+
+    #[test]
+    fn flag_rune_spawns_and_roster() {
+        assert_eq!(lmctf_spawn_route("flag"), LmctfSpawnRoute::Flag);
+        assert_eq!(lmctf_spawn_route("info_flag_red"), LmctfSpawnRoute::Flag);
+        assert_eq!(lmctf_spawn_route("damage_rune"), LmctfSpawnRoute::Rune);
+        assert_eq!(lmctf_spawn_route("vampire_rune"), LmctfSpawnRoute::Rune);
+        assert_eq!(
+            lmctf_spawn_route("monster_soldier"),
+            LmctfSpawnRoute::Unsupported
+        );
+        assert_eq!(flag_entity_team(1), Some(1));
+        assert_eq!(flag_entity_team(2), Some(2));
+        assert_eq!(flag_entity_team(0), None);
+        let damage = rune_spawn("damage_rune").unwrap();
+        assert_eq!(damage.kind, "damage");
+        assert_eq!(damage.bit, 1);
+        assert_eq!(damage.count, 1);
+        assert_eq!(damage.model, "models/ctf/damage/tris.md2");
+        assert_eq!((damage.effects, damage.render), (0, 0));
+        let vampire = rune_spawn("vampire_rune").unwrap();
+        assert_eq!((vampire.effects, vampire.render), (0x400, 1024));
+        assert!(rune_spawn("item_flag_team1").is_none());
+        assert_eq!(LMCTF_CLASSNAMES.len(), 16);
+        for name in ["flag", "info_flag_blue", "regen_rune"] {
+            assert!(LMCTF_CLASSNAMES.contains(&name));
+        }
     }
 }
 

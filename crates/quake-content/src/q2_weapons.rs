@@ -216,9 +216,15 @@ mod weapon_tests {
 // stays out; the pure selection, handoff, fallback and frame kernels that the
 // live class delegates to are exact.
 
+use crate::q2_ballistics::{blaster_lifetime, rocket_lifetime};
 use crate::q2_foundation_far::no_infinite_ammo;
 use crate::q2_generic_frame::millisecond_sum;
 use crate::q2_weapon_definitions::q2_weapon_definition;
+use crate::q2_weapon_fire::{
+    bfg_damage, blaster_damage, chaingun_damage, chaingun_shots, hyperblaster_damage,
+    hyperblaster_effects, railgun_damage, rocket_damage, shotgun_params, BLASTER_RERELEASE_SPEED,
+    BLASTER_SPEED, GRENADE_LAUNCHER,
+};
 use crate::q2_weapon_presentation::q2_weapon_animation_rate;
 
 /// Deathmatch flag: weapons stay (canDrop gate).
@@ -497,11 +503,7 @@ pub fn hand_infinite(rerelease: bool, input_infinite: bool, deathmatch_flags: i3
 
 /// `reserveHandGrenade` outcome: active reservations refuse; infinite wins;
 /// otherwise a successful one-grenade debit reserves finitely.
-pub fn hand_reserve(
-    current: HandReservation,
-    infinite: bool,
-    debited: bool,
-) -> HandReservation {
+pub fn hand_reserve(current: HandReservation, infinite: bool, debited: bool) -> HandReservation {
     if current != HandReservation::None {
         current
     } else if infinite {
@@ -515,11 +517,7 @@ pub fn hand_reserve(
 
 /// `cancelHandPreparation` refund: a finite, uncooked reservation on a live
 /// actor returns one grenade.
-pub fn hand_refunds(
-    reservation: HandReservation,
-    grenade_time: f64,
-    live: bool,
-) -> bool {
+pub fn hand_refunds(reservation: HandReservation, grenade_time: f64, live: bool) -> bool {
     reservation == HandReservation::Finite && grenade_time == 0.0 && live
 }
 
@@ -681,16 +679,19 @@ pub fn animation_interval(
     } else {
         native
     };
-    let gun_rate = if interval == native { rate } else { 1.0 / interval };
+    let gun_rate = if interval == native {
+        rate
+    } else {
+        1.0 / interval
+    };
     (interval, gun_rate)
 }
 
 /// `tick` rerelease catch-up step count: how many animation intervals remain
 /// between the think time and the millisecond-rounded frame end.
 pub fn catchup_steps(now: f64, think_time: f64, frame_seconds: f64, interval: f64) -> i32 {
-    let mut remaining =
-        (millisecond_sum(now, frame_seconds) * 1000.0).round() as i64
-            - (think_time * 1000.0).round() as i64;
+    let mut remaining = (millisecond_sum(now, frame_seconds) * 1000.0).round() as i64
+        - (think_time * 1000.0).round() as i64;
     let step = (interval * 1000.0).round() as i64;
     if remaining <= 0 || step <= 0 {
         return 0;
@@ -709,15 +710,338 @@ pub fn dualfire_due(rerelease: bool, quad_fire_until: f64, now: f64, last: f64) 
 }
 
 /// `present` view-model fallback: holstered hides the model.
-pub fn present_model(
-    holstered: bool,
-    view_model: Option<&str>,
-    definition_model: &str,
-) -> String {
+pub fn present_model(holstered: bool, view_model: Option<&str>, definition_model: &str) -> String {
     if holstered {
         String::new()
     } else {
         view_model.unwrap_or(definition_model).to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recoil setter + selection/fire dispatch. Port of
+// `weapons/presentation.ts` (`setQ2WeaponRecoil`, `q2WeaponRecoil`) and the
+// `Q2Weapons` selection/`fire` dispatch in `weapons/player.ts`, fed by the
+// `q2_weapon_fire` parameter math and `q2_ballistics` lifetime kernels.
+
+/// `setQ2WeaponRecoil`: store the kick vectors and set the duration clock.
+/// `duration` defaults to 0.2 (rerelease) or 0 (classic); the rerelease
+/// deadline uses the integral-millisecond sum.
+pub fn set_weapon_recoil(
+    state: &mut Q2WeaponStateLive,
+    rerelease: bool,
+    now: f64,
+    origin: [f64; 3],
+    angles: [f64; 3],
+    duration: Option<f64>,
+) {
+    let duration = duration.unwrap_or(if rerelease { 0.2 } else { 0.0 });
+    state.kick_origin = origin;
+    state.kick_angles = angles;
+    state.kick_time = now;
+    state.kick_duration = duration;
+    state.kick_until = if rerelease {
+        millisecond_sum(now, duration)
+    } else {
+        now + duration
+    };
+}
+
+/// `Q2Weapons::kick`: recoil with the edition-default duration.
+pub fn weapon_kick(
+    state: &mut Q2WeaponStateLive,
+    rerelease: bool,
+    now: f64,
+    origin: [f64; 3],
+    angles: [f64; 3],
+) {
+    set_weapon_recoil(state, rerelease, now, origin, angles, None);
+}
+
+/// `q2WeaponRecoil`: classic kicks last one source frame (impulse only);
+/// rerelease kicks decay linearly over the duration.
+pub fn weapon_recoil(state: &Q2WeaponStateLive, rerelease: bool, now: f64) -> ([f64; 3], [f64; 3]) {
+    let impulse = if now == state.kick_time { 1.0 } else { 0.0 };
+    let factor = if state.kick_duration == 0.0 {
+        impulse
+    } else {
+        ((state.kick_until - now) / state.kick_duration).clamp(0.0, 1.0)
+    };
+    let origin_factor = if rerelease { factor } else { impulse };
+    (
+        [
+            state.kick_origin[0] * origin_factor,
+            state.kick_origin[1] * origin_factor,
+            state.kick_origin[2] * origin_factor,
+        ],
+        [
+            state.kick_angles[0] * factor,
+            state.kick_angles[1] * factor,
+            state.kick_angles[2] * factor,
+        ],
+    )
+}
+
+/// One `Q2WeaponExtension::selection` row: an extension that claims the
+/// requested name and provides its own weapon instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponExtensionSelection {
+    pub requested: &'static str,
+    pub provides: &'static str,
+}
+
+/// `requestWeapon` extension dispatch: the first extension claiming the
+/// requested name wins. Host registers extensions in source order and passes
+/// only claimants whose `choose` predicate returned true.
+pub fn selection_target<'a>(
+    requested: &str,
+    extensions: &'a [WeaponExtensionSelection],
+) -> Option<&'a str> {
+    extensions
+        .iter()
+        .find(|extension| extension.requested == requested)
+        .map(|extension| extension.provides)
+}
+
+/// `requestWeapon` state effect: a selected weapon becomes pending.
+pub fn apply_selection(state: &mut Q2WeaponStateLive, selection: WeaponSelection, name: &str) {
+    if selection == WeaponSelection::Selected {
+        state.pending = Some(name.to_string());
+    }
+}
+
+/// `Q2Weapons::fire` dispatch branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponFireKind {
+    Blaster,
+    Bullet,
+    Shotgun,
+    Grenade,
+    Rocket,
+    Rail,
+    Bfg,
+    HandGrenade,
+}
+
+/// `Q2Weapons::fire` parameter bundle for one weapon at one firing frame.
+/// Values mirror the `fireBlaster`/`fireBullet`/`fireShotgun`/`fireGrenade`/
+/// `fireRocket`/`fireRail`/`fireBfg` call arguments in `player.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponFire {
+    pub kind: WeaponFireKind,
+    pub damage: i32,
+    pub knockback: i32,
+    /// Bullet/shot spread pair (horizontal, vertical).
+    pub direction_spread: [f64; 2],
+    pub speed: f64,
+    pub fuse: f64,
+    /// Grenade/rocket/BFG radius.
+    pub radius: i32,
+    /// Shotgun pellet count per group (super shotgun fires two yaw groups).
+    pub pellets: i32,
+    /// Muzzle-flash id.
+    pub flash: i32,
+    /// Projectile effects bit (blaster 8, hyper per-frame via
+    /// `hyperblaster_effects`, else 0).
+    pub effects: i32,
+    /// Means of death (`MOD` table in `types.ts`).
+    pub means: i32,
+}
+
+/// `Q2Weapons::fire` dispatch: weapon name plus edition/frame context to the
+/// `q2_weapon_fire` parameter math. Unknown names (extensions such as the
+/// grapple, which provide their own `fire`) return `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn weapon_fire(
+    name: &str,
+    rerelease: bool,
+    deathmatch: bool,
+    random: f64,
+    frame: i32,
+    continues_attack: bool,
+) -> Option<WeaponFire> {
+    let bolt_speed = if rerelease {
+        BLASTER_RERELEASE_SPEED
+    } else {
+        BLASTER_SPEED
+    };
+    match name {
+        // this.blaster(context, zero, rerelease || deathmatch ? 15 : 10, false, 8)
+        "blaster" => Some(WeaponFire {
+            kind: WeaponFireKind::Blaster,
+            damage: blaster_damage(rerelease, deathmatch),
+            knockback: 0,
+            direction_spread: [0.0, 0.0],
+            speed: bolt_speed,
+            fuse: 0.0,
+            radius: 0,
+            pellets: 0,
+            flash: 0,
+            effects: 8,
+            means: mod_value("blaster").unwrap_or(0),
+        }),
+        // this.hyperblaster(context): blaster damage/bolt with spin offsets.
+        "hyperblaster" => Some(WeaponFire {
+            kind: WeaponFireKind::Blaster,
+            damage: hyperblaster_damage(deathmatch),
+            knockback: 0,
+            direction_spread: [0.0, 0.0],
+            speed: bolt_speed,
+            fuse: 0.0,
+            radius: 0,
+            pellets: 0,
+            flash: 14,
+            effects: hyperblaster_effects(frame),
+            means: mod_value("hyperblaster").unwrap_or(0),
+        }),
+        // this.machinegun: fireBullet(8, 2, 300, 500).
+        "machinegun" => Some(WeaponFire {
+            kind: WeaponFireKind::Bullet,
+            damage: 8,
+            knockback: 2,
+            direction_spread: [300.0, 500.0],
+            speed: 0.0,
+            fuse: 0.0,
+            radius: 0,
+            pellets: 0,
+            flash: 1,
+            effects: 0,
+            means: mod_value("machinegun").unwrap_or(0),
+        }),
+        // this.chaingun: fireBullet(dm ? 6 : 8, 2, 300, 500), flash 3+shots-1.
+        "chaingun" => Some(WeaponFire {
+            kind: WeaponFireKind::Bullet,
+            damage: chaingun_damage(deathmatch),
+            knockback: 2,
+            direction_spread: [300.0, 500.0],
+            speed: 0.0,
+            fuse: 0.0,
+            radius: 0,
+            pellets: 0,
+            flash: chaingun_shots(frame, continues_attack) + 2,
+            effects: 0,
+            means: mod_value("chaingun").unwrap_or(0),
+        }),
+        // this.shotgun: fireShotgun(4, 8, 500, 500, 12).
+        "shotgun" => {
+            let (_, damage, knockback, range) = shotgun_params(false);
+            Some(WeaponFire {
+                kind: WeaponFireKind::Shotgun,
+                damage,
+                knockback,
+                direction_spread: [range as f64, 500.0],
+                speed: 0.0,
+                fuse: 0.0,
+                radius: 0,
+                pellets: 12,
+                flash: 2,
+                effects: 0,
+                means: mod_value("shotgun").unwrap_or(0),
+            })
+        }
+        // this.shotgun(super): fireShotgun(6, 12, 1000, 500, 10) per yaw group.
+        "supershotgun" => {
+            let (_, damage, knockback, range) = shotgun_params(true);
+            Some(WeaponFire {
+                kind: WeaponFireKind::Shotgun,
+                damage,
+                knockback,
+                direction_spread: [range as f64, 500.0],
+                speed: 0.0,
+                fuse: 0.0,
+                radius: 0,
+                pellets: 10,
+                flash: 13,
+                effects: 0,
+                means: mod_value("supershotgun").unwrap_or(0),
+            })
+        }
+        // this.grenadeLauncher: fireGrenade(120, 600, 2.5, 160).
+        "grenadelauncher" => {
+            let (damage, speed, fuse, radius) = GRENADE_LAUNCHER;
+            Some(WeaponFire {
+                kind: WeaponFireKind::Grenade,
+                damage,
+                knockback: 0,
+                direction_spread: [0.0, 0.0],
+                speed,
+                fuse,
+                radius,
+                pellets: 0,
+                flash: 8,
+                effects: 0,
+                means: mod_value("grenade").unwrap_or(0),
+            })
+        }
+        // this.rocketLauncher: fireRocket(100 + random*20, 650, 120, 120).
+        "rocketlauncher" => Some(WeaponFire {
+            kind: WeaponFireKind::Rocket,
+            damage: rocket_damage(random),
+            knockback: 0,
+            direction_spread: [0.0, 0.0],
+            speed: 650.0,
+            fuse: 0.0,
+            radius: 120,
+            pellets: 0,
+            flash: 7,
+            effects: 0,
+            means: mod_value("rocket").unwrap_or(0),
+        }),
+        // this.railgun: fireRail(dm ? 100 : 125/150, dm ? 200 : 225/250).
+        "railgun" => {
+            let (damage, knockback) = railgun_damage(rerelease, deathmatch);
+            Some(WeaponFire {
+                kind: WeaponFireKind::Rail,
+                damage,
+                knockback,
+                direction_spread: [0.0, 0.0],
+                speed: 0.0,
+                fuse: 0.0,
+                radius: 0,
+                pellets: 0,
+                flash: 6,
+                effects: 0,
+                means: mod_value("railgun").unwrap_or(0),
+            })
+        }
+        // this.bfg: fireBfg(dm ? 200 : 500, 400, 1000), flash 19 (rerelease).
+        "bfg" => Some(WeaponFire {
+            kind: WeaponFireKind::Bfg,
+            damage: bfg_damage(deathmatch),
+            knockback: 0,
+            direction_spread: [0.0, 0.0],
+            speed: 400.0,
+            fuse: 0.0,
+            radius: 1000,
+            pellets: 0,
+            flash: if rerelease { 19 } else { 0 },
+            effects: 0,
+            means: mod_value("bfgBlast").unwrap_or(0),
+        }),
+        // this.throwGrenade: damage comes from the hand-throw kernel.
+        "grenades" => Some(WeaponFire {
+            kind: WeaponFireKind::HandGrenade,
+            damage: 0,
+            knockback: 0,
+            direction_spread: [0.0, 0.0],
+            speed: 0.0,
+            fuse: 0.0,
+            radius: 0,
+            pellets: 0,
+            flash: 0,
+            effects: 0,
+            means: mod_value("handGrenade").unwrap_or(0),
+        }),
+        _ => None,
+    }
+}
+
+/// Projectile despawn schedule over `q2_ballistics` lifetimes.
+pub fn fire_lifetime(fire: &WeaponFire) -> Option<f64> {
+    match fire.kind {
+        WeaponFireKind::Blaster => Some(blaster_lifetime()),
+        WeaponFireKind::Rocket => Some(rocket_lifetime(fire.speed)),
+        _ => None,
     }
 }
 
@@ -833,9 +1157,18 @@ mod live_tests {
         assert!(hand_infinite(false, true, 0));
         assert!(hand_infinite(false, false, DM_INFINITE_AMMO));
         assert!(hand_infinite(true, true, 0));
-        assert_eq!(hand_reserve(HandReservation::None, false, true), HandReservation::Finite);
-        assert_eq!(hand_reserve(HandReservation::Finite, false, true), HandReservation::Finite);
-        assert_eq!(hand_reserve(HandReservation::None, false, false), HandReservation::None);
+        assert_eq!(
+            hand_reserve(HandReservation::None, false, true),
+            HandReservation::Finite
+        );
+        assert_eq!(
+            hand_reserve(HandReservation::Finite, false, true),
+            HandReservation::Finite
+        );
+        assert_eq!(
+            hand_reserve(HandReservation::None, false, false),
+            HandReservation::None
+        );
         assert!(hand_refunds(HandReservation::Finite, 0.0, true));
         assert!(!hand_refunds(HandReservation::Infinite, 0.0, true));
         assert!(ammo_free(None, false, false, 0));
@@ -855,8 +1188,20 @@ mod live_tests {
         assert_eq!(state.primary_handoff, HandHandoff::Holstering);
         assert!(holster_completes(&state, true));
         assert!(!holster_completes(&state, false));
-        assert!(change_weapon_deferred(HandHandoff::Active, true, true, false, true));
-        assert!(!change_weapon_deferred(HandHandoff::Active, true, true, true, true));
+        assert!(change_weapon_deferred(
+            HandHandoff::Active,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!change_weapon_deferred(
+            HandHandoff::Active,
+            true,
+            true,
+            true,
+            true
+        ));
         assert_eq!(machinegun_shots(8, true), 9);
         assert_eq!(machinegun_shots(9, true), 9);
         assert_eq!(machinegun_shots(5, false), 5);
@@ -891,12 +1236,20 @@ mod live_tests {
 
     #[test]
     fn intervals_and_checkpoint() {
-        let (interval, gun_rate) = animation_interval(
-            false, 0.1, "firing", 5, 0.0, false, 1.0, false, None, true,
-        );
+        let (interval, gun_rate) =
+            animation_interval(false, 0.1, "firing", 5, 0.0, false, 1.0, false, None, true);
         assert!((interval - 0.1).abs() < 1e-9 && (gun_rate - 10.0).abs() < 1e-9);
         let (interval, gun_rate) = animation_interval(
-            false, 0.1, "firing", 5, 0.0, false, 1.0, false, Some(0.05), true,
+            false,
+            0.1,
+            "firing",
+            5,
+            0.0,
+            false,
+            1.0,
+            false,
+            Some(0.05),
+            true,
         );
         assert!((interval - 0.05).abs() < 1e-9 && (gun_rate - 20.0).abs() < 1e-9);
         assert_eq!(catchup_steps(1.0, 1.1, 0.1, 0.1), 0);
@@ -906,9 +1259,137 @@ mod live_tests {
         assert!(!dualfire_due(false, 2.0, 1.0, 0.5));
         assert_eq!(CHECKPOINT_FORMAT_VERSION, 3);
         assert_eq!(CHECKPOINT_RULES, ["base", "ctf", "lmctf"]);
-        assert!(checkpoint_compatible("base", "base", &["blaster".to_string()], &["blaster".to_string()]).is_ok());
+        assert!(checkpoint_compatible(
+            "base",
+            "base",
+            &["blaster".to_string()],
+            &["blaster".to_string()]
+        )
+        .is_ok());
         assert!(checkpoint_compatible("ctf", "base", &[], &[]).is_err());
         assert!(checkpoint_compatible("base", "base", &["blaster".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn recoil_setter_and_digest() {
+        let mut state = Q2WeaponStateLive::default();
+        weapon_kick(&mut state, true, 1.0, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
+        assert_eq!(state.kick_origin, [1.0, 2.0, 3.0]);
+        assert_eq!(state.kick_angles, [4.0, 5.0, 6.0]);
+        assert!((state.kick_duration - 0.2).abs() < 1e-9);
+        assert!((state.kick_until - 1.2).abs() < 1e-9);
+        let (origin, angles) = weapon_recoil(&state, true, 1.0);
+        assert_eq!(origin, [1.0, 2.0, 3.0]);
+        assert_eq!(angles, [4.0, 5.0, 6.0]);
+        let (origin, _) = weapon_recoil(&state, true, 1.1);
+        assert!((origin[0] - 0.5).abs() < 1e-9);
+        let (origin, angles) = weapon_recoil(&state, false, 1.1);
+        assert_eq!(origin, [0.0, 0.0, 0.0]);
+        assert!((angles[0] - 2.0).abs() < 1e-9);
+        set_weapon_recoil(
+            &mut state,
+            false,
+            2.0,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            Some(0.5),
+        );
+        assert!((state.kick_until - 2.5).abs() < 1e-9);
+        assert_eq!(
+            weapon_recoil(&state, false, 2.0),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        );
+        weapon_kick(&mut state, false, 3.0, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(state.kick_duration, 0.0);
+        assert_eq!(state.kick_until, 3.0);
+    }
+
+    #[test]
+    fn selection_extension_dispatch() {
+        let rows = [
+            WeaponExtensionSelection {
+                requested: "grapple",
+                provides: "grapple_extended",
+            },
+            WeaponExtensionSelection {
+                requested: "blaster",
+                provides: "blaster_extended",
+            },
+        ];
+        assert_eq!(selection_target("grapple", &rows), Some("grapple_extended"));
+        assert_eq!(selection_target("blaster", &rows), Some("blaster_extended"));
+        assert_eq!(selection_target("shotgun", &rows), None);
+        let mut state = Q2WeaponStateLive::default();
+        apply_selection(&mut state, WeaponSelection::Selected, "grapple_extended");
+        assert_eq!(state.pending, Some("grapple_extended".to_string()));
+        apply_selection(&mut state, WeaponSelection::Current, "blaster");
+        assert_eq!(state.pending, Some("grapple_extended".to_string()));
+    }
+
+    #[test]
+    fn fire_dispatch_cases() {
+        let blaster = weapon_fire("blaster", false, false, 0.0, 0, false).unwrap();
+        assert_eq!(blaster.kind, WeaponFireKind::Blaster);
+        assert_eq!(blaster.damage, 10);
+        assert_eq!(blaster.speed, 1000.0);
+        assert_eq!(blaster.effects, 8);
+        assert_eq!(blaster.means, 1);
+        let rerelease = weapon_fire("blaster", true, false, 0.0, 0, false).unwrap();
+        assert_eq!(rerelease.damage, 15);
+        assert_eq!(rerelease.speed, 1500.0);
+        let hyper = weapon_fire("hyperblaster", false, false, 0.0, 8, true).unwrap();
+        assert_eq!(hyper.damage, 20);
+        assert_eq!(hyper.flash, 14);
+        assert_eq!(hyper.effects, 64);
+        assert_eq!(hyper.means, 10);
+        let mg = weapon_fire("machinegun", false, false, 0.0, 0, false).unwrap();
+        assert_eq!(mg.kind, WeaponFireKind::Bullet);
+        assert_eq!(mg.damage, 8);
+        assert_eq!(mg.direction_spread, [300.0, 500.0]);
+        let cg = weapon_fire("chaingun", false, false, 0.0, 20, true).unwrap();
+        assert_eq!(cg.damage, 8);
+        assert_eq!(cg.flash, 5);
+        assert_eq!(cg.means, 5);
+        let sg = weapon_fire("shotgun", false, false, 0.0, 0, false).unwrap();
+        assert_eq!(sg.damage, 4);
+        assert_eq!(sg.knockback, 8);
+        assert_eq!(sg.pellets, 12);
+        let ssg = weapon_fire("supershotgun", false, false, 0.0, 0, false).unwrap();
+        assert_eq!(ssg.damage, 6);
+        assert_eq!(ssg.pellets, 10);
+        let gl = weapon_fire("grenadelauncher", false, false, 0.0, 0, false).unwrap();
+        assert_eq!(gl.kind, WeaponFireKind::Grenade);
+        assert_eq!(gl.damage, 120);
+        assert_eq!(gl.speed, 600.0);
+        assert_eq!(gl.fuse, 2.5);
+        assert_eq!(gl.radius, 160);
+        assert_eq!(gl.means, 6);
+        let rl = weapon_fire("rocketlauncher", false, false, 0.5, 0, false).unwrap();
+        assert_eq!(rl.kind, WeaponFireKind::Rocket);
+        assert_eq!(rl.damage, 110);
+        assert_eq!(rl.radius, 120);
+        let rail = weapon_fire("railgun", true, false, 0.0, 0, false).unwrap();
+        assert_eq!(rail.damage, 125);
+        assert_eq!(rail.knockback, 225);
+        let bfg = weapon_fire("bfg", true, false, 0.0, 0, false).unwrap();
+        assert_eq!(bfg.damage, 500);
+        assert_eq!(bfg.flash, 19);
+        assert_eq!(bfg.means, 13);
+        let bfg_classic = weapon_fire("bfg", false, true, 0.0, 0, false).unwrap();
+        assert_eq!(bfg_classic.damage, 200);
+        assert_eq!(bfg_classic.flash, 0);
+        assert_eq!(
+            weapon_fire("grenades", false, false, 0.0, 0, false)
+                .unwrap()
+                .kind,
+            WeaponFireKind::HandGrenade
+        );
+        assert!(weapon_fire("grapple", false, false, 0.0, 0, false).is_none());
+        let blaster = weapon_fire("blaster", false, false, 0.0, 0, false).unwrap();
+        assert!((fire_lifetime(&blaster).unwrap() - 2.0).abs() < 1e-9);
+        let rocket = weapon_fire("rocketlauncher", false, false, 0.0, 0, false).unwrap();
+        assert!((fire_lifetime(&rocket).unwrap() - 8000.0 / 650.0).abs() < 1e-9);
+        assert!(fire_lifetime(&sg).is_none());
     }
 }
 
@@ -919,8 +1400,8 @@ mod live_tests {
 
 // ---------------------------------------------------------------------------
 use crate::q2_entity_services::{
-    allocated_slot, freed_reusable, masked_spawnflags, next_sequence, noise_index,
-    pick_target_index, radius_points, areaportal_skip, schedule_time, spawnflags_mask,
+    allocated_slot, areaportal_skip, freed_reusable, masked_spawnflags, next_sequence, noise_index,
+    pick_target_index, radius_points, schedule_time, spawnflags_mask,
 };
 
 /// Re-export of spawnflags mask (rerelease 0xff00, classic 0x1f00).
@@ -939,11 +1420,7 @@ pub fn entity_freed_reusable(freed: f64, now: f64) -> bool {
 }
 
 /// Allocated-slot re-export.
-pub fn entity_allocated_slot(
-    classname: &str,
-    reusable: Option<i32>,
-    next_source: &mut i32,
-) -> i32 {
+pub fn entity_allocated_slot(classname: &str, reusable: Option<i32>, next_source: &mut i32) -> i32 {
     allocated_slot(classname, reusable, next_source)
 }
 

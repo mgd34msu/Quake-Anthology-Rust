@@ -25,8 +25,8 @@ use crate::seat_settings::{
 };
 use crate::setting_declarations::LayerFormat;
 use crate::setting_layers::{
-    absorb_changes, detect_hand_edits, effective_set, empty_high, empty_overrides,
-    seed_high, v1_setting, EffectiveSet, GameOverrides, HighLevel, LayerBind, LAYER_VERSION,
+    absorb_changes, detect_hand_edits, effective_set, empty_high, empty_overrides, seed_high,
+    v1_setting, EffectiveSet, GameOverrides, HighLevel, LayerBind, LAYER_VERSION,
 };
 use crate::setting_spellings::{setting_for, to_canonical};
 
@@ -146,13 +146,19 @@ pub fn validate_spec_value(spec: &CvarSettingSpec, value: &str) -> Result<(), St
             if value == "0" || value == "1" {
                 Ok(())
             } else {
-                Err(format!("Toggle setting {} must be \"0\" or \"1\"", spec.name))
+                Err(format!(
+                    "Toggle setting {} must be \"0\" or \"1\"",
+                    spec.name
+                ))
             }
         }
-        CvarSettingSpecKind::Slider { minimum, maximum, .. } => {
-            let number = value.trim().parse::<f64>().map_err(|_| {
-                format!("Slider setting {} must be a number", spec.name)
-            })?;
+        CvarSettingSpecKind::Slider {
+            minimum, maximum, ..
+        } => {
+            let number = value
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Slider setting {} must be a number", spec.name))?;
             if !number.is_finite() || number < *minimum || number > *maximum {
                 Err(format!(
                     "Slider setting {} must be between {} and {}",
@@ -166,7 +172,10 @@ pub fn validate_spec_value(spec: &CvarSettingSpec, value: &str) -> Result<(), St
             if choices.iter().any(|choice| choice.id == value) {
                 Ok(())
             } else {
-                Err(format!("Choice setting {} must be one of its choices", spec.name))
+                Err(format!(
+                    "Choice setting {} must be one of its choices",
+                    spec.name
+                ))
             }
         }
         CvarSettingSpecKind::TextEntry { maximum_length, .. } => {
@@ -187,11 +196,19 @@ pub fn validate_spec_value(spec: &CvarSettingSpec, value: &str) -> Result<(), St
 /// `step` above `minimum`.
 pub fn snap_slider_value(spec: &CvarSettingSpec, value: f64) -> Result<f64, String> {
     validate_cvar_setting_spec(spec)?;
-    let CvarSettingSpecKind::Slider { minimum, maximum, step } = &spec.kind else {
+    let CvarSettingSpecKind::Slider {
+        minimum,
+        maximum,
+        step,
+    } = &spec.kind
+    else {
         return Err(format!("Setting {} is not a slider", spec.name));
     };
     if !value.is_finite() {
-        return Err(format!("Slider setting {} must be a finite number", spec.name));
+        return Err(format!(
+            "Slider setting {} must be a finite number",
+            spec.name
+        ));
     }
     let clamped = value.clamp(*minimum, *maximum);
     let snapped = minimum + ((clamped - minimum) / step).round() * step;
@@ -215,21 +232,37 @@ pub fn validate_cvar_setting_spec(spec: &CvarSettingSpec) -> Result<(), String> 
     }
     match &spec.kind {
         CvarSettingSpecKind::Toggle => Ok(()),
-        CvarSettingSpecKind::Slider { minimum, maximum, step } => {
+        CvarSettingSpecKind::Slider {
+            minimum,
+            maximum,
+            step,
+        } => {
             if !minimum.is_finite() || !maximum.is_finite() || !step.is_finite() {
-                return Err(format!("Slider setting {} needs finite bounds and step", spec.name));
+                return Err(format!(
+                    "Slider setting {} needs finite bounds and step",
+                    spec.name
+                ));
             }
             if minimum > maximum {
-                return Err(format!("Slider setting {} minimum exceeds maximum", spec.name));
+                return Err(format!(
+                    "Slider setting {} minimum exceeds maximum",
+                    spec.name
+                ));
             }
             if *step <= 0.0 {
-                return Err(format!("Slider setting {} step must be positive", spec.name));
+                return Err(format!(
+                    "Slider setting {} step must be positive",
+                    spec.name
+                ));
             }
             Ok(())
         }
         CvarSettingSpecKind::Choice { choices } => {
             if choices.is_empty() {
-                return Err(format!("Choice setting {} needs at least one choice", spec.name));
+                return Err(format!(
+                    "Choice setting {} needs at least one choice",
+                    spec.name
+                ));
             }
             let mut seen = std::collections::HashSet::new();
             for choice in choices {
@@ -237,14 +270,20 @@ pub fn validate_cvar_setting_spec(spec: &CvarSettingSpec) -> Result<(), String> 
                     return Err(format!("Choice setting {} has an empty choice", spec.name));
                 }
                 if !seen.insert(choice.id.clone()) {
-                    return Err(format!("Choice setting {} repeats choice {}", spec.name, choice.id));
+                    return Err(format!(
+                        "Choice setting {} repeats choice {}",
+                        spec.name, choice.id
+                    ));
                 }
             }
             Ok(())
         }
         CvarSettingSpecKind::TextEntry { maximum_length, .. } => {
             if *maximum_length == 0 {
-                return Err(format!("Text setting {} needs a positive length limit", spec.name));
+                return Err(format!(
+                    "Text setting {} needs a positive length limit",
+                    spec.name
+                ));
             }
             Ok(())
         }
@@ -279,7 +318,14 @@ pub fn toggle_spec(
     restart: Option<RestartKind>,
     group: Option<&str>,
 ) -> Result<CvarSettingSpec, String> {
-    build_spec(name, label, category, restart, group, CvarSettingSpecKind::Toggle)
+    build_spec(
+        name,
+        label,
+        category,
+        restart,
+        group,
+        CvarSettingSpecKind::Toggle,
+    )
 }
 
 /// Validated slider spec (`kind: "slider"`).
@@ -299,7 +345,11 @@ pub fn slider_spec(
         category,
         restart,
         group,
-        CvarSettingSpecKind::Slider { minimum, maximum, step },
+        CvarSettingSpecKind::Slider {
+            minimum,
+            maximum,
+            step,
+        },
     )
 }
 
@@ -312,7 +362,14 @@ pub fn choice_spec(
     group: Option<&str>,
     choices: Vec<UiChoice>,
 ) -> Result<CvarSettingSpec, String> {
-    build_spec(name, label, category, restart, group, CvarSettingSpecKind::Choice { choices })
+    build_spec(
+        name,
+        label,
+        category,
+        restart,
+        group,
+        CvarSettingSpecKind::Choice { choices },
+    )
 }
 
 /// Validated text-entry spec (`kind: "text-entry"`).
@@ -331,7 +388,10 @@ pub fn text_entry_spec(
         category,
         restart,
         group,
-        CvarSettingSpecKind::TextEntry { maximum_length, submit_only },
+        CvarSettingSpecKind::TextEntry {
+            maximum_length,
+            submit_only,
+        },
     )
 }
 
@@ -389,7 +449,10 @@ pub fn encode_uri_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
         if unreserved {
             out.push(byte as char);
         } else {
@@ -424,10 +487,13 @@ fn binds_from_value(value: Option<&Value>) -> HashMap<String, LayerBind> {
             Some(Value::Null) => None,
             _ => continue,
         };
-        out.insert(key.clone(), LayerBind {
-            key: bound.to_string(),
-            command,
-        });
+        out.insert(
+            key.clone(),
+            LayerBind {
+                key: bound.to_string(),
+                command,
+            },
+        );
     }
     out
 }
@@ -570,7 +636,8 @@ impl LayerStore {
                         if text == "1" { "-0.022" } else { "0.022" }.to_string(),
                     );
                 } else if let Some(canonical) = v1_setting(name) {
-                    high.settings.insert(canonical.to_string(), text.to_string());
+                    high.settings
+                        .insert(canonical.to_string(), text.to_string());
                 }
             }
         }
@@ -623,7 +690,11 @@ impl LayerStore {
             },
         };
         if version < LAYER_VERSION {
-            let _ = self.save_game(id, &loaded.overrides, loaded.record.as_ref().map(snapshot_of).as_ref());
+            let _ = self.save_game(
+                id,
+                &loaded.overrides,
+                loaded.record.as_ref().map(snapshot_of).as_ref(),
+            );
         }
         loaded
     }
@@ -792,7 +863,9 @@ impl GameLayers {
             );
         }
         if dirty_high {
-            self.store.save_high(&high).map_err(|error| error.to_string())?;
+            self.store
+                .save_high(&high)
+                .map_err(|error| error.to_string())?;
         }
         if dirty_game {
             let snapshot = self.record.as_ref().map(snapshot_of);
@@ -833,7 +906,9 @@ impl GameLayers {
             &mut self.overrides,
         );
         if touched.high {
-            self.store.save_high(high).map_err(|error| error.to_string())?;
+            self.store
+                .save_high(high)
+                .map_err(|error| error.to_string())?;
         }
         self.loaded = effective_set(self.format, high, &self.overrides);
         self.local_binds.clear();
@@ -886,7 +961,9 @@ pub fn write_atomic_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         path.extension().and_then(|e| e.to_str()).unwrap_or(""),
         nonce
     ));
-    let tmp = if path.extension().is_some() { tmp } else {
+    let tmp = if path.extension().is_some() {
+        tmp
+    } else {
         let mut name = tmp.into_os_string();
         name.push(format!(".{:08x}.tmp", nonce));
         PathBuf::from(name)
@@ -911,7 +988,10 @@ pub fn settings_file_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     if name_path.is_absolute() {
         return Err("Settings path escapes the writable directory".to_string());
     }
-    if name_path.components().any(|component| component.as_os_str() == "..") {
+    if name_path
+        .components()
+        .any(|component| component.as_os_str() == "..")
+    {
         return Err("Settings path escapes the writable directory".to_string());
     }
     let resolved_root = if root.is_absolute() {
@@ -929,12 +1009,18 @@ pub fn settings_file_path(root: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 fn json_number(value: f64) -> Value {
-    serde_json::Number::from_f64(value).map(Value::Number).unwrap_or(Value::Null)
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 fn curve_to_json(curve: &StickCurve) -> Value {
     match curve {
-        StickCurve::Radial { deadzone, outer_threshold, exponent } => serde_json::json!({
+        StickCurve::Radial {
+            deadzone,
+            outer_threshold,
+            exponent,
+        } => serde_json::json!({
             "kind": "radial",
             "deadzone": json_number(*deadzone),
             "exponent": json_number(*exponent),
@@ -998,7 +1084,11 @@ fn physical_to_json(input: &crate::seat_settings::PhysicalInput) -> Value {
         PhysicalInput::ControllerButton { device, button } => serde_json::json!({
             "kind": "controller-button", "device": device, "button": button,
         }),
-        PhysicalInput::ControllerAxis { device, axis, direction } => serde_json::json!({
+        PhysicalInput::ControllerAxis {
+            device,
+            axis,
+            direction,
+        } => serde_json::json!({
             "kind": "controller-axis", "device": device, "axis": axis.name(), "direction": direction,
         }),
     }
@@ -1040,12 +1130,24 @@ pub fn seat_settings_to_json(settings: &SeatSettings) -> Value {
     if let Some(always_run) = settings.always_run {
         map.insert("alwaysRun".to_string(), Value::Bool(always_run));
     }
-    map.insert("history".to_string(), Value::Array(settings.history.iter().map(|item| Value::String(item.clone())).collect()));
+    map.insert(
+        "history".to_string(),
+        Value::Array(
+            settings
+                .history
+                .iter()
+                .map(|item| Value::String(item.clone()))
+                .collect(),
+        ),
+    );
     map.insert("rumble".to_string(), Value::Bool(settings.rumble));
     if let Some(strength) = settings.rumble_strength {
         map.insert("rumbleStrength".to_string(), json_number(strength));
     }
-    map.insert("controller".to_string(), controller_to_json(&settings.controller));
+    map.insert(
+        "controller".to_string(),
+        controller_to_json(&settings.controller),
+    );
     Value::Object(map)
 }
 
@@ -1077,14 +1179,18 @@ pub fn gyro_profile_to_json(profile: &GyroProfile) -> Value {
 
 /// Parse an input-routing document (`{ version: 1, keyboardSeat }`).
 pub fn parse_input_routing(value: &Value) -> Result<Option<i64>, String> {
-    let data = value.as_object().ok_or_else(|| "Expected a settings object".to_string())?;
+    let data = value
+        .as_object()
+        .ok_or_else(|| "Expected a settings object".to_string())?;
     if data.get("version").and_then(Value::as_i64) != Some(1) {
         return Err("Unsupported input routing document".to_string());
     }
     match &data["keyboardSeat"] {
         Value::Null => Ok(None),
         seat => {
-            let seat = seat.as_f64().ok_or_else(|| "Expected a nonnegative settings integer".to_string())?;
+            let seat = seat
+                .as_f64()
+                .ok_or_else(|| "Expected a nonnegative settings integer".to_string())?;
             if seat < 0.0 || seat.fract() != 0.0 || seat > 9_007_199_254_740_991.0 {
                 return Err("Expected a nonnegative settings integer".to_string());
             }
@@ -1105,11 +1211,17 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), legacy: None }
+        Self {
+            root: root.into(),
+            legacy: None,
+        }
     }
 
     pub fn with_legacy(root: impl Into<PathBuf>, legacy: PathBuf) -> Self {
-        Self { root: root.into(), legacy: Some(Box::new(Self::new(legacy))) }
+        Self {
+            root: root.into(),
+            legacy: Some(Box::new(Self::new(legacy))),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -1123,7 +1235,12 @@ impl ConfigStore {
     /// Decode and validate one stored document (`ConfigStore.decoded`):
     /// a document that cannot be read is renamed to `.bad` so the next
     /// save does not erase it, and loads as absent.
-    fn decoded<T>(&self, name: &str, text: &str, parse: impl FnOnce(Value) -> Result<T, String>) -> Option<T> {
+    fn decoded<T>(
+        &self,
+        name: &str,
+        text: &str,
+        parse: impl FnOnce(Value) -> Result<T, String>,
+    ) -> Option<T> {
         let value: Value = match serde_json::from_str(text) {
             Ok(value) => value,
             Err(_) => {
@@ -1154,7 +1271,11 @@ impl ConfigStore {
     /// `ConfigStore.loadText` with a legacy fallback.
     pub fn load_text(&self, name: &str) -> Option<String> {
         match self.resolve(name) {
-            Ok(path) => std::fs::read_to_string(path).ok().or_else(|| self.legacy.as_ref().and_then(|legacy| legacy.load_text(name))),
+            Ok(path) => std::fs::read_to_string(path).ok().or_else(|| {
+                self.legacy
+                    .as_ref()
+                    .and_then(|legacy| legacy.load_text(name))
+            }),
             Err(_) => None,
         }
     }
@@ -1186,7 +1307,11 @@ impl ConfigStore {
     }
 
     /// `ConfigStore.saveGlobalTuning`: validated before writing.
-    pub fn save_global_tuning(&self, name: &str, tuning: &GlobalInputTuning) -> std::io::Result<()> {
+    pub fn save_global_tuning(
+        &self,
+        name: &str,
+        tuning: &GlobalInputTuning,
+    ) -> std::io::Result<()> {
         let value = global_tuning_to_json(tuning);
         let validated = parse_global_input_tuning(&value)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
@@ -1217,7 +1342,11 @@ impl ConfigStore {
 
     /// `ConfigStore.saveInputRouting`: `keyboardSeat` validated as a
     /// nonnegative integer (or null) before writing.
-    pub fn save_input_routing(&self, name: &str, keyboard_seat: Option<i64>) -> std::io::Result<()> {
+    pub fn save_input_routing(
+        &self,
+        name: &str,
+        keyboard_seat: Option<i64>,
+    ) -> std::io::Result<()> {
         if let Some(seat) = keyboard_seat {
             if seat < 0 {
                 return Err(std::io::Error::new(
@@ -1238,10 +1367,18 @@ impl ConfigStore {
 
     /// `ConfigStore.saveCvars`: `// Generated by quake-typescript` plus
     /// bindings and archive commands.
-    pub fn save_cvars(&self, name: &str, cvars: &CvarRegistry, bindings: &[String]) -> std::io::Result<()> {
+    pub fn save_cvars(
+        &self,
+        name: &str,
+        cvars: &CvarRegistry,
+        bindings: &[String],
+    ) -> std::io::Result<()> {
         let mut lines = bindings.to_vec();
         lines.extend(cvars.archive_commands());
-        self.dump_text(name, &format!("// Generated by quake-typescript\n{}\n", lines.join("\n")))
+        self.dump_text(
+            name,
+            &format!("// Generated by quake-typescript\n{}\n", lines.join("\n")),
+        )
     }
 
     /// `ConfigStore.execute` read half: the script text plus its trailing
@@ -1255,6 +1392,468 @@ impl ConfigStore {
         let appended = format!("{text}\n");
         buffer.check_buffer(&appended)?;
         Ok(appended)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App bootstrap settings documents. Port of the IO half of
+// `app/bootstrap/audio-settings.ts` (`loadAudioSettings` /
+// `saveAudioSettings` / `preferences`), `app/bootstrap/view-settings.ts`
+// (`ApplicationViewSettings.load` / `save`) and
+// `app/bootstrap/cvar-archives.ts` (`loadCvarArchive` /
+// `saveCvarArchive` / `archivePath`), plus the input-device archive of
+// `app/bootstrap/input-devices.ts`
+// (`loadInputDeviceSettings` / `InputDevices.save`).
+//
+// Unlike the seat/global/gyro loaders above, these documents follow
+// the TS loaders' `loadText` + `JSON.parse` shape: a missing file,
+// non-JSON text, or a document that fails validation reads as
+// "nothing stored" without quarantining. Quarantine stays with the
+// `decoded` path (seat/global/gyro), exactly as in TS `ConfigStore`.
+//
+// Menu-track *path* semantics (`normalizeResourcePath` against the
+// content mounts) need the `quake-content` crate, which this crate
+// cannot depend on; `parse_audio_settings` enforces the structural
+// shape of the track (auto/0, 1..=255, length/trim/charset/dot rule)
+// and the app crate (`app_settings_io`) applies the full
+// `validMenuTrack` on top before writing.
+
+pub const AUDIO_SETTINGS_VERSION: i32 = 1;
+pub const VIEW_SETTINGS_VERSION: i32 = 1;
+pub const CVAR_ARCHIVE_VERSION: i32 = 1;
+
+/// `AudioOutputFormat` in `src/audio/output.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioOutputFormat {
+    pub sample_rate: i64,
+    pub channels: u8,
+    pub sample_bits: u8,
+}
+
+pub const DEFAULT_AUDIO_OUTPUT_FORMAT: AudioOutputFormat = AudioOutputFormat {
+    sample_rate: 44100,
+    channels: 2,
+    sample_bits: 16,
+};
+
+pub fn default_audio_output_format() -> AudioOutputFormat {
+    DEFAULT_AUDIO_OUTPUT_FORMAT
+}
+
+/// `audioOutputFormat` in `src/audio/output.ts`.
+pub fn audio_output_format(
+    sample_rate: i64,
+    channels: i64,
+    sample_bits: i64,
+) -> Result<AudioOutputFormat, String> {
+    if !(8000..=192000).contains(&sample_rate)
+        || !(1..=2).contains(&channels)
+        || ![8, 16].contains(&sample_bits)
+    {
+        return Err(
+            "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits".to_string(),
+        );
+    }
+    Ok(AudioOutputFormat {
+        sample_rate,
+        channels: channels as u8,
+        sample_bits: sample_bits as u8,
+    })
+}
+
+/// `MusicPreferences` in `app/bootstrap/audio/playlist-settings.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MusicPreferences {
+    pub music_shuffle: bool,
+    pub menu_track: String,
+}
+
+impl Default for MusicPreferences {
+    fn default() -> Self {
+        Self {
+            music_shuffle: false,
+            menu_track: "auto".to_string(),
+        }
+    }
+}
+
+/// `AudioPreferences` in `app/bootstrap/audio-settings.ts`:
+/// the persisted document. Music legs are `Option` because a loaded
+/// document may omit them (`Partial<MusicPreferences>`); a saved
+/// document always carries them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSettings {
+    pub device_name: Option<String>,
+    pub output_format: AudioOutputFormat,
+    pub effects_volume: f64,
+    pub music_volume: f64,
+    pub music_shuffle: Option<bool>,
+    pub menu_track: Option<String>,
+}
+
+impl AudioSettings {
+    pub fn music_shuffle_or(&self, fallback: bool) -> bool {
+        self.music_shuffle.unwrap_or(fallback)
+    }
+
+    pub fn menu_track_or(&self, fallback: &str) -> &str {
+        self.menu_track.as_deref().unwrap_or(fallback)
+    }
+}
+
+/// Structural menu-track check: everything in
+/// `playlist-settings.ts::validMenuTrack` except the
+/// `normalizeResourcePath` containment half (see module note).
+pub fn valid_menu_track_shape(value: &str) -> bool {
+    if value == "auto" || value == "0" {
+        return true;
+    }
+    if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
+        return match value.parse::<i64>() {
+            Ok(n) => (1..=255).contains(&n),
+            Err(_) => false,
+        };
+    }
+    if value.len() > 255
+        || value.trim() != value
+        || value
+            .chars()
+            .any(|c| c == '"' || c == '\\' || (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
+        return false;
+    }
+    // `normalizeResourcePath` (TS): no absolute/drive prefix, no empty,
+    // `.` or `..` segments. The charset half above already rejects
+    // backslashes, so only `/` separates segments here.
+    let normalized = value.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.contains('\0')
+        || {
+            let bytes = normalized.as_bytes();
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        }
+        || normalized
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    let name = normalized.rsplit('/').next().unwrap_or("");
+    !name.contains('.')
+        || name.to_lowercase().ends_with(".ogg")
+        || name.to_lowercase().ends_with(".wav")
+}
+
+/// `preferences` in `app/bootstrap/audio-settings.ts`: validate an
+/// audio document. Error strings match TS (`Invalid audio preferences`
+/// / `Invalid music preferences`).
+pub fn parse_audio_settings(value: &Value) -> Result<AudioSettings, String> {
+    let data = value
+        .as_object()
+        .ok_or_else(|| "Invalid audio preferences".to_string())?;
+    if data.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("Invalid audio preferences".to_string());
+    }
+    // The key must be present (`"deviceName" in value` in TS): a
+    // missing key is invalid, an explicit null selects the default.
+    let device_name = match data.get("deviceName") {
+        Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            if name.is_empty() || name.contains('\0') {
+                return Err("Invalid audio preferences".to_string());
+            }
+            Some(name.clone())
+        }
+        _ => return Err("Invalid audio preferences".to_string()),
+    };
+    let effects_volume = match data.get("effectsVolume").and_then(Value::as_f64) {
+        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+        _ => return Err("Invalid audio preferences".to_string()),
+    };
+    let music_volume = match data.get("musicVolume").and_then(Value::as_f64) {
+        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+        _ => return Err("Invalid audio preferences".to_string()),
+    };
+    let music_shuffle = match data.get("musicShuffle") {
+        Some(Value::Bool(shuffle)) => Some(*shuffle),
+        Some(_) => return Err("Invalid music preferences".to_string()),
+        None => None,
+    };
+    let menu_track = match data.get("menuTrack") {
+        Some(Value::String(track)) => Some(track.clone()),
+        Some(_) => return Err("Invalid music preferences".to_string()),
+        None => None,
+    };
+    if let Some(track) = &menu_track {
+        if !valid_menu_track_shape(track) {
+            return Err("Invalid music preferences".to_string());
+        }
+    }
+    // Absent key selects the default; an explicit null is validated
+    // by `audioOutputFormat` and rejected, as in TS.
+    let output_format = match data.get("outputFormat") {
+        None => default_audio_output_format(),
+        Some(format) => {
+            let format = format.as_object().ok_or_else(|| {
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string()
+            })?;
+            audio_output_format(
+                format
+                    .get("sampleRate")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                            .to_string()
+                    })?,
+                format
+                    .get("channels")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                            .to_string()
+                    })?,
+                format
+                    .get("sampleBits")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                            .to_string()
+                    })?,
+            )?
+        }
+    };
+    Ok(AudioSettings {
+        device_name,
+        output_format,
+        effects_volume,
+        music_volume,
+        music_shuffle,
+        menu_track,
+    })
+}
+
+/// Serialize for `saveAudioSettings`: `{"version":1, ...}` compact
+/// JSON (TS `JSON.stringify({ version: 1, ...value })`).
+pub fn audio_settings_to_json(settings: &AudioSettings) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("version".to_string(), Value::from(1));
+    if let Some(shuffle) = settings.music_shuffle {
+        map.insert("musicShuffle".to_string(), Value::Bool(shuffle));
+    }
+    if let Some(track) = &settings.menu_track {
+        map.insert("menuTrack".to_string(), Value::String(track.clone()));
+    }
+    map.insert(
+        "outputFormat".to_string(),
+        serde_json::json!({
+            "sampleRate": settings.output_format.sample_rate,
+            "channels": settings.output_format.channels,
+            "sampleBits": settings.output_format.sample_bits,
+        }),
+    );
+    map.insert(
+        "deviceName".to_string(),
+        match &settings.device_name {
+            Some(name) => Value::String(name.clone()),
+            None => Value::Null,
+        },
+    );
+    map.insert(
+        "effectsVolume".to_string(),
+        json_number(settings.effects_volume),
+    );
+    map.insert(
+        "musicVolume".to_string(),
+        json_number(settings.music_volume),
+    );
+    Value::Object(map)
+}
+
+/// `ViewSettings` in `app/bootstrap/view-settings.ts`:
+/// the persisted document (single field, 60..=160 degrees).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewSettings {
+    pub field_of_view: f64,
+}
+
+/// Validate a field-of-view number (`setFieldOfView`).
+pub fn validate_field_of_view_value(value: f64) -> Result<(), String> {
+    if !value.is_finite() || !(60.0..=160.0).contains(&value) {
+        return Err("Field of view must be between 60 and 160 degrees".to_string());
+    }
+    Ok(())
+}
+
+/// `ApplicationViewSettings.load` validation half.
+pub fn parse_view_settings(value: &Value) -> Result<ViewSettings, String> {
+    let data = value
+        .as_object()
+        .ok_or_else(|| "Invalid view preferences".to_string())?;
+    if data.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("Invalid view preferences".to_string());
+    }
+    let field_of_view = data
+        .get("fieldOfView")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "Invalid view preferences".to_string())?;
+    validate_field_of_view_value(field_of_view)?;
+    Ok(ViewSettings { field_of_view })
+}
+
+/// Serialize for `ApplicationViewSettings.save`.
+pub fn view_settings_to_json(settings: &ViewSettings) -> Value {
+    serde_json::json!({"version": 1, "fieldOfView": json_number(settings.field_of_view)})
+}
+
+/// `archivePath` in `app/bootstrap/cvar-archives.ts`.
+pub fn cvar_archive_path(owner: &[&str]) -> String {
+    let joined = owner
+        .iter()
+        .map(|part| encode_uri_component(part))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("cvars/{joined}.json")
+}
+
+/// `loadCvarArchive` validation half: `{"version":1,"dialect":..,"entries":[{"name","value"}]}`.
+pub fn parse_cvar_archive(
+    value: &Value,
+    dialect: &str,
+) -> Result<Vec<crate::cvars::CvarArchiveEntry>, String> {
+    let data = value
+        .as_object()
+        .ok_or_else(|| "cvar archive must be an object".to_string())?;
+    if data.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("cvar archive version must be 1".to_string());
+    }
+    if data.get("dialect").and_then(Value::as_str) != Some(dialect) {
+        return Err("cvar archive dialect mismatch".to_string());
+    }
+    let entries = data
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cvar archive entries must be a list".to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| "cvar archive entry must be an object".to_string())?;
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cvar archive entry name must be text".to_string())?;
+        let text = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cvar archive entry value must be text".to_string())?;
+        if !seen.insert(name.to_string()) {
+            return Err("duplicate archived cvar".to_string());
+        }
+        out.push(crate::cvars::CvarArchiveEntry {
+            name: name.to_string(),
+            value: text.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Serialize for `saveCvarArchive`.
+pub fn cvar_archive_to_json(dialect: &str, entries: &[crate::cvars::CvarArchiveEntry]) -> Value {
+    serde_json::json!({
+        "version": 1,
+        "dialect": dialect,
+        "entries": entries.iter().map(|entry| {
+            serde_json::json!({"name": entry.name, "value": entry.value})
+        }).collect::<Vec<_>>(),
+    })
+}
+
+impl ConfigStore {
+    /// `loadAudioSettings`: a missing file, non-JSON text, or a
+    /// document failing validation reads as "nothing stored"
+    /// (`{}` in TS), without quarantining.
+    pub fn load_audio_settings(&self, name: &str) -> Option<AudioSettings> {
+        let text = self.load_text(name)?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        parse_audio_settings(&value).ok()
+    }
+
+    /// `saveAudioSettings`: validated before writing; invalid
+    /// values fail instead of writing.
+    pub fn save_audio_settings(&self, name: &str, settings: &AudioSettings) -> std::io::Result<()> {
+        let value = audio_settings_to_json(settings);
+        parse_audio_settings(&value)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.dump_text(name, &format!("{value}\n"))
+    }
+
+    /// `ApplicationViewSettings.load`: the document, or nothing
+    /// when the file is missing, non-JSON, or invalid.
+    pub fn load_view_settings(&self, name: &str) -> Option<ViewSettings> {
+        let text = self.load_text(name)?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        parse_view_settings(&value).ok()
+    }
+
+    /// `ApplicationViewSettings.save`: validated before writing.
+    /// (The explicit-only gate lives in the caller, as in TS.)
+    pub fn save_view_settings(&self, name: &str, settings: &ViewSettings) -> std::io::Result<()> {
+        validate_field_of_view_value(settings.field_of_view)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.dump_text(name, &format!("{}\n", view_settings_to_json(settings)))
+    }
+
+    /// `loadCvarArchive`: missing, non-JSON, or invalid archives
+    /// restore nothing (`[]` in TS).
+    pub fn load_cvar_archive(
+        &self,
+        owner: &[&str],
+        dialect: &str,
+    ) -> Vec<crate::cvars::CvarArchiveEntry> {
+        let text = match self.load_text(&cvar_archive_path(owner)) {
+            Some(text) => text,
+            None => return Vec::new(),
+        };
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => return Vec::new(),
+        };
+        parse_cvar_archive(&value, dialect).unwrap_or_default()
+    }
+
+    /// `saveCvarArchive`. Dialect mismatches never reach the disk:
+    /// callers pass the registry dialect spelling (`q3`, `q2-classic`, …).
+    pub fn save_cvar_archive(
+        &self,
+        owner: &[&str],
+        dialect: &str,
+        entries: &[crate::cvars::CvarArchiveEntry],
+    ) -> std::io::Result<()> {
+        self.dump_text(
+            &cvar_archive_path(owner),
+            &format!("{}\n", cvar_archive_to_json(dialect, entries)),
+        )
+    }
+
+    /// `loadInputDeviceSettings`: the input-device archive
+    /// (`["input", "devices"]`, dialect `q3`).
+    pub fn load_input_device_archive(&self) -> Vec<crate::cvars::CvarArchiveEntry> {
+        self.load_cvar_archive(&["input", "devices"], "q3")
+    }
+
+    /// `InputDevices.save`: archived device entries under the
+    /// input-device archive owner, dialect `q3`.
+    pub fn save_input_device_settings(&self, cvars: &CvarRegistry) -> std::io::Result<()> {
+        let names = crate::device_settings::input_device_cvar_names();
+        let entries: Vec<crate::cvars::CvarArchiveEntry> = cvars
+            .archive_entries()
+            .into_iter()
+            .filter(|(name, _)| names.contains(&name.as_str()))
+            .map(|(name, value)| crate::cvars::CvarArchiveEntry { name, value })
+            .collect();
+        self.save_cvar_archive(&["input", "devices"], "q3", &entries)
     }
 }
 
@@ -1276,7 +1875,10 @@ mod settings_store_tests {
         let mut binds = HashMap::new();
         binds.insert(
             "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("impulse 3".to_string()) },
+            LayerBind {
+                key: "7".to_string(),
+                command: Some("impulse 3".to_string()),
+            },
         );
         let mut cvars = HashMap::new();
         cvars.insert("volume".to_string(), "0.5".to_string());
@@ -1294,7 +1896,11 @@ mod settings_store_tests {
             category: SettingCategory::Audio,
             restart: None,
             group: None,
-            kind: CvarSettingSpecKind::Slider { minimum: 0.0, maximum: 1.0, step: 0.05 },
+            kind: CvarSettingSpecKind::Slider {
+                minimum: 0.0,
+                maximum: 1.0,
+                step: 0.05,
+            },
         };
         assert_eq!(spec.category, SettingCategory::Audio);
         assert_eq!(encode_uri_component("q1/id1"), "q1%2Fid1");
@@ -1306,22 +1912,41 @@ mod settings_store_tests {
         let root = temp_root("high");
         let store = LayerStore::new(&root);
         let mut high = empty_high();
-        high.settings.insert("volume".to_string(), "0.7".to_string());
+        high.settings
+            .insert("volume".to_string(), "0.7".to_string());
         high.binds.insert(
             "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("impulse 3".to_string()) },
+            LayerBind {
+                key: "7".to_string(),
+                command: Some("impulse 3".to_string()),
+            },
         );
         high.binds.insert(
             "8".to_string(),
-            LayerBind { key: "8".to_string(), command: None },
+            LayerBind {
+                key: "8".to_string(),
+                command: None,
+            },
         );
         store.save_high(&high).unwrap();
         let text = store.load_text("layers/high.json").unwrap();
         assert!(text.contains("\"version\": 2"));
         let loaded = store.load_high().unwrap();
-        assert_eq!(loaded.settings.get("volume").map(String::as_str), Some("0.7"));
-        assert_eq!(loaded.binds.get("7").and_then(|b| b.command.as_deref()), Some("impulse 3"));
-        assert_eq!(loaded.binds.get("8"), Some(&LayerBind { key: "8".to_string(), command: None }));
+        assert_eq!(
+            loaded.settings.get("volume").map(String::as_str),
+            Some("0.7")
+        );
+        assert_eq!(
+            loaded.binds.get("7").and_then(|b| b.command.as_deref()),
+            Some("impulse 3")
+        );
+        assert_eq!(
+            loaded.binds.get("8"),
+            Some(&LayerBind {
+                key: "8".to_string(),
+                command: None
+            })
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1332,17 +1957,31 @@ mod settings_store_tests {
         let mut overrides = empty_overrides();
         overrides.binds.insert(
             "7".to_string(),
-            LayerBind { key: "7".to_string(), command: Some("impulse 9".to_string()) },
+            LayerBind {
+                key: "7".to_string(),
+                command: Some("impulse 9".to_string()),
+            },
         );
-        overrides.cvars.insert("volume".to_string(), "0.9".to_string());
+        overrides
+            .cvars
+            .insert("volume".to_string(), "0.9".to_string());
         let snapshot = sample_snapshot();
-        store.save_game("q1/id1", &overrides, Some(&snapshot)).unwrap();
+        store
+            .save_game("q1/id1", &overrides, Some(&snapshot))
+            .unwrap();
         let loaded = store.load_game("q1/id1");
         assert_eq!(
-            loaded.overrides.binds.get("7").and_then(|b| b.command.as_deref()),
+            loaded
+                .overrides
+                .binds
+                .get("7")
+                .and_then(|b| b.command.as_deref()),
             Some("impulse 9")
         );
-        assert_eq!(loaded.overrides.cvars.get("volume").map(String::as_str), Some("0.9"));
+        assert_eq!(
+            loaded.overrides.cvars.get("volume").map(String::as_str),
+            Some("0.9")
+        );
         let record = loaded.record.expect("record is present");
         assert_eq!(record.binds.get("7").map(String::as_str), Some("impulse 3"));
         assert_eq!(record.cvars.get("volume").map(String::as_str), Some("0.5"));
@@ -1360,8 +1999,14 @@ mod settings_store_tests {
             )
             .unwrap();
         let loaded = store.load_high().unwrap();
-        assert_eq!(loaded.settings.get("bgmvolume").map(String::as_str), Some("0.5"));
-        assert_eq!(loaded.settings.get("m_pitch").map(String::as_str), Some("-0.022"));
+        assert_eq!(
+            loaded.settings.get("bgmvolume").map(String::as_str),
+            Some("0.5")
+        );
+        assert_eq!(
+            loaded.settings.get("m_pitch").map(String::as_str),
+            Some("-0.022")
+        );
         assert!(!loaded.settings.contains_key("unknown"));
         let rewritten = store.load_text("layers/high.json").unwrap();
         assert!(rewritten.contains("\"version\": 2"));
@@ -1388,16 +2033,40 @@ mod settings_store_tests {
         let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
         let effective = layers.resolve(&file).unwrap();
         assert!(layers.is_ready());
-        assert_eq!(layers.high_level().settings.get("volume").map(String::as_str), Some("0.5"));
-        assert_eq!(effective.cvars.get("volume").map(String::as_str), Some("0.5"));
+        assert_eq!(
+            layers
+                .high_level()
+                .settings
+                .get("volume")
+                .map(String::as_str),
+            Some("0.5")
+        );
+        assert_eq!(
+            effective.cvars.get("volume").map(String::as_str),
+            Some("0.5")
+        );
         let mut current = HashMap::new();
         current.insert("volume".to_string(), "0.9".to_string());
         let effective = layers.absorb(&[], &current, &|_| None).unwrap();
-        assert_eq!(layers.high_level().settings.get("volume").map(String::as_str), Some("0.9"));
-        assert_eq!(effective.cvars.get("volume").map(String::as_str), Some("0.9"));
+        assert_eq!(
+            layers
+                .high_level()
+                .settings
+                .get("volume")
+                .map(String::as_str),
+            Some("0.9")
+        );
+        assert_eq!(
+            effective.cvars.get("volume").map(String::as_str),
+            Some("0.9")
+        );
         layers.record_written(&file).unwrap();
         assert_eq!(
-            layers.game_overrides().cvars.get("volume").map(String::as_str),
+            layers
+                .game_overrides()
+                .cvars
+                .get("volume")
+                .map(String::as_str),
             None
         );
         std::fs::remove_dir_all(&root).ok();
@@ -1417,11 +2086,19 @@ mod settings_store_tests {
         layers.absorb(&binds, &current, &|_| None).unwrap();
         assert!(layers.game_overrides().binds.contains_key("9"));
         assert_eq!(
-            layers.game_overrides().cvars.get("volume").map(String::as_str),
+            layers
+                .game_overrides()
+                .cvars
+                .get("volume")
+                .map(String::as_str),
             Some("0.9")
         );
         assert_eq!(
-            layers.high_level().settings.get("volume").map(String::as_str),
+            layers
+                .high_level()
+                .settings
+                .get("volume")
+                .map(String::as_str),
             Some("0.5")
         );
         std::fs::remove_dir_all(&root).ok();
@@ -1432,37 +2109,100 @@ mod settings_store_tests {
         let root = temp_root("absorb");
         let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
         let error = layers.absorb(&[], &HashMap::new(), &|_| None).unwrap_err();
-        assert_eq!(error, "Settings layers were not read before they were written");
+        assert_eq!(
+            error,
+            "Settings layers were not read before they were written"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn spec_validated_wrappers() {
-        assert_eq!(SettingCategory::from_name("audio"), Some(SettingCategory::Audio));
+        assert_eq!(
+            SettingCategory::from_name("audio"),
+            Some(SettingCategory::Audio)
+        );
         assert_eq!(SettingCategory::from_name("nope"), None);
         assert_eq!(RestartKind::from_name("video"), Some(RestartKind::Video));
-        let toggle = toggle_spec("r_fullscreen", "Fullscreen", SettingCategory::Video, Some(RestartKind::Video), None).unwrap();
+        let toggle = toggle_spec(
+            "r_fullscreen",
+            "Fullscreen",
+            SettingCategory::Video,
+            Some(RestartKind::Video),
+            None,
+        )
+        .unwrap();
         assert!(validate_spec_value(&toggle, "1").is_ok());
         assert!(validate_spec_value(&toggle, "2").is_err());
-        let slider = slider_spec("volume", "Volume", SettingCategory::Audio, None, None, 0.0, 1.0, 0.05).unwrap();
+        let slider = slider_spec(
+            "volume",
+            "Volume",
+            SettingCategory::Audio,
+            None,
+            None,
+            0.0,
+            1.0,
+            0.05,
+        )
+        .unwrap();
         assert!(validate_spec_value(&slider, "0.7").is_ok());
         assert!(validate_spec_value(&slider, "1.5").is_err());
         assert!(validate_spec_value(&slider, "x").is_err());
         assert_eq!(snap_slider_value(&slider, 0.72).unwrap(), 0.7);
         assert_eq!(snap_slider_value(&slider, 9.0).unwrap(), 1.0);
-        assert!(slider_spec("bad", "Bad", SettingCategory::Audio, None, None, 1.0, 0.0, 0.5).is_err());
-        assert!(slider_spec("bad", "Bad", SettingCategory::Audio, None, None, 0.0, 1.0, 0.0).is_err());
+        assert!(slider_spec(
+            "bad",
+            "Bad",
+            SettingCategory::Audio,
+            None,
+            None,
+            1.0,
+            0.0,
+            0.5
+        )
+        .is_err());
+        assert!(slider_spec(
+            "bad",
+            "Bad",
+            SettingCategory::Audio,
+            None,
+            None,
+            0.0,
+            1.0,
+            0.0
+        )
+        .is_err());
         let choice = choice_spec(
-            "r_refreshrate", "Rate", SettingCategory::Video, None, None,
+            "r_refreshrate",
+            "Rate",
+            SettingCategory::Video,
+            None,
+            None,
             vec![
-                UiChoice { id: "60".to_string(), label: "60 Hz".to_string() },
-                UiChoice { id: "144".to_string(), label: "144 Hz".to_string() },
+                UiChoice {
+                    id: "60".to_string(),
+                    label: "60 Hz".to_string(),
+                },
+                UiChoice {
+                    id: "144".to_string(),
+                    label: "144 Hz".to_string(),
+                },
             ],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(validate_spec_value(&choice, "144").is_ok());
         assert!(validate_spec_value(&choice, "240").is_err());
         assert!(choice_spec("bad", "Bad", SettingCategory::Video, None, None, vec![]).is_err());
-        let text = text_entry_spec("player", "Name", SettingCategory::Display, None, None, 16, true).unwrap();
+        let text = text_entry_spec(
+            "player",
+            "Name",
+            SettingCategory::Display,
+            None,
+            None,
+            16,
+            true,
+        )
+        .unwrap();
         assert!(validate_spec_value(&text, "pete").is_ok());
         assert!(validate_spec_value(&text, &"x".repeat(17)).is_err());
         assert!(toggle_spec("", "Bad", SettingCategory::Audio, None, None).is_err());
@@ -1497,9 +2237,15 @@ mod settings_store_tests {
         let global = parse_global_input_tuning(&serde_json::json!({
             "version": 1,
             "mouse": seat_value["mouse"], "rumble": false,
-        })).unwrap();
+        }))
+        .unwrap();
         store.save_global_tuning("global.json", &global).unwrap();
-        assert_eq!(store.load_global_tuning("global.json").expect("global reads back"), global);
+        assert_eq!(
+            store
+                .load_global_tuning("global.json")
+                .expect("global reads back"),
+            global
+        );
         assert!(store.load_seat("missing.json").is_none());
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1548,7 +2294,9 @@ mod settings_store_tests {
         };
         let mut registry = CvarRegistry::new(quake_contracts::common::CommandDialect::Q3, ctx);
         registry.register("volume", "1", 0);
-        store.save_cvars("config.cfg", &registry, &["bind TAB +scores".to_string()]).unwrap();
+        store
+            .save_cvars("config.cfg", &registry, &["bind TAB +scores".to_string()])
+            .unwrap();
         let text = store.load_text("config.cfg").unwrap();
         assert!(text.starts_with("// Generated by quake-typescript\n"));
         assert!(text.contains("bind TAB +scores"));
@@ -1556,6 +2304,187 @@ mod settings_store_tests {
         let text = store.execute_text("config.cfg", &buffer).unwrap();
         assert!(text.ends_with('\n'));
         assert!(store.execute_text("missing.cfg", &buffer).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn audio_settings_round_trip_through_disk() {
+        let root = temp_root("audio");
+        let store = ConfigStore::new(&root);
+        let settings = AudioSettings {
+            device_name: Some("speaker".to_string()),
+            output_format: default_audio_output_format(),
+            effects_volume: 0.7,
+            music_volume: 0.25,
+            music_shuffle: Some(true),
+            menu_track: Some("77".to_string()),
+        };
+        store.save_audio_settings("audio.json", &settings).unwrap();
+        let text = store.load_text("audio.json").unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains('\n') || text.matches('\n').count() == 1);
+        let loaded = store
+            .load_audio_settings("audio.json")
+            .expect("audio reads back");
+        assert_eq!(loaded, settings);
+        // Missing music legs default on the read side, null device reads.
+        store
+            .dump_text(
+                "audio.json",
+                r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5}"#,
+            )
+            .unwrap();
+        let loaded = store.load_audio_settings("audio.json").unwrap();
+        assert_eq!(loaded.output_format, default_audio_output_format());
+        assert_eq!(loaded.music_shuffle, None);
+        assert_eq!(loaded.menu_track_or("auto"), "auto");
+        // Invalid volume, version, device, format, and track read as absent.
+        for doc in [
+            r#"{"version":2,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5}"#,
+            r#"{"version":1,"deviceName":"","effectsVolume":0.5,"musicVolume":0.5}"#,
+            r#"{"version":1,"deviceName":null,"effectsVolume":1.5,"musicVolume":0.5}"#,
+            r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5,"outputFormat":{"sampleRate":100,"channels":2,"sampleBits":16}}"#,
+            r#"{"version":1,"deviceName":null,"effectsVolume":0.5,"musicVolume":0.5,"menuTrack":"music/menu.mp3"}"#,
+            "not json",
+        ] {
+            store.dump_text("audio.json", doc).unwrap();
+            assert!(store.load_audio_settings("audio.json").is_none(), "{doc}");
+        }
+        assert!(store.load_audio_settings("missing.json").is_none());
+        // Saves validate before writing: nothing lands on disk.
+        let bad = AudioSettings {
+            effects_volume: 2.0,
+            ..settings.clone()
+        };
+        assert!(store.save_audio_settings("audio.json", &bad).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn menu_track_shape_covers_ts_cases() {
+        for valid in [
+            "auto",
+            "0",
+            "1",
+            "255",
+            "music/menu.ogg",
+            "music/theme.wav",
+            "music/theme",
+            "music/theme.OGG",
+        ] {
+            assert!(valid_menu_track_shape(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "256",
+            "99999999999999999999",
+            "music/theme.mp3",
+            "music/theme.",
+            "music/the\\me.ogg",
+            "../evil.ogg",
+            " lead.ogg",
+            "trail.ogg ",
+            "a/b/../c.ogg",
+            "/abs.ogg",
+            "C:/music.ogg",
+        ] {
+            assert!(!valid_menu_track_shape(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn view_settings_round_trip_through_disk() {
+        let root = temp_root("view");
+        let store = ConfigStore::new(&root);
+        store
+            .save_view_settings(
+                "view.json",
+                &ViewSettings {
+                    field_of_view: 120.0,
+                },
+            )
+            .unwrap();
+        let loaded = store.load_view_settings("view.json").unwrap();
+        assert_eq!(loaded.field_of_view, 120.0);
+        for doc in [
+            r#"{"version":2,"fieldOfView":120}"#,
+            r#"{"version":1,"fieldOfView":59}"#,
+            r#"{"version":1,"fieldOfView":161}"#,
+            r#"{"version":1}"#,
+            "not json",
+        ] {
+            store.dump_text("view.json", doc).unwrap();
+            assert!(store.load_view_settings("view.json").is_none(), "{doc}");
+        }
+        assert!(store
+            .save_view_settings(
+                "view.json",
+                &ViewSettings {
+                    field_of_view: 200.0
+                }
+            )
+            .is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cvar_archive_round_trip_and_rejection() {
+        let root = temp_root("archive");
+        let store = ConfigStore::new(&root);
+        let entries = vec![
+            crate::cvars::CvarArchiveEntry {
+                name: "volume".to_string(),
+                value: "0.7".to_string(),
+            },
+            crate::cvars::CvarArchiveEntry {
+                name: "m_yaw".to_string(),
+                value: "0.022".to_string(),
+            },
+        ];
+        assert_eq!(cvar_archive_path(&["source", "q3"]), "cvars/source/q3.json");
+        assert_eq!(
+            cvar_archive_path(&["input", "devices"]),
+            "cvars/input/devices.json"
+        );
+        store
+            .save_cvar_archive(&["source", "q3"], "q3", &entries)
+            .unwrap();
+        assert_eq!(store.load_cvar_archive(&["source", "q3"], "q3"), entries);
+        assert!(store
+            .load_cvar_archive(&["source", "q3"], "quake2")
+            .is_empty());
+        assert!(store.load_cvar_archive(&["missing"], "q3").is_empty());
+        // Duplicate names, wrong version, and non-JSON restore nothing.
+        for doc in [
+            r#"{"version":1,"dialect":"q3","entries":[{"name":"a","value":"1"},{"name":"a","value":"2"}]}"#,
+            r#"{"version":2,"dialect":"q3","entries":[]}"#,
+            "not json",
+        ] {
+            let path = cvar_archive_path(&["source", "q3"]);
+            store.dump_text(&path, doc).unwrap();
+            assert!(
+                store.load_cvar_archive(&["source", "q3"], "q3").is_empty(),
+                "{doc}"
+            );
+        }
+        // Input-device archive namespaces to cvars/input/devices.json, dialect q3.
+        let owner = quake_contracts::identity::create_identity_owner("archive-devices");
+        let ctx = quake_contracts::common::CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(quake_contracts::common::CommandDialect::Q3, ctx);
+        crate::device_settings::register_input_device_cvars(&mut registry);
+        store.save_input_device_settings(&registry).unwrap();
+        let loaded = store.load_input_device_archive();
+        // Archived device entries only: `in_nograb`/`in_debugjoystick`
+        // are not archived, everything else round-trips.
+        let names: Vec<&str> = loaded.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"in_midi"));
+        assert!(names.contains(&"in_joystickSeat"));
+        assert!(!names.contains(&"in_nograb"));
+        assert!(!names.contains(&"in_debugjoystick"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

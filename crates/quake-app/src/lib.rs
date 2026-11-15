@@ -242,3 +242,6 @@ pub mod sim_quakec_mod;
 pub mod sim_qvm_mod;
 pub mod sim_qw;
 pub mod sim_remote_families;
+pub mod app_hosts_a;
+pub mod app_hosts_b;
+pub mod app_settings_io;
