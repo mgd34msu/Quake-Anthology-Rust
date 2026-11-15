@@ -518,3 +518,14 @@ close pure-Rust wiring gaps, then compile/test debt pass
 crate-by-crate (orchestrator + Ember fix workers). Next:
 run test suites crate-by-crate and fix failures, port
 platform/controller.ts, close host-wiring partials, Task K.
+
+## Test milestone (2026-11-15)
+
+`CARGO_BUILD_JOBS=4 cargo test --workspace`: **6,507 passed,
+0 failed**. CLI smokes all exit 0 frame 60: default (menu),
+`--game q1-classic-id1 --map start`, `--dedicated`,
+`--version` (1.2.8-dev), `--list-content`,
+`weapon-behavior --help`. Remaining to 100%: 1 missing file
+(platform/controller.ts), 1,147 partials (host wiring behind
+seams), host-exclusion decisions for FFI surfaces, Task K
+(final audit + docs).
