@@ -197,7 +197,7 @@ pub fn require_q3_vm_entries(
 /// Quake Live `ClientConnect` result cast.
 pub fn client_connect_result(result: &GuestCallResult) -> Result<Option<u64>, String> {
     match result {
-        GuestCallResult::Value(GuestCallValue::Pointer(value)) => Ok(value.map(|address| address.byte_offset as u64)),
+        GuestCallResult::Value(GuestCallValue::Pointer(value)) => Ok(value.as_ref().map(|address| address.byte_offset as u64)),
         _ => Err("Quake Live ClientConnect returned the wrong ABI type".to_string()),
     }
 }

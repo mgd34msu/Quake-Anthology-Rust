@@ -1036,13 +1036,13 @@ mod tests {
         assert!(configure_narrow_argv(0).is_ok());
         assert!(configure_narrow_argv(3).is_err());
         let slots = vec![Some(1), None, Some(2)];
-        let mut seen = Vec::new();
+        let seen = std::cell::RefCell::new(Vec::new());
         initterm(&slots, &|target| {
-            seen.push(target);
+            seen.borrow_mut().push(target);
             Ok(0)
         })
         .unwrap();
-        assert_eq!(seen, vec![1, 2]);
+        assert_eq!(*seen.borrow(), vec![1, 2]);
         assert!(initterm(&slots, &|_| Err("boom".to_string())).is_err());
     }
 

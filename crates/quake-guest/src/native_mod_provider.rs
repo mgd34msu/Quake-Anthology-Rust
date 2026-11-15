@@ -21,7 +21,7 @@ use crate::guest_regs::ProcessorState;
 use crate::x87::X87Memory;
 
 /// Native scalar kinds (`NativeModScalar`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NativeScalar {
     Int8,
     Uint8,
@@ -130,7 +130,7 @@ pub fn scalar(value: f64, kind: NativeScalar) -> Result<GuestCallValue, String> 
                 }
                 Ok(GuestCallValue::Int32(integer as i32))
             } else {
-                if integer < 0.0 || integer > 0xffff_ffff_f64 {
+                if integer < 0.0 || integer > 4_294_967_295.0 {
                     return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
                 }
                 Ok(GuestCallValue::Uint32(integer as u32))
@@ -419,8 +419,8 @@ mod tests {
                        _budget: u64,
                        return_address: u64,
                        _memory: &mut dyn X87Memory|
-         -> crate::guest_runner::GuestExecutionStop {
-            crate::guest_runner::GuestExecutionStop::Return {
+         -> quake_contracts::execution::GuestExecutionStop {
+            quake_contracts::execution::GuestExecutionStop::Return {
                 instructions: 1,
                 byte_offset: return_address as i64,
             }

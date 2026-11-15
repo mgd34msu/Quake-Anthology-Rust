@@ -61,7 +61,8 @@ pub fn initialize_valid(budget: u64) -> Result<(), String> {
 
 /// `canonical`: lowercase the `.dll` basename (`\` / `/` separators).
 pub fn canonical_library(library: &str) -> String {
-    let base = library.replace('\\', "/").rsplit('/').next().unwrap_or(library);
+    let normalized = library.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or(library);
     let lowered = base.to_ascii_lowercase();
     if lowered.ends_with(".dll") {
         lowered

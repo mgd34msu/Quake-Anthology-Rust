@@ -358,7 +358,7 @@ pub fn libc_mem_copy(
     let mut bytes = memory[source..source + length].to_vec();
     memory[destination..destination + length].copy_from_slice(&bytes);
     bytes.clear();
-    Ok(destination)
+    Ok(Some(destination))
 }
 
 /// `__memcpy_chk` / `__memmove_chk`: `length > dest_len` is an overflow
@@ -393,7 +393,7 @@ pub fn libc_mem_set(
     for slot in memory.iter_mut().skip(destination).take(length) {
         *slot = value;
     }
-    Ok(destination)
+    Ok(Some(destination))
 }
 
 /// `memcmp`: first differing byte as `left - right`, or 0.
@@ -547,7 +547,7 @@ pub fn libc_str_ncopy(
         out[index] = byte;
     }
     memory[destination..destination + length].copy_from_slice(&out);
-    Ok(destination)
+    Ok(Some(destination))
 }
 
 /// `strchr` / `strrchr`: search the string plus its terminator (so searching
@@ -792,7 +792,8 @@ pub fn libc_qsort(
         let a_start = base + a * size;
         let b_start = base + b * size;
         let bytes: Vec<u8> = memory[a_start..a_start + size].to_vec();
-        memory[a_start..a_start + size].copy_from_slice(&memory[b_start..b_start + size].to_vec());
+        let other: Vec<u8> = memory[b_start..b_start + size].to_vec();
+        memory[a_start..a_start + size].copy_from_slice(&other);
         memory[b_start..b_start + size].copy_from_slice(&bytes);
     }
     fn sift(
@@ -1712,22 +1713,22 @@ mod tests {
 
     #[test]
     fn locale_classification() {
-        assert_eq!(ctype_mask(b'A'), 0x100 | 0x400 | 0x1000 | 0x4000 | 0x8000 | 8);
-        assert_eq!(ctype_mask(b'5'), 0x800 | 0x1000 | 0x4000 | 0x8000 | 8);
+        assert_eq!(ctype_mask(b'A' as i32), 0x100 | 0x400 | 0x1000 | 0x4000 | 0x8000 | 8);
+        assert_eq!(ctype_mask(b'5' as i32), 0x800 | 0x1000 | 0x4000 | 0x8000 | 8);
         assert_eq!(ctype_mask(-1), 0);
-        assert_eq!(ctype_tolower(b'A'), b'a' as i32);
-        assert_eq!(ctype_toupper(b'z'), b'Z' as i32);
-        assert!(ctype_is_narrow(1, b' '));
+        assert_eq!(ctype_tolower(b'A' as i32), b'a' as i32);
+        assert_eq!(ctype_toupper(b'z' as i32), b'Z' as i32);
+        assert!(ctype_is_narrow(1, b' ' as i32));
         // Wide blank bit has no table (locale.ts skips bit 8).
-        assert!(!ctype_is_wide(1, b' '));
-        assert!(ctype_is_wide(0x2000, b' '));
+        assert!(!ctype_is_wide(1, b' ' as i32));
+        assert!(ctype_is_wide(0x2000, b' ' as i32));
         assert_eq!(ctype_widen_wide(200), 0xffff_ffff);
         assert_eq!(ctype_narrow(200, 63), 63);
         let mut bytes = *b"AbC";
         ctype_convert_range(&mut bytes, true);
         assert_eq!(bytes, *b"ABC");
         let table = ctype_classification_table();
-        assert_eq!(table[(b'A' as usize) + 128], ctype_mask(b'A'));
+        assert_eq!(table[(b'A' as usize) + 128], ctype_mask(b'A' as i32));
         assert_eq!(system_v_file_layout(8).descriptor, 112);
         assert_eq!(system_v_file_layout(4).descriptor, 56);
         assert_eq!(libc_version_base(4), "GLIBC_2.0");

@@ -53,7 +53,7 @@ impl WindowsGuestRuntime {
 
     /// `libraryHandle`: canonical name -> handle (insert on first bind).
     pub fn library_handle(&mut self, library: &str, handle: GuestAddress) -> GuestAddress {
-        self.libraries.entry(library.to_string()).or_insert(handle)
+        *self.libraries.entry(library.to_string()).or_insert(handle)
     }
 
     /// `libraryHandle` lookup (canonical name).
