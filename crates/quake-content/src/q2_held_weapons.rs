@@ -56,23 +56,27 @@ pub struct HeldWeaponModel {
 /// `q2HeldWeapon`: resolves the held model name for a view model or item.
 /// Base, xatrix, and rogue definitions are represented here by the
 /// caller-supplied table; the grapple view model falls back to `w_grapple`.
+/// Port of held-weapons.ts:
+///   weapon = item ? weapons.find(w => w.item === item)
+///                 : weapons.find(w => w.viewModel === viewModel)
+///   name = weapon ? nativeModels.get(weapon.item)
+///                 : viewModel === grapple ? "w_grapple" : undefined
 pub fn q2_held_weapon(
     view_model: &str,
     item: Option<&str>,
     weapons: &[(String, String)],
 ) -> Option<HeldWeaponModel> {
-    let name = match item {
-        Some(item) => {
-            // TS: find by item, then nativeModels.get(weapon.item).
-            let _ = weapons;
-            native_model(item)
-        }
+    let weapon_item: Option<&str> = match item {
+        Some(item) => weapons.iter().find(|(it, _)| it == item).map(|(it, _)| it.as_str()),
         None => weapons
             .iter()
             .find(|(_, model)| model == view_model)
-            .and_then(|(weapon_item, _)| native_model(weapon_item)),
+            .map(|(it, _)| it.as_str()),
     };
-    let name = name.or_else(|| grapple_model(view_model))?;
+    let name = match weapon_item {
+        Some(it) => native_model(it),
+        None => grapple_model(view_model),
+    }?;
     Some(HeldWeaponModel {
         path: held_path(name),
         fallback: HELD_FALLBACK,
@@ -152,5 +156,21 @@ mod full_tests {
         assert!(q2_held_weapon("nope", Some("q2:weapon_missing"), &weapons).is_none());
         let grapple = q2_held_weapon(GRAPPLE_VIEW_MODEL, None, &weapons).unwrap();
         assert_eq!(grapple.path, GRAPPLE_PATH);
+    }
+
+    #[test]
+    fn by_item_requires_table_membership() {
+        // TS: by-item requires weapons.find(item); otherwise fallback is grapple only.
+        let weapons = table();
+        // native model exists but weapons table does not contain the item -> None (unless grapple)
+        assert!(q2_held_weapon("something", Some("q2:weapon_railgun"), &weapons).is_none());
+        // grapple view model wins when item not in table
+        let g = q2_held_weapon(GRAPPLE_VIEW_MODEL, Some("q2:weapon_railgun"), &weapons).unwrap();
+        assert_eq!(g.path, GRAPPLE_PATH);
+        // item in table but missing native model -> None (no grapple fallback)
+        let weapons2 = vec![("q2:weapon_missing".to_string(), "x".to_string())];
+        assert!(q2_held_weapon("anything", Some("q2:weapon_missing"), &weapons2).is_none());
+        // even with grapple viewModel, a found weapon with missing native does not fall back
+        assert!(q2_held_weapon(GRAPPLE_VIEW_MODEL, Some("q2:weapon_missing"), &weapons2).is_none());
     }
 }

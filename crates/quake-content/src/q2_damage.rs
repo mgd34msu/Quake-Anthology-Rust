@@ -32,9 +32,21 @@ pub const PROJECTILE_MASK: i32 = SHOT_MASK | PLAYER_CONTENTS | 0x4000;
 /// Water mask.
 pub const WATER_MASK: i32 = 8 | 16 | 32;
 
-/// Damage multiplier: quad(×4) × double(×2, unless quad-stacked) × source.
-pub fn damage_multiplier(quad: bool, double: bool, no_stack_double: bool, source: f64) -> f64 {
-    let quad_factor = if quad { 4.0 } else { 1.0 };
+/// Damage multiplier: quad × double(×2, unless quad-stacked) × source.
+/// `quad_multiplier` is `hooks.quadMultiplier?.(actor) ?? 4` in damage.ts:
+/// when the hook is present its value replaces the default 4.
+pub fn damage_multiplier(
+    quad: bool,
+    double: bool,
+    no_stack_double: bool,
+    quad_multiplier: Option<f64>,
+    source: f64,
+) -> f64 {
+    let quad_factor = if quad {
+        quad_multiplier.unwrap_or(4.0)
+    } else {
+        1.0
+    };
     let double_factor = if double && !(quad && no_stack_double) {
         2.0
     } else {
@@ -69,11 +81,24 @@ mod q2_damage_tests {
 
     #[test]
     fn multipliers() {
-        assert_eq!(damage_multiplier(false, false, false, 1.0), 1.0);
-        assert_eq!(damage_multiplier(true, false, false, 1.0), 4.0);
-        assert_eq!(damage_multiplier(false, true, false, 1.0), 2.0);
-        assert_eq!(damage_multiplier(true, true, false, 1.0), 8.0);
-        assert_eq!(damage_multiplier(true, true, true, 1.0), 4.0);
-        assert_eq!(damage_multiplier(true, true, true, 2.0), 8.0);
+        assert_eq!(damage_multiplier(false, false, false, None, 1.0), 1.0);
+        assert_eq!(damage_multiplier(true, false, false, None, 1.0), 4.0);
+        assert_eq!(damage_multiplier(false, true, false, None, 1.0), 2.0);
+        assert_eq!(damage_multiplier(true, true, false, None, 1.0), 8.0);
+        assert_eq!(damage_multiplier(true, true, true, None, 1.0), 4.0);
+        assert_eq!(damage_multiplier(true, true, true, None, 2.0), 8.0);
+    }
+
+    #[test]
+    fn quad_hook_overrides_default() {
+        // TS: (quad ? hooks.quadMultiplier?.(actor) ?? 4 : 1) ...
+        assert_eq!(damage_multiplier(true, false, false, Some(2.0), 1.0), 2.0);
+        assert_eq!(damage_multiplier(true, false, false, Some(8.0), 1.0), 8.0);
+        // hook is ignored when quad is not active
+        assert_eq!(damage_multiplier(false, false, false, Some(2.0), 1.0), 1.0);
+        assert_eq!(damage_multiplier(false, true, false, Some(2.0), 1.0), 2.0);
+        // hook composes with double and source
+        assert_eq!(damage_multiplier(true, true, false, Some(2.0), 1.5), 6.0);
+        assert_eq!(damage_multiplier(true, true, true, Some(2.0), 1.0), 2.0);
     }
 }

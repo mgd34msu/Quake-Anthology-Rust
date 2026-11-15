@@ -482,6 +482,144 @@ impl SharedBotWorld {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Scene queries (`game.world.pointContents` / `game.world.trace` in
+// `bot-world.ts`): Q3 decision representation over `quake-world`
+// [`SceneQueries`].
+// ---------------------------------------------------------------------------
+
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::{vec3, Vec3};
+use quake_contracts::scene_trace::{
+    PointContentsQuery, PointContentsResult, QueryTarget, SceneQueries, TraceContact, TraceHit,
+    TracePolicy, TraceQuery, TraceResult, TraceShape,
+};
+
+/// Q3 trace policy used by the shared bot world (`policy` in
+/// `bot-world.ts`): `contentsMask: -1, curves: true,
+/// playerCurveClip: true`, with the per-query mask overriding
+/// `contentsMask` for traces.
+pub fn bot_trace_policy(contents_mask: i32) -> TracePolicy {
+    TracePolicy::Q3 {
+        contents_mask,
+        curves: true,
+        player_curve_clip: true,
+    }
+}
+
+/// `game.world.pointContents` in `bot-world.ts`: the Q3 contents at
+/// a point over the shared scene. Non-Q3 scene results are refused
+/// with the TS message (`Bot contents did not use the Q3 decision
+/// representation`).
+pub fn bot_point_contents(scene: &dyn SceneQueries, point: Vec3) -> Result<i32, String> {
+    let result = scene.point_contents(&PointContentsQuery {
+        point,
+        target: QueryTarget::World,
+        policy: bot_trace_policy(-1),
+        pass_actor: None,
+    });
+    match result {
+        PointContentsResult::Q3 { contents } => Ok(contents),
+        _ => Err("Bot contents did not use the Q3 decision representation".to_string()),
+    }
+}
+
+/// Trace solidity (`allSolid` / `startSolid` / `clear` in
+/// `bot-world.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotSolidity {
+    AllSolid,
+    StartSolid,
+    Clear,
+}
+
+impl BotSolidity {
+    pub fn name(self) -> &'static str {
+        match self {
+            BotSolidity::AllSolid => "all-solid",
+            BotSolidity::StartSolid => "start-solid",
+            BotSolidity::Clear => "clear",
+        }
+    }
+}
+
+/// `game.world.trace` in `bot-world.ts`: fraction, end, entity
+/// number (world 1022, none 1023, actor observation), solidity,
+/// contact, contents, and surface flags.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotTraceResult {
+    pub fraction: f32,
+    pub end: Vec3,
+    pub entity_num: i32,
+    pub solidity: BotSolidity,
+    pub contact: TraceContact,
+    pub contents: i32,
+    pub surface_flags: i32,
+}
+
+impl SharedBotWorld {
+    /// `world.pointContents` over the shared scene: delegates to
+    /// [`bot_point_contents`] (Q3 decision representation).
+    pub fn point_contents(&self, scene: &dyn SceneQueries, point: Vec3) -> Result<i32, String> {
+        bot_point_contents(scene, point)
+    }
+
+    /// `world.trace` over the shared scene (`bot-world.ts`): Q3
+    /// world-target trace with the per-query `mask` as the contents
+    /// mask, mapping the hit to an observation number (world 1022,
+    /// none 1023, actor via [`Self::entity_id`]). The `pass_actor`
+    /// is the already-resolved `actorForId(passEntityNum)` from the
+    /// composition shell.
+    pub fn trace(
+        &mut self,
+        scene: &dyn SceneQueries,
+        start: Vec3,
+        end: Vec3,
+        shape: TraceShape,
+        mask: i32,
+        pass_actor: Option<ActorId>,
+    ) -> Result<BotTraceResult, String> {
+        let result = scene.trace(&TraceQuery {
+            start,
+            end,
+            shape,
+            target: QueryTarget::World,
+            policy: bot_trace_policy(mask),
+            pass_actor,
+        });
+        let (fields, contents, surface_flags) = match &result {
+            TraceResult::Q3 {
+                fields,
+                contents,
+                surface_flags,
+                ..
+            } => (fields.clone(), *contents, *surface_flags),
+            _ => return Err("Bot trace did not use the Q3 decision representation".to_string()),
+        };
+        let entity_num = match &fields.hit {
+            TraceHit::World { .. } => BOT_WORLDSPAWN_ENTITY,
+            TraceHit::None => BOT_GROUND_ENTITY,
+            TraceHit::Actor { actor } => self.entity_id(actor.slot())?,
+        };
+        let solidity = if fields.all_solid {
+            BotSolidity::AllSolid
+        } else if fields.start_solid {
+            BotSolidity::StartSolid
+        } else {
+            BotSolidity::Clear
+        };
+        Ok(BotTraceResult {
+            fraction: fields.fraction,
+            end: fields.end,
+            entity_num,
+            solidity,
+            contact: fields.contact,
+            contents,
+            surface_flags,
+        })
+    }
+}
+
 /// `fitClassicUserinfo`-style guest fit bound for bot userinfo.
 pub fn fit_bot_userinfo(value: &str, cap: usize) -> String {
     if value.len() <= cap {
@@ -648,5 +786,144 @@ mod tests {
         let mut bad = image.clone();
         bad.next_entity = BOT_WORLDSPAWN_ENTITY + 1;
         assert!(restored.restore_checkpoint(&bad).is_err());
+    }
+
+    struct Q3Scene {
+        contents: i32,
+        fraction: f32,
+        hit: quake_contracts::scene_trace::TraceHit,
+        all_solid: bool,
+        start_solid: bool,
+    }
+
+    impl SceneQueries for Q3Scene {
+        fn trace(&self, query: &TraceQuery) -> TraceResult {
+            let plane = quake_contracts::math::Plane {
+                normal: vec3(0.0, 0.0, 1.0),
+                distance: 0.0,
+            };
+            TraceResult::Q3 {
+                fields: quake_contracts::scene_trace::TraceFields {
+                    fraction: self.fraction,
+                    end: query.end,
+                    start_solid: self.start_solid,
+                    all_solid: self.all_solid,
+                    contact: TraceContact::None,
+                    hit: self.hit.clone(),
+                },
+                contents: self.contents,
+                surface_flags: 2,
+                source_plane: quake_contracts::scene::BspPlane {
+                    plane,
+                    plane_type: 2,
+                    signbits: 4,
+                },
+            }
+        }
+        fn point_contents(&self, _query: &PointContentsQuery) -> PointContentsResult {
+            PointContentsResult::Q3 { contents: self.contents }
+        }
+        fn box_leaves(
+            &self,
+            _bounds: &quake_contracts::math::Bounds,
+            _limit: usize,
+        ) -> quake_contracts::scene_trace::LeafQueryResult {
+            quake_contracts::scene_trace::LeafQueryResult { leaves: Vec::new(), topnode: None, overflow: false }
+        }
+        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
+            true
+        }
+        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn scene_queries_map_to_bot_numbers() {
+        // TS `bot-world.ts` `game.world.pointContents` / `trace`:
+        // Q3 scene contents pass through, hits map world->1022,
+        // none->1023, actor->observation number.
+        let scene = Q3Scene {
+            contents: 0x2000000,
+            fraction: 0.5,
+            hit: quake_contracts::scene_trace::TraceHit::World { model: 0 },
+            all_solid: false,
+            start_solid: false,
+        };
+        assert_eq!(bot_point_contents(&scene, vec3(1.0, 2.0, 3.0)).unwrap(), 0x2000000);
+        assert_eq!(bot_trace_policy(-1), TracePolicy::Q3 { contents_mask: -1, curves: true, player_curve_clip: true });
+        let mut world = fresh_world();
+        world.observe(&[7]);
+        let out = world
+            .trace(&scene, vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), TraceShape::Point, -1, None)
+            .unwrap();
+        assert_eq!(out.entity_num, BOT_WORLDSPAWN_ENTITY);
+        assert_eq!(out.solidity, BotSolidity::Clear);
+        assert_eq!(out.surface_flags, 2);
+        let none_scene = Q3Scene {
+            hit: quake_contracts::scene_trace::TraceHit::None,
+            ..scene
+        };
+        let out = world
+            .trace(&none_scene, vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), TraceShape::Point, -1, None)
+            .unwrap();
+        assert_eq!(out.entity_num, BOT_GROUND_ENTITY);
+        // Actor hits allocate the actor's observation number.
+        let owner = quake_contracts::identity::create_identity_owner("bots-sim-trace");
+        let actor = owner.actor(7, 0);
+        let actor_scene = Q3Scene {
+            hit: quake_contracts::scene_trace::TraceHit::Actor { actor: actor.clone() },
+            ..scene
+        };
+        let out = world
+            .trace(&actor_scene, vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), TraceShape::Point, -1, None)
+            .unwrap();
+        assert_eq!(out.entity_num, 64);
+        assert_eq!(world.point_contents(&scene, vec3(1.0, 2.0, 3.0)).unwrap(), 0x2000000);
+    }
+
+    #[test]
+    fn scene_queries_refuse_non_q3() {
+        struct Q1Scene;
+        impl SceneQueries for Q1Scene {
+            fn trace(&self, _query: &TraceQuery) -> TraceResult {
+                TraceResult::Q1 {
+                    fields: quake_contracts::scene_trace::TraceFields {
+                        fraction: 1.0,
+                        end: vec3(0.0, 0.0, 0.0),
+                        start_solid: false,
+                        all_solid: false,
+                        contact: TraceContact::None,
+                        hit: quake_contracts::scene_trace::TraceHit::None,
+                    },
+                    in_open: true,
+                    in_water: false,
+                    source_plane: quake_contracts::math::Plane { normal: vec3(0.0, 0.0, 1.0), distance: 0.0 },
+                    surface_flags: None,
+                    contents: None,
+                }
+            }
+            fn point_contents(&self, _query: &PointContentsQuery) -> PointContentsResult {
+                PointContentsResult::Q1 { contents: -1 }
+            }
+            fn box_leaves(
+                &self,
+                _bounds: &quake_contracts::math::Bounds,
+                _limit: usize,
+            ) -> quake_contracts::scene_trace::LeafQueryResult {
+                quake_contracts::scene_trace::LeafQueryResult { leaves: Vec::new(), topnode: None, overflow: false }
+            }
+            fn areas_connected(&self, _first: i32, _second: i32) -> bool {
+                true
+            }
+            fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
+                true
+            }
+        }
+        let mut world = fresh_world();
+        assert!(bot_point_contents(&Q1Scene, vec3(0.0, 0.0, 0.0)).is_err());
+        assert!(world
+            .trace(&Q1Scene, vec3(0.0, 0.0, 0.0), vec3(10.0, 0.0, 0.0), TraceShape::Point, -1, None)
+            .is_err());
     }
 }

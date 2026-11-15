@@ -13,8 +13,10 @@ pub struct Q2SpawnFields {
 
 impl Q2SpawnFields {
     pub fn get(&self, key: &str) -> Option<&str> {
+        // TS `values` is a Map: duplicate keys are last-wins.
         self.values
             .iter()
+            .rev()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
@@ -51,7 +53,8 @@ fn entity_token(data: &[u8], index: &mut usize, limit: usize) -> EntityToken {
     EntityToken::Token(token)
 }
 
-/// ED_NewString: `\n` becomes a newline, any other `\X` keeps the backslash.
+/// ED_NewString: `\n` becomes a newline, any other `\X` keeps only the backslash.
+/// Port of `value.replace(/\\(.)/gs, (_, e) => e === "n" ? "\n" : "\\")` in fields.ts.
 fn entity_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
@@ -59,9 +62,9 @@ fn entity_string(value: &str) -> String {
         if c == '\\' {
             match chars.next() {
                 Some('n') => out.push('\n'),
-                Some(other) => {
+                Some(_) => {
+                    // Non-n escapes keep only the backslash (escaped char is dropped).
                     out.push('\\');
-                    out.push(other);
                 }
                 None => out.push('\\'),
             }
@@ -116,10 +119,18 @@ pub fn parse_q2_entities(source: &str, rerelease: bool) -> Result<Vec<Q2SpawnFie
                     key
                 ));
             }
-            values.push((key.clone(), entity_string(&value)));
+            // Map.set semantics: duplicate keys are last-wins (keep first
+            // insertion order, overwrite the value).
+            let stored = entity_string(&value);
+            if let Some(pos) = values.iter().position(|(k, _)| k == &key) {
+                values[pos].1 = stored;
+            } else {
+                values.push((key.clone(), stored));
+            }
         }
         let classname = values
             .iter()
+            .rev()
             .find(|(k, _)| k == "classname")
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
@@ -190,6 +201,30 @@ pub fn vector_field(fields: &Q2SpawnFields, key: &str) -> [f64; 3] {
     let y = quake_core::numeric::native_atof(parts.next().unwrap_or("0"));
     let z = quake_core::numeric::native_atof(parts.next().unwrap_or("0"));
     [x, y, z]
+}
+
+/// Port of `movedir` from `fields.ts`: y -1 -> +z, y -2 -> -z,
+/// otherwise native forward with pitch/yaw and roll forced to zero.
+pub fn movedir(angles: [f64; 3]) -> [f64; 3] {
+    if angles[0] == 0.0 && angles[1] == -1.0 && angles[2] == 0.0 {
+        return [0.0, 0.0, 1.0];
+    }
+    if angles[0] == 0.0 && angles[1] == -2.0 && angles[2] == 0.0 {
+        return [0.0, 0.0, -1.0];
+    }
+    let v = quake_core::math::angle_vectors_rule(
+        quake_contracts::math::Vec3 {
+            x: angles[0] as f32,
+            y: angles[1] as f32,
+            z: 0.0,
+        },
+        quake_core::math::AngleMathRule::Native,
+    );
+    [
+        v.forward.x as f64,
+        v.forward.y as f64,
+        v.forward.z as f64,
+    ]
 }
 
 #[cfg(test)]
@@ -269,6 +304,40 @@ mod entities_tests {
         assert_eq!(integer_field(&f, "n", 0), 3);
         assert_eq!(vector_field(&f, "v"), [1.0, 2.0, 0.0]);
         assert_eq!(vector_field(&f, "missing"), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn entity_string_non_n_keeps_only_backslash() {
+        // TS: replace(/\\(.)/gs, (_m, e) => e === "n" ? "\n" : "\\")
+        // "\t" -> single backslash (drops 't'); "\\" -> single backslash.
+        let e = parse_q2_entities(r#"{ "a" "x\ty" }"#, false).unwrap();
+        assert_eq!(e[0].get("a"), Some(r"x\y")); // x + "\" + y
+        let e = parse_q2_entities("{ \"a\" \"a\\\\b\" }", false).unwrap();
+        assert_eq!(e[0].get("a"), Some("a\\b")); // "\\" collapses to "\"
+        let e = parse_q2_entities("{ \"a\" \"a\\nb\" }", false).unwrap();
+        assert_eq!(e[0].get("a"), Some("a\nb"));
+        let e = parse_q2_entities("{ \"a\" \"x\\ry\" }", false).unwrap();
+        assert_eq!(e[0].get("a"), Some("x\\y"));
+    }
+
+    #[test]
+    fn duplicate_keys_last_wins() {
+        let e = parse_q2_entities("{ \"a\" \"1\" \"a\" \"2\" }", false).unwrap();
+        assert_eq!(e[0].get("a"), Some("2"));
+        // Map keeps one entry
+        assert_eq!(e[0].values.iter().filter(|(k, _)| k == "a").count(), 1);
+        let e = parse_q2_entities("{ \"classname\" \"first\" \"classname\" \"second\" }", false).unwrap();
+        assert_eq!(e[0].classname, "second");
+        assert_eq!(e[0].get("classname"), Some("second"));
+    }
+
+    #[test]
+    fn movedir_helper() {
+        assert_eq!(movedir([0.0, -1.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(movedir([0.0, -2.0, 0.0]), [0.0, 0.0, -1.0]);
+        // roll/ pitch ignored beyond x/y: z forced 0 in TS, so pitched input still yields forward
+        let f = movedir([0.0, 90.0, 45.0]);
+        assert!((f[0]).abs() < 1e-6 && (f[1] - 1.0).abs() < 1e-6 && f[2].abs() < 1e-6);
     }
 }
 

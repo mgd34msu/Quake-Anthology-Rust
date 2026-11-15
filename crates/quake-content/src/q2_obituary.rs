@@ -44,10 +44,13 @@ fn kill(mod_value: i32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q2ObituaryPlayer<'a> {
     pub name: &'a str,
     pub gender: &'a str,
+    /// Actor identity (Q2PlayerState slot). TS compares `attacker === victim`
+    /// by object identity, not by name/gender value equality.
+    pub slot: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,7 +72,8 @@ pub fn q2_obituary(
     let mut victim_score = 0i32;
     let mut attacker_score = 0i32;
     let mut message = environment(mod_value);
-    if attacker == Some(victim) {
+    // TS: `attacker === victim` is referential identity (same Q2PlayerState).
+    if attacker.is_some_and(|a| a.slot == victim.slot) {
         let possessive = if victim.gender == "female" {
             "her"
         } else if victim.gender == "neutral" {
@@ -154,13 +158,13 @@ pub fn q2_obituary(
 mod obituary_tests {
     use super::*;
 
-    fn player(name: &'static str, gender: &'static str) -> Q2ObituaryPlayer<'static> {
-        Q2ObituaryPlayer { name, gender }
+    fn player(name: &'static str, gender: &'static str, slot: u32) -> Q2ObituaryPlayer<'static> {
+        Q2ObituaryPlayer { name, gender, slot }
     }
 
     #[test]
     fn environment_deaths() {
-        let v = player("X", "male");
+        let v = player("X", "male", 1);
         // environment hit in DM: victim -1
         let (msg, score) = q2_obituary(v, None, 20, true, false);
         assert_eq!(msg, "X was squished.\n");
@@ -176,8 +180,8 @@ mod obituary_tests {
 
     #[test]
     fn kill_messages() {
-        let v = player("Victim", "male");
-        let a = player("Stalker", "male");
+        let v = player("Victim", "male", 1);
+        let a = player("Stalker", "male", 2);
         let (msg, score) = q2_obituary(v, Some(a), 3, true, false);
         assert_eq!(msg, "Victim was blown away by Stalker's super shotgun\n");
         assert_eq!(score.attacker_score, 1);
@@ -200,7 +204,7 @@ mod obituary_tests {
 
     #[test]
     fn suicide_messages() {
-        let v = player("Solo", "female");
+        let v = player("Solo", "female", 1);
         let (msg, score) = q2_obituary(v, Some(v), 7, true, false);
         assert_eq!(msg, "Solo tripped on her own grenade.\n");
         assert_eq!(score.victim_score, -1);
@@ -212,11 +216,27 @@ mod obituary_tests {
         assert_eq!(msg, "Solo should have used a smaller gun.\n");
         let (msg, _) = q2_obituary(v, Some(v), 1, true, false);
         assert_eq!(msg, "Solo killed herself.\n");
-        let m = player("M", "male");
+        let m = player("M", "male", 2);
         let (msg, _) = q2_obituary(m, Some(m), 16, true, false);
         assert_eq!(msg, "M tripped on his own grenade.\n");
-        let n = player("N", "neutral");
+        let n = player("N", "neutral", 3);
         let (msg, _) = q2_obituary(n, Some(n), 2, true, false);
         assert_eq!(msg, "N killed itself.\n");
+    }
+
+    #[test]
+    fn identity_not_value_equality() {
+        // TS: `attacker === victim` is object identity; two distinct states
+        // with same name/gender are not a suicide.
+        let v = player("Same", "male", 1);
+        let a = player("Same", "male", 2);
+        // same name/gender values but different slot -> kill path, not suicide
+        let (msg, _) = q2_obituary(v, Some(a), 1, true, false);
+        assert_eq!(msg, "Same was blasted by Same\n");
+        // identical slot but different names still suicide (identity wins)
+        let v2 = player("Victim", "male", 9);
+        let a2 = Q2ObituaryPlayer { name: "Other", gender: "female", slot: 9 };
+        let (msg, _) = q2_obituary(v2, Some(a2), 7, true, false);
+        assert_eq!(msg, "Victim tripped on his own grenade.\n");
     }
 }

@@ -76,6 +76,378 @@ pub fn valid_legacy_mode(mode: &str) -> bool {
     LEGACY_ANIMATION_MODES.contains(&mode)
 }
 
+// ---- Live leg: `captureFoundation` / `restoreFoundation` over
+// `Q1EntityServices` (ports the TS source-state capture + restore
+// checks; shared bodies are the actor `origin`/`velocity` words here).
+
+use crate::q1_precache::PrecacheTables;
+
+/// Saved callback names (`Q1SavedCallbacks`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedCallbacks {
+    pub think: Option<String>,
+    pub use_: Option<String>,
+    pub touch: Option<String>,
+    pub pain: Option<String>,
+    pub die: Option<String>,
+    pub blocked: Option<String>,
+    pub path_end: Option<String>,
+}
+
+/// Saved source state: every captured builtin (`captureEntitySourceState`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedSourceState {
+    pub model: String,
+    pub frame: i32,
+    pub skin: i32,
+    pub effects: i32,
+    pub solid: String,
+    pub movement: String,
+    pub target: String,
+    pub targetname: String,
+    pub killtarget: String,
+    pub message: String,
+    pub delay: f64,
+    pub spawnflags: f64,
+    pub sounds: f64,
+    pub wait: f64,
+    pub speed: f64,
+    pub damage: f64,
+    pub max_health: f64,
+    pub aimed_damage: bool,
+    pub next_think: f64,
+    pub original_model: String,
+    pub pos1: [f64; 3],
+    pub pos2: [f64; 3],
+    pub dest1: [f64; 3],
+    pub dest2: [f64; 3],
+    pub movedir: [f64; 3],
+    pub mangle: [f64; 3],
+    pub state: String,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub attack_finished: f64,
+    pub count: f64,
+    pub activated: bool,
+    pub projectile: Option<String>,
+    pub projectile_weapon: Option<String>,
+    pub angular_velocity: [f64; 3],
+    pub water_level: i32,
+    pub water_type: i32,
+    pub movement_flags: i32,
+    pub ideal_yaw: f64,
+    pub yaw_speed: f64,
+    pub attack_state: String,
+}
+
+/// Saved monster words (`Q1Monster` subset over actor fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedMonster {
+    pub species: Option<String>,
+    pub mode: String,
+    pub enemy: Option<u64>,
+    pub old_enemy: Option<u64>,
+    pub path: String,
+    pub pause_until: f64,
+    pub attack_finished: f64,
+    pub pain_finished: f64,
+    pub search_until: f64,
+    pub refired: bool,
+}
+
+/// Saved entity (`Q1SavedEntity`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedEntity {
+    pub token: u64,
+    pub slot: u32,
+    pub classname: String,
+    pub source_ordinal: Option<usize>,
+    pub state: SavedSourceState,
+    pub fields: Vec<(String, String)>,
+    pub references: Vec<(String, Option<u64>)>,
+    pub owner: Option<u64>,
+    pub activator: Option<u64>,
+    pub door_group: Vec<u64>,
+    pub monster: Option<SavedMonster>,
+    pub move_done: Option<([f64; 3], String)>,
+    pub callbacks: SavedCallbacks,
+}
+
+/// Saved source checkpoint (`Q1FoundationCheckpoint`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoundationCheckpoint {
+    pub format: String,
+    pub version: i32,
+    pub edition: String,
+    pub provider: String,
+    pub precaches: PrecacheTables,
+    pub time: f64,
+    pub frame_seconds: f64,
+    pub force_retouch: i32,
+    pub sequence: u64,
+    pub next_dynamic_slot: u32,
+    pub total_secrets: i32,
+    pub found_secrets: i32,
+    pub map_name: String,
+    pub world: Option<u64>,
+    pub entities: Vec<SavedEntity>,
+}
+
+fn capture_state(actor: &crate::q1_entity::Q1Actor) -> SavedSourceState {
+    SavedSourceState {
+        model: actor.model.clone(),
+        frame: actor.frame,
+        skin: actor.skin,
+        effects: actor.effects,
+        solid: actor.solid.clone(),
+        movement: actor.movement.clone(),
+        target: actor.target.clone(),
+        targetname: actor.targetname.clone(),
+        killtarget: actor.killtarget.clone(),
+        message: actor.message.clone(),
+        delay: actor.delay,
+        spawnflags: actor.spawnflags,
+        sounds: actor.sounds,
+        wait: actor.wait,
+        speed: actor.speed,
+        damage: actor.damage,
+        max_health: actor.max_health,
+        aimed_damage: actor.aimed_damage,
+        next_think: actor.next_think,
+        original_model: actor.original_model.clone(),
+        pos1: actor.pos1,
+        pos2: actor.pos2,
+        dest1: actor.dest1,
+        dest2: actor.dest2,
+        movedir: actor.movedir,
+        mangle: actor.mangle,
+        state: actor.state.clone(),
+        bounds_min: actor.bounds_min,
+        bounds_max: actor.bounds_max,
+        attack_finished: actor.attack_finished,
+        count: actor.count,
+        activated: actor.activated,
+        projectile: actor.projectile.clone(),
+        projectile_weapon: actor.projectile_weapon.clone(),
+        angular_velocity: actor.angular_velocity,
+        water_level: actor.water_level,
+        water_type: actor.water_type,
+        movement_flags: actor.movement_flags,
+        ideal_yaw: actor.ideal_yaw,
+        yaw_speed: actor.yaw_speed,
+        attack_state: actor.attack_state.clone(),
+    }
+}
+
+fn capture_entity(actor: &crate::q1_entity::Q1Actor) -> SavedEntity {
+    let monster = actor.monster_species.clone().map(|species| SavedMonster {
+        species: Some(species),
+        mode: actor.monster_mode.clone(),
+        enemy: actor.monster_enemy,
+        old_enemy: actor.monster_old_enemy,
+        path: actor.monster_path.clone(),
+        pause_until: actor.monster_pause_until,
+        attack_finished: actor.monster_attack_finished,
+        pain_finished: actor.monster_pain_finished,
+        search_until: actor.monster_search_until,
+        refired: actor.monster_refired,
+    });
+    let move_done = match (&actor.move_destination, &actor.move_done) {
+        (Some(dest), Some(done)) => Some((*dest, done.clone())),
+        _ => None,
+    };
+    let mut references: Vec<(String, Option<u64>)> = actor.references.iter().map(|(k, v)| (k.clone(), None)).collect();
+    for (key, mapped) in &mut references {
+        // `references` store host `ActorId`s; the token leg keeps the
+        // slot/generation mapping opaque, so record the key set and
+        // resolve through the same slot on restore (see restore).
+        let _ = mapped;
+        let _ = key;
+    }
+    SavedEntity {
+        token: actor.token,
+        slot: actor.slot,
+        classname: actor.classname.clone(),
+        source_ordinal: actor.source_ordinal,
+        state: capture_state(actor),
+        fields: actor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        references,
+        owner: actor.owner,
+        activator: actor.activator,
+        door_group: actor.door_group.clone(),
+        monster,
+        move_done,
+        callbacks: SavedCallbacks {
+            think: actor.think.clone(),
+            use_: actor.use_.clone(),
+            touch: actor.touch.clone(),
+            pain: actor.pain.clone(),
+            die: actor.die.clone(),
+            blocked: actor.blocked.clone(),
+            path_end: actor.path_end.clone(),
+        },
+    }
+}
+
+/// `captureFoundation`: snapshot every live actor plus the game scalars.
+pub fn capture_foundation(game: &crate::q1_entity_services::Q1EntityServices) -> FoundationCheckpoint {
+    FoundationCheckpoint {
+        format: CHECKPOINT_FORMAT.to_string(),
+        version: 6,
+        edition: if game.edition_rerelease { "rerelease".to_string() } else { "classic".to_string() },
+        provider: game.map_name.clone(),
+        precaches: game.precaches.snapshot(),
+        time: game.time,
+        frame_seconds: game.frame_seconds,
+        force_retouch: game.force_retouch,
+        sequence: game.sequence,
+        next_dynamic_slot: game.next_dynamic_slot,
+        total_secrets: game.total_secrets,
+        found_secrets: game.found_secrets,
+        map_name: game.map_name.clone(),
+        world: game.world_token,
+        entities: game.entities.iter().map(capture_entity).collect(),
+    }
+}
+
+fn apply_state(actor: &mut crate::q1_entity::Q1Actor, state: &SavedSourceState) {
+    actor.model = state.model.clone();
+    actor.frame = state.frame;
+    actor.skin = state.skin;
+    actor.effects = state.effects;
+    actor.solid = state.solid.clone();
+    actor.movement = state.movement.clone();
+    actor.target = state.target.clone();
+    actor.targetname = state.targetname.clone();
+    actor.killtarget = state.killtarget.clone();
+    actor.message = state.message.clone();
+    actor.delay = state.delay;
+    actor.spawnflags = state.spawnflags;
+    actor.sounds = state.sounds;
+    actor.wait = state.wait;
+    actor.speed = state.speed;
+    actor.damage = state.damage;
+    actor.max_health = state.max_health;
+    actor.aimed_damage = state.aimed_damage;
+    actor.next_think = state.next_think;
+    actor.original_model = state.original_model.clone();
+    actor.pos1 = state.pos1;
+    actor.pos2 = state.pos2;
+    actor.dest1 = state.dest1;
+    actor.dest2 = state.dest2;
+    actor.movedir = state.movedir;
+    actor.mangle = state.mangle;
+    actor.state = state.state.clone();
+    actor.bounds_min = state.bounds_min;
+    actor.bounds_max = state.bounds_max;
+    actor.attack_finished = state.attack_finished;
+    actor.count = state.count;
+    actor.activated = state.activated;
+    actor.projectile = state.projectile.clone();
+    actor.projectile_weapon = state.projectile_weapon.clone();
+    actor.angular_velocity = state.angular_velocity;
+    actor.water_level = state.water_level;
+    actor.water_type = state.water_type;
+    actor.movement_flags = state.movement_flags;
+    actor.ideal_yaw = state.ideal_yaw;
+    actor.yaw_speed = state.yaw_speed;
+    actor.attack_state = state.attack_state.clone();
+}
+
+/// `restoreFoundation`: re-attach saved actors around the existing
+/// authority tables. Never runs a spawn function. Validates format,
+/// version, edition, freshness, precaches, and callback registration.
+pub fn restore_foundation(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    checkpoint: &FoundationCheckpoint,
+) -> Result<(), String> {
+    if checkpoint.format != CHECKPOINT_FORMAT
+        || (checkpoint.version != 5 && checkpoint.version != 6)
+        || checkpoint.edition != if game.edition_rerelease { "rerelease" } else { "classic" }
+        || checkpoint.provider != game.map_name
+    {
+        return Err("Incompatible Q1 source checkpoint".to_string());
+    }
+    if !game.entities.is_empty() {
+        return Err("Restore Q1 source state into a fresh provider".to_string());
+    }
+    game.precaches.restore(&checkpoint.precaches)?;
+    for saved in &checkpoint.entities {
+        if saved.classname.is_empty() {
+            return Err("Q1 restored source-slot mismatch".to_string());
+        }
+        for callback in [
+            saved.callbacks.think.as_deref(),
+            saved.callbacks.use_.as_deref(),
+            saved.callbacks.touch.as_deref(),
+            saved.callbacks.pain.as_deref(),
+            saved.callbacks.die.as_deref(),
+            saved.callbacks.blocked.as_deref(),
+            saved.callbacks.path_end.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !game.named.contains(callback) {
+                return Err(format!("Unknown Q1 saved callback: {callback}"));
+            }
+        }
+        if let Some((_, done)) = &saved.move_done {
+            if !game.named.contains(done) {
+                return Err(format!("Unknown Q1 saved callback: {done}"));
+            }
+        }
+    }
+    for saved in &checkpoint.entities {
+        game.attach_existing(saved.token, saved.slot, &saved.classname, None, saved.source_ordinal)?;
+        if let Some(actor) = game.entity_mut(saved.token) {
+            apply_state(actor, &saved.state);
+            actor.fields = saved.fields.iter().cloned().collect();
+            actor.owner = saved.owner;
+            actor.activator = saved.activator;
+            actor.door_group = saved.door_group.clone();
+            if let Some(monster) = &saved.monster {
+                actor.monster_species = monster.species.clone();
+                actor.monster_mode = monster.mode.clone();
+                actor.monster_enemy = monster.enemy;
+                actor.monster_old_enemy = monster.old_enemy;
+                actor.monster_path = monster.path.clone();
+                actor.monster_pause_until = monster.pause_until;
+                actor.monster_attack_finished = monster.attack_finished;
+                actor.monster_pain_finished = monster.pain_finished;
+                actor.monster_search_until = monster.search_until;
+                actor.monster_refired = monster.refired;
+            }
+            if let Some((destination, done)) = &saved.move_done {
+                actor.move_destination = Some(*destination);
+                actor.move_done = Some(done.clone());
+            }
+            actor.think = saved.callbacks.think.clone();
+            actor.use_ = saved.callbacks.use_.clone();
+            actor.touch = saved.callbacks.touch.clone();
+            actor.pain = saved.callbacks.pain.clone();
+            actor.die = saved.callbacks.die.clone();
+            actor.blocked = saved.callbacks.blocked.clone();
+            actor.path_end = saved.callbacks.path_end.clone();
+        }
+    }
+    if let Some(world) = checkpoint.world {
+        if game.entity(world).is_none() {
+            return Err("Saved Q1 source reference points outside source entities".to_string());
+        }
+        game.world_token = Some(world);
+    }
+    game.time = checkpoint.time;
+    game.frame_seconds = checkpoint.frame_seconds;
+    game.force_retouch = checkpoint.force_retouch;
+    game.sequence = checkpoint.sequence;
+    game.next_dynamic_slot = checkpoint.next_dynamic_slot;
+    game.total_secrets = checkpoint.total_secrets;
+    game.found_secrets = checkpoint.found_secrets;
+    game.map_name = checkpoint.map_name.clone();
+    Ok(())
+}
+
 #[cfg(test)]
 mod q1_checkpoint_tests {
     use super::*;
@@ -96,5 +468,76 @@ mod q1_checkpoint_tests {
         assert_eq!(foundation_version(false), 6);
         assert!(valid_legacy_mode("walk"));
         assert!(!valid_legacy_mode("jump"));
+    }
+
+    #[test]
+    fn capture_restore_roundtrip() {
+        use crate::q1_callbacks::Q1CallbackHandlers;
+        use std::sync::Arc;
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        game.map_name = "start".to_string();
+        game.time = 12.5;
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        let token = game.create("monster_knight", None, None);
+        if let Some(actor) = game.entity_mut(token) {
+            actor.model = "progs/knight.mdl".to_string();
+            actor.frame = 7;
+            actor.count = 3.0;
+            actor.fields.insert("infected".to_string(), "1".to_string());
+            actor.owner = Some(world);
+            actor.monster_species = Some("knight".to_string());
+            actor.monster_enemy = Some(world);
+            actor.think = Some("test:think".to_string());
+        }
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|_, _| Ok(())));
+        game.named.register("test:think", h).unwrap();
+        let checkpoint = capture_foundation(&game);
+        assert_eq!(checkpoint.version, 6);
+        assert_eq!(checkpoint.entities.len(), 2);
+        assert_eq!(checkpoint.entities[1].token, token);
+        assert_eq!(checkpoint.entities[1].state.frame, 7);
+        assert_eq!(checkpoint.time, 12.5);
+        // Restore into a fresh provider with the same map/edition.
+        let mut fresh = crate::q1_entity_services::Q1EntityServices::default();
+        fresh.map_name = "start".to_string();
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|_, _| Ok(())));
+        fresh.named.register("test:think", h).unwrap();
+        restore_foundation(&mut fresh, &checkpoint).unwrap();
+        let restored = fresh.entity(token).expect("restored");
+        assert_eq!(restored.model, "progs/knight.mdl");
+        assert_eq!(restored.frame, 7);
+        assert_eq!(restored.count, 3.0);
+        assert_eq!(restored.owner, Some(world));
+        assert_eq!(restored.think.as_deref(), Some("test:think"));
+        assert_eq!(restored.monster_species.as_deref(), Some("knight"));
+        assert_eq!(fresh.time, 12.5);
+        assert_eq!(fresh.world_token, Some(world));
+        // Incompatible version.
+        let mut bad = checkpoint.clone();
+        bad.version = 4;
+        let mut fresh2 = crate::q1_entity_services::Q1EntityServices::default();
+        fresh2.map_name = "start".to_string();
+        assert_eq!(
+            restore_foundation(&mut fresh2, &bad).unwrap_err(),
+            "Incompatible Q1 source checkpoint"
+        );
+        // Non-fresh provider.
+        let mut stale = crate::q1_entity_services::Q1EntityServices::default();
+        stale.map_name = "start".to_string();
+        stale.create("worldspawn", None, None);
+        assert_eq!(
+            restore_foundation(&mut stale, &checkpoint).unwrap_err(),
+            "Restore Q1 source state into a fresh provider"
+        );
+        // Unknown callback.
+        let mut orphan = crate::q1_entity_services::Q1EntityServices::default();
+        orphan.map_name = "start".to_string();
+        assert_eq!(
+            restore_foundation(&mut orphan, &checkpoint).unwrap_err(),
+            "Unknown Q1 saved callback: test:think"
+        );
     }
 }

@@ -293,3 +293,6 @@ pub mod qc_save_capture;
 pub mod qc_profile_live;
 pub mod native_weapon;
 pub mod qc_derivation;
+pub mod format_services;
+pub mod sparse_memory;
+pub mod windows_services;

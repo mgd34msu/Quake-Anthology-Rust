@@ -2202,35 +2202,41 @@ impl PlayerMovementHost for SharedSimulation {
     }
 }
 
-/// `botAdmissionError`-style gating from `bots.ts`: whether a bot may
-/// take a client slot on this runtime. Q3 deathmatch/singleplayer
-/// game-type gating, plus Q1/Q2 foreign-source refusal, are the
-/// three deny rules the host enforces before the Q3 game-type lookup.
+/// `botAdmissionError` from `bots.ts` (Q3 leg): whether a bot may
+/// take a client slot on this Q3 runtime. TS
+/// `src/app/bootstrap/simulation/bots.ts` `botAdmissionError` admits
+/// a Q3 source iff the recipe weapons are native Q3
+/// (`recipe.weapons[0].provider` starts with `q3:`) or the source is
+/// base Q3 with selected Q1/Q2 weapons in base Q3
+/// (`(mode == "deathmatch" && gameType == 0)` or
+/// `(mode == "singleplayer" && gameType == 2)`). This kernel carries
+/// the game-type pairing only (no weapons/product inputs); the
+/// native-weapons short-circuit is the composition layer's
+/// responsibility, so the kernel admits the foreign-weapons pairing
+/// and refuses every other Q3 mode/game-type combination with the
+/// TS message. The previous inversion refused the exact pairing TS
+/// admits; that is fixed here (see `bot_admission_pairing_admits`).
 pub fn bot_admission_error(
     kind: SourceRuntimeKind,
     mode: &str,
     q3_game_type: i32,
 ) -> Option<String> {
-    // Q3 native refuses mismatched game types (TS `botAdmissionError`).
-    if kind == SourceRuntimeKind::Q3
-        && ((mode == "deathmatch" && q3_game_type == 0)
-            || (mode == "singleplayer" && q3_game_type == 2))
-    {
-        return Some("Q3 bots refuse this game type".to_string());
+    let is_q3 = matches!(
+        kind,
+        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+    );
+    if is_q3 {
+        if (mode == "deathmatch" && q3_game_type == 0)
+            || (mode == "singleplayer" && q3_game_type == 2)
+        {
+            return None;
+        }
+        return Some(
+            "Q3-map bots support native Q3 weapons or selected Q1/Q2 weapons in base Q3 deathmatch and single-player arenas"
+                .to_string(),
+        );
     }
-    // Q1 team matches and foreign Q2 products refuse bots (TS
-    // `botAdmissionError` tail).
-    if kind == SourceRuntimeKind::Q1 && mode == "deathmatch" {
-        // Q1 team-play is carried on the composition `teamplay` cvar;
-        // the sim shell mirrors it as a deny when any team flag is set.
-        // Here we keep the pure deny for the RTS-pushed `deathmatch`
-        // + team case at the host boundary: see `is_bot_denied`.
-        // (Full lookup needs the cvar registry; the pure gate below
-        // covers the Q1 non-id1 program case.)
-        None
-    } else {
-        None
-    }
+    None
 }
 
 /// `legacyQ3Family` from `source-strategy.ts`: the family a legacy
@@ -3240,6 +3246,30 @@ mod tests {
         code.extend(qvm_const(42));
         code.extend(qvm_leave(0));
         qvm_image(&code, 3)
+    }
+
+    #[test]
+    fn bot_admission_pairing_admits() {
+        // TS `src/app/bootstrap/simulation/bots.ts` `botAdmissionError`:
+        // base-Q3 with selected Q1/Q2 weapons admits
+        // (deathmatch, gameType 0) and (singleplayer, gameType 2).
+        // The Q3 pairing must be admitted (`None`); every other Q3
+        // pairing is refused with the TS message. Non-Q3 kinds pass
+        // through (`None`) here; the legacy gate lives in
+        // `app_bots_service::bot_admission_error_for`.
+        assert!(bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 0).is_none());
+        assert!(bot_admission_error(SourceRuntimeKind::Q3, "singleplayer", 2).is_none());
+        assert!(bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 1).is_some());
+        assert!(bot_admission_error(SourceRuntimeKind::Q3, "singleplayer", 0).is_some());
+        assert!(bot_admission_error(SourceRuntimeKind::Q3, "coop", 0).is_some());
+        assert!(bot_admission_error(SourceRuntimeKind::Q3Qvm, "deathmatch", 0).is_none());
+        assert_eq!(
+            bot_admission_error(SourceRuntimeKind::Q3, "deathmatch", 1).as_deref(),
+            Some(
+                "Q3-map bots support native Q3 weapons or selected Q1/Q2 weapons in base Q3 deathmatch and single-player arenas"
+            )
+        );
+        assert!(bot_admission_error(SourceRuntimeKind::Q1, "deathmatch", 0).is_none());
     }
 
     #[test]

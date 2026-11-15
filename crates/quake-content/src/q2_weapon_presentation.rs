@@ -19,6 +19,30 @@ pub struct WeaponRecoilState {
     pub kick_duration: f64,
 }
 
+/// `setQ2WeaponRecoil` (presentation.ts): store kick vectors and set the
+/// duration clock. Duration defaults to 0.2 (rerelease) or 0 (classic);
+/// the rerelease deadline uses the millisecond-rounded sum.
+pub fn set_q2_weapon_recoil(
+    state: &mut WeaponRecoilState,
+    edition: &str,
+    now: f64,
+    origin: Vec3,
+    angles: Vec3,
+    duration: Option<f64>,
+) {
+    let rerelease = edition == "rerelease";
+    let duration = duration.unwrap_or(if rerelease { 0.2 } else { 0.0 });
+    state.kick_origin = origin;
+    state.kick_angles = angles;
+    state.kick_time = now;
+    state.kick_duration = duration;
+    state.kick_until = if rerelease {
+        crate::q2_generic_frame::millisecond_sum(now, duration)
+    } else {
+        now + duration
+    };
+}
+
 /// `q2WeaponRecoil`.
 pub fn q2_weapon_recoil(state: &WeaponRecoilState, edition: &str, now: f64) -> (Vec3, Vec3) {
     let impulse = if now == state.kick_time { 1.0 } else { 0.0 };
@@ -159,5 +183,34 @@ mod tests {
         assert_eq!(q2_powerup_sound(20.0, 20.0, false, 10.0), Some("items/damage3.wav"));
         assert_eq!(q2_powerup_sound(0.0, 20.0, true, 10.0), Some("misc/ddamage3.wav"));
         assert_eq!(q2_powerup_sound(0.0, 0.0, true, 10.0), None);
+    }
+
+    #[test]
+    fn set_recoil_defaults_and_deadlines() {
+        let mut state = WeaponRecoilState {
+            kick_origin: v(0.0, 0.0, 0.0),
+            kick_angles: v(0.0, 0.0, 0.0),
+            kick_time: 0.0,
+            kick_until: 0.0,
+            kick_duration: 0.0,
+        };
+        // rerelease default 0.2 uses millisecond sum (1.0 -> 1.2)
+        set_q2_weapon_recoil(&mut state, "rerelease", 1.0, v(1.0, 2.0, 3.0), v(4.0, 5.0, 6.0), None);
+        assert_eq!(state.kick_duration, 0.2);
+        assert!((state.kick_until - 1.2).abs() < 1e-9);
+        assert_eq!(state.kick_time, 1.0);
+        // classic default 0 -> kick_until = now + 0
+        set_q2_weapon_recoil(&mut state, "classic", 3.0, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), None);
+        assert_eq!(state.kick_duration, 0.0);
+        assert_eq!(state.kick_until, 3.0);
+        // explicit duration
+        set_q2_weapon_recoil(&mut state, "classic", 2.0, v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), Some(0.5));
+        assert!((state.kick_until - 2.5).abs() < 1e-9);
+        // millisecond rounding is per-operand: 1.2344 -> 1234, 0.1 -> 100 => 1.334
+        set_q2_weapon_recoil(&mut state, "rerelease", 1.2344, v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), Some(0.1));
+        assert!((state.kick_until - 1.334).abs() < 1e-9);
+        // classic uses plain now + duration (no rounding)
+        set_q2_weapon_recoil(&mut state, "classic", 1.2344, v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), Some(0.1));
+        assert!((state.kick_until - 1.3344).abs() < 1e-9);
     }
 }

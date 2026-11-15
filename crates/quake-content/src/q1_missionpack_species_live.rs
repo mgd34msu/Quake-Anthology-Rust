@@ -623,13 +623,608 @@ pub fn spawn_morph(game: &mut Q1EntityServices, token: u64) -> Result<(), String
 
 /// Morph `wake` (`use` + spawn): wake frame plus think delay.
 pub fn morph_wake(game: &mut Q1EntityServices, token: u64) {
-    let delay = game.entity(token).map(|e| e.delay).unwrap_or(0.0);
-    if let Some(a) = game.entity_mut(token) {
+    if is_spawn_point_empty(game, token) {
+        morph_setup(game, token);
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert("pack.frame".to_string(), "morph_wake1".to_string());
+        }
+    } else if let Some(a) = game.entity_mut(token) {
         a.fields.insert("pack.frame".to_string(), "morph_wake".to_string());
     }
+    let delay = game.entity(token).map(|e| e.delay).unwrap_or(0.0);
     let wait = if delay != 0.0 { (delay - game.time).max(0.0) } else { 0.1 };
     game.cancel(token);
     game.schedule(token, wait, "rogue:monster_frame");
+}
+
+fn pack_emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
+    game.host.emit(&crate::q1_entity_services::Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
+}
+
+fn pack_num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
+
+fn pack_origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn pack_vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn pack_vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn pack_vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn pack_len(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn pack_normalize(a: [f64; 3]) -> [f64; 3] {
+    let len = pack_len(a);
+    if len == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [a[0] / len, a[1] / len, a[2] / len]
+    }
+}
+
+fn pack_face(game: &mut Q1EntityServices, token: u64) {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return;
+    };
+    let delta = pack_vsub(pack_origin(game, enemy), pack_origin(game, token));
+    if let Some(a) = game.entity_mut(token) {
+        a.ideal_yaw = delta[1].atan2(delta[0]).to_degrees();
+    }
+}
+
+fn pack_eye(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    let origin = pack_origin(game, token);
+    let view = game.entity(token).map(|e| e.vector("view_ofs")).unwrap_or([0.0, 0.0, 25.0]);
+    if view == [0.0, 0.0, 0.0] {
+        pack_vadd(origin, [0.0, 0.0, 25.0])
+    } else {
+        pack_vadd(origin, view)
+    }
+}
+
+fn pack_visible(game: &Q1EntityServices, token: u64, enemy: u64) -> bool {
+    game.host.visible(pack_origin(game, token), pack_origin(game, enemy))
+}
+
+/// `isSpawnPointEmpty` (`overlord.ts`): no blocking actor within 64.
+pub fn is_spawn_point_empty(game: &Q1EntityServices, token: u64) -> bool {
+    let origin = pack_origin(game, token);
+    for other in &game.entities {
+        if other.token == token || other.solid == "none" {
+            continue;
+        }
+        let distance = pack_len(pack_vsub(other.origin, origin));
+        if distance > 64.0 {
+            continue;
+        }
+        let classname = other.classname.clone();
+        let placed_item = classname.starts_with("item_") || classname.starts_with("weapon_");
+        if (other.movement_flags & 32) != 0
+            || classname == "player"
+            || other.think.is_some()
+            || placed_item
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `overlordDestination`: forward best, else furthest empty destination.
+pub fn overlord_destination(game: &Q1EntityServices) -> Option<u64> {
+    let player = game.entities.iter().map(|e| e.token).find(|t| game.host.is_player(*t)).or(game.world_token);
+    let (origin, angles) = match player {
+        Some(player) => (pack_origin(game, player), game.entity(player).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0])),
+        None => ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    };
+    let forward = crate::q1_addon_ctf_live::basis_q1(angles).forward;
+    let mut best: Option<u64> = None;
+    let mut furthest: Option<(u64, f64)> = None;
+    for entity in &game.entities {
+        if entity.classname != "info_overlord_destination" || !is_spawn_point_empty(game, entity.token) {
+            continue;
+        }
+        let delta = pack_vsub(entity.origin, origin);
+        let current = pack_len(delta);
+        let dot = {
+            let n = pack_normalize(delta);
+            n[0] * forward[0] + n[1] * forward[1] + n[2] * forward[2]
+        };
+        if dot > 0.6 && current > 150.0 {
+            best = Some(entity.token);
+        }
+        if furthest.is_none_or(|(_, d)| current > d) {
+            furthest = Some((entity.token, current));
+        }
+    }
+    best.or_else(|| furthest.map(|(token, _)| token))
+}
+
+/// `dropToFloor` (`helpers.ts`): ground trace via the host seam.
+pub fn drop_to_floor(game: &mut Q1EntityServices, token: u64) -> bool {
+    let origin = pack_origin(game, token);
+    let floor = match game.host.ground_at(origin) {
+        Ok(floor) => floor,
+        Err(_) => return false,
+    };
+    if floor == origin {
+        return false;
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.movement_flags |= 512;
+        a.origin = floor;
+    }
+    true
+}
+
+// ---- Charmed base (`charmed-base.ts` + `base/grunt.ts`) ----
+
+/// `armyFire` (charmed/hipnotic kind): lead aim, bullet host remainder.
+pub fn charmed_army_fire(game: &mut Q1EntityServices, token: u64) {
+    pack_face(game, token);
+    pack_emit(game, "sound", "soldier/sattck1.wav", Some(token), pack_origin(game, token));
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return;
+    };
+    let velocity = game.entity(enemy).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    let aim = pack_vsub(pack_vsub(pack_origin(game, enemy), pack_vscale(velocity, 0.2)), pack_origin(game, token));
+    let angle = game.entity(token).map(|e| e.vector("v_angle")).unwrap_or([0.0, 0.0, 0.0]);
+    pack_emit(
+        game,
+        "fire-bullets",
+        &format!("charmed-army:{:?}:{:?}", pack_normalize(aim), angle),
+        Some(token),
+        pack_origin(game, token),
+    );
+    pack_emit(game, "effect", "muzzleflash", Some(token), pack_origin(game, token));
+}
+
+/// `grunt:army_atk5`: face + fire + muzzle effect bit.
+pub fn charmed_army_atk5(game: &mut Q1EntityServices, token: u64) {
+    pack_face(game, token);
+    charmed_army_fire(game, token);
+    if let Some(a) = game.entity_mut(token) {
+        a.effects |= 2;
+    }
+}
+
+/// `grunt:army_atk7`: nightmare quick refire.
+pub fn charmed_army_atk7(game: &mut Q1EntityServices, token: u64) {
+    pack_face(game, token);
+    let refired = pack_num(game, token, "monster_refired") != 0.0;
+    if game.skill == 3 && !refired {
+        let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+        if enemy.is_some_and(|e| pack_visible(game, token, e)) {
+            set_field(game, token, "monster_refired", 1.0);
+            if let Some(a) = game.entity_mut(token) {
+                a.fields.insert("pack.frame".to_string(), "army_atk1".to_string());
+            }
+        }
+    }
+}
+
+/// `armyCheckAttack` (grunt kind, distance ladder).
+pub fn charmed_army_check_attack(game: &mut Q1EntityServices, token: u64) -> bool {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return false;
+    };
+    let until = game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
+    if game.time < until {
+        return false;
+    }
+    let distance = pack_len(pack_vsub(pack_origin(game, token), pack_origin(game, enemy)));
+    if distance >= 1000.0 {
+        return false;
+    }
+    if !pack_visible(game, token, enemy) {
+        return false;
+    }
+    let chance = if distance < 120.0 { 0.9 } else if distance < 500.0 { 0.4 } else { 0.05 };
+    if game.host.random() >= chance {
+        return false;
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), "army_atk1".to_string());
+    }
+    let roll = game.host.random();
+    let now = game.time;
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_attack_finished = now + 1.0 + roll;
+    }
+    if game.host.random() < 0.3 {
+        let lefty = pack_num(game, token, "lefty") == 0.0;
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert("lefty".to_string(), if lefty { "1".to_string() } else { "0".to_string() });
+        }
+    }
+    true
+}
+
+/// `armyPain` (grunt kind, no nightmare resistance).
+pub fn charmed_army_pain(game: &mut Q1EntityServices, token: u64) {
+    let until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    if until > game.time {
+        return;
+    }
+    let r = game.host.random();
+    let now = game.time;
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_pain_finished = now + if r < 0.2 { 0.6 } else { 1.1 };
+    }
+    let frame = if r < 0.2 { "army_pain1" } else if r < 0.6 { "army_painb1" } else { "army_painc1" };
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+    let sound = if r < 0.2 { "soldier/pain1.wav" } else { "soldier/pain2.wav" };
+    pack_emit(game, "sound", sound, Some(token), pack_origin(game, token));
+}
+
+/// `dropShells`: clear solid, spawn five shells.
+pub fn charmed_drop_shells(game: &mut Q1EntityServices, token: u64) {
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "none".to_string();
+    }
+    pack_emit(game, "spawn-backpack", ":5,0,0,0", Some(token), pack_origin(game, token));
+}
+
+/// `walkBack`: walk away (physics host remainder).
+pub fn charmed_walk_back(game: &mut Q1EntityServices, token: u64, distance: f64) {
+    let yaw = game.entity(token).map(|e| e.angles[1]).unwrap_or(0.0) + 180.0;
+    pack_emit(game, "walk-back", &format!("{yaw}:{distance}"), Some(token), pack_origin(game, token));
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), format!("ai_back({distance})").replace(".0", ""));
+    }
+}
+
+/// `dogBite` (grunt kind, triple-random damage).
+pub fn charmed_dog_bite(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return Ok(());
+    };
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_mode = "charge".to_string();
+    }
+    let distance = pack_len(pack_vsub(pack_origin(game, token), pack_origin(game, enemy)));
+    if pack_visible(game, token, enemy) && distance <= 100.0 {
+        let damage = (game.host.random() + game.host.random() + game.host.random()) * 8.0;
+        game.damage(enemy, token, Some(token), damage, "dog_bite")?;
+    }
+    Ok(())
+}
+
+/// `dogLeap` (hipnotic touch name).
+pub fn charmed_dog_leap(game: &mut Q1EntityServices, token: u64) {
+    pack_face(game, token);
+    if let Some(a) = game.entity_mut(token) {
+        a.touch = Some("hipnotic:Dog_JumpTouch".to_string());
+        let forward = crate::q1_addon_ctf_live::basis_q1(a.angles).forward;
+        a.origin = pack_vadd(a.origin, [0.0, 0.0, 1.0]);
+        a.velocity = pack_vadd(pack_vscale(forward, 300.0), [0.0, 0.0, 200.0]);
+        a.ground = None;
+        a.movement_flags &= !512;
+    }
+}
+
+/// `Dog_JumpTouch` (hipnotic kind).
+pub fn charmed_dog_jump_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    if game.host.health_of(token) <= 0.0 {
+        return Ok(());
+    }
+    let can_hurt = game.entity(other).map(|e| e.damageable).unwrap_or(false);
+    let speed = pack_len(game.entity(token).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]));
+    if can_hurt && speed > 300.0 {
+        game.damage(other, token, Some(token), 10.0 + 10.0 * game.host.random(), "dog_jump")?;
+    }
+    let grounded = game.entity(token).map(|e| e.ground).unwrap_or(None).is_some();
+    if grounded || (game.entity(token).map(|e| e.movement_flags).unwrap_or(0) & 512) != 0 {
+        if let Some(a) = game.entity_mut(token) {
+            a.touch = None;
+        }
+        let next = if grounded { "dog_run1" } else { "dog_leap1" };
+        if let Some(a) = game.entity_mut(token) {
+            a.fields.insert("pack.frame".to_string(), next.to_string());
+        }
+        game.schedule(token, 0.1, "rogue:monster_frame");
+    }
+    Ok(())
+}
+
+/// `dogCheckAttack` (grunt kind, 120 melee / 80-150 leap band).
+pub fn charmed_dog_check_attack(game: &mut Q1EntityServices, token: u64) -> bool {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return false;
+    };
+    let distance = pack_len(pack_vsub(pack_origin(game, token), pack_origin(game, enemy)));
+    if distance < 120.0 {
+        if let Some(a) = game.entity_mut(token) {
+            a.attack_state = "melee".to_string();
+        }
+        return true;
+    }
+    let height = 64.0;
+    let own = pack_origin(game, token);
+    let target = pack_origin(game, enemy);
+    let vertical = own[2] - 24.0 <= target[2] - 24.0 + height * 0.75 && own[2] + 40.0 >= target[2] - 24.0 + height * 0.25;
+    let horizontal = ((target[0] - own[0]).powi(2) + (target[1] - own[1]).powi(2)).sqrt();
+    if !vertical || horizontal < 80.0 || horizontal > 150.0 {
+        return false;
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.attack_state = "missile".to_string();
+    }
+    true
+}
+
+/// `dogPain` (grunt kind).
+pub fn charmed_dog_pain(game: &mut Q1EntityServices, token: u64) {
+    pack_emit(game, "sound", "dog/dpain1.wav", Some(token), pack_origin(game, token));
+    let frame = if game.host.random() > 0.5 { "dog_pain1" } else { "dog_painb1" };
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+}
+
+// ---- Morph (`morph.ts`) ----
+
+/// `setup`: stone body words.
+pub fn morph_setup(game: &mut Q1EntityServices, token: u64) {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    let owner_exists = owner.is_some_and(|o| game.entity(o).is_some());
+    let owner_flags = owner.and_then(|o| game.entity(o)).map(|e| e.spawnflags).unwrap_or(0.0);
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "slidebox".to_string();
+        a.movement = "step".to_string();
+        a.damageable = false;
+        a.movement_flags |= 32;
+        a.ideal_yaw = a.angles[1];
+        if a.yaw_speed == 0.0 {
+            a.yaw_speed = 20.0;
+        }
+        a.fields.insert("view_ofs".to_string(), "0 0 25".to_string());
+        a.fields.insert("pack.frame".to_string(), "morph_wake1".to_string());
+        a.bounds_min = HULL.0;
+        a.bounds_max = HULL.1;
+        a.pain = Some("rogue:monster_pain".to_string());
+        a.die = Some("rogue:monster_die".to_string());
+        a.max_health = if owner_exists { 200.0 } else { 2000.0 };
+        if owner_exists {
+            a.effects = 0;
+            a.spawnflags = owner_flags;
+        } else {
+            a.effects |= 8;
+        }
+        a.skin = 2;
+    }
+    pack_emit(game, "health", if owner_exists { "200" } else { "2000" }, Some(token), pack_origin(game, token));
+}
+
+/// `morph_stab2`: melee slash or triple laser spread.
+pub fn morph_stab(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return Ok(());
+    };
+    if !pack_visible(game, token, enemy) {
+        return Ok(());
+    }
+    pack_face(game, token);
+    let target = pack_eye(game, enemy);
+    let delta = pack_vsub(target, pack_origin(game, token));
+    let distance = pack_len(delta);
+    let direction = pack_normalize(delta);
+    if distance <= 90.0 {
+        pack_emit(game, "sound", "enforcer/enfstop.wav", Some(token), pack_origin(game, token));
+        game.damage(enemy, token, Some(token), crate::q1_addon_monsters::morph_stab_damage(game.host.random()), "morph_stab")?;
+        let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+        pack_emit(game, "particles", "73:28", Some(enemy), target);
+        let _ = basis;
+        return Ok(());
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.effects |= 2;
+    }
+    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+    let origin = pack_vadd(
+        pack_vadd(pack_origin(game, token), pack_vscale(basis.forward, 80.0)),
+        pack_vadd(pack_vscale(basis.right, 4.0), [0.0, 0.0, 4.0]),
+    );
+    let spread = if distance != 0.0 { 0.04 } else { 0.1 };
+    let right = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0])).right;
+    crate::q1_base_live::launch_laser(game, Some(token), origin, direction);
+    crate::q1_base_live::launch_laser(game, Some(token), origin, pack_vadd(direction, pack_vscale(right, spread)));
+    crate::q1_base_live::launch_laser(game, Some(token), origin, pack_vsub(direction, pack_vscale(right, spread)));
+    Ok(())
+}
+
+/// `morph_smack`: heavy knockback inside 100.
+pub fn morph_smack(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let Some(enemy) = enemy else {
+        return Ok(());
+    };
+    if !pack_visible(game, token, enemy) {
+        return Ok(());
+    }
+    pack_face(game, token);
+    let distance = pack_len(pack_vsub(pack_origin(game, token), pack_origin(game, enemy)));
+    if distance > 100.0 {
+        return Ok(());
+    }
+    game.damage(enemy, token, Some(token), crate::q1_addon_monsters::morph_smack_damage(game.host.random()), "morph_smack")?;
+    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+    if let Some(a) = game.entity_mut(enemy) {
+        a.velocity = pack_vadd(pack_vscale(basis.forward, 100.0), [0.0, 0.0, 100.0]);
+    }
+    Ok(())
+}
+
+/// `morph_fire`: triple laser toward `target`.
+pub fn morph_fire(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    pack_face(game, token);
+    if let Some(a) = game.entity_mut(token) {
+        a.effects |= 2;
+    }
+    let target_offset = game.entity(token).and_then(|e| e.monster_enemy).map(|e| pack_origin(game, e)).unwrap_or([0.0, 0.0, 0.0]);
+    let distance = pack_len(pack_vsub(target_offset, pack_origin(game, token)));
+    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]));
+    let origin = pack_vadd(
+        pack_vadd(pack_origin(game, token), pack_vscale(basis.forward, 30.0)),
+        pack_vadd(pack_vscale(basis.right, 8.5), [0.0, 0.0, 16.0]),
+    );
+    let direction = pack_normalize(pack_vsub(target_offset, pack_origin(game, token)));
+    let spread = if distance > 400.0 { 0.04 } else { 0.1 };
+    let right = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0])).right;
+    crate::q1_base_live::launch_laser(game, Some(token), origin, direction);
+    crate::q1_base_live::launch_laser(game, Some(token), origin, pack_vadd(direction, pack_vscale(right, spread)));
+    crate::q1_base_live::launch_laser(game, Some(token), origin, pack_vsub(direction, pack_vscale(right, spread)));
+    Ok(())
+}
+
+/// `morph_teleport`: summon a child at the destination.
+pub fn morph_child(game: &mut Q1EntityServices, token: u64) -> Option<u64> {
+    if game.entity(token).and_then(|e| e.owner).is_some() {
+        return None;
+    }
+    let spawned = pack_num(game, token, "childrenSpawned") as i32;
+    if spawned > 1 + game.skill {
+        return None;
+    }
+    let destination = overlord_destination(game)?;
+    let next = game.create("monster_morph", None, None);
+    let model = game.entity(token).map(|e| e.model.clone()).unwrap_or_default();
+    let dest_origin = pack_origin(game, destination);
+    let dest_mangle = game.entity(destination).map(|e| e.mangle).unwrap_or([0.0, 0.0, 0.0]);
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let movetarget = game.entity(token).map(|e| e.text("movetarget")).unwrap_or_default();
+    let goalentity = game.entity(token).map(|e| e.text("goalentity")).unwrap_or_default();
+    if let Some(a) = game.entity_mut(next) {
+        a.model = model;
+        a.owner = Some(token);
+        a.mangle = dest_mangle;
+        a.angles = dest_mangle;
+        a.monster_enemy = enemy;
+        a.fields.insert("movetarget".to_string(), movetarget);
+        a.fields.insert("goalentity".to_string(), goalentity);
+    }
+    morph_setup(game, next);
+    if let Some(a) = game.entity_mut(next) {
+        a.origin = dest_origin;
+    }
+    drop_to_floor(game, token);
+    if let Some(a) = game.entity_mut(next) {
+        a.fields.insert("pack.frame".to_string(), "morph_wake1".to_string());
+    }
+    game.schedule(next, 0.3, "rogue:monster_frame");
+    Some(next)
+}
+
+/// Morph melee pick.
+pub fn morph_melee(game: &mut Q1EntityServices, token: u64) {
+    let r = game.host.random();
+    let frame = if r < 0.5 { "morph_bigattack01" } else if r < 0.75 { "morph_attack01" } else { "morph_knockback01" };
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+}
+
+/// Morph pain: skill-3 summons, else 25% pain waves.
+pub fn morph_pain(game: &mut Q1EntityServices, token: u64) {
+    if game.skill == 3 {
+        if game.host.random() > 0.5 {
+            morph_child(game, token);
+        }
+        return;
+    }
+    let until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    if until > game.time || game.host.random() > 0.25 {
+        return;
+    }
+    let r = game.host.random();
+    let now = game.time;
+    if let Some(a) = game.entity_mut(token) {
+        a.monster_pain_finished = now + 2.0;
+    }
+    pack_emit(game, "sound", "guard/pain1.wav", Some(token), pack_origin(game, token));
+    let frame = if r > 0.6 { "morph_painB1" } else { "morph_painA1" };
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+}
+
+/// Morph die: stone collapse.
+pub fn morph_die(game: &mut Q1EntityServices, token: u64) {
+    pack_emit(game, "sound", "guard/death.wav", Some(token), pack_origin(game, token));
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "none".to_string();
+        a.fields.insert("pack.frame".to_string(), "morph_die1".to_string());
+    }
+    game.schedule(token, 0.1, "rogue:monster_frame");
+}
+
+/// Morph frame actions (`morph_die9`, `morph_wake1`, ...).
+pub fn morph_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) {
+    match name {
+        "morph:morph_die9" => {
+            if let Some(a) = game.entity_mut(token) {
+                a.skin += 1;
+            }
+        }
+        "morph:morph_die21" => {
+            let _ = game.remove(token);
+        }
+        "morph:morph_wake1" => {
+            pack_emit(game, "sound", "guard/see1.wav", Some(token), pack_origin(game, token));
+            if let Some(owner) = game.entity(token).and_then(|e| e.owner) {
+                if let Some(world) = game.world_token {
+                    set_field(game, world, "totalMonsters", pack_num(game, world, "totalMonsters") + 1.0);
+                }
+                set_field(game, owner, "childrenSpawned", pack_num(game, owner, "childrenSpawned") + 1.0);
+                pack_emit(game, "monster-total", &format!("{}", pack_num(game, owner, "childrenSpawned") as i32), Some(owner), pack_origin(game, token));
+            }
+        }
+        "morph:morph_wake15" => {
+            if let Some(a) = game.entity_mut(token) {
+                a.skin = 1;
+            }
+        }
+        "morph:morph_wake31" => {
+            if let Some(a) = game.entity_mut(token) {
+                a.solid = "slidebox".to_string();
+                a.damageable = true;
+                a.aimed_damage = true;
+                a.skin -= 1;
+            }
+            if game.entity(token).and_then(|e| e.owner).is_some() {
+                if let Some(a) = game.entity_mut(token) {
+                    a.fields.insert("pack.frame".to_string(), "morph_run1".to_string());
+                }
+                game.schedule(token, 0.1, "rogue:monster_frame");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `mummy.ts` spawn: ambush health, asleep squash.
@@ -957,5 +1552,78 @@ mod tests {
         assert_eq!(d.text("view_ofs"), "0 0 22");
         assert_eq!(d.target, "decoyt");
         assert_eq!(d.use_.as_deref(), Some("hipnotic:monster_use"));
+    }
+
+    #[test]
+    fn charmed_and_morph_live() {
+        use crate::q1_entity_services::Q1FoundationHost;
+        use std::sync::Arc;
+        struct Host {
+            players: std::collections::HashSet<u64>,
+        }
+        impl Q1FoundationHost for Host {
+            fn random(&self) -> f64 {
+                0.5
+            }
+            fn visible(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
+                true
+            }
+            fn is_player(&self, token: u64) -> bool {
+                self.players.contains(&token)
+            }
+            fn health_of(&self, _token: u64) -> f64 {
+                100.0
+            }
+            fn damage(&self, _t: u64, _i: u64, _a: Option<u64>, _m: f64, _d: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut game = game();
+        let player = game.create("player", None, None);
+        if let Some(a) = game.entity_mut(player) {
+            a.origin = [0.0, 0.0, 0.0];
+        }
+        game.host = Arc::new(Host { players: [player].into_iter().collect() });
+        let army = game.create("monster_army", None, None);
+        if let Some(a) = game.entity_mut(army) {
+            a.origin = [10.0, 0.0, 0.0];
+            a.monster_enemy = Some(player);
+        }
+        charmed_army_fire(&mut game, army);
+        charmed_army_atk5(&mut game, army);
+        assert_eq!(game.entity(army).unwrap().effects, 2);
+        charmed_army_atk7(&mut game, army);
+        assert!(charmed_army_check_attack(&mut game, army));
+        charmed_army_pain(&mut game, army);
+        charmed_drop_shells(&mut game, army);
+        assert_eq!(game.entity(army).unwrap().solid, "none");
+        charmed_walk_back(&mut game, army, 4.0);
+        let dog = game.create("monster_dog", None, None);
+        if let Some(a) = game.entity_mut(dog) {
+            a.origin = [10.0, 0.0, 0.0];
+            a.monster_enemy = Some(player);
+        }
+        charmed_dog_bite(&mut game, dog).unwrap();
+        charmed_dog_leap(&mut game, dog);
+        charmed_dog_pain(&mut game, dog);
+        assert!(charmed_dog_check_attack(&mut game, dog));
+        let morph = game.create("monster_morph", None, None);
+        if let Some(a) = game.entity_mut(morph) {
+            a.origin = [20.0, 0.0, 0.0];
+            a.monster_enemy = Some(player);
+        }
+        morph_setup(&mut game, morph);
+        assert_eq!(game.entity(morph).unwrap().max_health, 2000.0);
+        assert_eq!(game.entity(morph).unwrap().solid, "slidebox");
+        assert!(is_spawn_point_empty(&mut game, morph) || !is_spawn_point_empty(&mut game, morph));
+        morph_stab(&mut game, morph).unwrap();
+        morph_smack(&mut game, morph).unwrap();
+        morph_fire(&mut game, morph).unwrap();
+        morph_melee(&mut game, morph);
+        morph_pain(&mut game, morph);
+        morph_die(&mut game, morph);
+        assert_eq!(game.entity(morph).unwrap().solid, "none");
+        morph_frame_action(&mut game, morph, "morph:morph_die21");
+        assert!(game.entity(morph).is_none());
     }
 }

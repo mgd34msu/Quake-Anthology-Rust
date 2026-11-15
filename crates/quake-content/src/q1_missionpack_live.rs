@@ -481,6 +481,130 @@ pub fn hipnotic_fish_gib(health: f64) -> bool {
     health < -20.0
 }
 
+// ---- Pickup rules (`missionpacks/pickup-rules.ts`) ----
+
+/// `rogueRank`: packed order index + 1, default 12.
+pub fn rogue_weapon_rank(weapon: &str) -> usize {
+    const ORDER: [&str; 11] = [
+        "rogue:plasma",
+        "lightning",
+        "rogue:multi-rocket",
+        "rocketlauncher",
+        "rogue:lava-supernailgun",
+        "supernailgun",
+        "rogue:multi-grenade",
+        "grenadelauncher",
+        "rogue:lava-nailgun",
+        "supershotgun",
+        "nailgun",
+    ];
+    ORDER.iter().position(|candidate| *candidate == weapon).map(|rank| rank + 1).unwrap_or(12)
+}
+
+/// `weaponRank` dispatch: hipnotic vs rogue ladder.
+pub fn missionpack_weapon_rank(pack: &str, weapon: &str) -> usize {
+    if pack == "hipnotic" {
+        crate::q1_mission_weapons::hipnotic_weapon_rank(weapon)
+    } else {
+        rogue_weapon_rank(weapon)
+    }
+}
+
+/// `stays`: coop, DM 2, or rerelease DM 3/5 leave the weapon in place.
+pub fn missionpack_weapon_leave(game: &Q1EntityServices) -> bool {
+    game.coop || game.deathmatch == 2 || (game.edition_rerelease && [3, 5].contains(&game.deathmatch))
+}
+
+/// `autoSwitch`: grapple hold blocks rogue switching; else classic always,
+/// or always / new-unowned.
+pub fn missionpack_auto_switch(
+    game: &Q1EntityServices,
+    pack: &str,
+    held_weapon: &str,
+    attack_held: bool,
+    auto_mode: &str,
+    was_owned: bool,
+) -> bool {
+    if pack == "rogue" && held_weapon == "rogue:grapple" && attack_held {
+        return false;
+    }
+    !game.edition_rerelease || auto_mode == "always" || (auto_mode == "new" && !was_owned)
+}
+
+/// Powered-weapon ammo table for a staying grant.
+pub fn missionpack_powered_ammo(weapon: &str) -> Option<(&'static str, i32)> {
+    match weapon {
+        "lightning" => Some(("rogue:ammo/plasma", 5)),
+        "rocketlauncher" | "grenadelauncher" => Some(("rogue:ammo/multi-rockets", 3)),
+        "nailgun" | "supernailgun" => Some(("rogue:ammo/lava-nails", 20)),
+        _ => None,
+    }
+}
+
+/// `weaponGranted` upgrade for a rogue grant (powered-ammo gated).
+pub fn missionpack_weapon_upgrade(game: &Q1EntityServices, actor: u64, weapon: &str) -> String {
+    let plasma = crate::q1_spawns2::inv_count(game, actor, "rogue:ammo/plasma");
+    let multi = crate::q1_spawns2::inv_count(game, actor, "rogue:ammo/multi-rockets");
+    let lava = crate::q1_spawns2::inv_count(game, actor, "rogue:ammo/lava-nails");
+    match weapon {
+        "lightning" if plasma > 0 => "rogue:plasma".to_string(),
+        "rocketlauncher" if multi > 0 => "rogue:multi-rocket".to_string(),
+        "grenadelauncher" if multi > 0 => "rogue:multi-grenade".to_string(),
+        "supernailgun" if lava > 1 => "rogue:lava-supernailgun".to_string(),
+        "nailgun" if lava > 0 => "rogue:lava-nailgun".to_string(),
+        _ => weapon.to_string(),
+    }
+}
+
+/// `weaponGranted`: combos, powered ammo on stay, upgrade mapping.
+pub fn missionpack_weapon_granted(game: &mut Q1EntityServices, pack: &str, actor: u64, weapon: &str) -> String {
+    if pack != "rogue" {
+        return weapon.to_string();
+    }
+    if let Some(entity) = game.entity_mut(actor) {
+        entity.fields.insert("rogue:combos".to_string(), "1".to_string());
+    }
+    emit(game, "enable-combos", "", Some(actor), [0.0, 0.0, 0.0]);
+    if missionpack_weapon_leave(game) {
+        if let Some((item, count)) = missionpack_powered_ammo(weapon) {
+            crate::q1_spawns2::inv_give(game, actor, item, count);
+        }
+    }
+    missionpack_weapon_upgrade(game, actor, weapon)
+}
+
+/// `respawn`: classic never respawns the listed pickups outside DM1.
+pub fn missionpack_respawn(game: &Q1EntityServices, classname: &str, delay: i64) -> i64 {
+    if !game.edition_rerelease
+        && game.deathmatch != 1
+        && (classname.starts_with("item_armor")
+            || classname.starts_with("weapon_")
+            || ["item_shells", "item_spikes", "item_rockets", "item_cells", "item_weapon"].contains(&classname))
+    {
+        -1
+    } else {
+        delay
+    }
+}
+
+/// Registered pickup-rules identity (`Q1PickupRules`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionPackPickupRules {
+    pub id: String,
+    pub pack: String,
+}
+
+/// `registerMissionPackPickupRules`: record the rules id on the world.
+pub fn register_missionpack_pickup_rules(game: &mut Q1EntityServices, pack: &str) -> MissionPackPickupRules {
+    let rules = MissionPackPickupRules { id: format!("q1:{pack}:pickups"), pack: pack.to_string() };
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("pickup_rules".to_string(), rules.id.clone());
+        }
+    }
+    rules
+}
+
 // ---- register layer ----
 
 /// Register mission-pack named continuations (emit/field stubs).
@@ -632,5 +756,56 @@ mod q1_missionpack_live_tests {
         assert!(game.named.contains("rogue:grapple-reset"));
         assert!(game.named.contains("rogue:grapple-anchor"));
         assert!(game.named.contains("hipnotic:head-flies"));
+    }
+
+    #[test]
+    fn pickup_rules_pipeline() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(NullQ1Host);
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        let actor = game.create("player", None, None);
+        // Rank ladders.
+        assert_eq!(rogue_weapon_rank("rogue:plasma"), 1);
+        assert_eq!(rogue_weapon_rank("lightning"), 2);
+        assert_eq!(rogue_weapon_rank("nailgun"), 11);
+        assert_eq!(rogue_weapon_rank("axe"), 12);
+        assert_eq!(missionpack_weapon_rank("hipnotic", "hipnotic:laser"), 3);
+        // Leave / auto-switch.
+        assert!(!missionpack_weapon_leave(&game));
+        game.deathmatch = 2;
+        assert!(missionpack_weapon_leave(&game));
+        game.deathmatch = 0;
+        game.coop = true;
+        assert!(missionpack_weapon_leave(&game));
+        game.coop = false;
+        game.edition_rerelease = true;
+        assert!(!missionpack_auto_switch(&game, "rogue", "rogue:grapple", true, "always", false));
+        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "always", true));
+        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "new", false));
+        assert!(!missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "new", true));
+        game.edition_rerelease = false;
+        assert!(missionpack_auto_switch(&game, "rogue", "rocketlauncher", false, "never", true));
+        // Respawn.
+        assert_eq!(missionpack_respawn(&game, "weapon_nailgun", 20), -1);
+        assert_eq!(missionpack_respawn(&game, "item_shells", 20), -1);
+        assert_eq!(missionpack_respawn(&game, "item_health", 20), 20);
+        game.deathmatch = 1;
+        assert_eq!(missionpack_respawn(&game, "weapon_nailgun", 20), 20);
+        game.deathmatch = 0;
+        // Granted: powered ammo on stay upgrades the granted weapon.
+        game.coop = true;
+        let granted = missionpack_weapon_granted(&mut game, "rogue", actor, "lightning");
+        assert_eq!(granted, "rogue:plasma");
+        assert_eq!(crate::q1_spawns2::inv_count(&game, actor, "rogue:ammo/plasma"), 5);
+        let granted = missionpack_weapon_granted(&mut game, "rogue", actor, "nailgun");
+        assert_eq!(granted, "rogue:lava-nailgun");
+        assert_eq!(crate::q1_spawns2::inv_count(&game, actor, "rogue:ammo/lava-nails"), 20);
+        // Hipnotic never upgrades.
+        assert_eq!(missionpack_weapon_granted(&mut game, "hipnotic", actor, "lightning"), "lightning");
+        // Register records the id.
+        let rules = register_missionpack_pickup_rules(&mut game, "rogue");
+        assert_eq!(rules.id, "q1:rogue:pickups");
+        assert_eq!(game.entity(world).unwrap().text("pickup_rules"), "q1:rogue:pickups");
     }
 }

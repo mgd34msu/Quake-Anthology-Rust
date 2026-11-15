@@ -62,6 +62,41 @@ pub fn hipnotic_fov_reject(distance: f64, dot: f64, hostile_active: bool) -> boo
     (distance >= 500.0 || !hostile_active) && dot <= 0.3
 }
 
+/// `armyCheckAttack` distance ladder (grunt kind).
+pub fn charmed_army_chance(distance: f64) -> f64 {
+    if distance < 120.0 {
+        0.9
+    } else if distance < 500.0 {
+        0.4
+    } else {
+        0.05
+    }
+}
+
+/// `dogCheckAttack` bands (grunt kind): melee under 120, leap 80-150.
+pub const CHARMED_DOG_MELEE_DISTANCE: f64 = 120.0;
+pub const CHARMED_DOG_LEAP_MIN: f64 = 80.0;
+pub const CHARMED_DOG_LEAP_MAX: f64 = 150.0;
+
+/// `dogCheckAttack` horizontal band gate.
+pub fn charmed_dog_leap_band(horizontal: f64, vertical_overlap: bool) -> bool {
+    vertical_overlap && horizontal >= CHARMED_DOG_LEAP_MIN && horizontal <= CHARMED_DOG_LEAP_MAX
+}
+
+/// Morph fire spread: tight beyond 400, wide otherwise.
+pub fn morph_fire_spread(distance: f64) -> f64 {
+    if distance > 400.0 {
+        0.04
+    } else {
+        0.1
+    }
+}
+
+/// Morph stab melee range.
+pub const MORPH_STAB_RANGE: f64 = 90.0;
+/// Morph smack range.
+pub const MORPH_SMACK_RANGE: f64 = 100.0;
+
 #[cfg(test)]
 mod q1_charmed_tests {
     use super::*;
@@ -98,5 +133,20 @@ mod q1_charmed_tests {
         assert!(!hipnotic_fov_reject(120.0, 0.31, false));
         assert!(!hipnotic_fov_reject(499.0, 0.0, true));
         assert!(hipnotic_fov_reject(500.0, 0.0, true));
+    }
+
+    #[test]
+    fn attack_ladders() {
+        assert_eq!(charmed_army_chance(100.0), 0.9);
+        assert_eq!(charmed_army_chance(120.0), 0.4);
+        assert_eq!(charmed_army_chance(500.0), 0.05);
+        assert!(charmed_dog_leap_band(100.0, true));
+        assert!(!charmed_dog_leap_band(79.0, true));
+        assert!(!charmed_dog_leap_band(151.0, true));
+        assert!(!charmed_dog_leap_band(100.0, false));
+        assert_eq!(morph_fire_spread(401.0), 0.04);
+        assert_eq!(morph_fire_spread(400.0), 0.1);
+        assert_eq!(MORPH_STAB_RANGE, 90.0);
+        assert_eq!(MORPH_SMACK_RANGE, 100.0);
     }
 }

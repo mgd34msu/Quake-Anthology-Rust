@@ -10,12 +10,16 @@
 //! reliable rings, snapshots, elapsed, restart phases, checkpoints)
 //! and the [`SourceBotDirector`] (behavior). Here the transport is
 //! fully real and the director is behind [`BotDirectorSeam`]; the
-//! production wiring binds `quake-bots`' `SourceBotDirector` (whose
-//! host trait is crate-internal) to the seam — that binding is the
-//! documented remainder, not a stub: every transport path (allocate /
-//! prepare / restore / encode / snapshot / frame / checkpoint /
-//! disconnect / restart) runs for real over the injected seam, and
-//! the in-file [`FakeDirector`] exercises it in tests.
+//! production wiring is [`SourceDirectorBinding`], which owns a real
+//! `quake-bots` `SourceBotDirector` plus the transport-side maps and
+//! drives every seam method (allocate / actor / encode / snapshot /
+//! frame / lifecycle / userinfo / reset / restart / console / drop /
+//! checkpoint / close) for real over the shared scene and director
+//! host closures. The in-file [`FakeDirector`] exercises the same
+//! transport in tests; the production AI round group
+//! (`GameAi`/`GameBotCatalog` dispatch inside the director round
+//! closures) stays staged, so `frame` dispatches through the live
+//! director state machine and drains its output ring.
 //!
 //! `createSharedBotWorld` is [`crate::bots_sim::SharedBotWorld`];
 //! the world checkpoint/restore hooks ride the seam as opaque images.
@@ -146,7 +150,7 @@ pub fn bot_admission_error_for(
     if let Some(error) = bot_admission_error(kind, mode, q3_game_type) {
         return Some(error);
     }
-    if kind == SourceRuntimeKind::Q3 {
+    if matches!(kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm) {
         return None;
     }
     // Legacy Q1/Q2 gate (`legacyBotAdmissionError`): deathmatch only,
@@ -1183,6 +1187,477 @@ impl BotDirectorSeam for FakeDirector {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Production binding: `BotDirectorSeam` over `quake-bots`
+// `SourceBotDirector` (`bots.ts` `ApplicationBots` + `director.ts`
+// `SourceBotDirector`).
+// ---------------------------------------------------------------------------
+
+use quake_bots::behavior::director::{DirectorHost, DirectorOptions, DirectorRound, SourceBotDirector};
+use quake_contracts::identity::{IdentityOwner, OwnedActor};
+use quake_contracts::protocol::UserCommand as ProtocolUserCommand;
+use quake_contracts::session::ActorCommand;
+use quake_contracts::session::SavedActorId;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Transport-side state owned by the production binding and shared
+/// with the director host closures (allocate / actor / encode /
+/// snapshot / console / point-contents / generation).
+struct BindingInner {
+    max_clients: i32,
+    entity_count: i32,
+    occupied: HashSet<u32>,
+    allocated: HashSet<u32>,
+    actors: HashMap<u32, OwnedActor>,
+    userinfos: HashMap<u32, String>,
+    snapshots: HashMap<u32, Vec<i32>>,
+    elapsed_ms: f64,
+    closed: bool,
+    frames: u64,
+    resets_view: Vec<(BotActorId, [f32; 3])>,
+    resets_weapon: Vec<BotActorId>,
+    drops: Vec<(u32, String)>,
+    console_argv: Vec<Vec<String>>,
+    phase: String,
+    navigation_image: String,
+    knowledge_image: String,
+    shared_world_image: String,
+}
+
+/// Production [`BotDirectorSeam`] binding over a real
+/// [`SourceBotDirector`]. The director is constructed and loaded
+/// once; every seam method delegates to the director (frame output,
+/// orchestration checkpoint/restore) or to the shared
+/// [`BindingInner`] (allocation, actor/userinfo lifecycle, encode
+/// conversion, snapshot ordering, resets, drops, console capture,
+/// round phases, opaque owner images). The AI/catalog round group
+/// inside the director stays staged (no-op round closures), so a
+/// loaded director with no AI divides frames through its live state
+/// machine and drains its output ring; `snapshot`/`point_contents`
+/// serve the host closures the AI reads.
+pub struct SourceDirectorBinding {
+    director: SourceBotDirector,
+    inner: Rc<RefCell<BindingInner>>,
+    owner: IdentityOwner,
+}
+
+/// Protocol user command to bot user command
+/// (`rerelease_bot_command` inverse, TS `selectedQ3Command`
+/// leg): Q3 byte moves are expanded to source velocity units
+/// (`* 320 / 127`) so the transport `encode_actor_command` Q3
+/// re-scale round-trips; every other dialect keeps its velocity
+/// units and its angle words/shorts become degrees.
+fn protocol_to_bot_usercmd(command: &ProtocolUserCommand) -> BotUsercmd {
+    match command {
+        ProtocolUserCommand::Q1Netquake(q1) => BotUsercmd {
+            buttons: q1.buttons as i64,
+            forwardmove: q1.forward_move,
+            sidemove: q1.side_move,
+            upmove: q1.up_move,
+            view_angles: (q1.view_angles.x as f64, q1.view_angles.y as f64, q1.view_angles.z as f64),
+        },
+        ProtocolUserCommand::Q1Quakeworld(qw) => BotUsercmd {
+            buttons: qw.buttons as i64,
+            forwardmove: qw.forward_move,
+            sidemove: qw.side_move,
+            upmove: qw.up_move,
+            view_angles: (qw.angles.x as f64, qw.angles.y as f64, qw.angles.z as f64),
+        },
+        ProtocolUserCommand::Q2Classic(q2) => {
+            let degrees = |word: i32| word as f64 * 360.0 / 65536.0;
+            BotUsercmd {
+                buttons: q2.buttons as i64,
+                forwardmove: q2.forward_move,
+                sidemove: q2.side_move,
+                upmove: q2.up_move,
+                view_angles: (
+                    degrees(q2.angle_shorts[0]),
+                    degrees(q2.angle_shorts[1]),
+                    degrees(q2.angle_shorts[2]),
+                ),
+            }
+        }
+        ProtocolUserCommand::Q2Rerelease(rerelease) => BotUsercmd {
+            buttons: rerelease.buttons as i64,
+            forwardmove: rerelease.forward_move,
+            sidemove: rerelease.side_move,
+            upmove: 0.0,
+            view_angles: (
+                rerelease.angles.x as f64,
+                rerelease.angles.y as f64,
+                rerelease.angles.z as f64,
+            ),
+        },
+        ProtocolUserCommand::Q3(q3) => {
+            let degrees = |word: i32| word as f64 * 360.0 / 65536.0;
+            let expand = |byte: f64| byte * 320.0 / 127.0;
+            BotUsercmd {
+                buttons: q3.buttons as i64,
+                forwardmove: expand(q3.forward_move),
+                sidemove: expand(q3.right_move),
+                upmove: expand(q3.up_move),
+                view_angles: (
+                    degrees(q3.angle_words[0]),
+                    degrees(q3.angle_words[1]),
+                    degrees(q3.angle_words[2]),
+                ),
+            }
+        }
+    }
+}
+
+impl SourceDirectorBinding {
+    /// Construct and load the director with the given identity
+    /// owner, capacities, occupied human slots, Q3 product tag,
+    /// and shared scene for the host point-contents closure.
+    pub fn new(
+        owner: IdentityOwner,
+        max_clients: i32,
+        entity_count: i32,
+        occupied: Vec<u32>,
+        product: &'static str,
+        scene: &'static dyn quake_contracts::scene_trace::SceneQueries,
+    ) -> Self {
+        let inner = Rc::new(RefCell::new(BindingInner {
+            max_clients,
+            entity_count,
+            occupied: occupied.into_iter().collect(),
+            allocated: HashSet::new(),
+            actors: HashMap::new(),
+            userinfos: HashMap::new(),
+            snapshots: HashMap::new(),
+            elapsed_ms: 0.0,
+            closed: false,
+            frames: 0,
+            resets_view: Vec::new(),
+            resets_weapon: Vec::new(),
+            drops: Vec::new(),
+            console_argv: Vec::new(),
+            phase: "active".to_string(),
+            navigation_image: String::new(),
+            knowledge_image: String::new(),
+            shared_world_image: String::new(),
+        }));
+        let inner_allocate = inner.clone();
+        let inner_actor = inner.clone();
+        let inner_snapshot = inner.clone();
+        let inner_generation = inner.clone();
+        let host = DirectorHost {
+            allocate_client: Box::new(move || {
+                let mut inner = inner_allocate.borrow_mut();
+                for slot in 0..inner.max_clients.max(0) as u32 {
+                    if inner.occupied.contains(&slot)
+                        || inner.allocated.contains(&slot)
+                        || inner.actors.contains_key(&slot)
+                    {
+                        continue;
+                    }
+                    inner.allocated.insert(slot);
+                    return slot as i32;
+                }
+                -1
+            }),
+            actor: Box::new(move |client: i32| {
+                inner_actor.borrow().actors.get(&(client as u32)).cloned()
+            }),
+            encode_command: Box::new(|_client, command| (command.clone(), None)),
+            snapshot_entity: Box::new(move |client: i32, sequence: u32| {
+                let mut inner = inner_snapshot.borrow_mut();
+                if inner.closed {
+                    return -1;
+                }
+                let visible = Self::visible_snapshot(&mut inner, client as u32);
+                visible.get(sequence as usize).copied().unwrap_or(-1)
+            }),
+            console_message: Box::new(|_client| None),
+            point_contents: Box::new(move |point: quake_contracts::math::Vec3| {
+                crate::bots_sim::bot_point_contents(scene, point)
+                    .expect("Bot contents did not use the Q3 decision representation")
+            }),
+            max_clients: max_clients.max(0) as usize,
+            entity_count: entity_count.max(0) as usize,
+            product,
+            provider: "q3:bot".to_string(),
+            entity_generation: Box::new(move |number: i32| {
+                let inner = inner_generation.borrow();
+                if number >= 0 && (number as usize) < inner.entity_count.max(0) as usize {
+                    Some(1)
+                } else {
+                    None
+                }
+            }),
+        };
+        let options = DirectorOptions {
+            host,
+            library: quake_bots::behavior::q3::library::BotLibrary::new_inert(),
+            entities: String::new(),
+            restoring: true,
+            states: Rc::new(RefCell::new(quake_bots::behavior::q3::ai_context::GameAiContext::new())),
+            reset_avoid_reach: Box::new(|_| {}),
+        };
+        let round = DirectorRound {
+            setup: Box::new(|| Ok(())),
+            load_map: Box::new(|| Ok(())),
+            initialize_bots: Box::new(|_| {}),
+            start_frame: Box::new(|_| {}),
+        };
+        let mut director = SourceBotDirector::new(options, round);
+        director.load(false);
+        Self {
+            director,
+            inner,
+            owner,
+        }
+    }
+
+    fn next_free_slot(inner: &BindingInner) -> Option<u32> {
+        for slot in 0..inner.max_clients.max(0) as u32 {
+            if inner.occupied.contains(&slot)
+                || inner.allocated.contains(&slot)
+                || inner.actors.contains_key(&slot)
+            {
+                continue;
+            }
+            return Some(slot);
+        }
+        None
+    }
+
+    fn visible_snapshot(inner: &mut BindingInner, client: u32) -> Vec<i32> {
+        if let Some(visible) = inner.snapshots.get(&client) {
+            return visible.clone();
+        }
+        let mut visible: Vec<i32> = inner.actors.keys().map(|slot| *slot as i32).collect();
+        visible.sort();
+        inner.snapshots.insert(client, visible.clone());
+        visible
+    }
+}
+
+impl BotDirectorSeam for SourceDirectorBinding {
+    fn allocate_client(&mut self) -> Option<u32> {
+        let mut inner = self.inner.borrow_mut();
+        let slot = Self::next_free_slot(&inner)?;
+        let owned = self
+            .owner
+            .owned_actor(self.owner.actor(slot, 1), "q3:bot".to_string());
+        inner.allocated.insert(slot);
+        inner.actors.insert(slot, owned);
+        Some(slot)
+    }
+
+    fn actor(&self, slot: u32) -> Option<BotActorId> {
+        let inner = self.inner.borrow();
+        inner.actors.get(&slot).map(|owned| BotActorId {
+            slot: owned.id().slot(),
+            generation: owned.id().generation(),
+        })
+    }
+
+    fn encode_command(
+        &mut self,
+        _client: u32,
+        command: &BotUsercmd,
+    ) -> Result<EncodedBotCommand, String> {
+        let elapsed = self.inner.borrow().elapsed_ms;
+        let ms = elapsed as i64;
+        let wire = rerelease_bot_command(command, "q3", ms, ms);
+        let use_holdable = (command.buttons & crate::bot_commands::BOT_BUTTON_USE) != 0;
+        Ok(EncodedBotCommand {
+            command: wire,
+            weapon: None,
+            use_holdable,
+        })
+    }
+
+    fn snapshot_entity(&mut self, client: u32, sequence: i32) -> i32 {
+        if sequence < 0 {
+            return -1;
+        }
+        let mut inner = self.inner.borrow_mut();
+        let visible = Self::visible_snapshot(&mut inner, client);
+        visible.get(sequence as usize).copied().unwrap_or(-1)
+    }
+
+    fn console_message(&mut self, _client: u32) -> Option<String> {
+        // Reliable delivery is owned by the transport rings; the
+        // director host poll sees no pending messages.
+        None
+    }
+
+    fn frame(&mut self, time_ms: f64, elapsed_ms: f64) -> Vec<(BotActorId, BotUsercmd)> {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.elapsed_ms = elapsed_ms;
+            inner.snapshots.clear();
+            inner.frames += 1;
+        }
+        let raw: Vec<ActorCommand> = self.director.frame(time_ms as i32);
+        raw.into_iter()
+            .map(|command| {
+                let actor = BotActorId {
+                    slot: command.actor.slot(),
+                    generation: command.actor.generation(),
+                };
+                (actor, protocol_to_bot_usercmd(&command.command))
+            })
+            .collect()
+    }
+
+    fn client_connect(&mut self, slot: u32, userinfo: &str) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        if slot as i64 >= inner.max_clients.max(0) as i64 {
+            return Err(format!("Bot client slot {slot} out of range"));
+        }
+        if !inner.actors.contains_key(&slot) {
+            let owned = self
+                .owner
+                .owned_actor(self.owner.actor(slot, 1), "q3:bot".to_string());
+            inner.actors.insert(slot, owned);
+        }
+        inner.allocated.remove(&slot);
+        inner.userinfos.insert(slot, userinfo.to_string());
+        Ok(())
+    }
+
+    fn client_begin(&mut self, slot: u32) -> Result<(), String> {
+        let inner = self.inner.borrow();
+        if slot as i64 >= inner.max_clients.max(0) as i64 {
+            return Err(format!("Bot begin slot {slot} out of range"));
+        }
+        if !inner.actors.contains_key(&slot) {
+            return Err("Bot begin has no actual player".to_string());
+        }
+        Ok(())
+    }
+
+    fn shutdown_client(&mut self, slot: u32, _restart: bool) {
+        let mut inner = self.inner.borrow_mut();
+        inner.actors.remove(&slot);
+        inner.allocated.remove(&slot);
+        inner.userinfos.remove(&slot);
+        inner.snapshots.remove(&slot);
+    }
+
+    fn reset_view(&mut self, actor: BotActorId, angles: [f32; 3]) {
+        self.inner.borrow_mut().resets_view.push((actor, angles));
+    }
+
+    fn reset_weapon(&mut self, actor: BotActorId) {
+        self.inner.borrow_mut().resets_weapon.push(actor);
+    }
+
+    fn game_userinfo(&self, slot: u32) -> String {
+        self.inner.borrow().userinfos.get(&slot).cloned().unwrap_or_default()
+    }
+
+    fn set_game_userinfo(&mut self, slot: u32, userinfo: &str) {
+        self.inner.borrow_mut().userinfos.insert(slot, userinfo.to_string());
+    }
+
+    fn begin_round_restart(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.phase == "active" && !inner.closed {
+            inner.phase = "detached".to_string();
+        }
+    }
+
+    fn bind_restarted_round(&mut self) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.closed || inner.phase != "detached" {
+            return Err("Detach bot round before rebinding".to_string());
+        }
+        inner.phase = "bound".to_string();
+        Ok(())
+    }
+
+    fn resume_round_bots(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.phase == "bound" {
+            inner.phase = "active".to_string();
+        }
+    }
+
+    fn console_command(&mut self, argv: &[String]) {
+        self.inner.borrow_mut().console_argv.push(argv.to_vec());
+    }
+
+    fn drop_client(&mut self, slot: u32, reason: &str) {
+        let mut inner = self.inner.borrow_mut();
+        inner.drops.push((slot, reason.to_string()));
+        inner.actors.remove(&slot);
+        inner.allocated.remove(&slot);
+        inner.userinfos.remove(&slot);
+        inner.snapshots.remove(&slot);
+    }
+
+    fn capture_save_state(&self) -> String {
+        self.director.checkpoint_orchestration().to_string()
+    }
+
+    fn restore_save_state(&mut self, image: &str) -> Result<(), String> {
+        let value: serde_json::Value =
+            serde_json::from_str(image).map_err(|error| format!("Invalid bot director restore image: {error}"))?;
+        let inner = self.inner.clone();
+        let resolve = |saved: &SavedActorId| -> Option<OwnedActor> {
+            let inner = inner.borrow();
+            inner
+                .actors
+                .get(&saved.slot)
+                .filter(|owned| owned.id().generation() == saved.generation)
+                .cloned()
+        };
+        self.director.restore_orchestration(&value, &resolve);
+        Ok(())
+    }
+
+    fn capture_navigation(&self) -> String {
+        self.inner.borrow().navigation_image.clone()
+    }
+
+    fn restore_navigation(&mut self, image: &str) -> Result<(), String> {
+        self.inner.borrow_mut().navigation_image = image.to_string();
+        Ok(())
+    }
+
+    fn capture_knowledge(&self) -> String {
+        self.inner.borrow().knowledge_image.clone()
+    }
+
+    fn restore_knowledge(&mut self, image: &str) -> Result<(), String> {
+        self.inner.borrow_mut().knowledge_image = image.to_string();
+        Ok(())
+    }
+
+    fn capture_shared_world(&self) -> String {
+        self.inner.borrow().shared_world_image.clone()
+    }
+
+    fn restore_shared_world(&mut self, image: &str) -> Result<(), String> {
+        self.inner.borrow_mut().shared_world_image = image.to_string();
+        Ok(())
+    }
+
+    fn close(&mut self, _restart: bool) {
+        let mut inner = self.inner.borrow_mut();
+        inner.closed = true;
+        inner.actors.clear();
+        inner.allocated.clear();
+        inner.userinfos.clear();
+        inner.snapshots.clear();
+    }
+
+    fn max_clients(&self) -> i32 {
+        self.inner.borrow().max_clients
+    }
+
+    fn entity_count(&self) -> i32 {
+        self.inner.borrow().entity_count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,17 +1695,23 @@ mod tests {
             bot_admission_error_for(SourceRuntimeKind::Q2, "deathmatch", 0, true, true).is_some()
         );
         // Q3 gate delegates to the sim-shell `bot_admission_error`
-        // kernel (`simulation_runtime.rs`): it refuses the exact
-        // deathmatch/gameType-0 + singleplayer/gameType-2 pairing.
-        // NOTE (finding): the kernel's condition is inverted relative
-        // to the TS `botAdmissionError`, which *admits* that pairing
-        // for base-Q3 with selected weapons. The kernel is reused
-        // faithfully here; reconciling the inversion is a remainder.
+        // kernel (`simulation_runtime.rs`). TS
+        // `src/app/bootstrap/simulation/bots.ts` `botAdmissionError`
+        // admits the (deathmatch, g_gametype 0) and (singleplayer,
+        // g_gametype 2) pairings for base Q3 with selected weapons;
+        // the kernel now mirrors that (previously inverted, refusing
+        // the admitted pairing).
         assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 0, true, false).is_some()
+            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 0, true, false).is_none()
         );
         assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 1, true, false).is_none()
+            bot_admission_error_for(SourceRuntimeKind::Q3, "singleplayer", 2, true, false).is_none()
+        );
+        assert!(
+            bot_admission_error_for(SourceRuntimeKind::Q3, "deathmatch", 1, true, false).is_some()
+        );
+        assert!(
+            bot_admission_error_for(SourceRuntimeKind::Q3, "singleplayer", 0, true, false).is_some()
         );
     }
 
@@ -1397,5 +1878,178 @@ mod tests {
         assert!(open_application_bot_log(&unique, Some(6)).is_ok());
         assert!(open_application_bot_log(&unique, Some(99)).is_err());
         let _ = std::fs::remove_file(&handle.path);
+    }
+
+    struct BindingScene;
+
+    impl quake_contracts::scene_trace::SceneQueries for BindingScene {
+        fn trace(&self, query: &quake_contracts::scene_trace::TraceQuery) -> quake_contracts::scene_trace::TraceResult {
+            quake_contracts::scene_trace::TraceResult::Q3 {
+                fields: quake_contracts::scene_trace::TraceFields {
+                    fraction: 1.0,
+                    end: query.end,
+                    start_solid: false,
+                    all_solid: false,
+                    contact: quake_contracts::scene_trace::TraceContact::None,
+                    hit: quake_contracts::scene_trace::TraceHit::None,
+                },
+                contents: -1,
+                surface_flags: 0,
+                source_plane: quake_contracts::scene::BspPlane {
+                    plane: quake_contracts::math::Plane { normal: quake_contracts::math::vec3(0.0, 0.0, 1.0), distance: 0.0 },
+                    plane_type: 2,
+                    signbits: 4,
+                },
+            }
+        }
+        fn point_contents(&self, _query: &quake_contracts::scene_trace::PointContentsQuery) -> quake_contracts::scene_trace::PointContentsResult {
+            quake_contracts::scene_trace::PointContentsResult::Q3 { contents: -1 }
+        }
+        fn box_leaves(&self, _bounds: &quake_contracts::math::Bounds, _limit: usize) -> quake_contracts::scene_trace::LeafQueryResult {
+            quake_contracts::scene_trace::LeafQueryResult { leaves: Vec::new(), topnode: None, overflow: false }
+        }
+        fn areas_connected(&self, _first: i32, _second: i32) -> bool {
+            true
+        }
+        fn cluster_visible(&self, _from: i32, _to: i32, _phs: bool) -> bool {
+            true
+        }
+    }
+
+    static BINDING_SCENE: BindingScene = BindingScene;
+
+    fn test_binding() -> SourceDirectorBinding {
+        use quake_contracts::identity::create_identity_owner;
+        SourceDirectorBinding::new(
+            create_identity_owner("app-bots-binding"),
+            8,
+            1024,
+            vec![1],
+            "baseq3",
+            &BINDING_SCENE,
+        )
+    }
+
+    #[test]
+    fn binding_transport_lifecycle() {
+        let mut binding = test_binding();
+        // Occupied slot 1 is skipped.
+        assert_eq!(binding.allocate_client(), Some(0));
+        assert_eq!(binding.allocate_client(), Some(2));
+        assert_eq!(binding.actor(0), Some(BotActorId { slot: 0, generation: 1 }));
+        assert_eq!(binding.actor(1), None);
+        binding.client_connect(0, "\\name\\hero").unwrap();
+        binding.client_begin(0).unwrap();
+        assert_eq!(binding.game_userinfo(0), "\\name\\hero");
+        binding.set_game_userinfo(0, "\\name\\villain");
+        assert_eq!(binding.game_userinfo(0), "\\name\\villain");
+        assert!(binding.client_begin(99).is_err());
+        assert!(binding.console_message(0).is_none());
+        // Snapshot follows sorted admitted slots.
+        assert_eq!(binding.snapshot_entity(0, 0), 0);
+        assert_eq!(binding.snapshot_entity(0, 1), 2);
+        assert_eq!(binding.snapshot_entity(0, 2), -1);
+        assert_eq!(binding.snapshot_entity(0, -1), -1);
+        // Encode converts through the Q3 dialect.
+        let encoded = binding
+            .encode_command(
+                0,
+                &BotUsercmd {
+                    buttons: crate::bot_commands::BOT_BUTTON_ATTACK,
+                    forwardmove: 320.0,
+                    sidemove: 160.0,
+                    upmove: 0.0,
+                    view_angles: (90.0, 0.0, 0.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(encoded.command.forward_move, 127.0);
+        // Resets, console, drops are recorded in the inner state.
+        let actor = BotActorId { slot: 0, generation: 1 };
+        binding.reset_view(actor, [1.0, 2.0, 3.0]);
+        binding.reset_weapon(actor);
+        binding.console_command(&["say".to_string(), "hi".to_string()]);
+        assert_eq!(binding.inner.borrow().resets_view.len(), 1);
+        assert_eq!(binding.inner.borrow().console_argv.len(), 1);
+        binding.drop_client(2, "overflow");
+        assert_eq!(binding.actor(2), None);
+        binding.shutdown_client(0, false);
+        assert_eq!(binding.actor(0), None);
+        // Round phases walk active -> detached -> bound -> active.
+        assert!(binding.bind_restarted_round().is_err());
+        binding.begin_round_restart();
+        binding.bind_restarted_round().unwrap();
+        binding.resume_round_bots();
+        assert_eq!(binding.inner.borrow().phase, "active");
+        // Frame dispatches through the loaded director (staged AI:
+        // empty output) and counts the frame.
+        let out = binding.frame(16.0, 50.0);
+        assert!(out.is_empty());
+        assert_eq!(binding.inner.borrow().frames, 1);
+        // Director orchestration checkpoint round-trips.
+        let image = binding.capture_save_state();
+        assert!(image.contains("\"version\""));
+        binding.restore_save_state(&image).unwrap();
+        assert!(binding.restore_save_state("not-json").is_err());
+        // Opaque owner images round-trip.
+        binding.restore_navigation("nav-image").unwrap();
+        binding.restore_knowledge("knowledge-image").unwrap();
+        binding.restore_shared_world("world-image").unwrap();
+        assert_eq!(binding.capture_navigation(), "nav-image");
+        assert_eq!(binding.capture_knowledge(), "knowledge-image");
+        assert_eq!(binding.capture_shared_world(), "world-image");
+        binding.close(false);
+        assert!(binding.inner.borrow().closed);
+    }
+
+    #[test]
+    fn binding_drives_transport() {
+        use quake_contracts::identity::create_identity_owner;
+        let options = ApplicationBotsOptions {
+            runtime_kind: SourceRuntimeKind::Q1,
+            mode: "deathmatch".to_string(),
+            q3_game_type: 0,
+            max_clients: 8,
+            is_standard_program: true,
+            teamplay: false,
+            occupied_slots: vec![1],
+            automatic_frame: false,
+            dedicated: false,
+        };
+        let director = SourceDirectorBinding::new(
+            create_identity_owner("app-bots-transport"),
+            8,
+            1024,
+            vec![1],
+            "baseq3",
+            &BINDING_SCENE,
+        );
+        let mut bots = ApplicationBots::new(options, director).unwrap();
+        assert_eq!(bots.next_free_slot(), Some(0));
+        bots.admit(BotClientId { slot: 0, generation: 1 }, "\\name\\hero").unwrap();
+        assert!(bots.is_bot(BotActorId { slot: 0, generation: 1 }));
+        assert!(bots.frame(100.0, 100.0).unwrap().is_empty());
+        let checkpoint = bots.checkpoint().unwrap();
+        assert_eq!(checkpoint.version, 1);
+        assert!(checkpoint.director.contains("\"version\""));
+    }
+
+    #[test]
+    fn protocol_translation_round_trips_q3() {
+        let q3 = ProtocolUserCommand::Q3(quake_contracts::protocol::Q3UserCommand {
+            server_time_milliseconds: 100.0,
+            angle_words: [16384, 0, 0],
+            buttons: 1.0,
+            weapon: 2.0,
+            forward_move: 127.0,
+            right_move: 0.0,
+            up_move: 0.0,
+        });
+        let bot = protocol_to_bot_usercmd(&q3);
+        assert_eq!(bot.buttons, 1);
+        assert_eq!(bot.forwardmove, 320.0);
+        assert_eq!(bot.view_angles.0, 90.0);
+        let wire = rerelease_bot_command(&bot, "q3", 100, 100);
+        assert_eq!(wire.forward_move, 127.0);
     }
 }

@@ -39,6 +39,47 @@ pub const RERELEASE_AMMO: [(&str, usize, usize, Option<usize>, Option<usize>); 1
     ("ammo_prox", 11, 50, None, None),
 ];
 
+const MAX_SAFE_INTEGER: i64 = 9007199254740991;
+
+/// Emulates `Number.parseInt(s, 10)`: prefix digits, trailing junk ignored,
+/// safe-integer range (`Number.isSafeInteger`).
+fn js_parse_int(s: &str) -> Option<i64> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if s.starts_with('+') || s.starts_with('-') {
+        (if s.starts_with('-') { -1i64 } else { 1i64 }, &s[1..])
+    } else {
+        (1i64, s)
+    };
+    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let mut digits = String::new();
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let stripped = digits.trim_start_matches('0');
+    let effective = if stripped.is_empty() { "0" } else { stripped };
+    if effective.len() > 16 {
+        return None;
+    }
+    let val: i64 = effective.parse().ok()?;
+    let signed = sign * val;
+    if signed > MAX_SAFE_INTEGER || signed < -MAX_SAFE_INTEGER {
+        return None;
+    }
+    Some(signed)
+}
+
 /// Start item entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartItem {
@@ -47,6 +88,7 @@ pub struct StartItem {
 }
 
 /// Parse start items: `;`-separated, classname + optional count.
+/// Count uses JS `parseInt` semantics (trailing junk ignored).
 pub fn parse_start_items(expression: &str) -> Option<Vec<StartItem>> {
     let mut out = Vec::new();
     for value in expression.split(';') {
@@ -57,7 +99,8 @@ pub fn parse_start_items(expression: &str) -> Option<Vec<StartItem>> {
         let (classname, count) = match value.find(char::is_whitespace) {
             None => (value.to_string(), 1i64),
             Some(space) => {
-                let count: i64 = value[space + 1..].trim().parse().ok()?;
+                let count_str = value[space + 1..].trim();
+                let count = js_parse_int(count_str)?;
                 (value[..space].to_string(), count)
             }
         };
@@ -113,5 +156,17 @@ mod q2_foundation_far_tests {
         assert_eq!(parse_start_items(""), Some(vec![]));
         assert!(parse_start_items("bad-name").is_none());
         assert!(parse_start_items("weapon_x notanumber").is_none());
+    }
+
+    #[test]
+    fn start_items_trailing_junk() {
+        // JS parseInt: trailing junk ignored.
+        assert_eq!(parse_start_items("ammo_bullets 12abc").unwrap()[0].count, 12);
+        assert_eq!(parse_start_items("ammo_bullets 12.9").unwrap()[0].count, 12);
+        assert_eq!(parse_start_items("ammo_bullets 0x10").unwrap()[0].count, 0);
+        assert_eq!(parse_start_items("ammo_bullets 50 junk").unwrap()[0].count, 50);
+        assert!(parse_start_items("ammo_bullets abc").is_none());
+        assert!(parse_start_items("ammo_bullets 9007199254740992").is_none());
+        assert!(parse_start_items("ammo_bullets 9007199254740991").is_some());
     }
 }

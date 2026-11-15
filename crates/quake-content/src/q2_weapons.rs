@@ -2,23 +2,28 @@
 //! Q2 weapon shared kernels. Port of `src/content/q2/foundation/weapons/damage.ts`,
 //! `projection.ts`, `turn.ts`, and the constants in `types.ts`.
 
-/// Weapon damage multiplier: quad x4, double x2 (suppressed when quad is
+/// Weapon damage multiplier: quad × double x2 (suppressed when quad is
 /// active and noStackDouble), source multiplier (default 1).
+/// `quad_multiplier` is `hooks.quadMultiplier?.(actor) ?? 4` (damage.ts).
 pub fn q2_weapon_damage_multiplier(
     quad_until: f64,
     double_until: f64,
     no_stack_double: bool,
+    quad_multiplier: Option<f64>,
     source_multiplier: Option<f64>,
     now: f64,
 ) -> f64 {
     let quad = quad_until > now;
-    (if quad { 4.0 } else { 1.0 })
-        * if double_until > now && !(quad && no_stack_double) {
-            2.0
-        } else {
-            1.0
-        }
-        * source_multiplier.unwrap_or(1.0)
+    (if quad {
+        quad_multiplier.unwrap_or(4.0)
+    } else {
+        1.0
+    }) * if double_until > now && !(quad && no_stack_double) {
+        2.0
+    } else {
+        1.0
+    }
+    * source_multiplier.unwrap_or(1.0)
 }
 
 /// Damage-test mask constants.
@@ -150,14 +155,19 @@ mod weapon_tests {
 
     #[test]
     fn multiplier_cases() {
-        assert!((q2_weapon_damage_multiplier(0.0, 0.0, false, None, 1.0) - 1.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 0.0, false, None, 1.0) - 4.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(0.0, 10.0, false, None, 1.0) - 2.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 10.0, true, None, 1.0) - 4.0).abs() < 1e-9);
-        assert!((q2_weapon_damage_multiplier(10.0, 10.0, false, None, 1.0) - 8.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(0.0, 0.0, false, None, None, 1.0) - 1.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(10.0, 0.0, false, None, None, 1.0) - 4.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(0.0, 10.0, false, None, None, 1.0) - 2.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(10.0, 10.0, true, None, None, 1.0) - 4.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(10.0, 10.0, false, None, None, 1.0) - 8.0).abs() < 1e-9);
         assert!(
-            (q2_weapon_damage_multiplier(10.0, 10.0, false, Some(1.5), 1.0) - 12.0).abs() < 1e-9
+            (q2_weapon_damage_multiplier(10.0, 10.0, false, None, Some(1.5), 1.0) - 12.0).abs()
+                < 1e-9
         );
+        // quadMultiplier hook (damage.ts: quad ? quadMultiplier ?? 4)
+        assert!((q2_weapon_damage_multiplier(10.0, 0.0, false, Some(2.0), None, 1.0) - 2.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(10.0, 10.0, false, Some(2.0), Some(1.5), 1.0) - 6.0).abs() < 1e-9);
+        assert!((q2_weapon_damage_multiplier(0.0, 0.0, false, Some(2.0), None, 1.0) - 1.0).abs() < 1e-9);
     }
 
     #[test]

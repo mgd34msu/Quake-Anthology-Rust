@@ -116,6 +116,44 @@ pub fn infected_override(species: &str, kind: InfectedKind, risen: bool, spawnfl
     }
 }
 
+/// `infected_rise_pain` window (seconds).
+pub const INFECTED_RISE_PAIN: f64 = 1.5;
+/// `infected_rise` blocked retry delay.
+pub const INFECTED_RISE_RETRY: f64 = 5.0;
+/// `infected_transform` health clamp.
+pub const INFECTED_HEALTH_CLAMP: f64 = -99.0;
+/// `infected_transform` final gib health.
+pub const INFECTED_GIB_HEALTH: f64 = -100.0;
+
+/// Zombie melee pick (0.3 / 0.3 / 0.4).
+pub fn infected_zombie_melee_frame(random: f64) -> &'static str {
+    if random < 0.3 {
+        "zombie_atta1"
+    } else if random < 0.6 {
+        "zombie_attb1"
+    } else {
+        "zombie_attc1"
+    }
+}
+
+/// Enforcer pain window (1s vs 2s by roll).
+pub fn infected_enforcer_pain_window(random: f64) -> f64 {
+    if random < 0.7 {
+        1.0
+    } else {
+        2.0
+    }
+}
+
+/// Transformed species health.
+pub fn infected_transform_health(species: &str) -> f64 {
+    if species == "zombie" {
+        20.0
+    } else {
+        300.0
+    }
+}
+
 #[cfg(test)]
 mod q1_infected_tests {
     use super::*;
@@ -159,5 +197,20 @@ mod q1_infected_tests {
         assert_eq!(infected_corpse_animation(1), Some(("hknight_corpse1", "hknight_corpse1_rise0")));
         assert_eq!(infected_corpse_animation(2), Some(("hknight_corpse2", "hknight_corpse2_rise0")));
         assert_eq!(infected_corpse_animation(0), None);
+    }
+
+    #[test]
+    fn controller_windows() {
+        assert_eq!(INFECTED_RISE_PAIN, 1.5);
+        assert_eq!(INFECTED_RISE_RETRY, 5.0);
+        assert_eq!(INFECTED_HEALTH_CLAMP, -99.0);
+        assert_eq!(INFECTED_GIB_HEALTH, -100.0);
+        assert_eq!(infected_zombie_melee_frame(0.2), "zombie_atta1");
+        assert_eq!(infected_zombie_melee_frame(0.5), "zombie_attb1");
+        assert_eq!(infected_zombie_melee_frame(0.9), "zombie_attc1");
+        assert_eq!(infected_enforcer_pain_window(0.6), 1.0);
+        assert_eq!(infected_enforcer_pain_window(0.8), 2.0);
+        assert_eq!(infected_transform_health("zombie"), 20.0);
+        assert_eq!(infected_transform_health("demon"), 300.0);
     }
 }

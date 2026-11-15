@@ -9,9 +9,53 @@ pub struct Q2StartItem {
     pub count: i64,
 }
 
+const MAX_SAFE_INTEGER: i64 = 9007199254740991;
+
+/// Emulates `Number.parseInt(s, 10)`: parses an optional sign then a prefix of
+/// ASCII digits, stopping at the first non-digit (trailing junk ignored).
+/// Returns None when there is no digit prefix or the value is not a safe
+/// integer (TS `Number.isSafeInteger`).
+fn js_parse_int(s: &str) -> Option<i64> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if s.starts_with('+') || s.starts_with('-') {
+        (if s.starts_with('-') { -1i64 } else { 1i64 }, &s[1..])
+    } else {
+        (1i64, s)
+    };
+    if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let mut digits = String::new();
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let stripped = digits.trim_start_matches('0');
+    let effective = if stripped.is_empty() { "0" } else { stripped };
+    if effective.len() > 16 {
+        return None;
+    }
+    let val: i64 = effective.parse().ok()?;
+    let signed = sign * val;
+    if signed > MAX_SAFE_INTEGER || signed < -MAX_SAFE_INTEGER {
+        return None;
+    }
+    Some(signed)
+}
+
 /// Port of `parseQ2StartItems`: semicolon-separated pickups, one count per
 /// entry (default 1). Classnames must be `[a-zA-Z0-9_]+` and counts safe
-/// integers; either failure is an error.
+/// integers; either failure is an error. Count uses JS `parseInt` semantics
+/// (trailing junk ignored, e.g. "12abc" -> 12).
 pub fn parse_q2_start_items(expression: &str) -> Result<Vec<Q2StartItem>, String> {
     let mut out = Vec::new();
     for value in expression.split(';') {
@@ -22,10 +66,9 @@ pub fn parse_q2_start_items(expression: &str) -> Result<Vec<Q2StartItem>, String
         let (classname, count) = match value.find(|c: char| c.is_whitespace()) {
             None => (value, 1i64),
             Some(space) => {
-                let count = value[space + 1..]
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| format!("Invalid Q2 starting item: {}", value))?;
+                let count_str = value[space + 1..].trim();
+                let count = js_parse_int(count_str)
+                    .ok_or_else(|| format!("Invalid Q2 starting item: {}", value))?;
                 (&value[..space], count)
             }
         };
@@ -243,6 +286,26 @@ mod item_tests {
         assert!(parse_q2_start_items("").unwrap().is_empty());
         assert!(parse_q2_start_items("bad-name!").is_err());
         assert!(parse_q2_start_items("item 99999999999999999999").is_err());
+    }
+
+    #[test]
+    fn start_items_parseint_trailing_junk() {
+        // JS parseInt ignores trailing junk: "12abc" -> 12, "12.9" -> 12.
+        let items = parse_q2_start_items("ammo_bullets 12abc").unwrap();
+        assert_eq!(items[0].count, 12);
+        let items = parse_q2_start_items("ammo_bullets 12.9").unwrap();
+        assert_eq!(items[0].count, 12);
+        let items = parse_q2_start_items("ammo_bullets 0x10").unwrap();
+        assert_eq!(items[0].count, 0); // radix 10 stops at 'x'
+        let items = parse_q2_start_items("ammo_bullets  50  junk").unwrap();
+        assert_eq!(items[0].count, 50);
+        // no-digit prefix is an error
+        assert!(parse_q2_start_items("ammo_bullets abc").is_err());
+        assert!(parse_q2_start_items("ammo_bullets - 12").is_err());
+        // safe-integer boundary
+        assert!(parse_q2_start_items("ammo_bullets 9007199254740991").is_ok());
+        assert!(parse_q2_start_items("ammo_bullets 9007199254740992").is_err());
+        assert!(parse_q2_start_items("ammo_bullets 9007199254740993").is_err());
     }
 
     #[test]
