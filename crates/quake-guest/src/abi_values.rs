@@ -123,6 +123,9 @@ pub fn validate_value_layout(layout: &GuestValueLayout, pointer_bytes: i64) -> R
     let GuestValueLayout::Aggregate { layout: record } = layout else {
         return Ok(());
     };
+    // The Rust `GuestLayout` record is always little-endian (`GuestFieldLayout`
+    // offsets are byte offsets), so the TS `byteOrder` check has no
+    // representation here beyond the anchor fields below.
     if record.pointer_bytes != pointer_bytes as u8
         || record.byte_length == 0
         || record.alignment == 0
@@ -132,10 +135,12 @@ pub fn validate_value_layout(layout: &GuestValueLayout, pointer_bytes: i64) -> R
         return Err("Invalid aggregate ABI layout".to_string());
     }
     for field in &record.fields {
-        if field.count < 0
-            || field.byte_offset + field.count * storage_bytes(field.storage, pointer_bytes) as usize
-                > record.byte_length
-        {
+        let span = field
+            .count
+            .checked_mul(storage_bytes(field.storage, pointer_bytes) as usize)
+            .and_then(|count| field.byte_offset.checked_add(count));
+        let fits = span.is_some_and(|end| end <= record.byte_length);
+        if !fits {
             return Err(format!(
                 "Aggregate field {} exceeds its record",
                 field.name
@@ -465,5 +470,107 @@ mod tests {
             classify_system_v_aggregate(&big).unwrap(),
             AggregateClass::Memory
         ));
+    }
+
+    #[test]
+    fn classifies_unaligned_field_as_memory() {
+        // `classifySystemVAggregate`: a field whose byte offset is not a
+        // multiple of its own width classifies as memory.
+        let layout = GuestValueLayout::Aggregate {
+            layout: GuestLayout {
+                id: "packed".to_string(),
+                byte_length: 8,
+                alignment: 2,
+                pointer_bytes: 8,
+                fields: vec![GuestFieldLayout {
+                    name: "a".to_string(),
+                    byte_offset: 1,
+                    count: 1,
+                    storage: GuestStorage::Int16,
+                }],
+            },
+        };
+        assert!(matches!(
+            classify_system_v_aggregate(&layout).unwrap(),
+            AggregateClass::Memory
+        ));
+    }
+
+    #[test]
+    fn mixed_eightbyte_merges_to_integer() {
+        // `classifySystemVAggregate`: an eightbyte shared by integer and
+        // SSE fields classifies as integer.
+        let layout = GuestValueLayout::Aggregate {
+            layout: GuestLayout {
+                id: "union".to_string(),
+                byte_length: 8,
+                alignment: 8,
+                pointer_bytes: 8,
+                fields: vec![
+                    GuestFieldLayout {
+                        name: "f".to_string(),
+                        byte_offset: 0,
+                        count: 1,
+                        storage: GuestStorage::Float64,
+                    },
+                    GuestFieldLayout {
+                        name: "i".to_string(),
+                        byte_offset: 0,
+                        count: 1,
+                        storage: GuestStorage::Int64,
+                    },
+                ],
+            },
+        };
+        match classify_system_v_aggregate(&layout).unwrap() {
+            AggregateClass::Classes(classes) => {
+                assert_eq!(classes, [EightbyteClass::Integer]);
+            }
+            _ => panic!("expected classes"),
+        }
+    }
+
+    #[test]
+    fn argument_extend_skips_aggregates() {
+        // `encodeArgumentValue`: aggregates are never sign-extended.
+        let layout = GuestValueLayout::Aggregate {
+            layout: GuestLayout {
+                id: "a".to_string(),
+                byte_length: 2,
+                alignment: 1,
+                pointer_bytes: 8,
+                fields: vec![GuestFieldLayout {
+                    name: "b".to_string(),
+                    byte_offset: 0,
+                    count: 1,
+                    storage: GuestStorage::Int16,
+                }],
+            },
+        };
+        let value = GuestCallValue::Aggregate {
+            layout: if let GuestValueLayout::Aggregate { layout } = layout.clone() { layout } else { unreachable!() },
+            bytes: vec![0xff, 0x7f],
+        };
+        assert_eq!(encode_argument_value(&layout, &value, 8).unwrap(), vec![0xff, 0x7f]);
+        // Uint8 zero-extends to four bytes (unsigned: no sign fill).
+        assert_eq!(
+            encode_argument_value(
+                &GuestValueLayout::Scalar { storage: GuestStorage::Uint8 },
+                &GuestCallValue::Uint32(0x80),
+                8
+            )
+            .unwrap(),
+            vec![0x80, 0, 0, 0]
+        );
+        // Int16 sign-extends to four bytes.
+        assert_eq!(
+            encode_argument_value(
+                &GuestValueLayout::Scalar { storage: GuestStorage::Int16 },
+                &GuestCallValue::Int32(-1),
+                8
+            )
+            .unwrap(),
+            vec![0xff, 0xff, 0xff, 0xff]
+        );
     }
 }

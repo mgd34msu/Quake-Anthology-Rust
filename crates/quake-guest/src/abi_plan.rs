@@ -231,7 +231,12 @@ pub fn build_call_plan(
             }
         }
 
-        fn assign(&mut self, layout: GuestValueLayout, is_hidden: bool, parameter_index: usize) -> AbiArgument {
+        fn assign(
+            &mut self,
+            layout: GuestValueLayout,
+            is_hidden: bool,
+            parameter_index: usize,
+        ) -> Result<AbiArgument, String> {
             let size = crate::abi_values::argument_bytes(&layout, self.word);
             let floating = matches!(
                 &layout,
@@ -245,7 +250,7 @@ pub fn build_call_plan(
                 let indirect = matches!(layout, GuestValueLayout::Aggregate { .. })
                     && ![1, 2, 4, 8].contains(&size);
                 let Some(register) = self.integer_registers.get(position) else {
-                    return self.stack(layout, indirect);
+                    return Ok(self.stack(layout, indirect));
                 };
                 let mut locations = vec![if floating {
                     AbiLocation::Sse {
@@ -270,17 +275,17 @@ pub fn build_call_plan(
                 if floating {
                     self.vector_count = self.vector_count.max(position as u32 + 1);
                 }
-                return AbiArgument {
+                return Ok(AbiArgument {
                     layout,
                     indirect,
                     locations,
-                };
+                });
             }
             if self.system64 {
                 let classes =
                     classify_system_v_aggregate(&layout).unwrap_or(AggregateClass::Memory);
                 let AggregateClass::Classes(classes) = classes else {
-                    return self.stack(layout, false);
+                    return Ok(self.stack(layout, false));
                 };
                 let needed_integers = classes
                     .iter()
@@ -293,7 +298,7 @@ pub fn build_call_plan(
                 if self.integer_count + needed_integers > self.integer_registers.len()
                     || self.vector_count as usize + needed_vectors > 8
                 {
-                    return self.stack(layout, false);
+                    return Ok(self.stack(layout, false));
                 }
                 let mut locations = Vec::new();
                 for (index, kind) in classes.iter().enumerate() {
@@ -320,11 +325,11 @@ pub fn build_call_plan(
                         EightbyteClass::None => {}
                     }
                 }
-                return AbiArgument {
+                return Ok(AbiArgument {
                     layout,
                     indirect: false,
                     locations,
-                };
+                });
             }
             if let CallAbiKind::WindowsI386 { call } = self.abi {
                 if !self.variadic {
@@ -335,9 +340,12 @@ pub fn build_call_plan(
                                 storage: GuestStorage::Pointer
                             }
                         ) {
-                            panic!("thiscall's first explicit argument must be the this pointer");
+                            return Err(
+                                "thiscall's first explicit argument must be the this pointer"
+                                    .to_string(),
+                            );
                         }
-                        return AbiArgument {
+                        return Ok(AbiArgument {
                             layout,
                             indirect: false,
                             locations: vec![AbiLocation::Integer {
@@ -345,7 +353,7 @@ pub fn build_call_plan(
                                 offset: 0,
                                 bytes: 4,
                             }],
-                        };
+                        });
                     }
                     if call == I386Call::Fastcall
                         && matches!(layout, GuestValueLayout::Scalar { .. })
@@ -359,7 +367,7 @@ pub fn build_call_plan(
                             GuestRegister::Rdx
                         };
                         self.integer_count += 1;
-                        return AbiArgument {
+                        return Ok(AbiArgument {
                             layout,
                             indirect: false,
                             locations: vec![AbiLocation::Integer {
@@ -367,11 +375,11 @@ pub fn build_call_plan(
                                 offset: 0,
                                 bytes: size,
                             }],
-                        };
+                        });
                     }
                 }
             }
-            self.stack(layout, false)
+            Ok(self.stack(layout, false))
         }
     }
     let mut planner = Planner {
@@ -407,21 +415,29 @@ pub fn build_call_plan(
         return Err("Variadic thiscall requires an explicit this pointer".to_string());
     }
     let first_argument = if this_before_hidden {
-        first_layout.clone().map(|layout| planner.assign(layout, false, 0))
+        first_layout
+            .clone()
+            .map(|layout| planner.assign(layout, false, 0))
+            .transpose()?
     } else {
         None
     };
     let hidden_pointer = if hidden {
-        Some(planner.assign(pointer_layout, true, usize::MAX))
+        // The TS hidden pointer is assigned with parameter index -1; only
+        // index 0 is special, so an out-of-range index is equivalent.
+        Some(planner.assign(pointer_layout, true, usize::MAX)?)
     } else {
         None
     };
     let mut arguments = Vec::with_capacity(layouts.len());
     for (index, layout) in layouts.iter().enumerate() {
         arguments.push(if index == 0 {
-            first_argument.clone().unwrap_or_else(|| planner.assign(layout.clone(), false, index))
+            first_argument
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| planner.assign(layout.clone(), false, index))?
         } else {
-            planner.assign(layout.clone(), false, index)
+            planner.assign(layout.clone(), false, index)?
         });
     }
     let result = match &signature.result {
@@ -579,5 +595,143 @@ mod tests {
         assert!(matches!(plan.arguments[0].locations[0], AbiLocation::Sse { register: 0, .. }));
         assert_eq!(plan.vector_registers, 1);
         assert!(matches!(plan.result, AbiResult::Registers { .. }));
+    }
+
+    #[test]
+    fn plans_fastcall_and_thiscall_registers() {
+        use quake_contracts::execution::GuestFieldLayout;
+        use quake_contracts::execution::GuestLayout;
+        // `fastcall`: first two small scalars land in rcx/rdx, the rest
+        // on the stack with a callee pop.
+        let fast = GuestCallSignature {
+            abi: CallAbiKind::WindowsI386 {
+                call: I386Call::Fastcall,
+            },
+            parameters: vec![
+                scalar(GuestStorage::Int32),
+                scalar(GuestStorage::Int32),
+                scalar(GuestStorage::Int32),
+            ],
+            result: None,
+            variadic: false,
+        };
+        let plan = build_call_plan(&fast, &fast.parameters).unwrap();
+        assert!(matches!(
+            plan.arguments[0].locations[0],
+            AbiLocation::Integer {
+                register: GuestRegister::Rcx,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.arguments[1].locations[0],
+            AbiLocation::Integer {
+                register: GuestRegister::Rdx,
+                ..
+            }
+        ));
+        assert!(matches!(plan.arguments[2].locations[0], AbiLocation::Stack { .. }));
+        assert!(plan.callee_pop_bytes > 0);
+        // `thiscall`: the this pointer lands in rcx.
+        let this = GuestCallSignature {
+            abi: CallAbiKind::WindowsI386 {
+                call: I386Call::Thiscall,
+            },
+            parameters: vec![scalar(GuestStorage::Pointer), scalar(GuestStorage::Int32)],
+            result: None,
+            variadic: false,
+        };
+        let plan = build_call_plan(&this, &this.parameters).unwrap();
+        assert!(matches!(
+            plan.arguments[0].locations[0],
+            AbiLocation::Integer {
+                register: GuestRegister::Rcx,
+                bytes: 4,
+                ..
+            }
+        ));
+        // A non-pointer first explicit argument is rejected, matching the
+        // TS `TypeError` for `thiscall`.
+        let bad = GuestCallSignature {
+            abi: CallAbiKind::WindowsI386 {
+                call: I386Call::Thiscall,
+            },
+            parameters: vec![scalar(GuestStorage::Int32)],
+            result: None,
+            variadic: false,
+        };
+        let err = build_call_plan(&bad, &bad.parameters).err().unwrap();
+        assert!(err.contains("this pointer"));
+        // Variadic `thiscall` without an explicit this pointer is rejected.
+        let bad_var = GuestCallSignature {
+            abi: CallAbiKind::WindowsI386 {
+                call: I386Call::Thiscall,
+            },
+            parameters: vec![],
+            result: Some(GuestValueLayout::Aggregate {
+                layout: GuestLayout {
+                    id: "big".to_string(),
+                    byte_length: 12,
+                    alignment: 4,
+                    pointer_bytes: 4,
+                    fields: vec![GuestFieldLayout {
+                        name: "a".to_string(),
+                        byte_offset: 0,
+                        count: 3,
+                        storage: GuestStorage::Int32,
+                    }],
+                },
+            }),
+            variadic: true,
+        };
+        assert!(build_call_plan(&bad_var, &bad_var.parameters).is_err());
+    }
+
+    #[test]
+    fn plans_x87_and_memory_results() {
+        // 32-bit float results pass through x87.
+        let signature = GuestCallSignature {
+            abi: CallAbiKind::WindowsI386 {
+                call: I386Call::Cdecl,
+            },
+            parameters: vec![],
+            result: Some(scalar(GuestStorage::Float64)),
+            variadic: false,
+        };
+        let plan = build_call_plan(&signature, &[]).unwrap();
+        assert!(matches!(plan.result, AbiResult::X87 { .. }));
+        // A large System V aggregate result uses the hidden memory pointer.
+        use quake_contracts::execution::{GuestFieldLayout, GuestLayout};
+        let big = GuestValueLayout::Aggregate {
+            layout: GuestLayout {
+                id: "big".to_string(),
+                byte_length: 24,
+                alignment: 8,
+                pointer_bytes: 8,
+                fields: vec![GuestFieldLayout {
+                    name: "a".to_string(),
+                    byte_offset: 0,
+                    count: 3,
+                    storage: GuestStorage::Int64,
+                }],
+            },
+        };
+        let signature = GuestCallSignature {
+            abi: CallAbiKind::LinuxX8664,
+            parameters: vec![],
+            result: Some(big),
+            variadic: false,
+        };
+        let plan = build_call_plan(&signature, &[]).unwrap();
+        assert!(matches!(plan.result, AbiResult::Memory { .. }));
+        // Argument counts must match the signature (TS `RangeError`).
+        let narrow = GuestCallSignature {
+            abi: CallAbiKind::LinuxI386,
+            parameters: vec![scalar(GuestStorage::Int32)],
+            result: None,
+            variadic: true,
+        };
+        assert!(build_call_plan(&narrow, &[]).is_err());
+        assert!(build_call_plan(&narrow, &[scalar(GuestStorage::Int32), scalar(GuestStorage::Int32)]).is_ok());
     }
 }

@@ -241,6 +241,21 @@ impl GlTextures {
         Ok(texture)
     }
 
+    /// Registered record by ordinal (`registered` in
+    /// `render/gl/textures.ts` without the descriptor dimension check,
+    /// for staged submission images that carry no dimensions).
+    pub fn record_for_ordinal(&self, ordinal: u64) -> Result<&GlTextureRecord, String> {
+        self.images
+            .get(&ordinal)
+            .ok_or_else(|| "OpenGL image is not registered".to_string())
+    }
+
+    /// Texture name by ordinal (`registered(...).name` in
+    /// `render/gl/textures.ts` for staged submission images).
+    pub fn name_for_ordinal(&self, ordinal: u64) -> Result<u32, String> {
+        Ok(self.record_for_ordinal(ordinal)?.name)
+    }
+
     /// `bind` in `render/gl/textures.ts`.
     pub fn bind(
         &mut self,

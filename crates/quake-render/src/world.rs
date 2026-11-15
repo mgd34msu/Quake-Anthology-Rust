@@ -4,11 +4,20 @@
 //!
 //! Small contract helpers the world port lands on first: the default
 //! light styles tables, the index accessor, and the Q3 lightmap packing.
-//! The full `WorldScene` visibility/surface emission is staged — the
-//! world contracts (DecodedWorld) live in q12_common and the world data
-//! decoders land next.
+//! The emission/visibility predicates on top of them — box/sphere/plane
+//! culling (`localBoxCulled`, `surfaceCulled`), the frontend light mask
+//! (`frontendLightMask`), and surface admission (`admitSurface`) — are
+//! ported here as pure functions. The full `WorldScene::load` /
+//! `prepareView` emission needs the DecodedWorld contracts and the
+//! material batch pipeline and stays staged.
 
 use crate::materials::lighting::{Q2LightStyle, SurfaceDynamicLight};
+use crate::materials::fog::FogPlane;
+use crate::materials::q3_lighting::DynamicLight;
+use crate::view::{camera_frustum, model_scale, world_point, SceneCamera, ViewModelTransform};
+use quake_contracts::math::{Bounds, Plane, Vec3};
+use quake_core::math::{add3, dot3, length3, scale3, sub3};
+use std::collections::{HashMap, HashSet};
 
 /// `worldAt` in `render/scene/world.ts`.
 pub fn world_at<T>(items: &[T], index: usize) -> Result<&T, String> {
@@ -67,7 +76,7 @@ pub fn q3_lightmap(bytes: &[u8], shift: i64) -> Result<Vec<u8>, String> {
 pub struct WorldSurfaceAdmission {
     pub view_is_source_order: bool,
     pub world_operations: Vec<()>,
-    pub submitted_surfaces: Vec<usize>,
+    pub submitted_surfaces: HashMap<u32, HashSet<usize>>,
     pub world_visibility_empty_count: usize,
 }
 
@@ -76,8 +85,164 @@ pub fn create_world_surface_admission() -> WorldSurfaceAdmission {
     WorldSurfaceAdmission {
         view_is_source_order: true,
         world_operations: Vec::new(),
-        submitted_surfaces: Vec::new(),
+        submitted_surfaces: HashMap::new(),
         world_visibility_empty_count: 0,
+    }
+}
+
+/// `admitSurface` in `render/scene/world.ts`: one admission per surface
+/// index per world owner; the first admission wins, repeats are
+/// skipped. `world` is the `WorldScene` identity (staged as the
+/// surface-table owner id).
+pub fn admit_surface(admission: &mut WorldSurfaceAdmission, world: u32, index: usize) -> bool {
+    let submitted = admission
+        .submitted_surfaces
+        .entry(world)
+        .or_insert_with(HashSet::new);
+    submitted.insert(index)
+}
+
+/// `sourceSurfaceOrder` in `render/scene/world.ts`: the source-order
+/// key for a world surface (`fog = fogIndex + 1` for Q3 surfaces,
+/// `dlight = 1` when the light mask is nonzero).
+pub fn source_surface_order_fields(fog_index: Option<usize>, mask: i32) -> (f64, f64) {
+    let fog = match fog_index {
+        Some(index) => (index + 1) as f64,
+        None => 0.0,
+    };
+    (fog, if mask != 0 { 1.0 } else { 0.0 })
+}
+
+/// `localBoxCulled` in `render/scene/world.ts`: the world-space box
+/// corners (8) miss every one of the four frustum side planes.
+pub fn local_box_culled(
+    bounds: &Bounds,
+    camera: &SceneCamera,
+    model: Option<&ViewModelTransform>,
+) -> Result<bool, String> {
+    let scale = match model {
+        Some(model) => model_scale(model)?,
+        None => 1.0,
+    };
+    let mut corners: Vec<Vec3> = Vec::with_capacity(8);
+    for index in 0..8usize {
+        let x = if index & 1 == 0 { bounds.min.x } else { bounds.max.x };
+        let y = if index & 2 == 0 { bounds.min.y } else { bounds.max.y };
+        let z = if index & 4 == 0 { bounds.min.z } else { bounds.max.z };
+        corners.push(match model {
+            None => Vec3 { x, y, z },
+            Some(model) => add3(
+                add3(
+                    add3(model.origin, scale3(model.axis.forward, (x * scale))),
+                    scale3(model.axis.left, (y * scale)),
+                ),
+                scale3(model.axis.up, (z * scale)),
+            ),
+        });
+    }
+    let frustum = camera_frustum(camera);
+    for plane in frustum.iter().take(4) {
+        if !corners.iter().any(|corner| dot3(*corner, plane.normal) > plane.distance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `surfaceCulled` patch branch in `render/scene/world.ts`: the patch
+/// bounding sphere clears a side plane outright (`distance < -radius`);
+/// when the sphere only clips, fall back to the box test.
+pub fn patch_sphere_culled(
+    bounds: &Bounds,
+    camera: &SceneCamera,
+    model: Option<&ViewModelTransform>,
+) -> Result<bool, String> {
+    let center = scale3(add3(bounds.min, bounds.max), 0.5);
+    let radius_f32 = length3(sub3(bounds.min, center))
+        * match model {
+            Some(model) => model_scale(model)?.abs(),
+            None => 1.0,
+        };
+    let origin = match model {
+        None => center,
+        Some(model) => world_point(center, model)?,
+    };
+    let frustum = camera_frustum(camera);
+    let mut clipped = false;
+    for plane in frustum.iter().take(4) {
+        let distance = (dot3(origin, plane.normal) - plane.distance) as f64;
+        if distance < -(radius_f32 as f64) {
+            return Ok(true);
+        }
+        if distance <= radius_f32 as f64 {
+            clipped = true;
+        }
+    }
+    if clipped {
+        local_box_culled(bounds, camera, model)
+    } else {
+        Ok(false)
+    }
+}
+
+/// `surfaceCulled` planar branch in `render/scene/world.ts`: front-face
+/// culling keeps the back side, back-face culling keeps the front side,
+/// with the source 8-unit view offset (`Math.fround`).
+pub fn planar_culled(view_origin: Vec3, plane: &Plane, front: bool) -> bool {
+    let viewer = dot3(view_origin, plane.normal) as f64;
+    let distance = plane.distance as f64;
+    if front {
+        viewer < ((distance - 8.0) as f32) as f64
+    } else {
+        viewer > ((distance + 8.0) as f32) as f64
+    }
+}
+
+/// Surface kind driving `frontendLightMask` in `render/scene/world.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceLightKind {
+    /// `flare`/`skip` surfaces receive no projected lights.
+    FlareOrSkip,
+    /// `triangles` surfaces keep the incoming mask unchanged.
+    Triangles,
+    /// `patch` surfaces use the grid (bounds) mask.
+    Patch,
+    /// Other surfaces use the plane mask when a plane exists.
+    PlanarOrOther,
+}
+
+/// JS `ToInt32` (modulo 2^32), matching `materials/dlight.ts`.
+fn mask_to_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let mut remainder = value.trunc() % 4294967296.0;
+    if remainder < 0.0 {
+        remainder += 4294967296.0;
+    }
+    (remainder as i64) as i32
+}
+
+/// `frontendLightMask` in `render/scene/world.ts` (mask as `f64`, the
+/// TS number convention; `incoming == 0` short-circuits).
+pub fn frontend_light_mask(
+    kind: SurfaceLightKind,
+    incoming: f64,
+    lights: &[DynamicLight],
+    plane: Option<&FogPlane>,
+    bounds: &Bounds,
+) -> i32 {
+    if incoming == 0.0 {
+        return 0;
+    }
+    match kind {
+        SurfaceLightKind::FlareOrSkip => 0,
+        SurfaceLightKind::Triangles => mask_to_i32(incoming),
+        SurfaceLightKind::Patch => crate::materials::dlight::grid_dlight_mask(lights, incoming, bounds),
+        SurfaceLightKind::PlanarOrOther => match plane {
+            Some(plane) => crate::materials::dlight::face_dlight_mask(lights, incoming, plane),
+            None => crate::materials::dlight::grid_dlight_mask(lights, incoming, bounds),
+        },
     }
 }
 

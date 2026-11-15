@@ -349,3 +349,31 @@ fn bind_rejects_dynamic() {
         .unwrap_err();
     assert_eq!(err, "Dynamic texture must resolve before binding");
 }
+
+#[test]
+fn ordinal_lookups_match_registry() {
+    let owner = owner();
+    let mut textures = GlTextures::new(owner.clone(), 4096);
+    let (mut dev, _uploads) = device();
+    textures
+        .apply(
+            &mut dev,
+            &ImageResourceOperation::CreateImage {
+                image: image(&owner, 11, 4, 4),
+                content: rgba(),
+                sampling: TextureSampling {
+                    wrap_repeat: false,
+                    filter: TextureFilter::Nearest,
+                },
+            },
+        )
+        .expect("create");
+    let record = textures.record_for_ordinal(11).expect("record");
+    assert_eq!(record.name, 1);
+    assert_eq!(record.width, 4);
+    assert_eq!(textures.name_for_ordinal(11).expect("name"), 1);
+    assert_eq!(
+        textures.record_for_ordinal(99).unwrap_err(),
+        "OpenGL image is not registered"
+    );
+}

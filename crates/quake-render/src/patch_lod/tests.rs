@@ -406,3 +406,77 @@ fn tessellate_rejects() {
     assert!(tessellate_patch(&points[..8], 3, 3, 4.0).is_err());
     assert!(tessellate_patch(&points, 3, 3, f64::NAN).is_err());
 }
+
+// Oracle: patch.ts `TemporaryPatchMesh.create` — min/max over the
+// width*height vertices with the 99999 sentinels, then
+// origin = (min+max)/2, radius = |min-origin|.
+#[test]
+fn temporary_create_volume_matches_ts() {
+    let mesh = make_mesh(3, 3, |x, y| vertex(x as f64 * 10.0, y as f64 * 10.0, 5.0));
+    let (minimum, maximum) = patch_mesh_min_max(&mesh.vertices);
+    assert_eq!(minimum, vertex(0.0, 0.0, 5.0).position);
+    assert_eq!(maximum, vertex(20.0, 20.0, 5.0).position);
+    let (origin, radius) = patch_mesh_lod_volume(&mesh.vertices);
+    assert_eq!(origin.x, 10.0);
+    assert_eq!(origin.y, 10.0);
+    assert_eq!(origin.z, 5.0);
+    assert!((radius - 14.14214_f64).abs() < 1e-4, "radius {radius}");
+    let grid = patch_grid_from_mesh(mesh.clone());
+    assert_eq!(grid.lod_origin, origin);
+    assert_eq!(grid.lod_radius, radius);
+    // Empty vertex list keeps the sentinels (TS sweep over no vertices).
+    let (empty_min, empty_max) = patch_mesh_min_max(&[]);
+    assert_eq!(empty_min.x, 99999.0);
+    assert_eq!(empty_max.x, -99999.0);
+}
+
+// Oracle: patch.ts `moveToHunk` — grid bytes and widthLodError are
+// copied; the height array is self-copied so it stays zeroed.
+#[test]
+fn move_to_hunk_height_stays_zeroed() {
+    let mut mesh = make_mesh(3, 3, |x, y| vertex(x as f64, y as f64, 0.0));
+    mesh.width_lod_error = vec![1.0, 2.0, 3.0];
+    mesh.height_lod_error = vec![4.0, 5.0, 6.0];
+    mesh.is_temporary = true;
+    let moved = move_patch_mesh_to_hunk(&mesh);
+    assert_eq!(moved.vertices, mesh.vertices);
+    assert_eq!(moved.indices, mesh.indices);
+    assert_eq!(moved.width_lod_error, vec![1.0, 2.0, 3.0]);
+    assert_eq!(
+        moved.height_lod_error,
+        vec![0.0, 0.0, 0.0],
+        "pinned tr_bsp.c self-copy leaves the hunk height array zeroed"
+    );
+    assert!(!moved.is_temporary);
+}
+
+// Oracle: patch.ts `replace` — the replacement mesh keeps the old LOD
+// volume rather than recomputing it from the new bounds.
+#[test]
+fn replace_preserves_lod_volume() {
+    let old_mesh = make_mesh(3, 3, |x, y| vertex(x as f64, y as f64, 0.0));
+    let old = patch_grid_from_mesh(old_mesh);
+    let new_mesh = make_mesh(2, 2, |x, y| vertex(100.0 + x as f64, 100.0 + y as f64, 9.0));
+    let replaced = replace_patch_grid_volume(&old, new_mesh.clone());
+    assert_eq!(replaced.lod_origin, old.lod_origin);
+    assert_eq!(replaced.lod_radius, old.lod_radius);
+    assert_eq!(replaced.mesh.width, 2);
+}
+
+#[test]
+fn grid_block_bytes_matches_ts() {
+    assert_eq!(patch_grid_block_bytes(3, 3), 92 + 9 * 44);
+    assert_eq!(patch_grid_block_bytes(65, 65), 92 + 65 * 65 * 44);
+}
+
+#[test]
+fn diagnostic_allocator_allocates_zeroed() {
+    let mut allocator = DiagnosticPatchAllocator;
+    let block = allocator.allocate_patch(92 + 9 * 44);
+    assert_eq!(block.len(), 92 + 9 * 44);
+    assert!(block.iter().all(|byte| *byte == 0));
+    assert_eq!(
+        PatchMemoryProfile::Diagnostic,
+        PatchMemoryProfile::Diagnostic
+    );
+}

@@ -55,3 +55,49 @@ fn format_decisions() {
     assert_eq!(blit_mask(PRECISION, 0), 0x4000);
     assert_eq!(blit_mask(PRECISION, 1), 0x4500);
 }
+
+use crate::gl::{GlCommand, GlDevice, RecordingGlDevice};
+use crate::gl_object_opacity::GlObjectOpacity;
+
+#[test]
+fn opacity_pass_copies_binds_and_composites_in_order() {
+    let mut device = RecordingGlDevice::new();
+    let mut opacity = GlObjectOpacity::new(&mut device, PRECISION).expect("allocate");
+    assert!(opacity.program_id() != 0);
+    device.clear();
+    opacity.copy_backdrops(&mut device, 640, 480).expect("copy");
+    let blits: Vec<u32> = device
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            GlCommand::BlitFramebuffer { mask, .. } => Some(*mask),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blits, vec![0x4000, 0x4500]);
+    assert!(!opacity.is_active());
+    opacity.begin_child(&mut device);
+    assert!(opacity.is_active());
+    assert!(opacity.bind(&mut device), "active bind");
+    opacity.end_child();
+    assert!(!opacity.is_active());
+    opacity.composite(&mut device, 0.5, 640, 480, [0, 0, 640, 480], [0, 0, 640, 480], true);
+    let commands = device.commands();
+    let quad = commands
+        .iter()
+        .position(|command| matches!(command, GlCommand::Begin(7)))
+        .expect("composite quad");
+    let uniforms = commands
+        .iter()
+        .position(|command| matches!(
+            command,
+            GlCommand::Uniform1f { value: 0.5, .. }
+        ))
+        .expect("opacity uniform");
+    assert!(uniforms < quad);
+    opacity.destroy(&mut device);
+    assert!(device.commands().iter().any(|command| matches!(
+        command,
+        GlCommand::DeleteFramebuffers(_)
+    )));
+}

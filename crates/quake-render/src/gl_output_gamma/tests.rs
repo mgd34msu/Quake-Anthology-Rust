@@ -39,3 +39,50 @@ fn format_decisions() {
         0x81a6
     );
 }
+
+use crate::gl::{GlCommand, GlDevice, RecordingGlDevice};
+use crate::gl_output_gamma::GlOutputGamma;
+
+#[test]
+fn gamma_allocates_binds_finishes_and_closes() {
+    let mut device = RecordingGlDevice::new();
+    let mut gamma = GlOutputGamma::new(&mut device, PRECISION, &vec![0u8; 256]).expect("gamma");
+    device.clear();
+    // First bind allocates color storage and copies in the window content.
+    let changed = gamma.bind(&mut device, 0x405, 320, 240).expect("bind");
+    assert!(changed);
+    let commands = device.commands();
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        GlCommand::TexImage2d { width: 320, height: 240, .. }
+    )));
+    let blit = commands
+        .iter()
+        .position(|command| matches!(command, GlCommand::BlitFramebuffer { .. }))
+        .expect("initial blit");
+    let rebind = commands
+        .iter()
+        .position(|command| matches!(
+            command,
+            GlCommand::BindFramebuffer { framebuffer, .. } if *framebuffer != 0
+        ))
+        .expect("target bind");
+    assert!(rebind < blit, "target binds before its first copy");
+    // Rebinding the same buffer/size does not allocate again.
+    device.clear();
+    let changed = gamma.bind(&mut device, 0x405, 320, 240).expect("rebind");
+    assert!(!changed);
+    assert!(!device.commands().iter().any(|command| matches!(
+        command,
+        GlCommand::TexImage2d { .. }
+    )));
+    gamma.finish(&mut device, 0x405);
+    let commands = device.commands();
+    assert!(commands.iter().any(|command| matches!(command, GlCommand::Begin(7))));
+    gamma.restore(&mut device, 0x405);
+    gamma.close(&mut device);
+    assert!(device.commands().iter().any(|command| matches!(
+        command,
+        GlCommand::DeleteFramebuffers(_)
+    )));
+}

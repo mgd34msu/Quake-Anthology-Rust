@@ -364,6 +364,143 @@ pub fn parse_unwind(bytes: &[u8], file: &PeFile) -> Result<Vec<UnwindRecord>, St
     Ok(records)
 }
 
+/// Full `PeUnwindRecord` (`guest/pe/image.ts`): exact `UNWIND_INFO`
+/// header/codes, optional handler RVA, and chained `RUNTIME_FUNCTION`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeUnwindRecord {
+    pub begin_rva: u32,
+    pub end_rva: u32,
+    pub unwind_info_rva: u32,
+    pub version: u32,
+    pub flags: u32,
+    pub handler_rva: Option<u32>,
+    pub handler_data_rva: Option<u32>,
+    pub chained: Option<Box<PeUnwindRecord>>,
+    pub metadata: Vec<u8>,
+}
+
+fn unwind_u32(image: &[u8], rva: u32) -> Result<u32, String> {
+    let at = rva as usize;
+    image
+        .get(at..at + 4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        .ok_or_else(|| "PE unwind: truncated".to_string())
+}
+
+fn unwind_executable(file: &PeFile, rva: u32) -> Result<(), String> {
+    let executable = file.sections.iter().any(|section| {
+        rva >= section.rva
+            && rva < section.rva + section.mapped_size
+            && section.permissions.contains("execute")
+    });
+    if executable {
+        Ok(())
+    } else {
+        Err(format!("PE unwind: RVA 0x{rva:x} is not executable"))
+    }
+}
+
+fn unwind_entry(
+    image: &[u8],
+    file: &PeFile,
+    begin_rva: u32,
+    end_rva: u32,
+    unwind_info_rva: u32,
+    ancestors: &mut std::collections::HashSet<u32>,
+) -> Result<PeUnwindRecord, String> {
+    if begin_rva >= end_rva || ancestors.contains(&unwind_info_rva) || ancestors.len() > 64 {
+        return Err("PE unwind: invalid function range or cyclic unwind chain".to_string());
+    }
+    unwind_executable(file, begin_rva)?;
+    unwind_executable(file, end_rva - 1)?;
+    if unwind_info_rva % 4 != 0 {
+        return Err("PE unwind: unaligned unwind metadata".to_string());
+    }
+    let header = unwind_u32(image, unwind_info_rva)?;
+    let version = header & 7;
+    let flags = (header >> 3) & 31;
+    let count = (header >> 16) & 255;
+    if (version != 1 && version != 2) || (flags & !7) != 0 || ((flags & 4) != 0 && (flags & 3) != 0)
+    {
+        return Err(format!(
+            "PE unwind: unsupported version/flags {version}/{flags}"
+        ));
+    }
+    let tail = unwind_info_rva + 4 + ((count + 1) / 2) * 4;
+    let mut chained = None;
+    let mut handler_rva = None;
+    let mut handler_data_rva = None;
+    let mut size = tail - unwind_info_rva;
+    if (flags & 4) != 0 {
+        let mut next = ancestors.clone();
+        next.insert(unwind_info_rva);
+        let entry = unwind_entry(
+            image,
+            file,
+            unwind_u32(image, tail)?,
+            unwind_u32(image, tail + 4)?,
+            unwind_u32(image, tail + 8)?,
+            &mut next,
+        )?;
+        chained = Some(Box::new(entry));
+        size += 12;
+    } else if (flags & 3) != 0 {
+        let handler = unwind_u32(image, tail)?;
+        unwind_executable(file, handler)?;
+        handler_rva = Some(handler);
+        handler_data_rva = Some(tail + 4);
+        size += 4;
+    }
+    let at = unwind_info_rva as usize;
+    let metadata = image
+        .get(at..at + size as usize)
+        .ok_or_else(|| "PE unwind: truncated".to_string())?
+        .to_vec();
+    Ok(PeUnwindRecord {
+        begin_rva,
+        end_rva,
+        unwind_info_rva,
+        version,
+        flags,
+        handler_rva,
+        handler_data_rva,
+        chained,
+        metadata,
+    })
+}
+
+/// `readUnwind` in `guest/pe/directories.ts`. `image` is the mapped
+/// image (`RVA == byte index`); the table must be sorted by start RVA.
+pub fn parse_unwind_full(image: &[u8], file: &PeFile) -> Result<Vec<PeUnwindRecord>, String> {
+    let table = &file.directories[DIRECTORY_EXCEPTION];
+    if table.rva == 0 {
+        return Ok(Vec::new());
+    }
+    if file.pointer_bytes != 8 || table.byte_length % 12 != 0 {
+        return Err("PE unwind: unsupported exception directory layout".to_string());
+    }
+    let mut result = Vec::new();
+    let mut previous: Option<u32> = None;
+    for index in 0..(table.byte_length / 12) {
+        let at = table.rva + index * 12;
+        let begin = unwind_u32(image, at)?;
+        if previous.is_some_and(|last| begin <= last) {
+            return Err("PE unwind: unsorted runtime function table".to_string());
+        }
+        previous = Some(begin);
+        let mut ancestors = std::collections::HashSet::new();
+        result.push(unwind_entry(
+            image,
+            file,
+            begin,
+            unwind_u32(image, at + 4)?,
+            unwind_u32(image, at + 8)?,
+            &mut ancestors,
+        )?);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +630,55 @@ mod tests {
         bytes[68] = 0x00;
         bytes[69] = 0x00;
         assert!(parse_pe_full(&bytes).is_err());
+    }
+
+    #[test]
+    fn full_unwind_reads_metadata() {
+        // `readUnwind`: one sorted function with a bare UNWIND_INFO.
+        let mut bytes = valid_pe64();
+        // unwind_info at RVA 0x1200 is beyond the mapped image; use 0x1100
+        // (still inside .text, which maps 0x1000..0x2000).
+        // RUNTIME_FUNCTION unwind_info_rva at raw 512+8.
+        bytes[520] = 0x00;
+        bytes[521] = 0x11; // 0x1100
+        // The mapped image for this fixture is the raw bytes with the
+        // section laid out at its RVA: rebuild the image by hand.
+        let file = parse_pe_full(&bytes).unwrap();
+        let mut image = vec![0u8; file.image_size as usize];
+        image[..bytes.len().min(image.len())].copy_from_slice(&bytes[..bytes.len().min(image.len())]);
+        // Section raw data (file 512..1024) lands at RVA 0x1000.
+        image[0x1000..0x1000 + 512].copy_from_slice(&bytes[512..1024]);
+        // UNWIND_INFO header: version 1, flags 0, count 0.
+        let at = 0x1100usize;
+        image[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        let records = parse_unwind_full(&image, &file).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].version, 1);
+        assert_eq!(records[0].flags, 0);
+        assert_eq!(records[0].metadata, vec![1, 0, 0, 0]);
+        assert!(records[0].chained.is_none());
+    }
+
+    #[test]
+    fn full_unwind_rejects_unsorted_table() {
+        let mut bytes = valid_pe64();
+        // Two entries: first begin 0x1100, second begin 0x1000 (unsorted).
+        // Grow the directory to 24 bytes.
+        let optional = 64 + 24;
+        bytes[optional + 116 + 3 * 8] = 24;
+        bytes[512] = 0x00;
+        bytes[513] = 0x11; // begin1 0x1100
+        bytes[516] = 0x00;
+        bytes[517] = 0x12; // end1 0x1200
+        bytes[524] = 0x00;
+        bytes[525] = 0x10; // begin2 0x1000
+        bytes[528] = 0x00;
+        bytes[529] = 0x11; // end2 0x1100
+        let file = parse_pe_full(&bytes).unwrap();
+        let mut image = vec![0u8; file.image_size as usize];
+        let n = bytes.len().min(image.len());
+        image[..n].copy_from_slice(&bytes[..n]);
+        image[0x1000..0x1000 + 512].copy_from_slice(&bytes[512..1024]);
+        assert!(parse_unwind_full(&image, &file).is_err());
     }
 }

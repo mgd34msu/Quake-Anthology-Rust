@@ -6,7 +6,9 @@
 //! `compileProgram`/`StageProgram` (GL symbol calls, uniform location
 //! caching, program lifetime) are staged out until the GL symbols land.
 
+use crate::gl::GlDevice;
 use crate::gl_shadow_shader::{shadow_factor_lines, ShadowReceiver};
+use std::collections::HashMap;
 use crate::submissions::{
     AlphaTest, BatchFog, BatchLighting, BlendEnvironment, Q2FragmentLight, Q2ModelShadowLight,
     Q2ShadowAtlas, Q2ShadowProjection, Q2WorldPass,
@@ -482,6 +484,335 @@ fn derive_shadow_uniforms(
         finite_uniforms(&matrix.iter().map(|v| *v as f64).collect::<Vec<_>>())?;
     }
     Ok(())
+}
+
+/// Depth-only program vertex source (`StageProgram` constructor).
+pub const DEPTH_VERTEX_SHADER: &str = "#version 120
+void main() { gl_Position = gl_Vertex; }
+";
+
+/// Depth-only program fragment source (`StageProgram` constructor).
+pub const DEPTH_FRAGMENT_SHADER: &str = "#version 120
+void main() { gl_FragColor = vec4(1.0); }
+";
+
+/// `compileProgram` in `render/gl/programs.ts` (creation, compilation and
+/// link checks, shader cleanup).
+pub fn compile_program(
+    device: &mut dyn GlDevice,
+    vertex: &str,
+    fragment: &str,
+) -> Result<u32, String> {
+    let mut shaders: Vec<u32> = Vec::new();
+    let mut program = 0u32;
+    let fail = |device: &mut dyn GlDevice,
+                program: u32,
+                shaders: &[u32],
+                message: String|
+     -> String {
+        if program != 0 {
+            device.delete_program(program);
+        }
+        for shader in shaders {
+            device.delete_shader(*shader);
+        }
+        message
+    };
+    for (kind, source) in [(0x8b31, vertex), (0x8b30, fragment)] {
+        let shader = device.create_shader(kind);
+        if shader == 0 {
+            return Err(fail(
+                device,
+                program,
+                &shaders,
+                "OpenGL could not allocate a shader".to_string(),
+            ));
+        }
+        shaders.push(shader);
+        device.shader_source(shader, source);
+        device.compile_shader(shader);
+        if !device.get_shader_compile_status(shader) {
+            return Err(fail(
+                device,
+                program,
+                &shaders,
+                "OpenGL shader compilation failed: ".to_string(),
+            ));
+        }
+    }
+    program = device.create_program();
+    if program == 0 {
+        return Err(fail(
+            device,
+            program,
+            &shaders,
+            "OpenGL could not allocate a program".to_string(),
+        ));
+    }
+    for shader in &shaders {
+        device.attach_shader(program, *shader);
+    }
+    device.link_program(program);
+    for shader in &shaders {
+        device.delete_shader(*shader);
+    }
+    Ok(program)
+}
+
+/// `StageProgram` in `render/gl/programs.ts`: compiled stage + depth
+/// programs with uniform-location caching and changed-value-only
+/// uploads, driven through [`GlDevice`].
+pub struct StageProgram {
+    program: u32,
+    depth_program: u32,
+    uniforms: HashMap<String, i32>,
+    integers: HashMap<i32, i32>,
+    scalars: HashMap<i32, f32>,
+    vectors3: HashMap<i32, [f32; 3]>,
+    vectors4: HashMap<i32, [f32; 4]>,
+    matrices: HashMap<i32, [f32; 16]>,
+    closed: bool,
+}
+
+impl StageProgram {
+    /// `new StageProgram(context)` in `render/gl/programs.ts`.
+    pub fn new(device: &mut dyn GlDevice) -> Result<Self, String> {
+        let program = compile_program(device, STAGE_VERTEX_SHADER, &stage_fragment_shader())?;
+        let depth_program = compile_program(
+            device,
+            DEPTH_VERTEX_SHADER,
+            DEPTH_FRAGMENT_SHADER,
+        )?;
+        let mut stage = StageProgram {
+            program,
+            depth_program,
+            uniforms: HashMap::new(),
+            integers: HashMap::new(),
+            scalars: HashMap::new(),
+            vectors3: HashMap::new(),
+            vectors4: HashMap::new(),
+            matrices: HashMap::new(),
+            closed: false,
+        };
+        device.use_program(stage.program);
+        stage.set_integer(device, "primaryTexture", 0)?;
+        stage.set_integer(device, "secondaryTexture", 1)?;
+        stage.set_integer(device, "u_shadow_map", 2)?;
+        device.use_program(0);
+        Ok(stage)
+    }
+
+    /// Compiled stage program id (`program` in TS).
+    pub fn program_id(&self) -> u32 {
+        self.program
+    }
+
+    /// Compiled depth program id (`depthProgram` in TS).
+    pub fn depth_program_id(&self) -> u32 {
+        self.depth_program
+    }
+
+    fn uniform(&mut self, device: &dyn GlDevice, name: &str) -> Result<i32, String> {
+        if let Some(location) = self.uniforms.get(name) {
+            return Ok(*location);
+        }
+        let location = device.get_uniform_location(self.program, name);
+        if location < 0 {
+            return Err(format!("OpenGL stage uniform is missing: {name}"));
+        }
+        self.uniforms.insert(name.to_string(), location);
+        Ok(location)
+    }
+
+    fn set_integer(&mut self, device: &mut dyn GlDevice, name: &str, value: i32) -> Result<(), String> {
+        let location = self.uniform(device, name)?;
+        if self.integers.get(&location) == Some(&value) {
+            return Ok(());
+        }
+        device.uniform1i(location, value);
+        self.integers.insert(location, value);
+        Ok(())
+    }
+
+    fn set_scalar(&mut self, device: &mut dyn GlDevice, name: &str, value: f32) -> Result<(), String> {
+        let location = self.uniform(device, name)?;
+        if self.scalars.get(&location).is_some_and(|old| old.to_bits() == value.to_bits()) {
+            return Ok(());
+        }
+        device.uniform1f(location, value);
+        self.scalars.insert(location, value);
+        Ok(())
+    }
+
+    fn set_vector3(
+        &mut self,
+        device: &mut dyn GlDevice,
+        name: &str,
+        value: [f32; 3],
+    ) -> Result<(), String> {
+        let location = self.uniform(device, name)?;
+        if self.vectors3.get(&location) == Some(&value) {
+            return Ok(());
+        }
+        device.uniform3f(location, value[0], value[1], value[2]);
+        self.vectors3.insert(location, value);
+        Ok(())
+    }
+
+    fn set_vector4(
+        &mut self,
+        device: &mut dyn GlDevice,
+        name: &str,
+        value: [f32; 4],
+    ) -> Result<(), String> {
+        let location = self.uniform(device, name)?;
+        if self.vectors4.get(&location) == Some(&value) {
+            return Ok(());
+        }
+        device.uniform4f(location, value[0], value[1], value[2], value[3]);
+        self.vectors4.insert(location, value);
+        Ok(())
+    }
+
+    fn set_matrix(&mut self, device: &mut dyn GlDevice, name: &str, value: [f32; 16]) -> Result<(), String> {
+        let location = self.uniform(device, name)?;
+        if self.matrices.get(&location) == Some(&value) {
+            return Ok(());
+        }
+        device.uniform_matrix4fv(location, value);
+        self.matrices.insert(location, value);
+        Ok(())
+    }
+
+    /// `StageProgram.use` in `render/gl/programs.ts`.
+    pub fn use_stage(
+        &mut self,
+        device: &mut dyn GlDevice,
+        environment: Option<BlendEnvironment>,
+        alpha_test: AlphaTest,
+        lighting: &BatchLighting,
+        luminance_alpha: bool,
+        fog: &Option<BatchFog>,
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("OpenGL stage program is closed".to_string());
+        }
+        let uniforms = stage_uniforms(environment, alpha_test, lighting, luminance_alpha, fog)?;
+        device.use_program(self.program);
+        self.set_integer(device, "u_fog_mode", uniforms.fog_mode)?;
+        self.set_vector3(
+            device,
+            "u_fog_color",
+            [uniforms.fog_color.x, uniforms.fog_color.y, uniforms.fog_color.z],
+        )?;
+        self.set_scalar(device, "u_fog_amount", uniforms.fog_amount as f32)?;
+        self.set_integer(device, "secondaryMode", uniforms.secondary_mode)?;
+        self.set_integer(device, "alphaMode", uniforms.alpha_mode)?;
+        self.set_integer(
+            device,
+            "u_luminance_alpha",
+            if uniforms.luminance_alpha { 1 } else { 0 },
+        )?;
+        self.set_integer(device, "u_lighting_mode", uniforms.lighting_mode)?;
+        if matches!(lighting, BatchLighting::Vertex) {
+            self.set_integer(device, "u_light_count", 0)?;
+            return Ok(());
+        }
+        self.set_integer(device, "u_light_count", uniforms.light_count as i32)?;
+        if let Some(texel) = uniforms.shadow_texel {
+            self.set_scalar(device, "u_shadow_texel", texel as f32)?;
+        }
+        if let Some(near) = uniforms.shadow_near {
+            self.set_scalar(device, "u_shadow_near", near as f32)?;
+        }
+        if let Some(scale) = uniforms.shade_scale {
+            self.set_scalar(device, "u_shade_scale", scale as f32)?;
+        }
+        for (index, light) in uniforms.lights.iter().enumerate() {
+            let position = light.position.unwrap_or(Vec3::default());
+            self.set_vector3(
+                device,
+                &format!("u_light_pos[{index}]"),
+                [position.x, position.y, position.z],
+            )?;
+            self.set_scalar(
+                device,
+                &format!("u_light_radius[{index}]"),
+                light.radius.unwrap_or(0.0),
+            )?;
+            if let Some(color) = light.color {
+                self.set_vector3(
+                    device,
+                    &format!("u_light_color[{index}]"),
+                    [color.x, color.y, color.z],
+                )?;
+                self.set_scalar(
+                    device,
+                    &format!("u_light_scale[{index}]"),
+                    light.scale.unwrap_or(0.0),
+                )?;
+                self.set_scalar(
+                    device,
+                    &format!("u_light_cone_cos[{index}]"),
+                    light.cone_cos,
+                )?;
+                let direction = light.cone_dir.unwrap_or(Vec3::default());
+                self.set_vector3(
+                    device,
+                    &format!("u_light_cone_dir[{index}]"),
+                    [direction.x, direction.y, direction.z],
+                )?;
+            }
+            let fraction = light.fraction.unwrap_or(Vec3::default());
+            self.set_vector3(
+                device,
+                &format!("u_light_frac[{index}]"),
+                [fraction.x, fraction.y, fraction.z],
+            )?;
+            self.set_scalar(
+                device,
+                &format!("u_light_shadow[{index}]"),
+                light.shadow,
+            )?;
+            if let Some(rect) = light.atlas_rect {
+                self.set_vector4(
+                    device,
+                    &format!("u_light_atlas[{index}]"),
+                    [rect.x, rect.y, rect.z, rect.w],
+                )?;
+                if let Some(matrix) = light.matrix {
+                    self.set_matrix(device, &format!("u_light_matrix[{index}]"), matrix)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `StageProgram.useDepth` in `render/gl/programs.ts`.
+    pub fn use_depth(&mut self, device: &mut dyn GlDevice) {
+        device.use_program(self.depth_program);
+    }
+
+    /// `StageProgram.restore` in `render/gl/programs.ts`.
+    pub fn restore(&mut self, device: &mut dyn GlDevice, program: u32) {
+        device.use_program(program);
+    }
+
+    /// `StageProgram.close` in `render/gl/programs.ts`.
+    pub fn close(&mut self, device: &mut dyn GlDevice) {
+        if self.closed {
+            return;
+        }
+        device.use_program(0);
+        device.delete_program(self.program);
+        device.delete_program(self.depth_program);
+        self.closed = true;
+        self.integers.clear();
+        self.scalars.clear();
+        self.vectors3.clear();
+        self.vectors4.clear();
+        self.matrices.clear();
+    }
 }
 
 #[cfg(test)]

@@ -480,3 +480,78 @@ void main() {
 }
 ");
 }
+
+use crate::gl::{GlCommand, GlDevice, RecordingGlDevice};
+
+#[test]
+fn stage_program_compiles_and_caches_uniforms() {
+    let mut device = RecordingGlDevice::new();
+    let mut stage = StageProgram::new(&mut device).expect("compile");
+    assert_eq!(stage.program_id(), 1);
+    assert_eq!(stage.depth_program_id(), 2);
+    // Two programs compile: one CreateProgram per stage/depth pair.
+    assert_eq!(device.count_where(|command| matches!(command, GlCommand::CreateProgram(_))), 2);
+    stage
+        .use_stage(&mut device, None, AlphaTest::None, &BatchLighting::Vertex, false, &None)
+        .expect("use vertex");
+    // Sampler bindings (ctor) + fog/secondary/alpha/luminance/lighting/count.
+    assert_eq!(device.count_where(|command| matches!(command, GlCommand::Uniform1i { .. })), 9);
+    stage
+        .use_stage(&mut device, None, AlphaTest::None, &BatchLighting::Vertex, false, &None)
+        .expect("use again");
+    // Unchanged values are not re-uploaded.
+    assert_eq!(device.count_where(|command| matches!(command, GlCommand::Uniform1i { .. })), 9);
+    stage.use_depth(&mut device);
+    stage.restore(&mut device, 7);
+    assert_eq!(
+        device.commands().iter().rev().find(|command| matches!(command, GlCommand::UseProgram(_))),
+        Some(&GlCommand::UseProgram(7))
+    );
+}
+
+#[test]
+fn stage_program_uploads_light_uniforms() {
+    let mut device = RecordingGlDevice::new();
+    let mut stage = StageProgram::new(&mut device).expect("compile");
+    device.clear();
+    let light = Q2FragmentLight {
+        origin: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
+        radius: 200.0,
+        color: Vec3 { x: 1.0, y: 0.5, z: 0.25 },
+        scale: 2.0,
+        cone: None,
+        fraction: None,
+        shadow: Q2ShadowProjection::None,
+    };
+    let lighting = BatchLighting::Q2World {
+        pass: Q2WorldPass::Lightmap,
+        atlas: None,
+        lights: Rc::new(vec![light]),
+        world_positions: vec![],
+        normals: vec![],
+        shade_scale: None,
+    };
+    stage
+        .use_stage(&mut device, None, AlphaTest::None, &lighting, false, &None)
+        .expect("use lights");
+    // UseProgram first, then the per-light position vec3.
+    let commands = device.commands();
+    let use_program = commands
+        .iter()
+        .position(|command| matches!(command, GlCommand::UseProgram(1)))
+        .expect("stage program");
+    let color = commands
+        .iter()
+        .position(|command| matches!(
+            command,
+            GlCommand::Uniform3f { x: 1.0, y: 0.5, z: 0.25, .. }
+        ))
+        .expect("light color");
+    assert!(use_program < color);
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        GlCommand::Uniform1i { value: 1, .. }
+    )));
+    stage.close(&mut device);
+    assert!(matches!(device.commands().last(), Some(GlCommand::DeleteProgram(2))));
+}

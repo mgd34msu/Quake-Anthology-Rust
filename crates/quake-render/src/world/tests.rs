@@ -120,3 +120,100 @@ fn world_index_error() {
         Err("Scene world index 3 outside 3".to_string())
     );
 }
+
+fn test_camera() -> SceneCamera {
+    SceneCamera {
+        origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        axis: quake_contracts::math::Axis {
+            forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        },
+        projection: crate::view::perspective_projection(90.0, 90.0, 2000.0, None)
+            .expect("projection"),
+        clip: crate::view::ClipKind::None,
+    }
+}
+
+fn test_bounds(min: Vec3, max: Vec3) -> quake_contracts::math::Bounds {
+    quake_contracts::math::Bounds { min, max }
+}
+
+// Oracle: world.ts `localBoxCulled` — a box ahead of the camera is
+// visible, a box behind is culled by the side planes.
+#[test]
+fn local_box_culled_ahead_behind() {
+    let camera = test_camera();
+    let ahead = test_bounds(
+        Vec3 { x: 10.0, y: -1.0, z: -1.0 },
+        Vec3 { x: 12.0, y: 1.0, z: 1.0 },
+    );
+    let behind = test_bounds(
+        Vec3 { x: -12.0, y: -1.0, z: -1.0 },
+        Vec3 { x: -10.0, y: 1.0, z: 1.0 },
+    );
+    let far_side = test_bounds(
+        Vec3 { x: 10.0, y: 100.0, z: -1.0 },
+        Vec3 { x: 12.0, y: 101.0, z: 1.0 },
+    );
+    assert!(!local_box_culled(&ahead, &camera, None).expect("ahead"));
+    assert!(local_box_culled(&behind, &camera, None).expect("behind"));
+    assert!(local_box_culled(&far_side, &camera, None).expect("side"));
+}
+
+// Oracle: world.ts `surfaceCulled` planar branch — culls when the
+// viewer is more than 8 units past the plane on the culled side; the
+// dead zone around the plane culls neither.
+#[test]
+fn planar_culled_offsets() {
+    let plane = quake_contracts::math::Plane {
+        normal: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        distance: 0.0,
+    };
+    let front_side = Vec3 { x: 20.0, y: 0.0, z: 0.0 };
+    assert!(!planar_culled(front_side, &plane, true));
+    assert!(planar_culled(front_side, &plane, false));
+    let back_side = Vec3 { x: -20.0, y: 0.0, z: 0.0 };
+    assert!(planar_culled(back_side, &plane, true));
+    assert!(!planar_culled(back_side, &plane, false));
+    let dead_zone = Vec3 { x: 5.0, y: 0.0, z: 0.0 };
+    assert!(!planar_culled(dead_zone, &plane, true));
+    assert!(!planar_culled(dead_zone, &plane, false));
+}
+
+// Oracle: world.ts `frontendLightMask` — zero incoming short-circuits,
+// flare/skip surfaces drop lights, triangles keep the mask.
+#[test]
+fn frontend_light_mask_branches() {
+    let bounds = test_bounds(
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    );
+    let lights: Vec<crate::materials::q3_lighting::DynamicLight> = Vec::new();
+    assert_eq!(frontend_light_mask(SurfaceLightKind::FlareOrSkip, 7.0, &lights, None, &bounds), 0);
+    assert_eq!(frontend_light_mask(SurfaceLightKind::Patch, 0.0, &lights, None, &bounds), 0);
+    assert_eq!(frontend_light_mask(SurfaceLightKind::Triangles, 7.0, &lights, None, &bounds), 7);
+    let plane = crate::materials::fog::FogPlane {
+        normal: crate::vmath::Vec3f64 { x: 1.0, y: 0.0, z: 0.0 },
+        distance: 0.0,
+    };
+    assert_eq!(
+        frontend_light_mask(SurfaceLightKind::PlanarOrOther, 3.0, &lights, Some(&plane), &bounds),
+        3
+    );
+}
+
+// Oracle: world.ts `admitSurface` / `sourceSurfaceOrder` — first
+// admission wins; fog/dlight fields derive from the Q3 fog index and
+// mask.
+#[test]
+fn admission_and_order_fields() {
+    let mut admission = create_world_surface_admission();
+    assert!(admit_surface(&mut admission, 1, 4));
+    assert!(!admit_surface(&mut admission, 1, 4));
+    assert!(admit_surface(&mut admission, 1, 5));
+    assert!(admit_surface(&mut admission, 2, 4));
+    assert_eq!(source_surface_order_fields(Some(2), 5), (3.0, 1.0));
+    assert_eq!(source_surface_order_fields(None, 0), (0.0, 0.0));
+    assert_eq!(source_surface_order_fields(None, 9), (0.0, 1.0));
+}

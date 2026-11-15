@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Output-gamma (linear-readback and sRGB composition) via a look-up
-//! table. Port of `src/render/gl/output-gamma.ts` (embedded sources
-//! and the format decisions); the FBO/quad wiring is staged out with
-//! the GL symbols.
+//! table. Port of `src/render/gl/output-gamma.ts` (embedded sources,
+//! format decisions and `GlOutputGamma` FBO/quad wiring through
+//! [`GlDevice`]).
 
+use crate::gl::GlDevice;
 use crate::gl_object_opacity::Precision;
+use crate::gl_programs::compile_program;
+use std::collections::HashMap;
 
 /// `vertex` in `render/gl/output-gamma.ts`.
 pub const VERTEX_SHADER: &str = "#version 120
@@ -82,6 +85,321 @@ pub fn color_internal(precision: Precision) -> u32 {
 /// Stencil attachment from `GlOutputGamma.bind`.
 pub fn stencil_attachment(precision: Precision) -> u32 {
     crate::gl_object_opacity::stencil_attachment(precision)
+}
+
+/// `GlOutputGamma` in `render/gl/output-gamma.ts`.
+pub struct GlOutputGamma {
+    target: u32,
+    depth: u32,
+    table: u32,
+    colors: HashMap<u32, u32>,
+    program: u32,
+    raw_uniform: i32,
+    table_uniform: i32,
+    precision: Precision,
+    depth_internal: u32,
+    depth_format_value: u32,
+    depth_type_value: u32,
+    mask: u32,
+    width: u32,
+    height: u32,
+}
+
+impl GlOutputGamma {
+    /// `new GlOutputGamma(context, gl, precision, table)` in TS.
+    pub fn new(
+        device: &mut dyn GlDevice,
+        precision: Precision,
+        table: &[u8],
+    ) -> Result<Self, String> {
+        let floating =
+            device.get_framebuffer_attachment_parameteriv(0x8d40, 0x1801, 0x8211) == 0x1406;
+        let depth_internal = if precision.stencil_bits > 0 {
+            if floating {
+                0x8cad
+            } else {
+                0x88f0
+            }
+        } else if floating {
+            0x8cac
+        } else if precision.depth_bits <= 16 {
+            0x81a5
+        } else if precision.depth_bits <= 24 {
+            0x81a6
+        } else {
+            0x81a7
+        };
+        let depth_format_value = if precision.stencil_bits > 0 {
+            0x84f9
+        } else {
+            0x1902
+        };
+        let depth_type_value = if precision.stencil_bits > 0 {
+            if floating {
+                0x8dad
+            } else {
+                0x84fa
+            }
+        } else if floating {
+            0x1406
+        } else {
+            0x1405
+        };
+        let targets = device.gen_framebuffers(1);
+        let depths = device.gen_textures(1);
+        let tables = device.gen_textures(1);
+        if targets[0] == 0 || depths[0] == 0 || tables[0] == 0 {
+            return Err("OpenGL gamma allocation failed".to_string());
+        }
+        let program = compile_program(device, VERTEX_SHADER, FRAGMENT_SHADER)?;
+        let uniform = |device: &dyn GlDevice, name: &str| -> Result<i32, String> {
+            let location = device.get_uniform_location(program, name);
+            if location < 0 {
+                return Err(format!("OpenGL gamma uniform is missing: {name}"));
+            }
+            Ok(location)
+        };
+        let raw_uniform = uniform(device, "rawColor")?;
+        let table_uniform = uniform(device, "gammaTable")?;
+        let mask = 0x4000 | 0x100 | if precision.stencil_bits > 0 { 0x400 } else { 0 };
+        let mut gamma = GlOutputGamma {
+            target: targets[0],
+            depth: depths[0],
+            table: tables[0],
+            colors: HashMap::new(),
+            program,
+            raw_uniform,
+            table_uniform,
+            precision,
+            depth_internal,
+            depth_format_value,
+            depth_type_value,
+            mask,
+            width: 0,
+            height: 0,
+        };
+        gamma.update(device, table);
+        Ok(gamma)
+    }
+
+    fn texture(&self, device: &mut dyn GlDevice, name: u32, action: impl FnOnce(&mut dyn GlDevice)) {
+        let active = device.get_integer(0x84e0, 1)[0] as u32;
+        device.active_texture(0);
+        device.bind_texture(name);
+        device.tex_parameteri(0x2801, 0x2600);
+        device.tex_parameteri(0x2800, 0x2600);
+        device.tex_parameteri(0x2802, 0x812f);
+        device.tex_parameteri(0x2803, 0x812f);
+        action(device);
+        let previous = device.get_integer(0x8069, 1)[0] as u32;
+        device.bind_texture(previous);
+        device.active_texture(active.wrapping_sub(0x84c0));
+    }
+
+    /// `update` in `render/gl/output-gamma.ts` (re-upload the table).
+    pub fn update(&self, device: &mut dyn GlDevice, table: &[u8]) {
+        let _ = table.len();
+        let table_texture = self.table;
+        self.texture(device, table_texture, |device| {
+            device.tex_image2d(table_texture, 0, 0x8040, 256, 1, 0x1909, 0x1401, true);
+        });
+    }
+
+    fn blit(&self, device: &mut dyn GlDevice, width: u32, height: u32, mask: u32) {
+        let scissor = device.is_enabled(0xc11);
+        device.disable(0xc11);
+        device.blit_framebuffer(
+            0,
+            0,
+            width as i32,
+            height as i32,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            mask,
+            0x2600,
+        );
+        if scissor {
+            device.enable(0xc11);
+        }
+    }
+
+    /// `bind` in `render/gl/output-gamma.ts` (allocate the target on
+    /// resize, copy existing content per draw buffer).
+    pub fn bind(&mut self, device: &mut dyn GlDevice, buffer: u32, width: u32, height: u32) -> Result<bool, String> {
+        let mut changed = false;
+        if width != self.width || height != self.height {
+            changed = true;
+            let old: Vec<u32> = self.colors.values().copied().collect();
+            if !old.is_empty() {
+                device.delete_textures(&old);
+            }
+            self.colors.clear();
+            self.width = width;
+            self.height = height;
+            let depth = self.depth;
+            let depth_internal = self.depth_internal;
+            let depth_format = self.depth_format_value;
+            let depth_type = self.depth_type_value;
+            self.texture(device, depth, |device| {
+                device.tex_image2d(depth, 0, depth_internal, width as i32, height as i32, depth_format, depth_type, false);
+            });
+        }
+        let initialize_depth = self.colors.is_empty();
+        let color = match self.colors.get(&buffer) {
+            Some(color) => *color,
+            None => {
+                changed = true;
+                let names = device.gen_textures(1);
+                let color = names[0];
+                if color == 0 {
+                    return Err("OpenGL gamma color allocation failed".to_string());
+                }
+                self.colors.insert(buffer, color);
+                let color_internal = color_internal(self.precision);
+                self.texture(device, color, |device| {
+                    device.tex_image2d(color, 0, color_internal, width as i32, height as i32, 0x1908, 0x1401, false);
+                });
+                device.bind_framebuffer(0x8d40, self.target);
+                device.framebuffer_texture2d(0x8d40, 0x8ce0, 0xde1, color, 0);
+                device.framebuffer_texture2d(
+                    0x8d40,
+                    stencil_attachment(self.precision),
+                    0xde1,
+                    self.depth,
+                    0,
+                );
+                device.draw_buffer(0x8ce0);
+                device.read_buffer(0x8ce0);
+                if device.check_framebuffer_status(0x8d40) != 0x8cd5 {
+                    return Err(format!(
+                        "OpenGL gamma framebuffer incomplete: {:#x}",
+                        device.check_framebuffer_status(0x8d40)
+                    ));
+                }
+                device.bind_framebuffer(0x8ca8, 0);
+                device.read_buffer(buffer);
+                let mask = if initialize_depth { self.mask } else { 0x4000 };
+                self.blit(device, width, height, mask);
+                color
+            }
+        };
+        device.bind_framebuffer(0x8d40, self.target);
+        device.framebuffer_texture2d(0x8d40, 0x8ce0, 0xde1, color, 0);
+        device.draw_buffer(0x8ce0);
+        device.read_buffer(0x8ce0);
+        Ok(changed)
+    }
+
+    /// `selectDefault` in `render/gl/output-gamma.ts`.
+    pub fn select_default(&self, device: &mut dyn GlDevice, buffer: u32) {
+        device.bind_framebuffer(0x8d40, 0);
+        device.draw_buffer(buffer);
+        device.read_buffer(buffer);
+    }
+
+    /// `finish` in `render/gl/output-gamma.ts` (gamma-correct every
+    /// recorded draw buffer to the window).
+    pub fn finish(&mut self, device: &mut dyn GlDevice, buffer: u32) {
+        let old_program = device.get_integer(0x8b8d, 1)[0] as u32;
+        let active = device.get_integer(0x84e0, 1)[0] as u32;
+        let viewport = device.get_integer(0xba2, 4);
+        let color_mask = device.get_integer(0xc23, 4);
+        let depth_mask = device.get_integer(0xb72, 1)[0];
+        let modes = device.get_integer(0xb40, 2);
+        let mut enables: Vec<(u32, bool)> = Vec::new();
+        for name in [0xb71, 0xb44, 0xbc0, 0xb90, 0x3000, 0xc11, 0xbe2, 0xbd0, 0x8037] {
+            enables.push((name, device.is_enabled(name)));
+        }
+        device.active_texture(0);
+        let texture0 = device.get_integer(0x8069, 1)[0] as u32;
+        device.active_texture(1);
+        let texture1 = device.get_integer(0x8069, 1)[0] as u32;
+        device.bind_framebuffer(0x8d40, 0);
+        device.viewport(0, 0, self.width as i32, self.height as i32);
+        device.depth_mask(false);
+        device.color_mask(true, true, true, true);
+        device.polygon_mode(0x408, 0x1b02);
+        for (name, _) in &enables {
+            device.disable(*name);
+        }
+        device.use_program(self.program);
+        device.uniform1i(self.raw_uniform, 0);
+        device.uniform1i(self.table_uniform, 1);
+        device.bind_texture(self.table);
+        device.active_texture(0);
+        let colors: Vec<(u32, u32)> = self.colors.iter().map(|(a, b)| (*a, *b)).collect();
+        for (draw_buffer, color) in colors {
+            device.draw_buffer(draw_buffer);
+            device.bind_texture(color);
+            device.begin(7);
+            device.texcoord2f(0.0, 0.0);
+            device.vertex4f(-1.0, -1.0, 0.0, 1.0);
+            device.texcoord2f(1.0, 0.0);
+            device.vertex4f(1.0, -1.0, 0.0, 1.0);
+            device.texcoord2f(1.0, 1.0);
+            device.vertex4f(1.0, 1.0, 0.0, 1.0);
+            device.texcoord2f(0.0, 1.0);
+            device.vertex4f(-1.0, 1.0, 0.0, 1.0);
+            device.end();
+        }
+        device.bind_texture(texture0);
+        device.active_texture(1);
+        device.bind_texture(texture1);
+        device.active_texture(active.wrapping_sub(0x84c0));
+        device.use_program(old_program);
+        device.depth_mask(depth_mask != 0);
+        device.color_mask(
+            color_mask[0] != 0,
+            color_mask[1] != 0,
+            color_mask[2] != 0,
+            color_mask[3] != 0,
+        );
+        device.polygon_mode(0x404, modes[0] as u32);
+        device.polygon_mode(0x405, modes[1] as u32);
+        device.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        for (name, enabled) in enables {
+            if enabled {
+                device.enable(name);
+            } else {
+                device.disable(name);
+            }
+        }
+        device.draw_buffer(buffer);
+        device.read_buffer(buffer);
+    }
+
+    /// `restore` in `render/gl/output-gamma.ts` (copy linear buffers
+    /// back to the window targets).
+    pub fn restore(&self, device: &mut dyn GlDevice, buffer: u32) {
+        let colors: Vec<(u32, u32)> = self.colors.iter().map(|(a, b)| (*a, *b)).collect();
+        for (draw_buffer, color) in colors {
+            device.bind_framebuffer(0x8ca8, self.target);
+            device.framebuffer_texture2d(0x8ca8, 0x8ce0, 0xde1, color, 0);
+            device.read_buffer(0x8ce0);
+            device.bind_framebuffer(0x8ca9, 0);
+            device.draw_buffer(draw_buffer);
+            self.blit(device, self.width, self.height, self.mask);
+        }
+        device.bind_framebuffer(0x8d40, 0);
+        device.draw_buffer(buffer);
+        device.read_buffer(buffer);
+    }
+
+    /// `close` in `render/gl/output-gamma.ts`.
+    pub fn close(&mut self, device: &mut dyn GlDevice) {
+        device.bind_framebuffer(0x8d40, 0);
+        let colors: Vec<u32> = self.colors.values().copied().collect();
+        if !colors.is_empty() {
+            device.delete_textures(&colors);
+        }
+        self.colors.clear();
+        device.delete_textures(&[self.depth]);
+        device.delete_textures(&[self.table]);
+        device.delete_framebuffers(&[self.target]);
+        device.delete_program(self.program);
+    }
 }
 
 #[cfg(test)]

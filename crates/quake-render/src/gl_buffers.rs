@@ -187,5 +187,76 @@ pub fn pack_geometry(batch: &DrawBatch) -> Result<GeometryArrays, String> {
     Ok(arrays)
 }
 
+/// Layout identity retained by `GeometryBuffer` (`render/gl/buffers.ts`:
+/// the pooled layouts are `vertices*4` positions/colors, `world` floats
+/// for world positions, `normals` floats for normals, and the index
+/// count).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometryLayout {
+    pub positions: usize,
+    pub world: usize,
+    pub normals: usize,
+    pub indices: usize,
+}
+
+fn layout_of(arrays: &GeometryArrays) -> GeometryLayout {
+    GeometryLayout {
+        positions: arrays.positions.len(),
+        world: arrays.world_positions.len(),
+        normals: arrays.normals.len(),
+        indices: arrays.indices.len(),
+    }
+}
+
+/// `GeometryBuffer` in `render/gl/buffers.ts`: pooled array layouts
+/// reused across prepared draws. The TS scratch `ArrayBuffer` is
+/// replaced by retained layouts (a shape ring of eight, like the host
+/// allocator); packed contents are identical either way since
+/// `pack_geometry` validates and fills before any draw reads them.
+/// The WeakMap promotion cache for repeated static batches is an
+/// optimization with identical contents and is not retained (see
+/// `GlRenderer`).
+pub struct GeometryBuffer {
+    layouts: Vec<GeometryLayout>,
+    next_layout: usize,
+}
+
+impl GeometryBuffer {
+    pub fn new() -> Self {
+        Self {
+            layouts: Vec::new(),
+            next_layout: 0,
+        }
+    }
+
+    /// Retained layouts, oldest first.
+    pub fn layouts(&self) -> &[GeometryLayout] {
+        &self.layouts
+    }
+
+    /// `GeometryBuffer.pack` in `render/gl/buffers.ts` (layout reuse +
+    /// [`pack_geometry`]; arrays are filled fresh each call).
+    pub fn pack(&mut self, batch: &DrawBatch) -> Result<GeometryArrays, String> {
+        let arrays = pack_geometry(batch)?;
+        let layout = layout_of(&arrays);
+        if self.layouts.contains(&layout) {
+            return Ok(arrays);
+        }
+        if self.layouts.len() < 8 {
+            self.layouts.push(layout);
+        } else {
+            self.layouts[self.next_layout] = layout;
+            self.next_layout = (self.next_layout + 1) % 8;
+        }
+        Ok(arrays)
+    }
+}
+
+impl Default for GeometryBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests;

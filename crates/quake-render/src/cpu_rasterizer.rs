@@ -2,11 +2,15 @@
 //! Software rasterizer slice A: construction, views, clear, opacity
 //! compositing, output gamma, retained state. Slice B: batch snapshot,
 //! indexed vertices, per-batch setup constants and prepare validation.
+//! Slice C: clipping/projection/triangle assembly (`drawTriangle`/
+//! `triangle`, `drawBatch`, polygon outline, line rasterization).
 //! Port of `src/render/cpu/rasterizer.ts` (SoftwareRenderer core).
 //!
-//! Staged out: row-parallel worker pool (SharedArrayBuffer workers —
-//! serial only here), depth-atlas pass target, and the clipping/
-//! projection/triangle assembly (`drawTriangle`/`triangle`, slice C).
+//! Row-parallel worker dispatches (`render/cpu/row-worker.ts` band
+//! loop) run as a serial band loop over the same triangle setups:
+//! disjoint bands cover the same pixels with the same per-pixel order,
+//! so banded and serial output are identical. The `SharedArrayBuffer`
+//! worker pool itself has no in-crate host and stays staged.
 //! `Rgb` bytes are kept in sync with the aliased i32 words (TS shares
 //! one buffer).
 
@@ -2234,6 +2238,43 @@ impl SoftwareRenderer {
                 secondary,
             )?;
             edge_start = edge_end;
+        }
+        Ok(())
+    }
+
+    /// `bandCount` in `render/cpu/row-worker.ts` (`Math.ceil(height /
+    /// bandRows)` with `bandRows` floored at one).
+    pub fn row_band_count(height: usize, band_rows: usize) -> usize {
+        let band_rows = band_rows.max(1);
+        (height + band_rows - 1) / band_rows
+    }
+
+    /// Row-parallel job dispatch in `render/cpu/row-worker.ts` (serial
+    /// band loop): each setup is rasterized once per disjoint row band.
+    /// `run_triangle_rows` with `Some` bounds is the kernel's
+    /// `runWorkerTriangleRows`; the union of bands equals the serial
+    /// call, so output matches the serial path pixel for pixel.
+    pub fn run_row_bands(
+        setups: &mut [TriangleSetup],
+        framebuffer: &mut Framebuffer,
+        sampled: &mut Sample,
+        height: usize,
+        band_rows: usize,
+    ) -> Result<(), String> {
+        let band_rows = band_rows.max(1);
+        let band_count = Self::row_band_count(height, band_rows);
+        for band in 0..band_count {
+            let first_y = (band * band_rows) as i64;
+            let last_y = ((band * band_rows + band_rows - 1).min(height.saturating_sub(1))) as i64;
+            for setup in setups.iter_mut() {
+                run_triangle_rows(
+                    setup,
+                    framebuffer,
+                    sampled,
+                    Some(first_y),
+                    Some(last_y),
+                )?;
+            }
         }
         Ok(())
     }

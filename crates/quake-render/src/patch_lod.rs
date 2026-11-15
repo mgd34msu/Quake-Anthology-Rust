@@ -5,9 +5,14 @@
 //! `createMesh` from `src/render/scene/patch.ts`.
 //!
 //! `PatchMesh` is staged on the vertex/row layout the LOD core touches;
-//! the BSP record allocation (`TemporaryPatchMesh`, `AllocatedPatchMesh`,
-//! tessellation) lands with the patch phase. `is_temporary` carries the
-//! `instanceof TemporaryPatchMesh` distinctions the LOD rules make.
+//! the BSP record allocation (`TemporaryPatchMesh`, `AllocatedPatchMesh`)
+//! is carried as `is_temporary` plus the `PatchGrid` LOD volume it
+//! resets (`patch_grid_from_mesh`). The binary `srfGridMesh_t` block
+//! layout itself has no in-crate host and is not reproduced; the
+//! observable `TemporaryPatchMesh` behaviors — bounds/origin/radius
+//! computation, `replace` preserving the LOD volume, and the pinned
+//! `moveToHunk` height-array self-copy — are ported as value
+//! operations below.
 
 use quake_contracts::math::{Vec2, Vec3, Vec4};
 use quake_core::math::{
@@ -752,6 +757,108 @@ pub fn select_patch_lod(
             .collect(),
         is_temporary: mesh.is_temporary,
     }
+}
+
+/// `TemporaryPatchMesh.create` bounds sweep in `render/scene/patch.ts`:
+/// the `99999`/`-99999` sentinel min/max over every vertex position.
+pub fn patch_mesh_min_max(vertices: &[BspVertex]) -> (Vec3, Vec3) {
+    let mut minimum = vec3(99999.0, 99999.0, 99999.0);
+    let mut maximum = vec3(-99999.0, -99999.0, -99999.0);
+    for vertex in vertices {
+        let point = vertex.position;
+        if point.x < minimum.x {
+            minimum.x = point.x;
+        }
+        if point.y < minimum.y {
+            minimum.y = point.y;
+        }
+        if point.z < minimum.z {
+            minimum.z = point.z;
+        }
+        if point.x > maximum.x {
+            maximum.x = point.x;
+        }
+        if point.y > maximum.y {
+            maximum.y = point.y;
+        }
+        if point.z > maximum.z {
+            maximum.z = point.z;
+        }
+    }
+    (minimum, maximum)
+}
+
+/// `TemporaryPatchMesh.create` LOD volume: `origin = (min + max) * 0.5`,
+/// `radius = length(min - origin)`, then `setLodVolume(origin, radius)`.
+pub fn patch_mesh_lod_volume(vertices: &[BspVertex]) -> (Vec3, f64) {
+    let (minimum, maximum) = patch_mesh_min_max(vertices);
+    let origin = scale3(add3(minimum, maximum), 0.5);
+    let radius = f64::from(length3(sub3(minimum, origin)));
+    (origin, radius)
+}
+
+/// `TemporaryPatchMesh.create` + `createPatchGrid` in value form: a
+/// `PatchGrid` whose LOD volume is recomputed from the mesh bounds
+/// (`setLodVolume` in the TS `TemporaryPatchMesh` constructor path).
+pub fn patch_grid_from_mesh(mesh: PatchMesh) -> PatchGrid {
+    let (minimum, maximum) = patch_mesh_min_max(&mesh.vertices);
+    create_patch_grid(mesh, minimum, maximum)
+}
+
+/// `TemporaryPatchMesh.replace` in `render/scene/patch.ts`: the
+/// replacement keeps the old LOD volume, not the new mesh's bounds
+/// volume.
+pub fn replace_patch_grid_volume(old: &PatchGrid, new_mesh: PatchMesh) -> PatchGrid {
+    PatchGrid {
+        mesh: new_mesh,
+        lod_origin: old.lod_origin,
+        lod_radius: old.lod_radius,
+    }
+}
+
+/// `TemporaryPatchMesh.moveToHunk` in `render/scene/patch.ts`, pinned
+/// source behavior: pinned `tr_bsp.c` self-copies the old height error
+/// array, so the hunk height array stays zeroed while vertices and the
+/// width error array are copied. Returns the moved mesh as a
+/// non-temporary `PatchMesh`.
+pub fn move_patch_mesh_to_hunk(mesh: &PatchMesh) -> PatchMesh {
+    PatchMesh {
+        width: mesh.width,
+        height: mesh.height,
+        vertices: mesh.vertices.clone(),
+        indices: mesh.indices.clone(),
+        width_lod_error: mesh.width_lod_error.clone(),
+        height_lod_error: vec![0.0; mesh.height as usize],
+        is_temporary: false,
+    }
+}
+
+/// `PatchMemoryProfile` in `render/scene/patch.ts` (allocator seam).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatchMemoryProfile {
+    Diagnostic,
+    SourceZone,
+}
+
+/// `PatchAllocator`/`PatchAllocation` in `render/scene/patch.ts`.
+pub trait PatchAllocator {
+    fn allocate_patch(&mut self, bytes: usize) -> Vec<u8>;
+}
+
+/// Diagnostic profile allocator: adapts the TS diagnostic path (fresh
+/// `Uint8Array` per block). Byte contents are the caller's to fill.
+pub struct DiagnosticPatchAllocator;
+
+impl PatchAllocator for DiagnosticPatchAllocator {
+    fn allocate_patch(&mut self, bytes: usize) -> Vec<u8> {
+        vec![0u8; bytes]
+    }
+}
+
+/// `temporaryBlock` grid size in `render/scene/patch.ts`:
+/// `92 + width * height * 44` bytes for the `srfGridMesh_t` block.
+pub fn patch_grid_block_bytes(width: i64, height: i64) -> usize {
+    92 + (width * height * 44) as usize
 }
 
 #[cfg(test)]

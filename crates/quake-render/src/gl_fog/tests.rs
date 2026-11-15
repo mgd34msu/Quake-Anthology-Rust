@@ -146,3 +146,60 @@ fn validation_errors_verbatim() {
     assert_eq!(passes.len(), 2);
     assert_eq!(passes[1].kind, FogPassKind::Sky);
 }
+
+use crate::gl::{GlCommand, GlDevice, RecordingGlDevice};
+use crate::gl_fog::Q2FogPass;
+
+#[test]
+fn fog_draw_snapshots_depth_and_blends_three_passes() {
+    let mut device = RecordingGlDevice::new();
+    let mut pass = Q2FogPass::new(&mut device).expect("texture");
+    pass.draw(&mut device, &camera(), &fog(), 1.0, true, (640, 480))
+        .expect("draw");
+    let commands = device.commands();
+    let copy = commands
+        .iter()
+        .position(|command| matches!(
+            command,
+            GlCommand::CopyTexImage2d { internal_format: 0x81a6, .. }
+        ))
+        .expect("depth copy");
+    let first_quad = commands
+        .iter()
+        .position(|command| matches!(command, GlCommand::Begin(7)))
+        .expect("first fog quad");
+    assert!(copy < first_quad);
+    // Global + height + sky fullscreen passes.
+    assert_eq!(
+        commands.iter().filter(|command| matches!(command, GlCommand::Begin(7))).count(),
+        3
+    );
+    // Depth snapshot viewport follows the blend setup.
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        GlCommand::Viewport { x: 0, y: 0, width: 640, height: 480 }
+    )));
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        GlCommand::BlendFunc { source: 0x302, destination: 0x303 }
+    )));
+    pass.close(&mut device);
+    assert!(device.commands().iter().any(|command| matches!(
+        command,
+        GlCommand::DeleteTextures(_)
+    )));
+}
+
+#[test]
+fn fog_skip_gate_emits_nothing() {
+    let mut device = RecordingGlDevice::new();
+    let mut pass = Q2FogPass::new(&mut device).expect("texture");
+    device.clear();
+    let mut flat = fog();
+    flat.density = 0.0;
+    flat.height_density = 0.0;
+    flat.sky_factor = 0.0;
+    pass.draw(&mut device, &camera(), &flat, 1.0, false, (640, 480))
+        .expect("skip");
+    assert!(device.commands().is_empty());
+}

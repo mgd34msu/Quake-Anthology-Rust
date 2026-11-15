@@ -854,3 +854,192 @@ mod slice_d {
         assert!(!r.stencil_enabled_for_test());
     }
 }
+
+mod slice_c_row_bands {
+    use crate::cpu_rasterizer::SoftwareRenderer;
+    use crate::triangle_kernel::{Framebuffer, Sample, TriangleSetup};
+
+    fn row_setup() -> TriangleSetup {
+        TriangleSetup {
+            fog_depth_scale: 1.0,
+            fog: None,
+            luminance_alpha: false,
+            lighting: crate::cpu_lighting::CpuTriangleLighting {
+                parameters: crate::submissions::BatchLighting::Vertex,
+                depth: None,
+                positions: [quake_contracts::math::Vec3::default(); 3],
+                normals: [quake_contracts::math::Vec3::default(); 3],
+            },
+            min_x: 0,
+            max_x: 2,
+            min_y: 0,
+            max_y: 2,
+            inverse_area: 1.0,
+            depth_near: 0.0,
+            depth_far: 1.0,
+            edge_ax: -0.5,
+            edge_ay: -0.5,
+            edge_ac: 1.0,
+            edge_bx: 0.5,
+            edge_by: 0.0,
+            edge_bc: 0.0,
+            edge_cx: 0.0,
+            edge_cy: 0.5,
+            edge_cc: 0.0,
+            attribute_ax: -0.5,
+            attribute_ay: -0.5,
+            attribute_ac: 1.0,
+            attribute_bx: 0.5,
+            attribute_by: 0.0,
+            attribute_bc: 0.0,
+            attribute_cx: 0.0,
+            attribute_cy: 0.5,
+            attribute_cc: 0.0,
+            az: 0.0,
+            bz: 0.0,
+            cz: 0.0,
+            polygon_depth_offset: 0.0,
+            plane_depth: 0.75,
+            aiw: 1.0,
+            biw: 1.0,
+            ciw: 1.0,
+            au: 1.0,
+            bu: 0.0,
+            cu: 0.0,
+            av: 0.0,
+            bv: 0.0,
+            cv: 0.0,
+            au2: 0.0,
+            bu2: 0.0,
+            cu2: 0.0,
+            av2: 0.0,
+            bv2: 0.0,
+            cv2: 0.0,
+            ar: 1.0,
+            br: 1.0,
+            cr: 1.0,
+            ag: 1.0,
+            bg: 1.0,
+            cg: 1.0,
+            ab: 1.0,
+            bb: 1.0,
+            cb: 1.0,
+            aa: 1.0,
+            ba: 1.0,
+            ca: 1.0,
+            edge_a_inclusive: true,
+            edge_b_inclusive: true,
+            edge_c_inclusive: true,
+            white: false,
+            depth_write: true,
+            stencil_enabled: false,
+            color_write: true,
+            texture_consumed: true,
+            primary_alpha: true,
+            secondary_alpha: false,
+            constant_depth: true,
+            width: 3,
+            height: 3,
+            blend_source: crate::submissions::BlendFactor::SrcAlpha,
+            blend_destination: crate::submissions::BlendFactor::OneMinusSrcAlpha,
+            alpha_bits: 8,
+            blending: crate::triangle_kernel::Blending::Opaque,
+            depth_test: crate::submissions::DepthTest::LessEqual,
+            alpha_test: crate::submissions::AlphaTest::None,
+            secondary_environment: None,
+            texture: crate::triangle_kernel::BoundTexture::Constant(
+                crate::triangle_kernel::ConstantTexture {
+                    internal_format: crate::triangle_kernel::ImageInternalFormat::Rgba8,
+                    sample: Sample {
+                        r: 0.5,
+                        g: 0.25,
+                        b: 0.125,
+                        a: 1.0,
+                    },
+                },
+            ),
+            secondary_texture: crate::triangle_kernel::BoundTexture::Incomplete,
+            derivative: crate::triangle_kernel::TexturePlaneDerivative {
+                u_anchor: 0.0,
+                v_anchor: 0.0,
+                u_dx: 0.0,
+                v_dx: 0.0,
+                q_dx: 0.0,
+                u_dy: 0.0,
+                v_dy: 0.0,
+                q_dy: 0.0,
+            },
+            secondary_derivative: crate::triangle_kernel::TexturePlaneDerivative {
+                u_anchor: 0.0,
+                v_anchor: 0.0,
+                u_dx: 0.0,
+                v_dx: 0.0,
+                q_dx: 0.0,
+                u_dy: 0.0,
+                v_dy: 0.0,
+                q_dy: 0.0,
+            },
+            stencil_function: crate::triangle_kernel::StencilFunction::Always,
+            stencil_compare_mask: 0,
+            stencil_write_mask: 0,
+            stencil_maximum: 0,
+            stencil_depth_fail: crate::triangle_kernel::StencilOperation::Keep,
+            stencil_depth_pass: crate::triangle_kernel::StencilOperation::Keep,
+        }
+    }
+
+    // Oracle: row-worker.ts (`Math.ceil(height / bandRows)` with
+    // `bandRows = Math.max(1, ...)`).
+    #[test]
+    fn band_count_matches_ts() {
+        assert_eq!(SoftwareRenderer::row_band_count(5, 2), 3);
+        assert_eq!(SoftwareRenderer::row_band_count(4, 2), 2);
+        assert_eq!(SoftwareRenderer::row_band_count(3, 10), 1);
+        assert_eq!(SoftwareRenderer::row_band_count(1, 0), 1);
+    }
+
+    // Oracle: triangle-kernel.ts `opaque_rows_match_oracle` full-range
+    // run vs row-worker.ts banded dispatch (bands 0..1, 2..2 over a
+    // 3-row frame); disjoint bands must reproduce serial pixels/depth.
+    #[test]
+    fn banded_rows_match_serial() {
+        let mut serial_setup = row_setup();
+        let mut serial_frame = Framebuffer::new(3, 3, 1.0);
+        let mut serial_sampled = Sample {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        crate::triangle_kernel::run_triangle_rows(
+            &mut serial_setup,
+            &mut serial_frame,
+            &mut serial_sampled,
+            None,
+            None,
+        )
+        .expect("serial");
+        let mut banded_setups = vec![row_setup()];
+        let mut banded_frame = Framebuffer::new(3, 3, 1.0);
+        let mut banded_sampled = Sample {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        SoftwareRenderer::run_row_bands(
+            &mut banded_setups,
+            &mut banded_frame,
+            &mut banded_sampled,
+            3,
+            2,
+        )
+        .expect("banded");
+        assert_eq!(banded_frame.color_words, serial_frame.color_words);
+        assert_eq!(banded_frame.depth, serial_frame.depth);
+        assert_eq!(
+            banded_frame.color_words,
+            vec![-14663552, -14663552, 0, -14663552, 0, 0, 0, 0, 0]
+        );
+    }
+}
