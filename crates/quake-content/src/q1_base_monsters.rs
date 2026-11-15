@@ -6,8 +6,8 @@
 //! The provider has no independent frame loop; it owns lightning, finale,
 //! kill-count rules and spawn/callback registration state.
 
+use crate::q1_monsters::{monster_callback_full, HellKnightMelee, MonsterDriver};
 use crate::q1_species::BASE_SPECIES;
-use crate::q1_monsters::{monster_callback_full, HellKnightMelee};
 
 /// Classic frame shift: knight_atk2-10 / old_thrash13-20 -> +1.
 pub fn classic_frame_shift(name: &str) -> i32 {
@@ -120,6 +120,20 @@ pub struct FinaleOutcome {
     pub next_timer: Option<String>,
     pub gib_count: usize,
     pub victory_frame: Option<i32>,
+    pub teleport_origin: Option<[f64; 3]>,
+    pub sound: Option<String>,
+    pub lightstyle: Option<String>,
+    pub next_frame: Option<String>,
+}
+
+/// Boss awake outcome (`monsters.ts` `awake`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BossAwakeOutcome {
+    pub health: i32,
+    pub model: String,
+    pub solid: String,
+    pub frame: String,
+    pub damageable: bool,
 }
 
 impl BaseProviderState {
@@ -249,11 +263,29 @@ impl BaseProviderState {
     /// `Q1Base::finale` (Shub death): stage 1 then timer.
     pub fn finale(&mut self) -> Result<FinaleOutcome, String> {
         if self.finale_started {
-            return Ok(FinaleOutcome { stage: 0, next_timer: None, gib_count: 0, victory_frame: None });
+            return Ok(FinaleOutcome {
+                stage: 0,
+                next_timer: None,
+                gib_count: 0,
+                victory_frame: None,
+                teleport_origin: None,
+                sound: None,
+                lightstyle: None,
+                next_frame: None,
+            });
         }
         self.finale_started = true;
         self.finale_dismissed = false;
-        Ok(FinaleOutcome { stage: 1, next_timer: Some("base:finale_2".to_string()), gib_count: 0, victory_frame: None })
+        Ok(FinaleOutcome {
+            stage: 1,
+            next_timer: Some("base:finale_2".to_string()),
+            gib_count: 0,
+            victory_frame: None,
+            teleport_origin: None,
+            sound: None,
+            lightstyle: None,
+            next_frame: None,
+        })
     }
 
     /// `Q1Base::finishFinale`: gib field + victory entity frame.
@@ -261,7 +293,116 @@ impl BaseProviderState {
         // 3 layers * 5 x-positions * 5 y-positions = 75 gib spawns.
         let gib_count = 3 * 5 * 5;
         let victory = if edition_classic { None } else { Some(VICTORY_FRAME) };
-        FinaleOutcome { stage: 4, next_timer: if edition_classic { None } else { Some("base:finale_wait".to_string()) }, gib_count, victory_frame: victory }
+        FinaleOutcome {
+            stage: 4,
+            next_timer: if edition_classic { None } else { Some("base:finale_wait".to_string()) },
+            gib_count,
+            victory_frame: victory,
+            teleport_origin: None,
+            sound: None,
+            lightstyle: None,
+            next_frame: None,
+        }
+    }
+
+    /// Finale stage 2 (`base:finale_2`): teleport Shub, stage 2, timer.
+    pub fn finale_step_2(&self, origin: [f64; 3]) -> FinaleOutcome {
+        FinaleOutcome {
+            stage: 2,
+            next_timer: Some("base:finale_3".to_string()),
+            gib_count: 0,
+            victory_frame: None,
+            teleport_origin: Some([origin[0], f(origin[1] - 100.0), origin[2]]),
+            sound: Some("misc/r_tele1.wav".to_string()),
+            lightstyle: None,
+            next_frame: None,
+        }
+    }
+
+    /// Finale stage 3 (`base:finale_3`): death sound, lightstyle, thrash.
+    pub fn finale_step_3(&self) -> FinaleOutcome {
+        FinaleOutcome {
+            stage: 3,
+            next_timer: None,
+            gib_count: 0,
+            victory_frame: None,
+            teleport_origin: None,
+            sound: Some("boss2/death.wav".to_string()),
+            lightstyle: Some("abcdefghijklmlkjihgfedcb".to_string()),
+            next_frame: Some("old_thrash1".to_string()),
+        }
+    }
+
+    /// Finale wait (`base:finale_wait`): re-arm until finished, then stage 5.
+    pub fn finale_wait(&self, has_finished: bool) -> FinaleOutcome {
+        if !has_finished {
+            return FinaleOutcome {
+                stage: 0,
+                next_timer: Some("base:finale_wait".to_string()),
+                gib_count: 0,
+                victory_frame: None,
+                teleport_origin: None,
+                sound: None,
+                lightstyle: None,
+                next_frame: None,
+            };
+        }
+        FinaleOutcome {
+            stage: 5,
+            next_timer: Some("base:finale_6".to_string()),
+            gib_count: 0,
+            victory_frame: None,
+            teleport_origin: None,
+            sound: None,
+            lightstyle: None,
+            next_frame: None,
+        }
+    }
+
+    /// Finale stage 6 (`base:finale_6`): stage 6; coop travel is host-side.
+    pub fn finale_step_6(&self, coop: bool) -> FinaleOutcome {
+        FinaleOutcome {
+            stage: 6,
+            next_timer: None,
+            gib_count: 0,
+            victory_frame: None,
+            teleport_origin: None,
+            sound: None,
+            lightstyle: None,
+            next_frame: if coop { Some("start".to_string()) } else { None },
+        }
+    }
+
+    /// `BaseMonster::awake` (boss): model/solid/health + rise frame.
+    pub fn boss_awake(&self, skill: i32, _origin: [f64; 3]) -> BossAwakeOutcome {
+        BossAwakeOutcome {
+            health: if skill == 0 { 1 } else { 3 },
+            model: "progs/boss.mdl".to_string(),
+            solid: "slidebox".to_string(),
+            frame: "boss_rise1".to_string(),
+            damageable: false,
+        }
+    }
+
+    pub fn mark_finale_finished(&mut self) {
+        self.finale_finished_flag = true;
+    }
+
+    /// Wire `MonsterDriver` finale pendings into this provider.
+    /// `oldone` death starts stage 1; `old_thrash20` finishes the finale.
+    pub fn consume_finale_pending(&mut self, driver: &mut MonsterDriver, edition_classic: bool) -> Option<FinaleOutcome> {
+        if driver.finale_pending {
+            driver.finale_pending = false;
+            if driver.species == "oldone" {
+                return self.finale().ok();
+            }
+        }
+        if driver.finish_finale_pending {
+            driver.finish_finale_pending = false;
+            self.mark_finale_finished();
+            return Some(self.finish_finale(edition_classic));
+        }
+        None
     }
 
     pub fn dismiss_finale(&mut self) {
@@ -384,5 +525,46 @@ mod q1_base_monsters_tests {
         assert_eq!(restored.campaign.flags, 7);
         assert_eq!(restored.campaign.skill, 2);
         assert!(restored.finale_started);
+    }
+
+    #[test]
+    fn finale_timers_and_boss_awake() {
+        let mut state = BaseProviderState::new(1);
+        let s2 = state.finale_step_2([0.0, 100.0, 0.0]);
+        assert_eq!(s2.stage, 2);
+        assert_eq!(s2.teleport_origin, Some([0.0, 0.0, 0.0]));
+        assert_eq!(s2.sound.as_deref(), Some("misc/r_tele1.wav"));
+        let s3 = state.finale_step_3();
+        assert_eq!(s3.stage, 3);
+        assert_eq!(s3.lightstyle.as_deref(), Some("abcdefghijklmlkjihgfedcb"));
+        assert_eq!(s3.next_frame.as_deref(), Some("old_thrash1"));
+        let wait = state.finale_wait(false);
+        assert_eq!(wait.next_timer.as_deref(), Some("base:finale_wait"));
+        let wait_done = state.finale_wait(true);
+        assert_eq!(wait_done.stage, 5);
+        assert_eq!(wait_done.next_timer.as_deref(), Some("base:finale_6"));
+        let s6 = state.finale_step_6(true);
+        assert_eq!(s6.stage, 6);
+        assert_eq!(s6.next_frame.as_deref(), Some("start"));
+        assert_eq!(state.boss_awake(0, [0.0, 0.0, 0.0]).health, 1);
+        assert_eq!(state.boss_awake(1, [0.0, 0.0, 0.0]).health, 3);
+        assert_eq!(state.boss_awake(1, [0.0, 0.0, 0.0]).frame, "boss_rise1");
+    }
+
+    #[test]
+    fn oldone_death_wires_into_finale() {
+        let mut provider = BaseProviderState::new(1);
+        // Oldone classname resolves via the species table.
+        let mut driver = MonsterDriver::new(50, "monster_oldone", [0.0, 0.0, 0.0], "base").unwrap();
+        driver.finale_pending = true;
+        let outcome = provider.consume_finale_pending(&mut driver, true).unwrap();
+        assert_eq!(outcome.stage, 1);
+        assert!(!driver.finale_pending);
+        assert!(provider.finale_started);
+        let mut driver = MonsterDriver::new(51, "monster_oldone", [0.0, 0.0, 0.0], "base").unwrap();
+        driver.finish_finale_pending = true;
+        let outcome = provider.consume_finale_pending(&mut driver, true).unwrap();
+        assert_eq!(outcome.stage, 4);
+        assert!(provider.has_finished_finale());
     }
 }

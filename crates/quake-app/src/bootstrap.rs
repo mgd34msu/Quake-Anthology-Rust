@@ -8,13 +8,20 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use quake_contracts::content::GameFamily;
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::Vec3;
 use quake_contracts::mods::{mod_selection_key, ModSelection};
+use quake_contracts::session::{
+    Q1Fog, Q1FogEvent, Q1FogTransition, SimulationPresentation, SimulationPresentationEvent,
+};
+use quake_content::mount_gate::MountedContent;
 use quake_foundation::BoundedQueue;
 use quake_network::q1_discovery::Q1Protocol;
 
 use crate::app_options::{
-    parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides, MatchRules,
-    NetworkConfig, NetworkTransport, Q2Protocol,
+    parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides, ExplicitRules,
+    MatchRules, NetworkConfig, NetworkTransport, Q2Protocol, RendererSelection, WeaponBehavior,
 };
 use crate::simulation_runtime::{
     create_simulation, SimulationOptions, SourceRuntime, SourceRuntimeKind, SharedSimulation,
@@ -392,6 +399,7 @@ pub struct Application {
     server_profile_text: Option<String>,
     dedicated_faults: [u64; DEDICATED_FAULT_LIMIT],
     dedicated_fault_count: usize,
+    component_receiver: ComponentReceiver,
 }
 
 impl Application {
@@ -411,11 +419,130 @@ impl Application {
             server_profile_text,
             dedicated_faults: [0; DEDICATED_FAULT_LIMIT],
             dedicated_fault_count: 0,
+            component_receiver: ComponentReceiver::register_default(),
         })
     }
 
     pub fn options(&self) -> &ApplicationOptions {
         &self.options
+    }
+
+    /// Registered default unified-component receiver (`UnifiedComponentConsumers`
+    /// minimal echo/ack consumer; QVM scene execution stays host-bound).
+    pub fn component_receiver(&self) -> &ComponentReceiver {
+        &self.component_receiver
+    }
+
+    /// Mutable access for pushing a `UnifiedComponentUpdate` through the
+    /// registered default receiver.
+    pub fn component_receiver_mut(&mut self) -> &mut ComponentReceiver {
+        &mut self.component_receiver
+    }
+
+    /// Map content product (`--map-game` falls back to `--game`).
+    pub fn effective_map_product(&self) -> &str {
+        self.options.map_product.as_deref().unwrap_or(&self.options.product)
+    }
+
+    /// Q3 bot difficulty (`--bot-skill`; applied as `g_spSkill` on the host).
+    pub fn bot_skill(&self) -> Option<u8> {
+        self.options.bot_skill
+    }
+
+    /// User content root (`--user-content-root`).
+    pub fn user_content_root(&self) -> Option<&str> {
+        self.options.user_content_root.as_deref()
+    }
+
+    /// Native save/config root (`--content-root` game folder).
+    pub fn native_config_root(&self) -> Option<&str> {
+        self.options.native_config_root.as_deref()
+    }
+
+    /// Allow saves from outside the save directory (`--allow-load-paths`).
+    pub fn allow_load_paths(&self) -> bool {
+        self.options.allow_load_paths
+    }
+
+    /// Hidden native window (`--hidden`).
+    pub fn is_hidden(&self) -> bool {
+        self.options.hidden
+    }
+
+    /// Console debug log (`-condebug`).
+    pub fn console_debug(&self) -> bool {
+        self.options.console_debug
+    }
+
+    /// Render worker selection (`--render-worker`).
+    pub fn render_worker(&self) -> Option<bool> {
+        self.options.render_worker
+    }
+
+    /// Authored campaign start (`legacy content` flag in `application.ts`).
+    pub fn authored_campaign_start(&self) -> bool {
+        self.options.authored_campaign_start
+    }
+
+    /// Explicit rule provenance (`--seats`/`--skill`/`--mode` last-wins).
+    pub fn explicit_rules(&self) -> ExplicitRules {
+        self.options.explicit_rules.clone()
+    }
+
+    /// Q3 map launch (`--vm-game`/`--q2-game` companions; recorded, not run).
+    pub fn q3_map_launch(&self) -> Option<&str> {
+        self.options.q3_map_launch.as_deref()
+    }
+
+    /// Remote content selection (`options.remoteContent`).
+    pub fn remote_content(&self) -> Option<&str> {
+        self.options.remote_content.as_deref()
+    }
+
+    /// Team-arena skirmish selection (`options.teamArenaSkirmish`).
+    pub fn team_arena_skirmish(&self) -> Option<&str> {
+        self.options.team_arena_skirmish.as_deref()
+    }
+
+    /// Declared weapon-behavior overlay (`--weapon-behavior`).
+    pub fn weapon_behavior(&self) -> Option<&WeaponBehavior> {
+        self.options.weapon_behavior.as_ref()
+    }
+
+    /// Authenticated QuakeC `.dat` artifact (`--progs`).
+    pub fn quake_c_program(&self) -> Option<&str> {
+        self.options.quake_c_program.as_deref()
+    }
+
+    /// Explicit Q2 game library (`--q2-game`).
+    pub fn q2_game_library(&self) -> Option<&str> {
+        self.options.q2_game_library.as_deref()
+    }
+
+    /// Q3 VM mode (`--vm-game` 0/1/2).
+    pub fn vm_game(&self) -> Option<u8> {
+        self.options.vm_game
+    }
+
+    /// Movement family or product (`--movement`).
+    pub fn movement(&self) -> GameFamily {
+        self.options.movement
+    }
+
+    /// Character provider + model (`--character`/`--model`).
+    pub fn character(&self) -> (GameFamily, &str) {
+        (self.options.character, self.options.character_model.as_str())
+    }
+
+    /// Simulation authority for bot-asset selection from the product family.
+    pub fn bot_authority(&self) -> crate::monster_sources_app::SimulationAuthority {
+        use crate::monster_sources_app::SimulationAuthority;
+        let (kind, _) = runtime_for_product(&self.options.product);
+        match kind {
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => SimulationAuthority::Q1,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => SimulationAuthority::Q3,
+            _ => SimulationAuthority::Q2,
+        }
     }
 
     pub fn frames(&self) -> u64 {
@@ -617,6 +744,36 @@ pub struct StartupPlan {
     pub server_profile_path: Option<String>,
     pub display_overrides: DisplayOverrides,
     pub startup_commands: Vec<String>,
+    // Wave-7 CLI-consumed fields (verified against `ApplicationOptions`):
+    // recorded here so the simulation/network layers can consume them
+    // instead of discarding them at the bootstrap boundary.
+    pub q3_map_launch: Option<String>,
+    pub q3_product: Option<String>,
+    pub authored_campaign_start: bool,
+    pub explicit_rules: ExplicitRules,
+    pub team_arena_skirmish: Option<String>,
+    pub remote_content: Option<String>,
+    pub user_content_root: Option<String>,
+    pub native_config_root: Option<String>,
+    pub addon_content_roots: Vec<String>,
+    pub map_product: Option<String>,
+    pub quake_c_program: Option<String>,
+    pub q2_game_library: Option<String>,
+    pub vm_game: Option<u8>,
+    pub weapon_behavior: Option<WeaponBehavior>,
+    pub movement: GameFamily,
+    pub movement_product: Option<String>,
+    pub character: GameFamily,
+    pub character_model: String,
+    pub character_skin: Option<String>,
+    pub character_top_color: Option<i64>,
+    pub character_bottom_color: Option<i64>,
+    pub render_worker: Option<bool>,
+    pub renderer_selection: RendererSelection,
+    pub console_debug: bool,
+    pub bot_skill: Option<u8>,
+    pub hidden: bool,
+    pub allow_load_paths: bool,
     pub options: ApplicationOptions,
 }
 
@@ -637,6 +794,33 @@ impl StartupPlan {
         let server_profile_path = options.server_profile_path.clone();
         let display_overrides = options.display_overrides.clone();
         let startup_commands = options.startup_commands.clone();
+        let q3_map_launch = options.q3_map_launch.clone();
+        let q3_product = options.q3_product.clone();
+        let authored_campaign_start = options.authored_campaign_start;
+        let explicit_rules = options.explicit_rules.clone();
+        let team_arena_skirmish = options.team_arena_skirmish.clone();
+        let remote_content = options.remote_content.clone();
+        let user_content_root = options.user_content_root.clone();
+        let native_config_root = options.native_config_root.clone();
+        let addon_content_roots = options.addon_content_roots.clone();
+        let map_product = options.map_product.clone();
+        let quake_c_program = options.quake_c_program.clone();
+        let q2_game_library = options.q2_game_library.clone();
+        let vm_game = options.vm_game;
+        let weapon_behavior = options.weapon_behavior.clone();
+        let movement = options.movement;
+        let movement_product = options.movement_product.clone();
+        let character = options.character;
+        let character_model = options.character_model.clone();
+        let character_skin = options.character_skin.clone();
+        let character_top_color = options.character_top_color;
+        let character_bottom_color = options.character_bottom_color;
+        let render_worker = options.render_worker;
+        let renderer_selection = options.renderer_selection;
+        let console_debug = options.console_debug;
+        let bot_skill = options.bot_skill;
+        let hidden = options.hidden;
+        let allow_load_paths = options.allow_load_paths;
         Self {
             product,
             map,
@@ -653,6 +837,33 @@ impl StartupPlan {
             server_profile_path,
             display_overrides,
             startup_commands,
+            q3_map_launch,
+            q3_product,
+            authored_campaign_start,
+            explicit_rules,
+            team_arena_skirmish,
+            remote_content,
+            user_content_root,
+            native_config_root,
+            addon_content_roots,
+            map_product,
+            quake_c_program,
+            q2_game_library,
+            vm_game,
+            weapon_behavior,
+            movement,
+            movement_product,
+            character,
+            character_model,
+            character_skin,
+            character_top_color,
+            character_bottom_color,
+            render_worker,
+            renderer_selection,
+            console_debug,
+            bot_skill,
+            hidden,
+            allow_load_paths,
             options,
         }
     }
@@ -660,6 +871,17 @@ impl StartupPlan {
     /// Bind host/port recorded for a dedicated server launch.
     pub fn network_bind(&self) -> Option<(&str, i64)> {
         network_bind_of(&self.network)
+    }
+
+    /// Map content product (`--map-game` falls back to the game product).
+    pub fn effective_map_product(&self) -> &str {
+        if let Some(product) = &self.map_product {
+            return product;
+        }
+        if let Some(product) = &self.product {
+            return product;
+        }
+        ""
     }
 }
 
@@ -775,6 +997,555 @@ pub fn dispatch_command(command: &str) -> String {
         "quit" => "Quitting".to_string(),
         "" => String::new(),
         other => format!("Unknown command: {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component receiver (default echo/ack consumer).
+// Port of the minimal `UnifiedComponentConsumers` loop in
+// `src/app/bootstrap/network/unified-component-consumer.ts` (`update`
+// admission checks) as implemented by the Rust `UnifiedComponentUpdate`
+// reader in `quake-persistence/src/unified_components.rs`. The receiver
+// validates reliable revisions and per-source command/configstring history
+// exactly like TS `update`, then echoes an acknowledgement
+// (`ComponentAcknowledgement`) for the admitted revision. QVM scene
+// execution (`accept` frames, scene/context/files bindings) stays
+// host-bound: there is no `UnifiedComponentFrames` type in Rust yet, so
+// no frame acceptance is claimed here.
+// ---------------------------------------------------------------------------
+
+/// Echo of an admitted component revision (the ack the publisher waits for).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentAcknowledgement {
+    /// Admitted `UnifiedComponentUpdate.revision`.
+    pub revision: i64,
+    /// Source providers admitted at the revision, in update order.
+    pub providers: Vec<String>,
+    /// Native component owners admitted at the revision.
+    pub native_providers: Vec<String>,
+}
+
+struct ComponentSourceState {
+    command_sequence: i64,
+    game_state_revision: i64,
+}
+
+/// Default unified-component receiver registered on every `Application`.
+/// Mirrors `UnifiedComponentConsumers` admission errors verbatim so a
+/// remote host fails the same way in Rust as in TS.
+pub struct ComponentReceiver {
+    revision: i64,
+    sources: Vec<(String, ComponentSourceState)>,
+    closed: bool,
+}
+
+impl ComponentReceiver {
+    /// Register the default (echo/ack) receiver.
+    pub fn register_default() -> Self {
+        Self { revision: 0, sources: Vec::new(), closed: false }
+    }
+
+    fn current(&self) -> Result<(), String> {
+        if self.closed {
+            Err("Remote component collection is retired".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn accepted_revision(&self) -> i64 {
+        self.revision
+    }
+
+    pub fn source_providers(&self) -> Vec<String> {
+        self.sources.iter().map(|(provider, _)| provider.clone()).collect()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// `UnifiedComponentConsumers.update` admission: the revision must be
+    /// consecutive; each source's reliable command window must continue
+    /// from `commandBase` without a gap; configstring history never goes
+    /// backwards and a missing gamestate must not change revision. On
+    /// success the receiver echoes the admitted revision.
+    pub fn received_update(
+        &mut self,
+        update: &quake_persistence::unified_components::UnifiedComponentUpdate,
+    ) -> Result<ComponentAcknowledgement, String> {
+        self.current()?;
+        if update.revision != self.revision + 1 {
+            return Err("Remote component reliable revision is not consecutive".to_string());
+        }
+        let mut next: Vec<(String, ComponentSourceState)> = Vec::new();
+        for source in &update.sources {
+            let provider = source.owner.provider.clone();
+            let previous = self
+                .sources
+                .iter()
+                .find(|(known, _)| *known == provider)
+                .map(|(_, state)| state);
+            // Reliable command window: sequences continue from commandBase.
+            let mut sequence = source.command_base;
+            for command in &source.commands {
+                sequence += 1;
+                if command.sequence != sequence {
+                    return Err("Remote component reliable command history has a gap".to_string());
+                }
+            }
+            if let Some(saved) = previous {
+                if sequence != saved.command_sequence
+                    && !source.commands.is_empty()
+                    && source.command_base != saved.command_sequence
+                {
+                    return Err("Remote component reliable command history has a gap".to_string());
+                }
+                if source.game_state_revision < saved.game_state_revision {
+                    return Err("Remote component configstring history has a gap".to_string());
+                }
+                if source.game_state.is_none()
+                    && source.game_state_revision != saved.game_state_revision
+                {
+                    return Err("Remote component configstring history has a gap".to_string());
+                }
+            }
+            next.push((
+                provider,
+                ComponentSourceState {
+                    command_sequence: sequence,
+                    game_state_revision: source.game_state_revision,
+                },
+            ));
+        }
+        let acknowledgement = ComponentAcknowledgement {
+            revision: update.revision,
+            providers: update
+                .sources
+                .iter()
+                .map(|source| source.owner.provider.clone())
+                .collect(),
+            native_providers: update
+                .native
+                .iter()
+                .map(|source| source.owner.provider.clone())
+                .collect(),
+        };
+        self.revision = update.revision;
+        self.sources = next;
+        Ok(acknowledgement)
+    }
+}
+
+impl Default for ComponentReceiver {
+    fn default() -> Self {
+        Self::register_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bot assets over mounted content.
+// Wires the `BotAssetCatalog` seam in `monster_sources_app.rs` to the
+// `quake-content` `mount_gate::MountedContent` reader and the `archive_open`
+// archive layer, mirroring `loadApplicationBotAssets` in
+// `src/app/bootstrap/simulation/bot-assets.ts` (Q3 authority wins, otherwise
+// rerelease `bots/weapons.txt` with the sibling fallback, otherwise Q3).
+// ---------------------------------------------------------------------------
+
+/// Sibling rerelease product for a family, mirroring TS
+/// `bot-assets.ts`: `q1-rerelease-id1` / `q2-rerelease-baseq2`.
+pub fn rerelease_sibling_product(family: &str) -> Option<&'static str> {
+    match family {
+        "q1" => Some("q1-rerelease-id1"),
+        "q2" => Some("q2-rerelease-baseq2"),
+        _ => None,
+    }
+}
+
+/// Catalog backed by [`MountedContent`] readers keyed by catalog product id.
+/// The `primary` alias resolves to the map's own content identity, matching
+/// the TS loader's `content.forContent(content.recipe.map.entities.content)`.
+pub struct MountedBotAssetCatalog {
+    contents: Vec<MountedContent>,
+    products: Vec<String>,
+    primary: String,
+    q3_product: String,
+    language: String,
+}
+
+impl MountedBotAssetCatalog {
+    /// Build from already-opened per-product mounts. `primary` is the map
+    /// content product id (also reachable as the `primary` alias).
+    pub fn from_mounts(
+        contents: Vec<(String, MountedContent)>,
+        primary: &str,
+        q3_product: &str,
+        language: &str,
+    ) -> Self {
+        let products = contents.iter().map(|(product, _)| product.clone()).collect::<Vec<_>>();
+        Self {
+            contents: contents.into_iter().map(|(_, content)| content).collect(),
+            products,
+            primary: primary.to_string(),
+            q3_product: q3_product.to_string(),
+            language: language.to_string(),
+        }
+    }
+
+    fn content_for(&self, product: &str) -> Option<&MountedContent> {
+        let id = if product == "primary" { self.primary.as_str() } else { product };
+        self.products
+            .iter()
+            .position(|known| known == id)
+            .map(|at| &self.contents[at])
+    }
+
+    fn bot_files_in(&self, product: &str) -> Vec<String> {
+        let Some(content) = self.content_for(product) else {
+            return Vec::new();
+        };
+        let Ok(listing) = content.list_files("bots", ".txt") else {
+            return Vec::new();
+        };
+        // `asset_list` semantics: flat names only, no nested paths.
+        listing
+            .into_iter()
+            .filter(|name| !name.contains('/') && !name.contains('\\'))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// `loadApplicationBotAssets` through this catalog.
+    pub fn load_bot_assets(
+        &self,
+        authority: crate::monster_sources_app::SimulationAuthority,
+        legacy_provenance: bool,
+    ) -> Result<crate::monster_sources_app::ApplicationBotAssets, String> {
+        crate::monster_sources_app::load_application_bot_assets(self, authority, legacy_provenance)
+    }
+}
+
+impl crate::monster_sources_app::BotAssetCatalog for MountedBotAssetCatalog {
+    fn has_weapon_knowledge(&self, product: &str) -> bool {
+        self.content_for(product)
+            .and_then(|content| content.exists("bots/weapons.txt").ok())
+            .unwrap_or(false)
+    }
+
+    fn bot_files(&self, product: &str) -> Vec<String> {
+        self.bot_files_in(product)
+    }
+
+    fn sibling(&self, family: &str) -> Option<String> {
+        let sibling = rerelease_sibling_product(family)?;
+        if self.products.iter().any(|known| known == sibling) {
+            Some(sibling.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn q3_product(&self) -> &str {
+        &self.q3_product
+    }
+
+    fn language(&self) -> String {
+        self.language.clone()
+    }
+}
+
+/// Open one archive file and copy its members into a single-mount
+/// [`MountedContent`] plan: `archive_open::open_archive_file` (file-backed
+/// `OpenArchive` with on-demand reads) feeds `mount_gate::SourceInput`.
+pub fn open_archive_mount(
+    product: &str,
+    archive_path: &str,
+    format: Option<&str>,
+) -> Result<MountedContent, String> {
+    use quake_content::archive_open::open_archive_file;
+    use quake_content::mount_gate::{
+        digest_bytes, Mount, MountKind, MountOptions, MountPlan, MountedContent, SourceInput,
+    };
+    let mut archive = open_archive_file(archive_path, format)
+        .map_err(|error| format!("Open archive {archive_path}: {error}"))?;
+    let mut members = Vec::new();
+    for entry in archive.entries() {
+        if entry.is_directory {
+            continue;
+        }
+        let bytes = archive
+            .read_entry(entry.ordinal)
+            .map_err(|error| format!("Read archive entry {}: {error}", entry.path))?;
+        members.push((entry.path.clone(), bytes));
+    }
+    archive.close();
+    let archive_digest = digest_bytes(std::fs::read(archive_path).unwrap_or_default().as_slice());
+    let plan = MountPlan {
+        id: format!("plan:{product}"),
+        mounts: vec![Mount {
+            identity: quake_contracts::content::MountIdentity {
+                content: product.to_string(),
+                id: "archive".to_string(),
+                generation: 1,
+            },
+            kind: MountKind::Archive {
+                archive_path: archive_path.to_string(),
+                archive_digest,
+                format: archive.format().to_string(),
+            },
+            user: false,
+        }],
+        default_order: vec!["archive".to_string()],
+        prefix_orders: Vec::new(),
+    };
+    MountedContent::open_plan(plan, vec![SourceInput::Archive { mount_index: 0, members }], MountOptions::default())
+}
+
+/// `bots/*.txt` enumeration for one mounted product (asset_list shape).
+pub fn mounted_bot_files(content: &MountedContent) -> Vec<String> {
+    match content.list_files("bots", ".txt") {
+        Ok(listing) => listing
+            .into_iter()
+            .filter(|name| !name.contains('/') && !name.contains('\\'))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q1 fog presentation resolution.
+// Port of `SimulationQ1Fog` (`src/app/bootstrap/simulation/q1-fog.ts`)
+// resolution into `SimulationPresentationEvent::Q1Fog` (present in
+// `quake-contracts/src/session.rs`): content-gated world/actor transitions
+// with sky-factor clamping. Retained transitions here carry the fog values
+// directly (the interpolated `Q1FogState` sampler lives in `quake-render`,
+// which `quake-app` does not depend on — that sampler and the
+// world-entity initial `q1WorldFog` remain the named cross-crate remainder;
+// the initial transition is therefore supplied by the caller).
+// ---------------------------------------------------------------------------
+
+fn clamp01(value: f32) -> f32 {
+    value.clamp(0.0, 1.0)
+}
+
+fn clamp_fog(fog: &Q1Fog) -> Q1Fog {
+    Q1Fog {
+        density: fog.density.max(0.0),
+        color: Vec3 {
+            x: clamp01(fog.color.x),
+            y: clamp01(fog.color.y),
+            z: clamp01(fog.color.z),
+        },
+    }
+}
+
+fn fog_key(actor: &ActorId) -> String {
+    format!("{}:{}", actor.slot(), actor.generation())
+}
+
+/// Context carried on every resolved fog presentation (TS `Context`).
+pub struct Q1FogPresentationContext {
+    pub sequence: i64,
+    pub content: String,
+    pub seconds: f64,
+    pub source_entity: Option<Option<f64>>,
+}
+
+/// Stateful Q1 fog presentation host: global + per-actor retained
+/// transitions. `update` mirrors TS `SimulationQ1Fog::update` output
+/// (`resolved`): a global (player-less) update re-applies to every retained
+/// actor; a player update applies to that actor only and is ignored while
+/// the actor is not alive.
+pub struct Q1FogPresentationHost {
+    content: String,
+    accepted_contents: Vec<String>,
+    initial: Q1FogTransition,
+    global: Q1FogTransition,
+    global_sky_factor: f64,
+    actors: Vec<(String, ActorId, Q1FogTransition, f64)>,
+}
+
+impl Q1FogPresentationHost {
+    /// Create from the world initial transition (`q1WorldFog` output owned
+    /// by the composition/render layer before this bootstrap step).
+    pub fn new(content: &str, accepted_contents: Vec<String>, initial: Q1FogTransition) -> Self {
+        Self {
+            global: initial.clone(),
+            global_sky_factor: 0.5,
+            actors: Vec::new(),
+            content: content.to_string(),
+            accepted_contents,
+            initial,
+        }
+    }
+
+    fn accepts(&self, content: &str) -> bool {
+        content == self.content
+            || self.accepted_contents.iter().any(|accepted| accepted == content)
+    }
+
+    fn resolved(
+        context: &Q1FogPresentationContext,
+        player: Option<ActorId>,
+        transition: &Q1FogTransition,
+        sky_factor: f64,
+    ) -> SimulationPresentation {
+        SimulationPresentation {
+            sequence: context.sequence,
+            content: context.content.clone(),
+            seconds: context.seconds,
+            owner: None,
+            recipient: player.clone(),
+            source_entity: context.source_entity,
+            event: SimulationPresentationEvent::Q1Fog {
+                event: Q1FogEvent {
+                    player,
+                    transition: transition.clone(),
+                    sky_factor,
+                },
+            },
+        }
+    }
+
+    /// Apply one addon fog event; returns resolved presentation events.
+    pub fn update(
+        &mut self,
+        context: &Q1FogPresentationContext,
+        fog: &Q1Fog,
+        duration: f64,
+        sky_factor: f64,
+        player: Option<ActorId>,
+        alive: &dyn Fn(&ActorId) -> bool,
+    ) -> Vec<SimulationPresentation> {
+        if !self.accepts(&context.content) {
+            return Vec::new();
+        }
+        let target = clamp_fog(fog);
+        let sky = sky_factor.clamp(0.0, 1.0);
+        let duration = duration.max(0.0);
+        match player {
+            None => {
+                self.global = Q1FogTransition {
+                    previous: self.global.target.clone(),
+                    target: target.clone(),
+                    start: context.seconds,
+                    duration,
+                };
+                self.global_sky_factor = sky;
+                let mut output = vec![Self::resolved(
+                    context,
+                    None,
+                    &self.global,
+                    self.global_sky_factor,
+                )];
+                self.actors.retain(|(_, actor, _, _)| alive(actor));
+                for (_, actor, transition, actor_sky) in &self.actors {
+                    let next = Q1FogTransition {
+                        previous: transition.target.clone(),
+                        target: target.clone(),
+                        start: context.seconds,
+                        duration,
+                    };
+                    output.push(Self::resolved(context, Some(actor.clone()), &next, *actor_sky));
+                }
+                output
+            }
+            Some(actor) => {
+                if !alive(&actor) {
+                    return Vec::new();
+                }
+                let key = fog_key(&actor);
+                let previous_target = match self
+                    .actors
+                    .iter()
+                    .find(|(known, _, _, _)| *known == key)
+                {
+                    Some((_, _, retained, _)) => retained.target.clone(),
+                    None => self.global.target.clone(),
+                };
+                let next = Q1FogTransition {
+                    previous: previous_target,
+                    target,
+                    start: context.seconds,
+                    duration,
+                };
+                let sky = sky;
+                if let Some(entry) = self.actors.iter_mut().find(|(known, _, _, _)| *known == key) {
+                    entry.1 = actor.clone();
+                    entry.2 = next.clone();
+                    entry.3 = sky;
+                } else {
+                    self.actors.push((key, actor.clone(), next.clone(), sky));
+                }
+                vec![Self::resolved(context, Some(actor), &next, sky)]
+            }
+        }
+    }
+
+    /// Retained presentations (`presentation()` in TS).
+    pub fn presentation(&self, context: &Q1FogPresentationContext) -> Vec<SimulationPresentation> {
+        let mut output = vec![Self::resolved(
+            context,
+            None,
+            &self.global,
+            self.global_sky_factor,
+        )];
+        for (_, actor, transition, sky) in &self.actors {
+            output.push(Self::resolved(context, Some(actor.clone()), transition, *sky));
+        }
+        output
+    }
+
+    /// Retire one actor's retained fog (TS `retire`).
+    pub fn retire(&mut self, actor: &ActorId) {
+        let key = fog_key(actor);
+        self.actors.retain(|(known, _, _, _)| *known != key);
+    }
+
+    /// Reset to the initial world transition (TS `reset`).
+    pub fn reset(&mut self) {
+        self.global = self.initial.clone();
+        self.global_sky_factor = 0.5;
+        self.actors.clear();
+    }
+}
+
+/// Stateless one-shot resolution: build the `Q1Fog` presentation event for
+/// a single fog update (no retained state). Prefer
+/// [`Q1FogPresentationHost`] when world/actor retention is needed.
+pub fn resolve_q1_fog_event(
+    context: &Q1FogPresentationContext,
+    player: Option<ActorId>,
+    previous: Q1Fog,
+    fog: Q1Fog,
+    duration: f64,
+    sky_factor: f64,
+) -> SimulationPresentation {
+    let transition = Q1FogTransition {
+        previous: clamp_fog(&previous),
+        target: clamp_fog(&fog),
+        start: context.seconds,
+        duration: duration.max(0.0),
+    };
+    SimulationPresentation {
+        sequence: context.sequence,
+        content: context.content.clone(),
+        seconds: context.seconds,
+        owner: None,
+        recipient: player.clone(),
+        source_entity: context.source_entity,
+        event: SimulationPresentationEvent::Q1Fog {
+            event: Q1FogEvent {
+                player,
+                transition,
+                sky_factor: sky_factor.clamp(0.0, 1.0),
+            },
+        },
     }
 }
 
@@ -1208,5 +1979,394 @@ mod tests {
         assert!(entry.contains("Quake Anthology 1.2.8-dev"));
         assert!(!entry.contains("hunter2"));
         assert!(entry.contains("--- recent output ---"));
+    }
+
+    // -- Wave-8 wiring tests -------------------------------------------------
+
+    fn component_update(
+        revision: i64,
+        provider: &str,
+        command_base: i64,
+        sequences: &[i64],
+        game_revision: i64,
+        with_state: bool,
+    ) -> quake_persistence::unified_components::UnifiedComponentUpdate {
+        use quake_persistence::unified_components::{
+            ComponentCommand, UnifiedComponentSource, UnifiedComponentUpdate,
+        };
+        use quake_persistence::unified_frame_values::PresentationOwner;
+        UnifiedComponentUpdate {
+            revision,
+            sources: vec![UnifiedComponentSource {
+                owner: PresentationOwner {
+                    provider: provider.to_string(),
+                    generation: 1,
+                },
+                identity: quake_contracts::mods::ModIdentity {
+                    selection: ModSelection {
+                        product: "baseq3".to_string(),
+                        id: "mod1".to_string(),
+                    },
+                    source_provider: "q3:game".to_string(),
+                    source_content: "q3:baseq3:1:baseq3".to_string(),
+                    declaration_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    modules: Vec::new(),
+                    providers: Vec::new(),
+                },
+                generation: 0,
+                abi: "q3-modern".to_string(),
+                runtime: "qvm-scene".to_string(),
+                game_state_revision: game_revision,
+                game_state: if with_state {
+                    Some(quake_persistence::presentation_game_state::SourceGameStateRecord {
+                        string_offsets: [0; 1024],
+                        string_data: vec![0; 16000],
+                        data_count: 1,
+                    })
+                } else {
+                    None
+                },
+                command_base,
+                commands: sequences
+                    .iter()
+                    .map(|sequence| ComponentCommand {
+                        sequence: *sequence,
+                        arguments: vec!["cmd".to_string()],
+                    })
+                    .collect(),
+            }],
+            native: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn component_receiver_echoes_ack() {
+        use crate::monster_sources_app::SimulationAuthority;
+        let mut receiver = ComponentReceiver::register_default();
+        assert_eq!(receiver.accepted_revision(), 0);
+        let ack = receiver
+            .received_update(&component_update(1, "q3:game", 0, &[1, 2], 0, false))
+            .unwrap();
+        assert_eq!(ack.revision, 1);
+        assert_eq!(ack.providers, vec!["q3:game".to_string()]);
+        assert_eq!(ack.native_providers, Vec::<String>::new());
+        assert_eq!(receiver.accepted_revision(), 1);
+        assert_eq!(receiver.source_providers(), vec!["q3:game".to_string()]);
+        // Consecutive revision echoes; gap fails with the TS message.
+        let ack = receiver
+            .received_update(&component_update(2, "q3:game", 2, &[3], 0, false))
+            .unwrap();
+        assert_eq!(ack.revision, 2);
+        assert_eq!(
+            receiver.received_update(&component_update(4, "q3:game", 3, &[4], 0, false)),
+            Err("Remote component reliable revision is not consecutive".to_string())
+        );
+        // Command window gap fails even at the right revision.
+        assert_eq!(
+            receiver.received_update(&component_update(3, "q3:game", 2, &[4], 0, false)),
+            Err("Remote component reliable command history has a gap".to_string())
+        );
+        // Application registers the default receiver at open.
+        let mut options = ApplicationOptions::default();
+        options.product = "q3-classic-baseq3".to_string();
+        let mut application = Application::open(options).unwrap();
+        assert_eq!(application.component_receiver().accepted_revision(), 0);
+        let ack = application
+            .component_receiver_mut()
+            .received_update(&component_update(1, "q3:game", 0, &[], 0, false))
+            .unwrap();
+        assert_eq!(ack.revision, 1);
+        assert_eq!(
+            application.bot_authority(),
+            SimulationAuthority::Q3
+        );
+        // Closed receiver fails like TS `current()`.
+        let mut receiver = ComponentReceiver::register_default();
+        receiver.close();
+        assert_eq!(
+            receiver.received_update(&component_update(1, "q3:game", 0, &[], 0, false)),
+            Err("Remote component collection is retired".to_string())
+        );
+    }
+
+    #[test]
+    fn cli_fields_recorded_in_plan_and_application() {
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q1-classic-id1",
+            "--map-game",
+            "q1-rerelease-id1",
+            "--movement",
+            "q2",
+            "--character",
+            "q3",
+            "--model",
+            "sarge",
+            "--bot-skill",
+            "4",
+            "--render-worker",
+            "1",
+            "-condebug",
+            "--hidden",
+            "--allow-load-paths",
+            "--user-content-root",
+            "/tmp/user",
+            "--vm-game",
+            "1",
+            "--progs",
+            "progs.dat",
+            "--q2-game",
+            "game.dll",
+        ]))
+        .unwrap();
+        assert_eq!(plan.map_product.as_deref(), Some("q1-rerelease-id1"));
+        assert_eq!(plan.effective_map_product(), "q1-rerelease-id1");
+        assert_eq!(plan.movement, GameFamily::Q2);
+        assert_eq!(plan.character, GameFamily::Q3);
+        assert_eq!(plan.character_model, "sarge");
+        assert_eq!(plan.bot_skill, Some(4));
+        assert_eq!(plan.render_worker, Some(true));
+        assert!(plan.console_debug);
+        assert!(plan.hidden);
+        assert!(plan.allow_load_paths);
+        assert_eq!(plan.user_content_root.as_deref(), Some("/tmp/user"));
+        assert_eq!(plan.vm_game, Some(1));
+        assert_eq!(plan.quake_c_program.as_deref(), Some("progs.dat"));
+        assert_eq!(plan.q2_game_library.as_deref(), Some("game.dll"));
+        // Application exposes the same CLI-consumed fields.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.map_product = Some("q1-rerelease-id1".to_string());
+        options.bot_skill = Some(4);
+        options.user_content_root = Some("/tmp/user".to_string());
+        options.allow_load_paths = true;
+        options.hidden = true;
+        options.console_debug = true;
+        options.render_worker = Some(true);
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.effective_map_product(), "q1-rerelease-id1");
+        assert_eq!(application.bot_skill(), Some(4));
+        assert_eq!(application.user_content_root(), Some("/tmp/user"));
+        assert!(application.allow_load_paths());
+        assert!(application.is_hidden());
+        assert!(application.console_debug());
+        assert_eq!(application.render_worker(), Some(true));
+        assert_eq!(application.character().1, "sarge");
+    }
+
+    fn test_mount(
+        product: &str,
+        members: Vec<(&str, &[u8])>,
+    ) -> quake_content::mount_gate::MountedContent {
+        use quake_content::mount_gate::{
+            digest_bytes, Mount, MountKind, MountOptions, MountPlan, MountedContent, SourceInput,
+        };
+        let plan = MountPlan {
+            id: format!("plan:{product}"),
+            mounts: vec![Mount {
+                identity: quake_contracts::content::MountIdentity {
+                    content: product.to_string(),
+                    id: "archive".to_string(),
+                    generation: 1,
+                },
+                kind: MountKind::Archive {
+                    archive_path: format!("{product}.pk3"),
+                    archive_digest: digest_bytes(product.as_bytes()),
+                    format: "pak".to_string(),
+                },
+                user: false,
+            }],
+            default_order: vec!["archive".to_string()],
+            prefix_orders: Vec::new(),
+        };
+        MountedContent::open_plan(
+            plan,
+            vec![SourceInput::Archive {
+                mount_index: 0,
+                members: members
+                    .into_iter()
+                    .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
+                    .collect(),
+            }],
+            MountOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bot_catalog_wires_mounted_content() {
+        use crate::monster_sources_app::{BotAssetCatalog, BotAssetKind, SimulationAuthority};
+        let primary = test_mount(
+            "q1-classic-id1",
+            vec![("bots/weapons.txt", b"native".as_slice()), ("bots/rogue.txt", b"r".as_slice())],
+        );
+        let q3 = test_mount("q3-baseq3", vec![("bots/default.txt", b"q3".as_slice())]);
+        let catalog = MountedBotAssetCatalog::from_mounts(
+            vec![
+                ("q1-classic-id1".to_string(), primary),
+                ("q3-baseq3".to_string(), q3),
+                (
+                    "q1-rerelease-id1".to_string(),
+                    test_mount("q1-rerelease-id1", vec![("bots/extra.txt", b"e".as_slice())]),
+                ),
+            ],
+            "q1-classic-id1",
+            "q3-baseq3",
+            "english",
+        );
+        assert!(catalog.has_weapon_knowledge("primary"));
+        assert!(catalog.has_weapon_knowledge("q1-classic-id1"));
+        assert!(!catalog.has_weapon_knowledge("q3-baseq3"));
+        assert!(catalog.bot_files("primary").contains(&"weapons.txt".to_string()));
+        assert!(catalog.bot_files("primary").contains(&"rogue.txt".to_string()));
+        assert_eq!(catalog.sibling("q1").as_deref(), Some("q1-rerelease-id1"));
+        assert_eq!(catalog.sibling("q2"), None);
+        assert_eq!(catalog.q3_product(), "q3-baseq3");
+        assert_eq!(catalog.language(), "english");
+        // Loaded through the TS decision tree: native weapons select rerelease.
+        let assets = catalog.load_bot_assets(SimulationAuthority::Q1, false).unwrap();
+        assert_eq!(assets.kind, BotAssetKind::Rerelease);
+        assert!(assets.robot_files.contains(&"weapons.txt".to_string()));
+        // Q3 authority wins without native files.
+        let empty_primary = test_mount("q1-classic-id1", vec![]);
+        let q3_mount = test_mount("q3-baseq3", vec![("bots/default.txt", b"q3".as_slice())]);
+        let fallback = MountedBotAssetCatalog::from_mounts(
+            vec![
+                ("q1-classic-id1".to_string(), empty_primary),
+                ("q3-baseq3".to_string(), q3_mount),
+            ],
+            "q1-classic-id1",
+            "q3-baseq3",
+            "english",
+        );
+        let assets = fallback.load_bot_assets(SimulationAuthority::Q1, false).unwrap();
+        assert_eq!(assets.kind, BotAssetKind::Q3);
+        // Archive bridge: real PAK members resolve through `open_archive_file`.
+        let dir = std::env::temp_dir().join(format!(
+            "quake-bootstrap-botcat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pak_path = dir.join("bots.pak");
+        let mut bytes = b"PACK".to_vec();
+        bytes.extend(12u32.to_le_bytes());
+        bytes.extend_from_slice(&(2 * 64u32).to_le_bytes());
+        let mut offset = 12u32 + 128;
+        for (path, payload) in [("bots/weapons.txt", b"native"), ("bots/a.txt", b"a")] {
+            let mut entry = vec![0u8; 64];
+            entry[..path.len()].copy_from_slice(path.as_bytes());
+            entry[56..60].copy_from_slice(&offset.to_le_bytes());
+            entry[60..64].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&entry);
+            offset += payload.len() as u32;
+        }
+        bytes.extend_from_slice(b"nativea");
+        std::fs::write(&pak_path, &bytes).unwrap();
+        let mounted = open_archive_mount(
+            "q1-classic-id1",
+            pak_path.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(mounted.exists("bots/weapons.txt").unwrap());
+        assert!(mounted_bot_files(&mounted).contains(&"weapons.txt".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn q1_fog_resolution_into_presentation_event() {
+        use quake_contracts::identity::create_identity_owner;
+        let owner = create_identity_owner("fog");
+        let actor = owner.actor(0, 0);
+        let initial = Q1FogTransition {
+            previous: Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
+            target: Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
+            start: 0.0,
+            duration: 0.0,
+        };
+        let mut host = Q1FogPresentationHost::new("q1:base", Vec::new(), initial);
+        let context = Q1FogPresentationContext {
+            sequence: 7,
+            content: "q1:base".to_string(),
+            seconds: 12.0,
+            source_entity: Some(Some(3.0)),
+        };
+        let events = host.update(
+            &context,
+            &Q1Fog { density: 0.5, color: Vec3 { x: 1.0, y: 2.0, z: 0.0 } },
+            2.0,
+            5.0,
+            Some(actor.clone()),
+            &|candidate| candidate.equals(&actor),
+        );
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.sequence, 7);
+        assert_eq!(event.recipient, Some(actor.clone()));
+        match &event.event {
+            SimulationPresentationEvent::Q1Fog { event } => {
+                assert_eq!(event.player, Some(actor.clone()));
+                assert_eq!(event.transition.target.density, 0.5);
+                // Color channels clamp to 0..1, sky factor clamps to 0..1.
+                assert_eq!(event.transition.target.color.y, 1.0);
+                assert_eq!(event.sky_factor, 1.0);
+            }
+            other => panic!("expected Q1Fog presentation event, got {other:?}"),
+        }
+        // Unknown content yields no presentation events (TS `accepts` gate).
+        let foreign = Q1FogPresentationContext {
+            sequence: 8,
+            content: "q1:other".to_string(),
+            seconds: 13.0,
+            source_entity: None,
+        };
+        assert!(host
+            .update(
+                &foreign,
+                &Q1Fog { density: 1.0, color: Vec3 { x: 0.0, y: 0.0, z: 0.0 } },
+                1.0,
+                0.5,
+                None,
+                &|_| true,
+            )
+            .is_empty());
+        // Global update re-applies to the retained actor; retire clears it.
+        let context = Q1FogPresentationContext {
+            sequence: 9,
+            content: "q1:base".to_string(),
+            seconds: 14.0,
+            source_entity: None,
+        };
+        let events = host.update(
+            &context,
+            &Q1Fog { density: 0.25, color: Vec3 { x: 0.1, y: 0.2, z: 0.3 } },
+            1.0,
+            0.5,
+            None,
+            &|candidate| candidate.equals(&actor),
+        );
+        assert_eq!(events.len(), 2);
+        host.retire(&actor);
+        assert_eq!(host.presentation(&context).len(), 1);
+        // Stateless one-shot resolution carries the same variant + clamps.
+        let one_shot = resolve_q1_fog_event(
+            &context,
+            Some(actor.clone()),
+            Q1Fog { density: 0.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
+            Q1Fog { density: -1.0, color: Vec3 { x: 0.3, y: 0.3, z: 0.3 } },
+            1.0,
+            -2.0,
+        );
+        match &one_shot.event {
+            SimulationPresentationEvent::Q1Fog { event } => {
+                assert_eq!(event.transition.target.density, 0.0);
+                assert_eq!(event.sky_factor, 0.0);
+            }
+            other => panic!("expected Q1Fog presentation event, got {other:?}"),
+        }
     }
 }

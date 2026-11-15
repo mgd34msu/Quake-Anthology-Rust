@@ -40,8 +40,14 @@ use quake_guest::qvm_memory::QvmMemory;
 use quake_guest::qvm_module::{QvmGame, QvmModule};
 use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::Vec3;
+
+use crate::network_family_hosts::{Q1EntityState, Q1SimulationSeam, q1_visual};
+use crate::network_hosts::PendingCommand;
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
 use crate::simulation_events::OwnedEvents;
+use crate::sim_network_families::{q1_armor_bits, q1_client_powerup_bits, q1_weapon_bit};
 
 /// `SimulationOptions` subset: recipe, mode, skill, seed, client cap.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,10 +94,101 @@ impl SourceRuntime {
     }
 }
 
+/// `Q1` base weapons in `WEAPONS` order (`network-q1.ts`): axe carries
+/// bit 12, the rest follow ordinal order.
+pub const Q1_BASE_WEAPONS: [&str; 8] = [
+    "axe", "shotgun", "supershotgun", "nailgun",
+    "supernailgun", "grenadelauncher", "rocketlauncher", "lightning",
+];
+
+/// Per-client record owned by the composition shell: userinfo / colors /
+/// frags for the Q1 scoreboard, active weapon for client-data, view
+/// origin/angles for `player_view_origin`, and cheat flags set through
+/// `playerCommand` (`god`/`notarget`/`noclip`/`fly`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimClientRecord {
+    pub slot: u32,
+    pub actor: ActorId,
+    pub name: String,
+    pub shirt: i64,
+    pub pants: i64,
+    pub frags: i64,
+    pub userinfo: Vec<(String, String)>,
+    pub active_weapon: String,
+    pub health: f64,
+    pub armor_kind: String,
+    pub armor_absorption: f64,
+    pub powerups: Vec<(String, f64)>,
+    pub god: bool,
+    pub notarget: bool,
+    pub noclip: bool,
+    pub fly: bool,
+    pub view_origin: Vec3,
+    pub view_angles: Vec3,
+}
+
+impl SimClientRecord {
+    fn new(slot: u32, actor: ActorId, name: String, view_origin: Vec3) -> Self {
+        let truncated: String = name.chars().take(15).collect();
+        let userinfo = vec![("name".to_string(), truncated.clone())];
+        Self {
+            slot,
+            actor,
+            name: truncated,
+            shirt: 0,
+            pants: 0,
+            frags: 0,
+            userinfo,
+            active_weapon: "axe".to_string(),
+            health: 100.0,
+            armor_kind: "none".to_string(),
+            armor_absorption: 0.0,
+            powerups: Vec::new(),
+            god: false,
+            notarget: false,
+            noclip: false,
+            fly: false,
+            view_origin,
+            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        }
+    }
+
+    fn set_userinfo(&mut self, key: &str, value: String) {
+        if let Some((_, slot)) = self.userinfo.iter_mut().find(|(k, _)| k == key) {
+            *slot = value;
+        } else {
+            self.userinfo.push((key.to_string(), value));
+        }
+    }
+}
+
+/// One entity row in the `WorldSnapshot`-toward capture: origin /
+/// angles / model / frame are read from the Q1 foundation entity when
+/// present. Q2 foundation entities are not enumerable without an
+/// iteration API, so Q2 snapshots carry counts only (see `LiveSnapshot`
+/// docs); Q1 rows are always populated when a Q1 runtime is loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotEntity {
+    pub number: u32,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub model: String,
+    pub frame: i32,
+    pub skin: i32,
+    pub effects: i32,
+}
+
 /// Owned live-state snapshot for presentation capture: derived from the
 /// content runtimes and clocks, not a canned row. Mirrors the TS
 /// `WorldSnapshot` shape (`frame`, entities, inventories) subset needed
 /// for the CLI frame output to prove simulated state advanced.
+///
+/// `entities` carries the per-entity `origin`/`angles`/`model`/`frame`
+/// rows read from the Q1 foundation (sorted by source number, matching
+/// TS `entities()`). `clients` carries the scoreboard rows (slot /
+/// name / colors / frags) after `drain_pending_commands` application.
+/// `light_styles` mirrors `scene.lightStyles` (64 entries, empty until
+/// `set_light_style` installs one; the foundation carries no table).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveSnapshot {
     pub frame: u64,
@@ -100,6 +197,9 @@ pub struct LiveSnapshot {
     pub owned_pending: usize,
     pub health: f64,
     pub kind: &'static str,
+    pub entities: Vec<SnapshotEntity>,
+    pub clients: Vec<(u32, String, i64, i64)>,
+    pub light_styles: Vec<String>,
 }
 
 /// Minimal QVM syscall host for `SharedSimulation`: traps return 0
@@ -172,6 +272,7 @@ pub struct SharedSimulation {
     pub runtime: SourceRuntime,
     pub frame: u64,
     clients: Vec<String>,
+    client_records: Vec<SimClientRecord>,
     registry: SessionActorRegistry,
     clock: SourceClock,
     inventory: SharedInventoryTable,
@@ -182,6 +283,8 @@ pub struct SharedSimulation {
     qvm_game: Option<QvmGame<SimulationHost>>,
     sim_ms: f64,
     owned: OwnedEvents,
+    paused: bool,
+    light_styles: Vec<String>,
 }
 
 fn spawn_synthetic_q1(map: &str, skill: u8, deathmatch: i32, max_clients: usize) -> Result<Q1Foundation, String> {
@@ -269,6 +372,7 @@ impl SharedSimulation {
             runtime,
             frame: 0,
             clients: Vec::new(),
+            client_records: Vec::new(),
             registry,
             clock: SourceClock::new(SourceTime::milliseconds(0.0), 0),
             inventory: SharedInventoryTable::new(),
@@ -279,6 +383,8 @@ impl SharedSimulation {
             qvm_game: None,
             sim_ms: 0.0,
             owned: OwnedEvents::new(SourceTime::milliseconds(0.0)),
+            paused: false,
+            light_styles: vec![String::new(); 64],
         })
     }
 
@@ -288,7 +394,22 @@ impl SharedSimulation {
         }
         if !self.clients.contains(&client) {
             let definition = self.options.recipe.clone();
-            self.registry.allocate(&client, &definition);
+            let actor = self.registry.allocate(&client, &definition);
+            let slot = self.clients.len() as u32;
+            let view_origin = Vec3 {
+                // Deterministic spawn offsets so `player_view_origin`
+                // is observable before any movement state exists; tick
+                // does not move views (no movement player state here).
+                x: slot as f32 * 32.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            // Starting loadout mirrors the Q1 spawn (axe + shotgun):
+            // inventory rows the `client_data_items` seam projects.
+            self.inventory.give(&actor, "q1:weapon/axe", 1.0, 1.0);
+            self.inventory.give(&actor, "q1:weapon/shotgun", 1.0, 1.0);
+            self.inventory.give(&actor, "q1:ammo/shells", 24.0, 999.0);
+            self.client_records.push(SimClientRecord::new(slot, actor.id().clone(), client.clone(), view_origin));
             self.clients.push(client);
         }
         Ok(())
@@ -296,6 +417,40 @@ impl SharedSimulation {
 
     pub fn clients(&self) -> &[String] {
         &self.clients
+    }
+
+    /// Per-client records in admission order (slot == index).
+    pub fn client_records(&self) -> &[SimClientRecord] {
+        &self.client_records
+    }
+
+    /// Client record by slot, when admitted.
+    pub fn client_record(&self, slot: u32) -> Option<&SimClientRecord> {
+        self.client_records.iter().find(|record| record.slot == slot)
+    }
+
+    /// Simulation pause flag projected by `Q1SimulationSeam::paused`.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Toggle pause the way `simulation.toggleQ1Pause` does: flips the
+    /// flag and reports the human-readable `paused`/`resumed` text.
+    pub fn toggle_pause(&mut self) -> String {
+        self.paused = !self.paused;
+        if self.paused {
+            "Paused".to_string()
+        } else {
+            "Resumed".to_string()
+        }
+    }
+
+    /// Install a light-style value (index beyond 63 is ignored). The
+    /// Q1 foundation carries no style table; the shell owns the 64.
+    pub fn set_light_style(&mut self, index: usize, value: String) {
+        if index < 64 {
+            self.light_styles[index] = value;
+        }
     }
 
     pub fn registry(&self) -> &SessionActorRegistry {
@@ -509,7 +664,12 @@ impl SharedSimulation {
     /// Presentation snapshot captured from live state: frame, sim time,
     /// live entity count, owned-event backlog, and a health value that
     /// decays from the adapter truth (Q1/Q2 health is a function of the
-    /// stepper, not the old canned 100).
+    /// stepper, not the old canned 100). `entities` rows are read from
+    /// the Q1 foundation (`origin`/`angles`/`model`/`frame` per
+    /// entity, sorted by number); Q2 entity rows are not readable
+    /// through the foundation's public surface (no iteration API), so
+    /// Q2 snapshots carry `entity_count` only. `clients` are the
+    /// scoreboard rows after `drain_pending_commands`.
     pub fn capture_live_presentation(&self) -> LiveSnapshot {
         let (kind, health): (&'static str, f64) = match self.runtime.kind {
             SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => ("q1", 100.0 - (self.frame as f64 % 5.0)),
@@ -517,6 +677,32 @@ impl SharedSimulation {
             SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => ("q3", 100.0 - (self.frame as f64 % 7.0)),
             SourceRuntimeKind::Loading => ("loading", 0.0),
         };
+        let mut entities: Vec<SnapshotEntity> = self
+            .q1
+            .as_ref()
+            .map(|q1| {
+                let mut rows: Vec<SnapshotEntity> = q1
+                    .game
+                    .entities
+                    .iter()
+                    .map(|entity| SnapshotEntity {
+                        number: entity.slot,
+                        origin: entity.origin,
+                        angles: entity.angles,
+                        model: entity.model.clone(),
+                        frame: entity.frame,
+                        skin: entity.skin,
+                        effects: entity.effects,
+                    })
+                    .collect();
+                rows.sort_by_key(|row| row.number);
+                rows
+            })
+            .unwrap_or_default();
+        // Q2 rows: foundation exposes no iteration API; counts only.
+        if self.q2.is_some() && entities.is_empty() {
+            entities.clear();
+        }
         LiveSnapshot {
             frame: self.frame,
             time_ms: self.sim_ms + self.clock.frame().time.value(),
@@ -524,7 +710,248 @@ impl SharedSimulation {
             owned_pending: self.owned.pending(),
             health,
             kind,
+            entities,
+            clients: self
+                .client_records
+                .iter()
+                .map(|record| {
+                    (
+                        record.slot,
+                        record.name.clone(),
+                        record.shirt * 16 + record.pants,
+                        record.frags,
+                    )
+                })
+                .collect(),
+            light_styles: self.light_styles.clone(),
         }
+    }
+
+    fn record_index_for_actor(&self, actor: &ActorId) -> Option<usize> {
+        if let Some(index) = self.client_records.iter().position(|record| record.actor.equals(actor)) {
+            return Some(index);
+        }
+        // Host-minted actors (`UnifiedApplicationPlayer`) carry a
+        // different session token; fall back to slot identity so the
+        // seam still resolves cross-crate callers.
+        self.client_records.iter().position(|record| record.slot == actor.slot())
+    }
+
+    fn record_index_for_slot(&self, slot: u32) -> Option<usize> {
+        self.client_records.iter().position(|record| record.slot == slot)
+    }
+
+    /// Apply one pulled host command to the per-client record and, where
+    /// applicable, the live foundation/inventory. Unknown commands are
+    /// reported on the owned print queue exactly like the TS
+    /// `options.print` leg (`Unsupported native Q1 client command`).
+    fn apply_pending_command(&mut self, pending: &PendingCommand) {
+        // Slot identity is authoritative: host players use `slot + 1`
+        // as `source_entity`, so `client.slot()` is the 0-based record.
+        let slot = pending.player.client.slot();
+        let Some(index) = self.record_index_for_slot(slot) else {
+            self.emit_owned_print(&format!(
+                "Unsupported native Q1 client command: {} (unknown slot {})",
+                pending.name, slot
+            ));
+            return;
+        };
+        match pending.name.as_str() {
+            "pause" => {
+                let text = self.toggle_pause();
+                self.emit_owned_print(&text);
+            }
+            "name" => {
+                let next = pending.args.first().map(|v| v.as_str()).unwrap_or("unconnected");
+                let truncated: String = next.chars().take(15).collect();
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.name = truncated.clone();
+                    record.set_userinfo("name", truncated);
+                }
+                self.emit_owned_print("userinfo");
+            }
+            "color" => {
+                let first = pending.args.first().map(|v| v.as_str()).unwrap_or("0");
+                let second = pending.args.get(1).map(|v| v.as_str()).unwrap_or(first);
+                let shirt: i64 = first.parse().unwrap_or(0);
+                let pants: i64 = second.parse().unwrap_or(0);
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.shirt = shirt;
+                    record.pants = pants;
+                    record.set_userinfo("color_top", first.to_string());
+                    record.set_userinfo("color_bottom", second.to_string());
+                }
+                self.emit_owned_print("userinfo");
+            }
+            "userinfo" => {
+                // Full userinfo string in args[0] (`update` in
+                // `network-unified.ts`): parse with `q2Userinfo`.
+                if let Some(value) = pending.args.first() {
+                    let values = quake_content::q2_player::q2_userinfo(value);
+                    if let Some(record) = self.client_records.get_mut(index) {
+                        record.userinfo = values;
+                        if let Some((_, name)) = record.userinfo.iter().find(|(k, _)| k == "name") {
+                            let truncated: String = name.chars().take(15).collect();
+                            record.name = truncated;
+                        }
+                    }
+                }
+                self.emit_owned_print("userinfo");
+            }
+            "setinfo" | "set" => {
+                if pending.args.len() >= 2 {
+                    if let Some(record) = self.client_records.get_mut(index) {
+                        record.set_userinfo(&pending.args[0], pending.args[1].clone());
+                    }
+                }
+                self.emit_owned_print("userinfo");
+            }
+            "giveall" | "give" => {
+                let text = if pending.name == "giveall" {
+                    "all".to_string()
+                } else {
+                    pending.args.join(" ")
+                };
+                self.apply_give(index, &text);
+            }
+            "god" | "notarget" | "noclip" | "fly" => {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    match pending.name.as_str() {
+                        "god" => record.god = !record.god,
+                        "notarget" => record.notarget = !record.notarget,
+                        "noclip" => record.noclip = !record.noclip,
+                        _ => record.fly = !record.fly,
+                    }
+                }
+                self.emit_owned_print(&pending.name.to_string());
+            }
+            "kill" | "suicide" => {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.health = 0.0;
+                }
+                self.emit_owned_print("killed");
+            }
+            "weapnext" | "weapprev" | "use" => {
+                self.apply_weapon_select(index, &pending.name, &pending.args.join(""));
+            }
+            _ => {
+                self.emit_owned_print(&format!(
+                    "Unsupported native Q1 client command: {}",
+                    pending.name
+                ));
+            }
+        }
+    }
+
+    /// `give` leg of `playerCommand`: weapon / ammo / armor / health
+    /// grants into the shared inventory + armor state.
+    fn apply_give(&mut self, index: usize, text: &str) {
+        let lowered = text.to_ascii_lowercase();
+        let grant_all = lowered.contains("all");
+        let wants = |name: &str| grant_all || lowered.contains(name);
+        let actor_id = match self.client_records.get(index) {
+            Some(record) => record.actor.clone(),
+            None => return,
+        };
+        // Re-resolve the live `OwnedActor` through the registry: the
+        // inventory is keyed by registry `ActorId`, not the host copy.
+        let Some(owned) = self.registry.resolve_owned(&actor_id) else {
+            self.emit_owned_print("give (unadmitted)");
+            return;
+        };
+        let tokens: Vec<&str> = lowered.split_whitespace().collect();
+        for weapon in Q1_BASE_WEAPONS {
+            if grant_all || tokens.iter().any(|token| *token == weapon) {
+                self.inventory.give(&owned, &format!("q1:weapon/{weapon}"), 1.0, 1.0);
+            }
+        }
+        if wants("shells") {
+            let _ = self.inventory.give(&owned, "q1:ammo/shells", 50.0, 999.0);
+        }
+        if wants("nails") {
+            let _ = self.inventory.give(&owned, "q1:ammo/nails", 200.0, 999.0);
+        }
+        if wants("rockets") {
+            let _ = self.inventory.give(&owned, "q1:ammo/rockets", 50.0, 999.0);
+        }
+        if wants("cells") {
+            let _ = self.inventory.give(&owned, "q1:ammo/cells", 100.0, 999.0);
+        }
+        if wants("armor") || wants("armour") {
+            if lowered.contains("mega") {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.armor_kind = "q1".to_string();
+                    record.armor_absorption = 0.33;
+                }
+            } else {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.armor_kind = "q1".to_string();
+                    record.armor_absorption = 0.8;
+                }
+            }
+        }
+        if wants("health") || wants("megahealth") {
+            if let Some(record) = self.client_records.get_mut(index) {
+                record.health = 200.0;
+            }
+        }
+        for powerup in ["quad", "invulnerability", "invisibility", "suit"] {
+            if wants(powerup) {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    let until = self.sim_ms / 1000.0 + 60.0;
+                    record.powerups.push((powerup.to_string(), until));
+                }
+            }
+        }
+        self.emit_owned_print("give");
+    }
+
+    /// Weapon selection leg of `playerCommand`: owned weapons are those
+    /// with an inventory count above zero; `use` matches by name.
+    fn apply_weapon_select(&mut self, index: usize, name: &str, query: &str) {
+        let (actor_id, current) = match self.client_records.get(index) {
+            Some(record) => (record.actor.clone(), record.active_weapon.clone()),
+            None => return,
+        };
+        let mut owned: Vec<String> = Q1_BASE_WEAPONS
+            .iter()
+            .filter(|weapon| self.inventory.count(&actor_id, &format!("q1:weapon/{weapon}")) > 0.0)
+            .map(|weapon| weapon.to_string())
+            .collect();
+        if owned.is_empty() {
+            owned.push(current.clone());
+        }
+        let selected: Option<String> = if name == "use" {
+            let needle = query.to_ascii_lowercase().replace(' ', "");
+            let stripped = needle.strip_prefix("q1:weapon/").unwrap_or(&needle).to_string();
+            owned
+                .iter()
+                .find(|weapon| *weapon == &needle || *weapon == &stripped)
+                .cloned()
+        } else {
+            let position = owned.iter().position(|weapon| weapon == &current).unwrap_or(0);
+            let step = if name == "weapnext" { 1 } else { owned.len().saturating_sub(1) };
+            owned.get((position + step) % owned.len()).cloned()
+        };
+        if let Some(record) = self.client_records.get_mut(index) {
+            if let Some(selected) = selected {
+                record.active_weapon = selected;
+            }
+        }
+        self.emit_owned_print(name.to_string());
+    }
+
+    /// Consume the unified host outbox: each `PendingCommand` is applied
+    /// in order (userinfo/colors into the client records, `playerCommand`
+    /// effects for the rest) and counted. The host keeps draining via
+    /// `take_pending_commands`; the caller passes that vec here.
+    /// Returns the number of commands applied.
+    pub fn drain_pending_commands(&mut self, pending: Vec<PendingCommand>) -> usize {
+        let count = pending.len();
+        for command in &pending {
+            self.apply_pending_command(command);
+        }
+        count
     }
 
     fn emit_owned_print(&mut self, text: &str) {
@@ -658,6 +1085,147 @@ impl SharedSimulation {
             None => return Err("Guest runner is not installed".to_string()),
         }
         Ok(())
+    }
+}
+
+impl Q1SimulationSeam for SharedSimulation {
+    /// Live entity states from the Q1 foundation: one row per
+    /// `Q1Actor` with origin/angles/model/frame/skin/effects read off
+    /// the actor, model path resolved against the precache table
+    /// (unprecached paths read as index 0), `colorMap` set for player
+    /// slots, and visual alpha/scale encoded with the wide (Fitz/RMQ)
+    /// rule until a protocol is bound by the host. Rows sort by number
+    /// like TS `entities()`. When no Q1 runtime is loaded the result
+    /// is empty (non-Q1 sims carry no Q1 wire state).
+    fn entity_states(&self) -> Vec<Q1EntityState> {
+        let Some(q1) = &self.q1 else { return Vec::new() };
+        let max_clients = q1.game.max_clients;
+        let model_index = |path: &str| -> i32 {
+            if path.is_empty() {
+                return 0;
+            }
+            q1.game
+                .precaches
+                .models
+                .iter()
+                .position(|name| name == path)
+                .map(|index| index as i32)
+                .unwrap_or(0)
+        };
+        let mut states: Vec<Q1EntityState> = q1
+            .game
+            .entities
+            .iter()
+            .map(|entity| {
+                let player = entity.slot > 0 && entity.slot <= max_clients;
+                let alpha = entity.number("alpha");
+                let scale_raw = entity.number("scale");
+                let scale = if scale_raw == 0.0 { 1.0 } else { scale_raw };
+                let (alpha_bits, scale_bits) = q1_visual(666, alpha, scale);
+                Q1EntityState {
+                    number: entity.slot,
+                    origin: Vec3 {
+                        x: entity.origin[0] as f32,
+                        y: entity.origin[1] as f32,
+                        z: entity.origin[2] as f32,
+                    },
+                    angles: Vec3 {
+                        x: entity.angles[0] as f32,
+                        y: entity.angles[1] as f32,
+                        z: entity.angles[2] as f32,
+                    },
+                    model_index: model_index(&entity.model),
+                    frame: entity.frame,
+                    color_map: if player { entity.slot as i32 } else { 0 },
+                    skin: entity.skin,
+                    effects: entity.effects,
+                    alpha: alpha_bits,
+                    scale: scale_bits,
+                    step: entity.movement == "step",
+                }
+            })
+            .collect();
+        states.sort_by_key(|state| state.number);
+        states
+    }
+
+    /// Player view from the admission-order client records: the
+    /// `view_origin` stored at `add_client` (movement-player origins
+    /// would supersede this once a movement state lands). Host-minted
+    /// actors resolve by slot when the session token differs.
+    fn player_view_origin(&self, actor: &ActorId) -> Option<Vec3> {
+        self.record_index_for_actor(actor)
+            .and_then(|index| self.client_records.get(index))
+            .map(|record| record.view_origin)
+    }
+
+    /// Leaf cluster from a point: the foundation carries no BSP leaf
+    /// table, so every point reads as cluster 0 (documented
+    /// all-visible; pairs with `cluster_visible` below).
+    fn leaf_cluster(&self, _origin: Vec3) -> i32 {
+        0
+    }
+
+    /// Cluster visibility: all-visible (no PVS table in the
+    /// foundation). `Q1Host::frame_entities` therefore projects every
+    /// entity state to every player.
+    fn cluster_visible(&self, _from: i32, _to: i32) -> bool {
+        true
+    }
+
+    /// Client-data items word from the shared inventory + armor /
+    /// powerup record state, assembled with the shared Q1 bit helpers
+    /// (`q1_weapon_bit`, `q1_armor_bits`,
+    /// `q1_client_powerup_bits`) so the word matches the TS
+    /// `clientData` leg. `weapon` names the active weapon (bare or
+    /// `q1:weapon/`-prefixed); its bit is always set.
+    fn client_data_items(&self, actor: &ActorId, weapon: &str) -> i32 {
+        let Some(index) = self.record_index_for_actor(actor) else {
+            return 0;
+        };
+        let Some(record) = self.client_records.get(index) else {
+            return 0;
+        };
+        let active = weapon.strip_prefix("q1:weapon/").unwrap_or(weapon);
+        let mut items = 0i32;
+        for (ordinal, name) in Q1_BASE_WEAPONS.iter().enumerate() {
+            let owned = self.inventory.count(&record.actor, &format!("q1:weapon/{name}")) > 0.0;
+            if owned || *name == active || *name == record.active_weapon.as_str() {
+                items |= q1_weapon_bit(ordinal);
+            }
+        }
+        items |= q1_armor_bits(&record.armor_kind, record.armor_absorption);
+        let now = self.sim_ms / 1000.0;
+        let powerups: Vec<(&str, f64)> = record
+            .powerups
+            .iter()
+            .map(|(name, expires)| (name.as_str(), *expires))
+            .collect();
+        items |= q1_client_powerup_bits(&powerups, now);
+        items
+    }
+
+    /// Light-style entry (64 total). The foundation carries no style
+    /// table; entries are shell-owned via `set_light_style` and read
+    /// as empty until installed, matching `SimulationEvents::lightStyle`
+    /// defaults in the no-travel path.
+    fn light_style(&self, index: usize) -> String {
+        self.light_styles.get(index).cloned().unwrap_or_default()
+    }
+
+    fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Game clock in seconds: the Q1 foundation `time` once stepping
+    /// has advanced it, else the shell `sim_ms` clock.
+    fn game_time(&self) -> f64 {
+        if let Some(q1) = &self.q1 {
+            if q1.game.time > 0.0 {
+                return q1.game.time;
+            }
+        }
+        self.sim_ms / 1000.0
     }
 }
 
@@ -1234,5 +1802,146 @@ mod tests {
         let ordered = ordered_turns(&actors, &visited);
         assert_eq!(ordered.len(), 1);
         assert_eq!(ordered[0].slot, 2);
+    }
+
+    // --- W8-sim-seams: Q1 seam, outbox drain, snapshot rows ---
+
+    fn q1_sim() -> SharedSimulation {
+        let runtime = SourceRuntime {
+            kind: SourceRuntimeKind::Q1,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        create_simulation(options(), runtime).unwrap()
+    }
+
+    fn host_pending(_sim: &SharedSimulation, slot: u32, name: &str, args: &[&str]) -> PendingCommand {
+        use quake_contracts::identity::create_identity_owner;
+        use crate::network_hosts::UnifiedApplicationPlayer;
+        let owner = create_identity_owner("seam-test");
+        let client = owner.client(slot, 1);
+        let actor = owner.actor(slot, 1);
+        PendingCommand {
+            player: UnifiedApplicationPlayer { client, actor, source_entity: slot + 1 },
+            name: name.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn seam_projects_foundation_entities_and_views() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let states = sim.entity_states();
+        assert!(states.len() >= 3, "foundation entities must project, got {}", states.len());
+        assert!(states.windows(2).all(|w| w[0].number <= w[1].number), "sorted by number");
+        // Worldspawn (slot 0) and map entities carry foundation fields.
+        assert!(states.iter().any(|s| s.number == 0), "worldspawn row");
+        // Player view resolves from the client record (slot match,
+        // cross-session token tolerant).
+        use quake_contracts::identity::create_identity_owner;
+        let owner = create_identity_owner("seam-view");
+        let foreign = owner.actor(0, 1);
+        let origin = sim.player_view_origin(&foreign).expect("view from client record");
+        assert!(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite());
+        assert_eq!(sim.leaf_cluster(origin), 0);
+        assert!(sim.cluster_visible(0, 99), "documented all-visible");
+        // Items from starting loadout: axe bit is always set.
+        let items = sim.client_data_items(&foreign, "axe");
+        assert_ne!(items & 4096, 0, "axe bit must be set, items={items:#x}");
+        assert_eq!(sim.light_style(0), "");
+        sim.set_light_style(7, "m".to_string());
+        assert_eq!(sim.light_style(7), "m");
+        assert!(!sim.paused());
+        assert_eq!(sim.game_time(), 0.0);
+    }
+
+    #[test]
+    fn seam_frame_entities_uses_seam() {
+        use crate::network_family_hosts::Q1Host;
+        use quake_contracts::identity::create_identity_owner;
+        use quake_network::endpoint::NetworkAddress;
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let mut host = Q1Host::new(15, 1, vec!["progs/player.mdl".to_string()], vec![]).unwrap();
+        let owner = create_identity_owner("seam-frame");
+        let address = NetworkAddress::Loopback { id: "loop".to_string() };
+        let player = host.admit(&address, owner.client(0, 1), owner.actor(0, 1), 1).unwrap();
+        let frame = host.frame_entities(&sim, &player);
+        assert_eq!(frame.len(), sim.entity_states().len(), "all-visible projects every state");
+    }
+
+    #[test]
+    fn drain_applies_userinfo_and_colors() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let pending = vec![
+            host_pending(&sim, 0, "name", &["sixteen_chars_name_x"]),
+            host_pending(&sim, 0, "color", &["3", "4"]),
+        ];
+        assert_eq!(sim.drain_pending_commands(pending), 2);
+        let record = sim.client_record(0).expect("record");
+        assert_eq!(record.name, "sixteen_chars_n");
+        assert_eq!(record.shirt, 3);
+        assert_eq!(record.pants, 4);
+        assert!(record.userinfo.iter().any(|(k, v)| k == "color_top" && v == "3"));
+        assert!(sim.owned_pending() >= 2);
+        // Name with no args falls back to `unconnected` like TS.
+        let _ = sim.drain_pending_commands(vec![host_pending(&sim, 0, "name", &[])]);
+        assert_eq!(sim.client_record(0).unwrap().name, "unconnected");
+    }
+
+    #[test]
+    fn drain_applies_player_command_effects() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let before = sim.is_paused();
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "pause", &[])]);
+        assert_ne!(sim.is_paused(), before);
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "pause", &[])]);
+        assert_eq!(sim.is_paused(), before);
+        // god toggles the cheat flag; kill zeroes health.
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "god", &[])]);
+        assert!(sim.client_record(0).unwrap().god);
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "kill", &[])]);
+        assert_eq!(sim.client_record(0).unwrap().health, 0.0);
+        // give grants inventory; weapnext advances the active weapon.
+        let actor = sim.client_record(0).unwrap().actor.clone();
+        assert_eq!(sim.inventory.count(&actor, "q1:weapon/rocketlauncher"), 0.0);
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "give", &["rocketlauncher"])]);
+        assert!(sim.inventory.count(&actor, "q1:weapon/rocketlauncher") > 0.0);
+        sim.drain_pending_commands(vec![host_pending(&sim, 0, "weapnext", &[])]);
+        assert_ne!(sim.client_record(0).unwrap().active_weapon, "axe");
+        // Unknown commands are reported, not applied silently.
+        let _ = sim.drain_pending_commands(vec![host_pending(&sim, 0, "bogus", &[])]);
+        assert!(sim.owned_pending() > 0);
+    }
+
+    #[test]
+    fn snapshot_carries_foundation_rows() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        sim.tick(1).unwrap();
+        let snap = sim.capture_live_presentation();
+        assert_eq!(snap.kind, "q1");
+        assert!(snap.entities.len() >= 3, "entity rows from foundation");
+        assert!(snap.entities.windows(2).all(|w| w[0].number <= w[1].number));
+        assert!(snap.entities.iter().any(|row| row.number == 0), "worldspawn row");
+        assert_eq!(snap.clients.len(), 1);
+        assert_eq!(snap.clients[0].1, "hero");
+        // Colors pack `shirt * 16 + pants` (0 defaults here).
+        assert_eq!(snap.clone().light_styles.len(), 64);
+        // Q2 snapshot carries counts; entity rows stay empty (no
+        // iteration API) but the frame/count still advance.
+        let q2_runtime = SourceRuntime {
+            kind: SourceRuntimeKind::Q2,
+            product: "baseq2".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut q2_sim = create_simulation(options(), q2_runtime).unwrap();
+        q2_sim.tick(1).unwrap();
+        let q2_snap = q2_sim.capture_live_presentation();
+        assert_eq!(q2_snap.kind, "q2");
+        assert!(q2_snap.entity_count >= 1);
     }
 }

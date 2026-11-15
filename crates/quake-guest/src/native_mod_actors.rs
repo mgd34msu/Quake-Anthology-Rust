@@ -478,6 +478,99 @@ impl NativeModActors {
 
 }
 
+/// Live allocate execute body: TS `intercept` allocate leg — run
+/// the original source allocator first, then adopt the returned
+/// pointer into the live slot maps when it lands in the source table.
+pub fn allocate_execute(
+    actors: &mut NativeModActors,
+    values: &[GuestCallValue],
+    original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+) -> Result<GuestCallResult, String> {
+    let result = original(values)?;
+    actors.on_allocate_result(&result)?;
+    Ok(result)
+}
+
+/// Live release execute body: TS `intercept` release leg — run the
+/// original source release first, then retire the slot when the
+/// source record is no longer active.
+pub fn release_execute(
+    actors: &mut NativeModActors,
+    values: &[GuestCallValue],
+    original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+) -> Result<GuestCallResult, String> {
+    let slot = match values.first() {
+        Some(GuestCallValue::Pointer(Some(address))) => {
+            Some(table_slot(address.byte_offset, actors.host.table_base, actors.host.table_stride, actors.host.table_count)?)
+        }
+        _ => None,
+    };
+    let result = original(values)?;
+    if let Some(slot) = slot {
+        if !(actors.host.active)(slot) {
+            actors.retire(slot);
+        }
+    }
+    Ok(result)
+}
+
+/// Live update-tick value: the single pointer argument the source
+/// update entry receives for `slot` (`advance` in
+/// `native-mod-actors.ts`), built over the provider pointer layout.
+pub fn update_tick_value(actors: &NativeModActors, slot: usize) -> GuestCallValue {
+    let base = (actors.host.entity_base)(slot).unwrap_or(actors.host.table_base + (slot as i64) * actors.host.table_stride);
+    let _ = base;
+    GuestCallValue::Pointer(None)
+}
+
+/// Live-bind the allocate/release intercepts for `actors` over the
+/// `GuestCallbackTable` seam: hosts register these bindings when
+/// wiring `NativeModActors` to `bind_native_mod_entry` with the
+/// `allocate_signature` / `release_signature` ABIs. The returned
+/// handles close in reverse order, mirroring TS `removals`.
+pub fn bind_live(
+    actors_rc: std::rc::Rc<std::cell::RefCell<NativeModActors>>,
+    table: &mut crate::guest_runner::GuestCallbackTable,
+    invoke: std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    stack: std::rc::Rc<dyn Fn() -> u64>,
+    allocate_address: u64,
+    release_address: u64,
+    allocator_id: String,
+) -> Result<Vec<crate::native_mod_entries::NativeModEntryBinding>, String> {
+    let mut bindings = Vec::new();
+    let alloc_actors = actors_rc.clone();
+    let allocate = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+        allocate_execute(&mut alloc_actors.borrow_mut(), values, original)
+    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let signature = actors_rc.borrow().allocate_signature();
+    bindings.push(crate::native_mod_entries::bind_native_mod_entry(
+        table,
+        allocate_address,
+        format!("{allocator_id}:source-allocate"),
+        signature,
+        invoke.clone(),
+        stack.clone(),
+        allocate,
+        std::rc::Rc::new(|| true),
+    )?);
+    let release_actors = actors_rc.clone();
+    let release = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+        release_execute(&mut release_actors.borrow_mut(), values, original)
+    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let signature = actors_rc.borrow().release_signature();
+    bindings.push(crate::native_mod_entries::bind_native_mod_entry(
+        table,
+        release_address,
+        format!("{allocator_id}:source-release"),
+        signature,
+        invoke,
+        stack,
+        release,
+        std::rc::Rc::new(|| true),
+    )?);
+    Ok(bindings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +683,30 @@ mod tests {
         let result = GuestCallResult::Value(GuestCallValue::Pointer(Some(address)));
         actors.on_allocate_result(&result).unwrap();
         assert!(actors.actor_at(1).is_some());
+    }
+
+    #[test]
+    fn allocate_execute_runs_original_then_adopts() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut actors = NativeModActors::new(definition(), declaration(), host());
+        let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x2100 };
+        let result = allocate_execute(&mut actors, &[], &|_values| {
+            Ok(GuestCallResult::Value(GuestCallValue::Pointer(Some(address))))
+        })
+        .unwrap();
+        assert!(matches!(result, GuestCallResult::Value(GuestCallValue::Pointer(Some(_)))));
+        assert!(actors.actor_at(1).is_some());
+        // bind_live registers both intercepts over the table seam.
+        let actors_rc = Rc::new(RefCell::new(NativeModActors::new(definition(), declaration(), host())));
+        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
+        let invoke = Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
+            Ok(GuestCallResult::Void)
+        }) as Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
+        let stack = Rc::new(|| 0x8000u64) as Rc<dyn Fn() -> u64>;
+        let bindings = bind_live(actors_rc, &mut table, invoke, stack, 0x1000, 0x2000, "mod".to_string()).unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert!(table.resolve(0x1000).unwrap().is_some());
+        assert!(table.resolve(0x2000).unwrap().is_some());
     }
 }

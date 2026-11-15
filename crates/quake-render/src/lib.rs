@@ -107,3 +107,4 @@ pub use raster::{
     draw_triangle, gl_capability, gl_draw_arrays, post_triangle_vertices, Framebuffer, GlCapability,
 };
 pub mod particles_q3_system;
+pub mod scene_world;

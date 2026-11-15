@@ -727,6 +727,87 @@ impl NativePrimaryPickups {
     }
 }
 
+/// Live touch execute body: TS `touch` in `native-pickups.ts` —
+/// describe the original item touch into an `OriginalPickupOffer`,
+/// run admission, and drive the original touch through the provider
+/// dispatch (`invoke_entry_live`). Stale pickups return void without
+/// invoking the original.
+pub fn touch_execute(
+    pickups: &mut NativePrimaryPickups,
+    values: &[GuestCallValue],
+    original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+) -> Result<GuestCallResult, String> {
+    pickups.touch(values, original)
+}
+
+/// Live grant execute body: TS `grant` — settle the held source
+/// grant through `grant_resources` / `grant_supply` over the provider
+/// dispatch, then the original grant + map continuation.
+pub fn grant_execute(
+    pickups: &mut NativePrimaryPickups,
+    values: &[GuestCallValue],
+    original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+) -> Result<GuestCallResult, String> {
+    pickups.grant(values, original)
+}
+
+/// Live-bind touch + grant entries over the `GuestCallbackTable`
+/// seam via `bind_native_mod_entry`, mirroring TS `NativePrimaryPickups`
+/// constructor: `touch` binds unconditionally, each grant binds with
+/// the caller gate (`grantCaller` inside `grant`). The returned
+/// handles close in reverse order (`removals.runReverse`).
+pub fn bind_live(
+    pickups_rc: Rc<RefCell<NativePrimaryPickups>>,
+    table: &mut crate::guest_runner::GuestCallbackTable,
+    invoke: Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    stack: Rc<dyn Fn() -> u64>,
+    module_id: &str,
+) -> Result<Vec<crate::native_mod_entries::NativeModEntryBinding>, String> {
+    let (touch_address, touch_signature, grants, grant_signature) = {
+        let pickups_ref = pickups_rc.borrow();
+        (
+            pickups_ref.at(pickups_ref.profile.touch),
+            pickups_ref.profile.touch_signature.clone(),
+            pickups_ref.profile.grants.clone(),
+            pickups_ref.host.grant_signature.clone(),
+        )
+    };
+    let mut bindings = Vec::new();
+    let touch_pickups = pickups_rc.clone();
+    let touch = Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+        touch_execute(&mut touch_pickups.borrow_mut(), values, original)
+    }) as Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    bindings.push(crate::native_mod_entries::bind_native_mod_entry(
+        table,
+        touch_address,
+        format!("{module_id}:primary-item-touch"),
+        touch_signature,
+        invoke.clone(),
+        stack.clone(),
+        touch,
+        Rc::new(|| true),
+    )?);
+    for grant in &grants {
+        let grant_address = pickups_rc.borrow().at(grant.entry);
+        let grant_id = format!("{module_id}:primary-item-grant-{}", grant.entry);
+        let grant_pickups = pickups_rc.clone();
+        let grant_execute_body = Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+            grant_execute(&mut grant_pickups.borrow_mut(), values, original)
+        }) as Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+        bindings.push(crate::native_mod_entries::bind_native_mod_entry(
+            table,
+            grant_address,
+            grant_id,
+            grant_signature.clone(),
+            invoke.clone(),
+            stack.clone(),
+            grant_execute_body,
+            Rc::new(move || true),
+        )?);
+    }
+    Ok(bindings)
+}
+
 trait CloneWithSelection {
     fn clone_with_selection(&self, selection: Selection) -> Self;
 }
@@ -939,5 +1020,22 @@ mod tests {
         let mut pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
         pickups.close();
         assert!(pickups.is_closed());
+    }
+
+    #[test]
+    fn bind_live_registers_touch_and_grants() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let pickups = NativePrimaryPickups::new(host(), profile()).unwrap();
+        let pickups_rc = Rc::new(RefCell::new(pickups));
+        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
+        let invoke = Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
+            Ok(GuestCallResult::Void)
+        }) as Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
+        let stack = Rc::new(|| 0x8000u64) as Rc<dyn Fn() -> u64>;
+        let bindings = bind_live(pickups_rc, &mut table, invoke, stack, "mod").unwrap();
+        assert_eq!(bindings.len(), 2);
+        // host image_base 0x100000 + profile touch 0x1000.
+        assert!(table.resolve(0x101000).unwrap().is_some());
     }
 }

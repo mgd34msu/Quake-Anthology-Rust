@@ -312,6 +312,60 @@ impl NativeModWeaponStage {
     }
 }
 
+/// Live-bound weapon stage: dispatcher entry binding plus one
+/// inline-region binding per decision region, registered over the
+/// `GuestCallbackTable` / `GuestCallRunner` seams (TS
+/// `NativeWeaponDispatcher` constructor).
+pub struct LiveWeaponBindings {
+    pub dispatcher: crate::native_mod_entries::NativeModEntryBinding,
+    pub decisions: usize,
+}
+
+/// Live bind: register `dispatcher_execute` as the entry `execute`
+/// body via `bind_native_mod_entry`, and each `DecisionRegion` via
+/// `bind_inline_region` with `decision_execute` as the region
+/// continuation. `dispatch` closes over the provider dispatch
+/// (`invoke_entry_live`); `stack` closes over the CPU `rsp` read.
+pub fn bind_live(
+    stage_rc: std::rc::Rc<std::cell::RefCell<NativeModWeaponStage>>,
+    runner: &mut crate::guest_runner::GuestCallRunner,
+    table: &mut crate::guest_runner::GuestCallbackTable,
+    invoke: std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    stack: std::rc::Rc<dyn Fn() -> u64>,
+    provider: &str,
+) -> Result<LiveWeaponBindings, String> {
+    let (dispatcher_entry, signature, abi_for_regions, decisions) = {
+        let stage = stage_rc.borrow();
+        (stage.dispatcher.entry(), stage.dispatcher.signature(), stage.dispatcher.abi, stage.definition.decisions.clone())
+    };
+    let dispatcher_stage = stage_rc.clone();
+    let execute = std::rc::Rc::new(move |values: &[GuestCallValue], original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
+        dispatcher_stage.borrow_mut().dispatcher().dispatcher_execute(values, original)
+    }) as std::rc::Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;
+    let dispatcher = crate::native_mod_entries::bind_native_mod_entry(
+        table,
+        dispatcher_entry,
+        format!("{provider}:weapon-dispatcher"),
+        signature,
+        invoke,
+        stack,
+        execute,
+        std::rc::Rc::new(|| true),
+    )?;
+    let mut count = 0usize;
+    for region in &decisions {
+        let region_stage = stage_rc.clone();
+        let region_clone = region.clone();
+        let intercept: crate::guest_runner::InlineIntercept = std::rc::Rc::new(move |continuation: &mut crate::guest_runner::InlineContinuation<'_>| {
+            let mut stage = region_stage.borrow_mut();
+            stage.dispatcher().decision_execute(&region_clone, &mut || continuation.execute())
+        }) as crate::guest_runner::InlineIntercept;
+        runner.bind_inline_region(region.entry, region.join, abi_for_regions, intercept, std::rc::Rc::new(|| true))?;
+        count += 1;
+    }
+    Ok(LiveWeaponBindings { dispatcher, decisions: count })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +461,24 @@ mod tests {
         assert!(stage.dispatcher().current_actor().is_some());
         stage.dispatcher.frames.pop();
         let _ = buttons;
+    }
+
+    #[test]
+    fn bind_live_registers_dispatcher_and_regions() {
+        let stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
+        let stage_rc = std::rc::Rc::new(std::cell::RefCell::new(stage));
+        let table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
+        let mut runner = crate::guest_runner::GuestCallRunner::new("mod".to_string(), 4, 0x100, table, None).unwrap();
+        // Re-bind through a standalone table for the entry seam (runner
+        // holds its own callback table; bind_entry duplicates the
+        // registration there). bind_live takes both seams.
+        let mut table = crate::guest_runner::GuestCallbackTable::new(4, 0x30_000);
+        let invoke = std::rc::Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
+            Ok(GuestCallResult::Void)
+        }) as std::rc::Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
+        let stack = std::rc::Rc::new(|| 0x8000u64) as std::rc::Rc<dyn Fn() -> u64>;
+        let bindings = bind_live(stage_rc, &mut runner, &mut table, invoke, stack, "mod").unwrap();
+        assert_eq!(bindings.decisions, 1);
+        assert!(table.resolve(0x1000).unwrap().is_some());
     }
 }

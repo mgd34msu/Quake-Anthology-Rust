@@ -3019,3 +3019,5 @@ pub mod q3_game_runtime;
 pub mod q3_item_runtime;
 pub mod q3_mover_runtime;
 pub mod q3_spawn_handlers;
+pub mod q2_overlay_moves;
+pub mod q2_species_live;

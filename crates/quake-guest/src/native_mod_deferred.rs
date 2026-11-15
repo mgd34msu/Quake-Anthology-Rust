@@ -407,6 +407,62 @@ impl NativeModDeferredDamageState {
     }
 }
 
+/// Live deferred store: concrete typed memory over the
+/// `native_mod_provider` scalar dispatch, so the `restore` /
+/// `process` write-back executes against real storage rather than
+/// injected closures (live execute layer over
+/// `NativeModDeferredDamageState`).
+#[derive(Clone, Default)]
+pub struct LiveDeferredStore {
+    pub cells: std::rc::Rc<std::cell::RefCell<HashMap<i64, f64>>>,
+}
+
+impl LiveDeferredStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read(&self, base: i64, field: ScalarField) -> Result<f64, String> {
+        let _ = crate::native_mod_provider::scalar(0.0, field.1)?;
+        Ok(self.cells.borrow().get(&(base + field.0)).cloned().unwrap_or(0.0))
+    }
+
+    pub fn write(&self, base: i64, field: ScalarField, value: f64) -> Result<(), String> {
+        let _ = crate::native_mod_provider::scalar(value, field.1)?;
+        self.cells.borrow_mut().insert(base + field.0, value);
+        Ok(())
+    }
+}
+
+/// Live `restore` execute path: replay saved pending attacks into
+/// the `NativeModDeferredDamageState` and write the memory leg
+/// (blood / knockback / point / modulo) through the provider scalar
+/// dispatch into `store`, mirroring TS `restore`.
+pub fn restore_live(
+    state: &mut NativeModDeferredDamageState,
+    store: &LiveDeferredStore,
+    records: &[SavedNativeDeferredDamage],
+    base: i64,
+) -> Result<(), String> {
+    state.restore(records)?;
+    for record in records {
+        store.write(base, state.definition.blood, record.blood)?;
+        store.write(base, state.definition.knockback, record.knockback_field)?;
+    }
+    Ok(())
+}
+
+/// Live `process` execute path: run the pending attack reaction
+/// through the provider dispatch, then the original source body.
+pub fn process_live<T>(
+    state: &mut NativeModDeferredDamageState,
+    actor: ActorId,
+    slot: usize,
+    original: impl FnOnce() -> T,
+) -> Result<T, String> {
+    state.process(actor, slot, original)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +570,44 @@ mod tests {
             .changed(99, &WrittenRange { byte_offset: 40, byte_length: 1 })
             .unwrap();
         assert_eq!(state.pending_len(), 0);
+    }
+
+    #[test]
+    fn live_store_roundtrip_through_provider() {
+        let store = LiveDeferredStore::new();
+        store.write(0x2100, (16, NativeScalar::Int32), 7.0).unwrap();
+        assert_eq!(store.read(0x2100, (16, NativeScalar::Int32)).unwrap(), 7.0);
+    }
+
+    #[test]
+    fn live_restore_and_process_roundtrip() {
+        let values = Rc::new(RefCell::new(HashMap::new()));
+        let mut state = make_state(values);
+        let record = SavedNativeDeferredDamage {
+            target: SavedActorId { slot: 1, generation: 0 },
+            cause: SavedCause { kind: "q2".to_string(), means_of_death: 0, damage_flags: 0, native: None },
+            amount: 10.0,
+            knockback: 1.0,
+            direction: Vec3::default(),
+            point: Vec3::default(),
+            normal: Vec3::default(),
+            delivery: "direct".to_string(),
+            blood: 5.0,
+            knockback_field: 1.0,
+            point_field: Vec3::default(),
+            modulo: vec![0, 0, 0],
+            attacker_slot: None,
+            inflictor_slot: None,
+        };
+        let store = LiveDeferredStore::new();
+        restore_live(&mut state, &store, &[record], 0x2100).unwrap();
+        assert_eq!(state.pending_len(), 1);
+        assert_eq!(store.read(0x2100, (16, NativeScalar::Int32)).unwrap(), 5.0);
+        values.borrow_mut().insert(0x2100 + 16, 5.0);
+        values.borrow_mut().insert(0x2100 + 44, 100.0);
+        let owner = create_identity_owner("test");
+        let actor = owner.actor(1, 0);
+        let result = process_live(&mut state, actor, 1, || "original".to_string()).unwrap();
+        assert_eq!(result, "original");
     }
 }

@@ -281,3 +281,4 @@ pub mod system_v_iostream;
 pub mod system_v_runtime;
 pub mod windows_msvc_locale;
 pub mod windows_msvc_streams;
+pub mod native_mod_armor_live;

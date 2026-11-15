@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 rerelease monster species stats. Generated from the monster
 //! definitions in `src/content/q2/rerelease/monsters/*.ts` and
-//! `base-variants/*.ts`; do not edit by hand.
+//! `base-variants/*.ts`, except for the proboscis projectile rows at the
+//! end of `SPECIES`, which are hand-maintained from
+//! `base-variants/proboscis.ts` (`createProboscis` fires
+//! `parasite_proboscis` and `parasite_proboscis_segment`; both are
+//! created with health 0 there, so they are exempt from the usual
+//! non-zero health invariant).
 
 /// One rerelease monster species.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -318,6 +323,31 @@ pub const SPECIES: &[Species] = &[
         scale: 1.0,
         initial_move: "",
     },
+    // `base-variants/proboscis.ts`: `fire` creates the tip with
+    // `health: 0, mass: 0` (and no gib threshold), then `speed = 1250`.
+    // Not a `monster_` species; `entity_kind` classifies it as `Other`.
+    Species {
+        classname: "parasite_proboscis",
+        kind: "proboscis",
+        model: "models/monsters/parasite/tip/tris.md2",
+        health: 0.0,
+        gib: 0.0,
+        mass: 0.0,
+        scale: 1.0,
+        initial_move: "",
+    },
+    // `base-variants/proboscis.ts`: `fire` creates the segment with
+    // `renderFlags = 128`; no combat record is created for it.
+    Species {
+        classname: "parasite_proboscis_segment",
+        kind: "proboscis_segment",
+        model: "models/monsters/parasite/segment/tris.md2",
+        health: 0.0,
+        gib: 0.0,
+        mass: 0.0,
+        scale: 1.0,
+        initial_move: "",
+    },
 ];
 
 /// Looks up a species by classname.
@@ -332,7 +362,10 @@ mod species_tests {
     #[test]
     fn all_present() {
         assert!(SPECIES.len() >= 20);
-        assert!(SPECIES.iter().all(|s| s.health != 0.0));
+        // Proboscis projectile rows are created with health 0 in TS.
+        assert!(SPECIES
+            .iter()
+            .all(|s| { s.health != 0.0 || matches!(s.kind, "proboscis" | "proboscis_segment") }));
         for wanted in [
             "monster_berserk",
             "monster_tank",
@@ -356,12 +389,28 @@ mod species_tests {
         assert_eq!(species("monster_berserk").unwrap().health, 240.0);
         assert_eq!(species("monster_medic_commander").unwrap().health, 600.0);
         assert_eq!(species("monster_tank_commander").unwrap().health, 1000.0);
+        // Proboscis projectile rows (`base-variants/proboscis.ts`).
+        let tip = species("parasite_proboscis").unwrap();
+        assert_eq!(tip.kind, "proboscis");
+        assert_eq!(tip.model, "models/monsters/parasite/tip/tris.md2");
+        assert_eq!(tip.health, 0.0);
+        assert_eq!(tip.mass, 0.0);
+        assert_eq!(tip.initial_move, "");
+        let segment = species("parasite_proboscis_segment").unwrap();
+        assert_eq!(segment.kind, "proboscis_segment");
+        assert_eq!(segment.model, "models/monsters/parasite/segment/tris.md2");
+        assert_eq!(segment.health, 0.0);
         assert!(species("monster_nope").is_none());
     }
 
     #[test]
     fn health_order() {
-        let healths: Vec<f64> = SPECIES.iter().map(|s| s.health).collect();
+        // Proboscis projectile rows are the only zero-health entries.
+        let healths: Vec<f64> = SPECIES
+            .iter()
+            .filter(|s| !matches!(s.kind, "proboscis" | "proboscis_segment"))
+            .map(|s| s.health)
+            .collect();
         assert!(healths.iter().all(|h| *h > 0.0 && *h <= 20000.0));
         let jorg = species("monster_jorg").unwrap();
         assert!(jorg.health >= 8000.0);

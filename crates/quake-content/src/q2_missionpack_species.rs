@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 rerelease monster species stats. Generated from the monster
 //! definitions in `src/content/q2/rerelease/monsters/*.ts` and
-//! `base-variants/*.ts`; do not edit by hand.
+//! `base-variants/*.ts`, except for the power-armor mapping below, which
+//! records the `initialize` hooks of
+//! `src/content/q2/missionpacks/monsters/power-armor.ts` for the species
+//! that grant a monster power armor (`monsterPowerArmor(context,
+//! "shield", 400)` in `boss5.ts` and `gladb.ts`).
 
 /// One rerelease monster species.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -220,6 +224,28 @@ pub const SPECIES: &[Species] = &[
     },
 ];
 
+/// Shared monster-power inventory item (`power-armor.ts`).
+pub const MONSTER_POWER_ITEM: &str = "q2:monster-power";
+/// Power-armor protection kind granted by boss5 and gladb.
+pub const POWER_ARMOR_KIND: &str = "shield";
+/// Power-armor cells granted by boss5 and gladb (`cells: 400`).
+pub const POWER_ARMOR_CELLS: i32 = 400;
+
+/// Power armor granted by a missionpack species' `initialize` hook, if
+/// any. `boss5.ts` and `gladb.ts` each call
+/// `monsterPowerArmor(context, "shield", 400)`; no other species does.
+pub fn power_armor(classname: &str) -> Option<(&'static str, i32)> {
+    match classname {
+        "monster_boss5" | "monster_gladb" => Some((POWER_ARMOR_KIND, POWER_ARMOR_CELLS)),
+        _ => None,
+    }
+}
+
+/// Whether a species grants a monster power armor at spawn.
+pub fn has_power_armor(classname: &str) -> bool {
+    power_armor(classname).is_some()
+}
+
 /// Looks up a missionpack species by classname.
 pub fn species(classname: &str) -> Option<&'static Species> {
     SPECIES.iter().find(|s| s.classname == classname)
@@ -257,6 +283,15 @@ mod missionpack_species_tests {
         assert_eq!(species("monster_widow2").unwrap().health, 2800.0);
         assert_eq!(species("monster_medic_commander").unwrap().health, 600.0);
         assert_eq!(species("monster_kamikaze").unwrap().mass, 100.0);
+        // Power armor (`power-armor.ts` initialize hooks).
+        assert_eq!(power_armor("monster_boss5"), Some(("shield", 400)));
+        assert_eq!(power_armor("monster_gladb"), Some(("shield", 400)));
+        assert!(has_power_armor("monster_boss5"));
+        assert!(has_power_armor("monster_gladb"));
+        assert!(!has_power_armor("monster_gekk"));
+        assert!(!has_power_armor("monster_stalker"));
+        assert!(power_armor("monster_nope").is_none());
+        assert_eq!(MONSTER_POWER_ITEM, "q2:monster-power");
         assert!(species("monster_nope").is_none());
     }
 

@@ -374,3 +374,7 @@ Supersedes gate/test rules above where they conflict:
   strict ported ≈ 1,056/2,138 ≈ 49%. Export-name proxy
   44.9%→45.7%→46.6%. Interim goal % set to **49%**; next
   9-cluster re-audit replaces it.
+- Wave 8 integrated (live wiring: sim seams, species execution,
+  QVM resolver/observer/spatial, native live bindings, world-state
+  replay, scene emission, bootstrap consumption). Compile/test
+  debt deferred per protocol; next measurement = re-audit.

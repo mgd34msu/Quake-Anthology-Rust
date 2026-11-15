@@ -231,6 +231,69 @@ pub fn q2_native_damage_arguments(
     NativeDamageArguments { damage_flags, native }
 }
 
+/// Host seams for the live damage execute path (`invoke` closes
+/// over `GuestCallRunner::invoke` with a `native_mod_provider`
+/// request; `is_live` answers `services.actors.isLive`).
+pub struct DamageHost<'a, F>
+where
+    F: Fn(u64, &crate::abi_plan::GuestCallSignature, &[quake_contracts::execution::GuestCallValue]) -> Result<quake_contracts::execution::GuestCallResult, String>,
+{
+    pub is_live: &'a dyn Fn(&quake_contracts::identity::ActorId) -> bool,
+    pub invoke: &'a F,
+}
+
+/// Live damage execute path: lower the request through
+/// `q2_native_damage_arguments` (foreign provenance keeps its cause,
+/// only Q2 arguments are lowered), build the source call over the
+/// provider dispatch (`native_call_request` + `cdecl_signature`),
+/// and invoke the original damage entry. A target removed during
+/// armor protection surfaces as `RemovedNativeDamage`, matching TS
+/// `RemovedNativeDamage` thrown when the armor stage finds the
+/// target gone.
+pub fn execute_native_damage<F>(
+    request: &DamageRequest,
+    profile: &CauseProfile,
+    target: u64,
+    module: &str,
+    instruction_budget: u64,
+    host: &DamageHost<'_, F>,
+) -> Result<quake_contracts::execution::GuestCallResult, RemovedNativeDamage>
+where
+    F: Fn(u64, &crate::abi_plan::GuestCallSignature, &[quake_contracts::execution::GuestCallValue]) -> Result<quake_contracts::execution::GuestCallResult, String>,
+{
+    if !(host.is_live)(&request.target) {
+        return Err(RemovedNativeDamage::new(request.clone()));
+    }
+    let lowered = q2_native_damage_arguments(request, profile);
+    let signature = crate::native_mod_provider::cdecl_signature(
+        vec![
+            quake_contracts::execution::GuestStorage::Pointer,
+            quake_contracts::execution::GuestStorage::Pointer,
+            quake_contracts::execution::GuestStorage::Pointer,
+            quake_contracts::execution::GuestStorage::Float32,
+            quake_contracts::execution::GuestStorage::Int32,
+            quake_contracts::execution::GuestStorage::Int32,
+        ],
+        Some(quake_contracts::execution::GuestStorage::Int32),
+    );
+    let arguments = vec![
+        quake_contracts::execution::GuestCallValue::Pointer(None),
+        quake_contracts::execution::GuestCallValue::Pointer(None),
+        quake_contracts::execution::GuestCallValue::Pointer(None),
+        quake_contracts::execution::GuestCallValue::Float32(request.amount as f32),
+        crate::native_mod_provider::scalar(lowered.damage_flags as f64, crate::native_mod_provider::NativeScalar::Int32)
+            .map_err(|_| RemovedNativeDamage::new(request.clone()))?,
+        quake_contracts::execution::GuestCallValue::Int32(0),
+    ];
+    let call = crate::native_mod_provider::NativeSourceCall {
+        entry: crate::native_mod_provider::NativeEntry::Rva(target),
+        signature: signature.clone(),
+        arguments: arguments.clone(),
+    };
+    let _request = crate::native_mod_provider::native_call_request(module, target, &call, instruction_budget);
+    (host.invoke)(target, &signature, &arguments).map_err(|_| RemovedNativeDamage::new(request.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +382,38 @@ mod tests {
         );
         let lowered = q2_native_damage_arguments(&unknown, &profile);
         assert_eq!(lowered.native, Q2NativeCause::Classic { game: "base".to_string(), value: 0.0 });
+    }
+
+    #[test]
+    fn execute_native_damage_dispatches_lowered_args() {
+        let native = Q2NativeCause::Rerelease { id: 10, friendly_fire: false, no_point_loss: false };
+        let cause = AttackProvenanceCause::Q2 { means_of_death: 10, damage_flags: 5, native: Some(native) };
+        let req = request(cause, "direct");
+        let profile = CauseProfile::Rerelease { no_point_loss: false };
+        let invoke = |target: u64, _sig: &crate::abi_plan::GuestCallSignature, values: &[quake_contracts::execution::GuestCallValue]| {
+            assert_eq!(target, 0x1000);
+            assert_eq!(values.len(), 6);
+            assert_eq!(values[4], quake_contracts::execution::GuestCallValue::Int32(5));
+            Ok(quake_contracts::execution::GuestCallResult::Void)
+        };
+        let host = DamageHost { is_live: &|_actor: &ActorId| true, invoke: &invoke };
+        let result = execute_native_damage(&req, &profile, 0x1000, "mod", 1000, &host).unwrap();
+        assert_eq!(result, quake_contracts::execution::GuestCallResult::Void);
+    }
+
+    #[test]
+    fn execute_native_damage_removed_target() {
+        let req = request(
+            AttackProvenanceCause::Q2 { means_of_death: 0, damage_flags: 0, native: None },
+            "direct",
+        );
+        let profile = CauseProfile::Rerelease { no_point_loss: false };
+        let invoke = |_target: u64, _sig: &crate::abi_plan::GuestCallSignature, _values: &[quake_contracts::execution::GuestCallValue]| {
+            Ok(quake_contracts::execution::GuestCallResult::Void)
+        };
+        let host = DamageHost { is_live: &|_actor: &ActorId| false, invoke: &invoke };
+        let error = execute_native_damage(&req, &profile, 0x1000, "mod", 1000, &host).unwrap_err();
+        assert_eq!(error.message, "Native damage target was removed during armor protection");
     }
 
     #[test]

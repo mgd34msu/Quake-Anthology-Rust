@@ -16,7 +16,10 @@ use std::rc::Rc;
 use quake_contracts::execution::{GuestCallResult, GuestCallValue};
 
 use crate::abi_plan::GuestCallSignature;
-use crate::guest_runner::GuestCallbackTable;
+use crate::guest_runner::{GuestCallRequest, GuestCallbackTable, GuestCallRunner, GuestCpuDrive};
+use crate::guest_regs::ProcessorState;
+use crate::native_mod_provider::{native_call_request, NativeSourceCall};
+use crate::x87::X87Memory;
 
 /// `NativeModEntryBinding` in `native-mod-entries.ts`.
 pub struct NativeModEntryBinding {
@@ -139,6 +142,47 @@ pub fn bind_native_mod_entry(
     })
 }
 
+/// Build the live `GuestCallRequest` for one original-entry call
+/// over the `native_mod_provider` dispatch seam
+/// (`native_call_request`): the `invoke` closure that `bind_native_mod_entry`
+/// and every `*_execute` body share to drive `GuestCallRunner::invoke`.
+pub fn entry_request(
+    module: &str,
+    target: u64,
+    signature: &GuestCallSignature,
+    values: &[GuestCallValue],
+    instruction_budget: u64,
+) -> GuestCallRequest {
+    native_call_request(
+        module,
+        target,
+        &NativeSourceCall {
+            entry: crate::native_mod_provider::NativeEntry::Rva(target),
+            signature: signature.clone(),
+            arguments: values.to_vec(),
+        },
+        instruction_budget,
+    )
+}
+
+/// Dispatch one original-entry call through `GuestCallRunner::invoke`
+/// using the provider-built request. This is the concrete
+/// `host.invoke(address, signature, values)` leg TS `bindNativeModEntry`
+/// closes over; host code supplies `memory` / `run_slice` from its CPU.
+pub fn invoke_entry_live(
+    runner: &mut GuestCallRunner,
+    state: &mut ProcessorState,
+    memory: &mut dyn X87Memory,
+    run_slice: &mut dyn GuestCpuDrive,
+    module: &str,
+    target: u64,
+    signature: &GuestCallSignature,
+    values: &[GuestCallValue],
+    instruction_budget: u64,
+) -> Result<GuestCallResult, String> {
+    runner.invoke(state, memory, run_slice, entry_request(module, target, signature, values, instruction_budget))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +201,15 @@ mod tests {
 
     fn table() -> GuestCallbackTable {
         GuestCallbackTable::new(4, 0x30_000)
+    }
+
+    #[test]
+    fn entry_request_builds_provider_dispatch() {
+        let request = entry_request("mod", 0x1000, &signature(), &[GuestCallValue::Int32(7)], 1000);
+        assert_eq!(request.module, "mod");
+        assert_eq!(request.target, 0x1000);
+        assert_eq!(request.instruction_budget, 1000);
+        assert_eq!(request.arguments, vec![GuestCallValue::Int32(7)]);
     }
 
     #[test]

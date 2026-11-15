@@ -2,14 +2,12 @@
 //! World view surface helpers (`render/scene/world.ts`).
 //! Copyright (C) 1996-2005 Id Software, Inc. GPL-2.0-or-later.
 //!
-//! Small contract helpers the world port lands on first: the default
-//! light styles tables, the index accessor, and the Q3 lightmap packing.
-//! The emission/visibility predicates on top of them — box/sphere/plane
-//! culling (`localBoxCulled`, `surfaceCulled`), the frontend light mask
-//! (`frontendLightMask`), and surface admission (`admitSurface`) — are
-//! ported here as pure functions. The full `WorldScene::load` /
-//! `prepareView` emission needs the DecodedWorld contracts and the
-//! material batch pipeline and stays staged.
+//! Pure emission helpers: the default light styles tables, the index
+//! accessor, and the Q3 lightmap packing; the culling predicates
+//! (`localBoxCulled`, `surfaceCulled`), the frontend light mask
+//! (`frontendLightMask`), surface admission (`admitSurface`), model
+//! ranges, legacy surface ordering, and translucent deferral used by
+//! the `WorldScene` worldspawn/brush emission in `scene_world`.
 
 use crate::materials::lighting::Q2LightStyle;
 use crate::materials::fog::FogPlane;
@@ -271,5 +269,183 @@ pub fn fragment_lights(
         .collect()
 }
 
+/// A model face/surface range (`DecodedWorld.models[i].faces` for Q1/Q2,
+/// `.surfaces` for Q3 in `contracts/scene.ts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelFaceRange {
+    pub first: usize,
+    pub count: usize,
+}
+
+/// `WorldScene.prepareWorldOperations` world range in
+/// `render/scene/world.ts`: `map.models[0]` (worldspawn) or the whole
+/// surface table when the map carries no models.
+pub fn worldspawn_range(
+    models: &[ModelFaceRange],
+    surface_count: usize,
+) -> ModelFaceRange {
+    match models.first() {
+        Some(range) => ModelFaceRange {
+            first: range.first,
+            count: range.count,
+        },
+        None => ModelFaceRange {
+            first: 0,
+            count: surface_count,
+        },
+    }
+}
+
+/// `WorldScene.prepareModel` model range in `render/scene/world.ts`:
+/// the range for a brush-model index (`map.models[modelIndex]`).
+/// Error kind: RangeError.
+pub fn model_face_range(models: &[ModelFaceRange], index: usize) -> Result<ModelFaceRange, String> {
+    models
+        .get(index)
+        .copied()
+        .ok_or_else(|| format!("Scene world index {index} outside {}", models.len()))
+}
+
+/// `prepareWorldOperations` sort key in `render/scene/world.ts` for a
+/// legacy surface without a registered shader: sky surfaces draw first
+/// (2), translucent next (9), opaque last (3). Q1 sky comes from
+/// `Q1SurfaceKind::Sky`; Q2 sky from surface flag 4.
+pub fn legacy_surface_order_rank(material_alpha: f64, is_sky: bool) -> f64 {
+    if is_sky {
+        2.0
+    } else if material_alpha < 1.0 {
+        9.0
+    } else {
+        3.0
+    }
+}
+
+/// `prepareView` translucent predicate in `render/scene/world.ts`:
+/// `operation.kind === "scene-group" && operation.order.kind ===
+/// "sequence" && operation.order.phase === "translucent"`.
+pub fn is_translucent_operation(operation: &crate::submissions::SceneOperation) -> bool {
+    matches!(
+        operation,
+        crate::submissions::SceneOperation::Group(group)
+            if matches!(
+                group.order,
+                crate::submissions::SceneGroupOrder::Sequence {
+                    phase: crate::submissions::SequencePhase::Translucent
+                }
+            )
+    )
+}
+
+/// `prepareView` submit split in `render/scene/world.ts`: translucent
+/// sequence groups defer until opaque entity submission is complete,
+/// preserving relative order inside each class.
+pub fn split_translucent(
+    operations: Vec<crate::submissions::SceneOperation>,
+) -> (Vec<crate::submissions::SceneOperation>, Vec<crate::submissions::SceneOperation>) {
+    let mut front = Vec::new();
+    let mut deferred = Vec::new();
+    for operation in operations {
+        if is_translucent_operation(&operation) {
+            deferred.push(operation);
+        } else {
+            front.push(operation);
+        }
+    }
+    (front, deferred)
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod emission_tests {
+    use super::*;
+
+    #[test]
+    fn worldspawn_and_model_ranges() {
+        let models = vec![
+            ModelFaceRange { first: 0, count: 2 },
+            ModelFaceRange { first: 2, count: 3 },
+        ];
+        assert_eq!(worldspawn_range(&models, 10), ModelFaceRange { first: 0, count: 2 });
+        assert_eq!(worldspawn_range(&[], 4), ModelFaceRange { first: 0, count: 4 });
+        assert_eq!(model_face_range(&models, 1), Ok(ModelFaceRange { first: 2, count: 3 }));
+        assert_eq!(
+            model_face_range(&models, 2),
+            Err("Scene world index 2 outside 2".to_string())
+        );
+    }
+
+    #[test]
+    fn legacy_order_rank_branches() {
+        assert_eq!(legacy_surface_order_rank(0.5, true), 2.0);
+        assert_eq!(legacy_surface_order_rank(1.0, true), 2.0);
+        assert_eq!(legacy_surface_order_rank(0.66, false), 9.0);
+        assert_eq!(legacy_surface_order_rank(1.0, false), 3.0);
+    }
+
+    #[test]
+    fn translucent_split_preserves_order() {
+        use crate::submissions::{
+            sequence_draw_group, DrawBatch, RenderOperation, SceneOperation, BatchLighting,
+            BatchSpace, BatchPrimitive, RenderState, BlendFactor, DepthTest, AlphaTest, CullMode,
+            TextureBinding,
+        };
+        use std::rc::Rc;
+        fn batch(state: RenderState) -> DrawBatch {
+            DrawBatch {
+                fog: None,
+                texture_effect: None,
+                space: BatchSpace::Clip,
+                primitive: Rc::new(BatchPrimitive::Triangles),
+                indices: vec![0, 1, 2],
+                texture: Rc::new(TextureBinding::BindImage {
+                    image: Rc::new(crate::submissions::RendererImage { ordinal: 1 }),
+                }),
+                state,
+                lighting: BatchLighting::Vertex,
+                texturing: crate::submissions::BatchTexturing::Single { vertices: Vec::new() },
+            }
+        }
+        let opaque_state = RenderState {
+            blend_source: BlendFactor::One,
+            blend_destination: BlendFactor::Zero,
+            depth_test: DepthTest::LessEqual,
+            depth_write: true,
+            alpha_test: AlphaTest::None,
+            cull: CullMode::Back,
+            depth_range: [0.0, 1.0],
+            polygon_offset: None,
+        };
+        let translucent_state = RenderState {
+            blend_source: BlendFactor::SrcAlpha,
+            blend_destination: BlendFactor::OneMinusSrcAlpha,
+            depth_test: DepthTest::LessEqual,
+            depth_write: false,
+            alpha_test: AlphaTest::None,
+            cull: CullMode::Back,
+            depth_range: [0.0, 1.0],
+            polygon_offset: None,
+        };
+        let operations = vec![
+            SceneOperation::Group(sequence_draw_group(
+                crate::submissions::SequencePhase::Translucent,
+                vec![batch(translucent_state.clone())],
+            )),
+            SceneOperation::Group(sequence_draw_group(
+                crate::submissions::SequencePhase::Opaque,
+                vec![batch(opaque_state)],
+            )),
+            SceneOperation::Group(sequence_draw_group(
+                crate::submissions::SequencePhase::Translucent,
+                vec![batch(translucent_state)],
+            )),
+            SceneOperation::Operation(RenderOperation::Draw { batches: vec![] }),
+        ];
+        let (front, deferred) = split_translucent(operations);
+        assert_eq!(front.len(), 2);
+        assert_eq!(deferred.len(), 2);
+        assert!(is_translucent_operation(&deferred[0]));
+        assert!(!is_translucent_operation(&front[0]));
+    }
+}
