@@ -2200,7 +2200,7 @@ mod tests {
             entries: inventory_entries(),
         }];
         let known: HashSet<String> = [actor_key(&actor(1, 1))].into();
-        let storage = |_| StorageKind::Copied;
+        let storage = |_: &SavedActorId| StorageKind::Copied;
         let mut live_combat = HashMap::new();
         let mut saved_state = combat_state();
         saved_state.armor.powered = PoweredProtection::Shield { cells: 99.0 };
@@ -2289,7 +2289,7 @@ mod tests {
             entries: inventory_entries(),
         }];
         let known: HashSet<String> = [actor_key(&actor(1, 1)), actor_key(&actor(2, 1))].into();
-        let storage = |_| StorageKind::Copied;
+        let storage = |_: &SavedActorId| StorageKind::Copied;
         let active = vec![actor(1, 1)];
         let (body_actions, combat_actions, inv_actions) = restore_shared_world_state_immediate(
             &bodies,

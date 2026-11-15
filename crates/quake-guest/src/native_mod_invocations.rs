@@ -243,9 +243,12 @@ mod tests {
         state.registers.write(Register::Rax, 64, 0x1234, false).unwrap();
         let mut invocations = NativeModInvocations::new();
         let authority = invocations.new_authority("donor retired".to_string(), Rc::new(|| false));
+        let state_ptr = std::ptr::addr_of_mut!(state);
         let result = invocations
             .run(&mut state, Rc::new(|| false), |inv| {
-                state.registers.write(Register::Rax, 64, 0x9999, false).unwrap();
+                unsafe {
+                    (*state_ptr).registers.write(Register::Rax, 64, 0x9999, false).unwrap();
+                }
                 inv.guard(&authority, || Err::<(), String>("donor retired".to_string()))
             })
             .unwrap();
@@ -328,9 +331,12 @@ mod tests {
         state.registers.write(Register::Rax, 64, 0x1234, false).unwrap();
         let mut invocations = NativeModInvocations::new();
         let authority = invocations.new_authority("donor retired".to_string(), Rc::new(|| false));
+        let state_ptr = std::ptr::addr_of_mut!(state);
         let result = run_live(&mut invocations, &mut state, Rc::new(|| false), &authority, |inv| {
             guard_live(inv, &authority, || {
-                state.registers.write(Register::Rax, 64, 0x9999, false).unwrap();
+                unsafe {
+                    (*state_ptr).registers.write(Register::Rax, 64, 0x9999, false).unwrap();
+                }
                 Err::<(), String>("donor retired".to_string())
             })
         })

@@ -597,7 +597,7 @@ mod tests {
             end_frame: Rc::new(|| {}),
             invoke_update: Rc::new(|_entry, _args, _ret, _actor| Ok(GuestCallResult::Void)),
             address_of: Rc::new(|_actor| 0x2000),
-            actor_at: Rc::new(|_slot| Some(actor)),
+            actor_at: Rc::new(move |_slot| Some(actor.clone())),
             is_live: Rc::new(|_actor| true),
             allocate_at_source: Rc::new(move |slot| owner.actor(slot as u32, 0)),
             release_actor: Rc::new(|_actor| {}),
@@ -692,7 +692,7 @@ mod tests {
         let mut actors = NativeModActors::new(definition(), declaration(), host());
         let address = quake_contracts::execution::GuestAddress { address_space: "test".to_string(), byte_offset: 0x2100 };
         let result = allocate_execute(&mut actors, &[], &|_values| {
-            Ok(GuestCallResult::Value(GuestCallValue::Pointer(Some(address))))
+            Ok(GuestCallResult::Value(GuestCallValue::Pointer(Some(address.clone()))))
         })
         .unwrap();
         assert!(matches!(result, GuestCallResult::Value(GuestCallValue::Pointer(Some(_)))));

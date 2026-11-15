@@ -329,7 +329,7 @@ impl QvmMemory {
 mod tests {
     use super::*;
 
-    fn memory() -> QvmMemory {
+    fn fresh_memory() -> QvmMemory {
         QvmMemory::new(vec![0u8; 64]).unwrap()
     }
 
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn decodes_pointers_and_spans() {
-        let memory = memory();
+        let memory = fresh_memory();
         assert_eq!(memory.pointer(0).unwrap(), None);
         assert_eq!(memory.pointer(8).unwrap(), Some(8));
         assert_eq!(memory.span(8, 4, 0).unwrap(), (8, 4));
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn publishes_watched_stores() {
-        let mut memory = memory();
+        let mut memory = fresh_memory();
         memory
             .observe(&[QvmWriteRange {
                 byte_offset: 0,

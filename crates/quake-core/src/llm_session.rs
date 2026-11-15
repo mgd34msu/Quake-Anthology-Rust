@@ -1421,13 +1421,13 @@ mod tests {
         assert_eq!(compose_instructions("primer", ""), "primer");
         assert_eq!(compose_instructions("", "turn"), "turn");
         assert!(compose_instructions("p", "t").contains("Instructions for the current request:"));
-        let mut_many: Vec<LlmSessionTurn> = (0..20)
+        let mut mut_many: Vec<LlmSessionTurn> = (0..20)
             .map(|i| LlmSessionTurn {
                 user: i.to_string(),
                 assistant: "a".into(),
             })
             .collect();
-        trim_turns(&mut_many);
+        trim_turns(&mut mut_many);
         assert_eq!(mut_many.len(), SESSION_MAX_TURNS);
     }
 

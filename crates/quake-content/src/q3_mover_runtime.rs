@@ -330,20 +330,20 @@ mod q3_mover_runtime_tests {
             time: 5000,
             previous_time: 4900,
         };
-        assert_eq!(rt.test_mask(0), 1);
-        assert_eq!(rt.test_mask(31), 31);
-        assert!(rt.needs_rotation([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]));
-        assert!(!rt.needs_rotation([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        assert_eq!(MoverRuntime::test_mask(0), 1);
+        assert_eq!(MoverRuntime::test_mask(31), 31);
+        assert!(MoverRuntime::needs_rotation([0.0, 0.0, 0.0], [0.0, 5.0, 0.0]));
+        assert!(!MoverRuntime::needs_rotation([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
         assert_eq!(rt.reversal_start(1000, 400), 4400);
         assert_eq!(rt.blocked_advance(1000), 1100);
-        assert_eq!(rt.use_next_state(POS1), ONE_TO_TWO);
-        assert_eq!(rt.use_next_state(ONE_TO_TWO), TWO_TO_ONE);
-        assert_eq!(rt.use_binary_start(1000), 1050);
-        assert_eq!(rt.initialize_duration(100.0, 100.0), 1000);
-        assert_eq!(rt.reached_state(ONE_TO_TWO), POS2);
+        assert_eq!(MoverRuntime::use_next_state(POS1), ONE_TO_TWO);
+        assert_eq!(MoverRuntime::use_next_state(ONE_TO_TWO), TWO_TO_ONE);
+        assert_eq!(MoverRuntime::use_binary_start(1000), 1050);
+        assert_eq!(MoverRuntime::initialize_duration(100.0, 100.0), 1000);
+        assert_eq!(MoverRuntime::reached_state(ONE_TO_TWO), POS2);
         assert!(MoverRuntime::reached(2000, 1000, 1000));
-        assert_eq!(rt.blocked_outcome(true, true, false), PushOutcome::SineCrush);
-        assert_eq!(rt.blocked_outcome(false, false, false), PushOutcome::Pushed);
+        assert_eq!(MoverRuntime::blocked_outcome(true, true, false), PushOutcome::SineCrush);
+        assert_eq!(MoverRuntime::blocked_outcome(false, false, false), PushOutcome::Pushed);
         assert_eq!(mover::angle_short(180.0), 32768);
     }
     #[test]

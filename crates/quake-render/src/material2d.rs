@@ -257,7 +257,7 @@ mod tests {
     fn clipped_draw_produces_unculled_batches() {
         use crate::materials::deform::{DeformView, RendererNoise};
         use crate::vmath::Vec2f64;
-        let draw = draw();
+        let first = draw();
         let viewport = Rect {
             x: 0.0,
             y: 0.0,
@@ -321,7 +321,7 @@ mod tests {
             fog: None,
             project: &project,
         };
-        let batches = prepare_material_text(&draw, &viewport, &context, None);
+        let batches = prepare_material_text(&first, &viewport, &context, None);
         assert!(!batches.is_empty());
         for batch in &batches {
             assert_eq!(batch.state.depth_test, DepthTest::Always);

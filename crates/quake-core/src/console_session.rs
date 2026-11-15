@@ -1028,7 +1028,7 @@ mod tests {
         fn seat_for(&self, _invocation: &CommandInvocation) -> Option<SeatId> {
             None
         }
-        fn console_for(&self, _seat: &SeatId) -> Option<Arc<SeatConsoleHandle>> {
+        fn console_for(&self, _seat: &SeatId) -> Option<Arc<dyn SeatConsoleHandle>> {
             None
         }
         fn can_chat(&self) -> bool {

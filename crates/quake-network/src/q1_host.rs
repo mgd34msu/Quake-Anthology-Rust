@@ -579,7 +579,7 @@ mod q1_host_tests {
     fn quakeworld_loopback() {
         let mut client = QuakeWorldHost::new(ChannelSide::Client, 27910, 1450, 2500).unwrap();
         let mut server = QuakeWorldHost::new(ChannelSide::Server, 27910, 1450, 2500).unwrap();
-        client.queue_reliable(b"move-payload");
+        client.queue_reliable(b"move-payload", 1450);
         let packet = client.transmit(b"", 100.0, false, 1450);
         let delivery = server.receive(&packet, 100.0).unwrap();
         assert_eq!(delivery.payload, b"move-payload");

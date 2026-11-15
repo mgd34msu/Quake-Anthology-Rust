@@ -1317,7 +1317,7 @@ mod tests {
         // Dynamic table at file 768 (vaddr 0x300): RELA, RELASZ, RELAENT, STRTAB/STRSZ.
         // Layout chosen so elfFileOffset finds RELA in the PT_LOAD.
         let dyn_at = 768usize;
-        let write_tag = |index: usize, tag: u64, value: u64| {
+        let mut write_tag = |index: usize, tag: u64, value: u64| {
             bytes[dyn_at + index * 16..dyn_at + index * 16 + 8].copy_from_slice(&tag.to_le_bytes());
             bytes[dyn_at + index * 16 + 8..dyn_at + index * 16 + 16]
                 .copy_from_slice(&value.to_le_bytes());

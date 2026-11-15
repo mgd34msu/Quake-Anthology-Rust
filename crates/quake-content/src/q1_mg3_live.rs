@@ -696,7 +696,8 @@ mod q1_mg3_live_tests {
         game.spawn_entity(up).unwrap();
         assert_eq!(text(&game, up, "mg3.upgrade"), "health");
         let player = game.create("info_player_start", None, None);
-        set_num(&mut game, player, "mg3:lavasuit_expires", game.time + 2.0);
+        let expires = game.time + 2.0;
+        set_num(&mut game, player, "mg3:lavasuit_expires", expires);
         set_num(&mut game, player, "lavasuit_time", 1.0);
         mg3_lavasuit_frame(&mut game, player);
         assert_eq!(num(&game, player, "lavasuit_time"), game.time + 1.0);

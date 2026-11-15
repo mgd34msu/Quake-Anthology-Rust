@@ -973,7 +973,7 @@ mod live_ai_tests {
         assert!(TANK_THINK.contains(&"TankMachineGun"));
         assert!(WORLD_THINK.contains(&"info_player_start_drop"));
         assert!(WORLD_TOUCH.contains(&"hurt_touch"));
-        let all = register_rerelease_all;
+        let all = register_rerelease_all::<crate::q2_runtime::MockQ2Host>;
         let _ = all;
     }
 }

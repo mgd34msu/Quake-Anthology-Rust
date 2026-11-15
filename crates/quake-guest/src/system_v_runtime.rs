@@ -1178,19 +1178,19 @@ mod tests {
             .register_function("libc.so.6", "malloc", &[Some("GLIBC_2.2.5"), None], ImportSupport::Implemented)
             .unwrap();
         assert!(matches!(
-            runtime.resolve("libc.so.6", "malloc", Some("GLIBC_2.2.5"), false),
+            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "malloc", Some("GLIBC_2.2.5"), false),
             Ok(ImportResolution::Host(_))
         ));
         assert_eq!(
-            runtime.resolve("libc.so.6", "missing", None, true),
+            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "missing", None, true),
             Ok(ImportResolution::Unresolved)
         );
         assert!(matches!(
-            runtime.resolve("libc.so.6", "missing", None, false),
+            SystemVGuestRuntime::resolve(&mut runtime, "libc.so.6", "missing", None, false),
             Ok(ImportResolution::UnsupportedFunction(_))
         ));
         assert!(matches!(
-            runtime.resolve("libstdc++.so.6", "_ZTVFoo", Some("GLIBCXX_3.4"), false),
+            SystemVGuestRuntime::resolve(&mut runtime, "libstdc++.so.6", "_ZTVFoo", Some("GLIBCXX_3.4"), false),
             Ok(ImportResolution::Guest(_))
         ));
         let coverage = runtime.coverage();

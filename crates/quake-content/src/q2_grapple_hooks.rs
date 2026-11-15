@@ -884,8 +884,8 @@ mod grapple_hooks_tests {
             offset: [0.0, 0.0, 0.0],
         });
         adapter.set_grapple_prediction((1, 0), true);
-        assert_eq!(adapter.emitted.borrow().len(), 1);
-        assert_eq!(adapter.predicted.borrow().len(), 1);
+        assert_eq!(adapter.hooks.emitted.borrow().len(), 1);
+        assert_eq!(adapter.hooks.predicted.borrow().len(), 1);
         // Missing entity errors like TS.
         let game2 = MockGame {
             entity: None,

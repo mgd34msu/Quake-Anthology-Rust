@@ -1104,7 +1104,7 @@ mod q3_host_tests {
         // Movement round-trip: primed → active with a think.
         client.commands.append(WireUserCommand {
             server_time: 100,
-            angles: [0.0, 0.0, 0.0],
+            angles: [0, 0, 0],
             buttons: 0,
             weapon: 0,
             forwardmove: 0,

@@ -400,7 +400,7 @@ pub fn restore_q2_classic_record(
 mod tests {
     use super::*;
 
-    fn layout() -> Q2ClassicSaveLayout {
+    fn save_layout() -> Q2ClassicSaveLayout {
         Q2ClassicSaveLayout {
             module_id: "q2:classic".to_string(),
             pointer_bytes: 4,
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn game_round_trip() {
-        let layout = layout();
+        let layout = save_layout();
         let save = Q2ClassicGameSave {
             build_date: vec![0u8; 16],
             game: vec![0u8; 8],
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn level_round_trip() {
-        let layout = layout();
+        let layout = save_layout();
         let empty = Q2ClassicRecord {
             bytes: vec![0u8; 4],
             strings: vec![],

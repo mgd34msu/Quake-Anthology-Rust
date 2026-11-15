@@ -1320,6 +1320,8 @@ mod tests_llm_client {
     }
 
     fn serve_once(status: u16, content_type: &str, body: &str) -> u16 {
+        let content_type = content_type.to_string();
+        let body = body.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let port = address.port();

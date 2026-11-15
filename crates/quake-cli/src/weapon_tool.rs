@@ -746,7 +746,7 @@ mod tests {
         let path = write_behavior_document(&dir, "weapon-behaviors.json", "{\"version\":1}\n").unwrap();
         assert!(path.exists());
         let bytes = std::fs::read(&path).unwrap();
-        assert!(read_weapon_behavior_document(&br#"{"version": 1, "behaviors": []}"#).is_ok());
+        assert!(read_weapon_behavior_document(br#"{"version": 1, "behaviors": []}"#).is_ok());
         let _ = bytes;
         let _ = std::fs::remove_dir_all(&dir);
     }

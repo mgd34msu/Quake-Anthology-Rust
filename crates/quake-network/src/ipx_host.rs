@@ -864,7 +864,9 @@ mod tests {
                 reason: "no AF_IPX".to_string(),
             },
         };
-        let error = bind_ipx_transport(&mut host, IpxGame::Quake2, 100).unwrap_err();
+        let error = bind_ipx_transport(&mut host, IpxGame::Quake2, 100)
+            .err()
+            .expect("native unavailable");
         assert!(error.contains("ipx-native"));
     }
 }

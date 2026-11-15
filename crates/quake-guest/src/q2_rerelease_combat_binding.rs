@@ -464,19 +464,16 @@ pub fn primary_protection_publish(
 /// word and the inventory range) fire.
 pub fn with_rerelease_primary_protection<T>(
     owned: bool,
-    current: impl Fn(),
+    mut current: impl FnMut(),
     operation: impl FnOnce(&mut dyn FnMut()) -> T,
-    publish: impl Fn(),
+    mut publish: impl FnMut(),
 ) -> T {
     if owned {
-        let current = &current;
         operation(&mut || current())
     } else {
-        let current = &current;
-        let publish_fn = &publish;
         let result = operation(&mut || {
             current();
-            publish_fn();
+            publish();
             current();
         });
         current();
@@ -599,18 +596,22 @@ mod tests {
 
     #[test]
     fn primary_protection_driver() {
-        let mut order = Vec::new();
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let current_order = Rc::clone(&order);
+        let publish_order = Rc::clone(&order);
         let result = with_rerelease_primary_protection(
             false,
-            || order.push("current"),
+            move || current_order.borrow_mut().push("current"),
             |consume| {
                 consume();
                 7
             },
-            || order.push("publish"),
+            move || publish_order.borrow_mut().push("publish"),
         );
         assert_eq!(result, 7);
-        assert_eq!(order, vec!["current", "publish", "current", "current"]);
+        assert_eq!(*order.borrow(), vec!["current", "publish", "current", "current"]);
     }
 
     #[test]

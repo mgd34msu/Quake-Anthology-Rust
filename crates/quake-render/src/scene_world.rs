@@ -1857,9 +1857,9 @@ mod tests {
             crate::submissions::BlendFactor::SrcAlpha
         );
         for batch in &batches {
-            match batch.fog {
+            match &batch.fog {
                 Some(crate::submissions::BatchFog::Constant { amount, .. }) => {
-                    assert_eq!(amount, 0.75);
+                    assert_eq!(*amount, 0.75);
                 }
                 other => panic!("constant sky fog, got {other:?}"),
             }

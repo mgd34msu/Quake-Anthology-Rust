@@ -622,7 +622,7 @@ mod tests {
             ops(),
         );
         assert_eq!(
-            bad.unwrap_err(),
+            bad.err().unwrap(),
             "Native power fuel requires one declared canonical inventory field"
         );
     }

@@ -1362,7 +1362,7 @@ mod tests {
         let owner = create_identity_owner("gate-test");
         let actor = owner.owned_actor(owner.actor(0, 0), "gate-test".to_string());
         let (_machine, host) = host_for_machine(machine, &actor);
-        let host = Rc::try_unwrap(host).unwrap();
+        let host = Rc::try_unwrap(host).ok().expect("test host must have a single owner");
         let map = create_qc_movement_bindings(Rc::new(host));
         assert_eq!(map.len(), 4);
         assert!(map.contains_key("walkmove"));

@@ -487,8 +487,8 @@ mod tests {
         let draws = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let backgrounds = std::sync::Arc::new(std::sync::Mutex::new(0));
         let sink = RecordingSink {
-            draws: Arc::clone(&draws),
-            backgrounds: Arc::clone(&backgrounds),
+            draws: std::sync::Arc::clone(&draws),
+            backgrounds: std::sync::Arc::clone(&backgrounds),
         };
         let frame = ConsoleDrawFrame {
             row_texts: vec!["first".to_string(), "second".to_string()],

@@ -510,13 +510,13 @@ mod tests {
 
     #[test]
     fn brush_model_dispatches_by_slot() {
-        let mut memory = memory();
+        let mut mem = memory();
         let mut services = mock();
         // Slot 4 sits at 1024 + 4*516.
-        let out = qvm_server_game_syscall(&mut memory, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 8192]), &mut services).unwrap();
+        let out = qvm_server_game_syscall(&mut mem, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 8192]), &mut services).unwrap();
         assert_eq!(out, Some(0));
         assert_eq!(services.brush_models, vec![(4, "*0".to_string())]);
-        assert!(qvm_server_game_syscall(&mut memory, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 0]), &mut services).is_err());
+        assert!(qvm_server_game_syscall(&mut mem, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 0]), &mut services).is_err());
         let mut named = memory();
         named.write_bytes(8192, b"func_door\0").unwrap();
         assert!(qvm_server_game_syscall(&mut named, G_SET_BRUSH_MODEL, &words(&[G_SET_BRUSH_MODEL, 3088, 8192]), &mut services).is_err());
