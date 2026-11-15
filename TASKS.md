@@ -90,7 +90,7 @@ registration functions.
   unknown flags silently ignored (TS throws); dedicated mode ticks
   the canned sim instead of serving; version string drift
   (Cargo 1.2.7-dev vs TS 1.2.8-dev).
-- **Host-exclude-or-replace candidates** (decision needed at gate):
+- **Host-exclude-or-replace candidates** (ported unless a worker proves a Rust equivalent is impossible, then recorded here with evidence):
   platform Bun-FFI SDL audio/render-context, IPX native sockets,
   LLM fetch + browser OAuth (llm api/auth/auth-worker/codex/request),
   console draw/llm host wiring, node:fs user file store. These are
@@ -141,7 +141,7 @@ spec/layers store, text glyph resolution, png encoder, save
 sidecar/world-state restore), 50 missing (incl. llm 9, platform/host
 candidates above), 1 stub (vorbis decode).
 Done: every scoped TS file ported or excluded with recorded reason
-(host candidates decided at the Phase 0 gate); no "pure core/subset"
+(host candidates ported or proven impossible with evidence recorded); no "pure core/subset"
 headers remain in scope.
 Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-contracts -p quake-core -p quake-formats -p quake-foundation -p quake-persistence -p quake-platform -p quake-audio` (serially if RAM requires).
 
@@ -255,7 +255,7 @@ services (online/downloads/rankings/admin), Q3 client storage,
 adapter context constructors, MVD broadcast/playback glue.
 Done: two endpoints exchange a session over UDP and the unified
 channel in loopback tests; SOCKS/DNS paths exercised with local
-fixtures; IPX decided (port or recorded exclusion) at the gate.
+fixtures; IPX ported or proven impossible with evidence recorded.
 Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-network` + loopback
 session test.
 
@@ -284,7 +284,7 @@ Gaps: Application/StartupApplication classes (Rust analogues are
 plan validators), NativeUiController + menu parse/execute,
 CLI flag surface (18/55, 10 values discarded, unknown flags
 ignored), splash, crash log assembly, signal handling, LLM
-settings migration (decision at gate), version drift 1.2.7/1.2.8.
+settings migration, version drift 1.2.7/1.2.8.
 Done: CLI accepts the TS flag surface (values consumed, unknown
 flags error), default entry opens the real menu/startup flow
 against Task I's simulation, dedicated mode serves instead of
