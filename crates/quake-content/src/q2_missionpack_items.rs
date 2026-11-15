@@ -356,6 +356,84 @@ pub const IR_DURATION: i32 = 60;
 /// Quadfire dropped timeout flag.
 pub const DROPPED_QUADFIRE: i32 = 0x20000;
 
+// ---------------------------------------------------------------------------
+// Live dispatch: `Q2MissionPackItems::spawn` registration order. The
+// host owns shared-item definition lookup; this layer mirrors the
+// fail-closed removals and descriptor remaps over the kernels above.
+// ---------------------------------------------------------------------------
+
+/// Outcome of missionpack item spawn dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemSpawn {
+    /// Spawned (host calls shared `spawnItem` with the descriptor).
+    Spawned,
+    /// Removed in-spawn (deathmatch / classic-rogue gates).
+    Removed,
+    /// Unknown descriptor (host falls through, `false`).
+    Unknown,
+}
+
+/// Power/sphere test for the deathmatch removal gate (TS `spawn`).
+pub fn is_power_or_sphere(classname: &str, descriptor: &str, classic_rogue: bool) -> (bool, bool) {
+    let sphere = descriptor.starts_with("item_sphere_");
+    let power = descriptor == "item_quadfire"
+        || descriptor == "item_double"
+        || descriptor == "item_ir_goggles"
+        || (descriptor == "item_compass" && classic_rogue);
+    (power, sphere)
+}
+
+/// Missionpack item spawn dispatch (`Q2MissionPackItems::spawn`).
+///
+/// `pack` selects the source pack; `rerelease` selects the edition;
+/// `classic_rogue` is `pack == rogue && !rerelease`. Unknown classnames
+/// (not in either ammo table nor descriptor remaps) return Unknown.
+pub fn mission_item_spawn(
+    classname: &str,
+    pack: MissionPack,
+    rerelease: bool,
+    deathmatch: bool,
+    flags: i32,
+    spawnflags: i32,
+    descriptor_known: bool,
+) -> ItemSpawn {
+    let classic_rogue = pack == MissionPack::Rogue && !rerelease;
+    let renamed = renamed_classname(classname, pack == MissionPack::Rogue, rerelease);
+    let descriptor = if classic_rogue { classic_rogue_descriptor(&renamed) } else { renamed };
+    if !descriptor_known {
+        return ItemSpawn::Unknown;
+    }
+    let (power, sphere) = is_power_or_sphere(classname, &descriptor, classic_rogue);
+    let deathmatch_removed_gate = deathmatch
+        && (((flags & 1) != 0 && renamed == "item_foodcube")
+            || ((flags & 2) != 0 && (power || sphere || renamed == "item_doppleganger"))
+            || (pack == MissionPack::Rogue
+                && (((flags & 0x20000) != 0 && (renamed == "ammo_prox" || renamed == "ammo_tesla"))
+                    || ((flags & 0x80000) != 0 && renamed == "ammo_nuke")
+                    || ((flags & 0x100000) != 0 && sphere))));
+    let classic_removed = classic_rogue
+        && (renamed == "ammo_disruptor"
+            || renamed == "weapon_disintegrator"
+            || (!deathmatch
+                && (descriptor == "ammo_nuke"
+                    || descriptor == "item_doppleganger"
+                    || descriptor == "item_sphere_hunter"
+                    || descriptor == "item_sphere_vengeance")));
+    if deathmatch_removed_gate || classic_removed {
+        return ItemSpawn::Removed;
+    }
+    // Classic-rogue spawnflag clamp (`spawnflags = 0` when > 1, except
+    // `key_power_cube`) is host-owned; dispatch treats all survivors as
+    // spawned (foodcube's `foodcube` rename and 0x10000 bit are host-side).
+    let _ = spawnflags;
+    ItemSpawn::Spawned
+}
+
+/// `key_power_cube` is exempt from the classic-rogue spawnflag clamp.
+pub fn power_cube_exempt(classname: &str) -> bool {
+    classname == "key_power_cube"
+}
+
 #[cfg(test)]
 mod q2_missionpack_items_tests {
     use super::*;
@@ -433,5 +511,28 @@ mod q2_missionpack_items_tests {
         assert!(!skill_blocked(0, 5));
         assert!(skill_blocked(1, 2));
         assert!(skill_blocked(3, 1));
+        assert_eq!(
+            mission_item_spawn("item_foodcube", MissionPack::Rogue, false, true, 1, 0, true),
+            ItemSpawn::Removed
+        );
+        assert_eq!(
+            mission_item_spawn("item_foodcube", MissionPack::Rogue, false, false, 0, 0, true),
+            ItemSpawn::Spawned
+        );
+        assert_eq!(
+            mission_item_spawn("ammo_disruptor", MissionPack::Rogue, false, false, 0, 0, true),
+            ItemSpawn::Removed
+        );
+        assert_eq!(
+            mission_item_spawn("ammo_disruptor", MissionPack::Rogue, true, false, 0, 0, true),
+            ItemSpawn::Spawned
+        );
+        assert_eq!(
+            mission_item_spawn("unknown_xyz", MissionPack::Xatrix, false, false, 0, 0, false),
+            ItemSpawn::Unknown
+        );
+        assert_eq!(is_power_or_sphere("item_quadfire", "item_quadfire", false), (true, false));
+        assert!(power_cube_exempt("key_power_cube"));
+        assert!(!power_cube_exempt("other"));
     }
 }

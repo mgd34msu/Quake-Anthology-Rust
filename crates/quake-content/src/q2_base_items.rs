@@ -141,6 +141,906 @@ pub fn weapon_name_icon(key: &str) -> Option<(&'static str, &'static str)> {
         .map(|entry| (entry.1, entry.2))
 }
 
+// ---------------------------------------------------------------------------
+// Live item spawn + touch dispatch (`Q2ItemModule` in
+// `src/content/q2/foundation/items.ts`). The tables above are the exact
+// source rows the live module registers; the functions below are the
+// spawn routing (`spawn`/`spawnItem`), deathmatch suppression, touch
+// eligibility and respawn decisions it dispatches per spawn. Inventory/
+// combat writes stay host-owned; dispatch here is pure and fail-closed.
+
+// ---------------------------------------------------------------------------
+
+/// Item kind (`Q2ItemDefinition` discriminator).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2ItemKind {
+    Ammo,
+    Weapon,
+    Health,
+    Armor,
+    Shard,
+    Power,
+    PowerArmor,
+    MaximumHealth,
+    Key,
+    AmmoPack,
+    Custom,
+}
+
+/// Spawn row registered by the live item module (`ItemVisual` plus the
+/// kind-specific fields; `coop_stay`/`ammo` resolve TS optional fields).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2ItemSpawn {
+    pub classname: &'static str,
+    pub kind: Q2ItemKind,
+    pub model: &'static str,
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub sound: &'static str,
+    pub rotate: bool,
+    pub respawn: i32,
+    pub quantity: i32,
+    pub capacity: i32,
+    pub amount: i32,
+    pub points: i32,
+    pub maximum: i32,
+    pub normal: f64,
+    pub energy: f64,
+    pub ignore_maximum: bool,
+    pub timed: bool,
+    pub increase: i32,
+    pub fill: bool,
+    pub weapon_ammo: bool,
+    pub full: bool,
+    /// Weapon ammo item id (`q2:ammo_*`); None for non-weapons and blaster.
+    pub ammo: Option<&'static str>,
+    /// `coopStay` resolved: keys/weapons default true, powers as listed.
+    pub coop_stay: bool,
+}
+
+fn base_row(
+    classname: &'static str,
+    kind: Q2ItemKind,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    sound: &'static str,
+    rotate: bool,
+    respawn: i32,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        classname,
+        kind,
+        model,
+        icon,
+        name,
+        sound,
+        rotate,
+        respawn,
+        quantity: 1,
+        capacity: 1,
+        amount: 0,
+        points: 0,
+        maximum: 0,
+        normal: 0.0,
+        energy: 0.0,
+        ignore_maximum: false,
+        timed: false,
+        increase: 0,
+        fill: false,
+        weapon_ammo: false,
+        full: false,
+        ammo: None,
+        coop_stay: false,
+    }
+}
+
+fn ammo_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    quantity: i32,
+    capacity: i32,
+    weapon_ammo: bool,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        quantity,
+        capacity,
+        weapon_ammo,
+        ..base_row(
+            classname,
+            Q2ItemKind::Ammo,
+            model,
+            icon,
+            name,
+            "misc/am_pkup.wav",
+            false,
+            30,
+        )
+    }
+}
+
+/// Spawn row for a base item classname, None for unknown classnames
+/// (the host rejects them with an "unsupported" diagnostic).
+pub fn item_spawn(classname: &str) -> Option<Q2ItemSpawn> {
+    Some(match classname {
+        "ammo_shells" => ammo_row(
+            classname,
+            "models/items/ammo/shells/medium/tris.md2",
+            "a_shells",
+            "Shells",
+            10,
+            100,
+            false,
+        ),
+        "ammo_bullets" => ammo_row(
+            classname,
+            "models/items/ammo/bullets/medium/tris.md2",
+            "a_bullets",
+            "Bullets",
+            50,
+            200,
+            false,
+        ),
+        "ammo_cells" => ammo_row(
+            classname,
+            "models/items/ammo/cells/medium/tris.md2",
+            "a_cells",
+            "Cells",
+            50,
+            200,
+            false,
+        ),
+        "ammo_rockets" => ammo_row(
+            classname,
+            "models/items/ammo/rockets/medium/tris.md2",
+            "a_rockets",
+            "Rockets",
+            5,
+            50,
+            false,
+        ),
+        "ammo_slugs" => ammo_row(
+            classname,
+            "models/items/ammo/slugs/medium/tris.md2",
+            "a_slugs",
+            "Slugs",
+            10,
+            50,
+            false,
+        ),
+        "ammo_grenades" => ammo_row(
+            classname,
+            "models/items/ammo/grenades/medium/tris.md2",
+            "a_grenades",
+            "Grenades",
+            5,
+            50,
+            true,
+        ),
+        "key_data_cd" => key_row(classname, "models/items/keys/data_cd/tris.md2", "k_datacd", "Data CD"),
+        "key_power_cube" => key_row(
+            classname,
+            "models/items/keys/power/tris.md2",
+            "k_powercube",
+            "Power Cube",
+        ),
+        "key_pyramid" => key_row(
+            classname,
+            "models/items/keys/pyramid/tris.md2",
+            "k_pyramid",
+            "Pyramid Key",
+        ),
+        "key_data_spinner" => key_row(
+            classname,
+            "models/items/keys/spinner/tris.md2",
+            "k_dataspin",
+            "Data Spinner",
+        ),
+        "key_pass" => key_row(
+            classname,
+            "models/items/keys/pass/tris.md2",
+            "k_security",
+            "Security Pass",
+        ),
+        "key_blue_key" => key_row(
+            classname,
+            "models/items/keys/key/tris.md2",
+            "k_bluekey",
+            "Blue Key",
+        ),
+        "key_red_key" => key_row(
+            classname,
+            "models/items/keys/red_key/tris.md2",
+            "k_redkey",
+            "Red Key",
+        ),
+        "key_commander_head" => key_row(
+            classname,
+            "models/monsters/commandr/head/tris.md2",
+            "k_comhead",
+            "Commander's Head",
+        ),
+        "key_airstrike_target" => key_row(
+            classname,
+            "models/items/keys/target/tris.md2",
+            "i_airstrike",
+            "Airstrike Marker",
+        ),
+        "item_bandolier" => Q2ItemSpawn {
+            full: false,
+            respawn: 60,
+            ..base_row(
+                classname,
+                Q2ItemKind::AmmoPack,
+                "models/items/band/tris.md2",
+                "p_bandolier",
+                "Bandolier",
+                "items/pkup.wav",
+                true,
+                60,
+            )
+        },
+        "item_pack" => Q2ItemSpawn {
+            full: true,
+            respawn: 180,
+            ..base_row(
+                classname,
+                Q2ItemKind::AmmoPack,
+                "models/items/pack/tris.md2",
+                "i_pack",
+                "Ammo Pack",
+                "items/pkup.wav",
+                true,
+                180,
+            )
+        },
+        "item_health" => health_row(
+            classname,
+            "models/items/healing/medium/tris.md2",
+            "items/n_health.wav",
+            10,
+            false,
+            false,
+            30,
+        ),
+        "item_health_small" => health_row(
+            classname,
+            "models/items/healing/stimpack/tris.md2",
+            "items/s_health.wav",
+            2,
+            true,
+            false,
+            30,
+        ),
+        "item_health_large" => health_row(
+            classname,
+            "models/items/healing/large/tris.md2",
+            "items/l_health.wav",
+            25,
+            false,
+            false,
+            30,
+        ),
+        "item_health_mega" => health_row(
+            classname,
+            "models/items/mega_h/tris.md2",
+            "items/m_health.wav",
+            100,
+            true,
+            true,
+            20,
+        ),
+        "item_armor_jacket" => armor_row(
+            classname,
+            "models/items/armor/jacket/tris.md2",
+            "i_jacketarmor",
+            "Jacket Armor",
+            25,
+            50,
+            0.3,
+            0.0,
+        ),
+        "item_armor_combat" => armor_row(
+            classname,
+            "models/items/armor/combat/tris.md2",
+            "i_combatarmor",
+            "Combat Armor",
+            50,
+            100,
+            0.6,
+            0.3,
+        ),
+        "item_armor_body" => armor_row(
+            classname,
+            "models/items/armor/body/tris.md2",
+            "i_bodyarmor",
+            "Body Armor",
+            100,
+            200,
+            0.8,
+            0.6,
+        ),
+        "item_armor_shard" => base_row(
+            classname,
+            Q2ItemKind::Shard,
+            "models/items/armor/shard/tris.md2",
+            "i_jacketarmor",
+            "Armor Shard",
+            "misc/ar2_pkup.wav",
+            true,
+            20,
+        ),
+        "item_quad" => power_row(
+            classname,
+            "models/items/quaddama/tris.md2",
+            "p_quad",
+            "Quad Damage",
+            60,
+            false,
+        ),
+        "item_invulnerability" => power_row(
+            classname,
+            "models/items/invulner/tris.md2",
+            "p_invulnerability",
+            "Invulnerability",
+            300,
+            false,
+        ),
+        "item_silencer" => power_row(
+            classname,
+            "models/items/silencer/tris.md2",
+            "p_silencer",
+            "Silencer",
+            60,
+            false,
+        ),
+        "item_breather" => power_row(
+            classname,
+            "models/items/breather/tris.md2",
+            "p_rebreather",
+            "Rebreather",
+            60,
+            true,
+        ),
+        "item_enviro" => power_row(
+            classname,
+            "models/items/enviro/tris.md2",
+            "p_envirosuit",
+            "Environment Suit",
+            60,
+            true,
+        ),
+        "item_power_screen" => power_armor_row(
+            classname,
+            "models/items/armor/screen/tris.md2",
+            "i_powerscreen",
+            "Power Screen",
+        ),
+        "item_power_shield" => power_armor_row(
+            classname,
+            "models/items/armor/shield/tris.md2",
+            "i_powershield",
+            "Power Shield",
+        ),
+        "item_adrenaline" => maximum_health_row(
+            classname,
+            "models/items/adrenal/tris.md2",
+            "p_adrenaline",
+            "Adrenaline",
+            1,
+            true,
+        ),
+        "item_ancient_head" => maximum_health_row(
+            classname,
+            "models/items/c_head/tris.md2",
+            "i_fixme",
+            "Ancient Head",
+            2,
+            false,
+        ),
+        "weapon_blaster" => weapon_row(classname, "", "w_blaster", "Blaster", None),
+        "weapon_shotgun" => weapon_row(
+            classname,
+            "models/weapons/g_shotg/tris.md2",
+            "w_shotgun",
+            "Shotgun",
+            Some("q2:ammo_shells"),
+        ),
+        "weapon_supershotgun" => weapon_row(
+            classname,
+            "models/weapons/g_shotg2/tris.md2",
+            "w_sshotgun",
+            "Super Shotgun",
+            Some("q2:ammo_shells"),
+        ),
+        "weapon_machinegun" => weapon_row(
+            classname,
+            "models/weapons/g_machn/tris.md2",
+            "w_machinegun",
+            "Machinegun",
+            Some("q2:ammo_bullets"),
+        ),
+        "weapon_chaingun" => weapon_row(
+            classname,
+            "models/weapons/g_chain/tris.md2",
+            "w_chaingun",
+            "Chaingun",
+            Some("q2:ammo_bullets"),
+        ),
+        "weapon_grenadelauncher" => weapon_row(
+            classname,
+            "models/weapons/g_launch/tris.md2",
+            "w_glauncher",
+            "Grenade Launcher",
+            Some("q2:ammo_grenades"),
+        ),
+        "weapon_rocketlauncher" => weapon_row(
+            classname,
+            "models/weapons/g_rocket/tris.md2",
+            "w_rlauncher",
+            "Rocket Launcher",
+            Some("q2:ammo_rockets"),
+        ),
+        "weapon_hyperblaster" => weapon_row(
+            classname,
+            "models/weapons/g_hyperb/tris.md2",
+            "w_hyperblaster",
+            "HyperBlaster",
+            Some("q2:ammo_cells"),
+        ),
+        "weapon_railgun" => weapon_row(
+            classname,
+            "models/weapons/g_rail/tris.md2",
+            "w_railgun",
+            "Railgun",
+            Some("q2:ammo_slugs"),
+        ),
+        "weapon_bfg" => weapon_row(
+            classname,
+            "models/weapons/g_bfg/tris.md2",
+            "w_bfg",
+            "BFG10K",
+            Some("q2:ammo_cells"),
+        ),
+        _ => return None,
+    })
+}
+
+fn key_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        coop_stay: true,
+        ..base_row(
+            classname,
+            Q2ItemKind::Key,
+            model,
+            icon,
+            name,
+            "items/pkup.wav",
+            classname != "key_commander_head",
+            0,
+        )
+    }
+}
+
+fn health_row(
+    classname: &'static str,
+    model: &'static str,
+    sound: &'static str,
+    amount: i32,
+    ignore_maximum: bool,
+    timed: bool,
+    respawn: i32,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        amount,
+        ignore_maximum,
+        timed,
+        ..base_row(
+            classname,
+            Q2ItemKind::Health,
+            model,
+            "i_health",
+            "Health",
+            sound,
+            false,
+            respawn,
+        )
+    }
+}
+
+fn armor_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    points: i32,
+    maximum: i32,
+    normal: f64,
+    energy: f64,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        points,
+        maximum,
+        normal,
+        energy,
+        ..base_row(
+            classname,
+            Q2ItemKind::Armor,
+            model,
+            icon,
+            name,
+            "misc/ar1_pkup.wav",
+            true,
+            20,
+        )
+    }
+}
+
+fn power_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    respawn: i32,
+    coop_stay: bool,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        coop_stay,
+        ..base_row(
+            classname,
+            Q2ItemKind::Power,
+            model,
+            icon,
+            name,
+            "items/pkup.wav",
+            true,
+            respawn,
+        )
+    }
+}
+
+fn power_armor_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+) -> Q2ItemSpawn {
+    base_row(
+        classname,
+        Q2ItemKind::PowerArmor,
+        model,
+        icon,
+        name,
+        "misc/ar3_pkup.wav",
+        true,
+        60,
+    )
+}
+
+fn maximum_health_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    increase: i32,
+    fill: bool,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        increase,
+        fill,
+        ..base_row(
+            classname,
+            Q2ItemKind::MaximumHealth,
+            model,
+            icon,
+            name,
+            "items/pkup.wav",
+            true,
+            60,
+        )
+    }
+}
+
+fn weapon_row(
+    classname: &'static str,
+    model: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    ammo: Option<&'static str>,
+) -> Q2ItemSpawn {
+    Q2ItemSpawn {
+        capacity: WEAPON_CAPACITY as i32,
+        coop_stay: true,
+        ammo,
+        ..base_row(
+            classname,
+            Q2ItemKind::Weapon,
+            model,
+            icon,
+            name,
+            "misc/w_pkup.wav",
+            true,
+            30,
+        )
+    }
+}
+
+/// Every base item classname the live module registers (44 rows: 6 ammo,
+/// 9 keys, 2 packs, 4 health, 3 armor, 1 shard, 5 powers, 2 power armor,
+/// 2 maximum-health, 10 weapons).
+pub fn base_item_classnames() -> Vec<&'static str> {
+    [
+        "ammo_shells",
+        "ammo_bullets",
+        "ammo_cells",
+        "ammo_rockets",
+        "ammo_slugs",
+        "ammo_grenades",
+        "key_data_cd",
+        "key_power_cube",
+        "key_pyramid",
+        "key_data_spinner",
+        "key_pass",
+        "key_blue_key",
+        "key_red_key",
+        "key_commander_head",
+        "key_airstrike_target",
+        "item_bandolier",
+        "item_pack",
+        "item_health",
+        "item_health_small",
+        "item_health_large",
+        "item_health_mega",
+        "item_armor_jacket",
+        "item_armor_combat",
+        "item_armor_body",
+        "item_armor_shard",
+        "item_quad",
+        "item_invulnerability",
+        "item_silencer",
+        "item_breather",
+        "item_enviro",
+        "item_power_screen",
+        "item_power_shield",
+        "item_adrenaline",
+        "item_ancient_head",
+        "weapon_blaster",
+        "weapon_shotgun",
+        "weapon_supershotgun",
+        "weapon_machinegun",
+        "weapon_chaingun",
+        "weapon_grenadelauncher",
+        "weapon_rocketlauncher",
+        "weapon_hyperblaster",
+        "weapon_railgun",
+        "weapon_bfg",
+    ]
+    .to_vec()
+}
+
+/// `spawnItem` routing decision: the BFG becomes a disintegrator under
+/// the rerelease DM disintegrator flag, instagib removes non-key items,
+/// and deathmatch flags 1/2/2048/8192 suppress whole kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemSpawnDecision {
+    Spawn,
+    Remove,
+    ReplaceDisintegrator,
+}
+
+pub fn item_spawn_decision(
+    spec: &Q2ItemSpawn,
+    deathmatch: bool,
+    instagib: bool,
+    deathmatch_flags: i32,
+    rerelease: bool,
+    has_disintegrator: bool,
+) -> ItemSpawnDecision {
+    if deathmatch
+        && rerelease
+        && deathmatch_flags & 8192 != 0
+        && spec.classname == "weapon_bfg"
+        && has_disintegrator
+    {
+        return ItemSpawnDecision::ReplaceDisintegrator;
+    }
+    if instagib && spec.kind != Q2ItemKind::Key {
+        return ItemSpawnDecision::Remove;
+    }
+    if deathmatch {
+        let no_infinite = crate::q2_items::no_infinite_ammo(
+            rerelease,
+            &format!("q2:{}", spec.classname),
+        );
+        if deathmatch_flags & 1 != 0
+            && matches!(spec.kind, Q2ItemKind::Health | Q2ItemKind::MaximumHealth)
+        {
+            return ItemSpawnDecision::Remove;
+        }
+        if deathmatch_flags & 2 != 0 && spec.kind == Q2ItemKind::Power {
+            return ItemSpawnDecision::Remove;
+        }
+        if deathmatch_flags & 2048 != 0
+            && matches!(spec.kind, Q2ItemKind::Armor | Q2ItemKind::Shard | Q2ItemKind::PowerArmor)
+        {
+            return ItemSpawnDecision::Remove;
+        }
+        if deathmatch_flags & 8192 != 0
+            && ((spec.kind == Q2ItemKind::Ammo && !spec.weapon_ammo && !no_infinite)
+                || spec.classname == "weapon_bfg")
+        {
+            return ItemSpawnDecision::Remove;
+        }
+    }
+    ItemSpawnDecision::Spawn
+}
+
+/// `staysCoop`: keys always stay, weapons stay unless the host policy
+/// declines, powers stay only when listed.
+pub fn item_stays_coop(spec: &Q2ItemSpawn) -> bool {
+    spec.kind == Q2ItemKind::Key
+        || (spec.kind == Q2ItemKind::Weapon && spec.coop_stay)
+        || (spec.kind == Q2ItemKind::Power && spec.coop_stay)
+}
+
+/// Touch dispatch gate (`touchPickup`): non-players, the dead, and
+/// non-pickup bodies never grant; a denied host policy blocks the grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemTouchRoute {
+    Grant,
+    Ignore(&'static str),
+}
+
+pub fn item_touch_route(
+    is_player: bool,
+    health: f64,
+    live_pickup: bool,
+    policy_allows: bool,
+) -> ItemTouchRoute {
+    if !is_player {
+        return ItemTouchRoute::Ignore("not-a-player");
+    }
+    if health < 1.0 {
+        return ItemTouchRoute::Ignore("dead");
+    }
+    if !live_pickup {
+        return ItemTouchRoute::Ignore("not-live-pickup");
+    }
+    if !policy_allows {
+        return ItemTouchRoute::Ignore("policy-denied");
+    }
+    ItemTouchRoute::Grant
+}
+
+/// Offer amount for an ammo pickup (`ammoQuantity`): the spawn `count`
+/// field when set, else the definition quantity.
+pub fn item_offer_amount(spec: &Q2ItemSpawn, entity_count: i64) -> i64 {
+    if entity_count != 0 {
+        entity_count
+    } else {
+        spec.quantity as i64
+    }
+}
+
+/// Respawn delay after a pickup (`setRespawn`): weapons use the host
+/// override when present, everything defers to the definition row.
+/// Dropped items never respawn on this path (host removes them).
+pub fn item_respawn_seconds(
+    spec: &Q2ItemSpawn,
+    deathmatch: bool,
+    dropped: bool,
+    weapon_override: Option<i32>,
+) -> Option<i32> {
+    if !deathmatch || dropped {
+        return None;
+    }
+    if spec.kind == Q2ItemKind::Weapon {
+        Some(weapon_override.unwrap_or(spec.respawn))
+    } else {
+        Some(spec.respawn)
+    }
+}
+
+/// `register` guard: duplicates and unknown classnames fail closed.
+/// Foreign (composition-supplied) items are host rows and never pass
+/// through this guard.
+pub fn register_item(existing: &[&str], classname: &str) -> Result<(), String> {
+    if existing.contains(&classname) {
+        return Err(format!("Q2 item already registered: {}", classname));
+    }
+    if item_spawn(classname).is_none() {
+        return Err(format!("Q2 item is not registered: {}", classname));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod q2_base_items_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_table() {
+        let names = base_item_classnames();
+        assert_eq!(names.len(), 44);
+        for name in &names {
+            assert!(item_spawn(name).is_some(), "{}", name);
+        }
+        assert!(item_spawn("item_nope").is_none());
+        let bullets = item_spawn("ammo_bullets").unwrap();
+        assert_eq!(bullets.kind, Q2ItemKind::Ammo);
+        assert_eq!(bullets.quantity, 50);
+        assert_eq!(bullets.capacity, 200);
+        assert_eq!(bullets.sound, "misc/am_pkup.wav");
+        let pack = item_spawn("item_pack").unwrap();
+        assert_eq!(pack.kind, Q2ItemKind::AmmoPack);
+        assert!(pack.full);
+        assert_eq!(pack.respawn, 180);
+        let head = item_spawn("key_commander_head").unwrap();
+        assert!(!head.rotate);
+        assert!(head.coop_stay);
+        assert_eq!(item_spawn("key_data_cd").unwrap().rotate, true);
+        let bfg = item_spawn("weapon_bfg").unwrap();
+        assert_eq!(bfg.ammo, Some("q2:ammo_cells"));
+        assert_eq!(bfg.name, "BFG10K");
+        assert_eq!(item_spawn("weapon_blaster").unwrap().ammo, None);
+    }
+
+    #[test]
+    fn spawn_decisions() {
+        let armor = item_spawn("item_armor_body").unwrap();
+        assert_eq!(item_spawn_decision(&armor, false, true, 0, false, false), ItemSpawnDecision::Remove);
+        let key = item_spawn("key_data_cd").unwrap();
+        assert_eq!(item_spawn_decision(&key, false, true, 0, false, false), ItemSpawnDecision::Spawn);
+        let health = item_spawn("item_health").unwrap();
+        assert_eq!(item_spawn_decision(&health, true, false, 1, false, false), ItemSpawnDecision::Remove);
+        let quad = item_spawn("item_quad").unwrap();
+        assert_eq!(item_spawn_decision(&quad, true, false, 2, false, false), ItemSpawnDecision::Remove);
+        let shard = item_spawn("item_armor_shard").unwrap();
+        assert_eq!(item_spawn_decision(&shard, true, false, 2048, false, false), ItemSpawnDecision::Remove);
+        let bullets = item_spawn("ammo_bullets").unwrap();
+        assert_eq!(item_spawn_decision(&bullets, true, false, 8192, false, false), ItemSpawnDecision::Remove);
+        let grenades = item_spawn("ammo_grenades").unwrap();
+        assert_eq!(item_spawn_decision(&grenades, true, false, 8192, false, false), ItemSpawnDecision::Spawn);
+        let bfg = item_spawn("weapon_bfg").unwrap();
+        assert_eq!(
+            item_spawn_decision(&bfg, true, false, 8192, true, true),
+            ItemSpawnDecision::ReplaceDisintegrator
+        );
+        assert_eq!(item_spawn_decision(&bfg, true, false, 8192, false, false), ItemSpawnDecision::Remove);
+        assert_eq!(item_spawn_decision(&bullets, false, false, 8192, false, false), ItemSpawnDecision::Spawn);
+        assert_eq!(item_offer_amount(&bullets, 0), 50);
+        assert_eq!(item_offer_amount(&bullets, 7), 7);
+        assert!(item_stays_coop(&key));
+        assert!(!item_stays_coop(&quad));
+        assert!(item_stays_coop(&item_spawn("item_breather").unwrap()));
+    }
+
+    #[test]
+    fn touch_and_respawn() {
+        assert_eq!(item_touch_route(true, 100.0, true, true), ItemTouchRoute::Grant);
+        assert_eq!(item_touch_route(false, 100.0, true, true), ItemTouchRoute::Ignore("not-a-player"));
+        assert_eq!(item_touch_route(true, 0.0, true, true), ItemTouchRoute::Ignore("dead"));
+        assert_eq!(item_touch_route(true, 100.0, false, true), ItemTouchRoute::Ignore("not-live-pickup"));
+        assert_eq!(item_touch_route(true, 100.0, true, false), ItemTouchRoute::Ignore("policy-denied"));
+        let bfg = item_spawn("weapon_bfg").unwrap();
+        assert_eq!(item_respawn_seconds(&bfg, true, false, Some(45)), Some(45));
+        assert_eq!(item_respawn_seconds(&bfg, true, false, None), Some(30));
+        assert_eq!(item_respawn_seconds(&bfg, true, true, None), None);
+        let quad = item_spawn("item_quad").unwrap();
+        assert_eq!(item_respawn_seconds(&quad, true, false, None), Some(60));
+        assert_eq!(register_item(&["ammo_bullets"], "ammo_bullets"), Err("Q2 item already registered: ammo_bullets".to_string()));
+        assert_eq!(register_item(&[], "item_nope"), Err("Q2 item is not registered: item_nope".to_string()));
+        assert_eq!(register_item(&[], "ammo_bullets"), Ok(()));
+    }
+}
+
 #[cfg(test)]
 mod q2_base_items_tests {
     use super::*;

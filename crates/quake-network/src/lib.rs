@@ -295,3 +295,4 @@ pub mod kex_channel;
 pub mod q2_prediction;
 pub mod q2_frames;
 pub mod q3_browser_view;
+pub mod solid_goldens;

@@ -304,26 +304,132 @@ pub fn validate_fields(record: &NativeRecord, fields: &[(usize, usize)]) -> Resu
     Ok(())
 }
 
-/// `NativeModProvider` shell: closed lifecycle.
+/// `NativeModProvider` dispatch shell: closed lifecycle over
+/// the live call-runner leg (`invoke_native_call` above, which is
+/// the `invoke` seam of `native-mod-provider.ts`). `advance`
+/// runs the declared source-call lists (`initialize` /
+/// `project` / `release` at the host) in order; the full actor
+/// lifecycle (projections, presentations, checkpoint) stays
+/// host-side behind `ModHostServices` and is not represented
+/// here.
 #[derive(Clone, Debug)]
 pub struct NativeModProvider {
     closed: bool,
+    module: String,
 }
 
 impl NativeModProvider {
     pub fn new() -> Self {
-        Self { closed: false }
+        Self {
+            closed: false,
+            module: String::new(),
+        }
+    }
+
+    /// Provider bound to one guest module identity for calls.
+    pub fn with_module(module: &str) -> Self {
+        Self {
+            closed: false,
+            module: module.to_string(),
+        }
     }
 
     pub fn close(&mut self) {
         self.closed = true;
     }
 
-    pub fn tick(&self) -> Result<(), String> {
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    /// Resolve `entry` to an image target: named exports search
+    /// `exports` (`(name, rva)` pairs from the mapped image);
+    /// `Rva` entries are image-relative to `image_base`.
+    /// Unknown exports and base overflow fail closed; nothing
+    /// is dispatched.
+    pub fn resolve_entry(
+        entry: &NativeEntry,
+        image_base: u64,
+        exports: &[(String, u64)],
+    ) -> Result<u64, String> {
+        match entry {
+            NativeEntry::Export(name) => exports
+                .iter()
+                .find(|(entry_name, _)| entry_name == name)
+                .map(|(_, target)| *target)
+                .ok_or_else(|| format!("Native mod export {name} is not present")),
+            NativeEntry::Rva(rva) => image_base
+                .checked_add(*rva)
+                .ok_or_else(|| "Native mod entry overflows the image base".to_string()),
+        }
+    }
+
+    /// Invoke one source call through the runner and read the
+    /// numeric result. A closed provider and an unresolvable
+    /// entry fail closed before any guest code runs.
+    pub fn invoke_source(
+        &self,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        call: &NativeSourceCall,
+        instruction_budget: u64,
+    ) -> Result<f64, String> {
         if self.closed {
             return Err("Native mod provider is closed".to_string());
         }
-        Err("Native mod execution is not wired".to_string())
+        let target = Self::resolve_entry(&call.entry, image_base, exports)?;
+        let result = invoke_native_call(
+            runner,
+            state,
+            memory,
+            run_slice,
+            &self.module,
+            target,
+            call,
+            instruction_budget,
+        )?;
+        number_result(&result)
+    }
+
+    /// `advance` leg: run each declared call in order. The
+    /// first failure stops the frame and propagates; earlier
+    /// calls already ran and stay ran.
+    pub fn advance(
+        &self,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        calls: &[NativeSourceCall],
+        instruction_budget: u64,
+    ) -> Result<Vec<f64>, String> {
+        if self.closed {
+            return Err("Native mod provider is closed".to_string());
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            results.push(self.invoke_source(
+                runner,
+                state,
+                memory,
+                run_slice,
+                image_base,
+                exports,
+                call,
+                instruction_budget,
+            )?);
+        }
+        Ok(results)
     }
 }
 
@@ -373,9 +479,81 @@ mod tests {
         assert!(validate_fields(&record, &[(0, 4), (2, 4)]).is_err());
         assert!(validate_fields(&record, &[(12, 8)]).is_err());
         let mut provider = NativeModProvider::new();
-        assert!(provider.tick().is_err());
+        assert!(!provider.closed());
         provider.close();
-        assert!(provider.tick().is_err());
+        assert!(provider.closed());
+    }
+
+    #[test]
+    fn entry_resolution_fails_closed() {
+        let exports = vec![("vmMain".to_string(), 0x2000u64)];
+        assert_eq!(
+            NativeModProvider::resolve_entry(&NativeEntry::Export("vmMain".to_string()), 0x1000, &exports).unwrap(),
+            0x2000
+        );
+        assert!(NativeModProvider::resolve_entry(&NativeEntry::Export("missing".to_string()), 0x1000, &exports).is_err());
+        assert_eq!(
+            NativeModProvider::resolve_entry(&NativeEntry::Rva(0x40), 0x1000, &[]).unwrap(),
+            0x1040
+        );
+        assert!(NativeModProvider::resolve_entry(&NativeEntry::Rva(u64::MAX), 1, &[]).is_err());
+    }
+
+    fn provider_runtime() -> (
+        GuestCallRunner,
+        ProcessorState,
+        GuestMemory,
+        impl FnMut(&mut ProcessorState, u64, u64, &mut dyn X87Memory) -> quake_contracts::execution::GuestExecutionStop,
+    ) {
+        let table = GuestCallbackTable::new(4, 0x30_000);
+        let runner = GuestCallRunner::new("native-mod-live".to_string(), 4, 0x31_000, table, None).unwrap();
+        let state = test_state(Architecture::I386, 0x1000, 0x8000);
+        let memory = GuestMemory::new(0x100_000);
+        let run = |state: &mut ProcessorState,
+                   _budget: u64,
+                   return_address: u64,
+                   _memory: &mut dyn X87Memory|
+         -> quake_contracts::execution::GuestExecutionStop {
+            let rsp = state.registers.read(crate::guest_regs::Register::Rsp, 32, false).unwrap();
+            state.registers.write(crate::guest_regs::Register::Rsp, 32, rsp + 4, false).unwrap();
+            state.instruction_pointer = return_address;
+            quake_contracts::execution::GuestExecutionStop::Return {
+                instructions: 1,
+                byte_offset: return_address as i64,
+            }
+        };
+        (runner, state, memory, run)
+    }
+
+    #[test]
+    fn provider_invokes_source_calls() {
+        let (mut runner, mut state, mut memory, mut run) = provider_runtime();
+        let provider = NativeModProvider::with_module("native-mod-live");
+        let call = NativeSourceCall {
+            entry: NativeEntry::Export("SyntheticExport".to_string()),
+            signature: cdecl_signature(vec![GuestStorage::Int32], Some(GuestStorage::Int32)),
+            arguments: vec![GuestCallValue::Int32(41)],
+        };
+        let exports = vec![("SyntheticExport".to_string(), 0x1000u64)];
+        let value = provider.invoke_source(&mut runner, &mut state, &mut memory, &mut run, 0x1000, &exports, &call, 1000).unwrap();
+        assert_eq!(value, 0.0);
+        let values = provider.advance(&mut runner, &mut state, &mut memory, &mut run, 0x1000, &exports, &[call.clone(), call], 1000).unwrap();
+        assert_eq!(values.len(), 2);
+    }
+
+    #[test]
+    fn closed_provider_rejects_dispatch() {
+        let (mut runner, mut state, mut memory, mut run) = provider_runtime();
+        let mut provider = NativeModProvider::with_module("native-mod-live");
+        provider.close();
+        let call = NativeSourceCall {
+            entry: NativeEntry::Rva(0),
+            signature: cdecl_signature(vec![], Some(GuestStorage::Int32)),
+            arguments: vec![],
+        };
+        let error = provider.invoke_source(&mut runner, &mut state, &mut memory, &mut run, 0x1000, &[], &call, 1000).unwrap_err();
+        assert_eq!(error, "Native mod provider is closed");
+        assert!(provider.advance(&mut runner, &mut state, &mut memory, &mut run, 0x1000, &[], &[call], 1000).is_err());
     }
 
     #[test]

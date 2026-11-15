@@ -127,6 +127,65 @@ pub fn monster_jump_z(movedir: [f64; 3], _speed: f64, grounded: bool, current_z:
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live dispatch: `Q2RereleaseTriggers::spawn` switch and its callback
+// table (`rerelease/triggers.ts`). Kernels above supply the formulas;
+// this layer owns registration and fail-closed spawn dispatch.
+// ---------------------------------------------------------------------------
+
+/// Spawn classnames handled by `Q2RereleaseTriggers::spawn`.
+pub const TRIGGER_CLASSNAMES: &[&str] = &[
+    "func_killbox",
+    "trigger_push",
+    "trigger_hurt",
+    "trigger_gravity",
+    "trigger_monsterjump",
+    "target_gravity",
+    "target_soundfx",
+];
+
+/// Trigger think callbacks (`rr.*` names from TS `callbacks`).
+pub const TRIGGER_THINK: &[&str] = &[
+    "rr.trigger_push_active",
+    "rr.trigger_push_inactive",
+    "rr.update_target_soundfx",
+];
+/// Trigger touch callbacks.
+pub const TRIGGER_TOUCH: &[&str] = &[
+    "rr.trigger_push_touch",
+    "rr.hurt_touch",
+    "rr.trigger_gravity_touch",
+    "rr.trigger_monsterjump_touch",
+];
+/// Trigger use callbacks.
+pub const TRIGGER_USE: &[&str] = &[
+    "rr.trigger_gravity_use",
+    "rr.hurt_use",
+    "rr.use_target_gravity",
+    "rr.use_target_soundfx",
+    "rr.use_killbox",
+];
+
+/// Whether the trigger module handles a classname (host falls through on false).
+pub fn trigger_spawn(classname: &str) -> bool {
+    TRIGGER_CLASSNAMES.contains(&classname)
+}
+
+/// Spawn sound gate for `target_soundfx`: valid noise keys only.
+pub fn soundfx_spawn(noise: i32) -> bool {
+    soundfx(noise).is_some()
+}
+
+/// `trigger_gravity` spawn requires a `gravity` spawnfield (else removed).
+pub fn gravity_spawn(has_gravity: bool) -> bool {
+    has_gravity
+}
+
+/// `trigger_push` spawnflag 8 without a targetname becomes a brush mover.
+pub fn push_brush(spawnflags: i32, has_targetname: bool) -> bool {
+    !has_targetname && (spawnflags & 8) != 0
+}
+
 #[cfg(test)]
 mod q2_rerelease_triggers_tests {
     use super::*;
@@ -144,6 +203,24 @@ mod q2_rerelease_triggers_tests {
         assert_eq!(spawnflag_default(Some(5)), 5);
         assert_eq!(HURT_NOISE, "world/electro.wav");
         assert_eq!(WIND_SOUND, "misc/windfly.wav");
+    }
+
+    #[test]
+    fn live_dispatch() {
+        assert_eq!(TRIGGER_CLASSNAMES.len(), 7);
+        assert!(trigger_spawn("trigger_push"));
+        assert!(trigger_spawn("func_killbox"));
+        assert!(!trigger_spawn("misc_flare"));
+        assert_eq!(TRIGGER_THINK.len(), 3);
+        assert_eq!(TRIGGER_TOUCH.len(), 4);
+        assert_eq!(TRIGGER_USE.len(), 5);
+        assert!(soundfx_spawn(1));
+        assert!(!soundfx_spawn(3));
+        assert!(gravity_spawn(true));
+        assert!(!gravity_spawn(false));
+        assert!(push_brush(8, false));
+        assert!(!push_brush(8, true));
+        assert!(!push_brush(0, false));
     }
 
     #[test]

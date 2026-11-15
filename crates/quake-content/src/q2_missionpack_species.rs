@@ -267,6 +267,40 @@ pub const SPECIES: &[Species] = &[
         scale: 1.0,
         initial_move: "brain_move_stand",
     },
+    // Rogue soldiers (`missionpacks/monsters/rogue-soldier.ts`
+    // `createRogueSoldierDefinitions`): health 20/30/40, gib -30, mass
+    // 100, shared soldier model and stand move. Mirrors the constants
+    // in `q2_missionpack_soldier` (SOLDIER_LIGHT_HEALTH etc.).
+    Species {
+        classname: "monster_soldier_light",
+        kind: "soldier",
+        model: "models/monsters/soldier/tris.md2",
+        health: 20.0,
+        gib: -30.0,
+        mass: 100.0,
+        scale: 1.0,
+        initial_move: "soldier_move_stand1",
+    },
+    Species {
+        classname: "monster_soldier",
+        kind: "soldier",
+        model: "models/monsters/soldier/tris.md2",
+        health: 30.0,
+        gib: -30.0,
+        mass: 100.0,
+        scale: 1.0,
+        initial_move: "soldier_move_stand1",
+    },
+    Species {
+        classname: "monster_soldier_ss",
+        kind: "soldier",
+        model: "models/monsters/soldier/tris.md2",
+        health: 40.0,
+        gib: -30.0,
+        mass: 100.0,
+        scale: 1.0,
+        initial_move: "soldier_move_stand1",
+    },
 ];
 
 /// Shared monster-power inventory item (`power-armor.ts`).

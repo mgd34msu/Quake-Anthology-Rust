@@ -217,6 +217,164 @@ pub fn toss_eligible(
 /// Carry flag mask saved on coop respawn (16 | 32 | 4096).
 pub const CARRY_FLAGS: i32 = 16 | 32 | 4096;
 
+// ---------------------------------------------------------------------------
+// Live player spawn dispatch (`Q2Players::spawn` in
+// `src/content/q2/base/player/index.ts` delegating to
+// `q2PlayerSpawns`/`selectQ2Spawn` in
+// `src/content/q2/base/player/spawns.ts`). Spot geometry stays
+// host-owned; this layer routes the mode to the spawn classname,
+// resolves spectator vs active placement, and the initial weapon.
+
+// ---------------------------------------------------------------------------
+
+/// Player spawn classnames (`selectQ2Spawn` spot families).
+pub const SPAWN_CLASSNAMES: &[&str] = &[
+    "info_player_start",
+    "info_player_deathmatch",
+    "info_player_coop",
+    "info_player_intermission",
+];
+
+/// Spawn classname for a game mode: deathmatch and coop keep their own
+/// families, everything else (singleplayer) uses the start spots.
+pub fn spawn_classname_for(mode: &str) -> Option<&'static str> {
+    match mode {
+        "deathmatch" => Some("info_player_deathmatch"),
+        "coop" => Some("info_player_coop"),
+        "singleplayer" => Some("info_player_start"),
+        _ => None,
+    }
+}
+
+/// Game mode served by a spawn classname, None for unknown classnames.
+pub fn player_spawn_mode(classname: &str) -> Option<&'static str> {
+    match classname {
+        "info_player_deathmatch" => Some("deathmatch"),
+        "info_player_coop" => Some("coop"),
+        "info_player_start" => Some("singleplayer"),
+        "info_player_intermission" => Some("intermission"),
+        _ => None,
+    }
+}
+
+/// Placement decision for a (re)spawn (`spawnPlacement`): which spot
+/// family, spectator or active placement, the initial weapon
+/// (deathmatch always blaster, otherwise the coop carry or blaster),
+/// and the respawn delay (`RESPAWN_DELAY` = 1s).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerSpawnSpec {
+    pub classname: &'static str,
+    pub spectator: bool,
+    pub initial_weapon: &'static str,
+    pub respawn_delay: f64,
+    pub spawn_point: String,
+}
+
+/// Route a spawn request. Unknown modes fail closed (None).
+pub fn player_spawn(
+    mode: &str,
+    requested_spectator: bool,
+    coop_weapon: Option<&'static str>,
+    spawn_point: &str,
+) -> Option<PlayerSpawnSpec> {
+    let classname = spawn_classname_for(mode)?;
+    let spectator = mode == "deathmatch" && requested_spectator;
+    let initial_weapon = if mode == "deathmatch" {
+        "blaster"
+    } else {
+        coop_weapon.unwrap_or("blaster")
+    };
+    Some(PlayerSpawnSpec {
+        classname,
+        spectator,
+        initial_weapon,
+        respawn_delay: crate::q2_character::RESPAWN_DELAY,
+        spawn_point: spawn_point.to_string(),
+    })
+}
+
+/// `Q2Players::spawn` routing decision: player classnames dispatch to
+/// the spawn families; intermission spots dispatch to the camera path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerSpawnRoute {
+    Start,
+    Deathmatch,
+    Coop,
+    Intermission,
+    Unsupported,
+}
+
+/// Spawn routing for a classname.
+pub fn player_spawn_route(classname: &str) -> PlayerSpawnRoute {
+    match classname {
+        "info_player_start" => PlayerSpawnRoute::Start,
+        "info_player_deathmatch" => PlayerSpawnRoute::Deathmatch,
+        "info_player_coop" => PlayerSpawnRoute::Coop,
+        "info_player_intermission" => PlayerSpawnRoute::Intermission,
+        _ => PlayerSpawnRoute::Unsupported,
+    }
+}
+
+/// `spawn` registration guard: duplicates and unknown classnames fail
+/// closed. Spot entities themselves are authored map data (host rows).
+pub fn register_player_spawn(existing: &[&str], classname: &str) -> Result<(), String> {
+    if existing.contains(&classname) {
+        return Err(format!("Q2 player spawn already registered: {}", classname));
+    }
+    if player_spawn_mode(classname).is_none() {
+        return Err(format!("Q2 player spawn is not registered: {}", classname));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod player_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_routing() {
+        assert_eq!(SPAWN_CLASSNAMES.len(), 4);
+        assert_eq!(spawn_classname_for("deathmatch"), Some("info_player_deathmatch"));
+        assert_eq!(spawn_classname_for("coop"), Some("info_player_coop"));
+        assert_eq!(spawn_classname_for("singleplayer"), Some("info_player_start"));
+        assert_eq!(spawn_classname_for("ctf"), None);
+        assert_eq!(player_spawn_mode("info_player_coop"), Some("coop"));
+        assert_eq!(player_spawn_mode("info_player_intermission"), Some("intermission"));
+        assert_eq!(player_spawn_mode("func_plat"), None);
+        assert_eq!(player_spawn_route("info_player_start"), PlayerSpawnRoute::Start);
+        assert_eq!(player_spawn_route("info_player_deathmatch"), PlayerSpawnRoute::Deathmatch);
+        assert_eq!(player_spawn_route("monster_berserk"), PlayerSpawnRoute::Unsupported);
+    }
+
+    #[test]
+    fn spawn_specs() {
+        let spec = player_spawn("deathmatch", false, Some("railgun"), "").unwrap();
+        assert_eq!(spec.classname, "info_player_deathmatch");
+        assert!(!spec.spectator);
+        // Deathmatch always opens with the blaster.
+        assert_eq!(spec.initial_weapon, "blaster");
+        assert_eq!(spec.respawn_delay, 1.0);
+        let spec = player_spawn("deathmatch", true, None, "").unwrap();
+        assert!(spec.spectator);
+        let spec = player_spawn("coop", false, Some("railgun"), "spot-a").unwrap();
+        assert_eq!(spec.classname, "info_player_coop");
+        assert_eq!(spec.initial_weapon, "railgun");
+        assert_eq!(spec.spawn_point, "spot-a");
+        let spec = player_spawn("singleplayer", false, None, "").unwrap();
+        assert_eq!(spec.initial_weapon, "blaster");
+        assert!(player_spawn("ctf", false, None, "").is_none());
+        assert_eq!(
+            register_player_spawn(&["info_player_start"], "info_player_start"),
+            Err("Q2 player spawn already registered: info_player_start".to_string())
+        );
+        assert_eq!(
+            register_player_spawn(&[], "nope"),
+            Err("Q2 player spawn is not registered: nope".to_string())
+        );
+        assert_eq!(register_player_spawn(&[], "info_player_coop"), Ok(()));
+    }
+}
+
 #[cfg(test)]
 mod player_tests {
     use super::*;

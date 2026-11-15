@@ -136,6 +136,195 @@ pub fn fire_params(rerelease: bool, settings: CtfGrappleSettings) -> (i32, f64) 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live equipment spawn + touch dispatch (`Q2CtfGrappleEquipment` in
+// `src/content/q2/equipment/ctf-grapple.ts`, weapon slot in
+// `src/content/q2/equipment/grapple-weapon.ts`). Attach/emit/trace host
+// wiring stays in the host; the spawn parameters and touch/lifecycle
+// routing here are pure and fail-closed.
+
+// ---------------------------------------------------------------------------
+
+/// Grapple slot classname (`Q2_CTF_GRAPPLE`).
+pub const GRAPPLE_CLASSNAME: &str = "weapon_grapple";
+/// Grapple inventory item (`Q2_CTF_GRAPPLE.item`).
+pub const GRAPPLE_ITEM: &str = "q2:weapon_grapple";
+/// Touch callback (`CTFGrappleTouch`).
+pub const GRAPPLE_TOUCH_CALLBACK: &str = "CTFGrappleTouch";
+/// Die callback (`grapple_die`).
+pub const GRAPPLE_DIE_CALLBACK: &str = "grapple_die";
+/// Hook segment model (`models/ctf/segment/tris.md2`).
+pub const GRAPPLE_HOOK_MODEL: &str = "models/ctf/segment/tris.md2";
+
+/// Grapple spawn parameters (`fire`: damage/fly speed by edition).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrappleSpawn {
+    pub classname: &'static str,
+    pub item: &'static str,
+    pub damage: i32,
+    pub fly_speed: f64,
+    pub offset: [f64; 3],
+}
+
+/// Spawn parameters for an edition and settings (`fire_params`).
+pub fn grapple_spawn(rerelease: bool, settings: CtfGrappleSettings) -> GrappleSpawn {
+    let (damage, fly_speed) = fire_params(rerelease, settings);
+    GrappleSpawn {
+        classname: GRAPPLE_CLASSNAME,
+        item: GRAPPLE_ITEM,
+        damage,
+        fly_speed,
+        offset: FIRE_OFFSET,
+    }
+}
+
+/// Grapple touch/lifecycle dispatch outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrappleTouch {
+    /// Hook in flight attaches to the anchor.
+    Attach,
+    /// Hook attached; the owner is pulled toward it.
+    Pull,
+    /// Hook exhausted; the owner hangs.
+    Hang,
+    /// Hook released (selection change, no crush).
+    Release,
+    /// The hook dies with its owner (crush).
+    Drop,
+}
+
+/// Touch dispatch (`touch`): a crush death drops the hook regardless of
+/// phase; flight attaches, pull advances (or hangs once short), hang
+/// holds.
+pub fn grapple_touch(
+    phase: CtfGrapplePhase,
+    direction_length: f64,
+    cause: Option<CrushCause>,
+) -> GrappleTouch {
+    if is_crush(cause) {
+        return GrappleTouch::Drop;
+    }
+    match phase {
+        CtfGrapplePhase::Fly => GrappleTouch::Attach,
+        CtfGrapplePhase::Pull => {
+            if pull_to_hang(phase, direction_length) {
+                GrappleTouch::Hang
+            } else {
+                GrappleTouch::Pull
+            }
+        }
+        CtfGrapplePhase::Hang => GrappleTouch::Hang,
+    }
+}
+
+/// Slot lifecycle dispatch ("deselected slot drops the hook"):
+/// crushes drop, selection changes release, everything else holds.
+pub fn grapple_lifecycle(
+    phase: CtfGrapplePhase,
+    direction_length: f64,
+    selected: bool,
+    change_requested: bool,
+    cause: Option<CrushCause>,
+) -> GrappleTouch {
+    if is_crush(cause) {
+        GrappleTouch::Drop
+    } else if !selected || change_requested {
+        GrappleTouch::Release
+    } else {
+        grapple_touch(phase, direction_length, None)
+    }
+}
+
+/// Equipment registration guard: duplicates and unknown classnames
+/// fail closed.
+pub fn register_grapple(existing: &[&str]) -> Result<(), String> {
+    if existing.contains(&GRAPPLE_CLASSNAME) {
+        return Err(format!(
+            "Q2 CTF grapple already registered: {}",
+            GRAPPLE_CLASSNAME
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod grapple_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_cases() {
+        let classic = grapple_spawn(false, CtfGrappleSettings::default());
+        assert_eq!(classic.classname, "weapon_grapple");
+        assert_eq!(classic.item, "q2:weapon_grapple");
+        assert_eq!(classic.damage, 10);
+        assert_eq!(classic.fly_speed, 650.0);
+        assert_eq!(classic.offset, [24.0, 8.0, -6.0]);
+        let custom = CtfGrappleSettings {
+            fly_speed: 300.0,
+            ..CtfGrappleSettings::default()
+        };
+        let rerelease = grapple_spawn(true, custom);
+        assert_eq!(rerelease.fly_speed, 300.0);
+        assert_eq!(GRAPPLE_HOOK_MODEL, "models/ctf/segment/tris.md2");
+        assert_eq!(GRAPPLE_TOUCH_CALLBACK, "CTFGrappleTouch");
+    }
+
+    #[test]
+    fn touch_cases() {
+        assert_eq!(
+            grapple_touch(CtfGrapplePhase::Fly, 0.0, None),
+            GrappleTouch::Attach
+        );
+        assert_eq!(
+            grapple_touch(CtfGrapplePhase::Pull, 100.0, None),
+            GrappleTouch::Pull
+        );
+        assert_eq!(
+            grapple_touch(CtfGrapplePhase::Pull, 63.0, None),
+            GrappleTouch::Hang
+        );
+        assert_eq!(
+            grapple_touch(CtfGrapplePhase::Hang, 0.0, None),
+            GrappleTouch::Hang
+        );
+        assert_eq!(
+            grapple_touch(
+                CtfGrapplePhase::Pull,
+                100.0,
+                Some(CrushCause::Q2 { means: 20 })
+            ),
+            GrappleTouch::Drop
+        );
+        assert_eq!(
+            grapple_lifecycle(CtfGrapplePhase::Pull, 100.0, false, false, None),
+            GrappleTouch::Release
+        );
+        assert_eq!(
+            grapple_lifecycle(CtfGrapplePhase::Pull, 100.0, true, true, None),
+            GrappleTouch::Release
+        );
+        assert_eq!(
+            grapple_lifecycle(
+                CtfGrapplePhase::Fly,
+                0.0,
+                true,
+                false,
+                Some(CrushCause::Q3 { means: 17 })
+            ),
+            GrappleTouch::Drop
+        );
+        assert_eq!(
+            grapple_lifecycle(CtfGrapplePhase::Fly, 0.0, true, false, None),
+            GrappleTouch::Attach
+        );
+        assert_eq!(
+            register_grapple(&["weapon_grapple"]),
+            Err("Q2 CTF grapple already registered: weapon_grapple".to_string())
+        );
+        assert_eq!(register_grapple(&[]), Ok(()));
+    }
+}
+
 #[cfg(test)]
 mod ctf_tests {
     use super::*;

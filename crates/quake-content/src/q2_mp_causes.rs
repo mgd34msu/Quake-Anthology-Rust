@@ -94,6 +94,124 @@ pub fn lava_count_ok(count: usize) -> bool {
 /// SF lava door flag.
 pub const LAVA_DOOR_FLAG: i32 = 2;
 
+// ---------------------------------------------------------------------------
+// Live multiplayer damage-cause dispatch (`src/content/q2/missionpacks/
+// damage.ts`, `players.ts`: canonical <-> native translation plus
+// missionpack name resolution). The ordinals above are the exact source
+// values; routing here is pure and fails closed on unknown ids.
+
+// ---------------------------------------------------------------------------
+
+/// Cause family for a canonical means-of-death id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CauseClass {
+    /// Base-game causes (0..=33).
+    Base,
+    /// Missionpack MODs (34..=55, named in `MISSIONPACK_MODS`).
+    Missionpack,
+    /// CTF grapple (canonical 56).
+    Grapple,
+    /// Extended causes (telefrag 57, blue blaster 58).
+    Extended,
+}
+
+/// Routed cause: the canonical id plus its family and missionpack name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CauseDispatch {
+    pub canonical: i32,
+    pub class: CauseClass,
+    pub mod_name: Option<&'static str>,
+}
+
+/// Classify a canonical cause id.
+pub fn cause_class(canonical: i32) -> Option<CauseClass> {
+    Some(match canonical {
+        0..=33 => CauseClass::Base,
+        34..=55 => CauseClass::Missionpack,
+        CAUSE_GRAPPLE => CauseClass::Grapple,
+        CAUSE_TELEFRAG_SPAWN | CAUSE_BLUE_BLASTER => CauseClass::Extended,
+        _ => return None,
+    })
+}
+
+/// Route a native cause id for a game (`xatrix` / `rogue` / `ctf` /
+/// base) and edition. Classic ids must be valid for the game,
+/// rerelease ids translate through `rerelease_canonical`; unknown ids
+/// fail closed.
+pub fn cause_dispatch(game: &str, native_id: i32, rerelease: bool) -> Result<CauseDispatch, String> {
+    let canonical = if rerelease {
+        rerelease_canonical(native_id)
+            .ok_or_else(|| format!("Unknown Q2 rerelease cause: {}", native_id))?
+    } else {
+        if !valid_classic(game, native_id) {
+            return Err(format!("Unknown Q2 cause {} for game {}", native_id, game));
+        }
+        native_id
+    };
+    let class = cause_class(canonical)
+        .ok_or_else(|| format!("Unknown Q2 canonical cause: {}", canonical))?;
+    let mod_name = MISSIONPACK_MODS
+        .iter()
+        .find(|entry| entry.1 == canonical)
+        .map(|entry| entry.0);
+    Ok(CauseDispatch {
+        canonical,
+        class,
+        mod_name,
+    })
+}
+
+/// Rogue lava spawn dispatch (`players.ts`): a spawn candidate is
+/// usable when the module cap and the distance gate both hold.
+pub fn rogue_spawn_candidates(candidate_count: usize, min_distance: f64) -> bool {
+    lava_count_ok(candidate_count) && lava_spawn_ok(min_distance)
+}
+
+#[cfg(test)]
+mod cause_live_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_cases() {
+        let base = cause_dispatch("base", 10, false).unwrap();
+        assert_eq!(base.class, CauseClass::Base);
+        assert_eq!(base.canonical, 10);
+        let ripper = cause_dispatch("xatrix", 34, false).unwrap();
+        assert_eq!(ripper.class, CauseClass::Missionpack);
+        assert_eq!(ripper.mod_name, Some("ripper"));
+        let trap = cause_dispatch("xatrix", 39, false).unwrap();
+        assert_eq!(trap.mod_name, Some("trap"));
+        assert!(cause_dispatch("base", 34, false).is_err());
+        // CTF games reuse the 34 ordinal for the grapple cause.
+        let ctf_ripper = cause_dispatch("ctf", 34, false).unwrap();
+        assert_eq!(ctf_ripper.class, CauseClass::Missionpack);
+        assert_eq!(ctf_ripper.mod_name, Some("ripper"));
+        let rogue = cause_dispatch("rogue", 40, false).unwrap();
+        assert_eq!(rogue.mod_name, Some("chainfist"));
+        // Rerelease native translation.
+        let grapple = cause_dispatch("base", 57, true).unwrap();
+        assert_eq!(grapple.canonical, 56);
+        assert_eq!(grapple.class, CauseClass::Grapple);
+        let telefrag = cause_dispatch("base", 22, true).unwrap();
+        assert_eq!(telefrag.canonical, 57);
+        assert_eq!(telefrag.class, CauseClass::Extended);
+        assert!(cause_dispatch("base", 59, true).is_err());
+        assert!(cause_dispatch("base", 99, false).is_err());
+    }
+
+    #[test]
+    fn rogue_cases() {
+        assert!(rogue_spawn_candidates(10, 33.0));
+        assert!(!rogue_spawn_candidates(65, 33.0));
+        assert!(!rogue_spawn_candidates(10, 32.0));
+        assert_eq!(cause_class(33), Some(CauseClass::Base));
+        assert_eq!(cause_class(55), Some(CauseClass::Missionpack));
+        assert_eq!(cause_class(56), Some(CauseClass::Grapple));
+        assert_eq!(cause_class(58), Some(CauseClass::Extended));
+        assert_eq!(cause_class(59), None);
+    }
+}
+
 #[cfg(test)]
 mod q2_mp_causes_tests {
     use super::*;

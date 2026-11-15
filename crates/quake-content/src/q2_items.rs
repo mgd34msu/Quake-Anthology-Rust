@@ -116,6 +116,117 @@ pub fn shadow_visible(server_flags: i32, spawnflags: i32) -> bool {
     (flags & 1) == 0
 }
 
+// ---------------------------------------------------------------------------
+// Live start-item grant dispatch (`parseQ2StartItems` consumers in
+// `src/content/q2/foundation/start-items.ts` and the `Q2ItemModule`
+// `spawn`/`spawnItem` host expectations). Planning is pure: the session
+// owns the inventory writes; this layer resolves capacities and clamps
+// counts, failing closed on unknown classnames and nonpositive counts.
+
+// ---------------------------------------------------------------------------
+
+/// Inventory capacity for a start-item classname: rerelease ammo rows
+/// carry their DLL capacities, weapons are unbounded slots (32767), and
+/// anything else is not grantable through this path.
+pub fn start_item_capacity(classname: &str) -> Option<i32> {
+    if let Some(limits) = rerelease_ammo_limits(classname) {
+        return Some(limits.capacity);
+    }
+    if classname.starts_with("weapon_") {
+        return Some(32767);
+    }
+    None
+}
+
+/// One planned start-item grant (`requested` from the expression,
+/// `granted` after clamping to capacity, `overflow` dropped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartGrant {
+    pub classname: String,
+    pub capacity: i32,
+    pub requested: i64,
+    pub granted: i64,
+    pub overflow: i64,
+}
+
+/// Plan a start-item expression against current counts. Fails closed
+/// (Err) on parse errors, unknown classnames, and nonpositive counts;
+/// overflow is reported, never silently granted.
+pub fn apply_start_items(
+    expression: &str,
+    current: &[(String, i64)],
+) -> Result<Vec<StartGrant>, String> {
+    let items = parse_q2_start_items(expression)?;
+    let mut grants = Vec::with_capacity(items.len());
+    for item in items {
+        if item.count <= 0 {
+            return Err(format!(
+                "Invalid Q2 starting item count: {}",
+                item.classname
+            ));
+        }
+        let capacity = start_item_capacity(&item.classname)
+            .ok_or_else(|| format!("Unknown Q2 start item: {}", item.classname))?;
+        let held = current
+            .iter()
+            .find(|(name, _)| name == &item.classname)
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        let total = held + item.count;
+        let granted = total.min(capacity as i64);
+        grants.push(StartGrant {
+            classname: item.classname,
+            capacity,
+            requested: item.count,
+            granted,
+            overflow: total - granted,
+        });
+    }
+    Ok(grants)
+}
+
+/// Whether a start grant is spent even under g_infinite_ammo
+/// (`noInfiniteAmmo`: rerelease trap/tesla ammo). Session code uses this
+/// to decide if the grant debit applies.
+pub fn start_grant_spent_under_infinite(classname: &str, rerelease: bool) -> bool {
+    no_infinite_ammo(rerelease, &format!("q2:{}", classname))
+}
+
+#[cfg(test)]
+mod start_grant_tests {
+    use super::*;
+
+    #[test]
+    fn grant_cases() {
+        let grants =
+            apply_start_items("weapon_blaster 1; ammo_bullets 50", &[]).unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].capacity, 32767);
+        assert_eq!(grants[0].granted, 1);
+        assert_eq!(grants[1].capacity, 200);
+        assert_eq!(grants[1].granted, 50);
+        assert_eq!(grants[1].overflow, 0);
+        let grants =
+            apply_start_items("ammo_bullets 50", &[("ammo_bullets".to_string(), 190)]).unwrap();
+        assert_eq!(grants[0].granted, 200);
+        assert_eq!(grants[0].overflow, 40);
+        assert!(apply_start_items("item_nope 1", &[]).is_err());
+        assert!(apply_start_items("ammo_bullets 0", &[]).is_err());
+        assert!(apply_start_items("ammo_bullets -3", &[]).is_err());
+        assert!(apply_start_items("bad-name!", &[]).is_err());
+        assert_eq!(start_item_capacity("ammo_cells"), Some(200));
+        assert_eq!(start_item_capacity("weapon_railgun"), Some(32767));
+        assert_eq!(start_item_capacity("key_data_cd"), None);
+    }
+
+    #[test]
+    fn infinite_cases() {
+        assert!(start_grant_spent_under_infinite("ammo_trap", true));
+        assert!(!start_grant_spent_under_infinite("ammo_trap", false));
+        assert!(!start_grant_spent_under_infinite("ammo_cells", true));
+    }
+}
+
 #[cfg(test)]
 mod item_tests {
     use super::*;

@@ -70,12 +70,12 @@ pub const XATRIX_CLASSNAMES: &[&str] = &[
     "monster_infantry",
 ];
 
-/// Rogue roster (`q2RogueMonsterDefinitions`): stalker, kamikaze,
-/// daedalus, turret, carrier, medic x2, arsenal commander, infantry,
-/// widow x2. Jumpers (berserk/mutant/parasite), soldier light/soldier/
-/// ss, brain, floater, gladiator, boss2, supertank, jorg, makron and
-/// gunner variants have no `q2_missionpack_species` row; they are host
-/// fallbacks (see unresolved).
+/// Rogue roster (`q2RogueMonsterDefinitions`) in TS registration order:
+/// stalker, kamikaze, daedalus, turret, carrier, medic x2, soldiers x3,
+/// infantry, brain, arsenal commander, berserk/mutant/parasite jumpers,
+/// widow x2. Floater, gladiator, boss2, supertank, jorg, makron, tank,
+/// chick and gunner variants have no `q2_missionpack_species` row; they
+/// are host fallbacks (see unresolved).
 pub const ROGUE_CLASSNAMES: &[&str] = &[
     "monster_stalker",
     "monster_kamikaze",
@@ -84,8 +84,15 @@ pub const ROGUE_CLASSNAMES: &[&str] = &[
     "monster_carrier",
     "monster_medic",
     "monster_medic_commander",
-    "monster_tank_commander",
+    "monster_soldier_light",
+    "monster_soldier",
+    "monster_soldier_ss",
     "monster_infantry",
+    "monster_brain",
+    "monster_tank_commander",
+    "monster_berserk",
+    "monster_mutant",
+    "monster_parasite",
     "monster_widow",
     "monster_widow2",
 ];
@@ -128,9 +135,11 @@ pub fn has_hints(pack: MonsterPack) -> bool {
 
 /// Frame-table stem for a missionpack classname (`missionpack_move` argument).
 /// Variant classnames sharing a TS definition factory share its table:
-/// daedalus -> rogue-hover, soldier variants -> xatrix-soldierh, medic
-/// variants -> rogue-medic. The arsenal tank commander has no generated
-/// missionpack table row (host wiring remainder).
+/// daedalus -> rogue-hover, soldierh variants -> xatrix-soldierh, rogue
+/// soldiers -> rogue-soldier, medic variants -> rogue-medic, jumpers
+/// (berserk/mutant/parasite) and brain -> their rogue tables. The
+/// arsenal tank commander has no generated missionpack table row (host
+/// wiring remainder).
 pub fn table_stem(classname: &str) -> Option<&'static str> {
     match classname {
         "monster_gekk" => Some("xatrix-gekk"),
@@ -147,6 +156,11 @@ pub fn table_stem(classname: &str) -> Option<&'static str> {
         "monster_medic" | "monster_medic_commander" => Some("rogue-medic"),
         "monster_widow" => Some("rogue-widow"),
         "monster_widow2" => Some("rogue-widow2"),
+        "monster_soldier_light" | "monster_soldier" | "monster_soldier_ss" => Some("rogue-soldier"),
+        "monster_berserk" => Some("rogue-berserk"),
+        "monster_mutant" => Some("rogue-mutant"),
+        "monster_parasite" => Some("rogue-parasite"),
+        "monster_brain" => Some("rogue-brain"),
         _ => None,
     }
 }
@@ -383,7 +397,7 @@ mod runtime_tests {
     #[test]
     fn rosters_and_fallbacks() {
         assert_eq!(definitions_for(MonsterPack::Xatrix).len(), 9);
-        assert_eq!(definitions_for(MonsterPack::Rogue).len(), 11);
+        assert_eq!(definitions_for(MonsterPack::Rogue).len(), 18);
         assert_eq!(ORIGINAL_FALLBACKS.len(), 13);
         let xatrix = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Classic);
         assert_eq!(xatrix.rules, "base");
@@ -478,7 +492,16 @@ mod runtime_tests {
         ));
         assert_eq!(table_stem("monster_gekk"), Some("xatrix-gekk"));
         assert_eq!(table_stem("monster_daedalus"), Some("rogue-hover"));
+        assert_eq!(table_stem("monster_soldier"), Some("rogue-soldier"));
+        assert_eq!(table_stem("monster_berserk"), Some("rogue-berserk"));
+        assert_eq!(table_stem("monster_brain"), Some("rogue-brain"));
         assert_eq!(table_stem("monster_nope"), None);
+        let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic);
+        assert_eq!(rogue.definitions.len(), 18);
+        assert!(rogue.spawn("monster_soldier").is_some());
+        assert!(rogue.spawn("monster_berserk").is_some());
+        assert!(rogue.spawn("monster_brain").is_some());
+        assert!(rogue.spawn("monster_gunner").is_none());
     }
 
     #[test]

@@ -655,6 +655,21 @@ pub enum ArmorySpawnKind {
     Unknown,
 }
 
+/// Whether a classname is a registered missionpack weapon (either pack).
+pub fn is_armory_weapon(classname: &str) -> bool {
+    XATRIX_WEAPONS.iter().any(|w| w.classname == classname) || ROGUE_WEAPONS.iter().any(|w| w.classname == classname)
+}
+
+/// Whether a classname is a missionpack ammo item (either pack table).
+pub fn is_armory_ammo(classname: &str) -> bool {
+    crate::q2_missionpack_items::mission_weapon_inventory(crate::q2_missionpack_items::MissionPack::Xatrix, true)
+        .iter()
+        .any(|(item, _)| item == &format!("q2:{classname}"))
+        || crate::q2_missionpack_items::mission_weapon_inventory(crate::q2_missionpack_items::MissionPack::Rogue, true)
+            .iter()
+            .any(|(item, _)| item == &format!("q2:{classname}"))
+}
+
 /// Classify a classname for armory spawn dispatch.
 pub fn armory_spawn_kind(classname: &str) -> ArmorySpawnKind {
     if classname.starts_with("weapon_") {
@@ -741,6 +756,11 @@ mod armory_tests {
         assert_eq!(armory_spawn_kind("game_tag"), ArmorySpawnKind::Mode);
         assert_eq!(armory_spawn_kind("tesla_mine"), ArmorySpawnKind::Projectile);
         assert_eq!(armory_spawn_kind("monster_gekk"), ArmorySpawnKind::Unknown);
+        assert!(is_armory_weapon("ammo_trap"));
+        assert!(is_armory_weapon("ammo_tesla"));
+        assert!(!is_armory_weapon("weapon_blaster"));
+        assert!(is_armory_ammo("ammo_trap"));
+        assert!(!is_armory_ammo("ammo_bullets"));
         assert_eq!(SPHERE_KINDS, ["vengeance", "hunter", "defender"]);
     }
 

@@ -3,6 +3,9 @@
 //! Port of `src/content/q2/foundation/angular-motion.ts`, `checkpoint.ts`,
 //! `effect-resources.ts` (host think-callback wiring stays in the host).
 
+use crate::q2_base_items::{base_item_classnames, item_spawn};
+use crate::q2_player::SPAWN_CLASSNAMES;
+
 /// Saved actor id: (slot, generation).
 pub type SavedActor = (i32, i32);
 
@@ -463,5 +466,134 @@ mod monster_assembly_tests {
         assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_plat"));
         assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"turret_driver"));
         assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_door_secret"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Foundation class registration (`Q2Foundation` in
+// `src/content/q2/foundation/runtime.ts` composing
+// `Q2ItemModule`, `Q2Players`, `Q2Monsters`, `Q2BaseEntityModule` and
+// the equipment adapters). Every other home kernel is reuse-only here:
+// items from `q2_base_items`, spawns from `q2_player`, monsters from
+// the definition rows above, entities from the classname table above.
+// Unknown classnames fail closed; host modules own the wiring.
+
+// ---------------------------------------------------------------------------
+
+/// Spawn module owning a classname (`Q2Foundation` composition order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2ClassModule {
+    Items,
+    Players,
+    Monsters,
+    Entities,
+    Equipment,
+    Unsupported,
+}
+
+/// Equipment-adapter classnames (grapple slots): registered outside
+/// the item catalog, in `src/content/q2/equipment/grapple-weapon.ts`.
+pub const EQUIPMENT_CLASSNAMES: &[&str] = &["weapon_grapple", "weapon_hook"];
+
+/// Route a classname to its owning live module. Items and entities are
+/// exact catalog/table hits; monsters are definition hits in either
+/// edition; player spawns are the `selectQ2Spawn` families.
+pub fn q2_class_module(classname: &str) -> Q2ClassModule {
+    if item_spawn(classname).is_some() {
+        return Q2ClassModule::Items;
+    }
+    if SPAWN_CLASSNAMES.contains(&classname) {
+        return Q2ClassModule::Players;
+    }
+    let classic = q2_all_monster_definitions(false);
+    let rerelease = q2_all_monster_definitions(true);
+    if monster_definition(&classic, classname).is_some()
+        || monster_definition(&rerelease, classname).is_some()
+    {
+        return Q2ClassModule::Monsters;
+    }
+    if Q2_BASE_ENTITY_CLASSNAMES.contains(&classname) {
+        return Q2ClassModule::Entities;
+    }
+    if EQUIPMENT_CLASSNAMES.contains(&classname) {
+        return Q2ClassModule::Equipment;
+    }
+    Q2ClassModule::Unsupported
+}
+
+/// Every classname the foundation registers for an edition: monster
+/// definitions plus items, player spawns, base entities and equipment.
+pub fn foundation_classnames(rerelease: bool) -> Vec<String> {
+    let mut names: Vec<String> = q2_all_monster_definitions(rerelease)
+        .iter()
+        .map(|entry| entry.classname.to_string())
+        .collect();
+    names.extend(base_item_classnames().into_iter().map(str::to_string));
+    names.extend(SPAWN_CLASSNAMES.iter().map(|name| name.to_string()));
+    names.extend(Q2_BASE_ENTITY_CLASSNAMES.iter().map(|name| name.to_string()));
+    names.extend(EQUIPMENT_CLASSNAMES.iter().map(|name| name.to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `Q2Foundation` registration guard: duplicates fail closed, and
+/// classnames no built-in module owns fail closed (missionpack and
+/// foreign composition rows are host modules, registered separately).
+pub fn register_class(existing: &[String], classname: &str) -> Result<Q2ClassModule, String> {
+    if existing.iter().any(|name| name == classname) {
+        return Err(format!("Q2 classname already registered: {}", classname));
+    }
+    let module = q2_class_module(classname);
+    if module == Q2ClassModule::Unsupported {
+        return Err(format!(
+            "Q2 classname needs a host module: {}",
+            classname
+        ));
+    }
+    Ok(module)
+}
+
+#[cfg(test)]
+mod class_registration_tests {
+    use super::*;
+
+    #[test]
+    fn module_routing() {
+        assert_eq!(q2_class_module("ammo_bullets"), Q2ClassModule::Items);
+        assert_eq!(q2_class_module("weapon_bfg"), Q2ClassModule::Items);
+        assert_eq!(q2_class_module("info_player_coop"), Q2ClassModule::Players);
+        assert_eq!(q2_class_module("monster_berserk"), Q2ClassModule::Monsters);
+        // Rerelease-only soldier variants still route to monsters.
+        assert_eq!(q2_class_module("monster_soldier_ripper"), Q2ClassModule::Monsters);
+        assert_eq!(q2_class_module("func_plat"), Q2ClassModule::Entities);
+        assert_eq!(q2_class_module("turret_driver"), Q2ClassModule::Entities);
+        assert_eq!(q2_class_module("weapon_grapple"), Q2ClassModule::Equipment);
+        assert_eq!(q2_class_module("weapon_hook"), Q2ClassModule::Equipment);
+        assert_eq!(q2_class_module("item_nope"), Q2ClassModule::Unsupported);
+        assert_eq!(q2_class_module("nope"), Q2ClassModule::Unsupported);
+    }
+
+    #[test]
+    fn registration() {
+        let names = foundation_classnames(false);
+        assert!(names.contains(&"monster_berserk".to_string()));
+        assert!(names.contains(&"ammo_bullets".to_string()));
+        assert!(names.contains(&"info_player_coop".to_string()));
+        assert!(names.contains(&"func_plat".to_string()));
+        assert!(names.contains(&"weapon_grapple".to_string()));
+        assert!(!names.contains(&"monster_soldier_ripper".to_string()));
+        let rerelease = foundation_classnames(true);
+        assert!(rerelease.contains(&"monster_soldier_ripper".to_string()));
+        assert_eq!(rerelease.len(), names.len() + 3);
+        assert_eq!(
+            register_class(&["ammo_bullets".to_string()], "ammo_bullets"),
+            Err("Q2 classname already registered: ammo_bullets".to_string())
+        );
+        assert_eq!(
+            register_class(&[], "nope"),
+            Err("Q2 classname needs a host module: nope".to_string())
+        );
+        assert_eq!(register_class(&[], "func_plat"), Ok(Q2ClassModule::Entities));
     }
 }

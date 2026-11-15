@@ -170,6 +170,83 @@ pub fn server_flags_cleared(map: &str, flags: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live dispatch: `Q2RereleaseEntities::spawn` switch and the
+// `Q2RereleaseModule` callback merges (`rerelease/entities.ts`,
+// `rerelease/index.ts`). Kernels above supply the formulas; this layer
+// owns registration order and fail-closed spawn dispatch.
+// ---------------------------------------------------------------------------
+
+/// Spawn classnames handled by `Q2RereleaseEntities::spawn` (TS switch).
+/// `worldspawn` is host-owned (fog/sky capture returns false, not handled).
+pub const RERELEASE_ENTITY_CLASSNAMES: &[&str] = &[
+    "misc_flare",
+    "info_world_text",
+    "trigger_flashlight",
+    "trigger_fog",
+    "trigger_coop_relay",
+    "target_poi",
+    "target_music",
+    "target_changelevel",
+    "target_sky",
+    "target_crossunit_trigger",
+    "target_crossunit_target",
+    "target_autosave",
+    "target_achievement",
+    "target_story",
+    "target_healthbar",
+];
+
+/// Deathmatch-removed entity classnames (`Q2RereleaseEntities::spawn`).
+pub const DEATHMATCH_REMOVED: &[&str] = &[
+    "target_poi",
+    "target_crossunit_trigger",
+    "target_crossunit_target",
+    "target_autosave",
+    "target_achievement",
+    "target_story",
+    "target_healthbar",
+];
+
+/// Whether `Q2RereleaseEntities::spawn` handles a classname (host falls
+/// through on false, including `worldspawn`).
+pub fn rerelease_entity_spawn(classname: &str, deathmatch: bool) -> bool {
+    if !RERELEASE_ENTITY_CLASSNAMES.contains(&classname) {
+        return false;
+    }
+    if deathmatch && DEATHMATCH_REMOVED.contains(&classname) {
+        // Handled but immediately removed in deathmatch; the host treats
+        // this as consumed (returns true from TS spawn).
+        return true;
+    }
+    true
+}
+
+/// Whether the spawn is removed instead of created (deathmatch removals).
+pub fn rerelease_entity_removed(classname: &str, deathmatch: bool) -> bool {
+    deathmatch && DEATHMATCH_REMOVED.contains(&classname)
+}
+
+/// Think callback names for rerelease entities (world-text driven).
+pub const ENTITY_THINK: &[&str] = &["info_world_text_think", "target_healthbar_check"];
+/// Touch callback names for rerelease entities.
+pub const ENTITY_TOUCH: &[&str] = &["trigger_flashlight_touch", "trigger_fog_touch"];
+/// Use callback names for rerelease entities.
+pub const ENTITY_USE: &[&str] = &[
+    "misc_flare_use",
+    "info_world_text_use",
+    "target_poi_setup",
+    "target_music_use",
+    "target_changelevel_use",
+    "target_sky_use",
+    "target_crossunit_use",
+    "target_crossunit_think",
+    "target_autosave_use",
+    "target_achievement_use",
+    "target_story_use",
+    "target_healthbar_use",
+];
+
 #[cfg(test)]
 mod q2_rerelease_entities_tests {
     use super::*;
@@ -212,6 +289,21 @@ mod q2_rerelease_entities_tests {
         assert!(health_empty(0.0, None));
         assert!(health_empty(100.0, Some(5.0)));
         assert!(!health_empty(100.0, None));
+    }
+
+    #[test]
+    fn live_dispatch() {
+        assert_eq!(RERELEASE_ENTITY_CLASSNAMES.len(), 15);
+        assert!(rerelease_entity_spawn("misc_flare", false));
+        assert!(rerelease_entity_spawn("target_poi", false));
+        assert!(rerelease_entity_spawn("target_poi", true));
+        assert!(rerelease_entity_removed("target_poi", true));
+        assert!(!rerelease_entity_removed("misc_flare", true));
+        assert!(!rerelease_entity_spawn("worldspawn", false));
+        assert!(!rerelease_entity_spawn("monster_berserk", false));
+        assert_eq!(ENTITY_THINK.len(), 2);
+        assert_eq!(ENTITY_TOUCH.len(), 2);
+        assert!(!ENTITY_USE.is_empty());
     }
 
     #[test]

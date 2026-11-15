@@ -180,6 +180,124 @@ pub fn base_entity_claims(classname: &str) -> bool {
     BASE_ENTITY_CLASSNAMES.contains(&classname)
 }
 
+// ---------------------------------------------------------------------------
+// Live base-entity spawn dispatch (`Q2BaseEntityModule::spawn` in
+// `src/content/q2/base/entities/index.ts`): route each claimed classname
+// to its owning base module (movers/triggers/targets/scenery/turrets in
+// `src/content/q2/base/entities/*.ts`). Entity bodies and think wiring
+// stay host-owned; routing and registration here are pure and fail-closed.
+
+// ---------------------------------------------------------------------------
+
+/// Base-entity spawn group (owning base module file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseEntityGroup {
+    Movers,
+    Triggers,
+    Targets,
+    Scenery,
+    Turrets,
+    Misc,
+}
+
+/// Route a claimed classname to its base module, None when the base
+/// module does not own it (`base_entity_claims` must hold first).
+pub fn base_entity_group(classname: &str) -> Option<BaseEntityGroup> {
+    Some(match classname {
+        "func_plat" | "func_door_secret" | "trigger_elevator" | "func_conveyor" | "func_killbox"
+        | "func_object" => BaseEntityGroup::Movers,
+        "trigger_push" | "trigger_hurt" | "trigger_gravity" | "trigger_monsterjump" => {
+            BaseEntityGroup::Triggers
+        }
+        "target_temp_entity" | "target_spawner" | "target_blaster" | "target_crosslevel_trigger"
+        | "target_crosslevel_target" | "target_laser" | "target_lightramp" | "target_earthquake"
+        | "target_character" | "target_string" => BaseEntityGroup::Targets,
+        "turret_base" | "turret_breach" | "turret_driver" => BaseEntityGroup::Turrets,
+        "func_clock" | "viewthing" | "misc_blackhole" | "misc_eastertank" | "misc_easterchick"
+        | "misc_easterchick2" | "misc_bigviper" | "misc_viper_bomb" | "light_mine1" | "light_mine2"
+        | "misc_gib_arm" | "misc_gib_leg" | "misc_teleporter" | "misc_teleporter_dest" => {
+            BaseEntityGroup::Scenery
+        }
+        "monster_commander_body" => BaseEntityGroup::Misc,
+        _ => return None,
+    })
+}
+
+/// `Q2BaseEntityModule::spawn` routing decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseEntityRoute {
+    Movers,
+    Triggers,
+    Targets,
+    Scenery,
+    Turrets,
+    Misc,
+    Unsupported,
+}
+
+/// Spawn routing for a classname.
+pub fn base_entity_route(classname: &str) -> BaseEntityRoute {
+    match base_entity_group(classname) {
+        Some(BaseEntityGroup::Movers) => BaseEntityRoute::Movers,
+        Some(BaseEntityGroup::Triggers) => BaseEntityRoute::Triggers,
+        Some(BaseEntityGroup::Targets) => BaseEntityRoute::Targets,
+        Some(BaseEntityGroup::Scenery) => BaseEntityRoute::Scenery,
+        Some(BaseEntityGroup::Turrets) => BaseEntityRoute::Turrets,
+        Some(BaseEntityGroup::Misc) => BaseEntityRoute::Misc,
+        None => BaseEntityRoute::Unsupported,
+    }
+}
+
+/// `Q2BaseEntityModule` registration guard: duplicates and classnames
+/// the base module does not claim fail closed.
+pub fn register_base_entity(existing: &[&str], classname: &str) -> Result<BaseEntityGroup, String> {
+    if existing.contains(&classname) {
+        return Err(format!("Q2 base entity already registered: {}", classname));
+    }
+    base_entity_group(classname)
+        .ok_or_else(|| format!("Q2 base entity is not registered: {}", classname))
+}
+
+#[cfg(test)]
+mod base_entity_live_tests {
+    use super::*;
+
+    #[test]
+    fn group_routing() {
+        assert_eq!(base_entity_group("func_plat"), Some(BaseEntityGroup::Movers));
+        assert_eq!(base_entity_group("trigger_elevator"), Some(BaseEntityGroup::Movers));
+        assert_eq!(base_entity_group("trigger_hurt"), Some(BaseEntityGroup::Triggers));
+        assert_eq!(base_entity_group("target_spawner"), Some(BaseEntityGroup::Targets));
+        assert_eq!(base_entity_group("func_clock"), Some(BaseEntityGroup::Scenery));
+        assert_eq!(base_entity_group("misc_teleporter"), Some(BaseEntityGroup::Scenery));
+        assert_eq!(base_entity_group("turret_breach"), Some(BaseEntityGroup::Turrets));
+        assert_eq!(base_entity_group("monster_commander_body"), Some(BaseEntityGroup::Misc));
+        assert_eq!(base_entity_group("monster_soldier"), None);
+        // The 38 claimed classnames all route.
+        for name in BASE_ENTITY_CLASSNAMES {
+            assert!(base_entity_group(name).is_some(), "{}", name);
+        }
+        assert_eq!(base_entity_route("func_plat"), BaseEntityRoute::Movers);
+        assert_eq!(base_entity_route("nope"), BaseEntityRoute::Unsupported);
+    }
+
+    #[test]
+    fn registration() {
+        assert_eq!(
+            register_base_entity(&["func_plat"], "func_plat"),
+            Err("Q2 base entity already registered: func_plat".to_string())
+        );
+        assert_eq!(
+            register_base_entity(&[], "monster_soldier"),
+            Err("Q2 base entity is not registered: monster_soldier".to_string())
+        );
+        assert_eq!(
+            register_base_entity(&[], "turret_driver"),
+            Ok(BaseEntityGroup::Turrets)
+        );
+    }
+}
+
 #[cfg(test)]
 mod base_entity_hooks_tests {
     use super::*;

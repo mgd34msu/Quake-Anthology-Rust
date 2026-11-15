@@ -96,3 +96,5 @@ pub use source_match::{
 pub use world::{TouchContact, TouchSurface};
 pub mod held_weapon;
 pub mod render;
+pub mod flare;
+pub mod model_attachment;

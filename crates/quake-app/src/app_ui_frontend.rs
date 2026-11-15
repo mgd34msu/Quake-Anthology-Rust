@@ -1,0 +1,910 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Startup frontend selection draft.
+//! Port of the draft/state-machine half of
+//! `src/app/bootstrap/startup-selection.ts` (`StartupSelectionField`,
+//! `StartupSelectionChoice`, `StartupSelectionRow`, `StartupHosting`,
+//! `StartupSelectionModel` values/select/setDisplay/options/summary)
+//! plus the menu id table of `src/app/bootstrap/startup-menu.ts`.
+//!
+//! The catalog (installed products, maps, models, skins, match-mode
+//! availability) stays behind [`SelectionCatalog`]: the host supplies the
+//! choice tables and this module owns the live selection state, its cascade
+//! rules, hosting port derivation, and the validated launch-options
+//! projection over [`crate::app_options::ApplicationOptions`].
+//!
+//! NEEDS-LIB-REGISTRATION: pub mod app_ui_frontend; in crates/quake-app/src/lib.rs
+
+use std::collections::HashMap;
+
+use quake_contracts::content::GameFamily;
+
+use crate::app_options::{ApplicationOptions, GameMode, MatchRules};
+
+// ---------------------------------------------------------------------------
+// Menu ids (startup-menu.ts)
+// ---------------------------------------------------------------------------
+
+/// Startup main menu.
+pub const STARTUP_MAIN_MENU: &str = "menu:startup:main";
+/// Startup server-browser menu.
+pub const STARTUP_BROWSER_MENU: &str = "menu:startup:servers";
+/// Startup server filter menu.
+pub const STARTUP_BROWSER_FILTERS_MENU: &str = "menu:startup:server-filters";
+/// Startup server-details menu.
+pub const STARTUP_BROWSER_DETAILS_MENU: &str = "menu:startup:server-details";
+/// Startup native-family menu.
+pub const STARTUP_NATIVE_FAMILY_MENU: &str = "menu:startup:native-family";
+/// Startup native-campaign menu.
+pub const STARTUP_NATIVE_CAMPAIGN_MENU: &str = "menu:startup:native-campaign";
+/// Startup native-difficulty menu.
+pub const STARTUP_NATIVE_DIFFICULTY_MENU: &str = "menu:startup:native-difficulty";
+/// Startup session menu.
+pub const STARTUP_SESSION_MENU: &str = "menu:startup:session";
+/// Startup hosting menu.
+pub const STARTUP_HOSTING_MENU: &str = "menu:startup:hosting";
+/// Startup options menu.
+pub const STARTUP_OPTIONS_MENU: &str = "menu:startup:options";
+/// Startup sound menu.
+pub const STARTUP_SOUND_MENU: &str = "menu:startup:sound";
+/// Startup selection menu.
+pub const STARTUP_SELECT_MENU: &str = "menu:startup:select";
+/// Startup roster menu.
+pub const STARTUP_ROSTER_MENU: &str = "menu:startup:roster";
+/// Startup load menu.
+pub const STARTUP_LOAD_MENU: &str = "menu:startup:load";
+/// Startup library menu.
+pub const STARTUP_LIBRARY_MENU: &str = "menu:startup:library";
+
+// ---------------------------------------------------------------------------
+// Selection fields and choices (startup-selection.ts)
+// ---------------------------------------------------------------------------
+
+/// `StartupSelectionField` in `startup-selection.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrontendField {
+    Doppler,
+    Environment,
+    Product,
+    MapProduct,
+    Map,
+    Movement,
+    Character,
+    Model,
+    Skin,
+    TopColor,
+    BottomColor,
+    Weapons,
+    Enemies,
+    Grapple,
+    GrappleStyle,
+    Grenades,
+    Mode,
+    Rules,
+    Skill,
+    Seats,
+    Renderer,
+}
+
+impl FrontendField {
+    pub fn name(self) -> &'static str {
+        match self {
+            FrontendField::Doppler => "doppler",
+            FrontendField::Environment => "environment",
+            FrontendField::Product => "product",
+            FrontendField::MapProduct => "mapProduct",
+            FrontendField::Map => "map",
+            FrontendField::Movement => "movement",
+            FrontendField::Character => "character",
+            FrontendField::Model => "model",
+            FrontendField::Skin => "skin",
+            FrontendField::TopColor => "topColor",
+            FrontendField::BottomColor => "bottomColor",
+            FrontendField::Weapons => "weapons",
+            FrontendField::Enemies => "enemies",
+            FrontendField::Grapple => "grapple",
+            FrontendField::GrappleStyle => "grappleStyle",
+            FrontendField::Grenades => "grenades",
+            FrontendField::Mode => "mode",
+            FrontendField::Rules => "rules",
+            FrontendField::Skill => "skill",
+            FrontendField::Seats => "seats",
+            FrontendField::Renderer => "renderer",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::all().into_iter().find(|field| field.name() == name)
+    }
+
+    pub fn all() -> [FrontendField; 21] {
+        [
+            FrontendField::Doppler,
+            FrontendField::Environment,
+            FrontendField::Product,
+            FrontendField::MapProduct,
+            FrontendField::Map,
+            FrontendField::Movement,
+            FrontendField::Character,
+            FrontendField::Model,
+            FrontendField::Skin,
+            FrontendField::TopColor,
+            FrontendField::BottomColor,
+            FrontendField::Weapons,
+            FrontendField::Enemies,
+            FrontendField::Grapple,
+            FrontendField::GrappleStyle,
+            FrontendField::Grenades,
+            FrontendField::Mode,
+            FrontendField::Rules,
+            FrontendField::Skill,
+            FrontendField::Seats,
+            FrontendField::Renderer,
+        ]
+    }
+}
+
+/// `StartupSelectionChoice` in `startup-selection.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionChoice {
+    pub id: String,
+    pub label: String,
+    pub unavailable: Option<String>,
+}
+
+impl SelectionChoice {
+    pub fn available(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            unavailable: None,
+        }
+    }
+
+    pub fn unavailable(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            unavailable: Some(reason.into()),
+        }
+    }
+}
+
+/// `StartupSelectionRow` in `startup-selection.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionRow {
+    pub field: FrontendField,
+    pub label: String,
+    pub value: String,
+    pub choices: Vec<SelectionChoice>,
+}
+
+// ---------------------------------------------------------------------------
+// Hosting (startup-selection.ts `hosting` / `setHosting`)
+// ---------------------------------------------------------------------------
+
+/// `StartupHosting.kind` in `startup-selection.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostingKind {
+    Offline,
+    NativeServer,
+    UnifiedServer,
+}
+
+/// `StartupHosting` in `startup-selection.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hosting {
+    pub kind: HostingKind,
+    pub port: u32,
+}
+
+impl Hosting {
+    fn offline_default_port(family: GameFamily, q2_kex: bool, quakeworld: bool) -> u32 {
+        match family {
+            GameFamily::Q3 => 27960,
+            GameFamily::Q2 => {
+                if q2_kex {
+                    5069
+                } else {
+                    27910
+                }
+            }
+            GameFamily::Q1 => {
+                if quakeworld {
+                    27500
+                } else {
+                    26000
+                }
+            }
+        }
+    }
+
+    /// `hosting` in `startup-selection.ts`: native/unified kinds keep the
+    /// caller-supplied port; offline derives the family default.
+    pub fn offline(family: GameFamily, q2_kex: bool, quakeworld: bool) -> Self {
+        Hosting {
+            kind: HostingKind::Offline,
+            port: Self::offline_default_port(family, q2_kex, quakeworld),
+        }
+    }
+
+    /// Validate a `setHosting` payload (`Port must be a whole number from
+    /// 1 to 65535`).
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=65535).contains(&self.port) {
+            return Err("Port must be a whole number from 1 to 65535".to_string());
+        }
+        Ok(())
+    }
+
+    /// Client-side hosting: q1 products host native over the q1 protocol
+    /// unless marked quakeworld; other families host native, or unified
+    /// when the network kind says so.
+    pub fn for_network(
+        kind: HostingKind,
+        port: u32,
+        family: GameFamily,
+        q2_kex: bool,
+        quakeworld: bool,
+    ) -> Self {
+        match kind {
+            HostingKind::NativeServer | HostingKind::UnifiedServer => Hosting { kind, port },
+            HostingKind::Offline => Self::offline(family, q2_kex, quakeworld),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selection catalog (host-supplied choice tables)
+// ---------------------------------------------------------------------------
+
+/// Host-supplied choice tables for one select step. The draft owns no
+/// catalog state: every `select` validates against these tables exactly as
+/// `StartupSelectionModel::select` validates against `rows()`.
+pub struct SelectionCatalog<'a> {
+    /// Choices for the field being selected.
+    pub field_choices: &'a [SelectionChoice],
+    /// Available character models (for model/character cascades).
+    pub models: &'a [SelectionChoice],
+    /// Available character skins (for skin reconciliation).
+    pub skins: &'a [SelectionChoice],
+    /// Default map for the product/mapProduct after a product change.
+    pub default_map: &'a str,
+    /// Family of the selected product (enemies reset + hosting ports).
+    pub product_family: GameFamily,
+    /// Family of the map geometry (enemies q3 native reset).
+    pub geometry_family: GameFamily,
+    /// Family of the character source (preferred model fallback).
+    pub character_family: GameFamily,
+    /// `matchModeUnavailable(mode, rules)`: `Some(reason)` when the rules
+    /// are unavailable for the mode. The mode/rules cascade resets to
+    /// `"standard"` while this reports unavailable.
+    pub rules_unavailable: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
+/// No rules are mode-restricted (default for callers without a catalog).
+fn no_rules_unavailable(_mode: &str, _rules: &str) -> Option<String> {
+    None
+}
+
+impl Default for SelectionCatalog<'_> {
+    fn default() -> Self {
+        Self {
+            field_choices: &[],
+            models: &[],
+            skins: &[],
+            default_map: "",
+            product_family: GameFamily::Q1,
+            geometry_family: GameFamily::Q1,
+            character_family: GameFamily::Q1,
+            rules_unavailable: &no_rules_unavailable,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The draft (StartupSelectionModel values/select/setDisplay/options/summary)
+// ---------------------------------------------------------------------------
+
+/// Display slice of the draft (`setDisplay` in `startup-selection.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplaySelection {
+    pub width: i64,
+    pub height: i64,
+    pub gamma: f64,
+}
+
+/// Live startup-selection draft: the `values` map plus per-character model
+/// memory and display slice from `StartupSelectionModel`. The character
+/// family is tracked separately because the `character` value carries a
+/// catalog product id (as in TS), not a family name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrontendDraft {
+    values: HashMap<FrontendField, String>,
+    selected_models: HashMap<String, String>,
+    display: DisplaySelection,
+    display_overrides_consumed: bool,
+    character_family: GameFamily,
+}
+
+impl FrontendDraft {
+    /// `StartupSelectionModel` constructor over `ApplicationOptions`.
+    pub fn from_options(options: &ApplicationOptions) -> Self {
+        let rules = options.rules.unwrap_or_else(|| {
+            let product = options.product.as_str();
+            if product.ends_with("-ctf") {
+                MatchRules::Ctf
+            } else if product.ends_with("-lmctf") {
+                MatchRules::Lmctf
+            } else {
+                MatchRules::Standard
+            }
+        });
+        let mut values = HashMap::new();
+        let set =
+            |field: FrontendField, value: String, values: &mut HashMap<FrontendField, String>| {
+                values.insert(field, value);
+            };
+        set(FrontendField::Product, options.product.clone(), &mut values);
+        set(
+            FrontendField::MapProduct,
+            options
+                .map_product
+                .clone()
+                .unwrap_or_else(|| options.product.clone()),
+            &mut values,
+        );
+        set(FrontendField::Map, options.map.clone(), &mut values);
+        set(
+            FrontendField::Movement,
+            options
+                .movement_product
+                .clone()
+                .unwrap_or_else(|| options.movement.as_str().to_string()),
+            &mut values,
+        );
+        set(
+            FrontendField::Character,
+            options.character.as_str().to_string(),
+            &mut values,
+        );
+        set(
+            FrontendField::Model,
+            options.character_model.clone(),
+            &mut values,
+        );
+        set(
+            FrontendField::Skin,
+            options.character_skin.clone().unwrap_or_default(),
+            &mut values,
+        );
+        set(
+            FrontendField::TopColor,
+            options.character_top_color.unwrap_or(0).to_string(),
+            &mut values,
+        );
+        set(
+            FrontendField::BottomColor,
+            options.character_bottom_color.unwrap_or(0).to_string(),
+            &mut values,
+        );
+        set(FrontendField::Doppler, "source".to_string(), &mut values);
+        set(
+            FrontendField::Environment,
+            "audio-content".to_string(),
+            &mut values,
+        );
+        set(FrontendField::Weapons, "native".to_string(), &mut values);
+        set(FrontendField::Enemies, "native".to_string(), &mut values);
+        set(FrontendField::Grapple, "native".to_string(), &mut values);
+        set(
+            FrontendField::GrappleStyle,
+            "native".to_string(),
+            &mut values,
+        );
+        set(FrontendField::Grenades, "native".to_string(), &mut values);
+        set(
+            FrontendField::Mode,
+            options.mode.as_str().to_string(),
+            &mut values,
+        );
+        set(
+            FrontendField::Rules,
+            rules.as_str().to_string(),
+            &mut values,
+        );
+        set(FrontendField::Skill, options.skill.to_string(), &mut values);
+        set(FrontendField::Seats, options.seats.to_string(), &mut values);
+        set(
+            FrontendField::Renderer,
+            options.renderer.as_str().to_string(),
+            &mut values,
+        );
+        let mut selected_models = HashMap::new();
+        selected_models.insert(
+            options.character.as_str().to_string(),
+            options.character_model.clone(),
+        );
+        FrontendDraft {
+            values,
+            selected_models,
+            display: DisplaySelection {
+                width: options.width,
+                height: options.height,
+                gamma: options.gamma,
+            },
+            display_overrides_consumed: false,
+            character_family: options.character,
+        }
+    }
+
+    pub fn value(&self, field: FrontendField) -> &str {
+        self.values.get(&field).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn display(&self) -> &DisplaySelection {
+        &self.display
+    }
+
+    pub fn display_overrides_consumed(&self) -> bool {
+        self.display_overrides_consumed
+    }
+
+    /// `setDisplay` in `startup-selection.ts`.
+    pub fn set_display(&mut self, width: i64, height: i64, gamma: f64) -> Result<(), String> {
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || !gamma.is_finite()
+            || !(0.5..=3.0).contains(&gamma)
+        {
+            return Err("Invalid display settings".to_string());
+        }
+        self.display = DisplaySelection {
+            width,
+            height,
+            gamma,
+        };
+        self.display_overrides_consumed = true;
+        Ok(())
+    }
+
+    /// `select` in `startup-selection.ts`: validates against the catalog
+    /// choice table, then applies the field cascades (product/map reset,
+    /// enemies reset, mode/rules compatibility, model memory, skin
+    /// reconciliation, character model preference).
+    pub fn select(
+        &mut self,
+        field: FrontendField,
+        id: &str,
+        catalog: &SelectionCatalog<'_>,
+    ) -> Result<(), String> {
+        let selected = catalog
+            .field_choices
+            .iter()
+            .find(|choice| choice.id == id)
+            .ok_or_else(|| format!("Unknown {} selection: {}", field.name(), id))?;
+        if let Some(reason) = &selected.unavailable {
+            return Err(reason.clone());
+        }
+        if field == FrontendField::Enemies && catalog.geometry_family == GameFamily::Q3 {
+            self.values.insert(field, id.to_string());
+            return Ok(());
+        }
+        self.values.insert(field, id.to_string());
+        if field == FrontendField::Product {
+            self.values
+                .insert(FrontendField::MapProduct, id.to_string());
+            self.values
+                .insert(FrontendField::Map, catalog.default_map.to_string());
+            if catalog.product_family == GameFamily::Q3 {
+                self.values
+                    .insert(FrontendField::Enemies, "native".to_string());
+            }
+        }
+        if field == FrontendField::MapProduct {
+            self.values
+                .insert(FrontendField::Map, catalog.default_map.to_string());
+            if catalog.geometry_family != GameFamily::Q3
+                && !matches!(self.value(FrontendField::Enemies), "native" | "custom")
+            {
+                self.values
+                    .insert(FrontendField::Enemies, "native".to_string());
+            }
+        }
+        if matches!(field, FrontendField::Mode | FrontendField::Product) {
+            let mode = self.value(FrontendField::Mode).to_string();
+            let rules = self.value(FrontendField::Rules).to_string();
+            if (catalog.rules_unavailable)(&mode, &rules).is_some() {
+                self.values
+                    .insert(FrontendField::Rules, "standard".to_string());
+            }
+        }
+        if field == FrontendField::Model {
+            let character = self.value(FrontendField::Character).to_string();
+            self.selected_models.insert(character, id.to_string());
+        }
+        if matches!(field, FrontendField::Model | FrontendField::Character) {
+            let skin = self.value(FrontendField::Skin).to_string();
+            if !skin.is_empty() && !catalog.skins.iter().any(|choice| choice.id == skin) {
+                self.values.insert(FrontendField::Skin, String::new());
+            }
+        }
+        if field == FrontendField::Character {
+            self.character_family = catalog.character_family;
+            let character = self.value(FrontendField::Character).to_string();
+            let preferred_model = self
+                .selected_models
+                .get(&character)
+                .cloned()
+                .unwrap_or_else(|| match catalog.character_family {
+                    GameFamily::Q1 => "player".to_string(),
+                    GameFamily::Q2 => "male".to_string(),
+                    GameFamily::Q3 => "sarge".to_string(),
+                });
+            let model = catalog
+                .models
+                .iter()
+                .find(|choice| choice.id == preferred_model)
+                .map(|choice| choice.id.clone())
+                .or_else(|| catalog.models.first().map(|choice| choice.id.clone()))
+                .unwrap_or_default();
+            self.values.insert(FrontendField::Model, model.clone());
+            self.selected_models.insert(character, model);
+        }
+        Ok(())
+    }
+
+    /// `get options` validation in `startup-selection.ts`: mode/renderer/
+    /// rules/skill must be valid before a launch resolves.
+    pub fn validate_launch_settings(&self) -> Result<(), String> {
+        let mode = self.value(FrontendField::Mode);
+        let renderer = self.value(FrontendField::Renderer);
+        let rules = self.value(FrontendField::Rules);
+        let skill: i64 = self
+            .value(FrontendField::Skill)
+            .parse()
+            .map_err(|_| "Invalid startup settings".to_string())?;
+        if !matches!(mode, "singleplayer" | "coop" | "deathmatch")
+            || !matches!(renderer, "gl" | "cpu")
+            || !matches!(
+                rules,
+                "standard" | "ctf" | "lmctf" | "tag" | "deathball" | "horde"
+            )
+            || !(0..=3).contains(&skill)
+        {
+            return Err("Invalid startup settings".to_string());
+        }
+        Ok(())
+    }
+
+    /// Project the draft onto `ApplicationOptions` (`get options` in
+    /// `startup-selection.ts`): PvP rules force deathmatch. Fails closed
+    /// with `Invalid startup settings` rather than emitting a partial
+    /// launch.
+    pub fn build_options(&self, base: &ApplicationOptions) -> Result<ApplicationOptions, String> {
+        self.validate_launch_settings()?;
+        let draft_mode = self.value(FrontendField::Mode);
+        let draft_rules =
+            MatchRules::from_str(self.value(FrontendField::Rules)).unwrap_or(MatchRules::Standard);
+        let mode = match draft_rules {
+            MatchRules::Ctf | MatchRules::Lmctf | MatchRules::Tag | MatchRules::Deathball => {
+                GameMode::Deathmatch
+            }
+            _ => GameMode::from_str(draft_mode).unwrap_or(GameMode::Singleplayer),
+        };
+        let mut options = base.clone();
+        options.product = self.value(FrontendField::Product).to_string();
+        let map_product = self.value(FrontendField::MapProduct);
+        options.map_product = (!map_product.is_empty() && map_product != options.product.clone())
+            .then(|| map_product.to_string());
+        options.map = self.value(FrontendField::Map).to_string();
+        options.movement_product = Some(self.value(FrontendField::Movement).to_string());
+        options.character = self.character_family;
+        options.character_model = self.value(FrontendField::Model).to_string();
+        let skin = self.value(FrontendField::Skin);
+        options.character_skin = (!skin.is_empty()).then(|| skin.to_string());
+        options.character_top_color = self.value(FrontendField::TopColor).parse::<i64>().ok();
+        options.character_bottom_color = self.value(FrontendField::BottomColor).parse::<i64>().ok();
+        options.mode = mode;
+        options.rules = Some(draft_rules);
+        options.skill = self
+            .value(FrontendField::Skill)
+            .parse::<u8>()
+            .map_err(|_| "Invalid startup settings".to_string())?;
+        options.seats = self
+            .value(FrontendField::Seats)
+            .parse::<i64>()
+            .map_err(|_| "Invalid startup settings".to_string())?;
+        options.renderer =
+            crate::app_options::ApplicationRenderer::from_str(self.value(FrontendField::Renderer))
+                .ok_or_else(|| "Invalid startup settings".to_string())?;
+        options.width = self.display.width;
+        options.height = self.display.height;
+        options.gamma = self.display.gamma;
+        if self.display_overrides_consumed {
+            options.display_overrides = crate::app_options::DisplayOverrides::default();
+        }
+        Ok(options)
+    }
+
+    /// `summary` in `startup-selection.ts`: one line per row except the
+    /// renderer, each `<Label>: <choice label>`.
+    pub fn summary_lines(&self, rows: &[SelectionRow]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.field != FrontendField::Renderer)
+            .map(|row| {
+                let label_for = row
+                    .choices
+                    .iter()
+                    .find(|choice| choice.id == row.value)
+                    .map(|choice| choice.label.clone())
+                    .unwrap_or_else(|| row.value.clone());
+                format!("{}: {}", row.label, label_for)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> ApplicationOptions {
+        ApplicationOptions::default()
+    }
+
+    #[test]
+    fn field_names_roundtrip() {
+        assert_eq!(FrontendField::all().len(), 21);
+        for field in FrontendField::all() {
+            assert_eq!(FrontendField::from_name(field.name()), Some(field));
+        }
+        assert_eq!(FrontendField::MapProduct.name(), "mapProduct");
+        assert_eq!(
+            FrontendField::from_name("topColor"),
+            Some(FrontendField::TopColor)
+        );
+        assert_eq!(FrontendField::from_name("nope"), None);
+    }
+
+    #[test]
+    fn draft_seeds_from_options() {
+        let draft = FrontendDraft::from_options(&options());
+        assert_eq!(draft.value(FrontendField::Product), "q2-classic-baseq2");
+        assert_eq!(draft.value(FrontendField::Mode), "singleplayer");
+        assert_eq!(draft.value(FrontendField::Rules), "standard");
+        assert_eq!(draft.value(FrontendField::Skill), "1");
+        assert_eq!(draft.value(FrontendField::Renderer), "gl");
+        assert_eq!(draft.value(FrontendField::Doppler), "source");
+        assert_eq!(draft.display().width, 960);
+        assert!(!draft.display_overrides_consumed());
+    }
+
+    #[test]
+    fn draft_rules_from_product_suffix() {
+        let mut opts = options();
+        opts.product = "q2-classic-ctf".to_string();
+        assert_eq!(
+            FrontendDraft::from_options(&opts).value(FrontendField::Rules),
+            "ctf"
+        );
+        opts.product = "q2-classic-lmctf".to_string();
+        assert_eq!(
+            FrontendDraft::from_options(&opts).value(FrontendField::Rules),
+            "lmctf"
+        );
+    }
+
+    #[test]
+    fn select_rejects_unknown_and_unavailable() {
+        let mut draft = FrontendDraft::from_options(&options());
+        let catalog = SelectionCatalog::default();
+        assert!(draft.select(FrontendField::Mode, "coop", &catalog).is_err());
+        let choices = vec![
+            SelectionChoice::available("coop", "Cooperative"),
+            SelectionChoice::unavailable("ctf", "Capture the Flag", "Missing data"),
+        ];
+        let catalog = SelectionCatalog {
+            field_choices: &choices,
+            ..SelectionCatalog::default()
+        };
+        assert!(draft.select(FrontendField::Mode, "coop", &catalog).is_ok());
+        let error = draft
+            .select(FrontendField::Rules, "ctf", &catalog)
+            .unwrap_err();
+        assert_eq!(error, "Missing data");
+        assert_eq!(draft.value(FrontendField::Rules), "standard");
+    }
+
+    #[test]
+    fn product_change_resets_map_and_q3_enemies() {
+        let mut draft = FrontendDraft::from_options(&options());
+        let choices = vec![SelectionChoice::available("q3-baseq3", "Quake III Arena")];
+        let catalog = SelectionCatalog {
+            field_choices: &choices,
+            default_map: "maps/arena.bsp",
+            product_family: GameFamily::Q3,
+            ..SelectionCatalog::default()
+        };
+        draft
+            .select(FrontendField::Product, "q3-baseq3", &catalog)
+            .unwrap();
+        assert_eq!(draft.value(FrontendField::MapProduct), "q3-baseq3");
+        assert_eq!(draft.value(FrontendField::Map), "maps/arena.bsp");
+        assert_eq!(draft.value(FrontendField::Enemies), "native");
+    }
+
+    #[test]
+    fn mode_change_resets_incompatible_rules() {
+        let mut draft = FrontendDraft::from_options(&options());
+        draft.values.insert(FrontendField::Rules, "ctf".to_string());
+        let choices = vec![SelectionChoice::available("singleplayer", "Single player")];
+        let unavailable = |mode: &str, rules: &str| -> Option<String> {
+            if mode == "singleplayer" && rules != "standard" {
+                Some("Requires deathmatch".to_string())
+            } else {
+                None
+            }
+        };
+        let catalog = SelectionCatalog {
+            field_choices: &choices,
+            rules_unavailable: &unavailable,
+            ..SelectionCatalog::default()
+        };
+        draft
+            .select(FrontendField::Mode, "singleplayer", &catalog)
+            .unwrap();
+        assert_eq!(draft.value(FrontendField::Rules), "standard");
+    }
+
+    #[test]
+    fn character_change_prefers_remembered_model() {
+        let mut draft = FrontendDraft::from_options(&options());
+        let models = vec![
+            SelectionChoice::available("player", "Player"),
+            SelectionChoice::available("male", "Male"),
+        ];
+        let chars = vec![
+            SelectionChoice::available("q1", "Quake"),
+            SelectionChoice::available("q2", "Quake II"),
+        ];
+        draft
+            .selected_models
+            .insert("q2".to_string(), "male".to_string());
+        let catalog = SelectionCatalog {
+            field_choices: &chars,
+            models: &models,
+            character_family: GameFamily::Q2,
+            ..SelectionCatalog::default()
+        };
+        draft
+            .select(FrontendField::Character, "q2", &catalog)
+            .unwrap();
+        assert_eq!(draft.value(FrontendField::Model), "male");
+        // Unknown character with no memory falls back to family default.
+        let catalog_q1 = SelectionCatalog {
+            field_choices: &chars,
+            models: &models,
+            character_family: GameFamily::Q1,
+            ..SelectionCatalog::default()
+        };
+        draft
+            .select(FrontendField::Character, "q1", &catalog_q1)
+            .unwrap();
+        assert_eq!(draft.value(FrontendField::Model), "player");
+    }
+
+    #[test]
+    fn skin_reconciled_when_missing_from_catalog() {
+        let mut draft = FrontendDraft::from_options(&options());
+        draft.values.insert(FrontendField::Skin, "gone".to_string());
+        let models = vec![SelectionChoice::available("male", "Male")];
+        let skins = vec![SelectionChoice::available("fresh", "Fresh")];
+        let chars = vec![SelectionChoice::available("q2", "Quake II")];
+        let catalog = SelectionCatalog {
+            field_choices: &chars,
+            models: &models,
+            skins: &skins,
+            ..SelectionCatalog::default()
+        };
+        draft
+            .select(FrontendField::Character, "q2", &catalog)
+            .unwrap();
+        assert_eq!(draft.value(FrontendField::Skin), "");
+    }
+
+    #[test]
+    fn hosting_ports_and_validation() {
+        assert_eq!(Hosting::offline(GameFamily::Q3, false, false).port, 27960);
+        assert_eq!(Hosting::offline(GameFamily::Q2, false, false).port, 27910);
+        assert_eq!(Hosting::offline(GameFamily::Q2, true, false).port, 5069);
+        assert_eq!(Hosting::offline(GameFamily::Q1, false, true).port, 27500);
+        assert_eq!(Hosting::offline(GameFamily::Q1, false, false).port, 26000);
+        let server = Hosting::for_network(
+            HostingKind::NativeServer,
+            12345,
+            GameFamily::Q1,
+            false,
+            false,
+        );
+        assert_eq!(server.port, 12345);
+        assert!(Hosting {
+            kind: HostingKind::UnifiedServer,
+            port: 0
+        }
+        .validate()
+        .is_err());
+        assert!(Hosting {
+            kind: HostingKind::UnifiedServer,
+            port: 65536
+        }
+        .validate()
+        .is_err());
+        assert!(Hosting {
+            kind: HostingKind::UnifiedServer,
+            port: 1
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn display_validation() {
+        let mut draft = FrontendDraft::from_options(&options());
+        assert!(draft.set_display(0, 600, 1.0).is_err());
+        assert!(draft.set_display(960, 600, 0.2).is_err());
+        assert!(draft.set_display(960, 600, 3.5).is_err());
+        assert!(draft.set_display(960, 600, f64::NAN).is_err());
+        assert!(draft.set_display(16384, 16384, 3.0).is_ok());
+        assert!(draft.display_overrides_consumed());
+    }
+
+    #[test]
+    fn build_options_forces_deathmatch_for_pvp_rules() {
+        let mut draft = FrontendDraft::from_options(&options());
+        draft.values.insert(FrontendField::Rules, "ctf".to_string());
+        draft
+            .values
+            .insert(FrontendField::Mode, "singleplayer".to_string());
+        let built = draft.build_options(&options()).unwrap();
+        assert_eq!(built.rules, Some(MatchRules::Ctf));
+        assert_eq!(built.mode, GameMode::Deathmatch);
+        assert_eq!(built.product, "q2-classic-baseq2");
+    }
+
+    #[test]
+    fn build_options_fails_closed_on_bad_skill() {
+        let mut draft = FrontendDraft::from_options(&options());
+        draft.values.insert(FrontendField::Skill, "9".to_string());
+        assert_eq!(
+            draft.build_options(&options()).unwrap_err(),
+            "Invalid startup settings"
+        );
+    }
+
+    #[test]
+    fn summary_skips_renderer_and_uses_labels() {
+        let draft = FrontendDraft::from_options(&options());
+        let rows = vec![
+            SelectionRow {
+                field: FrontendField::Mode,
+                label: "Game mode".to_string(),
+                value: "singleplayer".to_string(),
+                choices: vec![SelectionChoice::available("singleplayer", "Single player")],
+            },
+            SelectionRow {
+                field: FrontendField::Renderer,
+                label: "Renderer".to_string(),
+                value: "gl".to_string(),
+                choices: vec![SelectionChoice::available("gl", "OpenGL")],
+            },
+        ];
+        assert_eq!(
+            draft.summary_lines(&rows),
+            vec!["Game mode: Single player".to_string()]
+        );
+    }
+}
