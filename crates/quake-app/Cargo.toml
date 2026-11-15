@@ -16,5 +16,6 @@ quake-network = { path = "../quake-network" }
 quake-formats = { path = "../quake-formats" }
 quake-movement = { path = "../quake-movement" }
 quake-guest = { path = "../quake-guest" }
+quake-bots = { path = "../quake-bots" }
 
 serde_json = "1"
