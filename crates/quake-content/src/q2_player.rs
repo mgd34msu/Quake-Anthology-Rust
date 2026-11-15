@@ -218,6 +218,150 @@ pub fn toss_eligible(
 pub const CARRY_FLAGS: i32 = 16 | 32 | 4096;
 
 // ---------------------------------------------------------------------------
+// Q2Players live lifecycle (`Q2Players` in `base/player/index.ts`).
+// Pure-Rust subset: admission, spawn/view composition over existing kernels.
+// Host entity/combat/inventory writes stay a seam (`Q2PlayersLiveHost`).
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Host seam for player lifecycle (entity/combat/inventory/movement).
+pub trait Q2PlayersLiveHost {
+    fn max_clients(&self) -> i32;
+    fn now(&self) -> f64;
+}
+
+/// Player view composition inputs (pure part of `q2BuildView`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerViewInputs {
+    pub view_angles: [f64; 3],
+    pub old_view_angles: [f64; 3],
+    pub velocity: [f64; 3],
+    pub ducked: bool,
+    pub dead: bool,
+    pub killer_yaw: f64,
+    pub bob_time: f64,
+    pub kick: [f64; 3],
+}
+
+/// Player view output (kernel composition, no host emit).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerViewOutput {
+    pub angles: [f64; 3],
+    pub kick_angles: [f64; 3],
+    pub gun_angles: [f64; 3],
+    pub gun_offset: [f64; 3],
+    pub bob: f64,
+}
+
+/// Admission plan (`Q2Players::attach` without host writes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerAdmission {
+    pub slot: i32,
+    pub name: String,
+    pub skin: String,
+    pub fov: i32,
+    pub hand: String,
+    pub requested_spectator: bool,
+    pub respawn_delay: f64,
+}
+
+/// Live player lifecycle over the pure kernels.
+#[derive(Clone, Debug, Default)]
+pub struct Q2PlayersLive {
+    states: HashMap<u32, UserinfoState>,
+    slots: HashMap<u32, i32>,
+}
+
+impl Q2PlayersLive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attach(
+        &mut self,
+        host: &dyn Q2PlayersLiveHost,
+        actor: u32,
+        slot: i32,
+        userinfo: &str,
+        mode: &str,
+        deathmatch_flags: i32,
+    ) -> Result<PlayerAdmission, String> {
+        if slot < 0 || slot >= host.max_clients() {
+            return Err("Q2 player slot is outside maxclients".to_string());
+        }
+        if self.states.contains_key(&actor) {
+            return Err("Q2 player lifecycle already bound".to_string());
+        }
+        let info = userinfo_changed(userinfo, mode, deathmatch_flags);
+        let admission = PlayerAdmission {
+            slot,
+            name: info.name.clone(),
+            skin: info.skin.clone(),
+            fov: info.fov,
+            hand: info.hand.clone(),
+            requested_spectator: info.requested_spectator,
+            respawn_delay: crate::q2_character::RESPAWN_DELAY,
+        };
+        self.slots.insert(actor, slot);
+        self.states.insert(actor, info);
+        Ok(admission)
+    }
+
+    /// `spawnPlacement` composition: classname, spectator flag, initial weapon.
+    pub fn spawn_spec(&self, mode: &str, requested_spectator: bool, coop_weapon: Option<&'static str>) -> Option<PlayerSpawnSpec> {
+        player_spawn(mode, requested_spectator, coop_weapon, "")
+    }
+
+    /// `q2BuildView` pure composition: bob, kicks, gun offsets via `q2_view`.
+    pub fn build_view(&self, inputs: &PlayerViewInputs, rules: crate::q2_view::ViewRules) -> PlayerViewOutput {
+        use crate::q2_view::{angle_difference, bob_amplitude, bob_time, bob_cycle, gun_angles, gun_offset};
+        let bt = bob_time(inputs.ducked, inputs.bob_time);
+        let bob = bob_amplitude(bt);
+        let cycle = bob_cycle(bt);
+        let speed = (inputs.velocity[0].powi(2) + inputs.velocity[1].powi(2)).sqrt();
+        let angles = if inputs.dead {
+            [-15.0, inputs.killer_yaw, 40.0]
+        } else {
+            inputs.view_angles
+        };
+        let yaw_delta = angle_difference(inputs.old_view_angles[1], angles[1]);
+        let kicks = if inputs.dead {
+            [0.0, 0.0, 0.0]
+        } else {
+            crate::q2_view::view_kick_angles(
+                inputs.kick,
+                inputs.view_angles,
+                inputs.velocity,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                bob,
+                cycle,
+                speed,
+                if inputs.ducked { 6.0 } else { 1.0 },
+                rules,
+            )
+        };
+        let gun_a = gun_angles(speed, bob, cycle, inputs.old_view_angles, angles, yaw_delta);
+        let gun_o = gun_offset(inputs.view_angles, rules);
+        PlayerViewOutput {
+            angles,
+            kick_angles: kicks,
+            gun_angles: gun_a,
+            gun_offset: gun_o,
+            bob,
+        }
+    }
+
+    pub fn userinfo(&self, actor: u32) -> Option<&UserinfoState> {
+        self.states.get(&actor)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live player spawn dispatch (`Q2Players::spawn` in
 // `src/content/q2/base/player/index.ts` delegating to
 // `q2PlayerSpawns`/`selectQ2Spawn` in
@@ -325,6 +469,53 @@ pub fn register_player_spawn(existing: &[&str], classname: &str) -> Result<(), S
         return Err(format!("Q2 player spawn is not registered: {}", classname));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod player_players_live_tests {
+    use super::*;
+
+    struct TestHost { max: i32, now: f64 }
+    impl Q2PlayersLiveHost for TestHost {
+        fn max_clients(&self) -> i32 { self.max }
+        fn now(&self) -> f64 { self.now }
+    }
+
+    #[test]
+    fn attach_and_view() {
+        let host = TestHost { max: 8, now: 0.0 };
+        let mut live = Q2PlayersLive::new();
+        let adm = live.attach(&host, 7, 0, "\\name\\Alice\\skin\\male/grunt\\fov\\100", "coop", 0).unwrap();
+        assert_eq!(adm.name, "Alice");
+        assert_eq!(adm.fov, 100);
+        assert_eq!(adm.respawn_delay, 1.0);
+        // duplicate slot check
+        assert!(live.attach(&host, 7, 0, "\\name\\Bob", "coop", 0).is_err());
+        let spec = live.spawn_spec("deathmatch", false, None).unwrap();
+        assert_eq!(spec.classname, "info_player_deathmatch");
+        let view = live.build_view(
+            &PlayerViewInputs {
+                view_angles: [0.0, 0.0, 0.0],
+                old_view_angles: [0.0, 0.0, 0.0],
+                velocity: [10.0, 0.0, 0.0],
+                ducked: false,
+                dead: false,
+                killer_yaw: 0.0,
+                bob_time: 0.5,
+                kick: [0.0, 0.0, 0.0],
+            },
+            crate::q2_view::ViewRules {
+                run_pitch: 0.002,
+                run_roll: 0.005,
+                bob_pitch: 0.002,
+                bob_roll: 0.002,
+                bob_up: 0.005,
+                gun_offset: [0.0, 0.0, 0.0],
+            },
+        );
+        assert!(view.bob >= 0.0);
+        assert_eq!(view.angles, [0.0, 0.0, 0.0]);
+    }
 }
 
 #[cfg(test)]

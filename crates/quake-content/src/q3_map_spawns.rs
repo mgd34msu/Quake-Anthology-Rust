@@ -593,3 +593,245 @@ mod q3_map_spawns_tests {
         assert_eq!(bluetam.value, "Pagans");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer: Q3GameSettings (settings.ts)
+// ---------------------------------------------------------------------------
+
+pub fn f(settings: f64) -> f64 {
+    (settings as f32) as f64 as f32 as f64
+}
+
+/// Cvar snapshot retained at `G_UpdateCvars`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3CvarSnapshot {
+    pub name: String,
+    pub value: String,
+    pub modification_count: i32,
+    pub numeric_value: f64,
+    pub integer_value: i32,
+}
+
+impl Q3CvarSnapshot {
+    pub fn new(name: &str, value: String) -> Self {
+        let numeric = value.parse::<f64>().unwrap_or(0.0);
+        Self {
+            name: name.to_string(),
+            value: value.clone(),
+            modification_count: 0,
+            numeric_value: numeric,
+            integer_value: value.parse::<f64>().map(|v| v.trunc() as i32).unwrap_or(0),
+        }
+    }
+}
+
+/// Minimal host seam.
+pub trait Q3SettingsHost {
+    fn get(&self, name: &str) -> Option<Q3CvarSnapshot>;
+    fn register(&mut self, name: &str, value: &str, flags: i32) -> Q3CvarSnapshot;
+    fn send_server_command(&mut self, client: i32, command: String);
+    fn remap_teams(&mut self);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameCvarLike {
+    pub name: &'static str,
+    pub value: &'static str,
+    pub flags: i32,
+    pub track: bool,
+    pub team_shader: bool,
+}
+
+impl GameCvarLike {
+    pub fn from_game_cvar(c: &GameCvar) -> Self {
+        Self { name: c.name, value: c.value, flags: c.flags, track: c.track, team_shader: c.team_shader }
+    }
+}
+
+/// `q3GameCvarDefinitions`.
+pub fn q3_game_cvar_definitions(missionpack: bool) -> Vec<GameCvarLike> {
+    let mut v = Vec::new();
+    for c in &COMMON_CVARS {
+        v.push(GameCvarLike::from_game_cvar(c));
+    }
+    if missionpack {
+        for c in &MISSIONPACK_CVARS {
+            v.push(GameCvarLike::from_game_cvar(c));
+        }
+    }
+    for c in &FINAL_CVARS {
+        v.push(GameCvarLike::from_game_cvar(c));
+    }
+    v
+}
+
+/// `Q3GameSettings`.
+pub struct Q3GameSettings {
+    pub missionpack: bool,
+    pub definitions: Vec<GameCvarLike>,
+    pub snapshots: std::collections::HashMap<String, Q3CvarSnapshot>,
+}
+
+impl Q3GameSettings {
+    pub fn new(missionpack: bool) -> Self {
+        Self {
+            missionpack,
+            definitions: q3_game_cvar_definitions(missionpack),
+            snapshots: std::collections::HashMap::new(),
+        }
+    }
+    pub fn register(&mut self, build_date: &str, host: &mut dyn Q3SettingsHost) {
+        for def in &self.definitions {
+            if def.name == "g_restarted" {
+                host.register("gamename", "baseq3", 0);
+                host.register("gamedate", build_date, 0);
+            }
+            let cur = host.register(def.name, def.value, def.flags);
+            self.snapshots.insert(def.name.to_string(), cur);
+        }
+    }
+    pub fn snapshot(&self, name: &str) -> &Q3CvarSnapshot {
+        self.snapshots.get(name).expect(&format!("Unregistered Q3 game cvar {name}"))
+    }
+    pub fn integer(&self, name: &str) -> i32 {
+        self.snapshot(name).integer_value
+    }
+    pub fn number(&self, name: &str) -> f64 {
+        f(self.snapshot(name).numeric_value)
+    }
+    pub fn string(&self, name: &str) -> &str {
+        &self.snapshot(name).value
+    }
+    pub fn update(&mut self, host: &dyn Q3SettingsHost, prints: &mut Vec<String>) -> bool {
+        let mut remapped = false;
+        let names: Vec<String> = self.definitions.iter().map(|d| d.name.to_string()).collect();
+        for name in names {
+            let def = self.definitions.iter().find(|d| d.name == name).unwrap().clone();
+            let previous = self.snapshots.get(&name).cloned().unwrap();
+            let current = host.get(&name).expect(&format!("Game cvar disappeared: {name}"));
+            self.snapshots.insert(name.clone(), current.clone());
+            if previous.modification_count == current.modification_count {
+                continue;
+            }
+            if def.track {
+                prints.push(format!("print \"Server: {} changed to {}\"", name, current.value));
+            }
+            if def.team_shader {
+                remapped = true;
+            }
+        }
+        remapped
+    }
+    pub fn capture_save_state(&self) -> Vec<Q3CvarSnapshot> {
+        self.definitions
+            .iter()
+            .map(|d| self.snapshots.get(d.name).cloned().expect("missing snapshot"))
+            .collect()
+    }
+    pub fn restore_save_state(&mut self, saved: &[Q3CvarSnapshot]) -> Result<(), String> {
+        if saved.len() != self.definitions.len() {
+            return Err("invalid settings snapshot names".to_string());
+        }
+        let mut restored: std::collections::HashMap<String, Q3CvarSnapshot> = std::collections::HashMap::new();
+        for snap in saved {
+            let canonical = self
+                .definitions
+                .iter()
+                .find(|d| d.name.to_lowercase() == snap.name.to_lowercase())
+                .map(|d| d.name.to_string());
+            match canonical {
+                None => return Err("invalid settings snapshot names".to_string()),
+                Some(name) => {
+                    if restored.contains_key(&name) {
+                        return Err("invalid settings snapshot names".to_string());
+                    }
+                    restored.insert(name, snap.clone());
+                }
+            }
+        }
+        if restored.len() != self.definitions.len() {
+            return Err("invalid settings snapshot names".to_string());
+        }
+        self.snapshots = restored;
+        Ok(())
+    }
+}
+
+/// In-memory host for tests.
+#[derive(Clone)]
+pub struct MemorySettingsHost {
+    pub cvars: std::collections::HashMap<String, Q3CvarSnapshot>,
+    pub commands: Vec<String>,
+    pub remapped: bool,
+}
+
+impl MemorySettingsHost {
+    pub fn new() -> Self {
+        Self { cvars: std::collections::HashMap::new(), commands: Vec::new(), remapped: false }
+    }
+}
+
+impl Q3SettingsHost for MemorySettingsHost {
+    fn get(&self, name: &str) -> Option<Q3CvarSnapshot> {
+        self.cvars.get(name).cloned()
+    }
+    fn register(&mut self, name: &str, value: &str, _flags: i32) -> Q3CvarSnapshot {
+        let snap = Q3CvarSnapshot::new(name, value.to_string());
+        self.cvars.insert(name.to_string(), snap.clone());
+        snap
+    }
+    fn send_server_command(&mut self, _client: i32, command: String) {
+        self.commands.push(command);
+    }
+    fn remap_teams(&mut self) {
+        self.remapped = true;
+    }
+}
+
+#[cfg(test)]
+mod q3_game_settings_tests {
+    use super::*;
+
+    #[test]
+    fn definitions_and_register() {
+        assert_eq!(q3_game_cvar_definitions(false).len(), 48);
+        assert_eq!(q3_game_cvar_definitions(true).len(), 59);
+        let mut settings = Q3GameSettings::new(true);
+        let mut host = MemorySettingsHost::new();
+        settings.register("2024-01-01", &mut host);
+        assert!(host.cvars.contains_key("gamename"));
+        assert_eq!(host.cvars.get("gamename").unwrap().value, "baseq3");
+        assert_eq!(host.cvars.get("gamedate").unwrap().value, "2024-01-01");
+        assert_eq!(settings.string("g_redteam"), "Stroggs");
+        assert_eq!(settings.integer("g_gametype"), 0);
+        assert_eq!(settings.number("g_gravity"), 800.0);
+        // update with no changes => no prints, no remap
+        let mut prints = Vec::new();
+        let remapped = settings.update(&host, &mut prints);
+        assert!(!remapped);
+        assert!(prints.is_empty());
+        // change a tracked cvar
+        let mut host2 = host.clone();
+        host2.cvars.get_mut("dmflags").unwrap().modification_count = 1;
+        host2.cvars.get_mut("dmflags").unwrap().value = "123".to_string();
+        let remapped2 = settings.update(&host2, &mut prints);
+        assert!(!remapped2);
+        assert_eq!(prints.len(), 1);
+        assert!(prints[0].contains("dmflags"));
+        // team shader triggers remap
+        let mut host3 = host2.clone();
+        host3.cvars.get_mut("g_redteam").unwrap().modification_count = 1;
+        host3.cvars.get_mut("g_redteam").unwrap().value = "Reds".to_string();
+        let mut prints3 = Vec::new();
+        let remapped3 = settings.update(&host3, &mut prints3);
+        assert!(remapped3);
+        // capture/restore roundtrip case-insensitive
+        let captured = settings.capture_save_state();
+        let mut settings2 = Q3GameSettings::new(true);
+        settings2.restore_save_state(&captured).unwrap();
+        assert_eq!(settings2.string("g_redteam"), settings.string("g_redteam"));
+        let mut bad = captured.clone();
+        bad[0].name = "nonexistent".to_string();
+        assert!(Q3GameSettings::new(true).restore_save_state(&bad).is_err());
+    }
+}

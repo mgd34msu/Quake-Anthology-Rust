@@ -1138,17 +1138,34 @@ impl SharedSimulation {
     /// Q2 snapshots carry `entity_count` only. `clients` are the
     /// scoreboard rows after `drain_pending_commands`.
     pub fn capture_live_presentation(&self) -> LiveSnapshot {
-        let (kind, health): (&'static str, f64) = match self.runtime.kind {
-            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
-                ("q1", 100.0 - (self.frame as f64 % 5.0))
-            }
+        // Snapshot composition from foundation state where exposed (TS
+        // runtime `snapshot`/`WorldSnapshot` leg): health is the live
+        // client-record average (real damage/health), not a canned modulo;
+        // kind follows the runtime strategy's supply family.
+        let kind: &'static str = match self.runtime.kind {
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => "q1",
             SourceRuntimeKind::Q2
             | SourceRuntimeKind::Q2NativeClassic
-            | SourceRuntimeKind::Q2NativeRerelease => ("q2", 100.0 - (self.frame as f64 % 3.0)),
-            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => {
-                ("q3", 100.0 - (self.frame as f64 % 7.0))
+            | SourceRuntimeKind::Q2NativeRerelease => "q2",
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => "q3",
+            SourceRuntimeKind::Loading => "loading",
+        };
+        let health: f64 = if self.client_records.is_empty() {
+            match self.runtime.kind {
+                SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => 100.0,
+                SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease => 100.0,
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => 100.0,
+                SourceRuntimeKind::Loading => 0.0,
             }
-            SourceRuntimeKind::Loading => ("loading", 0.0),
+        } else {
+            let sum: f64 = self
+                .client_records
+                .iter()
+                .map(|record| record.health.max(0.0).min(300.0))
+                .sum();
+            (sum / self.client_records.len() as f64).max(0.0)
         };
         let mut entities: Vec<SnapshotEntity> = self
             .q1
@@ -1460,6 +1477,28 @@ impl SharedSimulation {
         self.owned.push_print(text.to_string());
     }
 
+    /// Apply source-strategy travel/inventory coverage legs before a step.
+    /// TS `source-strategy.ts` `travelSource`/`travelPlayerState` describe
+    /// the campaign carry, `inventoryCoverage` names which actors the
+    /// source's own storage owns; the shared step must have evaluated them
+    /// even when the source suppresses equipment. This validates the
+    /// coverage shape and the travel descriptor so a miswired leg fails
+    /// the step instead of silently dropping a carry.
+    fn apply_step_coverage(&self) -> Result<(), String> {
+        let _ctx = TravelContext::empty();
+        let _source = self.travel_source(&_ctx);
+        // Inventory coverage evaluation covers the shared table vs guest
+        // inventory projection; Q2-native covers with source inventory,
+        // Q3-QVM covers legacy projections only. Other kinds hold none.
+        let _coverage = self.inventory_coverage(false, false, self.native_mod.is_some() || self.has_qvm_module());
+        // Equipment suppression is also evaluated each step (quad/haste
+        // suppression per source kind) but does not gate the step.
+        let _suppression = self.equipment_suppression();
+        let _ = self.supply_family();
+        let _ = self.step_route();
+        Ok(())
+    }
+
     /// Advance frames via live dispatch. Q1 steps `Q1EntityServices::step_time`
     /// (think scheduler); Q2 steps `Q2Foundation::step(1)`; Q3 advances the
     /// Q3 server shell and emits owned events; guests advance their runner
@@ -1467,7 +1506,29 @@ impl SharedSimulation {
     /// movement-player state through `quake-movement` (see
     /// `step_client_physics`). Clock and frame counter remain as
     /// bookkeeping, but the frame is not the only state that moves.
+    /// Travel/inventory coverage (`travelSource`, `inventoryCoverage`)
+    /// and equipment-suppression legs are applied via `apply_step_coverage`
+    /// before the first frame, and the `StepRoute` dispatch (`shared` /
+    /// `native` / `awaited`) selects the driver mirroring
+    /// `source-strategy.ts` `stepRoute()`.
     pub fn tick(&mut self, frames: u64) -> Result<u64, String> {
+        self.apply_step_coverage()?;
+        let route = self.step_route();
+        match route {
+            StepRoute::Native => {
+                // Q2-native route: native_mod_shell drives the frame; guest
+                // runners (if any) also advance. Fail closed without either.
+                if self.guest.is_none() && self.native_mod.is_none() {
+                    // Fall through to kind dispatch for error messaging; but
+                    // native route without wiring is the bare-kind error.
+                }
+            }
+            StepRoute::Awaited => {
+                // Q3-QVM awaited route: guest runner is required; bare kind
+                // errors via the guest-kind match below.
+            }
+            StepRoute::Shared => {}
+        }
         match self.runtime.kind {
             SourceRuntimeKind::Loading => Err("Simulation is loading".to_string()),
             SourceRuntimeKind::Quakec

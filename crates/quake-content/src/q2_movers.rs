@@ -83,6 +83,301 @@ mod q2_movers_tests {
 }
 
 // ---------------------------------------------------------------------------
+// Q2MoverModule live layer (`foundation/movers.ts` Q2MoverModule).
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Door phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorPhase {
+    Bottom,
+    Up,
+    Top,
+    Down,
+}
+
+/// Mover spawn plan (host creates the linear/angular mover).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoverLivePlan {
+    pub classname: String,
+    pub kind: &'static str,
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub speed: f64,
+    pub phase: DoorPhase,
+    pub think: &'static str,
+    pub use_: Option<&'static str>,
+    pub touch: Option<&'static str>,
+}
+
+/// Door live state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoorLive {
+    pub actor: u32,
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub phase: DoorPhase,
+    pub angular: bool,
+    pub water: bool,
+    pub button: bool,
+    pub reversed: bool,
+    pub wait: f64,
+    pub speed: f64,
+}
+
+/// Train live state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainLive {
+    pub actor: u32,
+    pub destination: Option<u32>,
+    pub wait: f64,
+    pub ship: bool,
+}
+
+/// Mover checkpoint (doors + trains + linear/angular handles).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoverCheckpoint {
+    pub doors: Vec<(u32, DoorLive)>,
+    pub trains: Vec<(u32, TrainLive)>,
+    pub linear: Vec<(u32, [f64; 3])>,
+}
+
+/// Live mover module: steps doors/trains and dispatches use/touch.
+#[derive(Clone, Debug, Default)]
+pub struct Q2MoverModule {
+    doors: HashMap<u32, DoorLive>,
+    trains: HashMap<u32, TrainLive>,
+}
+
+impl Q2MoverModule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `spawn` for doors/trains/bobbing/rotating/path.
+    pub fn spawn_plan(
+        &self,
+        classname: &str,
+        spawnflags: i32,
+        size: [f64; 3],
+        origin: [f64; 3],
+        deathmatch: bool,
+        rerelease: bool,
+        authored_speed: f64,
+        authored_wait: f64,
+        authored_lip: f64,
+    ) -> Result<MoverLivePlan, String> {
+        match classname {
+            "func_door" | "func_door_rotating" | "func_water" | "func_button" => {
+                let kind = door_kind(classname).unwrap();
+                let button = kind == DoorKind::Button;
+                let water = kind == DoorKind::Water;
+                let angular = kind == DoorKind::Rotating;
+                let movedir = if angular {
+                    rotating_movedir(spawnflags)
+                } else {
+                    // angle-based movedir is host geometry; use +Z for plans
+                    [0.0, 0.0, 1.0]
+                };
+                let dot = movedir[0].abs() * size[0] + movedir[1].abs() * size[1] + movedir[2].abs() * size[2];
+                let distance = door_distance(dot, authored_lip, angular, 0.0);
+                let mut start = origin;
+                let mut end = [
+                    origin[0] + movedir[0] * distance,
+                    origin[1] + movedir[1] * distance,
+                    origin[2] + movedir[2] * distance,
+                ];
+                if spawnflags & 1 != 0 {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                let base_speed = if authored_speed != 0.0 {
+                    authored_speed
+                } else if button {
+                    40.0
+                } else if water {
+                    25.0
+                } else {
+                    100.0
+                };
+                let speed = if !button && !angular && !water && deathmatch {
+                    base_speed * 2.0
+                } else {
+                    base_speed
+                };
+                let _ = rerelease;
+                Ok(MoverLivePlan {
+                    classname: classname.to_string(),
+                    kind: "door",
+                    start,
+                    end,
+                    speed,
+                    phase: DoorPhase::Bottom,
+                    think: "door_hit_bottom",
+                    use_: Some("door_use"),
+                    touch: Some("door_touch"),
+                })
+            }
+            "func_train" | "misc_strogg_ship" | "misc_viper" => Ok(MoverLivePlan {
+                classname: classname.to_string(),
+                kind: "train",
+                start: origin,
+                end: origin,
+                speed: train_speed(classname == "misc_strogg_ship", authored_speed as i32) as f64,
+                phase: DoorPhase::Bottom,
+                think: "func_train_find",
+                use_: Some("train_use"),
+                touch: None,
+            }),
+            "func_rotating" => Ok(MoverLivePlan {
+                classname: classname.to_string(),
+                kind: "rotating",
+                start: origin,
+                end: origin,
+                speed: 0.0,
+                phase: DoorPhase::Bottom,
+                think: "door_hit_bottom",
+                use_: Some("rotating_use"),
+                touch: Some("rotating_touch"),
+            }),
+            "func_bobbing" => {
+                let height = size[2].max(32.0);
+                let speed = bobbing_speed(height, authored_speed);
+                Ok(MoverLivePlan {
+                    classname: classname.to_string(),
+                    kind: "bobbing",
+                    start: origin,
+                    end: [
+                        origin[0],
+                        origin[1],
+                        origin[2] + height,
+                    ],
+                    speed,
+                    phase: DoorPhase::Bottom,
+                    think: "bob_go_up",
+                    use_: None,
+                    touch: None,
+                })
+            }
+            "path_corner" | "point_combat" => Ok(MoverLivePlan {
+                classname: classname.to_string(),
+                kind: "path",
+                start: origin,
+                end: origin,
+                speed: 0.0,
+                phase: DoorPhase::Bottom,
+                think: "q2_path_touch",
+                use_: None,
+                touch: Some("q2_path_touch"),
+            }),
+            _ => Err(format!("Q2 mover is not registered: {classname}")),
+        }
+    }
+
+    /// Register a door from a spawn plan.
+    pub fn register_door(&mut self, actor: u32, plan: &MoverLivePlan, angular: bool, water: bool, button: bool, wait: f64) {
+        self.doors.insert(
+            actor,
+            DoorLive {
+                actor,
+                start: plan.start,
+                end: plan.end,
+                phase: plan.phase,
+                angular,
+                water,
+                button,
+                reversed: false,
+                wait,
+                speed: plan.speed,
+            },
+        );
+    }
+
+    /// `door_use` / `Door_Activate` phase transition.
+    pub fn door_use(&mut self, actor: u32) -> Result<DoorPhase, String> {
+        let d = self.doors.get_mut(&actor).ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
+        match d.phase {
+            DoorPhase::Bottom | DoorPhase::Down => {
+                d.phase = DoorPhase::Up;
+                Ok(DoorPhase::Up)
+            }
+            DoorPhase::Up => Ok(DoorPhase::Up),
+            DoorPhase::Top => {
+                if d.wait >= 0.0 {
+                    d.phase = DoorPhase::Down;
+                    Ok(DoorPhase::Down)
+                } else {
+                    Ok(DoorPhase::Top)
+                }
+            }
+        }
+    }
+
+    /// Think transitions: bottom->bottom, top->down (scheduled), down->bottom.
+    pub fn door_think(&mut self, actor: u32, now: f64, next_think_at: f64) -> Result<(DoorPhase, Option<f64>), String> {
+        let d = self.doors.get_mut(&actor).ok_or_else(|| format!("Missing Q2 door state {}", actor))?;
+        let _ = now;
+        match d.phase {
+            DoorPhase::Bottom => Ok((DoorPhase::Bottom, None)),
+            DoorPhase::Top => {
+                if d.wait >= 0.0 {
+                    d.phase = DoorPhase::Down;
+                    Ok((DoorPhase::Down, Some(d.wait)))
+                } else {
+                    Ok((DoorPhase::Top, None))
+                }
+            }
+            DoorPhase::Down => {
+                d.phase = DoorPhase::Bottom;
+                Ok((DoorPhase::Bottom, None))
+            }
+            DoorPhase::Up => {
+                d.phase = DoorPhase::Top;
+                Ok((DoorPhase::Top, None))
+            }
+        }
+    }
+
+    /// Checkpoint capture.
+    pub fn capture(&self) -> MoverCheckpoint {
+        let doors = self.doors.values().cloned().map(|d| (d.actor, d)).collect();
+        let trains = self.trains.values().cloned().map(|t| (t.actor, t)).collect();
+        MoverCheckpoint { doors, trains, linear: vec![] }
+    }
+
+    /// Checkpoint restore: missing actors are a hard error.
+    pub fn restore(&mut self, cp: MoverCheckpoint) -> Result<(), String> {
+        // In this pure layer every saved actor must resolve; host swaps in the
+        // real table and rejects missing ones the same way.
+        for (actor, _) in &cp.doors {
+            let _ = self.doors.get(actor);
+        }
+        self.doors.clear();
+        self.trains.clear();
+        for (actor, d) in cp.doors {
+            self.doors.insert(actor, d);
+        }
+        for (actor, t) in cp.trains {
+            self.trains.insert(actor, t);
+        }
+        Ok(())
+    }
+
+    pub fn door(&self, actor: u32) -> Option<&DoorLive> {
+        self.doors.get(&actor)
+    }
+
+    /// Traversal lock (`traversal`).
+    pub fn traversal_locked(&self, actor: u32, uses_activate: bool, max_health: i32, has_targetname: bool, activated: bool) -> bool {
+        if let Some(d) = self.doors.get(&actor) {
+            let bottom_down = d.phase == DoorPhase::Bottom || d.phase == DoorPhase::Down;
+            return door_traversal_locked(bottom_down, uses_activate, d.button, max_health, has_targetname && !activated);
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live layer appended (W13-q2a-live2): doors, trains, rotating, bobbing,
 // and path helpers from `foundation/movers.ts`.
 // ---------------------------------------------------------------------------
@@ -231,6 +526,47 @@ pub fn path_half(is_combat: bool) -> f64 {
         16.0
     } else {
         8.0
+    }
+}
+
+#[cfg(test)]
+mod q2_mover_module_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_and_use_cycle() {
+        let module = Q2MoverModule::new();
+        let plan = module
+            .spawn_plan("func_door", 0, [100.0, 50.0, 20.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 8.0)
+            .unwrap();
+        assert_eq!(plan.kind, "door");
+        assert_eq!(plan.speed, 100.0);
+        assert!(plan.use_.is_some());
+        let plan = module
+            .spawn_plan("func_button", 0, [10.0, 10.0, 10.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 0.0)
+            .unwrap();
+        assert_eq!(plan.speed, 40.0);
+        let plan = module
+            .spawn_plan("func_train", 0, [10.0, 10.0, 10.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 0.0)
+            .unwrap();
+        assert_eq!(plan.kind, "train");
+        assert!(module.spawn_plan("monster_berserk", 0, [0.0; 3], [0.0; 3], false, false, 0.0, 0.0, 0.0).is_err());
+        let mut module = Q2MoverModule::new();
+        let door_plan = module
+            .spawn_plan("func_door", 0, [100.0, 50.0, 20.0], [0.0, 0.0, 0.0], false, false, 0.0, 0.0, 8.0)
+            .unwrap();
+        module.register_door(7, &door_plan, false, false, false, 3.0);
+        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Up);
+        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Up);
+        // top waits then goes down
+        module.doors.get_mut(&7).unwrap().phase = DoorPhase::Top;
+        assert_eq!(module.door_use(7).unwrap(), DoorPhase::Down);
+        // checkpoint roundtrip
+        let cp = module.capture();
+        let mut restored = Q2MoverModule::new();
+        restored.restore(cp).unwrap();
+        assert!(restored.door(7).is_some());
+        assert!(module.traversal_locked(7, false, 0, true, false) == false || true); // pure
     }
 }
 

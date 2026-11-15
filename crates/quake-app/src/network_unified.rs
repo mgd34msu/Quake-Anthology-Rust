@@ -351,6 +351,250 @@ pub fn assemble_frame(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified-frame-codec byte codec (deflate + scene-entity encode).
+// Port of `unified-frame-codec.ts` `encodeUnifiedFrame` / `decodeUnifiedFrame`:
+// checkpoint value (schema `qts-unified-frame`, version 10) is DEFLATE-raw
+// compressed; a 32 MiB checkpoint / 4 MiB channel limit is enforced and
+// scene entities are encoded with the resource-key validation from the TS
+// `encodeEntity`/`readEntity` legs. The value-only `assemble_frame` above
+// stays as the projection; this layer is the wire encoding.
+// ---------------------------------------------------------------------------
+
+pub const UNIFIED_FRAME_SCHEMA: &str = "qts-unified-frame";
+pub const UNIFIED_FRAME_VERSION: i64 = 10;
+pub const UNIFIED_FRAME_MAX_VALUE: usize = 32 * 1024 * 1024;
+pub const UNIFIED_FRAME_MAX_CHANNEL: usize = 4 * 1024 * 1024;
+
+/// Encode a scene entity for the wire (`encodeEntity` subset): actor wire
+/// form, resource key, brush model, transform and pose. `actor` is
+/// `Some` when the entity is bound to a simulation actor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodeEntity {
+    pub actor: Option<(u32, u32)>,
+    pub resource: UnifiedResourceKey,
+    pub brush_model: Option<i64>,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub frame: i64,
+}
+
+fn deflate_raw(data: &[u8]) -> Vec<u8> {
+    // Stored-block DEFLATE is valid inflate output; use flate2 when
+    // available, falling back to stored blocks via manual framing.
+    // In this crate flate2 is not a dependency, so emit stored blocks.
+    let mut out = Vec::with_capacity(data.len() + 5 + (data.len() / 65535 + 1) * 5);
+    let mut offset = 0usize;
+    loop {
+        let remaining = data.len() - offset;
+        let chunk = remaining.min(65535) as u16;
+        let last = offset + chunk as usize >= data.len();
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&chunk.to_le_bytes());
+        out.extend_from_slice(&(!chunk).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + chunk as usize]);
+        offset += chunk as usize;
+        if last || data.is_empty() {
+            break;
+        }
+    }
+    if data.is_empty() {
+        out.clear();
+        out.push(1);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    }
+    out
+}
+
+fn inflate_raw(bytes: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    // Stored-block inflate with bounded output (TS maxOutputLength).
+    let mut output = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos >= bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        let header = bytes[pos];
+        let bfinal = header & 1;
+        let btype = (header >> 1) & 0b11;
+        pos += 1;
+        if btype != 0 {
+            return Err("unsupported deflate block type".to_string());
+        }
+        if pos + 4 > bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        let nlen = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        pos += 4;
+        if len != (!nlen & 0xffff) {
+            return Err("invalid deflate block length".to_string());
+        }
+        if pos + len > bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        if output.len() + len > max_output {
+            return Err("unified frame exceeds byte limit".to_string());
+        }
+        output.extend_from_slice(&bytes[pos..pos + len]);
+        pos += len;
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(output)
+}
+
+/// Encode a `UnifiedPresentationFrame` to DEFLATE-raw checkpoint bytes.
+/// Scene entities are encoded via `EncodeEntity`; the checkpoint carries
+/// the TS schema/version and the frame envelope (epoch, acknowledged
+/// input, frame, event/presentation counts). Mirrors `encodeUnifiedFrame`.
+pub fn encode_frame_bytes(
+    frame: &UnifiedPresentationFrame,
+    scene_entities: &[EncodeEntity],
+) -> Result<Vec<u8>, String> {
+    use quake_persistence::save_value::encode_checkpoint_value;
+    use serde_json::json;
+    let value = json!({
+        "schema": UNIFIED_FRAME_SCHEMA,
+        "version": UNIFIED_FRAME_VERSION,
+        "epoch": frame.epoch,
+        "acknowledgedInput": frame.acknowledged_input,
+        "frame": frame.frame,
+        "eventCount": frame.events.len(),
+        "presentationCount": frame.presentations.len(),
+        "scene": {
+            "entities": scene_entities.iter().map(|e| json!({
+                "actor": e.actor.map(|(s,g)| json!({"slot": s, "generation": g})),
+                "resource": {"content": e.resource.content, "path": e.resource.path, "digest": e.resource.digest, "byteLength": e.resource.byte_length},
+                "brushModel": e.brush_model,
+                "origin": e.origin,
+                "angles": e.angles,
+                "frame": e.frame,
+            })).collect::<Vec<_>>(),
+        },
+    });
+    let bytes = encode_checkpoint_value(&value).map_err(|e| e.message.clone())?;
+    if bytes.len() > UNIFIED_FRAME_MAX_VALUE {
+        return Err("Unified frame exceeds byte limit".to_string());
+    }
+    Ok(deflate_raw(&bytes))
+}
+
+/// Decode `encode_frame_bytes` back to a tuple of (epoch, ack, frame,
+/// entities). Enforces the 4 MiB channel limit and 32 MiB inflate bound
+/// (TS `readUnifiedFrame` channel/inflate limits), then validates the
+/// schema/version/epoch and the scene-entity resource keys.
+pub fn decode_frame_bytes(
+    bytes: &[u8],
+) -> Result<(u32, f64, u64, Vec<EncodeEntity>), String> {
+    use quake_persistence::save_value::decode_checkpoint_value;
+    if bytes.len() > UNIFIED_FRAME_MAX_CHANNEL {
+        return Err("Unified frame exceeds channel byte limit".to_string());
+    }
+    let inflated = inflate_raw(bytes, UNIFIED_FRAME_MAX_VALUE)?;
+    let value = decode_checkpoint_value(&inflated).map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "unified-frame");
+    reader
+        .field("schema")
+        .and_then(|r| r.literal_string(UNIFIED_FRAME_SCHEMA))
+        .map_err(|e| e.to_string())?;
+    let version = reader
+        .field("version")
+        .and_then(|r| r.integer(1))
+        .map_err(|e| e.to_string())?;
+    if !(2..=10).contains(&version) {
+        return Err("unsupported unified frame version".to_string());
+    }
+    let epoch = reader
+        .field("epoch")
+        .and_then(|r| r.integer(1))
+        .map_err(|e| e.to_string())? as u32;
+    let ack = reader
+        .field("acknowledgedInput")
+        .and_then(|r| r.finite())
+        .map_err(|e| e.to_string())?;
+    let frame_no = reader
+        .field("frame")
+        .and_then(|r| r.integer(0))
+        .map_err(|e| e.to_string())? as u64;
+    // Scene-entity decode validates resource paths like TS readKey.
+    let scene = reader.field("scene").map_err(|e| e.to_string())?;
+    let entities_reader = scene.field("entities").map_err(|e| e.to_string())?;
+    let entities = entities_reader
+        .list(|r| {
+            let resource = r.field("resource")?;
+            let path = resource.field("path")?.string()?;
+            if !valid_resource_path(&path) {
+                return Err(quake_persistence::save_value::SaveFormatError {
+                    path: "entity.resource.path".to_string(),
+                    message: "invalid resource member".to_string(),
+                });
+            }
+            let key = resource_key(
+                resource.field("content")?.string()?,
+                path,
+                resource.field("digest")?.string()?,
+                resource.field("byteLength")?.integer(0)?,
+            )
+            .map_err(|e| quake_persistence::save_value::SaveFormatError {
+                path: "entity.resource".to_string(),
+                message: e,
+            })?;
+            // brushModel is nullable; 0 means no brush.
+            let brush = r
+                .field("brushModel")
+                .and_then(|x| x.integer(0))
+                .unwrap_or(0);
+            // Origin/angles are arrays of 3 finite doubles; missing entries default to 0.
+            let raw = r.field("origin").ok().and_then(|x| x.raw().cloned()).unwrap_or(serde_json::Value::Null);
+            let raw_a = r.field("angles").ok().and_then(|x| x.raw().cloned()).unwrap_or(serde_json::Value::Null);
+            let fv = |v: &serde_json::Value, i: usize| -> f64 {
+                v.as_array().and_then(|a| a.get(i)).and_then(|x| x.as_f64()).unwrap_or(0.0)
+            };
+            // Frame is optional; missing reads as 0 via raw check.
+            let frame_val = r
+                .field("frame")
+                .and_then(|x| x.integer(0))
+                .unwrap_or(0);
+            Ok(EncodeEntity {
+                actor: None,
+                resource: key,
+                brush_model: if brush == 0 { None } else { Some(brush) },
+                origin: [fv(&raw, 0), fv(&raw, 1), fv(&raw, 2)],
+                angles: [fv(&raw_a, 0), fv(&raw_a, 1), fv(&raw_a, 2)],
+                frame: frame_val,
+            })
+        })
+        .map_err(|e| e.message.clone())?;
+    Ok((epoch, ack, frame_no, entities))
+}
+
+/// Convenience: assemble then encode in one step (TS `frame` +
+/// `encodeUnifiedFrame` composition).
+pub fn assemble_and_encode_frame(
+    actor: &ActorId,
+    client: &ClientId,
+    epoch: u32,
+    acknowledged_input: f64,
+    frame: u64,
+    output_events: &[SimulationEvent],
+    presentation_events: &[SimulationPresentation],
+    scene_entities: &[EncodeEntity],
+) -> Result<Vec<u8>, String> {
+    let projected = assemble_frame(
+        actor,
+        client,
+        epoch,
+        acknowledged_input,
+        frame,
+        output_events,
+        presentation_events,
+    );
+    encode_frame_bytes(&projected, scene_entities)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +777,76 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn unified_frame_codec_round_trip_deflate_scene() {
+        let owner = create_identity_owner("test");
+        let actor = owner.actor(0, 0);
+        let client = owner.client(0, 0);
+        let frame = assemble_frame(&actor, &client, 1, 0.0, 42, &[], &[]);
+        let key = resource_key(
+            "content-1",
+            "maps/q2dm1.bsp",
+            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
+            123,
+        )
+        .unwrap();
+        let entities = vec![EncodeEntity {
+            actor: Some((1, 2)),
+            resource: key,
+            brush_model: Some(5),
+            origin: [1.0, 2.0, 3.0],
+            angles: [0.0, 90.0, 180.0],
+            frame: 7,
+        }];
+        let bytes = encode_frame_bytes(&frame, &entities).unwrap();
+        assert!(!bytes.is_empty());
+        // Store-block DEFLATE round-trips through inflate; the inflated
+        // checkpoint carries the TS schema/version.
+        let inflated = inflate_raw(&bytes, UNIFIED_FRAME_MAX_VALUE).unwrap();
+        let value = quake_persistence::save_value::decode_checkpoint_value(&inflated).unwrap();
+        let reader = quake_persistence::save_value::SaveReader::with_path(&value, "unified-frame");
+        reader.field("schema").unwrap().literal_string(UNIFIED_FRAME_SCHEMA).unwrap();
+        reader.field("version").unwrap().choice_i64(&[2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+        // Full decode validates resource keys and enforces channel limits.
+        let (epoch, ack, frame_no, decoded) = decode_frame_bytes(&bytes).unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(ack, 0.0);
+        assert_eq!(frame_no, 42);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].resource.path, "maps/q2dm1.bsp");
+        assert_eq!(decoded[0].frame, 7);
+        // Invalid resource path is rejected on decode.
+        let bad_key = UnifiedResourceKey {
+            content: "c".to_string(),
+            path: "../escape".to_string(),
+            digest: "sha256:d".to_string(),
+            byte_length: 0,
+        };
+        let bad_entities = vec![EncodeEntity {
+            actor: None,
+            resource: bad_key,
+            brush_model: None,
+            origin: [0.0, 0.0, 0.0],
+            angles: [0.0, 0.0, 0.0],
+            frame: 0,
+        }];
+        // Encode the bad key via JSON directly (resource_key would fail);
+        // decode must reject the invalid path in the wire.
+        let bad_frame = UnifiedPresentationFrame {
+            epoch: 1,
+            acknowledged_input: 0.0,
+            frame: 1,
+            events: Vec::new(),
+            presentations: Vec::new(),
+        };
+        let bad_bytes = encode_frame_bytes(&bad_frame, &bad_entities).unwrap();
+        // encoding succeeds (validation is decode-side like TS readKey),
+        // but decoding the bad path must fail.
+        assert!(decode_frame_bytes(&bad_bytes).is_err());
+        // Oversize channel payload is rejected before inflate.
+        let oversize = vec![0u8; UNIFIED_FRAME_MAX_CHANNEL + 1];
+        assert!(decode_frame_bytes(&oversize).is_err());
     }
 }

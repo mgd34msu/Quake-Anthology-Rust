@@ -390,6 +390,45 @@ pub struct Q2ProductMatch {
     pub selection: Q2MatchSelection,
 }
 
+/// Live codec aliases (`save.ts` `captureQ2Product` / `restoreQ2Product`)
+/// over `q2_save` kernels.
+pub fn capture_q2_product(runtime: &Q2ProductRuntime) -> Vec<q2_save::Q2Checkpoint> {
+    let match_kind = runtime.match_selection.kind();
+    let (t1, t2, goal) = match &runtime.match_selection {
+        Q2MatchSelection::Deathball { team1_skin, team2_skin, goal_limit } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
+        _ => ("", "", 0.0),
+    };
+    q2_save::capture_q2_composition(
+        runtime.edition.as_str(),
+        runtime.program.as_str(),
+        match_kind,
+        t1,
+        t2,
+        goal,
+        runtime.deathmatch_flags,
+    )
+}
+
+pub fn restore_q2_product(
+    runtime: &Q2ProductRuntime,
+    records: &[q2_save::Q2Checkpoint],
+) -> Result<q2_save::Q2CompositionCheckpoint, String> {
+    let match_kind = runtime.match_selection.kind();
+    let (t1, t2, goal) = match &runtime.match_selection {
+        Q2MatchSelection::Deathball { team1_skin, team2_skin, goal_limit } => (team1_skin.as_str(), team2_skin.as_str(), *goal_limit),
+        _ => ("", "", 0.0),
+    };
+    q2_save::validate_q2_records(
+        records,
+        runtime.edition.as_str(),
+        runtime.program.as_str(),
+        match_kind,
+        t1,
+        t2,
+        goal,
+    )
+}
+
 impl Q2ProductMatch {
     pub fn new(selection: Q2MatchSelection) -> Self {
         Q2ProductMatch { selection }

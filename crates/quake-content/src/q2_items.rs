@@ -235,6 +235,218 @@ pub fn start_grant_spent_under_infinite(classname: &str, rerelease: bool) -> boo
     no_infinite_ammo(rerelease, &format!("q2:{}", classname))
 }
 
+// ---------------------------------------------------------------------------
+// Q2ItemModule live dispatch (`Q2ItemModule` in `foundation/items.ts`).
+// Pure spawn/use/touch plans; host inventory/combat writes stay a seam.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Powerup expiry timers (`Q2PlayerPowerups`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Q2PowerupsLive {
+    pub quad_until: f64,
+    pub invuln_until: f64,
+    pub breather_until: f64,
+    pub enviro_until: f64,
+    pub haste_until: f64,
+    pub regen_until: f64,
+    pub flight_until: f64,
+    pub invis_until: f64,
+}
+
+/// Pickup spawn plan: host creates the entity with these values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemSpawnPlan {
+    pub classname: String,
+    pub model: String,
+    pub icon: String,
+    pub sound: String,
+    pub rotate: bool,
+    pub respawn: i32,
+    pub stays_coop: bool,
+}
+
+/// Touch grant plan: host executes the inventory/combat writes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemTouchPlan {
+    Ignore,
+    Grant {
+        /// Respawn delay after the pickup (None = no respawn).
+        respawn: Option<i32>,
+        /// Whether the pickup stays in coop (staysCoop).
+        stays_coop: bool,
+        /// Human remainder for the host.
+        host_remainder: &'static str,
+    },
+}
+
+/// Use plan for a powerup/power-armor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemUsePlan {
+    Denied,
+    ActivateTimer { slot: &'static str, duration: f64 },
+    ToggleArmor { active: bool, kind: Option<&'static str> },
+}
+
+/// Live item module: tracks powerup timers and dispatches spawn/use/touch.
+#[derive(Clone, Debug, Default)]
+pub struct Q2ItemModule {
+    powerups: HashMap<u32, Q2PowerupsLive>,
+    power_cube_count: u32,
+}
+
+impl Q2ItemModule {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn powerups(&self, actor: u32) -> Q2PowerupsLive {
+        *self.powerups.get(&actor).unwrap_or(&Q2PowerupsLive::default())
+    }
+
+    /// `spawnItem` plan: BFG disintegrator / instagib / deathmatch gates.
+    pub fn spawn_plan(
+        &mut self,
+        classname: &str,
+        mode_deathmatch: bool,
+        instagib: bool,
+        deathmatch_flags: i32,
+        rerelease: bool,
+        has_disintegrator: bool,
+    ) -> Result<ItemSpawnPlan, String> {
+        let spec = crate::q2_base_items::item_spawn(classname)
+            .ok_or_else(|| format!("Q2 item is not registered: {classname}"))?;
+        let decision = crate::q2_base_items::item_spawn_decision(
+            &spec,
+            mode_deathmatch,
+            instagib,
+            deathmatch_flags,
+            rerelease,
+            has_disintegrator,
+        );
+        use crate::q2_base_items::ItemSpawnDecision;
+        match decision {
+            ItemSpawnDecision::Remove => {
+                return Err("removed".to_string());
+            }
+            ItemSpawnDecision::ReplaceDisintegrator => {
+                return Err("disintegrator".to_string());
+            }
+            ItemSpawnDecision::Spawn => {}
+        }
+        // Coop power cube spawnflag bit assignment.
+        if mode_deathmatch == false && classname == "key_power_cube" {
+            self.power_cube_count = self.power_cube_count.wrapping_add(1);
+        }
+        Ok(ItemSpawnPlan {
+            classname: classname.to_string(),
+            model: spec.model.to_string(),
+            icon: spec.icon.to_string(),
+            sound: spec.sound.to_string(),
+            rotate: spec.rotate,
+            respawn: spec.respawn,
+            stays_coop: crate::q2_base_items::item_stays_coop(&spec),
+        })
+    }
+
+    /// `Touch_Item` / `touch` route: pure gate over player state.
+    pub fn touch_plan(
+        &self,
+        classname: &str,
+        is_player: bool,
+        health: f64,
+        live_pickup: bool,
+        policy_allows: bool,
+        deathmatch: bool,
+        dropped: bool,
+        weapon_override: Option<i32>,
+    ) -> ItemTouchPlan {
+        use crate::q2_base_items::{item_respawn_seconds, item_touch_route, ItemTouchRoute};
+        let route = item_touch_route(is_player, health, live_pickup, policy_allows);
+        match route {
+            ItemTouchRoute::Ignore(_) => ItemTouchPlan::Ignore,
+            ItemTouchRoute::Grant => {
+                let spec = crate::q2_base_items::item_spawn(classname);
+                let respawn = spec.and_then(|s| item_respawn_seconds(&s, deathmatch, dropped, weapon_override));
+                let stays = spec.map(|s| crate::q2_base_items::item_stays_coop(&s)).unwrap_or(false);
+                ItemTouchPlan::Grant {
+                    respawn,
+                    stays_coop: stays,
+                    host_remainder: "host inventory + combat + emit pickup",
+                }
+            }
+        }
+    }
+
+    /// `use` for powerups and power armor.
+    pub fn use_plan(
+        &mut self,
+        actor: u32,
+        classname: &str,
+        inventory_count: i64,
+        active_armor_kind: Option<&'static str>,
+        cells_count: i64,
+        now: f64,
+    ) -> ItemUsePlan {
+        if inventory_count == 0 {
+            return ItemUsePlan::Denied;
+        }
+        let spec = match crate::q2_base_items::item_spawn(classname) {
+            Some(s) => s,
+            None => return ItemUsePlan::Denied,
+        };
+        use crate::q2_base_items::Q2ItemKind;
+        match spec.kind {
+            Q2ItemKind::PowerArmor => {
+                let active = active_armor_kind.is_some() && active_armor_kind != Some("none");
+                if !active && cells_count == 0 {
+                    return ItemUsePlan::Denied; // "No cells for power armor."
+                }
+                ItemUsePlan::ToggleArmor {
+                    active: !active,
+                    kind: Some(if active { "none" } else { "screen" }),
+                }
+            }
+            Q2ItemKind::Power => {
+                let state = self.powerups.entry(actor).or_insert_with(Q2PowerupsLive::default);
+                let duration = 30.0;
+                let slot = match classname {
+                    "item_quad" => {
+                        state.quad_until = state.quad_until.max(now) + duration;
+                        "quad"
+                    }
+                    "item_breather" => {
+                        state.breather_until = state.breather_until.max(now) + 30.0;
+                        "breather"
+                    }
+                    "item_enviro" => {
+                        state.enviro_until = state.enviro_until.max(now) + 30.0;
+                        "enviro"
+                    }
+                    "item_invulnerability" => {
+                        state.invuln_until = state.invuln_until.max(now) + 30.0;
+                        "invuln"
+                    }
+                    "item_silencer" => return ItemUsePlan::ActivateTimer { slot: "silencer", duration: 0.0 },
+                    _ => return ItemUsePlan::Denied,
+                };
+                ItemUsePlan::ActivateTimer { slot, duration }
+            }
+            _ => ItemUsePlan::Denied,
+        }
+    }
+
+    /// Megahealth think: drops 1 hp/s until max, then respawns.
+    pub fn megahealth_tick(&self, health: f64, maximum: f64) -> bool {
+        health > maximum
+    }
+
+    pub fn power_cube_count(&self) -> u32 {
+        self.power_cube_count
+    }
+}
+
 #[cfg(test)]
 mod start_grant_tests {
     use super::*;
@@ -267,6 +479,40 @@ mod start_grant_tests {
         assert!(start_grant_spent_under_infinite("ammo_trap", true));
         assert!(!start_grant_spent_under_infinite("ammo_trap", false));
         assert!(!start_grant_spent_under_infinite("ammo_cells", true));
+    }
+}
+
+#[cfg(test)]
+mod item_module_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_and_touch() {
+        let mut module = Q2ItemModule::new();
+        let plan = module.spawn_plan("ammo_bullets", false, false, 0, false, false).unwrap();
+        assert_eq!(plan.classname, "ammo_bullets");
+        assert_eq!(plan.respawn, 30);
+        assert!(module.spawn_plan("item_nope", false, false, 0, false, false).is_err());
+        // instagib removes non-key
+        assert!(module.spawn_plan("item_health", false, true, 0, false, false).is_err());
+        let touch = module.touch_plan("ammo_bullets", true, 100.0, true, true, true, false, None);
+        assert!(matches!(touch, ItemTouchPlan::Grant { respawn: Some(30), .. }));
+        // dropped items never respawn
+        let touch = module.touch_plan("ammo_bullets", true, 100.0, true, true, true, true, None);
+        assert!(matches!(touch, ItemTouchPlan::Grant { respawn: None, .. }));
+        let touch = module.touch_plan("ammo_bullets", false, 100.0, true, true, false, false, None);
+        assert_eq!(touch, ItemTouchPlan::Ignore);
+        // use: quad activates timer
+        let use_plan = module.use_plan(1, "item_quad", 1, None, 10, 0.0);
+        assert!(matches!(use_plan, ItemUsePlan::ActivateTimer { slot: "quad", .. }));
+        assert!(module.powerups(1).quad_until > 0.0);
+        // power armor denies with no cells
+        let armor = module.use_plan(1, "item_power_screen", 1, None, 0, 0.0);
+        assert_eq!(armor, ItemUsePlan::Denied);
+        let armor = module.use_plan(1, "item_power_screen", 1, None, 10, 0.0);
+        assert!(matches!(armor, ItemUsePlan::ToggleArmor { .. }));
+        assert!(module.megahealth_tick(110.0, 100.0));
+        assert!(!module.megahealth_tick(100.0, 100.0));
     }
 }
 

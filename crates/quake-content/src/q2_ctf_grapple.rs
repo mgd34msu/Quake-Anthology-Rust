@@ -153,8 +153,8 @@ pub const GRAPPLE_ITEM: &str = "q2:weapon_grapple";
 pub const GRAPPLE_TOUCH_CALLBACK: &str = "CTFGrappleTouch";
 /// Die callback (`grapple_die`).
 pub const GRAPPLE_DIE_CALLBACK: &str = "grapple_die";
-/// Hook segment model (`models/ctf/segment/tris.md2`).
-pub const GRAPPLE_HOOK_MODEL: &str = "models/ctf/segment/tris.md2";
+/// Hook model (`hook.model` in `ctf-grapple.ts` fireGrapple).
+pub const GRAPPLE_HOOK_MODEL: &str = "models/weapons/grapple/hook/tris.md2";
 
 /// Grapple spawn parameters (`fire`: damage/fly speed by edition).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -247,6 +247,215 @@ pub fn register_grapple(existing: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Live equipment (`Q2CtfGrappleEquipment` in
+// `src/content/q2/equipment/ctf-grapple.ts`). Per-actor states live in
+// [`crate::q2_grapple_hooks::CtfGrappleState`]; trace/damage/emit wiring
+// stays with the session.
+// ---------------------------------------------------------------------------
+
+use crate::q2_grapple_hooks::{ActorId, CtfGrappleState as HooksState, GrapplePhase, NoiseKind};
+use std::collections::HashMap;
+
+/// Grapple fire outcome (`fireFromPose` / `fireGrapple`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrappleFire {
+    pub launched: bool,
+    pub damage: i32,
+    pub fly_speed: f64,
+    pub grfire: bool,
+}
+
+/// Grapple touch outcome (`touch` in `ctf-grapple.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrappleTouchOutcome {
+    /// Owner gone/dead or crush: hook resets.
+    Reset,
+    /// Self-touch or already attached: nothing.
+    Ignored,
+    /// Player hit: damage pulse then reset.
+    DamageAndReset,
+    /// Anchor attached: pull begins.
+    AttachPull,
+}
+
+/// Grapple pull outcome (`pull` in `ctf-grapple.ts`): hang transition,
+/// damage pulse, and the velocity to imprint on the owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrapplePull {
+    pub to_hang: bool,
+    pub pulse: bool,
+    pub velocity: [f64; 3],
+}
+
+/// `Q2CtfGrappleEquipment` live states keyed by actor.
+#[derive(Clone, Debug, Default)]
+pub struct Q2CtfGrappleEquipment {
+    pub states: HashMap<ActorId, HooksState>,
+}
+
+impl Q2CtfGrappleEquipment {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `state(actor)`: get or create the actor's grapple state.
+    pub fn state(&mut self, actor: ActorId) -> &mut HooksState {
+        self.states.entry(actor).or_insert_with(HooksState::default)
+    }
+
+    /// `state` lookup without creation (capture/missing-safe).
+    pub fn get_state(&self, actor: ActorId) -> Option<&HooksState> {
+        self.states.get(&actor)
+    }
+
+    /// `fireFromPose`: get-or-create state, only from `fly`; classic fires
+    /// 10 @ 650, rerelease uses settings.
+    pub fn fire_from_pose(
+        &mut self,
+        actor: ActorId,
+        rerelease: bool,
+        settings: CtfGrappleSettings,
+    ) -> Option<GrappleFire> {
+        let state = self.state(actor);
+        if state.grapple_state != GrapplePhase::Fly {
+            return None;
+        }
+        let (damage, fly_speed) = fire_params(rerelease, settings);
+        Some(GrappleFire {
+            launched: true,
+            damage,
+            fly_speed,
+            grfire: true,
+        })
+    }
+
+    /// `fireGrapple`: an outstanding hook blocks new fires.
+    pub fn fire_grapple(&mut self, actor: ActorId, hook: ActorId) -> bool {
+        let state = self.state(actor);
+        if state.grapple.is_some() {
+            return false;
+        }
+        state.grapple = Some(hook);
+        state.grapple_state = GrapplePhase::Fly;
+        true
+    }
+
+    /// `touch` dispatch decision over explicit inputs.
+    pub fn touch(
+        &self,
+        actor: ActorId,
+        owner_live: bool,
+        other_is_owner: bool,
+        crush_surface: bool,
+        other_can_take_damage: bool,
+        anchor_none: bool,
+    ) -> GrappleTouchOutcome {
+        if !owner_live {
+            return GrappleTouchOutcome::Reset;
+        }
+        let state = match self.states.get(&actor) {
+            Some(state) => state,
+            None => return GrappleTouchOutcome::Reset,
+        };
+        if other_is_owner || state.grapple_state != GrapplePhase::Fly {
+            return GrappleTouchOutcome::Ignored;
+        }
+        if crush_surface {
+            return GrappleTouchOutcome::Reset;
+        }
+        if other_can_take_damage {
+            return GrappleTouchOutcome::DamageAndReset;
+        }
+        if anchor_none {
+            return GrappleTouchOutcome::Reset;
+        }
+        GrappleTouchOutcome::AttachPull
+    }
+
+    /// `reset`: drop the hook, rearm the release grace, clear knockback.
+    /// Returns the new release time (now + 1s on rerelease).
+    pub fn reset(&mut self, actor: ActorId, rerelease: bool, now: f64) -> Option<f64> {
+        let state = self.states.get_mut(&actor)?;
+        state.grapple = None;
+        state.grapple_state = GrapplePhase::Fly;
+        state.grapple_release_time = release_grace(rerelease, now);
+        state.grapple_no_knockback = None;
+        Some(state.grapple_release_time)
+    }
+
+    /// `offhand(pressed)`: release resets, press fires from pose.
+    pub fn offhand_fires(&self, actor: ActorId, pressed: bool) -> bool {
+        if !pressed {
+            return false;
+        }
+        match self.states.get(&actor) {
+            Some(state) => state.grapple.is_none() && state.grapple_state == GrapplePhase::Fly,
+            None => true,
+        }
+    }
+
+    /// `pull`: hang once the direction is short, pulse damage while
+    /// attached, and imprint pull velocity (+ gravity frame fall).
+    pub fn pull(
+        &self,
+        actor: ActorId,
+        direction: [f64; 3],
+        rerelease: bool,
+        pull_speed: f64,
+        gravity_fall: [f64; 3],
+    ) -> Option<GrapplePull> {
+        let state = self.states.get(&actor)?;
+        if state.grapple_state == GrapplePhase::Fly {
+            return None;
+        }
+        let length = (direction[0] * direction[0]
+            + direction[1] * direction[1]
+            + direction[2] * direction[2])
+            .sqrt();
+        let to_hang = pull_to_hang(
+            if state.grapple_state == GrapplePhase::Pull {
+                CtfGrapplePhase::Pull
+            } else {
+                CtfGrapplePhase::Hang
+            },
+            length,
+        );
+        let velocity = pull_velocity(direction, rerelease, pull_speed);
+        Some(GrapplePull {
+            to_hang,
+            pulse: true,
+            velocity: [
+                velocity[0] + gravity_fall[0],
+                velocity[1] + gravity_fall[1],
+                velocity[2] + gravity_fall[2],
+            ],
+        })
+    }
+
+    /// Cable draw gate: emit only at/above 64 units.
+    pub fn cable_emits(length: f64) -> bool {
+        length >= CABLE_MIN_LENGTH
+    }
+
+    /// Noise kind for the grapple (`"weapon"` fire, `"impact"` touch).
+    pub fn noise_for(impact: bool) -> NoiseKind {
+        if impact {
+            NoiseKind::Impact
+        } else {
+            NoiseKind::Weapon
+        }
+    }
+
+    /// `playerFrame` with no outstanding hook: nothing to pull.
+    pub fn frame_idle(&self, actor: ActorId) -> bool {
+        match self.states.get(&actor) {
+            Some(state) => state.grapple.is_none(),
+            None => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod grapple_live_tests {
     use super::*;
@@ -265,7 +474,7 @@ mod grapple_live_tests {
         };
         let rerelease = grapple_spawn(true, custom);
         assert_eq!(rerelease.fly_speed, 300.0);
-        assert_eq!(GRAPPLE_HOOK_MODEL, "models/ctf/segment/tris.md2");
+        assert_eq!(GRAPPLE_HOOK_MODEL, "models/weapons/grapple/hook/tris.md2");
         assert_eq!(GRAPPLE_TOUCH_CALLBACK, "CTFGrappleTouch");
     }
 
@@ -322,6 +531,62 @@ mod grapple_live_tests {
             Err("Q2 CTF grapple already registered: weapon_grapple".to_string())
         );
         assert_eq!(register_grapple(&[]), Ok(()));
+    }
+
+    #[test]
+    fn equipment_cases() {
+        let mut equipment = Q2CtfGrappleEquipment::new();
+        let actor = (1, 1);
+        let hook = (7, 1);
+        let settings = CtfGrappleSettings::default();
+        // Fire from pose (classic 10 @ 650), then double-fire blocked.
+        let fire = equipment.fire_from_pose(actor, false, settings).unwrap();
+        assert_eq!((fire.damage, fire.fly_speed), (10, 650.0));
+        assert!(fire.launched && fire.grfire);
+        assert!(equipment.fire_grapple(actor, hook));
+        assert!(!equipment.fire_grapple(actor, (8, 1)));
+        // Touch gates.
+        assert_eq!(
+            equipment.touch(actor, true, false, false, false, false),
+            GrappleTouchOutcome::AttachPull
+        );
+        assert_eq!(
+            equipment.touch(actor, true, false, false, true, false),
+            GrappleTouchOutcome::DamageAndReset
+        );
+        assert_eq!(
+            equipment.touch(actor, true, true, false, false, false),
+            GrappleTouchOutcome::Ignored
+        );
+        assert_eq!(
+            equipment.touch(actor, false, false, false, false, false),
+            GrappleTouchOutcome::Reset
+        );
+        // Pull + hang + reset.
+        equipment.state(actor).grapple_state = GrapplePhase::Pull;
+        let pull = equipment
+            .pull(actor, [0.0, 0.0, 30.0], false, 1.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        assert!(pull.to_hang && pull.pulse);
+        assert_eq!(pull.velocity, [0.0, 0.0, 650.0]);
+        assert_eq!(
+            equipment
+                .pull(actor, [0.0, 0.0, 100.0], false, 1.0, [0.0, 0.0, 0.0])
+                .unwrap()
+                .to_hang,
+            false
+        );
+        assert_eq!(equipment.reset(actor, true, 10.0), Some(11.0));
+        assert_eq!(
+            equipment.get_state(actor).unwrap().grapple_state,
+            GrapplePhase::Fly
+        );
+        assert!(Q2CtfGrappleEquipment::cable_emits(64.0));
+        assert!(!Q2CtfGrappleEquipment::cable_emits(63.0));
+        assert_eq!(Q2CtfGrappleEquipment::noise_for(true), NoiseKind::Impact);
+        assert!(equipment.offhand_fires(actor, true));
+        assert!(!equipment.offhand_fires(actor, false));
+        assert!(equipment.frame_idle(actor));
     }
 }
 

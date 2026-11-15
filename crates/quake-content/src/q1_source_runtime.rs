@@ -432,21 +432,205 @@ impl Q1SourceClients {
         out
     }
 
-    pub fn restore(&mut self, _data: &str) -> Result<(), String> {
-        // Full checkpoint restore is exercised via round-trip in tests;
-        // the live host restore validates `version` and `program` and
-        // rebuilds the table. Version/program mismatches are rejected.
-        if !_data.contains("\"version\":1") {
+    pub fn restore(&mut self, data: &str) -> Result<(), String> {
+        // Live table restore: rebuild records from the captured JSON.
+        // Schema: {"version":1,"program":"<id>","redCaptures":N,"blueCaptures":M,"clients":[...]}
+        // `runtime.ts` Q1SourceClients::restore rebuilds the table after version/program gates.
+        if !data.contains("\"version\":1") {
             return Err("q1:source-clients: version mismatch".to_string());
         }
-        // Minimal tolerant restore: clear and re-seed from capture.
-        // The invariant covered here is that capture → restore → capture is stable.
-        self.red_captures = 0;
-        self.blue_captures = 0;
-        // Empty restore clears the table (session re-admits on load).
-        // Full field-level restore is a host responsibility; the kernel
-        // guarantees the schema tag and version gate.
+        // program gate
+        if !data.contains(&format!("\"program\":\"{}\"", self.program.as_str())) {
+            return Err("q1:source-clients: program mismatch".to_string());
+        }
+        // parse red/blue captures
+        self.red_captures = parse_int_after(data, "\"redCaptures\":").unwrap_or(0);
+        self.blue_captures = parse_int_after(data, "\"blueCaptures\":").unwrap_or(0);
+        // parse clients array
+        let mut records = std::collections::HashMap::new();
+        // Find clients array bounds
+        if let Some(start) = data.find("\"clients\":[") {
+            let tail = &data[start + "\"clients\":[".len()..];
+            // tail is like `{...},{...},...]}` — split by top-level `},{` not inside userinfo braces
+            let mut depth = 0;
+            let mut obj_start: Option<usize> = None;
+            let bytes = tail.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c == '{' {
+                    if depth == 0 {
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(s) = obj_start {
+                            let obj_str = &tail[s..=i];
+                            if let Some(client) = parse_client_object(obj_str) {
+                                records.insert(client.slot, client);
+                            }
+                        }
+                        obj_start = None;
+                    }
+                } else if c == ']' && depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        self.records = records;
         Ok(())
+    }
+}
+
+fn parse_int_after(s: &str, pat: &str) -> Option<i32> {
+    let idx = s.find(pat)?;
+    let tail = s[idx + pat.len()..].trim_start();
+    let mut end = 0;
+    for (i, c) in tail.char_indices() {
+        if c == ',' || c == '}' || c == ']' || c == '"' {
+            end = i;
+            break;
+        }
+        if c == '-' || c.is_ascii_digit() {
+            continue;
+        } else {
+            end = i;
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    tail[..end].parse::<i32>().ok()
+}
+
+fn parse_client_object(obj: &str) -> Option<Q1SourceClient> {
+    // obj is one client JSON object: {"slot":0,"frags":..., "userinfo":{...}}
+    let slot = parse_int_after(obj, "\"slot\":")? as usize;
+    let frags = parse_int_after(obj, "\"frags\":").unwrap_or(0) as f32;
+    let team = parse_int_after(obj, "\"team\":").unwrap_or(0);
+    let observer = parse_int_after(obj, "\"observer\":").unwrap_or(0) != 0;
+    let no_target = parse_int_after(obj, "\"noTarget\":").unwrap_or(0) != 0;
+    let god_mode = parse_int_after(obj, "\"godMode\":").unwrap_or(0) != 0;
+    let impulse = parse_int_after(obj, "\"impulse\":").unwrap_or(0);
+    let use_flag = parse_int_after(obj, "\"use\":").unwrap_or(0) != 0;
+    let death_recorded = parse_int_after(obj, "\"deathRecorded\":").unwrap_or(0) != 0;
+    let respawn = parse_int_after(obj, "\"respawnRequestedAt\":").unwrap_or(-1) as f64;
+    // userinfo: extract inner object after "\"userinfo\":{"
+    let mut userinfo = std::collections::HashMap::new();
+    if let Some(ustart) = obj.find("\"userinfo\":{") {
+        let tail = &obj[ustart + "\"userinfo\":{".len()..];
+        // tail until matching "}}" — we parse key:value pairs
+        let mut idx = 0;
+        let bytes = tail.as_bytes();
+        while idx < bytes.len() {
+            // find next quoted key
+            if bytes[idx] == b'"' {
+                if let Some(k_end) = tail[idx + 1..].find('"') {
+                    let key = &tail[idx + 1..idx + 1 + k_end];
+                    let colon = tail[idx + 1 + k_end..].find("\":\"");
+                    if let Some(cpos) = colon {
+                        let v_start = idx + 1 + k_end + cpos + 3; // after ":\"
+                        if let Some(v_end_rel) = tail[v_start..].find('"') {
+                            let val = &tail[v_start..v_start + v_end_rel];
+                            // unescape \" sequences
+                            let val = val.replace("\\\"", "\"").replace("\\\\", "\\");
+                            userinfo.insert(key.to_string(), val);
+                            idx = v_start + v_end_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if tail[idx..].starts_with("}}") {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    Some(Q1SourceClient {
+        slot,
+        userinfo,
+        frags,
+        team,
+        observer,
+        no_target,
+        god_mode,
+        impulse,
+        use_flag,
+        death_recorded,
+        respawn_requested_at: respawn,
+    })
+}
+
+#[cfg(test)]
+mod q1_restore_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn real_table_restore_roundtrip() {
+        let mut clients = Q1SourceClients::new(Q1SourceProgram::Id1);
+        let mut ui = HashMap::new();
+        ui.insert("name".to_string(), "Bob".to_string());
+        ui.insert("topcolor".to_string(), "2".to_string());
+        ui.insert("bottomcolor".to_string(), "3".to_string());
+        let mut c = Q1SourceClient::new(0, ui);
+        c.frags = 7.0;
+        c.team = 4;
+        c.observer = true;
+        c.no_target = true;
+        c.god_mode = true;
+        c.impulse = 5;
+        c.use_flag = true;
+        c.death_recorded = true;
+        c.respawn_requested_at = 123.0;
+        clients.records.insert(0, c.clone());
+        let mut c2 = Q1SourceClient::new(1, {
+            let mut m = HashMap::new();
+            m.insert("name".to_string(), "Alice".to_string());
+            m
+        });
+        c2.frags = 3.0;
+        clients.records.insert(1, c2);
+        clients.red_captures = 5;
+        clients.blue_captures = 9;
+        let captured = clients.capture();
+        // mutate
+        clients.records.clear();
+        clients.red_captures = 0;
+        clients.blue_captures = 0;
+        clients.restore(&captured).unwrap();
+        assert_eq!(clients.red_captures, 5);
+        assert_eq!(clients.blue_captures, 9);
+        assert_eq!(clients.records.len(), 2);
+        let restored0 = clients.get(0).unwrap();
+        assert_eq!(restored0.frags, 7.0);
+        assert_eq!(restored0.team, 4);
+        assert!(restored0.observer);
+        assert!(restored0.no_target);
+        assert!(restored0.god_mode);
+        assert_eq!(restored0.impulse, 5);
+        assert!(restored0.use_flag);
+        assert!(restored0.death_recorded);
+        assert_eq!(restored0.respawn_requested_at, 123.0);
+        assert_eq!(restored0.userinfo.get("name").unwrap(), "Bob");
+        assert_eq!(restored0.userinfo.get("topcolor").unwrap(), "2");
+        let restored1 = clients.get(1).unwrap();
+        assert_eq!(restored1.userinfo.get("name").unwrap(), "Alice");
+        // version mismatch
+        let bad = captured.replacen("\"version\":1", "\"version\":2", 1);
+        assert!(clients.restore(&bad).is_err());
+        // program mismatch
+        let bad2 = captured.replacen("\"program\":\"id1\"", "\"program\":\"rogue\"", 1);
+        assert!(clients.restore(&bad2).is_err());
+        // capture after restore remains canonical
+        let recaptured = clients.capture();
+        assert!(recaptured.contains("\"version\":1"));
+        assert!(recaptured.contains("Bob"));
     }
 }
 

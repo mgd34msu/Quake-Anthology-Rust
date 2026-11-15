@@ -338,6 +338,176 @@ pub fn vengeance_impact() -> (f64, f64) {
     (VENGEANCE_DAMAGE as f64, VENGEANCE_RADIUS)
 }
 
+// --- Live driver wiring (missionpacks/player.ts MissionPackPlayers) ---
+// Attaches powerup timers / combos / shield / sphere over Q1EntityServices.
+// Player powerups are modelled as actor `fields` (`powerup:<id>` expiry) so
+// the driver runs without the world inventory host; inventory give/configure
+// and weapon select map to `host.emit`.
+
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+
+fn f32(x: f64) -> f64 { (x as f32) as f64 }
+
+fn emit_mp(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+}
+
+fn num_mp(game: &Q1EntityServices, token: u64, key: &str) -> f64 { game.entity(token).map(|e| e.number(key)).unwrap_or(0.0) }
+fn set_mp(game: &mut Q1EntityServices, token: u64, key: &str, v: f64) {
+    if let Some(a) = game.entity_mut(token) { a.fields.insert(key.to_string(), format!("{}", f32(v))); }
+}
+
+fn powerup_expiry(game: &Q1EntityServices, player: u64, id: &str) -> f64 {
+    game.entity(player).map(|e| e.number(&format!("powerup:{id}"))).unwrap_or(0.0)
+}
+fn set_powerup(game: &mut Q1EntityServices, player: u64, id: &str, expiry: f64) {
+    set_mp(game, player, &format!("powerup:{id}"), expiry);
+}
+
+/// Live `attach`: pack weapon + rogue ammo capacity markers.
+pub fn missionpack_attach_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64, mission_weapons: &[&str]) {
+    players.attach(mission_weapons);
+    if players.pack == "rogue" {
+        for (item, _) in ROGUE_AMMO { set_mp(game, player, &format!("inv:{item}"), 0.0); }
+    }
+    for w in mission_weapons {
+        if w.starts_with(&format!("{}:", players.pack)) { set_mp(game, player, &format!("inv:{w}"), num_mp(game, player, &format!("inv:{w}"))); }
+    }
+    emit_mp(game, "player-attach", &players.pack, Some(player));
+}
+
+/// Live `powerup`: stamp expiry + antigrav gravity event.
+pub fn missionpack_powerup_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64, powerup: &str, seconds: f64) {
+    players.powerup(powerup, seconds, game.time);
+    set_powerup(game, player, powerup, powerup_expiry(game, player, powerup).max(f32(game.time + seconds)));
+    emit_mp(game, "give-powerup", powerup, Some(player));
+}
+
+/// Live `frame`: timer warn/flash/lost + wetsuit air/scale + empathy effect.
+pub fn missionpack_frame_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64, seconds: f64) {
+    let events = players.frame(seconds);
+    for ev in &events {
+        if ev.warned { emit_mp(game, "powerup-warn", &ev.powerup, Some(player)); }
+        if ev.gravity_reset { emit_mp(game, "gravity", "1", Some(player)); }
+    }
+    if powerup_expiry(game, player, "hipnotic:wetsuit") > seconds {
+        // Air refill + swim speed scale marker (vertical-scale host op).
+        if game.entity(player).map(|e| e.water_level).unwrap_or(0) >= 2 {
+            emit_mp(game, "swim-scale", &format!("{}", if game.entity(player).map(|e| e.water_level).unwrap_or(0) == 2 { "1.25" } else { "1.5" }), Some(player));
+        }
+    }
+    let empathy = powerup_expiry(game, player, "hipnotic:empathy") > seconds;
+    if let Some(a) = game.entity_mut(player) { if empathy { a.effects |= 8; } else { a.effects &= !8; } }
+}
+
+/// Live `afterPhysics`: restore swim velocity scale.
+pub fn missionpack_after_physics_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64, seconds: f64) {
+    let scale = players.after_physics(seconds);
+    if scale != 1.0 { emit_mp(game, "swim-restore", &format!("{scale}"), Some(player)); }
+}
+
+/// Live `beforeQuad`: wetsuit cancels, shield angle scale.
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuadLive { Cancel, Continue(f64) }
+
+pub fn missionpack_before_quad_live(game: &Q1EntityServices, players: &MissionPackPlayers, player: u64, damage: f64, death_type: &str, weapon: &str, delivery: &str, inflictor_classname: &str, hit_angle: f64) -> QuadLive {
+    let wetsuit = powerup_expiry(game, player, "hipnotic:wetsuit") != 0.0;
+    if players.pack == "hipnotic" && death_type == "discharge" && wetsuit { return QuadLive::Cancel; }
+    if players.pack == "hipnotic" && weapon == "lightning" && delivery != "radius" && wetsuit { return QuadLive::Cancel; }
+    if players.pack == "rogue" && powerup_expiry(game, player, "rogue:shield") != 0.0 {
+        if let Some(scale) = players.shield_scale(inflictor_classname, hit_angle) {
+            return QuadLive::Continue(f32(damage * scale));
+        }
+    }
+    QuadLive::Continue(damage)
+}
+
+/// Live `afterQuad`: killer record + empathy reflection.
+pub fn missionpack_after_quad_live(game: &Q1EntityServices, players: &MissionPackPlayers, player: u64, attacker: Option<u64>, damage: f64, inflictor_empathy: bool) -> f64 {
+    let _ = attacker;
+    if players.pack == "hipnotic" && powerup_expiry(game, player, "hipnotic:empathy") != 0.0 && !inflictor_empathy {
+        return empathy_reflect(damage);
+    }
+    damage
+}
+
+/// Live shield visual + sound gate.
+pub fn missionpack_shield_hit_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64) {
+    let time = game.time;
+    if players.shield_hit_cooldown(time) {
+        players.shield_hit(time);
+        emit_mp(game, "shield-visual", "power_shield", Some(player));
+    }
+}
+
+/// Live Vengeance sphere creation.
+pub fn missionpack_sphere_live(game: &mut Q1EntityServices, players: &mut MissionPackPlayers, player: u64, item: u64) -> bool {
+    if !players.sphere_make(game.time) { return false; }
+    let sphere = game.create("Vengeance", None, None);
+    let delay = f32(game.time + SPHERE_LIFETIME);
+    let item_origin = game.entity(item).map(|e| e.origin).unwrap_or([0.0; 3]);
+    if let Some(a) = game.entity_mut(sphere) {
+        a.owner = Some(player);
+        a.model = "progs/sphere.mdl".to_string();
+        a.movement = "flymissile".to_string();
+        a.solid = "none".to_string();
+        a.angular_velocity = [40.0, 40.0, 40.0];
+        a.delay = delay;
+        a.origin = item_origin;
+    }
+    // sphere think schedule is host-owned; emit the launch.
+    emit_mp(game, "sphere-launch", &format!("{SPHERE_LIFETIME}"), Some(player));
+    true
+}
+
+/// Live sphere think gate (voice / orbit / expired).
+pub fn missionpack_sphere_think_live(game: &Q1EntityServices, players: &mut MissionPackPlayers, time: f64, owner_health: f64, killer: Option<u64>) -> SphereThink {
+    let kid = killer.map(|k| (k & 0xffffffff) as u32);
+    let _ = game;
+    players.sphere_think(time, owner_health, kid)
+}
+
+/// Register driver callbacks (shield/sphere thinks) for the pack.
+pub fn register_missionpack_player_live(game: &mut Q1EntityServices, _pack: &str) -> Result<(), String> {
+    use std::sync::Arc;
+    use crate::q1_callbacks::Q1CallbackHandlers;
+    for name in ["rogue:shield-think", "rogue:sphere-think", "rogue:sphere-attack"] {
+        if !game.named.contains(name) {
+            let mut h = Q1CallbackHandlers::none();
+            let name_owned = name.to_string();
+            h.action = Some(Arc::new(move |game, token| {
+                let name = name_owned.as_str();
+                if name == "rogue:shield-think" {
+                    let owner = game.entity(token).and_then(|e| e.owner);
+                    let delay = game.entity(token).map(|e| e.delay).unwrap_or(0.0);
+                    if owner.is_none() || delay < game.time { return game.remove(token); }
+                    if delay - 0.25 <= game.time {
+                        if let Some(a) = game.entity_mut(token) { a.model = String::new(); }
+                    }
+                    game.schedule(token, 0.05, "rogue:shield-think");
+                    return Ok(());
+                }
+                // sphere thinks advance the orbit clock; removal paths emit.
+                emit_mp(game, "sphere-tick", name, Some(token));
+                game.schedule(token, 0.1, name);
+                Ok(())
+            }));
+            game.named.register(name, h)?;
+        }
+        if name == "rogue:sphere-impact" && !game.named.contains(name) {
+            let mut h = Q1CallbackHandlers::none();
+            h.touch = Some(Arc::new(|game, sphere, target, _n| {
+                let (dmg, rad) = vengeance_impact();
+                game.damage(target, sphere, Some(sphere), dmg, "rogue:vengeance")?;
+                game.radius_damage(sphere, Some(sphere), rad, None, "rogue:vengeance")?;
+                game.remove(sphere)
+            }));
+            game.named.register(name, h)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod q1_mp_player_tests {
     use super::*;
@@ -403,3 +573,29 @@ mod q1_mp_player_tests {
         assert!(!players.deny_vengeance(true, false));
     }
 }
+
+
+#[cfg(test)]
+mod live_mp_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1EntityServices;
+    #[test]
+    fn driver_wiring() {
+        let mut game = Q1EntityServices::default();
+        let player = game.create("player", None, None);
+        let mut players = MissionPackPlayers::new("rogue");
+        missionpack_attach_live(&mut game, &mut players, player, &["rogue:lava-nailgun"]);
+        missionpack_powerup_live(&mut game, &mut players, player, "rogue:shield", 30.0);
+        let now = game.time;
+        missionpack_frame_live(&mut game, &mut players, player, now + 1.0);
+        let q = missionpack_before_quad_live(&game, &players, player, 100.0, "direct", "nailgun", "direct", "lava_spike", 0.0);
+        assert!(matches!(q, QuadLive::Continue(_)));
+        assert_eq!(missionpack_after_quad_live(&game, &players, player, None, 80.0, false), 80.0);
+        missionpack_shield_hit_live(&mut game, &mut players, player);
+        let item = game.create("item_sphere", None, None);
+        players.give("rogue:artifact/vengeance", 1);
+        assert!(missionpack_sphere_live(&mut game, &mut players, player, item));
+        assert!(register_missionpack_player_live(&mut game, "rogue").is_ok());
+    }
+}
+

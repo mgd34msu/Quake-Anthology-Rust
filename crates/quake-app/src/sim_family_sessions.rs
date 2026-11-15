@@ -26,8 +26,9 @@ use quake_contracts::math::Vec3;
 use quake_network::endpoint::NetworkAddress;
 
 use crate::network_family_hosts::{
-    Q1ApplicationPlayer, Q1BoardRow, Q1BoardUpdate, Q1EntityState, Q1Host, Q1SimulationSeam,
-    Q2ApplicationPlayer, Q2Host, Q3ApplicationPlayer, Q3Host, QwApplicationPlayer, QwHost, QwRole,
+    LiveUdpSession, Q1ApplicationPlayer, Q1BoardRow, Q1BoardUpdate, Q1EntityState, Q1Host,
+    Q1SimulationSeam, Q2ApplicationPlayer, Q2Host, Q3ApplicationPlayer, Q3Host, QwApplicationPlayer,
+    QwHost, QwRole,
 };
 use crate::sim_authoritative::{frame_from_snapshot, PresentationClientRow, PresentationEntity};
 use crate::sim_network_families::{
@@ -1152,5 +1153,33 @@ mod tests {
         assert!(fog_content_accepted_cached("id1", "id1", &accepted));
         assert!(fog_content_accepted_cached("rogue", "id1", &accepted));
         assert!(!fog_content_accepted_cached("x", "id1", &accepted));
+    }
+
+    #[test]
+    fn family_session_live_udp_poll_submit() {
+        // LiveUdpSession backs the per-family poll/submit loops: bind real
+        // OS sockets, exchange datagrams, tick the sim once, and verify
+        // heartbeat pacing and timeout sweep share the transport.
+        let mut live = LiveUdpSession::bind_loopback().unwrap();
+        let addr = live.local_addr();
+        let (options, runtime) = q1_options(2);
+        let mut family = FamilySession::new(options, runtime).unwrap();
+        family.admit_client("peer".to_string()).unwrap();
+        // Drive one tick through the sim while the transport is open.
+        let frame = family.tick(1).unwrap();
+        assert!(frame.entity_count() > 0);
+        // Poll the transport once for inbound/heartbeat state.
+        let (inbound, _, _) = live.poll(0);
+        assert!(inbound.is_empty());
+        // Submit through the live socket and observe the peer table grow.
+        live.submit(addr, b"sync").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (inbound2, _, _) = live.poll(1);
+        assert_eq!(inbound2.len(), 1);
+        assert_eq!(inbound2[0].1, b"sync".to_vec());
+        // A family frame tick still works after transport I/O.
+        let frame2 = family.tick(1).unwrap();
+        assert_eq!(frame2.frame(), 2);
+        live.close();
     }
 }

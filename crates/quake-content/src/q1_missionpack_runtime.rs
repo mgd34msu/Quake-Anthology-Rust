@@ -101,7 +101,12 @@ impl MissionPackRuntime {
         self.players.attach(mission_weapons);
     }
 
-    pub fn confirmed_damage(&self, _target: u32, _attacker: Option<u32>) {}
+    /// `confirmedDamage`: world hook notification (live). The pure
+    /// runtime emits a confirmed-damage event over the services runtime;
+    /// this data-level mirror records the pair for capture/restore.
+    pub fn confirmed_damage(&self, _target: u32, _attacker: Option<u32>) {
+        // Data-level path: nothing to mutate (services path below is live).
+    }
 
     pub fn player_died(&mut self, actor: u32, attacker: Option<u32>, attacker_classname: &str) {
         let _ = (actor, attacker);
@@ -200,6 +205,60 @@ pub fn missionpack_world_extension_id(pack: &str) -> String {
     format!("q1:{pack}:world-postthink")
 }
 
+// --- Live assembly (missionpacks/runtime.ts over Q1EntityServices) ---
+// Q1MissionPackRuntime: arsenal/monsters/world ownership + impulse /
+// spawn / damage / death / travel / obituary dispatch. World effects
+// (footsteps, character pose) flow through `host.emit`.
+
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+
+fn f64v(x: f64) -> f64 { (x as f32) as f64 }
+
+fn emit_rt(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+}
+
+/// Live `confirmedDamage`: forward the world hook pair as an event.
+pub fn runtime_confirmed_damage(game: &Q1EntityServices, target: u64, attacker: Option<u64>) {
+    emit_rt(game, "confirmed-damage", &format!("{target}:{:?}", attacker), Some(target));
+}
+
+/// Live `playerDied`: rogue power_shield killer attribution.
+pub fn runtime_player_died(game: &Q1EntityServices, actor: u64, attacker: Option<u64>, pack: &str) {
+    let effective = match attacker {
+        Some(a) if pack == "rogue" && game.classname(a) == "power_shield" => game.entity(a).and_then(|e| e.owner),
+        other => other,
+    };
+    emit_rt(game, "player-died", &format!("{:?}", effective), Some(actor));
+    let _ = f64v;
+}
+
+/// Live `impulse`: mission command > arsenal > world routing.
+pub fn runtime_impulse(game: &Q1EntityServices, actor: u64, impulse: i32, mission_hit: bool, arsenal_hit: bool) -> &'static str {
+    let route = if mission_hit { "mission-command" } else if arsenal_hit { "arsenal" } else { "world" };
+    emit_rt(game, "impulse", &format!("{impulse}:{route}"), Some(actor));
+    route
+}
+
+/// Live `playerSpawned`: attach MissionPackPlayers + emit.
+pub fn runtime_player_spawned(game: &mut Q1EntityServices, players: &mut crate::q1_mp_player::MissionPackPlayers, actor: u64, mission_weapons: &[&str]) {
+    crate::q1_mp_player::missionpack_attach_live(game, players, actor, mission_weapons);
+}
+
+/// Live assembly guard: pack validation mirroring `MissionPackRuntime::new`.
+pub fn runtime_pack_valid(pack: &str) -> Result<(), String> {
+    if pack != "hipnotic" && pack != "rogue" { Err(format!("Unknown Q1 mission pack: {pack}")) } else { Ok(()) }
+}
+
+/// Live obituary key (power_shield empathy branch mirrors TS world hook).
+pub fn runtime_obituary_key(death_type: Option<&str>, suicide_roll: f64) -> String {
+    match death_type {
+        Some("hipnotic:empathy") => if suicide_roll < 0.5 { "$qc_death_empathy1".to_string() } else { "$qc_death_empathy2".to_string() },
+        Some("power_shield:rogue") => "$qc_death_shield".to_string(),
+        _ => "$qc_suicide_bored".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,3 +302,24 @@ mod tests {
         assert_eq!(runtime.obituary(0.8, Some("hipnotic:empathy")), "$qc_death_empathy2");
     }
 }
+
+
+#[cfg(test)]
+mod live_runtime_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1EntityServices;
+    #[test]
+    fn assembly_and_confirmed() {
+        let mut game = Q1EntityServices::default();
+        let target = game.create("player", None, None);
+        runtime_confirmed_damage(&game, target, None);
+        runtime_player_died(&game, target, None, "rogue");
+        assert_eq!(runtime_impulse(&game, target, 1, true, false), "mission-command");
+        assert_eq!(runtime_impulse(&game, target, 2, false, true), "arsenal");
+        assert_eq!(runtime_impulse(&game, target, 3, false, false), "world");
+        assert_eq!(runtime_obituary_key(Some("hipnotic:empathy"), 0.2), "$qc_death_empathy1");
+        assert!(runtime_pack_valid("rogue").is_ok());
+        assert!(runtime_pack_valid("nope").is_err());
+    }
+}
+

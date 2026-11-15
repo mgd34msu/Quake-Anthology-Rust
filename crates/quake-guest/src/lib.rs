@@ -296,3 +296,8 @@ pub mod qc_derivation;
 pub mod format_services;
 pub mod sparse_memory;
 pub mod windows_services;
+pub mod native_primary_bindings;
+pub mod q2_rerelease_deferred_live;
+pub mod qc_mod_live_items;
+pub mod qvm_client_traps;
+pub mod qvm_snapshot_record;

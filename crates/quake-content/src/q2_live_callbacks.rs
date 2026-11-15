@@ -739,69 +739,39 @@ pub fn weapon_fire_plan(
     deathmatch: bool,
     rerelease: bool,
 ) -> Result<FirePlan, String> {
-    match weapon {
-        "blaster" => Ok(FirePlan {
-            weapon: "blaster",
-            modu: 1,
-            damage: crate::q2_weapon_fire::blaster_damage(rerelease, deathmatch) as f64,
-            kick: 0.0,
-            h_spread: 0.0,
-            v_spread: 0.0,
-            kind: "blaster",
-            host_remainder: "host blasterTouch trace + combat",
-        }),
-        "machinegun" => Ok(FirePlan {
-            weapon: "machinegun",
-            modu: 4,
-            damage: 8.0,
-            kick: 2.0,
-            h_spread: 300.0,
-            v_spread: 500.0,
-            kind: "bullet",
-            host_remainder: "host fireLead trace + combat",
-        }),
-        "shotgun" => Ok(FirePlan {
-            weapon: "shotgun",
-            modu: 2,
-            damage: 4.0,
-            kick: 8.0,
-            h_spread: 500.0,
-            v_spread: 500.0,
-            kind: "shotgun",
-            host_remainder: "host fireLead pellets trace + combat",
-        }),
-        "railgun" => Ok(FirePlan {
-            weapon: "railgun",
-            modu: 6,
-            damage: crate::q2_weapon_fire::railgun_damage(rerelease, deathmatch).0 as f64,
-            kick: crate::q2_weapon_fire::railgun_damage(rerelease, deathmatch).1 as f64,
-            h_spread: 0.0,
-            v_spread: 0.0,
-            kind: "rail",
-            host_remainder: "host fireRail pierce trace + combat",
-        }),
-        "grenadelauncher" => Ok(FirePlan {
-            weapon: "grenadelauncher",
-            modu: 8,
-            damage: 120.0,
-            kick: 0.0,
-            h_spread: 0.0,
-            v_spread: 0.0,
-            kind: "grenade",
-            host_remainder: "host grenade spawn + fuse think",
-        }),
-        "bfg" => Ok(FirePlan {
-            weapon: "bfg",
-            modu: 9,
-            damage: crate::q2_weapon_fire::bfg_damage(deathmatch) as f64,
-            kick: 0.0,
-            h_spread: 0.0,
-            v_spread: 0.0,
-            kind: "bfg",
-            host_remainder: "host bfgThink laser + explode",
-        }),
-        _ => Err(format!("Q2 weapon is not registered: {weapon}")),
-    }
+    // Delegate to the `Q2Weapons::fire` kernels so every base weapon shares
+    // one parameter source (damage/kick/spreads/means).
+    let fire = crate::q2_weapons::weapon_fire(weapon, rerelease, deathmatch, 0.0, 0, false)
+        .ok_or_else(|| format!("Q2 weapon is not registered: {weapon}"))?;
+    let kind = match fire.kind {
+        crate::q2_weapons::WeaponFireKind::Blaster => "blaster",
+        crate::q2_weapons::WeaponFireKind::Bullet => "bullet",
+        crate::q2_weapons::WeaponFireKind::Shotgun => "shotgun",
+        crate::q2_weapons::WeaponFireKind::Grenade => "grenade",
+        crate::q2_weapons::WeaponFireKind::Rocket => "grenade",
+        crate::q2_weapons::WeaponFireKind::Rail => "rail",
+        crate::q2_weapons::WeaponFireKind::Bfg => "bfg",
+        crate::q2_weapons::WeaponFireKind::HandGrenade => "grenade",
+    };
+    let remainder = match kind {
+        "blaster" => "host blasterTouch trace + combat",
+        "bullet" => "host fireLead trace + combat",
+        "shotgun" => "host fireLead pellets trace + combat",
+        "rail" => "host fireRail pierce trace + combat",
+        "grenade" => "host grenade spawn + fuse think",
+        "bfg" => "host bfgThink laser + explode",
+        _ => "host fire dispatch",
+    };
+    Ok(FirePlan {
+        weapon: Box::leak(weapon.to_string().into_boxed_str()) as &'static str,
+        modu: fire.means,
+        damage: fire.damage as f64,
+        kick: fire.knockback as f64,
+        h_spread: fire.direction_spread[0],
+        v_spread: fire.direction_spread[1],
+        kind,
+        host_remainder: remainder,
+    })
 }
 
 /// Trace dispatch kind for a fire kind.

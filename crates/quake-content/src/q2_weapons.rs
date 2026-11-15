@@ -1482,6 +1482,104 @@ pub fn dodge_keeps(mapped: bool, projectile: bool, dodgeable: bool) -> bool {
     mapped && projectile && dodgeable
 }
 
+// ---------------------------------------------------------------------------
+// Q2Weapons live dispatch (`Q2Weapons` in `weapons/player.ts`).
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Fire queue entry: one pending shot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FireQueued {
+    pub weapon: String,
+    pub fire: WeaponFire,
+    pub queued_at: f64,
+}
+
+/// Live weapon queue: per-actor state plus a fire queue.
+#[derive(Clone, Debug, Default)]
+pub struct Q2WeaponsLive {
+    states: HashMap<u32, Q2WeaponStateLive>,
+    queues: HashMap<u32, Vec<FireQueued>>,
+}
+
+impl Q2WeaponsLive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind(&mut self, actor: u32) -> &mut Q2WeaponStateLive {
+        self.states.entry(actor).or_insert_with(Q2WeaponStateLive::default)
+    }
+
+    pub fn state(&self, actor: u32) -> Option<&Q2WeaponStateLive> {
+        self.states.get(&actor)
+    }
+
+    /// `requestWeapon` over the live state.
+    pub fn request_weapon(
+        &mut self,
+        actor: u32,
+        name: &str,
+        item_count: i32,
+        ammo_count: i32,
+        allow_empty: bool,
+    ) -> WeaponSelection {
+        let state = self.states.get_mut(&actor).expect("bound weapon");
+        let current = state.weapon.as_deref();
+        let def = crate::q2_weapon_definitions::q2_weapon_definition(name);
+        let (quantity, ammo_is_item) = match def {
+            Some(d) => (d.quantity, d.ammo.map(|a| a == d.item).unwrap_or(false)),
+            None => return WeaponSelection::NotOwned,
+        };
+        let has_ammo = def.and_then(|d| d.ammo).is_some();
+        let sel = weapon_selection(name, current, item_count, ammo_count, quantity, ammo_is_item, allow_empty, has_ammo);
+        apply_selection(state, sel, name);
+        sel
+    }
+
+    /// `tick` queue drain: produce fire plans while the handoff is active.
+    pub fn tick_queue(
+        &mut self,
+        actor: u32,
+        rerelease: bool,
+        deathmatch: bool,
+        random: f64,
+        frame: i32,
+        continues: bool,
+    ) -> Vec<WeaponFire> {
+        let state = match self.states.get(&actor) {
+            Some(s) => s,
+            None => return vec![],
+        };
+        let weapon = state.weapon.clone().unwrap_or_else(|| "blaster".to_string());
+        let fire = weapon_fire(&weapon, rerelease, deathmatch, random, frame, continues);
+        match fire {
+            Some(f) => vec![f],
+            None => vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod weapons_live_tests {
+    use super::*;
+
+    #[test]
+    fn live_queue_selection() {
+        let mut live = Q2WeaponsLive::new();
+        live.bind(42);
+        let sel = live.request_weapon(42, "shotgun", 1, 10, false);
+        assert_eq!(sel, WeaponSelection::Selected);
+        assert_eq!(live.state(42).unwrap().pending.as_deref(), Some("shotgun"));
+        let sel = live.request_weapon(42, "shotgun", 0, 0, false);
+        // current is blaster, shotgun not owned => NotOwned
+        assert_eq!(sel, WeaponSelection::NotOwned);
+        let fires = live.tick_queue(42, false, false, 0.0, 0, false);
+        assert!(!fires.is_empty());
+    }
+}
+
 /// `remove` guard: bodyque never releases; player-slot sources of this
 /// provider only unlink their body.
 pub fn remove_releases(classname: &str, provider_match: bool, slot: i32, max_clients: i32) -> bool {

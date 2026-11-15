@@ -3053,3 +3053,4 @@ pub mod q2_missionpack_live_ai;
 pub mod q2_rerelease_live_ai;
 pub mod q3_presentation_live;
 pub mod q3_records;
+pub mod q2_monster_director;

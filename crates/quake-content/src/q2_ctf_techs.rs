@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 CTF tech + scoreboard kernels. Pure core of
 //! `src/content/q2/multiplayer/ctf/techs.ts` and `presentation.ts`.
+//!
+//! The live layer below (`Q2CtfTechs`) mirrors the `Q2CtfTechs` class;
+//! inventory/entity wiring stays with the session, while pickup
+//! throttle, combat multipliers, regen cadence and spawn selection are
+//! exact pure functions over explicit inputs.
 
 /// Tech definitions: (classname, model, icon, name).
 pub const TECHS: [(&str, &str, &str, &str); 4] = [
@@ -179,6 +184,133 @@ pub fn total_text(total: i32, count: usize) -> String {
     format!("{:>4}/{:<3}", total, count)
 }
 
+// ---------------------------------------------------------------------------
+// Live layer (`Q2CtfTechs` class).
+// ---------------------------------------------------------------------------
+
+/// Tech pickup outcome (`pickup` in `techs.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TechPickup {
+    /// Setup/pregame: no pickups.
+    BlockedPhase,
+    /// Already holding a tech and throttled: no pickup.
+    Throttled,
+    /// Already holding a tech: center-print and no pickup.
+    AlreadyHeld,
+    /// Pickup accepted.
+    Accepted,
+}
+
+/// Tech pickup decision. `held` is whether any tech item is already
+/// inventoried; the 2s center-print throttle uses `last_tech_message`.
+pub fn tech_pickup(phase_setup: bool, held: bool, last_tech_message: f64, now: f64) -> TechPickup {
+    if phase_setup {
+        return TechPickup::BlockedPhase;
+    }
+    if held {
+        if now - last_tech_message > TECH_MESSAGE_THROTTLE {
+            return TechPickup::AlreadyHeld;
+        }
+        return TechPickup::Throttled;
+    }
+    TechPickup::Accepted
+}
+
+/// Tech spawn spot selection (`findSpawn`): walk `min(15, floor(rand*16))`
+/// steps through deathmatch spots; an empty list yields no spot. Returns
+/// the spot index (0 when the walk lands before the first spot).
+pub fn tech_spawn_spot(random: f64, spots: usize) -> Option<usize> {
+    if spots == 0 {
+        return None;
+    }
+    let steps = spot_walk(random) as usize;
+    // `index = index + 1 === spots.length ? -1 : index + 1` from -1, so
+    // after `steps` walks index is `(steps % (spots + 1)) - 1`; -1 picks 0.
+    let walked = steps % (spots + 1);
+    if walked == 0 {
+        Some(0)
+    } else {
+        Some(walked - 1)
+    }
+}
+
+/// Regen outcome (`regenerate` in `techs.ts`): new regen time, health,
+/// armor points, and whether the tech4 hum plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegenOutcome {
+    pub regen_time: f64,
+    pub tech_sound_time: f64,
+    pub health: i32,
+    pub armor: i32,
+    pub plays_sound: bool,
+}
+
+/// Regen decision for `has_regen` holders at `regen_time`.
+/// Returns `None` when the regen cooldown has not elapsed.
+pub fn tech_regen(
+    has_regen: bool,
+    regen_time: f64,
+    now: f64,
+    health: i32,
+    armor: i32,
+    tech_sound_time: f64,
+) -> Option<RegenOutcome> {
+    if !has_regen || regen_time >= now {
+        return None;
+    }
+    let mut time = now;
+    let mut health = health;
+    let mut armor = armor;
+    let mut noise = false;
+    if health < REGEN_CAP {
+        health = regen_health(health);
+        time += 0.5;
+        noise = true;
+    }
+    if armor > 0 && armor < REGEN_CAP {
+        armor = regen_armor(armor);
+        time += 0.5;
+        noise = true;
+    }
+    let plays_sound = noise && tech_sound_time < now;
+    Some(RegenOutcome {
+        regen_time: time,
+        tech_sound_time: if plays_sound {
+            now + 1.0
+        } else {
+            tech_sound_time
+        },
+        health,
+        armor,
+        plays_sound,
+    })
+}
+
+/// Strength/haste sound cadence: `techSoundTime < now` gates and rearms
+/// at now + 1. Returns the rearmed time when a sound plays.
+pub fn tech_sound_cadence(tech_sound_time: f64, now: f64) -> Option<f64> {
+    if tech_sound_time < now {
+        Some(now + TECH_SOUND_THROTTLE)
+    } else {
+        None
+    }
+}
+
+/// Tech death scatter velocity (`drop` with `dead`): uniform ±300 in x/y.
+/// `z` keeps the current body velocity.
+pub fn tech_scatter(random_x: f64, random_y: f64, current_z: f64) -> [f64; 3] {
+    [
+        (random_x * TECH_SCATTER_RANGE as f64).min(599.0) - TECH_SCATTER_HALF as f64,
+        (random_y * TECH_SCATTER_RANGE as f64).min(599.0) - TECH_SCATTER_HALF as f64,
+        current_z,
+    ]
+}
+
+/// Tech setup veto: deathmatchFlags bit 524288 skips the wave.
+pub fn tech_setup_veto(dmflags: i32) -> bool {
+    (dmflags & TECH_SETUP_VETO) != 0
+}
+
 #[cfg(test)]
 mod q2_ctf_techs_tests {
     use super::*;
@@ -223,5 +355,39 @@ mod q2_ctf_techs_tests {
         assert_eq!(total_text(7, 3), "   7/3  ");
         assert_eq!(SCOREBOARD_ROWS, 16);
         assert_eq!(ROW_Y_BASE, 42);
+    }
+
+    #[test]
+    fn live_techs() {
+        assert_eq!(
+            tech_pickup(true, false, 0.0, 10.0),
+            TechPickup::BlockedPhase
+        );
+        assert_eq!(tech_pickup(false, true, 0.0, 10.0), TechPickup::AlreadyHeld);
+        assert_eq!(tech_pickup(false, true, 9.0, 10.0), TechPickup::Throttled);
+        assert_eq!(tech_pickup(false, false, 0.0, 10.0), TechPickup::Accepted);
+        // Spawn walk: 0 steps → 0; 1 step → 0; 5 spots, 6 steps wraps to -1 → 0.
+        assert_eq!(tech_spawn_spot(0.0, 5), Some(0));
+        assert_eq!(tech_spawn_spot(1.0 / 16.0 + 0.001, 5), Some(0));
+        assert_eq!(tech_spawn_spot(0.99, 5), Some(2));
+        assert_eq!(tech_spawn_spot(0.5, 0), None);
+        // Regen: full HP/armor → no sound; damaged → +5/+5 with 1.0 delay.
+        assert!(tech_regen(false, 0.0, 10.0, 100, 100, 0.0).is_none());
+        assert!(tech_regen(true, 20.0, 10.0, 100, 100, 0.0).is_none());
+        let out = tech_regen(true, 0.0, 10.0, 100, 0, 0.0).unwrap();
+        assert_eq!(out.health, 105);
+        assert_eq!(out.regen_time, 10.5);
+        assert!(out.plays_sound);
+        let out = tech_regen(true, 0.0, 10.0, 100, 100, 20.0).unwrap();
+        assert!(!out.plays_sound);
+        assert_eq!(out.tech_sound_time, 20.0);
+        assert_eq!(tech_sound_cadence(0.0, 10.0), Some(11.0));
+        assert_eq!(tech_sound_cadence(15.0, 10.0), None);
+        let scatter = tech_scatter(0.5, 0.0, 42.0);
+        assert_eq!(scatter, [0.0, -300.0, 42.0]);
+        assert!(tech_setup_veto(TECH_SETUP_VETO));
+        assert!(!tech_setup_veto(0));
+        assert_eq!(strength_damage(10, true), 20);
+        assert_eq!(resistance_damage(11, true), 5);
     }
 }

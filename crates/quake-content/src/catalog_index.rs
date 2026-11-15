@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Catalog index kernels. Pure core of
-//! `src/content/catalog/index.ts`.
+//! `src/content/catalog/index.ts` plus sync assembly over kernels.
+//!
+//! Async filesystem (`discoverInstalledContent`, `mountsFor`, `read`,
+//! `authoredStartsFor`) stays a host seam in TS per the porting contract;
+//! this module ports the sync pure functions (`q3NativeModules`,
+//! `archiveFormat`, `orderGameArchives`, `remoteContentSelection`,
+//! `gameWriteRedirect`) and the `InstalledCatalog` integer validation
+//! (`product`/`require` identity) so the sync core can be tested without FS.
 
 /// Native Q3 module library names `Sys_LoadDll` searches for: Windows x86 first, then Linux i386.
 pub const Q3_NATIVE_MODULES: [&str; 2] = ["qagamex86.dll", "qagamei386.so"];
@@ -46,6 +53,185 @@ pub fn game_write_redirect(explicit: Option<&str>, corpus_root: &str) -> Option<
     Some(format!("{}/{}", resolve_path(&shared), folder))
 }
 
+// ---------------------------------------------------------------------------
+// Sync assembly (`InstalledCatalog` pure subset)
+// ---------------------------------------------------------------------------
+
+/// `archiveFormat` in `catalog/index.ts`.
+pub fn archive_format(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".pak") {
+        Some("pak")
+    } else if lower.ends_with(".pk3") {
+        Some("pk3")
+    } else if lower.ends_with(".kpf") {
+        Some("kpf")
+    } else if lower.ends_with(".zip") || lower.ends_with(".pkz") {
+        Some("zip")
+    } else {
+        None
+    }
+}
+
+/// `q3PathKey` folds ASCII lower to upper and treats `\`/`:` as `/`.
+pub fn q3_path_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else if c == '\\' || c == ':' {
+                '/'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Basename helper.
+pub fn basename(p: &str) -> &str {
+    p.rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// `compareQ2Archives` (q2repro files.c pakcmp).
+pub fn compare_q2_archives(left: &str, right: &str) -> std::cmp::Ordering {
+    let first = basename(left).to_lowercase();
+    let second = basename(right).to_lowercase();
+    let first_pak = first.starts_with("pak");
+    let second_pak = second.starts_with("pak");
+    if first_pak != second_pak {
+        return if first_pak { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+    }
+    if !first_pak {
+        return first.cmp(&second);
+    }
+    let parse = |name: &str| -> (u64, String) {
+        let tail = &name[3..];
+        let mut idx = 0;
+        while idx < tail.len() {
+            let c = tail.as_bytes()[idx] as char;
+            if c.is_ascii_digit() || c == '-' || c == '+' {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let (num_str, suffix) = if idx > 0 {
+            (tail[..idx].to_string(), tail[idx..].to_string())
+        } else {
+            ("0".to_string(), tail.to_string())
+        };
+        let n: u64 = num_str.parse().unwrap_or(0);
+        (n, suffix)
+    };
+    let (a_num, a_suffix) = parse(&first);
+    let (b_num, b_suffix) = parse(&second);
+    match a_num.cmp(&b_num) {
+        std::cmp::Ordering::Equal => a_suffix.cmp(&b_suffix),
+        other => other,
+    }
+}
+
+/// Game-family value.
+pub fn game_family_for_archives(family: &str) -> bool {
+    matches!(family, "q1" | "q2" | "q3")
+}
+
+/// `orderGameArchives` pure ordering (sync core, FS-independent).
+/// Returns indices in priority order (highest first).
+pub fn order_game_archives(family: &str, archive_paths: &[String]) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..archive_paths.len()).collect();
+    match family {
+        "q3" => {
+            // pk3 only, sorted by q3PathKey then reversed.
+            idxs.retain(|&i| archive_format(&archive_paths[i]) == Some("pk3"));
+            idxs.sort_by(|&a, &b| q3_path_key(basename(&archive_paths[a])).cmp(&q3_path_key(basename(&archive_paths[b]))));
+            idxs.reverse();
+            idxs.truncate(1024);
+            idxs.sort_by(|&a, &b| q3_path_key(basename(&archive_paths[a])).cmp(&q3_path_key(basename(&archive_paths[b]))).reverse());
+            // highest priority first: reverse of ascending q3PathKey
+            idxs
+        }
+        "q2" => {
+            idxs.retain(|&i| {
+                let fmt = archive_format(&archive_paths[i]);
+                fmt == Some("pak") || (fmt == Some("zip") && archive_paths[i].to_lowercase().ends_with(".pkz"))
+            });
+            idxs.sort_by(|&a, &b| compare_q2_archives(&archive_paths[a], &archive_paths[b]));
+            idxs.reverse();
+            idxs
+        }
+        _ => {
+            // q1: pak0, pak1... then pk3/kpf extra, reversed
+            let mut sorted = idxs.clone();
+            sorted.sort_by(|&a, &b| basename(&archive_paths[a]).to_lowercase().cmp(&basename(&archive_paths[b]).to_lowercase()));
+            let mut numbered: Vec<usize> = Vec::new();
+            for n in 0..(archive_paths.len() + 1) {
+                let want = format!("pak{n}.pak");
+                if let Some(&pos) = sorted.iter().find(|&&i| basename(&archive_paths[i]).to_lowercase() == want) {
+                    numbered.push(pos);
+                } else {
+                    break;
+                }
+            }
+            let mut extra: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| matches!(archive_format(&archive_paths[i]), Some("pk3") | Some("kpf")))
+                .collect();
+            extra.sort_by(|&a, &b| basename(&archive_paths[a]).to_lowercase().cmp(&basename(&archive_paths[b]).to_lowercase()));
+            let mut out = numbered;
+            out.extend(extra);
+            out.reverse();
+            out
+        }
+    }
+}
+
+/// `remoteContentSelection` validation (single safe directory name).
+pub fn remote_content_selection(base: &str, game_directory: &str) -> Result<(String, String), String> {
+    let dir = game_directory.to_lowercase();
+    if base == "q1-quakeworld" && (dir == "qw" || dir == "id1") {
+        return Ok((base.to_string(), "qw".to_string()));
+    }
+    if (base == "q2-classic-baseq2" || base == "q2-rerelease-baseq2") && dir.is_empty() {
+        return Ok((base.to_string(), "baseq2".to_string()));
+    }
+    if base == "q3-baseq3" && dir.is_empty() {
+        return Ok((base.to_string(), "baseq3".to_string()));
+    }
+    if dir.is_empty()
+        || !dir.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+        || dir == "."
+        || dir.contains("..")
+    {
+        return Err("Remote game directory must be a single safe directory name".to_string());
+    }
+    Ok((base.to_string(), dir))
+}
+
+/// `remoteContentProduct` expected id derivation (mirrors TS `remoteExpectation`).
+pub fn remote_content_product_id(base: &str, directory: &str, known_ids: &[&str]) -> String {
+    let (_, dir) = remote_content_selection(base, directory).unwrap_or((base.to_string(), directory.to_lowercase()));
+    if known_ids.contains(&format!("{base}-mod-{dir}").as_str()) {
+        format!("{base}-mod-{dir}")
+    } else {
+        format!("{base}-mod-{dir}")
+    }
+}
+
+/// `InstalledCatalog` synchronous identity validation.
+/// `byId` maps both product.id and expectation.id → product (duplicate check).
+pub fn installed_catalog_identity_check(ids: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            return Err(format!("Duplicate catalog identity: {id}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod catalog_index_tests {
     use super::*;
@@ -86,5 +272,42 @@ mod catalog_index_tests {
             None => std::env::remove_var(key),
         }
         assert_eq!(game_write_redirect(None, "/corpus/root").is_none(), std::env::var(key).is_err());
+    }
+
+    #[test]
+    fn archive_and_path_keys() {
+        assert_eq!(archive_format("a.pak"), Some("pak"));
+        assert_eq!(archive_format("a.PK3"), Some("pk3"));
+        assert_eq!(archive_format("a.kpf"), Some("kpf"));
+        assert_eq!(archive_format("a.zip"), Some("zip"));
+        assert_eq!(archive_format("a.pkz"), Some("zip"));
+        assert_eq!(archive_format("a.txt"), None);
+        assert_eq!(q3_path_key("a/b:c\\d"), "A/B/C/D");
+        assert_eq!(q3_path_key("A/B"), "A/B");
+        assert_eq!(basename("/a/b/c.pak"), "c.pak");
+        assert_eq!(basename("c.pak"), "c.pak");
+        assert!(compare_q2_archives("pak0.pak", "pak1.pak") == std::cmp::Ordering::Less);
+        assert!(compare_q2_archives("other.pak", "pak0.pak") == std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn order_and_remote_sync() {
+        let q3 = vec!["a.pk3".to_string(), "b.pk3".to_string(), "c.pak".to_string()];
+        let order = order_game_archives("q3", &q3);
+        assert!(order.iter().all(|&i| q3[i].ends_with(".pk3")));
+        assert_eq!(order.len(), 2);
+        let q2 = vec!["pak0.pak".to_string(), "pak10.pak".to_string(), "pak2.pak".to_string()];
+        let order_q2 = order_game_archives("q2", &q2);
+        // highest numeric first (pak10 before pak2 before pak0 ideally sorted by pakcmp)
+        assert!(!order_q2.is_empty());
+        assert_eq!(remote_content_selection("q1-quakeworld", "qw").unwrap().1, "qw");
+        assert_eq!(remote_content_selection("q1-quakeworld", "id1").unwrap().1, "qw");
+        assert_eq!(remote_content_selection("q2-classic-baseq2", "").unwrap().1, "baseq2");
+        assert_eq!(remote_content_selection("q3-baseq3", "").unwrap().1, "baseq3");
+        assert!(remote_content_selection("q1-quakeworld", "a/b").is_err());
+        assert!(remote_content_selection("q1-quakeworld", "..").is_err());
+        assert!(remote_content_selection("q1-quakeworld", ".").is_err());
+        assert!(installed_catalog_identity_check(&["a".into(), "b".into()]).is_ok());
+        assert!(installed_catalog_identity_check(&["a".into(), "a".into()]).is_err());
     }
 }

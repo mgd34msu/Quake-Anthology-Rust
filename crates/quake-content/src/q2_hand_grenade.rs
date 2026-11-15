@@ -187,6 +187,345 @@ pub fn action_reserved(action: HandAction) -> bool {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Live equipment (`Q2HandGrenadeEquipment` in
+// `src/content/q2/equipment/hand-grenades.ts`). Actors, inventory,
+// projectile callbacks and clocks belong to the session; this layer owns
+// action state only, behind the host seam below (the TS source is
+// genuinely host-shaped here).
+// ---------------------------------------------------------------------------
+
+use crate::q2_checkpoint::SavedActor;
+use std::collections::HashMap;
+
+/// Canonical grenade ammo item.
+pub const HAND_GRENADE_AMMO: &str = "q2:ammo_grenades";
+
+/// Equipment per-actor state (`HandGrenadeEquipmentState`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandGrenadeEquipmentState {
+    pub config: HandGrenadeLoadout,
+    pub action: HandAction,
+}
+
+/// `HandGrenadesCheckpoint`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandGrenadesCheckpoint {
+    pub version: i32,
+    pub edition: String,
+    pub actors: Vec<(SavedActor, HandGrenadeEquipmentState)>,
+}
+
+/// Equipment input (`HandGrenadeEquipmentInput`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandGrenadeEquipmentInput {
+    pub angles: [f64; 3],
+    pub gravity: f64,
+    pub quad_fire_until: f64,
+    pub haste: bool,
+    pub players_collide: bool,
+    pub pressed: bool,
+    pub held: bool,
+    pub released: bool,
+    pub lifecycle: Lifecycle,
+}
+
+/// Host seam for hand grenades (`Q2GameServices` + `Q2Ballistics` subset).
+pub trait HandGrenadeHost {
+    fn edition_rerelease(&self) -> bool;
+    fn now(&self) -> f64;
+    fn resolve_owned(&self, actor: (i32, i32)) -> Option<(i32, i32)>;
+    fn body_exists(&self, actor: (i32, i32)) -> bool;
+    fn inventory_has(&self, actor: (i32, i32)) -> bool;
+    fn ammo_entry(&self, actor: (i32, i32)) -> Option<(i32, i32)>;
+    fn configure_ammo(&mut self, owner: (i32, i32), count: i32, capacity: i32);
+    fn consume_ammo(&mut self, owner: (i32, i32), count: i32) -> bool;
+    fn is_live(&self, actor: (i32, i32)) -> bool;
+    fn health(&self, actor: (i32, i32)) -> f64;
+    fn firing_interval(&self, seconds: f64) -> f64;
+    fn ammo_changed(&mut self, actor: (i32, i32));
+    fn fire_hand_grenade(&mut self, spec: ThrowSpec, players_collide: bool);
+    fn emit_sound(&mut self, actor: (i32, i32), path: &str, loop_action: &str);
+}
+
+enum HandEffect {
+    Ammo,
+    Emit { spec: ThrowSpec },
+    Sound { event: HandSound },
+}
+
+struct StepHost<'a> {
+    host: &'a mut dyn HandGrenadeHost,
+    actor: (i32, i32),
+    owner: (i32, i32),
+    infinite: bool,
+    effects: Vec<HandEffect>,
+}
+
+impl HandHost for StepHost<'_> {
+    fn firing_interval(&self, seconds: f64) -> f64 {
+        self.host.firing_interval(seconds)
+    }
+
+    fn reserve(&mut self) -> bool {
+        if self.infinite {
+            return true;
+        }
+        if !self.host.consume_ammo(self.owner, 1) {
+            return false;
+        }
+        self.effects.push(HandEffect::Ammo);
+        true
+    }
+
+    fn consume(&mut self) {}
+
+    fn refund(&mut self) {
+        if self.infinite || !self.host.is_live(self.actor) {
+            return;
+        }
+        match self.host.ammo_entry(self.actor) {
+            Some((count, capacity)) => {
+                self.host.configure_ammo(self.owner, count + 1, capacity);
+                self.effects.push(HandEffect::Ammo);
+            }
+            None => panic!("Reserved hand grenade lost its canonical inventory entry"),
+        }
+    }
+
+    fn emit(&mut self, spec: ThrowSpec) {
+        self.effects.push(HandEffect::Emit { spec });
+    }
+
+    fn sound(&mut self, event: HandSound) {
+        self.effects.push(HandEffect::Sound { event });
+    }
+}
+
+/// `Q2HandGrenadeEquipment` live states.
+#[derive(Clone, Debug, Default)]
+pub struct Q2HandGrenadeEquipment {
+    pub states: HashMap<(i32, i32), HandGrenadeEquipmentState>,
+    active_steps: usize,
+}
+
+impl Q2HandGrenadeEquipment {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `configure(actor, config)`: validate, initialize ammo on first
+    /// configuration, and refuse a resource-policy change mid-reservation.
+    pub fn configure(
+        &mut self,
+        host: &mut dyn HandGrenadeHost,
+        actor: (i32, i32),
+        config: HandGrenadeLoadout,
+    ) -> Result<(), String> {
+        check_loadout(config)?;
+        let owner = host.resolve_owned(actor).ok_or_else(|| {
+            "Hand grenade equipment requires an existing shared actor, body and inventory"
+                .to_string()
+        })?;
+        if !host.body_exists(actor) || !host.inventory_has(actor) {
+            return Err(
+                "Hand grenade equipment requires an existing shared actor, body and inventory"
+                    .to_string(),
+            );
+        }
+        if let Some(previous) = self.states.get(&owner) {
+            if action_reserved(previous.action)
+                && previous.config.infinite_ammo != config.infinite_ammo
+            {
+                return Err(
+                    "Cannot change hand grenade resource policy while a grenade is reserved"
+                        .to_string(),
+                );
+            }
+        }
+        if host.ammo_entry(actor).is_none() {
+            host.configure_ammo(owner, config.initial_ammo, config.capacity);
+        }
+        let action = self
+            .states
+            .get(&owner)
+            .map(|state| state.action)
+            .unwrap_or(HandAction::Idle);
+        self.states
+            .insert(owner, HandGrenadeEquipmentState { config, action });
+        Ok(())
+    }
+
+    /// `state(actor)`: cloned state or `null`.
+    pub fn state(&self, actor: (i32, i32)) -> Option<HandGrenadeEquipmentState> {
+        self.states.get(&actor).cloned()
+    }
+
+    /// `step(actor, input)`: one source simulation turn, with the
+    /// immediate-explosion reentrancy guards of the TS source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        host: &mut dyn HandGrenadeHost,
+        actor: (i32, i32),
+        input: &HandGrenadeEquipmentInput,
+        project: &impl Fn([f64; 3], [f64; 3]) -> ([f64; 3], [f64; 3]),
+    ) {
+        let current = match self.states.get(&actor) {
+            Some(current) => current.clone(),
+            None => return,
+        };
+        let owner = match host.resolve_owned(actor) {
+            Some(owner) => owner,
+            None => {
+                self.states.remove(&actor);
+                return;
+            }
+        };
+        if input.lifecycle == Lifecycle::Removed {
+            self.states.remove(&actor);
+            return;
+        }
+        let now = host.now();
+        let lifecycle = if input.lifecycle == Lifecycle::Alive && host.health(actor) <= 0.0 {
+            Lifecycle::Dead
+        } else {
+            input.lifecycle
+        };
+        let tempo = Tempo {
+            rerelease: host.edition_rerelease(),
+            haste: input.haste,
+            quad_fire: input.quad_fire_until > now,
+        };
+        let mut step_host = StepHost {
+            host,
+            actor,
+            owner,
+            infinite: current.config.infinite_ammo,
+            effects: Vec::new(),
+        };
+        self.active_steps += 1;
+        let next_action = step_hand_action(
+            current.action,
+            &HandInput {
+                tempo,
+                now,
+                pressed: input.pressed,
+                held: input.held,
+                released: input.released,
+                lifecycle,
+                enabled: current.config.enabled,
+                throw_angles: input.angles,
+                gravity: input.gravity,
+                damage_multiplier: 1.0,
+            },
+            &mut step_host,
+            project,
+        );
+        let next = HandGrenadeEquipmentState {
+            config: current.config,
+            action: next_action,
+        };
+        self.states.insert(actor, next.clone());
+        let effects = step_host.effects;
+        // Publish the consumed action first; never overwrite a nested
+        // lifecycle update. `step_host.host` holds the session again.
+        for effect in effects {
+            if self.states.get(&actor) != Some(&next) || !step_host.host.is_live(actor) {
+                break;
+            }
+            match effect {
+                HandEffect::Ammo => step_host.host.ammo_changed(actor),
+                HandEffect::Emit { spec } => {
+                    step_host
+                        .host
+                        .fire_hand_grenade(spec, input.players_collide);
+                }
+                HandEffect::Sound { event } => {
+                    let (path, loop_action) = match event {
+                        HandSound::Cock => ("weapons/hgrena1b.wav", "once"),
+                        HandSound::CookStart => ("weapons/hgrenc1b.wav", "start"),
+                        HandSound::CookStop => ("weapons/hgrenc1b.wav", "stop"),
+                    };
+                    step_host.host.emit_sound(actor, path, loop_action);
+                }
+            }
+        }
+        self.active_steps -= 1;
+    }
+
+    /// `capture()`: saves require a completed action boundary.
+    pub fn capture(&self, host: &dyn HandGrenadeHost) -> Result<HandGrenadesCheckpoint, String> {
+        if self.active_steps != 0 {
+            return Err("Hand grenade saves require a completed action boundary".to_string());
+        }
+        let actors = self
+            .states
+            .iter()
+            .map(|(actor, state)| {
+                (
+                    SavedActor {
+                        slot: actor.0,
+                        generation: actor.1,
+                    },
+                    state.clone(),
+                )
+            })
+            .collect();
+        Ok(HandGrenadesCheckpoint {
+            version: 1,
+            edition: if host.edition_rerelease() {
+                "rerelease".to_string()
+            } else {
+                "classic".to_string()
+            },
+            actors,
+        })
+    }
+
+    /// `restore()`: shared actors and the already-debited inventory first;
+    /// no action effects are replayed.
+    pub fn restore(
+        &mut self,
+        host: &dyn HandGrenadeHost,
+        checkpoint: &HandGrenadesCheckpoint,
+    ) -> Result<(), String> {
+        if self.active_steps != 0 {
+            return Err("Hand grenade restore requires a completed action boundary".to_string());
+        }
+        let edition = if host.edition_rerelease() {
+            "rerelease"
+        } else {
+            "classic"
+        };
+        if checkpoint.edition != edition {
+            return Err("Hand grenade checkpoint source edition differs".to_string());
+        }
+        let mut restored: HashMap<(i32, i32), HandGrenadeEquipmentState> = HashMap::new();
+        for (saved, state) in &checkpoint.actors {
+            check_loadout(state.config)?;
+            // Saved actors resolve through the session; the kernel key is
+            // the saved slot/generation pair itself.
+            let owner = (saved.slot, saved.generation);
+            if !host.body_exists(owner) || !host.inventory_has(owner) {
+                return Err(
+                    "Hand grenade checkpoint owner has no restored shared actor, body or inventory"
+                        .to_string(),
+                );
+            }
+            if restored.contains_key(&owner) {
+                return Err("Duplicate hand grenade checkpoint owner".to_string());
+            }
+            if host.ammo_entry(owner).is_none() {
+                return Err("Hand grenade checkpoint has no canonical ammo entry".to_string());
+            }
+            restored.insert(owner, state.clone());
+        }
+        self.states = restored;
+        Ok(())
+    }
+}
+
 fn firing_interval(host: &impl HandHost, seconds: f64) -> f64 {
     let result = host.firing_interval(seconds);
     if !result.is_finite() || result < 0.0 {
@@ -693,5 +1032,148 @@ mod grenade_tests {
         .is_err());
         assert!(action_reserved(HandAction::Cooking { expires_at: 1.0 }));
         assert!(!action_reserved(HandAction::Idle));
+    }
+
+    struct MemHost {
+        rerelease: bool,
+        now: f64,
+        ammo: Option<(i32, i32)>,
+        health: f64,
+        ammo_changes: usize,
+        fired: Vec<ThrowSpec>,
+        sounds: Vec<(String, String)>,
+    }
+
+    impl HandGrenadeHost for MemHost {
+        fn edition_rerelease(&self) -> bool {
+            self.rerelease
+        }
+        fn now(&self) -> f64 {
+            self.now
+        }
+        fn resolve_owned(&self, actor: (i32, i32)) -> Option<(i32, i32)> {
+            Some(actor)
+        }
+        fn body_exists(&self, _actor: (i32, i32)) -> bool {
+            true
+        }
+        fn inventory_has(&self, _actor: (i32, i32)) -> bool {
+            true
+        }
+        fn ammo_entry(&self, _actor: (i32, i32)) -> Option<(i32, i32)> {
+            self.ammo
+        }
+        fn configure_ammo(&mut self, _owner: (i32, i32), count: i32, capacity: i32) {
+            self.ammo = Some((count, capacity));
+        }
+        fn consume_ammo(&mut self, _owner: (i32, i32), count: i32) -> bool {
+            match self.ammo {
+                Some((have, capacity)) if have >= count => {
+                    self.ammo = Some((have - count, capacity));
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn is_live(&self, _actor: (i32, i32)) -> bool {
+            true
+        }
+        fn health(&self, _actor: (i32, i32)) -> f64 {
+            self.health
+        }
+        fn firing_interval(&self, seconds: f64) -> f64 {
+            seconds
+        }
+        fn ammo_changed(&mut self, _actor: (i32, i32)) {
+            self.ammo_changes += 1;
+        }
+        fn fire_hand_grenade(&mut self, spec: ThrowSpec, _players_collide: bool) {
+            self.fired.push(spec);
+        }
+        fn emit_sound(&mut self, _actor: (i32, i32), path: &str, loop_action: &str) {
+            self.sounds
+                .push((path.to_string(), loop_action.to_string()));
+        }
+    }
+
+    #[test]
+    fn equipment_cases() {
+        let config = HandGrenadeLoadout {
+            enabled: true,
+            initial_ammo: 2,
+            capacity: 10,
+            infinite_ammo: false,
+        };
+        // Configure: initializes ammo; invalid loadout errors.
+        let mut host = MemHost {
+            rerelease: false,
+            now: 0.0,
+            ammo: None,
+            health: 100.0,
+            ammo_changes: 0,
+            fired: Vec::new(),
+            sounds: Vec::new(),
+        };
+        let mut equipment = Q2HandGrenadeEquipment::new();
+        equipment.configure(&mut host, (1, 1), config).unwrap();
+        assert_eq!(host.ammo, Some((2, 10)));
+        assert!(equipment
+            .configure(
+                &mut host,
+                (1, 1),
+                HandGrenadeLoadout {
+                    enabled: true,
+                    initial_ammo: 99,
+                    capacity: 10,
+                    infinite_ammo: false,
+                },
+            )
+            .is_err());
+        // Press reserves and enters preparing; policy flip mid-reservation errors.
+        let step_input = HandGrenadeEquipmentInput {
+            angles: [0.0, 0.0, 0.0],
+            gravity: 800.0,
+            quad_fire_until: 0.0,
+            haste: false,
+            players_collide: true,
+            pressed: true,
+            held: true,
+            released: false,
+            lifecycle: Lifecycle::Alive,
+        };
+        equipment.step(&mut host, (1, 1), &step_input, &project);
+        assert_eq!(host.ammo, Some((1, 10)));
+        assert_eq!(host.ammo_changes, 1);
+        assert!(matches!(
+            equipment.state((1, 1)).unwrap().action,
+            HandAction::Preparing { .. }
+        ));
+        assert!(equipment
+            .configure(
+                &mut host,
+                (1, 1),
+                HandGrenadeLoadout {
+                    enabled: true,
+                    initial_ammo: 1,
+                    capacity: 10,
+                    infinite_ammo: true,
+                },
+            )
+            .is_err());
+        // Capture / restore roundtrip; edition mismatch fails.
+        let checkpoint = equipment.capture(&host).unwrap();
+        let mut restored = Q2HandGrenadeEquipment::new();
+        assert!(restored.restore(&host, &checkpoint).is_ok());
+        assert_eq!(restored.state((1, 1)), equipment.state((1, 1)));
+        let mut wrong = checkpoint.clone();
+        wrong.edition = "rerelease".to_string();
+        assert!(Q2HandGrenadeEquipment::new()
+            .restore(&host, &wrong)
+            .is_err());
+        // Unknown actors step without panic.
+        let mut idle = Q2HandGrenadeEquipment::new();
+        idle.step(&mut host, (9, 9), &step_input, &project);
+        assert!(idle.state((9, 9)).is_none());
+        assert_eq!(HAND_GRENADE_AMMO, "q2:ammo_grenades");
     }
 }

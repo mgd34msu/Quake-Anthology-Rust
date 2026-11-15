@@ -196,6 +196,145 @@ pub fn handoff_holster(handoff: &str) -> &str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live slot adapter (`Q2GrappleWeapon` in
+// `src/content/q2/equipment/grapple-weapon.ts`). The generic frame pump
+// is the host's `stepQ2ClassicFrame` / `stepQ2RereleaseFrame`.
+// ---------------------------------------------------------------------------
+
+/// Weapon handoff (`GrappleWeaponState.handoff`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Handoff {
+    Active,
+    Holstering,
+    #[default]
+    Holstered,
+}
+
+impl Handoff {
+    /// Source string form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Handoff::Active => "active",
+            Handoff::Holstering => "holstering",
+            Handoff::Holstered => "holstered",
+        }
+    }
+}
+
+/// Actor-bound grapple weapon state (`GrappleWeaponState`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrappleWeaponState {
+    pub animation: GenericFrameState,
+    pub handoff: Handoff,
+}
+
+impl Default for GrappleWeaponState {
+    fn default() -> Self {
+        GrappleWeaponState {
+            animation: GenericFrameState {
+                phase: FramePhase::Activating,
+                frame: 0,
+                latched_attack: false,
+                source_firing: false,
+            },
+            handoff: Handoff::Holstered,
+        }
+    }
+}
+
+/// `createGrappleWeaponState`.
+pub fn create_grapple_weapon_state() -> GrappleWeaponState {
+    GrappleWeaponState::default()
+}
+
+/// Grapple weapon source edition/kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrappleSource {
+    CtfClassic,
+    CtfRerelease,
+    Lmctf,
+}
+
+impl GrappleSource {
+    /// Weapon definition for the source.
+    pub fn definition(&self) -> &'static GrappleWeaponDef {
+        match self {
+            GrappleSource::CtfClassic => &Q2_CTF_GRAPPLE,
+            GrappleSource::CtfRerelease => &Q2_RERELEASE_CTF_GRAPPLE,
+            GrappleSource::Lmctf => &LMCTF_GRAPPLE,
+        }
+    }
+
+    /// Whether the edition is rerelease.
+    pub fn rerelease(&self) -> bool {
+        *self == GrappleSource::CtfRerelease
+    }
+}
+
+/// `Q2GrappleWeapon` slot adapter decisions.
+pub struct Q2GrappleWeapon;
+
+impl Q2GrappleWeapon {
+    /// `holster`: active → holstering.
+    pub fn holster(state: &mut GrappleWeaponState) {
+        if state.handoff == Handoff::Active {
+            state.handoff = Handoff::Holstering;
+        }
+    }
+
+    /// `isHolstered`.
+    pub fn is_holstered(state: &GrappleWeaponState) -> bool {
+        state.handoff == Handoff::Holstered
+    }
+
+    /// `released`: LM cores release firing → ready; CTF cores no-op.
+    pub fn released(source: GrappleSource, state: &mut GrappleWeaponState) {
+        if source == GrappleSource::Lmctf {
+            state.animation.phase = lmctf_release(state.animation.phase);
+        }
+    }
+
+    /// `resume`: active at frame 0.
+    pub fn resume(state: &mut GrappleWeaponState) {
+        state.handoff = Handoff::Active;
+        state.animation.phase = FramePhase::Activating;
+        state.animation.frame = 0;
+    }
+
+    /// `playerFrame`: CTF resets when the slot is active but not firing;
+    /// LM cores re-fire while attached.
+    pub fn player_frame_reset(
+        source: GrappleSource,
+        state: &GrappleWeaponState,
+        hook_state: i32,
+    ) -> bool {
+        match source {
+            GrappleSource::Lmctf => hook_state != 0,
+            _ => ctf_should_reset(
+                state.animation.phase,
+                state.handoff == Handoff::Active,
+                state.handoff == Handoff::Holstering,
+            ),
+        }
+    }
+
+    /// `fire` cadence: CTF advances the frame only on classic while
+    /// flying; LM sets `sourceFiring` while idle.
+    pub fn fire_advances(source: GrappleSource, flying: bool) -> bool {
+        match source {
+            GrappleSource::CtfClassic => flying,
+            GrappleSource::CtfRerelease => false,
+            GrappleSource::Lmctf => flying,
+        }
+    }
+}
+
+/// CTF fire kick pitch (`fireCtfGrappleWeapon`): classic -1.
+pub const CTF_FIRE_PITCH: f64 = -1.0;
+/// LM fire kick pitch (`fireLmctfGrappleWeapon`): -1.
+pub const LMCTF_FIRE_PITCH: f64 = -1.0;
+
 #[cfg(test)]
 mod grapple_tests {
     use super::*;
@@ -369,5 +508,54 @@ mod grapple_tests {
         assert!(ctf_fire_advance(false, true));
         assert!(!ctf_fire_advance(true, true));
         assert!(!ctf_fire_advance(false, false));
+    }
+
+    #[test]
+    fn slot_adapter_cases() {
+        assert_eq!(GrappleSource::Lmctf.definition().name, "lmctf:hook");
+        assert_eq!(GrappleSource::CtfRerelease.definition().fire_last, 10);
+        assert!(GrappleSource::CtfRerelease.rerelease());
+        assert!(!GrappleSource::Lmctf.rerelease());
+        let mut state = create_grapple_weapon_state();
+        assert!(Q2GrappleWeapon::is_holstered(&state));
+        Q2GrappleWeapon::resume(&mut state);
+        assert_eq!(state.handoff, Handoff::Active);
+        assert_eq!(state.animation.frame, 0);
+        Q2GrappleWeapon::holster(&mut state);
+        assert_eq!(state.handoff, Handoff::Holstering);
+        assert_eq!(state.handoff.as_str(), "holstering");
+        // playerFrame: CTF active+ready resets; LM follows hook state.
+        state.handoff = Handoff::Active;
+        state.animation.phase = FramePhase::Ready;
+        assert!(Q2GrappleWeapon::player_frame_reset(
+            GrappleSource::CtfClassic,
+            &state,
+            0
+        ));
+        assert!(!Q2GrappleWeapon::player_frame_reset(
+            GrappleSource::Lmctf,
+            &state,
+            0
+        ));
+        assert!(Q2GrappleWeapon::player_frame_reset(
+            GrappleSource::Lmctf,
+            &state,
+            2
+        ));
+        // Released only fires for LM.
+        state.animation.phase = FramePhase::Firing;
+        Q2GrappleWeapon::released(GrappleSource::CtfClassic, &mut state);
+        assert_eq!(state.animation.phase, FramePhase::Firing);
+        Q2GrappleWeapon::released(GrappleSource::Lmctf, &mut state);
+        assert_eq!(state.animation.phase, FramePhase::Ready);
+        assert!(Q2GrappleWeapon::fire_advances(
+            GrappleSource::CtfClassic,
+            true
+        ));
+        assert!(!Q2GrappleWeapon::fire_advances(
+            GrappleSource::CtfRerelease,
+            true
+        ));
+        assert_eq!((CTF_FIRE_PITCH, LMCTF_FIRE_PITCH), (-1.0, -1.0));
     }
 }

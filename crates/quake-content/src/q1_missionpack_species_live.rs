@@ -1365,6 +1365,173 @@ pub fn register_species_live(registry: &mut MissionMonsterRegistry, pack: &str, 
     Ok(())
 }
 
+// --- Live action bodies: dragon / scourge / wrath / gremlin ---
+// Over Q1EntityServices actor fields + host.emit events.
+
+fn emit_sp(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&crate::q1_entity_services::Q1HostEvent { kind: kind.to_string(), detail: detail.to_string(), token, at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]) });
+}
+fn num_sp(game: &Q1EntityServices, token: u64, key: &str) -> f64 { game.entity(token).map(|e| e.number(key)).unwrap_or(0.0) }
+fn set_sp(game: &mut Q1EntityServices, token: u64, key: &str, v: f64) {
+    if let Some(a) = game.entity_mut(token) { a.fields.insert(key.to_string(), format!("{}", v)); }
+}
+fn origin_sp(game: &Q1EntityServices, token: u64) -> [f64; 3] { game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]) }
+
+/// Dragon `checkAttack`: forward cone + trace + cooldown.
+pub fn dragon_check_attack(dot: f64, trace_fraction: f64, attacking: f64, missile: &str, attack_finished: f64, time: f64, distance: f64) -> String {
+    if attacking != 0.0 || missile.is_empty() || attack_finished > time { return "none".to_string(); }
+    if dot <= 0.3 || trace_fraction != 1.0 { return "none".to_string(); }
+    if distance < 350.0 { "dragon_melee1".to_string() } else { missile.to_string() }
+}
+
+/// Dragon `fire`: plasma vs fireball count.
+pub fn dragon_fire_kind(r: f64) -> &'static str { if r > 0.66 { "plasma" } else { "fireball" } }
+pub fn dragon_fire_count(plasma: bool, skill: i32, r: f64) -> i32 {
+    if plasma { if skill > 1 { 2 } else { 1 } } else { (r * skill as f64 + 0.5).floor() as i32 + 1 }
+}
+/// Dragon `stopAttack`: cooldown rand*2+4-skill.
+pub fn dragon_stop_cooldown(r: f64, skill: i32) -> f64 { r * 2.0 + 4.0 - skill as f64 }
+/// Dragon `pain`: 25% roll chain A..F.
+pub fn dragon_pain_frame(seq: f64, r: f64) -> Option<String> {
+    if r >= 0.25 { return None; }
+    let name = match seq as i32 { 1 => "A", 2 => "F", 3 => "E", 4 => "D", 5 => "C", 6 => "B", _ => return None };
+    Some(format!("dragon_pain{name}1"))
+}
+/// Dragon `die`: violent-death gib counts.
+pub fn dragon_die_count(variant: i32) -> i32 { if variant == 0 { 39 } else { 15 } }
+
+/// Dragon pain live (25% + 2s).
+pub fn dragon_pain_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0) > game.time || game.host.random() >= 0.25 { return Ok(()); }
+    let seq = num_sp(game, token, "dragonPainSequence");
+    let tnow = game.time;
+    if let Some(a) = game.entity_mut(token) { a.monster_pain_finished = f(time_f(tnow + 2.0)); }
+    if let Some(frame) = dragon_pain_frame(seq, 0.1) { emit_sp(game, "frame", &frame, Some(token)); }
+    emit_sp(game, "sound", "dragon/pain.wav", Some(token));
+    Ok(())
+}
+fn time_f(v: f64) -> f64 { v as f32 as f64 }
+
+/// Dragon `fire` live: sound + missile event + jaw flash.
+pub fn dragon_fire_live(game: &mut Q1EntityServices, token: u64, skill: i32) -> Result<(), String> {
+    emit_sp(game, "sound", "dragon/attack.wav", Some(token));
+    let plasma = dragon_fire_kind(game.host.random()) == "plasma";
+    let count = dragon_fire_count(plasma, skill, game.host.random());
+    emit_sp(game, if plasma { "launch-plasma" } else { "launch-fireball" }, &format!("{count}"), Some(token));
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    Ok(())
+}
+
+/// Dragon `die` live: velocity throw + squish arm.
+pub fn dragon_die_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    set_sp(game, token, "dragonDeathState", 1.0);
+    if let Some(a) = game.entity_mut(token) { a.use_ = None; }
+    emit_sp(game, "frame", "dragon_death1", Some(token));
+    emit_sp(game, "sound", "dragon/death.wav", Some(token));
+    Ok(())
+}
+
+/// Scourge `checkAttack` ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScourgeAttack { Melee, Missile, None }
+pub fn scourge_check_attack(distance: f64, can_damage: bool, time: f64, attack_finished: f64, visible: bool, dz: f64, trace_hit: bool, crossed_water: bool) -> ScourgeAttack {
+    if distance <= 100.0 && can_damage { return ScourgeAttack::Melee; }
+    if time < attack_finished || !visible || dz > 64.0 || dz < -200.0 || distance > 1000.0 || distance < 150.0 { return ScourgeAttack::None; }
+    if !trace_hit || crossed_water { return ScourgeAttack::None; }
+    ScourgeAttack::Missile
+}
+/// Scourge `fire` offset use: origin helper (delta z -19, forward 14).
+pub fn scourge_fire_flash(game: &mut Q1EntityServices, token: u64, offset: f64) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    emit_sp(game, "launch-spike", &format!("{offset}"), Some(token));
+    let tnow = game.time;
+    if let Some(a) = game.entity_mut(token) { a.monster_attack_finished = time_f(tnow + 0.2); }
+    Ok(())
+}
+/// Scourge tail damage: (r+r+r)*40.
+pub fn scourge_tail_damage(r1: f64, r2: f64, r3: f64) -> f64 { f((r1 + r2 + r3) * 40.0) }
+/// Scourge pain gate: 1/50 of damage over 2s.
+pub fn scourge_pain_gate(damage: f64, roll: f64, pain_finished: f64, time: f64) -> bool { !(roll * 50.0 > damage) && !(pain_finished > time) }
+
+/// Wrath `wrathMissile(attack)`: origin offsets (forward/up/right).
+pub fn wrath_missile_origin(attack: i32) -> (f64, f64, f64) {
+    let forward = match attack { 1 | 4 => 20.0, 2 => 18.0, _ => 12.0 };
+    let up = match attack { 4 => 16.0, 2 => 10.0, _ => 12.0 };
+    let right = if attack == 3 { 20.0 } else { 0.0 };
+    (forward, up, right)
+}
+/// Wrath attack frame pick.
+pub fn wrath_attack_frame(r: f64) -> &'static str { if r < 0.25 { "wrath_at_a01" } else if r < 0.65 { "wrath_at_b01" } else { "wrath_at_c01" } }
+/// Wrath pain gate: 10% 0.5s else 3s + frame.
+pub fn wrath_pain_gate(pain_finished: f64, time: f64, r: f64) -> Option<(f64, &'static str)> {
+    if pain_finished > time { return None; }
+    if r > 0.1 { Some((0.5, "")) } else { Some((3.0, if r < 0.07 { "wrath_pn_a01" } else { "wrath_pn_b01" })) }
+}
+/// Wrath missile homing speed by skill.
+pub fn wrath_homing_speed(skill: i32) -> f64 { if skill == 3 { 550.0 } else { 400.0 } }
+
+/// Wrath missile live.
+pub fn wrath_missile_live(game: &mut Q1EntityServices, token: u64, attack: i32) -> Result<(), String> {
+    let (forward, up, right) = wrath_missile_origin(attack);
+    let from = origin_sp(game, token);
+    emit_sp(game, "launch-wrath-missile", &format!("{forward}:{up}:{right}"), Some(token));
+    let tnow = game.time;
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; a.monster_attack_finished = time_f(tnow + 2.0); }
+    let _ = from;
+    Ok(())
+}
+
+/// Gremlin `checkAttack` ladder (distance 90 / theft probability).
+pub fn gremlin_check_attack(distance: f64, stole: f64, time: f64, attack_finished: f64, roll: f64) -> &'static str {
+    if time < attack_finished { return "none"; }
+    if distance <= 90.0 && stole == 0.0 { return "melee"; }
+    if roll < 0.03 + stole { return "missile"; }
+    "none"
+}
+/// Gremlin melee damage: 10 + 5*r.
+pub fn gremlin_melee_damage(r: f64) -> f64 { f(10.0 + 5.0 * r) }
+/// Gremlin gorge damage: 7 + 5*r.
+pub fn gremlin_gorge_damage(r: f64) -> f64 { f(7.0 + 5.0 * r) }
+/// Gremlin pain gate: 1s + gun vs claw frame.
+pub fn gremlin_pain_gate(pain_disabled: f64, pain_finished: f64, time: f64) -> bool { pain_disabled == 0.0 && !(pain_finished > time) }
+/// Gremlin die: gib below -35 else flip/die.
+pub fn gremlin_die_kind(health: f64, facing: f64, roll: f64, airborne: bool) -> &'static str {
+    if health < -35.0 { "gib" } else if facing > 0.7 && roll < 0.5 && airborne { "gremlin_flip1" } else { "gremlin_die1" }
+}
+
+/// Gremlin melee live (gorge vs claw/lunge chains).
+pub fn gremlin_melee_live(game: &mut Q1EntityServices, token: u64, r: f64) -> Result<(), String> {
+    if num_sp(game, token, "gorging") != 0.0 { emit_sp(game, "frame", "gremlin_gorge1", Some(token)); return Ok(()); }
+    if num_sp(game, token, "stoleweapon") != 0.0 { return Err("gremlin meleeing with stolen weapon".to_string()); }
+    let frame = if r < 0.3 { "gremlin_claw1" } else if r < 0.6 { "gremlin_lunge1" } else { "gremlin_claw1" };
+    emit_sp(game, "frame", frame, Some(token));
+    Ok(())
+}
+/// Gremlin pain live.
+pub fn gremlin_pain_live(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    if num_sp(game, token, "gremlin:pain-disabled") != 0.0 { return Ok(()); }
+    if game.host.random() < 0.8 {
+        set_sp(game, token, "gorging", 0.0);
+        if let Some(a) = game.entity_mut(token) { a.monster_enemy = attacker; }
+    }
+    if !gremlin_pain_gate(0.0, game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0), game.time) { return Ok(()); }
+    let tnow = game.time;
+    if let Some(a) = game.entity_mut(token) { a.monster_pain_finished = time_f(tnow + 1.0); }
+    let r = game.host.random();
+    emit_sp(game, "sound", &format!("grem/pain{}.wav", if r < 0.33 { 1 } else if r < 0.66 { 2 } else { 3 }), Some(token));
+    emit_sp(game, "frame", if num_sp(game, token, "stoleweapon") != 0.0 { "gremlin_gunpain1" } else { "gremlin_pain1" }, Some(token));
+    Ok(())
+}
+
+/// Gremlin die live.
+pub fn gremlin_die_live(game: &mut Q1EntityServices, token: u64, health: f64) -> Result<(), String> {
+    match gremlin_die_kind(health, 0.0, game.host.random(), true) {
+        "gib" => { emit_sp(game, "sound", "player/udeath.wav", Some(token)); emit_sp(game, "gib", "h_grem", Some(token)); }
+        frame => { emit_sp(game, "frame", frame, Some(token)); }
+    }
+    Ok(())
+}
+
 /// Register per-species spawn handlers into [`Q1EntityServices`]:
 /// replace when the foundation table already owns the classname,
 /// otherwise register (TS `register()` parity).
@@ -1627,3 +1794,41 @@ mod tests {
         assert!(game.entity(morph).is_none());
     }
 }
+
+
+#[cfg(test)]
+mod live_species_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1EntityServices;
+    #[test]
+    fn dragon_scourge_wrath_gremlin() {
+        assert_eq!(dragon_check_attack(0.5, 1.0, 0.0, "dragon_atk_a1", 0.0, 10.0, 500.0), "dragon_atk_a1".to_string());
+        assert_eq!(dragon_fire_kind(0.9), "plasma");
+        assert_eq!(dragon_fire_count(true, 1, 0.5), 1);
+        assert!(dragon_pain_frame(1.0, 0.1).is_some());
+        assert_eq!(dragon_die_count(0), 39);
+        assert_eq!(scourge_check_attack(50.0, true, 10.0, 0.0, true, 0.0, true, false), ScourgeAttack::Melee);
+        assert!(scourge_tail_damage(0.5, 0.5, 0.5) > 0.0);
+        assert!(scourge_pain_gate(10.0, 0.1, 0.0, 5.0));
+        assert_eq!(wrath_missile_origin(1), (20.0, 12.0, 0.0));
+        assert_eq!(wrath_attack_frame(0.1), "wrath_at_a01");
+        assert!(wrath_pain_gate(0.0, 10.0, 0.05).is_some());
+        assert_eq!(wrath_homing_speed(3), 550.0);
+        assert_eq!(gremlin_check_attack(50.0, 0.0, 10.0, 0.0, 0.5), "melee");
+        assert_eq!(gremlin_melee_damage(0.0), 10.0);
+        assert_eq!(gremlin_die_kind(-40.0, 0.0, 0.5, true), "gib");
+        let mut game = Q1EntityServices::default();
+        let dragon = game.create("monster_dragon", None, None);
+        dragon_fire_live(&mut game, dragon, 1).unwrap();
+        let _ = dragon_die_live(&mut game, dragon);
+        let wrath = game.create("monster_wrath", None, None);
+        wrath_missile_live(&mut game, wrath, 1).unwrap();
+        let grem = game.create("monster_gremlin", None, None);
+        gremlin_melee_live(&mut game, grem, 0.2).unwrap();
+        let _ = gremlin_pain_live(&mut game, grem, None);
+        let _ = gremlin_die_live(&mut game, grem, 10.0);
+        let scourge = game.create("monster_scourge", None, None);
+        scourge_fire_flash(&mut game, scourge, 40.0).unwrap();
+    }
+}
+

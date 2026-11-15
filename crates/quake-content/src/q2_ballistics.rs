@@ -396,6 +396,171 @@ pub fn lead_mask(shot_mask: i64, wet_start: bool) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Q2Ballistics live dispatch (`Q2Ballistics` in `weapons/ballistics.ts`).
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Fire dispatch outcome for one shot: the host executes trace/damage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BallisticsFire {
+    Lead {
+        damage: f64,
+        kick: f64,
+        h_spread: f64,
+        v_spread: f64,
+        mod_: i32,
+    },
+    Shotgun {
+        damage: f64,
+        kick: f64,
+        h_spread: f64,
+        v_spread: f64,
+        count: i32,
+        mod_: i32,
+    },
+    Rail {
+        damage: f64,
+        kick: f64,
+    },
+    Blaster {
+        damage: f64,
+        speed: f64,
+        effects: i32,
+        hyper: bool,
+    },
+    Grenade {
+        damage: f64,
+        speed: f64,
+        fuse: f64,
+        radius: i32,
+    },
+    Rocket {
+        damage: f64,
+        speed: f64,
+        radius: i32,
+    },
+    Bfg { damage: f64 },
+}
+
+/// Live ballistics state: silencer charges + blaster causes.
+#[derive(Clone, Debug, Default)]
+pub struct Q2BallisticsLive {
+    silencer: HashMap<u32, i32>,
+    blaster_causes: HashMap<u32, i32>,
+}
+
+impl Q2BallisticsLive {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn grant_silencer(&mut self, actor: u32, charges: i32) {
+        if charges < 0 {
+            return;
+        }
+        *self.silencer.entry(actor).or_insert(0) += charges;
+    }
+
+    pub fn silencer_shots(&self, actor: u32) -> i32 {
+        *self.silencer.get(&actor).unwrap_or(&0)
+    }
+
+    /// `playerNoise` gate plus silencer debit.
+    pub fn noise_plan(&mut self, actor: u32, deathmatch: bool, notarget: bool, kind: &str, disguised: bool) -> Option<f64> {
+        if deathmatch || notarget {
+            return None;
+        }
+        if disguised && kind != "weapon" {
+            return None;
+        }
+        if kind == "weapon" && self.silencer_shots(actor) > 0 {
+            *self.silencer.get_mut(&actor).unwrap() -= 1;
+            return Some(0.4);
+        }
+        Some(2.0)
+    }
+
+    /// `fireBullet` / `fireShotgun` dispatch over the pure spread kernels.
+    pub fn dispatch(
+        &self,
+        weapon: &str,
+        rerelease: bool,
+        deathmatch: bool,
+    ) -> Option<BallisticsFire> {
+        crate::q2_weapons::weapon_fire(weapon, rerelease, deathmatch, 0.0, 0, false).map(|f| match f.kind {
+            crate::q2_weapons::WeaponFireKind::Bullet => BallisticsFire::Lead {
+                damage: f.damage as f64,
+                kick: f.knockback as f64,
+                h_spread: f.direction_spread[0],
+                v_spread: f.direction_spread[1],
+                mod_: f.means,
+            },
+            crate::q2_weapons::WeaponFireKind::Shotgun => BallisticsFire::Shotgun {
+                damage: f.damage as f64,
+                kick: f.knockback as f64,
+                h_spread: f.direction_spread[0],
+                v_spread: f.direction_spread[1],
+                count: f.pellets,
+                mod_: f.means,
+            },
+            crate::q2_weapons::WeaponFireKind::Rail => BallisticsFire::Rail {
+                damage: f.damage as f64,
+                kick: f.knockback as f64,
+            },
+            crate::q2_weapons::WeaponFireKind::Blaster => BallisticsFire::Blaster {
+                damage: f.damage as f64,
+                speed: f.speed,
+                effects: f.effects,
+                hyper: weapon == "hyperblaster",
+            },
+            crate::q2_weapons::WeaponFireKind::Grenade => BallisticsFire::Grenade {
+                damage: f.damage as f64,
+                speed: f.speed,
+                fuse: f.fuse,
+                radius: f.radius,
+            },
+            crate::q2_weapons::WeaponFireKind::Rocket => BallisticsFire::Rocket {
+                damage: f.damage as f64,
+                speed: f.speed,
+                radius: f.radius,
+            },
+            crate::q2_weapons::WeaponFireKind::Bfg => BallisticsFire::Bfg { damage: f.damage as f64 },
+            crate::q2_weapons::WeaponFireKind::HandGrenade => BallisticsFire::Grenade {
+                damage: 0.0,
+                speed: 0.0,
+                fuse: 0.0,
+                radius: 0,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod ballistics_live_tests {
+    use super::*;
+
+    #[test]
+    fn silencer_and_dispatch() {
+        let mut live = Q2BallisticsLive::new();
+        live.grant_silencer(5, 2);
+        assert_eq!(live.silencer_shots(5), 2);
+        let reveal = live.noise_plan(5, false, false, "weapon", false);
+        assert_eq!(reveal, Some(0.4));
+        assert_eq!(live.silencer_shots(5), 1);
+        let plan = live.dispatch("blaster", false, false).unwrap();
+        assert!(matches!(plan, BallisticsFire::Blaster { damage: 10.0, .. }));
+        let plan = live.dispatch("machinegun", false, false).unwrap();
+        assert!(matches!(plan, BallisticsFire::Lead { damage: 8.0, .. }));
+        let plan = live.dispatch("shotgun", false, false).unwrap();
+        assert!(matches!(plan, BallisticsFire::Shotgun { count: 12, .. }));
+        let plan = live.dispatch("railgun", true, false).unwrap();
+        assert!(matches!(plan, BallisticsFire::Rail { damage: 125.0, .. }));
+        assert!(live.dispatch("unknown", false, false).is_none());
+    }
+}
+
 #[cfg(test)]
 mod ballistics_tests {
     use super::*;

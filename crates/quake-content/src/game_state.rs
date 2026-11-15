@@ -549,7 +549,27 @@ impl EntityPool {
         1
     }
 
-    /// `tempEntity`.
+    /// `restoreCounts` (`entities.ts`): numEntities in [64,1022], maxClients in [1,64].
+    pub fn restore_counts(&mut self, num_entities: i32, max_clients: i32) -> Result<(), String> {
+        if !(64..=1022).contains(&num_entities) || !(1..=64).contains(&max_clients) {
+            return Err("Invalid restored Q3 pool counts".to_string());
+        }
+        self.num_entities = num_entities;
+        self.max_clients = max_clients;
+        Ok(())
+    }
+
+    /// `clearEntities` — free every inuse slot (link/print staged in host).
+    pub fn clear_entities(&mut self, now: i64) {
+        let now = check_time(now);
+        for slot in 0..MAX_GENTITIES {
+            if self.entities[slot].inuse {
+                self.free(slot, now as i64);
+            }
+        }
+    }
+
+    /// `tempEntity` — SVT events + integer-snap origin; eType = ET_EVENTS + event.
     pub fn temp_entity(
         &mut self,
         map_start_time: i32,
@@ -562,6 +582,8 @@ impl EntityPool {
         entity.classname = Some("tempEntity".to_string());
         entity.event_time = check_time(now);
         entity.free_after_event = true;
+        // ET_EVENTS = 13 per entities.ts; set etype so G_RunFrame dispatches as events.
+        entity.event = event;
         set_origin(
             entity,
             quake_contracts::math::Vec3 {
@@ -570,12 +592,11 @@ impl EntityPool {
                 z: (origin.z as f32).trunc(),
             },
         );
-        let _ = event;
         slot
     }
 
-    /// `G_AddEvent` (plain-entity branch; client external-event
-    /// arm stages with the bound client record).
+    /// `G_AddEvent` with client external-event arm.
+    /// `EV_EVENT_BITS = 0x300`, `EV_EVENT_BIT1 = 0x100`, `EVENT_VALID_MSEC` check in `expire_events`.
     pub fn add_event(&mut self, slot: usize, event: i32, parameter: i32, now: i64) {
         if event == 0 {
             return;
@@ -586,6 +607,66 @@ impl EntityPool {
         entity.event = event | bits;
         entity.event_parm = parameter;
         entity.event_time = now;
+    }
+
+    /// `addPredictableEvent` — client ps addEvent if entity has client slot else null.
+    /// Pure decision: client_slot is Some(idx) when entity.client != null.
+    /// Returns true when a predictable event was queued.
+    pub fn add_predictable_event(&mut self, slot: usize, event: i32, parameter: i32, now: i64, has_client: bool) -> bool {
+        if !has_client {
+            return false;
+        }
+        self.add_event(slot, event, parameter, now);
+        // Predictable event debug/queue would be stored on GameClient ps;
+        // host stages it via EntityPool.clients.
+        let _ = slot;
+        true
+    }
+
+    /// `expireEvents` — G_RunFrame event-lifetime section before dispatch.
+    /// Returns status: 0 inactive, 1 active, 2 waiting, 3 freed.
+    pub fn expire_events(&mut self, slot: usize, now: i64) -> u8 {
+        const EVENT_VALID_MSEC: i32 = 100; // entries.ts EVENT_VALID_MSEC (from definitions)
+        let entity = &self.entities[slot];
+        if !entity.inuse {
+            return 0;
+        }
+        let now = check_time(now);
+        let elapsed = now.wrapping_sub(entity.event_time);
+        if elapsed > EVENT_VALID_MSEC {
+            // clear event
+            let is_free_after = entity.free_after_event;
+            let mut entity_mut = &mut self.entities[slot];
+            if entity_mut.event != 0 {
+                entity_mut.event = 0;
+            }
+            if is_free_after {
+                // free unless neverFree (NEVERFREE check)
+                let never = entity_mut.never_free;
+                if never {
+                    return 2;
+                }
+                // free in place
+                self.free(slot, now as i64);
+                let freed = !self.entities[slot].inuse;
+                return if freed { 3 } else { 2 };
+            }
+            if entity_mut.unlink_after_event {
+                entity_mut.unlink_after_event = false;
+            }
+        }
+        let status = if self.entities[slot].free_after_event { 2 } else { 1 };
+        status
+    }
+
+    /// `expire_events` string status names (aliases for callers).
+    pub fn expire_events_status(slot: usize, pool: &mut EntityPool, now: i64) -> &'static str {
+        match pool.expire_events(slot, now) {
+            0 => "inactive",
+            1 => "active",
+            2 => "waiting",
+            _ => "freed",
+        }
     }
 }
 
@@ -607,6 +688,53 @@ mod tests_pool {
         pool.free(slot, 200);
         assert!(!pool.get(slot as i32).expect("freed").inuse);
         assert_eq!(check_time(5), 5);
+    }
+
+    #[test]
+    fn restore_and_expire_counts() {
+        let mut pool = EntityPool::new("baseq3", 4);
+        // restoreCounts validation
+        assert!(pool.restore_counts(64, 1).is_ok());
+        assert!(pool.restore_counts(1022, 64).is_ok());
+        assert!(pool.restore_counts(63, 1).is_err());
+        assert!(pool.restore_counts(1023, 64).is_err());
+        assert!(pool.restore_counts(64, 0).is_err());
+        // reset to baseline for spawn tests
+        pool.restore_counts(64, 4).unwrap();
+        let slot = pool.spawn(0, 100);
+        // tempEntity sets event and snaps origin
+        let origin = quake_contracts::math::Vec3 { x: 1.9, y: -2.7, z: 3.2 };
+        let temp = pool.temp_entity(0, 200, origin, 42);
+        assert_eq!(pool.get(temp as i32).unwrap().classname.as_deref(), Some("tempEntity"));
+        assert!(pool.get(temp as i32).unwrap().free_after_event);
+        // addEvent bit cycling
+        pool.add_event(slot, 10, 5, 300);
+        let ent = pool.get(slot as i32).unwrap();
+        assert_eq!(ent.event_parm, 5);
+        assert!(ent.event & 0x300 != 0);
+        // predictable event gating
+        assert!(pool.add_predictable_event(slot, 1, 0, 310, true));
+        assert!(!pool.add_predictable_event(slot, 1, 0, 310, false));
+        // expireEvents: active -> waiting -> freed
+        let mut pool2 = EntityPool::new("baseq3", 4);
+        let s = pool2.spawn(0, 1000);
+        pool2.add_event(s, 5, 0, 1000);
+        assert_eq!(pool2.expire_events(s, 1050), 1); // within valid window
+        // free after event path
+        let s2 = pool2.spawn(0, 1000);
+        pool2.temp_entity(0, 1000, quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 3);
+        // expire after 200ms frees tempEntity
+        let before = pool2.entities[s2].inuse;
+        let _ = before;
+        let temp_slot = pool2.entities.iter().position(|e| e.classname.as_deref() == Some("tempEntity")).unwrap();
+        assert_eq!(pool2.expire_events(temp_slot, 1300), 3);
+        assert!(!pool2.get(temp_slot as i32).unwrap().inuse);
+        // clear_entities frees all
+        let mut pool3 = EntityPool::new("baseq3", 4);
+        let _ = pool3.spawn(0, 100);
+        let _ = pool3.spawn(0, 100);
+        pool3.clear_entities(500);
+        assert!(!pool3.entities[64].inuse);
     }
 }
 
