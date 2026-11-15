@@ -2087,7 +2087,9 @@ mod tests {
         machine.set_int(20, reference as i32);
         machine.set_int(14, 5);
         machine.execute(0, 0).unwrap();
-        assert_eq!(machine.get_float(2), 7.0);
+        // `Return` copies three words from global 2 to the return
+        // words 1..=3 (`copyReturnWords` in `machine.ts`/`memory.ts`).
+        assert_eq!(machine.get_float(1), 7.0);
         assert_eq!(machine.entity_float(reference as i64, "nextthink").unwrap(), 10.1);
         assert_eq!(machine.entity_float(reference as i64, "frame").unwrap(), 7.0);
         assert_eq!(machine.entity_int(reference as i64, "think").unwrap(), 5);

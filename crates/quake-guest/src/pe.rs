@@ -187,7 +187,7 @@ pub fn parse_pe_full(bytes: &[u8]) -> Result<PeFile, String> {
     let preferred_base = if is_64bit {
         u64_at(bytes, optional + 24)?
     } else {
-        u64_at(bytes, optional + 28)? as u64
+        u32_at(bytes, optional + 28)? as u64
     };
     let entry_point_rva = u32_at(bytes, optional + 16)?;
     let section_alignment = u32_at(bytes, optional + 32)?;

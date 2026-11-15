@@ -292,10 +292,14 @@ mod tests {
 
     fn combat() -> (GameCombat, GameDataView) {
         let mut data = GameDataView::new(
-            GameMemory::new(QvmMemory::new(vec![0u8; 65536]).unwrap()),
+            GameMemory::new(QvmMemory::new(vec![0u8; 1 << 17]).unwrap()),
             QvmAbiProfile::Modern,
         );
-        data.locate(1024, 100, 516, 60000, 468).unwrap();
+        // TS admission requires field offsets >= qvmSharedEntityBytes
+        // (516, Modern) within the entity record; LRCTF production
+        // values are stride 856 with inuse 520 / health 748 /
+        // takedamage 752 / parent 600.
+        data.locate(1024, 100, 856, 60000, 468).unwrap();
         let mut roles = BTreeMap::new();
         for (index, role) in ["target", "inflictor", "attacker", "direction", "point", "amount", "flags", "method"]
             .iter()
@@ -307,9 +311,9 @@ mod tests {
         let combat = GameCombat::new(
             &data,
             &image(),
-            516,
+            856,
             468,
-            CombatFields { inuse: 0, health: 4, takedamage: 8, parent: 12 },
+            CombatFields { inuse: 520, health: 748, takedamage: 752, parent: 600 },
             CombatCallbacks { allocate: 0, free: 1, damage: 2 },
             call,
             QvmAbiProfile::Modern,
@@ -348,25 +352,25 @@ mod tests {
         let mut noop = |_d: &mut GameDataView, _w: &mut Vec<i32>, _b: &ForeignBody| Ok(());
         combat.damage(&mut data, &hit, None, &mut noop).unwrap();
         let view = data.entity_view(3).unwrap();
-        data.memory_mut().write_i32(view, 1).unwrap();
-        data.memory_mut().write_i32(view + 8, 1).unwrap();
+        data.memory_mut().write_i32(view + 520, 1).unwrap();
+        data.memory_mut().write_i32(view + 752, 1).unwrap();
         let mut seen = Vec::new();
         combat
             .damage(&mut data, &hit, None, &mut |d, words, _b| {
                 seen = words.clone();
                 let view = d.entity_view(3).unwrap();
-                d.memory_mut().write_i32(view, 42).unwrap();
+                d.memory_mut().write_i32(view + 748, 42).unwrap();
                 Ok(())
             })
             .unwrap();
-        assert_eq!(seen[0], 1024 + 3 * 516);
+        assert_eq!(seen[0], 1024 + 3 * 856);
         assert_eq!(seen[5], 10);
         assert_eq!(seen[7], 5);
         assert_eq!(seen[8], 3);
         // The callback wrote health 42 through the entity word.
         assert_eq!(combat.state(&data, 3).unwrap(), Some((42, true)));
         // Clearing inuse retires the slot: damage short-circuits.
-        data.memory_mut().write_i32(view, 0).unwrap();
+        data.memory_mut().write_i32(view + 520, 0).unwrap();
         assert_eq!(combat.state(&data, 3).unwrap(), None);
     }
 
@@ -374,8 +378,8 @@ mod tests {
     fn scratch_vectors_are_written_and_restored() {
         let (combat, mut data) = combat();
         let view = data.entity_view(2).unwrap();
-        data.memory_mut().write_i32(view, 1).unwrap();
-        data.memory_mut().write_i32(view + 8, 1).unwrap();
+        data.memory_mut().write_i32(view + 520, 1).unwrap();
+        data.memory_mut().write_i32(view + 752, 1).unwrap();
         let hit = GameDamage {
             target: 2,
             attacker: None,

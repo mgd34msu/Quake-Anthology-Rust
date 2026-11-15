@@ -86,11 +86,15 @@ impl DamageScopes {
         Self::default()
     }
 
-    /// Innermost frame for a pointer, unless it is reacting.
+    /// The top frame for a pointer, unless it is reacting.
+    /// TS `current()` inspects only `frames.at(-1)`.
     pub fn current(&self, pointer: i32) -> Option<usize> {
-        self.frames
-            .iter()
-            .rposition(|frame| frame.pointer == pointer && !frame.reacting)
+        let frame = self.frames.last()?;
+        if frame.pointer == pointer && !frame.reacting {
+            Some(self.frames.len() - 1)
+        } else {
+            None
+        }
     }
 
     /// Whether the frame for `actor` is the innermost and live.

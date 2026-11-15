@@ -210,7 +210,9 @@ mod tests {
             code_length: 10,
             initialized_data: vec![0u8; 8192],
             data_length: 4000,
-            literal_length: 4000,
+            // The storage fixture spans to 28468 (snapshot end);
+            // TS `range()` requires every address within the data image.
+            literal_length: 25000,
             bss_length: 0,
             allocated_data_length: 1 << 20,
             data_mask: 0,

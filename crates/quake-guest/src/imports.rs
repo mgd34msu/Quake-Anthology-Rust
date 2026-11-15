@@ -368,7 +368,7 @@ pub fn bind_imports_mapped(
     for import in imports {
         let address = resolve(import)
             .map_err(|detail| format!("PE imports: {}: {detail}", import.library))?;
-        if address == 0 || address >= (1u64 << (file.pointer_bytes as u64 * 8)) {
+        if address == 0 || (address as u128) >= (1u128 << (file.pointer_bytes as u32 * 8)) {
             return Err(
                 "PE imports: resolved symbol is not a mapped address in this guest space"
                     .to_string(),

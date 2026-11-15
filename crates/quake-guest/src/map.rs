@@ -359,7 +359,7 @@ pub fn map_pe_image_full(
     }
     if base == 0
         || base % 65536 != 0
-        || base + file.image_size as u64 > (1u64 << (file.pointer_bytes as u64 * 8))
+        || base as u128 + file.image_size as u128 > (1u128 << (file.pointer_bytes as u32 * 8))
     {
         return Err(
             "PE mapping: incompatible guest pointer width or image base".to_string(),

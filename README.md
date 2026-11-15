@@ -15,7 +15,7 @@ what remains.
 
 ```sh
 cargo build --workspace
-cargo test --workspace   # 4479 tests, no game data needed
+cargo test --workspace   # 4897 tests, no game data needed
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ./target/debug/quake-anthology --version

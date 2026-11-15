@@ -364,8 +364,11 @@ mod tests {
         roles.insert("amount".to_string(), 1);
         let call = QvmCombatCall { roles, extras: vec![] };
         CombatProfile {
-            entity_stride: 516,
-            client_offset: 148,
+            // TS admission requires `client >= qvmSharedEntityBytes`
+            // (516, Modern) and within the entity record; production
+            // LRCTF values are stride 856 / client 516.
+            entity_stride: 856,
+            client_offset: 516,
             health: 152,
             reactions_flags: 100,
             reactions_pain: 104,
@@ -454,6 +457,10 @@ mod tests {
         assert_eq!(book.armor_write(2, 40, 0.66).unwrap(), Some(40));
         // Activate the tier: protection resolves through the tier table.
         let mut data = data();
+        let mut tier_state = data.copy_player_state(2).unwrap();
+        tier_state.stats[5] = 50;
+        tier_state.stats[6] = 2;
+        data.write_player_state(2, &tier_state).unwrap();
         data.memory_mut().write_i32(200, 1).unwrap();
         // notarget reads the reaction flags at slot 1.
         let view = data.entity_view(1).unwrap();

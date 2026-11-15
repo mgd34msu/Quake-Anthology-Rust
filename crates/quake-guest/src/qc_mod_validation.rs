@@ -251,9 +251,13 @@ fn validate_pickups(
     functions: &ProgramFunctions,
     declaration: &ModCallbackDeclaration,
 ) -> Result<(), String> {
-    let ids: Vec<String> = declaration.pickups.iter().map(|rule| rule.id.clone()).collect();
-    let offered: Vec<Vec<String>> = declaration.pickups.iter().map(|rule| rule.offered.clone()).collect();
-    validate_pickup_declarations(declaration.clients.is_some(), &ids, &offered)?;
+    // The clients requirement lives inside the per-pickup loop in TS
+    // (`mod-validation.ts`); with no pickups it never fires.
+    if !declaration.pickups.is_empty() {
+        let ids: Vec<String> = declaration.pickups.iter().map(|rule| rule.id.clone()).collect();
+        let offered: Vec<Vec<String>> = declaration.pickups.iter().map(|rule| rule.offered.clone()).collect();
+        validate_pickup_declarations(declaration.clients.is_some(), &ids, &offered)?;
+    }
     let (global_map, function_map) = source_maps(globals, functions);
     let pickup_inputs: HashSet<&str> = HashSet::from([
         "self", "other", "item", "time", "pickup-count", "pickup-has-count", "pickup-dropped",

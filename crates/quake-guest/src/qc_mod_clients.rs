@@ -321,7 +321,7 @@ mod tests {
     use super::*;
     use quake_contracts::identity::create_identity_owner;
 
-    fn table(maximum: usize) -> QcModClientTable {
+    fn table(maximum: usize) -> (QcModClientTable, quake_contracts::identity::IdentityOwner) {
         let owner = create_identity_owner("clients");
         let actors: Vec<(ActorId, ClientId)> = (0..8)
             .map(|index| (owner.actor(index + 1, 0), owner.client(index + 1, 0)))
@@ -330,7 +330,7 @@ mod tests {
         let by_client: HashMap<ClientId, ActorId> = actors.iter().map(|(actor, client)| (client.clone(), actor.clone())).collect();
         let clients: Vec<ActorId> = actors.iter().map(|(actor, _)| actor.clone()).collect();
         let admit_call = QcClientCall { function: "ClientBegin".to_string() };
-        QcModClientTable::new(
+        (QcModClientTable::new(
             ClientServices {
                 for_actor: Box::new(move |actor: &ActorId| by_actor.get(actor).cloned()),
                 actor_for_client: Box::new(move |client: &ClientId| by_client.get(client).cloned()),
@@ -342,13 +342,14 @@ mod tests {
                 release: Box::new(|_| "released"),
             },
             ClientDeclaration { maximum, admit: vec![admit_call], userinfo: vec![], disconnect: vec![], frame: vec![] },
+        ),
+        owner,
         )
     }
 
     #[test]
     fn slot_allocation_lowest_free() {
-        let owner = create_identity_owner("clients");
-        let mut table = table(2);
+        let (mut table, owner) = table(2);
         let first = owner.actor(1, 0);
         let second = owner.actor(2, 0);
         let third = owner.actor(3, 0);
@@ -361,8 +362,7 @@ mod tests {
 
     #[test]
     fn admit_once() {
-        let owner = create_identity_owner("clients");
-        let mut table = table(4);
+        let (mut table, owner) = table(4);
         let actor = owner.actor(1, 0);
         table.admit(&actor).unwrap();
         assert!(table.admitted(&actor));
@@ -372,8 +372,7 @@ mod tests {
 
     #[test]
     fn frame_slots() {
-        let owner = create_identity_owner("clients");
-        let mut table = table(4);
+        let (mut table, owner) = table(4);
         let actor = owner.actor(1, 0);
         assert!(!table.frame(1));
         table.admit(&actor).unwrap();
@@ -393,8 +392,7 @@ mod tests {
 
     #[test]
     fn restore_validates() {
-        let owner = create_identity_owner("clients");
-        let mut table = table(2);
+        let (mut table, owner) = table(2);
         let first = owner.actor(1, 0);
         let second = owner.actor(2, 0);
         assert!(table.restore(&[ClientSlot { actor: first.clone(), slot: 1, admitted: true }]).is_ok());

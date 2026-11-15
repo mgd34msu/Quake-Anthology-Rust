@@ -727,6 +727,12 @@ impl GuestCallRunner {
         };
         let caller_stack = read_rsp(state, self.pointer_bytes)?;
         let was_outermost = self.active.is_empty();
+        // TS `invokeSteps` captures the entry state before `enter` so
+        // `recover()` returns to the pre-call IP/stack, not the entered
+        // frame (runner.ts `invokeSteps` + `recover`).
+        if was_outermost {
+            self.entry_state = Some(capture_processor_state(state));
+        }
         let plan = x86_abi_enter(
             state,
             memory,
@@ -738,9 +744,6 @@ impl GuestCallRunner {
         let word = request.signature.abi.pointer_bytes();
         let entry_stack = read_rsp(state, self.pointer_bytes)?;
         let callee_pop = plan.callee_pop_bytes;
-        if was_outermost {
-            self.entry_state = Some(capture_processor_state(state));
-        }
         self.active.push(ActiveCall {
             module: request.module.clone(),
             remaining,
@@ -1878,6 +1881,9 @@ mod tests {
                 .registers
                 .write(crate::guest_regs::Register::Rax, 64, rdi + 7, false)
                 .unwrap();
+            // Emulate `ret`: stack cleanup is entry + word (8) + callee_pop (0).
+            let rsp = read_rsp(state, 8).unwrap();
+            write_rsp(state, 8, rsp + 8).unwrap();
             state.instruction_pointer = return_address;
             GuestExecutionStop::Return {
                 instructions: 1,
@@ -1931,10 +1937,18 @@ mod tests {
             let step = steps_run.get();
             steps_run.set(step + 1);
             if step == 0 {
+                // TS `runSteps` passes `min(remaining, sliceRemaining)`
+                // where the loading slice is 16384; only a full-slice
+                // budget stop yields a frame (TS `nested.test.ts`
+                // loading case). Consume the full slice here.
                 assert_eq!(budget, 16_384, "loading slice budget");
-                state.instruction_pointer += 2;
-                GuestExecutionStop::Budget { instructions: 2 }
+                state.instruction_pointer += 16_384;
+                GuestExecutionStop::Budget { instructions: 16_384 }
             } else {
+                // Emulate `ret`: System V cleanup is entry + word (8) +
+                // callee_pop (0), matching the runner's stack check.
+                let rsp = read_rsp(state, 8).unwrap();
+                write_rsp(state, 8, rsp + 8).unwrap();
                 state.instruction_pointer = return_address;
                 GuestExecutionStop::Return {
                     instructions: 1,
@@ -1958,7 +1972,7 @@ mod tests {
                 variadic: false,
             },
             arguments: vec![],
-            instruction_budget: 100,
+            instruction_budget: 30_000,
         };
         let result = runner
             .invoke_loading(&mut state, &mut memory, &mut run, request, &mut next_frame)
@@ -2011,6 +2025,12 @@ mod tests {
                     byte_offset: 0x70000,
                 }
             } else {
+                // Emulate `ret`: System V cleanup is entry + word (8) +
+                // callee_pop (0), matching the runner's stack check
+                // (TS `invokeSteps` stack cleanup). Without this the
+                // mock leaves rsp at the entered frame.
+                let rsp = read_rsp(state, 8).unwrap();
+                write_rsp(state, 8, rsp + 8).unwrap();
                 state.instruction_pointer = return_address;
                 GuestExecutionStop::Return {
                     instructions: 1,
