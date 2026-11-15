@@ -96,7 +96,7 @@ pub struct FrameContext {
     pub phase: FramePhase,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InvocationOrder {
     pub provider: ProviderId,
     pub actor: ActorId,
@@ -110,7 +110,7 @@ pub enum ThinkBoundary {
     AfterPhysics,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ThinkTiming {
     pub execution_provider: Option<ProviderId>,
     pub due: SourceTime,

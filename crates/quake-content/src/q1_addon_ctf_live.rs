@@ -91,7 +91,7 @@ fn vdot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn vnorm(a: [f64; 3]) -> [f64; 3] {
+pub fn vnorm(a: [f64; 3]) -> [f64; 3] {
     let len = vlen(a);
     if len == 0.0 {
         [0.0, 0.0, 0.0]
@@ -770,7 +770,7 @@ pub fn toss_ammo_selection(selected: Option<&str>, held: &[(&str, usize)]) -> Ve
 
 /// `tossWeapon` definition for a held weapon item.
 pub fn toss_weapon_definition(item: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    CTF_TOSS_WEAPONS.iter().find(|(held, _, _, _)| *held == item).map(|(_, classname, model, _)| (*classname, *model, *held))
+    CTF_TOSS_WEAPONS.iter().find(|(held, _, _, _)| *held == item).map(|(held, classname, model, _)| (*classname, *model, *held))
 }
 
 /// `tossWeapon` gate: deathmatch 1 only.

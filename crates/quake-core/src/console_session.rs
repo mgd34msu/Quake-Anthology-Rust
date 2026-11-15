@@ -42,7 +42,7 @@ pub trait ConsoleCommandServices: Send + Sync {
     /// The invoking seat (TS: unwrap `script` origins to `local-seat`).
     fn seat_for(&self, invocation: &CommandInvocation) -> Option<SeatId>;
     /// The console for one seat, if it exists.
-    fn console_for(&self, seat: &SeatId) -> Option<Arc<SeatConsoleHandle>>;
+    fn console_for(&self, seat: &SeatId) -> Option<Arc<dyn SeatConsoleHandle>>;
     /// Keeps a seat interactive for chat.
     fn can_chat(&self) -> bool;
     /// Dumps console output to `path` for one seat.
@@ -867,7 +867,7 @@ impl SeatConsole {
                     } else {
                         2.0
                     };
-                self.buffer.scroll(lines);
+                self.buffer.scroll(lines as f64);
                 return true;
             }
             SeatInputEventKind::Key { code, down, repeat } => {

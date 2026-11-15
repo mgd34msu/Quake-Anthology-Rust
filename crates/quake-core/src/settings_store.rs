@@ -1239,7 +1239,7 @@ impl ConfigStore {
         &self,
         name: &str,
         text: &str,
-        parse: impl FnOnce(Value) -> Result<T, String>,
+        parse: impl FnOnce(&Value) -> Result<T, String>,
     ) -> Option<T> {
         let value: Value = match serde_json::from_str(text) {
             Ok(value) => value,
@@ -1252,7 +1252,7 @@ impl ConfigStore {
             self.quarantine(name);
             return None;
         }
-        match parse(value) {
+        match parse(&value) {
             Ok(decoded) => Some(decoded),
             Err(_) => {
                 self.quarantine(name);
@@ -1496,7 +1496,7 @@ impl AudioSettings {
         self.music_shuffle.unwrap_or(fallback)
     }
 
-    pub fn menu_track_or(&self, fallback: &str) -> &str {
+    pub fn menu_track_or<'a>(&'a self, fallback: &'a str) -> &'a str {
         self.menu_track.as_deref().unwrap_or(fallback)
     }
 }

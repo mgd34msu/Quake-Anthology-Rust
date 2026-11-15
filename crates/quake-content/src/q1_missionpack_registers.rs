@@ -43,7 +43,6 @@ use crate::q1_missionpack_rotate::{continuous_scale, continuous_use, reverse_rot
 use crate::q1_missionpack_shooters::{hip_shooter, rogue_shooter, ShooterKind, SPIKE_SPEED};
 use crate::q1_missionpack_tag_time::{TAG_ANNOUNCE, TAG_BOUNDS, TAG_HOVER_Z, TAG_PLACE, TAG_THINK, TIME_CUTSCENE_HEALTH, TIME_GIB_HEALTH, TIME_SKIN_HEALTH};
 use crate::q1_missionpack_world::{mission_finale_text, normalize_angles, rotate_type, BULLET_HOLE_LIMIT, BULLET_HOLE_LIFETIME, ROTATE_WALL_VELOCITY};
-use crate::q1_rogue_ending::ENDING_CORE_REMOVE;
 use crate::q1_rogue_teams::{FLAG_BOUNDS, FLAG_PLACE_DELAY, FLAG_THINK_DELAY};
 use crate::q1_registration::movedir_of;
 
@@ -1699,7 +1698,7 @@ fn rogue_remove_stuff(game: &mut Q1EntityServices) {
     let core_origin = core.map(|t| origin(game, t)).unwrap_or([0.0; 3]);
     emit(game, "colored-explosion", &format!("{}:{}", 230, 5), None, core_origin);
     if let Some(core_token) = core {
-        later(game, core_token, ENDING_CORE_REMOVE, "SUB_Remove");
+        later(game, core_token, 0.1, "SUB_Remove");
     }
 }
 
@@ -1774,7 +1773,7 @@ pub fn start_rogue_ending(game: &mut Q1EntityServices, player: u64) -> Result<bo
     }
     set_num(game, world, "rogue:ending_started", 1.0);
     let camera = game.find("cameraview").into_iter().next();
-    let _cutscene = game.time + if game.coop || camera.is_none() { 3 } else { 10000000 };
+    let _cutscene = game.time + if game.coop || camera.is_none() { 3.0 } else { 10000000.0 };
     if game.coop || camera.is_none() {
         if let Some(body_origin) = game.entity(player).map(|e| e.origin) {
             emit(game, "cutscene", &format!("{:?}", vadd(body_origin, [0.0, 0.0, 48.0])), Some(player), body_origin);
@@ -2685,7 +2684,7 @@ pub fn register_mission_rogue_time(game: &mut Q1EntityServices) -> Result<(), St
             Ok(())
         });
         h.pain = Some(pain.clone());
-        h.die = Some(pain);
+        h.die = Some(Arc::new(move |game, token, attacker| pain(game, token, attacker, 0.0)));
         h
     })?;
     register_named(game, "rogue:time_boom", {

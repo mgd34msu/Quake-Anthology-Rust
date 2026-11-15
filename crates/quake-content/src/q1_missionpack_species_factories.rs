@@ -753,7 +753,7 @@ pub fn hipnotic_fish_definition() -> PackMonsterDefinition {
 /// the base framework body for the zombie species.
 pub fn spawn_hipnotic_zombie(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     let flags = game.entity(token).map(|e| e.spawnflags as i64).unwrap_or(0);
-    if hipnotic_lying_zombie(flags) {
+    if hipnotic_lying_zombie(flags as i32) {
         set_field(game, token, HIPNOTIC_LAY_KEY, 1.0);
     }
     let Some(spec) = base_species_by_classname("monster_zombie").map(|s| {

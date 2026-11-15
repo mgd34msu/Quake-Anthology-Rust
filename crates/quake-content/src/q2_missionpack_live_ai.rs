@@ -38,7 +38,7 @@ use crate::q2_missionpack_hounds::{
 use crate::q2_missionpack_rogue::{rogue_dodge_chance, ROGUE_DODGE_ETA_HIGH, ROGUE_DODGE_ETA_LOW};
 use crate::q2_missionpack_species::{has_power_armor, species};
 use crate::q2_missionpack_support::{
-    fixbot_pain, medic_blocked, turret_lead, FIXBOT_SCAN, FIXBOT_WELD, MP_MEDIC_COMMANDER_MASS,
+    fixbot_pain, turret_lead, MP_MEDIC_COMMANDER_MASS,
     TURRET_LEAD_RANGE, TURRET_TRACE_SLACK,
 };
 use crate::q2_monster_ai::{carrier_spawn_time, medic_blaster_effects};
@@ -464,7 +464,7 @@ pub fn medic_attack_move(
 
 /// Medic blocked-shot kernel (reuse).
 pub fn medic_blocked(skill: i32) -> f64 {
-    medic_blocked(skill)
+    crate::q2_missionpack_support::medic_blocked(skill)
 }
 
 /// Medic pain move: commander damage bands (35) with scaling chance.
@@ -1036,7 +1036,7 @@ pub const TURRET_SLACK: f64 = TURRET_TRACE_SLACK;
 pub const FIXBOT_BOUNDS: ([f64; 3], [f64; 3]) = ([-32.0, -32.0, -24.0], [32.0, 32.0, 24.0]);
 /// Fixbot scan / weld (support kernels).
 pub const FIXBOT_SCAN: f64 = crate::q2_missionpack_support::FIXBOT_SCAN;
-pub const FIXBOT_WELD: f64 = FIXBOT_WELD;
+pub const FIXBOT_WELD: f64 = crate::q2_missionpack_support::FIXBOT_WELD;
 /// Fixbot pain kernel (reuse).
 pub fn fixbot_pain_move(damage: f64) -> &'static str {
     fixbot_pain(damage)

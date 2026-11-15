@@ -66,6 +66,7 @@ pub struct Q2PredictionHistory<
     error: Vec3,
     step: f64,
     step_time: f64,
+    _state: std::marker::PhantomData<TState>,
 }
 
 impl<TState, TCommand, TGround, H: Q2PredictionHost<TState, TCommand, TGround>>
@@ -86,6 +87,7 @@ impl<TState, TCommand, TGround, H: Q2PredictionHost<TState, TCommand, TGround>>
             },
             step: 0.0,
             step_time: 0.0,
+            _state: std::marker::PhantomData,
         }
     }
 

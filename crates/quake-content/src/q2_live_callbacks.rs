@@ -18,9 +18,9 @@
 //! that needs them is a pure value the host executes, and every
 //! unknown routes to `Err` rather than a canned success.
 
-use crate::q2_base_monsters;
+use crate::q2_base_monsters as base_monsters;
 use crate::q2_callbacks::{CallbackFamily, SourceCallbacks, TrajectoryRegistry};
-use crate::q2_gibs;
+use crate::q2_gibs as gibs;
 use crate::q2_weapon_attachments as attachments;
 
 // ---------------------------------------------------------------------------

@@ -177,7 +177,7 @@ impl FloodLimiter {
             let Some(index) = self.claim(&key) else {
                 return false;
             };
-            self.slots[index] = Some((key, self.burst, now));
+            self.slots[index] = Some((key.clone(), self.burst, now));
         }
         let index = self.slot(&key).expect("flood slot claimed");
         let (key, tokens, time) = self.slots[index].as_ref().unwrap().clone();
@@ -601,15 +601,20 @@ impl RankingLifecycle {
             self.set_state(RankingServiceState::Disabled);
             return Ok(());
         }
-        let Some(provider) = self.provider.as_mut() else {
+        if self.provider.is_none() {
             self.unavailable(
                 "No ranking service is configured. Local progress and match records remain available."
                     .to_string(),
             );
             return Ok(());
-        };
+        }
         self.set_state(RankingServiceState::Starting);
-        match provider.begin(game_key) {
+        let begin_result = self
+            .provider
+            .as_mut()
+            .expect("provider checked above")
+            .begin(game_key);
+        match begin_result {
             Ok(m) => {
                 let game_id = m.game_id;
                 self.m = Some(m);

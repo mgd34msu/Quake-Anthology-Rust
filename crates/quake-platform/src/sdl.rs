@@ -1025,7 +1025,7 @@ pub struct SdlSymbol {
     pub returns: &'static str,
 }
 
-fn sym(name: &'static str, args: &'static [&'static str], returns: &'static str) -> SdlSymbol {
+const fn sym(name: &'static str, args: &'static [&'static str], returns: &'static str) -> SdlSymbol {
     SdlSymbol { name, args, returns }
 }
 

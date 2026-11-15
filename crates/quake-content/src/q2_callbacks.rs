@@ -106,10 +106,19 @@ pub struct CallbackRegistration<T> {
 /// SourceCallbacks registry (`class SourceCallbacks<T>` in
 /// `callbacks.ts`). Generic over the host handle type; the live layer
 /// instantiates it with `u32` ids or `&'static str` names.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SourceCallbacks<T: Eq + Hash + Clone> {
     functions: HashMap<String, T>,
     names: HashMap<T, String>,
+}
+
+impl<T: Eq + Hash + Clone> Default for SourceCallbacks<T> {
+    fn default() -> Self {
+        Self {
+            functions: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
 }
 
 impl<T: Eq + Hash + Clone> SourceCallbacks<T> {
@@ -173,9 +182,17 @@ impl<T: Eq + Hash + Clone> SourceCallbacks<T> {
 /// Trajectory projection registry: touch-callback name -> projector
 /// handle. TS stores the projector closure directly; here the handle
 /// is the projector registry key (host owns the closure).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TrajectoryRegistry<P: Eq + Hash + Clone> {
     projections: HashMap<String, P>,
+}
+
+impl<P: Eq + Hash + Clone> Default for TrajectoryRegistry<P> {
+    fn default() -> Self {
+        Self {
+            projections: HashMap::new(),
+        }
+    }
 }
 
 impl<P: Eq + Hash + Clone> TrajectoryRegistry<P> {
@@ -211,7 +228,7 @@ impl<P: Eq + Hash + Clone> TrajectoryRegistry<P> {
 
 /// `Q2SourceCallbacks` orchestrator: six families plus trajectories.
 /// Live host instantiates the handles with its own callback ids.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Q2SourceCallbacks<T: Eq + Hash + Clone, P: Eq + Hash + Clone> {
     /// Think family.
     pub think: SourceCallbacks<T>,
@@ -227,6 +244,20 @@ pub struct Q2SourceCallbacks<T: Eq + Hash + Clone, P: Eq + Hash + Clone> {
     pub blocked: SourceCallbacks<T>,
     /// Trajectory projections keyed by touch name.
     pub trajectories: TrajectoryRegistry<P>,
+}
+
+impl<T: Eq + Hash + Clone, P: Eq + Hash + Clone> Default for Q2SourceCallbacks<T, P> {
+    fn default() -> Self {
+        Self {
+            think: SourceCallbacks::default(),
+            use_: SourceCallbacks::default(),
+            touch: SourceCallbacks::default(),
+            pain: SourceCallbacks::default(),
+            die: SourceCallbacks::default(),
+            blocked: SourceCallbacks::default(),
+            trajectories: TrajectoryRegistry::default(),
+        }
+    }
 }
 
 impl<T: Eq + Hash + Clone, P: Eq + Hash + Clone> Q2SourceCallbacks<T, P> {

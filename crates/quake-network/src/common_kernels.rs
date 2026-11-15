@@ -1128,13 +1128,16 @@ impl ServerBrowser {
                 Some(want) => self.broadcasts.get(want).cloned(),
             }
         };
-        let pending = direct.first().cloned().or(broadcast);
-        let Some(pending) = pending else { return false };
+        let pending_sent_at = direct
+            .first()
+            .map(|pending| pending.sent_at)
+            .or_else(|| broadcast.map(|pending| pending.sent_at));
+        let Some(pending_sent_at) = pending_sent_at else { return false };
         let direct_pending = direct.first().cloned();
         if direct_pending.is_none() && !self.entries.contains_key(&key) && self.entries.len() >= 4096 {
             return false;
         }
-        let ping_ms = (now - pending.sent_at).max(0);
+        let ping_ms = (now - pending_sent_at).max(0);
         let current = match &direct_pending {
             None => self.add(address.clone(), DiscoverySource::Lan, now),
             Some(_) => self.entries.get(&key).cloned().unwrap_or_else(|| self.add(address.clone(), DiscoverySource::Direct, now)),

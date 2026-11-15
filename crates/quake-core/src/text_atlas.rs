@@ -195,7 +195,7 @@ pub fn resolve_text_glyph(
     codepoint: u32,
     alternate: bool,
 ) -> Result<ResolvedTextGlyph, String> {
-    let classic = |classic: &TextAtlas, code: u32| -> Result<ResolvedTextGlyph, String> {
+    let classic_glyph = |classic: &TextAtlas, code: u32| -> Result<ResolvedTextGlyph, String> {
         let index = (code & 255) | if alternate { 128 } else { 0 };
         let resolved = atlas_glyph(classic, index)
             .ok_or_else(|| "Classic charset is missing a cell".to_string())?;
@@ -207,14 +207,14 @@ pub fn resolve_text_glyph(
     match selection {
         TextFontSelection::Classic { classic, unicode } => {
             if codepoint <= 255 {
-                return classic(classic, codepoint);
+                return classic_glyph(classic, codepoint);
             }
             if let Some(unicode) = unicode {
                 if let Some(glyph) = atlas_glyph(unicode, codepoint).or_else(|| atlas_glyph(unicode, 63)) {
                     return Ok(glyph);
                 }
             }
-            classic(classic, 63)
+            classic_glyph(classic, 63)
         }
         TextFontSelection::Atlas { font, classic, fallbacks } => {
             if let Some(glyph) = atlas_glyph(font, codepoint) {
@@ -226,9 +226,9 @@ pub fn resolve_text_glyph(
                 }
             }
             if codepoint <= 255 {
-                return classic(classic, codepoint);
+                return classic_glyph(classic, codepoint);
             }
-            atlas_glyph(font, 63).map(Ok).unwrap_or_else(|| classic(classic, 63))
+            atlas_glyph(font, 63).map(Ok).unwrap_or_else(|| classic_glyph(classic, 63))
         }
     }
 }
@@ -241,7 +241,7 @@ pub fn glyph_uv(glyph: &ResolvedTextGlyph) -> TextureRect {
         s: glyph.glyph.x / width,
         t: glyph.glyph.y / height,
         s2: (glyph.glyph.x + glyph.glyph.width) / width,
-        t2: (glyph.glyph.y + glyph.height) / height,
+        t2: (glyph.glyph.y + glyph.glyph.height) / height,
     }
 }
 
@@ -345,7 +345,9 @@ impl<S: FontImageServices> TextFontRegistry<S> {
             return Ok(cached.clone());
         }
         let loaded = self.load_kfont_uncached(path, decode);
-        self.cache.insert(path.to_string(), loaded.clone());
+        if let Ok(value) = &loaded {
+            self.cache.insert(path.to_string(), value.clone());
+        }
         loaded
     }
 

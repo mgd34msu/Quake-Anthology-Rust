@@ -100,7 +100,6 @@ pub fn select_output_device(requested: Option<&str>, available: &[String]) -> Op
 }
 
 /// Outcome of opening the selected device with fallback.
-#[derive(Clone, Debug, PartialEq)]
 pub struct OpenAudioOutcome {
     pub device: SdlAudioDevice,
     pub used_default: bool,

@@ -136,7 +136,7 @@ pub fn create_resource_id(requested_path: &str, provenance: &ResourceProvenance,
 // --- Completion: selection and recipe contracts ---
 
 /// `ProviderReference` and `ResourceRequest` in `src/contracts/content.ts`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderReference { pub provider: String, pub content: String }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,7 +253,7 @@ pub struct ResolvedMap {
 }
 
 /// Minimal `ResolvedResourceReference` surface needed for recipe (provenance digest etc.).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedResourceReferenceStripped {
     pub id: String,
     pub requested_path: String,

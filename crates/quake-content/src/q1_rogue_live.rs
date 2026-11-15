@@ -544,9 +544,9 @@ pub fn register_rogue_weapon_callbacks(game: &mut Q1EntityServices) -> Result<()
     let mut home = Q1CallbackHandlers::none();
     home.action = Some(Arc::new(|game, token| home_rocket(game, token)));
     register_named(game, "rogue:rocket-home", home)?;
-    let mut rocket_touch = Q1CallbackHandlers::none();
-    rocket_touch.touch = Some(Arc::new(|game, token, other, _normal| rocket_touch(game, token, other)));
-    register_named(game, "rogue:rocket-touch", rocket_touch)?;
+    let mut rocket_touch_handlers = Q1CallbackHandlers::none();
+    rocket_touch_handlers.touch = Some(Arc::new(|game, token, other, _normal| rocket_touch(game, token, other)));
+    register_named(game, "rogue:rocket-touch", rocket_touch_handlers)?;
     let mut plasma = Q1CallbackHandlers::none();
     plasma.touch = Some(Arc::new(|game, token, other, _normal| plasma_touch(game, token, other)));
     register_named(game, "rogue:plasma-touch", plasma)?;

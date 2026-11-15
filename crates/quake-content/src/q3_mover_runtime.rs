@@ -56,7 +56,7 @@ impl MoverRuntime {
         scale
     }
     /// `matchTeam` start-time alignment for a mid-travel reversal.
-    pub fn reversal_start(total: i32, partial: i32) -> i32 {
+    pub fn reversal_start(&self, total: i32, partial: i32) -> i32 {
         mover::reversal_start(self.time, total, partial)
     }
     /// `runTeam` obstacle handling: advance trajectory time by elapsed.

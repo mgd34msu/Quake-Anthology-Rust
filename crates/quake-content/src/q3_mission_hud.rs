@@ -480,7 +480,7 @@ pub fn medal_entry(
         };
     }
     if id == MissionOwnerDrawId::Accuracy {
-        let alpha = if value > 50.0 { 1.0 } else { 0.25 };
+        let alpha: f64 = if value > 50.0 { 1.0 } else { 0.25 };
         return MedalText {
             value,
             text: Some(format!("{}%", value.trunc() as i64)),

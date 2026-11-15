@@ -34,7 +34,7 @@ use crate::q2_rerelease_entities::{
     HEALTH_BAR_SLOTS, RELAY_THROTTLE, RERELEASE_ENTITY_CLASSNAMES,
 };
 use crate::q2_rerelease_guncmdr::{
-    pain_move as guncmdr_pain, CHAIN_RANGE, GUNCMDR_INITIAL_MOVE, GUNCMDR_MODEL, KICK_RANGE,
+    CHAIN_RANGE, GUNCMDR_INITIAL_MOVE, GUNCMDR_MODEL, KICK_RANGE,
 };
 use crate::q2_rerelease_players::{
     cloak_alpha, initial_lives, COOP_RESPAWN_DELAY, COOP_RESTART_DELAY,
@@ -347,7 +347,7 @@ pub fn guncmdr_fire_chain(
 
 /// Guncmdr pain move (kernel).
 pub fn guncmdr_pain(damage: f64, random: f64, behind: bool) -> &'static str {
-    guncmdr_pain(damage, random, behind)
+    crate::q2_rerelease_guncmdr::pain_move(damage, random, behind)
 }
 
 /// Guncmdr sidestep move.

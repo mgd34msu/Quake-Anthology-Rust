@@ -295,7 +295,7 @@ pub fn mg3_inventory_capacity(game: &Q1EntityServices, player: u64, item: &str) 
             return Some(value);
         }
     }
-    Some(mg3_capacity(game, player, *upgrade))
+    Some(mg3_capacity(game, player, upgrade))
 }
 
 /// `captureMg3UpgradeTravel`: six parms as `v1 v2 ...` integers.
@@ -337,7 +337,7 @@ fn mg3_upgrade_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Res
     let mut maximum = 0.0;
     if !collected {
         set_num(game, other, upgrade.parm, (flags | flag) as f64);
-        maximum = mg3_capacity(game, other, *upgrade) + 10.0;
+        maximum = mg3_capacity(game, other, upgrade) + 10.0;
         if upgrade.ammo.is_some() {
             set_num(game, other, &format!("ammo_{}_max", upgrade.kind), maximum);
         }

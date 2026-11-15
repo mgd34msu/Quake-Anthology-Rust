@@ -79,7 +79,7 @@ pub fn screenshot_name(naming: &ScreenshotNaming, index: usize) -> String {
 
 
 /// `ScreenshotFormat` in `capture/index.ts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenshotFormat {
     Tga,
     Png,

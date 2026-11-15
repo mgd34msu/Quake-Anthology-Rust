@@ -68,7 +68,6 @@ pub fn step_regen(rule_time: i32, max: i32, increment: i32, count: i32, msec: i3
     }
     (elapsed, Some((count + increment).min(max)))
 }
-}
 
 #[cfg(test)]
 mod q3arena_client_extra_tests {

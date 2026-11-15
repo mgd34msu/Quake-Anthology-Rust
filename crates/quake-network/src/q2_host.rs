@@ -253,7 +253,7 @@ impl Q2ChallengeTable {
             }
             self.entries.remove(oldest);
         }
-        let value = (self.random() & 0x7fffffff) as i64;
+        let value = ((self.random)() & 0x7fffffff) as i64;
         self.entries.push((key, value, now));
         value
     }

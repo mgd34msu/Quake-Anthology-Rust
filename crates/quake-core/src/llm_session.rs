@@ -666,7 +666,8 @@ pub fn parse_chatgpt(text: Option<&str>) -> Result<ChatgptCredentials, LlmError>
             ..Default::default()
         });
     }
-    let value = record_of(&parse_json(text)?)?;
+    let parsed = parse_json(text)?;
+    let value = record_of(&parsed)?;
     if value.get("version") != Some(&Value::from(1)) {
         return Err(LlmError::message("Unsupported chatgpt.key format."));
     }
@@ -712,7 +713,8 @@ pub fn parse_preferences(text: Option<&str>) -> Result<LlmPreferences, LlmError>
     let Some(text) = text else {
         return Ok(LlmPreferences::default());
     };
-    let value = record_of(&parse_json(text)?)?;
+    let parsed = parse_json(text)?;
+    let value = record_of(&parsed)?;
     if value.get("version") != Some(&Value::from(1)) {
         return Err(LlmError::message("Unsupported llm.json format."));
     }
@@ -763,7 +765,8 @@ pub fn parse_preferences(text: Option<&str>) -> Result<LlmPreferences, LlmError>
 
 /// Parses `other.service` (`otherService` over JSON).
 pub fn parse_other_service(text: &str) -> Result<OtherService, LlmError> {
-    let value = record_of(&parse_json(text)?)?;
+    let parsed = parse_json(text)?;
+    let value = record_of(&parsed)?;
     if value.get("transport") != Some(&Value::from("openai-chat-completions")) {
         return Err(LlmError::message(
             "Other API requires an OpenAI Chat Completions compatible service.",
@@ -1332,7 +1335,9 @@ impl LlmSettingsService {
                 sub.insert("expiresAt".to_string(), Value::from(expires));
                 value.insert("subscription".to_string(), Value::Object(sub));
             }
-            _ => value.insert("subscription".to_string(), Value::Null),
+            _ => {
+                value.insert("subscription".to_string(), Value::Null);
+            }
         };
         self.write_file("chatgpt.key", &format!("{}\n", Value::Object(value)))
     }

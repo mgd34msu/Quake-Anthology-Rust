@@ -60,7 +60,7 @@ impl NumericProfile {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RandomState {
     Q3Lcg {
         seed: i32,

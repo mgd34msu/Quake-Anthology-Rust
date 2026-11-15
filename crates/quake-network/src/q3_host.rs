@@ -42,12 +42,10 @@ use crate::q3_server::{
 };
 use crate::q3_server_message::{
     encode_server_message, Gamestate, GamestateEntry, ServerMessageContext, ServerMessageCursor,
-    ServerMessageStep, ServerOperation, Terminal, SERVER_OPCODE_COMMAND,
+    ServerMessageStep, ServerOperation, SnapshotHistoryEntry, Terminal, SERVER_OPCODE_COMMAND,
 };
 use crate::q3_snapshot::{Q3ServerSnapshotHistory, Snapshot};
-use crate::q3_snapshot_history::{
-    EntryStatus, SnapshotHistory, SnapshotHistoryEntry, SNAPSHOT_BACKUP,
-};
+use crate::q3_snapshot_history::{EntryStatus, SnapshotHistory, SNAPSHOT_BACKUP};
 use crate::q3_state::{EntityState, Product};
 
 /// One sent-packet record for ping matching.
@@ -397,6 +395,7 @@ impl Q3ClientHost {
                 sequence,
                 dropped,
                 payload,
+                qport: _,
             } => {
                 if payload.len() < 4 {
                     return Err("Server message acknowledgement is truncated".to_string());
@@ -881,7 +880,7 @@ impl Q3ServerHost {
         bindings: &dyn Q3ServerBindings,
         server: &Q3PureServer,
         argv: &[String],
-        send_rejected: impl FnOnce(&mut Self, &dyn Q3ServerBindings),
+        send_rejected: impl FnOnce(&mut Q3ServerConnection, &dyn Q3ServerBindings),
     ) -> Result<Q3PureResult, String> {
         self.connection
             .verify_pure(bindings, server, argv, send_rejected)
@@ -909,7 +908,7 @@ impl Q3ServerHost {
 }
 
 /// `Terminal` re-export for callers decoding demos.
-pub use Terminal as Q3Terminal;
+pub use crate::q3_server_message::Terminal as Q3Terminal;
 
 #[cfg(test)]
 mod q3_host_tests {

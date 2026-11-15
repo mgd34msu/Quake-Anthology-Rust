@@ -845,12 +845,7 @@ pub fn adapt_foreign_objectives(
     if !has_spawn {
         return ForeignAdaptation::NoSpawn;
     }
-    let rebuilt: Vec<String> = classnames
-        .iter()
-        .map(|c| format!("{{}}\n{{}}\n{{}}\n", c))
-        .collect();
     // Rebuild a minimal entity text that round-trips the classname list.
-    let _ = rebuilt;
     let body: String = classnames
         .iter()
         .map(|c| format!("\"classname\" \"{}\"\n", c))

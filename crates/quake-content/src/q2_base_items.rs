@@ -1309,7 +1309,7 @@ pub fn maximum_health_pickup(
     current: f64,
 ) -> (f64, f64) {
     let inc = if fill && deathmatch {
-        0
+        0.0
     } else {
         increase as f64
     };

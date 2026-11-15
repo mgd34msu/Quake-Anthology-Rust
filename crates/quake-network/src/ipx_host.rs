@@ -65,7 +65,8 @@ pub fn encode_ipx_packet(packet: &IpxPacket) -> Result<Vec<u8>, String> {
     }
     let mut bytes = vec![0u8; packet.payload.len() + 30];
     bytes[0..2].copy_from_slice(&65535u16.to_be_bytes());
-    bytes[2..4].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+    let total_length = bytes.len() as u16;
+    bytes[2..4].copy_from_slice(&total_length.to_be_bytes());
     bytes[4] = packet.hops;
     bytes[5] = packet.packet_type;
     write_address(&mut bytes, 6, &packet.to);
@@ -640,6 +641,74 @@ impl IpDatagramTransport for DosBoxIpxSocket {
 
     fn close_transport(&mut self) {
         self.socket_close()
+    }
+}
+
+impl<S: IpDatagramTransport> IpDatagramTransport for IpxGameTransport<S> {
+    fn address(&self) -> NetworkAddress {
+        self.socket.address()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.socket.is_closed()
+    }
+
+    fn max_datagram_bytes(&self) -> Option<usize> {
+        IpxGameTransport::max_datagram_bytes(self)
+    }
+
+    fn send_datagram(&mut self, to: &NetworkAddress, payload: &[u8]) -> bool {
+        self.send(to, payload)
+    }
+
+    fn poll_event(&mut self) -> Option<ReceiveEvent> {
+        self.poll()
+    }
+
+    fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String> {
+        self.socket.subscribe_readable(listener)
+    }
+
+    fn unsubscribe_readable(&mut self, handle: usize) {
+        self.socket.unsubscribe_readable(handle)
+    }
+
+    fn close_transport(&mut self) {
+        self.close()
+    }
+}
+
+impl IpDatagramTransport for Box<dyn IpDatagramTransport> {
+    fn address(&self) -> NetworkAddress {
+        (**self).address()
+    }
+
+    fn is_closed(&self) -> bool {
+        (**self).is_closed()
+    }
+
+    fn max_datagram_bytes(&self) -> Option<usize> {
+        (**self).max_datagram_bytes()
+    }
+
+    fn send_datagram(&mut self, to: &NetworkAddress, payload: &[u8]) -> bool {
+        (**self).send_datagram(to, payload)
+    }
+
+    fn poll_event(&mut self) -> Option<ReceiveEvent> {
+        (**self).poll_event()
+    }
+
+    fn subscribe_readable(&mut self, listener: Box<dyn FnMut()>) -> Result<usize, String> {
+        (**self).subscribe_readable(listener)
+    }
+
+    fn unsubscribe_readable(&mut self, handle: usize) {
+        (**self).unsubscribe_readable(handle)
+    }
+
+    fn close_transport(&mut self) {
+        (**self).close_transport()
     }
 }
 

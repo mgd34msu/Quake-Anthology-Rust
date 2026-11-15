@@ -1450,7 +1450,7 @@ pub fn chthon_pain(game: &mut Q1EntityServices, token: u64, damage: f64) -> Resu
     let max = game
         .entity(token)
         .map(|e| e.max_health)
-        .unwrap_or(CHTHOON_HEALTH);
+        .unwrap_or(CHTHON_HEALTH);
     if let Some(frame) = chthon_shock(health, max, health + damage) {
         emit(game, "frame", frame, Some(token), origin(game, token));
         emit(game, "use-targets", frame, Some(token), origin(game, token));

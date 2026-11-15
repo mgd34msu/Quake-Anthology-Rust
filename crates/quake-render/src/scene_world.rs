@@ -413,7 +413,10 @@ impl WorldScene {
 
     /// `remap` in `render/scene/world.ts`: the raw remap for a
     /// shader-less surface, else its registered shader.
-    pub fn selected_material(&self, surface: &WorldSurface) -> Option<&RegisteredSceneMaterial> {
+    pub fn selected_material<'a>(
+        &'a self,
+        surface: &'a WorldSurface,
+    ) -> Option<&'a RegisteredSceneMaterial> {
         if let Some(remap) = self.raw_remaps.get(&surface.index) {
             return Some(&remap.material);
         }
@@ -499,7 +502,7 @@ fn submissions_camera_of(camera: &SceneCamera) -> SubmissionsCamera {
     };
     SubmissionsCamera {
         origin: camera.origin,
-        axis: camera.axis,
+        axis: camera.axis.clone(),
         projection: camera.projection,
         viewport: crate::submissions::Rect {
             x: 0.0,
@@ -650,7 +653,7 @@ fn local_lights(lights: &[DynamicLight], model: &ViewModelTransform) -> Result<V
             let origin = local_point(f32_vec_of(light.origin), model)?;
             Ok(DynamicLight {
                 origin: f64_vec_of(origin),
-                radius: light.radius / scale,
+                radius: light.radius / f64::from(scale),
                 color: Vec3f64 {
                     x: light.color.x * f64::from(scale),
                     y: light.color.y * f64::from(scale),
@@ -1017,13 +1020,13 @@ impl WorldScene {
                 cull,
                 &projection,
             );
-            Ok(vec![sequence_draw_group(
+            Ok(vec![SceneOperation::Group(sequence_draw_group(
                 legacy_phase(material, &input.entity_rgba),
                 batches
                     .into_iter()
                     .map(|batch| legacy_batch_to_draw_batch(batch, true))
                     .collect(),
-            )])
+            ))])
         } else {
             let projector = create_view_projector(&input.camera, model)?;
             let projection = |point: Vec3f64| projector_point(&projector, point);
@@ -1036,13 +1039,13 @@ impl WorldScene {
                 cull,
                 &projection,
             );
-            Ok(vec![sequence_draw_group(
+            Ok(vec![SceneOperation::Group(sequence_draw_group(
                 legacy_phase(material, &input.entity_rgba),
                 batches
                     .into_iter()
                     .map(|batch| legacy_batch_to_draw_batch(batch, false))
                     .collect(),
-            )])
+            ))])
         }
     }
 

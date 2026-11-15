@@ -777,7 +777,7 @@ pub const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 pub const OAUTH_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `SubscriptionCredential` in `src/llm/auth.ts`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SubscriptionCredential {
     pub access_token: String,
     pub refresh_token: String,
