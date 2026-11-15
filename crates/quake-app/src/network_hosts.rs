@@ -1,7 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Application network host gates.
-//! Port of `network-q3.ts`/`network-q1.ts` (source admission subset).
+//! Application network host gates + the unified application server host.
+//! Port of `network-q3.ts`/`network-q1.ts` (source admission subset),
+//! `src/app/bootstrap/simulation/network-unified.ts`
+//! (`createUnifiedApplicationServerHost`: admit/disconnect/input/frame),
+//! `src/app/bootstrap/network/unified-server.ts` (`UnifiedServerNetwork`
+//! over `UnifiedChannel`), and `src/app/bootstrap/network/unified-control.ts`
+//! (control/input/handshake wire validation).
+//!
+//! The authoritative simulation seam (`SharedSimulation::admitPlayer`,
+//! `disconnectPlayer`, source `userInfo`/`playerCommand` dispatch, the
+//! checkpoint-value control/frame codecs) is not yet wired in Rust; the
+//! host below keeps the player table, admission, input validation and
+//! frame projection real and routes everything the simulation must
+//! consume through `pending_commands` / `UnifiedServerNetwork::poll`
+//! return values.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use quake_content::q2_player::q2_userinfo;
+use quake_contracts::gameplay::ArsenalIntent;
+use quake_contracts::identity::{ActorId, ClientId, IdentityOwner};
+use quake_contracts::protocol::{
+    Q1UserCommand, Q2RereleaseUserCommand, Q2UserCommand, Q3UserCommand, QwUserCommand, UserCommand,
+};
+use quake_contracts::session::{
+    ActorCommand, ActorCommandAngleSpace, CommandSource, SimulationEvent, SimulationEventPayload,
+    SimulationPresentation,
+};
+use quake_network::common_kernels::MovementBudget;
+use quake_network::endpoint::{address_key, same_address, NetworkAddress};
+use quake_network::session::CompositionIdentity;
+use quake_network::unified_packet::{decode_unified_packet, unified_token, UnifiedChannel, UnifiedDelivery};
+use serde_json::{json, Value};
+
+use crate::network_unified::{
+    assemble_frame, event_permitted, redact_presentation_events, resource_id, UnifiedPresentationFrame,
+    UnifiedResourceKey,
+};
 use crate::simulation_runtime::{SourceRuntime, SourceRuntimeKind};
 
 /// `createQ3ApplicationServerHost` source gate.
@@ -36,28 +73,2016 @@ pub fn server_id_valid(mode: &str, server_id: i64, saved: i64) -> Result<(), Str
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Userinfo helpers (`q2Userinfo` + `ip` injection, `network-unified.ts`).
+
+/// Parse a unified userinfo string and inject the connection address
+/// (`info` in `network-unified.ts`): loopback reads `localhost`, IP and
+/// IPX destinations read the address key.
+pub fn parse_userinfo_with_ip(userinfo: &str, address: &NetworkAddress) -> Vec<(String, String)> {
+    let mut values = q2_userinfo(userinfo);
+    let ip = match address {
+        NetworkAddress::Loopback { .. } => "localhost".to_string(),
+        other => address_key(other, false),
+    };
+    if let Some((_, value)) = values.iter_mut().find(|(key, _)| key == "ip") {
+        *value = ip;
+    } else {
+        values.push(("ip".to_string(), ip));
+    }
+    values
+}
+
+/// Serialize a userinfo table (`text` in `network-unified.ts`).
+pub fn userinfo_text(values: &[(String, String)]) -> String {
+    values
+        .iter()
+        .map(|(key, value)| format!("\\{key}\\{value}"))
+        .collect()
+}
+
+/// Look up a key in a parsed userinfo table.
+pub fn userinfo_get<'a>(values: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    values.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+// ---------------------------------------------------------------------------
+// Unified application server host.
+
+/// `UnifiedApplicationPlayer` (`network-unified.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedApplicationPlayer {
+    pub client: ClientId,
+    pub actor: ActorId,
+    pub source_entity: u32,
+}
+
+/// `admit` result (`network-unified.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnifiedAdmission {
+    Accepted { player: UnifiedApplicationPlayer },
+    Rejected { reason: String },
+}
+
+/// A validated host command awaiting the authoritative simulation.
+/// The TS `command` path ends in `simulation.playerCommand` (and
+/// per-source `userinfo`/`colors` dispatch); until
+/// `SharedSimulation` grows that seam the host validates, applies
+/// userinfo-local commands (`name`/`color`) and outboxes the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCommand {
+    pub player: UnifiedApplicationPlayer,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+fn valid_command_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' || first == '+' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+' || c == '-')
+}
+
+fn valid_command_args(args: &[String]) -> bool {
+    args.len() <= 128 && args.iter().all(|arg| arg.len() <= 8192 && !arg.contains('\0'))
+}
+
+/// `createUnifiedApplicationServerHost` (`network-unified.ts`): the
+/// simulation-independent host: player table, admission, userinfo,
+/// command dispatch, input validation and frame projection.
+pub struct UnifiedApplicationServerHost {
+    max_clients: usize,
+    mode: String,
+    epoch: u32,
+    owner: IdentityOwner,
+    players: HashMap<u32, UnifiedApplicationPlayer>,
+    userinfos: HashMap<u32, Vec<(String, String)>>,
+    generations: HashMap<u32, u32>,
+    pending: Vec<PendingCommand>,
+}
+
+impl UnifiedApplicationServerHost {
+    /// Host construction: `max_clients` in 1..=256, `mode` one of
+    /// `singleplayer`/`coop`/`deathmatch` (mirrors
+    /// `UnifiedControl.offer` validation).
+    pub fn new(owner: IdentityOwner, max_clients: usize, mode: impl Into<String>) -> Result<Self, String> {
+        if !(1..=256).contains(&max_clients) {
+            return Err("Invalid unified max clients".to_string());
+        }
+        let mode = mode.into();
+        if !["singleplayer", "coop", "deathmatch"].contains(&mode.as_str()) {
+            return Err("Invalid unified mode".to_string());
+        }
+        Ok(Self {
+            max_clients,
+            mode,
+            epoch: 1,
+            owner,
+            players: HashMap::new(),
+            userinfos: HashMap::new(),
+            generations: HashMap::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.max_clients
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn set_epoch(&mut self, epoch: u32) {
+        self.epoch = epoch;
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.players.len()
+    }
+
+    pub fn players(&self) -> Vec<UnifiedApplicationPlayer> {
+        self.players.values().cloned().collect()
+    }
+
+    pub fn userinfo_map(&self, player: &UnifiedApplicationPlayer) -> Option<&Vec<(String, String)>> {
+        self.userinfos.get(&player.client.slot())
+    }
+
+    /// `requirePlayer` (`network-unified.ts`).
+    pub fn require_player(&self, player: &UnifiedApplicationPlayer) -> Result<(), String> {
+        let current = self
+            .players
+            .get(&player.client.slot())
+            .ok_or_else(|| "Unified client belongs to a retired source player".to_string())?;
+        if current.client != player.client || !current.actor.equals(&player.actor) {
+            return Err("Unified client belongs to a retired source player".to_string());
+        }
+        Ok(())
+    }
+
+    /// `admit` (`network-unified.ts`): allocate the first free slot,
+    /// mint client/actor identities, install the player. Q3 private
+    /// client reservation (`sv_privateClients`/`sv_privatePassword`)
+    /// and Q2 `players.connect` policy need their source seams; the
+    /// slot/full policy here matches the TS loop for the remaining
+    /// families.
+    pub fn admit(&mut self, address: &NetworkAddress, userinfo: &str) -> UnifiedAdmission {
+        let values = parse_userinfo_with_ip(userinfo, address);
+        let mut slot = 0usize;
+        while slot < self.max_clients && self.players.contains_key(&(slot as u32)) {
+            slot += 1;
+        }
+        if slot >= self.max_clients {
+            return UnifiedAdmission::Rejected {
+                reason: "Server is full".to_string(),
+            };
+        }
+        let slot_u32 = slot as u32;
+        let generation = self.generations.get(&slot_u32).copied().unwrap_or(0) + 1;
+        self.generations.insert(slot_u32, generation);
+        let client = self.owner.client(slot_u32, generation);
+        let actor = self.owner.actor(slot_u32, generation);
+        let player = UnifiedApplicationPlayer {
+            client,
+            actor,
+            source_entity: slot_u32 + 1,
+        };
+        self.players.insert(slot_u32, player.clone());
+        self.userinfos.insert(slot_u32, values);
+        UnifiedAdmission::Accepted { player }
+    }
+
+    /// `carriedPlayer` (`network-unified.ts`): re-resolve a carried
+    /// client after a world change. Without the simulation actor
+    /// table the host resolves against its own player table.
+    pub fn carried_player(&mut self, client: &ClientId) -> Result<UnifiedApplicationPlayer, String> {
+        let player = self
+            .players
+            .get(&client.slot())
+            .ok_or_else(|| "Unified carried client has no source player".to_string())?;
+        if player.client != *client {
+            return Err("Unified carried client has no source player".to_string());
+        }
+        Ok(player.clone())
+    }
+
+    /// `disconnect` (`network-unified.ts`): retire the source player
+    /// and the session client. The simulation/session cleanup seam is
+    /// absent in Rust; the host table is the cleanup it owns.
+    pub fn disconnect(&mut self, player: &UnifiedApplicationPlayer) -> Result<(), String> {
+        self.require_player(player)?;
+        self.players.remove(&player.client.slot());
+        self.userinfos.remove(&player.client.slot());
+        Ok(())
+    }
+
+    /// `userinfo` (`network-unified.ts`): replace the stored table,
+    /// retaining the admitted `ip` (peer address).
+    pub fn userinfo(&mut self, player: &UnifiedApplicationPlayer, value: &str) -> Result<(), String> {
+        self.require_player(player)?;
+        let ip = self
+            .userinfos
+            .get(&player.client.slot())
+            .and_then(|values| userinfo_get(values, "ip"))
+            .unwrap_or("")
+            .to_string();
+        let mut values = q2_userinfo(value);
+        if !values.iter().any(|(key, _)| key == "ip") {
+            values.push(("ip".to_string(), ip));
+        }
+        self.userinfos.insert(player.client.slot(), values);
+        Ok(())
+    }
+
+    /// `command` (`network-unified.ts`): `name`/`color` update the
+    /// stored userinfo locally; everything else is validated and
+    /// outboxed for the simulation seam.
+    pub fn command(
+        &mut self,
+        player: &UnifiedApplicationPlayer,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.require_player(player)?;
+        if name.is_empty() || !valid_command_name(name) || !valid_command_args(args) {
+            return Err("invalid unified command".to_string());
+        }
+        if name == "name" {
+            let mut values = self
+                .userinfos
+                .get(&player.client.slot())
+                .cloned()
+                .unwrap_or_default();
+            let next = args.first().map(|value| value.as_str()).unwrap_or("unconnected");
+            let truncated: String = next.chars().take(15).collect();
+            if let Some((_, value)) = values.iter_mut().find(|(key, _)| key == "name") {
+                *value = truncated;
+            } else {
+                values.push(("name".to_string(), truncated));
+            }
+            self.userinfos.insert(player.client.slot(), values);
+            return Ok(());
+        }
+        if name == "color" {
+            let first = args.first().map(|value| value.as_str()).unwrap_or("0");
+            let second = args.get(1).map(|value| value.as_str()).unwrap_or(first);
+            let mut values = self
+                .userinfos
+                .get(&player.client.slot())
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in [("color_top", first), ("color_bottom", second)] {
+                if let Some((_, slot)) = values.iter_mut().find(|(k, _)| k == key) {
+                    *slot = value.to_string();
+                } else {
+                    values.push((key.to_string(), value.to_string()));
+                }
+            }
+            self.userinfos.insert(player.client.slot(), values);
+            return Ok(());
+        }
+        self.pending.push(PendingCommand {
+            player: player.clone(),
+            name: name.to_string(),
+            args: args.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// Drain commands awaiting the simulation seam.
+    pub fn take_pending_commands(&mut self) -> Vec<PendingCommand> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// `input` (`network-unified.ts`): validate the sequence and the
+    /// movement bounds, then stamp a remote-client actor command.
+    pub fn input(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        sequence: f64,
+        command: UserCommand,
+        arsenal: Option<ArsenalIntent>,
+    ) -> Result<ActorCommand, String> {
+        self.require_player(player)?;
+        if !crate::network_unified::input_sequence_valid(sequence) {
+            return Err("Invalid unified input sequence".to_string());
+        }
+        if !crate::network_unified::command_in_bounds(&command) {
+            return Err("Unified command movement outside provider bounds".to_string());
+        }
+        Ok(ActorCommand {
+            actor: player.actor.clone(),
+            source: CommandSource::RemoteClient { client: player.client.clone() },
+            sequence,
+            angle_space: Some(ActorCommandAngleSpace::Absolute),
+            command,
+            arsenal,
+        })
+    }
+
+    /// `resources` (`network-unified.ts`): resolve permitted sound
+    /// events through the declared-content lookup and dedupe by
+    /// resource id.
+    pub fn resources(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        events: &[SimulationEvent],
+        resolve: &dyn Fn(&str) -> Option<UnifiedResourceKey>,
+    ) -> Result<Vec<UnifiedResourceKey>, String> {
+        self.require_player(player)?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for event in events {
+            if !event_permitted(&player.client, event) {
+                continue;
+            }
+            let SimulationEventPayload::Sound { resource, .. } = &event.payload else {
+                continue;
+            };
+            let key = resolve(resource)
+                .ok_or_else(|| "Unified sound has no declared content resource".to_string())?;
+            let id = resource_id(&key)?;
+            if seen.insert(id) {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `presentationEvents` (`network-unified.ts`).
+    pub fn presentation_events(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        events: &[SimulationPresentation],
+    ) -> Vec<SimulationPresentation> {
+        redact_presentation_events(&player.actor, &player.client, events)
+    }
+
+    /// `initialPresentation` (`network-unified.ts`): the persistent
+    /// presentation events for a freshly admitted player.
+    pub fn initial_presentation(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        persistent: &[SimulationPresentation],
+    ) -> Vec<SimulationPresentation> {
+        self.presentation_events(player, persistent)
+    }
+
+    /// `frame` (`network-unified.ts`): the per-player frame with
+    /// audience-filtered events and redacted presentations.
+    pub fn frame(
+        &self,
+        player: &UnifiedApplicationPlayer,
+        acknowledged_input: f64,
+        frame: u64,
+        output_events: &[SimulationEvent],
+        presentations: &[SimulationPresentation],
+    ) -> Result<UnifiedPresentationFrame, String> {
+        self.require_player(player)?;
+        Ok(assemble_frame(
+            &player.actor,
+            &player.client,
+            self.epoch,
+            acknowledged_input,
+            frame,
+            output_events,
+            presentations,
+        ))
+    }
+
+    /// `changeWorld` host replacement: carry every admitted player
+    /// into the new host table. Returns the peers to re-offer; the
+    /// caller (server network) re-offers them.
+    pub fn carry_into(&mut self, previous: &UnifiedApplicationServerHost) -> Vec<UnifiedApplicationPlayer> {
+        let mut carried = Vec::new();
+        for player in previous.players.values() {
+            let next = UnifiedApplicationPlayer {
+                client: player.client.clone(),
+                actor: player.actor.clone(),
+                source_entity: player.source_entity,
+            };
+            self.players.insert(player.client.slot(), next.clone());
+            if let Some(values) = previous.userinfos.get(&player.client.slot()) {
+                self.userinfos.insert(player.client.slot(), values.clone());
+            }
+            carried.push(next);
+        }
+        carried
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire codecs. Ports of `unified-control.ts` encode/decode pairs for the
+// App-layer JSON envelope used by this crate (the checkpoint-value
+// `value.ts` codec the TS control layer uses is not ported in Rust, so
+// control/input/handshake/frame payloads use a bounded JSON envelope
+// validated to the same limits).
+
+fn bounded_string(value: &Value, maximum: usize) -> Result<String, String> {
+    let text = value.as_str().ok_or("invalid protocol string")?;
+    if text.len() > maximum || text.contains('\0') {
+        return Err("invalid protocol string".to_string());
+    }
+    Ok(text.to_string())
+}
+
+fn bounded_u32(value: &Value, minimum: u64, maximum: u64) -> Result<u32, String> {
+    let number = value.as_u64().ok_or("invalid protocol number")?;
+    if !(minimum..=maximum).contains(&number) {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    Ok(number as u32)
+}
+
+fn bounded_u64(value: &Value, minimum: u64, maximum: u64) -> Result<u64, String> {
+    let number = value.as_u64().ok_or("invalid protocol number")?;
+    if !(minimum..=maximum).contains(&number) {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    Ok(number)
+}
+
+fn finite_f64(value: &Value) -> Result<f64, String> {
+    let number = value.as_f64().ok_or("invalid protocol number")?;
+    if !number.is_finite() {
+        return Err("invalid protocol number".to_string());
+    }
+    Ok(number)
+}
+
+fn bounded_int(value: &Value, minimum: i64, maximum: i64) -> Result<i64, String> {
+    let number = finite_f64(value)?;
+    if number.fract() != 0.0 || number < minimum as f64 || number > maximum as f64 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    Ok(number as i64)
+}
+
+fn string_list(value: &Value, maximum: usize) -> Result<Vec<String>, String> {
+    let items = value.as_array().ok_or("invalid protocol list")?;
+    if items.len() > maximum {
+        return Err("invalid protocol list".to_string());
+    }
+    items.iter().map(|item| bounded_string(item, 8192)).collect()
+}
+
+fn valid_token(value: &str) -> Result<String, String> {
+    unified_token(value).map_err(|_| "invalid connection token".to_string())
+}
+
+fn valid_digest(value: &str) -> Result<String, String> {
+    if quake_contracts::content::is_content_digest(value) {
+        Ok(value.to_string())
+    } else {
+        Err("invalid content digest".to_string())
+    }
+}
+
+fn parse_map<'a>(bytes: &'a [u8]) -> Result<serde_json::Map<String, Value>, String> {
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("control exceeds protocol limit".to_string());
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "invalid control payload".to_string())?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "invalid control payload".to_string())
+}
+
+fn kind_of(map: &serde_json::Map<String, Value>) -> Result<String, String> {
+    bounded_string(map.get("kind").ok_or("missing control kind")?, 32)
+}
+
+/// `UnifiedControl` (`unified-control.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnifiedControl {
+    Offer {
+        epoch: u32,
+        digest: String,
+        mode: String,
+        max_clients: u32,
+    },
+    Ready {
+        epoch: u32,
+        composition: String,
+        userinfo: String,
+    },
+    Admitted {
+        epoch: u32,
+        client_slot: u32,
+        client_generation: u32,
+        actor_slot: u32,
+        actor_generation: u32,
+        source_entity: u32,
+    },
+    Resources {
+        epoch: u32,
+        resources: Vec<UnifiedResourceKey>,
+    },
+    ComponentCommand {
+        epoch: u32,
+        owner: String,
+        generation: u32,
+        args: Vec<String>,
+    },
+    Command {
+        epoch: u32,
+        name: String,
+        args: Vec<String>,
+    },
+    Userinfo {
+        epoch: u32,
+        value: String,
+    },
+    Disconnect {
+        reason: String,
+    },
+}
+
+fn resource_json(key: &UnifiedResourceKey) -> Value {
+    json!({
+        "content": key.content,
+        "path": key.path,
+        "digest": key.digest,
+        "byteLength": key.byte_length,
+    })
+}
+
+fn resource_from_json(value: &Value) -> Result<UnifiedResourceKey, String> {
+    let map = value.as_object().ok_or("invalid resource member")?;
+    let content = bounded_string(map.get("content").ok_or("invalid resource member")?, 8192)?;
+    let path = bounded_string(map.get("path").ok_or("invalid resource member")?, 1024)?;
+    let digest = bounded_string(map.get("digest").ok_or("invalid resource member")?, 128)?;
+    let byte_length = bounded_int(map.get("byteLength").ok_or("invalid resource member")?, 0, 2_147_483_647)?;
+    crate::network_unified::resource_key(content, path, digest, byte_length)
+        .map_err(|_| "invalid resource member".to_string())
+}
+
+/// `encodeUnifiedControl` (`unified-control.ts`).
+pub fn encode_control(control: &UnifiedControl) -> Vec<u8> {
+    let value = match control {
+        UnifiedControl::Offer { epoch, digest, mode, max_clients } => json!({
+            "kind": "offer", "epoch": epoch, "digest": digest, "mode": mode, "maxClients": max_clients,
+        }),
+        UnifiedControl::Ready { epoch, composition, userinfo } => json!({
+            "kind": "ready", "epoch": epoch, "composition": composition, "userinfo": userinfo,
+        }),
+        UnifiedControl::Admitted { epoch, client_slot, client_generation, actor_slot, actor_generation, source_entity } => json!({
+            "kind": "admitted", "epoch": epoch,
+            "client": { "slot": client_slot, "generation": client_generation },
+            "actor": { "slot": actor_slot, "generation": actor_generation },
+            "sourceEntity": source_entity,
+        }),
+        UnifiedControl::Resources { epoch, resources } => json!({
+            "kind": "resources", "epoch": epoch,
+            "resources": resources.iter().map(resource_json).collect::<Vec<_>>(),
+        }),
+        UnifiedControl::ComponentCommand { epoch, owner, generation, args } => json!({
+            "kind": "component-command", "epoch": epoch, "owner": owner, "generation": generation, "args": args,
+        }),
+        UnifiedControl::Command { epoch, name, args } => json!({
+            "kind": "command", "epoch": epoch, "name": name, "args": args,
+        }),
+        UnifiedControl::Userinfo { epoch, value } => json!({
+            "kind": "userinfo", "epoch": epoch, "value": value,
+        }),
+        UnifiedControl::Disconnect { reason } => json!({
+            "kind": "disconnect", "reason": reason,
+        }),
+    };
+    serde_json::to_vec(&value).unwrap_or_default()
+}
+
+/// `decodeUnifiedControl` (`unified-control.ts`) with the same field
+/// bounds (strings, epoch, command names, resource members).
+pub fn decode_control(bytes: &[u8]) -> Result<UnifiedControl, String> {
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("control exceeds protocol limit".to_string());
+    }
+    let map = parse_map(bytes)?;
+    let kind = kind_of(&map)?;
+    if kind == "disconnect" {
+        return Ok(UnifiedControl::Disconnect {
+            reason: bounded_string(map.get("reason").ok_or("invalid protocol string")?, 1024)?,
+        });
+    }
+    let epoch = bounded_u32(map.get("epoch").ok_or("invalid protocol number")?, 1, u32::MAX as u64)?;
+    match kind.as_str() {
+        "offer" => Ok(UnifiedControl::Offer {
+            epoch,
+            digest: valid_digest(&bounded_string(map.get("digest").ok_or("invalid content digest")?, 128)?)?,
+            mode: bounded_string(map.get("mode").ok_or("invalid protocol string")?, 32)?,
+            max_clients: bounded_u32(map.get("maxClients").ok_or("invalid protocol number")?, 1, 256)?,
+        }),
+        "ready" => Ok(UnifiedControl::Ready {
+            epoch,
+            composition: valid_digest(&bounded_string(map.get("composition").ok_or("invalid content digest")?, 128)?)?,
+            userinfo: bounded_string(map.get("userinfo").ok_or("invalid protocol string")?, 8192)?,
+        }),
+        "admitted" => {
+            let client = map.get("client").and_then(|v| v.as_object()).ok_or("invalid actor reference")?;
+            let actor = map.get("actor").and_then(|v| v.as_object()).ok_or("invalid actor reference")?;
+            Ok(UnifiedControl::Admitted {
+                epoch,
+                client_slot: bounded_u32(client.get("slot").ok_or("invalid actor reference")?, 0, 1_048_575)?,
+                client_generation: bounded_u32(client.get("generation").ok_or("invalid actor reference")?, 0, u32::MAX as u64)?,
+                actor_slot: bounded_u32(actor.get("slot").ok_or("invalid actor reference")?, 0, 1_048_575)?,
+                actor_generation: bounded_u32(actor.get("generation").ok_or("invalid actor reference")?, 0, u32::MAX as u64)?,
+                source_entity: bounded_u64(map.get("sourceEntity").ok_or("invalid protocol number")?, 0, u64::MAX)? as u32,
+            })
+        }
+        "resources" => {
+            let items = map.get("resources").and_then(|v| v.as_array()).ok_or("invalid resource list")?;
+            if items.len() > 32768 {
+                return Err("too many resource declarations".to_string());
+            }
+            Ok(UnifiedControl::Resources {
+                epoch,
+                resources: items.iter().map(resource_from_json).collect::<Result<_, _>>()?,
+            })
+        }
+        "component-command" => {
+            let args = string_list(map.get("args").ok_or("invalid component command")?, 128)?;
+            if args.is_empty() {
+                return Err("invalid component command".to_string());
+            }
+            Ok(UnifiedControl::ComponentCommand {
+                epoch,
+                owner: bounded_string(map.get("owner").ok_or("invalid component owner")?, 8192)?,
+                generation: bounded_u64(map.get("generation").ok_or("invalid protocol number")?, 0, u64::MAX)? as u32,
+                args,
+            })
+        }
+        "command" => {
+            let name = bounded_string(map.get("name").ok_or("invalid command")?, 128)?;
+            let args = string_list(map.get("args").ok_or("invalid command")?, 128)?;
+            if !valid_command_name(&name) {
+                return Err("invalid command".to_string());
+            }
+            Ok(UnifiedControl::Command { epoch, name, args })
+        }
+        "userinfo" => Ok(UnifiedControl::Userinfo {
+            epoch,
+            value: bounded_string(map.get("value").ok_or("invalid protocol string")?, 8192)?,
+        }),
+        _ => Err("unknown unified control".to_string()),
+    }
+}
+
+/// `UnifiedHandshake` (`unified-control.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnifiedHandshake {
+    Hello { nonce: String },
+    Challenge { nonce: String, token: String },
+    Connect { nonce: String, token: String },
+}
+
+/// `encodeUnifiedHandshake` (`unified-control.ts`).
+pub fn encode_handshake(handshake: &UnifiedHandshake) -> Vec<u8> {
+    let value = match handshake {
+        UnifiedHandshake::Hello { nonce } => json!({"kind": "hello", "nonce": nonce}),
+        UnifiedHandshake::Challenge { nonce, token } => json!({"kind": "challenge", "nonce": nonce, "token": token}),
+        UnifiedHandshake::Connect { nonce, token } => json!({"kind": "connect", "nonce": nonce, "token": token}),
+    };
+    serde_json::to_vec(&value).unwrap_or_default()
+}
+
+/// `decodeUnifiedHandshake` (`unified-control.ts`): malformed or
+/// foreign datagrams return `None` (they never acquire storage).
+pub fn decode_handshake(bytes: &[u8]) -> Option<UnifiedHandshake> {
+    if bytes.len() > 512 {
+        return None;
+    }
+    let map = parse_map(bytes).ok()?;
+    let kind = kind_of(&map).ok()?;
+    let nonce = valid_token(&bounded_string(map.get("nonce")?, 32).ok()?).ok()?;
+    match kind.as_str() {
+        "hello" => Some(UnifiedHandshake::Hello { nonce }),
+        "challenge" => Some(UnifiedHandshake::Challenge {
+            nonce,
+            token: valid_token(&bounded_string(map.get("token")?, 32).ok()?).ok()?,
+        }),
+        "connect" => Some(UnifiedHandshake::Connect {
+            nonce,
+            token: valid_token(&bounded_string(map.get("token")?, 32).ok()?).ok()?,
+        }),
+        _ => None,
+    }
+}
+
+fn vec3_json(value: &quake_contracts::math::Vec3) -> Value {
+    json!({"x": value.x, "y": value.y, "z": value.z})
+}
+
+fn vec3_from_json(value: &Value) -> Result<quake_contracts::math::Vec3, String> {
+    let map = value.as_object().ok_or("invalid vector")?;
+    Ok(quake_contracts::math::Vec3 {
+        x: finite_f64(map.get("x").ok_or("invalid vector")?)?,
+        y: finite_f64(map.get("y").ok_or("invalid vector")?)?,
+        z: finite_f64(map.get("z").ok_or("invalid vector")?)?,
+    })
+}
+
+fn triple_json(value: &[i32; 3]) -> Value {
+    json!([value[0], value[1], value[2]])
+}
+
+fn triple_from_json(value: &Value) -> Result<[i32; 3], String> {
+    let items = value.as_array().ok_or("expected three command angles")?;
+    if items.len() != 3 {
+        return Err("expected three command angles".to_string());
+    }
+    let mut out = [0i32; 3];
+    for (index, item) in items.iter().enumerate() {
+        out[index] = bounded_int(item, i32::MIN as i64, i32::MAX as i64)? as i32;
+    }
+    Ok(out)
+}
+
+/// `UserCommand` wire shape (`unified-control.ts` `readCommand`).
+pub fn encode_user_command(command: &UserCommand) -> Value {
+    match command {
+        UserCommand::Q3(value) => json!({
+            "kind": "q3", "buttons": value.buttons, "serverTimeMilliseconds": value.server_time_milliseconds,
+            "angleWords": triple_json(&value.angle_words), "weapon": value.weapon,
+            "forwardMove": value.forward_move, "rightMove": value.right_move, "upMove": value.up_move,
+        }),
+        UserCommand::Q2Rerelease(value) => json!({
+            "kind": "q2-rerelease", "buttons": value.buttons, "milliseconds": value.milliseconds,
+            "angles": vec3_json(&value.angles), "forwardMove": value.forward_move,
+            "sideMove": value.side_move, "serverFrame": value.server_frame,
+        }),
+        UserCommand::Q1Netquake(value) => json!({
+            "kind": "q1-netquake", "buttons": value.buttons, "forwardMove": value.forward_move,
+            "sideMove": value.side_move, "upMove": value.up_move, "impulse": value.impulse,
+            "acknowledgedServerTimeSeconds": value.acknowledged_server_time_seconds,
+            "viewAngles": vec3_json(&value.view_angles),
+        }),
+        UserCommand::Q1Quakeworld(value) => json!({
+            "kind": "q1-quakeworld", "buttons": value.buttons, "forwardMove": value.forward_move,
+            "sideMove": value.side_move, "upMove": value.up_move, "impulse": value.impulse,
+            "milliseconds": value.milliseconds, "angles": vec3_json(&value.angles),
+        }),
+        UserCommand::Q2Classic(value) => json!({
+            "kind": "q2-classic", "buttons": value.buttons, "forwardMove": value.forward_move,
+            "sideMove": value.side_move, "upMove": value.up_move, "impulse": value.impulse,
+            "milliseconds": value.milliseconds, "angleShorts": triple_json(&value.angle_shorts),
+            "lightLevel": value.light_level,
+        }),
+    }
+}
+
+/// `readCommand` (`unified-control.ts`): decode with the provider
+/// bounds; the result satisfies `unifiedCommandInBounds` by
+/// construction.
+pub fn decode_user_command(value: &Value) -> Result<UserCommand, String> {
+    let map = value.as_object().ok_or("invalid user command")?;
+    let field = |name: &str| map.get(name).ok_or_else(|| format!("missing command field {name}"));
+    let kind = bounded_string(field("kind")?, 16)?;
+    let buttons = bounded_int(field("buttons")?, 0, u32::MAX as i64)? as f64;
+    match kind.as_str() {
+        "q3" => Ok(UserCommand::Q3(Q3UserCommand {
+            buttons,
+            server_time_milliseconds: bounded_int(field("serverTimeMilliseconds")?, 0, 2_147_483_647)? as f64,
+            angle_words: triple_from_json(field("angleWords")?)?,
+            weapon: bounded_int(field("weapon")?, 0, 255)? as f64,
+            forward_move: bounded_int(field("forwardMove")?, -128, 127)? as f64,
+            right_move: bounded_int(field("rightMove")?, -128, 127)? as f64,
+            up_move: bounded_int(field("upMove")?, -128, 127)? as f64,
+        })),
+        "q2-rerelease" => Ok(UserCommand::Q2Rerelease(Q2RereleaseUserCommand {
+            buttons,
+            milliseconds: bounded_int(field("milliseconds")?, 0, 255)? as f64,
+            angles: vec3_from_json(field("angles")?)?,
+            forward_move: finite_f64(field("forwardMove")?)?,
+            side_move: finite_f64(field("sideMove")?)?,
+            server_frame: bounded_int(field("serverFrame")?, -1, 2_147_483_647)? as f64,
+        })),
+        "q1-netquake" => Ok(UserCommand::Q1Netquake(Q1UserCommand {
+            buttons,
+            forward_move: bounded_int(field("forwardMove")?, -32768, 32767)? as f64,
+            side_move: bounded_int(field("sideMove")?, -32768, 32767)? as f64,
+            up_move: bounded_int(field("upMove")?, -32768, 32767)? as f64,
+            impulse: bounded_int(field("impulse")?, 0, 255)? as f64,
+            acknowledged_server_time_seconds: finite_f64(field("acknowledgedServerTimeSeconds")?)?,
+            view_angles: vec3_from_json(field("viewAngles")?)?,
+        })),
+        "q1-quakeworld" => Ok(UserCommand::Q1Quakeworld(QwUserCommand {
+            buttons,
+            forward_move: bounded_int(field("forwardMove")?, -32768, 32767)? as f64,
+            side_move: bounded_int(field("sideMove")?, -32768, 32767)? as f64,
+            up_move: bounded_int(field("upMove")?, -32768, 32767)? as f64,
+            impulse: bounded_int(field("impulse")?, 0, 255)? as f64,
+            milliseconds: bounded_int(field("milliseconds")?, 0, 255)? as f64,
+            angles: vec3_from_json(field("angles")?)?,
+        })),
+        "q2-classic" => Ok(UserCommand::Q2Classic(Q2UserCommand {
+            buttons,
+            forward_move: bounded_int(field("forwardMove")?, -32768, 32767)? as f64,
+            side_move: bounded_int(field("sideMove")?, -32768, 32767)? as f64,
+            up_move: bounded_int(field("upMove")?, -32768, 32767)? as f64,
+            impulse: bounded_int(field("impulse")?, 0, 255)? as f64,
+            milliseconds: bounded_int(field("milliseconds")?, 0, 255)? as f64,
+            angle_shorts: triple_from_json(field("angleShorts")?)?,
+            light_level: bounded_int(field("lightLevel")?, 0, 255)? as f64,
+        })),
+        _ => Err("unknown command kind".to_string()),
+    }
+}
+
+fn arsenal_json(value: &ArsenalIntent) -> Value {
+    match &value.impulse {
+        Some(impulse) => json!({
+            "provider": value.provider, "weapon": value.weapon, "useHoldable": value.use_holdable, "impulse": impulse,
+        }),
+        None => json!({
+            "provider": value.provider, "weapon": value.weapon, "useHoldable": value.use_holdable,
+        }),
+    }
+}
+
+fn arsenal_from_json(value: &Value) -> Result<ArsenalIntent, String> {
+    let map = value.as_object().ok_or("invalid arsenal intent")?;
+    let provider = bounded_string(map.get("provider").ok_or("invalid arsenal intent")?, 8192)?;
+    let weapon = match map.get("weapon") {
+        None | Some(Value::Null) => None,
+        Some(item) => Some(bounded_string(item, 8192)?),
+    };
+    let use_holdable = map.get("useHoldable").and_then(|v| v.as_bool()).ok_or("invalid arsenal intent")?;
+    let impulse = match map.get("impulse") {
+        None => None,
+        Some(item) => Some(bounded_int(item, 0, 255)? as f64),
+    };
+    Ok(ArsenalIntent {
+        provider,
+        weapon,
+        use_holdable,
+        impulse,
+    })
+}
+
+/// `UnifiedInput` (`unified-control.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedInput {
+    pub sequence: f64,
+    pub command: UserCommand,
+    pub arsenal: Option<ArsenalIntent>,
+}
+
+/// `UnifiedInputBatch` (`unified-control.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedInputBatch {
+    pub epoch: u32,
+    pub commands: Vec<UnifiedInput>,
+}
+
+/// `encodeUnifiedInputs` (`unified-control.ts`).
+pub fn encode_inputs(batch: &UnifiedInputBatch) -> Vec<u8> {
+    let commands = batch
+        .commands
+        .iter()
+        .map(|input| {
+            let mut item = json!({
+                "sequence": input.sequence,
+                "command": encode_user_command(&input.command),
+            });
+            if let Some(arsenal) = &input.arsenal {
+                item.as_object_mut().unwrap().insert("arsenal".to_string(), arsenal_json(arsenal));
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&json!({"epoch": batch.epoch, "commands": commands})).unwrap_or_default()
+}
+
+/// `decodeUnifiedInputs` (`unified-control.ts`).
+pub fn decode_inputs(bytes: &[u8]) -> Result<UnifiedInputBatch, String> {
+    if bytes.len() > 65536 {
+        return Err("inputs exceed protocol limit".to_string());
+    }
+    let map = parse_map(bytes)?;
+    let epoch = bounded_u32(map.get("epoch").ok_or("invalid protocol number")?, 1, u32::MAX as u64)?;
+    let items = map.get("commands").and_then(|v| v.as_array()).ok_or("too many input commands")?;
+    if items.len() > 64 {
+        return Err("too many input commands".to_string());
+    }
+    let mut commands = Vec::with_capacity(items.len());
+    for item in items {
+        let record = item.as_object().ok_or("invalid input command")?;
+        let sequence = finite_f64(record.get("sequence").ok_or("invalid input sequence")?)?;
+        if sequence < 0.0 || sequence.fract() != 0.0 {
+            return Err("invalid input sequence".to_string());
+        }
+        let command = decode_user_command(record.get("command").ok_or("invalid user command")?)?;
+        let arsenal = match record.get("arsenal") {
+            None | Some(Value::Null) => None,
+            Some(arsenal) => Some(arsenal_from_json(arsenal)?),
+        };
+        commands.push(UnifiedInput {
+            sequence,
+            command,
+            arsenal,
+        });
+    }
+    Ok(UnifiedInputBatch { epoch, commands })
+}
+
+/// Frame envelope carried on the unreliable lane: epoch, acknowledgement
+/// and the admitted player binding. The authoritative
+/// `unified-frame-codec` byte format (models, prediction, snapshot) is
+/// not ported in Rust; simulation events and presentations travel as
+/// the host-side [`UnifiedPresentationFrame`] and are delivered over
+/// the reliable control lane as `resources`/future event carriers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnifiedFramePayload {
+    pub epoch: u32,
+    pub acknowledged_input: f64,
+    pub frame: u64,
+    pub client_slot: u32,
+    pub client_generation: u32,
+    pub actor_slot: u32,
+    pub actor_generation: u32,
+    pub source_entity: u32,
+    pub event_count: usize,
+    pub presentation_count: usize,
+}
+
+/// `frame_payload` from a host frame.
+pub fn frame_payload(frame: &UnifiedPresentationFrame, player: &UnifiedApplicationPlayer) -> UnifiedFramePayload {
+    UnifiedFramePayload {
+        epoch: frame.epoch,
+        acknowledged_input: frame.acknowledged_input,
+        frame: frame.frame,
+        client_slot: player.client.slot(),
+        client_generation: player.client.generation(),
+        actor_slot: player.actor.slot(),
+        actor_generation: player.actor.generation(),
+        source_entity: player.source_entity,
+        event_count: frame.events.len(),
+        presentation_count: frame.presentations.len(),
+    }
+}
+
+/// Encode a frame envelope for the unreliable lane.
+pub fn encode_frame(payload: &UnifiedFramePayload) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "epoch": payload.epoch,
+        "acknowledgedInput": payload.acknowledged_input,
+        "frame": payload.frame,
+        "client": { "slot": payload.client_slot, "generation": payload.client_generation },
+        "actor": { "slot": payload.actor_slot, "generation": payload.actor_generation },
+        "sourceEntity": payload.source_entity,
+        "eventCount": payload.event_count,
+        "presentationCount": payload.presentation_count,
+    }))
+    .unwrap_or_default()
+}
+
+/// Decode a frame envelope, validating the binding fields.
+pub fn decode_frame(bytes: &[u8]) -> Result<UnifiedFramePayload, String> {
+    if bytes.len() > 65536 {
+        return Err("frame exceeds protocol limit".to_string());
+    }
+    let map = parse_map(bytes)?;
+    let client = map.get("client").and_then(|v| v.as_object()).ok_or("invalid frame binding")?;
+    let actor = map.get("actor").and_then(|v| v.as_object()).ok_or("invalid frame binding")?;
+    Ok(UnifiedFramePayload {
+        epoch: bounded_u32(map.get("epoch").ok_or("invalid protocol number")?, 1, u32::MAX as u64)?,
+        acknowledged_input: finite_f64(map.get("acknowledgedInput").ok_or("invalid frame acknowledgement")?)?,
+        frame: bounded_u64(map.get("frame").ok_or("invalid protocol number")?, 0, u64::MAX)?,
+        client_slot: bounded_u32(client.get("slot").ok_or("invalid frame binding")?, 0, 1_048_575)?,
+        client_generation: bounded_u32(client.get("generation").ok_or("invalid frame binding")?, 0, u32::MAX as u64)?,
+        actor_slot: bounded_u32(actor.get("slot").ok_or("invalid frame binding")?, 0, 1_048_575)?,
+        actor_generation: bounded_u32(actor.get("generation").ok_or("invalid frame binding")?, 0, u32::MAX as u64)?,
+        source_entity: bounded_u64(map.get("sourceEntity").ok_or("invalid frame binding")?, 0, u64::MAX)? as u32,
+        event_count: bounded_u64(map.get("eventCount").ok_or("invalid frame binding")?, 0, u64::MAX)? as usize,
+        presentation_count: bounded_u64(map.get("presentationCount").ok_or("invalid frame binding")?, 0, u64::MAX)? as usize,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Server network. Port of `UnifiedServerNetwork` (`unified-server.ts`):
+// challenge cookies, per-peer `UnifiedChannel`s, control/input dispatch
+// into the host, NetQuake input collapse, timeouts and publish.
+
+const COOKIE_WINDOW_MILLISECONDS: u64 = 10000;
+const MAX_PEERS_PER_ADDRESS: usize = 8;
+const UNREADY_TIMEOUT_MILLISECONDS: u64 = 60000;
+const CONNECTION_TIMEOUT_MILLISECONDS: u64 = 30000;
+
+/// One authenticated peer (`Peer` in `unified-server.ts`).
+pub struct UnifiedServerPeer {
+    address: NetworkAddress,
+    #[allow(dead_code)]
+    token: String,
+    nonce: String,
+    channel: UnifiedChannel,
+    player: Option<UnifiedApplicationPlayer>,
+    ready: bool,
+    last_received: u64,
+    created: u64,
+    budget: MovementBudget,
+    last_queued_input: f64,
+    last_submitted_input: f64,
+    required_reliable: u32,
+    closing: bool,
+}
+
+/// `poll` outcome: authoritative commands for the simulation step plus
+/// outgoing datagrams for the transport.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnifiedPollOutcome {
+    pub commands: Vec<ActorCommand>,
+    pub outgoing: Vec<(NetworkAddress, Vec<u8>)>,
+}
+
+/// `UnifiedServerNetwork` (`unified-server.ts`) over in-process
+/// datagrams: `poll`/`publish` take and return datagrams so the same
+/// code drives UDP sockets and loopback tests.
+pub struct UnifiedServerNetwork {
+    host: UnifiedApplicationServerHost,
+    composition: CompositionIdentity,
+    epoch: u32,
+    #[allow(dead_code)]
+    now: u64,
+    secret: Vec<u8>,
+    peers: HashMap<String, UnifiedServerPeer>,
+    commands: Vec<ActorCommand>,
+    logs: Vec<String>,
+}
+
+fn server_secret() -> Vec<u8> {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let hex = quake_foundation::sha256_hex(format!("{count}:{nanos}:{pid}").as_bytes());
+    hex.as_bytes().to_vec()
+}
+
+impl UnifiedServerNetwork {
+    pub fn new(host: UnifiedApplicationServerHost, composition: CompositionIdentity) -> Self {
+        let epoch = host.epoch();
+        Self {
+            host,
+            composition,
+            epoch,
+            now: 0,
+            secret: server_secret(),
+            peers: HashMap::new(),
+            commands: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    pub fn host(&self) -> &UnifiedApplicationServerHost {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut UnifiedApplicationServerHost {
+        &mut self.host
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn logs(&self) -> &[String] {
+        &self.logs
+    }
+
+    fn cookie(&self, address: &NetworkAddress, nonce: &str, now: u64, windows_back: u64) -> String {
+        let window = now / COOKIE_WINDOW_MILLISECONDS - windows_back;
+        let mut material = Vec::new();
+        material.extend_from_slice(&self.secret);
+        material.extend_from_slice(address_key(address, true).as_bytes());
+        material.extend_from_slice(b"|");
+        material.extend_from_slice(nonce.as_bytes());
+        material.extend_from_slice(b"|");
+        material.extend_from_slice(window.to_string().as_bytes());
+        let digest = quake_foundation::sha256_hex(&material);
+        digest.chars().take(32).collect()
+    }
+
+    fn queue_control(peer: &mut UnifiedServerPeer, control: &UnifiedControl) -> Result<u32, String> {
+        let sequence = peer.channel.queue_reliable(&encode_control(control))?;
+        peer.required_reliable = sequence;
+        Ok(sequence)
+    }
+
+    fn offer_peer(
+        peer: &mut UnifiedServerPeer,
+        epoch: u32,
+        digest: &str,
+        mode: &str,
+        max_clients: usize,
+    ) -> Result<(), String> {
+        peer.ready = false;
+        peer.last_queued_input = -1.0;
+        peer.last_submitted_input = -1.0;
+        let control = UnifiedControl::Offer {
+            epoch,
+            digest: digest.to_string(),
+            mode: mode.to_string(),
+            max_clients: max_clients as u32,
+        };
+        let sequence = peer.channel.queue_reliable(&encode_control(&control))?;
+        peer.required_reliable = sequence;
+        Ok(())
+    }
+
+    fn flush_peer(peer: &mut UnifiedServerPeer, now: u64) -> Result<Vec<Vec<u8>>, String> {
+        peer.channel.flush(now)
+    }
+
+    fn drop_peer(&mut self, token: &str, reason: &str, now: u64) -> Vec<(NetworkAddress, Vec<u8>)> {
+        let Some(mut peer) = self.peers.remove(token) else {
+            return Vec::new();
+        };
+        if peer.closing {
+            // Already closing: restore so the timeout sweep retires it.
+            self.peers.insert(token.to_string(), peer);
+            return Vec::new();
+        }
+        peer.closing = true;
+        peer.ready = false;
+        let address = peer.address.clone();
+        if let Some(player) = peer.player.take() {
+            let actor = player.actor.clone();
+            self.commands.retain(|command| !command.actor.equals(&actor));
+            if let Err(error) = self.host.disconnect(&player) {
+                self.logs.push(format!("Unified disconnect cleanup failed: {error}"));
+            }
+        }
+        self.logs.push(format!(
+            "Unified peer {} disconnected: {}",
+            address_key(&address, true),
+            quake_network::common_kernels::printable_peer_text(reason, 1024)
+        ));
+        let disconnect = UnifiedControl::Disconnect {
+            reason: reason.chars().take(1024).collect(),
+        };
+        Self::queue_control(&mut peer, &disconnect).ok();
+        let flushed = Self::flush_peer(&mut peer, now).unwrap_or_default();
+        self.peers.insert(token.to_string(), peer);
+        flushed.into_iter().map(|payload| (address.clone(), payload)).collect()
+    }
+
+    fn accept_control(&mut self, token: &str, bytes: &[u8], now: u64) -> Result<(), String> {
+        let control = decode_control(bytes)?;
+        if let UnifiedControl::Disconnect { reason } = &control {
+            self.drop_peer(token, reason, now);
+            return Ok(());
+        }
+        let epoch = match &control {
+            UnifiedControl::Offer { epoch, .. }
+            | UnifiedControl::Ready { epoch, .. }
+            | UnifiedControl::Admitted { epoch, .. }
+            | UnifiedControl::Resources { epoch, .. }
+            | UnifiedControl::ComponentCommand { epoch, .. }
+            | UnifiedControl::Command { epoch, .. }
+            | UnifiedControl::Userinfo { epoch, .. } => *epoch,
+            UnifiedControl::Disconnect { .. } => unreachable!("disconnect handled above"),
+        };
+        if epoch != self.epoch {
+            return Ok(());
+        }
+        match control {
+            UnifiedControl::Ready { composition, userinfo, .. } => {
+                if composition != self.composition.digest {
+                    return Err("Client content composition differs from the server".to_string());
+                }
+                let peer_ready = self.peers.get(token).map(|peer| peer.ready).unwrap_or(false);
+                if peer_ready {
+                    return Ok(());
+                }
+                let already = self.peers.get(token).and_then(|peer| peer.player.clone());
+                let player = match already {
+                    None => {
+                        let address = self.peers.get(token).map(|peer| peer.address.clone()).ok_or("unknown peer")?;
+                        match self.host.admit(&address, &userinfo) {
+                            UnifiedAdmission::Accepted { player } => player,
+                            UnifiedAdmission::Rejected { reason } => return Err(reason),
+                        }
+                    }
+                    Some(player) => {
+                        self.host.userinfo(&player, &userinfo)?;
+                        player
+                    }
+                };
+                let admitted = UnifiedControl::Admitted {
+                    epoch: self.epoch,
+                    client_slot: player.client.slot(),
+                    client_generation: player.client.generation(),
+                    actor_slot: player.actor.slot(),
+                    actor_generation: player.actor.generation(),
+                    source_entity: player.source_entity,
+                };
+                let peer = self.peers.get_mut(token).ok_or("unknown peer")?;
+                peer.player = Some(player);
+                Self::queue_control(peer, &admitted)?;
+                let peer = self.peers.get_mut(token).ok_or("unknown peer")?;
+                peer.ready = true;
+                Ok(())
+            }
+            UnifiedControl::Command { name, args, .. } => {
+                let player = self.require_ready_player(token)?;
+                self.host.command(&player, &name, &args)
+            }
+            UnifiedControl::Userinfo { value, .. } => {
+                let player = self.require_ready_player(token)?;
+                self.host.userinfo(&player, &value)
+            }
+            UnifiedControl::ComponentCommand { .. } => {
+                self.require_ready_player(token)?;
+                Err("No component command receiver".to_string())
+            }
+            _ => Err("Client sent a server-only control message".to_string()),
+        }
+    }
+
+    fn require_ready_player(&self, token: &str) -> Result<UnifiedApplicationPlayer, String> {
+        let peer = self.peers.get(token).ok_or("unknown peer")?;
+        if peer.player.is_none() || !peer.ready {
+            return Err("Client command arrived before world admission".to_string());
+        }
+        Ok(peer.player.clone().unwrap())
+    }
+
+    fn accept_inputs(&mut self, token: &str, bytes: &[u8], now: u64) -> Result<(), String> {
+        let ready = self
+            .peers
+            .get(token)
+            .map(|peer| peer.player.is_some() && peer.ready)
+            .unwrap_or(false);
+        if !ready {
+            return Ok(());
+        }
+        let batch = decode_inputs(bytes)?;
+        if batch.epoch != self.epoch {
+            return Ok(());
+        }
+        for input in batch.commands {
+            let sequence = input.sequence;
+            let milliseconds = match &input.command {
+                UserCommand::Q1Quakeworld(value) => value.milliseconds,
+                UserCommand::Q2Classic(value) => value.milliseconds,
+                UserCommand::Q2Rerelease(value) => value.milliseconds,
+                UserCommand::Q3(_) | UserCommand::Q1Netquake(_) => 0.0,
+            };
+            let chain = {
+                let peer = self.peers.get(token).ok_or("unknown peer")?;
+                if sequence <= peer.last_queued_input {
+                    false
+                } else {
+                    let mut probe = MovementBudget {
+                        cap: peer.budget.cap,
+                        refill: peer.budget.refill,
+                        balance: peer.budget.balance,
+                        last: peer.budget.last,
+                    };
+                    probe.admit(milliseconds, now as i64)
+                }
+            };
+            if !chain {
+                if let Some(peer) = self.peers.get_mut(token) {
+                    // Budget overruns keep the queue cursor but admit nothing
+                    // (`acceptInputs` in `unified-server.ts`).
+                    peer.last_queued_input = sequence;
+                }
+                continue;
+            }
+            let player = self.require_ready_player(token)?;
+            let command = self.host.input(&player, input.sequence, input.command, input.arsenal)?;
+            if let Some(peer) = self.peers.get_mut(token) {
+                peer.budget.admit(milliseconds, now as i64);
+                peer.last_queued_input = sequence;
+            }
+            self.commands.push(command);
+        }
+        Ok(())
+    }
+
+    fn handle_datagram(&mut self, from: &NetworkAddress, payload: &[u8], now: u64, outgoing: &mut Vec<(NetworkAddress, Vec<u8>)>) {
+        if decode_unified_packet(payload).is_some() {
+            let Some(packet) = decode_unified_packet(payload) else {
+                return;
+            };
+            let token = match &packet {
+                quake_network::unified_packet::UnifiedPacket::Ack { token, .. }
+                | quake_network::unified_packet::UnifiedPacket::Data { token, .. } => token.clone(),
+            };
+            let address_matches = self
+                .peers
+                .get(&token)
+                .map(|peer| same_address(&peer.address, from, true))
+                .unwrap_or(false);
+            if !address_matches {
+                return;
+            }
+            if let Some(peer) = self.peers.get_mut(&token) {
+                peer.last_received = now;
+            }
+            let deliveries = match self.peers.get_mut(&token).map(|peer| peer.channel.receive(payload, now)) {
+                Some(Ok(deliveries)) => deliveries,
+                _ => {
+                    let flushed = self.drop_peer(&token, "Unified reliable assembly timed out", now);
+                    outgoing.extend(flushed);
+                    return;
+                }
+            };
+            for delivery in deliveries {
+                if self.peers.get(&token).map(|peer| peer.closing).unwrap_or(false) {
+                    break;
+                }
+                match delivery {
+                    UnifiedDelivery::Reliable { payload: message, .. } => {
+                        if let Err(error) = self.accept_control(&token, &message, now) {
+                            let flushed = self.drop_peer(&token, &error, now);
+                            outgoing.extend(flushed);
+                            break;
+                        }
+                    }
+                    UnifiedDelivery::Frame { payload: message, .. } => {
+                        if let Err(error) = self.accept_inputs(&token, &message, now) {
+                            let flushed = self.drop_peer(&token, &error, now);
+                            outgoing.extend(flushed);
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some(handshake) = decode_handshake(payload) else {
+            return;
+        };
+        match handshake {
+            UnifiedHandshake::Hello { nonce } => {
+                let token = self.cookie(from, &nonce, now, 0);
+                outgoing.push((
+                    from.clone(),
+                    encode_handshake(&UnifiedHandshake::Challenge { nonce: nonce.clone(), token }),
+                ));
+            }
+            UnifiedHandshake::Challenge { .. } => {}
+            UnifiedHandshake::Connect { nonce, token } => {
+                if let Some(existing) = self.peers.get(&token) {
+                    if existing.nonce == nonce && same_address(&existing.address, from, true) {
+                        if let Some(peer) = self.peers.get_mut(&token) {
+                            if let Ok(flush) = Self::flush_peer(peer, now) {
+                                for datagram in flush {
+                                    outgoing.push((from.clone(), datagram));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                if self.peers.len() >= self.host.max_clients() + 8 {
+                    return;
+                }
+                let per_address = self
+                    .peers
+                    .values()
+                    .filter(|peer| same_address(&peer.address, from, false))
+                    .count();
+                if per_address >= MAX_PEERS_PER_ADDRESS {
+                    return;
+                }
+                if token != self.cookie(from, &nonce, now, 0) && token != self.cookie(from, &nonce, now, 1) {
+                    return;
+                }
+                let Ok(channel) = UnifiedChannel::new(&token) else {
+                    return;
+                };
+                let mut peer = UnifiedServerPeer {
+                    address: from.clone(),
+                    token: token.clone(),
+                    nonce: nonce.clone(),
+                    channel,
+                    player: None,
+                    ready: false,
+                    last_received: now,
+                    created: now,
+                    budget: MovementBudget::new(),
+                    last_queued_input: -1.0,
+                    last_submitted_input: -1.0,
+                    required_reliable: 0,
+                    closing: false,
+                };
+                let epoch = self.epoch;
+                let digest = self.composition.digest.clone();
+                let mode = self.host.mode().to_string();
+                let max_clients = self.host.max_clients();
+                if let Err(error) = Self::offer_peer(&mut peer, epoch, &digest, &mode, max_clients) {
+                    self.logs.push(format!("Unified offer failed: {error}"));
+                    return;
+                }
+                self.peers.insert(token.clone(), peer);
+                if let Some(peer) = self.peers.get_mut(&token) {
+                    if let Ok(flush) = Self::flush_peer(peer, now) {
+                        for datagram in flush {
+                            outgoing.push((from.clone(), datagram));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `poll` (`unified-server.ts`): consume datagrams, dispatch
+    /// control/inputs into the host, sweep timeouts, flush peers and
+    /// return authoritative commands (NetQuake bursts collapsed to
+    /// the latest per actor).
+    pub fn poll(&mut self, incoming: &[(NetworkAddress, Vec<u8>)], now: u64) -> UnifiedPollOutcome {
+        self.now = now;
+        let mut outgoing = Vec::new();
+        for (from, payload) in incoming {
+            self.handle_datagram(from, payload, now, &mut outgoing);
+        }
+        // Timeout sweep (`unified-server.ts` `poll`): closing peers
+        // retire once their disconnect is acknowledged (or after 1s),
+        // unready peers drop on the signon timeout, idle peers drop on
+        // the connection timeout.
+        let peers_snapshot: Vec<(String, bool, bool, u64, u64, bool, u32)> = self
+            .peers
+            .iter()
+            .map(|(token, peer)| {
+                (
+                    token.clone(),
+                    peer.closing,
+                    peer.ready,
+                    peer.last_received,
+                    peer.created,
+                    peer.channel.acknowledged_reliable_sequence() >= peer.required_reliable && peer.required_reliable > 0,
+                    peer.required_reliable,
+                )
+            })
+            .collect();
+        for (token, closing, ready, last_received, created, acked, _) in peers_snapshot {
+            if closing && (now.saturating_sub(last_received) > 1000 || acked) {
+                self.peers.remove(&token);
+                continue;
+            }
+            if closing {
+                continue;
+            }
+            if !ready && now.saturating_sub(created) > UNREADY_TIMEOUT_MILLISECONDS {
+                let flushed = self.drop_peer(&token, "Signon timed out", now);
+                outgoing.extend(flushed);
+            } else if now.saturating_sub(last_received) > CONNECTION_TIMEOUT_MILLISECONDS {
+                let flushed = self.drop_peer(&token, "Connection timed out", now);
+                outgoing.extend(flushed);
+            }
+        }
+        for (_, peer) in self.peers.iter_mut() {
+            match Self::flush_peer(peer, now) {
+                Ok(datagrams) => {
+                    let address = peer.address.clone();
+                    outgoing.extend(datagrams.into_iter().map(|payload| (address.clone(), payload)));
+                }
+                Err(error) => {
+                    self.logs.push(format!("Unified flush failed: {error}"));
+                }
+            }
+        }
+        let pending = std::mem::take(&mut self.commands);
+        let commands = collapse_commands(pending);
+        for peer in self.peers.values_mut() {
+            if let Some(player) = &peer.player {
+                if let Some(command) = commands.iter().find(|command| command.actor.slot() == player.actor.slot() && command.actor.equals(&player.actor)) {
+                    peer.last_submitted_input = peer.last_submitted_input.max(command.sequence);
+                }
+            }
+        }
+        UnifiedPollOutcome { commands, outgoing }
+    }
+
+    /// `publish` (`unified-server.ts`): build the per-player frame and
+    /// queue it on the unreliable lane behind the reliable prefix.
+    pub fn publish(
+        &mut self,
+        frame: u64,
+        output_events: &[SimulationEvent],
+        presentations: &[SimulationPresentation],
+        now: u64,
+    ) -> Result<Vec<(NetworkAddress, Vec<u8>)>, String> {
+        self.now = now;
+        let mut outgoing = Vec::new();
+        let tokens: Vec<String> = self.peers.keys().cloned().collect();
+        for token in tokens {
+            let (player, acknowledged) = match self.peers.get(&token) {
+                Some(peer) if peer.ready && !peer.closing => {
+                    match &peer.player {
+                        Some(player) => (player.clone(), peer.last_submitted_input),
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let host_frame = self.host.frame(&player, acknowledged, frame, output_events, presentations)?;
+            let payload = frame_payload(&host_frame, &player);
+            let encoded = encode_frame(&payload);
+            let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
+            peer.channel.queue_frame(&encoded, peer.required_reliable)?;
+            let address = peer.address.clone();
+            let flushed = Self::flush_peer(peer, now)?;
+            outgoing.extend(flushed.into_iter().map(|datagram| (address.clone(), datagram)));
+        }
+        Ok(outgoing)
+    }
+
+    /// `disconnectClient` (`unified-server.ts`).
+    pub fn disconnect_client(&mut self, client: &ClientId, reason: &str, now: u64) -> Vec<(NetworkAddress, Vec<u8>)> {
+        let token = self
+            .peers
+            .iter()
+            .find_map(|(token, peer)| peer.player.as_ref().and_then(|player| (player.client == *client).then_some(token.clone())));
+        match token {
+            Some(token) => self.drop_peer(&token, reason, now),
+            None => Vec::new(),
+        }
+    }
+
+    /// `changeWorld` (`unified-server.ts`): replace the host, bump the
+    /// epoch and re-offer every peer with its carried player.
+    pub fn change_world(
+        &mut self,
+        host: UnifiedApplicationServerHost,
+        composition: CompositionIdentity,
+    ) -> Result<(), String> {
+        if self.epoch == u32::MAX {
+            return Err("Unified world sequence exhausted".to_string());
+        }
+        let mut next = host;
+        next.carry_into(&self.host);
+        self.host = next;
+        self.composition = composition;
+        self.epoch += 1;
+        self.host.set_epoch(self.epoch);
+        self.commands.clear();
+        let tokens: Vec<String> = self.peers.keys().cloned().collect();
+        for token in tokens {
+            let carried = self.peers.get(&token).and_then(|peer| {
+                peer.player
+                    .as_ref()
+                    .and_then(|player| self.host.carried_player(&player.client).ok())
+            });
+            let epoch = self.epoch;
+            let digest = self.composition.digest.clone();
+            let mode = self.host.mode().to_string();
+            let max_clients = self.host.max_clients();
+            if let Some(peer) = self.peers.get_mut(&token) {
+                if peer.closing {
+                    continue;
+                }
+                if let Some(carried) = carried {
+                    peer.player = Some(carried);
+                }
+                if let Err(error) = Self::offer_peer(peer, epoch, &digest, &mode, max_clients) {
+                    self.logs.push(format!("Unified re-offer failed: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `close` (`unified-server.ts`).
+    pub fn close(&mut self) -> Result<(), String> {
+        let tokens: Vec<String> = self.peers.keys().cloned().collect();
+        let mut failures = Vec::new();
+        for token in tokens {
+            if let Some(mut peer) = self.peers.remove(&token) {
+                if let Some(player) = peer.player.take() {
+                    if let Err(error) = self.host.disconnect(&player) {
+                        failures.push(error);
+                    }
+                }
+                peer.channel.close();
+            }
+        }
+        self.commands.clear();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Unified server shutdown failed: {}", failures.join("; ")))
+        }
+    }
+}
+
+/// NetQuake burst collapse (`UnifiedServerNetwork.poll`): one command
+/// per server frame; a burst replays the frame's elapsed time, so only
+/// the latest survives (impulse/arsenal merged from the burst).
+fn collapse_commands(pending: Vec<ActorCommand>) -> Vec<ActorCommand> {
+    let mut selected: Vec<ActorCommand> = Vec::new();
+    let mut latest: HashMap<u32, usize> = HashMap::new();
+    for command in pending {
+        let slot = command.actor.slot();
+        let is_netquake = matches!(command.command, UserCommand::Q1Netquake(_));
+        if !is_netquake {
+            latest.insert(slot, selected.len());
+            selected.push(command);
+            continue;
+        }
+        if let Some(&index) = latest.get(&slot) {
+            if matches!(selected[index].command, UserCommand::Q1Netquake(_)) {
+                let previous = selected[index].clone();
+                let mut merged = command;
+                let UserCommand::Q1Netquake(current) = &mut merged.command else {
+                    unreachable!("netquake checked above");
+                };
+                let UserCommand::Q1Netquake(prev) = &previous.command else {
+                    unreachable!("netquake checked above");
+                };
+                if current.impulse == 0.0 {
+                    current.impulse = prev.impulse;
+                }
+                if let Some(prev_arsenal) = &previous.arsenal {
+                    let same_provider = match &merged.arsenal {
+                        None => true,
+                        Some(current) => current.provider == prev_arsenal.provider,
+                    };
+                    if same_provider {
+                        let current_arsenal = merged.arsenal.take().unwrap_or_else(|| prev_arsenal.clone());
+                        merged.arsenal = Some(ArsenalIntent {
+                            provider: current_arsenal.provider.clone(),
+                            weapon: current_arsenal.weapon.or_else(|| prev_arsenal.weapon.clone()),
+                            use_holdable: current_arsenal.use_holdable || prev_arsenal.use_holdable,
+                            impulse: current_arsenal.impulse.or(prev_arsenal.impulse),
+                        });
+                    }
+                }
+                selected[index] = merged;
+                continue;
+            }
+        }
+        latest.insert(slot, selected.len());
+        selected.push(command);
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quake_contracts::identity::create_identity_owner;
+    use quake_contracts::math::Vec3;
+    use quake_contracts::protocol::{Q3UserCommand, QwUserCommand};
+    use quake_contracts::time::SourceTime;
+    use quake_network::session::{composition_identity, CanonicalValue};
+
+    fn composition() -> CompositionIdentity {
+        composition_identity(&CanonicalValue::Text("q2-classic-baseq2".to_string())).unwrap()
+    }
+
+    fn q3_command() -> UserCommand {
+        UserCommand::Q3(Q3UserCommand {
+            server_time_milliseconds: 100.0,
+            angle_words: [0, 0, 0],
+            buttons: 1.0,
+            weapon: 2.0,
+            forward_move: 10.0,
+            right_move: 0.0,
+            up_move: 0.0,
+        })
+    }
+
+    fn netquake_command(impulse: f64) -> UserCommand {
+        UserCommand::Q1Netquake(Q1UserCommand {
+            acknowledged_server_time_seconds: 1.0,
+            view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            forward_move: 0.0,
+            side_move: 0.0,
+            up_move: 0.0,
+            buttons: 0.0,
+            impulse,
+        })
+    }
+
+    fn host() -> UnifiedApplicationServerHost {
+        UnifiedApplicationServerHost::new(create_identity_owner("host"), 2, "coop").unwrap()
+    }
+
+    fn server() -> UnifiedServerNetwork {
+        UnifiedServerNetwork::new(host(), composition())
+    }
 
     #[test]
-    fn gates() {
-        let q3 = SourceRuntime {
-            kind: SourceRuntimeKind::Q3,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
+    fn userinfo_parse_text_round_trip() {
+        let address = NetworkAddress::Loopback { id: "peer".to_string() };
+        let values = parse_userinfo_with_ip("\\name\\Hero\\skin\\male", &address);
+        assert_eq!(userinfo_get(&values, "name"), Some("Hero"));
+        assert_eq!(userinfo_get(&values, "ip"), Some("localhost"));
+        let text = userinfo_text(&values);
+        assert!(text.contains("\\name\\Hero"));
+        assert!(text.contains("\\ip\\localhost"));
+    }
+
+    #[test]
+    fn admit_full_disconnect_retires_slot() {
+        let mut host = host();
+        let address = NetworkAddress::Loopback { id: "a".to_string() };
+        let first = match host.admit(&address, "\\name\\A") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
         };
-        assert!(q3_host_supported(&q3).is_ok());
-        assert!(q1_host_supported(&q3).is_err());
-        assert!(restore_requires_qvm(&q3, "restore").is_err());
-        assert!(restore_requires_qvm(&q3, "new").is_ok());
-        let qvm = SourceRuntime {
-            kind: SourceRuntimeKind::Q3Qvm,
-            product: "baseq3".to_string(),
-            edition: "classic".to_string(),
+        let second = match host.admit(&address, "\\name\\B") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
         };
-        assert!(restore_requires_qvm(&qvm, "restore").is_ok());
-        assert!(server_id_valid("restore", 1, 2).is_err());
-        assert!(server_id_valid("restore", 1, 1).is_ok());
+        assert_ne!(first.client.slot(), second.client.slot());
+        match host.admit(&address, "\\name\\C") {
+            UnifiedAdmission::Rejected { reason } => assert_eq!(reason, "Server is full"),
+            other => panic!("unexpected {other:?}"),
+        }
+        host.disconnect(&first).unwrap();
+        assert_eq!(host.player_count(), 1);
+        let third = match host.admit(&address, "\\name\\C") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
+        };
+        assert_eq!(third.client.slot(), first.client.slot());
+        assert!(third.client.generation() > first.client.generation());
+    }
+
+    #[test]
+    fn command_name_and_outbox_dispatch() {
+        let mut host = host();
+        let address = NetworkAddress::Loopback { id: "a".to_string() };
+        let player = match host.admit(&address, "\\name\\A") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
+        };
+        host.command(&player, "name", &["abcdefghijklmnop".to_string()]).unwrap();
+        let values = host.userinfo_map(&player).unwrap();
+        assert_eq!(userinfo_get(values, "name"), Some("abcdefghijklmno"));
+        host.command(&player, "say", &["hi".to_string()]).unwrap();
+        let pending = host.take_pending_commands();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "say");
+        assert!(host.command(&player, "bad name", &[]).is_err());
+    }
+
+    #[test]
+    fn input_validates_sequence_and_bounds() {
+        let host = host();
+        let address = NetworkAddress::Loopback { id: "a".to_string() };
+        let mut host = host;
+        let player = match host.admit(&address, "\\name\\A") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
+        };
+        let command = host.input(&player, 7.0, q3_command(), None).unwrap();
+        assert_eq!(command.sequence, 7.0);
+        assert!(matches!(command.source, CommandSource::RemoteClient { .. }));
+        assert!(host.input(&player, -1.0, q3_command(), None).is_err());
+        let over = UserCommand::Q3(Q3UserCommand {
+            server_time_milliseconds: 100.0,
+            angle_words: [0, 0, 0],
+            buttons: 0.0,
+            weapon: 0.0,
+            forward_move: 200.0,
+            right_move: 0.0,
+            up_move: 0.0,
+        });
+        assert!(host.input(&player, 8.0, over, None).is_err());
+    }
+
+    #[test]
+    fn control_round_trip() {
+        let resource = crate::network_unified::resource_key(
+            "content",
+            "maps/q2dm1.bsp",
+            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
+            12,
+        )
+        .unwrap();
+        for control in [
+            UnifiedControl::Offer { epoch: 1, digest: composition().digest.clone(), mode: "coop".to_string(), max_clients: 8 },
+            UnifiedControl::Ready { epoch: 1, composition: composition().digest.clone(), userinfo: "\\name\\A".to_string() },
+            UnifiedControl::Admitted { epoch: 1, client_slot: 0, client_generation: 1, actor_slot: 0, actor_generation: 1, source_entity: 1 },
+            UnifiedControl::Resources { epoch: 1, resources: vec![resource.clone()] },
+            UnifiedControl::ComponentCommand { epoch: 1, owner: "mod".to_string(), generation: 2, args: vec!["x".to_string()] },
+            UnifiedControl::Command { epoch: 1, name: "say".to_string(), args: vec!["hi".to_string()] },
+            UnifiedControl::Userinfo { epoch: 1, value: "\\name\\B".to_string() },
+            UnifiedControl::Disconnect { reason: "bye".to_string() },
+        ] {
+            assert_eq!(decode_control(&encode_control(&control)).unwrap(), control);
+        }
+    }
+
+    #[test]
+    fn handshake_round_trip_and_foreign_rejected() {
+        let nonce = "0123456789abcdef0123456789abcdef".to_string();
+        let token = "fedcba9876543210fedcba9876543210".to_string();
+        for handshake in [
+            UnifiedHandshake::Hello { nonce: nonce.clone() },
+            UnifiedHandshake::Challenge { nonce: nonce.clone(), token: token.clone() },
+            UnifiedHandshake::Connect { nonce, token },
+        ] {
+            assert_eq!(decode_handshake(&encode_handshake(&handshake)), Some(handshake));
+        }
+        assert_eq!(decode_handshake(b"garbage"), None);
+        assert_eq!(decode_handshake(b"{\"kind\":\"hello\",\"nonce\":\"short\"}"), None);
+    }
+
+    #[test]
+    fn inputs_round_trip() {
+        let batch = UnifiedInputBatch {
+            epoch: 3,
+            commands: vec![
+                UnifiedInput { sequence: 1.0, command: q3_command(), arsenal: None },
+                UnifiedInput {
+                    sequence: 2.0,
+                    command: UserCommand::Q1Quakeworld(QwUserCommand {
+                        milliseconds: 16.0,
+                        angles: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+                        forward_move: 10.0,
+                        side_move: 0.0,
+                        up_move: 0.0,
+                        buttons: 2.0,
+                        impulse: 3.0,
+                    }),
+                    arsenal: None,
+                },
+            ],
+        };
+        assert_eq!(decode_inputs(&encode_inputs(&batch)).unwrap(), batch);
+    }
+
+    #[test]
+    fn netquake_bursts_collapse_to_latest() {
+        let owner = create_identity_owner("test");
+        let actor = owner.actor(0, 1);
+        let client = owner.client(0, 1);
+        let make = |sequence: f64, impulse: f64| ActorCommand {
+            actor: actor.clone(),
+            source: CommandSource::RemoteClient { client: client.clone() },
+            sequence,
+            angle_space: Some(ActorCommandAngleSpace::Absolute),
+            command: netquake_command(impulse),
+            arsenal: None,
+        };
+        let collapsed = collapse_commands(vec![make(1.0, 0.0), make(2.0, 9.0), make(3.0, 0.0)]);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].sequence, 3.0);
+        match &collapsed[0].command {
+            UserCommand::Q1Netquake(value) => assert_eq!(value.impulse, 9.0),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cookie_is_stable_within_window() {
+        let server = server();
+        let address = NetworkAddress::Loopback { id: "peer".to_string() };
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(server.cookie(&address, nonce, 5000, 0), server.cookie(&address, nonce, 5000, 0));
+        assert_ne!(server.cookie(&address, nonce, 0, 0), server.cookie(&address, nonce, 10000, 0));
+    }
+
+    fn sound_event(resource: &str) -> SimulationEvent {
+        SimulationEvent {
+            sequence: 1,
+            time: SourceTime::milliseconds(0.0),
+            audience: quake_contracts::session::EventAudience::World,
+            payload: SimulationEventPayload::Sound {
+                resource: resource.to_string(),
+                actor: None,
+                origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                channel: 3.0,
+                volume: 1.0,
+                attenuation: 1.0,
+            },
+        }
+    }
+
+    #[test]
+    fn resources_resolve_dedupe_and_require_declaration() {
+        let mut host = host();
+        let address = NetworkAddress::Loopback { id: "a".to_string() };
+        let player = match host.admit(&address, "\\name\\A") {
+            UnifiedAdmission::Accepted { player } => player,
+            UnifiedAdmission::Rejected { reason } => panic!("rejected: {reason}"),
+        };
+        let key = crate::network_unified::resource_key(
+            "content",
+            "sound/announcer.wav",
+            "sha256:10cecfe08d312ff17c63529e280b976c50018f683f541cb03b2048c7a681ebf9",
+            4,
+        )
+        .unwrap();
+        let resolve = |resource: &str| (resource == "sound-1").then_some(key.clone());
+        let events = vec![sound_event("sound-1"), sound_event("sound-1")];
+        assert_eq!(host.resources(&player, &events, &resolve).unwrap().len(), 1);
+        assert!(host.resources(&player, &[sound_event("missing")], &|_: &str| None).is_err());
+    }
+
+    /// Loopback `admit → frame → disconnect` over a channel pair:
+    /// handshake cookies, offer/ready/admitted, an input command
+    /// reaching the server, a published frame reaching the client,
+    /// and server-initiated disconnect closing the session.
+    #[test]
+    fn loopback_admit_frame_disconnect() {
+        use crate::remote_application::{RemotePhase, UnifiedRemoteSession};
+
+        let client_address = NetworkAddress::Loopback { id: "client".to_string() };
+        let mut server = server();
+        let mut client = UnifiedRemoteSession::new("\\name\\Loopback\\skin\\male");
+
+        // Handshake: hello -> challenge -> connect -> offer.
+        let first = client.poll(&[], 0).unwrap();
+        assert!(!first.outgoing.is_empty());
+        let hello = &first.outgoing[0];
+        let server_out = server.poll(&[(client_address.clone(), hello.clone())], 0);
+        assert_eq!(server_out.outgoing.len(), 1);
+        let challenge = &server_out.outgoing[0].1;
+        let connect_out = client.poll(std::slice::from_ref(challenge), 10).unwrap();
+        assert_eq!(connect_out.outgoing.len(), 1);
+        let connect = &connect_out.outgoing[0];
+        let offer_out = server.poll(&[(client_address.clone(), connect.clone())], 10);
+        assert_eq!(server.peer_count(), 1);
+        assert!(!offer_out.outgoing.is_empty());
+
+        // Offer -> ready -> admitted.
+        let ready_out = client.poll(&offer_out.outgoing.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(), 20).unwrap();
+        assert_eq!(client.phase(), RemotePhase::Loading);
+        let admitted_out = server.poll(
+            &ready_out.outgoing.iter().map(|bytes| (client_address.clone(), bytes.clone())).collect::<Vec<_>>(),
+            30,
+        );
+        assert_eq!(server.host().player_count(), 1);
+        let _binding_out = client.poll(
+            &admitted_out.outgoing.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
+            40,
+        ).unwrap();
+        let binding = client.admitted().expect("admitted binding");
+        assert_eq!(binding.actor_slot, 0);
+
+        // Publish a frame: the client becomes active and acknowledges.
+        let frame_out = server.publish(1, &[], &[], 50).unwrap();
+        assert!(!frame_out.is_empty());
+        let frame_in = client.poll(
+            &frame_out.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
+            50,
+        ).unwrap();
+        assert_eq!(client.phase(), RemotePhase::Active);
+        assert_eq!(frame_in.frames.len(), 1);
+        assert_eq!(frame_in.frames[0].acknowledged_input, -1.0);
+
+        // Submit local input: the server poll surfaces the command.
+        let owner = create_identity_owner("loopback-client");
+        let command = ActorCommand {
+            actor: owner.actor(binding.actor_slot, binding.actor_generation),
+            source: CommandSource::LocalSeat {
+                seat: owner.seat(0),
+                client: owner.client(binding.client_slot, binding.client_generation),
+            },
+            sequence: 5.0,
+            angle_space: Some(ActorCommandAngleSpace::Absolute),
+            command: q3_command(),
+            arsenal: None,
+        };
+        client.submit(std::slice::from_ref(&command)).unwrap();
+        let input_out = client.poll(&[], 60).unwrap();
+        assert!(!input_out.outgoing.is_empty());
+        let inputs_in = server.poll(
+            &input_out.outgoing.iter().map(|bytes| (client_address.clone(), bytes.clone())).collect::<Vec<_>>(),
+            60,
+        );
+        assert_eq!(inputs_in.commands.len(), 1);
+        assert_eq!(inputs_in.commands[0].sequence, 5.0);
+        assert_eq!(inputs_in.commands[0].actor.slot(), binding.actor_slot);
+
+        // Server-initiated disconnect: host slot retires, client sees it.
+        let player = server
+            .host()
+            .players()
+            .into_iter()
+            .find(|player| player.actor.slot() == binding.actor_slot)
+            .expect("admitted player");
+        let drop_out = server.disconnect_client(&player.client, "bye", 70);
+        assert_eq!(server.host().player_count(), 0);
+        assert!(!drop_out.is_empty());
+        let disconnect_in = client.poll(
+            &drop_out.iter().map(|(_, bytes)| bytes.clone()).collect::<Vec<_>>(),
+            80,
+        ).unwrap();
+        assert_eq!(disconnect_in.disconnected.as_deref(), Some("bye"));
     }
 }

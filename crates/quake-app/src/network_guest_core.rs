@@ -52,6 +52,37 @@ pub fn disconnect_valid(retired: bool) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Guest callback boundary. Port of `q2GameCallback` / `Q2GameCallbackError`
+// in `src/app/bootstrap/network/types.ts`: every guest host entry point
+// funnels through this so a game-side fault surfaces as one wrapped
+// error instead of raw text.
+
+/// `Q2GameCallbackError` in `src/app/bootstrap/network/types.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2GameCallbackError {
+    pub cause: String,
+}
+
+impl std::fmt::Display for Q2GameCallbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Q2 game callback failed: {}", self.cause)
+    }
+}
+
+impl std::error::Error for Q2GameCallbackError {}
+
+/// `q2GameCallback` in `src/app/bootstrap/network/types.ts`.
+pub fn q2_game_callback<T>(callback: impl FnOnce() -> Result<T, String>) -> Result<T, Q2GameCallbackError> {
+    callback().map_err(|cause| Q2GameCallbackError { cause })
+}
+
+/// The full guest host core (`createQ2GuestHostCore`) lives in
+/// `crate::q2_guest_host::Q2GuestHostCore`; this module keeps the
+/// simulation-independent kernels plus the callback boundary both
+/// native editions share.
+pub use crate::q2_guest_host::{Q2ApplicationPlayer, Q2GuestHostCore, Q2GuestScene, Q2GuestWorld};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +103,13 @@ mod tests {
         assert!(!command_valid(0));
         assert!(disconnect_valid(true).is_err());
         assert!(disconnect_valid(false).is_ok());
+    }
+
+    #[test]
+    fn callback_wraps_faults_once() {
+        let ok = q2_game_callback(|| Ok(7));
+        assert_eq!(ok, Ok(7));
+        let err = q2_game_callback(|| Err("boom".to_string())).unwrap_err();
+        assert_eq!(err.to_string(), "Q2 game callback failed: boom");
     }
 }

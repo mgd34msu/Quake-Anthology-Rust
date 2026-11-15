@@ -134,6 +134,71 @@ impl<'a> SimulationEvents<'a> {
     }
 }
 
+/// Owned counterpart for the live `SharedSimulation` loop. The borrowed
+/// `SimulationEvents` above needs a `now` closure that closes over the
+/// simulation clock (self-referential), so the composition shell keeps
+/// its own queue that stores the sequence and time inline and emits a
+/// `Print` owned event every stepped frame. `SharedSimulation::tick`
+/// is the host that drives `set_time` + `push_print`.
+pub struct OwnedEvents {
+    events: Vec<SimulationEvent>,
+    seq: i64,
+    time: SourceTime,
+}
+
+impl OwnedEvents {
+    pub fn new(time: SourceTime) -> Self {
+        Self { events: Vec::new(), seq: 0, time }
+    }
+
+    pub fn set_time(&mut self, time: SourceTime) {
+        self.time = time;
+    }
+
+    pub fn pending(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn sequence(&self) -> i64 {
+        self.seq
+    }
+
+    pub fn push_print(&mut self, text: String) {
+        let event = SimulationEvent {
+            sequence: self.seq,
+            time: self.time.clone(),
+            payload: SimulationEventPayload::Message {
+                event: NetworkEvent::Print { level: 2, text },
+                source_presentation_sequence: None,
+            },
+            audience: EventAudience::World,
+        };
+        self.events.push(event);
+        self.seq += 1;
+    }
+
+    pub fn take(&mut self) -> Vec<SimulationEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn drain_events(&mut self, visit: &mut dyn FnMut(&SimulationEvent)) -> usize {
+        let mut count = 0;
+        self.events.retain(|event| {
+            visit(event);
+            count += 1;
+            false
+        });
+        count
+    }
+
+    pub fn assert_output_consumed(&self) -> Result<(), String> {
+        if !self.events.is_empty() {
+            return Err("Save requires consumed source output".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

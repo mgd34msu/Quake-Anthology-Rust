@@ -209,3 +209,4 @@ pub mod powerup_timers;
 pub mod ui_preferences;
 pub mod shared_actions;
 pub mod q1_view_rect;
+pub mod ui_controller;
