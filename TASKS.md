@@ -444,3 +444,40 @@ world registers (17), MG3 items, final/oldnew bosses; Q2b monster
 AI overrides; Q3 presentation runtimes; compat primary-player,
 formatGuestBuffer, browser/render syscall dispatch, native-input;
 foundations commands/cvars hubs, core/math donor views.
+
+## Re-audit #4 (after Wave 13, 2026-11-15)
+
+Totals: ported 1,535 (71.8% of 2,138), partial 588, stub 4,
+missing 8 (cluster sums 2,135; 3 barrel files counted across
+clusters differently than the 2,138 inventory).
+Weighted completion 85.6%. Goal % = strict ported share = **72%**.
+
+Per cluster P/Pa/S/M: q1 179/30/0/0 · q2a 62/69/1/0 ·
+q2b 68/84/0/0 · q3+rest 135/79/0/1 · compat+guest 264/11/0/0 ·
+app-sim 61/144/1/3 · app-rest+ui 128/102/1/0 ·
+world/move/render/net/bots 369/47/0/1 · foundations 269/22/1/3.
+
+Note: compat ported rose 173→264 largely because this auditor
+counted seam/trait-host ports as ported where the #3 auditor
+counted them partial; app-sim ported stayed 61 under a stricter
+body-scale criterion (runtime.ts 12,667L vs 3,528L Rust). Treat
+72% as measured under mixed strictness, consistent within each
+cluster's own trend.
+
+Missing (8): content/q3/base/records.ts; app-sim barrels
+simulation/index.ts, simulation/prediction.ts, simulation/q3/
+index.ts; render/worker-entry.ts; foundations media/material.ts,
+platform/gl-programs.ts, types/png.d.ts.
+Stubs (4): q2 foundation/callbacks.ts registry, app-sim
+bot-world gate, weapon-behavior-tool (CLI), platform/gl.ts.
+
+Top partial gaps: app-sim full SharedSimulation dispatch +
+real GuestCallRunner wiring (guest worlds on Mock), ApplicationBots
+service, foreign-match strategy classes, physics scene queries;
+Q2 live monster/item/mover/weapon callbacks; Q2b monster AI think;
+Q1 quakec derivation layer (12 files), campaign register;
+Q3 presentation live layer + character services; app-rest
+application.ts SDL host slice + settings controller registration;
+foundations LLM Codex transport, CommandBuffer extensions,
+FrameCapture, native-config absorb; world ServerBrowser,
+constructNavigation, Q2 codec dispatch.
