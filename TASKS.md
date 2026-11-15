@@ -481,3 +481,31 @@ application.ts SDL host slice + settings controller registration;
 foundations LLM Codex transport, CommandBuffer extensions,
 FrameCapture, native-config absorb; world ServerBrowser,
 constructNavigation, Q2 codec dispatch.
+
+## Re-audit #5 (after phase-1 live-wiring batch, 2026-11-15) — STRICT criteria
+
+Criteria tightened vs #3/#4: kernel/seam-only counterparts of live
+TS classes count as **partial**, not ported. Earlier audits counted
+seam-based live registers as ported in several clusters. The drop
+below is a criteria correction, not a regression: no code was
+removed; missing fell 8→1 and stubs 4→0.
+
+Totals (strict): ported 990 (46.3%), partial 1,147, stub 0,
+missing 1. Weighted completion 73.1%.
+Goal % = strict ported share = **46%**.
+
+Per cluster P/Pa/S/M: q1 44/165/0/0 · q2a 34/98/0/0 ·
+q2b 61/91/0/0 · q3+rest 88/130/0/0 · compat+guest 242/33/0/0 ·
+app-sim 25/184/0/0 · app-rest+ui 13/218/0/0 ·
+world/move/render/net/bots 260/157/0/0 · foundations 223/71/0/1.
+
+Missing (1): platform/controller.ts (SDL GameController FFI).
+Breadth is closed: 2,137/2,138 TS files have Rust counterparts,
+zero stubs. Remaining work is host wiring behind seams:
+world trace/combat/inventory/damage pipelines (content live
+classes), EngineSession + BSPTree scene + guest memory views
+(app-sim), SDL/render/audio/FS hosts (app-rest), x87/SSE numeric
++ SparseGuestMemory + Windows/format service installs (guest),
+platform FFI bodies (foundations). Next: port controller.ts,
+close pure-Rust wiring gaps, then compile/test debt pass
+(serialized cargo), then Task K.
