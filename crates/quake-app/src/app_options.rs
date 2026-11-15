@@ -403,7 +403,7 @@ impl Default for ApplicationOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ApplicationCommand {
     Help,
     Version,
@@ -835,7 +835,7 @@ pub fn parse_application_command(argv: &[String]) -> Result<ApplicationCommand, 
                 options.explicit_rules.capacity = true;
             }
             "--seed" => {
-                options.seed = integer(&value, "--seed", 0, 0xffffffff) as u64;
+                options.seed = integer(&value, "--seed", 0, 0xffffffff)? as u64;
             }
             "--frames" => {
                 options.frame_limit = Some(integer(&value, "--frames", 1, 9007199254740991)? as u64);

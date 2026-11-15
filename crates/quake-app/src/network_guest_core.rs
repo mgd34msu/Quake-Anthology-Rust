@@ -109,7 +109,7 @@ mod tests {
     fn callback_wraps_faults_once() {
         let ok = q2_game_callback(|| Ok(7));
         assert_eq!(ok, Ok(7));
-        let err = q2_game_callback(|| Err("boom".to_string())).unwrap_err();
+        let err = q2_game_callback::<i32>(|| Err("boom".to_string())).unwrap_err();
         assert_eq!(err.to_string(), "Q2 game callback failed: boom");
     }
 }

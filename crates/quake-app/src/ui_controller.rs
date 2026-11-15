@@ -317,7 +317,7 @@ impl NativeUiController {
             return Ok(());
         }
         let def = self.menus.get(id).expect("checked above");
-        let focus = def.items.iter().enumerate().find(|(_, item)| item.focusable()).map(|(i, _)| control_from_item(i, item).id);
+        let focus = def.items.iter().enumerate().find(|(_, item)| item.focusable()).map(|(i, item)| control_from_item(i, item).id);
         self.stack.push(MenuCursor { menu: id.to_string(), focus, scroll: 0.0 });
         self.held.clear();
         self.events.push(UiControllerEvent::Sound { sound: SOUND_OPEN.to_string() });
@@ -397,7 +397,7 @@ impl NativeUiController {
                     Some(def) => def,
                     None => return Vec::new(),
                 };
-                def.items.iter().enumerate().filter(|(_, item)| item.focusable()).map(|(i, _)| control_from_item(i, item).id).collect()
+                def.items.iter().enumerate().filter(|(_, item)| item.focusable()).map(|(i, item)| control_from_item(i, item).id).collect()
             }
             None => Vec::new(),
         }
@@ -842,7 +842,7 @@ impl NativeUiController {
         let (cx, cy) = self.cursor;
         def.items.iter().enumerate().filter(|(_, item)| item.focusable()).rev().find(|(_, item)| {
             cx >= item.rect.x && cy >= item.rect.y && cx < item.rect.x + item.rect.width && cy < item.rect.y + item.rect.height
-        }).map(|(i, _)| control_from_item(i, self.menus.get(&cursor.menu).expect("checked").items[i].clone()).id)
+        }).map(|(i, item)| control_from_item(i, item).id)
     }
 
     fn hit_list(&self) -> Option<String> {
@@ -851,7 +851,7 @@ impl NativeUiController {
         let (cx, cy) = self.cursor;
         def.items.iter().enumerate().filter(|(_, item)| item.focusable()).find(|(_, item)| {
             cx >= item.rect.x && cy >= item.rect.y && cx < item.rect.x + item.rect.width && cy < item.rect.y + item.rect.height
-        }).map(|(i, _)| control_from_item(i, self.menus.get(&cursor.menu).expect("checked").items[i].clone()).id)
+        }).map(|(i, item)| control_from_item(i, item).id)
     }
 
     fn set_focus(&mut self, id: String) {
@@ -981,7 +981,7 @@ impl NativeUiController {
                         });
                     }
                     commands.push(UiDrawCommand::Text {
-                        origin: Vec2 { x: control.rect.x + 8.0, y: y + 3.0 },
+                        origin: Vec2 { x: (control.rect.x + 8.0) as f32, y: (y + 3.0) as f32 },
                         text: row.cells.join("  "),
                         font: self.skin.font.clone(),
                         scale: font_scale,
@@ -993,7 +993,7 @@ impl NativeUiController {
                 commands.push(UiDrawCommand::Clip { rect: None });
             } else {
                 commands.push(UiDrawCommand::Text {
-                    origin: Vec2 { x: control.rect.x + 10.0, y: control.rect.y + 4.0 },
+                    origin: Vec2 { x: (control.rect.x + 10.0) as f32, y: (control.rect.y + 4.0) as f32 },
                     text: label,
                     font: self.skin.font.clone(),
                     scale: font_scale,
@@ -1264,7 +1264,7 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
             }
             let color = if vital.warning { skin.colors.accent } else { skin.colors.text };
             commands.push(UiDrawCommand::Text {
-                origin: Vec2 { x: rect.x + 8.0, y: rect.y + 4.0 },
+                origin: Vec2 { x: (rect.x + 8.0) as f32, y: (rect.y + 4.0) as f32 },
                 text: format!("{} {}", vital.label, vital.value),
                 font: skin.font.clone(),
                 scale: text_scale,
@@ -1277,14 +1277,14 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
     let line_height = skin.line_height * prefs.text_scale;
     for (index, (label, value, maximum, color)) in data.health_bars.iter().enumerate() {
         let y = 24.0 + index as f64 * (line_height + 16.0);
-        commands.push(UiDrawCommand::Text { origin: Vec2 { x: 320.0, y }, text: label.clone(), font: skin.font.clone(), scale: text_scale, color: skin.colors.text, align: "center".to_string(), shadow: true });
+        commands.push(UiDrawCommand::Text { origin: Vec2 { x: 320.0, y: y as f32 }, text: label.clone(), font: skin.font.clone(), scale: text_scale, color: skin.colors.text, align: "center".to_string(), shadow: true });
         commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 160.0, y: y + line_height + 2.0, width: 320.0, height: 8.0 }, color: skin.colors.panel });
         let ratio = if *maximum <= 0.0 { 0.0 } else { (*value / *maximum).clamp(0.0, 1.0) };
         commands.push(UiDrawCommand::Fill { rect: quake_contracts::ui::Rect { x: 160.0, y: y + line_height + 2.0, width: 320.0 * ratio, height: 8.0 }, color: *color });
     }
     for (index, notice) in data.notifications.iter().rev().take(6).enumerate() {
         commands.push(UiDrawCommand::Text {
-            origin: Vec2 { x: 12.0, y: 12.0 + index as f64 * line_height },
+            origin: Vec2 { x: 12.0, y: (12.0 + index as f64 * line_height) as f32 },
             text: notice.text.clone(),
             font: skin.font.clone(),
             scale: text_scale,
@@ -1310,7 +1310,7 @@ pub fn draw_common_hud(context: &UiDrawContext, data: &HudFrameData, options: &H
         let start = 160.0 - (lines.len() as f64 * line_height) / 2.0;
         for (index, line) in lines.iter().enumerate() {
             commands.push(UiDrawCommand::Text {
-                origin: Vec2 { x: 320.0, y: start + index as f64 * line_height },
+                origin: Vec2 { x: 320.0, y: (start + index as f64 * line_height) as f32 },
                 text: (*line).to_string(),
                 font: skin.font.clone(),
                 scale: text_scale,
@@ -1563,7 +1563,8 @@ pub fn q2_rerelease_layout(source: &str, frame: &Q2HudFrame, width: f64, height:
                     continue;
                 }
                 let weapon = frame.stat(53).unwrap_or(0);
-                let warning = atoi(frame.config(12350 + weapon as usize).split('|').nth(6).unwrap_or("0")) || 5;
+                let parsed = atoi(frame.config(12350 + weapon as usize).split('|').nth(6).unwrap_or("0"));
+                let warning = if parsed == 0 { 5 } else { parsed };
                 let alternate = if stat_index == 1 {
                     value <= 0 || (value <= 25 && flash)
                 } else if stat_index == 3 {

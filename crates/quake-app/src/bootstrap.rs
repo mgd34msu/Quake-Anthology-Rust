@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use quake_foundation::bounded_queue::BoundedQueue;
+use quake_foundation::BoundedQueue;
 
 use crate::app_options::{parse_application_command, ApplicationCommand, ApplicationOptions};
 use crate::simulation_runtime::{
@@ -415,7 +415,7 @@ pub fn open_application(options: ApplicationOptions) -> Result<Application, Stri
     Application::open(options)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StartupPlan {
     pub product: Option<String>,
     pub map: Option<String>,

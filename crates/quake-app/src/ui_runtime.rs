@@ -488,7 +488,7 @@ impl UiRuntime {
             });
             if let Some(text) = item.text.clone() {
                 commands.push(UiDrawCommand::Text {
-                    origin: Vec2 { x: item.rect.x + 10.0, y: item.rect.y + 4.0 },
+                    origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
                     text,
                     font: skin_font.to_string(),
                     scale: skin_font_scale,

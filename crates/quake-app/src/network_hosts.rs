@@ -784,9 +784,9 @@ fn vec3_json(value: &quake_contracts::math::Vec3) -> Value {
 fn vec3_from_json(value: &Value) -> Result<quake_contracts::math::Vec3, String> {
     let map = value.as_object().ok_or("invalid vector")?;
     Ok(quake_contracts::math::Vec3 {
-        x: finite_f64(map.get("x").ok_or("invalid vector")?)?,
-        y: finite_f64(map.get("y").ok_or("invalid vector")?)?,
-        z: finite_f64(map.get("z").ok_or("invalid vector")?)?,
+        x: finite_f64(map.get("x").ok_or("invalid vector")?)? as f32,
+        y: finite_f64(map.get("y").ok_or("invalid vector")?)? as f32,
+        z: finite_f64(map.get("z").ok_or("invalid vector")?)? as f32,
     })
 }
 

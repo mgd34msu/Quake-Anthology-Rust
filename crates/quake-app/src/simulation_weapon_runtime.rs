@@ -178,7 +178,7 @@ mod tests {
             definition: "rocket".to_string(),
         };
         assert!(SimulationWeaponBehaviors::new(&[first.clone(), duplicate]).is_err());
-        let mut runtime = SimulationWeaponBehaviors::new(&[first]).unwrap();
+        let runtime = SimulationWeaponBehaviors::new(&[first]).unwrap();
         assert!(runtime.ready());
         assert_eq!(runtime.launch("rocket").unwrap(), Some("a".to_string()));
         assert_eq!(runtime.launch("plasma").unwrap(), None);
@@ -218,7 +218,7 @@ mod tests {
         // but both go through the real WeaponBehaviorAttachments table.
         let owner = create_identity_owner("weapons");
         let actor = owner.actor(1, 0);
-        let projectile = owner.owned_actor(actor.clone(), "test");
+        let projectile = owner.owned_actor(actor.clone(), "test".to_string());
         assert!(!runtime.controls_trajectory(&actor));
         let body = BodyState {
             origin: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 },

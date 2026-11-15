@@ -956,13 +956,13 @@ fn parse_item(cursor: &mut Cursor, diagnostics: &mut Vec<String>) -> Option<UiIt
                 let _ = read!(cursor.read_string());
             }
             "model_origin" => {
-                let o = model();
+                let o = model!();
                 o.origin = [read!(cursor.read_float()), read!(cursor.read_float()), read!(cursor.read_float())];
             }
-            "model_fovx" => model().field_of_view_x = read!(cursor.read_float()),
-            "model_fovy" => model().field_of_view_y = read!(cursor.read_float()),
-            "model_rotation" => model().rotation_speed = read!(cursor.read_int()),
-            "model_angle" => model().angle = read!(cursor.read_int()),
+            "model_fovx" => model!().field_of_view_x = read!(cursor.read_float()),
+            "model_fovy" => model!().field_of_view_y = read!(cursor.read_float()),
+            "model_rotation" => model!().rotation_speed = read!(cursor.read_int()),
+            "model_angle" => model!().angle = read!(cursor.read_int()),
             "elementwidth" => list!().element_width = read!(cursor.read_float()),
             "elementheight" => list!().element_height = read!(cursor.read_float()),
             "elementtype" => list!().element_style = read!(cursor.read_int()),
