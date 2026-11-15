@@ -110,18 +110,18 @@ weight when the orchestrator verifies it complete.
 
 | Task | Itself done | Weight (% of whole port) | Depends on |
 |---|---:|---:|---|
-| A Foundations completion | 62% (184/295) | 8.6% | — |
-| B World/movement completion | 78% (74/95) | 1.4% | A |
-| C Render completion (real drawing) | 82% (83/101, file count flatters) | 1.2% | A, B |
-| D1 QuakeC execution + hosts | 18% (7/38) | 2.6% | A, B |
-| D2 QVM module + syscall host | 19% (18/93) | 5.9% | A, B |
-| D3 Native execution (Q2/Q3 compat + PE runner) | 26% (37/144) | 9.3% | A, B |
-| E Content pure kernels (Q1/Q2/Q3) | 25% fully ported (181/711; kernels present in most partials) | 12.0% | A (Q1 quakec bindings also D1) |
-| F Content live runtime (registration/classes) | 0% (no registration functions) | 22.3% | B, D1, D2, D3, E |
-| G Bots runtime dispatch | 74% (70/94) | 1.4% | B, F |
-| H Network completion | 54% (68/127) | 4.2% | A |
-| I App simulation composition | 2% (4/209) | 15.1% | D1, D2, D3, F, G, H |
-| J App bootstrap / UI / CLI parity | 2% (5/231) | 13.7% | C, I |
+| A Foundations completion | 80% (236/295, re-audit #3) | 8.6% | — |
+| B World/movement completion | see world cluster 86% (360/417 incl. render/net/bots, re-audit #3) | 1.4% | A |
+| C Render completion (real drawing) | see world cluster (above); real-draw criterion unproven | 1.2% | A, B |
+| D1 QuakeC execution + hosts | see compat cluster 63% (173/275 incl. D2/D3, re-audit #3) | 2.6% | A, B |
+| D2 QVM module + syscall host | see compat cluster (above) | 5.9% | A, B |
+| D3 Native execution (Q2/Q3 compat + PE runner) | see compat cluster (above) | 9.3% | A, B |
+| E Content pure kernels (Q1/Q2/Q3) | E+F combined: 58% fully ported (414/711, re-audit #3) | 12.0% | A (Q1 quakec bindings also D1) |
+| F Content live runtime (registration/classes) | live layer landed Waves 6–13; counted inside E+F combined above | 22.3% | B, D1, D2, D3, E |
+| G Bots runtime dispatch | see world cluster (above) | 1.4% | B, F |
+| H Network completion | see world cluster (above) | 4.2% | A |
+| I App simulation composition | 29% (61/209, re-audit #3) | 15.1% | D1, D2, D3, F, G, H |
+| J App bootstrap / UI / CLI parity | 42% (98/231, re-audit #3) | 13.7% | C, I |
 | K Final audit + docs | 0% | 2.1% | A–J |
 
 Weights sum to ~100% (rounding). C and B are small by file count
