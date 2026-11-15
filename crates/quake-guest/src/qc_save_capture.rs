@@ -176,7 +176,7 @@ pub fn parse_qc_value(
 }
 
 fn fault_message(fault: &QcFault) -> String {
-    fault.to_string()
+    fault.message.clone()
 }
 
 /// `savedValue` in `save.ts`: the text form of one definition's value.
@@ -193,7 +193,7 @@ pub fn saved_value(
             let text = machine
                 .strings()
                 .get(word(offset))
-                .map_err(|fault| fault.to_string())?;
+                .map_err(|fault| fault.message)?;
             Ok(text)
         }
         QcValueType::Float => {
@@ -220,7 +220,7 @@ pub fn saved_value(
         QcValueType::Entity => {
             let slot = machine
                 .entity_slot(word(offset) as i64)
-                .map_err(|fault| fault.to_string())?;
+                .map_err(|fault| fault.message)?;
             Ok(slot.to_string())
         }
         QcValueType::Function => {
@@ -292,7 +292,8 @@ pub fn save_qc_entity_pairs(
         return Ok(Vec::new());
     }
     let handle = entities_handle(machine)?;
-    let words = handle.borrow().at(slot).map_err(|error| error)?;
+    let mut guard = handle.borrow_mut();
+    let words = guard.at(slot).map_err(|error| error)?;
     let mut result = Vec::new();
     for definition in program.fields.iter().skip(1) {
         if definition.name.len() >= 2
@@ -369,9 +370,12 @@ pub fn apply_qc_entity_pairs(
     pairs: &[QcTextPair],
 ) -> Result<crate::qc_save::QcEntityParseResult, String> {
     let handle = entities_handle(machine)?;
-    let mut words = handle.borrow_mut().at(slot).map_err(|error| error)?;
-    if slot != 0 {
-        words.bytes_mut().fill(0);
+    {
+        let mut guard = handle.borrow_mut();
+        let mut words = guard.at(slot).map_err(|error| error)?;
+        if slot != 0 {
+            words.bytes_mut().fill(0);
+        }
     }
     let mut unknown = Vec::new();
     let mut retained = Vec::new();
@@ -407,10 +411,11 @@ pub fn apply_qc_entity_pairs(
         } else {
             pair.value.clone()
         };
-        drop(words);
         let parsed = parse_qc_value(machine, program, &definition, &text)?;
-        let mut words = handle.borrow_mut().at(slot).map_err(|error| error)?;
-        match parsed {
+        {
+            let mut guard = handle.borrow_mut();
+            let mut words = guard.at(slot).map_err(|error| error)?;
+            match parsed {
             QcParsedValue::Int { offset, value } => {
                 words.set_int(offset, value).map_err(|error| error)?;
             }
@@ -425,6 +430,7 @@ pub fn apply_qc_entity_pairs(
                 }
             }
             QcParsedValue::None => {}
+        }
         }
     }
     Ok(crate::qc_save::QcEntityParseResult {
@@ -443,7 +449,7 @@ pub fn capture_q1_quakec_save(
 ) -> Result<Q1SaveData, String> {
     // The VM checks both interpreted and host-builtin reentry, which
     // depth alone cannot do.
-    machine.snapshot().map_err(|fault| fault.to_string())?;
+    machine.snapshot().map_err(|fault| fault.message)?;
     let handle = entities_handle(machine)?;
     let count = handle.borrow().count();
     let mut entities = Vec::with_capacity(count);
@@ -472,7 +478,7 @@ pub fn restore_q1_quakec_save(
     save: &Q1SaveData,
     host: &mut dyn Q1QuakeCSaveHost,
 ) -> Result<Q1UnknownSaveFields, String> {
-    machine.snapshot().map_err(|fault| fault.to_string())?;
+    machine.snapshot().map_err(|fault| fault.message)?;
     let handle = entities_handle(machine)?;
     let capacity = handle.borrow().capacity();
     if save.entities.is_empty() || save.entities.len() > capacity {

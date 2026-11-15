@@ -30,7 +30,7 @@ use crate::qvm_file_syscalls::{
 };
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_game_memory::GameMemory;
-use crate::qvm_image::{parse_qvm, QvmImage};
+use crate::qvm_image::{parse_qvm, QvmImage, QvmOpcode, QVM_MAX_PRIVATE_ARGUMENT_WORDS};
 use crate::qvm_import::{AbiProfile, QvmRole};
 use crate::qvm_item_storage::{
     read_qvm_item_storage, write_qvm_item_storage, InventoryEntry, ItemStorageAccess,
@@ -42,7 +42,7 @@ use crate::qvm_objectives::{
     QvmObjectiveAddress,
 };
 use crate::qvm_mod_checkpoint::{
-    check_configstrings, check_host_format, check_player_events,
+    check_configstrings, check_host_format, check_player_events as check_checkpoint_player_events,
     check_projections_and_clients, SavedClientSlot, SavedProjection,
 };
 use crate::qvm_mod_clients::ModClientBindings;
@@ -82,6 +82,7 @@ use crate::qvm_player_events::{
 use crate::qvm_player_record::{
     qvm_player_state_bytes, read_source_qvm_player_state,
 };
+use crate::qvm_protection_check::ProtectionDefinition;
 use crate::qvm_syscall_host::{QvmCommonServices, QvmSyscallHost, word_at};
 use crate::qvm_user_command::{
     read_qvm_user_command, write_qvm_user_command, QvmAbiProfile, QvmUserCommand,
@@ -420,6 +421,146 @@ fn encoding_of(raw: &str) -> Result<ModScalar, String> {
         "float32" => Ok(ModScalar::Float32),
         _ => Err(format!("Unknown QVM scalar encoding {raw}")),
     }
+}
+
+/// Input kind derived from its declared name (`mod-validation.ts`).
+fn value_input_kind(name: &str) -> &'static str {
+    match name {
+        "self" | "other" | "activator" | "attacker" | "inflictor" => "actor",
+        "point" | "direction" | "normal" | "view-angles" => "vector",
+        "item" => "string",
+        _ => "float",
+    }
+}
+
+/// `checkValue` (`mod-validation.ts`): one source value against its
+/// available inputs, actor records, and the source data range.
+fn validate_source_value(
+    value: &QvmModValue,
+    available: &[&str],
+    records: &[QvmRecord],
+    has_clients: bool,
+    end: usize,
+) -> Result<(), String> {
+    match value {
+        QvmModValue::Address { value } => {
+            if *value != 0 && *value >= end as u64 {
+                return Err("QVM mod declaration exceeds source data".to_string());
+            }
+            Ok(())
+        }
+        QvmModValue::Actor { input, record } => {
+            if !records.iter().any(|entry| &entry.id == record)
+                || !available.contains(&input.as_str())
+            {
+                return Err("Invalid QVM actor argument".to_string());
+            }
+            Ok(())
+        }
+        QvmModValue::Client { input } => {
+            if !has_clients || !available.contains(&input.as_str()) {
+                return Err("Invalid QVM client argument".to_string());
+            }
+            Ok(())
+        }
+        QvmModValue::Time { input, .. } => {
+            if !available.contains(&input.as_str()) {
+                return Err("Unavailable QVM time input".to_string());
+            }
+            Ok(())
+        }
+        QvmModValue::Int32 { value } => {
+            scalar(*value, ModScalar::Int32)?;
+            Ok(())
+        }
+        QvmModValue::Float32 { value } => {
+            scalar(*value, ModScalar::Float32)?;
+            Ok(())
+        }
+        QvmModValue::ScalarInput { input, encoding } => {
+            encoding_of(encoding)?;
+            if !available.contains(&input.as_str()) {
+                return Err(format!("Unavailable QVM callback input {input}"));
+            }
+            if value_input_kind(input) != "float" {
+                return Err("QVM callback value has an incompatible representation".to_string());
+            }
+            Ok(())
+        }
+        QvmModValue::Vector { value } => match value {
+            ModValueSource::Input(name) => {
+                if !available.contains(&name.as_str()) {
+                    return Err(format!("Unavailable QVM callback input {name}"));
+                }
+                if value_input_kind(name) != "vector" {
+                    return Err("QVM callback value has an incompatible representation".to_string());
+                }
+                Ok(())
+            }
+            ModValueSource::Vector(_) => Ok(()),
+            _ => Err("QVM callback value has an incompatible representation".to_string()),
+        },
+        QvmModValue::Str { value } => match value {
+            ModValueSource::Input(name) => {
+                if !available.contains(&name.as_str()) {
+                    return Err(format!("Unavailable QVM callback input {name}"));
+                }
+                if value_input_kind(name) != "string" {
+                    return Err("QVM callback value has an incompatible representation".to_string());
+                }
+                Ok(())
+            }
+            ModValueSource::Str(_) => Ok(()),
+            _ => Err("QVM callback value has an incompatible representation".to_string()),
+        },
+    }
+}
+
+/// `checkCall` (`mod-validation.ts`): one source call entry, its
+/// arguments, and its globals against the image and records.
+fn validate_source_call(
+    call: &QvmModSourceCall,
+    available: &[&str],
+    records: &[QvmRecord],
+    has_clients: bool,
+    image: &QvmImage,
+    end: usize,
+) -> Result<(), String> {
+    let is_enter = image
+        .instructions
+        .get(call.entry)
+        .map_or(false, |instruction| instruction.opcode == QvmOpcode::Enter as u8);
+    if !is_enter || call.arguments.len() > QVM_MAX_PRIVATE_ARGUMENT_WORDS {
+        return Err(
+            "QVM mod callback requires a source function entry and bounded OP_ARG arguments"
+                .to_string(),
+        );
+    }
+    for value in &call.arguments {
+        validate_source_value(value, available, records, has_clients, end)?;
+    }
+    let mut occupied: Vec<u64> = Vec::new();
+    for (address, value) in &call.globals {
+        let size = if matches!(value, QvmModValue::Vector { .. }) {
+            12
+        } else {
+            4
+        };
+        if *address + size > end as u64 {
+            return Err("QVM mod declaration exceeds source data".to_string());
+        }
+        if address % 4 != 0 {
+            return Err("Unaligned QVM callback global".to_string());
+        }
+        for byte in *address..*address + size {
+            if occupied.contains(&byte) {
+                return Err("Overlapping QVM callback globals".to_string());
+            }
+            occupied.push(byte);
+        }
+        validate_source_value(value, available, records, has_clients, end)?;
+    }
+    Ok(())
 }
 
 fn combat_call(roles: &[(&str, usize)]) -> QvmCombatCall {
@@ -815,7 +956,7 @@ impl QvmCvarServices for CvarServicesRef {
     }
 
     fn set(&mut self, name: &str, value: &str) {
-        let shared = self.shared.borrow_mut();
+        let mut shared = self.shared.borrow_mut();
         if let Some(entry) = shared.cvars.get_mut(name) {
             entry.value = value.to_string();
             entry.modification_count += 1;
@@ -830,7 +971,7 @@ impl QvmCvarServices for CvarServicesRef {
     }
 
     fn reset(&mut self, name: &str) {
-        let shared = self.shared.borrow_mut();
+        let mut shared = self.shared.borrow_mut();
         if let Some(entry) = shared.cvars.get_mut(name) {
             let default_value = entry.default_value.clone();
             entry.value = default_value.clone();
@@ -1154,7 +1295,8 @@ impl QvmProviderSyscalls {
                     return Err("QVM string requires a nonnull pointer".to_string());
                 };
                 let mut buffer = vec![0u8; buffer as usize];
-                crate::qvm_memory::q_strncpyz(&mut buffer, &info, buffer.len())?;
+                let capacity = buffer.len();
+                crate::qvm_memory::q_strncpyz(&mut buffer, &info, capacity)?;
                 memory.write_bytes(offset, &buffer)?;
                 Ok(Some(0))
             }
@@ -1358,7 +1500,7 @@ impl ProviderHostState {
             push_u32(&mut out, *slot as u32);
             push_u32(&mut out, *actor as u32);
             push_u32(&mut out, (*actor >> 32) as u32);
-            push_u32(&mut out, usize::from(shared.owned.contains(actor)));
+            push_u32(&mut out, usize::from(shared.owned.contains(actor)) as u32);
             push_str(&mut out, shared.event_keys.get(actor).map(String::as_str).unwrap_or(""));
         }
         let mut configstrings: Vec<(i32, String)> = shared.configstrings.iter()
@@ -1457,7 +1599,7 @@ impl ProviderHostState {
             state.entity_capacity,
             state.reserved,
         )?;
-        check_player_events(None, 0)?;
+        check_checkpoint_player_events(None, 0)?;
         shared.projections.clear();
         shared.owned.clear();
         shared.event_keys.clear();
@@ -2282,6 +2424,15 @@ impl QvmModProvider {
                 .unwrap_or(0),
         }));
         let image_clone = image.clone();
+        let protection: Vec<ProtectionRuntime> = declaration
+            .protection
+            .iter()
+            .map(|definition| ProtectionRuntime {
+                definition: definition.clone(),
+                entries: HashMap::new(),
+                active: false,
+            })
+            .collect();
         let mut provider = Self {
             module,
             shared,
@@ -2296,15 +2447,7 @@ impl QvmModProvider {
             damage_frames: Vec::new(),
             pointers: HashMap::new(),
             actor_pointers: HashMap::new(),
-            protection: declaration
-                .protection
-                .iter()
-                .map(|definition| ProtectionRuntime {
-                    definition: definition.clone(),
-                    entries: HashMap::new(),
-                    active: false,
-                })
-                .collect(),
+            protection,
             protection_stages: Vec::new(),
             actor_calls,
             objectives: HashMap::new(),
@@ -2731,13 +2874,13 @@ impl QvmModProvider {
     }
 
     /// `entitySlot`.
-    pub fn entity_slot(&self, actor: u64) -> Result<usize, String> {
+    pub fn entity_slot(&mut self, actor: u64) -> Result<usize, String> {
         let id = self
             .declaration
             .entity_record
-            .as_deref()
+            .clone()
             .ok_or_else(|| "QVM mod has no engine entity record".to_string())?;
-        self.pointer(actor, id)?;
+        self.pointer(actor, &id)?;
         self.shared
             .borrow()
             .projections
@@ -2897,7 +3040,7 @@ impl QvmModProvider {
                 let entity = self
                     .declaration
                     .entity_record
-                    .as_deref()
+                    .clone()
                     .ok_or_else(|| "Missing QVM client entity record".to_string())?;
                 let slot = actor.and_then(|actor| {
                     self.shared
@@ -2908,7 +3051,7 @@ impl QvmModProvider {
                 });
                 match (slot, actor) {
                     (Some(slot), Some(actor)) => {
-                        self.pointer(actor, entity)?;
+                        self.pointer(actor, &entity)?;
                         Ok(slot as i32)
                     }
                     _ => Err("QVM source call requires an admitted destination client".to_string()),
@@ -3350,10 +3493,14 @@ impl QvmModProvider {
         self.current()?;
         self.reserve_protection()?;
         self.apply_actor_bootstrap()?;
-        if let Some(source) = &self.declaration.source_actors {
-            for (address, value) in &source.initial_stores {
-                self.write_guest_i32(*address as usize, *value)?;
-            }
+        let initial_stores = self
+            .declaration
+            .source_actors
+            .as_ref()
+            .map(|source| source.initial_stores.clone())
+            .unwrap_or_default();
+        for (address, value) in initial_stores {
+            self.write_guest_i32(address as usize, value)?;
         }
         let time = self.seconds();
         let calls = self.declaration.initialize.clone();
@@ -3671,9 +3818,9 @@ impl QvmModProvider {
         let entity = self
             .declaration
             .entity_record
-            .as_deref()
+            .clone()
             .ok_or_else(|| "QVM actor semantics require an entity record".to_string())?;
-        let pointer = self.pointer(actor, entity)?;
+        let pointer = self.pointer(actor, &entity)?;
         self.pointers.insert(pointer, actor);
         self.actor_pointers.insert(actor, pointer);
         Ok(())
@@ -4101,7 +4248,12 @@ impl QvmModProvider {
         if let Some(error) = binding_error {
             return Err(error);
         }
-        self.pointer(actor, self.declaration.entity_record.as_deref().ok_or_else(|| "Missing QVM client entity record".to_string())?)?;
+        let entity_record = self
+            .declaration
+            .entity_record
+            .clone()
+            .ok_or_else(|| "Missing QVM client entity record".to_string())?;
+        self.pointer(actor, &entity_record)?;
         {
             let mut shared = self.shared.borrow_mut();
             if let Some(bindings) = shared.client_bindings.as_mut() {
@@ -4347,7 +4499,7 @@ impl QvmModProvider {
     fn validate_protection_count(&self, field: &ProtectionScalar, count: f64) -> Result<(), String> {
         let invalid = !count.is_finite()
             || count < 0.0
-            || (field.encoding == "int32" && (count.fract() != 0.0 || count > 0x7fff_fffff))
+            || (field.encoding == "int32" && (count.fract() != 0.0 || count > 0x7fff_ffff as f64))
             || (field.encoding == "float32" && !(count as f32).is_finite());
         if invalid {
             return Err(
@@ -4748,7 +4900,7 @@ impl QvmModProvider {
         };
         if declaration.carrier.is_none() && carrier.is_some() { return Err(format!("Objective {id} requires its declared source actor reference storage")); }
         if declaration.target.is_none() && target.is_some() { return Err(format!("Objective {id} requires its declared source actor reference storage")); }
-        self.borrowed_objectives.insert(id.to_string(), (stage, complete, carrier, target));
+        self.borrowed_objectives.insert(id.to_string(), (stage.clone(), complete, carrier, target));
         self.project_objective(&declaration, stage, complete, carrier, target)
     }
 
@@ -5152,7 +5304,7 @@ impl QvmModProvider {
     }
 
     /// Read one input field (`readField` over guest memory).
-    pub fn read_input_field(&self, actor: u64, record: &str, offset: usize, input: &str, encoding: &str, scale: f32) -> Result<ProviderInputEdit, String> {
+    pub fn read_input_field(&mut self, actor: u64, record: &str, offset: usize, input: &str, encoding: &str, scale: f32) -> Result<ProviderInputEdit, String> {
         self.current()?;
         let base = self.pointer(actor, record)? as usize + offset;
         if input == "view-angles" {
@@ -5204,7 +5356,7 @@ impl QvmModProvider {
     }
 
     /// Presentation snapshot projection (`project_player_snapshot`).
-    pub fn project_presentation_snapshot(&self, slot: i64, snapshot_word: usize, game_state_word: usize, game_state: &crate::qvm_game_state::QvmGameState) -> Result<(), String> {
+    pub fn project_presentation_snapshot(&mut self, slot: i64, snapshot_word: usize, game_state_word: usize, game_state: &crate::qvm_game_state::QvmGameState) -> Result<(), String> {
         self.current()?;
         let Some(presentation) = &self.declaration.presentation else {
             return Err("Source presentation is not declared".to_string());
@@ -5370,8 +5522,9 @@ impl QvmModProvider {
             }
         }
         if touched.contains(&(address + EXTERNAL_EVENT_OFFSET)) {
+            let ordinal = self.player_ordinal();
             let entry = self.player_events.entries.get_mut(&actor).unwrap();
-            entry.cursor.external_order = Some(self.player_ordinal());
+            entry.cursor.external_order = Some(ordinal);
         }
         Ok(())
     }
@@ -5504,8 +5657,8 @@ impl QvmModProvider {
             let location = read_str(bytes, &mut cursor)?;
             let carrier = if (carrier_low, carrier_high) == (u32::MAX, u32::MAX) { None } else { Some(carrier_low as u64 | ((carrier_high as u64) << 32)) };
             let target = if (target_low, target_high) == (u32::MAX, u32::MAX) { None } else { Some(target_low as u64 | ((target_high as u64) << 32)) };
-            let declaration = self.declaration.objectives.iter().find(|value| value.id == id).ok_or_else(|| "QVM objective is not declared".to_string())?;
-            self.project_objective(declaration, stage, complete, carrier, target)?;
+            let declaration = self.declaration.objectives.iter().find(|value| value.id == id).cloned().ok_or_else(|| "QVM objective is not declared".to_string())?;
+            self.project_objective(&declaration, stage, complete, carrier, target)?;
             let entry = self.objectives.get_mut(&id).unwrap();
             entry.location = location;
         }

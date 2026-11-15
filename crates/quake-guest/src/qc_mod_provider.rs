@@ -1114,7 +1114,26 @@ impl QcModProvider {
             )
         };
         let module = self.module.clone();
-        let mut host = ProviderHost::new(self);
+        let entity_count = self.entities.borrow().count();
+        let projections = Rc::clone(&self.projections);
+        let actors_by_slot = Rc::clone(&self.actors_by_slot);
+        let precached = Rc::clone(&self.precached);
+        let random = Rc::clone(&self.random);
+        let resolve_saved = Rc::clone(&self.resolve_saved);
+        let resource_exists = Rc::clone(&self.resource_exists);
+        let clients_maximum = self.clients_maximum;
+        let mut host = ProviderHost {
+            projections,
+            actors_by_slot,
+            precached,
+            initialized: &mut self.initialized,
+            clients_maximum,
+            entity_count,
+            module: module.clone(),
+            random,
+            resolve_saved,
+            resource_exists,
+        };
         capture_qc_checkpoint(
             &self.machine,
             &module,
@@ -1142,7 +1161,26 @@ impl QcModProvider {
             )
         };
         let module = self.module.clone();
-        let mut host = ProviderHost::new(self);
+        let entity_count = self.entities.borrow().count();
+        let projections = Rc::clone(&self.projections);
+        let actors_by_slot = Rc::clone(&self.actors_by_slot);
+        let precached = Rc::clone(&self.precached);
+        let random = Rc::clone(&self.random);
+        let resolve_saved = Rc::clone(&self.resolve_saved);
+        let resource_exists = Rc::clone(&self.resource_exists);
+        let clients_maximum = self.clients_maximum;
+        let mut host = ProviderHost {
+            projections,
+            actors_by_slot,
+            precached,
+            initialized: &mut self.initialized,
+            clients_maximum,
+            entity_count,
+            module: module.clone(),
+            random,
+            resolve_saved,
+            resource_exists,
+        };
         restore_qc_checkpoint(
             &mut self.machine,
             &module,

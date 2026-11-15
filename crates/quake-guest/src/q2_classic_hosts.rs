@@ -642,7 +642,7 @@ impl ClassicQ2Edicts {
 
     /// Whether the edict at `slot` is currently `inuse` (byte 88).
     pub fn is_in_use(&self, memory: &GuestMemory, slot: usize) -> Result<bool, String> {
-        let address = *self
+        let address = self
             .slots
             .get(&slot)
             .ok_or_else(|| "API 3 edict slot exceeds num_edicts".to_string())?;
@@ -1558,7 +1558,7 @@ impl ClassicQ2GuestHost {
             .ok_or_else(|| "GetGameAPI must run before lifecycle calls".to_string())?;
         let entry = crate::classic_layout::classic_q2_exports()
             .into_iter()
-            .find(|(entry, _)| entry == name)
+            .find(|(entry, _)| *entry == name)
             .map(|(_, entry)| entry)
             .ok_or_else(|| format!("Unknown API 3 export {name}"))?;
         let target = read_pointer(memory, exports + entry.offset as u64)?
@@ -1988,7 +1988,7 @@ impl ClassicQ2GuestHost {
         if slot == 0 {
             return Ok(());
         }
-        let Some(actor) = services.resolve_actor(slot) else {
+        let Some(actor) = (services.resolve_actor)(slot) else {
             return Ok(());
         };
         (services.unlink_body)(&actor);
@@ -2343,15 +2343,15 @@ impl ClassicQ2GuestHost {
                     None => None,
                 };
                 let query = ClassicHostTraceQuery {
-                    start: vector(0)?,
-                    end: vector(3)?,
+                    start: read_float_vec(memory, required(0)?)?,
+                    end: read_float_vec(memory, required(3)?)?,
                     mins,
                     maxs,
                     ignore: ignored,
                     mask: number(5)?,
                 };
                 let trace = (services.trace)(&query)?;
-                self.trace_bytes(memory, &trace, services)
+                Ok(GuestCallResult::Value(self.trace_bytes(memory, &trace, services)?))
             }
             "Pmove" => {
                 (services.pmove)(required(0)?)?;

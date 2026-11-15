@@ -250,8 +250,8 @@ impl NativeModArmorState {
             }
             power_kinds.push(&item.kind);
         }
-        for item in regular.iter().chain(power.iter()) {
-            if let Selection::Enum { field, value, none } = &item.selection {
+        for selection in regular.iter().map(|item| &item.selection).chain(power.iter().map(|item| &item.selection)) {
+            if let Selection::Enum { field, value, none } = selection {
                 validate_value(field.encoding, *value)?;
                 validate_value(field.encoding, *none)?;
                 if value == none {
@@ -308,7 +308,7 @@ impl NativeModArmorState {
 
     /// `read` in `native-mod-armor.ts`.
     pub fn read(&self, slot: usize) -> Result<ArmorState, String> {
-        self.capture(|field| self.value(slot, field))
+        self.capture(&|field| self.value(slot, field))
     }
 
     pub fn capture<F>(&self, read: &F) -> Result<ArmorState, String>
@@ -661,7 +661,7 @@ impl NativeModArmorState {
     }
 
     fn capture_with(&self, stores: &HashMap<i64, Store>, slot: usize) -> Result<ArmorState, String> {
-        self.capture(|field: &ArmorField| {
+        self.capture(&|field: &ArmorField| {
             if let Some(location) = self.location(slot, field)? {
                 if let Some(store) = stores.get(&(location.base + field.offset)) {
                     return Ok(Some(store.value));
@@ -791,7 +791,7 @@ impl NativeModArmorState {
             // `check` performs the comparison. Keep the callback
             // empty so the seam bookkeeping stays in the remover.
             let callback = || {};
-            let remover = observe_writes(base + start, end - start, &callback);
+            let remover = observe_writes(base + start, end - start, 0, &callback);
             removers.push(remover);
         }
         Ok(ArmorObserver { removers, previous, slot, changed })
@@ -962,10 +962,11 @@ mod tests {
             ],
             power: vec![],
         };
-        assert_eq!(
-            NativeModArmorState::new(def, declaration(), host(&values)).unwrap_err(),
-            "Overlapping native armor fields have incompatible storage"
-        );
+        let error = match NativeModArmorState::new(def, declaration(), host(&values)) {
+            Ok(_) => panic!("overlapping armor fields must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error, "Overlapping native armor fields have incompatible storage");
     }
 
     #[test]

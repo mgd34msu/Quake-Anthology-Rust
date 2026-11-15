@@ -144,14 +144,16 @@ impl CxxAbiData {
             .get("si")
             .ok_or_else(|| "Missing RTTI class tables".to_string())?;
         data.write_pointer(base, class_vtable)?;
-        data.write_pointer(data.slot(base, p as u64)?, data.bytes("St9type_info")?)?;
+        let type_name = data.bytes("St9type_info")?;
+        data.write_pointer(data.slot(base, p as u64)?, type_name)?;
         for (name, type_address, parent) in [
             (class_name, class_info, base),
             (single_name, single_info, class_info),
             (multiple_name, multiple_info, class_info),
         ] {
             data.write_pointer(type_address, single_vtable)?;
-            data.write_pointer(data.slot(type_address, p as u64)?, data.bytes(name)?)?;
+            let name_bytes = data.bytes(name)?;
+            data.write_pointer(data.slot(type_address, p as u64)?, name_bytes)?;
             data.write_pointer(data.slot(type_address, (2 * p) as u64)?, parent)?;
             data.types.insert(name.to_string(), type_address);
         }

@@ -29,7 +29,7 @@ pub(crate) fn structure(name: &str, members: &[Member]) -> GuestLayout {
         alignment = alignment.max(align);
         cursor = ((cursor + align - 1) / align) * align;
         match &member.kind {
-            MemberKind::Scalar(_) => fields.push(Field {
+            MemberKind::Scalar(_) | MemberKind::Scalar16 => fields.push(Field {
                 name: member.name.clone(),
                 byte_offset: cursor,
             }),
@@ -58,6 +58,9 @@ pub(crate) fn structure(name: &str, members: &[Member]) -> GuestLayout {
 #[derive(Clone, Debug)]
 pub(crate) enum MemberKind {
     Scalar(Scalar),
+    /// 2-byte storage (`int16`/`uint16` in `layouts.ts`); the
+    /// `q2_rerelease_layout::Scalar` tag has no 16-bit variant.
+    Scalar16,
     Nested(GuestLayout),
 }
 
@@ -79,6 +82,7 @@ impl Member {
                 };
                 (size, size)
             }
+            MemberKind::Scalar16 => (2, 2),
             MemberKind::Nested(layout) => (layout.byte_length, layout.alignment),
         }
     }
@@ -96,6 +100,22 @@ pub(crate) fn counted(name: &str, storage: Scalar, count: usize) -> Member {
     Member {
         name: name.to_string(),
         kind: MemberKind::Scalar(storage),
+        count,
+    }
+}
+
+pub(crate) fn member16(name: &str) -> Member {
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Scalar16,
+        count: 1,
+    }
+}
+
+pub(crate) fn counted16(name: &str, count: usize) -> Member {
+    Member {
+        name: name.to_string(),
+        kind: MemberKind::Scalar16,
         count,
     }
 }
@@ -124,9 +144,9 @@ pub fn pmove_state_layout() -> GuestLayout {
             member("pm_type", Scalar::Int32),
             counted("origin", Scalar::Float32, 3),
             counted("velocity", Scalar::Float32, 3),
-            member("pm_flags", Scalar::Uint16),
-            member("pm_time", Scalar::Uint16),
-            member("gravity", Scalar::Int16),
+            member16("pm_flags"),
+            member16("pm_time"),
+            member16("gravity"),
             counted("delta_angles", Scalar::Float32, 3),
             member("viewheight", Scalar::Int8),
         ],
@@ -183,7 +203,7 @@ pub fn player_state_layout() -> GuestLayout {
             counted("damage_blend", Scalar::Float32, 4),
             member("fov", Scalar::Float32),
             member("rdflags", Scalar::Uint8),
-            counted("stats", Scalar::Int16, 64),
+            counted16("stats", 64),
             member("team_id", Scalar::Uint8),
         ],
     )
@@ -291,7 +311,7 @@ pub fn persistent_client_layout() -> GuestLayout {
             member("selected_item", Scalar::Int32),
             member("selected_item_time", Scalar::Int64),
             counted("inventory", Scalar::Int32, 82),
-            counted("max_ammo", Scalar::Int16, 12),
+            counted16("max_ammo", 12),
             member("weapon", Scalar::Pointer),
             member("lastweapon", Scalar::Pointer),
             member("power_cubes", Scalar::Int32),

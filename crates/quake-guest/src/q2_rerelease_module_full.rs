@@ -605,7 +605,7 @@ impl<R: RereleaseRunner, H: RereleaseImportHost> RereleaseGuestModule<R, H> {
         }
         let client = self.entities()?.at_slot(slot)?;
         let info = self.memory.allocate(2048);
-        let social = self.string(&social_id)?;
+        let social = self.string(&social_id);
         self.memory.write_bytes(info, userinfo.as_bytes());
         let result = self.call_game(
             "ClientConnect",

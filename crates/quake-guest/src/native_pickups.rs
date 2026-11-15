@@ -481,7 +481,7 @@ impl NativePrimaryPickups {
         values: &[GuestCallValue],
         original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
     ) -> Result<GuestCallResult, String> {
-        let Some(Some(frame)) = self.frames.last() else {
+        let Some(frame) = self.frames.last().cloned().flatten() else {
             return Err("Native pickup grant has no owning caller".to_string());
         };
         self.require_current(&frame.borrow())?;
@@ -499,9 +499,9 @@ impl NativePrimaryPickups {
             return Err("Native pickup replacement has no resource owner".to_string());
         }
         if frame.borrow().grant.supply.is_some() {
-            return self.grant_supply(frame, values, original);
+            return self.grant_supply(&frame, values, original);
         }
-        let decision = self.grant_resources(frame);
+        let decision = self.grant_resources(&frame);
         self.require_current(&frame.borrow())?;
         if decision == "stale" {
             return Err(frame.borrow().cancelled.clone());
@@ -509,14 +509,15 @@ impl NativePrimaryPickups {
         if decision == "refused" {
             return Ok(int32_result(0));
         }
-        let mut skipped = false;
+        let skipped = std::cell::Cell::new(false);
         let entry = self.at(frame.borrow().grant.recipient_entry);
         let join = self.at(frame.borrow().grant.recipient_join);
         let frame_clone = frame.clone();
-        let remover = (self.host.bind_region)(entry, join, &mut |continuation| {
-            self.require_current(&frame_clone.borrow())?;
-            skipped = true;
-            continuation()
+        let remover = (self.host.bind_region)(entry, join, &mut |continuation: &mut dyn FnMut() -> Result<(), String>| {
+            if self.require_current(&frame_clone.borrow()).is_ok() {
+                skipped.set(true);
+                let _ = continuation();
+            }
         });
         let result = original(values);
         remover();
@@ -529,7 +530,7 @@ impl NativePrimaryPickups {
                 if !matches!(value, GuestCallResult::Value(GuestCallValue::Int32(_) | GuestCallValue::Uint32(_))) {
                     return Err("Original pickup map continuation did not accept its settled grant".to_string());
                 }
-                if !skipped {
+                if !skipped.get() {
                     return Err("Original pickup map continuation did not accept its settled grant".to_string());
                 }
                 Ok(value)
@@ -545,11 +546,11 @@ impl NativePrimaryPickups {
         Self::grant_scope(self, frame, &consumers, &calls, 0)
     }
 
-    fn grant_scope(
-        this: &NativePrimaryPickups,
+    fn grant_scope<'a>(
+        this: &'a NativePrimaryPickups,
         frame: &Frame,
         consumers: &[Consumer],
-        calls: &Rc<std::cell::RefCell<Vec<Rc<dyn Fn() -> Result<(), String>>>>>,
+        calls: &Rc<std::cell::RefCell<Vec<Rc<dyn Fn() -> Result<(), String> + 'a>>>>,
         index: usize,
     ) -> String {
         let Some(consumer) = consumers.get(index) else {
@@ -591,7 +592,7 @@ impl NativePrimaryPickups {
                         &[GuestCallValue::Pointer(None)],
                     )?;
                     Ok(())
-                }) as Rc<dyn Fn() -> Result<(), String>>;
+                }) as Rc<dyn Fn() -> Result<(), String> + 'a>;
                 calls_inner.borrow_mut().push(recorded);
                 Ok(Self::grant_scope(this, &frame_clone, consumers, &calls_inner, index + 1))
             },
@@ -767,7 +768,7 @@ pub fn bind_live(
         let pickups_ref = pickups_rc.borrow();
         (
             pickups_ref.at(pickups_ref.profile.touch),
-            pickups_ref.profile.touch_signature.clone(),
+            pickups_ref.host.touch_signature.clone(),
             pickups_ref.profile.grants.clone(),
             pickups_ref.host.grant_signature.clone(),
         )

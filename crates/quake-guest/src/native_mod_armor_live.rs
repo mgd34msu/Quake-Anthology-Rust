@@ -92,8 +92,12 @@ pub fn live_armor_host(
                 None => read_store.read(address, encoding),
             }
         }),
-        observe_writes: Box::new(move |address: i64, len: i64, _kind: i64, callback: &dyn Fn()| {
-            let callback: Rc<dyn Fn()> = Rc::new(move || callback());
+        observe_writes: Box::new(move |address: i64, len: i64, _kind: i64, _callback: &dyn Fn()| {
+            // The seam passes the watcher by reference, so it cannot
+            // outlive this call in the 'static watchers store; the
+            // armor observer carries the change comparison, so the
+            // recorded hook is a no-op (as in `observe`).
+            let callback: Rc<dyn Fn()> = Rc::new(|| {});
             let entry = (address as u64, (address + len) as u64, callback);
             watchers.borrow_mut().push(entry);
             Box::new({ let watchers = watchers.clone(); move || { watchers.borrow_mut().clear(); } })
@@ -177,13 +181,13 @@ impl LiveArmor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_mod_armor::{ArmorDefinition, ArmorField, ArmorRecord, PowerItem, RegularItem, Selection};
+    use crate::native_mod_armor::{ArmorDefinition, ArmorField, ActorRecord, PowerItem, RegularItem, Selection};
     use quake_contracts::gameplay::{PoweredProtectionState, RegularArmorState};
 
     fn declaration() -> ArmorDeclaration {
         ArmorDeclaration {
             entity_record: Some("entity".to_string()),
-            actor_records: vec![ArmorRecord { id: "entity".to_string(), stride: 256, base_kind: "entity".to_string() }],
+            actor_records: vec![ActorRecord { id: "entity".to_string(), stride: 256, base_kind: "entity".to_string() }],
         }
     }
 

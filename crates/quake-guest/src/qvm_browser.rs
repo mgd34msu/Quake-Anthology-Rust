@@ -234,7 +234,7 @@ pub fn dispatch_browser_trap(
         }
         LanOp::ServerCount => {
             let source = words.get(1).copied().unwrap_or(0);
-            BrowserDispatch::Handled(view.server_count(source));
+            BrowserDispatch::Handled(view.server_count(source))
         }
         LanOp::ServerAddress | LanOp::ServerInfo => {
             let source = words.get(1).copied().unwrap_or(0);

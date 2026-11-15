@@ -182,7 +182,7 @@ pub fn bind_native_q3_syscall(
     let callback = GuestHostCallback {
         id: native_q3_syscall_id(module_id),
         signature: native_q3_signature(abi, &[GuestStorage::Int32], Some(GuestStorage::Int32), true),
-        invoke: Rc::new(move |_scope, _context, arguments| {
+        invoke: Rc::new(move |_scope: &mut crate::guest_runner::RunnerScope<'_>, _context: &crate::guest_runner::CallbackContext, arguments: &[GuestCallValue]| -> Result<GuestCallResult, String> {
             let words = shared.stage_words(arguments)?;
             shared.enter();
             let result = host.syscall(&words);
@@ -302,7 +302,7 @@ mod tests {
         let callback = GuestHostCallback {
             id: layouts.callback_id.clone(),
             signature: native_q3_signature(crate::q3_native_module::windows_i386_cdecl(), &[GuestStorage::Int32], Some(GuestStorage::Int32), true),
-            invoke: Rc::new(|_, _, _| Ok(GuestCallResult::Void)),
+            invoke: Rc::new(|_scope: &mut crate::guest_runner::RunnerScope<'_>, _context: &crate::guest_runner::CallbackContext, _arguments: &[GuestCallValue]| -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) }),
         };
         let context = CallbackContext {
             module: "mod-test".to_string(),

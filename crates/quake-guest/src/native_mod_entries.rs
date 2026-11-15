@@ -111,7 +111,7 @@ pub fn bind_native_mod_entry(
     let guest_callback = crate::guest_runner::GuestHostCallback {
         id: id.clone(),
         signature: signature.clone(),
-        invoke: Rc::new(move |_scope, _context, args| {
+        invoke: Rc::new(move |_scope: &mut crate::guest_runner::RunnerScope<'_>, _context: &crate::guest_runner::CallbackContext, args: &[GuestCallValue]| -> Result<GuestCallResult, String> {
             (execute_clone)(args, &*original_clone)
         }),
     };
@@ -234,13 +234,14 @@ mod tests {
     #[test]
     fn inner_frame_bypasses_binding() {
         let mut table = table();
-        let stack_value = std::cell::Cell::new(0x8000u64);
+        let stack_value = Rc::new(std::cell::Cell::new(0x8000u64));
         let invoke = Rc::new(|_addr: u64, _sig: &GuestCallSignature, _values: &[GuestCallValue]| {
             Ok(GuestCallResult::Void)
         }) as Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>;
         // Stack reads the cell so the test can advance it after the
         // observer records the outer frame.
-        let stack = Rc::new(move || stack_value.get()) as Rc<dyn Fn() -> u64>;
+        let stack_value_clone = stack_value.clone();
+        let stack = Rc::new(move || stack_value_clone.get()) as Rc<dyn Fn() -> u64>;
         let execute = Rc::new(|_values: &[GuestCallValue], _original: &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>| {
             Ok(GuestCallResult::Void)
         }) as Rc<dyn Fn(&[GuestCallValue], &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>) -> Result<GuestCallResult, String>>;

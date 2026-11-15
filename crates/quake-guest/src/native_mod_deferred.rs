@@ -258,7 +258,7 @@ impl NativeModDeferredDamageState {
             if request.target != actor {
                 return Err("Native deferred damage has no original attack provenance".to_string());
             }
-            self.pending.insert(actor, capture_request(&request)?);
+            self.pending.insert(actor.clone(), capture_request(&request)?);
         }
         if Self::hits(range, self.definition.blood.0, blood_bytes) && self.scalar(slot, self.definition.blood, None)? == 0.0 {
             self.pending.remove(&actor);
@@ -388,8 +388,8 @@ impl NativeModDeferredDamageState {
             let attacker_id = record.attacker_slot.and_then(|s| (self.host.owner)(s));
             let inflictor_id = record.inflictor_slot.and_then(|s| (self.host.owner)(s));
             let request = DamageRequest {
-                attack: restored_provenance(&record.cause, target, attacker_id, inflictor_id),
-                target,
+                attack: restored_provenance(&record.cause, target.clone(), attacker_id, inflictor_id),
+                target: target.clone(),
                 amount: record.amount,
                 knockback: record.knockback,
                 direction: record.direction,
@@ -508,7 +508,7 @@ mod tests {
             write_pointer: Box::new(|_base: i64, _offset: i64, _a: Option<i64>| {}),
             read_bytes: Box::new(|_base: i64, _offset: i64, len: usize| vec![0u8; len]),
             write_bytes: Box::new(|_base: i64, _offset: i64, _bytes: &[u8]| {}),
-            owner: Box::new(move |slot: usize| if slot == 1 { Some(actor) } else { None }),
+            owner: Box::new(move |slot: usize| if slot == 1 { Some(actor.clone()) } else { None }),
             is_live: Box::new(|_actor: &ActorId| true),
             source_slot: Box::new(|_actor: &ActorId| Some(1)),
             source_reaction: Box::new(|_req: &DamageRequest, _reaction: &str, _blood: f64| Ok(())),
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn live_restore_and_process_roundtrip() {
         let values = Rc::new(RefCell::new(HashMap::new()));
-        let mut state = make_state(values);
+        let mut state = make_state(values.clone());
         let record = SavedNativeDeferredDamage {
             target: SavedActorId { slot: 1, generation: 0 },
             cause: SavedCause { kind: "q2".to_string(), means_of_death: 0, damage_flags: 0, native: None },

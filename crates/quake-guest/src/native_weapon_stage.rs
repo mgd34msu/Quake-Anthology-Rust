@@ -233,7 +233,7 @@ impl NativeModWeaponStage {
                     checked <= *value
                 }
             }
-            ItemTest::Pointer { record: _record, offset: _offset, value } => {
+            ItemTest::Pointer { record, offset, value } => {
                 let pointer = (self.ops.pointer)(actor, &SelectionPointer {
                     record: record.clone(),
                     offset: *offset,
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn dispatcher_signature_and_validation() {
-        let stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
+        let mut stage = NativeModWeaponStage::new(definition(), CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl }, ops()).unwrap();
         assert_eq!(stage.dispatcher().signature().parameters.len(), 1);
         assert_eq!(stage.dispatcher().entry(), 0x1000);
         let mut bad = definition();

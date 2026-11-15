@@ -33,9 +33,10 @@ use crate::classic_layout::{classic_signature, q2_int, q2_pointer};
 use crate::guest_runner::{CallbackContext, GuestCallRequest};
 use crate::memory::GuestMemory;
 use crate::native_combat_call::{native_combat_signature, read_native_combat_arguments, Operation};
+use quake_contracts::gameplay::Q2NativeCause;
+
 use crate::native_damage::{
-    canonical_cause_from_native, q2_native_damage_arguments, CauseProfile, Q2NativeCause,
-    RemovedNativeDamage,
+    canonical_cause_from_native, q2_native_damage_arguments, CauseProfile, RemovedNativeDamage,
 };
 use crate::native_mod_entries::bind_native_mod_entry;
 use crate::native_mod_provider::{

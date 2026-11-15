@@ -72,15 +72,25 @@ pub fn qc_statement_access(opcode: QcOpcode, a: i32, b: i32, c: i32) -> (Vec<i32
             (read, vec![1, 2, 3])
         }
         QcOpcode::State => (vec![a, b], vec![]),
-        QcOpcode::StoreF..=QcOpcode::StoreFn => {
+        QcOpcode::StoreF
+        | QcOpcode::StoreV
+        | QcOpcode::StoreS
+        | QcOpcode::StoreEnt
+        | QcOpcode::StoreFld
+        | QcOpcode::StoreFn => {
             let w = if opcode == QcOpcode::StoreV { 3 } else { 1 };
             (range(a, w), range(b, w))
         }
-        QcOpcode::StorePF..=QcOpcode::StorePFn => (
+        QcOpcode::StorePF
+        | QcOpcode::StorePV
+        | QcOpcode::StorePS
+        | QcOpcode::StorePEnt
+        | QcOpcode::StorePFld
+        | QcOpcode::StorePFn => (
             range(a, if opcode == QcOpcode::StorePV { 3 } else { 1 }),
             vec![b],
         ),
-        QcOpcode::NotF..=QcOpcode::NotFn => (
+        QcOpcode::NotF | QcOpcode::NotV | QcOpcode::NotS | QcOpcode::NotEnt | QcOpcode::NotFn => (
             range(a, if opcode == QcOpcode::NotV { 3 } else { 1 }),
             vec![c],
         ),
@@ -230,7 +240,15 @@ pub fn qc_region_private_writes_are_dead(
             .filter(|w| !write.contains(w))
             .copied()
             .collect();
-        if matches!(stmt.opcode, QcOpcode::StoreF..=QcOpcode::StoreFn) {
+        if matches!(
+            stmt.opcode,
+            QcOpcode::StoreF
+                | QcOpcode::StoreV
+                | QcOpcode::StoreS
+                | QcOpcode::StoreEnt
+                | QcOpcode::StoreFld
+                | QcOpcode::StoreFn
+        ) {
             for (off, w) in write.iter().enumerate() {
                 if remaining.contains(&(stmt.a as i32 + off as i32)) {
                     next.insert(stmt.b as i32 + off as i32);
@@ -492,11 +510,52 @@ pub fn qc_armor_stage(
         if matches!(opcode, QcOpcode::Done | QcOpcode::Return | QcOpcode::State) {
             return Err("region exits or changes actor state".to_string());
         }
-        let dest = if matches!(opcode, QcOpcode::StoreF..=QcOpcode::StoreFn) {
+        let dest = if matches!(
+            opcode,
+            QcOpcode::StoreF
+                | QcOpcode::StoreV
+                | QcOpcode::StoreS
+                | QcOpcode::StoreEnt
+                | QcOpcode::StoreFld
+                | QcOpcode::StoreFn
+        ) {
             _b
-        } else if matches!(opcode, QcOpcode::MulF..=QcOpcode::Address)
-            || matches!(opcode, QcOpcode::NotF..=QcOpcode::NotFn)
-            || matches!(
+        } else if matches!(
+            opcode,
+            QcOpcode::MulF
+                | QcOpcode::MulV
+                | QcOpcode::MulFV
+                | QcOpcode::MulVF
+                | QcOpcode::DivF
+                | QcOpcode::AddF
+                | QcOpcode::AddV
+                | QcOpcode::SubF
+                | QcOpcode::SubV
+                | QcOpcode::EqF
+                | QcOpcode::EqV
+                | QcOpcode::EqS
+                | QcOpcode::EqE
+                | QcOpcode::EqFn
+                | QcOpcode::NeF
+                | QcOpcode::NeV
+                | QcOpcode::NeS
+                | QcOpcode::NeE
+                | QcOpcode::NeFn
+                | QcOpcode::Le
+                | QcOpcode::Ge
+                | QcOpcode::Lt
+                | QcOpcode::Gt
+                | QcOpcode::LoadF
+                | QcOpcode::LoadV
+                | QcOpcode::LoadS
+                | QcOpcode::LoadEnt
+                | QcOpcode::LoadFld
+                | QcOpcode::LoadFn
+                | QcOpcode::Address
+        ) || matches!(
+            opcode,
+            QcOpcode::NotF | QcOpcode::NotV | QcOpcode::NotS | QcOpcode::NotEnt | QcOpcode::NotFn
+        ) || matches!(
                 opcode,
                 QcOpcode::And | QcOpcode::Or | QcOpcode::BitAnd | QcOpcode::BitOr
             )
@@ -623,8 +682,15 @@ pub fn qc_damage_scale(
                     .to_string(),
             );
         }
-        if matches!(op, QcOpcode::StorePF..=QcOpcode::StorePFn)
-            || op.call_argument_count().is_some()
+        if matches!(
+            op,
+            QcOpcode::StorePF
+                | QcOpcode::StorePV
+                | QcOpcode::StorePS
+                | QcOpcode::StorePEnt
+                | QcOpcode::StorePFld
+                | QcOpcode::StorePFn
+        ) || op.call_argument_count().is_some()
             || op == QcOpcode::State
         {
             return Err(
@@ -632,8 +698,16 @@ pub fn qc_damage_scale(
                     .to_string(),
             );
         }
-        let _ = (write, b);
-        if !matches!(op, QcOpcode::StoreF..=QcOpcode::StoreFn) || a != b {
+        let _ = b;
+        if !matches!(
+            op,
+            QcOpcode::StoreF
+                | QcOpcode::StoreV
+                | QcOpcode::StoreS
+                | QcOpcode::StoreEnt
+                | QcOpcode::StoreFld
+                | QcOpcode::StoreFn
+        ) || a != b {
             for w in write {
                 if w == damage {
                     return Err("Unsupported QC damage scale: source changes scale arguments before the region".to_string());

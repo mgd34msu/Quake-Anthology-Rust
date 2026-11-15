@@ -145,6 +145,16 @@ fn argument(args: &[GuestCallValue], index: usize) -> Result<&GuestCallValue, St
         .ok_or_else(|| "Guest argument required".to_string())
 }
 
+/// Adapts the host cvar seam to the `update_guest_cvar` seam: both
+/// expose the same `read_vm` lookup over `CvarValue`.
+struct CvarReadVmAdapter<'a>(&'a dyn Q3CvarServices);
+
+impl crate::q3_native_memory::CvarReadVm for CvarReadVmAdapter<'_> {
+    fn read_vm(&self, handle: i32) -> Option<crate::q3_native_memory::CvarValue> {
+        self.0.read_vm(handle)
+    }
+}
+
 /// `QuakeLiveGameImports` in `imports.ts`.
 pub struct QuakeLiveGameImports {
     image: GuestImage,
@@ -162,6 +172,7 @@ impl QuakeLiveGameImports {
         };
         for slot in 0..IMPORT_SLOT_COUNT {
             let name = format!("unbound-{slot}");
+            let service_name = name.clone();
             imports.bind(
                 slot,
                 &name,
@@ -170,7 +181,7 @@ impl QuakeLiveGameImports {
                 Box::new(move |_, _, _| {
                     Err(NativeQ3ServiceUnavailable {
                         slot,
-                        service: name.clone(),
+                        service: service_name.clone(),
                     }
                     .to_string())
                 }),
@@ -285,7 +296,7 @@ impl QuakeLiveGameImports {
         image: &mut GuestImage,
         address: usize,
     ) -> Result<(), String> {
-        update_guest_cvar(image, host, address)
+        update_guest_cvar(image, &CvarReadVmAdapter(host), address)
     }
 
     fn write_string(

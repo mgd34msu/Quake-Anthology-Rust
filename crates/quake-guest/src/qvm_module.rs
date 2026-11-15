@@ -2285,7 +2285,7 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                                 replacement = self
                                     .hooks
                                     .get_mut(&target_index)
-                                    .map(|entry| entry.hook.replacement_value());
+                                    .and_then(|entry| entry.hook.replacement_value());
                             } else if has_resolver {
                                 let first = call.words.first().copied().unwrap_or(0);
                                 let words = call.words.clone();

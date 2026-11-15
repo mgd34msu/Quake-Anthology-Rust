@@ -461,6 +461,7 @@ impl QcWorldHost {
         slot: usize,
     ) -> Result<QcBodyBinding, String> {
         let host_reference = Rc::clone(&self.entities);
+        let host_reference2 = Rc::clone(&self.entities);
         let host_provider = self.provider.clone();
         let host_is_live = Rc::clone(&self.is_live);
         let host_source = Rc::clone(&self.source_of);
@@ -487,7 +488,7 @@ impl QcWorldHost {
                     host_foreign(actor)
                 }),
                 actor: Box::new(move |reference: usize| -> Option<ActorId> {
-                    let slot = host_reference.borrow().slot(reference as i64).ok()?;
+                    let slot = host_reference2.borrow().slot(reference as i64).ok()?;
                     if let Some(foreign) = &host_foreign_actor {
                         if let Some(borrowed) = foreign(slot) {
                             return Some(borrowed.id().clone());

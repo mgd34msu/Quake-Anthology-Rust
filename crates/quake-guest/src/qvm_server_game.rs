@@ -274,7 +274,7 @@ pub fn qvm_server_game_syscall(
         }
         G_AREAS_CONNECTED => Ok(Some(
             services
-                .areas_connected(word(words, 1), word(words, 2))?
+                .areas_connected(word(words, 1), word(words, 2))
                 .into(),
         )),
         G_LINKENTITY => {
@@ -308,7 +308,7 @@ pub fn qvm_server_game_syscall(
             let slot = slot(memory, words, services, 3)?;
             Ok(Some(
                 services
-                    .entity_contact(bounds(memory, words)?, slot, code == G_ENTITY_CONTACTCAPSULE)?
+                    .entity_contact(bounds(memory, words)?, slot, code == G_ENTITY_CONTACTCAPSULE)
                     .into(),
             ))
         }

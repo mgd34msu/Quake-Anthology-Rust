@@ -98,9 +98,9 @@ fn gate<'a>(
 
 /// `createQcSpatialBindings` in `spatial-host.ts`: the seven spatial
 /// builtins, each gated to this machine's world.
-pub fn create_qc_spatial_bindings(
-    world: &QcSpatialWorld<'_>,
-) -> Vec<(String, QcSpatialHandler<'_>)> {
+pub fn create_qc_spatial_bindings<'a>(
+    world: &QcSpatialWorld<'a>,
+) -> Vec<(String, QcSpatialHandler<'a>)> {
     let program_kind = world.program.api.kind;
     let numeric = world.numeric.clone();
     let scene = world.scene;
@@ -292,9 +292,9 @@ pub fn create_qc_spatial_bindings(
         "droptofloor",
         world,
         Box::new(move |machine: &mut QcMachine| -> Result<(), QcFault> {
-            let reference = machine.self_reference()?;
-            let slot = machine.entity_slot(reference)?;
-            let origin = machine.entity_vector(reference, "origin")?;
+            let self_reference = machine.self_reference()?;
+            let slot = machine.entity_slot(self_reference)?;
+            let origin = machine.entity_vector(self_reference, "origin")?;
             let trace = scene.trace(&TraceQuery {
                 start: to_vec(origin),
                 end: Vec3 {
@@ -304,8 +304,8 @@ pub fn create_qc_spatial_bindings(
                 },
                 shape: TraceShape::Box {
                     bounds: Bounds {
-                        min: to_vec(machine.entity_vector(reference, "mins")?),
-                        max: to_vec(machine.entity_vector(reference, "maxs")?),
+                        min: to_vec(machine.entity_vector(self_reference, "mins")?),
+                        max: to_vec(machine.entity_vector(self_reference, "maxs")?),
                     },
                 },
                 target: QueryTarget::World,
@@ -321,12 +321,12 @@ pub fn create_qc_spatial_bindings(
                 machine.return_float(0.0);
                 return Ok(());
             }
-            machine.set_entity_vector(reference, "origin", to_array(fields.end))?;
+            machine.set_entity_vector(self_reference, "origin", to_array(fields.end))?;
             link(slot);
-            let flags = machine.entity_float(reference, "flags")?.trunc() as i32;
-            machine.set_entity_float(reference, "flags", (flags | 512) as f32)?;
+            let flags = machine.entity_float(self_reference, "flags")?.trunc() as i32;
+            machine.set_entity_float(self_reference, "flags", (flags | 512) as f32)?;
             machine.set_entity_int(
-                reference,
+                self_reference,
                 "groundentity",
                 trace_hit_reference(fields, reference),
             )?;
