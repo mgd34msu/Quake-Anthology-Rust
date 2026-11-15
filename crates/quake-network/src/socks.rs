@@ -339,7 +339,14 @@ fn read_control(
     buffered: &mut Vec<u8>,
     len: usize,
 ) -> Result<Vec<u8>, SocksError> {
-    let mut chunk = [0u8; 256];
+    // Mirrors the TS `data` handler: every arrived chunk counts against
+    // the 1024-byte cap before any reply byte is validated, so an
+    // oversize blast surfaces as `ResponseTooLarge` even when its
+    // first bytes would also fail validation. Reads use a large
+    // chunk (the TS chunk is OS-sized), and after `len` bytes arrive
+    // we drain whatever else has already arrived into `buffered` so a
+    // single oversize write is seen whole, as one TS `data` event.
+    let mut chunk = [0u8; 4096];
     while buffered.len() < len {
         let n = stream
             .read(&mut chunk)
@@ -352,6 +359,28 @@ fn read_control(
         }
         buffered.extend_from_slice(&chunk[..n]);
     }
+    // Drain already-arrived bytes non-blockingly; leftover stays
+    // buffered for the next stage, as in the TS `this.bytes`.
+    let _ = stream.set_nonblocking(true);
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buffered.len() + n > CONTROL_RESPONSE_LIMIT {
+                    let _ = stream.set_nonblocking(false);
+                    return Err(SocksError::ResponseTooLarge);
+                }
+                buffered.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = stream.set_nonblocking(false);
+                return Err(SocksError::ControlFailed);
+            }
+        }
+    }
+    let _ = stream.set_nonblocking(false);
     Ok(buffered.drain(..len).collect())
 }
 

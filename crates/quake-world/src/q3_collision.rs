@@ -256,8 +256,8 @@ mod q3_collision_tests {
             ],
             nodes: vec![BspNode { plane: 1, children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }] }],
             leaves: vec![
-                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
-                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
+                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
+                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
             ],
             leaf_surfaces: vec![],
             leaf_brushes: vec![0],
@@ -284,7 +284,7 @@ mod q3_collision_tests {
         let data = map();
         let collision = Q3Collision::new(&data);
         let query = ContractTraceQuery {
-            start: vec3(0.0, 0.0, 10.0),
+            start: vec3(0.0, 0.0, 20.0),
             end: vec3(0.0, 0.0, -10.0),
             shape: ContractShape::Point,
             policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },

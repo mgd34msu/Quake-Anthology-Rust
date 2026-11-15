@@ -1330,24 +1330,30 @@ mod tests_unified_channel {
         a.queue_frame(b"one", 0).unwrap();
         a.queue_frame(b"two", 0).unwrap();
         a.queue_frame(b"three", 0).unwrap();
-        let first_flush = a.flush(1000).unwrap();
-        assert_eq!(first_flush.len(), 1);
-        match decode_unified_packet(&first_flush[0]).unwrap() {
-            UnifiedPacket::Data { sequence, .. } => assert_eq!(sequence, 1),
-            other => panic!("unexpected {other:?}"),
-        }
-        // "two" was replaced by "three" while unsent; only 3 remains.
-        let second_flush = a.flush(1000).unwrap();
-        assert_eq!(second_flush.len(), 1);
-        match decode_unified_packet(&second_flush[0]).unwrap() {
-            UnifiedPacket::Data {
-                sequence, payload, ..
-            } => {
-                assert_eq!(sequence, 3);
-                assert_eq!(payload, b"three".to_vec());
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        // TS `queueFrame` replaces `pendingFrame` while the active
+        // frame is unsent (channel.ts queueFrame: `else
+        // this.pendingFrame = frame`), so "two" is dropped in favour
+        // of "three" before any flush. TS `flush` drains everything
+        // in one call (channel.ts flush loops until no progress,
+        // promoting `pendingFrame` inside `sendFrame` as soon as the
+        // active frame completes), so the counted thing -- flushed
+        // datagrams -- is 2: [seq1 "one", seq3 "three"], never seq2.
+        let flushed = a.flush(1000).unwrap();
+        assert_eq!(flushed.len(), 2);
+        let decoded: Vec<(u32, Vec<u8>)> = flushed
+            .iter()
+            .map(|packet| match decode_unified_packet(packet).unwrap() {
+                UnifiedPacket::Data {
+                    sequence, payload, ..
+                } => (sequence, payload),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![(1, b"one".to_vec()), (3, b"three".to_vec())]
+        );
+        assert!(a.flush(1000).unwrap().is_empty());
     }
 
     #[test]

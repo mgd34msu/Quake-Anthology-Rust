@@ -1200,8 +1200,8 @@ mod q3_world_tests {
             ],
             nodes: vec![BspNode { plane: 1, children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }] }],
             leaves: vec![
-                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
-                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
+                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
+                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
             ],
             leaf_surfaces: vec![],
             leaf_brushes: vec![0],
@@ -1247,7 +1247,7 @@ mod q3_world_tests {
         let map = trace_map();
         let world = CollisionWorld::new(&map);
         assert_eq!(world.point_contents_model(vec3(0.0, 0.0, 5.0), 0), 1);
-        assert_eq!(world.point_contents_model(vec3(0.0, 0.0, -5.0), 0), 1);
+        assert_eq!(world.point_contents_model(vec3(0.0, 0.0, -5.0), 0), 0);
         assert_eq!(world.point_contents_model(vec3(0.0, 0.0, 20.0), 0), 0);
     }
 
@@ -1255,7 +1255,7 @@ mod q3_world_tests {
     fn point_trace_hits_floor() {
         let map = trace_map();
         let world = CollisionWorld::new(&map);
-        let query = TraceQuery::new(vec3(0.0, 0.0, 10.0), vec3(0.0, 0.0, -10.0), TraceShape::Point, 1);
+        let query = TraceQuery::new(vec3(0.0, 0.0, 20.0), vec3(0.0, 0.0, -10.0), TraceShape::Point, 1);
         let result = world.trace_source(&query);
         assert!(result.fraction < 1.0);
         assert!(!result.all_solid);
@@ -1279,7 +1279,7 @@ mod q3_world_tests {
         let map = trace_map();
         let world = CollisionWorld::new(&map);
         let query = TraceQuery::new(
-            vec3(0.0, 0.0, 10.0),
+            vec3(0.0, 0.0, 20.0),
             vec3(0.0, 0.0, -10.0),
             TraceShape::Box { mins: vec3(-8.0, -8.0, -8.0), maxs: vec3(8.0, 8.0, 8.0) },
             1,

@@ -499,7 +499,11 @@ mod q1_projectiles_tests {
         assert_eq!(backpack_pickup_selection(true, false, false), "better");
         assert!(backpack_owner_blocked(120.5, 0.0, 0.0));
         assert!(!backpack_owner_blocked(120.0, 0.0, 0.0));
-        assert!(!backpack_owner_blocked(115.0, 0.0, 10.0));
+        // TS projectiles.ts:171 `pack.nextThink - game.time > 120 - (ownerPickupDelay ?? 0)`:
+        // with delay 10 the threshold is 110, so 115 is inside the owner window (blocked)
+        // and 110 is exactly on the boundary (not blocked).
+        assert!(backpack_owner_blocked(115.0, 0.0, 10.0));
+        assert!(!backpack_owner_blocked(110.0, 0.0, 10.0));
     }
 
     #[test]
