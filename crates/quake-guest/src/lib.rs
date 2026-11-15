@@ -309,3 +309,4 @@ pub mod x86_fast_goldens;
 pub mod x87_dispatch_goldens;
 pub mod x87_extended_goldens;
 pub mod native_weapon;
+pub mod qc_derivation;

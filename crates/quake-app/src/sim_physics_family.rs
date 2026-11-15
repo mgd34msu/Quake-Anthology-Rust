@@ -384,6 +384,100 @@ pub fn q2_water_band(contents: i32) -> bool {
     (contents & 56) != 0
 }
 
+/// `waterTransition` band: the wet/dry level for one contents value.
+/// Q1 uses its `-3..-5` / `-9..-14` bands; Q2 and Q3 share bit 32
+/// (`(value & 56) != 0` in the TS scheduler).
+pub fn water_level_from_contents(contents: i32, family: PhysicsFamily) -> i32 {
+    let wet = match family {
+        PhysicsFamily::Q1 => q1_water_band(contents),
+        PhysicsFamily::Q2 | PhysicsFamily::Q3 => q2_water_band(contents),
+    };
+    if wet {
+        1
+    } else {
+        0
+    }
+}
+
+/// Scene/BSPTree queries leg (`physics.ts` `SharedSceneQueries` +
+/// `checkBottom` + `trace` seam). The BSPTree itself stays in
+/// `quake-world` (`SceneQueries`); this leg owns the family-dispatched
+/// policy selection, the water-band mapping over scene contents, and
+/// the ground/bottom probes the pusher and walk paths run.
+pub trait PhysicsScene {
+    /// `scene.pointContents`: raw contents at a point.
+    fn point_contents(&self, point: Vec3, family: PhysicsFamily) -> i32;
+    /// `checkBottom` floor: highest world z at `(x, y)` at or below
+    /// `reference_z`, or `None` when the probe misses.
+    fn floor_below(&self, x: f32, y: f32, reference_z: f32) -> Option<f32>;
+}
+
+/// Open-air scene: empty contents everywhere, no floors. This is the
+/// separable default the host swaps in; the real `SharedSceneQueries`
+/// adapter implements the trait over the BSPTree.
+pub struct OpenAirScene;
+
+impl PhysicsScene for OpenAirScene {
+    fn point_contents(&self, _point: Vec3, _family: PhysicsFamily) -> i32 {
+        -1
+    }
+    fn floor_below(&self, _x: f32, _y: f32, _reference_z: f32) -> Option<f32> {
+        None
+    }
+}
+
+/// `checkBottom` kernel: the middle probe and four corners must all
+/// hit within 18 units vertically, else the ledge fails the check.
+pub fn check_bottom(scene: &dyn PhysicsScene, family: PhysicsFamily, min: Vec3, max: Vec3) -> bool {
+    let floor = match scene.floor_below((min.x + max.x) / 2.0, (min.y + max.y) / 2.0, max.z) {
+        Some(floor) => floor,
+        None => return false,
+    };
+    let _ = family;
+    for x in [min.x, max.x] {
+        for y in [min.y, max.y] {
+            let corner = scene.floor_below(x, y, floor + 18.0);
+            match corner {
+                Some(corner_z) if (corner_z - floor).abs() <= 18.0 => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Walk-step ground snap: the raised→down probe lands on the first
+/// floor below; `check_bottom` gates ledges unless partial ground.
+pub fn walk_ground_z(scene: &dyn PhysicsScene, desired: Vec3, partial_ground: bool) -> Option<f32> {
+    match scene.floor_below(desired.x, desired.y, desired.z + 18.0) {
+        Some(z) => Some(z),
+        None if partial_ground => Some(desired.z - 18.0),
+        None => None,
+    }
+}
+
+/// Water transition over the scene: wet/dry level plus the
+/// enter/leave event the TS `waterTransition` emits.
+pub fn water_transition(
+    scene: &dyn PhysicsScene,
+    family: PhysicsFamily,
+    point: Vec3,
+    previous_level: i32,
+) -> (i32, Option<PhysicsEventKind>) {
+    let contents = scene.point_contents(point, family);
+    let level = water_level_from_contents(contents, family);
+    let event = if level != previous_level {
+        if level > previous_level {
+            Some(PhysicsEventKind::WaterEnter)
+        } else {
+            Some(PhysicsEventKind::WaterLeave)
+        }
+    } else {
+        None
+    };
+    (level, event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +570,131 @@ mod tests {
         );
         assert!(phys.step(1, f32::INFINITY).is_err());
         assert!(phys.step(999, 0.016).is_err(), "no body fails closed");
+    }
+
+    struct FlatFloorScene {
+        floor_z: f32,
+        water_z: f32,
+        water_contents: i32,
+    }
+
+    impl PhysicsScene for FlatFloorScene {
+        fn point_contents(&self, point: Vec3, _family: PhysicsFamily) -> i32 {
+            if point.z <= self.water_z {
+                self.water_contents
+            } else {
+                -1
+            }
+        }
+        fn floor_below(&self, _x: f32, _y: f32, reference_z: f32) -> Option<f32> {
+            if reference_z >= self.floor_z {
+                Some(self.floor_z)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn scene_water_and_bottom_legs() {
+        let scene = FlatFloorScene {
+            floor_z: 10.0,
+            water_z: 20.0,
+            water_contents: -4,
+        };
+        // Q1 water band fires; dry air reports level 0.
+        let (level, event) = water_transition(
+            &scene,
+            PhysicsFamily::Q1,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 15.0,
+            },
+            0,
+        );
+        assert_eq!(level, 1);
+        assert_eq!(event, Some(PhysicsEventKind::WaterEnter));
+        let (level, event) = water_transition(
+            &scene,
+            PhysicsFamily::Q1,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 25.0,
+            },
+            1,
+        );
+        assert_eq!(level, 0);
+        assert_eq!(event, Some(PhysicsEventKind::WaterLeave));
+        // checkBottom passes on flat ground, fails in open air.
+        assert!(check_bottom(
+            &scene,
+            PhysicsFamily::Q2,
+            Vec3 {
+                x: -8.0,
+                y: -8.0,
+                z: 10.0
+            },
+            Vec3 {
+                x: 8.0,
+                y: 8.0,
+                z: 26.0
+            }
+        ));
+        assert!(!check_bottom(
+            &OpenAirScene,
+            PhysicsFamily::Q2,
+            Vec3 {
+                x: -8.0,
+                y: -8.0,
+                z: 10.0
+            },
+            Vec3 {
+                x: 8.0,
+                y: 8.0,
+                z: 26.0
+            }
+        ));
+        // Walk snap: floor found, partial ground falls back.
+        assert_eq!(
+            walk_ground_z(
+                &scene,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 10.0
+                },
+                false
+            ),
+            Some(10.0)
+        );
+        assert!(walk_ground_z(
+            &OpenAirScene,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 10.0
+            },
+            false
+        )
+        .is_none());
+        assert_eq!(
+            walk_ground_z(
+                &OpenAirScene,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 10.0
+                },
+                true
+            ),
+            Some(-8.0)
+        );
+        // Contents bands.
+        assert_eq!(water_level_from_contents(-4, PhysicsFamily::Q1), 1);
+        assert_eq!(water_level_from_contents(32, PhysicsFamily::Q2), 1);
+        assert_eq!(water_level_from_contents(0, PhysicsFamily::Q3), 0);
     }
 
     #[test]

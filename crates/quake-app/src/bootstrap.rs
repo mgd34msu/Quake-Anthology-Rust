@@ -2087,6 +2087,71 @@ pub fn resolve_q1_fog_event(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Startup lifecycle equivalents (main.ts)
+// ---------------------------------------------------------------------------
+
+/// Startup lifecycle phases reported by the host lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecyclePhase {
+    Splash,
+    Open,
+    Run,
+    Close,
+}
+
+/// Outcome counters for one lifecycle pass (`main.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleOutcome {
+    pub frames: u64,
+    pub splash_opened: bool,
+    pub closed: bool,
+}
+
+impl LifecycleOutcome {
+    pub fn new(frames: u64, splash_opened: bool, closed: bool) -> Self {
+        Self {
+            frames,
+            splash_opened,
+            closed,
+        }
+    }
+}
+
+/// Whether the splash screen opens for `options` (`main.ts`: never for
+/// dedicated or hidden runs).
+pub fn splash_required(options: &ApplicationOptions) -> bool {
+    !options.dedicated && !options.hidden
+}
+
+/// Close-error precedence (`main.ts` APP-006): a close failure after a
+/// fatal run error is reported without replacing that error; a close
+/// failure after a clean run becomes the result.
+pub fn lifecycle_result(
+    run: Result<u64, String>,
+    close: Result<(), String>,
+) -> Result<u64, String> {
+    match (run, close) {
+        (Ok(frames), Ok(())) => Ok(frames),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(run_error), _) => Err(run_error),
+    }
+}
+
+/// Runs the headless lifecycle: open, step to the frame limit, close —
+/// mirroring the `open → run → close` sequence in `main.ts` (splash and
+/// signal handling stay host-bound; `request_quit` observes
+/// `SIGINT`/`SIGTERM` on the host).
+pub fn run_lifecycle(options: ApplicationOptions) -> Result<LifecycleOutcome, String> {
+    let splash_opened = splash_required(&options);
+    let mut application = Application::open(options)?;
+    let run = application.run();
+    let close = Ok::<(), String>(());
+    application.close();
+    let frames = lifecycle_result(run, close)?;
+    Ok(LifecycleOutcome::new(frames, splash_opened, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3043,5 +3108,38 @@ mod tests {
         assert!(application.save_game(std::path::Path::new("."), &["x"], false).is_err());
         assert!(application.join_local_seat().is_err());
         assert_eq!(application.step(), Err("Application closed during step".to_string()));
+    }
+
+    #[test]
+    fn lifecycle_matches_main_ts_precedence() {
+        assert_eq!(lifecycle_result(Ok(7), Ok(())), Ok(7));
+        assert_eq!(
+            lifecycle_result(Ok(7), Err("close".to_string())),
+            Err("close".to_string())
+        );
+        assert_eq!(
+            lifecycle_result(Err("run".to_string()), Err("close".to_string())),
+            Err("run".to_string())
+        );
+        assert_eq!(
+            lifecycle_result(Err("run".to_string()), Ok(())),
+            Err("run".to_string())
+        );
+        let options = ApplicationOptions::default();
+        assert!(splash_required(&options));
+        let mut dedicated = ApplicationOptions::default();
+        dedicated.dedicated = true;
+        assert!(!splash_required(&dedicated));
+        let mut hidden = ApplicationOptions::default();
+        hidden.hidden = true;
+        assert!(!splash_required(&hidden));
+    }
+
+    #[test]
+    fn lifecycle_runs_open_step_close() {
+        let outcome = run_lifecycle(ApplicationOptions::default()).unwrap();
+        assert!(outcome.closed);
+        assert!(outcome.splash_opened);
+        assert!(outcome.frames >= 1);
     }
 }

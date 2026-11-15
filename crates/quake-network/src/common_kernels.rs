@@ -578,15 +578,663 @@ mod tests_online {
 
 // ---------------------------------------------------------------------------
 // Discovery. Port of `services/discovery.ts`
-// (`DiscoverySource`/request kinds, `MasterHeartbeat`).
+// (`DiscoverySource`/request kinds, `ServerBrowser`,
+// `MasterHeartbeat`). Wire encoding and packet sending ride the
+// [`DiscoveryWire`] / [`PacketSender`] seams (host remainder for
+// sockets); the browser state machine, request lifecycle, and
+// heartbeat pacing are the live layer here.
+use crate::endpoint::{address_key, NetworkAddress};
+use std::collections::{BTreeMap, HashMap};
+
+/// Discovery sources (lan/master/secondary-master/favorite/direct).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoverySource {
+    Lan,
+    Master,
+    SecondaryMaster,
+    Favorite,
+    Direct,
+}
+
+impl DiscoverySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Master => "master",
+            Self::SecondaryMaster => "secondary-master",
+            Self::Favorite => "favorite",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "lan" => Some(Self::Lan),
+            "master" => Some(Self::Master),
+            "secondary-master" => Some(Self::SecondaryMaster),
+            "favorite" => Some(Self::Favorite),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+}
+
 /// Discovery sources (lan/master/secondary-master/favorite/direct).
 pub fn discovery_source(source: &str) -> bool {
-    ["lan", "master", "secondary-master", "favorite", "direct"].contains(&source)
+    DiscoverySource::parse(source).is_some()
+}
+
+/// Discovery request kinds (info/status).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryRequestKind {
+    Info,
+    Status,
+}
+
+impl DiscoveryRequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Status => "status",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "info" => Some(Self::Info),
+            "status" => Some(Self::Status),
+            _ => None,
+        }
+    }
 }
 
 /// Discovery request kinds (info/status).
 pub fn discovery_request_kind(kind: &str) -> bool {
-    ["info", "status"].contains(&kind)
+    DiscoveryRequestKind::parse(kind).is_some()
+}
+
+/// `DiscoveryWire` in `services/discovery.ts`: per-game codecs
+/// retain source text/opcodes; this table never guesses a game's
+/// protocol (callers supply the codec).
+pub trait DiscoveryWire {
+    fn query(&self, kind: DiscoveryRequestKind, challenge: &str) -> Vec<u8>;
+    fn master_query(&self) -> Vec<u8>;
+    fn heartbeat(&self, active: bool) -> Vec<u8>;
+}
+
+/// `PacketSender` in `services/discovery.ts`.
+pub trait PacketSender {
+    fn send(&self, to: &NetworkAddress, bytes: &[u8]) -> bool;
+}
+
+/// One status player row (`ServerStatus.playerDetails[]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusPlayer {
+    pub name: String,
+    pub score: i64,
+    pub ping: i64,
+}
+
+/// `ServerStatus` in `services/discovery.ts`. `wire` is the wire
+/// selection name (`WireSelection`); the codec producing it stays
+/// host-provided.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerStatus {
+    pub name: String,
+    pub map: String,
+    pub players: i64,
+    pub max_players: i64,
+    pub rules: BTreeMap<String, String>,
+    pub player_details: Vec<StatusPlayer>,
+    pub wire: String,
+}
+
+/// `BrowserEntry` in `services/discovery.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserEntry {
+    pub address: NetworkAddress,
+    pub sources: Vec<DiscoverySource>,
+    pub status: Option<ServerStatus>,
+    pub ping_ms: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// `DiscoveryRequestHandle` (`symbol` in TS; `u64` here).
+pub type DiscoveryRequestHandle = u64;
+
+/// `DiscoveryRequestResult` in `services/discovery.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiscoveryRequestResult {
+    Pending {
+        address: NetworkAddress,
+        request_kind: DiscoveryRequestKind,
+        sent_at: i64,
+    },
+    Completed {
+        address: NetworkAddress,
+        request_kind: DiscoveryRequestKind,
+        sent_at: i64,
+        status: ServerStatus,
+        ping_ms: i64,
+        completed_at: i64,
+    },
+    Expired {
+        address: NetworkAddress,
+        request_kind: DiscoveryRequestKind,
+        sent_at: i64,
+    },
+    Cancelled {
+        address: NetworkAddress,
+        request_kind: DiscoveryRequestKind,
+        sent_at: i64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingQuery {
+    handle: DiscoveryRequestHandle,
+    challenge: String,
+    address: NetworkAddress,
+    request_kind: DiscoveryRequestKind,
+    sent_at: i64,
+    retain_result: bool,
+    timeout_ms: Option<Option<i64>>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingBroadcast {
+    challenge: String,
+    sent_at: i64,
+}
+
+fn browser_key(address: &NetworkAddress) -> String {
+    address_key(address, true)
+}
+
+/// Encodes one address as the TS `NetworkAddress` JSON object
+/// (`restoreFavorites` shape). Hand-rolled: `quake-network` has no
+/// `serde_json` dependency (Cargo.toml is out of scope).
+fn address_to_json_text(address: &NetworkAddress) -> String {
+    match address {
+        NetworkAddress::Loopback { id } => format!("{{\"kind\":\"loopback\",\"id\":\"{id}\"}}"),
+        NetworkAddress::Ipv4 { host, port } => format!(
+            "{{\"kind\":\"ipv4\",\"host\":[{},{},{},{}],\"port\":{port}}}",
+            host[0], host[1], host[2], host[3]
+        ),
+        NetworkAddress::Ipv6 { host, port } => format!("{{\"kind\":\"ipv6\",\"host\":\"{host}\",\"port\":{port}}}"),
+        NetworkAddress::Ipx { network, node, port } => format!(
+            "{{\"kind\":\"ipx\",\"network\":{network},\"node\":[{},{},{},{},{},{}],\"port\":{port}}}",
+            node[0], node[1], node[2], node[3], node[4], node[5]
+        ),
+    }
+}
+
+/// Extracts a `"field":"value"` string field from one address object.
+fn json_string_field(object: &str, field: &str) -> Option<String> {
+    let marker = format!("\"{field}\"");
+    let start = object.find(&marker)? + marker.len();
+    let rest = object[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Extracts a `"field":number` numeric field from one address object.
+fn json_number_field(object: &str, field: &str) -> Option<u64> {
+    let marker = format!("\"{field}\"");
+    let start = object.find(&marker)? + marker.len();
+    let rest = object[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let mut digits = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if digits.is_empty() {
+            return None;
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Extracts a `"field":[n,n,...]` integer-array field.
+fn json_int_array_field(object: &str, field: &str) -> Option<Vec<u64>> {
+    let marker = format!("\"{field}\"");
+    let start = object.find(&marker)? + marker.len();
+    let rest = object[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let body = &rest[..end];
+    if body.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    body.split(',')
+        .map(|part| part.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()
+}
+
+/// Splits the top-level `[...]` array into its `{...}` objects.
+fn split_address_objects(text: &str) -> Result<Vec<String>, String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err("Invalid favorites save".to_string());
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.checked_sub(1).ok_or_else(|| "Invalid favorites save".to_string())?;
+                if depth == 0 {
+                    let begin = start.take().ok_or_else(|| "Invalid favorites save".to_string())?;
+                    objects.push(inner[begin..=index].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Invalid favorites save".to_string());
+    }
+    Ok(objects)
+}
+
+fn address_from_json_text(object: &str) -> Result<NetworkAddress, String> {
+    let kind = json_string_field(object, "kind").ok_or_else(|| "Invalid favorites save".to_string())?;
+    match kind.as_str() {
+        "loopback" => {
+            let id = json_string_field(object, "id").filter(|id| !id.is_empty()).ok_or_else(|| "Invalid favorites save".to_string())?;
+            Ok(NetworkAddress::Loopback { id })
+        }
+        "ipv4" => {
+            let host = json_int_array_field(object, "host").ok_or_else(|| "Invalid favorites save".to_string())?;
+            if host.len() != 4 || host.iter().any(|byte| *byte > 255) {
+                return Err("Invalid favorites save".to_string());
+            }
+            let mut octets = [0u8; 4];
+            for (index, byte) in host.iter().enumerate() {
+                octets[index] = *byte as u8;
+            }
+            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
+            if port < 1 || port > 65535 {
+                return Err("Invalid favorites save".to_string());
+            }
+            Ok(NetworkAddress::Ipv4 { host: octets, port: port as u16 })
+        }
+        "ipv6" => {
+            let host = json_string_field(object, "host").ok_or_else(|| "Invalid favorites save".to_string())?;
+            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
+            if port < 1 || port > 65535 {
+                return Err("Invalid favorites save".to_string());
+            }
+            Ok(NetworkAddress::Ipv6 { host, port: port as u16 })
+        }
+        "ipx" => {
+            let network = json_number_field(object, "network").ok_or_else(|| "Invalid favorites save".to_string())? as u32;
+            let node = json_int_array_field(object, "node").ok_or_else(|| "Invalid favorites save".to_string())?;
+            if node.len() != 6 || node.iter().any(|byte| *byte > 255) {
+                return Err("Invalid favorites save".to_string());
+            }
+            let mut bytes = [0u8; 6];
+            for (index, byte) in node.iter().enumerate() {
+                bytes[index] = *byte as u8;
+            }
+            let port = json_number_field(object, "port").ok_or_else(|| "Invalid favorites save".to_string())?;
+            if port < 1 || port > 65535 {
+                return Err("Invalid favorites save".to_string());
+            }
+            Ok(NetworkAddress::Ipx { network, node: bytes, port: port as u16 })
+        }
+        _ => Err("Invalid favorites save".to_string()),
+    }
+}
+
+/// `ServerBrowser` in `services/discovery.ts`: entry table,
+/// in-flight request/broadcast tracking, challenge matching, and
+/// favorites persistence. Codecs never guess a game's protocol;
+/// the injected [`DiscoveryWire`] supplies every payload.
+pub struct ServerBrowser {
+    entries: HashMap<String, BrowserEntry>,
+    queries: HashMap<DiscoveryRequestHandle, PendingQuery>,
+    results: HashMap<DiscoveryRequestHandle, DiscoveryRequestResult>,
+    broadcasts: HashMap<String, PendingBroadcast>,
+    sequence: u64,
+    next_handle: DiscoveryRequestHandle,
+}
+
+impl ServerBrowser {
+    pub fn new() -> Self {
+        Self { entries: HashMap::new(), queries: HashMap::new(), results: HashMap::new(), broadcasts: HashMap::new(), sequence: 0, next_handle: 1 }
+    }
+
+    pub fn add(&mut self, address: NetworkAddress, source: DiscoverySource, now: i64) -> BrowserEntry {
+        let key = browser_key(&address);
+        let entry = match self.entries.get(&key) {
+            None => BrowserEntry { address: address.clone(), sources: vec![source], status: None, ping_ms: None, updated_at: now },
+            Some(previous) => {
+                let mut sources = previous.sources.clone();
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+                BrowserEntry { address: previous.address.clone(), sources, status: previous.status.clone(), ping_ms: previous.ping_ms, updated_at: previous.updated_at }
+            }
+        };
+        self.entries.insert(key, entry.clone());
+        entry
+    }
+
+    pub fn remove_source(&mut self, address: &NetworkAddress, source: DiscoverySource) {
+        let key = browser_key(address);
+        let Some(entry) = self.entries.remove(&key) else { return };
+        let sources: Vec<DiscoverySource> = entry.sources.into_iter().filter(|item| *item != source).collect();
+        if !sources.is_empty() {
+            self.entries.insert(key, BrowserEntry { address: entry.address.clone(), sources, status: entry.status, ping_ms: entry.ping_ms, updated_at: entry.updated_at });
+        }
+    }
+
+    pub fn remove_favorite(&mut self, address: &NetworkAddress) {
+        self.remove_source(address, DiscoverySource::Favorite);
+    }
+
+    pub fn restore_entry(&mut self, entry: BrowserEntry) {
+        let key = browser_key(&entry.address);
+        match self.entries.remove(&key) {
+            None => {
+                self.entries.insert(key, entry);
+            }
+            Some(existing) => {
+                let mut sources = existing.sources.clone();
+                for source in &entry.sources {
+                    if !sources.contains(source) {
+                        sources.push(*source);
+                    }
+                }
+                let merged = if existing.status.is_none() {
+                    BrowserEntry { address: existing.address.clone(), sources, status: entry.status, ping_ms: entry.ping_ms, updated_at: entry.updated_at }
+                } else {
+                    BrowserEntry { address: existing.address.clone(), sources, ..existing }
+                };
+                self.entries.insert(key, merged);
+            }
+        }
+    }
+
+    pub fn entry(&self, address: &NetworkAddress) -> Option<BrowserEntry> {
+        self.entries.get(&browser_key(address)).cloned()
+    }
+
+    pub fn list(&self) -> Vec<BrowserEntry> {
+        self.entries.values().cloned().collect()
+    }
+
+    pub fn size(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn pending_requests(&self) -> usize {
+        self.queries.len()
+    }
+
+    fn start_request(
+        &mut self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        address: NetworkAddress,
+        now: i64,
+        kind: DiscoveryRequestKind,
+        retain_result: bool,
+        timeout_ms: Option<Option<i64>>,
+    ) -> Option<DiscoveryRequestHandle> {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.sequence += 1;
+        let challenge = self.sequence.to_string();
+        self.queries.insert(
+            handle,
+            PendingQuery { handle, challenge: challenge.clone(), address: address.clone(), request_kind: kind, sent_at: now, retain_result, timeout_ms },
+        );
+        if retain_result {
+            self.results.insert(handle, DiscoveryRequestResult::Pending { address: address.clone(), request_kind: kind, sent_at: now });
+        }
+        if transport.send(&address, &wire.query(kind, &challenge)) {
+            Some(handle)
+        } else {
+            self.queries.remove(&handle);
+            self.results.remove(&handle);
+            None
+        }
+    }
+
+    fn finish_request(&mut self, pending: &PendingQuery, result: DiscoveryRequestResult) {
+        self.queries.remove(&pending.handle);
+        if pending.retain_result {
+            self.results.insert(pending.handle, result);
+        }
+    }
+
+    /// `query()` in `services/discovery.ts`: background (non-retained)
+    /// request; replaces an identical in-flight background query.
+    pub fn query(&mut self, wire: &impl DiscoveryWire, transport: &impl PacketSender, address: NetworkAddress, now: i64, kind: DiscoveryRequestKind) -> bool {
+        let key = browser_key(&address);
+        let stale: Vec<DiscoveryRequestHandle> = self
+            .queries
+            .values()
+            .filter(|pending| !pending.retain_result && pending.request_kind == kind && browser_key(&pending.address) == key)
+            .map(|pending| pending.handle)
+            .collect();
+        for handle in stale {
+            self.queries.remove(&handle);
+            self.results.remove(&handle);
+        }
+        self.start_request(wire, transport, address, now, kind, false, None).is_some()
+    }
+
+    /// `request()` in `services/discovery.ts`: retained request;
+    /// adopts an identical in-flight background query instead of a
+    /// second challenge.
+    pub fn request(
+        &mut self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        address: NetworkAddress,
+        now: i64,
+        kind: DiscoveryRequestKind,
+        timeout_ms: Option<Option<i64>>,
+    ) -> Result<Option<DiscoveryRequestHandle>, String> {
+        if let Some(Some(timeout)) = timeout_ms {
+            if timeout < 0 {
+                return Err("Invalid discovery request timeout".to_string());
+            }
+        }
+        let key = browser_key(&address);
+        let adopt = self
+            .queries
+            .values()
+            .find(|pending| !pending.retain_result && pending.request_kind == kind && browser_key(&pending.address) == key)
+            .map(|pending| pending.handle);
+        if let Some(handle) = adopt {
+            if let Some(pending) = self.queries.get_mut(&handle) {
+                pending.retain_result = true;
+                pending.timeout_ms = timeout_ms;
+                let result = DiscoveryRequestResult::Pending { address: pending.address.clone(), request_kind: pending.request_kind, sent_at: pending.sent_at };
+                self.results.insert(handle, result);
+            }
+            return Ok(Some(handle));
+        }
+        Ok(self.start_request(wire, transport, address, now, kind, true, timeout_ms))
+    }
+
+    pub fn request_result(&self, handle: DiscoveryRequestHandle) -> Option<DiscoveryRequestResult> {
+        self.results.get(&handle).cloned()
+    }
+
+    pub fn cancel_request(&mut self, handle: DiscoveryRequestHandle) -> bool {
+        let Some(pending) = self.queries.get(&handle).cloned() else { return false };
+        self.finish_request(&pending, DiscoveryRequestResult::Cancelled { address: pending.address.clone(), request_kind: pending.request_kind, sent_at: pending.sent_at });
+        true
+    }
+
+    pub fn release_request(&mut self, handle: DiscoveryRequestHandle) {
+        self.queries.remove(&handle);
+        self.results.remove(&handle);
+    }
+
+    /// `receive()` in `services/discovery.ts`: challenge-matched
+    /// direct replies, broadcast-window replies, and bounded
+    /// unsolicited LAN entries.
+    pub fn receive(
+        &mut self,
+        address: NetworkAddress,
+        status: ServerStatus,
+        challenge: Option<&str>,
+        now: i64,
+        kind: Option<DiscoveryRequestKind>,
+    ) -> bool {
+        let key = browser_key(&address);
+        let direct: Vec<PendingQuery> = self
+            .queries
+            .values()
+            .filter(|query| {
+                browser_key(&query.address) == key && kind.is_none_or(|want| query.request_kind == want) && challenge.is_none_or(|want| query.challenge == want)
+            })
+            .cloned()
+            .collect();
+        if direct.len() > 1 {
+            return false;
+        }
+        let broadcast = if kind == Some(DiscoveryRequestKind::Status) {
+            None
+        } else {
+            match challenge {
+                None => self.broadcasts.values().last().cloned(),
+                Some(want) => self.broadcasts.get(want).cloned(),
+            }
+        };
+        let pending = direct.first().cloned().or(broadcast);
+        let Some(pending) = pending else { return false };
+        let direct_pending = direct.first().cloned();
+        if direct_pending.is_none() && !self.entries.contains_key(&key) && self.entries.len() >= 4096 {
+            return false;
+        }
+        let ping_ms = (now - pending.sent_at).max(0);
+        let current = match &direct_pending {
+            None => self.add(address.clone(), DiscoverySource::Lan, now),
+            Some(_) => self.entries.get(&key).cloned().unwrap_or_else(|| self.add(address.clone(), DiscoverySource::Direct, now)),
+        };
+        self.entries.insert(
+            key,
+            BrowserEntry { address: current.address.clone(), sources: current.sources.clone(), status: Some(status.clone()), ping_ms: Some(ping_ms), updated_at: now },
+        );
+        if let Some(direct_pending) = direct_pending {
+            self.finish_request(&direct_pending, DiscoveryRequestResult::Completed {
+                address: direct_pending.address.clone(),
+                request_kind: direct_pending.request_kind,
+                sent_at: direct_pending.sent_at,
+                status,
+                ping_ms,
+                completed_at: now,
+            });
+        }
+        true
+    }
+
+    pub fn query_master(&self, wire: &impl DiscoveryWire, transport: &impl PacketSender, address: &NetworkAddress) -> bool {
+        transport.send(address, &wire.master_query())
+    }
+
+    pub fn receive_master(&mut self, addresses: &[NetworkAddress], now: i64) {
+        for address in addresses {
+            self.add(address.clone(), DiscoverySource::Master, now);
+        }
+    }
+
+    pub fn broadcast(&mut self, wire: &impl DiscoveryWire, transport: &impl PacketSender, addresses: &[NetworkAddress], now: i64) -> usize {
+        self.sequence += 1;
+        let challenge = self.sequence.to_string();
+        self.broadcasts.insert(challenge.clone(), PendingBroadcast { challenge: challenge.clone(), sent_at: now });
+        let mut sent = 0;
+        for address in addresses {
+            if transport.send(address, &wire.query(DiscoveryRequestKind::Info, &challenge)) {
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            self.broadcasts.remove(&challenge);
+        }
+        sent
+    }
+
+    pub fn expire_queries(&mut self, now: i64, default_timeout_ms: i64) -> Vec<NetworkAddress> {
+        let stale_broadcasts: Vec<String> = self.broadcasts.iter().filter(|(_, broadcast)| now - broadcast.sent_at >= default_timeout_ms).map(|(key, _)| key.clone()).collect();
+        for key in stale_broadcasts {
+            self.broadcasts.remove(&key);
+        }
+        let mut expired: Vec<NetworkAddress> = Vec::new();
+        let pending: Vec<PendingQuery> = self.queries.values().cloned().collect();
+        for query in pending {
+            let timeout = match query.timeout_ms {
+                None => default_timeout_ms,
+                Some(None) => continue,
+                Some(Some(timeout)) => timeout,
+            };
+            if now - query.sent_at < timeout {
+                continue;
+            }
+            let key = browser_key(&query.address);
+            if let Some(entry) = self.entries.get(&key) {
+                if !expired.iter().any(|address| browser_key(address) == key) {
+                    expired.push(entry.address.clone());
+                }
+            }
+            self.finish_request(&query, DiscoveryRequestResult::Expired { address: query.address.clone(), request_kind: query.request_kind, sent_at: query.sent_at });
+        }
+        expired
+    }
+
+    pub fn favorite_addresses(&self) -> Vec<NetworkAddress> {
+        self.entries.values().filter(|entry| entry.sources.contains(&DiscoverySource::Favorite)).map(|entry| entry.address.clone()).collect()
+    }
+
+    pub fn save_favorites(&self) -> String {
+        let addresses: Vec<String> = self.favorite_addresses().iter().map(address_to_json_text).collect();
+        format!("[{}]", addresses.join(","))
+    }
+
+    pub fn restore_favorites(&mut self, text: &str) -> Result<(), String> {
+        let objects = split_address_objects(text)?;
+        let addresses: Vec<NetworkAddress> = objects.iter().map(|object| address_from_json_text(object)).collect::<Result<Vec<_>, _>>()?;
+        for address in self.favorite_addresses() {
+            self.remove_favorite(&address);
+        }
+        for address in addresses {
+            self.add(address, DiscoverySource::Favorite, 0);
+        }
+        Ok(())
+    }
+}
+
+impl Default for ServerBrowser {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// `MasterHeartbeat` (5-minute interval; force bypasses the gate).
@@ -611,21 +1259,160 @@ impl MasterHeartbeat {
         self.next_time = now + self.interval_ms;
         true
     }
+
+    /// `send()` in `services/discovery.ts`: paces masters at the
+    /// 5-minute interval (`due` gate), then heartbeats every master.
+    pub fn send(
+        &mut self,
+        wire: &impl DiscoveryWire,
+        transport: &impl PacketSender,
+        masters: &[NetworkAddress],
+        now: i64,
+        active: bool,
+        force: bool,
+    ) -> usize {
+        if !self.due(now, force) {
+            return 0;
+        }
+        let packet = wire.heartbeat(active);
+        masters.iter().filter(|address| transport.send(address, &packet)).count()
+    }
 }
 
 #[cfg(test)]
 mod tests_discovery {
     use super::*;
+    use crate::endpoint::NetworkAddress;
+
+    struct FakeWire {
+        sent: std::cell::RefCell<Vec<(String, bool)>>,
+    }
+
+    impl DiscoveryWire for FakeWire {
+        fn query(&self, kind: DiscoveryRequestKind, challenge: &str) -> Vec<u8> {
+            format!("query:{}:{}", kind.as_str(), challenge).into_bytes()
+        }
+        fn master_query(&self) -> Vec<u8> {
+            b"mquery".to_vec()
+        }
+        fn heartbeat(&self, active: bool) -> Vec<u8> {
+            self.sent.borrow_mut().push(("heartbeat".to_string(), active));
+            b"heartbeat".to_vec()
+        }
+    }
+
+    struct FakeTransport {
+        log: std::cell::RefCell<Vec<(NetworkAddress, Vec<u8>)>>,
+    }
+
+    impl PacketSender for FakeTransport {
+        fn send(&self, to: &NetworkAddress, bytes: &[u8]) -> bool {
+            self.log.borrow_mut().push((to.clone(), bytes.to_vec()));
+            true
+        }
+    }
+
+    fn address(port: u16) -> NetworkAddress {
+        NetworkAddress::Ipv4 { host: [127, 0, 0, 1], port }
+    }
+
+    fn status(name: &str) -> ServerStatus {
+        ServerStatus {
+            name: name.to_string(),
+            map: "q2dm1".to_string(),
+            players: 1,
+            max_players: 8,
+            rules: BTreeMap::new(),
+            player_details: Vec::new(),
+            wire: "classic".to_string(),
+        }
+    }
 
     #[test]
     fn sources_and_heartbeat() {
         assert!(discovery_source("master"));
         assert!(!discovery_source("bogus"));
         assert!(discovery_request_kind("info"));
+        assert_eq!(DiscoverySource::parse("secondary-master"), Some(DiscoverySource::SecondaryMaster));
+        assert_eq!(DiscoveryRequestKind::parse("status"), Some(DiscoveryRequestKind::Status));
         let mut heartbeat = MasterHeartbeat::new();
         assert!(heartbeat.due(0, false));
         assert!(!heartbeat.due(100, false));
         assert!(heartbeat.due(100, true));
+    }
+
+    #[test]
+    fn heartbeat_send_paces() {
+        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
+        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
+        let masters = vec![address(27960), address(27961)];
+        let mut heartbeat = MasterHeartbeat::new();
+        assert_eq!(heartbeat.send(&wire, &transport, &masters, 0, true, false), 2);
+        // Paced: a second send inside the interval is gated.
+        assert_eq!(heartbeat.send(&wire, &transport, &masters, 100, true, false), 0);
+        // Force bypasses the gate.
+        assert_eq!(heartbeat.send(&wire, &transport, &masters, 100, false, true), 2);
+        assert_eq!(transport.log.borrow().len(), 4);
+    }
+
+    #[test]
+    fn browser_request_receive_lifecycle() {
+        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
+        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
+        let mut browser = ServerBrowser::new();
+        let target = address(28000);
+        browser.add(target.clone(), DiscoverySource::Favorite, 10);
+        assert_eq!(browser.size(), 1);
+        let handle = browser.request(&wire, &transport, target.clone(), 20, DiscoveryRequestKind::Info, None).unwrap().unwrap();
+        assert_eq!(browser.pending_requests(), 1);
+        assert!(browser.request_result(handle).is_some());
+        // Challenge is the first sequence ("1").
+        assert!(browser.receive(target.clone(), status("srv"), Some("1"), 30, Some(DiscoveryRequestKind::Info)));
+        let entry = browser.entry(&target).unwrap();
+        assert_eq!(entry.ping_ms, Some(10));
+        assert_eq!(entry.status.unwrap().name, "srv");
+        match browser.request_result(handle).unwrap() {
+            DiscoveryRequestResult::Completed { ping_ms, .. } => assert_eq!(ping_ms, 10),
+            other => panic!("expected completed, got {other:?}"),
+        }
+        assert_eq!(browser.pending_requests(), 0);
+        // Unknown challenge matches nothing.
+        assert!(!browser.receive(target.clone(), status("x"), Some("nope"), 40, None));
+        // Favorites round-trip through JSON.
+        let saved = browser.save_favorites();
+        let mut restored = ServerBrowser::new();
+        restored.restore_favorites(&saved).unwrap();
+        assert_eq!(restored.favorite_addresses(), vec![target.clone()]);
+        assert!(restored.restore_favorites("not-json").is_err());
+        assert!(restored.restore_favorites("{}").is_err());
+        // Adaptive adoption: a retained request adopts a background query.
+        browser.query(&wire, &transport, target.clone(), 50, DiscoveryRequestKind::Status);
+        let adopted = browser.request(&wire, &transport, target.clone(), 51, DiscoveryRequestKind::Status, None).unwrap().unwrap();
+        assert!(browser.request_result(adopted).is_some());
+        // Cancel folds the request into `Cancelled`.
+        assert!(browser.cancel_request(adopted));
+        match browser.request_result(adopted).unwrap() {
+            DiscoveryRequestResult::Cancelled { .. } => {}
+            other => panic!("expected cancelled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn browser_broadcast_and_expire() {
+        let wire = FakeWire { sent: std::cell::RefCell::new(Vec::new()) };
+        let transport = FakeTransport { log: std::cell::RefCell::new(Vec::new()) };
+        let mut browser = ServerBrowser::new();
+        let targets = vec![address(29000), address(29001)];
+        assert_eq!(browser.broadcast(&wire, &transport, &targets, 1000), 2);
+        let handle = browser.request(&wire, &transport, targets[0].clone(), 1000, DiscoveryRequestKind::Info, Some(Some(50))).unwrap().unwrap();
+        assert!(browser.expire_queries(1040, 10).is_empty());
+        let expired = browser.expire_queries(1060, 10);
+        assert_eq!(expired.len(), 1);
+        match browser.request_result(handle).unwrap() {
+            DiscoveryRequestResult::Expired { .. } => {}
+            other => panic!("expected expired, got {other:?}"),
+        }
+        assert!(browser.request(&wire, &transport, targets[0].clone(), 1060, DiscoveryRequestKind::Info, Some(Some(-1))).is_err());
     }
 }
 

@@ -315,5 +315,429 @@ fn clear_trace(world: &dyn NavWorld, profile: &NavigationProfile, point: Vec3) -
     !result.start_solid && !result.all_solid && result.fraction == 1.0
 }
 
+/// `clear` helper (`helpers.ts`): the `trace_for` leg over
+/// `NavWorld` with the `!startSolid && !allSolid && fraction == 1`
+/// gate. Construction reuses it for node insertion and edge
+/// passability; contents/trace providers stay caller-provided
+/// (host remainder for scene queries).
+fn clear(world: &dyn NavWorld, profile: &NavigationProfile, start: Vec3, end: Vec3) -> bool {
+    let result = world.trace_for(profile, start, end);
+    !result.start_solid && !result.all_solid && result.fraction == 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Constructed navigation (`bots/navigation/construct.ts`).
+// Geometry sampling (polygon/patch ground-face probes and leaf
+// centers over `DecodedWorld`) stays caller-provided; this live
+// layer owns grounding, deduplication, edge linking, connection
+// resolution, and clustering over the injected candidates.
+// ---------------------------------------------------------------------------
+
+/// Construction limits (`constructNavigation` options).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstructionLimits {
+    pub spacing: f64,
+    pub link_distance: f64,
+    pub maximum_nodes: usize,
+}
+
+impl ConstructionLimits {
+    /// Defaults: `spacing 48`, `linkDistance spacing * 2.1`,
+    /// `maximumNodes 100000`.
+    pub fn defaults() -> Self {
+        let spacing = 48.0;
+        Self { spacing, link_distance: spacing * 2.1, maximum_nodes: 100_000 }
+    }
+}
+
+/// One ground-face candidate (geometry-sampling product).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConstructionCandidate {
+    pub point: Vec3,
+    pub source: NavigationSource,
+}
+
+/// Host connection endpoints (`NavigationConnection`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavigationConnection {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub mode: TravelMode,
+    pub id: u32,
+    pub travel_seconds: f64,
+    pub source_travel_type: u32,
+    pub hint: Option<TraversalHint>,
+    pub entity: Option<NavigationEntityBinding>,
+}
+
+/// Validates `spacing` / `linkDistance` / `maximumNodes`
+/// (`RangeError "Invalid navigation construction limits"`).
+pub fn validate_construction_limits(limits: &ConstructionLimits) -> Result<(), String> {
+    if !limits.spacing.is_finite()
+        || limits.spacing < 8.0
+        || !limits.link_distance.is_finite()
+        || limits.link_distance < limits.spacing
+        || limits.maximum_nodes < 1
+    {
+        return Err("Invalid navigation construction limits".to_string());
+    }
+    Ok(())
+}
+
+/// Node dedup key (`constructNavigation` insert): 8-unit XY,
+/// 4-unit Z quantization.
+pub fn node_dedup_key(origin: Vec3) -> String {
+    format!(
+        "{}:{}:{}",
+        (origin.x as f64 / 8.0).round() as i64,
+        (origin.y as f64 / 8.0).round() as i64,
+        (origin.z as f64 / 4.0).round() as i64
+    )
+}
+
+fn key_number(value: f32) -> String {
+    if value == 0.0 && value.is_sign_negative() {
+        "-0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Grounded-trace cache key (`keyNumber` with `-0` sensitivity).
+pub fn grounded_key(crouched: bool, point: Vec3) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        if crouched { "c" } else { "s" },
+        key_number(point.x),
+        key_number(point.y),
+        key_number(point.z)
+    )
+}
+
+/// `grounded` (`constructNavigation`): drops from above the
+/// profile height to the profile floor, accepting only plane
+/// hits steep enough for the profile.
+pub fn grounded(world: &dyn NavWorld, profile: &NavigationProfile, point: Vec3) -> Option<Vec3> {
+    let height = -(profile.shape_bounds.min.z as f64);
+    let end = Vec3 {
+        x: point.x,
+        y: point.y,
+        z: (point.z as f64 + height - profile.maximum_step - 4.0) as f32,
+    };
+    let start = Vec3 {
+        x: point.x,
+        y: point.y,
+        z: (point.z as f64 + height + profile.maximum_step + 2.0) as f32,
+    };
+    let mut result = world.trace_for(profile, start, end);
+    if result.start_solid {
+        let retry = Vec3 {
+            x: point.x,
+            y: point.y,
+            z: (point.z as f64 + height + 1.0) as f32,
+        };
+        result = world.trace_for(profile, retry, end);
+    }
+    if result.start_solid || result.all_solid || result.fraction == 1.0 {
+        return None;
+    }
+    match result.plane_normal_z {
+        Some(normal_z) if normal_z >= profile.minimum_floor_normal as f32 => Some(result.end),
+        _ => None,
+    }
+}
+
+/// Edge mode derivation (`constructNavigation` link loop):
+/// swim/ladder by content bits, jump/drop by rise, crouch by
+/// presence, else walk; `None` when the profile cannot traverse
+/// the mode (or the drop exceeds its envelope).
+pub fn edge_mode(
+    from_contents: u32,
+    to_contents: u32,
+    rise: f64,
+    from_presence: u32,
+    to_presence: u32,
+    profile: &NavigationProfile,
+) -> Option<TravelMode> {
+    const WATER: u32 = 1;
+    const LADDER: u32 = 8;
+    let mode = if (from_contents & WATER) != 0 && (to_contents & WATER) != 0 {
+        TravelMode::Swim
+    } else if (from_contents & LADDER) != 0 && (to_contents & LADDER) != 0 {
+        TravelMode::Ladder
+    } else if rise > profile.maximum_step {
+        TravelMode::Jump
+    } else if rise < -profile.maximum_step {
+        TravelMode::Drop
+    } else if from_presence == 4 || to_presence == 4 {
+        TravelMode::Crouch
+    } else {
+        TravelMode::Walk
+    };
+    if !profile.capabilities.contains(&mode) {
+        return None;
+    }
+    if mode == TravelMode::Drop && -rise > profile.maximum_drop {
+        return None;
+    }
+    Some(mode)
+}
+
+/// Edge cost (`travelSeconds`: `max(0.01, distance / 320)`).
+pub fn edge_travel_seconds(from: Vec3, to: Vec3) -> f64 {
+    (distance(from, to) / 320.0).max(0.01)
+}
+
+/// `constructNavigation` (`construct.ts`) over injected
+/// ground-face candidates. `geometry_kind` is the decoded-world
+/// kind (`map.format` agreement mirrors the TS identity check);
+/// `candidates` are the polygon/patch probe products (BSP
+/// geometry sampling lives outside this crate, host remainder).
+pub fn construct_navigation(
+    map: &NavMapIdentity,
+    geometry_kind: &str,
+    profile: &NavigationProfile,
+    world: &dyn NavWorld,
+    candidates: &[ConstructionCandidate],
+    limits: &ConstructionLimits,
+    connections: &[NavigationConnection],
+) -> Result<NavigationGraph, String> {
+    validate_profile(profile)?;
+    if map.format != geometry_kind {
+        return Err("Navigation map identity and decoded geometry disagree".to_string());
+    }
+    validate_construction_limits(limits)?;
+    let mut nodes: Vec<NavigationNode> = Vec::new();
+    let mut edges: Vec<NavigationEdge> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rejected: Vec<(NavigationSource, String)> = Vec::new();
+    let crouched = crouched_profile(profile);
+    let mut grounded_cache: HashMap<String, Option<Vec3>> = HashMap::new();
+    let grounded_once = |posture: &NavigationProfile, point: Vec3, cache: &mut HashMap<String, Option<Vec3>>| -> Option<Vec3> {
+        let key = grounded_key(posture != profile, point);
+        if let Some(cached) = cache.get(&key) {
+            return *cached;
+        }
+        let result = grounded(world, posture, point);
+        cache.insert(key, result);
+        result
+    };
+    // Seed profile identity for the `posture != profile` cache
+    // split: standing posture is `profile` itself, crouched is distinct.
+    let mut insert_node = |origin: Vec3, source: NavigationSource, posture: &NavigationProfile, presence: u32| -> Result<(), String> {
+        let key = node_dedup_key(origin);
+        if seen.contains(&key) {
+            return Ok(());
+        }
+        if !clear(world, posture, origin, origin) {
+            return Ok(());
+        }
+        let medium = world.contents_for(posture, origin);
+        if (medium & 6) != 0 {
+            return Ok(());
+        }
+        if nodes.len() >= limits.maximum_nodes {
+            return Err(format!(
+                "Navigation construction exceeds {} nodes; no partial graph was published",
+                limits.maximum_nodes
+            ));
+        }
+        seen.insert(key);
+        nodes.push(NavigationNode {
+            id: nodes.len() as u32,
+            origin,
+            bounds: translated(origin, posture.shape_bounds),
+            radius: (limits.spacing / 2.0) as f32,
+            contents: medium,
+            flags: 0,
+            presence,
+            source_cluster: None,
+            source,
+        });
+        Ok(())
+    };
+    for candidate in candidates {
+        if let Some(origin) = grounded_once(profile, candidate.point, &mut grounded_cache) {
+            insert_node(origin, candidate.source, profile, 2)?;
+        } else if let Some(posture) = &crouched {
+            if let Some(origin) = grounded_once(posture, candidate.point, &mut grounded_cache) {
+                insert_node(origin, candidate.source, posture, 4)?;
+            }
+        }
+    }
+    // Spatial bins over `linkDistance` for the 3x3 neighbor walk.
+    let mut bins: HashMap<String, Vec<u32>> = HashMap::new();
+    let bin_key = |point: Vec3, dx: i64, dy: i64| -> String {
+        format!(
+            "{}:{}",
+            (point.x as f64 / limits.link_distance).floor() as i64 + dx,
+            (point.y as f64 / limits.link_distance).floor() as i64 + dy
+        )
+    };
+    for node in &nodes {
+        bins.entry(bin_key(node.origin, 0, 0)).or_default().push(node.id);
+    }
+    let mut pair_clear: HashMap<String, bool> = HashMap::new();
+    let mut pair_grounded: HashMap<String, bool> = HashMap::new();
+    let pair_key = |a: u32, b: u32, crouched_leg: bool| -> String {
+        let (low, high) = if a < b { (a, b) } else { (b, a) };
+        format!("{low}:{high}:{}", if crouched_leg { "c" } else { "s" })
+    };
+    let node_list = nodes.clone();
+    for node in &node_list {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(bucket) = bins.get(&bin_key(node.origin, dx, dy)) else {
+                    continue;
+                };
+                for other_id in bucket.iter().copied() {
+                    if other_id == node.id {
+                        continue;
+                    }
+                    let other = node_list[other_id as usize].clone();
+                    let rise = other.origin.z as f64 - node.origin.z as f64;
+                    let flat = ((node.origin.x as f64 - other.origin.x as f64).powi(2)
+                        + (node.origin.y as f64 - other.origin.y as f64).powi(2))
+                        .sqrt();
+                    if flat > limits.link_distance || rise.abs() > profile.maximum_drop.max(limits.link_distance) {
+                        continue;
+                    }
+                    let Some(mode) = edge_mode(node.contents, other.contents, rise, node.presence, other.presence, profile) else {
+                        continue;
+                    };
+                    match mode {
+                        TravelMode::Walk | TravelMode::Crouch => {
+                            let crouched_leg = mode == TravelMode::Crouch;
+                            let posture = if crouched_leg { crouched.as_ref().unwrap_or(profile) } else { profile };
+                            let key = pair_key(node.id, other.id, crouched_leg);
+                            let passable = *pair_clear.entry(key.clone()).or_insert_with(|| {
+                                clear(world, posture, node.origin, other.origin)
+                                    || {
+                                        let up = (profile.maximum_step + 1.0) as f32;
+                                        clear(
+                                            world,
+                                            posture,
+                                            Vec3 { x: node.origin.x, y: node.origin.y, z: node.origin.z + up },
+                                            Vec3 { x: other.origin.x, y: other.origin.y, z: other.origin.z + up },
+                                        )
+                                    }
+                            });
+                            if !passable {
+                                continue;
+                            }
+                            let supported = *pair_grounded.entry(key).or_insert_with(|| {
+                                let middle = midpoint(node.origin, other.origin);
+                                let foot = Vec3 {
+                                    x: middle.x,
+                                    y: middle.y,
+                                    z: middle.z + posture.shape_bounds.min.z,
+                                };
+                                grounded_once(posture, foot, &mut grounded_cache).is_some()
+                            });
+                            if !supported {
+                                continue;
+                            }
+                        }
+                        TravelMode::Swim => {
+                            let key = pair_key(node.id, other.id, false);
+                            let passable = *pair_clear.entry(key).or_insert_with(|| clear(world, profile, node.origin, other.origin));
+                            if !passable {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    edges.push(NavigationEdge {
+                        id: edges.len() as u32,
+                        from: node.id,
+                        to: other.id,
+                        mode,
+                        start: node.origin,
+                        end: other.origin,
+                        travel_seconds: edge_travel_seconds(node.origin, other.origin),
+                        source_travel_type: 0,
+                        source_flags: 0,
+                        hint: None,
+                        entity: None,
+                        source: node.source,
+                    });
+                }
+            }
+        }
+    }
+    // Host connections resolve to the nearest nodes within
+    // `linkDistance * 2`; misses land in `rejected`.
+    let nearest = |point: Vec3| -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_distance = limits.link_distance * 2.0;
+        for (index, node) in nodes.iter().enumerate() {
+            let distance = distance(node.origin, point);
+            if distance < best_distance {
+                best = Some(index);
+                best_distance = distance;
+            }
+        }
+        best
+    };
+    for connection in connections {
+        let from = nearest(connection.from);
+        let to = nearest(connection.to);
+        if from.is_none() || to.is_none() {
+            rejected.push((
+                NavigationSource::Constructed { surface: None, leaf: None },
+                format!(
+                    "Source connection {} has no nearby navigation {}",
+                    connection.id,
+                    if from.is_none() { "start" } else { "destination" }
+                ),
+            ));
+            continue;
+        }
+        let (from, to) = (from.unwrap(), to.unwrap());
+        edges.push(NavigationEdge {
+            id: edges.len() as u32,
+            from: from as u32,
+            to: to as u32,
+            mode: connection.mode,
+            start: connection.from,
+            end: connection.to,
+            travel_seconds: connection.travel_seconds,
+            source_travel_type: connection.source_travel_type,
+            source_flags: 0,
+            hint: connection.hint.clone(),
+            entity: connection.entity.clone(),
+            source: NavigationSource::Constructed { surface: None, leaf: None },
+        });
+    }
+    let clusters = navigation_clusters(&nodes, &edges);
+    Ok(NavigationGraph { map: map.clone(), profile: profile.clone(), nodes, edges, clusters, rejected })
+}
+
+/// `NavigationConstructionProvider` over injected candidates:
+/// wires [`construct_navigation`] into the `load.ts` pipeline.
+/// BSP geometry sampling stays host-provided via `candidates`.
+pub struct CandidateConstructionProvider {
+    pub candidates: Vec<ConstructionCandidate>,
+    pub limits: ConstructionLimits,
+    pub connections: Vec<NavigationConnection>,
+}
+
+impl CandidateConstructionProvider {
+    pub fn new(candidates: Vec<ConstructionCandidate>, limits: ConstructionLimits, connections: Vec<NavigationConnection>) -> Self {
+        Self { candidates, limits, connections }
+    }
+}
+
+impl crate::navigation::load::NavigationConstructionProvider for CandidateConstructionProvider {
+    fn construct(
+        &self,
+        map: &NavMapIdentity,
+        profile: &NavigationProfile,
+        world: &dyn NavWorld,
+    ) -> Result<NavigationGraph, String> {
+        construct_navigation(map, &map.format.clone(), profile, world, &self.candidates, &self.limits, &self.connections)
+    }
+}
+
 #[cfg(test)]
 mod tests;

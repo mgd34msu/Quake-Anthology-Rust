@@ -114,7 +114,13 @@ pub fn brain_melee_attack1(rand: f64) -> bool {
 }
 /// Brain pain tier: <0.33 pain1, <0.66 pain2, else pain3.
 pub fn brain_pain_tier(rand: f64) -> i32 {
-    if rand < 0.33 { 1 } else if rand < 0.66 { 2 } else { 3 }
+    if rand < 0.33 {
+        1
+    } else if rand < 0.66 {
+        2
+    } else {
+        3
+    }
 }
 /// Brain dodge: `rand > 0.25` refuses.
 pub fn brain_dodge(rand: f64) -> bool {
@@ -138,7 +144,13 @@ pub fn chick_dodge(rand: f64) -> bool {
 }
 /// Chick pain sound tier: <0.33 pain1, <0.66 pain2, else pain3.
 pub fn chick_pain_sound(rand: f64) -> i32 {
-    if rand < 0.33 { 1 } else if rand < 0.66 { 2 } else { 3 }
+    if rand < 0.33 {
+        1
+    } else if rand < 0.66 {
+        2
+    } else {
+        3
+    }
 }
 /// Flipper pain: `(floor(rand*2)+1) % 2 == 0` picks pain1.
 pub fn flipper_pain_first(rand: f64) -> bool {
@@ -158,7 +170,11 @@ pub fn floater_pain_first(rand: f64) -> bool {
 }
 /// Floater blaster effects: 64 on attak104/attak107, else 0.
 pub fn floater_blaster_effects(frame: i32, attak104: i32, attak107: i32) -> i32 {
-    if frame == attak104 || frame == attak107 { 64 } else { 0 }
+    if frame == attak104 || frame == attak107 {
+        64
+    } else {
+        0
+    }
 }
 /// Flyer pain tier: `n = floor(rand*3)` picks pain n+1.
 pub fn flyer_pain_tier(rand: f64) -> i32 {
@@ -186,7 +202,15 @@ pub fn gunner_refire_chain(alive: bool, visible: bool, rand: f64) -> bool {
 }
 /// Gunner grenade flash: attak105->53, attak108->54, attak111->55, else 56.
 pub fn gunner_grenade_flash(frame: i32, attak105: i32, attak108: i32, attak111: i32) -> i32 {
-    if frame == attak105 { 53 } else if frame == attak108 { 54 } else if frame == attak111 { 55 } else { 56 }
+    if frame == attak105 {
+        53
+    } else if frame == attak108 {
+        54
+    } else if frame == attak111 {
+        55
+    } else {
+        56
+    }
 }
 /// Gunner fidget: standing ground or `rand > 0.05` refuses.
 pub fn gunner_fidget(stand_ground: bool, rand: f64) -> bool {
@@ -206,7 +230,11 @@ pub fn hover_reattack(alive: bool, visible: bool, rand: f64) -> bool {
 }
 /// Hover blaster effects: 64 on attak104, else 0.
 pub fn hover_blaster_effects(frame: i32, attak104: i32) -> i32 {
-    if frame == attak104 { 64 } else { 0 }
+    if frame == attak104 {
+        64
+    } else {
+        0
+    }
 }
 /// Insane stand: spawnflag 8 crosses, flags 20 get down, else coin-flip.
 pub fn insane_stand_move(spawnflags: i32, rand: f64) -> &'static str {
@@ -236,7 +264,11 @@ pub fn insane_pain_move(cross: bool, crawling: bool) -> &'static str {
 }
 /// Insane cross: struggle when `rand < 0.8` is false.
 pub fn insane_cross_move(rand: f64) -> &'static str {
-    if rand < 0.8 { "insane_move_cross" } else { "insane_move_struggle_cross" }
+    if rand < 0.8 {
+        "insane_move_cross"
+    } else {
+        "insane_move_struggle_cross"
+    }
 }
 /// Insane check-down: flag 32 or `rand >= 0.3` refuses; else up/down.
 pub fn insane_checkdown_move(spawnflags: i32, rand: f64) -> Option<&'static str> {
@@ -257,7 +289,16 @@ pub fn jorg_attack_first(rand: f64) -> bool {
     rand <= 0.75
 }
 /// Jorg pain frame gates over the three BFG/MG frame bands.
-pub fn jorg_pain_frame_blocked(frame: i32, rand: f64, a1: i32, a2: i32, b1: i32, b2: i32, c1: i32, c2: i32) -> bool {
+pub fn jorg_pain_frame_blocked(
+    frame: i32,
+    rand: f64,
+    a1: i32,
+    a2: i32,
+    b1: i32,
+    b2: i32,
+    c1: i32,
+    c2: i32,
+) -> bool {
     (frame >= a1 && frame <= a2 && rand <= 0.005)
         || (frame >= b1 && frame <= b2 && rand <= 0.00005)
         || (frame >= c1 && frame <= c2 && rand <= 0.005)
@@ -287,11 +328,21 @@ pub fn makron_pain6_blocked(damage: f64, rand1: f64, rand2: f64) -> bool {
 }
 /// Makron taunt tier: <=0.3 voice4, <=0.6 voice3, else voice.
 pub fn makron_taunt_voice(rand: f64) -> i32 {
-    if rand <= 0.3 { 4 } else if rand <= 0.6 { 3 } else { 0 }
+    if rand <= 0.3 {
+        4
+    } else if rand <= 0.6 {
+        3
+    } else {
+        0
+    }
 }
 /// Makron torso think frame: wraps 365 back to 346.
 pub fn makron_torso_next(frame: i32, first: i32, last: i32) -> i32 {
-    if frame >= last { first } else { frame + 1 }
+    if frame >= last {
+        first
+    } else {
+        frame + 1
+    }
 }
 /// Medic continue: visible and `rand <= 0.95`.
 pub fn medic_continue(visible: bool, rand: f64) -> bool {
@@ -322,14 +373,26 @@ pub fn medic_pick_patient(max_health: &[f64]) -> Option<usize> {
 }
 /// Mutant pain tier: <0.33 pain1, <0.66 pain2, else pain3.
 pub fn mutant_pain_tier(rand: f64) -> i32 {
-    if rand < 0.33 { 1 } else if rand < 0.66 { 2 } else { 3 }
+    if rand < 0.33 {
+        1
+    } else if rand < 0.66 {
+        2
+    } else {
+        3
+    }
 }
 /// Mutant refire: skill-3 coin-flip or distance under 80.
 pub fn mutant_refire(skill3: bool, distance: f64, rand: f64) -> bool {
     (skill3 && rand < 0.5) || distance < 80.0
 }
 /// Mutant landing frame: grounded is none, else attack02/attack05.
-pub fn mutant_landing_frame(grounded: bool, now: f64, attack_finished: f64, attack02: i32, attack05: i32) -> Option<i32> {
+pub fn mutant_landing_frame(
+    grounded: bool,
+    now: f64,
+    attack_finished: f64,
+    attack02: i32,
+    attack05: i32,
+) -> Option<i32> {
     if grounded {
         None
     } else if now > attack_finished {
@@ -340,7 +403,11 @@ pub fn mutant_landing_frame(grounded: bool, now: f64, attack_finished: f64, atta
 }
 /// Parasite drain damage: 5 on the first frame, else 2.
 pub fn parasite_drain_damage(first: bool) -> i32 {
-    if first { 5 } else { 2 }
+    if first {
+        5
+    } else {
+        2
+    }
 }
 /// Parasite refidget: fidget when `rand <= 0.8`.
 pub fn parasite_refidget(rand: f64) -> bool {
@@ -365,9 +432,17 @@ pub fn supertank_reattack(visible: bool, rand: f64) -> bool {
 /// Tank attack by band: <=125 coin 0.4, <=250 coin 0.5, else 0.33/0.66.
 pub fn tank_attack_move(distance: f64, rand: f64) -> &'static str {
     if distance <= 125.0 {
-        if rand < 0.4 { "tank_move_attack_chain" } else { "tank_move_attack_blast" }
+        if rand < 0.4 {
+            "tank_move_attack_chain"
+        } else {
+            "tank_move_attack_blast"
+        }
     } else if distance <= 250.0 {
-        if rand < 0.5 { "tank_move_attack_chain" } else { "tank_move_attack_blast" }
+        if rand < 0.5 {
+            "tank_move_attack_chain"
+        } else {
+            "tank_move_attack_blast"
+        }
     } else if rand < 0.33 {
         "tank_move_attack_chain"
     } else if rand < 0.66 {
@@ -381,7 +456,14 @@ pub fn tank_pain_blocked(damage: f64, rand: f64) -> bool {
     damage <= 10.0 || (damage <= 30.0 && rand > 0.2)
 }
 /// Tank pain frame block: skill>=2 inside blaster or rocket bands.
-pub fn tank_pain_frame_blocked(skill: i32, frame: i32, b_lo: i32, b_hi: i32, r_lo: i32, r_hi: i32) -> bool {
+pub fn tank_pain_frame_blocked(
+    skill: i32,
+    frame: i32,
+    b_lo: i32,
+    b_hi: i32,
+    r_lo: i32,
+    r_hi: i32,
+) -> bool {
     skill >= 2 && ((frame >= b_lo && frame <= b_hi) || (frame >= r_lo && frame <= r_hi))
 }
 /// Tank reattack-blaster: skill>=2, alive, visible, `rand <= 0.6`.
@@ -420,7 +502,11 @@ pub fn actor_run_paused(now: f64, pain_time: f64, has_enemy: bool, has_move_targ
 }
 /// Boss3 stand think: stand260 wraps to stand201, else +1.
 pub fn boss3_stand_next_frame(frame: i32, stand201: i32, stand260: i32) -> i32 {
-    if frame == stand260 { stand201 } else { frame + 1 }
+    if frame == stand260 {
+        stand201
+    } else {
+        frame + 1
+    }
 }
 /// Boss3 stand bounds.
 pub const BOSS3_STAND_BOUNDS: ([f64; 3], [f64; 3]) = ([-32.0, -32.0, 0.0], [32.0, 32.0, 90.0]);
@@ -443,6 +529,323 @@ pub fn boss_explosion_final(index: i32) -> bool {
 pub const BOSS_EXPLOSION_MEAT: i32 = 4;
 /// Boss explosion metal counts at the final step.
 pub const BOSS_EXPLOSION_METAL: i32 = 8;
+
+// ---------------------------------------------------------------------------
+// Live layer appended (W14-q2-live-callbacks): `common.ts` shared kernels,
+// boss-common `bossCheckAttack`, and the 19-species live dispatch tables
+// (pain/die/attack/sight through the Q2Foundation host). Existing kernels
+// above stay untouched; this layer adds the missing sound/setMove/map
+// surface and the shared gib/corpse helpers.
+// ---------------------------------------------------------------------------
+
+/// Humanoid bounds (`humanoidBounds` in `common.ts`).
+pub const HUMANOID_BOUNDS_MIN: [f64; 3] = [-16.0, -16.0, -24.0];
+/// Humanoid bounds max.
+pub const HUMANOID_BOUNDS_MAX: [f64; 3] = [16.0, 16.0, 32.0];
+/// Corpse bounds (`finishCorpse` default).
+pub const CORPSE_BOUNDS_MIN: [f64; 3] = [-16.0, -16.0, -24.0];
+/// Corpse bounds max.
+pub const CORPSE_BOUNDS_MAX: [f64; 3] = [16.0, 16.0, -8.0];
+/// Damaged-skin threshold: health below half sets skin 1.
+pub fn damaged_skin(health: f64, max_health: f64) -> bool {
+    health < max_health / 2.0
+}
+/// Sound default channel (2) and attenuation (1) for `sound()`.
+pub const SOUND_CHANNEL_DEFAULT: i32 = 2;
+/// Sound attenuation default.
+pub const SOUND_ATTENUATION_DEFAULT: i32 = 1;
+/// Standard gib counts (`standardGib` defaults).
+pub const STANDARD_GIB_BONES: i32 = 2;
+/// Standard gib meat count.
+pub const STANDARD_GIB_MEATS: i32 = 4;
+/// Standard gib head model.
+pub const STANDARD_GIB_HEAD: &str = "models/objects/gibs/head2/tris.md2";
+/// Standard gib sound.
+pub const STANDARD_GIB_SOUND: &str = "misc/udeath.wav";
+/// Bone gib model.
+pub const BONE_MODEL: &str = "models/objects/gibs/bone/tris.md2";
+/// Meat gib model.
+pub const MEAT_MODEL: &str = "models/objects/gibs/sm_meat/tris.md2";
+/// Metal gib model.
+pub const METAL_MODEL: &str = "models/objects/gibs/sm_metal/tris.md2";
+/// Chest gib model.
+pub const CHEST_MODEL: &str = "models/objects/gibs/chest/tris.md2";
+/// `beginDeath` / `finishCorpse` corpse flag.
+pub const CORPSE_SERVER_FLAG: i32 = 2;
+
+/// `standardGib` gate: health at or below gibHealth triggers gibs.
+pub fn standard_gib(health: f64, gib_health: f64) -> bool {
+    health <= gib_health
+}
+/// `bossCheckAttack` missile delay: `now + 2*rand`.
+pub fn boss_missile_delay(now: f64, rand: f64) -> f64 {
+    now + 2.0 * rand
+}
+/// `bossCheckAttack` fly attack-state: 0.3 sliding else straight.
+pub fn boss_fly_state(rand: f64) -> &'static str {
+    if rand < 0.3 {
+        "sliding"
+    } else {
+        "straight"
+    }
+}
+/// `bossCheckAttack` trace mask (`1 | 0x2000000 | 16 | 8`).
+pub const BOSS_ATTACK_MASK: i32 = 1 | 0x2000000 | 16 | 8;
+/// Boss explosion height: 24 + floor(rand*16).
+pub fn boss_explosion_height(rand: f64) -> f64 {
+    24.0 + (rand * 16.0).floor()
+}
+/// Boss explosion effect paths.
+pub const BOSS_EXPLOSION_SOUND_1: &str = "misc/udeath.wav";
+/// Tank explode sound.
+pub fn tank_explode_sound() -> &'static str {
+    "tank/death.wav"
+}
+
+/// One live species row (classname/kind/health/gibHealth/mass).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeciesRow {
+    /// Classname (`monster_berserk` etc).
+    pub classname: &'static str,
+    /// Kind id.
+    pub kind: &'static str,
+    /// Spawn health.
+    pub health: i32,
+    /// Gib health threshold.
+    pub gib_health: f64,
+    /// Mass.
+    pub mass: i32,
+    /// Sight sound (None = move, not a sound).
+    pub sight: Option<&'static str>,
+    /// Pain sound, death sound.
+    pub pain_sound: &'static str,
+    pub death_sound: &'static str,
+}
+
+/// 19 classic base species live rows in `q2ClassicBaseMonsterDefinitions`
+/// order, plus the tank commander (20 rows; the commander shares tank
+/// stats with a distinct classname). Soldier/infantry live in the
+/// foundation provider and are covered by `q2_live_callbacks`.
+pub const SPECIES_LIVE: &[SpeciesRow] = &[
+    SpeciesRow {
+        classname: "monster_berserk",
+        kind: "berserk",
+        health: 240,
+        gib_health: -60.0,
+        mass: 250,
+        sight: Some("berserk/sight.wav"),
+        pain_sound: "berserk/berpain2.wav",
+        death_sound: "berserk/berdeth2.wav",
+    },
+    SpeciesRow {
+        classname: "monster_brain",
+        kind: "brain",
+        health: 300,
+        gib_health: -150.0,
+        mass: 400,
+        sight: Some("brain/brnsght1.wav"),
+        pain_sound: "brain/brnpain1.wav",
+        death_sound: "brain/brndeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_chick",
+        kind: "chick",
+        health: 175,
+        gib_health: -70.0,
+        mass: 200,
+        sight: Some("chick/chksght1.wav"),
+        pain_sound: "chick/chkpain1.wav",
+        death_sound: "chick/chkdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_flipper",
+        kind: "flipper",
+        health: 50,
+        gib_health: -30.0,
+        mass: 100,
+        sight: Some("flipper/flpsght1.wav"),
+        pain_sound: "flipper/flpain1.wav",
+        death_sound: "flipper/fldeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_floater",
+        kind: "floater",
+        health: 200,
+        gib_health: -80.0,
+        mass: 300,
+        sight: Some("floater/fltsght1.wav"),
+        pain_sound: "floater/fltpain1.wav",
+        death_sound: "floater/fltdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_flyer",
+        kind: "flyer",
+        health: 50,
+        gib_health: 0.0,
+        mass: 50,
+        sight: Some("flyer/flysght1.wav"),
+        pain_sound: "flyer/flypain1.wav",
+        death_sound: "flyer/flydeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_gladiator",
+        kind: "gladiator",
+        health: 400,
+        gib_health: -175.0,
+        mass: 400,
+        sight: Some("gladiator/sight.wav"),
+        pain_sound: "gladiator/glpain1.wav",
+        death_sound: "gladiator/gldeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_gunner",
+        kind: "gunner",
+        health: 175,
+        gib_health: -70.0,
+        mass: 200,
+        sight: Some("gunner/sight1.wav"),
+        pain_sound: "gunner/gnpain1.wav",
+        death_sound: "gunner/gndeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_hover",
+        kind: "hover",
+        health: 240,
+        gib_health: -100.0,
+        mass: 150,
+        sight: Some("hover/hovsght1.wav"),
+        pain_sound: "hover/hovpain1.wav",
+        death_sound: "hover/hovdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_medic",
+        kind: "medic",
+        health: 300,
+        gib_health: -130.0,
+        mass: 400,
+        sight: Some("medic/medsght1.wav"),
+        pain_sound: "medic/medpain1.wav",
+        death_sound: "medic/meddeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_mutant",
+        kind: "mutant",
+        health: 300,
+        gib_health: -120.0,
+        mass: 300,
+        sight: Some("mutant/mutsght1.wav"),
+        pain_sound: "mutant/mutpain1.wav",
+        death_sound: "mutant/mutdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_parasite",
+        kind: "parasite",
+        health: 175,
+        gib_health: -50.0,
+        mass: 250,
+        sight: Some("parasite/parsght1.wav"),
+        pain_sound: "parasite/parpain1.wav",
+        death_sound: "parasite/pardeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_supertank",
+        kind: "supertank",
+        health: 1500,
+        gib_health: -500.0,
+        mass: 800,
+        sight: None,
+        pain_sound: "supertank/stpain1.wav",
+        death_sound: "supertank/stdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_tank",
+        kind: "tank",
+        health: 750,
+        gib_health: -200.0,
+        mass: 500,
+        sight: Some("tank/sight1.wav"),
+        pain_sound: "tank/tnkpain2.wav",
+        death_sound: "tank/death.wav",
+    },
+    SpeciesRow {
+        classname: "monster_tank_commander",
+        kind: "tank_commander",
+        health: 750,
+        gib_health: -200.0,
+        mass: 500,
+        sight: Some("tank/sight1.wav"),
+        pain_sound: "tank/tnkpain2.wav",
+        death_sound: "tank/death.wav",
+    },
+    SpeciesRow {
+        classname: "monster_boss2",
+        kind: "boss2",
+        health: 2000,
+        gib_health: -200.0,
+        mass: 1000,
+        sight: None,
+        pain_sound: "boss2/b2pain1.wav",
+        death_sound: "boss2/b2deth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_jorg",
+        kind: "jorg",
+        health: 3000,
+        gib_health: -2000.0,
+        mass: 1000,
+        sight: None,
+        pain_sound: "jorg/jpain1.wav",
+        death_sound: "jorg/jdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "monster_makron",
+        kind: "makron",
+        health: 3000,
+        gib_health: -2000.0,
+        mass: 500,
+        sight: None,
+        pain_sound: "makron/mpain1.wav",
+        death_sound: "makron/mdeth1.wav",
+    },
+    SpeciesRow {
+        classname: "misc_actor",
+        kind: "actor",
+        health: 100,
+        gib_health: -80.0,
+        mass: 200,
+        sight: None,
+        pain_sound: "actor/apain1.wav",
+        death_sound: "actor/adeth1.wav",
+    },
+    SpeciesRow {
+        classname: "misc_insane",
+        kind: "insane",
+        health: 100,
+        gib_health: -50.0,
+        mass: 300,
+        sight: None,
+        pain_sound: "insane/ipain1.wav",
+        death_sound: "insane/ideth1.wav",
+    },
+];
+
+/// Look up a live species row by classname.
+pub fn species_live(classname: &str) -> Option<&'static SpeciesRow> {
+    SPECIES_LIVE.iter().find(|row| row.classname == classname)
+}
+/// Sight sound for a species (None = move-based, host calls setMove).
+pub fn species_sight(classname: &str) -> Option<&'static str> {
+    species_live(classname).and_then(|row| row.sight)
+}
+/// Attack ranged gate for the boss family: not standing, ranged
+/// available, cooldown elapsed, inside 1000.
+pub fn boss_ranged_gate(has_ranged: bool, distance: f64, cooldown: bool) -> bool {
+    has_ranged && cooldown && distance < BOSS_RANGED
+}
+/// Attack melee gate: inside 80.
+pub fn boss_melee_gate(distance: f64) -> bool {
+    distance < BOSS_MELEE
+}
 
 #[cfg(test)]
 mod base_monsters_tests {
@@ -632,12 +1035,42 @@ mod base_monsters_tests {
         assert!(!actor_run_paused(0.0, 1.0, true, false));
         assert_eq!(boss3_stand_next_frame(260, 201, 260), 201);
         assert_eq!(boss3_stand_next_frame(201, 201, 260), 202);
-        assert_eq!(BOSS3_STAND_BOUNDS, ([-32.0, -32.0, 0.0], [32.0, 32.0, 90.0]));
+        assert_eq!(
+            BOSS3_STAND_BOUNDS,
+            ([-32.0, -32.0, 0.0], [32.0, 32.0, 90.0])
+        );
         assert_eq!(BOSS_EXPLOSION_OFFSETS.len(), 8);
         assert_eq!(BOSS_EXPLOSION_OFFSETS[0], [-24.0, -24.0]);
         assert!(boss_explosion_final(8));
         assert!(!boss_explosion_final(7));
         assert_eq!(BOSS_EXPLOSION_MEAT, 4);
         assert_eq!(BOSS_EXPLOSION_METAL, 8);
+    }
+
+    #[test]
+    fn species_live_table() {
+        assert_eq!(SPECIES_LIVE.len(), 20);
+        assert_eq!(species_live("monster_berserk").unwrap().health, 240);
+        assert_eq!(species_live("monster_tank").unwrap().mass, 500);
+        assert_eq!(species_sight("monster_berserk"), Some("berserk/sight.wav"));
+        assert_eq!(species_sight("monster_boss2"), None);
+        assert_eq!(species_live("monster_makron").unwrap().gib_health, -2000.0);
+        assert!(species_live("monster_unknown").is_none());
+        assert!(damaged_skin(99.0, 200.0));
+        assert!(!damaged_skin(101.0, 200.0));
+        assert_eq!(HUMANOID_BOUNDS_MIN, [-16.0, -16.0, -24.0]);
+        assert_eq!(CORPSE_BOUNDS_MAX, [16.0, 16.0, -8.0]);
+        assert_eq!(STANDARD_GIB_BONES, 2);
+        assert_eq!(STANDARD_GIB_MEATS, 4);
+        assert!(standard_gib(-60.0, -60.0));
+        assert!(!standard_gib(-59.0, -60.0));
+        assert_eq!(boss_missile_delay(1.0, 0.5), 2.0);
+        assert_eq!(boss_fly_state(0.2), "sliding");
+        assert_eq!(BOSS_ATTACK_MASK, 1 | 0x2000000 | 16 | 8);
+        assert_eq!(boss_explosion_height(0.0), 24.0);
+        assert!(boss_ranged_gate(true, 999.0, true));
+        assert!(!boss_ranged_gate(true, 1000.0, true));
+        assert!(boss_melee_gate(79.0));
+        assert!(!boss_melee_gate(80.0));
     }
 }

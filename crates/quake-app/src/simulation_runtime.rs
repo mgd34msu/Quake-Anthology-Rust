@@ -338,6 +338,18 @@ pub struct SharedSimulation {
     map_source_name: Option<String>,
     map_classnames: Vec<String>,
     native_mod: Option<PreparedMod>,
+    // W14-app-sim-core full-step orchestration state (`runtime.ts`
+    // `step`/`stepAsync`/`planStep`): re-entrancy guards, host-ms
+    // accumulators, round settlement, and the last presentation
+    // snapshot captured at each boundary conclude.
+    stepping: bool,
+    checkpoint_active: bool,
+    host_ms: f64,
+    source_scheduling_ms: f64,
+    selected_ms: f64,
+    selected_q3_next: f64,
+    settlement: RoundSettlement,
+    last_snapshot: Option<LiveSnapshot>,
 }
 
 fn spawn_synthetic_q1(
@@ -535,6 +547,14 @@ impl SharedSimulation {
             map_source_name: None,
             map_classnames: Vec::new(),
             native_mod: None,
+            stepping: false,
+            checkpoint_active: false,
+            host_ms: 0.0,
+            source_scheduling_ms: 0.0,
+            selected_ms: 0.0,
+            selected_q3_next: 0.0,
+            settlement: RoundSettlement::None,
+            last_snapshot: None,
         })
     }
 
@@ -2401,6 +2421,559 @@ pub fn ordered_turns(actors: &[ActorCursor], visited: &HashSet<usize>) -> Vec<Ac
     out
 }
 
+// --- W14-app-sim-core: full step orchestration ---
+//
+// `tick` above is the foundation stepper (16 ms fixed). The TS
+// `SharedSimulation.step` / `stepAsync` orchestration around it is
+// the remaining dispatch: `planStep` deadline/boundary planning per
+// family clock, `begin/admit/apply/advance/conclude` boundary
+// stages, bot-frame hooks, native-route dispatch, and the Q3-QVM
+// awaited route. Boundaries schedule *admission* work (commands,
+// bot hooks, snapshots); foundation stepping itself stays on the
+// existing `tick` kernels.
+
+/// Source round settlement (`SourceRoundSettlement` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundSettlement {
+    None,
+    Ready,
+    Active { completed: u8 },
+    Failed,
+}
+
+/// Step-clock profile (`providerTiming(...).clock` kinds in
+/// `planStep`): Q2-classic 100 ms, Q2-rerelease frame cadence,
+/// Q3 server frames, else fractional shared.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StepClockProfile {
+    Q2Classic,
+    Q2Rerelease { frame_ms: f64 },
+    Q3 { server_frame_ms: f64 },
+    Shared,
+}
+
+impl StepClockProfile {
+    /// Fixed milliseconds, when the family clock is fixed.
+    pub fn fixed_ms(&self) -> Option<f64> {
+        match self {
+            StepClockProfile::Q2Classic => Some(100.0),
+            StepClockProfile::Q2Rerelease { frame_ms } => Some(*frame_ms),
+            StepClockProfile::Q3 { server_frame_ms } => Some(*server_frame_ms),
+            StepClockProfile::Shared => None,
+        }
+    }
+
+    /// Whether this profile is a Q3 clock (server-frame deadlines).
+    pub fn is_q3(&self) -> bool {
+        matches!(self, StepClockProfile::Q3 { .. })
+    }
+}
+
+/// Profile for a runtime kind (Q3 server frame from guest timing).
+pub fn step_profile_for(kind: SourceRuntimeKind, q3_server_frame_ms: f64) -> StepClockProfile {
+    match kind {
+        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic => StepClockProfile::Q2Classic,
+        SourceRuntimeKind::Q2NativeRerelease => StepClockProfile::Q2Rerelease { frame_ms: 25.0 },
+        SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => StepClockProfile::Q3 {
+            server_frame_ms: q3_server_frame_ms.max(1.0),
+        },
+        _ => StepClockProfile::Shared,
+    }
+}
+
+/// One deadline boundary (`StepBoundary` in `planStep`): which
+/// family clocks are due at `milliseconds`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepBoundary {
+    pub map: bool,
+    pub q2: bool,
+    pub q3: bool,
+    pub milliseconds: f64,
+}
+
+/// Step plan (`planStep` output): pause state, map-run decision,
+/// elapsed seconds, and the sorted boundary list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepPlan {
+    pub paused: bool,
+    pub map_run: bool,
+    pub elapsed_seconds: f64,
+    pub boundaries: Vec<StepBoundary>,
+}
+
+/// Q2 catch-up bound (ms of outstanding shared-host debt per bundle).
+pub const Q2_CATCHUP_CAP_MS: f64 = 200.0;
+
+/// Plan step deadlines (`planStep` in `runtime.ts`): pure kernel so
+/// orchestration can be tested without a live sim. `settlement_active`
+/// models a running source-round settlement frame.
+pub fn plan_step(
+    elapsed_ms: f64,
+    paused: bool,
+    settlement_active: bool,
+    profile: StepClockProfile,
+    now_ms: f64,
+    source_scheduling_ms: f64,
+    selected_ms: f64,
+    selected_q3_next: f64,
+    selected_q3_server_frame_ms: Option<f64>,
+) -> Result<StepPlan, String> {
+    if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
+        return Err("Host elapsed time must be finite and nonnegative".to_string());
+    }
+    let fixed = profile.fixed_ms();
+    let q3_frame = if profile.is_q3() {
+        fixed.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let map_start = now_ms;
+    let map_run = settlement_active
+        || (!paused
+            && elapsed_ms > 0.0
+            && (fixed.is_none() || source_scheduling_ms >= now_ms + q3_frame));
+    let elapsed = if settlement_active {
+        0.1
+    } else if fixed.is_none() {
+        (elapsed_ms / 1000.0).min(0.1).max(0.001)
+    } else {
+        fixed.unwrap() / 1000.0
+    };
+    let mut map_deadlines = std::collections::HashSet::new();
+    if settlement_active {
+        map_deadlines.insert(map_start);
+    } else if map_run && profile.is_q3() {
+        let frame = profile.fixed_ms().unwrap_or(16.0);
+        let mut due = now_ms + frame;
+        while due <= source_scheduling_ms {
+            map_deadlines.insert(due);
+            due += frame;
+        }
+    } else if map_run && fixed.is_some() {
+        let step = fixed.unwrap();
+        let mut due = map_start;
+        while due <= source_scheduling_ms && due - map_start < Q2_CATCHUP_CAP_MS {
+            map_deadlines.insert(due + step);
+            due += step;
+        }
+    } else if map_run {
+        map_deadlines.insert(map_start + elapsed * 1000.0);
+    }
+    let map_end = map_deadlines
+        .iter()
+        .copied()
+        .fold(0.0f64, |acc, value| acc.max(value));
+    let mut deadlines = map_deadlines.clone();
+    if deadlines.is_empty() {
+        deadlines.insert(map_end);
+    }
+    let mut q3_deadlines = std::collections::HashSet::new();
+    if !paused {
+        if let Some(frame) = selected_q3_server_frame_ms {
+            if frame >= 1.0 {
+                let mut due = selected_q3_next;
+                while due <= selected_ms {
+                    deadlines.insert(due);
+                    q3_deadlines.insert(due);
+                    due += frame;
+                }
+            }
+        }
+    }
+    // Weapon/monster/foreign deadlines ride family sources owned by
+    // their modules (`selectedWeaponSource`, `monsterSources`,
+    // `foreignWorld`); the sim shell binds map/q3 here and leaves
+    // the q2 leg false (remainder: selected-weapon frame sources).
+    let mut boundaries: Vec<StepBoundary> = deadlines
+        .into_iter()
+        .map(|ms| StepBoundary {
+            map: map_deadlines.contains(&ms),
+            q2: false,
+            q3: q3_deadlines.contains(&ms),
+            milliseconds: ms,
+        })
+        .collect();
+    boundaries.sort_by(|a, b| {
+        a.milliseconds
+            .partial_cmp(&b.milliseconds)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(StepPlan {
+        paused,
+        map_run,
+        elapsed_seconds: elapsed,
+        boundaries,
+    })
+}
+
+/// One player command in a step batch (mirrors `InputBatch` commands
+/// enough to route through the existing `drain_pending_commands`
+/// kernel: host commands are name/args pairs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCommand {
+    pub actor_slot: u32,
+    pub sequence: i64,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+/// Step input batch (`InputBatch` subset).
+#[derive(Clone, Debug)]
+pub struct StepInput {
+    pub elapsed_ms: f64,
+    pub commands: Vec<StepCommand>,
+}
+
+/// Step output (`SimulationOutput` subset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepOutput {
+    pub frame: u64,
+    pub owned_events: usize,
+    pub map_runs: u32,
+    pub boundaries: usize,
+}
+
+impl SharedSimulation {
+    /// Pause flag projected by `Q1SimulationSeam::paused`.
+    pub fn settlement(&self) -> RoundSettlement {
+        self.settlement
+    }
+
+    /// Publish a ready settlement (`sourceRoundSettlement = ready`;
+    /// the next `step` consumes it back to none).
+    pub fn mark_round_ready(&mut self) {
+        self.settlement = RoundSettlement::Ready;
+    }
+
+    /// Publish an active (or failed) settlement.
+    pub fn mark_round_active(&mut self, completed: u8) {
+        self.settlement = RoundSettlement::Active { completed };
+    }
+
+    /// Fail the current settlement (`sourceRoundSettlement = failed`).
+    pub fn mark_round_failed(&mut self) {
+        self.settlement = RoundSettlement::Failed;
+    }
+
+    /// Re-entrancy guard (`assertOpen` + stepping/checkpoint legs).
+    fn assert_step_ready(&self) -> Result<(), String> {
+        if self.stepping || self.checkpoint_active {
+            return Err("Simulation step is already running or a checkpoint is active".to_string());
+        }
+        Ok(())
+    }
+
+    /// Last presentation snapshot captured at a boundary conclude.
+    pub fn last_snapshot(&self) -> Option<&LiveSnapshot> {
+        self.last_snapshot.as_ref()
+    }
+
+    /// `setCheckpointActive` gate for the step guard.
+    pub fn set_checkpoint_active(&mut self, active: bool) {
+        self.checkpoint_active = active;
+    }
+
+    /// Convert one batch command to a host `PendingCommand` (slot
+    /// identity matches `drain_pending_commands` routing).
+    fn step_command_to_pending(&self, command: &StepCommand) -> PendingCommand {
+        use quake_contracts::identity::create_identity_owner;
+        let owner = create_identity_owner("step-orchestration");
+        let client = owner.client(command.actor_slot, 1);
+        let actor = owner.actor(command.actor_slot, 1);
+        PendingCommand {
+            player: crate::network_hosts::UnifiedApplicationPlayer {
+                client,
+                actor,
+                source_entity: command.actor_slot + 1,
+            },
+            name: command.name.clone(),
+            args: command.args.clone(),
+        }
+    }
+
+    /// Plan the step (`planStep`) and hold the scheduling accumulators
+    /// on the sim: host ms, selected ms, source-scheduling ms.
+    pub fn plan_step(&mut self, elapsed_ms: f64) -> Result<StepPlan, String> {
+        let paused = self.paused;
+        if !paused {
+            self.selected_ms += elapsed_ms;
+            self.source_scheduling_ms += elapsed_ms;
+        }
+        self.host_ms += elapsed_ms;
+        let settlement_active = matches!(self.settlement, RoundSettlement::Active { .. });
+        let profile = step_profile_for(self.runtime.kind, 16.0);
+        let now_ms = (self.sim_ms / 1000.0 * 1000.0).round();
+        plan_step(
+            elapsed_ms,
+            paused,
+            settlement_active,
+            profile,
+            now_ms,
+            self.source_scheduling_ms,
+            self.selected_ms,
+            self.selected_q3_next,
+            None,
+        )
+    }
+
+    /// Shared-route step (`step` in `runtime.ts`): plan, then per
+    /// boundary: begin (snapshot + Q3 clock), admit (bot hook +
+    /// commands), advance (foundation `tick`), conclude (snapshot).
+    pub fn step(
+        &mut self,
+        input: &StepInput,
+        mut bot_hook: Option<&mut dyn FnMut(f64, f64) -> Vec<StepCommand>>,
+    ) -> Result<StepOutput, String> {
+        self.assert_step_ready()?;
+        match self.step_route() {
+            StepRoute::Native => return self.step_native_q2(input),
+            StepRoute::Awaited => {
+                return Err("Q3 guest requires the awaited simulation step".to_string())
+            }
+            StepRoute::Shared => {}
+        }
+        let settlement = self.settlement;
+        if settlement == RoundSettlement::Failed {
+            return Err("Source round settlement failed; close the session".to_string());
+        }
+        if let RoundSettlement::Active { completed } = settlement {
+            if completed >= 4 {
+                return Err("Source round settlement already completed four frames".to_string());
+            }
+            if input.elapsed_ms != 100.0 || !input.commands.is_empty() {
+                return Err("Source round settlement requires one empty 100ms input".to_string());
+            }
+        }
+        if settlement == RoundSettlement::Ready {
+            self.settlement = RoundSettlement::None;
+        }
+        self.stepping = true;
+        let result = self.run_step_inner(input, &mut bot_hook);
+        self.stepping = false;
+        match &result {
+            Err(_) => {
+                if matches!(self.settlement, RoundSettlement::Active { .. }) {
+                    self.settlement = RoundSettlement::Failed;
+                }
+            }
+            Ok(_) => {
+                if let RoundSettlement::Active { completed } = self.settlement {
+                    self.settlement = RoundSettlement::Active {
+                        completed: completed + 1,
+                    };
+                }
+            }
+        }
+        result
+    }
+
+    fn run_step_inner(
+        &mut self,
+        input: &StepInput,
+        bot_hook: &mut Option<&mut dyn FnMut(f64, f64) -> Vec<StepCommand>>,
+    ) -> Result<StepOutput, String> {
+        // Standing command ownership validation (stale releases are
+        // skipped by the seam: unknown slots emit + skip).
+        // Q1 pause early-returns before planning (TS `q1PauseState`
+        // leg: snapshot + events without advancing clocks).
+        if self.paused {
+            return Ok(StepOutput {
+                frame: self.frame,
+                owned_events: self.owned.pending(),
+                map_runs: 0,
+                boundaries: 0,
+            });
+        }
+        let plan = self.plan_step(input.elapsed_ms)?;
+        let mut commands: Vec<StepCommand> = input.commands.clone();
+        let mut map_runs = 0u32;
+        let mut commands_pending = true;
+        for boundary in &plan.boundaries {
+            // begin: Q3 clock + presentation snapshot pre-tick.
+            if boundary.q3 {
+                self.selected_q3_next = boundary.milliseconds + 16.0;
+            }
+            let _ = self.capture_live_presentation();
+            // admit: bot hook runs on every boundary (TS legs).
+            let mut bot_commands: Vec<StepCommand> = Vec::new();
+            if let Some(hook) = bot_hook.as_deref_mut() {
+                let time_ms = self.sim_ms + self.host_ms;
+                bot_commands = hook(time_ms, plan.elapsed_seconds * 1000.0);
+            }
+            let mut batch: Vec<StepCommand> = Vec::new();
+            // TS `beginStepBoundary` command turn: commands apply on
+            // the boundary that runs the map, or on any boundary when
+            // the map does not run (`commandTurn`).
+            if commands_pending && (boundary.map || !plan.map_run) {
+                batch.extend(commands.iter().cloned());
+                commands_pending = false;
+            }
+            batch.extend(bot_commands.iter().cloned());
+            if !batch.is_empty() {
+                let pending: Vec<PendingCommand> = batch
+                    .iter()
+                    .map(|command| self.step_command_to_pending(command))
+                    .collect();
+                self.drain_pending_commands(pending);
+            }
+            // advance: one foundation frame for map boundaries.
+            if boundary.map && plan.map_run {
+                self.tick(1)?;
+                map_runs += 1;
+            }
+            // conclude: snapshot capture (presentation ahead).
+            let snapshot = self.capture_live_presentation();
+            self.last_snapshot = Some(snapshot);
+        }
+        Ok(StepOutput {
+            frame: self.frame,
+            owned_events: self.owned.pending(),
+            map_runs,
+            boundaries: plan.boundaries.len(),
+        })
+    }
+
+    /// Native-route step (`stepNativeQ2`): validate the native mod
+    /// shell, then drive it per frame through `native_mod_tick`.
+    pub fn step_native_q2(&mut self, input: &StepInput) -> Result<StepOutput, String> {
+        self.assert_step_ready()?;
+        if !input.elapsed_ms.is_finite() || input.elapsed_ms < 0.0 {
+            return Err("Host elapsed time must be finite and nonnegative".to_string());
+        }
+        if self.native_mod.is_none() {
+            return Err("Native mod is not installed".to_string());
+        }
+        self.stepping = true;
+        let frames = if input.elapsed_ms <= 0.0 {
+            0u64
+        } else {
+            (input.elapsed_ms / 16.0).round().clamp(1.0, 50.0) as u64
+        };
+        let mut error: Option<String> = None;
+        for _ in 0..frames {
+            self.clock
+                .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
+            self.sim_ms += 16.0;
+            if let Some(mod_shell) = &mut self.native_mod {
+                if let Err(e) = native_mod_tick(mod_shell) {
+                    error = Some(e);
+                    break;
+                }
+            }
+            self.step_client_physics(0.016);
+            self.emit_owned_print("native q2 frame");
+        }
+        self.stepping = false;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        self.frame = self.frame.wrapping_add(frames);
+        self.host_ms += input.elapsed_ms;
+        self.last_snapshot = Some(self.capture_live_presentation());
+        Ok(StepOutput {
+            frame: self.frame,
+            owned_events: self.owned.pending(),
+            map_runs: frames as u32,
+            boundaries: frames as usize,
+        })
+    }
+
+    /// Awaited Q3-QVM route (`stepAsync` QVM leg): validates local
+    /// seat ownership, runs `client_think` per input, then frames
+    /// the guest until the server-frame deadline.
+    pub fn step_async_qvm(
+        &mut self,
+        input: &StepInput,
+        local_inputs: &[QvmLocalInput],
+    ) -> Result<StepOutput, String> {
+        if self.step_route() != StepRoute::Awaited {
+            return Err("Q3 guest awaited step requires the Q3-QVM route".to_string());
+        }
+        self.assert_step_ready()?;
+        if !input.elapsed_ms.is_finite() || input.elapsed_ms < 0.0 {
+            return Err("Host elapsed time must be finite and nonnegative".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for local in local_inputs {
+            if !local.owns_seat {
+                return Err("Q3 guest local input requires an owned seat".to_string());
+            }
+            if !local.actor_matches || !seen.insert(local.client) {
+                return Err(
+                    "Q3 guest local input must target its admitted player once per frame"
+                        .to_string(),
+                );
+            }
+        }
+        if !self.has_qvm_module() {
+            return Err("QVM module is not installed".to_string());
+        }
+        self.stepping = true;
+        self.host_ms += input.elapsed_ms;
+        self.selected_ms += input.elapsed_ms;
+        self.source_scheduling_ms += input.elapsed_ms;
+        let mut error: Option<String> = None;
+        // Think each local input through the loaded QvmGame.
+        for local in local_inputs {
+            if let Some(GuestRunner::Qvm { game }) = &mut self.guest {
+                if let Err(e) = game.client_think(local.client) {
+                    error = Some(format!("QVM CLIENT_THINK failed: {e}"));
+                    break;
+                }
+            } else if let Some(game) = &mut self.qvm_game {
+                if let Err(e) = game.client_think(local.client) {
+                    error = Some(format!("QVM CLIENT_THINK failed: {e}"));
+                    break;
+                }
+            } else {
+                error = Some("QVM module is not installed".to_string());
+                break;
+            }
+        }
+        let mut frames = 0u64;
+        if error.is_none() {
+            let server_frame_ms = 16.0;
+            while self.source_scheduling_ms >= (self.sim_ms + server_frame_ms) {
+                frames += 1;
+                if frames > 10_000 {
+                    error = Some("Q3 guest frame budget exceeded".to_string());
+                    break;
+                }
+                self.clock
+                    .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
+                self.sim_ms += 16.0;
+                if let Err(e) = self.advance_guest_frame() {
+                    error = Some(e);
+                    break;
+                }
+                self.step_client_physics(0.016);
+                self.emit_owned_print("guest frame");
+            }
+        }
+        self.stepping = false;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        self.frame = self.frame.wrapping_add(frames);
+        self.last_snapshot = Some(self.capture_live_presentation());
+        Ok(StepOutput {
+            frame: self.frame,
+            owned_events: self.owned.pending(),
+            map_runs: frames as u32,
+            boundaries: frames as usize,
+        })
+    }
+}
+
+/// Q3-QVM local input validation row (`stepAsync` command leg):
+/// owned seat, actor match, exactly once per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QvmLocalInput {
+    pub client: i32,
+    pub owns_seat: bool,
+    pub actor_matches: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3524,5 +4097,304 @@ mod tests {
         assert_eq!(carried.health(), 100.0);
         // Q1 sim holds no source-inventory coverage.
         assert!(sim.inventory_coverage(false, false, true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod orchestration_tests {
+    use super::*;
+
+    fn shared_options() -> SimulationOptions {
+        SimulationOptions {
+            recipe: "q1-classic-id1".to_string(),
+            map: "start".to_string(),
+            mode: "singleplayer".to_string(),
+            skill: 1,
+            seed: 42,
+            max_clients: 2,
+            dedicated: false,
+        }
+    }
+
+    fn q1_sim() -> SharedSimulation {
+        let runtime = SourceRuntime {
+            kind: SourceRuntimeKind::Q1,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        create_simulation(shared_options(), runtime).unwrap()
+    }
+
+    #[test]
+    fn plan_step_validates_and_clamps() {
+        // Negative/NaN elapsed fails closed.
+        assert!(plan_step(
+            -1.0,
+            false,
+            false,
+            StepClockProfile::Shared,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            None
+        )
+        .is_err());
+        assert!(plan_step(
+            f64::NAN,
+            false,
+            false,
+            StepClockProfile::Shared,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            None
+        )
+        .is_err());
+        // Shared profile clamps elapsed to [0.001, 0.1].
+        let plan = plan_step(
+            0.0,
+            false,
+            false,
+            StepClockProfile::Shared,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        assert!(!plan.map_run);
+        assert_eq!(plan.elapsed_seconds, 0.001);
+        let plan = plan_step(
+            10_000.0,
+            false,
+            false,
+            StepClockProfile::Shared,
+            0.0,
+            10_000.0,
+            10_000.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        assert!(plan.map_run);
+        assert_eq!(plan.elapsed_seconds, 0.1);
+        // Settlement forces the 0.1 leg and a map deadline at start.
+        let plan = plan_step(
+            16.0,
+            false,
+            true,
+            StepClockProfile::Shared,
+            50.0,
+            50.0,
+            50.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        assert!(plan.map_run);
+        assert_eq!(plan.elapsed_seconds, 0.1);
+        assert!(plan
+            .boundaries
+            .iter()
+            .any(|b| b.map && b.milliseconds == 50.0));
+        // Q2-classic fixed profile uses 100 ms deadlines with cap.
+        let plan = plan_step(
+            500.0,
+            false,
+            false,
+            StepClockProfile::Q2Classic,
+            0.0,
+            500.0,
+            500.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.elapsed_seconds, 0.1);
+        assert!(plan.boundaries.iter().all(|b| b.map));
+        assert!(plan.boundaries.len() <= 3); // 200 ms catch-up cap
+                                             // Profiles per kind.
+        assert_eq!(
+            step_profile_for(SourceRuntimeKind::Q2, 16.0),
+            StepClockProfile::Q2Classic
+        );
+        assert!(step_profile_for(SourceRuntimeKind::Q3, 16.0).is_q3());
+        assert_eq!(StepClockProfile::Shared.fixed_ms(), None);
+    }
+
+    #[test]
+    fn step_runs_shared_boundaries_through_live_kernels() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let input = StepInput {
+            elapsed_ms: 16.0,
+            commands: vec![StepCommand {
+                actor_slot: 0,
+                sequence: 1,
+                name: "color".to_string(),
+                args: vec!["3".to_string(), "4".to_string()],
+            }],
+        };
+        let before_entities = sim.live_entity_count();
+        let out = sim.step(&input, None).unwrap();
+        assert_eq!(out.frame, 1);
+        assert!(out.boundaries >= 1);
+        assert!(sim.live_entity_count() >= before_entities);
+        assert!(sim.last_snapshot().is_some());
+        // Command routed through the inventory/client kernel.
+        assert_eq!(sim.client_record(0).unwrap().shirt, 3);
+        // Re-entrancy + checkpoint guards fail closed.
+        sim.set_checkpoint_active(true);
+        assert!(sim.step(&input, None).is_err());
+        sim.set_checkpoint_active(false);
+        assert!(sim.step(&input, None).is_ok());
+        // Invalid elapsed fails closed and marks nothing.
+        let bad = StepInput {
+            elapsed_ms: -1.0,
+            commands: vec![],
+        };
+        assert!(sim.step(&bad, None).is_err());
+        assert_eq!(sim.settlement(), RoundSettlement::None);
+    }
+
+    #[test]
+    fn step_bot_hook_runs_on_boundaries() {
+        let mut sim = q1_sim();
+        sim.add_client("hero".to_string()).unwrap();
+        let mut calls = 0u64;
+        let mut hook = |_time: f64, _elapsed: f64| -> Vec<StepCommand> {
+            calls += 1;
+            vec![StepCommand {
+                actor_slot: 0,
+                sequence: 1,
+                name: "pause".to_string(),
+                args: vec![],
+            }]
+        };
+        let input = StepInput {
+            elapsed_ms: 16.0,
+            commands: vec![],
+        };
+        let out = sim.step(&input, Some(&mut hook)).unwrap();
+        assert!(calls >= 1);
+        assert!(out.frame >= 1);
+        // Paused sims early-return without bot work.
+        let mut paused_sim = q1_sim();
+        paused_sim.add_client("hero".to_string()).unwrap();
+        paused_sim.toggle_pause();
+        let mut hook2 = |_time: f64, _elapsed: f64| -> Vec<StepCommand> {
+            calls += 1;
+            vec![]
+        };
+        let out = paused_sim.step(&input, Some(&mut hook2)).unwrap();
+        assert_eq!(out.boundaries, 0);
+        assert_eq!(out.frame, 0);
+    }
+
+    #[test]
+    fn step_settlement_guards() {
+        let mut sim = q1_sim();
+        // Failed settlement blocks steps.
+        sim.mark_round_failed();
+        assert!(sim
+            .step(
+                &StepInput {
+                    elapsed_ms: 16.0,
+                    commands: vec![]
+                },
+                None
+            )
+            .is_err());
+        // Active settlement requires an empty 100 ms input.
+        let mut sim = q1_sim();
+        sim.mark_round_active(0);
+        assert!(sim
+            .step(
+                &StepInput {
+                    elapsed_ms: 16.0,
+                    commands: vec![]
+                },
+                None
+            )
+            .is_err());
+        assert_eq!(sim.settlement(), RoundSettlement::Failed);
+        // Ready settlement consumes back to none.
+        let mut sim = q1_sim();
+        sim.mark_round_ready();
+        sim.step(
+            &StepInput {
+                elapsed_ms: 16.0,
+                commands: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(sim.settlement(), RoundSettlement::None);
+    }
+
+    #[test]
+    fn step_native_and_awaited_routes() {
+        // Native route requires the prepared mod (fail closed).
+        let native = SourceRuntime {
+            kind: SourceRuntimeKind::Q2NativeClassic,
+            product: "baseq2".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(shared_options(), native).unwrap();
+        assert_eq!(sim.step_route(), StepRoute::Native);
+        assert!(sim
+            .step_native_q2(&StepInput {
+                elapsed_ms: 16.0,
+                commands: vec![]
+            })
+            .is_err());
+        // Awaited route rejects the shared step driver.
+        let guest = SourceRuntime {
+            kind: SourceRuntimeKind::Q3Qvm,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut guest_sim = create_simulation(shared_options(), guest).unwrap();
+        assert_eq!(guest_sim.step_route(), StepRoute::Awaited);
+        assert!(guest_sim
+            .step(
+                &StepInput {
+                    elapsed_ms: 16.0,
+                    commands: vec![]
+                },
+                None
+            )
+            .is_err());
+        // Awaited route without a QVM module fails closed on thinks.
+        assert!(guest_sim
+            .step_async_qvm(
+                &StepInput {
+                    elapsed_ms: 16.0,
+                    commands: vec![]
+                },
+                &[QvmLocalInput {
+                    client: 0,
+                    owns_seat: true,
+                    actor_matches: true
+                }],
+            )
+            .is_err());
+        // Seat validation runs before module checks.
+        assert!(guest_sim
+            .step_async_qvm(
+                &StepInput {
+                    elapsed_ms: 16.0,
+                    commands: vec![]
+                },
+                &[QvmLocalInput {
+                    client: 0,
+                    owns_seat: false,
+                    actor_matches: true
+                }],
+            )
+            .is_err());
     }
 }

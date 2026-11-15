@@ -4,6 +4,7 @@
 //! (`parseApplicationCommand` flag surface, help, command kinds).
 
 mod redact;
+mod weapon_tool;
 
 use quake_app::app_options::{ApplicationOptions, ApplicationRenderer, GameMode, RendererSelection};
 use quake_contracts::content::GameFamily;
@@ -45,6 +46,7 @@ enum Command {
     Help,
     Version,
     WeaponBehaviorHelp,
+    WeaponBehavior(weapon_tool::WeaponBehaviorCommand),
     ListContent { corpus_root: String },
     Run(CliOptions),
 }
@@ -497,10 +499,7 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
         if argv.iter().any(|arg| arg == "--help" || arg == "-h") {
             return Ok(Command::WeaponBehaviorHelp);
         }
-        return Err(
-            "weapon-behavior tool execution is not available in the Rust CLI (weapon-behavior-tool.ts unported); run weapon-behavior --help for usage"
-                .to_string(),
-        );
+        return weapon_tool::parse_weapon_behavior_tool(&argv[1..]).map(Command::WeaponBehavior);
     }
     if argv.first().map(String::as_str) == Some("--splash-child") {
         return Err("--splash-child is not available in the Rust CLI".to_string());
@@ -1128,6 +1127,15 @@ fn main() {
         Command::WeaponBehaviorHelp => {
             print_weapon_behavior_help();
             0
+        }
+        Command::WeaponBehavior(tool) => {
+            match weapon_tool::run_weapon_behavior_tool(tool, |text| println!("{}", text)) {
+                Ok(()) => 0,
+                Err(message) => {
+                    eprintln!("{}", message);
+                    1
+                }
+            }
         }
         Command::ListContent { corpus_root } => {
             run_list_content(&corpus_root);

@@ -221,6 +221,105 @@ impl QuakeCSource {
         Ok(cp)
     }
 
+    // -- prepare legs (quakec-source.ts prepareQuakeCSource / prepareQuakeCResources) --
+
+    /// `nativeWeapons(program)`: the digest-gated impulse table.
+    /// The hipnotic artifact adds laser/mjolnir/proximity impulses.
+    pub fn native_weapons(program_digest: &str) -> Vec<(String, i32)> {
+        let mut base = vec![
+            ("axe".to_string(), 1),
+            ("shotgun".to_string(), 2),
+            ("ssg".to_string(), 3),
+            ("ng".to_string(), 4),
+            ("sng".to_string(), 5),
+            ("gl".to_string(), 6),
+            ("rl".to_string(), 7),
+            ("lg".to_string(), 8),
+        ];
+        if program_digest == "sha256:35a2fdc3acb04bdafe8d0269f5327cd1d5b47971f1ef024429f1572d3201dc82" {
+            base.push(("hipnotic:laser".to_string(), 225));
+            base.push(("hipnotic:mjolnir".to_string(), 226));
+            base.push(("hipnotic:proximity".to_string(), 6));
+        }
+        base
+    }
+
+    /// API identity gate: execution and program must agree.
+    pub fn validate_quakec_api(execution_kind: &str, execution_version: &str, execution_crc: &str, program_kind: &str, program_version: &str, program_crc: &str) -> Result<(), String> {
+        if execution_kind != program_kind || execution_version != program_version || execution_crc != program_crc {
+            return Err("Shared QuakeC artifact API differs from the selected execution".to_string());
+        }
+        Ok(())
+    }
+
+    /// Private-message gate: QuakeWorld rejects non-retail dialects.
+    pub fn check_private_messages(api_kind: &str, dialect: Option<&str>) -> Result<(), String> {
+        if api_kind == "q1-quakeworld" && dialect != Some("known-retail") {
+            return Err("Private NetQuake messages cannot be selected for QuakeWorld".to_string());
+        }
+        Ok(())
+    }
+
+    /// Scan program strings and entity text for loadable resources:
+    /// `.mdl`, `.spr`, `.bsp`, `.wav`. Wav assets live under `sound/`.
+    pub fn scan_precache_names(program_strings: &[u8], entity_text: &str) -> Vec<String> {
+        let mut names = std::collections::HashSet::new();
+        for raw in program_strings.split(|b| *b == 0) {
+            if raw.is_empty() || raw == [0] {
+                continue;
+            }
+            if let Ok(name) = std::str::from_utf8(raw) {
+                if name.ends_with(".mdl") || name.ends_with(".spr") || name.ends_with(".bsp") || name.ends_with(".wav") {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        for value in quake_formats::entities::parse_q1_entities(entity_text).ok().unwrap_or_default().iter().flat_map(|e| e.properties.iter().map(|p| p.value.clone())) {
+            if value.ends_with(".mdl") || value.ends_with(".spr") || value.ends_with(".bsp") || value.ends_with(".wav") {
+                names.insert(value);
+            }
+        }
+        let mut out: Vec<String> = names.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    /// Mount seam for resource preparation: `open` receives the asset
+    /// key (`sound/<name>` for wav, `<name>` otherwise) and returns the
+    /// bytes, or `None` for an absent asset (skipped, like the TS
+    /// conditional precache). Returning `Err` fails preparation; the
+    /// real `MountedContent` wiring lives in the host remainder.
+    pub fn prepare_resources(program_strings: &[u8], entity_text: &str, mut open: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<HashMap<String, bool>, String> {
+        let mut out = HashMap::new();
+        for name in Self::scan_precache_names(program_strings, entity_text) {
+            let key = if name.ends_with(".wav") {
+                format!("sound/{name}")
+            } else {
+                name.clone()
+            };
+            let Some(bytes) = open(&key) else {
+                continue;
+            };
+            if name.ends_with(".mdl") || name.ends_with(".spr") {
+                let _ = quake_formats::q12_model::parse_q12_model(&bytes, &name)
+                    .map_err(|e| e.to_string())?;
+            } else if name.ends_with(".bsp") {
+                // World-model existence gate; bounds decoding stays with
+                // the host scene (quake-world BSP read).
+                if bytes.is_empty() {
+                    return Err(format!("No world model in {name}"));
+                }
+            } else if name.ends_with(".wav") {
+                // WAV header gate: at least a RIFF/WAVE header.
+                if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+                    return Err(format!("Invalid WAV asset: {name}"));
+                }
+            }
+            out.insert(name, true);
+        }
+        Ok(out)
+    }
+
     pub fn restore_checkpoint(&mut self, checkpoint: &QuakeCCheckpoint) -> Result<(), String> {
         let program = self.program.as_ref().ok_or_else(|| "QuakeC program not loaded".to_string())?;
         let api = program.api.clone();
@@ -321,6 +420,56 @@ mod tests {
         let mut src2 = QuakeCSource::prepare_with_program("progs.dat", synthetic_program(), "entities".to_string(), None, String::new()).unwrap();
         src2.start().unwrap();
         assert!(src2.tick_with_time(-1.0).is_err());
+    }
+
+    #[test]
+    fn prepare_legs() {
+        // API gate.
+        assert!(QuakeCSource::validate_quakec_api("q1", "v1", "crc", "q1", "v1", "crc").is_ok());
+        assert!(QuakeCSource::validate_quakec_api("q1", "v1", "crc", "q2", "v1", "crc").is_err());
+        // Private messages.
+        assert!(QuakeCSource::check_private_messages("q1-quakeworld", Some("known-retail")).is_ok());
+        assert!(QuakeCSource::check_private_messages("q1-quakeworld", Some("q1-rerelease-private")).is_err());
+        assert!(QuakeCSource::check_private_messages("q1", Some("q1-rerelease-private")).is_ok());
+        // Digest-gated weapons.
+        assert_eq!(QuakeCSource::native_weapons("sha256:other").len(), 8);
+        let hipnotic = QuakeCSource::native_weapons("sha256:35a2fdc3acb04bdafe8d0269f5327cd1d5b47971f1ef024429f1572d3201dc82");
+        assert_eq!(hipnotic.len(), 11);
+        assert!(hipnotic.contains(&("hipnotic:laser".to_string(), 225)));
+        // Scan finds program + entity resources.
+        let strings = b"progs/player.mdl\0sound/missile.wav\0ignored.txt\0";
+        let entity = "{\n\"classname\" \"worldspawn\"\n\"model\" \"maps/start.bsp\"\n}\n";
+        let scanned = QuakeCSource::scan_precache_names(strings, entity);
+        assert!(scanned.contains(&"progs/player.mdl".to_string()));
+        assert!(scanned.contains(&"sound/missile.wav".to_string()));
+        assert!(scanned.contains(&"maps/start.bsp".to_string()));
+        assert!(!scanned.contains(&"ignored.txt".to_string()));
+        // Wav under sound/ gate.
+        let wav = {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&[0u8; 4]);
+            v.extend_from_slice(b"WAVE");
+            v
+        };
+        let found = QuakeCSource::prepare_resources(strings, "", |key| {
+            if key == "sound/sound/missile.wav" {
+                Some(wav.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(found.contains_key("sound/missile.wav"));
+        // Invalid wav fails closed.
+        assert!(QuakeCSource::prepare_resources(strings, "", |key| {
+            if key == "sound/sound/missile.wav" {
+                Some(b"NOPE".to_vec())
+            } else {
+                None
+            }
+        })
+        .is_err());
     }
 
     #[test]

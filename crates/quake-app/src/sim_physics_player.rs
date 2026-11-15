@@ -295,6 +295,84 @@ impl PlayerMovementHost for SimMovementHost {
     }
 }
 
+/// Scene queries leg (`PlayerMovementHost.scene` + `touchTriggers` /
+/// `isBrush` against the real scene). The BSPTree stays in
+/// `quake-world` (`SceneQueries`); this leg is the family-dispatched
+/// ground/contents probe the movement step runs, and the actor
+/// bookkeeping the host's `touchTriggers`/`worldActor` need.
+pub trait PlayerScene {
+    /// Ground z under `(x, y)` (world or brush floor), if any.
+    fn ground_z(&self, x: f32, y: f32) -> Option<f32>;
+    /// Raw contents at a point (Q1 bands vs Q2/Q3 bit 32).
+    fn contents_at(&self, point: Vec3, family: crate::sim_physics_family::PhysicsFamily) -> i32;
+    /// Whether a ground hit is a BSP brush (`isBrush`).
+    fn is_brush(&self, x: f32, y: f32) -> bool;
+}
+
+/// Open-air scene: floor at `z = 0`, dry everywhere.
+pub struct OpenAirPlayerScene;
+
+impl PlayerScene for OpenAirPlayerScene {
+    fn ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
+        Some(0.0)
+    }
+    fn contents_at(&self, _point: Vec3, _family: crate::sim_physics_family::PhysicsFamily) -> i32 {
+        -1
+    }
+    fn is_brush(&self, _x: f32, _y: f32) -> bool {
+        true
+    }
+}
+
+/// Scene-backed movement step: the same `swept_step` kernel as
+/// `SimMovementHost::step_movements`, but the floor comes from the
+/// scene instead of a hardcoded `z >= 0` clamp, so foreign worlds
+/// with real BSP geometry step bodies onto authored floors.
+pub fn step_player_against_scene(
+    origin: Vec3,
+    velocity: Vec3,
+    elapsed: f32,
+    family: crate::sim_physics_family::PhysicsFamily,
+    scene: &dyn PlayerScene,
+) -> (Vec3, Vec3, bool) {
+    let preset = crate::sim_physics_family::preset_for_family(family);
+    let ground = scene.ground_z(origin.x, origin.y).unwrap_or(0.0);
+    let on_ground = origin.z <= ground + 0.25;
+    let wish = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let (mut next_origin, mut next_velocity) = quake_movement::swept_step(
+        origin,
+        velocity,
+        wish,
+        0.0,
+        &preset,
+        elapsed,
+        on_ground,
+        false,
+        &[],
+    );
+    let mut grounded = false;
+    if next_origin.z < ground {
+        next_origin.z = ground;
+        next_velocity.z = 0.0;
+        grounded = true;
+    }
+    (next_origin, next_velocity, grounded)
+}
+
+/// Water level for a scene point (`waterTransition` band over scene
+/// contents) — the value the host stores on the player record.
+pub fn player_water_level(
+    scene: &dyn PlayerScene,
+    family: crate::sim_physics_family::PhysicsFamily,
+    point: Vec3,
+) -> i32 {
+    crate::sim_physics_family::water_level_from_contents(scene.contents_at(point, family), family)
+}
+
 /// `botAdmissionError` from `bots.ts` (kernel): decides whether a
 /// bot may take a client slot. The full rule checks the Q3 game type,
 /// the CTF/standard product, and match rules; here we keep the
@@ -433,6 +511,91 @@ mod tests {
         assert!(host.speed_multiplier(1) == 1.0);
         assert!(host.release(1));
         assert!(!host.is_live(1));
+    }
+
+    #[test]
+    fn player_step_against_real_scene() {
+        use crate::sim_physics_family::PhysicsFamily;
+        struct RaisedFloor {
+            floor: f32,
+        }
+        impl PlayerScene for RaisedFloor {
+            fn ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
+                Some(self.floor)
+            }
+            fn contents_at(&self, point: Vec3, _family: PhysicsFamily) -> i32 {
+                if point.z < 30.0 {
+                    -4
+                } else {
+                    -1
+                }
+            }
+            fn is_brush(&self, _x: f32, _y: f32) -> bool {
+                true
+            }
+        }
+        let scene = RaisedFloor { floor: 32.0 };
+        // Falling onto a raised floor lands on it, not on z = 0.
+        let (origin, velocity, grounded) = step_player_against_scene(
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 40.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: -100.0,
+            },
+            0.5,
+            PhysicsFamily::Q1,
+            &scene,
+        );
+        assert!(grounded);
+        assert!((origin.z - 32.0).abs() < 0.01);
+        assert_eq!(velocity.z, 0.0);
+        // Water below 30 reads the Q1 band.
+        assert_eq!(
+            player_water_level(
+                &scene,
+                PhysicsFamily::Q1,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 10.0
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            player_water_level(
+                &scene,
+                PhysicsFamily::Q1,
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 50.0
+                }
+            ),
+            0
+        );
+        // Open-air default agrees with the legacy clamp.
+        let (origin, _, _) = step_player_against_scene(
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            0.016,
+            PhysicsFamily::Q2,
+            &OpenAirPlayerScene,
+        );
+        assert!(origin.z >= 0.0);
     }
 
     #[test]

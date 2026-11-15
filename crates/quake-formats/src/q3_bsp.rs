@@ -341,6 +341,164 @@ pub fn decode_q3_world(data: &[u8], source: &str) -> Result<quake_contracts::sce
     Ok(adapt_q3_bsp(&parse_q3_bsp(data, source)?))
 }
 
+fn cvec2(v: &Vec2) -> quake_contracts::math::Vec2 {
+    quake_contracts::math::Vec2 { x: v.x, y: v.y }
+}
+
+fn cvec4(v: &Vec4) -> quake_contracts::math::Vec4 {
+    quake_contracts::math::Vec4 { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+/// `adaptQ3Bsp` full shape in `formats/q3-map/world.ts`: every codec
+/// field including fogs, lightmaps, lightgrid, vertex
+/// texcoords/normals/colors, bounds, and index ranges.
+/// The collision subset above ([`adapt_q3_bsp`]) stays for
+/// collision callers; render/material callers use this full shape.
+pub fn adapt_q3_bsp_full(map: &BspMap) -> quake_contracts::scene::Q3WorldGeometryFull {
+    fn range(first: i32, count: i32) -> quake_contracts::scene::IndexRange {
+        quake_contracts::scene::IndexRange { first, count }
+    }
+    quake_contracts::scene::Q3WorldGeometryFull {
+        entities: map.entities.clone(),
+        shaders: map
+            .shaders
+            .iter()
+            .map(|shader| quake_contracts::scene::Q3BspShader {
+                name: shader.name.clone(),
+                surface_flags: shader.surface_flags,
+                content_flags: shader.content_flags,
+            })
+            .collect(),
+        planes: map.planes.iter().map(cplane).collect(),
+        nodes: map
+            .nodes
+            .iter()
+            .map(|node| quake_contracts::scene::Q3BspNode {
+                plane: node.plane,
+                children: [child(node.children[0]), child(node.children[1])],
+                bounds: cbounds(&node.bounds),
+            })
+            .collect(),
+        leaves: map
+            .leaves
+            .iter()
+            .map(|leaf| quake_contracts::scene::Q3BspLeafFull {
+                cluster: leaf.cluster,
+                area: leaf.area,
+                bounds: cbounds(&leaf.bounds),
+                surfaces: range(leaf.first_surface, leaf.surface_count),
+                brushes: range(leaf.first_brush, leaf.brush_count),
+            })
+            .collect(),
+        leaf_surfaces: map.leaf_surfaces.clone(),
+        leaf_brushes: map.leaf_brushes.clone(),
+        models: map
+            .models
+            .iter()
+            .map(|model| quake_contracts::scene::Q3BspModelFull {
+                bounds: cbounds(&model.bounds),
+                surfaces: range(model.first_surface, model.surface_count),
+                brushes: range(model.first_brush, model.brush_count),
+            })
+            .collect(),
+        brushes: map
+            .brushes
+            .iter()
+            .map(|brush| quake_contracts::scene::Q3BspBrushFull {
+                sides: range(brush.first_side, brush.side_count),
+                shader: brush.shader,
+            })
+            .collect(),
+        brush_sides: map
+            .brush_sides
+            .iter()
+            .map(|side| quake_contracts::scene::Q3BspBrushSideFull {
+                plane: side.plane,
+                shader: side.shader,
+            })
+            .collect(),
+        vertices: map
+            .vertices
+            .iter()
+            .map(|vertex| quake_contracts::scene::Q3BspVertexFull {
+                position: cvec(&vertex.position),
+                tex_coord: cvec2(&vertex.tex_coord),
+                lightmap_coord: cvec2(&vertex.lightmap_coord),
+                normal: cvec(&vertex.normal),
+                color: cvec4(&vertex.color),
+            })
+            .collect(),
+        indices: map.indices.clone(),
+        fogs: map
+            .fogs
+            .iter()
+            .map(|fog| quake_contracts::scene::Q3BspFog {
+                shader: fog.shader.clone(),
+                brush: fog.brush,
+                visible_side: fog.visible_side,
+            })
+            .collect(),
+        surfaces: map
+            .surfaces
+            .iter()
+            .map(|surface| quake_contracts::scene::Q3BspSurfaceFull {
+                shader: surface.shader,
+                fog: surface.fog,
+                vertices: range(surface.first_vertex, surface.vertex_count),
+                indices: range(surface.first_index, surface.index_count),
+                lightmap: quake_contracts::scene::Q3BspLightmap {
+                    image: surface.lightmap,
+                    x: surface.lightmap_x,
+                    y: surface.lightmap_y,
+                    width: surface.lightmap_width,
+                    height: surface.lightmap_height,
+                    origin: cvec(&surface.lightmap_origin),
+                    vectors: [
+                        cvec(&surface.lightmap_vectors[0]),
+                        cvec(&surface.lightmap_vectors[1]),
+                        cvec(&surface.lightmap_vectors[2]),
+                    ],
+                },
+                kind: match surface.kind {
+                    SurfaceType::Planar => quake_contracts::scene::Q3BspSurfaceKind::Planar,
+                    SurfaceType::Triangles => {
+                        quake_contracts::scene::Q3BspSurfaceKind::Triangles
+                    }
+                    SurfaceType::Flare => quake_contracts::scene::Q3BspSurfaceKind::Flare,
+                    SurfaceType::Patch => quake_contracts::scene::Q3BspSurfaceKind::Patch,
+                },
+                width: surface.patch_width,
+                height: surface.patch_height,
+            })
+            .collect(),
+        lightmaps: map.lightmaps.clone(),
+        light_grid: map
+            .light_grid
+            .iter()
+            .map(|point| quake_contracts::scene::Q3LightGridPoint {
+                ambient: cvec(&point.ambient),
+                directed: cvec(&point.directed),
+                lat_long: cvec2(&point.lat_long),
+            })
+            .collect(),
+        visibility: map.visibility.as_ref().map(|value| {
+            quake_contracts::scene::Q3BspVisibility {
+                cluster_count: value.cluster_count,
+                bytes_per_cluster: value.bytes_per_cluster,
+                bits: value.bits.clone(),
+            }
+        }),
+    }
+}
+
+/// `decodeQ3World` full shape: parse then [`adapt_q3_bsp_full`].
+pub fn decode_q3_world_full(
+    data: &[u8],
+    source: &str,
+) -> Result<quake_contracts::scene::Q3WorldGeometryFull, BinaryError> {
+    Ok(adapt_q3_bsp_full(&parse_q3_bsp(data, source)?))
+}
+
 fn vec2(reader: &mut BinaryReader<'_>) -> Result<Vec2, BinaryError> {
     Ok(Vec2 { x: reader.finite_f32()?, y: reader.finite_f32()? })
 }
@@ -1249,6 +1407,79 @@ mod q3_bsp_tests {
             quake_contracts::scene::Q3BspSurfaceKind::Triangles
         );
         assert_eq!(geometry.vertices[0].position, quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    }
+
+    #[test]
+    fn adapt_full_carries_fogs_lightmaps_lightgrid() {
+        let map = BspMap {
+            entities: "{}".to_string(),
+            entity_records: Vec::new(),
+            shaders: vec![BspShader {
+                name: "textures/test".to_string(),
+                surface_flags: 0,
+                content_flags: 1,
+            }],
+            planes: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::new(),
+            leaf_surfaces: Vec::new(),
+            leaf_brushes: Vec::new(),
+            models: Vec::new(),
+            brushes: Vec::new(),
+            brush_sides: Vec::new(),
+            vertices: vec![BspVertex {
+                position: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+                tex_coord: Vec2 { x: 0.5, y: 0.25 },
+                lightmap_coord: Vec2 { x: 0.1, y: 0.2 },
+                normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                color: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+            }],
+            indices: Vec::new(),
+            fogs: vec![BspFog { shader: "fog".to_string(), brush: 0, visible_side: 0 }],
+            surfaces: vec![BspSurface {
+                shader: 0,
+                fog: 0,
+                kind: SurfaceType::Planar,
+                first_vertex: 0,
+                vertex_count: 1,
+                first_index: 0,
+                index_count: 0,
+                lightmap: 0,
+                lightmap_x: 2,
+                lightmap_y: 3,
+                lightmap_width: 16,
+                lightmap_height: 16,
+                lightmap_origin: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+                lightmap_vectors: [
+                    Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                    Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                    Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                ],
+                patch_width: 0,
+                patch_height: 0,
+            }],
+            lightmaps: vec![vec![7u8; 12]],
+            light_grid: vec![BspLightGridPoint {
+                ambient: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
+                directed: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+                lat_long: Vec2 { x: 0.5, y: 0.25 },
+            }],
+            visibility: None,
+        };
+        let full = adapt_q3_bsp_full(&map);
+        assert_eq!(full.fogs.len(), 1);
+        assert_eq!(full.fogs[0].shader, "fog");
+        assert_eq!(full.lightmaps.len(), 1);
+        assert_eq!(full.lightmaps[0].len(), 12);
+        assert_eq!(full.light_grid.len(), 1);
+        assert_eq!(full.light_grid[0].ambient.x, 10.0);
+        assert_eq!(full.light_grid[0].lat_long.x, 0.5);
+        assert_eq!(full.surfaces[0].lightmap.image, 0);
+        assert_eq!(full.surfaces[0].lightmap.x, 2);
+        assert_eq!(full.surfaces[0].vertices, quake_contracts::scene::IndexRange { first: 0, count: 1 });
+        assert_eq!(full.vertices[0].tex_coord.x, 0.5);
+        assert_eq!(full.vertices[0].normal.z, 1.0);
+        assert_eq!(full.vertices[0].color.w, 1.0);
     }
 
     fn map_with_entities(entities: &[u8]) -> Vec<u8> {

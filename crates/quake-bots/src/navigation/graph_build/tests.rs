@@ -409,3 +409,137 @@ fn aas_floor_origins_match_oracle() {
 fn aas_fixture() -> AasAsset {
     parse_aas(&aas_bytes(), "<aas>", None).expect("aas")
 }
+
+struct FlatWorld;
+
+impl NavWorld for FlatWorld {
+    fn trace_for(&self, _profile: &NavigationProfile, start: Vec3, end: Vec3) -> TraceOutcome {
+        if start == end {
+            TraceOutcome {
+                start_solid: false,
+                all_solid: false,
+                fraction: 1.0,
+                end,
+                plane_normal_z: Some(1.0),
+                hit_actor: None,
+            }
+        } else {
+            TraceOutcome {
+                start_solid: false,
+                all_solid: false,
+                fraction: 0.5,
+                end,
+                plane_normal_z: Some(1.0),
+                hit_actor: None,
+            }
+        }
+    }
+    fn contents_for(&self, _profile: &NavigationProfile, _point: Vec3) -> u32 {
+        0
+    }
+}
+
+fn construction_map() -> NavMapIdentity {
+    NavMapIdentity {
+        name: "maps/q3dm1.bsp".to_string(),
+        format: "q3-bsp".to_string(),
+        digest: "d1".to_string(),
+    }
+}
+
+#[test]
+fn construction_limits_and_keys() {
+    let limits = ConstructionLimits::defaults();
+    assert_eq!(limits.spacing, 48.0);
+    assert!((limits.link_distance - 100.8).abs() < 1e-9);
+    assert!(validate_construction_limits(&limits).is_ok());
+    assert!(validate_construction_limits(&ConstructionLimits { spacing: 4.0, ..limits.clone() }).is_err());
+    assert!(validate_construction_limits(&ConstructionLimits { link_distance: 10.0, ..limits }).is_err());
+    assert_eq!(node_dedup_key(v(7.0, 7.0, 3.0)), "1:1:1");
+    assert_eq!(grounded_key(false, v(-0.0, 1.5, 2.5)), "s:-0:1.5:2.5");
+    assert_eq!(grounded_key(true, v(1.0, 2.0, 3.0)), "c:1:2:3");
+    let profile = profile();
+    // Mode derivation: swim, jump, drop, walk, capability gates.
+    assert_eq!(edge_mode(1, 1, 0.0, 2, 2, &profile), Some(TravelMode::Swim));
+    assert_eq!(edge_mode(0, 0, 100.0, 2, 2, &profile), Some(TravelMode::Jump));
+    assert_eq!(edge_mode(0, 0, -100.0, 2, 2, &profile), Some(TravelMode::Drop));
+    assert_eq!(edge_mode(0, 0, 0.0, 2, 2, &profile), Some(TravelMode::Walk));
+    assert_eq!(edge_mode(0, 0, 0.0, 4, 2, &profile), Some(TravelMode::Crouch));
+    // Drops beyond the envelope are untraversable.
+    assert_eq!(edge_mode(0, 0, -500.0, 2, 2, &profile), None);
+    assert!((edge_travel_seconds(v(0.0, 0.0, 0.0), v(320.0, 0.0, 0.0)) - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn construct_links_candidates() {
+    let candidates = vec![
+        ConstructionCandidate {
+            point: v(0.0, 0.0, 100.0),
+            source: NavigationSource::Constructed { surface: Some(0), leaf: None },
+        },
+        ConstructionCandidate {
+            point: v(48.0, 0.0, 100.0),
+            source: NavigationSource::Constructed { surface: Some(1), leaf: None },
+        },
+        // Duplicate probe lands in the same dedup cell.
+        ConstructionCandidate {
+            point: v(1.0, 1.0, 100.0),
+            source: NavigationSource::Constructed { surface: Some(2), leaf: None },
+        },
+    ];
+    let limits = ConstructionLimits::defaults();
+    let graph = construct_navigation(&construction_map(), "q3-bsp", &profile(), &FlatWorld, &candidates, &limits, &[]).expect("construct");
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 2);
+    assert!(graph.edges.iter().all(|edge| edge.mode == TravelMode::Walk));
+    assert_eq!(graph.clusters, vec![vec![0, 1]]);
+    assert!(graph.rejected.is_empty());
+    // Identity mismatch fails like the TS check.
+    assert!(construct_navigation(&construction_map(), "q2-bsp", &profile(), &FlatWorld, &candidates, &limits, &[]).is_err());
+    // Excess nodes refuse the whole graph.
+    let tiny = ConstructionLimits { maximum_nodes: 1, ..limits };
+    assert!(construct_navigation(&construction_map(), "q3-bsp", &profile(), &FlatWorld, &candidates, &tiny, &[]).is_err());
+}
+
+#[test]
+fn construct_resolves_connections() {
+    let candidates = vec![
+        ConstructionCandidate {
+            point: v(0.0, 0.0, 100.0),
+            source: NavigationSource::Constructed { surface: None, leaf: None },
+        },
+        ConstructionCandidate {
+            point: v(48.0, 0.0, 100.0),
+            source: NavigationSource::Constructed { surface: None, leaf: None },
+        },
+    ];
+    let limits = ConstructionLimits::defaults();
+    let connections = vec![
+        NavigationConnection {
+            from: v(0.0, 0.0, 0.0),
+            to: v(48.0, 0.0, 0.0),
+            mode: TravelMode::Mover,
+            id: 7,
+            travel_seconds: 1.5,
+            source_travel_type: 11,
+            hint: None,
+            entity: None,
+        },
+        NavigationConnection {
+            from: v(10000.0, 0.0, 0.0),
+            to: v(48.0, 0.0, 0.0),
+            mode: TravelMode::Mover,
+            id: 8,
+            travel_seconds: 1.5,
+            source_travel_type: 11,
+            hint: None,
+            entity: None,
+        },
+    ];
+    let graph = construct_navigation(&construction_map(), "q3-bsp", &profile(), &FlatWorld, &candidates, &limits, &connections).expect("construct");
+    // Two walk edges plus one resolved mover; the far endpoint rejects.
+    assert_eq!(graph.edges.len(), 3);
+    assert!(graph.edges.iter().any(|edge| edge.mode == TravelMode::Mover));
+    assert_eq!(graph.rejected.len(), 1);
+    assert!(graph.rejected[0].1.contains("Source connection 8"));
+}

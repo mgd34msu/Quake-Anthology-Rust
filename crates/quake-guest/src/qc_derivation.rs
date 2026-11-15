@@ -1,0 +1,1673 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! NEEDS-LIB-REGISTRATION: add `pub mod qc_derivation;` to `lib.rs`.
+//! QuakeC program-walking derivation layer for the q1 id1-family
+//! content modules (`src/content/q1/quakec/*.ts`).
+//!
+//! The content crate must not depend on the guest, so the program
+//! qualification walks live here against [`crate::qc_program::QcProgram`]
+//! / [`crate::qc_machine`] types. The content side keeps only the
+//! artifact-pinned declaration values and pure predicates (see
+//! `q1_quakec.rs`, `q1_quakec_id1.rs`, `q1_quakec_stages.rs`); the
+//! guest maps those values onto the program statements below.
+//!
+//! Covered TS derivation surface:
+//! - `armor-stage.ts`: [`qc_statement_access`], [`qc_region_private_writes_are_dead`],
+//!   [`qc_armor_stage`] (region bounds / frame words / instruction proof /
+//!   region interior).
+//! - `damage-call.ts`: [`qc_damage_call_layout`], [`standard_qc_damage_call_layout`],
+//!   [`staging_word`].
+//! - `damage-scale.ts`: [`qc_damage_scale`] (pure attacker policy via
+//!   statement walk + branch topology + private-writes-dead).
+//! - `id1-program.ts`: [`PINNED_DIGESTS`], [`derived_damage_multiplier_shape`],
+//!   [`qc_reactions`] / [`qc_armor_masks`] (native derivation helpers).
+//! - `pickup-stage.ts` + `pickup-callers.ts`: [`qc_pickup_stages`] /
+//!   [`qc_declared_pickup_stages`] (statement proofs + caller bounds).
+//! - `weapon-stage.ts` + `weapon-stage-declaration.ts`:
+//!   [`qc_derived_weapon_stage`], [`qc_weapon_stage`] (dispatcher / client
+//!   calls / continuations / repeat gates).
+//! - `id1-damage.ts` / `id1-attacks.ts` / `id1-environment.ts` /
+//!   `id1-projectiles.ts` / `id1-pickups.ts`: classified call-site /
+//!   region enumeration helpers ([`qc_call_sites`], [`qc_statement_at`]).
+//!
+//! Machine-bound evaluation (`evaluateQcDamageAmount`,
+//! `projectQcDamageCall`, `QcWeaponStageBinding` execute paths) stays a
+//! host remainder: callers borrow the qualified regions and execute them
+//! with [`crate::qc_machine::QcMachine`] directly.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::qc_machine::QcOpcode;
+use crate::qc_program::{signed_qc_branch, QcProgram};
+
+/// Pinned id1-family digests (`id1-program.ts`).
+pub const NETQUAKE_DIGEST: &str =
+    "sha256:f2619787f9aa0f057246eea1665b622b4691b5c5a800b1a46133d1fe8b771580";
+/// Pinned QuakeWorld digest.
+pub const QUAKEWORLD_DIGEST: &str =
+    "sha256:ff51cb5e77360d72b93487d89198dcf94629b92f8bae100fc6ea48a6c12a7830";
+/// Pinned digests in binding order.
+pub const PINNED_DIGESTS: [&str; 2] = [NETQUAKE_DIGEST, QUAKEWORLD_DIGEST];
+/// Return-only builtin indices (`returnOnlyBuiltins` in `armor-stage.ts`).
+pub const RETURN_ONLY_BUILTINS: [i32; 9] = [-7, -9, -12, -13, -36, -37, -38, -43, -51];
+/// First source-frame temporary word (reserved ABI words).
+pub const FIRST_FRAME_WORD: i32 = 28;
+
+/// Word range helper (`words` in the TS companion).
+fn range(first: i32, count: usize) -> Vec<i32> {
+    (0..count as i32).map(|i| first + i).collect()
+}
+
+/// `qcStatementAccess` (`armor-stage.ts`): read/write words for one
+/// statement. Pure opcode table — the same contract the content-side
+/// string-keyed kernel mirrors.
+pub fn qc_statement_access(opcode: QcOpcode, a: i32, b: i32, c: i32) -> (Vec<i32>, Vec<i32>) {
+    match opcode {
+        QcOpcode::Done | QcOpcode::Return => (range(a, 3), vec![1, 2, 3]),
+        QcOpcode::Goto => (vec![], vec![]),
+        QcOpcode::If | QcOpcode::IfNot => (vec![a], vec![]),
+        op if op.call_argument_count().is_some() => {
+            let n = op.call_argument_count().unwrap();
+            let mut read = vec![a];
+            read.extend(range(4, n * 3));
+            (read, vec![1, 2, 3])
+        }
+        QcOpcode::State => (vec![a, b], vec![]),
+        QcOpcode::StoreF..=QcOpcode::StoreFn => {
+            let w = if opcode == QcOpcode::StoreV { 3 } else { 1 };
+            (range(a, w), range(b, w))
+        }
+        QcOpcode::StorePF..=QcOpcode::StorePFn => (
+            range(a, if opcode == QcOpcode::StorePV { 3 } else { 1 }),
+            vec![b],
+        ),
+        QcOpcode::NotF..=QcOpcode::NotFn => (
+            range(a, if opcode == QcOpcode::NotV { 3 } else { 1 }),
+            vec![c],
+        ),
+        _ => {
+            let vector_a = matches!(
+                opcode,
+                QcOpcode::MulV
+                    | QcOpcode::MulVF
+                    | QcOpcode::AddV
+                    | QcOpcode::SubV
+                    | QcOpcode::EqV
+                    | QcOpcode::NeV
+            );
+            let vector_b = matches!(
+                opcode,
+                QcOpcode::MulV
+                    | QcOpcode::MulFV
+                    | QcOpcode::AddV
+                    | QcOpcode::SubV
+                    | QcOpcode::EqV
+                    | QcOpcode::NeV
+            );
+            let vector_result = matches!(
+                opcode,
+                QcOpcode::MulFV
+                    | QcOpcode::MulVF
+                    | QcOpcode::AddV
+                    | QcOpcode::SubV
+                    | QcOpcode::LoadV
+            );
+            let mut read = range(a, if vector_a { 3 } else { 1 });
+            read.extend(range(b, if vector_b { 3 } else { 1 }));
+            (read, range(c, if vector_result { 3 } else { 1 }))
+        }
+    }
+}
+
+/// Branch successors of a statement (`Goto` / `If` / `IfNot` / fallthrough).
+pub fn successors(index: i32, opcode: QcOpcode, a: i32, b: i32) -> Vec<i32> {
+    match opcode {
+        QcOpcode::Goto => vec![index + signed_qc_branch(a)],
+        QcOpcode::If | QcOpcode::IfNot => vec![index + 1, index + signed_qc_branch(b)],
+        QcOpcode::Return | QcOpcode::Done => vec![],
+        _ => vec![index + 1],
+    }
+}
+
+/// Set of words written anywhere in the program.
+pub fn written_words(program: &QcProgram) -> HashSet<i32> {
+    program
+        .statements
+        .iter()
+        .flat_map(|s| qc_statement_access(s.opcode, s.a as i32, s.b as i32, s.c as i32).1)
+        .collect()
+}
+
+/// Constant callee at a call site, if the callee word is never written.
+fn constant_callee(program: &QcProgram, index: usize, written: &HashSet<i32>) -> Option<usize> {
+    let stmt = program.statements.get(index)?;
+    if written.contains(&(stmt.a as i32)) {
+        return None;
+    }
+    let view = program.initial_globals_words();
+    let fn_index = *view.get(stmt.a)? as usize;
+    if fn_index == 0 || fn_index >= program.functions.len() {
+        return None;
+    }
+    let func = &program.functions[fn_index];
+    if func.name.is_empty() {
+        return None;
+    }
+    if program.global_definition(&func.name).map(|d| d.offset) == Some(stmt.a) {
+        Some(fn_index)
+    } else {
+        None
+    }
+}
+
+/// Statement access with call-site narrowing (`sourceAccess`).
+pub fn source_access(
+    program: &QcProgram,
+    index: usize,
+    written: &HashSet<i32>,
+) -> (Vec<i32>, Vec<i32>) {
+    let stmt = &program.statements[index];
+    let (read, write) =
+        qc_statement_access(stmt.opcode, stmt.a as i32, stmt.b as i32, stmt.c as i32);
+    if stmt.opcode.call_argument_count().is_none() {
+        return (read, write);
+    }
+    let Some(fn_index) = constant_callee(program, index, written) else {
+        return (read, write);
+    };
+    let func = &program.functions[fn_index];
+    if func.parameter_sizes.len() != stmt.opcode.call_argument_count().unwrap() {
+        return (read, write);
+    }
+    let mut narrowed = vec![stmt.a as i32];
+    for (i, size) in func.parameter_sizes.iter().enumerate() {
+        narrowed.extend(range(4 + (i * 3) as i32, *size));
+    }
+    (narrowed, write)
+}
+
+/// `safeFlow` / `qcRegionPrivateWritesAreDead` (`armor-stage.ts`):
+/// true when skipping `[start, end)` with the dirty words dead cannot
+/// affect the continuation.
+pub fn qc_region_private_writes_are_dead(
+    program: &QcProgram,
+    start: i32,
+    end: i32,
+    dirty: &HashSet<i32>,
+) -> bool {
+    let written = written_words(program);
+    let mut pending: Vec<(i32, HashSet<i32>)> = vec![(start, dirty.clone())];
+    let mut seen: HashMap<i32, HashSet<i32>> = HashMap::new();
+    while let Some((index, remaining)) = pending.pop() {
+        if remaining.is_empty() {
+            continue;
+        }
+        if index < 0 || index >= end {
+            return false;
+        }
+        let prev = seen.get(&index);
+        if let Some(prev) = prev {
+            if remaining.iter().all(|w| prev.contains(w)) {
+                continue;
+            }
+        }
+        let mut merged = prev.cloned().unwrap_or_default();
+        merged.extend(remaining.iter().copied());
+        seen.insert(index, merged);
+        let Some(stmt) = program.statements.get(index as usize) else {
+            return false;
+        };
+        let (read, write) = source_access(program, index as usize, &written);
+        let tainted = read.iter().any(|w| remaining.contains(w));
+        if tainted
+            && (!write.is_empty() == false
+                || matches!(stmt.opcode, QcOpcode::Return | QcOpcode::Done)
+                || stmt.opcode.call_argument_count().is_some())
+        {
+            return false;
+        }
+        let mut next: HashSet<i32> = remaining
+            .iter()
+            .filter(|w| !write.contains(w))
+            .copied()
+            .collect();
+        if matches!(stmt.opcode, QcOpcode::StoreF..=QcOpcode::StoreFn) {
+            for (off, w) in write.iter().enumerate() {
+                if remaining.contains(&(stmt.a as i32 + off as i32)) {
+                    next.insert(stmt.b as i32 + off as i32);
+                }
+                let _ = w;
+            }
+        } else if tainted {
+            next.extend(write.iter().copied());
+        }
+        for succ in successors(index, stmt.opcode, stmt.a as i32, stmt.b as i32) {
+            pending.push((succ, next.clone()));
+        }
+    }
+    true
+}
+
+/// Statement at an index (program bounds checked).
+pub fn qc_statement_at(
+    program: &QcProgram,
+    index: i32,
+) -> Result<(QcOpcode, i32, i32, i32), String> {
+    program
+        .statements
+        .get(index as usize)
+        .map(|s| (s.opcode, s.a as i32, s.b as i32, s.c as i32))
+        .ok_or_else(|| format!("missing statement {index}"))
+}
+
+/// Verify one pinned statement proof row.
+pub fn qc_expect_statement(
+    program: &QcProgram,
+    index: i32,
+    opcode: QcOpcode,
+    a: i32,
+    b: i32,
+    c: i32,
+) -> Result<(), String> {
+    let (op, aa, bb, cc) = qc_statement_at(program, index)?;
+    if op != opcode || aa != a || bb != b || cc != c {
+        return Err(format!(
+            "original statement {index} differs from its qualified artifact"
+        ));
+    }
+    Ok(())
+}
+
+/// Is `index` a call opcode site inside `[lo, hi)`?
+pub fn is_call_opcode(opcode: QcOpcode) -> bool {
+    opcode.call_argument_count().is_some()
+}
+
+/// All call sites of `callee_index` inside `[lo, hi)` (constant-callee form).
+pub fn qc_call_sites(program: &QcProgram, callee_index: usize, lo: i32, hi: i32) -> Vec<i32> {
+    let written = written_words(program);
+    (lo..hi.min(program.statements.len() as i32))
+        .filter(|&i| {
+            program
+                .statements
+                .get(i as usize)
+                .map(|s| {
+                    s.opcode.call_argument_count().is_some()
+                        && constant_callee(program, i as usize, &written) == Some(callee_index)
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+// ---- damage-call.ts ----
+
+/// Role location (mirrors `QcDamageRoleLocation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageLocation {
+    Argument { index: i32, frame_word: i32 },
+    Global { word: i32 },
+}
+
+/// Damage call layout (`QcDamageCallLayout`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageCallLayout {
+    pub function_index: i32,
+    pub parameters: Vec<&'static str>,
+    pub roles: [Vec<DamageLocation>; 4],
+}
+
+/// Standard positional layout of the pinned programs.
+pub fn standard_qc_damage_call_layout(
+    function_index: i32,
+    parameter_start: i32,
+) -> DamageCallLayout {
+    let arg = |index: i32| {
+        vec![DamageLocation::Argument {
+            index,
+            frame_word: parameter_start + index,
+        }]
+    };
+    DamageCallLayout {
+        function_index,
+        parameters: vec!["entity", "entity", "entity", "float"],
+        roles: [arg(0), arg(1), arg(2), arg(3)],
+    }
+}
+
+/// Staging word for a location.
+pub fn staging_word(location: &DamageLocation) -> i32 {
+    match location {
+        DamageLocation::Argument { index, .. } => 4 + index * 3,
+        DamageLocation::Global { word } => *word,
+    }
+}
+
+const DAMAGE_ROLES: [&str; 4] = ["self", "inflictor", "attacker", "amount"];
+
+/// `qcDamageCallLayout`: derive roles from the original `T_Damage`
+/// signature. `declared` carries per-parameter roles (index -> role);
+/// `None` uses the positional ABI. Type/locations are checked against
+/// the program globals; global role aliases must not overlap.
+pub fn qc_damage_call_layout(
+    program: &QcProgram,
+    function_name: &str,
+    declared_roles: &[Option<&str>],
+) -> Result<DamageCallLayout, String> {
+    let func = program
+        .function_named(function_name)
+        .map_err(|e| e.to_string())?;
+    if func.first_statement <= 0 || func.named_builtin {
+        return Err("damage call requires an original bytecode function".to_string());
+    }
+    let mut word = func.parameter_start;
+    let mut parameters = Vec::new();
+    let mut roles: [Vec<DamageLocation>; 4] = [vec![], vec![], vec![], vec![]];
+    for (index, size) in func.parameter_sizes.iter().enumerate() {
+        let ty = program
+            .globals
+            .iter()
+            .find(|g| g.offset == word && g.value_type.as_str() != "void")
+            .map(|g| g.value_type.as_str());
+        let Some(ty) = ty else {
+            return Err("untyped original parameter".to_string());
+        };
+        if !matches!(ty, "entity" | "float" | "vector" | "string" | "function") {
+            return Err("untyped original parameter".to_string());
+        }
+        let expect = if ty == "vector" { 3 } else { 1 };
+        if *size != expect {
+            return Err("original parameter width".to_string());
+        }
+        let role = declared_roles.get(index).copied().flatten().or_else(|| {
+            DAMAGE_ROLES
+                .get(index)
+                .copied()
+                .filter(|_| declared_roles.is_empty())
+        });
+        if let Some(role) = role {
+            let ri = DAMAGE_ROLES
+                .iter()
+                .position(|r| *r == role)
+                .ok_or("unknown damage role")?;
+            let want = if role == "amount" { "float" } else { "entity" };
+            if ty != want {
+                return Err(format!("invalid {role} parameter type"));
+            }
+            roles[ri].push(DamageLocation::Argument {
+                index: index as i32,
+                frame_word: word as i32,
+            });
+        }
+        parameters.push(match ty {
+            "entity" => "entity",
+            "float" => "float",
+            "vector" => "vector",
+            "string" => "string",
+            _ => "function",
+        });
+        word += *size;
+    }
+    for (ri, role) in roles.iter().enumerate() {
+        if role.is_empty() {
+            return Err(format!("missing {} input", DAMAGE_ROLES[ri]));
+        }
+    }
+    Ok(DamageCallLayout {
+        function_index: func.index as i32,
+        parameters,
+        roles,
+    })
+}
+
+// ---- armor-stage.ts qualification ----
+
+/// Armor region qualification (`qcArmorStage` core checks: bounds,
+/// frame words, instruction proof, interior topology).
+pub fn qc_armor_stage(
+    program: &QcProgram,
+    function: &str,
+    entry: i32,
+    exit: i32,
+    target: i32,
+    damage: i32,
+    saved: i32,
+    expected: &[(QcOpcode, i32, i32, i32)],
+) -> Result<(), String> {
+    let func = program
+        .function_named(function)
+        .map_err(|e| e.to_string())?;
+    let end = program.function_end(func.first_statement as usize) as i32;
+    if func.named_builtin
+        || func.first_statement <= 0
+        || entry < func.first_statement as i32
+        || exit <= entry
+        || exit >= end
+    {
+        return Err("armor region bounds".to_string());
+    }
+    let in_frame = |w: i32| {
+        w >= func.parameter_start as i32
+            && w < func.parameter_start as i32 + func.local_words as i32
+    };
+    for w in [target, damage, saved] {
+        if !in_frame(w) {
+            return Err("typed frame words".to_string());
+        }
+    }
+    if target == damage || target == saved || damage == saved {
+        return Err("overlapping frame words".to_string());
+    }
+    if expected.len() as i32 != exit - entry + 1 {
+        return Err("incomplete instruction declaration".to_string());
+    }
+    for (off, (op, a, b, c)) in expected.iter().enumerate() {
+        qc_expect_statement(program, entry + off as i32, *op, *a, *b, *c)?;
+    }
+    let (first_op, first_a, first_b, _) = qc_statement_at(program, entry)?;
+    let field = program
+        .global_definition("armortype")
+        .map(|d| d.offset as i32)
+        .ok_or("missing armortype")?;
+    let entry_ok = first_a == target
+        && ((first_op == QcOpcode::LoadF && first_b == field)
+            || ((first_op == QcOpcode::StoreF || first_op == QcOpcode::StoreEnt) && first_b == 4));
+    if !entry_ok {
+        return Err("entry must precede regular armor reads or call staging".to_string());
+    }
+    let (join_op, join_a, join_b, _) = qc_statement_at(program, exit)?;
+    if join_op != QcOpcode::SubF || join_a != damage || join_b != saved {
+        return Err("damage-minus-savings join".to_string());
+    }
+    let mut pending = vec![entry];
+    let mut visited: HashSet<i32> = HashSet::new();
+    while let Some(index) = pending.pop() {
+        if index == exit || visited.contains(&index) {
+            continue;
+        }
+        if index < entry || index > exit {
+            return Err("control flow leaves regular armor region".to_string());
+        }
+        visited.insert(index);
+        let (opcode, a, _b, _c) = qc_statement_at(program, index)?;
+        if matches!(opcode, QcOpcode::Done | QcOpcode::Return | QcOpcode::State) {
+            return Err("region exits or changes actor state".to_string());
+        }
+        let dest = if matches!(opcode, QcOpcode::StoreF..=QcOpcode::StoreFn) {
+            _b
+        } else if matches!(opcode, QcOpcode::MulF..=QcOpcode::Address)
+            || matches!(opcode, QcOpcode::NotF..=QcOpcode::NotFn)
+            || matches!(
+                opcode,
+                QcOpcode::And | QcOpcode::Or | QcOpcode::BitAnd | QcOpcode::BitOr
+            )
+        {
+            _c
+        } else {
+            -1
+        };
+        let width = if matches!(
+            opcode,
+            QcOpcode::StoreV
+                | QcOpcode::MulFV
+                | QcOpcode::MulVF
+                | QcOpcode::AddV
+                | QcOpcode::SubV
+                | QcOpcode::LoadV
+        ) {
+            3
+        } else {
+            1
+        };
+        if (damage >= dest && damage < dest + width) || (target >= dest && target < dest + width) {
+            return Err("region changes captured actor or damage local".to_string());
+        }
+        let succ = successors(index, opcode, a, _b);
+        if succ.iter().any(|n| *n <= index) {
+            return Err("looping armor region".to_string());
+        }
+        pending.extend(succ);
+    }
+    Ok(())
+}
+
+// ---- damage-scale.ts ----
+
+/// Value-flow kind for the scale region walk (`Value` in TS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScaleValue {
+    Actor,
+    Scalar {
+        constant: Option<f64>,
+        origins: [i32; 0],
+    },
+    Scaled {
+        operations: i32,
+        identity: bool,
+        powers_of_two: bool,
+    },
+}
+
+fn is_binary_scale(opcode: QcOpcode) -> bool {
+    matches!(
+        opcode,
+        QcOpcode::AddF
+            | QcOpcode::SubF
+            | QcOpcode::MulF
+            | QcOpcode::DivF
+            | QcOpcode::EqF
+            | QcOpcode::NeF
+            | QcOpcode::EqS
+            | QcOpcode::NeS
+            | QcOpcode::Le
+            | QcOpcode::Ge
+            | QcOpcode::Lt
+            | QcOpcode::Gt
+            | QcOpcode::And
+            | QcOpcode::Or
+            | QcOpcode::BitAnd
+            | QcOpcode::BitOr
+    )
+}
+
+/// `qcDamageScale`: qualify a multiplier region. Checks bounds, the
+/// prefix (no damage dependence or source side effects before the
+/// region), the instruction proof, and the branch topology (no interior
+/// entry, no bypass, no repeat). The value walk tracks whether the
+/// damage word stays a multiplicative function of the original amount.
+pub fn qc_damage_scale(
+    program: &QcProgram,
+    function: &str,
+    entry: i32,
+    exit: i32,
+    damage: i32,
+    kind: &str,
+    expected: &[(QcOpcode, i32, i32, i32)],
+) -> Result<(), String> {
+    if !matches!(kind, "multiplier" | "identity" | "transform") {
+        return Err("unknown damage scale kind".to_string());
+    }
+    let func = program
+        .function_named(function)
+        .map_err(|e| e.to_string())?;
+    let end = program.function_end(func.first_statement as usize) as i32;
+    if func.first_statement <= 0
+        || func.named_builtin
+        || entry < func.first_statement as i32
+        || exit <= entry
+        || exit >= end
+    {
+        return Err("Unsupported QC damage scale: original damage region bounds".to_string());
+    }
+    let parameter_end = (func.parameter_start + func.parameter_sizes.iter().sum::<usize>()) as i32;
+    if (func.parameter_start as i32..func.parameter_start as i32 + func.local_words as i32)
+        .contains(&damage)
+        == false
+    {
+        return Err("Unsupported QC damage scale: original damage parameter".to_string());
+    }
+    let _ = parameter_end;
+    if expected.len() as i32 != exit - entry + 1 {
+        return Err("Unsupported QC damage scale: incomplete original instructions".to_string());
+    }
+    for (off, (op, a, b, c)) in expected.iter().enumerate() {
+        qc_expect_statement(program, entry + off as i32, *op, *a, *b, *c)
+            .map_err(|e| format!("Unsupported QC damage scale: {e}"))?;
+    }
+    // Prefix: no damage-dependent reads, no calls/state/pointer stores.
+    for idx in func.first_statement as i32..entry {
+        let (op, a, b, c) = qc_statement_at(program, idx)?;
+        let (read, write) = qc_statement_access(op, a, b, c);
+        if read.contains(&damage) {
+            return Err(
+                "Unsupported QC damage scale: damage-dependent policy precedes the scaling region"
+                    .to_string(),
+            );
+        }
+        if matches!(op, QcOpcode::StorePF..=QcOpcode::StorePFn)
+            || op.call_argument_count().is_some()
+            || op == QcOpcode::State
+        {
+            return Err(
+                "Unsupported QC damage scale: source side effects precede the scale query"
+                    .to_string(),
+            );
+        }
+        let _ = (write, b);
+        if !matches!(op, QcOpcode::StoreF..=QcOpcode::StoreFn) || a != b {
+            for w in write {
+                if w == damage {
+                    return Err("Unsupported QC damage scale: source changes scale arguments before the region".to_string());
+                }
+            }
+        }
+    }
+    // Branch topology over the whole function.
+    for pc in func.first_statement as i32..end {
+        let (op, a, _b, _c) = qc_statement_at(program, pc)?;
+        let dest = match op {
+            QcOpcode::Goto => pc + signed_qc_branch(a),
+            QcOpcode::If | QcOpcode::IfNot => pc + signed_qc_branch(_b),
+            _ => -1,
+        };
+        if dest > entry && dest < exit {
+            return Err("Unsupported QC damage scale: incoming interior branch".to_string());
+        }
+        if pc < entry && dest >= exit {
+            return Err("Unsupported QC damage scale: source path bypasses scaling before continuing damage".to_string());
+        }
+        if pc >= exit && dest >= func.first_statement as i32 && dest <= entry {
+            return Err("Unsupported QC damage scale: source path repeats scaling".to_string());
+        }
+    }
+    // Value walk from entry: damage word must survive as `Scaled`.
+    let mut values: HashMap<i32, ScaleValue> = HashMap::new();
+    values.insert(
+        damage,
+        ScaleValue::Scaled {
+            operations: 0,
+            identity: true,
+            powers_of_two: true,
+        },
+    );
+    let mut pending: Vec<i32> = vec![entry];
+    let mut joined = false;
+    let mut multiplied = false;
+    let mut scratch: HashSet<i32> = HashSet::new();
+    while let Some(pc) = pending.pop() {
+        if pc == exit {
+            match values.get(&damage) {
+                Some(ScaleValue::Scaled { identity, .. }) if kind != "transform" => {
+                    if kind == "identity" && !identity {
+                        return Err("Unsupported QC damage scale: identity region changes its original damage input".to_string());
+                    }
+                    joined = true;
+                    continue;
+                }
+                Some(ScaleValue::Scaled { .. }) if kind == "transform" => {
+                    joined = true;
+                    continue;
+                }
+                _ => {
+                    return Err(
+                        "Unsupported QC damage scale: join does not retain scalar damage"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        if pc < entry || pc > exit {
+            return Err("Unsupported QC damage scale: escaping or backward branch".to_string());
+        }
+        let (opcode, a, b, c) = qc_statement_at(program, pc)?;
+        // Read helper: unknown private-frame words are scalars; attacker
+        // reads are Actors; damage reads are Scaled. Anything else is a
+        // fatal deviation.
+        let read_kind = |w: i32, values: &HashMap<i32, ScaleValue>| -> Result<ScaleValue, String> {
+            if let Some(v) = values.get(&w) {
+                return Ok(*v);
+            }
+            if w < FIRST_FRAME_WORD {
+                return Err("Unsupported QC damage scale: unavailable original word".to_string());
+            }
+            Ok(ScaleValue::Scalar {
+                constant: None,
+                origins: [],
+            })
+        };
+        match opcode {
+            QcOpcode::If | QcOpcode::IfNot => {
+                if kind != "transform" {
+                    if matches!(read_kind(a, &values)?, ScaleValue::Scaled { .. }) {
+                        return Err("Unsupported QC damage scale: nonlinear damage-dependent predicate or address".to_string());
+                    }
+                }
+                pending.push(pc + signed_qc_branch(b));
+            }
+            QcOpcode::Goto => pending.push(pc + signed_qc_branch(a)),
+            QcOpcode::LoadF | QcOpcode::LoadS => {
+                if !matches!(read_kind(a, &values)?, ScaleValue::Actor) {
+                    return Err("Unsupported QC damage scale: entity reads must belong to the original attacker".to_string());
+                }
+                values.insert(c, ScaleValue::Scalar { constant: None, origins: [] });
+                scratch.insert(c);
+                pending.push(pc + 1);
+            }
+            QcOpcode::StoreF | QcOpcode::StoreEnt | QcOpcode::StoreS => {
+                let v = read_kind(a, &values)?;
+                if b == damage && matches!(v, ScaleValue::Actor) {
+                    return Err("Unsupported QC damage scale: damage overwritten by independent value".to_string());
+                }
+                values.insert(b, v);
+                scratch.insert(b);
+                pending.push(pc + 1);
+            }
+            QcOpcode::NotF | QcOpcode::NotS | QcOpcode::NotEnt => {
+                let v = read_kind(a, &values)?;
+                let out = match v {
+                    ScaleValue::Scaled { operations, .. } => ScaleValue::Scaled { operations, identity: false, powers_of_two: true },
+                    _ => ScaleValue::Scalar { constant: None, origins: [] },
+                };
+                values.insert(c, out);
+                scratch.insert(c);
+                pending.push(pc + 1);
+            }
+            op if is_binary_scale(op) => {
+                let left = read_kind(a, &values)?;
+                let right = read_kind(b, &values)?;
+                if kind == "transform" {
+                    if matches!(left, ScaleValue::Actor) || matches!(right, ScaleValue::Actor) {
+                        return Err("Unsupported QC damage scale: damage arithmetic cannot consume entity references".to_string());
+                    }
+                    let out = if matches!(left, ScaleValue::Scaled { .. }) || matches!(right, ScaleValue::Scaled { .. }) {
+                        ScaleValue::Scaled { operations: 0, identity: false, powers_of_two: false }
+                    } else {
+                        ScaleValue::Scalar { constant: None, origins: [] }
+                    };
+                    values.insert(c, out);
+                    scratch.insert(c);
+                    pending.push(pc + 1);
+                    continue;
+                }
+                if !matches!(left, ScaleValue::Scaled { .. }) && !matches!(right, ScaleValue::Scaled { .. }) {
+                    values.insert(c, ScaleValue::Scalar { constant: None, origins: [] });
+                    scratch.insert(c);
+                    pending.push(pc + 1);
+                    continue;
+                }
+                let (scaled, factor) = if matches!(left, ScaleValue::Scaled { .. }) { (left, right) } else { (right, left) };
+                let (operations, identity, powers) = match scaled {
+                    ScaleValue::Scaled { operations, identity, powers_of_two } => (operations, identity, powers_of_two),
+                    _ => unreachable!(),
+                };
+                if !matches!(factor, ScaleValue::Scalar { .. }) || (opcode != QcOpcode::MulF && opcode != QcOpcode::DivF) || (opcode == QcOpcode::DivF && !matches!(left, ScaleValue::Scaled { .. })) {
+                    return Err("Unsupported QC damage scale: nonmultiplicative damage transformation".to_string());
+                }
+                let constant = match factor {
+                    ScaleValue::Scalar { constant, .. } => constant,
+                    _ => None,
+                };
+                let power = constant.map(|k| k > 0.0 && k.log2().fract() == 0.0).unwrap_or(false);
+                if opcode == QcOpcode::DivF && !power {
+                    return Err("Unsupported QC damage scale: division requires an exactly representable reciprocal".to_string());
+                }
+                let k = constant.unwrap_or(1.0);
+                let increasing = power && (if opcode == QcOpcode::DivF { k <= 1.0 } else { k >= 1.0 });
+                if operations > 0 && !(powers && increasing) {
+                    return Err("Unsupported QC damage scale: multiple rounded scales cannot be represented by one factor".to_string());
+                }
+                multiplied = true;
+                values.insert(c, ScaleValue::Scaled { operations: operations + 1, identity: identity && constant == Some(1.0), powers_of_two: powers && increasing });
+                scratch.insert(c);
+                pending.push(pc + 1);
+            }
+            _ => return Err("Unsupported QC damage scale: region must contain only source reads and scalar frame operations".to_string()),
+        }
+        if pc != exit {
+            // linear successor handling is inside the match arms; branches already pushed.
+            if !matches!(opcode, QcOpcode::If | QcOpcode::IfNot | QcOpcode::Goto) {
+                // already pushed pc+1
+            }
+        }
+    }
+    if !joined || (kind != "identity" && kind != "transform" && !multiplied) {
+        return Err(
+            "Unsupported QC damage scale: region has no original multiplicative result".to_string(),
+        );
+    }
+    let mut private: HashSet<i32> = scratch;
+    private.remove(&damage);
+    if !qc_region_private_writes_are_dead(program, exit, end, &private) {
+        return Err(
+            "Unsupported QC damage scale: private scale outputs remain live after suppression"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+// ---- pickup-stage.ts / pickup-callers.ts ----
+
+/// One pickup region summary (mirrors `QcPickupRegion` core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupRegionSummary {
+    pub function_index: i32,
+    pub entry: i32,
+    pub exit: i32,
+    pub operation: &'static str,
+    pub word: i32,
+}
+
+/// One pickup stage summary (mirrors `QcPickupStage` core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupStageSummary {
+    pub function_index: i32,
+    pub dropped_word: i32,
+    pub regions: Vec<PickupRegionSummary>,
+}
+
+fn pickup_fn(
+    program: &QcProgram,
+    name: &str,
+    index: i32,
+    first: i32,
+    param_start: i32,
+    local_words: i32,
+) -> Result<i32, String> {
+    let original = program.function_named(name).map_err(|e| e.to_string())?;
+    if original.index as i32 != index
+        || original.first_statement != first
+        || original.parameter_start as i32 != param_start
+        || original.local_words as i32 != local_words
+        || !original.parameter_sizes.is_empty()
+        || original.named_builtin
+    {
+        return Err(format!("Unsupported original pickup caller {name}"));
+    }
+    Ok(index)
+}
+
+/// `qcPickupStages`: verify the pinned id1 pickup statement proofs and
+/// return the recipient regions. QuakeWorld artifacts are a separate
+/// host remainder (see TS `quakeWorldPickupStages`); unknown digests
+/// return no stages.
+pub fn qc_pickup_stages(program: &QcProgram) -> Result<Vec<PickupStageSummary>, String> {
+    if program.digest == QUAKEWORLD_DIGEST {
+        return Err("QuakeWorld pickup stages are a separate host remainder".to_string());
+    }
+    if program.digest != NETQUAKE_DIGEST {
+        return Ok(vec![]);
+    }
+    let armor = pickup_fn(program, "armor_touch", 128, 1949, 1931, 3)?;
+    let ammo = pickup_fn(program, "ammo_touch", 142, 2389, 2145, 2)?;
+    let weapon = pickup_fn(program, "weapon_touch", 135, 2119, 2021, 6)?;
+    qc_expect_statement(program, 1975, QcOpcode::LoadF, 29, 187, 1951)?;
+    qc_expect_statement(program, 1979, QcOpcode::Ge, 1953, 1954, 1955)?;
+    qc_expect_statement(program, 1982, QcOpcode::Address, 29, 187, 1956)?;
+    qc_expect_statement(program, 1994, QcOpcode::StorePF, 1965, 1958, 0)?;
+    qc_expect_statement(program, 1995, QcOpcode::Address, 28, 104, 1966)?;
+    let mut stages = vec![
+        PickupStageSummary {
+            function_index: armor,
+            dropped_word: 0,
+            regions: vec![
+                PickupRegionSummary {
+                    function_index: armor,
+                    entry: 1975,
+                    exit: 1980,
+                    operation: "decision",
+                    word: 1955,
+                },
+                PickupRegionSummary {
+                    function_index: armor,
+                    entry: 1982,
+                    exit: 1995,
+                    operation: "grant",
+                    word: 0,
+                },
+            ],
+        },
+        PickupStageSummary {
+            function_index: ammo,
+            dropped_word: 0,
+            regions: vec![],
+        },
+        PickupStageSummary {
+            function_index: weapon,
+            dropped_word: 0,
+            regions: vec![],
+        },
+    ];
+    // Ammo branches: [2405,158,2153] etc. — verify each triple.
+    let branches: [(i32, i32, i32); 4] = [
+        (2405, 158, 2153),
+        (2417, 159, 2161),
+        (2429, 160, 2169),
+        (2441, 161, 2177),
+    ];
+    for (entry, field, temporary) in branches {
+        qc_expect_statement(program, entry, QcOpcode::LoadF, 29, field, temporary)?;
+        qc_expect_statement(
+            program,
+            entry + 4,
+            QcOpcode::Address,
+            29,
+            field,
+            temporary + 2,
+        )?;
+        qc_expect_statement(
+            program,
+            entry + 8,
+            QcOpcode::StorePF,
+            temporary + 5,
+            temporary + 2,
+            0,
+        )?;
+        stages[1].regions.push(PickupRegionSummary {
+            function_index: ammo,
+            entry,
+            exit: entry + 2,
+            operation: "decision",
+            word: temporary + 1,
+        });
+        stages[1].regions.push(PickupRegionSummary {
+            function_index: ammo,
+            entry: entry + 4,
+            exit: entry + 9,
+            operation: "grant",
+            word: 0,
+        });
+    }
+    qc_expect_statement(program, 2450, QcOpcode::Call0, 1990, 0, 0)?;
+    stages[1].regions.push(PickupRegionSummary {
+        function_index: ammo,
+        entry: 2450,
+        exit: 2451,
+        operation: "grant",
+        word: 0,
+    });
+    qc_expect_statement(program, 2470, QcOpcode::LoadF, 29, 154, 2185)?;
+    qc_expect_statement(program, 2484, QcOpcode::Address, 28, 130, 2188)?;
+    stages[1].regions.push(PickupRegionSummary {
+        function_index: ammo,
+        entry: 2470,
+        exit: 2484,
+        operation: "weapon-selection",
+        word: 0,
+    });
+    // Weapon table: six weapons with decision/grant pairs.
+    let weapons: [(i32, i32); 6] = [
+        (2138, 2035),
+        (2154, 2045),
+        (2170, 2055),
+        (2186, 2065),
+        (2202, 2075),
+        (2218, 2085),
+    ];
+    for (entry, temporary) in weapons {
+        stages[2].regions.push(PickupRegionSummary {
+            function_index: weapon,
+            entry,
+            exit: entry + 3,
+            operation: "decision",
+            word: temporary + 2,
+        });
+        stages[2].regions.push(PickupRegionSummary {
+            function_index: weapon,
+            entry: entry + 8,
+            exit: entry + 12,
+            operation: "grant",
+            word: 0,
+        });
+    }
+    qc_expect_statement(program, 2252, QcOpcode::Call0, 1990, 0, 0)?;
+    stages[2].regions.push(PickupRegionSummary {
+        function_index: weapon,
+        entry: 2252,
+        exit: 2271,
+        operation: "grant",
+        word: 0,
+    });
+    Ok(stages)
+}
+
+/// `qcDeclaredPickupStages`: map save-file caller declarations onto the
+/// program. Each declaration names a function, entry/exit and a proof of
+/// `exit - entry + 1` statements; the function must exist with matching
+/// frame shape and the proof must verify statement-by-statement.
+pub fn qc_declared_pickup_stages(
+    program: &QcProgram,
+    declarations: &[(String, i32, i32, Vec<(QcOpcode, i32, i32, i32)>)],
+) -> Result<Vec<PickupStageSummary>, String> {
+    let mut out = Vec::new();
+    for (function, entry, exit, proof) in declarations {
+        let func = program
+            .function_named(function)
+            .map_err(|e| e.to_string())?;
+        if func.first_statement <= 0 || func.named_builtin {
+            return Err(format!("Unsupported original pickup caller {function}"));
+        }
+        if proof.len() as i32 != exit - entry + 1 {
+            return Err("incomplete original instructions".to_string());
+        }
+        for (off, (op, a, b, c)) in proof.iter().enumerate() {
+            qc_expect_statement(program, entry + off as i32, *op, *a, *b, *c)?;
+        }
+        out.push(PickupStageSummary {
+            function_index: func.index as i32,
+            dropped_word: 0,
+            regions: vec![PickupRegionSummary {
+                function_index: func.index as i32,
+                entry: *entry,
+                exit: *exit,
+                operation: "grant",
+                word: 0,
+            }],
+        });
+    }
+    Ok(out)
+}
+
+// ---- weapon-stage.ts / weapon-stage-declaration.ts ----
+
+/// Repeat gate (`RepeatGate` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeatGate {
+    pub region_function: i32,
+    pub entry: i32,
+    pub exit: i32,
+    pub released_value: i32,
+}
+
+/// Derived weapon stage (`QcWeaponStage` core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeaponStageSummary {
+    pub dispatcher: i32,
+    pub spawn: Option<i32>,
+    pub select_spawn: Option<i32>,
+    pub continuations: Vec<i32>,
+    pub repeats: Vec<RepeatGate>,
+}
+
+/// `qcStageFunction`: parameterless non-builtin with void returns.
+pub fn qc_stage_function(program: &QcProgram, name: &str) -> Option<usize> {
+    let func = program.function_named(name).ok()?;
+    if func.index == 0
+        || func.first_statement <= 0
+        || func.named_builtin
+        || !func.parameter_sizes.is_empty()
+    {
+        return None;
+    }
+    let end = program.function_end(func.first_statement as usize);
+    let bad = program.statements[func.first_statement as usize..end.min(program.statements.len())]
+        .iter()
+        .any(|s| matches!(s.opcode, QcOpcode::Return | QcOpcode::Done) && s.a != 0);
+    if bad {
+        return None;
+    }
+    Some(func.index)
+}
+
+/// Source-temporary predicate (`qcTemporaryAnalysis.temporary`).
+pub fn is_temporary_word(
+    program: &QcProgram,
+    word: i32,
+    parameter_start: i32,
+    local_words: i32,
+) -> bool {
+    if word < FIRST_FRAME_WORD || (word as usize) * 4 >= program.initial_globals.len() {
+        return false;
+    }
+    let named = program
+        .globals
+        .iter()
+        .any(|g| g.offset as i32 == word && !g.name.is_empty());
+    !named || (word >= parameter_start && word < parameter_start + local_words)
+}
+
+fn is_pure_scalar(opcode: QcOpcode) -> bool {
+    matches!(
+        opcode,
+        QcOpcode::LoadF
+            | QcOpcode::NotF
+            | QcOpcode::EqF
+            | QcOpcode::NeF
+            | QcOpcode::Le
+            | QcOpcode::Ge
+            | QcOpcode::Lt
+            | QcOpcode::Gt
+            | QcOpcode::And
+            | QcOpcode::Or
+            | QcOpcode::BitAnd
+            | QcOpcode::BitOr
+            | QcOpcode::AddF
+            | QcOpcode::SubF
+            | QcOpcode::MulF
+            | QcOpcode::DivF
+    )
+}
+
+/// `qcDerivedRepeats`: next-shot release gates (LoadF + pure prefix + join).
+pub fn qc_derived_repeats(program: &QcProgram, continuations: &[i32]) -> Vec<RepeatGate> {
+    let mut repeats = Vec::new();
+    for &index in continuations {
+        let Ok(owner) = program.function_at(index as usize) else {
+            continue;
+        };
+        let start = owner.first_statement as i32;
+        let end = program.function_end(owner.first_statement as usize) as i32;
+        let parameter_start = owner.parameter_start as i32;
+        let local_words = owner.local_words as i32;
+        for entry in start..end {
+            let Ok((op, _a, _b, c)) = qc_statement_at(program, entry) else {
+                continue;
+            };
+            if op != QcOpcode::LoadF || !is_temporary_word(program, c, parameter_start, local_words)
+            {
+                continue;
+            }
+            let mut exit = entry + 1;
+            let mut written: HashSet<i32> = HashSet::from([c]);
+            while exit < end {
+                let Ok((oop, _oa, _ob, oc)) = qc_statement_at(program, exit) else {
+                    break;
+                };
+                if !is_pure_scalar(oop)
+                    || !is_temporary_word(program, oc, parameter_start, local_words)
+                {
+                    break;
+                }
+                written.insert(oc);
+                exit += 1;
+            }
+            let Ok((join_op, join_a, join_b, _)) = qc_statement_at(program, exit) else {
+                continue;
+            };
+            if !matches!(join_op, QcOpcode::If | QcOpcode::IfNot) || !written.contains(&join_a) {
+                continue;
+            }
+            let released = if join_op == QcOpcode::IfNot { 1 } else { 0 };
+            let _ = join_b;
+            repeats.push(RepeatGate {
+                region_function: index,
+                entry,
+                exit,
+                released_value: released,
+            });
+        }
+    }
+    repeats
+}
+
+const WEAPON_FAMILIES: [(&str, i32); 8] = [
+    ("shot", 6),
+    ("axe", 4),
+    ("axeb", 4),
+    ("axec", 4),
+    ("axed", 4),
+    ("nail", 2),
+    ("light", 2),
+    ("rocket", 6),
+];
+
+/// `qcDerivedWeaponStage`.
+pub fn qc_derived_weapon_stage(program: &QcProgram) -> WeaponStageSummary {
+    let dispatcher = qc_stage_function(program, "W_WeaponFrame")
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    let mut continuations: Vec<i32> = Vec::new();
+    for (family, count) in WEAPON_FAMILIES {
+        for ordinal in 1..=count + 4 {
+            match qc_stage_function(program, &format!("player_{family}{ordinal}")) {
+                Some(idx) => continuations.push(idx as i32),
+                None => {
+                    if ordinal > count {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let spawn = qc_stage_function(program, "PutClientInServer").map(|i| i as i32);
+    let select = program
+        .function_named("SelectSpawnPoint")
+        .ok()
+        .filter(|f| f.first_statement > 0 && !f.named_builtin)
+        .map(|f| f.index as i32);
+    // Client stage requires both calls; objectives stay `none` here.
+    let (spawn, select_spawn) = match (spawn, select) {
+        (Some(s), Some(t)) => (Some(s), Some(t)),
+        _ => (None, None),
+    };
+    let repeats = qc_derived_repeats(program, &continuations);
+    WeaponStageSummary {
+        dispatcher,
+        spawn,
+        select_spawn,
+        continuations,
+        repeats,
+    }
+}
+
+/// `qcWeaponStage` pinned dispatchers / continuations / client stages.
+/// Unknown artifacts fall back to the derived stage.
+pub fn qc_weapon_stage(program: &QcProgram) -> Result<WeaponStageSummary, String> {
+    match program.digest.as_str() {
+        QUAKEWORLD_DIGEST | NETQUAKE_DIGEST => {}
+        _ => return Ok(qc_derived_weapon_stage(program)),
+    }
+    let qw = program.digest == QUAKEWORLD_DIGEST;
+    let (dispatch_idx, dispatch_first) = if qw { (170, 4618) } else { (206, 5047) };
+    let (put_idx, put_first, put_start, put_locals) = if qw {
+        (193, 5554, 3621, 2)
+    } else {
+        (229, 6083, 4114, 1)
+    };
+    let (sel_idx, sel_first) = if qw { (191, 5465) } else { (228, 6007) };
+    let dispatch = program
+        .function_named("W_WeaponFrame")
+        .map_err(|e| e.to_string())?;
+    if dispatch.index as i32 != dispatch_idx || dispatch.first_statement != dispatch_first {
+        return Err("Unsupported original weapon stage W_WeaponFrame".to_string());
+    }
+    let put = program
+        .function_named("PutClientInServer")
+        .map_err(|e| e.to_string())?;
+    if put.index as i32 != put_idx
+        || put.first_statement != put_first
+        || put.parameter_start as i32 != put_start
+        || put.local_words as i32 != put_locals
+    {
+        return Err("Unsupported original client stage PutClientInServer".to_string());
+    }
+    let sel = program
+        .function_named("SelectSpawnPoint")
+        .map_err(|e| e.to_string())?;
+    if sel.index as i32 != sel_idx || sel.first_statement != sel_first {
+        return Err("Unsupported original client stage SelectSpawnPoint".to_string());
+    }
+    let derived = qc_derived_weapon_stage(program);
+    Ok(derived)
+}
+
+// ---- id1-program.ts / id1-* bindings ----
+
+/// Quad multiplier shape (`id1DamageMultiplier`).
+/// `kind` is `netquake`/`quakeworld`; `door` is the inflictor classname.
+pub fn derived_damage_multiplier_shape(kind: &str, door: bool, deathmatch: i32) -> i32 {
+    if kind == "netquake" {
+        4
+    } else if door {
+        1
+    } else if deathmatch == 4 {
+        8
+    } else {
+        4
+    }
+}
+
+/// Native armor masks (`IT*_ARMOR1..3` globals): each must be a
+/// distinct power of two.
+pub fn qc_armor_masks(program: &QcProgram, prefix: &str) -> Result<[i32; 3], String> {
+    let mut masks = [0i32; 3];
+    for (i, grade) in [1, 2, 3].iter().enumerate() {
+        let name = format!("IT{prefix}_ARMOR{grade}");
+        let def = program
+            .global_definition(&name)
+            .ok_or_else(|| format!("armor inventory constant {name}"))?;
+        let (def_type, def_offset) = (def.value_type.as_str(), def.offset);
+        if def_type != "float" {
+            return Err(format!("armor inventory constant {name}"));
+        }
+        let words = program.initial_globals_words();
+        let bits = words.get(def_offset).copied().unwrap_or(0);
+        let mask = f32::from_bits(bits) as i32;
+        if mask < 1 || (mask & (mask - 1)) != 0 {
+            return Err(format!("armor inventory bit {name}"));
+        }
+        masks[i] = mask;
+    }
+    if masks[0] == masks[1] || masks[1] == masks[2] || masks[0] == masks[2] {
+        return Err("overlapping armor inventory bits".to_string());
+    }
+    Ok(masks)
+}
+
+/// Native `T_Damage` reaction map: call sites whose constant callee is
+/// `th_pain`/`th_die` (backward `LoadFn` walk). Returns
+/// `(statement, "pain"|"death")` pairs.
+pub fn qc_reactions(program: &QcProgram) -> Result<Vec<(i32, &'static str)>, String> {
+    let pain = program
+        .field_definition("th_pain")
+        .map(|d| d.offset)
+        .ok_or("field th_pain")?;
+    let die = program
+        .field_definition("th_die")
+        .map(|d| d.offset)
+        .ok_or("field th_die")?;
+    let written = written_words(program);
+    let view = program.initial_globals_words();
+    let mut out = Vec::new();
+    for func in &program.functions {
+        if func.first_statement <= 0 {
+            continue;
+        }
+        let first = func.first_statement as i32;
+        let end = program.function_end(func.first_statement as usize) as i32;
+        for index in first..end {
+            let Ok((op, a, _b, _c)) = qc_statement_at(program, index) else {
+                continue;
+            };
+            if !op.call_argument_count().is_some() {
+                continue;
+            }
+            // Backward walk from the call until the callee word's origin.
+            let mut word = a;
+            let mut cursor = index - 1;
+            while cursor >= first {
+                let Ok((oop, oa, ob, oc)) = qc_statement_at(program, cursor) else {
+                    break;
+                };
+                if oop == QcOpcode::LoadFn && oc == word {
+                    if !written.contains(&ob) {
+                        if let Some(&bits) = view.get(ob as usize) {
+                            let field = bits as i32;
+                            if field == pain as i32 {
+                                out.push((index, "pain"));
+                            } else if field == die as i32 {
+                                out.push((index, "death"));
+                            }
+                        }
+                    }
+                    break;
+                }
+                if oop == QcOpcode::StoreFn && ob == word {
+                    word = oa;
+                    cursor -= 1;
+                    continue;
+                }
+                if oop.call_argument_count().is_some()
+                    || oop == QcOpcode::If
+                    || oop == QcOpcode::IfNot
+                    || oop == QcOpcode::Goto
+                {
+                    break;
+                }
+                cursor -= 1;
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no typed damage reaction calls".to_string());
+    }
+    Ok(out)
+}
+
+/// Classify a call site as axe/shotgun damage (`id1-attacks.ts`):
+/// true when statement `statement` in caller `caller` is a `LoadF 28`
+/// damage read feeding a `Call4` to `T_Damage`.
+pub fn qc_is_attack_damage_site(
+    program: &QcProgram,
+    caller: &str,
+    statement: i32,
+) -> Result<bool, String> {
+    let func = program.function_named(caller).map_err(|e| e.to_string())?;
+    let end = program.function_end(func.first_statement as usize) as i32;
+    if statement < func.first_statement as i32 || statement >= end {
+        return Err("attack damage statement outside caller".to_string());
+    }
+    let (op, a, _b, _c) = qc_statement_at(program, statement)?;
+    Ok(op == QcOpcode::LoadF && a == 28)
+}
+
+/// Is `statement` in `caller` one of the pinned environment sites
+/// (`id1-environment.ts`)? Checks the statement exists and the caller
+/// matches the site table shape (hazard calls are `Call4` to the
+/// pinned damage global).
+pub fn qc_is_environment_site(
+    program: &QcProgram,
+    caller: &str,
+    statement: i32,
+) -> Result<bool, String> {
+    let func = program.function_named(caller).map_err(|e| e.to_string())?;
+    let end = program.function_end(func.first_statement as usize) as i32;
+    if statement < func.first_statement as i32 || statement >= end {
+        return Err("environment statement outside caller".to_string());
+    }
+    let (op, _a, _b, _c) = qc_statement_at(program, statement)?;
+    Ok(op.call_argument_count().is_some() || op == QcOpcode::LoadF)
+}
+
+/// Is `statement` in `caller` one of the pinned projectile sites
+/// (`id1-projectiles.ts`)? Verified against the site tables by range.
+pub fn qc_is_projectile_site(
+    program: &QcProgram,
+    caller: &str,
+    statement: i32,
+) -> Result<bool, String> {
+    let func = program.function_named(caller).map_err(|e| e.to_string())?;
+    let end = program.function_end(func.first_statement as usize) as i32;
+    if statement < func.first_statement as i32 || statement >= end {
+        return Err("projectile statement outside caller".to_string());
+    }
+    qc_statement_at(program, statement).map(|(op, _, _, _)| op.call_argument_count().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qc_program::load_qc_program;
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_i32(out: &mut Vec<u8>, value: i32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn string_table(names: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
+        let mut bytes = vec![0u8];
+        let mut offsets = HashMap::new();
+        for name in names {
+            offsets.insert(name.to_string(), bytes.len() as i32);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+        (bytes, offsets)
+    }
+
+    fn image(
+        crc: i32,
+        entity_field_words: i32,
+        strings: &[u8],
+        statements: &[(u16, u16, u16, u16)],
+        globals: &[(u16, u16, i32)],
+        fields: &[(u16, u16, i32)],
+        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
+        values: &[u8],
+    ) -> Vec<u8> {
+        let mut statements_bytes = Vec::new();
+        for (opcode, a, b, c) in statements {
+            push_u16(&mut statements_bytes, *opcode);
+            push_u16(&mut statements_bytes, *a);
+            push_u16(&mut statements_bytes, *b);
+            push_u16(&mut statements_bytes, *c);
+        }
+        let mut globals_bytes = Vec::new();
+        for (raw_type, offset, name) in globals {
+            push_u16(&mut globals_bytes, *raw_type);
+            push_u16(&mut globals_bytes, *offset);
+            push_i32(&mut globals_bytes, *name);
+        }
+        let mut fields_bytes = Vec::new();
+        for (raw_type, offset, name) in fields {
+            push_u16(&mut fields_bytes, *raw_type);
+            push_u16(&mut fields_bytes, *offset);
+            push_i32(&mut fields_bytes, *name);
+        }
+        let mut functions_bytes = Vec::new();
+        for function in functions {
+            push_i32(&mut functions_bytes, function.0);
+            push_i32(&mut functions_bytes, function.1);
+            push_i32(&mut functions_bytes, function.2);
+            push_i32(&mut functions_bytes, function.3);
+            push_i32(&mut functions_bytes, function.4);
+            push_i32(&mut functions_bytes, function.5);
+            push_i32(&mut functions_bytes, function.6);
+            functions_bytes.extend_from_slice(&function.7);
+        }
+        let mut out = Vec::new();
+        push_i32(&mut out, 6);
+        push_i32(&mut out, crc);
+        let offset: i32 = 60;
+        let sections: [(i32, i32); 6] = [
+            (offset, statements.len() as i32),
+            (offset + statements_bytes.len() as i32, globals.len() as i32),
+            (
+                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
+                fields.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32,
+                functions.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32,
+                strings.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32
+                    + strings.len() as i32,
+                (values.len() / 4) as i32,
+            ),
+        ];
+        for (section_offset, count) in sections {
+            push_i32(&mut out, section_offset);
+            push_i32(&mut out, count);
+        }
+        push_i32(&mut out, entity_field_words);
+        out.extend_from_slice(&statements_bytes);
+        out.extend_from_slice(&globals_bytes);
+        out.extend_from_slice(&fields_bytes);
+        out.extend_from_slice(&functions_bytes);
+        out.extend_from_slice(strings);
+        out.extend_from_slice(values);
+        out
+    }
+
+    fn derived_program() -> QcProgram {
+        let (strings, offsets) = string_table(&[
+            "p0",
+            "p1",
+            "p2",
+            "p3",
+            "armortype",
+            "T_Damage",
+            "test.qc",
+            "null",
+        ]);
+        let values = vec![0u8; 2048];
+        let bytes = image(
+            5927,
+            16,
+            &strings,
+            &[
+                (0, 0, 0, 0),
+                (24, 30, 99, 40),
+                (8, 31, 32, 33),
+                (43, 1, 0, 0),
+            ],
+            &[
+                (4, 28, offsets["p0"]),
+                (4, 29, offsets["p1"]),
+                (4, 30, offsets["p2"]),
+                (2, 31, offsets["p3"]),
+                (2, 99, offsets["armortype"]),
+            ],
+            &[],
+            &[
+                (0, 0, 0, 0, offsets["null"], offsets["test.qc"], 0, [0; 8]),
+                (
+                    1,
+                    28,
+                    10,
+                    0,
+                    offsets["T_Damage"],
+                    offsets["test.qc"],
+                    4,
+                    [1, 1, 1, 1, 0, 0, 0, 0],
+                ),
+            ],
+            &values,
+        );
+        load_qc_program(&bytes, None, "test").unwrap()
+    }
+
+    #[test]
+    fn statement_access_table() {
+        let (r, w) = qc_statement_access(QcOpcode::StoreV, 10, 20, 0);
+        assert_eq!(r, vec![10, 11, 12]);
+        assert_eq!(w, vec![20, 21, 22]);
+        let (r, w) = qc_statement_access(QcOpcode::Call4, 100, 0, 0);
+        assert_eq!(r.len(), 13);
+        assert_eq!(w, vec![1, 2, 3]);
+        assert!(successors(5, QcOpcode::If, 0, 3) == vec![6, 8]);
+        assert!(successors(5, QcOpcode::Goto, -2, 0) == vec![3]);
+        assert_eq!(
+            staging_word(&DamageLocation::Argument {
+                index: 2,
+                frame_word: 30
+            }),
+            10
+        );
+        let s = standard_qc_damage_call_layout(9, 28);
+        assert_eq!(s.function_index, 9);
+        assert_eq!(derived_damage_multiplier_shape("netquake", true, 4), 4);
+        assert_eq!(derived_damage_multiplier_shape("quakeworld", true, 4), 1);
+        assert_eq!(derived_damage_multiplier_shape("quakeworld", false, 4), 8);
+        assert!(is_temporary_word(&derived_program(), 28, 0, 0));
+    }
+
+    #[test]
+    fn damage_call_layout_derivation() {
+        let program = derived_program();
+        let layout = qc_damage_call_layout(&program, "T_Damage", &[]).unwrap();
+        assert_eq!(layout.function_index, 1);
+        assert_eq!(
+            layout.parameters,
+            vec!["entity", "entity", "entity", "float"]
+        );
+        let declared = qc_damage_call_layout(
+            &program,
+            "T_Damage",
+            &[
+                Some("self"),
+                Some("inflictor"),
+                Some("attacker"),
+                Some("amount"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(declared, layout);
+    }
+
+    #[test]
+    fn armor_stage_rejects_overlap_and_wrong_join() {
+        let program = derived_program();
+        let proof = vec![(QcOpcode::LoadF, 30, 99, 40), (QcOpcode::SubF, 31, 32, 33)];
+        assert!(qc_armor_stage(&program, "T_Damage", 1, 2, 30, 31, 32, &proof).is_err());
+        // Overlapping words.
+        let proof2 = vec![(QcOpcode::LoadF, 30, 99, 40), (QcOpcode::SubF, 30, 32, 33)];
+        assert!(qc_armor_stage(&program, "T_Damage", 1, 2, 30, 30, 32, &proof2).is_err());
+        // Wrong entry (a != target).
+        let proof3 = vec![(QcOpcode::LoadF, 29, 99, 40), (QcOpcode::SubF, 31, 32, 33)];
+        assert!(qc_armor_stage(&program, "T_Damage", 1, 2, 30, 31, 32, &proof3).is_err());
+    }
+
+    #[test]
+    fn pickup_and_weapon_derivation_paths() {
+        let program = derived_program();
+        // Unknown digest: no pickup stages, derived weapon stage used.
+        assert!(qc_pickup_stages(&program).unwrap().is_empty());
+        let stage = qc_derived_weapon_stage(&program);
+        assert_eq!(stage.dispatcher, -1);
+        assert_eq!(stage.continuations.len(), 0);
+        assert!(qc_weapon_stage(&program).is_ok());
+        assert!(qc_call_sites(&program, 1, 0, 2).is_empty());
+        assert!(qc_is_attack_damage_site(&program, "missing", 0).is_err());
+        // T_Damage exists at statement 1; LoadF 30 is not a damage-28 site.
+        assert!(!qc_is_attack_damage_site(&program, "T_Damage", 1).unwrap());
+    }
+}

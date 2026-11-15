@@ -151,3 +151,5 @@ pub mod text_atlas;
 pub mod tok_goldens;
 pub mod uc_goldens;
 pub mod q3_font_draw;
+pub mod gl_programs_table;
+pub mod material_cinematic;
