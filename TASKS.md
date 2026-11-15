@@ -326,3 +326,23 @@ re-audit after Wave 5.
   H 54→75, I 2→35, J 2→30 (itself-done %). Weighted Σ ≈ 29.8 → **30%**.
 - 2026-11-15 after Wave 5 green (5,147 tests): A 75→80, D1 70→78,
   D2 65→75, D3 60→70, I 35→45. Weighted Σ ≈ 33.5 → **34%**.
+
+## Re-audit (2026-11-15, after Wave 5, workspace 5,147 tests)
+
+9-cluster read-only re-audit (same method as Phase 0). Totals over
+2,138 TS files: ported 921 (43.1%), partial 944, stub 5, missing 268
+(Phase 0: 731 / 975 / 30 / 402). Weighted completion
+(ported + 0.5·partial + 0.1·stub) = 65.2% (Phase 0: 57.1%).
+Goal % is set to the strict ported share until the next re-audit.
+
+Per cluster (P/Pa/S/M): q1 54/101/0/54 · q2a 16/113/0/3 ·
+q2b 59/90/0/3 · q3+rest 113/94/2/9 · compat+guest 100/122/1/52 ·
+app-sim 39/102/0/68 · app-rest+ui 39/163/1/28 ·
+world/move/render/net/bots 288/103/0/26 · foundations 213/56/1/25.
+
+Largest remaining gaps: app simulation per-family hosts (68 missing),
+compat native/rerelease hosts (~45 missing), Q1 addon register layer
+(37 missing), app bootstrap/UI classes (28 missing + 163 partial),
+network services/client/server hosts (21 missing), guest runtime
+C++/iostream/locale layers (6 missing), content live classes in
+partials everywhere (spawn/callback dispatch into a live world).
