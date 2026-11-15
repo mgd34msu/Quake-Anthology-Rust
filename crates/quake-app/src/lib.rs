@@ -227,3 +227,6 @@ pub mod remote_components;
 pub mod renderer_diagnostics;
 pub mod settings_hosts;
 pub mod ui_assets;
+pub mod sim_bot_rerelease;
+pub mod sim_guest_services;
+pub mod sim_network_families;

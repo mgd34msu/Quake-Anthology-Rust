@@ -284,3 +284,7 @@ pub mod q3_client;
 pub mod q3_server;
 pub mod services_downloads;
 pub mod services_online;
+pub mod q1_host;
+pub mod q2_host;
+pub mod q3_host;
+pub mod services_admin;

@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Execution profile and guest memory contracts.
-//! Port of `src/contracts/execution.ts` (types and layouts;
-//! guest runtime behavior stays in the guest crates).
+//! Port of `src/contracts/execution.ts` (types, layouts, and the
+//! host-bound executor/memory seams; guest runtime behavior stays in
+//! the guest crates).
+//!
+//! `GuestMemory`/`RawEntityView`/`RawEntityTable`/`GuestExecutor`
+//! are traits: their method surfaces cannot be carried as data, so
+//! they are ported as host obligations. `GuestAddress` keeps its
+//! owning-memory-validates-addresses semantics (no actor generation
+//! on pointers).
 
 use crate::identity::{ActorId, CallbackId, ProviderId};
 use crate::numeric::{NumericProfile, RandomState};
@@ -27,8 +34,17 @@ impl QuakeCApiIdentity {
     }
 }
 
+/// `Q2CgameApiIdentity` in `src/contracts/execution.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Q2CgameApiIdentity {}
+pub struct Q2CgameApiIdentity {
+    pub version: i32,
+}
+
+impl Q2CgameApiIdentity {
+    pub fn kind(&self) -> &'static str {
+        "q2-rerelease-cgame"
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q2GameApiIdentity {
@@ -416,12 +432,21 @@ pub struct QuakeCCheckpoint {
 #[derive(Clone, Debug)]
 pub struct QvmCheckpoint {
     pub base: CheckpointBase,
+    /// `QvmCheckpoint.abiProfile` in `src/contracts/execution.ts`
+    /// (optional; absent in old saves).
+    pub abi_profile: Option<QvmAbiProfile>,
     pub api: Q3ApiIdentity,
     pub data: Vec<u8>,
     pub instruction_index: usize,
     pub program_stack: usize,
     pub operand_stack: Vec<i32>,
     pub host_state: GuestPrivateState,
+}
+
+impl QvmCheckpoint {
+    pub fn abi_profile_name(&self) -> Option<&'static str> {
+        self.abi_profile.map(|profile| profile.name())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -501,5 +526,168 @@ impl QvmAbiProfile {
             QvmAbiProfile::Modern => "q3-modern",
             QvmAbiProfile::Base116n => "q3-1.16n-base",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<QvmAbiProfile> {
+        match name {
+            "q3-modern" => Some(QvmAbiProfile::Modern),
+            "q3-1.16n-base" => Some(QvmAbiProfile::Base116n),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Executor seams (`GuestMemory`, `RawEntityView`, `RawEntityTable`,
+// `GuestCallbackBinding`, `GuestCallContext`, `GuestExecutor`):
+// host obligations from `src/contracts/execution.ts`.
+
+/// `GuestCallbackBinding` in `src/contracts/execution.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestCallbackBinding {
+    pub id: CallbackId,
+    pub reference: GuestCallbackReference,
+    pub parameters: Vec<GuestValueLayout>,
+    /// `None` is TS `"void"`.
+    pub result: Option<GuestValueLayout>,
+}
+
+/// `GuestCallContext` in `src/contracts/execution.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestCallContext {
+    pub module: ModuleIdentity,
+    pub callback: GuestCallbackReference,
+    pub parent: Option<Box<GuestCallContext>>,
+    pub self_view: Option<RawEntityViewSnapshot>,
+    pub other_view: Option<RawEntityViewSnapshot>,
+}
+
+/// `RawEntityView` data carried on a call context in
+/// `src/contracts/execution.ts`. The live view (with `currentActor`
+/// resolving on access) is [`RawEntityView`]; this snapshot is the
+/// value a call context can own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawEntityViewSnapshot {
+    pub module: ModuleIdentity,
+    pub slot: i64,
+    pub address: GuestAddress,
+    pub stride_bytes: usize,
+    pub public_layout: GuestLayout,
+}
+
+/// `GuestMemory` in `src/contracts/execution.ts` (host-bound memory).
+pub trait GuestMemory {
+    fn module(&self) -> &ModuleIdentity;
+    fn pointer_bytes(&self) -> u8;
+    /// Decode the source's null representation before exposing a
+    /// dereferenceable address.
+    fn pointer(&self, raw_value: i64) -> Option<GuestAddress>;
+    fn offset(&self, address: &GuestAddress, displacement: i64) -> GuestAddress;
+    /// A copy of the live view, including overlapping aliases and
+    /// bytes outside host-known fields (TS returns a `DataView`).
+    fn borrow(&self, address: &GuestAddress, byte_length: usize) -> Vec<u8>;
+    fn copy(&self, address: &GuestAddress, byte_length: usize) -> Vec<u8>;
+    fn write(&mut self, address: &GuestAddress, bytes: &[u8]);
+}
+
+/// `RawEntityView` in `src/contracts/execution.ts` (host-bound view).
+pub trait RawEntityView {
+    fn module(&self) -> &ModuleIdentity;
+    fn slot(&self) -> i64;
+    fn address(&self) -> &GuestAddress;
+    fn stride_bytes(&self) -> usize;
+    fn public_layout(&self) -> &GuestLayout;
+    /// Includes the complete source-owned record; this view is
+    /// never a network snapshot.
+    fn bytes(&self) -> Vec<u8>;
+    /// Resolve on access because freeing/reusing a source slot
+    /// changes shared authority.
+    fn current_actor(&self) -> Option<ActorId>;
+}
+
+/// `RawEntityTable` in `src/contracts/execution.ts` (host-bound table).
+pub trait RawEntityTable {
+    fn module(&self) -> &ModuleIdentity;
+    fn base(&self) -> &GuestAddress;
+    fn stride_bytes(&self) -> usize;
+    fn count(&self) -> i64;
+    fn capacity(&self) -> i64;
+    fn layout(&self) -> &GuestLayout;
+    fn at_slot(&self, slot: i64) -> Box<dyn RawEntityView>;
+    fn from_pointer(&self, address: &GuestAddress) -> Box<dyn RawEntityView>;
+}
+
+/// `GuestExecutor` in `src/contracts/execution.ts` (host-bound
+/// executor).
+pub trait GuestExecutor {
+    fn profile(&self) -> &ExecutionProfile;
+    /// Nested host callbacks and their mutations finish before the
+    /// enclosing call returns.
+    fn invoke(&mut self, context: &GuestCallContext, arguments: &[GuestCallValue]) -> GuestCallResult;
+    fn checkpoint(&self) -> GuestCheckpoint;
+    fn restore(&mut self, checkpoint: &GuestCheckpoint);
+}
+
+#[cfg(test)]
+mod host_seam_tests {
+    use super::*;
+
+    #[test]
+    fn qvm_abi_profile_roundtrip() {
+        assert_eq!(QvmAbiProfile::Modern.name(), "q3-modern");
+        assert_eq!(QvmAbiProfile::from_name("q3-1.16n-base"), Some(QvmAbiProfile::Base116n));
+        assert_eq!(QvmAbiProfile::from_name("bad"), None);
+    }
+
+    #[test]
+    fn q2_cgame_identity() {
+        let identity = Q2CgameApiIdentity { version: 2022 };
+        assert_eq!(identity.kind(), "q2-rerelease-cgame");
+        assert_eq!(identity.version, 2022);
+    }
+
+    #[test]
+    fn qvm_checkpoint_abi_profile_name() {
+        let checkpoint = QvmCheckpoint {
+            base: CheckpointBase {
+                module: "mod".to_string(),
+                random: vec![],
+                callbacks: vec![],
+            },
+            abi_profile: Some(QvmAbiProfile::Modern),
+            api: Q3ApiIdentity::Q3Qagame { version: 7 },
+            data: vec![],
+            instruction_index: 0,
+            program_stack: 0,
+            operand_stack: vec![],
+            host_state: GuestPrivateState {
+                module: "mod".to_string(),
+                format: "qvm:state".to_string(),
+                bytes: vec![],
+            },
+        };
+        assert_eq!(checkpoint.abi_profile_name(), Some("q3-modern"));
+    }
+
+    #[test]
+    fn callback_binding_shape() {
+        let binding = GuestCallbackBinding {
+            id: "cb".to_string(),
+            reference: GuestCallbackReference::TypeScript {
+                provider: "prov".to_string(),
+                callback: "cb".to_string(),
+            },
+            parameters: vec![],
+            result: None,
+        };
+        assert_eq!(binding.result, None);
+        let context = GuestCallContext {
+            module: "mod".to_string(),
+            callback: binding.reference.clone(),
+            parent: None,
+            self_view: None,
+            other_view: None,
+        };
+        assert!(context.parent.is_none());
     }
 }

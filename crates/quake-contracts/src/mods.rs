@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Mod selection contracts.
-//! Port of `src/contracts/mods.ts` (selection core).
+//! Port of `src/contracts/mods.ts`.
+//!
+//! `ModIdentity.modules` uses the local [`ModuleIdentity`] struct
+//! (id/artifact/digest/revision) — the TS `execution.ts` interface
+//! shape. `execution.rs` carries a `String` alias with the same
+//! name for its own plumbing; the structs here are the values.
+//! `ModPrivateCheckpoint.providers` uses the full
+//! [`crate::session::ProviderCheckpoint`] (with bytes), while
+//! [`ModIdentity.providers`] omits bytes, matching TS.
 
+use crate::content::ProviderReference;
+use crate::execution::GuestCheckpoint;
 use crate::identity::ProviderId;
 
 /// The selected package and its authored component remain independent of the destination game.
@@ -188,5 +198,155 @@ mod identity_tests {
         let mut other = identity();
         other.selection.id = "mod-2".to_string();
         assert!(!same_mod_identity(&base, &other));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mod descriptions and checkpoints (`ModDescription`,
+// `ResolvedGameplayMod`, `ModPrivateCheckpoint`, `ModCheckpoint`,
+// `ModSessionCheckpoint`, `ModTravelCheckpoint`).
+
+/// `ModDescription.purpose` in `src/contracts/mods.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModPurpose {
+    GameType,
+    Addition,
+}
+
+impl ModPurpose {
+    pub fn name(self) -> &'static str {
+        match self {
+            ModPurpose::GameType => "game-type",
+            ModPurpose::Addition => "addition",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ModPurpose> {
+        match name {
+            "game-type" => Some(ModPurpose::GameType),
+            "addition" => Some(ModPurpose::Addition),
+            _ => None,
+        }
+    }
+}
+
+/// `ModDescription.availability` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModAvailability {
+    Available,
+    Unavailable { reason: String },
+}
+
+/// `ModDescription` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModDescription {
+    pub selection: ModSelection,
+    pub source: ProviderReference,
+    pub title: String,
+    pub source_title: String,
+    pub purpose: ModPurpose,
+    pub requires: Vec<ModSelection>,
+    pub conflicts: Vec<ModSelection>,
+    pub availability: ModAvailability,
+}
+
+/// `ResolvedGameplayMod.declaration` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModDeclaration {
+    QuakeC(crate::mod_callbacks::ModCallbackDeclaration),
+    Qvm(crate::qvm_mod_callbacks::QvmModCallbackDeclaration),
+    Native(crate::native_mod_callbacks::NativeModDeclaration),
+}
+
+/// `ResolvedGameplayMod` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedGameplayMod {
+    pub selection: ModSelection,
+    pub source: ProviderReference,
+    pub title: String,
+    pub source_title: String,
+    pub requires: Vec<ModSelection>,
+    pub conflicts: Vec<ModSelection>,
+    pub declaration: ModDeclaration,
+    pub declaration_digest: String,
+}
+
+/// `ModPrivateCheckpoint` in `src/contracts/mods.ts` ("These are the
+/// existing source formats, retained independently for each mod
+/// instance.").
+#[derive(Clone, Debug)]
+pub struct ModPrivateCheckpoint {
+    pub guests: Vec<GuestCheckpoint>,
+    pub providers: Vec<crate::session::ProviderCheckpoint>,
+}
+
+/// `ModCheckpoint` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug)]
+pub struct ModCheckpoint {
+    pub identity: ModIdentity,
+    pub state: ModPrivateCheckpoint,
+}
+
+/// `ModSessionCheckpoint` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug)]
+pub struct ModSessionCheckpoint {
+    pub version: i64,
+    pub mods: Vec<ModCheckpoint>,
+}
+
+/// `ModTravelCheckpoint` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug)]
+pub struct ModTravelCheckpoint {
+    pub version: i64,
+    pub mods: Vec<ModTravelEntry>,
+}
+
+/// One entry of `ModTravelCheckpoint` in `src/contracts/mods.ts`.
+#[derive(Clone, Debug)]
+pub struct ModTravelEntry {
+    pub identity: ModIdentity,
+    pub state: Option<ModPrivateCheckpoint>,
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn purpose_roundtrip() {
+        assert_eq!(ModPurpose::GameType.name(), "game-type");
+        assert_eq!(ModPurpose::from_name("addition"), Some(ModPurpose::Addition));
+        assert_eq!(ModPurpose::from_name("bad"), None);
+    }
+
+    #[test]
+    fn description_and_checkpoint_shapes() {
+        let description = ModDescription {
+            selection: ModSelection { product: "id1".to_string(), id: "ctf".to_string() },
+            source: ProviderReference { provider: "p".to_string(), content: "c".to_string() },
+            title: "CTF".to_string(),
+            source_title: "CTF".to_string(),
+            purpose: ModPurpose::GameType,
+            requires: vec![],
+            conflicts: vec![],
+            availability: ModAvailability::Available,
+        };
+        assert!(matches!(description.availability, ModAvailability::Available));
+        let private = ModPrivateCheckpoint { guests: vec![], providers: vec![] };
+        let checkpoint = ModCheckpoint {
+            identity: ModIdentity {
+                selection: description.selection.clone(),
+                source_provider: description.source.provider.clone(),
+                source_content: description.source.content.clone(),
+                declaration_digest: "sha256:x".to_string(),
+                modules: vec![],
+                providers: vec![],
+            },
+            state: private,
+        };
+        let session = ModSessionCheckpoint { version: 1, mods: vec![checkpoint] };
+        assert_eq!(session.mods.len(), 1);
+        let travel = ModTravelCheckpoint { version: 1, mods: vec![] };
+        assert!(travel.mods.is_empty());
     }
 }

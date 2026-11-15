@@ -50,6 +50,306 @@ pub fn team_combat_name(team: i32) -> &'static str {
 /// Team-change stat: deaths -1.
 pub const TEAM_CHANGE_DEATHS: i32 = -1;
 
+// ---------------------------------------------------------------------------
+// Q2Lmctf live-runtime kernels. Port of
+// `src/content/q2/multiplayer/lmctf/runtime.ts` (Q2Lmctf source module).
+// Host inventory/trace/schema wiring stays out; the spawn routing, team,
+// join, death and command kernels that the live module delegates to are
+// exact. Reuses `q2_lmctf_types::renormalized` and
+// `q2_lmctf_spawns::spawn_origin`.
+
+use crate::q2_lmctf_spawns::spawn_origin as lmctf_spawn_origin;
+use crate::q2_lmctf_types::renormalized;
+
+/// Spawn routing decision (`Q2Lmctf::spawn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LmctfSpawnRoute {
+    TeamSpawn,
+    Position,
+    Flag,
+    Rune,
+    DropInvulnerability,
+    Unsupported,
+}
+
+/// Classname renormalization is the shared first step.
+pub fn lmctf_renormalize(classname: &str) -> &str {
+    renormalized(classname)
+}
+
+/// Spawn routing after renormalization.
+pub fn lmctf_spawn_route(classname: &str) -> LmctfSpawnRoute {
+    match classname {
+        "info_player_red" | "info_player_blue" => LmctfSpawnRoute::TeamSpawn,
+        "info_position" => LmctfSpawnRoute::Position,
+        "info_flag_red" | "info_flag_blue" => LmctfSpawnRoute::Flag,
+        "item_invulnerability" => LmctfSpawnRoute::DropInvulnerability,
+        _ => LmctfSpawnRoute::Unsupported,
+    }
+}
+
+/// Team/position spawns are solid-none.
+pub fn spawn_solid(classname: &str) -> Option<&'static str> {
+    match classname {
+        "info_player_red" | "info_player_blue" | "info_position" => Some("none"),
+        _ => None,
+    }
+}
+
+/// Invulnerability removal gate: flag bit 1 clear in deathmatch removes it.
+pub fn drop_invulnerability(ctf_flags: i32, deathmatch: bool) -> bool {
+    (ctf_flags & 2) == 0 && deathmatch
+}
+
+/// `teamTotals`: per-team score sums over admitted states.
+#[allow(clippy::too_many_arguments)]
+pub fn team_totals(teams: &[i32], scores: &[i32]) -> [i32; 2] {
+    let mut red = 0;
+    let mut blue = 0;
+    for (index, team) in teams.iter().enumerate() {
+        let score = *scores.get(index).unwrap_or(&0);
+        if *team == 1 {
+            red += score;
+        } else if *team == 2 {
+            blue += score;
+        }
+    }
+    [red, blue]
+}
+
+/// `admitted` spectator fast path.
+pub fn admitted_observer(spectator: bool, requested: bool) -> bool {
+    spectator || requested
+}
+
+/// `admitted` count without the new member.
+pub fn admitted_counts(
+    teams: &[i32],
+    new_team: i32,
+) -> (i32, i32) {
+    let mut red = 0;
+    let mut blue = 0;
+    for team in teams {
+        if *team == 1 {
+            red += 1;
+        } else if *team == 2 {
+            blue += 1;
+        }
+    }
+    let _ = new_team;
+    (red, blue)
+}
+
+/// `join` early outs: same team, locked, or no-switch flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinGate {
+    SameTeam,
+    Locked,
+    NoSwitch,
+    Allowed,
+}
+
+/// `join` gate evaluation.
+pub fn join_gate(
+    current_team: i32,
+    team: i32,
+    teams_locked: bool,
+    ctf_flags: i32,
+) -> JoinGate {
+    if current_team == team {
+        JoinGate::SameTeam
+    } else if teams_locked {
+        JoinGate::Locked
+    } else if (ctf_flags & NO_TEAM_SWITCH) != 0 {
+        JoinGate::NoSwitch
+    } else {
+        JoinGate::Allowed
+    }
+}
+
+/// `join` penalty applies to playing (non-spectator) members only.
+pub fn join_penalty_applies(spectator: bool) -> bool {
+    !spectator
+}
+
+/// `score` log name: positive changes are kills, others suicides.
+pub fn score_name(change: i32) -> &'static str {
+    if change > 0 {
+        "Kill"
+    } else {
+        "Suicide"
+    }
+}
+
+/// `playerDeath` statistic.
+pub const DEATH_STAT: &str = "deaths";
+/// `playerDeath` statistic amount.
+pub const DEATH_STAT_AMOUNT: i32 = 1;
+/// `playerFrame` grapple hook refire gate.
+pub fn hook_fires(hook_state: i32) -> bool {
+    hook_state != 0
+}
+
+/// `canMove`: paused unless the extra-flags admin bit is set.
+pub const PAUSE_ADMIN_BIT: i32 = 2;
+/// `canMove` evaluation.
+pub fn can_move(paused: bool, extra_flags: i32) -> bool {
+    !paused || ((extra_flags & PAUSE_ADMIN_BIT) != 0)
+}
+
+/// `captureTravel` countdown source: a pending map change carries countdown.
+pub fn travel_countdown(pending_countdown: Option<bool>) -> bool {
+    pending_countdown.unwrap_or(false)
+}
+
+/// Commands allowed while paused.
+pub const PAUSE_OK_COMMANDS: [&str; 8] = [
+    "ctfmenu",
+    "voteyes",
+    "voteno",
+    "lmctf-vote",
+    "score",
+    "say",
+    "say_team",
+    "players",
+];
+
+/// Pause gate: blocked names return true (handled), else false.
+pub fn pause_blocks(paused: bool, extra_flags: i32, command: &str) -> bool {
+    !can_move(paused, extra_flags)
+        && !PAUSE_OK_COMMANDS.contains(&command)
+        && command != "playerlist"
+}
+
+/// Hook command aliases.
+pub fn hook_command(command: &str, enable: bool) -> Option<bool> {
+    match command {
+        "hook" | "+hook" => Some(true),
+        "unhook" | "-hook" => Some(false),
+        _ => {
+            let _ = enable;
+            None
+        }
+    }
+}
+
+/// Observe team parse: bare/observe variants.
+pub fn observe_team(command: &str) -> Option<i32> {
+    match command {
+        "observe" => Some(0),
+        "observe_red" => Some(1),
+        "observe_blue" => Some(2),
+        _ => None,
+    }
+}
+
+/// `drop`/`use` item parse: flag vs rune.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropItem {
+    Flag,
+    Rune,
+    Unknown,
+}
+
+/// `drop`/`use` item routing.
+pub fn drop_item(args: &str) -> DropItem {
+    let lower = args.to_lowercase();
+    if lower == "flag" || lower == "enemy flag" {
+        DropItem::Flag
+    } else if lower == "rune" || lower.ends_with(" artifact") {
+        DropItem::Rune
+    } else {
+        DropItem::Unknown
+    }
+}
+
+/// Spawn origin lift (+9 z).
+pub fn lmctf_spawn_lift(origin: [f64; 3]) -> [f64; 3] {
+    lmctf_spawn_origin(origin)
+}
+
+/// `team` command parse (case-insensitive red/blue).
+pub fn parse_team_word(word: &str) -> Option<i32> {
+    match word.to_lowercase().as_str() {
+        "red" => Some(1),
+        "blue" => Some(2),
+        _ => None,
+    }
+}
+
+/// `team` command report message for the current team.
+pub fn team_report(team: i32) -> String {
+    format!(
+        "You are currently on the {} team.\nUse 'team red' or 'team blue' to change teams.\n",
+        if team == 1 { "red" } else { "blue" }
+    )
+}
+
+#[cfg(test)]
+mod q2_lmctf_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_and_teams() {
+        assert_eq!(lmctf_renormalize("item_flag_team1"), "info_flag_red");
+        assert_eq!(lmctf_renormalize("info_player_team2"), "info_player_blue");
+        assert_eq!(lmctf_renormalize("monster_soldier"), "monster_soldier");
+        assert_eq!(lmctf_spawn_route("info_player_red"), LmctfSpawnRoute::TeamSpawn);
+        assert_eq!(lmctf_spawn_route("item_invulnerability"), LmctfSpawnRoute::DropInvulnerability);
+        assert_eq!(spawn_solid("info_position"), Some("none"));
+        assert_eq!(spawn_solid("info_flag_red"), None);
+        assert!(drop_invulnerability(0, true));
+        assert!(!drop_invulnerability(2, true));
+        assert!(!drop_invulnerability(0, false));
+        assert_eq!(team_totals(&[1, 2, 2, 0], &[10, 20, 5, 99]), [10, 25]);
+        assert_eq!(admitted_counts(&[1, 1, 2], 2), (2, 1));
+        assert!(admitted_observer(true, false));
+        assert!(admitted_observer(false, true));
+        assert!(!admitted_observer(false, false));
+        assert_eq!(join_gate(1, 1, false, 0), JoinGate::SameTeam);
+        assert_eq!(join_gate(1, 2, true, 0), JoinGate::Locked);
+        assert_eq!(join_gate(1, 2, false, NO_TEAM_SWITCH), JoinGate::NoSwitch);
+        assert_eq!(join_gate(1, 2, false, 0), JoinGate::Allowed);
+        assert!(join_penalty_applies(false));
+        assert!(!join_penalty_applies(true));
+        assert_eq!(score_name(1), "Kill");
+        assert_eq!(score_name(-1), "Suicide");
+        assert_eq!(score_name(0), "Suicide");
+    }
+
+    #[test]
+    fn frame_and_commands() {
+        assert!(hook_fires(1));
+        assert!(!hook_fires(0));
+        assert!(can_move(false, 0));
+        assert!(!can_move(true, 0));
+        assert!(can_move(true, PAUSE_ADMIN_BIT));
+        assert!(travel_countdown(Some(true)));
+        assert!(!travel_countdown(None));
+        assert!(pause_blocks(true, 0, "team"));
+        assert!(!pause_blocks(true, 0, "score"));
+        assert!(!pause_blocks(false, 0, "team"));
+        assert_eq!(hook_command("hook", true), Some(true));
+        assert_eq!(hook_command("-hook", false), Some(false));
+        assert_eq!(hook_command("team", true), None);
+        assert_eq!(observe_team("observe_red"), Some(1));
+        assert_eq!(observe_team("observe"), Some(0));
+        assert_eq!(observe_team("team"), None);
+        assert_eq!(drop_item("flag"), DropItem::Flag);
+        assert_eq!(drop_item("enemy flag"), DropItem::Flag);
+        assert_eq!(drop_item("rune"), DropItem::Rune);
+        assert_eq!(drop_item("magic artifact"), DropItem::Rune);
+        assert_eq!(drop_item("rock"), DropItem::Unknown);
+        assert_eq!(lmctf_spawn_lift([0.0, 0.0, 1.0]), [0.0, 0.0, 10.0]);
+        assert_eq!(parse_team_word("RED"), Some(1));
+        assert_eq!(parse_team_word("blue"), Some(2));
+        assert_eq!(parse_team_word("green"), None);
+        assert!(team_report(1).contains("red"));
+        assert!(team_report(2).contains("blue"));
+        assert_eq!(DEATH_STAT, "deaths");
+    }
+}
+
 #[cfg(test)]
 mod q2_lmctf_runtime_tests {
     use super::*;

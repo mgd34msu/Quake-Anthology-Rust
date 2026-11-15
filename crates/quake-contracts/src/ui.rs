@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Client input/binding contracts.
-//! Port of `src/contracts/ui.ts` (input subset).
+//! Port of `src/contracts/ui.ts`.
+//!
+//! `UiControl`/`UiMenu` callable fields (activate/change/select
+//! callbacks, `open`/`close`, owner-draw `draw`/`key`) are host
+//! behavior; the data half is carried in [`UiControl`]/[`UiMenu`]
+//! and the behavior half in [`SeatUiController`].
 
 use crate::identity::{ClientId, ProviderId, SeatId};
 use crate::math::{Vec2, Vec4};
@@ -407,5 +412,340 @@ mod tests {
         };
         assert_eq!(status.label, "Shotgun");
         assert!(matches!(status.ammo, WeaponAmmoStatus::Finite { count: 5, .. }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menus, controls, and Q3 client exports from `src/contracts/ui.ts`.
+
+/// `UiControl` data half in `src/contracts/ui.ts` ("Original owner
+/// draws and feeders retain callable behavior alongside native
+/// controls."). The callable fields are dispatcher behavior on
+/// [`SeatUiController`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiControl {
+    pub id: String,
+    pub label: String,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub visible: bool,
+    pub kind: UiControlKind,
+}
+
+/// `UiControl` kind payload in `src/contracts/ui.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiControlKind {
+    Button,
+    Toggle { checked: bool },
+    Slider {
+        minimum: f64,
+        maximum: f64,
+        step: f64,
+        value: f64,
+        value_label: Option<String>,
+    },
+    TextEntry {
+        masked: Option<bool>,
+        text: String,
+        maximum_length: i32,
+    },
+    Choice {
+        choices: Vec<UiChoice>,
+        selected: Option<String>,
+    },
+    List {
+        row_height: Option<f64>,
+        column_widths: Vec<f64>,
+        rows: Vec<UiListRow>,
+        selected: Option<String>,
+    },
+    OwnerDraw {
+        owner: ProviderId,
+        source_id: i64,
+    },
+}
+
+impl UiControl {
+    pub fn is_selectable(&self) -> bool {
+        self.enabled && self.visible
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            UiControlKind::Button => "button",
+            UiControlKind::Toggle { .. } => "toggle",
+            UiControlKind::Slider { .. } => "slider",
+            UiControlKind::TextEntry { .. } => "text-entry",
+            UiControlKind::Choice { .. } => "choice",
+            UiControlKind::List { .. } => "list",
+            UiControlKind::OwnerDraw { .. } => "owner-draw",
+        }
+    }
+}
+
+/// `UiMenu.scroll` in `src/contracts/ui.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiMenuScroll {
+    pub rect: Rect,
+    pub content_height: f64,
+    pub controls: Vec<String>,
+}
+
+/// `UiMenu` data half in `src/contracts/ui.ts` (`open`/`close` are
+/// dispatcher behavior, see [`SeatUiController`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiMenu {
+    pub id: String,
+    pub title: String,
+    pub full_screen: bool,
+    pub controls: Vec<UiControl>,
+    pub scroll: Option<UiMenuScroll>,
+}
+
+impl UiMenu {
+    pub fn visible_controls(&self) -> Vec<&UiControl> {
+        self.controls.iter().filter(|control| control.visible).collect()
+    }
+}
+
+/// `LegacyUiScript` in `src/contracts/ui.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegacyUiScript {
+    pub module: ProviderId,
+    pub source: String,
+}
+
+/// `SeatUiController` in `src/contracts/ui.ts` (host-bound UI
+/// controller).
+pub trait SeatUiController {
+    fn seat(&self) -> &SeatId;
+    fn state(&self) -> SeatUiState;
+    fn input(&mut self, event: &SeatInputEvent) -> bool;
+    fn open_menu(&mut self, menu: &str);
+    fn close_menu(&mut self);
+    fn execute_script(&mut self, script: &LegacyUiScript);
+    fn draw(&self, context: &UiDrawContext) -> Vec<UiDrawCommand>;
+}
+
+/// `HudFrame` in `src/contracts/ui.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudFrame {
+    pub binding: SeatPresentationBinding,
+    pub time: crate::time::SourceTime,
+    pub snapshot: crate::protocol::NetworkSnapshot,
+    pub ui: SeatUiState,
+}
+
+/// `StereoView` in `src/contracts/ui.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StereoView {
+    Center,
+    Left,
+    Right,
+}
+
+impl StereoView {
+    pub fn name(self) -> &'static str {
+        match self {
+            StereoView::Center => "center",
+            StereoView::Left => "left",
+            StereoView::Right => "right",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<StereoView> {
+        match name {
+            "center" => Some(StereoView::Center),
+            "left" => Some(StereoView::Left),
+            "right" => Some(StereoView::Right),
+            _ => None,
+        }
+    }
+}
+
+/// `Q3CgameEventHandling` in `src/contracts/ui.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3CgameEventHandling {
+    None,
+    TeamMenu,
+    Scoreboard,
+    EditHud,
+}
+
+impl Q3CgameEventHandling {
+    pub fn name(self) -> &'static str {
+        match self {
+            Q3CgameEventHandling::None => "none",
+            Q3CgameEventHandling::TeamMenu => "team-menu",
+            Q3CgameEventHandling::Scoreboard => "scoreboard",
+            Q3CgameEventHandling::EditHud => "edit-hud",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Q3CgameEventHandling> {
+        match name {
+            "none" => Some(Q3CgameEventHandling::None),
+            "team-menu" => Some(Q3CgameEventHandling::TeamMenu),
+            "scoreboard" => Some(Q3CgameEventHandling::Scoreboard),
+            "edit-hud" => Some(Q3CgameEventHandling::EditHud),
+            _ => None,
+        }
+    }
+}
+
+/// `Q3CgameExports` in `src/contracts/ui.ts` (host-bound Q3 cgame).
+pub trait Q3CgameExports {
+    fn seat(&self) -> &SeatId;
+    fn init(&mut self, server_message_number: i32, server_command_sequence: i32, client_number: i32);
+    fn shutdown(&mut self);
+    fn console_command(&mut self, arguments: &[String]) -> bool;
+    fn draw_active_frame(&mut self, server_time_milliseconds: i32, stereo_view: StereoView, demo_playback: bool);
+    fn crosshair_player(&self) -> Option<i32>;
+    fn last_attacker(&self) -> Option<i32>;
+    fn key_event(&mut self, key: i32, down: bool);
+    fn mouse_event(&mut self, dx: f64, dy: f64);
+    fn event_handling(&mut self, mode: Q3CgameEventHandling);
+}
+
+/// `Q3MenuCommand` in `src/contracts/ui.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q3MenuCommand {
+    None,
+    Main,
+    Ingame,
+    NeedCd,
+    BadCdKey,
+    Team,
+    Postgame,
+}
+
+impl Q3MenuCommand {
+    pub fn name(self) -> &'static str {
+        match self {
+            Q3MenuCommand::None => "none",
+            Q3MenuCommand::Main => "main",
+            Q3MenuCommand::Ingame => "ingame",
+            Q3MenuCommand::NeedCd => "need-cd",
+            Q3MenuCommand::BadCdKey => "bad-cd-key",
+            Q3MenuCommand::Team => "team",
+            Q3MenuCommand::Postgame => "postgame",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Q3MenuCommand> {
+        match name {
+            "none" => Some(Q3MenuCommand::None),
+            "main" => Some(Q3MenuCommand::Main),
+            "ingame" => Some(Q3MenuCommand::Ingame),
+            "need-cd" => Some(Q3MenuCommand::NeedCd),
+            "bad-cd-key" => Some(Q3MenuCommand::BadCdKey),
+            "team" => Some(Q3MenuCommand::Team),
+            "postgame" => Some(Q3MenuCommand::Postgame),
+            _ => None,
+        }
+    }
+}
+
+/// `Q3UiExports` in `src/contracts/ui.ts` (host-bound Q3 UI).
+pub trait Q3UiExports {
+    fn seat(&self) -> &SeatId;
+    fn init(&mut self, connecting: bool);
+    fn shutdown(&mut self);
+    fn key_event(&mut self, key: i32, down: bool);
+    fn mouse_event(&mut self, dx: f64, dy: f64);
+    fn refresh(&mut self, real_time_milliseconds: i32);
+    fn is_fullscreen(&self) -> bool;
+    fn set_active_menu(&mut self, menu: Q3MenuCommand);
+    fn console_command(&mut self, real_time_milliseconds: i32, arguments: &[String]) -> bool;
+    fn draw_connect_screen(&mut self, overlay: bool);
+    fn has_unique_cd_key(&self) -> bool;
+}
+
+/// `ArsenalAmmoWarning` in `src/contracts/ui.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArsenalAmmoWarning {
+    NoneWarning,
+    Low,
+    Empty,
+}
+
+impl ArsenalAmmoWarning {
+    pub fn name(self) -> &'static str {
+        match self {
+            ArsenalAmmoWarning::NoneWarning => "none",
+            ArsenalAmmoWarning::Low => "low",
+            ArsenalAmmoWarning::Empty => "empty",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ArsenalAmmoWarning> {
+        match name {
+            "none" => Some(ArsenalAmmoWarning::NoneWarning),
+            "low" => Some(ArsenalAmmoWarning::Low),
+            "empty" => Some(ArsenalAmmoWarning::Empty),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn control_kinds() {
+        let control = UiControl {
+            id: "ui:a:b".to_string(),
+            label: "Back".to_string(),
+            rect: Rect { x: 0.0, y: 0.0, width: 10.0, height: 10.0 },
+            enabled: true,
+            visible: true,
+            kind: UiControlKind::Button,
+        };
+        assert_eq!(control.kind_name(), "button");
+        assert!(control.is_selectable());
+        let hidden = UiControl { visible: false, ..control.clone() };
+        assert!(!hidden.is_selectable());
+    }
+
+    #[test]
+    fn menu_visible_controls() {
+        let menu = UiMenu {
+            id: "menu:a:b".to_string(),
+            title: "Main".to_string(),
+            full_screen: true,
+            controls: vec![],
+            scroll: Some(UiMenuScroll {
+                rect: Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 },
+                content_height: 200.0,
+                controls: vec!["ui:a:b".to_string()],
+            }),
+        };
+        assert!(menu.visible_controls().is_empty());
+        assert_eq!(menu.title, "Main");
+    }
+
+    #[test]
+    fn q3_names_roundtrip() {
+        for name in ["center", "left", "right"] {
+            assert_eq!(StereoView::from_name(name).unwrap().name(), name);
+        }
+        for name in ["none", "team-menu", "scoreboard", "edit-hud"] {
+            assert_eq!(Q3CgameEventHandling::from_name(name).unwrap().name(), name);
+        }
+        for name in ["none", "main", "ingame", "need-cd", "bad-cd-key", "team", "postgame"] {
+            assert_eq!(Q3MenuCommand::from_name(name).unwrap().name(), name);
+        }
+        for name in ["none", "low", "empty"] {
+            assert_eq!(ArsenalAmmoWarning::from_name(name).unwrap().name(), name);
+        }
+        assert_eq!(StereoView::from_name("bad"), None);
+        assert_eq!(Q3MenuCommand::from_name("bad"), None);
+    }
+
+    #[test]
+    fn legacy_script_shape() {
+        let script = LegacyUiScript { module: "prov".to_string(), source: "{ }".to_string() };
+        assert_eq!(script.source, "{ }");
     }
 }

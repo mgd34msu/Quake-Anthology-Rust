@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Session event contracts.
-//! Port of the event types in `src/contracts/session.ts` (and
-//! `NetworkEvent` in `src/contracts/protocol.ts`).
+//! Session contracts.
+//! Port of `src/contracts/session.ts` (checkpoints, snapshots,
+//! simulation seams) plus the event types in that file and
+//! `NetworkEvent` in `src/contracts/protocol.ts`.
+//!
+//! The Q1/Q2/Q3 presentation-event types below are owned by their
+//! content modules; they live here because `SimulationPresentation`
+//! unions them.
 
-use crate::gameplay::{ArsenalIntent, DamageOutcome, TransitionDecision};
-use crate::identity::{ActorId, ClientId, SeatId};
+use crate::content::{CharacterSelection, ExecutableRecipe, ProviderReference};
+use crate::execution::GuestCheckpoint;
+use crate::gameplay::{ArsenalIntent, CombatState, DamageOutcome, InventoryEntry, TransitionDecision};
+use crate::identity::{ActorId, CallbackId, ClientId, ProviderId, SeatId, SessionId};
 use crate::math::Vec3;
+use crate::numeric::RandomState;
 use crate::protocol::UserCommand;
-use crate::time::SourceTime;
+use crate::time::{FrameContext, SourceTime, ThinkBoundary};
 
 /// Saved actor handle (slot + generation).
 #[derive(Clone, Debug, PartialEq)]
@@ -789,4 +797,423 @@ pub struct Q3CharacterEvent {
     pub time_milliseconds: f64,
     pub event: i64,
     pub parameter: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoints, snapshots, and simulation seams from
+// `src/contracts/session.ts`.
+
+/// `ActorConfiguration` in `src/contracts/session.ts` ("Each actor
+/// can replace these recipe defaults independently.").
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorConfiguration {
+    pub actor: ActorId,
+    pub movement: ProviderReference,
+    pub character: CharacterSelection,
+    pub weapons: Vec<ProviderReference>,
+    pub inventory: ProviderReference,
+}
+
+impl ActorConfiguration {
+    /// Take the recipe defaults for one actor (`ActorConfiguration`
+    /// in `src/contracts/session.ts`). The inventory default is
+    /// supplied by the caller: the contracts-crate
+    /// [`ExecutableRecipe`] subset does not carry it.
+    pub fn with_actor(
+        actor: ActorId,
+        recipe: &ExecutableRecipe,
+        inventory: ProviderReference,
+    ) -> ActorConfiguration {
+        ActorConfiguration {
+            actor,
+            movement: recipe.movement.clone(),
+            character: recipe.character.clone(),
+            weapons: recipe.weapons.clone(),
+            inventory,
+        }
+    }
+}
+
+/// `InputBatch` in `src/contracts/session.ts` ("Host elapsed time;
+/// the simulation advances its own source clocks and frame phases.").
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputBatch {
+    pub elapsed_milliseconds: f64,
+    pub commands: Vec<ActorCommand>,
+}
+
+/// `BodySnapshot` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodySnapshot {
+    pub actor: ActorId,
+    pub body: crate::world::BodyState,
+}
+
+/// `InventorySnapshot` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InventorySnapshot {
+    pub actor: ActorId,
+    pub entries: Vec<InventoryEntry>,
+}
+
+/// `WorldSnapshot` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSnapshot {
+    pub session: SessionId,
+    pub frame: FrameContext,
+    pub actors: Vec<crate::world::ActorObservation>,
+    pub bodies: Vec<BodySnapshot>,
+    pub inventories: Vec<InventorySnapshot>,
+    pub configurations: Vec<ActorConfiguration>,
+    pub scene: crate::scene::SceneSnapshot,
+}
+
+/// `SimulationProgress` in `src/contracts/session.ts` ("Completed
+/// source ticks within one input batch. Events belong to this
+/// publication; the final output carries only its remaining
+/// events.").
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationProgress {
+    pub output: SimulationOutput,
+    pub elapsed_milliseconds: f64,
+    pub pending_milliseconds: f64,
+}
+
+/// `SimulationOutput` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationOutput {
+    pub snapshot: WorldSnapshot,
+    pub events: Vec<SimulationEvent>,
+}
+
+/// `ActorSlotCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorSlotCheckpoint {
+    pub slot: u32,
+    pub generation: u32,
+    pub lifetime: ActorSlotLifetime,
+}
+
+/// `ActorSlotCheckpoint.lifetime` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActorSlotLifetime {
+    Active { owner: ProviderId, definition: String },
+    Free { freed_at: Option<SourceTime> },
+}
+
+/// `SavedBodyState` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedBodyState {
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub velocity: Vec3,
+    pub bounds: crate::math::Bounds,
+    pub ground: Option<SavedActorId>,
+}
+
+/// `SavedBodyAttachment` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedBodyAttachment {
+    pub anchor: SavedActorId,
+    pub follow: crate::world::BodyAttachmentFollow,
+}
+
+/// `BodyCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyCheckpoint {
+    pub actor: SavedActorId,
+    pub body: SavedBodyState,
+    pub attachment: Option<SavedBodyAttachment>,
+    pub link_count: i64,
+    /// Spatial state may intentionally precede current field writes.
+    pub linked: Option<LinkedBodyCheckpoint>,
+}
+
+/// `BodyCheckpoint.linked` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedBodyCheckpoint {
+    pub state: SavedBodyState,
+    pub absolute_bounds: crate::math::Bounds,
+}
+
+/// `CombatCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombatCheckpoint {
+    pub actor: SavedActorId,
+    pub state: CombatState,
+}
+
+/// `InventoryCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InventoryCheckpoint {
+    pub actor: SavedActorId,
+    pub entries: Vec<InventoryEntry>,
+}
+
+/// `ActorConfigurationCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorConfigurationCheckpoint {
+    pub actor: SavedActorId,
+    pub movement: ProviderReference,
+    pub character: CharacterSelection,
+    pub weapons: Vec<ProviderReference>,
+    pub inventory: ProviderReference,
+}
+
+/// `ThinkCheckpoint` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThinkCheckpoint {
+    pub execution_provider: Option<ProviderId>,
+    pub actor: SavedActorId,
+    pub callback: CallbackId,
+    pub due: SourceTime,
+    pub boundary: ThinkBoundary,
+    pub provider: ProviderId,
+    pub sequence: i64,
+}
+
+/// `ProviderCheckpoint` in `src/contracts/session.ts`
+/// ("Source-private state uses its provider's versioned codec,
+/// including mission and match state.").
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderCheckpoint {
+    pub provider: ProviderId,
+    pub schema: String,
+    pub version: i64,
+    pub bytes: Vec<u8>,
+}
+
+impl ProviderCheckpoint {
+    /// The `Omit<ProviderCheckpoint, "bytes">` row used by
+    /// `ModIdentity.providers` (`src/contracts/mods.ts`).
+    pub fn without_bytes(&self) -> crate::mods::ProviderCheckpointRow {
+        crate::mods::ProviderCheckpointRow {
+            provider: self.provider.clone(),
+            schema: self.schema.clone(),
+            version: self.version,
+        }
+    }
+}
+
+/// `SelectionConsumptionEntry` in `src/contracts/session.ts` ("What
+/// a running native-guest session actually did with one selection
+/// axis. `honored` took full effect, `partial` took effect for some
+/// of the axis and `guest-native` left the guest's own
+/// implementation in charge. It is metadata for status and saves;
+/// restore never reads it back as state.").
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectionConsumptionEntry {
+    pub axis: SelectionAxis,
+    pub requested: String,
+    pub outcome: SelectionOutcome,
+    pub detail: String,
+}
+
+/// `SelectionConsumptionEntry.axis` in `src/contracts/session.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionAxis {
+    Enemies,
+    Movement,
+    Character,
+}
+
+impl SelectionAxis {
+    pub fn name(self) -> &'static str {
+        match self {
+            SelectionAxis::Enemies => "enemies",
+            SelectionAxis::Movement => "movement",
+            SelectionAxis::Character => "character",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SelectionAxis> {
+        match name {
+            "enemies" => Some(SelectionAxis::Enemies),
+            "movement" => Some(SelectionAxis::Movement),
+            "character" => Some(SelectionAxis::Character),
+            _ => None,
+        }
+    }
+}
+
+/// `SelectionConsumptionEntry.outcome` in `src/contracts/session.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionOutcome {
+    Honored,
+    Partial,
+    GuestNative,
+}
+
+impl SelectionOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            SelectionOutcome::Honored => "honored",
+            SelectionOutcome::Partial => "partial",
+            SelectionOutcome::GuestNative => "guest-native",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SelectionOutcome> {
+        match name {
+            "honored" => Some(SelectionOutcome::Honored),
+            "partial" => Some(SelectionOutcome::Partial),
+            "guest-native" => Some(SelectionOutcome::GuestNative),
+            _ => None,
+        }
+    }
+}
+
+/// One `SaveImage.clocks` row in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveImageClock {
+    pub provider: ProviderId,
+    pub time: SourceTime,
+}
+
+/// One `SaveImage.random` row in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveImageRandom {
+    pub provider: ProviderId,
+    pub state: RandomState,
+}
+
+/// `SaveImage` in `src/contracts/session.ts`.
+#[derive(Clone, Debug)]
+pub struct SaveImage {
+    /// Empty when nothing was narrowed; saves from before schema 4
+    /// migrate to empty.
+    pub consumption: Vec<SelectionConsumptionEntry>,
+    pub mods: Option<crate::mods::ModSessionCheckpoint>,
+    pub schema_version: i64,
+    /// Version 2 armor placeholders still need source-owner
+    /// normalization during restore.
+    pub legacy_armor_layout: bool,
+    pub recipe: ExecutableRecipe,
+    pub frame: FrameContext,
+    pub next_event_sequence: i64,
+    pub clocks: Vec<SaveImageClock>,
+    pub random: Vec<SaveImageRandom>,
+    pub actors: Vec<ActorSlotCheckpoint>,
+    pub bodies: Vec<BodyCheckpoint>,
+    pub combat: Vec<CombatCheckpoint>,
+    pub inventories: Vec<InventoryCheckpoint>,
+    pub configurations: Vec<ActorConfigurationCheckpoint>,
+    pub thinks: Vec<ThinkCheckpoint>,
+    pub providers: Vec<ProviderCheckpoint>,
+    pub guests: Vec<GuestCheckpoint>,
+}
+
+/// `Simulation` in `src/contracts/session.ts` ("Dedicated hosts
+/// construct this interface without an SDL device or a render
+/// backend.").
+pub trait Simulation {
+    fn session(&self) -> &SessionId;
+    fn recipe(&self) -> &ExecutableRecipe;
+    fn step(&mut self, input: &InputBatch) -> SimulationOutput;
+    fn checkpoint(&self) -> SaveImage;
+    fn close(&mut self);
+}
+
+/// `SeatActorBinding` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeatActorBinding {
+    Spectator,
+    Player { actor: ActorId },
+}
+
+/// `SeatClientState` in `src/contracts/session.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatClientState {
+    pub seat: SeatId,
+    pub client: ClientId,
+    pub actor: SeatActorBinding,
+    pub ui: crate::ui::SeatUiState,
+    pub presentation: crate::ui::SeatPresentationBinding,
+}
+
+/// `SeatPresentation` in `src/contracts/session.ts` ("A seat
+/// receives its own event stream and constructs its own view before
+/// backend submission.").
+pub trait SeatPresentation {
+    fn state(&self) -> &SeatClientState;
+    fn receive(&mut self, events: &[SimulationEvent]);
+    fn frame(&self, snapshot: &WorldSnapshot) -> crate::render::RenderFrame;
+    fn render(&mut self, frame: &crate::render::RenderFrame, backend: &mut dyn crate::render::RendererBackend);
+}
+
+#[cfg(test)]
+mod checkpoint_shape_tests {
+    use super::*;
+    use crate::identity::create_identity_owner;
+
+    #[test]
+    fn selection_names_roundtrip() {
+        for name in ["enemies", "movement", "character"] {
+            assert_eq!(SelectionAxis::from_name(name).unwrap().name(), name);
+        }
+        for name in ["honored", "partial", "guest-native"] {
+            assert_eq!(SelectionOutcome::from_name(name).unwrap().name(), name);
+        }
+        assert_eq!(SelectionAxis::from_name("bad"), None);
+        assert_eq!(SelectionOutcome::from_name("bad"), None);
+    }
+
+    #[test]
+    fn provider_checkpoint_without_bytes() {
+        let checkpoint = ProviderCheckpoint {
+            provider: "p".to_string(),
+            schema: "world:state".to_string(),
+            version: 2,
+            bytes: vec![1, 2, 3],
+        };
+        let row = checkpoint.without_bytes();
+        assert_eq!(row.provider, "p");
+        assert_eq!(row.version, 2);
+    }
+
+    #[test]
+    fn input_batch_shape() {
+        let owner = create_identity_owner("session-test");
+        let batch = InputBatch { elapsed_milliseconds: 16.0, commands: vec![] };
+        assert!(batch.commands.is_empty());
+        let _ = owner.session();
+    }
+
+    #[test]
+    fn seat_binding_variants() {
+        assert!(matches!(SeatActorBinding::Spectator, SeatActorBinding::Spectator));
+        let owner = create_identity_owner("session-test2");
+        let player = SeatActorBinding::Player { actor: owner.actor(1, 0) };
+        assert!(matches!(player, SeatActorBinding::Player { .. }));
+    }
+
+    #[test]
+    fn slot_lifetime_variants() {
+        let active = ActorSlotLifetime::Active { owner: "p".to_string(), definition: "d".to_string() };
+        assert!(matches!(active, ActorSlotLifetime::Active { .. }));
+        let free = ActorSlotLifetime::Free { freed_at: None };
+        assert!(matches!(free, ActorSlotLifetime::Free { freed_at: None }));
+    }
+
+    #[test]
+    fn body_checkpoint_shape() {
+        let checkpoint = BodyCheckpoint {
+            actor: SavedActorId { slot: 1, generation: 0 },
+            body: SavedBodyState {
+                origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                bounds: crate::math::Bounds {
+                    min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                    max: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+                },
+                ground: None,
+            },
+            attachment: None,
+            link_count: 1,
+            linked: None,
+        };
+        assert_eq!(checkpoint.actor.slot, 1);
+        assert!(checkpoint.attachment.is_none());
+    }
 }

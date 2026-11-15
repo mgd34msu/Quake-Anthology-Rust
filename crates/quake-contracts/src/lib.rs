@@ -94,3 +94,5 @@ pub use source_match::{
     SourceObjectiveState, SourcePrimaryMatch, SourceTeamAlias, SourceTeamCommand, SourceTeamValue,
 };
 pub use world::{TouchContact, TouchSurface};
+pub mod held_weapon;
+pub mod render;

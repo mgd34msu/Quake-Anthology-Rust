@@ -365,3 +365,6 @@ Supersedes gate/test rules above where they conflict:
   Name-match proxy 805→819 files, export coverage 44.9%→45.7%
   (undercounts: most Wave 6 work filled already-named partials).
   Interim goal % set to **46%** until the next 9-cluster re-audit.
+- 2026-11-15 after Wave 7 integrated (unverified per protocol):
+  Wave 6-7 added ~60 new modules across guest/app/content/network;
+  goal % will be recomputed by the next 9-cluster re-audit.
