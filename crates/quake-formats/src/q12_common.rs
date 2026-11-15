@@ -241,3 +241,160 @@ pub fn at<T: Clone>(values: &[T], offset: i64, label: &str) -> Result<T, String>
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use quake_foundation::reader::BinaryReader;
+
+    fn le_i32(value: i32) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
+    fn le_f32(value: f32) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
+    fn reader(bytes: &[u8]) -> BinaryReader<'_> {
+        BinaryReader::with_source(bytes, "test")
+    }
+
+    #[test]
+    fn count_and_version_checks() {
+        let bytes = le_i32(3);
+        assert_eq!(count(&mut reader(&bytes), "group frames").unwrap(), 3);
+        let bytes = le_i32(0);
+        let error = count(&mut reader(&bytes), "group frames").unwrap_err();
+        assert!(error.message.contains("group frames 0 is below 1"));
+        assert_eq!(error.offset, 4);
+        let bytes = le_i32(5);
+        assert_eq!(count_minimum(&mut reader(&bytes), "things", 2).unwrap(), 5);
+        let bytes = le_i32(1);
+        assert!(count_minimum(&mut reader(&bytes), "things", 2).is_err());
+        let bytes = le_i32(8);
+        assert!(version(&mut reader(&bytes), 8).is_ok());
+        let bytes = le_i32(7);
+        let error = version(&mut reader(&bytes), 8).unwrap_err();
+        assert!(error.message.contains("version 7, expected 8"));
+    }
+
+    #[test]
+    fn vector_reads_finite_floats() {
+        let mut bytes = Vec::new();
+        for component in [1.5f32, -2.5, 3.25] {
+            bytes.extend_from_slice(&le_f32(component));
+        }
+        let value = vector(&mut reader(&bytes)).unwrap();
+        assert_eq!((value.x, value.y, value.z), (1.5, -2.5, 3.25));
+        let mut bad = Vec::new();
+        for component in [1.0f32, f32::NAN, 0.0] {
+            bad.extend_from_slice(&le_f32(component));
+        }
+        assert!(vector(&mut reader(&bad)).is_err());
+    }
+
+    #[test]
+    fn sync_and_group_type_dispatch() {
+        for (raw, expected) in [(0, SyncType::Synchronized), (1, SyncType::Random)] {
+            let bytes = le_i32(raw);
+            assert_eq!(sync_type(&mut reader(&bytes)).unwrap(), expected);
+        }
+        let bytes = le_i32(2);
+        assert!(sync_type(&mut reader(&bytes)).is_err());
+        for (raw, expected) in [(0, GroupType::Single), (1, GroupType::Group)] {
+            let bytes = le_i32(raw);
+            assert_eq!(group_type(&mut reader(&bytes)).unwrap(), expected);
+        }
+        let bytes = le_i32(2);
+        assert!(group_type(&mut reader(&bytes)).is_err());
+    }
+
+    #[test]
+    fn intervals_require_positive_endpoints() {
+        let mut bytes = Vec::new();
+        for endpoint in [0.1f32, 0.2, 0.3] {
+            bytes.extend_from_slice(&le_f32(endpoint));
+        }
+        let values = intervals(&mut reader(&bytes), 3).unwrap();
+        assert_eq!(values.len(), 3);
+        assert!((values[0] - 0.1f64).abs() < 1e-6);
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&le_f32(0.1));
+        bad.extend_from_slice(&le_f32(0.0));
+        assert!(intervals(&mut reader(&bad), 2).is_err());
+        let mut short = Vec::new();
+        short.extend_from_slice(&le_f32(0.1));
+        assert!(intervals(&mut reader(&short), 2).is_err());
+    }
+
+    #[test]
+    fn read_timed_single_and_group() {
+        let mut bytes = le_i32(0);
+        bytes.push(42);
+        let single = read_timed(&mut reader(&bytes), &|reader: &mut BinaryReader| reader.u8()).unwrap();
+        assert!(matches!(single, TimedFrames::Single { frame: 42 }));
+        let mut bytes = le_i32(1);
+        bytes.extend_from_slice(&le_i32(2));
+        for endpoint in [0.1f32, 0.2] {
+            bytes.extend_from_slice(&le_f32(endpoint));
+        }
+        bytes.extend_from_slice(&[7, 9]);
+        let group = read_timed(&mut reader(&bytes), &|reader: &mut BinaryReader| reader.u8()).unwrap();
+        match group {
+            TimedFrames::Group { frames } => {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].frame, 7);
+                assert_eq!(frames[1].frame, 9);
+            }
+            TimedFrames::Single { .. } => panic!("expected group"),
+        }
+    }
+
+    #[test]
+    fn expand_and_packed_positions() {
+        let position = Vec3Out { x: 10.0, y: 20.0, z: 30.0 };
+        let scale = Vec3Out { x: 0.5, y: 2.0, z: 1.0 };
+        let translate = Vec3Out { x: 1.0, y: -1.0, z: 0.5 };
+        let expanded = expand_position(position, scale, translate);
+        assert_eq!((expanded.x, expanded.y, expanded.z), (6.0, 39.0, 30.5));
+        let vertex = packed_vertex(&mut reader(&[10, 20, 30, 5])).unwrap();
+        assert_eq!(vertex.position, [10, 20, 30]);
+        assert_eq!(vertex.normal_index, 5);
+        let at = packed_position(&vertex, scale, translate);
+        assert_eq!((at.x, at.y, at.z), (6.0, 39.0, 30.5));
+    }
+
+    #[test]
+    fn bounds_helpers_cover_points() {
+        assert_eq!(bounds_from_points(&[]).unwrap_err(), "Cannot bound an empty model");
+        assert_eq!(union_bounds(&[]).unwrap_err(), "Cannot bound an empty model");
+        let points = [
+            Vec3f64 { x: 1.0, y: 5.0, z: -2.0 },
+            Vec3f64 { x: -3.0, y: 0.0, z: 4.0 },
+        ];
+        let bounds = bounds_from_points(&points).unwrap();
+        assert_eq!((bounds.min.x, bounds.min.y, bounds.min.z), (-3.0, 0.0, -2.0));
+        assert_eq!((bounds.max.x, bounds.max.y, bounds.max.z), (1.0, 5.0, 4.0));
+        let vertices = [
+            Vec3Out { x: 2.0, y: 1.0, z: -1.0 },
+            Vec3Out { x: -4.0, y: 3.0, z: 1.0 },
+        ];
+        let from_vertices = bounds_from_vertices(&vertices).unwrap();
+        assert_eq!((from_vertices.min.x, from_vertices.max.x), (-4.0, 2.0));
+        let union = union_bounds(&[bounds, from_vertices]).unwrap();
+        assert_eq!((union.min.x, union.max.y), (-4.0, 5.0));
+    }
+
+    #[test]
+    fn index_and_at_bounds() {
+        let bytes = le_i32(0);
+        assert_eq!(index(&mut reader(&bytes), 1, 4, "texture").unwrap(), 1);
+        let bytes = le_i32(0);
+        let error = index(&mut reader(&bytes), 4, 4, "texture").unwrap_err();
+        assert!(error.message.contains("texture index 4 outside 0..3"));
+        let bytes = le_i32(0);
+        assert!(index(&mut reader(&bytes), -1, 4, "texture").is_err());
+        assert_eq!(at(&[10, 20], 1, "frame").unwrap(), 20);
+        assert!(at(&[10, 20], 2, "frame").is_err());
+    }
+}

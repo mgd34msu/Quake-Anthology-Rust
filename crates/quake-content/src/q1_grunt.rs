@@ -473,6 +473,148 @@ pub fn army_check_range(distance: f64, now: f64, attack_finished: f64) -> bool {
     now >= attack_finished && distance < 1000.0
 }
 
+/// `walkBack` yaw: the monster faces away (yaw + 180).
+pub fn walk_back_yaw(yaw: f64) -> f64 {
+    yaw + 180.0
+}
+
+/// `armyFire` aim: enemy origin led by its velocity over 0.2s, relative to
+/// the monster origin, normalized (a zero vector stays zero).
+pub fn army_aim(
+    enemy_origin: [f64; 3],
+    enemy_velocity: [f64; 3],
+    monster_origin: [f64; 3],
+) -> [f64; 3] {
+    let dx = (enemy_origin[0] - enemy_velocity[0] * ARMY_LEAD) - monster_origin[0];
+    let dy = (enemy_origin[1] - enemy_velocity[1] * ARMY_LEAD) - monster_origin[1];
+    let dz = (enemy_origin[2] - enemy_velocity[2] * ARMY_LEAD) - monster_origin[2];
+    let magnitude = (dx * dx + dy * dy + dz * dz).sqrt();
+    if magnitude == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [dx / magnitude, dy / magnitude, dz / magnitude]
+    }
+}
+
+/// `dogLeap` velocity: forward * 300 plus 200 up.
+pub fn dog_leap_velocity(forward: [f64; 3]) -> [f64; 3] {
+    [
+        forward[0] * DOG_LEAP_FORWARD,
+        forward[1] * DOG_LEAP_FORWARD,
+        forward[2] * DOG_LEAP_FORWARD + DOG_LEAP_UP,
+    ]
+}
+
+/// `dogLeap` origin lift: 1 unit up.
+pub fn dog_leap_origin(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + 1.0]
+}
+
+/// `dogCheckAttack` vertical overlap (TS formula with height*0.75 / *0.25).
+pub fn dog_check_vertical(
+    body_origin_z: f64,
+    body_min_z: f64,
+    body_max_z: f64,
+    target_origin_z: f64,
+    target_min_z: f64,
+    target_max_z: f64,
+) -> bool {
+    let height = target_max_z - target_min_z;
+    body_origin_z + body_min_z <= target_origin_z + target_min_z + height * 0.75
+        && body_origin_z + body_max_z >= target_origin_z + target_min_z + height * 0.25
+}
+
+/// `dogCheckAttack`: under 120 is a bite, otherwise a leap needs vertical
+/// overlap and horizontal distance in [80, 150].
+pub fn dog_check_attack(
+    range_distance: f64,
+    vertical: bool,
+    horizontal: f64,
+) -> Option<&'static str> {
+    if range_distance < 120.0 {
+        Some("melee")
+    } else if vertical && horizontal >= 80.0 && horizontal <= 150.0 {
+        Some("missile")
+    } else {
+        None
+    }
+}
+
+/// `armyCheckAttack`: fires only when cooled down, under 1000 units, and
+/// the roll beats the distance chance (roll >= chance holds fire).
+pub fn army_check_attack(distance: f64, time: f64, attack_finished: f64, roll: f64) -> bool {
+    if time < attack_finished || distance >= 1000.0 {
+        return false;
+    }
+    roll < army_check_chance(distance)
+}
+
+/// `armyCheckAttack` strafe-side flip after committing: roll < 0.3.
+pub fn army_lefty_flip(roll: f64) -> bool {
+    roll < 0.3
+}
+
+/// `armyPain` pause: r < 0.2 gives 0.6, otherwise 1.1.
+pub fn army_pain_duration(rand: f64) -> f64 {
+    if rand < 0.2 {
+        0.6
+    } else {
+        1.1
+    }
+}
+
+/// `armyPain` sound: r < 0.2 is pain1, otherwise pain2.
+pub fn army_pain_sound(rand: f64) -> &'static str {
+    if rand < 0.2 {
+        "soldier/pain1.wav"
+    } else {
+        "soldier/pain2.wav"
+    }
+}
+
+/// `dogJumpTouch` damage: 10 + 10 * rand.
+pub fn dog_jump_touch_damage(rand: f64) -> f64 {
+    10.0 + 10.0 * rand
+}
+
+/// `dogJumpTouch` speed gate: strictly above 300.
+pub fn dog_jump_touch_speed(speed: f64) -> bool {
+    speed > 300.0
+}
+
+/// `dogJumpTouch` gated cooldown after a hit: time + 0.5.
+pub fn dog_jump_touch_cooldown(time: f64) -> f64 {
+    time + 0.5
+}
+
+/// `dogJumpTouch` landing: ledge edge keeps running, ground leaps again.
+pub fn dog_jump_touch_landing(check_bottom: bool, grounded: bool) -> Option<&'static str> {
+    if check_bottom {
+        Some("dog_run1")
+    } else if grounded {
+        Some("dog_leap1")
+    } else {
+        None
+    }
+}
+
+/// `gruntAction` walk-back distances for the cdie frames.
+pub fn grunt_frame_walk(name: &str) -> Option<f64> {
+    match name {
+        "army_cdie2" => Some(5.0),
+        "army_cdie3" => Some(4.0),
+        "army_cdie4" => Some(13.0),
+        "army_cdie5" => Some(3.0),
+        "army_cdie6" => Some(4.0),
+        _ => None,
+    }
+}
+
+/// `gruntAction` frames that drop the grunt shells.
+pub fn grunt_frame_drops(name: &str) -> bool {
+    matches!(name, "army_die3" | "army_cdie3")
+}
+
 #[cfg(test)]
 mod grunt_tests {
     use super::*;
@@ -573,5 +715,52 @@ mod grunt_tests {
         assert_eq!(mg3_army_chance(3), 0.0);
         assert_eq!(HIPNOTIC_CYCLE.len(), 11);
         assert_eq!(missionpack_cycle("rogue").len(), 14);
+    }
+
+    #[test]
+    fn walk_back_and_aim() {
+        assert_eq!(walk_back_yaw(135.0), 315.0);
+        assert_eq!(army_aim([100.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(army_aim([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(army_aim([7.0, 7.0, 7.0], [0.0, 0.0, 0.0], [7.0, 7.0, 7.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(dog_leap_velocity([0.0, 0.0, 1.0]), [0.0, 0.0, 500.0]);
+        assert_eq!(dog_leap_origin([0.0, 0.0, 9.0]), [0.0, 0.0, 10.0]);
+    }
+
+    #[test]
+    fn check_attack_boundaries() {
+        assert_eq!(dog_check_attack(119.99, false, 999.0), Some("melee"));
+        assert_eq!(dog_check_attack(150.0, true, 80.0), Some("missile"));
+        assert_eq!(dog_check_attack(150.0, true, 79.99), None);
+        assert!(dog_check_vertical(0.0, 0.0, 56.0, 0.0, 0.0, 56.0));
+        assert!(!dog_check_vertical(1000.0, 0.0, 56.0, 0.0, 0.0, 56.0));
+        assert!(army_check_attack(119.0, 20.0, 20.0, 0.89));
+        assert!(army_check_attack(120.0, 20.0, 19.0, 0.39));
+        assert!(!army_check_attack(120.0, 20.0, 19.0, 0.4));
+        assert!(army_check_attack(500.0, 20.0, 19.0, 0.04));
+        assert!(!army_check_attack(500.0, 20.0, 19.0, 0.05));
+        assert!(!army_check_attack(1000.0, 20.0, 19.0, 0.0));
+        assert!(!army_check_attack(100.0, 18.0, 19.0, 0.0));
+        assert!(army_lefty_flip(0.0));
+        assert!(!army_lefty_flip(0.3));
+    }
+
+    #[test]
+    fn pain_and_jump_touch() {
+        assert_eq!(army_pain_duration(0.0), 0.6);
+        assert_eq!(army_pain_duration(0.2), 1.1);
+        assert_eq!(army_pain_sound(0.0), "soldier/pain1.wav");
+        assert_eq!(army_pain_sound(0.99), "soldier/pain2.wav");
+        assert_eq!(dog_jump_touch_damage(0.5), 15.0);
+        assert!(!dog_jump_touch_speed(299.0));
+        assert_eq!(dog_jump_touch_cooldown(3.0), 3.5);
+        assert_eq!(dog_jump_touch_landing(true, true), Some("dog_run1"));
+        assert_eq!(dog_jump_touch_landing(false, true), Some("dog_leap1"));
+        assert_eq!(dog_jump_touch_landing(false, false), None);
+        assert_eq!(grunt_frame_walk("army_cdie2"), Some(5.0));
+        assert_eq!(grunt_frame_walk("army_cdie5"), Some(3.0));
+        assert_eq!(grunt_frame_walk("dog_atta4"), None);
+        assert!(grunt_frame_drops("army_cdie3"));
+        assert!(!grunt_frame_drops("army_cdie4"));
     }
 }

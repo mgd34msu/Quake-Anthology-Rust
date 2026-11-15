@@ -7,8 +7,8 @@
 
 use serde_json::Value;
 
-use crate::item_icon::read_item_icon_declaration;
 use crate::held_weapon_decl::read_held_weapon_declaration;
+use crate::item_icon::read_source_item_icon;
 use crate::recipe::read_provider;
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
@@ -18,6 +18,9 @@ pub struct SourceItemDefinition {
     pub item: String,
     pub label: String,
     pub source: String,
+    pub source_content: String,
+    pub icon: Option<crate::item_icon::WeaponHudIcon>,
+    pub actions: Option<Vec<String>>,
     pub kind: String,
     pub held: Option<crate::held_weapon_decl::HeldWeapon>,
     pub ammo: Option<Option<String>>,
@@ -28,12 +31,16 @@ pub fn read_source_item_definition(
     reader: &SaveReader<'_>,
 ) -> Result<SourceItemDefinition, SaveFormatError> {
     let source = read_provider(&reader.field("source")?)?;
-    let icon = reader.field("icon")?.nullable(|value| read_item_icon_declaration(&value))?;
-    let actions = reader.field("actions")?.nullable(|value| {
-        value.list(|action| {
-            action.choice(&["use", "drop"])
-        })
-    })?;
+    let icon_reader = reader.field("icon")?;
+    let icon = match icon_reader.raw() {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(read_source_item_icon(&icon_reader, &source.content)?),
+    };
+    let actions_reader = reader.field("actions")?;
+    let actions = match actions_reader.raw() {
+        None => None,
+        Some(_) => Some(actions_reader.list(|action| action.choice(&["use", "drop"]))?),
+    };
     if let Some(actions) = &actions {
         let mut distinct = actions.clone();
         distinct.sort();
@@ -53,24 +60,31 @@ pub fn read_source_item_definition(
             item,
             label,
             source: source.provider,
+            source_content: source.content,
+            icon,
+            actions,
             kind: "counter".to_string(),
             held: None,
             ammo: None,
         }),
         _ => {
-            let held = reader.field("held")?.nullable(|value| read_held_weapon_declaration(value.raw().ok_or_else(|| SaveFormatError {
-                path: "held".to_string(),
-                message: "held weapon declaration missing".to_string(),
-            })?))?;
-            let ammo = match reader.field("ammo")?.raw() {
-                Some(Value::Null) => Some(None),
-                Some(_) => Some(Some(reader.field("ammo")?.nullable(|value| namespaced(&value))?.unwrap_or_default())),
+            let held_reader = reader.field("held")?;
+            let held = match held_reader.raw() {
                 None => None,
+                Some(value) => Some(read_held_weapon_declaration(value)?),
+            };
+            let ammo_reader = reader.field("ammo")?;
+            let ammo = match ammo_reader.raw() {
+                Some(Value::Null) => Some(None),
+                _ => Some(Some(namespaced(&ammo_reader)?)),
             };
             Ok(SourceItemDefinition {
                 item,
                 label,
                 source: source.provider,
+                source_content: source.content,
+                icon,
+                actions,
                 kind: "weapon".to_string(),
                 held,
                 ammo,
@@ -279,5 +293,102 @@ mod tests {
         let providers = Vec::new();
         let inventories = Vec::new();
         assert_eq!(read_source_items(&providers, &inventories).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn icon_must_match_source_content() {
+        let value = json!({
+            "item": "mod:shells",
+            "label": "Shells",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "icon": {"kind": "image", "resource": {"content": "q1:classic:id1:1", "path": "sprites/shells.png"}},
+            "kind": "counter"
+        });
+        let decoded =
+            read_source_item_definition(&SaveReader::with_path(&value, "definition")).unwrap();
+        assert_eq!(
+            decoded.icon,
+            Some(crate::item_icon::WeaponHudIcon::Image {
+                content: "q1:classic:id1:1".to_string(),
+                path: "sprites/shells.png".to_string(),
+            })
+        );
+        assert_eq!(decoded.source, "world:gameplay");
+        assert_eq!(decoded.source_content, "q1:classic:id1:1");
+        let wrong_content = json!({
+            "item": "mod:shells",
+            "label": "Shells",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "icon": {"kind": "image", "resource": {"content": "q2:classic:baseq2:1", "path": "sprites/shells.png"}},
+            "kind": "counter"
+        });
+        assert!(read_source_item_definition(&SaveReader::with_path(&wrong_content, "definition")).is_err());
+        let null_icon = json!({
+            "item": "mod:shells",
+            "label": "Shells",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "icon": null,
+            "kind": "counter"
+        });
+        assert_eq!(
+            read_source_item_definition(&SaveReader::with_path(&null_icon, "definition"))
+                .unwrap()
+                .icon,
+            None
+        );
+    }
+
+    #[test]
+    fn weapon_requires_ammo_and_rejects_null_actions() {
+        let missing_ammo = json!({
+            "item": "mod:shotgun",
+            "label": "Shotgun",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "kind": "weapon"
+        });
+        assert!(read_source_item_definition(&SaveReader::with_path(&missing_ammo, "definition")).is_err());
+        let null_ammo = json!({
+            "item": "mod:shotgun",
+            "label": "Shotgun",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "kind": "weapon",
+            "ammo": null
+        });
+        assert_eq!(
+            read_source_item_definition(&SaveReader::with_path(&null_ammo, "definition"))
+                .unwrap()
+                .ammo,
+            Some(None)
+        );
+        let null_actions = json!({
+            "item": "mod:shotgun",
+            "label": "Shotgun",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "actions": null,
+            "kind": "weapon",
+            "ammo": null
+        });
+        assert!(read_source_item_definition(&SaveReader::with_path(&null_actions, "definition")).is_err());
+        let with_actions = json!({
+            "item": "mod:shotgun",
+            "label": "Shotgun",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "actions": ["use"],
+            "kind": "weapon",
+            "ammo": "mod:shells"
+        });
+        let decoded =
+            read_source_item_definition(&SaveReader::with_path(&with_actions, "definition")).unwrap();
+        assert_eq!(decoded.actions, Some(vec!["use".to_string()]));
+        assert_eq!(decoded.ammo, Some(Some("mod:shells".to_string())));
+        let null_held = json!({
+            "item": "mod:shotgun",
+            "label": "Shotgun",
+            "source": {"provider": "world:gameplay", "content": "q1:classic:id1:1"},
+            "held": null,
+            "kind": "weapon",
+            "ammo": null
+        });
+        assert!(read_source_item_definition(&SaveReader::with_path(&null_held, "definition")).is_err());
     }
 }

@@ -175,6 +175,7 @@ pub struct BspVisibility {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BspMap {
     pub entities: String,
+    pub entity_records: Vec<Vec<(String, String)>>,
     pub shaders: Vec<BspShader>,
     pub planes: Vec<BspPlane>,
     pub nodes: Vec<BspNode>,
@@ -205,7 +206,7 @@ fn cbounds(b: &Bounds) -> quake_contracts::math::Bounds {
 fn child(value: i32) -> quake_contracts::scene::BspChild {
     if value < 0 {
         quake_contracts::scene::BspChild::Leaf {
-            index: (-value - 1) as u32,
+            index: value.unsigned_abs() - 1,
         }
     } else {
         quake_contracts::scene::BspChild::Node { index: value as u32 }
@@ -558,8 +559,19 @@ pub fn parse_q3_bsp_v46(data: &[u8], source: &str) -> Result<BspMap, BinaryError
         None
     };
     validate_bsp(&lumps, source, &shaders, &planes, &nodes, &leaves, &leaf_surfaces, &leaf_brushes, &models, &brushes, &brush_sides, &vertices, &indices, &fogs, &surfaces, &lightmaps, &visibility)?;
+    let entity_records = match quake_core::common_parse::parse_entities_named(
+        &entities,
+        &format!("{source}:entities"),
+    ) {
+        Ok(records) => records,
+        Err(error) => {
+            let text_source = error.source_name.clone();
+            return Err(err(&text_source, 0, error.message()));
+        }
+    };
     Ok(BspMap {
         entities,
+        entity_records,
         shaders,
         planes,
         nodes,
@@ -616,9 +628,18 @@ fn validate_bsp(
         let offset = lumps[3].offset as usize + index * 36;
         reference(node.plane, planes.len(), offset, "node plane")?;
         for (side, child) in node.children.iter().enumerate() {
-            let target = if *child < 0 { -*child - 1 } else { *child };
+            let target = if *child < 0 {
+                child.unsigned_abs() - 1
+            } else {
+                *child as u32
+            };
             let count = if *child < 0 { leaves.len() } else { nodes.len() };
-            reference(target, count, offset + 4 + side * 4, "node child")?;
+            if (target as usize) >= count {
+                return Err(fail(
+                    offset + 4 + side * 4,
+                    &format!("node child index {target} outside 0..{}", count.saturating_sub(1)),
+                ));
+            }
         }
     }
     let mut visited = vec![0u8; nodes.len()];
@@ -1146,6 +1167,7 @@ mod q3_bsp_tests {
     fn adapt_minimal_map() {
         let map = BspMap {
             entities: "{}".to_string(),
+            entity_records: vec![Vec::new()],
             shaders: vec![BspShader {
                 name: "textures/test".to_string(),
                 surface_flags: 0,
@@ -1227,6 +1249,73 @@ mod q3_bsp_tests {
             quake_contracts::scene::Q3BspSurfaceKind::Triangles
         );
         assert_eq!(geometry.vertices[0].position, quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    }
+
+    fn map_with_entities(entities: &[u8]) -> Vec<u8> {
+        let mut lumps = [(0u32, 0u32); 17];
+        let offset = HEADER_SIZE as u32;
+        let length = entities.len() as u32;
+        lumps[0] = (offset, length);
+        let mut data = header_with_lumps(&lumps);
+        data.extend_from_slice(entities);
+        data
+    }
+
+    #[test]
+    fn parse_populates_entity_records() {
+        let entities = b"{ \"classname\" \"worldspawn\" \"gridsize\" \"64 64 128\" }";
+        let map = parse_q3_bsp_v46(&map_with_entities(entities), "q3.bsp").unwrap();
+        assert_eq!(map.entities, "{ \"classname\" \"worldspawn\" \"gridsize\" \"64 64 128\" }");
+        assert_eq!(map.entity_records.len(), 1);
+        assert_eq!(
+            map.entity_records[0],
+            vec![
+                ("classname".to_string(), "worldspawn".to_string()),
+                ("gridsize".to_string(), "64 64 128".to_string()),
+            ]
+        );
+        // Empty lump parses to no records.
+        let empty = parse_q3_bsp_v46(&map_with_entities(&[]), "q3.bsp").unwrap();
+        assert!(empty.entity_records.is_empty());
+    }
+
+    #[test]
+    fn parse_rejects_bad_entities_and_lumps() {
+        // Missing closing brace.
+        assert!(parse_q3_bsp_v46(&map_with_entities(b"{ \"a\" \"b\""), "q3.bsp").is_err());
+        // Token outside braces.
+        assert!(parse_q3_bsp_v46(&map_with_entities(b"not-brace"), "q3.bsp").is_err());
+        // Value missing on same line.
+        assert!(parse_q3_bsp_v46(&map_with_entities(b"{ key }"), "q3.bsp").is_err());
+        // Lump length not a record multiple (shaders stride 72).
+        let mut lumps = [(0u32, 0u32); 17];
+        lumps[1] = (HEADER_SIZE as u32, 10);
+        let mut data = header_with_lumps(&lumps);
+        data.extend_from_slice(&vec![0u8; 10]);
+        assert!(parse_q3_bsp_v46(&data, "q3.bsp").is_err());
+    }
+
+    #[test]
+    fn parse_rejects_int_min_node_child_without_panic() {
+        // One plane and one node with an INT_MIN child: the target magnitude
+        // exceeds the leaf count and must error, not panic on negation.
+        let mut lumps = [(0u32, 0u32); 17];
+        lumps[2] = (HEADER_SIZE as u32, 16);
+        lumps[3] = ((HEADER_SIZE + 16) as u32, 36);
+        let mut data = header_with_lumps(&lumps);
+        let mut plane = Vec::new();
+        plane.extend_from_slice(&1.0f32.to_le_bytes());
+        plane.extend_from_slice(&0.0f32.to_le_bytes());
+        plane.extend_from_slice(&0.0f32.to_le_bytes());
+        plane.extend_from_slice(&0.0f32.to_le_bytes());
+        data.extend_from_slice(&plane);
+        let mut node = Vec::new();
+        node.extend_from_slice(&0i32.to_le_bytes());
+        node.extend_from_slice(&i32::MIN.to_le_bytes());
+        node.extend_from_slice(&0i32.to_le_bytes());
+        node.extend_from_slice(&[0u8; 24]);
+        data.extend_from_slice(&node);
+        assert!(parse_q3_bsp_v46(&data, "q3.bsp").is_err());
     }
 }
 

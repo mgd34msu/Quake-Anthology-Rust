@@ -955,3 +955,62 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, S
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn encode_png_rejects_bad_dimensions() {
+        assert_eq!(
+            encode_png(0, 1, &[]).unwrap_err(),
+            "PNG dimensions do not match the RGBA framebuffer"
+        );
+        assert_eq!(
+            encode_png(1, 0, &[]).unwrap_err(),
+            "PNG dimensions do not match the RGBA framebuffer"
+        );
+        assert!(encode_png(16385, 1, &vec![0u8; 16385 * 4]).is_err());
+        assert!(encode_png(1, 16385, &vec![0u8; 16385 * 4]).is_err());
+        assert!(encode_png(2, 2, &[0u8; 15]).is_err());
+        assert!(encode_png(2, 2, &[0u8; 17]).is_err());
+    }
+
+    #[test]
+    fn encode_png_round_trips_pixels() {
+        for (width, height) in [(1usize, 1usize), (3, 2), (4, 3)] {
+            let mut rgba = Vec::with_capacity(width * height * 4);
+            for i in 0..width * height * 4 {
+                rgba.push((i * 7 % 256) as u8);
+            }
+            let encoded = encode_png(width, height, &rgba).unwrap();
+            assert_eq!(encoded[0..8].to_vec(), vec![137u8, 80, 78, 71, 13, 10, 26, 10]);
+            let decoded = decode_png(&encoded, "<png>").unwrap();
+            assert_eq!(decoded.width, width);
+            assert_eq!(decoded.height, height);
+            assert_eq!(decoded.pixels, rgba);
+            assert_eq!(decoded.bit_depth, 8);
+            assert_eq!(decoded.color_type, 6);
+        }
+    }
+
+    #[test]
+    fn decode_png_rejects_truncated_and_bad_crc() {
+        let encoded = encode_png(1, 1, &[255, 128, 64, 255]).unwrap();
+        let truncated = &encoded[encoded.len() - 8..];
+        assert!(decode_png(truncated, "<png>").is_err());
+        assert!(decode_png(&[], "<png>").is_err());
+        let mut bad = encoded.clone();
+        bad[16] ^= 0xff;
+        assert!(decode_png(&bad, "<png>").is_err());
+    }
+
+    #[test]
+    fn deflate_stored_handles_large_payload() {
+        let data: Vec<u8> = (0u32..70000).map(|i| (i % 251) as u8).collect();
+        let compressed = deflate_stored(&data);
+        assert_eq!(inflate(&compressed).unwrap(), data);
+        let empty_compressed = deflate_stored(&[]);
+        assert_eq!(inflate(&empty_compressed).unwrap(), Vec::<u8>::new());
+    }
+}

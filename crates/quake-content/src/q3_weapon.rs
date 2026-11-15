@@ -130,6 +130,67 @@ pub fn short_angle(angle: f64) -> i32 {
     (f(f(angle * 65536.0) / 360.0) as i32) & 65535
 }
 
+pub const MUZZLE_OFFSET: f64 = 14.0;
+pub const KAMIKAZE_DONE_AFTER: i32 = 2000;
+pub const KAMIKAZE_MAIN_AFTER: i32 = 250;
+
+/// Eye point in `WeaponRuntime::attack`: position plus viewheight on z.
+pub fn eye_point(position: [f64; 3], viewheight: f64) -> [f64; 3] {
+    [position[0], position[1], f(position[2] + viewheight)]
+}
+
+/// Muzzle point in `WeaponRuntime::attack`: snapped eye plus forward * 14.
+pub fn muzzle_point(eye: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
+    crate::q3_missile::snap_vector([
+        eye[0] + forward[0] * MUZZLE_OFFSET,
+        eye[1] + forward[1] * MUZZLE_OFFSET,
+        eye[2] + forward[2] * MUZZLE_OFFSET,
+    ])
+}
+
+/// Grenade/prox forward pitch bias in `WeaponRuntime::fire`: add 0.2 to the
+/// forward z, then normalize (`normalize3(vec3(x, y, fround(z + fround(0.2))))`).
+pub fn pitched_forward(forward: [f64; 3]) -> [f64; 3] {
+    let biased = [forward[0], forward[1], f(forward[2] + f(GRENADE_PITCH_BIAS))];
+    let length = (biased[0] * biased[0] + biased[1] * biased[1] + biased[2] * biased[2]).sqrt();
+    if length == 0.0 {
+        biased
+    } else {
+        [biased[0] / length, biased[1] / length, biased[2] / length]
+    }
+}
+
+/// `kamikazeArea` axis distance from a point to an origin box.
+pub fn kamikaze_axis(point: f64, minimum: f64, maximum: f64) -> f64 {
+    if point < minimum {
+        minimum - point
+    } else if point > maximum {
+        point - maximum
+    } else {
+        0.0
+    }
+}
+
+/// `kamikazeArea` distance: length of the per-axis clamp vector.
+pub fn kamikaze_distance(origin: [f64; 3], mins: [f64; 3], maxs: [f64; 3]) -> f64 {
+    let axis = [
+        kamikaze_axis(origin[0], mins[0], maxs[0]),
+        kamikaze_axis(origin[1], mins[1], maxs[1]),
+        kamikaze_axis(origin[2], mins[2], maxs[2]),
+    ];
+    (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt()
+}
+
+/// `kamikazeArea` range gate: victims strictly inside the radius take the hit.
+pub fn kamikaze_in_range(origin: [f64; 3], mins: [f64; 3], maxs: [f64; 3], radius: f64) -> bool {
+    kamikaze_distance(origin, mins, maxs) < radius
+}
+
+/// `kamikazeDamage` phase gates: shock from 0, main from 250, done at 2000.
+pub fn kamikaze_phases(count: i32) -> (bool, bool, bool) {
+    (count >= 0, count >= KAMIKAZE_MAIN_AFTER, count >= KAMIKAZE_DONE_AFTER)
+}
+
 #[cfg(test)]
 mod q3_weapon_tests {
     use super::*;
@@ -188,5 +249,23 @@ mod q3_weapon_tests {
         let _ = ray_sphere_intersections([100.0, 100.0, 100.0], 1.0, [0.0, 0.0, 0.0], &mut dir4);
         assert!((dir4[0] - 0.6).abs() < 1e-9);
         assert!((dir4[1] - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn muzzle_and_kamikaze() {
+        assert_eq!(eye_point([1.0, 2.0, 3.0], 4.0), [1.0, 2.0, 7.0]);
+        assert_eq!(muzzle_point([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), [14.0, 0.0, 0.0]);
+        assert_eq!(muzzle_point([0.5, 0.5, 0.5], [1.0, 0.0, 0.0]), [14.0, 0.0, 0.0]);
+        let pitched = pitched_forward([0.0, 0.0, 1.0]);
+        assert!(pitched[2] > 0.9);
+        assert_eq!(kamikaze_axis(5.0, 0.0, 10.0), 0.0);
+        assert_eq!(kamikaze_axis(-5.0, 0.0, 10.0), 5.0);
+        assert_eq!(kamikaze_axis(15.0, 0.0, 10.0), 5.0);
+        assert!(kamikaze_in_range([5.0, 5.0, 5.0], [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 1.0));
+        assert!(!kamikaze_in_range([20.0, 5.0, 5.0], [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 5.0));
+        assert!(kamikaze_in_range([13.0, 5.0, 5.0], [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], 5.0));
+        assert_eq!(kamikaze_phases(0), (true, false, false));
+        assert_eq!(kamikaze_phases(250), (true, true, false));
+        assert_eq!(kamikaze_phases(2000), (true, true, true));
     }
 }

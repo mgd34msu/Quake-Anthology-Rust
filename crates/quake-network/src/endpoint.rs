@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Network endpoint address model.
-//! Port of `src/network/common/endpoint.ts` (pure subset; the async DNS
-//! resolver `resolveAddress` is not ported).
+//! Port of `src/network/common/endpoint.ts`, including `resolveAddress`
+//! as the blocking `resolve_address` (no async runtime in scope).
 
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
 
 /// Endpoint errors mirroring the TS `RangeError` rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,16 @@ pub enum EndpointError {
     InvalidFields,
     /// `parseNetworkAddress` IPv6 record held a different family.
     Ipv6FamilyMismatch,
+    /// `resolveAddress` port suffix is not `:digits`.
+    InvalidAddressPort,
+    /// `resolveAddress` family selection does not match the literal.
+    AddressFamilyMismatch,
+    /// `resolveAddress` saw an unclosed `[` IPv6 literal.
+    UnclosedIpv6Address,
+    /// `resolveAddress` DNS lookup found no usable address.
+    LookupFailed,
+    /// `resolveAddress` family hint is not 0, 4 or 6.
+    InvalidFamily,
 }
 
 impl std::fmt::Display for EndpointError {
@@ -40,6 +50,13 @@ impl std::fmt::Display for EndpointError {
             Self::MissingPort => write!(f, "Network address has no port"),
             Self::InvalidFields => write!(f, "Invalid network address fields"),
             Self::Ipv6FamilyMismatch => write!(f, "IPv6 record contains another address family"),
+            Self::InvalidAddressPort => write!(f, "Invalid address port"),
+            Self::AddressFamilyMismatch => {
+                write!(f, "Address family does not match selection")
+            }
+            Self::UnclosedIpv6Address => write!(f, "Unclosed IPv6 address"),
+            Self::LookupFailed => write!(f, "DNS lookup failed"),
+            Self::InvalidFamily => write!(f, "Invalid address family"),
         }
     }
 }
@@ -290,6 +307,81 @@ pub fn parse_network_address(
     Err(EndpointError::InvalidFields)
 }
 
+/// Synchronous port of TS `resolveAddress` (async `node:dns/promises`
+/// `lookup` there; this crate has no async runtime in scope, so the DNS
+/// resolution blocks the caller). Text parsing, port/family validation
+/// and the IP-literal fast path match the TS oracle: `[v6]` and
+/// `host:port` spellings, `family` 0 (any), 4 or 6, and the literal
+/// family check before falling back to DNS.
+pub fn resolve_address(
+    text: &str,
+    default_port: u32,
+    family: u8,
+) -> Result<NetworkAddress, EndpointError> {
+    if family != 0 && family != 4 && family != 6 {
+        return Err(EndpointError::InvalidFamily);
+    }
+    let (mut host, mut port) = (text, default_port);
+    if text.starts_with('[') {
+        let end = text.find(']').ok_or(EndpointError::UnclosedIpv6Address)?;
+        host = &text[1..end];
+        let suffix = &text[end + 1..];
+        if !suffix.is_empty() {
+            let digits = suffix
+                .strip_prefix(':')
+                .ok_or(EndpointError::InvalidAddressPort)?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(EndpointError::InvalidAddressPort);
+            }
+            port = digits
+                .parse()
+                .map_err(|_| EndpointError::InvalidAddressPort)?;
+        }
+    } else if text.matches(':').count() == 1 {
+        let (h, p) = text.split_once(':').ok_or(EndpointError::InvalidAddressPort)?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(EndpointError::InvalidAddressPort);
+        }
+        host = h;
+        port = p.parse().map_err(|_| EndpointError::InvalidAddressPort)?;
+    }
+    let port_u16 = port_number(port, false)?;
+    if let Ok(literal) = ip_address(host, port, false) {
+        if family != 0 {
+            let literal_family = match literal {
+                NetworkAddress::Ipv4 { .. } => 4u8,
+                _ => 6u8,
+            };
+            if literal_family != family {
+                return Err(EndpointError::AddressFamilyMismatch);
+            }
+        }
+        return Ok(literal);
+    }
+    let resolved = (host, port_u16)
+        .to_socket_addrs()
+        .map_err(|_| EndpointError::LookupFailed)?;
+    for addr in resolved {
+        let matches = family == 0
+            || (family == 4 && addr.is_ipv4())
+            || (family == 6 && addr.is_ipv6());
+        if !matches {
+            continue;
+        }
+        return Ok(match addr.ip() {
+            IpAddr::V4(ip) => NetworkAddress::Ipv4 {
+                host: ip.octets(),
+                port: addr.port(),
+            },
+            IpAddr::V6(ip) => NetworkAddress::Ipv6 {
+                host: ip.to_string(),
+                port: addr.port(),
+            },
+        });
+    }
+    Err(EndpointError::LookupFailed)
+}
+
 /// `isPrivateHost`.
 pub fn is_private_host(hostname: &str) -> bool {
     let host = hostname
@@ -531,5 +623,107 @@ mod tests {
         assert!(is_private_network_address(&NetworkAddress::Loopback {
             id: "x".into()
         }));
+    }
+
+    #[test]
+    fn resolve_address_parses_literal_forms() {
+        assert_eq!(
+            resolve_address("127.0.0.1", 27910, 0),
+            Ok(NetworkAddress::Ipv4 {
+                host: [127, 0, 0, 1],
+                port: 27910,
+            })
+        );
+        assert_eq!(
+            resolve_address("192.168.0.5:27911", 1, 0),
+            Ok(NetworkAddress::Ipv4 {
+                host: [192, 168, 0, 5],
+                port: 27911,
+            })
+        );
+        assert_eq!(
+            resolve_address("[::1]:27910", 1, 0),
+            Ok(NetworkAddress::Ipv6 {
+                host: "::1".to_string(),
+                port: 27910,
+            })
+        );
+        assert_eq!(
+            resolve_address("[2001:db8::1]", 27910, 0),
+            Ok(NetworkAddress::Ipv6 {
+                host: "2001:db8::1".to_string(),
+                port: 27910,
+            })
+        );
+        // Bare (unbracketed) IPv6 carries no port split.
+        assert_eq!(
+            resolve_address("fe80::1", 27910, 6),
+            Ok(NetworkAddress::Ipv6 {
+                host: "fe80::1".to_string(),
+                port: 27910,
+            })
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1", 27910, 4),
+            resolve_address("127.0.0.1", 27910, 0)
+        );
+    }
+
+    #[test]
+    fn resolve_address_rejects_bad_forms() {
+        assert_eq!(
+            resolve_address("[::1", 27910, 0),
+            Err(EndpointError::UnclosedIpv6Address)
+        );
+        assert_eq!(
+            resolve_address("[::1]xyz", 27910, 0),
+            Err(EndpointError::InvalidAddressPort)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1:", 27910, 0),
+            Err(EndpointError::InvalidAddressPort)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1:12a3", 27910, 0),
+            Err(EndpointError::InvalidAddressPort)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1:70000", 27910, 0),
+            Err(EndpointError::InvalidPort)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1", 0, 0),
+            Err(EndpointError::InvalidPort)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1", 27910, 6),
+            Err(EndpointError::AddressFamilyMismatch)
+        );
+        assert_eq!(
+            resolve_address("[::1]", 27910, 4),
+            Err(EndpointError::AddressFamilyMismatch)
+        );
+        assert_eq!(
+            resolve_address("127.0.0.1", 27910, 5),
+            Err(EndpointError::InvalidFamily)
+        );
+    }
+
+    #[test]
+    fn resolve_address_resolves_names() {
+        let v4 = resolve_address("localhost", 27910, 4).unwrap();
+        assert_eq!(
+            v4,
+            NetworkAddress::Ipv4 {
+                host: [127, 0, 0, 1],
+                port: 27910,
+            }
+        );
+        let any = resolve_address("localhost", 27910, 0).unwrap();
+        assert!(any.is_ip());
+        assert_eq!(
+            resolve_address("quake-anthology-nonexistent.invalid", 27910, 0),
+            Err(EndpointError::LookupFailed)
+        );
     }
 }

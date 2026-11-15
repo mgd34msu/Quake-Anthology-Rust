@@ -352,6 +352,17 @@ pub fn makron_pain_move(damage: f64) -> Option<&'static str> {
 /// Makron torso think frame range (346..365).
 pub const MAKRON_TORSO_FIRST: i32 = 346;
 pub const MAKRON_TORSO_LAST: i32 = 365;
+/// Makron small gate: `damage <= 25 && rand < 0.2` swallows the pain.
+pub fn makron_pain_small_blocked(damage: f64, rand: f64) -> bool {
+    damage <= 25.0 && rand < 0.2
+}
+/// Makron pain6 gate: above 150 is none; 111..150 needs both rolls.
+pub fn makron_pain6_blocked(damage: f64, rand1: f64, rand2: f64) -> bool {
+    if damage > 150.0 {
+        return true;
+    }
+    damage > 110.0 && rand1 > 0.45 && rand2 > 0.35
+}
 
 /// Supertank pain move by damage: <=10 pain1, <=25 pain2, else pain3.
 pub fn supertank_pain_move(damage: f64) -> &'static str {
@@ -830,6 +841,11 @@ mod q2_monster_ai_tests {
         assert_eq!(supertank_pain_move(5.0), "supertank_move_pain1");
         assert_eq!(supertank_rocket_flash(27), 70);
         assert_eq!(makron_attack_move(0.5), "makron_move_attack4");
+        assert!(makron_pain_small_blocked(25.0, 0.1));
+        assert!(!makron_pain_small_blocked(25.0, 0.3));
+        assert!(makron_pain6_blocked(151.0, 0.0, 0.0));
+        assert!(makron_pain6_blocked(120.0, 0.5, 0.4));
+        assert!(!makron_pain6_blocked(120.0, 0.5, 0.3));
         assert_eq!(makron_pain_move(30.0), Some("makron_move_pain4"));
         assert_eq!(makron_pain_move(200.0), None);
         assert_eq!(jorg_pain_move(40.0), "jorg_move_pain1");

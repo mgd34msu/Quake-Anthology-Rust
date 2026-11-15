@@ -1,11 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! SOCKS5 UDP relay framing.
-//! Port of the pure byte framing in `src/network/common/socks.ts`
-//! (`socksDatagram`/`readSocksDatagram` plus the `SocksAssociation.open`
-//! handshake byte builders/validators). The async TCP control socket is
-//! not ported.
+//! SOCKS5 UDP relay framing and TCP control.
+//! Port of `src/network/common/socks.ts`: the pure byte framing
+//! (`socksDatagram`/`readSocksDatagram`), the handshake byte
+//! builders/validators, and `SocksAssociation` over a real
+//! `std::net::TcpStream` (blocking port of the async `node:net` control
+//! socket; the same 5-second negotiation deadline and 1024-byte control
+//! cap apply).
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use crate::endpoint::NetworkAddress;
+
+/// Negotiation deadline (`socks.ts` 5000 ms timer; failure surfaces as a
+/// read/write timeout on the control socket).
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded handshake replies (`socks.ts` `bytes.length > 1024` guard).
+const CONTROL_RESPONSE_LIMIT: usize = 1024;
+
+/// SOCKS5 server options (`socks.ts` `SocksOptions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocksOptions {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
 
 /// SOCKS protocol/credential errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +45,16 @@ pub enum SocksError {
     RelayNotIpv4,
     /// Relay port zero.
     RelayPortZero,
+    /// Server name empty or port zero.
+    InvalidServer,
+    /// `open` called twice on one association.
+    AlreadyStarted,
+    /// Negotiation exceeded the 5-second deadline.
+    Timeout,
+    /// Control connection failed or closed mid-handshake.
+    ControlFailed,
+    /// Control response exceeded the 1024-byte cap.
+    ResponseTooLarge,
 }
 
 impl std::fmt::Display for SocksError {
@@ -38,6 +69,11 @@ impl std::fmt::Display for SocksError {
             Self::AssociationRejected => write!(f, "SOCKS UDP association rejected"),
             Self::RelayNotIpv4 => write!(f, "SOCKS relay address is not IPv4"),
             Self::RelayPortZero => write!(f, "SOCKS relay port is zero"),
+            Self::InvalidServer => write!(f, "SOCKS server and port are invalid"),
+            Self::AlreadyStarted => write!(f, "SOCKS association has already started"),
+            Self::Timeout => write!(f, "SOCKS negotiation timed out"),
+            Self::ControlFailed => write!(f, "SOCKS control connection failed"),
+            Self::ResponseTooLarge => write!(f, "SOCKS control response exceeds limit"),
         }
     }
 }
@@ -170,6 +206,153 @@ pub fn parse_relay(reply: &[u8]) -> Result<NetworkAddress, SocksError> {
         host: [reply[0], reply[1], reply[2], reply[3]],
         port,
     })
+}
+
+/// Stateful SOCKS5 UDP association over an owned TCP control socket
+/// (`socks.ts` `SocksAssociation`). The relay address lasts exactly as
+/// long as the control socket: `close` (or any handshake failure) clears
+/// it. Synchronous port of the async `node:net` socket; error values
+/// deliberately avoid native messages, hostnames and credentials, as in
+/// the TS error handler. One-shot: `open` may only be called once.
+pub struct SocksAssociation {
+    stream: Option<TcpStream>,
+    relay: Option<NetworkAddress>,
+    started: bool,
+    failed: bool,
+}
+
+impl SocksAssociation {
+    pub fn new() -> Self {
+        Self {
+            stream: None,
+            relay: None,
+            started: false,
+            failed: false,
+        }
+    }
+
+    /// Relay address while the control socket lives; `None` after
+    /// `close` or any failure.
+    pub fn relay(&self) -> Option<&NetworkAddress> {
+        if self.failed {
+            None
+        } else {
+            self.relay.as_ref()
+        }
+    }
+
+    /// Negotiates the UDP association for `local_port` (the local UDP
+    /// data port, as in `UdpTransport.connectSocks`).
+    pub fn open(&mut self, options: &SocksOptions, local_port: u16) -> Result<(), SocksError> {
+        if self.started {
+            return Err(SocksError::AlreadyStarted);
+        }
+        self.started = true;
+        let result = self.negotiate(options, local_port);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    /// Ends the association; drops the control socket.
+    pub fn close(&mut self) {
+        self.failed = true;
+        self.relay = None;
+        self.stream = None;
+    }
+
+    fn negotiate(&mut self, options: &SocksOptions, local_port: u16) -> Result<(), SocksError> {
+        if options.server.is_empty() || options.port == 0 {
+            return Err(SocksError::InvalidServer);
+        }
+        let username = credential_bytes(&options.username)?;
+        let password = credential_bytes(&options.password)?;
+        let authenticated = !username.is_empty() || !password.is_empty();
+        // TS connects the control socket with `family: 4`.
+        let addresses: Vec<IpAddr> = (options.server.as_str(), options.port)
+            .to_socket_addrs()
+            .map_err(|_| SocksError::ControlFailed)?
+            .map(|addr| addr.ip())
+            .collect();
+        let Some(ip) = addresses.iter().find(|ip| ip.is_ipv4()).copied() else {
+            return Err(SocksError::ControlFailed);
+        };
+        let mut stream =
+            TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, options.port), NEGOTIATION_TIMEOUT)
+                .map_err(|err| control_err(err.kind()))?;
+        stream
+            .set_read_timeout(Some(NEGOTIATION_TIMEOUT))
+            .map_err(|_| SocksError::ControlFailed)?;
+        stream
+            .set_write_timeout(Some(NEGOTIATION_TIMEOUT))
+            .map_err(|_| SocksError::ControlFailed)?;
+        // Read with the same bounded-buffer semantics as the TS handler:
+        // leftover bytes stay buffered for the next read, and the running
+        // total may not exceed 1024 bytes.
+        let mut buffered: Vec<u8> = Vec::new();
+        write_control(&mut stream, &greeting(authenticated))?;
+        let method = read_control(&mut stream, &mut buffered, 2)?;
+        validate_method_reply(&method, authenticated)?;
+        if method[1] == 2 {
+            write_control(&mut stream, &auth_request(&username, &password))?;
+            let reply = read_control(&mut stream, &mut buffered, 2)?;
+            validate_auth_reply(&reply)?;
+        }
+        write_control(&mut stream, &associate_request(local_port))?;
+        let header = read_control(&mut stream, &mut buffered, 4)?;
+        validate_associate_header(&header)?;
+        let reply = read_control(&mut stream, &mut buffered, 6)?;
+        let relay = parse_relay(&reply)?;
+        // The association outlives the handshake without timeouts, as the
+        // TS socket does (its failure detector is the socket lifecycle).
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        self.stream = Some(stream);
+        self.relay = Some(relay);
+        Ok(())
+    }
+}
+
+impl Default for SocksAssociation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn control_err(kind: std::io::ErrorKind) -> SocksError {
+    if kind == std::io::ErrorKind::TimedOut {
+        SocksError::Timeout
+    } else {
+        SocksError::ControlFailed
+    }
+}
+
+fn write_control(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), SocksError> {
+    stream
+        .write_all(bytes)
+        .map_err(|err| control_err(err.kind()))
+}
+
+fn read_control(
+    stream: &mut TcpStream,
+    buffered: &mut Vec<u8>,
+    len: usize,
+) -> Result<Vec<u8>, SocksError> {
+    let mut chunk = [0u8; 256];
+    while buffered.len() < len {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|err| control_err(err.kind()))?;
+        if n == 0 {
+            return Err(SocksError::ControlFailed);
+        }
+        if buffered.len() + n > CONTROL_RESPONSE_LIMIT {
+            return Err(SocksError::ResponseTooLarge);
+        }
+        buffered.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buffered.drain(..len).collect())
 }
 
 #[cfg(test)]
@@ -322,6 +505,51 @@ mod tests {
     }
 
     #[test]
+    fn association_rejects_bad_options() {
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(
+                &SocksOptions {
+                    server: String::new(),
+                    port: 1080,
+                    username: String::new(),
+                    password: String::new(),
+                },
+                27910
+            ),
+            Err(SocksError::InvalidServer)
+        );
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(
+                &SocksOptions {
+                    server: "127.0.0.1".to_string(),
+                    port: 0,
+                    username: String::new(),
+                    password: String::new(),
+                },
+                27910
+            ),
+            Err(SocksError::InvalidServer)
+        );
+        // Overlong credential fails before any connection is made.
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(
+                &SocksOptions {
+                    server: "127.0.0.1".to_string(),
+                    port: 1080,
+                    username: "x".repeat(256),
+                    password: String::new(),
+                },
+                27910
+            ),
+            Err(SocksError::CredentialTooLong)
+        );
+        assert_eq!(assoc.relay(), None);
+    }
+
+    #[test]
     fn relay_match_predicate() {
         let relay = host();
         assert!(is_socks_relay(&host(), &relay));
@@ -347,5 +575,187 @@ mod tests {
             },
             &relay
         ));
+    }
+
+    /// Spawns a scripted fake SOCKS5 server on loopback; returns its port.
+    fn fake_server(handler: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                handler(stream);
+            }
+        });
+        port
+    }
+
+    fn options(server_port: u16, username: &str, password: &str) -> SocksOptions {
+        SocksOptions {
+            server: "127.0.0.1".to_string(),
+            port: server_port,
+            username: username.to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    fn read_exact(stream: &mut TcpStream, len: usize) -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    fn write_all(stream: &mut TcpStream, bytes: &[u8]) {
+        use std::io::Write;
+        stream.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn association_no_auth_round_trip() {
+        let server_port = fake_server(|mut stream| {
+            assert_eq!(read_exact(&mut stream, 3), vec![5, 1, 0]);
+            write_all(&mut stream, &[5, 0]);
+            assert_eq!(read_exact(&mut stream, 10), associate_request(27910));
+            write_all(
+                &mut stream,
+                &[5, 0, 0, 1, 10, 0, 0, 9, 0x6d, 0x06],
+            );
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(assoc.open(&options(server_port, "", ""), 27910), Ok(()));
+        assert_eq!(
+            assoc.relay(),
+            Some(&NetworkAddress::Ipv4 {
+                host: [10, 0, 0, 9],
+                port: 27910,
+            })
+        );
+        // One-shot: a second open is rejected.
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::AlreadyStarted)
+        );
+        assoc.close();
+        assert_eq!(assoc.relay(), None);
+        assoc.close();
+    }
+
+    #[test]
+    fn association_auth_round_trip() {
+        let server_port = fake_server(|mut stream| {
+            assert_eq!(read_exact(&mut stream, 4), vec![5, 2, 0, 2]);
+            write_all(&mut stream, &[5, 2]);
+            assert_eq!(
+                read_exact(&mut stream, 3 + 2 + 2),
+                auth_request(b"u1", b"p1")
+            );
+            write_all(&mut stream, &[1, 0]);
+            assert_eq!(read_exact(&mut stream, 10), associate_request(27910));
+            write_all(&mut stream, &[5, 0, 0, 1, 10, 0, 0, 9, 0x6d, 0x06]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(assoc.open(&options(server_port, "u1", "p1"), 27910), Ok(()));
+        assert_eq!(
+            assoc.relay(),
+            Some(&NetworkAddress::Ipv4 {
+                host: [10, 0, 0, 9],
+                port: 27910,
+            })
+        );
+    }
+
+    #[test]
+    fn association_handshake_rejections() {
+        let mk = |reply: &'static [u8], expect_auth: bool| {
+            let server_port = fake_server(move |mut stream| {
+                // Greeting is 3 bytes (no auth) or 4 bytes (auth).
+                let len = if expect_auth { 4 } else { 3 };
+                read_exact(&mut stream, len);
+                write_all(&mut stream, reply);
+            });
+            let mut assoc = SocksAssociation::new();
+            let (user, pass) = if expect_auth { ("u", "p") } else { ("", "") };
+            assoc.open(&options(server_port, user, pass), 27910)
+        };
+        assert_eq!(mk(&[5, 255], false), Err(SocksError::MethodRejected));
+        assert_eq!(mk(&[5, 2], false), Err(SocksError::MethodRejected));
+        assert_eq!(mk(&[4, 0], true), Err(SocksError::MethodRejected));
+        // Auth selected but the reply is not [1, 0].
+        let server_port = fake_server(|mut stream| {
+            read_exact(&mut stream, 4);
+            write_all(&mut stream, &[5, 2]);
+            read_exact(&mut stream, 3 + 1 + 1);
+            write_all(&mut stream, &[1, 1]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "u", "p"), 27910),
+            Err(SocksError::AuthFailed)
+        );
+        // UDP-associate reply not [5, 0, 0, ...].
+        let server_port = fake_server(|mut stream| {
+            read_exact(&mut stream, 3);
+            write_all(&mut stream, &[5, 0]);
+            read_exact(&mut stream, 10);
+            write_all(&mut stream, &[5, 1, 0, 1, 10, 0, 0, 9, 0x6d, 0x06]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::AssociationRejected)
+        );
+        // Relay address type is not IPv4.
+        let server_port = fake_server(|mut stream| {
+            read_exact(&mut stream, 3);
+            write_all(&mut stream, &[5, 0]);
+            read_exact(&mut stream, 10);
+            write_all(&mut stream, &[5, 0, 0, 3, 10, 0, 0, 9, 0x6d, 0x06]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::RelayNotIpv4)
+        );
+        // Relay port is zero.
+        let server_port = fake_server(|mut stream| {
+            read_exact(&mut stream, 3);
+            write_all(&mut stream, &[5, 0]);
+            read_exact(&mut stream, 10);
+            write_all(&mut stream, &[5, 0, 0, 1, 10, 0, 0, 9, 0, 0]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::RelayPortZero)
+        );
+    }
+
+    #[test]
+    fn association_control_failures() {
+        // Server closes without speaking.
+        let server_port = fake_server(|_stream| {});
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::ControlFailed)
+        );
+        // Refused connection (nothing listening).
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(9, "", ""), 27910),
+            Err(SocksError::ControlFailed)
+        );
+        // Oversize control response (over the 1024-byte cap).
+        let server_port = fake_server(|mut stream| {
+            read_exact(&mut stream, 3);
+            write_all(&mut stream, &vec![0u8; 2000]);
+        });
+        let mut assoc = SocksAssociation::new();
+        assert_eq!(
+            assoc.open(&options(server_port, "", ""), 27910),
+            Err(SocksError::ResponseTooLarge)
+        );
     }
 }

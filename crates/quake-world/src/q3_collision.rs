@@ -197,6 +197,136 @@ impl<'a> Q3Collision<'a> {
             },
         }
     }
+
+    /// `traceMedia` in `world/collision/q3/index.ts`.
+    pub fn trace_media(&self, query: &ContractTraceQuery, fraction: f32) -> crate::media::TraceMedia {
+        let model = match &query.target {
+            QueryTarget::World => 0i32,
+            QueryTarget::Model { model, .. } => *model as i32,
+        };
+        let (mask, _, _) = policy_mask_and_flags(&query.policy);
+        let shape = match query.shape {
+            quake_contracts::scene_trace::TraceShape::Point => TraceShape::Point,
+            quake_contracts::scene_trace::TraceShape::Box { bounds } => TraceShape::Box {
+                mins: bounds.min,
+                maxs: bounds.max,
+            },
+            quake_contracts::scene_trace::TraceShape::Capsule { bounds } => TraceShape::Capsule {
+                mins: bounds.min,
+                maxs: bounds.max,
+            },
+        };
+        let local = TraceQuery {
+            start: query.start,
+            end: query.end,
+            shape,
+            mask,
+            model_index: Some(model),
+            curves: None,
+            player_curve_clip: None,
+        };
+        self.world.trace_media(&local, fraction)
+    }
+}
+
+#[cfg(test)]
+mod q3_collision_tests {
+    use super::*;
+    use quake_contracts::math::{bounds, plane, vec3};
+    use quake_contracts::scene::{BspChild, BspNode, BspPlane, Q3BspBrush, Q3BspBrushSide, Q3BspLeaf, Q3BspModel, Q3BspShader, Q3WorldGeometry};
+    use quake_contracts::scene_trace::{PointContentsQuery, TracePolicy, TraceShape as ContractShape};
+
+    fn map() -> crate::q3_map::CollisionMapData {
+        let plane = |normal: Vec3, distance: f32, plane_type: i32| BspPlane {
+            plane: plane(normal, distance),
+            plane_type,
+            signbits: 0,
+        };
+        let envelope = bounds(vec3(-64.0, -64.0, -64.0), vec3(64.0, 64.0, 64.0));
+        let geometry = Q3WorldGeometry {
+            entities: String::new(),
+            shaders: vec![Q3BspShader { name: "solid".to_string(), surface_flags: 16, content_flags: 1 }],
+            planes: vec![
+                plane(vec3(0.0, 0.0, -1.0), 0.0, 5),
+                plane(vec3(0.0, 0.0, 1.0), 10.0, 2),
+                plane(vec3(1.0, 0.0, 0.0), 64.0, 0),
+                plane(vec3(-1.0, 0.0, 0.0), 64.0, 3),
+                plane(vec3(0.0, 1.0, 0.0), 64.0, 1),
+                plane(vec3(0.0, -1.0, 0.0), 64.0, 4),
+            ],
+            nodes: vec![BspNode { plane: 1, children: [BspChild::Leaf { index: 0 }, BspChild::Leaf { index: 1 }] }],
+            leaves: vec![
+                Q3BspLeaf { cluster: 0, area: 0, bounds: envelope, surfaces: (0, 0), brushes: (0, 1) },
+                Q3BspLeaf { cluster: 1, area: 1, bounds: envelope, surfaces: (0, 0), brushes: (0, 0) },
+            ],
+            leaf_surfaces: vec![],
+            leaf_brushes: vec![0],
+            models: vec![Q3BspModel { bounds: envelope, surfaces: (0, 0), brushes: (0, 0) }],
+            brushes: vec![Q3BspBrush { sides: (0, 6), shader: 0 }],
+            brush_sides: vec![
+                Q3BspBrushSide { plane: 0, shader: 0 },
+                Q3BspBrushSide { plane: 1, shader: 0 },
+                Q3BspBrushSide { plane: 2, shader: 0 },
+                Q3BspBrushSide { plane: 3, shader: 0 },
+                Q3BspBrushSide { plane: 4, shader: 0 },
+                Q3BspBrushSide { plane: 5, shader: 0 },
+            ],
+            vertices: vec![],
+            indices: vec![],
+            surfaces: vec![],
+            visibility: None,
+        };
+        crate::q3_map::decoded_collision_map(&geometry)
+    }
+
+    #[test]
+    fn dispatcher_trace_hit_and_miss() {
+        let data = map();
+        let collision = Q3Collision::new(&data);
+        let query = ContractTraceQuery {
+            start: vec3(0.0, 0.0, 10.0),
+            end: vec3(0.0, 0.0, -10.0),
+            shape: ContractShape::Point,
+            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
+            target: QueryTarget::World,
+            pass_actor: None,
+        };
+        let result = collision.trace(&query);
+        match result {
+            TraceResult::Q3 { fields, contents, .. } => {
+                assert!(fields.fraction < 1.0);
+                assert_eq!(contents, 1);
+            }
+            _ => panic!("expected q3 trace"),
+        }
+        let point_query = PointContentsQuery {
+            point: vec3(0.0, 0.0, 5.0),
+            target: QueryTarget::World,
+            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
+            pass_actor: None,
+        };
+        let contents = collision.point_contents(&point_query);
+        match contents {
+            PointContentsResult::Q3 { contents } => assert_eq!(contents, 1),
+            _ => panic!("expected q3 contents"),
+        }
+    }
+
+    #[test]
+    fn dispatcher_media_open() {
+        let data = map();
+        let collision = Q3Collision::new(&data);
+        let query = ContractTraceQuery {
+            start: vec3(0.0, 0.0, 20.0),
+            end: vec3(0.0, 0.0, 30.0),
+            shape: ContractShape::Point,
+            policy: TracePolicy::Q3 { contents_mask: 1, curves: true, player_curve_clip: true },
+            target: QueryTarget::World,
+            pass_actor: None,
+        };
+        let media = collision.trace_media(&query, 1.0);
+        assert!(media.in_open);
+    }
 }
 
 fn query_target_none() -> Option<(Vec3, Vec3)> {

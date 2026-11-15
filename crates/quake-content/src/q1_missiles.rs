@@ -128,6 +128,62 @@ pub fn spike_class(kind: &str) -> &'static str {
     }
 }
 
+/// Spike projectile kind: the super variant flies as `superspike`.
+pub fn spike_projectile(kind: &str) -> &'static str {
+    if kind == "superspike" {
+        "superspike"
+    } else {
+        "spike"
+    }
+}
+
+/// Enforcer laser glow: the standard bolt carries effect 8, the alt bolt none.
+pub fn laser_glow(is_alt: bool) -> Option<i32> {
+    if is_alt {
+        None
+    } else {
+        Some(8)
+    }
+}
+
+/// `createMissile` yaw for a velocity (0..360).
+pub fn yaw_for(direction: [f64; 3]) -> f64 {
+    let yaw = direction[1].atan2(direction[0]) * 180.0 / std::f64::consts::PI;
+    if yaw < 0.0 {
+        yaw + 360.0
+    } else {
+        yaw
+    }
+}
+
+/// `createMissile` flight angles: (pitch, yaw) for a velocity.
+pub fn missile_angles(velocity: [f64; 3]) -> (f64, f64) {
+    let horizontal = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+    let pitch = -velocity[2].atan2(horizontal) * 180.0 / std::f64::consts::PI;
+    (pitch, yaw_for(velocity))
+}
+
+/// Ogre grenade blast radius, lifetime and spin.
+pub const OGRE_GRENADE_RADIUS: usize = 40;
+pub const OGRE_GRENADE_LIFE: f64 = 2.5;
+pub const OGRE_GRENADE_ANGULAR: f64 = 300.0;
+
+/// Zombie grenade lifetime, direct damage and spin.
+pub const ZOMBIE_GRENADE_LIFE: f64 = 2.5;
+pub const ZOMBIE_GRENADE_DAMAGE: usize = 10;
+pub const ZOMBIE_GRENADE_ANGULAR: (f64, f64, f64) = (3000.0, 1000.0, 2000.0);
+
+/// Vore ball speed, spin, spawn raise, zombie hit and blast radius.
+pub const VORE_BALL_SPEED: f64 = 400.0;
+pub const VORE_BALL_ANGULAR: f64 = 300.0;
+pub const VORE_BALL_UP: f64 = 10.0;
+pub const VORE_BALL_ZOMBIE_DAMAGE: usize = 110;
+pub const VORE_BALL_RADIUS: usize = 40;
+
+/// `castLightning` reach and blood spray.
+pub const LIGHTNING_RANGE: f64 = 600.0;
+pub const LIGHTNING_BLOOD: usize = 40;
+
 #[cfg(test)]
 mod q1_missiles_tests {
     use super::*;
@@ -174,5 +230,24 @@ mod q1_missiles_tests {
         assert_eq!(weapon_rank("nailgun"), 6);
         assert_eq!(weapon_rank("axe"), 7);
         assert_eq!(weapon_rank("lightning"), 1);
+    }
+
+    #[test]
+    fn spike_and_laser_kinds() {
+        assert_eq!(spike_projectile("superspike"), "superspike");
+        assert_eq!(spike_projectile("spike"), "spike");
+        assert_eq!(spike_projectile("wizard2"), "spike");
+        assert_eq!(laser_glow(false), Some(8));
+        assert_eq!(laser_glow(true), None);
+        assert_eq!(yaw_for([1.0, 0.0, 0.0]), 0.0);
+        assert!((yaw_for([0.0, -1.0, 0.0]) - 270.0).abs() < 1e-9);
+        let (pitch, yaw) = missile_angles([1.0, 0.0, 0.0]);
+        assert_eq!(pitch, 0.0);
+        assert_eq!(yaw, 0.0);
+        let (pitch, yaw) = missile_angles([0.0, 1.0, -1.0]);
+        assert!((pitch - 45.0).abs() < 1e-9);
+        assert!((yaw - 90.0).abs() < 1e-9);
+        assert_eq!((OGRE_GRENADE_RADIUS, ZOMBIE_GRENADE_DAMAGE), (40, 10));
+        assert_eq!(VORE_BALL_ZOMBIE_DAMAGE, 110);
     }
 }

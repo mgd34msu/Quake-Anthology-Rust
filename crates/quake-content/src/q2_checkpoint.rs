@@ -35,6 +35,342 @@ pub fn counters_len(counters: usize) -> usize {
     counters
 }
 
+/// Player / character checkpoint version (`version: 1` literal).
+pub const PLAYER_CHECKPOINT_VERSION: i32 = 1;
+
+/// Saved inventory entry (`InventoryEntry`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedInventoryEntry {
+    pub item: String,
+    pub count: f64,
+    pub capacity: f64,
+}
+
+/// Saved armor (`ArmorState`): kind tags plus points/cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedArmor {
+    pub regular_kind: String,
+    pub powered_kind: String,
+    pub points: f64,
+    pub cells: f64,
+}
+
+/// Saved player carry (`Q2PlayerCarry`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPlayerCarry {
+    pub health: f64,
+    pub maximum_health: f64,
+    pub armor: SavedArmor,
+    pub inventory: Vec<SavedInventoryEntry>,
+    pub weapon: Option<String>,
+    pub selected_item: Option<String>,
+    pub score: i32,
+    pub flags: i32,
+    pub power_cubes: i32,
+}
+
+/// Live player state (`Q2PlayerState`); the checkpoint swaps the
+/// `chaseTarget` actor for a saved reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2PlayerState {
+    pub use_q2_weapons: bool,
+    pub use_q2_inventory: bool,
+    pub spawn_inventory: Vec<SavedInventoryEntry>,
+    pub userinfo: String,
+    pub name: String,
+    pub skin: String,
+    pub gender: String,
+    pub fov: f64,
+    pub hand: String,
+    pub spectator: bool,
+    pub requested_spectator: bool,
+    pub connected: bool,
+    pub dead: bool,
+    pub gibbed: bool,
+    pub noclip: bool,
+    pub god: bool,
+    pub notarget: bool,
+    pub score: i32,
+    pub ping: i32,
+    pub respawn_time: f64,
+    pub air_finished: f64,
+    pub next_drown_time: f64,
+    pub drown_damage: f64,
+    pub old_water_level: i32,
+    pub breather_sound: i32,
+    pub pain_debounce: i32,
+    pub damage_blood: f64,
+    pub damage_armor: f64,
+    pub damage_power_armor: f64,
+    pub damage_knockback: f64,
+    pub damage_from: [f64; 3],
+    pub damage_blend: [f64; 3],
+    pub damage_alpha: f64,
+    pub bonus_alpha: f64,
+    pub damage_pitch: f64,
+    pub damage_roll: f64,
+    pub damage_time: f64,
+    pub power_armor_time: f64,
+    pub fall_time: f64,
+    pub fall_value: f64,
+    pub help_changed: i32,
+    pub game_help_changed: i32,
+    pub landmark_free_fall: bool,
+    pub landmark_noise_time: f64,
+    pub old_velocity: [f64; 3],
+    pub old_view_angles: [f64; 3],
+    pub killer_yaw: f64,
+    pub buttons: i32,
+    pub latched_buttons: i32,
+    pub weapon_thunk: bool,
+    pub bob_time: f64,
+    pub bob_move: f64,
+    pub event: String,
+    pub animation_priority: i32,
+    pub animation_end: i32,
+    pub animation_duck: bool,
+    pub animation_run: bool,
+    pub loop_sound: String,
+    pub selected_item: Option<String>,
+    pub jump_held: bool,
+    pub show_scores: bool,
+    pub show_inventory: bool,
+    pub show_help: bool,
+    pub chase_target: Option<(i32, i32)>,
+    pub coop_respawn: Option<SavedPlayerCarry>,
+    pub flood_times: Vec<f64>,
+    pub flood_lock_until: f64,
+    pub slot: i32,
+    pub entered_at: f64,
+}
+
+/// `Q2PlayerStateCheckpoint`: `Q2PlayerState` with a saved chase target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2PlayerStateCheckpoint {
+    pub state: Q2PlayerState,
+    /// `chaseTarget` as a saved actor reference.
+    pub chase_target: Option<SavedActor>,
+}
+
+/// Encode: capture a live player state as a checkpoint.
+pub fn save_player_state(state: &Q2PlayerState) -> Q2PlayerStateCheckpoint {
+    Q2PlayerStateCheckpoint {
+        state: Q2PlayerState {
+            chase_target: None,
+            ..state.clone()
+        },
+        chase_target: save_actor(state.chase_target),
+    }
+}
+
+/// Decode: restore a checkpoint into a live state.
+pub fn restore_player_state(
+    cp: &Q2PlayerStateCheckpoint,
+    resolve: &impl Fn(&SavedActor) -> (i32, i32),
+) -> Q2PlayerState {
+    Q2PlayerState {
+        chase_target: cp.chase_target.map(|s| resolve(&s)),
+        ..cp.state.clone()
+    }
+}
+
+/// Saved landmark carry (`Q2LandmarkCarry` with a saved player).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedLandmarkCarry {
+    pub player: SavedActor,
+    pub name: String,
+    pub relative_origin: [f64; 3],
+    pub relative_velocity: [f64; 3],
+    pub relative_view_angles: [f64; 3],
+}
+
+/// `Q2PlayerIntermissionCheckpoint`: playing vs. intermission.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IntermissionCheckpoint {
+    Playing,
+    Intermission {
+        map: String,
+        started: f64,
+        exit: bool,
+        landmark: Option<SavedLandmarkCarry>,
+    },
+}
+
+/// `Q2PlayerRules`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2PlayerRules {
+    pub password: String,
+    pub spectator_password: String,
+    pub max_spectators: i32,
+    pub cheats: bool,
+    pub time_limit_minutes: i32,
+    pub frag_limit: i32,
+    pub map_list: Vec<String>,
+    pub map_list_shuffle: bool,
+    pub next_map: String,
+    pub spawn_point: String,
+    pub flood_messages: i32,
+    pub flood_seconds: i32,
+    pub flood_wait_seconds: i32,
+    pub roll_speed: f64,
+    pub roll_angle: f64,
+    pub run_pitch: f64,
+    pub run_roll: f64,
+    pub bob_up: f64,
+    pub bob_pitch: f64,
+    pub bob_roll: f64,
+    pub gun_offset: [f64; 3],
+}
+
+/// One saved player row (`Q2PlayersCheckpoint.players`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPlayer {
+    pub actor: SavedActor,
+    pub state: Q2PlayerStateCheckpoint,
+}
+
+/// `Q2PlayersCheckpoint`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2PlayersCheckpoint {
+    pub version: i32,
+    pub corpse_index: i32,
+    pub death_animation: i32,
+    pub pain_animation: i32,
+    pub rules: Q2PlayerRules,
+    pub intermission: IntermissionCheckpoint,
+    pub players: Vec<SavedPlayer>,
+}
+
+/// Players checkpoint version valid: only 1.
+pub fn players_version_valid(version: i32) -> bool {
+    version == PLAYER_CHECKPOINT_VERSION
+}
+
+/// Capture intermission: the landmark player is saved.
+pub fn save_intermission(inter: &IntermissionCheckpoint) -> IntermissionCheckpoint {
+    inter.clone()
+}
+
+/// Character entity pick (`Q2Entity` subset in `Q2CharacterCheckpoint`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedCharacterEntity {
+    pub model: String,
+    pub model2: String,
+    pub model3: String,
+    pub model4: String,
+    pub skin: i32,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub scale: f64,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub flags: i32,
+    pub server_flags: i32,
+    pub view_height: f64,
+    pub max_health: f64,
+    pub sound: String,
+    pub visible: bool,
+}
+
+/// Live attack provenance (`AttackProvenance`); the checkpoint saves
+/// attacker, inflictor, and originating projectile as actor ids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveAttack {
+    pub sequence: i64,
+    pub time: f64,
+    pub attacker: Option<(i32, i32)>,
+    pub inflictor: Option<(i32, i32)>,
+    pub originating_projectile: Option<(i32, i32)>,
+    pub weapon: Option<String>,
+    pub weapon_provider: String,
+    pub damage_powerup_owner: Option<String>,
+    pub combat_provider: String,
+    pub inventory_provider: String,
+    pub movement_provider: String,
+    pub cause_kind: String,
+    pub means_of_death: i32,
+    pub damage_flags: i32,
+}
+
+/// `Q2AttackCheckpoint`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedAttack {
+    pub sequence: i64,
+    pub time: f64,
+    pub attacker: Option<SavedActor>,
+    pub inflictor: Option<SavedActor>,
+    pub originating_projectile: Option<SavedActor>,
+    pub weapon: Option<String>,
+    pub weapon_provider: String,
+    pub damage_powerup_owner: Option<String>,
+    pub combat_provider: String,
+    pub inventory_provider: String,
+    pub movement_provider: String,
+    pub cause_kind: String,
+    pub means_of_death: i32,
+    pub damage_flags: i32,
+}
+
+/// Encode an attack (`saveQ2Attack`).
+pub fn save_attack(attack: &LiveAttack) -> SavedAttack {
+    SavedAttack {
+        sequence: attack.sequence,
+        time: attack.time,
+        attacker: save_actor(attack.attacker),
+        inflictor: save_actor(attack.inflictor),
+        originating_projectile: save_actor(attack.originating_projectile),
+        weapon: attack.weapon.clone(),
+        weapon_provider: attack.weapon_provider.clone(),
+        damage_powerup_owner: attack.damage_powerup_owner.clone(),
+        combat_provider: attack.combat_provider.clone(),
+        inventory_provider: attack.inventory_provider.clone(),
+        movement_provider: attack.movement_provider.clone(),
+        cause_kind: attack.cause_kind.clone(),
+        means_of_death: attack.means_of_death,
+        damage_flags: attack.damage_flags,
+    }
+}
+
+/// Decode an attack (`restoreQ2Attack`).
+pub fn restore_attack(
+    cp: &SavedAttack,
+    resolve: &impl Fn(&SavedActor) -> (i32, i32),
+) -> LiveAttack {
+    LiveAttack {
+        sequence: cp.sequence,
+        time: cp.time,
+        attacker: cp.attacker.map(|s| resolve(&s)),
+        inflictor: cp.inflictor.map(|s| resolve(&s)),
+        originating_projectile: cp.originating_projectile.map(|s| resolve(&s)),
+        weapon: cp.weapon.clone(),
+        weapon_provider: cp.weapon_provider.clone(),
+        damage_powerup_owner: cp.damage_powerup_owner.clone(),
+        combat_provider: cp.combat_provider.clone(),
+        inventory_provider: cp.inventory_provider.clone(),
+        movement_provider: cp.movement_provider.clone(),
+        cause_kind: cp.cause_kind.clone(),
+        means_of_death: cp.means_of_death,
+        damage_flags: cp.damage_flags,
+    }
+}
+
+/// `Q2CharacterCheckpoint`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2CharacterCheckpoint {
+    pub version: i32,
+    pub pain_index: i32,
+    pub death_index: i32,
+    pub state: Q2PlayerStateCheckpoint,
+    pub rules: Q2PlayerRules,
+    pub entity: SavedCharacterEntity,
+    pub last_attack: Option<SavedAttack>,
+}
+
+/// Character checkpoint version valid: only 1.
+pub fn character_version_valid(version: i32) -> bool {
+    version == PLAYER_CHECKPOINT_VERSION
+}
+
 #[cfg(test)]
 mod q2_checkpoint_tests {
     use super::*;
@@ -72,5 +408,220 @@ mod q2_checkpoint_tests {
             "Q2 checkpoint references missing actor 3:2"
         );
         assert_eq!(counters_len(4), 4);
+    }
+
+    fn sample_state() -> Q2PlayerState {
+        Q2PlayerState {
+            use_q2_weapons: true,
+            use_q2_inventory: true,
+            spawn_inventory: vec![SavedInventoryEntry {
+                item: "q2:weapon_blaster".to_string(),
+                count: 1.0,
+                capacity: 1.0,
+            }],
+            userinfo: "name\\Tester".to_string(),
+            name: "Tester".to_string(),
+            skin: "male/grunt".to_string(),
+            gender: "male".to_string(),
+            fov: 90.0,
+            hand: "right".to_string(),
+            spectator: false,
+            requested_spectator: false,
+            connected: true,
+            dead: false,
+            gibbed: false,
+            noclip: false,
+            god: false,
+            notarget: false,
+            score: 7,
+            ping: 12,
+            respawn_time: 0.0,
+            air_finished: 12.0,
+            next_drown_time: 0.0,
+            drown_damage: 2.0,
+            old_water_level: 0,
+            breather_sound: 0,
+            pain_debounce: 0,
+            damage_blood: 5.0,
+            damage_armor: 0.0,
+            damage_power_armor: 0.0,
+            damage_knockback: 30.0,
+            damage_from: [1.0, 2.0, 3.0],
+            damage_blend: [0.0, 0.0, 0.0],
+            damage_alpha: 0.0,
+            bonus_alpha: 0.0,
+            damage_pitch: 0.0,
+            damage_roll: 0.0,
+            damage_time: 0.0,
+            power_armor_time: 0.0,
+            fall_time: 0.0,
+            fall_value: 0.0,
+            help_changed: 0,
+            game_help_changed: 0,
+            landmark_free_fall: false,
+            landmark_noise_time: 0.0,
+            old_velocity: [0.0, 0.0, 0.0],
+            old_view_angles: [0.0, 0.0, 0.0],
+            killer_yaw: 0.0,
+            buttons: 0,
+            latched_buttons: 0,
+            weapon_thunk: false,
+            bob_time: 0.0,
+            bob_move: 0.0,
+            event: String::new(),
+            animation_priority: 0,
+            animation_end: 39,
+            animation_duck: false,
+            animation_run: false,
+            loop_sound: String::new(),
+            selected_item: Some("q2:weapon_blaster".to_string()),
+            jump_held: false,
+            show_scores: false,
+            show_inventory: false,
+            show_help: false,
+            chase_target: Some((4, 1)),
+            coop_respawn: None,
+            flood_times: vec![1.0, 2.0],
+            flood_lock_until: 0.0,
+            slot: 0,
+            entered_at: 5.0,
+        }
+    }
+
+    fn sample_rules() -> Q2PlayerRules {
+        Q2PlayerRules {
+            password: String::new(),
+            spectator_password: String::new(),
+            max_spectators: 4,
+            cheats: false,
+            time_limit_minutes: 0,
+            frag_limit: 0,
+            map_list: vec!["b1".to_string()],
+            map_list_shuffle: false,
+            next_map: String::new(),
+            spawn_point: String::new(),
+            flood_messages: 4,
+            flood_seconds: 4,
+            flood_wait_seconds: 10,
+            roll_speed: 200.0,
+            roll_angle: 2.0,
+            run_pitch: 0.002,
+            run_roll: 0.005,
+            bob_up: 0.005,
+            bob_pitch: 0.002,
+            bob_roll: 0.002,
+            gun_offset: [0.0, 0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn player_state_round_trip() {
+        let live = sample_state();
+        let cp = save_player_state(&live);
+        assert_eq!(cp.chase_target, Some(SavedActor { slot: 4, generation: 1 }));
+        let restored = restore_player_state(&cp, &|s: &SavedActor| (s.slot, s.generation));
+        assert_eq!(restored, live);
+        // Null chase target round-trips as null.
+        let mut no_target = sample_state();
+        no_target.chase_target = None;
+        let cp2 = save_player_state(&no_target);
+        assert_eq!(cp2.chase_target, None);
+        let restored2 = restore_player_state(&cp2, &|s: &SavedActor| (s.slot, s.generation));
+        assert_eq!(restored2, no_target);
+    }
+
+    #[test]
+    fn players_checkpoint_round_trip() {
+        assert!(players_version_valid(1));
+        assert!(!players_version_valid(2));
+        assert!(character_version_valid(1));
+        let cp = Q2PlayersCheckpoint {
+            version: 1,
+            corpse_index: 2,
+            death_animation: 1,
+            pain_animation: 0,
+            rules: sample_rules(),
+            intermission: IntermissionCheckpoint::Intermission {
+                map: "b1".to_string(),
+                started: 3.0,
+                exit: true,
+                landmark: Some(SavedLandmarkCarry {
+                    player: SavedActor { slot: 0, generation: 0 },
+                    name: "lm1".to_string(),
+                    relative_origin: [1.0, 0.0, 0.0],
+                    relative_velocity: [0.0, 0.0, 0.0],
+                    relative_view_angles: [0.0, 0.0, 0.0],
+                }),
+            },
+            players: vec![SavedPlayer {
+                actor: SavedActor { slot: 0, generation: 0 },
+                state: save_player_state(&sample_state()),
+            }],
+        };
+        assert_eq!(cp.players.len(), 1);
+        assert_eq!(cp.corpse_index, 2);
+        assert_eq!(save_intermission(&IntermissionCheckpoint::Playing), IntermissionCheckpoint::Playing);
+        match &cp.intermission {
+            IntermissionCheckpoint::Intermission { map, .. } => assert_eq!(map, "b1"),
+            _ => panic!("intermission"),
+        }
+    }
+
+    #[test]
+    fn attack_round_trip() {
+        let live = LiveAttack {
+            sequence: 9,
+            time: 2.5,
+            attacker: Some((1, 0)),
+            inflictor: None,
+            originating_projectile: Some((7, 2)),
+            weapon: Some("q2:weapon_railgun".to_string()),
+            weapon_provider: "base".to_string(),
+            damage_powerup_owner: None,
+            combat_provider: "base".to_string(),
+            inventory_provider: "base".to_string(),
+            movement_provider: "base".to_string(),
+            cause_kind: "q2".to_string(),
+            means_of_death: 12,
+            damage_flags: 0,
+        };
+        let cp = save_attack(&live);
+        assert_eq!(cp.attacker, Some(SavedActor { slot: 1, generation: 0 }));
+        assert_eq!(cp.inflictor, None);
+        let restored = restore_attack(&cp, &|s: &SavedActor| (s.slot, s.generation));
+        assert_eq!(restored, live);
+    }
+
+    #[test]
+    fn character_checkpoint_shapes() {
+        let cp = Q2CharacterCheckpoint {
+            version: 1,
+            pain_index: 0,
+            death_index: 0,
+            state: save_player_state(&sample_state()),
+            rules: sample_rules(),
+            entity: SavedCharacterEntity {
+                model: "players/male/tris.md2".to_string(),
+                model2: String::new(),
+                model3: String::new(),
+                model4: String::new(),
+                skin: 0,
+                frame: 0,
+                old_frame: 0,
+                scale: 1.0,
+                effects: 0,
+                render_flags: 0,
+                flags: 0,
+                server_flags: 0,
+                view_height: 22.0,
+                max_health: 100.0,
+                sound: String::new(),
+                visible: true,
+            },
+            last_attack: None,
+        };
+        assert_eq!(cp.version, 1);
+        assert_eq!(cp.entity.view_height, 22.0);
+        assert_eq!(cp.last_attack, None);
     }
 }

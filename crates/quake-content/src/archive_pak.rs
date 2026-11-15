@@ -158,6 +158,42 @@ pub fn read_pak_directory(
     Ok(entries)
 }
 
+/// Directory-byte variant of `readPakDirectory`: the caller supplies
+/// exactly the directory bytes plus the absolute directory offset above
+/// them (and the whole-archive size for data-range checks), so on-demand
+/// sources never buffer entry payloads.
+pub fn read_pak_directory_bytes(
+    directory: &[u8],
+    source: &str,
+    file_size: i64,
+    offset: i64,
+) -> Result<Vec<PakEntry>, ArchiveError> {
+    if directory.len() % 64 != 0 {
+        return Err(ArchiveError::new(source, offset, "invalid PACK directory range"));
+    }
+    check_range(source, file_size, offset, directory.len() as i64)?;
+    let mut entries = Vec::new();
+    for chunk in directory.chunks_exact(64) {
+        let raw_end = chunk.iter().position(|&b| b == 0).unwrap_or(56);
+        let raw_path = String::from_utf8_lossy(&chunk[..raw_end.min(56)]).into_owned();
+        let data_offset = i32::from_le_bytes([chunk[56], chunk[57], chunk[58], chunk[59]]);
+        let byte_len = i32::from_le_bytes([chunk[60], chunk[61], chunk[62], chunk[63]]);
+        check_range(source, file_size, data_offset as i64, byte_len as i64)?;
+        let Some(path) = try_normalize_entry_path(&raw_path) else {
+            continue;
+        };
+        entries.push(PakEntry {
+            ordinal: entries.len(),
+            is_directory: path.ends_with('/'),
+            path,
+            raw_path,
+            byte_length: byte_len,
+            data_offset,
+        });
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

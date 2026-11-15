@@ -146,6 +146,104 @@ pub fn parse_q1_entities(text: &str) -> Result<Vec<Q1Entity>, String> {
     Ok(entities)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_comment_only_parse_to_nothing() {
+        assert!(parse_q1_entities("").unwrap().is_empty());
+        assert!(parse_q1_entities(" \t\r\n").unwrap().is_empty());
+        assert!(parse_q1_entities("// leading comment\n").unwrap().is_empty());
+        assert!(parse_q1_entities("// comment at eof without newline").unwrap().is_empty());
+        assert!(parse_q1_entities("  // c\n  \n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_quoted_and_bare_properties_in_order() {
+        let entities = parse_q1_entities("{\n \"classname\" \"worldspawn\" \"origin\" \"0 0 0\"\n}").unwrap();
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].properties.len(), 2);
+        assert_eq!(
+            entities[0].properties[0],
+            Q1Property { key: "classname".to_string(), value: "worldspawn".to_string() }
+        );
+        assert_eq!(q1_entity_value(&entities[0], "origin"), Some("0 0 0"));
+        assert_eq!(q1_entity_value(&entities[0], "missing"), None);
+        let bare = parse_q1_entities("{ classname worldspawn }").unwrap();
+        assert_eq!(bare[0].properties.len(), 1);
+        assert_eq!(q1_entity_value(&bare[0], "classname"), Some("worldspawn"));
+    }
+
+    #[test]
+    fn parses_adjacent_braces_and_multiple_entities() {
+        let entities = parse_q1_entities("{\"a\"\"b\"}{\"c\"\"d\"}").unwrap();
+        assert_eq!(entities.len(), 2);
+        assert_eq!(q1_entity_value(&entities[0], "a"), Some("b"));
+        assert_eq!(q1_entity_value(&entities[1], "c"), Some("d"));
+        let spaced = parse_q1_entities("{ \"a\" \"b\" } { \"c\" \"d\" }").unwrap();
+        assert_eq!(spaced.len(), 2);
+        assert!(parse_q1_entities("{}").unwrap()[0].properties.is_empty());
+    }
+
+    #[test]
+    fn quoted_value_may_contain_braces_and_comments() {
+        let entities = parse_q1_entities("{ \"msg\" \"} not a close { still inside\" }").unwrap();
+        assert_eq!(
+            q1_entity_value(&entities[0], "msg"),
+            Some("} not a close { still inside")
+        );
+        let with_comments = parse_q1_entities("{ \"a\" // comment\n \"b\" } // trailing").unwrap();
+        assert_eq!(q1_entity_value(&with_comments[0], "a"), Some("b"));
+    }
+
+    #[test]
+    fn nul_terminates_parsing() {
+        let text = "{\"a\"\"b\"}\0{\"c\"\"d\"}";
+        let entities = parse_q1_entities(text).unwrap();
+        assert_eq!(entities.len(), 1);
+        assert_eq!(q1_entity_value(&entities[0], "a"), Some("b"));
+    }
+
+    #[test]
+    fn duplicate_keys_keep_all_properties_and_last_wins() {
+        let entities = parse_q1_entities("{ \"k\" \"first\" \"k\" \"second\" }").unwrap();
+        assert_eq!(entities[0].properties.len(), 2);
+        assert_eq!(q1_entity_value(&entities[0], "k"), Some("second"));
+    }
+
+    #[test]
+    fn unterminated_quote_errors() {
+        assert_eq!(
+            parse_q1_entities("{\"a").unwrap_err(),
+            "Entity text:2: unterminated quote"
+        );
+        let nul_in_quote = "{ \"a\" \"b\0c\" }";
+        assert_eq!(
+            parse_q1_entities(nul_in_quote).unwrap_err(),
+            "Entity text:7: unterminated quote"
+        );
+    }
+
+    #[test]
+    fn structural_errors() {
+        assert_eq!(parse_q1_entities("}").unwrap_err(), "Entity text:1: expected opening brace");
+        assert_eq!(parse_q1_entities("hello").unwrap_err(), "Entity text:5: expected opening brace");
+        assert_eq!(
+            parse_q1_entities("{ \"a\" \"b\"").unwrap_err(),
+            "Entity text:9: expected key or closing brace"
+        );
+        assert_eq!(
+            parse_q1_entities("{ \"a\" }").unwrap_err(),
+            "Entity text:7: expected value for a"
+        );
+        assert_eq!(
+            parse_q1_entities("{ \"a\"").unwrap_err(),
+            "Entity text:5: expected value for a"
+        );
+    }
+}
+
 /// `q1EntityValue` in `q1-map/entities.ts`: last matching property wins.
 pub fn q1_entity_value<'a>(entity: &'a Q1Entity, key: &str) -> Option<&'a str> {
     let mut value: Option<&str> = None;

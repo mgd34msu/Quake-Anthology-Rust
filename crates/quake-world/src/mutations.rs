@@ -181,6 +181,7 @@ mod tests {
                 can_take_damage: true,
                 invulnerable: false,
                 team: None,
+                no_knockback: false,
             },
             id,
         )

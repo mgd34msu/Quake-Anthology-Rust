@@ -189,18 +189,31 @@ pub fn read_zip_directory(
 /// variable-length byte count (name + extra).
 pub fn read_zip_local_header(bytes: &[u8], source: &str, entry: &ZipEntry) -> Result<usize, ArchiveError> {
     let at = entry.local_header_offset as usize;
-    if at + 30 > bytes.len() || u32le(bytes, at) != 0x04034b50 {
+    if at + 30 > bytes.len() {
         return Err(ArchiveError::new(
             source,
             entry.local_header_offset,
             "invalid local file header signature",
         ));
     }
-    let flags = u16le(bytes, at + 6);
-    let method = u16le(bytes, at + 8);
-    let crc32 = u32le(bytes, at + 14);
-    let compressed_size = u32le(bytes, at + 18);
-    let byte_length = u32le(bytes, at + 22);
+    read_zip_local_header_bytes(&bytes[at..at + 30], source, entry)
+}
+
+/// Header-byte variant of `readZipLocalHeader`: the caller supplies exactly
+/// the 30 local-header bytes (on-demand sources never buffer more).
+pub fn read_zip_local_header_bytes(local: &[u8], source: &str, entry: &ZipEntry) -> Result<usize, ArchiveError> {
+    if local.len() < 30 || u32le(local, 0) != 0x04034b50 {
+        return Err(ArchiveError::new(
+            source,
+            entry.local_header_offset,
+            "invalid local file header signature",
+        ));
+    }
+    let flags = u16le(local, 6);
+    let method = u16le(local, 8);
+    let crc32 = u32le(local, 14);
+    let compressed_size = u32le(local, 18);
+    let byte_length = u32le(local, 22);
     if ((flags ^ entry.flags) & 0x7fff) != 0 || method != entry.compression_method {
         return Err(ArchiveError::new(
             source,
@@ -219,8 +232,8 @@ pub fn read_zip_local_header(bytes: &[u8], source: &str, entry: &ZipEntry) -> Re
             "local sizes or CRC disagree with central directory",
         ));
     }
-    let name_length = u16le(bytes, at + 26) as usize;
-    let extra_length = u16le(bytes, at + 28) as usize;
+    let name_length = u16le(local, 26) as usize;
+    let extra_length = u16le(local, 28) as usize;
     Ok(name_length + extra_length)
 }
 
@@ -295,6 +308,103 @@ pub fn decode_zip_entry(
         return Err(ArchiveError::new(source, data_offset, "entry CRC32 mismatch"));
     }
     Ok(output)
+}
+
+/// Directory-byte variant of `readZipDirectory`: the caller supplies
+/// exactly the central-directory bytes (whose offset inside the archive is
+/// `directory.offset`), so on-demand sources never buffer entry payloads.
+pub fn read_zip_directory_bytes(
+    directory_bytes: &[u8],
+    source: &str,
+    directory: &ZipDirectory,
+) -> Result<Vec<ZipEntry>, ArchiveError> {
+    let mut cursor = 0usize;
+    let mut entries = Vec::new();
+    for _ in 0..directory.entry_count {
+        if cursor + 46 > directory_bytes.len() || u32le(directory_bytes, cursor) != 0x02014b50 {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "invalid central directory signature",
+            ));
+        }
+        let flags = u16le(directory_bytes, cursor + 8);
+        let compression_method = u16le(directory_bytes, cursor + 10);
+        let crc32 = u32le(directory_bytes, cursor + 16);
+        let compressed_size = u32le(directory_bytes, cursor + 20);
+        let byte_length = u32le(directory_bytes, cursor + 24);
+        let name_length = u16le(directory_bytes, cursor + 28) as usize;
+        let extra_length = u16le(directory_bytes, cursor + 30) as usize;
+        let comment_length = u16le(directory_bytes, cursor + 32) as usize;
+        let disk = u16le(directory_bytes, cursor + 34);
+        let local_offset = u32le(directory_bytes, cursor + 42);
+        if compressed_size == 0xffffffff || byte_length == 0xffffffff || local_offset == 0xffffffff {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "ZIP64 entry is unsupported",
+            ));
+        }
+        if disk != 0 {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "entry starts on another disk",
+            ));
+        }
+        if flags & 1 != 0 {
+            return Err(ArchiveError::new(source, directory.offset + cursor as i64, "encrypted entry is unsupported"));
+        }
+        if compression_method != 0 && compression_method != 8 {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                &format!("unsupported compression method {compression_method}"),
+            ));
+        }
+        if compression_method == 0 && compressed_size != byte_length {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "stored entry sizes disagree",
+            ));
+        }
+        let local_header_offset = local_offset as i64 + directory.prefix_length;
+        check_range(source, directory.offset, local_header_offset, 30)?;
+        cursor += 46;
+        if cursor + name_length > directory_bytes.len() {
+            return Err(ArchiveError::new(
+                source,
+                directory.offset + cursor as i64,
+                "central directory name exceeds archive",
+            ));
+        }
+        let raw_path = String::from_utf8_lossy(&directory_bytes[cursor..cursor + name_length]).into_owned();
+        cursor += name_length + extra_length + comment_length;
+        let Some(path) = try_normalize_entry_path(&raw_path) else {
+            continue;
+        };
+        entries.push(ZipEntry {
+            ordinal: entries.len(),
+            is_directory: path.ends_with('/'),
+            path,
+            raw_path,
+            byte_length,
+            compressed_size,
+            compression_method,
+            flags,
+            crc32,
+            local_header_offset,
+        });
+    }
+    if cursor as i64 != directory.byte_length {
+        return Err(ArchiveError::new(
+            source,
+            directory.offset + cursor as i64,
+            "central directory size disagrees with entry count",
+        ));
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

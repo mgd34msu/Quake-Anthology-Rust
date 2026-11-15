@@ -129,6 +129,100 @@ pub fn respawn_time(time: i32) -> i32 {
     time.wrapping_add(RESPAWN_DELAY)
 }
 
+pub const CLAMPED_HEALTH: i32 = GIB_HEALTH + 1;
+pub const MAX_CLIENTS: i32 = 64;
+pub const ENTITYNUM_WORLD: i32 = 1022;
+pub const ENTITYNUM_NONE: i32 = 1023;
+pub const GAUNTLET_AWARD: i32 = 0x40;
+pub const EXCELLENT_AWARD: i32 = 0x8;
+pub const PW_REDFLAG: i32 = 7;
+pub const PW_BLUEFLAG: i32 = 8;
+pub const PW_NEUTRALFLAG: i32 = 9;
+pub const TEAM_RED: i32 = 1;
+pub const TEAM_BLUE: i32 = 2;
+pub const TEAM_FREE: i32 = 0;
+
+/// `bodyDie` in `death.ts`: above gib health nothing happens, at or below
+/// without gore the health clamps to -39, otherwise the body gibs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BodyDie {
+    Keep,
+    Clamp,
+    Gib,
+}
+
+pub fn body_die(health: i32, blood: bool) -> BodyDie {
+    if health > GIB_HEALTH {
+        BodyDie::Keep
+    } else if !blood {
+        BodyDie::Clamp
+    } else {
+        BodyDie::Gib
+    }
+}
+
+/// `playerDie` gib gate: low health plus gore and a droppable corpse, or
+/// suicide regardless of contents.
+pub fn gib_on_death(health: i32, nodrop: bool, blood: bool, method: i32) -> bool {
+    (health <= GIB_HEALTH && !nodrop && blood) || method == MOD_SUICIDE
+}
+
+/// Award flag application: `(eflags & ~AWARD_MASK) | bit`.
+pub fn apply_award(eflags: i32, bit: i32) -> i32 {
+    (eflags & !AWARD_MASK) | bit
+}
+
+/// Kill score in `playerDie` when the attacker is present.
+pub fn score_for_kill(attacker_is_self: bool, same_team: bool) -> i32 {
+    if attacker_is_self || same_team {
+        -1
+    } else {
+        1
+    }
+}
+
+/// Next drop angle in `tossClientItems` (`Math.fround(angle + 45)`).
+pub fn next_drop_angle(angle: f64) -> f64 {
+    f(angle + DROP_ANGLE_STEP)
+}
+
+/// `lookAtKiller` dead yaw: integer storage with the QVM range check.
+pub fn dead_yaw(yaw: f64) -> i32 {
+    if (-2147483648.0..2147483648.0).contains(&yaw) {
+        yaw.trunc() as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// Killer clamp in `playerDie`: outside the client range becomes world.
+pub fn clamp_killer(killer: i32) -> i32 {
+    if killer < 0 || killer >= MAX_CLIENTS {
+        ENTITYNUM_WORLD
+    } else {
+        killer
+    }
+}
+
+/// `carriedFlag` in `death.ts`: neutral beats red beats blue; the returned
+/// flag is the powerup id.
+pub fn carried_flag(red: i32, blue: i32, neutral: i32) -> Option<i32> {
+    if neutral != 0 {
+        Some(PW_NEUTRALFLAG)
+    } else if red != 0 {
+        Some(PW_REDFLAG)
+    } else if blue != 0 {
+        Some(PW_BLUEFLAG)
+    } else {
+        None
+    }
+}
+
+/// Wrapping milliseconds since a previous kill (excellent window input).
+pub fn kill_elapsed(time: i32, last_kill_time: i32) -> i32 {
+    time.wrapping_sub(last_kill_time)
+}
+
 #[cfg(test)]
 mod q3_death_tests {
     use super::*;
@@ -180,5 +274,40 @@ mod q3_death_tests {
         assert_eq!(respawn_time(1000), 2700);
         assert_eq!(KAMIKAZE_TIMER, 5000);
         assert_eq!(CORPSE_MAX_Z, -8.0);
+    }
+
+    #[test]
+    fn death_kernels() {
+        assert_eq!(body_die(-30, true), BodyDie::Keep);
+        assert_eq!(body_die(GIB_HEALTH + 1, true), BodyDie::Keep);
+        assert_eq!(body_die(GIB_HEALTH, false), BodyDie::Clamp);
+        assert_eq!(body_die(-100, false), BodyDie::Clamp);
+        assert_eq!(body_die(GIB_HEALTH, true), BodyDie::Gib);
+        assert_eq!(CLAMPED_HEALTH, -39);
+        assert!(gib_on_death(GIB_HEALTH, false, true, 0));
+        assert!(!gib_on_death(GIB_HEALTH, true, true, 0));
+        assert!(!gib_on_death(GIB_HEALTH, false, false, 0));
+        assert!(gib_on_death(50, true, false, MOD_SUICIDE));
+        assert!(!gib_on_death(50, false, true, 0));
+        assert_eq!(apply_award(0x8, GAUNTLET_AWARD), GAUNTLET_AWARD);
+        assert_eq!(apply_award(-1, GAUNTLET_AWARD), (-1 & !AWARD_MASK) | GAUNTLET_AWARD);
+        assert_eq!(apply_award(0, EXCELLENT_AWARD), EXCELLENT_AWARD);
+        assert_eq!(score_for_kill(true, false), -1);
+        assert_eq!(score_for_kill(false, true), -1);
+        assert_eq!(score_for_kill(false, false), 1);
+        assert_eq!(next_drop_angle(45.0), 90.0);
+        assert_eq!(dead_yaw(12.9), 12);
+        assert_eq!(dead_yaw(-3.2), -3);
+        assert_eq!(dead_yaw(3.0e9), i32::MIN);
+        assert_eq!(clamp_killer(0), 0);
+        assert_eq!(clamp_killer(63), 63);
+        assert_eq!(clamp_killer(64), ENTITYNUM_WORLD);
+        assert_eq!(clamp_killer(-1), ENTITYNUM_WORLD);
+        assert_eq!(carried_flag(1, 1, 1), Some(PW_NEUTRALFLAG));
+        assert_eq!(carried_flag(1, 1, 0), Some(PW_REDFLAG));
+        assert_eq!(carried_flag(0, 1, 0), Some(PW_BLUEFLAG));
+        assert_eq!(carried_flag(0, 0, 0), None);
+        assert_eq!(kill_elapsed(5000, 2100), 2900);
+        assert!(excellent_due(kill_elapsed(5000, 2100)));
     }
 }

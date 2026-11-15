@@ -18,6 +18,7 @@ pub mod subtitle;
 pub mod dedicated_console;
 pub mod cvars;
 pub mod cvar_info;
+pub mod cvar_mirror;
 pub mod setting_declarations;
 pub mod setting_spellings;
 pub mod setting_layers;

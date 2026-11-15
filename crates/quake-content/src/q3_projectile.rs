@@ -76,6 +76,38 @@ pub fn no_impact(surface_flags: i32) -> bool {
     (surface_flags & SURF_NOIMPACT) != 0
 }
 
+/// `q3LaunchProjectile` in `projectile.ts`: expiry, backdated trajectory
+/// time, snapped launch delta, and trajectory kind in one value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaunchSpec {
+    pub expires: i32,
+    pub trajectory_time: i32,
+    pub base: [f64; 3],
+    pub delta: [f64; 3],
+    pub trajectory_kind: i32,
+}
+
+pub fn launch_spec(start: [f64; 3], direction: [f64; 3], speed: f64, gravity: bool, duration: i32, time: i32) -> LaunchSpec {
+    LaunchSpec {
+        expires: launch_expires(time, duration),
+        trajectory_time: launch_time(time),
+        base: start,
+        delta: launch_delta(direction, speed),
+        trajectory_kind: trajectory_type(gravity),
+    }
+}
+
+/// `q3ImpactProjectile` direct-hit fallback: a zero velocity becomes
+/// horizontal (`(x, y, 1)`) so the damage direction stays valid.
+pub fn direct_velocity_fallback(velocity: [f64; 3]) -> [f64; 3] {
+    let length = (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt();
+    if length == 0.0 {
+        [velocity[0], velocity[1], 1.0]
+    } else {
+        velocity
+    }
+}
+
 #[cfg(test)]
 mod q3_projectile_tests {
     use super::*;
@@ -111,5 +143,19 @@ mod q3_projectile_tests {
         assert!(!event_valid(1301, 1000));
         assert!(no_impact(16));
         assert!(!no_impact(0));
+    }
+
+    #[test]
+    fn launch_and_fallback() {
+        let spec = launch_spec([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], 900.0, false, 15000, 1000);
+        assert_eq!(spec.expires, 16000);
+        assert_eq!(spec.trajectory_time, 950);
+        assert_eq!(spec.base, [1.0, 2.0, 3.0]);
+        assert_eq!(spec.delta, [0.0, 0.0, 900.0]);
+        assert_eq!(spec.trajectory_kind, TR_LINEAR);
+        let gravity = launch_spec([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 700.0, true, 2500, 0);
+        assert_eq!(gravity.trajectory_kind, TR_GRAVITY);
+        assert_eq!(direct_velocity_fallback([0.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(direct_velocity_fallback([3.0, 4.0, 0.0]), [3.0, 4.0, 0.0]);
     }
 }

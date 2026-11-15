@@ -222,6 +222,35 @@ impl CvarRegistry {
         }
     }
 
+    /// Archive commands (`archiveCommands`): `seta` for Q3, `set` for Q2, bare for Q1.
+    pub fn archive_commands(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for state in &self.ordered {
+            if (state.flags & CvarFlag::Archive.as_u32()) == 0 { continue; }
+            let prefix = if self.dialect == CommandDialect::Q3 { "seta " } else if matches!(self.dialect, CommandDialect::Q2Classic | CommandDialect::Q2Rerelease) { "set " } else { "" };
+            if state.name.contains(char::is_whitespace) || state.name.contains('"') || state.name.contains(';') { continue; }
+            let sanitized = state.value.replace(['"', '\r', '\n'], "");
+            out.push(format!("{prefix}{} \"{}\"", state.name, sanitized));
+        }
+        out
+    }
+
+    /// Reset targeted variable to resetValue (`reset`).
+    pub fn reset(&mut self, name: &str) -> Option<CvarRead> {
+        let reset = self.get(name)?.reset_value;
+        self.set(name, &reset)
+    }
+
+    /// Take modified flags.
+    pub fn take_modified_flags(&mut self) -> u32 {
+        // In this subset flags are not tracked globally; provide vacuous helper.
+        0
+    }
+
+    /// Look up canonical name for an alias (if alias, return target else name).
+    /// This subset does not store aliases; returns name unchanged.
+    pub fn canonical_name(&self, name: &str) -> String { name.to_string() }
+
     pub fn archive_entries(&self) -> Vec<(String, String)> {
         self.ordered
             .iter()
@@ -301,6 +330,48 @@ pub fn apply_q2_latched_cvars(registry: &mut CvarRegistry, latched: &[(&str, &st
             registry.set(name, value);
         }
     }
+}
+
+/// `CvarAlias` conversion (`CvarAlias.conversion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CvarAliasConversion { Identity, Converted }
+
+/// `CvarEffect` in `src/core/cvars/index.ts`.
+#[derive(Clone, Debug)]
+pub enum CvarEffect {
+    UserInfo { context: CommandContext, name: String, value: String, info: String, command: Option<String> },
+    ServerInfo { context: CommandContext, name: String, value: String, info: String },
+    Broadcast { context: CommandContext, text: String },
+    GameDirectory { context: CommandContext, directory: String, execute_autoexec: bool },
+}
+
+/// `CvarValueBinding` in `src/core/cvars/index.ts`.
+pub trait CvarValueBinding {
+    fn validate(&self, value: &str) -> Option<String>;
+    fn changed(&mut self, value: &str);
+}
+
+/// `CvarArchiveEntry` in `src/core/cvars/index.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvarArchiveEntry { pub name: String, pub value: String }
+
+/// `CommandDocumentation` alias for cvar documentation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvarDocumentation { pub summary: String, pub usage: String, pub examples: Vec<String>, pub allowed_values: Option<Vec<String>> }
+
+/// Validate info-key names/values (`validInfo` in TS).
+pub fn valid_info(text: &str) -> bool { !text.contains('\\') && !text.contains('"') && !text.contains(';') }
+pub fn valid_info_name_for_dialect(name: &str, dialect: CommandDialect) -> bool {
+    if dialect == CommandDialect::Q3 { valid_info(name) } else if matches!(dialect, CommandDialect::Q2Classic | CommandDialect::Q2Rerelease) { name.len() < 64 && valid_info(name) } else { true }
+}
+
+/// Build an infostring fragment for `infoString` helpers.
+pub fn build_info_pair(name: &str, value: &str) -> String { format!("\\{name}\\{value}") }
+
+/// Check whether a cvar name is allowed as an alias target (alias must target canonical, not another alias).
+pub fn alias_target_valid(alias_name: &str, target: &str, is_alias: bool) -> Result<(), String> {
+    if alias_name == target || is_alias { return Err(format!("Cvar alias {alias_name} must target a canonical variable, not an alias or itself")); }
+    Ok(())
 }
 
 /// Quake Q_atof: hex, char-code, and decimal with sign.
@@ -488,5 +559,41 @@ mod tests {
         assert_eq!(quake_atof("0x10"), 16.0);
         assert_eq!(quake_atof("'a"), 97.0);
         assert_eq!(quake_atof("-1.5"), -1.5);
+    }
+
+    #[test]
+    fn valid_info_checks() {
+        assert!(valid_info("name"));
+        assert!(!valid_info("a;b"));
+        assert!(!valid_info("a\"b"));
+        assert!(!valid_info("a\\b"));
+        assert!(valid_info_name_for_dialect("name", CommandDialect::Q3));
+        assert!(!valid_info_name_for_dialect(&"x".repeat(64), CommandDialect::Q2Classic));
+    }
+
+    #[test]
+    fn archive_commands_dialect_prefix() {
+        let owner = create_identity_owner("test");
+        let ctx = CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        registry.register("r_gamma", "1", CvarFlag::Archive.as_u32());
+        assert_eq!(registry.archive_commands(), vec!["seta r_gamma \"1\""]);
+        let mut q1 = CvarRegistry::new(CommandDialect::Q1Netquake, CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None });
+        q1.register("volume", "1", CvarFlag::Archive.as_u32());
+        assert_eq!(q1.archive_commands(), vec!["volume \"1\""]);
+    }
+
+    #[test]
+    fn alias_target_and_info_pair() {
+        assert!(alias_target_valid("a", "b", false).is_ok());
+        assert!(alias_target_valid("a", "a", false).is_err());
+        assert!(alias_target_valid("a", "b", true).is_err());
+        assert_eq!(build_info_pair("name", "fred"), "\\name\\fred");
+        let owner = create_identity_owner("test");
+        let ctx = CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        registry.register("x", "10", 0);
+        let reset = registry.reset("x").unwrap();
+        assert_eq!(reset.value, "10");
     }
 }

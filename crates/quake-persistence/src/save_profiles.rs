@@ -17,21 +17,23 @@ use quake_contracts::time::{
 
 use crate::save_value::{namespaced, SaveFormatError, SaveReader};
 
-fn root(value: &Value, path: &str) -> SaveReader<'static> {
-    SaveReader::with_path(Box::leak(Box::new(value.clone())), path)
+fn root<'a>(value: &'a Value, path: &str) -> SaveReader<'a> {
+    SaveReader::with_path(value, path)
 }
 
 /// `readDigest`.
 pub fn read_digest(value: &Value) -> Result<String, SaveFormatError> {
-    let reader = root(value, "digest");
-    let text = reader.string()?;
-    if !is_content_digest(&text) {
+    let text = value.as_str().ok_or_else(|| SaveFormatError {
+        path: "digest".to_string(),
+        message: "expected a string".to_string(),
+    })?;
+    if !is_content_digest(text) {
         return Err(SaveFormatError {
             path: "digest".to_string(),
             message: "expected a SHA-256 content digest".to_string(),
         });
     }
-    Ok(text)
+    Ok(text.to_string())
 }
 
 /// `readTime`.
@@ -99,7 +101,10 @@ pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatErr
             maximum_command_milliseconds: reader.field("maximumCommandMilliseconds")?.finite()? as u32,
         }),
         "q2-classic" => {
-            reader.field("frameMilliseconds")?.literal_i64(100)?;
+            let frame_reader = reader.field("frameMilliseconds")?;
+            if frame_reader.number()? != 100.0 {
+                return frame_reader.fail("expected 100");
+            }
             Ok(ClockProfile::Q2Classic {
                 frame_milliseconds: 100,
             })
@@ -111,11 +116,9 @@ pub fn read_clock(reader: &SaveReader<'_>) -> Result<ClockProfile, SaveFormatErr
             })
         }
         _ => {
-            if reader.field("maximumCommandMilliseconds")?.literal_i64(200).is_err() {
-                return Err(SaveFormatError {
-                    path: "clock.maximumCommandMilliseconds".to_string(),
-                    message: "expected 200".to_string(),
-                });
+            let command_reader = reader.field("maximumCommandMilliseconds")?;
+            if command_reader.number()? != 200.0 {
+                return command_reader.fail("expected 200");
             }
             Ok(ClockProfile::Q3 {
                 server_frame_milliseconds: reader.field("serverFrameMilliseconds")?.finite()? as u32,
@@ -137,13 +140,23 @@ pub fn read_arithmetic(reader: &SaveReader<'_>) -> Result<ArithmeticProfile, Sav
         "donor-binary64" => Ok(ArithmeticProfile::DonorBinary64 {
             source: reader.field("source")?.choice(&["q1-ts", "q2-ts"])?,
         }),
-        "x87" => Ok(ArithmeticProfile::X87 {
-            precision_bits: reader.field("precisionBits")?.integer(0)? as u32,
-        }),
-        _ => Ok(ArithmeticProfile::Sse {
-            flush_to_zero: reader.field("flushToZero")?.boolean()?,
-            denormals_are_zero: reader.field("denormalsAreZero")?.boolean()?,
-        }),
+        "x87" => {
+            let precision_bits = reader.field("precisionBits")?.choice_i64(&[24, 53, 64])? as u32;
+            reader
+                .field("rounding")?
+                .choice(&["nearest-even", "toward-zero", "toward-positive", "toward-negative"])?;
+            Ok(ArithmeticProfile::X87 { precision_bits })
+        }
+        _ => {
+            let sse = ArithmeticProfile::Sse {
+                flush_to_zero: reader.field("flushToZero")?.boolean()?,
+                denormals_are_zero: reader.field("denormalsAreZero")?.boolean()?,
+            };
+            reader
+                .field("rounding")?
+                .choice(&["nearest-even", "toward-zero", "toward-positive", "toward-negative"])?;
+            Ok(sse)
+        }
     }
 }
 
@@ -169,15 +182,20 @@ pub fn read_random(reader: &SaveReader<'_>) -> Result<RandomState, SaveFormatErr
     let kind = reader.field("kind")?.choice(&["q3-lcg", "msvcrt-rand", "glibc-random", "q2-rerelease-mt19937", "guest"])?;
     match kind.as_str() {
         "q3-lcg" => Ok(RandomState::Q3Lcg {
-            seed: reader.field("seed")?.integer(0)? as i32,
+            seed: reader.field("seed")?.integer(-9_007_199_254_740_991)? as i32,
             draws,
         }),
         "msvcrt-rand" => Ok(RandomState::MsvcrtRand {
-            seed: reader.field("seed")?.integer(0)? as u32,
+            seed: reader.field("seed")?.integer(-9_007_199_254_740_991)? as u32,
             draws,
         }),
         "glibc-random" => Ok(RandomState::GlibcRandom {
-            words: reader.field("words")?.list(|entry| entry.integer(0))?.iter().map(|v| *v as u32).collect(),
+            words: reader
+                .field("words")?
+                .list(|entry| entry.integer(-9_007_199_254_740_991))?
+                .iter()
+                .map(|v| *v as u32)
+                .collect(),
             front: reader.field("front")?.integer(0)? as usize,
             rear: reader.field("rear")?.integer(0)? as usize,
             draws,
@@ -273,5 +291,63 @@ mod save_profiles_tests {
         assert!(matches!(parsed, RandomState::Q2RereleaseMt19937 { index: 624, .. }));
         let short = json!({"kind": "q2-rerelease-mt19937", "distribution": "msvc-2022-17.6", "words": vec![0; 100], "index": 0, "draws": 0});
         assert!(read_random(&root(&short, "r")).is_err());
+    }
+
+    #[test]
+    fn arithmetic_requires_precision_and_rounding() {
+        let x87 = json!({"kind": "x87", "precisionBits": 53, "rounding": "nearest-even"});
+        assert!(matches!(
+            read_arithmetic(&root(&x87, "a")),
+            Ok(ArithmeticProfile::X87 { precision_bits: 53 })
+        ));
+        let missing_rounding = json!({"kind": "x87", "precisionBits": 53});
+        assert!(read_arithmetic(&root(&missing_rounding, "a")).is_err());
+        let bad_precision = json!({"kind": "x87", "precisionBits": 32, "rounding": "nearest-even"});
+        assert!(read_arithmetic(&root(&bad_precision, "a")).is_err());
+        let sse = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false, "rounding": "toward-zero"});
+        assert!(matches!(
+            read_arithmetic(&root(&sse, "a")),
+            Ok(ArithmeticProfile::Sse { .. })
+        ));
+        let sse_no_rounding = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false});
+        assert!(read_arithmetic(&root(&sse_no_rounding, "a")).is_err());
+        let sse_bad_rounding = json!({"kind": "sse", "flushToZero": true, "denormalsAreZero": false, "rounding": "up"});
+        assert!(read_arithmetic(&root(&sse_bad_rounding, "a")).is_err());
+    }
+
+    #[test]
+    fn negative_seeds_are_accepted() {
+        let lcg = json!({"kind": "q3-lcg", "seed": -5, "draws": 0});
+        assert!(matches!(
+            read_random(&root(&lcg, "r")),
+            Ok(RandomState::Q3Lcg { seed: -5, .. })
+        ));
+        let msvc = json!({"kind": "msvcrt-rand", "seed": -1, "draws": 0});
+        assert!(matches!(
+            read_random(&root(&msvc, "r")),
+            Ok(RandomState::MsvcrtRand { seed: u32::MAX, .. })
+        ));
+        let glibc = json!({"kind": "glibc-random", "words": [-1, 7], "front": 0, "rear": 1, "draws": 2});
+        assert!(matches!(
+            read_random(&root(&glibc, "r")),
+            Ok(RandomState::GlibcRandom { words, .. }) if words == vec![u32::MAX, 7]
+        ));
+    }
+
+    #[test]
+    fn classic_clock_accepts_float_literal() {
+        let float_classic = json!({"kind": "q2-classic", "frameMilliseconds": 100.0});
+        assert!(matches!(
+            read_clock(&root(&float_classic, "c")),
+            Ok(ClockProfile::Q2Classic { frame_milliseconds: 100 })
+        ));
+        let float_q3 = json!({"kind": "q3", "serverFrameMilliseconds": 50, "fixedMovementMilliseconds": null, "maximumCommandMilliseconds": 200.0});
+        assert!(matches!(
+            read_clock(&root(&float_q3, "c")),
+            Ok(ClockProfile::Q3 { maximum_command_milliseconds: 200, .. })
+        ));
+        let wrong = json!({"kind": "q2-classic", "frameMilliseconds": 100.5});
+        assert!(read_clock(&root(&wrong, "c")).is_err());
+        assert!(read_digest(&json!(5)).is_err());
     }
 }

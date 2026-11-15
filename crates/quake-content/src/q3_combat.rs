@@ -74,6 +74,65 @@ pub fn radius_points(amount: f64, distance: f64, radius: f64) -> i32 {
     (f(amount) * f(1.0 - f(distance / radius))) as i32
 }
 
+pub const GT_TEAM: i32 = 3;
+pub const MOD_PROXIMITY_MINE: i32 = 25;
+pub const MOD_KAMIKAZE: i32 = 26;
+pub const KNOCKBACK_CAP: i32 = 200;
+pub const PM_TIME_MIN: i32 = 50;
+pub const PM_TIME_MAX: i32 = 200;
+pub const PM_FLAG: i32 = 64;
+pub const GUARD_DIVISOR: i32 = 2;
+
+/// `onSameTeam` in `combat.ts`: both have clients, gametype is team-based
+/// (`>= GT_TEAM`), and session teams match.
+pub fn same_team(game_type: i32, has_client_a: bool, has_client_b: bool, team_a: i32, team_b: i32) -> bool {
+    has_client_a && has_client_b && game_type >= GT_TEAM && team_a == team_b
+}
+
+/// `q3DamageFeedback` incoming scaling: `trunc(imul(incoming, maxHealth) / 100)`.
+/// The Guard persistent powerup halves the maximum first.
+pub fn scaled_incoming(amount: i32, max_health: i32, guard: bool) -> i32 {
+    let maximum = if guard { max_health / GUARD_DIVISOR } else { max_health };
+    amount.wrapping_mul(maximum) / 100
+}
+
+/// `q3DamageFeedback` knockback: gated by either flag, capped at 200.
+pub fn knockback_amount(flags: i32, target_no_knockback: bool, incoming: i32) -> i32 {
+    if (flags & DFLAG_NO_KNOCKBACK) != 0 || target_no_knockback {
+        0
+    } else {
+        incoming.min(KNOCKBACK_CAP)
+    }
+}
+
+/// `q3DamageFeedback` pain time: `min(200, max(50, imul(knockback, 2)))`.
+pub fn pm_time(knockback: i32) -> i32 {
+    knockback.wrapping_mul(2).clamp(PM_TIME_MIN, PM_TIME_MAX)
+}
+
+/// Team-protection gate in `q3DamageFeedback`: baseq3 always checks;
+/// missionpack skips Juiced (MOD 27) and `NO_TEAM_PROTECTION` hits. The
+/// same-team and friendly-fire terms are supplied by the caller.
+pub fn team_protection_blocks(missionpack: bool, method: i32, flags: i32, same_team: bool, friendly_fire: bool) -> bool {
+    let check_team = !missionpack || (method != MOD_JUICED && (flags & DFLAG_NO_TEAM_PROTECTION) == 0);
+    check_team && same_team && !friendly_fire
+}
+
+/// Godmode / invulnerability gate: either blocks committed damage feedback.
+pub fn protection_blocks(godmode: bool, invulnerable: bool) -> bool {
+    godmode || invulnerable
+}
+
+/// Null-direction handling in `damage()`: no impulse, no knockback.
+pub fn null_direction_flags(flags: i32) -> i32 {
+    flags | DFLAG_NO_KNOCKBACK
+}
+
+/// Delivery kind gate in `damage()`: `RADIUS` flag selects radius delivery.
+pub fn delivery_is_radius(flags: i32) -> bool {
+    (flags & DFLAG_RADIUS) != 0
+}
+
 #[cfg(test)]
 mod q3_combat_tests {
     use super::*;
@@ -116,5 +175,41 @@ mod q3_combat_tests {
         assert!(!invulnerability_blocks(true, true, 0, 1000, 5000));
         assert!(godmode_blocks(true));
         assert!(!godmode_blocks(false));
+    }
+
+    #[test]
+    fn damage_feedback_kernels() {
+        assert!(same_team(GT_TEAM, true, true, 1, 1));
+        assert!(same_team(GT_TEAM + 4, true, true, 2, 2));
+        assert!(!same_team(GT_TEAM - 1, true, true, 1, 1));
+        assert!(!same_team(GT_TEAM, false, true, 1, 1));
+        assert!(!same_team(GT_TEAM, true, true, 1, 2));
+        assert_eq!(scaled_incoming(50, 100, false), 50);
+        assert_eq!(scaled_incoming(50, 100, true), 25);
+        assert_eq!(scaled_incoming(10, 95, false), 9);
+        assert_eq!(scaled_incoming(0, 100, false), 0);
+        assert_eq!(knockback_amount(0, false, 250), 200);
+        assert_eq!(knockback_amount(0, false, 40), 40);
+        assert_eq!(knockback_amount(DFLAG_NO_KNOCKBACK, false, 40), 0);
+        assert_eq!(knockback_amount(0, true, 40), 0);
+        assert_eq!(pm_time(200), 200);
+        assert_eq!(pm_time(100), 200);
+        assert_eq!(pm_time(30), 60);
+        assert_eq!(pm_time(25), 50);
+        assert_eq!(pm_time(10), 50);
+        assert_eq!(pm_time(0), 50);
+        assert!(team_protection_blocks(false, 0, 0, true, false));
+        assert!(!team_protection_blocks(false, 0, 0, true, true));
+        assert!(!team_protection_blocks(false, 0, 0, false, false));
+        assert!(team_protection_blocks(true, MOD_PROXIMITY_MINE, 0, true, false));
+        assert!(!team_protection_blocks(true, MOD_JUICED, 0, true, false));
+        assert!(!team_protection_blocks(true, 0, DFLAG_NO_TEAM_PROTECTION, true, false));
+        assert!(protection_blocks(true, false));
+        assert!(protection_blocks(false, true));
+        assert!(!protection_blocks(false, false));
+        assert_eq!(null_direction_flags(0), DFLAG_NO_KNOCKBACK);
+        assert_eq!(null_direction_flags(DFLAG_RADIUS), DFLAG_RADIUS | DFLAG_NO_KNOCKBACK);
+        assert!(delivery_is_radius(DFLAG_RADIUS));
+        assert!(!delivery_is_radius(0));
     }
 }

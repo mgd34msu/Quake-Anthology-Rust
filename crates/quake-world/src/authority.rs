@@ -31,7 +31,38 @@ pub fn capture_request(request: &DamageRequest) -> Result<DamageRequest, String>
     if !request.amount.is_finite() || !request.knockback.is_finite() {
         return Err("Damage and knockback must be finite".to_string());
     }
+    for v in [&request.direction, &request.point, &request.normal] {
+        if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+            return Err("Damage and knockback must be finite".to_string());
+        }
+    }
     Ok(request.clone())
+}
+
+/// `copyArmor` in `world/gameplay/authority.ts`.
+pub fn copy_armor_state(armor: &ArmorState) -> ArmorState {
+    crate::gameplay::copy_armor(armor)
+}
+
+/// `copyCombat` in `world/gameplay/authority.ts`.
+pub fn copy_combat_state(state: &CombatState) -> CombatState {
+    crate::gameplay::copy_combat(state)
+}
+
+/// `normalizeLegacyPowerOnlyArmor` in `world/gameplay/authority.ts`.
+pub fn normalize_legacy_power_only_armor(legacy: &ArmorState, current: &ArmorState, placeholder: &str) -> ArmorState {
+    crate::mutations::normalize_legacy_power_only_armor(legacy, current, placeholder)
+}
+
+/// `armorEqual` in `world/gameplay/authority.ts`.
+pub fn armor_equal(left: &ArmorState, right: &ArmorState) -> bool {
+    crate::mutations::armor_equal(left, right)
+}
+
+/// Validates that a committed armor store touches only its channel
+/// (`validateArmorFallback` in `world/gameplay/authority.ts`).
+pub fn validate_armor_store(regular: bool, before: &ArmorState, after: &ArmorState, saved: f32) -> Result<(), String> {
+    crate::gameplay::validate_armor_fallback(regular, before, after, saved)
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +242,7 @@ mod tests {
             can_take_damage: false,
             invulnerable: false,
             team: None,
+            no_knockback: false,
         };
         let request = DamageRequest {
             target: id.clone(),
@@ -295,6 +327,7 @@ mod tests {
             can_take_damage: true,
             invulnerable: false,
             team: None,
+            no_knockback: false,
         };
         let request = DamageRequest {
             target: id.clone(),
@@ -336,5 +369,37 @@ mod tests {
             }
             DamageOutcome::StaleTarget { .. } => panic!("expected committed"),
         }
+    }
+
+    #[test]
+    fn capture_request_requires_finite() {
+        let owner = create_identity_owner("cap");
+        let id = owner.actor(0, 0);
+        let ok = DamageRequest {
+            target: id.clone(),
+            amount: 10.0,
+            knockback: 0.0,
+            direction: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            point: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        };
+        assert!(capture_request(&ok).is_ok());
+        let bad = DamageRequest { amount: f32::NAN, ..ok.clone() };
+        assert!(capture_request(&bad).is_err());
+    }
+
+    #[test]
+    fn legacy_armor_normalization() {
+        use crate::gameplay::{PoweredProtectionState, RegularArmorState};
+        let legacy = ArmorState {
+            regular: RegularArmorState::Q2 { points: 0.0, normal_protection: 0.0, energy_protection: 0.0, item: "power".to_string() },
+            powered: PoweredProtectionState::Shield { cells: 25.0 },
+        };
+        let current = ArmorState {
+            regular: RegularArmorState::None,
+            powered: PoweredProtectionState::Shield { cells: 25.0 },
+        };
+        assert_eq!(normalize_legacy_power_only_armor(&legacy, &current, "power").regular, RegularArmorState::None);
+        assert!(armor_equal(&legacy, &legacy));
     }
 }

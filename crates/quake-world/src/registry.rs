@@ -200,6 +200,15 @@ impl SessionActorRegistry {
         self.slots.get(actor.slot() as usize)?.actor.clone()
     }
 
+    /// `resolveSaved`: map a saved slot+generation to its live owner.
+    pub fn resolve_saved(&self, slot: u32, generation: u32) -> Option<OwnedActor> {
+        let entry = self.slots.get(slot as usize)?;
+        if entry.actor.is_none() || entry.generation != generation {
+            return None;
+        }
+        entry.actor.clone()
+    }
+
     /// `assertOwned` (`requireSlot`): the registry must still hold this
     /// exact owner record for the id.
     pub fn assert_owned(&self, actor: &OwnedActor) -> Result<(), String> {

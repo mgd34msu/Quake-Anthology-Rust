@@ -10,6 +10,7 @@ pub mod catalog_timing;
 pub mod catalog_weapon_resources;
 pub mod user_data;
 pub mod archive_paths;
+pub mod archive_open;
 pub mod archive_pak;
 pub mod archive_zip;
 pub mod addon_path;

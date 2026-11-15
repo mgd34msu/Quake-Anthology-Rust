@@ -552,6 +552,43 @@ pub struct ModCallbackClients {
     pub input: Vec<ModClientInputBinding<ModSourceCall, ModQcInputOutput>>,
 }
 
+/// Helpers for the client-input subset gap:
+/// constructors and validation used by host bindings.
+pub fn mod_client_input_is_angles(input: ModClientInput) -> bool {
+    input == ModClientInput::ViewAngles
+}
+pub fn mod_client_scalar_input_from(input: ModClientInput) -> Option<ModClientScalarInput> {
+    match input {
+        ModClientInput::Attack => Some(ModClientScalarInput::Attack),
+        ModClientInput::Jump => Some(ModClientScalarInput::Jump),
+        ModClientInput::Impulse => Some(ModClientScalarInput::Impulse),
+        ModClientInput::ForwardMove => Some(ModClientScalarInput::ForwardMove),
+        ModClientInput::SideMove => Some(ModClientScalarInput::SideMove),
+        ModClientInput::UpMove => Some(ModClientScalarInput::UpMove),
+        ModClientInput::ViewAngles => None,
+    }
+}
+pub fn mod_client_input_name(input: ModClientInput) -> &'static str {
+    match input {
+        ModClientInput::ViewAngles => "view-angles",
+        ModClientInput::Attack => "attack",
+        ModClientInput::Jump => "jump",
+        ModClientInput::Impulse => "impulse",
+        ModClientInput::ForwardMove => "forward-move",
+        ModClientInput::SideMove => "side-move",
+        ModClientInput::UpMove => "up-move",
+    }
+}
+pub fn make_before_binding<Call, Output>(scope: ModClientScope, calls: Vec<Call>, outputs: Option<Vec<Output>>) -> ModClientInputBinding<Call, Output> {
+    ModClientInputBinding { scope, calls, phase: ModClientInputBindingPhase::Before { outputs } }
+}
+pub fn make_after_binding<Call, Output>(scope: ModClientScope, calls: Vec<Call>) -> ModClientInputBinding<Call, Output> {
+    ModClientInputBinding { scope, calls, phase: ModClientInputBindingPhase::After }
+}
+pub fn mod_client_input_binding_is_before<Call, Output>(binding: &ModClientInputBinding<Call, Output>) -> bool {
+    matches!(binding.phase, ModClientInputBindingPhase::Before { .. })
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;
@@ -589,5 +626,18 @@ mod contract_tests {
             mod_actor_field_binding(&ModActorField::Inventory { item: "x".to_string() }),
             "inventory"
         );
+    }
+
+    #[test]
+    fn client_input_subset() {
+        assert!(mod_client_input_is_angles(ModClientInput::ViewAngles));
+        assert!(!mod_client_input_is_angles(ModClientInput::Attack));
+        assert_eq!(mod_client_scalar_input_from(ModClientInput::ViewAngles), None);
+        assert_eq!(mod_client_scalar_input_from(ModClientInput::Attack), Some(ModClientScalarInput::Attack));
+        assert_eq!(mod_client_input_name(ModClientInput::ForwardMove), "forward-move");
+        let before: ModClientInputBinding<ModSourceCall, ModQcInputOutput> = make_before_binding(ModClientScope::ClientCommand, vec![], Some(vec![ModQcInputOutput::Field { field: "f".to_string() }]));
+        assert!(mod_client_input_binding_is_before(&before));
+        let after: ModClientInputBinding<ModSourceCall, ModQcInputOutput> = make_after_binding(ModClientScope::MovementSlice, vec![]);
+        assert!(!mod_client_input_binding_is_before(&after));
     }
 }

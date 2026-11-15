@@ -164,6 +164,36 @@ pub fn prox_radius_stack(radius: f64) -> f64 {
     f(radius * f(1.5))
 }
 
+pub const PROX_SPLASH: i32 = 100;
+pub const PROX_RADIUS: f64 = 150.0;
+pub const PROX_METHOD: i32 = 25;
+pub const PROX_SPLASH_METHOD: i32 = 25;
+
+/// `normalizeDirection` in `missile.ts`: normalize in place; the zero vector
+/// stays zero (no division by zero).
+pub fn normalize_direction(direction: &mut [f64; 3]) {
+    let length =
+        (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2])
+            .sqrt();
+    if length != 0.0 {
+        direction[0] /= length;
+        direction[1] /= length;
+        direction[2] /= length;
+    }
+}
+
+/// `q3MissileHitTime` in `ballistics-math.ts`: fround of the previous time
+/// plus the elapsed fraction, converted with QVM range-checked truncation.
+pub fn missile_hit_time(previous: i32, time: i32, fraction: f64) -> i32 {
+    let elapsed = f(time.wrapping_sub(previous) as f64);
+    let stored = f(f(previous as f64) + f(elapsed * f(fraction)));
+    if (-2147483648.0..2147483648.0).contains(&stored) {
+        stored.trunc() as i32
+    } else {
+        i32::MIN
+    }
+}
+
 #[cfg(test)]
 mod q3_missile_tests {
     use super::*;
@@ -251,5 +281,24 @@ mod q3_missile_tests {
         assert_eq!(SHOTGUN_PELLETS, 11);
         assert_eq!(SHOTGUN_SPREAD, 700.0);
         assert_eq!(LAUNCH_BACKDATE, 50);
+    }
+
+    #[test]
+    fn prox_and_normalize() {
+        assert_eq!(PROX_SPLASH, 100);
+        assert_eq!(PROX_RADIUS, 150.0);
+        assert_eq!(PROX_METHOD, 25);
+        assert_eq!(PROX_SPLASH_METHOD, 25);
+        let mut dir = [3.0f64, 4.0, 0.0];
+        normalize_direction(&mut dir);
+        assert!((dir[0] - 0.6).abs() < 1e-9);
+        assert!((dir[1] - 0.8).abs() < 1e-9);
+        let mut zero = [0.0f64, 0.0, 0.0];
+        normalize_direction(&mut zero);
+        assert_eq!(zero, [0.0, 0.0, 0.0]);
+        assert_eq!(missile_hit_time(1000, 1100, 0.5), 1050);
+        assert_eq!(missile_hit_time(1000, 1100, 1.0), 1100);
+        assert_eq!(missile_hit_time(1000, 1100, 0.0), 1000);
+        assert_eq!(missile_hit_time(1000, 1200, 0.25), 1050);
     }
 }

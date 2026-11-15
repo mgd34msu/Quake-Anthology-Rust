@@ -99,13 +99,7 @@ fn unpack(value: &Value, path: &str) -> Result<Value, SaveFormatError> {
                     "number" => {
                         return Ok(match encoded {
                             "-0" => Value::Number(serde_json::Number::from_f64(-0.0).unwrap()),
-                            "NaN" => Value::Null,
-                            "Infinity" => {
-                                Value::Number(serde_json::Number::from_f64(f64::INFINITY).unwrap())
-                            }
-                            "-Infinity" => Value::Number(
-                                serde_json::Number::from_f64(f64::NEG_INFINITY).unwrap(),
-                            ),
+                            "NaN" | "Infinity" | "-Infinity" => Value::Null,
                             _ => return Err(kind_err(path, "unknown tagged checkpoint value")),
                         });
                     }
@@ -115,7 +109,12 @@ fn unpack(value: &Value, path: &str) -> Result<Value, SaveFormatError> {
                         }
                         return Ok(Value::String(format!("bytes:{}", encoded)));
                     }
-                    "bigint" => return Ok(Value::String(format!("bigint:{}", encoded))),
+                    "bigint" => {
+                        if !is_bigint_text(encoded) {
+                            return Err(kind_err(path, "unknown tagged checkpoint value"));
+                        }
+                        return Ok(Value::String(format!("bigint:{}", encoded)));
+                    }
                     _ => return Err(kind_err(path, "unknown tagged checkpoint value")),
                 }
             }
@@ -133,6 +132,14 @@ fn kind_err(path: &str, message: &str) -> SaveFormatError {
         path: path.to_string(),
         message: message.to_string(),
     }
+}
+
+fn is_bigint_text(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    !(digits.len() > 1 && digits.as_bytes()[0] == b'0')
 }
 
 fn canonical_base64(value: &str) -> bool {
@@ -244,6 +251,37 @@ mod tests {
     fn rejects_reserved_key() {
         let value = serde_json::json!({"$qts": "number", "value": "1"});
         assert!(encode_checkpoint_value(&value).is_err());
+    }
+
+    #[test]
+    fn decodes_nonfinite_tags_without_panic() {
+        assert_eq!(
+            decode_checkpoint_value(br#"{"$qts":"number","value":"Infinity"}"#).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            decode_checkpoint_value(br#"{"$qts":"number","value":"-Infinity"}"#).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            decode_checkpoint_value(br#"{"$qts":"number","value":"NaN"}"#).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_bigint_tags() {
+        assert!(decode_checkpoint_value(br#"{"$qts":"bigint","value":"007"}"#).is_err());
+        assert!(decode_checkpoint_value(br#"{"$qts":"bigint","value":"-abc"}"#).is_err());
+        assert!(decode_checkpoint_value(br#"{"$qts":"bigint","value":""}"#).is_err());
+        assert_eq!(
+            decode_checkpoint_value(br#"{"$qts":"bigint","value":"-42"}"#).unwrap(),
+            serde_json::json!("bigint:-42")
+        );
+        assert_eq!(
+            decode_checkpoint_value(br#"{"$qts":"bigint","value":"0"}"#).unwrap(),
+            serde_json::json!("bigint:0")
+        );
     }
 
     fn error_or<T>(result: Result<T, SaveFormatError>, render: impl Fn(T) -> String) -> String {

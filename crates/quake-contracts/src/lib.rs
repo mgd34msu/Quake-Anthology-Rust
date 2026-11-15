@@ -9,6 +9,7 @@
 pub mod common;
 pub mod abi_values;
 pub mod content;
+pub mod equipment;
 pub mod execution;
 pub mod gameplay;
 pub mod identity;

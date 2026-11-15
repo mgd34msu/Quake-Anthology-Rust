@@ -212,8 +212,20 @@ pub fn decode_bmp(bytes: &[u8], source: &str) -> Result<TgaData, BmpError> {
     }
     let height = signed_height.abs() as usize;
     let width = width as usize;
-    let output_length = width * height * 4;
-    if output_length as i64 > 0x7fff_ffff {
+    let output_length: usize = match width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+    {
+        Some(length) => length,
+        None => {
+            return Err(binary(BinaryError::new(
+                source,
+                18,
+                "decoded BMP size overflows signed 32-bit source allocation arithmetic",
+            )));
+        }
+    };
+    if output_length > 0x7fff_ffff as usize {
         return Err(binary(BinaryError::new(source, 18, format!("decoded BMP size {output_length} overflows signed 32-bit source allocation arithmetic"))));
     }
     // The source never reaches its pixel-size switch for an empty image.
@@ -283,3 +295,105 @@ pub fn decode_bmp(bytes: &[u8], source: &str) -> Result<TgaData, BmpError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+        data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i32(data: &mut [u8], offset: usize, value: i32) {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn bmp(width: i32, height: i32, depth: u16, pixels: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 54 + pixels.len()];
+        data[0] = 66;
+        data[1] = 77;
+        { let n = data.len() as u32; put_u32(&mut data, 2, n); }
+        put_i32(&mut data, 18, width);
+        put_i32(&mut data, 22, height);
+        put_u16(&mut data, 26, 1);
+        put_u16(&mut data, 28, depth);
+        data[54..54 + pixels.len()].copy_from_slice(pixels);
+        data
+    }
+
+    #[test]
+    fn bmp_empty_image_returns_no_pixels() {
+        let data = bmp(0, 5, 24, &[]);
+        let image = decode_bmp(&data, "<bmp>").unwrap();
+        assert_eq!((image.width, image.height), (0, 5));
+        assert!(image.pixels.is_empty());
+        let data = bmp(5, 0, 24, &[]);
+        let image = decode_bmp(&data, "<bmp>").unwrap();
+        assert_eq!((image.width, image.height), (5, 0));
+        assert!(image.pixels.is_empty());
+    }
+
+    #[test]
+    fn bmp_rejects_unsupported_profiles() {
+        // Negative width.
+        let data = bmp(-1, 2, 24, &[]);
+        assert!(decode_bmp(&data, "<bmp>").is_err());
+        // INT_MIN height negation.
+        let data = bmp(1, i32::MIN, 24, &[]);
+        assert!(decode_bmp(&data, "<bmp>").is_err());
+        // 16-bit is source-indeterminate.
+        let data = bmp(1, 1, 16, &[0u8; 2]);
+        assert!(decode_bmp(&data, "<bmp>").is_err());
+        // Illegal pixel size (drop).
+        let data = bmp(1, 1, 12, &[0u8; 2]);
+        assert!(matches!(decode_bmp(&data, "<bmp>"), Err(BmpError::Drop(_))));
+        // Compressed is a drop.
+        let mut data = bmp(1, 1, 24, &[0u8; 3]);
+        put_u32(&mut data, 30, 1);
+        assert!(matches!(decode_bmp(&data, "<bmp>"), Err(BmpError::Drop(_))));
+        // Truncated pixels.
+        let data = bmp(2, 2, 24, &[0u8; 5]);
+        assert!(decode_bmp(&data, "<bmp>").is_err());
+    }
+
+    #[test]
+    fn bmp_24bit_decodes_bottom_up() {
+        // Two rows, bottom row first in file.
+        let data = bmp(1, 2, 24, &[1, 2, 3, 4, 5, 6]);
+        let image = decode_bmp(&data, "<bmp>").unwrap();
+        // File rows are BGR triples: (1,2,3) bottom, (4,5,6) top.
+        // Output is RGBA top row first.
+        assert_eq!(image.pixels, vec![6, 5, 4, 255, 3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn pcx_rle_run_may_cross_row_and_overrun_fails() {
+        let mut data = vec![0u8; 128 + 4 + 768];
+        data[0] = 10;
+        data[1] = 5;
+        data[2] = 1;
+        data[3] = 8;
+        put_u16(&mut data, 8, 1);
+        put_u16(&mut data, 10, 1);
+        data[128] = 0xc4;
+        data[129] = 77;
+        data[130] = 0xc2;
+        data[131] = 77;
+        for i in 0..768 {
+            data[132 + i] = (i % 256) as u8;
+        }
+        let image = decode_pcx_indexed(&data, "<pcx>").unwrap().unwrap();
+        assert_eq!(image.indices, vec![77, 77, 77, 77]);
+        // Run beyond the allocation is a hard error.
+        let mut overrun = data.clone();
+        overrun[128] = 0xc5;
+        assert!(decode_pcx_indexed(&overrun, "<pcx>").is_err());
+        // Rejection path carries the Bad pcx file message.
+        let rejected = decode_pcx_indexed(&vec![0u8; 128 + 768], "<pcx>").unwrap().unwrap_err();
+        assert!(rejected.message.starts_with("Bad pcx file"));
+    }
+}

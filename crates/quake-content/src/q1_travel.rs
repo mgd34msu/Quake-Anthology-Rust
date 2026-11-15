@@ -160,6 +160,84 @@ pub fn decode_reset(server_flags: i64, map_name: &str) -> bool {
     server_flags != 0 && map_name == "start"
 }
 
+/// `captureQ1Travel` reset gate: dead actors, or any deathmatch departure
+/// when the policy resets (the default).
+pub fn capture_reset_gate(health: f64, deathmatch: i64, reset_in_deathmatch: bool) -> bool {
+    health <= 0.0 || (deathmatch != 0 && reset_in_deathmatch)
+}
+
+/// `captureQ1Travel` weapon fallback: the player's current weapon or shotgun.
+pub fn capture_weapon_default(player_weapon: Option<&'static str>) -> &'static str {
+    player_weapon.unwrap_or("shotgun")
+}
+
+/// `captureQ1Travel` max-health fallback: the player's value or 100.
+pub fn capture_max_health_default(player_max_health: Option<f64>) -> f64 {
+    player_max_health.unwrap_or(100.0)
+}
+
+/// `captureQ1Travel` pure state transform: a reset gate returns the fresh
+/// travel state, otherwise health is half-clamped and the inventory is
+/// filtered (temporaries cleared, shells floored at 25).
+pub fn capture_travel(
+    edition: &str,
+    skill: i64,
+    deathmatch: i64,
+    health: f64,
+    max_health: f64,
+    inventory: &[TravelEntry],
+    weapon: &'static str,
+    reset_in_deathmatch: bool,
+) -> TravelState {
+    if capture_reset_gate(health, deathmatch, reset_in_deathmatch) {
+        return new_q1_travel(edition, skill, deathmatch);
+    }
+    TravelState {
+        health: travel_health(health, max_health),
+        max_health,
+        inventory: capture_inventory(inventory),
+        weapon,
+    }
+}
+
+/// `decodeQ1Travel` pure state transform: an episode-rune return to start
+/// hands back the fresh travel state, otherwise the state is kept.
+pub fn decode_travel(
+    state: TravelState,
+    server_flags: i64,
+    map_name: &str,
+    edition: &str,
+    skill: i64,
+    deathmatch: i64,
+) -> TravelState {
+    if decode_reset(server_flags, map_name) {
+        new_q1_travel(edition, skill, deathmatch)
+    } else {
+        state
+    }
+}
+
+/// `admitQ1Travel` admitted rotation: powerups cleared, rotation reset.
+pub const ADMIT_MEGA_ROT_AT: i64 = -1;
+
+/// `admitQ1Travel` inventory merge: a fresh actor takes the travel inventory
+/// whole; an existing one is reconfigured entry by entry (replace or add).
+pub fn admit_inventory(existing: &[TravelEntry], incoming: &[TravelEntry]) -> Vec<TravelEntry> {
+    if existing.is_empty() {
+        return incoming.to_vec();
+    }
+    let mut merged = existing.to_vec();
+    for entry in incoming {
+        if let Some(slot) = merged.iter_mut().find(|e| e.item == entry.item) {
+            slot.count = entry.count;
+            slot.capacity = entry.capacity;
+        } else {
+            merged.push(entry.clone());
+        }
+    }
+    merged
+}
+
 /// `newQ1Travel`: axe+shotgun owned, shells 25, health 50 on
 /// rerelease nightmare non-deathmatch, else 100.
 pub fn new_q1_travel(edition: &str, skill: i64, deathmatch: i64) -> TravelState {
@@ -266,5 +344,61 @@ mod q1_travel_tests {
         assert_eq!(new_q1_travel("rerelease", 3, 0).health, 50.0);
         assert_eq!(new_q1_travel("rerelease", 3, 1).health, 100.0);
         assert_eq!(new_q1_travel("classic", 3, 0).health, 100.0);
+    }
+
+    #[test]
+    fn capture_transform() {
+        assert!(capture_reset_gate(0.0, 0, true));
+        assert!(capture_reset_gate(-5.0, 0, true));
+        assert!(capture_reset_gate(100.0, 1, true));
+        assert!(!capture_reset_gate(100.0, 1, false));
+        assert!(!capture_reset_gate(100.0, 0, true));
+        assert_eq!(capture_weapon_default(None), "shotgun");
+        assert_eq!(capture_weapon_default(Some("rocketlauncher")), "rocketlauncher");
+        assert_eq!(capture_max_health_default(None), 100.0);
+        assert_eq!(capture_max_health_default(Some(200.0)), 200.0);
+        let inventory = vec![
+            TravelEntry { item: "q1:key/gold".to_string(), count: 1, capacity: 1 },
+            TravelEntry { item: "q1:ammo/shells".to_string(), count: 3, capacity: 100 },
+        ];
+        let kept = capture_travel("classic", 2, 0, 30.0, 100.0, &inventory, "nailgun", true);
+        assert_eq!(kept.health, 50.0);
+        assert_eq!(kept.max_health, 100.0);
+        assert_eq!(kept.weapon, "nailgun");
+        assert_eq!(kept.inventory[0].count, 0);
+        assert_eq!(kept.inventory[1].count, 25);
+        let fresh = capture_travel("classic", 2, 1, 100.0, 100.0, &inventory, "nailgun", true);
+        assert_eq!(fresh.weapon, "shotgun");
+        assert_eq!(fresh.inventory.len(), 14);
+        let kept_dm = capture_travel("classic", 2, 1, 100.0, 100.0, &inventory, "nailgun", false);
+        assert_eq!(kept_dm.weapon, "nailgun");
+        let dead = capture_travel("classic", 2, 0, 0.0, 100.0, &inventory, "nailgun", true);
+        assert_eq!(dead.health, 100.0);
+    }
+
+    #[test]
+    fn decode_and_admit() {
+        let state = new_q1_travel("classic", 2, 0);
+        let kept = decode_travel(state.clone(), 0, "start", "classic", 2, 0);
+        assert_eq!(kept, state);
+        let reset = decode_travel(state.clone(), 1, "start", "classic", 2, 0);
+        assert_eq!(reset, new_q1_travel("classic", 2, 0));
+        let elsewhere = decode_travel(state.clone(), 1, "e2m1", "classic", 2, 0);
+        assert_eq!(elsewhere, state);
+        assert_eq!(ADMIT_MEGA_ROT_AT, -1);
+        let existing = vec![
+            TravelEntry { item: "q1:ammo/shells".to_string(), count: 50, capacity: 100 },
+            TravelEntry { item: "q1:ammo/cells".to_string(), count: 5, capacity: 100 },
+        ];
+        let incoming = vec![
+            TravelEntry { item: "q1:ammo/shells".to_string(), count: 25, capacity: 50 },
+            TravelEntry { item: "q1:ammo/rockets".to_string(), count: 10, capacity: 100 },
+        ];
+        let merged = admit_inventory(&existing, &incoming);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], TravelEntry { item: "q1:ammo/shells".to_string(), count: 25, capacity: 50 });
+        assert_eq!(merged[1], existing[1]);
+        assert_eq!(merged[2], incoming[1]);
+        assert_eq!(admit_inventory(&[], &incoming), incoming);
     }
 }

@@ -1115,3 +1115,54 @@ pub fn source_trace_view(source: &SourceTrace) -> SourceView {
         surface_flags: source.surface_flags,
     }
 }
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use quake_contracts::math::{bounds, vec3};
+
+    fn box_bounds() -> Bounds {
+        bounds(vec3(-8.0, -8.0, -8.0), vec3(8.0, 8.0, 8.0))
+    }
+
+    #[test]
+    fn box_point_contents_inside() {
+        let model = TempModel::new_box(box_bounds());
+        assert_eq!(model.point_contents(vec3(0.0, 0.0, 0.0)), BODY);
+        assert_eq!(model.point_contents(vec3(20.0, 0.0, 0.0)), 0);
+    }
+
+    #[test]
+    fn box_trace_point_hits() {
+        let model = TempModel::new_box(box_bounds());
+        let result = model.trace_source_untransformed(vec3(20.0, 0.0, 0.0), vec3(-20.0, 0.0, 0.0), TempShape::point(), BODY);
+        assert!(result.fraction < 1.0);
+        assert_eq!(result.contents, BODY);
+        assert!(!result.all_solid);
+    }
+
+    #[test]
+    fn box_trace_miss() {
+        let model = TempModel::new_box(box_bounds());
+        let result = model.trace_source_untransformed(vec3(20.0, 20.0, 20.0), vec3(30.0, 20.0, 20.0), TempShape::point(), BODY);
+        assert_eq!(result.fraction, 1.0);
+        assert!(!result.start_solid);
+    }
+
+    #[test]
+    fn capsule_point_contents() {
+        let model = TempModel::new_capsule(box_bounds());
+        assert_eq!(model.point_contents(vec3(0.0, 0.0, 0.0)), BODY);
+        assert_eq!(model.point_contents(vec3(100.0, 0.0, 0.0)), 0);
+    }
+
+    #[test]
+    fn transformed_point_contents_capsule() {
+        let model = TempModel::new_capsule(box_bounds());
+        let inside = model.transformed_point_contents(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0));
+        assert_eq!(inside, BODY);
+        let zero = model.transformed_point_contents(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 90.0, 0.0));
+        // Rotation must not change zero-vector contents.
+        assert_eq!(zero, BODY);
+    }
+}

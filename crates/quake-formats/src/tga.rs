@@ -5,9 +5,21 @@
 
 use quake_foundation::reader::{BinaryError, BinaryReader, BinaryWriter};
 
+/// Decoded RGBA bytes a multi-frame image may retain across all its frames.
+/// `MAX_ANIMATION_BYTES` in `formats/images/limits.ts`.
+pub const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+/// `MAX_ANIMATION_FRAMES` in `formats/images/limits.ts`.
+pub const MAX_ANIMATION_FRAMES: usize = 4096;
+
 /// `imageSizeAllowed` in `formats/images/limits.ts`.
+/// Decoded RGBA bytes must stay addressable by a signed 32-bit index.
 pub fn image_size_allowed(width: i64, height: i64) -> bool {
-    width > 0 && height > 0 && width * height * 4 <= 0x7fff_ffff
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let width = width as u128;
+    let height = height as u128;
+    width * height * 4 <= 0x7fff_ffffu128
 }
 
 /// `TgaImage` in `formats/images/tga.ts`.
@@ -458,3 +470,67 @@ pub fn decode_q3_tga(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod limits_tests {
+    use super::*;
+
+    #[test]
+    fn limits_constants_match_ts() {
+        assert_eq!(MAX_ANIMATION_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_ANIMATION_FRAMES, 4096);
+    }
+
+    #[test]
+    fn image_size_allowed_boundaries() {
+        assert!(image_size_allowed(1, 1));
+        assert!(image_size_allowed(2, 4));
+        assert!(!image_size_allowed(0, 4));
+        assert!(!image_size_allowed(4, 0));
+        assert!(!image_size_allowed(-1, 4));
+        assert!(!image_size_allowed(4, -1));
+        assert!(!image_size_allowed(0, 0));
+        // 16384*16384*4 = 1073741824, under the signed 32-bit byte cap (TS check).
+        assert!(image_size_allowed(16384, 16384));
+        // Near-cap values that still fit: 23170*23170*4 = 214... fits under cap.
+        assert!(image_size_allowed(23170, 23170));
+        assert!(image_size_allowed(1024, 1024));
+        // Large enough that naive i64 width*height*4 would overflow the cap
+        // comparison path (values beyond JS safe-integer range) must not panic.
+        assert!(!image_size_allowed(i64::MAX, 1));
+        assert!(!image_size_allowed(1, i64::MAX));
+        assert!(!image_size_allowed(i64::MAX, i64::MAX));
+        assert!(!image_size_allowed(1_000_000, 1_000_000));
+    }
+
+    #[test]
+    fn q3_tga_top_down_warns_but_decodes() {
+        let mut data = vec![0u8; 18 + 3];
+        data[2] = 2;
+        data[12] = 1;
+        data[14] = 1;
+        data[16] = 24;
+        data[17] = 0x20;
+        data[18..21].copy_from_slice(&[10, 20, 30]);
+        let mut warnings: Vec<String> = Vec::new();
+        let image = decode_q3_tga(&data, "<tga>", &mut |text| warnings.push(text)).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("top-down image"));
+        assert_eq!(image.pixels, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn q3_tga_rejects_bad_header() {
+        assert!(decode_q3_tga(&vec![0u8; 5], "<tga>", &mut |_| {}).is_err());
+        let mut data = vec![0u8; 18];
+        data[2] = 1;
+        assert!(decode_q3_tga(&data, "<tga>", &mut |_| {}).is_err());
+        let mut data = vec![0u8; 18];
+        data[12] = 1;
+        data[14] = 1;
+        data[16] = 24;
+        data[2] = 2;
+        data[1] = 1;
+        assert!(decode_q3_tga(&data, "<tga>", &mut |_| {}).is_err());
+    }
+}

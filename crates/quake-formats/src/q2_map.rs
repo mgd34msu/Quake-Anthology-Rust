@@ -778,7 +778,13 @@ pub fn validate_q2_bsp(map: &Q2Bsp) -> Result<(), String> {
         }
     }
     for edge in &map.surface_edges {
-        reference(edge.abs(), map.edges.len(), "surface edge")?;
+        let magnitude = edge.unsigned_abs();
+        if (magnitude as usize) >= map.edges.len() {
+            return Err(format!(
+                "Invalid surface edge index {magnitude} for {} records",
+                map.edges.len()
+            ));
+        }
     }
     for face in &map.faces {
         reference(face.plane, map.planes.len(), "face plane")?;
@@ -812,6 +818,69 @@ pub fn validate_q2_bsp(map: &Q2Bsp) -> Result<(), String> {
     }
     for face in &map.leaf_faces {
         reference(*face, map.faces.len(), "leaf face")?;
+    }
+    for leaf in &map.leaves {
+        span(leaf.faces, map.leaf_faces.len(), "leaf faces")?;
+        span(leaf.brushes, map.leaf_brushes.len(), "leaf brushes")?;
+        reference(leaf.area, map.areas.len(), "leaf area")?;
+        if map.visibility.is_some() && leaf.cluster != -1 {
+            reference(leaf.cluster, map.visibility.as_ref().unwrap().clusters.len(), "leaf cluster")?;
+        }
+    }
+    fn node_reference(map: &Q2Bsp, child: BspChild) -> Result<(), String> {
+        match child {
+            BspChild::Node { index } => reference(index as i32, map.nodes.len(), "node"),
+            BspChild::Leaf { index } => reference(index as i32, map.leaves.len(), "leaf"),
+        }
+    }
+    for node in &map.nodes {
+        reference(node.plane, map.planes.len(), "node plane")?;
+        span(node.faces, map.faces.len(), "node faces")?;
+        for child in node.children {
+            node_reference(map, child)?;
+        }
+    }
+    for model in &map.models {
+        node_reference(map, child(model.headnode))?;
+        span(model.faces, map.faces.len(), "model faces")?;
+    }
+    for area in &map.areas {
+        span(area.portals, map.area_portals.len(), "area portals")?;
+    }
+    for portal in &map.area_portals {
+        reference(portal.other_area, map.areas.len(), "portal area")?;
+        reference(portal.portal, map.area_portals.len(), "portal")?;
+    }
+    // Iterative traversal also accepts the deep trees in Call of the Machine.
+    let mut complete = vec![false; map.nodes.len()];
+    let mut active = vec![false; map.nodes.len()];
+    for model in &map.models {
+        let mut pending: Vec<(BspChild, bool)> = vec![(child(model.headnode), false)];
+        while let Some((current, leaving)) = pending.pop() {
+            let BspChild::Node { index } = current else {
+                continue;
+            };
+            let number = index as usize;
+            if number >= map.nodes.len() {
+                return Err("Invalid BSP node".to_string());
+            }
+            if leaving {
+                active[number] = false;
+                complete[number] = true;
+                continue;
+            }
+            if active[number] {
+                return Err("Cycle in BSP nodes".to_string());
+            }
+            if complete[number] {
+                continue;
+            }
+            active[number] = true;
+            pending.push((current, true));
+            let node = &map.nodes[number];
+            pending.push((node.children[1], false));
+            pending.push((node.children[0], false));
+        }
     }
     Ok(())
 }
@@ -851,7 +920,7 @@ mod tests {
         let mut node = Vec::new();
         node.extend_from_slice(&0i32.to_le_bytes()); // plane
         node.extend_from_slice(&(-1i32).to_le_bytes()); // child leaf 0
-        node.extend_from_slice(&0i32.to_le_bytes()); // child node 0
+        node.extend_from_slice(&(-2i32).to_le_bytes()); // child leaf 1 (no cycle)
         node.extend_from_slice(&0i16.to_le_bytes());
         node.extend_from_slice(&0i16.to_le_bytes());
         node.extend_from_slice(&0i16.to_le_bytes());
@@ -860,17 +929,24 @@ mod tests {
         node.extend_from_slice(&4i16.to_le_bytes());
         node.extend_from_slice(&0u16.to_le_bytes());
         node.extend_from_slice(&0u16.to_le_bytes());
-        let mut leaf = Vec::new();
-        leaf.extend_from_slice(&1i32.to_le_bytes()); // contents solid
-        leaf.extend_from_slice(&0xffffu16.to_le_bytes()); // cluster null
-        leaf.extend_from_slice(&0u16.to_le_bytes()); // area
-        for _ in 0..6 {
-            leaf.extend_from_slice(&0i16.to_le_bytes());
-        }
-        leaf.extend_from_slice(&0u16.to_le_bytes());
-        leaf.extend_from_slice(&0u16.to_le_bytes());
-        leaf.extend_from_slice(&0u16.to_le_bytes());
-        leaf.extend_from_slice(&0u16.to_le_bytes());
+        let make_leaf = |contents: i32| {
+            let mut leaf = Vec::new();
+            leaf.extend_from_slice(&contents.to_le_bytes()); // contents
+            leaf.extend_from_slice(&0xffffu16.to_le_bytes()); // cluster null
+            leaf.extend_from_slice(&0u16.to_le_bytes()); // area
+            for _ in 0..6 {
+                leaf.extend_from_slice(&0i16.to_le_bytes());
+            }
+            leaf.extend_from_slice(&0u16.to_le_bytes());
+            leaf.extend_from_slice(&0u16.to_le_bytes());
+            leaf.extend_from_slice(&0u16.to_le_bytes());
+            leaf.extend_from_slice(&0u16.to_le_bytes());
+            leaf
+        };
+        let mut leaf = make_leaf(1); // leaf 0 contents solid
+        let leaf_one = make_leaf(0);
+        leaf.extend_from_slice(&leaf_one);
+        let areas = vec![0u8; 8];
         let mut model = Vec::new();
         for _ in 0..6 {
             model.extend_from_slice(&0.0f32.to_le_bytes());
@@ -900,6 +976,7 @@ mod tests {
             (5, texture),
             (4, node),
             (8, leaf),
+            (17, areas),
             (11, edges),
             (12, surface_edges),
             (13, model),
@@ -990,6 +1067,75 @@ mod tests {
         assert!(validate_q2_bsp(&map).is_err());
         let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
         map.leaves[0].contents = 2;
+        assert!(validate_q2_bsp(&map).is_err());
+    }
+
+    #[test]
+    fn validation_catches_leaf_node_and_model_gaps() {
+        // Bad leaf area: areas has one entry, so area 9 is out of range.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.leaves[1].area = 9;
+        assert!(validate_q2_bsp(&map).is_err());
+        // Bad leaf face span.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.leaves[0].faces = IndexRange { first: 0, count: 5 };
+        assert!(validate_q2_bsp(&map).is_err());
+        // Bad node plane.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.nodes[0].plane = 9;
+        assert!(validate_q2_bsp(&map).is_err());
+        // Bad node child (leaf index beyond leaves).
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.nodes[0].children[1] = BspChild::Leaf { index: 9 };
+        assert!(validate_q2_bsp(&map).is_err());
+        // Bad model headnode.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.models[0].headnode = 9;
+        assert!(validate_q2_bsp(&map).is_err());
+        // INT_MIN surface edge magnitude must error, not panic.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.surface_edges[0] = i32::MIN;
+        assert!(validate_q2_bsp(&map).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_bsp_node_cycle() {
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        // Point the second child back at node 0 to form a cycle.
+        map.nodes[0].children[1] = BspChild::Node { index: 0 };
+        let error = validate_q2_bsp(&map).unwrap_err();
+        assert_eq!(error, "Cycle in BSP nodes");
+        // A DAG where two models share a node is not a cycle.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.models.push(map.models[0]);
+        assert!(validate_q2_bsp(&map).is_ok());
+    }
+
+    #[test]
+    fn validation_checks_areas_and_portals() {
+        // Area portal span beyond portal list.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.areas[0].portals = IndexRange { first: 0, count: 1 };
+        assert!(validate_q2_bsp(&map).is_err());
+        // Portal pointing at unknown area.
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.areas[0].portals = IndexRange { first: 0, count: 1 };
+        map.area_portals.push(Q2AreaPortal { portal: 0, other_area: 0 });
+        assert!(validate_q2_bsp(&map).is_ok());
+        map.area_portals[0].other_area = 9;
+        assert!(validate_q2_bsp(&map).is_err());
+    }
+
+    #[test]
+    fn validation_checks_leaf_cluster_against_visibility() {
+        let mut map = read_q2_bsp(&minimal_map(), "test").unwrap();
+        map.visibility = Some(Q2Visibility {
+            clusters: vec![(-1, -1)],
+            compressed: vec![0u8; 4],
+        });
+        map.leaves[0].cluster = 0;
+        assert!(validate_q2_bsp(&map).is_ok());
+        map.leaves[0].cluster = 9;
         assert!(validate_q2_bsp(&map).is_err());
     }
 
