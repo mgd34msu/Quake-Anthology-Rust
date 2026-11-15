@@ -222,11 +222,12 @@ mod tests {
         let actor = owner.actor(1, 0);
         let pickup = owner.actor(2, 0);
         let inputs = pickup_inputs(&actor, &pickup, "x", None, 0.0, false).unwrap();
-        let mut calls = 0;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let calls_counter = std::rc::Rc::clone(&calls);
         let host = PickupHost {
             is_live_client: Box::new(|_| true),
             invoke: Box::new(move |name, _| {
-                calls += 1;
+                calls_counter.set(calls_counter.get() + 1);
                 if name == "gate" { 1.0 } else { 0.0 }
             }),
         };
@@ -240,7 +241,7 @@ mod tests {
             },
         };
         assert_eq!(pickup_decision(&rule, &inputs, &host).unwrap(), PickupDecision::Accepted);
-        assert_eq!(calls, 2);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

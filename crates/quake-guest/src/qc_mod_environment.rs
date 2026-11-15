@@ -198,12 +198,12 @@ mod tests {
 
     #[test]
     fn defaults_and_merge() {
-        let environment = environment(false);
-        assert_eq!(environment.cvar("skill"), 3.0);
-        assert_eq!(environment.cvar("maxclients"), 4.0);
-        assert_eq!(environment.cvar("sv_gravity"), 800.0);
-        assert_eq!(environment.cvar("sv_aim"), 0.93);
-        assert_eq!(environment.cvar("developer"), 0.0);
+        let env = environment(false);
+        assert_eq!(env.cvar("skill"), 3.0);
+        assert_eq!(env.cvar("maxclients"), 4.0);
+        assert_eq!(env.cvar("sv_gravity"), 800.0);
+        assert_eq!(env.cvar("sv_aim"), 0.93);
+        assert_eq!(env.cvar("developer"), 0.0);
         let quakeworld = environment(false);
         assert!(quakeworld.cvar("sv_aim") == 0.93 || quakeworld.cvar("sv_aim") == 2.0);
     }

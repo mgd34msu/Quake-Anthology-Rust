@@ -336,12 +336,14 @@ pub fn qvm_common_syscall(
             return services.real_time(None).map(Some);
         }
         let (offset, _) = memory.span(pointer, 36, 0)?;
-        return services.real_time(Some(&mut |calendar: QvmCalendar| {
-            let words9 = calendar.words();
-            for (index, value) in words9.iter().enumerate() {
-                let _ = memory.write_i32_le(offset + index * 4, *value);
-            }
-        }));
+        return services
+            .real_time(Some(&mut |calendar: QvmCalendar| {
+                let words9 = calendar.words();
+                for (index, value) in words9.iter().enumerate() {
+                    let _ = memory.write_i32_le(offset + index * 4, *value);
+                }
+            }))
+            .map(Some);
     }
     let exec_trap = if role == QvmRole::Qagame {
         14

@@ -436,13 +436,14 @@ mod tests {
             values: vec![TierValue { tier: 2, protection: 0.33 }],
             fallback: 0.5,
         };
-        let mut data = data();
-        let state = data.copy_player_state(2).unwrap();
+        let mut data_view = data();
+        let state = data_view.copy_player_state(2).unwrap();
         let mut state = state;
         state.stats[5] = 50;
         state.stats[6] = 2;
-        data.write_player_state(2, &state).unwrap();
-        let book = ArmorBook::new(&data, &profile(Some(tiers.clone())));
+        data_view.write_player_state(2, &state).unwrap();
+        let prof = profile(Some(tiers.clone()));
+        let book = ArmorBook::new(&data_view, &prof);
         // Mode word is 0 -> tiers inactive -> base protection.
         assert_eq!(
             book.armor(2).unwrap().unwrap(),
@@ -454,15 +455,16 @@ mod tests {
         // Activate the tier: protection resolves through the tier table.
         let mut data = data();
         data.memory_mut().write_i32(200, 1).unwrap();
-        let book = ArmorBook::new(&data, &profile(Some(tiers)));
+        // notarget reads the reaction flags at slot 1.
+        let view = data.entity_view(1).unwrap();
+        data.memory_mut().write_i32(view + 100, 2).unwrap();
+        let prof = profile(Some(tiers));
+        let book = ArmorBook::new(&data, &prof);
         assert_eq!(book.armor(2).unwrap().unwrap().protection, 0.33);
         assert_eq!(book.armor_write(2, 40, 0.33).unwrap(), Some(40));
         assert!(book.normalize_legacy_armor(2, state.stats[3], 0.66).is_ok());
         assert!(book.normalize_legacy_armor(2, state.stats[3], 0.5).is_err());
         assert!(book.normalize_legacy_armor(2, 12345, 0.66).is_err());
-        // notarget reads the reaction flags at slot 1.
-        let view = data.entity_view(1).unwrap();
-        data.memory_mut().write_i32(view + 100, 2).unwrap();
         assert!(book.notarget(1).unwrap());
     }
 }

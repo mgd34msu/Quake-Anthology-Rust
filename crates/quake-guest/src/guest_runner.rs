@@ -944,11 +944,14 @@ impl GuestCallRunner {
         run_slice: &mut dyn GuestCpuDrive,
         address: u64,
     ) -> Result<(), String> {
-        let region = self.regions.get(&address).ok_or_else(|| {
-            format!("Unknown guest callback at 0x{address:x}")
-        })?;
-        let entry = region.entry;
-        let join = region.join;
+        // Copy out the region data before taking `&mut self` below:
+        // holding the map borrow across the mutable borrow fails.
+        let (entry, join, intercept) = {
+            let region = self.regions.get(&address).ok_or_else(|| {
+                format!("Unknown guest callback at 0x{address:x}")
+            })?;
+            (region.entry, region.join, region.intercept.clone())
+        };
         let stack = read_rsp(state, self.pointer_bytes)?;
         if self
             .regions
@@ -973,7 +976,6 @@ impl GuestCallRunner {
             consumed: false,
             failed: None,
         };
-        let intercept = region.intercept.clone();
         let result = intercept.hook(&mut continuation);
         let failed = continuation.failed.take();
         let consumed = continuation.consumed;

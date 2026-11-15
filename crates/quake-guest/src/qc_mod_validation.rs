@@ -203,7 +203,7 @@ pub fn validate_actor_fields(fields: &ProgramFields, named: &[NamedBinding]) -> 
             ModActorField::Match(field) => quake_contracts::source_match::validate_source_match_field(field)?,
             ModActorField::ClientFlags { grounded, private_mask } => {
                 if let Some(mask) = private_mask {
-                    if !(mask.trunc() == mask) || *mask < 0.0 || *mask > 0x7f_ffff as f64 || ((*mask as i64) & (8 | 128 | if *grounded { 512 } else { 0 })) != 0 {
+                    if !(mask.trunc() == *mask) || *mask < 0.0 || *mask > 0x7f_ffff as f64 || ((*mask as i64) & (8 | 128 | if *grounded { 512 } else { 0 })) != 0 {
                         return Err("Mod private client flags overlap canonical flags or exceed the source flag word".to_string());
                     }
                 }

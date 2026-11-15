@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn leb_sign_extension() {
-        let mut reader = DwarfReader::new(&[0xff, 0x7f], 0, 8, None);
+        let reader = DwarfReader::new(&[0xff, 0x7f], 0, 8, None);
         let mut cursor = Cursor { position: 0 };
         // value = 0x7f | 0x7f << 7 = 0x3fff, sign bit set -> -1.
         assert_eq!(reader.leb(&mut cursor, true).unwrap(), u64::MAX);

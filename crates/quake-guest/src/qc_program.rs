@@ -734,7 +734,7 @@ mod tests {
         push_i32(&mut out, 6);
         push_i32(&mut out, crc);
         let mut offset = 60i32;
-        let sections: Vec<(i32, i32)> = [
+        let sections: [(i32, i32); 6] = [
             (offset, statements.len() as i32),
             (offset + statements_bytes.len() as i32, globals.len() as i32),
             (
