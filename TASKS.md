@@ -346,3 +346,16 @@ compat native/rerelease hosts (~45 missing), Q1 addon register layer
 network services/client/server hosts (21 missing), guest runtime
 C++/iostream/locale layers (6 missing), content live classes in
 partials everywhere (spawn/callback dispatch into a live world).
+
+## Execution protocol update (user direction, 2026-11-15)
+
+Supersedes gate/test rules above where they conflict:
+- No user sign-off on anything for this project; run autonomously.
+- Porting breadth first: no test-fix rounds and no verification
+  loops until the re-audit shows the port breadth closed
+  (no missing, no stub). Workers do not run cargo; orchestrator
+  integrates + commits each wave (compile/test debt is tracked,
+  not chased mid-port). Testing and optimization happen after
+  the port, when tests are rewritten for Rust.
+- Goal % is recomputed and reported at every green-wave commit
+  from this file's weights until the next full re-audit replaces it.
