@@ -21,7 +21,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "1.2.7-dev"
+version = "1.2.8-dev"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/mgd34msu/quake-anthology-ts"
 description = "Quake Anthology Rust port — Quake, Quake II, Quake III Arena in one engine"

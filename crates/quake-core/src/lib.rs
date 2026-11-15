@@ -150,3 +150,4 @@ pub mod seat_goldens;
 pub mod text_atlas;
 pub mod tok_goldens;
 pub mod uc_goldens;
+pub mod q3_font_draw;

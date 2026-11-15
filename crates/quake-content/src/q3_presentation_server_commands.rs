@@ -98,3 +98,99 @@ mod q3_presentation_server_commands_tests {
         assert_eq!(unquoted_token(10).len(), 10);
     }
 }
+
+// --- Live layer: ClientServerCommandRuntime parsers ---
+// Port of the pure parsers in
+// `src/content/q3/presentation/server-commands.ts`
+// (`parseServerInfo`, `parseScores`, `parseTeamInfo`, `flagStatus`).
+// The async command stream/voice/system effects stay host-bound.
+
+/// `validGameType` in `server-commands.ts` (icon list, passthrough).
+pub fn valid_game_type(value: i32) -> i32 {
+    match value {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => value,
+        _ => value,
+    }
+}
+
+/// `emptyScore` team placeholder (`TEAM_FREE = 3`).
+pub const TEAM_FREE: i32 = 3;
+
+/// `parseScores` row: 14 tokens per score from base 4.
+pub fn score_row_base(index: usize) -> usize {
+    index * 14
+}
+
+/// `parseScores` header: numScores clamped to 64 in `dispatch`.
+pub fn num_scores(count: i32) -> usize {
+    count.max(0).min(64) as usize
+}
+
+/// `parseTeamInfo` row width: 6 tokens per player from base 2.
+pub fn team_row_base(index: usize) -> usize {
+    index * 6 + 2
+}
+
+/// `flagStatus` decode for CTF (two chars) and 1FCTF (one char).
+pub fn flag_status_ctf(value: &str) -> (i32, i32) {
+    let bytes = value.as_bytes();
+    let red = if bytes.is_empty() {
+        0
+    } else {
+        (bytes[0] as i32) - 48
+    };
+    let blue = if bytes.len() == 1 {
+        0
+    } else {
+        (bytes[1] as i32) - 48
+    };
+    (red, blue)
+}
+
+/// `parseServerInfo` field paths (`maps/<mapname>.bsp` trimmed to 63).
+pub fn server_map_path(mapname: &str) -> String {
+    format!("maps/{mapname}.bsp").chars().take(63).collect()
+}
+
+/// Warmup sound selection in `parseWarmup`.
+pub fn warmup_sound(missionpack: bool, game_type: i32) -> &'static str {
+    if missionpack && (4..=7).contains(&game_type) {
+        "countPrepareTeamSound"
+    } else {
+        "countPrepareSound"
+    }
+}
+
+/// Spectator list width guard.
+pub const SPECTATOR_LIST_MAX: usize = 1023;
+
+pub fn spectator_fits(text: &str) -> bool {
+    text.len() <= SPECTATOR_LIST_MAX
+}
+
+#[cfg(test)]
+mod live_server_command_tests {
+    use super::*;
+
+    #[test]
+    fn parsers() {
+        assert_eq!(valid_game_type(0), 0);
+        assert_eq!(valid_game_type(7), 7);
+        assert_eq!(valid_game_type(99), 99);
+        assert_eq!(score_row_base(0), 0);
+        assert_eq!(score_row_base(1), 14);
+        assert_eq!(num_scores(100), 64);
+        assert_eq!(num_scores(-5), 0);
+        assert_eq!(team_row_base(0), 2);
+        assert_eq!(team_row_base(1), 8);
+        assert_eq!(flag_status_ctf("12"), (1, 2));
+        assert_eq!(flag_status_ctf(""), (0, 0));
+        assert_eq!(flag_status_ctf("1"), (1, 0));
+        assert_eq!(server_map_path("q3dm1"), "maps/q3dm1.bsp");
+        assert_eq!(warmup_sound(true, 5), "countPrepareTeamSound");
+        assert_eq!(warmup_sound(false, 5), "countPrepareSound");
+        assert_eq!(warmup_sound(true, 0), "countPrepareSound");
+        assert!(spectator_fits("short"));
+        assert_eq!(TEAM_FREE, 3);
+    }
+}

@@ -302,3 +302,112 @@ mod q3_missile_tests {
         assert_eq!(missile_hit_time(1000, 1200, 0.25), 1050);
     }
 }
+
+// --- Live layer: MissileRuntime host seam ---
+// Port of `MissileHost` / `MissileRuntime` fire/launch/step decisions in
+// `src/content/q3/base/game/missile.ts` over the kernels above.
+// Actor/body/world effects stay host-bound.
+
+/// `MissileHost` in `missile.ts` (subset: time + expiry + bounce gates).
+#[derive(Clone, Copy, Debug)]
+pub struct MissileHost {
+    pub time: i32,
+    pub previous_time: i32,
+    pub missionpack: bool,
+}
+
+/// `fire*` launch bundle over `missile_parameters`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaunchBundle {
+    pub speed: f64,
+    pub duration: i32,
+    pub gravity: bool,
+    pub direct: i32,
+    pub splash: i32,
+    pub radius: f64,
+    pub method: i32,
+    pub splash_method: i32,
+    pub expires: i32,
+    pub trajectory_time: i32,
+    pub trajectory_type: i32,
+    pub delta: [f64; 3],
+}
+
+/// `WeaponRuntime::attack` launch assembly decision.
+pub fn launch_bundle(weapon: i32, time: i32, direction: [f64; 3]) -> Option<LaunchBundle> {
+    let (speed, duration, gravity, direct, splash, radius, method, splash_method) =
+        missile_parameters(weapon)?;
+    Some(LaunchBundle {
+        speed,
+        duration,
+        gravity,
+        direct,
+        splash,
+        radius,
+        method,
+        splash_method,
+        expires: launch_expires(time, duration),
+        trajectory_time: launch_time(time),
+        trajectory_type: trajectory_type(gravity),
+        delta: launch_delta(direction, speed),
+    })
+}
+
+/// Prox mine trigger delay stack.
+pub fn prox_trigger_time(time: i32) -> i32 {
+    time.wrapping_add(PROX_TRIGGER_DELAY)
+}
+
+/// Grapple think interval step.
+pub fn grapple_think_time(time: i32) -> i32 {
+    time.wrapping_add(GRAPPLE_THINK_INTERVAL)
+}
+
+/// Missile hit-time emission (`q3MissileHitTime`).
+pub fn hit_time(previous: i32, time: i32, fraction: f64) -> i32 {
+    missile_hit_time(previous, time, fraction)
+}
+
+/// Impact event selection for missile misses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MissileEvent {
+    Bounce,
+    MissMetal,
+    Miss,
+}
+
+pub fn miss_event(surface_flags: i32) -> MissileEvent {
+    if (surface_flags & SURF_METALSTEPS) != 0 {
+        MissileEvent::MissMetal
+    } else {
+        MissileEvent::Miss
+    }
+}
+
+#[cfg(test)]
+mod live_missile_tests {
+    use super::*;
+
+    #[test]
+    fn launch_and_events() {
+        let bundle = launch_bundle(WP_ROCKET_LAUNCHER, 1000, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(bundle.speed, 900.0);
+        assert_eq!(bundle.expires, 16000);
+        assert_eq!(bundle.trajectory_time, 950);
+        assert_eq!(bundle.delta, [900.0, 0.0, 0.0]);
+        assert!(launch_bundle(WP_NAILGUN, 1000, [1.0, 0.0, 0.0]).is_none());
+        let grenade = launch_bundle(WP_GRENADE_LAUNCHER, 1000, [0.0, 0.0, 1.0]).unwrap();
+        assert_eq!(grenade.trajectory_type, TR_GRAVITY);
+        assert_eq!(prox_trigger_time(1000), 1500);
+        assert_eq!(grapple_think_time(1000), 1100);
+        assert_eq!(hit_time(1000, 1100, 0.5), 1050);
+        assert_eq!(miss_event(0x1000), MissileEvent::MissMetal);
+        assert_eq!(miss_event(0), MissileEvent::Miss);
+        let host = MissileHost {
+            time: 1000,
+            previous_time: 950,
+            missionpack: false,
+        };
+        assert_eq!(host.time, 1000);
+    }
+}

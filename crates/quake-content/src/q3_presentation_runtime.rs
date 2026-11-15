@@ -15,9 +15,9 @@ use crate::q3_frame::{
     needs_weapon_registration, stereo_separation, ET_GRAPPLE, ET_MISSILE, ET_PLAYER,
 };
 use crate::q3_presentation_state::{
-    valid_client_num, valid_entity_num, ENTITY_POOL, CLIENT_SLOTS, GAME_MODEL_SLOTS,
-    GAME_SOUND_SLOTS, SCORE_SLOTS, SKULL_POINTS, SKULL_TRAILS, SOUND_BUFFER_SLOTS,
-    SORTED_TEAM_PLAYERS, TEAM_CHAT_SLOTS,
+    valid_client_num, valid_entity_num, CLIENT_SLOTS, ENTITY_POOL, GAME_MODEL_SLOTS,
+    GAME_SOUND_SLOTS, SCORE_SLOTS, SKULL_POINTS, SKULL_TRAILS, SORTED_TEAM_PLAYERS,
+    SOUND_BUFFER_SLOTS, TEAM_CHAT_SLOTS,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,7 +87,11 @@ pub struct RefDef {
 impl Default for RefDef {
     fn default() -> Self {
         RefDef {
-            view_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            view_origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             view_axis: Axis::default(),
             x: 0,
             y: 0,
@@ -176,7 +180,11 @@ pub struct ClientGameState {
 }
 
 impl ClientGameState {
-    pub fn new(product: &str, client_num: i32, processed_snapshot_num: i32) -> Result<Self, String> {
+    pub fn new(
+        product: &str,
+        client_num: i32,
+        processed_snapshot_num: i32,
+    ) -> Result<Self, String> {
         if !valid_client_num(client_num) {
             return Err("Invalid cgame client number".to_string());
         }
@@ -618,11 +626,8 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
             for poly in self.host.add_particles(&self.state) {
                 self.host.add_ref_entity(poly);
             }
-            self.host.add_local_entities(
-                &self.state,
-                self.state.time,
-                self.state.frame_time,
-            );
+            self.host
+                .add_local_entities(&self.state, self.state.time, self.state.frame_time);
         }
 
         self.host.present_view_weapon(&self.state)?;
@@ -672,10 +677,8 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
         let base = self.state.refdef.view_origin;
         if separation != 0.0 {
             // refdef.viewOrigin = add3(base, scale3(viewAxis[1], -separation))
-            self.state.refdef.view_origin = add3(
-                base,
-                scale3(self.state.refdef.view_axis.left, -separation),
-            );
+            self.state.refdef.view_origin =
+                add3(base, scale3(self.state.refdef.view_axis.left, -separation));
         }
         self.host.render_scene(&self.state.refdef);
         self.state.refdef.view_origin = base;
@@ -747,7 +750,9 @@ pub fn validate_config_string(index: usize, strings: &[String]) -> Result<String
 /// Check `baseq3-1` server string gate (`Client/Server game mismatch`).
 pub fn validate_game_string(server_game: &str) -> Result<(), String> {
     if server_game != "baseq3-1" {
-        return Err(format!("Client/Server game mismatch: baseq3-1/{server_game}"));
+        return Err(format!(
+            "Client/Server game mismatch: baseq3-1/{server_game}"
+        ));
     }
     Ok(())
 }
@@ -977,11 +982,27 @@ mod q3_presentation_runtime_tests {
             engine_frame_number: 1,
         };
         let camera = SceneCamera {
-            origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
             axis: Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                forward: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
             },
             viewport: Viewport {
                 x: 0,
@@ -1009,11 +1030,27 @@ mod q3_presentation_runtime_tests {
         cam_proj[0] = 1.0; // fov 90
         cam_proj[5] = 1.0;
         let camera = SceneCamera {
-            origin: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
+            origin: Vec3 {
+                x: 10.0,
+                y: 20.0,
+                z: 30.0,
+            },
             axis: Axis {
-                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                forward: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                left: Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
             },
             viewport: Viewport {
                 x: 5,
@@ -1057,7 +1094,15 @@ mod q3_presentation_runtime_tests {
 
     #[test]
     fn config_string_and_game_gate() {
-        let strings: Vec<String> = (0..1024).map(|i| if i == 20 { "baseq3-1".into() } else { "".into() }).collect();
+        let strings: Vec<String> = (0..1024)
+            .map(|i| {
+                if i == 20 {
+                    "baseq3-1".into()
+                } else {
+                    "".into()
+                }
+            })
+            .collect();
         assert_eq!(validate_config_string(20, &strings).unwrap(), "baseq3-1");
         assert!(validate_config_string(2000, &strings).is_err());
         assert!(validate_game_string("baseq3-1").is_ok());
@@ -1082,5 +1127,69 @@ mod q3_presentation_runtime_tests {
         assert!(runtime.is_closed());
         let err = runtime.draw_active_frame(frame).unwrap_err();
         assert!(err.contains("closed"));
+    }
+}
+
+// --- Live layer: Q3PresentationSession (client.ts) ---
+// Trait + init validation over `SnapshotRuntime`/`ClientGameState` above.
+// Engine session effects stay host-bound.
+
+/// `Q3PresentationSession` in `src/content/q3/presentation/client.ts`.
+pub trait Q3PresentationSession {
+    fn product(&self) -> &str;
+    fn client_number(&self) -> i32;
+    fn server_message_sequence(&self) -> i32;
+    fn last_executed_server_command(&self) -> i32;
+    fn get_game_state(&self) -> Vec<String>;
+    fn assert_current(&self) -> Result<(), String>;
+    fn print(&self, text: &str);
+    fn add_reliable_command(&self, text: &str);
+    fn append_console_command(&self, text: &str);
+    fn register_cgame_command(&self, name: &str);
+}
+
+/// `gameVersion` check in `createQ3Presentation` (`baseq3-1`).
+pub fn check_game_version(config20: &str) -> Result<(), String> {
+    if config20 != "baseq3-1" {
+        return Err(format!("Client/Server game mismatch: baseq3-1/{config20}"));
+    }
+    Ok(())
+}
+
+/// `staticState` initial flag sentinel in `createQ3Presentation`.
+pub fn initial_flag_sentinels() -> (i32, i32, i32) {
+    (-1, -1, -1)
+}
+
+/// `MAX_GAMESTATE_CHARS` guard for configstrings.
+pub const MAX_GAMESTATE_CHARS: usize = 16000;
+
+pub fn config_string_valid(text: &str) -> bool {
+    text.len() < MAX_GAMESTATE_CHARS
+}
+
+/// Supplemental scene scope cannot own primary input/UI/movement.
+pub fn scene_scope_rejects_primary(scene_only: bool) -> Result<(), String> {
+    if scene_only {
+        return Err(
+            "Supplemental cgame scene cannot take over primary input, UI or movement".to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn version_and_scope() {
+        assert!(check_game_version("baseq3-1").is_ok());
+        assert!(check_game_version("baseq3-2").is_err());
+        assert_eq!(initial_flag_sentinels(), (-1, -1, -1));
+        assert!(config_string_valid("short"));
+        assert!(scene_scope_rejects_primary(false).is_ok());
+        assert!(scene_scope_rejects_primary(true).is_err());
+        assert_eq!(MAX_GAMESTATE_CHARS, 16000);
     }
 }

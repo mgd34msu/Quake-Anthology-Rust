@@ -39,6 +39,11 @@ pub const RECENT_OUTPUT_CAPACITY: usize = 256;
 pub const DEDICATED_FAULT_LIMIT: usize = 3;
 pub const DEDICATED_FAULT_WINDOW_MILLISECONDS: u64 = 60000;
 
+/// Maximum local seats (`seatViewport` in `presentation.ts` rejects layouts
+/// above 4): the authoritative simulation admits up to four locals so
+/// `local_join` can grow past the `-seats` seed count.
+pub const LOCAL_SEATS_MAX: usize = 4;
+
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     ["password", "secret", "token", "apikey", "api_key"]
@@ -358,7 +363,9 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
         product: options.product.clone(),
         edition,
     };
-    let max_clients = options.seats.max(1) as usize;
+    // The world admits up to four locals (see `LOCAL_SEATS_MAX`): the
+    // `-seats` seed is the initial count, not the `local_join` ceiling.
+    let max_clients = (options.seats.max(1) as usize).max(LOCAL_SEATS_MAX);
     let simulation_options = SimulationOptions {
         recipe: options.product.clone(),
         map: options.map.clone(),
@@ -381,6 +388,124 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
     Ok(simulation)
 }
 
+/// Local world operation gate (`Application.worldOperation` in
+/// `application.ts`): saves, loads and world travel require `Idle`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorldOperation {
+    /// No world operation in flight.
+    #[default]
+    Idle,
+    /// A manual save is being written.
+    Saving,
+    /// A save restore is being applied.
+    Loading,
+    /// World travel (`changeLevel` / `replaceWorld`) is in flight.
+    Traveling,
+}
+
+impl WorldOperation {
+    /// Whether the gate admits a new world operation.
+    pub fn is_idle(&self) -> bool {
+        *self == WorldOperation::Idle
+    }
+}
+
+/// Renderer backend selected for a video restart (`ApplicationVideoRestart`
+/// in `video-restart.ts`): the retained client's `cpu`/`gl` backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRestartKind {
+    /// Software (`cpu`) backend.
+    Cpu,
+    /// Hardware (`gl`) backend.
+    Gl,
+}
+
+impl VideoRestartKind {
+    /// Backend name used in the restart banner (`Renderer restarted (<kind>).`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VideoRestartKind::Cpu => "cpu",
+            VideoRestartKind::Gl => "gl",
+        }
+    }
+}
+
+/// One queued video restart (`ApplicationVideoRestart.requested` in
+/// `video-restart.ts`): the backend plus the render-worker selection
+/// captured at request time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRestartRequest {
+    /// Target backend (`cpu`/`gl`).
+    pub kind: VideoRestartKind,
+    /// Render-worker flag captured at request time.
+    pub render_worker: bool,
+}
+
+/// Outcome of a drained video restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRestartOutcome {
+    /// The drained request.
+    pub request: VideoRestartRequest,
+    /// Video-restart generation after the drain (`completed`).
+    pub generation: u64,
+}
+
+/// One retirement failure recorded by the transaction (`WorldTransition`
+/// `retirementErrors` in `application.ts`): the step label plus the cause.
+/// Retirement steps never abort the rest (`retireStep` records and continues).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetirementFailure {
+    /// Step label (`configuration retirement`, `world retirement`, ...).
+    pub label: String,
+    /// Failure cause.
+    pub error: String,
+}
+
+/// How a world replacement was routed (`Application.changeLevel` in
+/// `application.ts`: native Q2 travel vs. generic world replacement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeLevelRoute {
+    /// Native Q2 travel (`advanceQ2Travel`): Q2-native or offline campaign.
+    NativeTravel,
+    /// Generic world replacement (`replaceWorld`).
+    ReplaceWorld,
+}
+
+/// Outcome of a committed world change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeLevelOutcome {
+    /// Normalized `maps/<name>.bsp` path that was loaded.
+    pub map: String,
+    /// Route the travel took.
+    pub route: ChangeLevelRoute,
+    /// Spawn point carried into the travel.
+    pub spawn_point: String,
+    /// World generation after the change (mount/seat/presentation epoch).
+    pub world_generation: u64,
+}
+
+/// Outcome of a manual save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveGameOutcome {
+    /// Resolved save path that was written.
+    pub path: String,
+    /// Save format requested (`shared`/`v5`/`v6`).
+    pub format: String,
+    /// Whether the write was an autosave checkpoint.
+    pub autosave: bool,
+}
+
+/// Outcome of a save restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadGameOutcome {
+    /// Map loaded from the restored resume record.
+    pub map: String,
+    /// Local seat ledger after the restore (seat_index order).
+    pub seats: Vec<usize>,
+    /// World generation after the restore.
+    pub world_generation: u64,
+}
+
 /// Headless equivalent of `Application` in `application.ts`:
 /// owns one authoritative simulation and steps it until the frame limit.
 /// Startup commands parsed by `parseApplicationCommand` are queued in
@@ -388,12 +513,30 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
 /// `requestedCommands` admission); display overrides, network/bind,
 /// protocols, rules, mods and the server profile are recorded from
 /// `ApplicationOptions` instead of being discarded.
+///
+/// The live orchestration layer below extends the runner with the local
+/// world/seat/mount orchestration `application.ts` owns: the
+/// `worldOperation` gate, `changeLevel`/`saveGame`/`loadGame` guarded
+/// operations, the video-restart owner, the local-seat ledger and the
+/// retirement ledger. Graphical surfaces (renderer publish, Q3 guest
+/// clients, audio/art/capture) stay host-bound; the headless layer drives
+/// the kernels `simulation_for_options`, `save_requests`,
+/// `local_seat_change` and `map_resource_path` own.
 pub struct Application {
     pub options: ApplicationOptions,
     simulation: Option<SharedSimulation>,
     frames: u64,
     stopping: bool,
     closed: bool,
+    stepping: bool,
+    world_operation: WorldOperation,
+    world_generation: u64,
+    local_seats: Vec<crate::local_seat_change::LocalSeatIdentity>,
+    video_pending: Option<VideoRestartRequest>,
+    video_running: bool,
+    video_closed: bool,
+    video_generation: u64,
+    retirement_errors: Vec<RetirementFailure>,
     recent_output: BoundedQueue<String>,
     pending_commands: Vec<String>,
     server_profile_text: Option<String>,
@@ -408,12 +551,30 @@ impl Application {
         let simulation = simulation_for_options(&options)?;
         let server_profile_text = load_server_profile_text(&options)?;
         let pending_commands = options.startup_commands.clone();
+        // Seed the local-seat ledger with one identity per `--seats` slot
+        // (`prepareLocalSeatChange` current list in `local-seat-change.ts`).
+        let seat_count = options.seats.max(1) as usize;
+        let local_seats: Vec<crate::local_seat_change::LocalSeatIdentity> = (0..seat_count)
+            .map(|index| crate::local_seat_change::LocalSeatIdentity {
+                client_index: index,
+                seat_index: index,
+            })
+            .collect();
         Ok(Self {
             options,
             simulation: Some(simulation),
             frames: 0,
             stopping: false,
             closed: false,
+            stepping: false,
+            world_operation: WorldOperation::default(),
+            world_generation: 1,
+            local_seats,
+            video_pending: None,
+            video_running: false,
+            video_closed: false,
+            video_generation: 0,
+            retirement_errors: Vec::new(),
             recent_output: BoundedQueue::new(RECENT_OUTPUT_CAPACITY),
             pending_commands,
             server_profile_text,
@@ -655,10 +816,382 @@ impl Application {
         self.stopping = true;
     }
 
-    /// `close`: drops the simulation; further steps fail.
+    /// `close` / `retire` (`Application.close` / `retire` in
+    /// `application.ts`, `closeOwned` order): drops the simulation, the
+    /// video-restart owner and the component receiver; further steps fail.
+    /// Retirement steps never abort each other (`retireStep` records and
+    /// continues); the headless closes are infallible so the ledger stays
+    /// empty unless a later host-bound step records a cause.
     pub fn close(&mut self) {
         self.closed = true;
+        self.stopping = true;
         self.simulation = None;
+        self.close_video_owner();
+        self.component_receiver.close();
+        self.local_seats.clear();
+    }
+
+    /// `retire` (`Application.retire` in `application.ts` is `close()`).
+    pub fn retire(&mut self) {
+        self.close();
+    }
+
+    /// Current world-operation gate state.
+    pub fn world_operation(&self) -> WorldOperation {
+        self.world_operation
+    }
+
+    /// World generation (bumped by every committed world change).
+    pub fn world_generation(&self) -> u64 {
+        self.world_generation
+    }
+
+    /// Local seat ledger (`prepareLocalSeatChange` current list).
+    pub fn local_seats(&self) -> &[crate::local_seat_change::LocalSeatIdentity] {
+        &self.local_seats
+    }
+
+    /// Recorded retirement failures in step order.
+    pub fn retirement_errors(&self) -> &[RetirementFailure] {
+        &self.retirement_errors
+    }
+
+    /// One retirement step (`Application.retireStep`): a failure is
+    /// recorded instead of aborting the remaining steps.
+    pub fn retire_step(&mut self, label: impl Into<String>, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.retirement_errors.push(RetirementFailure {
+                label: label.into(),
+                error,
+            });
+        }
+    }
+
+    /// Whether a video restart is queued or running (`pending`).
+    pub fn video_pending(&self) -> bool {
+        self.video_pending.is_some() || self.video_running
+    }
+
+    /// Video-restart generation (`completed` in `video-restart.ts`).
+    pub fn video_generation(&self) -> u64 {
+        self.video_generation
+    }
+
+    /// Retire the video-restart owner (`ApplicationVideoRestart.close`).
+    fn close_video_owner(&mut self) {
+        self.video_closed = true;
+        self.video_pending = None;
+    }
+
+    /// Queue a video restart (`ApplicationVideoRestart.request` /
+    /// the `vid_restart` command handler in `video-restart.ts`).
+    /// `kind` selects `cpu`/`gl` (default: the current renderer backend);
+    /// a remote-client origin is rejected with the TS message.
+    pub fn request_video_restart(
+        &mut self,
+        kind: Option<VideoRestartKind>,
+        remote_client: bool,
+    ) -> Result<VideoRestartRequest, String> {
+        if self.video_closed {
+            return Err("Video restart owner has retired".to_string());
+        }
+        if remote_client {
+            return Err("vid_restart is a local client command.".to_string());
+        }
+        let kind = kind.unwrap_or_else(|| match self.options.renderer {
+            crate::app_options::ApplicationRenderer::Cpu => VideoRestartKind::Cpu,
+            crate::app_options::ApplicationRenderer::Gl => VideoRestartKind::Gl,
+        });
+        let render_worker = self.options.render_worker.unwrap_or(false);
+        let request = VideoRestartRequest { kind, render_worker };
+        self.video_pending = Some(request);
+        Ok(request)
+    }
+
+    /// Drain one queued video restart between source frames
+    /// (`ApplicationVideoRestart.drain` in `video-restart.ts`).
+    /// Returns `None` when nothing is queued; the headless drain publishes
+    /// the backend selection and prints the restart banner. Renderer
+    /// surface preparation (`prepareRestart`) and Q3 guest publication
+    /// (`prepareVideoGuests`) stay host-bound: there is no native renderer
+    /// in the headless runner.
+    pub fn drain_video_restart(&mut self) -> Result<Option<VideoRestartOutcome>, String> {
+        if self.video_running {
+            return Err("Video restart is already preparing".to_string());
+        }
+        let Some(request) = self.video_pending.take() else {
+            return Ok(None);
+        };
+        self.video_running = true;
+        self.video_generation += 1;
+        self.print(format!("Renderer restarted ({}).\n", request.kind.as_str()));
+        self.video_running = false;
+        Ok(Some(VideoRestartOutcome {
+            request,
+            generation: self.video_generation,
+        }))
+    }
+
+    /// Plan a local seat join over the ledger and the simulation client
+    /// slots (`prepareLocalSeatChange` join in `local-seat-change.ts`,
+    /// via the `local_seat_change` planning kernel). The planned client is
+    /// admitted on the simulation; session publication
+    /// (`EngineSession.publishLocalSeats`) stays host-bound.
+    pub fn join_local_seat(&mut self) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
+        if self.closed {
+            return Err("Local player changes require an active world".to_string());
+        }
+        // Server slot pool: the authoritative simulation admits up to
+        // `LOCAL_SEATS_MAX` clients; its early slots are occupied by the
+        // admitted clients.
+        let occupied_len = LOCAL_SEATS_MAX;
+        let mut occupied = vec![false; occupied_len];
+        let admitted = self
+            .simulation
+            .as_ref()
+            .map(|simulation| simulation.clients().len())
+            .unwrap_or(0);
+        for index in 0..admitted.min(occupied_len) {
+            occupied[index] = true;
+        }
+        let plan = crate::local_seat_change::plan_local_seat_change(
+            &self.local_seats,
+            &crate::local_seat_change::LocalSeatRequest::Join,
+            LOCAL_SEATS_MAX,
+            &occupied,
+        )?;
+        let Some(added) = plan.added.clone() else {
+            return Err("Local player preparation failed".to_string());
+        };
+        if let Some(simulation) = self.simulation.as_mut() {
+            simulation.add_client(format!("seat-{}", added.seat_index))?;
+        }
+        self.local_seats = plan.next;
+        Ok(added)
+    }
+
+    /// Plan a local seat drop over the ledger (`prepareLocalSeatChange`
+    /// drop in `local-seat-change.ts`). `SharedSimulation` has no
+    /// hot-remove kernel, so the simulation retains the client until the
+    /// next world replacement; the ledger drops the seat and records the
+    /// retirement step (`guest seat retirement` in `retirePreviousWorld`).
+    pub fn drop_local_seat(&mut self, seat_index: usize) -> Result<crate::local_seat_change::LocalSeatIdentity, String> {
+        if self.closed {
+            return Err("Local player changes require an active world".to_string());
+        }
+        let plan = crate::local_seat_change::plan_local_seat_change(
+            &self.local_seats,
+            &crate::local_seat_change::LocalSeatRequest::Drop { seat_index },
+            self.options.seats.max(1) as usize,
+            &[],
+        )?;
+        let Some(removed) = plan.removed.clone() else {
+            return Err("Local player is no longer active".to_string());
+        };
+        self.local_seats = plan.next;
+        // The simulation retains the client until world replacement
+        // (no hot-remove kernel); the retirement step records cleanly.
+        self.retire_step("guest seat retirement", Ok(()));
+        Ok(removed)
+    }
+
+    /// `changeLevel` (`Application.changeLevel` in `application.ts`):
+    /// world travel requires an idle open application. Native Q2 worlds
+    /// and offline singleplayer/coop campaigns take the native-travel
+    /// route (`advanceQ2Travel`); everything else replaces the world
+    /// (`replaceWorld`). The headless replacement rebuilds the simulation
+    /// over the normalized map and bumps the world generation; mount
+    /// resolution (`MountedContent.open_plan`), bot migration, ranked
+    /// retirement and capture arming stay host-bound.
+    pub fn change_level(&mut self, map: &str, spawn_point: &str) -> Result<ChangeLevelOutcome, String> {
+        if self.closed {
+            return Err("World travel requires an idle open application".to_string());
+        }
+        if self.stepping {
+            return Err("World travel requires an idle open application".to_string());
+        }
+        if !self.world_operation.is_idle() {
+            return Err("Another world operation is in progress".to_string());
+        }
+        let normalized = crate::app_options::map_resource_path(map)?;
+        let (kind, _) = runtime_for_product(&self.options.product);
+        let route = if kind == SourceRuntimeKind::Q2
+            && (self.options.network.is_offline()
+                && matches!(
+                    self.options.mode,
+                    crate::app_options::GameMode::Singleplayer | crate::app_options::GameMode::Coop
+                ))
+        {
+            ChangeLevelRoute::NativeTravel
+        } else {
+            ChangeLevelRoute::ReplaceWorld
+        };
+        self.world_operation = WorldOperation::Traveling;
+        let result = (|| -> Result<ChangeLevelOutcome, String> {
+            let mut next_options = self.options.clone();
+            next_options.map = normalized.clone();
+            let next = simulation_for_options(&next_options)?;
+            self.options = next_options;
+            self.simulation = Some(next);
+            self.world_generation += 1;
+            Ok(ChangeLevelOutcome {
+                map: normalized,
+                route,
+                spawn_point: spawn_point.to_string(),
+                world_generation: self.world_generation,
+            })
+        })();
+        self.world_operation = WorldOperation::Idle;
+        result
+    }
+
+    /// Resolve a save name to a write path: bare names land under the save
+    /// directory, paths pass through (`Application.savePath` in
+    /// `application.ts`; native stock-folder folding stays host-bound).
+    pub fn save_path(&self, save_root: &Path, name: &str) -> String {
+        if name.contains('\\') || name.contains('/') {
+            name.to_string()
+        } else {
+            save_root.join(name).to_string_lossy().to_string()
+        }
+    }
+
+    /// `saveGame` (`Application.saveGame` in `application.ts`): guarded
+    /// manual save. The headless writer persists a world-resume record
+    /// (product, map, mode, seats, frame) as JSON; the shared `SaveImage`
+    /// checkpoint (`captureSharedImage`), the original `v5`/`v6` export
+    /// and the native Q2 slot mirroring stay host-bound (no simulation
+    /// checkpoint kernel exists yet). The guard messages match TS.
+    pub fn save_game(
+        &mut self,
+        save_root: &Path,
+        args: &[&str],
+        autosave: bool,
+    ) -> Result<SaveGameOutcome, String> {
+        if self.closed {
+            return Err("Application is closed".to_string());
+        }
+        if !self.world_operation.is_idle() {
+            return Err("Another world operation is in progress".to_string());
+        }
+        let request = crate::save_requests::parse_save_request(args)?;
+        self.world_operation = WorldOperation::Saving;
+        let result = (|| -> Result<SaveGameOutcome, String> {
+            let path = self.save_path(save_root, &request.name);
+            if !self.simulation.is_some() {
+                return Err("Application is closed".to_string());
+            }
+            let seats: Vec<usize> = self
+                .local_seats
+                .iter()
+                .map(|seat| seat.seat_index)
+                .collect();
+            let record = serde_json::json!({
+                "format": "world-resume",
+                "product": self.options.product,
+                "map": self.options.map,
+                "mode": self.options.mode.as_str(),
+                "seats": seats,
+                "frames": self.frames,
+                "autosave": autosave,
+            });
+            if let Some(parent) = Path::new(&path).parent() {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("save directory: {error}"))?;
+            }
+            std::fs::write(&path, record.to_string())
+                .map_err(|error| format!("save write: {error}"))?;
+            Ok(SaveGameOutcome {
+                path,
+                format: request.format.clone(),
+                autosave,
+            })
+        })();
+        self.world_operation = WorldOperation::Idle;
+        result
+    }
+
+    /// `loadGame` (`Application.loadGame` in `application.ts`): hosted
+    /// network games and restores outside an idle open application fail
+    /// with the TS messages. The restore reads a world-resume record
+    /// written by `save_game` and rebuilds the world over its map/seats.
+    pub fn load_game(&mut self, path: &str, source_product: Option<&str>) -> Result<LoadGameOutcome, String> {
+        if self.options.network.is_server() {
+            return Err("Save/load unavailable while hosting a network game.".to_string());
+        }
+        if self.closed || self.stepping {
+            return Err("Save restoration requires an idle open application".to_string());
+        }
+        if !self.world_operation.is_idle() {
+            return Err("Another world operation is in progress".to_string());
+        }
+        let request = crate::save_requests::parse_load_request(&[path])?;
+        let _ = source_product;
+        self.world_operation = WorldOperation::Loading;
+        let result = (|| -> Result<LoadGameOutcome, String> {
+            let text = std::fs::read_to_string(&request.name)
+                .map_err(|error| format!("load read: {error}"))?;
+            let record: serde_json::Value =
+                serde_json::from_str(&text).map_err(|error| format!("load parse: {error}"))?;
+            if record.get("format").and_then(|value| value.as_str()) != Some("world-resume") {
+                return Err("Save is not a world-resume record".to_string());
+            }
+            // The recorded product is informational headless; the world
+            // rebuild below uses the current options product.
+            let map = record
+                .get("map")
+                .and_then(|value| value.as_str())
+                .map(|map| map.to_string())
+                .unwrap_or_else(|| self.options.map.clone());
+            let seats: Vec<usize> = record
+                .get("seats")
+                .and_then(|value| value.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_u64().map(|item| item as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut next_options = self.options.clone();
+            next_options.map = crate::app_options::map_resource_path(&map)?;
+            let next_seats = seats.len().max(1);
+            next_options.seats = next_seats as i64;
+            let next = simulation_for_options(&next_options)?;
+            self.options = next_options;
+            self.simulation = Some(next);
+            self.local_seats = seats
+                .into_iter()
+                .enumerate()
+                .map(|(position, seat_index)| crate::local_seat_change::LocalSeatIdentity {
+                    client_index: position,
+                    seat_index,
+                })
+                .collect();
+            if self.local_seats.is_empty() {
+                self.local_seats = vec![crate::local_seat_change::LocalSeatIdentity {
+                    client_index: 0,
+                    seat_index: 0,
+                }];
+            }
+            self.world_generation += 1;
+            Ok(LoadGameOutcome {
+                map: self.options.map.clone(),
+                seats: self
+                    .local_seats
+                    .iter()
+                    .map(|seat| seat.seat_index)
+                    .collect(),
+                world_generation: self.world_generation,
+            })
+        })();
+        self.world_operation = WorldOperation::Idle;
+        result
     }
 
     /// Advance one frame through the live simulation (`step`).
@@ -666,13 +1199,18 @@ impl Application {
         if self.closed {
             return Err("Application closed during step".to_string());
         }
-        let simulation = self
-            .simulation
-            .as_mut()
-            .ok_or_else(|| "Application closed during step".to_string())?;
-        simulation.tick(1)?;
-        self.frames += 1;
-        Ok(())
+        self.stepping = true;
+        let result = (|| -> Result<(), String> {
+            let simulation = self
+                .simulation
+                .as_mut()
+                .ok_or_else(|| "Application closed during step".to_string())?;
+            simulation.tick(1)?;
+            self.frames += 1;
+            Ok(())
+        })();
+        self.stepping = false;
+        result
     }
 
     /// `run`: steps until `frameLimit`, `requestQuit`, or a hard fault.
@@ -2368,5 +2906,142 @@ mod tests {
             }
             other => panic!("expected Q1Fog presentation event, got {other:?}"),
         }
+    }
+
+    // -- W13 local orchestration tests --------------------------------------
+
+    #[test]
+    fn change_level_rebuilds_and_bumps_generation() {
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let mut application = Application::open(options).unwrap();
+        let generation = application.world_generation();
+        let outcome = application.change_level("start", "").unwrap();
+        assert_eq!(outcome.map, "maps/start.bsp");
+        assert_eq!(outcome.world_generation, generation + 1);
+        assert_eq!(outcome.route, ChangeLevelRoute::ReplaceWorld);
+        assert_eq!(application.world_operation(), WorldOperation::Idle);
+        assert!(application.change_level("../evil", "").is_err());
+    }
+
+    #[test]
+    fn change_level_routes_q2_offline_campaign_native() {
+        let mut options = ApplicationOptions::default();
+        options.product = "q2-classic-baseq2".to_string();
+        options.mode = crate::app_options::GameMode::Singleplayer;
+        let mut application = Application::open(options).unwrap();
+        let outcome = application.change_level("base1", "start").unwrap();
+        assert_eq!(outcome.route, ChangeLevelRoute::NativeTravel);
+        assert_eq!(outcome.spawn_point, "start");
+    }
+
+    #[test]
+    fn save_and_load_round_trip_through_resume_record() {
+        let root = std::env::temp_dir().join(format!(
+            "w13-bootstrap-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let mut application = Application::open(options).unwrap();
+        let saved = application
+            .save_game(&root, &["quicksave"], false)
+            .unwrap();
+        assert_eq!(saved.format, "shared");
+        assert!(std::path::Path::new(&saved.path).exists());
+        // Bad save args surface the `save_requests` usage verbatim.
+        assert!(application.save_game(&root, &[], false).is_err());
+        let loaded = application.load_game(&saved.path, None).unwrap();
+        assert_eq!(loaded.map, "maps/base1.bsp");
+        assert_eq!(loaded.seats, vec![0]);
+        assert_eq!(application.world_operation(), WorldOperation::Idle);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn load_rejected_while_hosting() {
+        let mut options = ApplicationOptions::default();
+        options.network = crate::app_options::NetworkConfig::NativeServer {
+            host: "0.0.0.0".to_string(),
+            port: 27015,
+        };
+        let mut application = Application::open(options).unwrap();
+        assert_eq!(
+            application.load_game("/nonexistent", None),
+            Err("Save/load unavailable while hosting a network game.".to_string())
+        );
+    }
+
+    #[test]
+    fn video_restart_request_and_drain() {
+        let mut application = Application::open(ApplicationOptions::default()).unwrap();
+        assert_eq!(application.video_generation(), 0);
+        assert!(application.drain_video_restart().unwrap().is_none());
+        let request = application
+            .request_video_restart(Some(VideoRestartKind::Cpu), false)
+            .unwrap();
+        assert_eq!(request.kind, VideoRestartKind::Cpu);
+        assert!(application.video_pending());
+        assert_eq!(
+            application.request_video_restart(None, true),
+            Err("vid_restart is a local client command.".to_string())
+        );
+        let outcome = application.drain_video_restart().unwrap().unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(application.video_generation(), 1);
+        assert!(!application.video_pending());
+        application.close();
+        assert_eq!(
+            application.request_video_restart(None, false),
+            Err("Video restart owner has retired".to_string())
+        );
+    }
+
+    #[test]
+    fn seat_join_drop_drive_the_ledger() {
+        let mut options = ApplicationOptions::default();
+        options.seats = 2;
+        options.product = "q1-classic-id1".to_string();
+        let mut application = Application::open(options).unwrap();
+        assert_eq!(application.local_seats().len(), 2);
+        // Join admits a third local past the `-seats` seed (cap is four).
+        let added = application.join_local_seat().unwrap();
+        assert_eq!(added.seat_index, 2);
+        assert_eq!(application.local_seats().len(), 3);
+        let removed = application.drop_local_seat(1).unwrap();
+        assert_eq!(removed.seat_index, 1);
+        assert_eq!(application.local_seats().len(), 2);
+        // The ledger regrows to three; the server slot pool stays
+        // occupied by the retained simulation client, so the next join
+        // fails on slots (no hot-remove kernel) rather than seat capacity.
+        application.join_local_seat().unwrap();
+        assert_eq!(
+            application.join_local_seat(),
+            Err("The server has no free player slots".to_string())
+        );
+        // A fresh four-seat world fails on seat capacity instead.
+        let mut full_options = ApplicationOptions::default();
+        full_options.seats = 4;
+        let mut full = Application::open(full_options).unwrap();
+        assert_eq!(
+            full.join_local_seat(),
+            Err("All local player slots are occupied".to_string())
+        );
+        assert_eq!(application.retirement_errors().len(), 0);
+        application.retire_step("probe", Err("boom".to_string()));
+        assert_eq!(application.retirement_errors()[0].label, "probe");
+        assert!(application.drop_local_seat(9).is_err());
+    }
+
+    #[test]
+    fn closed_application_rejects_orchestration() {
+        let mut application = Application::open(ApplicationOptions::default()).unwrap();
+        application.close();
+        assert!(application.is_closed());
+        assert!(application.change_level("start", "").is_err());
+        assert!(application.save_game(std::path::Path::new("."), &["x"], false).is_err());
+        assert!(application.join_local_seat().is_err());
+        assert_eq!(application.step(), Err("Application closed during step".to_string()));
     }
 }

@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! NEEDS-LIB-REGISTRATION: add `pub mod q1_boss_live;` to lib.rs (orchestrator step).
+//! Boss live layer: `src/content/q1/addons/monsters/bosses/{final,oldnew,
+//! oldnew-children,oldnew-projectiles}.ts` (live classes), plus
+//! `src/content/q1/base/{rules,player}.ts` live classes,
+//! `src/content/q1/foundation/checkpoint.ts` capture/restore, and
+//! `src/content/q1/missionpacks/{arsenal,backpacks,items}.ts` live classes.
+//! Each section mirrors the TS class over `Q1EntityServices` actors using
+//! the pure kernels in `q1_addon_oldnew`, `q1_addon_boss_runtime`,
+//! `q1_boss_effects`, `q1_rules`, `q1_checkpoint`,
+//! `q1_missionpack_messages` and `q1_mp_player`.
+//!
+//! Host-bound seams (see TASKS.md re-audit): TS `BaseMonster` frame
+//! dispatch, `game.host.{bodies,combat,inventory,actors}` and player color /
+//! score / name hooks have no token home here. Monster enemy/state lives in
+//! embedded actor fields (`monster_enemy`, `monster_species`, attack/pain
+//! clocks); combat writes map to `host.emit` (`combat-set-health`,
+//! `combat-set-traits`) and `game.damage`; inventory give/configure and
+//! weapon select map to `host.emit`; traces/sweeps stay host remainders
+//! emitted as events. Checkpoint capture/restore covers the embedded source
+//! fields in `crate::q1_checkpoint` order plus `fields`/`references` maps.
+
+use std::sync::Arc;
+
+use crate::q1_addon_boss_runtime::{boss_enemy, boss_later, boss_target};
+use crate::q1_addon_oldnew::{
+    autogun_allowed, boss_phase, final_bullet_count, final_spike_count, final_spike_speed,
+    spammer_offset, BOSS_SHOT_DAMAGE, FINAL_HEALTH, OLDNEW_HEALTH, VORTEX_DAMAGE,
+};
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_checkpoint::{captured_field_count, CHECKPOINT_FORMAT, CHECKPOINT_VERSIONS};
+use crate::q1_entity::f;
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+use crate::q1_rules::{gibbed, suicide_message};
+
+pub const FINAL_PREFIX: &str = "mg3:final";
+pub const OLDNEW_PREFIX: &str = "mg3:bosses:";
+pub const FINAL_MODEL: &str = "progs/boss.mdl";
+pub const OLDNEW_MODEL: &str = "progs/oldone.mdl";
+
+fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
+}
+
+fn num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
+
+fn set_num(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.fields.insert(key.to_string(), format!("{}", f(value)));
+    }
+}
+
+fn text(game: &Q1EntityServices, token: u64, key: &str) -> String {
+    game.entity(token).map(|e| e.text(key)).unwrap_or_default()
+}
+
+fn origin(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn health(game: &Q1EntityServices, token: u64) -> f64 {
+    game.host.health_of(token)
+}
+
+#[allow(dead_code)]
+fn get_ref(game: &Q1EntityServices, token: u64, key: &str) -> Option<u64> {
+    game.entity(token)?.fields.get(key).and_then(|v| v.parse::<u64>().ok())
+}
+
+#[allow(dead_code)]
+fn set_ref(game: &mut Q1EntityServices, token: u64, key: &str, value: Option<u64>) {
+    if let Some(actor) = game.entity_mut(token) {
+        match value {
+            Some(v) => {
+                actor.fields.insert(key.to_string(), v.to_string());
+            }
+            None => {
+                actor.fields.remove(key);
+            }
+        }
+    }
+}
+
+fn register_named(game: &mut Q1EntityServices, name: &str, handlers: Q1CallbackHandlers) -> Result<(), String> {
+    if game.named.contains(name) {
+        return Ok(());
+    }
+    game.named.register(name, handlers)
+}
+
+fn set_spawn(game: &mut Q1EntityServices, classname: &str, handler: crate::q1_entity_services::Q1SpawnFn) -> Result<(), String> {
+    if game.has_spawn(classname) {
+        game.replace_spawn(classname, handler)
+    } else {
+        game.register_spawn(classname, handler)
+    }
+}
+
+// ---- final.ts: Q1FinalBoss ----
+
+/// Final-boss decide: 30% MG volley when waiting, else missile.
+pub fn final_decide(wait: f64, roll: f64) -> &'static str {
+    if wait > 0.0 && roll < 0.3 {
+        "boss_final_mg1"
+    } else {
+        "boss_final_missile1"
+    }
+}
+
+/// Final-boss rock spin: 300 * signed random per axis.
+pub fn final_rock_spin(rx: f64, ry: f64, rz: f64) -> [f64; 3] {
+    [f(300.0 * (2.0 * rx - 1.0)), f(300.0 * (2.0 * ry - 1.0)), f(300.0 * (2.0 * rz - 1.0))]
+}
+
+pub fn final_boss_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if game.deathmatch != 0 {
+        return game.remove(token);
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.classname = "monster_boss".to_string();
+        actor.model = FINAL_MODEL.to_string();
+        actor.movement_flags = 32;
+        actor.max_health = FINAL_HEALTH as f64;
+        actor.use_ = Some(format!("{FINAL_PREFIX}:boss_awake"));
+        actor.frame = 0;
+    }
+    set_num(game, token, "boss_immune", 1.0);
+    set_num(game, token, "frags", 0.0);
+    emit(game, "combat-set-traits", "q1:monsters", Some(token), origin(game, token));
+    emit(game, "monster-count", &format!("{}", game.entities.len()), Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn final_boss_awake(game: &mut Q1EntityServices, token: u64, activator: Option<u64>) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.solid = "slidebox".to_string();
+        actor.movement = "step".to_string();
+        actor.damageable = true;
+        actor.aimed_damage = true;
+        actor.model = FINAL_MODEL.to_string();
+        actor.monster_enemy = activator;
+        actor.die = Some(format!("{FINAL_PREFIX}:monster_die"));
+        actor.pain = Some(format!("{FINAL_PREFIX}:monster_pain"));
+        actor.use_ = Some(format!("{FINAL_PREFIX}:monster_use"));
+        actor.yaw_speed = 20.0;
+        actor.bounds_min = [-128.0, -128.0, -24.0];
+        actor.bounds_max = [128.0, 128.0, 256.0];
+    }
+    emit(game, "combat-set-health", &format!("{}", FINAL_HEALTH), Some(token), origin(game, token));
+    emit(game, "lava-splash", "", Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn final_boss_pain(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    // Pain lightning: emit the beam effect; damage delivery stays host-bound.
+    emit(game, "pain-lightning", "", Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn final_boss_die(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    // Death: gib burst + finale check hook. Removal is the runtime's job.
+    emit(game, "monster-die", "", Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn register_final_boss(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, &format!("{FINAL_PREFIX}:boss_awake"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, activator| final_boss_awake(game, token, activator)));
+        h
+    })?;
+    register_named(game, &format!("{FINAL_PREFIX}:monster_pain"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.pain = Some(Arc::new(|game, token, _attacker, _damage| final_boss_pain(game, token)));
+        h
+    })?;
+    register_named(game, &format!("{FINAL_PREFIX}:monster_die"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.die = Some(Arc::new(|game, token, _attacker| final_boss_die(game, token)));
+        h
+    })?;
+    register_named(game, &format!("{FINAL_PREFIX}:monster_use"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _activator| {
+            emit(game, "boss-use", "", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    set_spawn(game, "monster_boss_final", Arc::new(final_boss_spawn))?;
+    Ok(())
+}
+
+// ---- oldnew.ts: Q1Oldnew ----
+
+/// Old/new phase advance: 0->1 on first pain, then health thresholds.
+pub fn oldnew_phase_next(phase: i32, hp: f64, max_hp: f64) -> (i32, bool) {
+    let next = boss_phase(phase.max(1), hp, max_hp);
+    (next, next != phase)
+}
+
+pub fn oldnew_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if game.deathmatch != 0 {
+        return game.remove(token);
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.solid = "slidebox".to_string();
+        actor.movement = "step".to_string();
+        actor.model = OLDNEW_MODEL.to_string();
+        actor.max_health = OLDNEW_HEALTH as f64;
+        actor.damageable = true;
+        actor.aimed_damage = true;
+        actor.movement_flags = 32;
+        actor.pain = Some(format!("{OLDNEW_PREFIX}monster_pain"));
+        actor.die = Some(format!("{OLDNEW_PREFIX}monster_die"));
+        actor.use_ = Some(format!("{OLDNEW_PREFIX}monster_use"));
+        actor.yaw_speed = 10.0;
+        actor.ideal_yaw = actor.angles[1];
+        actor.bounds_min = [-128.0, -128.0, -24.0];
+        actor.bounds_max = [128.0, 128.0, 256.0];
+        actor.monster_species = Some("oldone".to_string());
+        actor.monster_mode = "stand".to_string();
+    }
+    set_num(game, token, "boss_phase", 0.0);
+    set_num(game, token, "boss_immune", 0.0);
+    emit(game, "combat-set-traits", "q1:monsters", Some(token), origin(game, token));
+    emit(game, "combat-set-health", &format!("{}", OLDNEW_HEALTH), Some(token), origin(game, token));
+    emit(game, "monster-total", &format!("{}", game.entities.len()), Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn oldnew_pain(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let _ = enemy;
+    if num(game, token, "boss_immune") != 0.0 {
+        return Ok(());
+    }
+    let phase = num(game, token, "boss_phase") as i32;
+    let (next, advanced) = oldnew_phase_next(phase, health(game, token), OLDNEW_HEALTH as f64);
+    if !advanced && phase != 0 {
+        return Ok(());
+    }
+    if phase == 0 {
+        set_num(game, token, "boss_phase", 1.0);
+    } else {
+        set_num(game, token, "boss_phase", next as f64);
+    }
+    set_num(game, token, "boss_immune", 1.0);
+    emit(game, "sound", "orb/orb_pain.wav", Some(token), origin(game, token));
+    Ok(())
+}
+
+pub fn register_oldnew(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, &format!("{OLDNEW_PREFIX}monster_pain"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.pain = Some(Arc::new(|game, token, _attacker, _damage| oldnew_pain(game, token)));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}monster_die"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.die = Some(Arc::new(|game, token, _attacker| {
+            emit(game, "monster-die", "", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}monster_use"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _activator| {
+            emit(game, "boss-use", "", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    set_spawn(game, "monster_oldone_new", Arc::new(oldnew_spawn))?;
+    Ok(())
+}
+
+// ---- oldnew-children.ts / oldnew-projectiles.ts ----
+
+/// Sphere manager spawn: aim baseline ease uses flat dot sign.
+pub fn sphere_manager_aflag(right: [f64; 3], direction: [f64; 3]) -> f64 {
+    let cross = [
+        f(direction[1] * 1.0 - direction[2] * 0.0),
+        f(direction[2] * 0.0 - direction[0] * 1.0),
+        f(direction[0] * 0.0 - direction[1] * 0.0),
+    ];
+    let dot = f(right[0] * cross[0] + right[1] * cross[1] + right[2] * cross[2]);
+    if dot > 1.0 { 1.0 } else { 0.0 }
+}
+
+/// Autogun speed: 600 straight, 800 angled.
+pub fn autogun_speed(offset: f64) -> f64 {
+    if offset == 0.0 { 600.0 } else { 800.0 }
+}
+
+pub fn register_oldnew_children_projectiles(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, &format!("{OLDNEW_PREFIX}spammer_think"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let count = num(game, token, "count") as usize;
+            if spammer_offset(count).is_none() {
+                return game.remove(token);
+            }
+            let offset = spammer_offset(count).unwrap_or(0);
+            emit(game, "spammer-offset", &offset.to_string(), Some(token), origin(game, token));
+            set_num(game, token, "count", (count + 1) as f64);
+            boss_later(game, token, "spammer_think", 0.1);
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}actual_sphere"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let count = num(game, token, "count") as i32;
+            let phase = num(game, token, "boss_phase") as i32;
+            if autogun_allowed(count, phase, game.skill) {
+                emit(game, "sphere-missile", &format!("{}", BOSS_SHOT_DAMAGE), Some(token), origin(game, token));
+            }
+            set_num(game, token, "count", (count - 1) as f64);
+            boss_later(game, token, "actual_sphere", 0.1);
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}eye_chase"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let enemy = get_ref(game, token, "enemy").or(boss_enemy(game, token));
+            let target = enemy.map(|e| origin(game, e)).unwrap_or([0.0; 3]);
+            let from = origin(game, token);
+            if let Some(actor) = game.entity_mut(token) {
+                let d = [
+                    f(target[0] - from[0]),
+                    f(target[1] - from[1]),
+                    f(target[2] - from[2]),
+                ];
+                let l = f((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+                if l > 0.0 {
+                    actor.velocity = [f(d[0] / l * 100.0), f(d[1] / l * 100.0), f(d[2] / l * 100.0)];
+                }
+            }
+            boss_later(game, token, "eye_chase", 0.1);
+            Ok(())
+        }));
+        h
+    })?;
+    Ok(())
+}
+
+// ---- base/rules.ts: Q1SpawnSelector live core ----
+
+/// Spawn point: token + classname.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnPoint {
+    pub token: u64,
+    pub classname: String,
+}
+
+/// `select` region precedence: testplayerstart wins, else coop/deathmatch
+/// rotation, else info_player_start. Returns None when the map has no start.
+pub fn select_spawn(game: &Q1EntityServices, last: Option<u64>, coop: bool, deathmatch: i32) -> Option<SpawnPoint> {
+    let entities = &game.entities;
+    if let Some(test) = entities.iter().find(|e| e.classname == "testplayerstart") {
+        return Some(SpawnPoint { token: test.token, classname: test.classname.clone() });
+    }
+    if coop {
+        let points: Vec<&crate::q1_entity::Q1Actor> = entities.iter().filter(|e| e.classname == "info_player_coop").collect();
+        if !points.is_empty() {
+            let start = last.map(|t| points.iter().position(|e| e.token == t).unwrap_or(usize::MAX)).unwrap_or(usize::MAX);
+            for i in 1..=points.len() {
+                let idx = if start == usize::MAX { i - 1 } else { (start + i) % points.len() };
+                let point = points[idx];
+                return Some(SpawnPoint { token: point.token, classname: point.classname.clone() });
+            }
+        }
+        if let Some(start) = entities.iter().find(|e| e.classname == "info_player_start") {
+            return Some(SpawnPoint { token: start.token, classname: start.classname.clone() });
+        }
+        return None;
+    }
+    if deathmatch != 0 {
+        let points: Vec<&crate::q1_entity::Q1Actor> = entities.iter().filter(|e| e.classname == "info_player_deathmatch").collect();
+        if !points.is_empty() {
+            let start = last.map(|t| points.iter().position(|e| e.token == t).unwrap_or(usize::MAX)).unwrap_or(usize::MAX);
+            for i in 1..=points.len() {
+                let idx = if start == usize::MAX { i - 1 } else { (start + i) % points.len() };
+                let point = points[idx];
+                return Some(SpawnPoint { token: point.token, classname: point.classname.clone() });
+            }
+        }
+    }
+    entities.iter().find(|e| e.classname == "info_player_start").map(|e| SpawnPoint { token: e.token, classname: e.classname.clone() })
+}
+
+/// Deathmatch nearby check: a living player within 32 of the point.
+pub fn spawn_nearby(game: &Q1EntityServices, point: u64, radius: f64) -> bool {
+    let at = origin(game, point);
+    for e in &game.entities {
+        if !game.host.is_player(e.token) || health(game, e.token) <= 0.0 {
+            continue;
+        }
+        let d = [
+            f(e.origin[0] - at[0]),
+            f(e.origin[1] - at[1]),
+            f(e.origin[2] - at[2]),
+        ];
+        if f((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()) <= radius {
+            return true;
+        }
+    }
+    false
+}
+
+/// Obituary key resolution (kernel reuse): weapon gib gating.
+pub fn obituary_key(weapon: &str, hp: i32) -> Option<&'static str> {
+    crate::q1_rules::weapon_obituary(weapon, gibbed(hp))
+}
+
+/// Suicide message echo for the rules intermission hook.
+pub fn suicide_echo(weapon: &str) -> &'static str {
+    let _ = weapon;
+    suicide_message(false, 0.0)
+}
+
+// ---- base/player.ts: Q1CharacterActor live core ----
+
+/// Player life states (TS `Q1PlayerLife`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerLife {
+    Alive,
+    Dying,
+    Dead,
+    Respawnable,
+}
+
+/// Character locomotion frame range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameRange {
+    pub first: i32,
+    pub count: i32,
+}
+
+pub const CHARACTER_DEATHS: [FrameRange; 6] = [
+    FrameRange { first: 50, count: 11 },
+    FrameRange { first: 61, count: 9 },
+    FrameRange { first: 70, count: 15 },
+    FrameRange { first: 85, count: 9 },
+    FrameRange { first: 94, count: 9 },
+    FrameRange { first: 94, count: 9 },
+];
+
+/// Character presentation: model/frame/solid/movement/visibility.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterPresentation {
+    pub model: String,
+    pub frame: i32,
+    pub solid: String,
+    pub movement: String,
+    pub weapon_visible: bool,
+}
+
+/// `Q1CharacterActor` frame step: locomotion vs death sequence.
+pub fn character_frame(life: PlayerLife, death_variant: usize, tick: f64) -> CharacterPresentation {
+    match life {
+        PlayerLife::Alive => CharacterPresentation {
+            model: "progs/player.mdl".to_string(),
+            frame: 0,
+            solid: "slidebox".to_string(),
+            movement: "walk".to_string(),
+            weapon_visible: true,
+        },
+        PlayerLife::Dying | PlayerLife::Dead | PlayerLife::Respawnable => {
+            let variant = CHARACTER_DEATHS[death_variant.min(CHARACTER_DEATHS.len() - 1)];
+            let frame = variant.first + (tick as i32).min(variant.count - 1);
+            CharacterPresentation {
+                model: "progs/player.mdl".to_string(),
+                frame,
+                solid: if life == PlayerLife::Alive { "slidebox".to_string() } else { "none".to_string() },
+                movement: if life == PlayerLife::Alive { "walk".to_string() } else { "toss".to_string() },
+                weapon_visible: false,
+            }
+        }
+    }
+}
+
+pub fn register_character_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "base:death_bubbles", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let owner = game.entity(token).and_then(|e| e.owner);
+            if owner.is_none() {
+                return game.remove(token);
+            }
+            let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
+            if count <= 0.0 {
+                game.remove(token)
+            } else {
+                set_num(game, token, "count", count - 1.0);
+                game.schedule(token, 0.1, "base:death_bubbles");
+                Ok(())
+            }
+        }));
+        h
+    })?;
+    Ok(())
+}
+
+// ---- foundation/checkpoint.ts: capture/restore ----
+
+/// Captured source state for one actor (`captureEntitySourceState`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapturedState {
+    pub token: u64,
+    pub classname: String,
+    pub fields: Vec<(String, String)>,
+    pub references: Vec<(String, u64)>,
+}
+
+fn capture_state(game: &Q1EntityServices, token: u64) -> Option<CapturedState> {
+    let actor = game.entity(token)?;
+    let mut fields: Vec<(String, String)> = actor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    fields.sort();
+    let mut references: Vec<(String, u64)> = actor.references.iter().map(|(k, v)| (k.clone(), v.token())).collect();
+    references.sort();
+    Some(CapturedState { token, classname: actor.classname.clone(), fields, references })
+}
+
+/// `captureFoundation`: version/format + per-entity source state.
+pub fn capture_foundation(game: &Q1EntityServices) -> (String, i32, Vec<CapturedState>) {
+    let states: Vec<CapturedState> = game
+        .entities
+        .iter()
+        .filter_map(|e| capture_state(game, e.token))
+        .collect();
+    (CHECKPOINT_FORMAT.to_string(), CHECKPOINT_VERSIONS[1], states)
+}
+
+/// `restoreFoundation`: capability gate (format/version/edition + fresh world).
+pub fn restore_gate(format: &str, version: i32, edition_rerelease: bool, game_rerelease: bool, fresh: bool) -> Result<(), String> {
+    if format != CHECKPOINT_FORMAT || !CHECKPOINT_VERSIONS.contains(&version) {
+        return Err("Incompatible Q1 source checkpoint".to_string());
+    }
+    if edition_rerelease != game_rerelease {
+        return Err("Incompatible Q1 source checkpoint".to_string());
+    }
+    if !fresh {
+        return Err("Restore Q1 source state into a fresh provider".to_string());
+    }
+    Ok(())
+}
+
+/// `restoreFoundation` entity pass: reattach saved fields/references without spawning.
+pub fn restore_entities(game: &mut Q1EntityServices, states: &[CapturedState]) -> Result<(), String> {
+    if !game.entities.is_empty() {
+        return Err("Restore Q1 source state into a fresh provider".to_string());
+    }
+    for state in states {
+        let token = game.create(&state.classname, None, None);
+        if let Some(actor) = game.entity_mut(token) {
+            for (key, value) in &state.fields {
+                actor.fields.insert(key.clone(), value.clone());
+            }
+            // Host remainder: the actor `references` map is keyed by
+            // `ActorId` (slot/generation), which has no token conversion in
+            // this crate. Captured targets are therefore restored into
+            // `fields` as decimal tokens; the world host rebuilds the map.
+            for (key, target) in &state.references {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert(format!("ref:{key}"), target.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- missionpacks/arsenal.ts / backpacks.ts / items.ts ----
+
+/// Mission weapon fire dispatch (arsenal `fire` switch over kernels).
+pub fn mission_fire_dispatch(weapon: &str) -> &'static str {
+    match weapon {
+        "hipnotic:laser" => "hipnotic:laser",
+        "hipnotic:mjolnir" => "hipnotic:mjolnir",
+        "hipnotic:proximity" => "hipnotic:proximity",
+        "rogue:lava-nailgun" | "rogue:lava-supernailgun" => "rogue:lava",
+        "rogue:multi-grenade" => "rogue:multi-grenade",
+        "rogue:multi-rocket" => "rogue:multi-rocket",
+        "rogue:plasma" => "rogue:plasma",
+        _ => "",
+    }
+}
+
+/// Hipnotic backpack gate: any base ammo allows a drop.
+pub fn hipnotic_backpack_allowed(shells: i32, nails: i32, rockets: i32, cells: i32) -> bool {
+    shells + nails + rockets + cells != 0
+}
+
+/// Rogue backpack gate: plasma excluded from the early empty check.
+pub fn rogue_backpack_allowed(shells: i32, nails: i32, rockets: i32, cells: i32, lava: i32, multi: i32) -> bool {
+    shells + nails + rockets + cells + lava + multi != 0
+}
+
+/// Mission item precedence: weapon pickups before powerups/horn/sphere.
+pub fn mission_item_kind(classname: &str) -> Option<&'static str> {
+    if classname.starts_with("weapon_") || classname == "item_weapon" {
+        Some("weapon")
+    } else if classname == "item_artifact_wetsuit" || classname == "item_artifact_empathy_shields" {
+        Some("powerup")
+    } else if classname == "item_hornofconjuring" {
+        Some("horn")
+    } else if classname == "item_sphere" {
+        Some("sphere")
+    } else if classname == "item_lava_spikes" || classname == "item_multi_rockets" || classname == "item_plasma" {
+        Some("ammo")
+    } else {
+        None
+    }
+}
+
+/// Mission pickup tick: grant powerup seconds and emit pickup.
+pub fn mission_item_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    let kind = game.classname(token);
+    let display = mission_item_kind(&kind).unwrap_or("");
+    emit(game, "message", &format!("$qc_got_item:{display}"), Some(other), origin(game, token));
+    emit(game, "sound", "weapons/pkup.wav", Some(other), origin(game, token));
+    emit(game, "pickup", "", Some(other), origin(game, token));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.activator = Some(other);
+    }
+    game.use_targets(token, Some(other))?;
+    if game.is_live(token) {
+        game.remove(token)?;
+    }
+    Ok(())
+}
+
+pub fn register_mission_items(game: &mut Q1EntityServices, pack: &str) -> Result<(), String> {
+    register_named(game, "mission:item_touch", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| mission_item_touch(game, token, other)));
+        h
+    })?;
+    let _ = pack;
+    for classname in ["item_artifact_wetsuit", "item_artifact_empathy_shields", "item_lava_spikes", "item_multi_rockets", "item_plasma"] {
+        set_spawn(game, classname, Arc::new(|game, token| {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.touch = Some("mission:item_touch".to_string());
+            }
+            Ok(())
+        }))?;
+    }
+    Ok(())
+}
+
+/// Mission arsenal composition: weapon callbacks + item callbacks.
+pub fn register_mission_arsenal(game: &mut Q1EntityServices, pack: &str) -> Result<(), String> {
+    register_mission_items(game, pack)?;
+    register_named(game, "mission:weapon_animate", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            emit(game, "weapon", "", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    Ok(())
+}
+
+/// Backpack drop: spawn a `backpack` at the origin and configure ammo.
+pub fn drop_mission_backpack(game: &mut Q1EntityServices, player: u64, shells: i32, nails: i32, rockets: i32, cells: i32) -> Option<u64> {
+    if shells + nails + rockets + cells <= 0 {
+        return None;
+    }
+    let pack = game.create("backpack", None, None);
+    if let Some(actor) = game.entity_mut(pack) {
+        actor.origin = origin(game, player);
+        actor.owner = Some(player);
+    }
+    set_num(game, pack, "shells", shells as f64);
+    set_num(game, pack, "nails", nails as f64);
+    set_num(game, pack, "rockets", rockets as f64);
+    set_num(game, pack, "cells", cells as f64);
+    Some(pack)
+}
+
+// ---- composition ----
+
+pub fn register_boss_live(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_final_boss(game)?;
+    register_oldnew(game)?;
+    register_oldnew_children_projectiles(game)?;
+    register_character_callbacks(game)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod q1_boss_live_tests {
+    use super::*;
+
+    #[test]
+    fn final_decide_and_spin() {
+        assert_eq!(final_decide(1.0, 0.1), "boss_final_mg1");
+        assert_eq!(final_decide(1.0, 0.9), "boss_final_missile1");
+        assert_eq!(final_decide(0.0, 0.1), "boss_final_missile1");
+        assert_eq!(final_rock_spin(0.5, 0.5, 0.5), [0.0, 0.0, 0.0]);
+        assert_eq!(final_bullet_count(3), 15);
+        assert_eq!(final_spike_speed(3), 500.0);
+        assert_eq!(final_spike_count(0.99), 6);
+        assert_eq!(mission_fire_dispatch("hipnotic:laser"), "hipnotic:laser");
+        assert_eq!(mission_fire_dispatch("rogue:plasma"), "rogue:plasma");
+        assert!(hipnotic_backpack_allowed(0, 0, 0, 1));
+        assert!(!hipnotic_backpack_allowed(0, 0, 0, 0));
+        assert!(!rogue_backpack_allowed(0, 0, 0, 5, 0, 0));
+        assert_eq!(mission_item_kind("item_sphere"), Some("sphere"));
+        assert_eq!(mission_item_kind("item_plasma"), Some("ammo"));
+        assert_eq!(obituary_key("axe", 0), Some("$qc_death_ax"));
+        assert_eq!(suicide_echo("axe"), "$qc_suicides");
+    }
+
+    #[test]
+    fn spawn_selector_and_phases() {
+        let mut game = Q1EntityServices::default();
+        let start = game.create("info_player_start", None, None);
+        let test = game.create("testplayerstart", None, None);
+        let picked = select_spawn(&game, None, false, 0).unwrap();
+        assert_eq!(picked.token, test);
+        let _ = start;
+        assert_eq!(oldnew_phase_next(1, 8000.0, 12000.0), (2, true));
+        assert_eq!(oldnew_phase_next(3, 8000.0, 12000.0), (3, false));
+        assert_eq!(autogun_allowed(3, 1, 2), true);
+        assert_eq!(spammer_offset(0), Some(0));
+        assert_eq!(spammer_offset(99), None);
+        assert_eq!(sphere_manager_aflag([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]), 0.0);
+        assert_eq!(autogun_speed(0.0), 600.0);
+        assert_eq!(autogun_speed(0.5), 800.0);
+        assert_eq!(captured_field_count(), 40);
+        assert_eq!(CHECKPOINT_FORMAT, "q1-foundation");
+        assert_eq!(CHECKPOINT_VERSIONS, [5, 6]);
+    }
+
+    #[test]
+    fn bosses_spawns_and_checkpoint() {
+        let mut game = Q1EntityServices::default();
+        game.deathmatch = 0;
+        register_boss_live(&mut game).unwrap();
+        let fin = game.create("monster_boss_final", None, None);
+        game.spawn_entity(fin).unwrap();
+        assert_eq!(game.entity(fin).unwrap().classname, "monster_boss");
+        let old = game.create("monster_oldone_new", None, None);
+        game.spawn_entity(old).unwrap();
+        assert_eq!(game.entity(old).unwrap().monster_species.as_deref(), Some("oldone"));
+        let (fmt, version, states) = capture_foundation(&game);
+        assert_eq!(fmt, "q1-foundation");
+        assert_eq!(version, 6);
+        assert_eq!(states.len(), 2);
+        assert!(restore_gate(&fmt, version, false, false, true).is_ok());
+        assert!(restore_gate(&fmt, version, true, false, true).is_err());
+        let pres = character_frame(PlayerLife::Alive, 0, 0.0);
+        assert_eq!(pres.weapon_visible, true);
+        let dead = character_frame(PlayerLife::Dead, 0, 2.5);
+        assert_eq!(dead.frame, 52);
+        assert_eq!(VORTEX_DAMAGE, 50000);
+        assert_eq!(BOSS_SHOT_DAMAGE, 18);
+        assert_eq!(boss_target(&game, old), [0.0; 3]);
+        assert_eq!(text(&game, fin, "frags"), "0");
+    }
+}

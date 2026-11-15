@@ -296,3 +296,5 @@ pub mod q2_prediction;
 pub mod q2_frames;
 pub mod q3_browser_view;
 pub mod solid_goldens;
+pub mod q2_pro_codec;
+pub mod q2_r1_codec;

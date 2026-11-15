@@ -246,3 +246,125 @@ mod team_tests {
         assert_eq!(TEAM_WORLDSPAWN_SLOT, 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer appended (W13-q2a-live2): use-targets, removal, damage, and
+// monster-target kernels from `entity-services.ts`.
+// ---------------------------------------------------------------------------
+
+/// `useTargets` delay routing: non-zero delay without ignore schedules a
+/// `DelayedUse` thought.
+pub fn use_targets_delayed(delay: f64, ignore_delay: bool) -> bool {
+    delay != 0.0 && !ignore_delay
+}
+
+/// `remove` guard: `bodyque` and player slots (<= maxClients) are never
+/// released; everything else is.
+pub fn remove_releases(classname: &str, source_slot: Option<i32>, max_clients: i32) -> bool {
+    if classname == "bodyque" {
+        return false;
+    }
+    match source_slot {
+        Some(slot) if slot <= max_clients => false,
+        _ => true,
+    }
+}
+
+/// `monsterTarget` notarget: flag 32, rerelease also 0x1008000.
+pub fn monster_notarget(flags: i32, rerelease: bool) -> bool {
+    (flags & 32) != 0 || (rerelease && (flags & 0x1008000) != 0)
+}
+
+/// `dodgeables` pruning: live map entry, projectile, dodgeable.
+pub fn dodgeable_live(in_map: bool, projectile: bool, dodgeable: bool) -> bool {
+    in_map && projectile && dodgeable
+}
+
+/// `canDamage` destination: push motion aims at the bounds center.
+pub fn can_damage_destination(
+    origin: [f64; 3],
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    push_motion: bool,
+) -> [f64; 3] {
+    if push_motion {
+        [
+            origin[0] + (bounds_min[0] + bounds_max[0]) * 0.5,
+            origin[1] + (bounds_min[1] + bounds_max[1]) * 0.5,
+            origin[2] + (bounds_min[2] + bounds_max[2]) * 0.5,
+        ]
+    } else {
+        origin
+    }
+}
+
+/// `canDamage` corner fallback applies only when the target is not a mover.
+pub fn can_damage_needs_corners(push_motion: bool) -> bool {
+    !push_motion
+}
+
+/// `radiusDamage` point filter: points must be positive and canDamage.
+pub fn radius_eligible(points: i32, can_damage: bool) -> bool {
+    points > 0 && can_damage
+}
+
+/// `radiusDamage` flags gain the damage bit.
+pub fn radius_flags_with_damage(flags: i32) -> i32 {
+    flags | 1
+}
+
+/// Delayed-use thought placement origin: the entity origin is kept.
+pub fn delayed_use_uses_delay(delay: f64) -> f64 {
+    delay
+}
+
+/// Disguise violation still targetable while live and unexpired.
+pub fn disguise_targetable(disguise_until: Option<f64>, now: f64, live: bool) -> bool {
+    match disguise_until {
+        Some(until) => live && until > now,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod q2_entity_services_live_tests {
+    use super::*;
+
+    #[test]
+    fn use_and_remove() {
+        assert!(use_targets_delayed(0.5, false));
+        assert!(!use_targets_delayed(0.0, false));
+        assert!(!use_targets_delayed(0.5, true));
+        assert!(!remove_releases("bodyque", Some(100), 16));
+        assert!(!remove_releases("player", Some(1), 16));
+        assert!(!remove_releases("player", Some(16), 16));
+        assert!(remove_releases("func_door", Some(17), 16));
+        assert!(remove_releases("func_door", None, 16));
+        assert!(monster_notarget(32, false));
+        assert!(!monster_notarget(0, false));
+        assert!(monster_notarget(0x1008000, true));
+        assert!(!monster_notarget(0x1008000, false));
+        assert!(dodgeable_live(true, true, true));
+        assert!(!dodgeable_live(true, true, false));
+        assert!(!dodgeable_live(false, true, true));
+    }
+
+    #[test]
+    fn damage_and_disguise() {
+        let center = can_damage_destination([0.0, 0.0, 0.0], [-16.0, -16.0, -16.0], [16.0, 16.0, 32.0], true);
+        assert_eq!(center, [0.0, 0.0, 8.0]);
+        let origin = can_damage_destination([1.0, 2.0, 3.0], [-16.0, -16.0, -16.0], [16.0, 16.0, 32.0], false);
+        assert_eq!(origin, [1.0, 2.0, 3.0]);
+        assert!(!can_damage_needs_corners(true));
+        assert!(can_damage_needs_corners(false));
+        assert!(radius_eligible(10, true));
+        assert!(!radius_eligible(0, true));
+        assert!(!radius_eligible(10, false));
+        assert_eq!(radius_flags_with_damage(4), 5);
+        assert!(disguise_targetable(Some(2.0), 1.0, true));
+        assert!(!disguise_targetable(Some(2.0), 2.0, true));
+        assert!(!disguise_targetable(None, 1.0, true));
+        assert_eq!(CAN_DAMAGE_CORNERS.len(), 4);
+        assert_eq!(MASK_SOLID, 3);
+    }
+}

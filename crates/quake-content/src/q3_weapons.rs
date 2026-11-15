@@ -90,3 +90,411 @@ mod q3_weapons_tests {
         assert!(!is_selectable(16, 10, true));
     }
 }
+
+// --- Live layer: ClientWeaponSelection / ClientWeaponRuntime / MediaRegistry / emit* ---
+// Port of `ClientWeaponSelection`, `ClientWeaponRuntime` and
+// `ClientWeaponMediaRegistry` in `src/content/q3/presentation/weapons.ts`
+// over the pure kernels above. Renderer/effect output stays host-bound.
+
+/// `ClientWeaponMediaRegistry`: product-checked weapon media table.
+#[derive(Clone, Debug)]
+pub struct ClientWeaponMediaRegistry {
+    pub product: String,
+    pub weapon_count: i32,
+    pub flash_groups: [usize; 16],
+    pub eject_kinds: [u8; 16],
+}
+
+impl ClientWeaponMediaRegistry {
+    pub fn new(product: &str, state_product: &str) -> Result<Self, String> {
+        if product != state_product {
+            return Err("Weapon media product differs from cgame state".to_string());
+        }
+        let weapon_count = if product == "baseq3" { 11 } else { 14 };
+        let mut flash_groups = [1usize; 16];
+        let mut eject_kinds = [0u8; 16];
+        // kinds: 1 machinegun brass, 2 shotgun brass, 3 nailgun smoke
+        eject_kinds[1] = 1;
+        eject_kinds[2] = 2;
+        eject_kinds[11] = 3;
+        flash_groups[0] = 0;
+        Ok(Self {
+            product: product.to_string(),
+            weapon_count,
+            flash_groups,
+            eject_kinds,
+        })
+    }
+
+    pub fn weapon_count_for(&self) -> i32 {
+        self.weapon_count
+    }
+
+    pub fn eject_kind(&self, weapon: i32) -> u8 {
+        if weapon < 0 || weapon >= 16 {
+            0
+        } else {
+            self.eject_kinds[weapon as usize]
+        }
+    }
+
+    pub fn check_weapon(&self, weapon: i32) -> Result<(), String> {
+        if weapon < self.weapon_count {
+            Ok(())
+        } else {
+            Err("CG_FireWeapon: ent->weapon >= WP_NUM_WEAPONS".to_string())
+        }
+    }
+}
+
+/// `ClientWeaponSelection` state (`weapons.ts`).
+#[derive(Clone, Debug)]
+pub struct ClientWeaponSelection {
+    pub time: i32,
+    pub weapon_select: i32,
+    pub weapon_select_time: i32,
+    pub follow: bool,
+}
+
+impl ClientWeaponSelection {
+    pub fn new(weapon_select: i32) -> Self {
+        Self {
+            time: 0,
+            weapon_select,
+            weapon_select_time: 0,
+            follow: false,
+        }
+    }
+
+    pub fn selectable(&self, number: i32, ammo: i32, owned_bit: bool) -> bool {
+        is_selectable(number, ammo, owned_bit)
+    }
+
+    /// `cycleWeapon` over 16 slots, skipping gauntlet and unselectable.
+    pub fn cycle(&mut self, direction: i32, ammo: &[i32; 16], owned: i32) -> Option<i32> {
+        if self.follow {
+            return None;
+        }
+        self.weapon_select_time = self.time;
+        let original = self.weapon_select;
+        for _ in 0..16 {
+            self.weapon_select = cycle_step(self.weapon_select, direction);
+            let owned_bit = (owned & (1 << self.weapon_select)) != 0;
+            if self.weapon_select != 13
+                && is_selectable(
+                    self.weapon_select,
+                    ammo[self.weapon_select as usize],
+                    owned_bit,
+                )
+            {
+                return Some(self.weapon_select);
+            }
+        }
+        self.weapon_select = original;
+        None
+    }
+
+    pub fn select(&mut self, number: i32, owned: i32) -> bool {
+        if self.follow || number < 1 || number > 15 {
+            return false;
+        }
+        self.weapon_select_time = self.time;
+        if (owned & (1 << number)) != 0 {
+            self.weapon_select = number;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn out_of_ammo(&mut self, ammo: &[i32; 16], owned: i32) {
+        self.weapon_select_time = self.time;
+        let mut selectable = [false; 16];
+        for i in 0..16 {
+            selectable[i] = is_selectable(i as i32, ammo[i], (owned & (1 << i)) != 0);
+        }
+        let found = out_of_ammo_scan(&selectable, 15);
+        if found >= 0 {
+            self.weapon_select = found;
+        }
+    }
+}
+
+/// `ShotgunPresentationHost` in `weapons.ts`.
+pub trait ShotgunPresentationHost {
+    fn smoke_enabled(&self) -> bool;
+    fn trace(&self, start: [f64; 3], end: [f64; 3]) -> ([f64; 3], [f64; 3], i32, Option<i32>);
+    fn water(&self, start: [f64; 3], end: [f64; 3]) -> [f64; 3];
+    fn contents(&self, point: [f64; 3]) -> i32;
+    fn is_player(&self, target: i32) -> bool;
+    fn blood(&mut self, point: [f64; 3], normal: [f64; 3], target: i32);
+    fn wall(&mut self, point: [f64; 3], normal: [f64; 3], sound: i32);
+    fn bubbles(&mut self, start: [f64; 3], end: [f64; 3]);
+    fn smoke(&mut self, origin: [f64; 3]);
+}
+
+/// One pellet endpoint bundle (`q3ShotgunEndpoints` precomputed host-side).
+pub struct ShotgunShot {
+    pub muzzle: [f64; 3],
+    pub direction: [f64; 3],
+    pub seed: i32,
+}
+
+/// `emitShotgunPresentation` in `weapons.ts`: per-pellet trace/contents
+/// cascade reusing `impact_sound` / `no_impact` kernels. Endpoint expansion
+/// is the host remainder (ballistics-math `q3ShotgunEndpoints`).
+pub fn emit_shotgun_presentation<H: ShotgunPresentationHost>(
+    host: &mut H,
+    shot: &ShotgunShot,
+    endpoints: &[[f64; 3]],
+) {
+    if host.smoke_enabled() {
+        let length = (shot.direction[0] * shot.direction[0]
+            + shot.direction[1] * shot.direction[1]
+            + shot.direction[2] * shot.direction[2])
+            .sqrt();
+        let dir = if length == 0.0 {
+            [0.0, 0.0, 0.0]
+        } else {
+            [
+                shot.direction[0] / length,
+                shot.direction[1] / length,
+                shot.direction[2] / length,
+            ]
+        };
+        if host.contents(shot.muzzle) & CONTENTS_WATER == 0 {
+            host.smoke([
+                shot.muzzle[0] + dir[0] * 32.0,
+                shot.muzzle[1] + dir[1] * 32.0,
+                shot.muzzle[2] + dir[2] * 32.0,
+            ]);
+        }
+    }
+    for end in endpoints {
+        let (trace_end, normal, surface_flags, target) = host.trace(shot.muzzle, *end);
+        let source = host.contents(shot.muzzle);
+        let dest = host.contents(trace_end);
+        if source == dest {
+            if source & CONTENTS_WATER != 0 {
+                host.bubbles(shot.muzzle, trace_end);
+            }
+        } else if source & CONTENTS_WATER != 0 {
+            host.bubbles(shot.muzzle, host.water(*end, shot.muzzle));
+        } else if dest & CONTENTS_WATER != 0 {
+            host.bubbles(trace_end, host.water(shot.muzzle, *end));
+        }
+        if no_impact(surface_flags) {
+            continue;
+        }
+        if let Some(target_num) = target {
+            if host.is_player(target_num) {
+                host.blood(trace_end, normal, target_num);
+                continue;
+            }
+        }
+        host.wall(trace_end, normal, impact_sound(surface_flags));
+    }
+}
+
+/// `CG_FireWeapon` decision gate over the registry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FireDecision {
+    None,
+    QuadSound,
+    FlashSound(usize),
+    LightningGate,
+}
+
+pub fn fire_weapon_decision(
+    weapon: i32,
+    registry: &ClientWeaponMediaRegistry,
+    powerups: i32,
+    lightning_firing: i32,
+    flash_available: usize,
+) -> Result<FireDecision, String> {
+    if weapon == 0 {
+        return Ok(FireDecision::None);
+    }
+    registry.check_weapon(weapon)?;
+    if weapon == 1 && lightning_firing != 0 {
+        return Ok(FireDecision::LightningGate);
+    }
+    if powerups & (1 << 4) != 0 {
+        return Ok(FireDecision::QuadSound);
+    }
+    Ok(FireDecision::FlashSound(flash_available))
+}
+
+/// `missileTrail` gating: grapple/plasma/no-trail branches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MissileTrailDecision {
+    Grapple,
+    Plasma,
+    Smoke,
+    NoTrail,
+}
+
+/// Missile trail kind from weapon id.
+pub fn missile_trail_decision(weapon: i32, no_projectile_trail: bool) -> MissileTrailDecision {
+    if weapon == 10 {
+        return MissileTrailDecision::Grapple;
+    }
+    if weapon == 8 {
+        return MissileTrailDecision::Plasma;
+    }
+    if no_projectile_trail {
+        return MissileTrailDecision::NoTrail;
+    }
+    MissileTrailDecision::Grapple
+}
+
+/// `bullet`/`tracer` gating kernels from `weapons.ts`.
+pub fn bullet_tracer_wanted(source: i32, tracer_chance: f64) -> bool {
+    source >= 0 && tracer_chance > 0.0
+}
+
+pub fn tracer_visible(length: f64) -> bool {
+    length >= 100.0
+}
+
+#[cfg(test)]
+mod live_layer_tests {
+    use super::*;
+
+    struct TestHost {
+        contents_value: i32,
+        surface_flags: i32,
+        target: Option<i32>,
+        walls: Vec<i32>,
+        bloods: Vec<i32>,
+        smokes: usize,
+        bubbles: usize,
+    }
+    impl ShotgunPresentationHost for TestHost {
+        fn smoke_enabled(&self) -> bool {
+            true
+        }
+        fn trace(&self, _start: [f64; 3], end: [f64; 3]) -> ([f64; 3], [f64; 3], i32, Option<i32>) {
+            (end, [0.0, 0.0, 1.0], self.surface_flags, self.target)
+        }
+        fn water(&self, _start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+            end
+        }
+        fn contents(&self, _point: [f64; 3]) -> i32 {
+            self.contents_value
+        }
+        fn is_player(&self, _target: i32) -> bool {
+            self.target.is_some()
+        }
+        fn blood(&mut self, _point: [f64; 3], _normal: [f64; 3], target: i32) {
+            self.bloods.push(target);
+        }
+        fn wall(&mut self, _point: [f64; 3], _normal: [f64; 3], sound: i32) {
+            self.walls.push(sound);
+        }
+        fn bubbles(&mut self, _start: [f64; 3], _end: [f64; 3]) {
+            self.bubbles += 1;
+        }
+        fn smoke(&mut self, _origin: [f64; 3]) {
+            self.smokes += 1;
+        }
+    }
+
+    #[test]
+    fn selection_and_registry() {
+        let registry = ClientWeaponMediaRegistry::new("baseq3", "baseq3").unwrap();
+        assert_eq!(registry.weapon_count_for(), 11);
+        assert!(registry.check_weapon(5).is_ok());
+        assert!(registry.check_weapon(11).is_err());
+        assert!(ClientWeaponMediaRegistry::new("baseq3", "missionpack").is_err());
+        let mut selection = ClientWeaponSelection::new(2);
+        selection.time = 100;
+        let mut ammo = [0i32; 16];
+        ammo[3] = 10;
+        ammo[5] = 10;
+        let owned = (1 << 3) | (1 << 5);
+        assert_eq!(selection.selectable(3, 10, true), true);
+        assert_eq!(selection.cycle(1, &ammo, owned), Some(3));
+        assert!(selection.select(5, owned));
+        assert_eq!(selection.weapon_select, 5);
+        let mut empty = [0i32; 16];
+        empty[3] = 1;
+        selection.out_of_ammo(&empty, (1 << 3));
+        assert_eq!(selection.weapon_select, 3);
+    }
+
+    #[test]
+    fn emit_and_fire_decisions() {
+        let registry = ClientWeaponMediaRegistry::new("baseq3", "baseq3").unwrap();
+        assert_eq!(
+            fire_weapon_decision(0, &registry, 0, 0, 0).unwrap(),
+            FireDecision::None
+        );
+        assert_eq!(
+            fire_weapon_decision(5, &registry, 1 << 4, 0, 0).unwrap(),
+            FireDecision::QuadSound
+        );
+        assert!(fire_weapon_decision(99, &registry, 0, 0, 0).is_err());
+        let mut host = TestHost {
+            contents_value: 0,
+            surface_flags: 0,
+            target: None,
+            walls: vec![],
+            bloods: vec![],
+            smokes: 0,
+            bubbles: 0,
+        };
+        let shot = ShotgunShot {
+            muzzle: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            seed: 0,
+        };
+        emit_shotgun_presentation(&mut host, &shot, &[[10.0, 0.0, 0.0]]);
+        assert_eq!(host.walls.len(), 1);
+        assert_eq!(host.walls[0], 0);
+        let mut noimpact = TestHost {
+            contents_value: 0,
+            surface_flags: 16,
+            target: None,
+            walls: vec![],
+            bloods: vec![],
+            smokes: 0,
+            bubbles: 0,
+        };
+        emit_shotgun_presentation(&mut noimpact, &shot, &[[10.0, 0.0, 0.0]]);
+        assert!(noimpact.walls.is_empty());
+        assert_eq!(
+            missile_trail_decision(10, true),
+            MissileTrailDecision::Grapple
+        );
+        assert_eq!(
+            missile_trail_decision(8, true),
+            MissileTrailDecision::Plasma
+        );
+        assert_eq!(
+            missile_trail_decision(5, true),
+            MissileTrailDecision::NoTrail
+        );
+        assert_eq!(
+            missile_trail_decision(5, false),
+            MissileTrailDecision::Smoke
+        );
+        assert!(bullet_tracer_wanted(1, 0.5));
+        assert!(!bullet_tracer_wanted(-1, 0.5));
+        assert!(tracer_visible(100.0));
+        assert!(!tracer_visible(99.0));
+    }
+}
+
+/// `emitRailTrail` length gate (`weapons.ts` `CG_RailTrail`).
+pub fn rail_trail_length(start: [f64; 3], end: [f64; 3]) -> f64 {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let dz = end[2] - start[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// `emitPlasmaTrail` gate: needs a non-zero weapon id.
+pub fn plasma_trail_wanted(weapon: i32) -> bool {
+    weapon != 0
+}

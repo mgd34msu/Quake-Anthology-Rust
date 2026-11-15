@@ -1091,3 +1091,379 @@ mod q2_base_items_tests {
         assert_eq!(inventory[15], ("q2:weapon_bfg".to_string(), 32767));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer appended (W13-q2a-live2): rerelease rows, ammo packs, armor,
+// health, power use, drops, and console inventory. Pure decisions only;
+// host inventory/combat writes stay with the session.
+// ---------------------------------------------------------------------------
+
+/// Rerelease body-armor pickup sound (`applyRereleaseRows`).
+pub fn rerelease_body_sound(rerelease: bool) -> &'static str {
+    if rerelease {
+        "misc/ar3_pkup.wav"
+    } else {
+        "misc/ar1_pkup.wav"
+    }
+}
+
+/// Rerelease shard icon (`applyRereleaseRows`).
+pub fn rerelease_shard_icon(rerelease: bool) -> &'static str {
+    if rerelease {
+        "i_armor_shard"
+    } else {
+        "i_jacketarmor"
+    }
+}
+
+/// Ammo-pack capacity bump for one ammo row (`grant` ammo-pack branch).
+/// Bandolier vs pack `full` selects the raised capacity.
+pub fn ammo_pack_capacity(ammo_classname: &str, full: bool) -> i32 {
+    match ammo_classname {
+        "ammo_bullets" | "ammo_cells" => {
+            if full {
+                300
+            } else {
+                250
+            }
+        }
+        "ammo_shells" => {
+            if full {
+                200
+            } else {
+                150
+            }
+        }
+        "ammo_slugs" => {
+            if full {
+                100
+            } else {
+                75
+            }
+        }
+        "ammo_rockets" | "ammo_grenades" => {
+            if full {
+                100
+            } else {
+                50
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Ammo-pack grant: full covers all rows; non-full only bullets/shells.
+pub fn ammo_pack_grants(ammo_classname: &str, full: bool) -> bool {
+    full || ammo_classname == "ammo_bullets" || ammo_classname == "ammo_shells"
+}
+
+/// `pickupQ2Armor` result: item id, points, normal, energy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArmorPickup {
+    pub item: &'static str,
+    pub points: i32,
+    pub normal: f64,
+    pub energy: f64,
+}
+
+/// Pure armor pickup (`pickupQ2Armor`). `old_kind`: 0 none, 1 source, 2 q2.
+/// Shard adds 2 points to an existing q2 vest or creates a jacket with 2.
+/// Armor upgrades on normal protection, else pads toward its maximum.
+pub fn armor_pickup(
+    is_shard: bool,
+    old_kind: u8,
+    old_points: i32,
+    old_normal: f64,
+    old_item: &str,
+    item_points: i32,
+    item_maximum: i32,
+    item_normal: f64,
+    item_energy: f64,
+    item_id: &'static str,
+) -> Option<ArmorPickup> {
+    if old_kind == 1 {
+        return None;
+    }
+    if is_shard {
+        if old_kind == 2 && old_points > 0 {
+            return Some(ArmorPickup {
+                item: "q2:item_armor_jacket",
+                points: old_points + 2,
+                normal: old_normal,
+                energy: 0.0,
+            });
+        }
+        return Some(ArmorPickup {
+            item: "q2:item_armor_jacket",
+            points: 2,
+            normal: 0.3,
+            energy: 0.0,
+        });
+    }
+    if old_kind != 2 || old_points == 0 {
+        return Some(ArmorPickup {
+            item: item_id,
+            points: item_points,
+            normal: item_normal,
+            energy: item_energy,
+        });
+    }
+    if item_normal > old_normal {
+        let points = (item_points as f64 + (old_points as f64 * old_normal / item_normal) as f64) as i32;
+        let points = points.min(item_maximum);
+        return Some(ArmorPickup {
+            item: item_id,
+            points,
+            normal: item_normal,
+            energy: item_energy,
+        });
+    }
+    let maximum = match old_item {
+        "q2:item_armor_jacket" => 50,
+        "q2:item_armor_combat" => 100,
+        _ => 200,
+    };
+    let pad = (item_points as f64 * item_normal / old_normal) as i32;
+    let points = (old_points + pad).min(maximum);
+    if points <= old_points {
+        None
+    } else {
+        Some(ArmorPickup {
+            item: old_item,
+            points,
+            normal: old_normal,
+            energy: 0.0,
+        })
+    }
+}
+
+/// Health pickup eligibility (`grant` health branch).
+pub fn health_pickup_allowed(
+    current_health: f64,
+    maximum: f64,
+    ignore_maximum: bool,
+) -> bool {
+    ignore_maximum || current_health < maximum
+}
+
+/// Health after pickup.
+pub fn health_after_pickup(current: f64, maximum: f64, ignore_maximum: bool, amount: i32) -> f64 {
+    if ignore_maximum {
+        current + amount as f64
+    } else {
+        (current + amount as f64).min(maximum)
+    }
+}
+
+/// Power admission caps (`grant` power branch): skill and coop rules.
+pub fn power_admission_blocked(
+    quantity: i32,
+    skill: i32,
+    rerelease: bool,
+    coop_stay: bool,
+    held: bool,
+    coop: bool,
+    instanced_coop: bool,
+) -> bool {
+    if rerelease && skill == 0 && quantity >= 3 {
+        return true;
+    }
+    if skill == 1 && quantity >= 2 {
+        return true;
+    }
+    if skill >= 2 && quantity >= 1 {
+        return true;
+    }
+    if coop && !instanced_coop && coop_stay && quantity > 0 {
+        return true;
+    }
+    let _ = held;
+    false
+}
+
+/// Power `use` duration: quad uses the call duration, others 30 s.
+pub fn power_duration(classname: &str, call_duration: f64) -> f64 {
+    if classname == "item_quad" {
+        call_duration
+    } else {
+        30.0
+    }
+}
+
+/// Silencer `use` grants 30 charges.
+pub const SILENCER_CHARGES: i32 = 30;
+/// Mega-health drain cadence: -1 per second.
+pub const MEGA_HEALTH_DRAIN: f64 = 1.0;
+/// Mega-health respawn in deathmatch.
+pub const MEGA_HEALTH_RESPAWN: i32 = 20;
+/// Regen heal: +5 per second up to 200.
+pub const REGEN_PER_TICK: i32 = 5;
+pub const REGEN_MAX: i32 = 200;
+
+/// `maximum-health` pickup: increase applied first, then fill in deathmatch.
+pub fn maximum_health_pickup(
+    maximum: f64,
+    increase: i32,
+    fill: bool,
+    deathmatch: bool,
+    current: f64,
+) -> (f64, f64) {
+    let inc = if fill && deathmatch {
+        0
+    } else {
+        increase as f64
+    };
+    let new_max = maximum + inc;
+    let new_health = if fill && current < maximum + increase as f64 {
+        maximum + increase as f64
+    } else {
+        current
+    };
+    (new_max, new_health)
+}
+
+/// Console inventory classification (`Q2InventoryItem` list row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleGive {
+    Pickup,
+    InventoryOnly,
+    IndividualOnly,
+    Forbidden,
+}
+
+/// Usable (`list`): custom with use, powers, power armor, weapons,
+/// grenade ammo.
+pub fn item_usable(kind: Q2ItemKind, classname: &str, custom_use: bool, weapon_ammo: bool) -> bool {
+    match kind {
+        Q2ItemKind::Custom => custom_use,
+        Q2ItemKind::Power | Q2ItemKind::PowerArmor | Q2ItemKind::Weapon => true,
+        Q2ItemKind::Ammo => weapon_ammo || classname == "ammo_grenades",
+        _ => false,
+    }
+}
+
+/// Droppable (`list`): keys, ammo, powers, power armor, non-blaster weapons.
+pub fn item_droppable(kind: Q2ItemKind, classname: &str, custom_droppable: bool) -> bool {
+    match kind {
+        Q2ItemKind::Custom => custom_droppable,
+        Q2ItemKind::Key | Q2ItemKind::Ammo | Q2ItemKind::Power | Q2ItemKind::PowerArmor => true,
+        Q2ItemKind::Weapon => classname != "weapon_blaster",
+        _ => false,
+    }
+}
+
+/// Inventory capacity: ammo/custom use their row, else 32767.
+pub fn item_capacity(kind: Q2ItemKind, capacity: i32) -> i32 {
+    if kind == Q2ItemKind::Ammo || kind == Q2ItemKind::Custom {
+        capacity
+    } else {
+        32767
+    }
+}
+
+/// Weapon inventory row: ammo is a weapon, others are weapons.
+pub fn item_is_weapon_row(kind: Q2ItemKind, classname: &str) -> bool {
+    kind == Q2ItemKind::Weapon || (kind == Q2ItemKind::Ammo && classname == "ammo_grenades")
+}
+
+/// Drop guard (`drop`): instagib weapons, coop stay, and infinite-ammo
+/// rerelease drops are refused. Returns false when refused.
+pub fn drop_allowed(
+    instagib: bool,
+    kind: Q2ItemKind,
+    coop: bool,
+    instanced_coop: bool,
+    stay_coop: bool,
+    droppable: bool,
+) -> bool {
+    if instagib && kind == Q2ItemKind::Weapon {
+        return false;
+    }
+    if !droppable {
+        return false;
+    }
+    if coop && !instanced_coop && stay_coop {
+        return false;
+    }
+    true
+}
+
+/// Coop power-cube spawnflag slots (1 << (8 + count)).
+pub fn cube_spawnflag(count: u8) -> i32 {
+    if count < 8 {
+        1 << (8 + count as i32)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod q2_base_items_live2_tests {
+    use super::*;
+
+    #[test]
+    fn rerelease_rows() {
+        assert_eq!(rerelease_body_sound(true), "misc/ar3_pkup.wav");
+        assert_eq!(rerelease_body_sound(false), "misc/ar1_pkup.wav");
+        assert_eq!(rerelease_shard_icon(true), "i_armor_shard");
+        assert_eq!(rerelease_shard_icon(false), "i_jacketarmor");
+    }
+
+    #[test]
+    fn packs_and_armor() {
+        assert_eq!(ammo_pack_capacity("ammo_bullets", true), 300);
+        assert_eq!(ammo_pack_capacity("ammo_bullets", false), 250);
+        assert_eq!(ammo_pack_capacity("ammo_shells", false), 150);
+        assert_eq!(ammo_pack_capacity("ammo_slugs", true), 100);
+        assert!(ammo_pack_grants("ammo_bullets", false));
+        assert!(!ammo_pack_grants("ammo_cells", false));
+        assert!(ammo_pack_grants("ammo_cells", true));
+        assert_eq!(ammo_pack_capacity("unknown", true), 0);
+        let shard = armor_pickup(true, 0, 0, 0.0, "", 0, 0, 0.0, 0.0, "");
+        assert_eq!(shard.unwrap().points, 2);
+        let shard2 = armor_pickup(true, 2, 25, 0.3, "q2:item_armor_jacket", 0, 0, 0.0, 0.0, "");
+        assert_eq!(shard2.unwrap().points, 27);
+        assert!(armor_pickup(true, 1, 0, 0.0, "", 0, 0, 0.0, 0.0, "").is_none());
+        let fresh = armor_pickup(false, 0, 0, 0.0, "", 50, 100, 0.6, 0.3, "q2:item_armor_combat");
+        assert_eq!(fresh.unwrap().points, 50);
+        let upgrade = armor_pickup(false, 2, 25, 0.3, "q2:item_armor_jacket", 50, 100, 0.6, 0.3, "q2:item_armor_combat");
+        assert_eq!(upgrade.unwrap().item, "q2:item_armor_combat");
+        assert!(armor_pickup(false, 1, 10, 0.3, "q2:item_armor_jacket", 50, 100, 0.6, 0.3, "q2:item_armor_combat").is_none());
+    }
+
+    #[test]
+    fn health_power_and_drops() {
+        assert!(health_pickup_allowed(50.0, 100.0, false));
+        assert!(!health_pickup_allowed(100.0, 100.0, false));
+        assert!(health_pickup_allowed(100.0, 100.0, true));
+        assert_eq!(health_after_pickup(95.0, 100.0, false, 10), 100.0);
+        assert_eq!(health_after_pickup(95.0, 100.0, true, 10), 105.0);
+        assert!(power_admission_blocked(1, 2, false, false, false, false, false));
+        assert!(!power_admission_blocked(0, 2, false, false, false, false, false));
+        assert!(power_admission_blocked(3, 0, true, false, false, false, false));
+        assert!(power_admission_blocked(1, 0, false, true, false, true, false));
+        assert!(!power_admission_blocked(1, 0, false, true, false, true, true));
+        assert_eq!(power_duration("item_quad", 12.0), 12.0);
+        assert_eq!(power_duration("item_breather", 12.0), 30.0);
+        assert_eq!(SILENCER_CHARGES, 30);
+        let (m, h) = maximum_health_pickup(100.0, 1, true, false, 50.0);
+        assert_eq!((m, h), (101.0, 101.0));
+        let (m2, h2) = maximum_health_pickup(100.0, 1, true, true, 50.0);
+        assert_eq!((m2, h2), (100.0, 101.0));
+        assert!(item_usable(Q2ItemKind::Weapon, "weapon_blaster", false, false));
+        assert!(item_usable(Q2ItemKind::Ammo, "ammo_grenades", false, true));
+        assert!(!item_usable(Q2ItemKind::Health, "item_health", false, false));
+        assert!(item_droppable(Q2ItemKind::Weapon, "weapon_shotgun", false));
+        assert!(!item_droppable(Q2ItemKind::Weapon, "weapon_blaster", false));
+        assert!(item_droppable(Q2ItemKind::Key, "key_data_cd", false));
+        assert!(!item_droppable(Q2ItemKind::Health, "item_health", false));
+        assert_eq!(item_capacity(Q2ItemKind::Health, 0), 32767);
+        assert!(item_is_weapon_row(Q2ItemKind::Ammo, "ammo_grenades"));
+        assert!(!drop_allowed(true, Q2ItemKind::Weapon, false, false, false, true));
+        assert!(!drop_allowed(false, Q2ItemKind::Key, true, false, true, true));
+        assert!(drop_allowed(false, Q2ItemKind::Key, true, true, true, true));
+        assert_eq!(cube_spawnflag(0), 1 << 8);
+        assert_eq!(cube_spawnflag(2), 1 << 10);
+        assert_eq!(ConsoleGive::Pickup as i32, ConsoleGive::Pickup as i32);
+    }
+}

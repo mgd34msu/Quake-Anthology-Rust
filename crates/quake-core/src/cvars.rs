@@ -161,7 +161,10 @@ impl CvarRegistry {
 
     /// `variableValue`: the numeric value of a registered variable.
     pub fn variable_value(&self, name: &str) -> f32 {
-        self.variables.get(name).map(|s| s.numeric_value).unwrap_or(0.0)
+        self.variables
+            .get(name)
+            .map(|s| s.numeric_value)
+            .unwrap_or(0.0)
     }
 
     /// `readAudioOutputCvars` in `src/app/bootstrap/audio/output-settings.ts`.
@@ -175,7 +178,10 @@ impl CvarRegistry {
             || !(1..=2).contains(&channels)
             || ![8, 16].contains(&sample_bits)
         {
-            return Err("Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits".to_string());
+            return Err(
+                "Audio output requires 8000–192000 Hz, 1 or 2 channels, and 8 or 16 bits"
+                    .to_string(),
+            );
         }
         Ok((sample_rate, sample_bits, channels))
     }
@@ -226,9 +232,25 @@ impl CvarRegistry {
     pub fn archive_commands(&self) -> Vec<String> {
         let mut out = Vec::new();
         for state in &self.ordered {
-            if (state.flags & CvarFlag::Archive.as_u32()) == 0 { continue; }
-            let prefix = if self.dialect == CommandDialect::Q3 { "seta " } else if matches!(self.dialect, CommandDialect::Q2Classic | CommandDialect::Q2Rerelease) { "set " } else { "" };
-            if state.name.contains(char::is_whitespace) || state.name.contains('"') || state.name.contains(';') { continue; }
+            if (state.flags & CvarFlag::Archive.as_u32()) == 0 {
+                continue;
+            }
+            let prefix = if self.dialect == CommandDialect::Q3 {
+                "seta "
+            } else if matches!(
+                self.dialect,
+                CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+            ) {
+                "set "
+            } else {
+                ""
+            };
+            if state.name.contains(char::is_whitespace)
+                || state.name.contains('"')
+                || state.name.contains(';')
+            {
+                continue;
+            }
             let sanitized = state.value.replace(['"', '\r', '\n'], "");
             out.push(format!("{prefix}{} \"{}\"", state.name, sanitized));
         }
@@ -249,7 +271,9 @@ impl CvarRegistry {
 
     /// Look up canonical name for an alias (if alias, return target else name).
     /// This subset does not store aliases; returns name unchanged.
-    pub fn canonical_name(&self, name: &str) -> String { name.to_string() }
+    pub fn canonical_name(&self, name: &str) -> String {
+        name.to_string()
+    }
 
     pub fn archive_entries(&self) -> Vec<(String, String)> {
         self.ordered
@@ -304,9 +328,18 @@ pub fn read_q1_view_settings(
             .unwrap_or(false)
     {
         Some(Q1ChaseSettings {
-            back: registry.get("chase_back").map(|read| read.numeric_value as f64).unwrap_or(0.0),
-            up: registry.get("chase_up").map(|read| read.numeric_value as f64).unwrap_or(0.0),
-            right: registry.get("chase_right").map(|read| read.numeric_value as f64).unwrap_or(0.0),
+            back: registry
+                .get("chase_back")
+                .map(|read| read.numeric_value as f64)
+                .unwrap_or(0.0),
+            up: registry
+                .get("chase_up")
+                .map(|read| read.numeric_value as f64)
+                .unwrap_or(0.0),
+            right: registry
+                .get("chase_right")
+                .map(|read| read.numeric_value as f64)
+                .unwrap_or(0.0),
         })
     } else {
         None
@@ -334,15 +367,36 @@ pub fn apply_q2_latched_cvars(registry: &mut CvarRegistry, latched: &[(&str, &st
 
 /// `CvarAlias` conversion (`CvarAlias.conversion`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CvarAliasConversion { Identity, Converted }
+pub enum CvarAliasConversion {
+    Identity,
+    Converted,
+}
 
 /// `CvarEffect` in `src/core/cvars/index.ts`.
 #[derive(Clone, Debug)]
 pub enum CvarEffect {
-    UserInfo { context: CommandContext, name: String, value: String, info: String, command: Option<String> },
-    ServerInfo { context: CommandContext, name: String, value: String, info: String },
-    Broadcast { context: CommandContext, text: String },
-    GameDirectory { context: CommandContext, directory: String, execute_autoexec: bool },
+    UserInfo {
+        context: CommandContext,
+        name: String,
+        value: String,
+        info: String,
+        command: Option<String>,
+    },
+    ServerInfo {
+        context: CommandContext,
+        name: String,
+        value: String,
+        info: String,
+    },
+    Broadcast {
+        context: CommandContext,
+        text: String,
+    },
+    GameDirectory {
+        context: CommandContext,
+        directory: String,
+        execute_autoexec: bool,
+    },
 }
 
 /// `CvarValueBinding` in `src/core/cvars/index.ts`.
@@ -353,24 +407,49 @@ pub trait CvarValueBinding {
 
 /// `CvarArchiveEntry` in `src/core/cvars/index.ts`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CvarArchiveEntry { pub name: String, pub value: String }
+pub struct CvarArchiveEntry {
+    pub name: String,
+    pub value: String,
+}
 
 /// `CommandDocumentation` alias for cvar documentation.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CvarDocumentation { pub summary: String, pub usage: String, pub examples: Vec<String>, pub allowed_values: Option<Vec<String>> }
+pub struct CvarDocumentation {
+    pub summary: String,
+    pub usage: String,
+    pub examples: Vec<String>,
+    pub allowed_values: Option<Vec<String>>,
+}
 
 /// Validate info-key names/values (`validInfo` in TS).
-pub fn valid_info(text: &str) -> bool { !text.contains('\\') && !text.contains('"') && !text.contains(';') }
+pub fn valid_info(text: &str) -> bool {
+    !text.contains('\\') && !text.contains('"') && !text.contains(';')
+}
 pub fn valid_info_name_for_dialect(name: &str, dialect: CommandDialect) -> bool {
-    if dialect == CommandDialect::Q3 { valid_info(name) } else if matches!(dialect, CommandDialect::Q2Classic | CommandDialect::Q2Rerelease) { name.len() < 64 && valid_info(name) } else { true }
+    if dialect == CommandDialect::Q3 {
+        valid_info(name)
+    } else if matches!(
+        dialect,
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+    ) {
+        name.len() < 64 && valid_info(name)
+    } else {
+        true
+    }
 }
 
 /// Build an infostring fragment for `infoString` helpers.
-pub fn build_info_pair(name: &str, value: &str) -> String { format!("\\{name}\\{value}") }
+pub fn build_info_pair(name: &str, value: &str) -> String {
+    format!("\\{name}\\{value}")
+}
 
 /// Check whether a cvar name is allowed as an alias target (alias must target canonical, not another alias).
 pub fn alias_target_valid(alias_name: &str, target: &str, is_alias: bool) -> Result<(), String> {
-    if alias_name == target || is_alias { return Err(format!("Cvar alias {alias_name} must target a canonical variable, not an alias or itself")); }
+    if alias_name == target || is_alias {
+        return Err(format!(
+            "Cvar alias {alias_name} must target a canonical variable, not an alias or itself"
+        ));
+    }
     Ok(())
 }
 
@@ -568,17 +647,31 @@ mod tests {
         assert!(!valid_info("a\"b"));
         assert!(!valid_info("a\\b"));
         assert!(valid_info_name_for_dialect("name", CommandDialect::Q3));
-        assert!(!valid_info_name_for_dialect(&"x".repeat(64), CommandDialect::Q2Classic));
+        assert!(!valid_info_name_for_dialect(
+            &"x".repeat(64),
+            CommandDialect::Q2Classic
+        ));
     }
 
     #[test]
     fn archive_commands_dialect_prefix() {
         let owner = create_identity_owner("test");
-        let ctx = CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None };
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
         let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
         registry.register("r_gamma", "1", CvarFlag::Archive.as_u32());
         assert_eq!(registry.archive_commands(), vec!["seta r_gamma \"1\""]);
-        let mut q1 = CvarRegistry::new(CommandDialect::Q1Netquake, CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None });
+        let mut q1 = CvarRegistry::new(
+            CommandDialect::Q1Netquake,
+            CommandContext {
+                session: owner.session().clone(),
+                origin: quake_contracts::common::CommandOrigin::LocalConsole,
+                producer: None,
+            },
+        );
         q1.register("volume", "1", CvarFlag::Archive.as_u32());
         assert_eq!(q1.archive_commands(), vec!["volume \"1\""]);
     }
@@ -590,10 +683,142 @@ mod tests {
         assert!(alias_target_valid("a", "b", true).is_err());
         assert_eq!(build_info_pair("name", "fred"), "\\name\\fred");
         let owner = create_identity_owner("test");
-        let ctx = CommandContext { session: owner.session().clone(), origin: quake_contracts::common::CommandOrigin::LocalConsole, producer: None };
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
         let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
         registry.register("x", "10", 0);
         let reset = registry.reset("x").unwrap();
         assert_eq!(reset.value, "10");
+    }
+}
+
+/// `CvarRegistryOptions` in `src/core/cvars/index.ts`.
+#[derive(Clone, Debug)]
+pub struct CvarRegistryOptions {
+    pub dialect: CommandDialect,
+    pub print: Option<String>,
+}
+
+impl CvarRegistryOptions {
+    pub fn new(dialect: CommandDialect) -> Self {
+        Self {
+            dialect,
+            print: None,
+        }
+    }
+}
+
+/// `CvarSnapshot` alias in `src/core/cvars/index.ts` (same shape as `CvarRead`).
+pub type CvarSnapshot = CvarRead;
+
+/// `VmCvar` in `src/core/cvars/index.ts`: cached handle over a registry entry.
+#[derive(Clone, Debug)]
+pub struct VmCvar {
+    pub name: String,
+    pub value: String,
+    pub numeric_value: f32,
+    pub integer_value: i32,
+    pub modification_count: i64,
+    pub handle: Option<usize>,
+}
+
+impl VmCvar {
+    /// `register`: binds a registry handle and takes an initial update.
+    pub fn register(registry: &CvarRegistry, name: &str, default_value: &str, flags: u32) -> Self {
+        let read = registry.get(name).unwrap_or(CvarRead {
+            name: name.to_string(),
+            value: default_value.to_string(),
+            reset_value: default_value.to_string(),
+            latched_value: None,
+            flags,
+            modified: false,
+            modification_count: 0,
+            numeric_value: quake_atof(default_value) as f32,
+            integer_value: native_atoi(default_value),
+        });
+        Self {
+            name: name.to_string(),
+            value: read.value.clone(),
+            numeric_value: read.numeric_value,
+            integer_value: read.integer_value,
+            modification_count: read.modification_count,
+            handle: None,
+        }
+    }
+
+    /// `update`: refresh from the registry when the modification count moves.
+    pub fn update(&mut self, registry: &CvarRegistry) {
+        if let Some(read) = registry.get(&self.name) {
+            if read.modification_count != self.modification_count {
+                if read.value.len() > 255 {
+                    panic!("Cvar_Update: value exceeds MAX_CVAR_VALUE_STRING");
+                }
+                self.modification_count = read.modification_count;
+                self.value = read.value;
+                self.numeric_value = read.numeric_value;
+                self.integer_value = read.integer_value;
+            }
+        }
+    }
+
+    /// `writeInteger`: stores a truncated safe integer in the cache slot.
+    pub fn write_integer(&mut self, value: i32) {
+        self.integer_value = value;
+    }
+
+    /// Overflow guard: `MAX_CVAR_VALUE_STRING` is 256 bytes.
+    pub fn check_value_len(value: &str) -> Result<(), String> {
+        if value.len() > 255 {
+            return Err("Cvar_Update: value exceeds MAX_CVAR_VALUE_STRING".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod vm_cvar_tests {
+    use super::*;
+    use quake_contracts::identity::create_identity_owner;
+
+    #[test]
+    fn vm_register_update_write() {
+        let owner = create_identity_owner("vm");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        registry.register("cg_fov", "90", 0);
+        let mut vm = VmCvar::register(&registry, "cg_fov", "90", 0);
+        assert_eq!(vm.value, "90");
+        assert_eq!(vm.numeric_value, 90.0);
+        registry.set("cg_fov", "100");
+        vm.update(&registry);
+        assert_eq!(vm.value, "100");
+        assert_eq!(vm.integer_value, 100);
+        vm.write_integer(110);
+        assert_eq!(vm.integer_value, 110);
+        assert!(VmCvar::check_value_len(&"x".repeat(256)).is_err());
+        assert!(VmCvar::check_value_len("ok").is_ok());
+    }
+
+    #[test]
+    fn snapshot_alias_and_options() {
+        let owner = create_identity_owner("snap");
+        let ctx = CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(CommandDialect::Q3, ctx);
+        registry.register("x", "1", 0);
+        let snapshot: CvarSnapshot = registry.get("x").unwrap();
+        assert_eq!(snapshot.value, "1");
+        let options = CvarRegistryOptions::new(CommandDialect::Q2Classic);
+        assert_eq!(options.dialect, CommandDialect::Q2Classic);
     }
 }

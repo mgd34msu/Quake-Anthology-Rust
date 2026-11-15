@@ -821,7 +821,15 @@ pub fn qvm_rotate_point_around_vector(direction: Vec3, point: Vec3, degrees: f32
         forward.z,
     ];
     let z_rotation = [
-        cosine as f32, sine as f32, 0.0, (-sine) as f32, cosine as f32, 0.0, 0.0, 0.0, 1.0,
+        cosine as f32,
+        sine as f32,
+        0.0,
+        (-sine) as f32,
+        cosine as f32,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     let inverse = [
         radial.x, radial.y, radial.z, vertical.x, vertical.y, vertical.z, forward.x, forward.y,
@@ -830,12 +838,32 @@ pub fn qvm_rotate_point_around_vector(direction: Vec3, point: Vec3, degrees: f32
     let temporary = multiply_mat3(&basis, &z_rotation);
     let rotation = multiply_mat3(&temporary, &inverse);
     vec3(
-        dot_components(rotation[0], rotation[1], rotation[2], input.x, input.y, input.z),
-        dot_components(rotation[3], rotation[4], rotation[5], input.x, input.y, input.z),
-        dot_components(rotation[6], rotation[7], rotation[8], input.x, input.y, input.z),
+        dot_components(
+            rotation[0],
+            rotation[1],
+            rotation[2],
+            input.x,
+            input.y,
+            input.z,
+        ),
+        dot_components(
+            rotation[3],
+            rotation[4],
+            rotation[5],
+            input.x,
+            input.y,
+            input.z,
+        ),
+        dot_components(
+            rotation[6],
+            rotation[7],
+            rotation[8],
+            input.x,
+            input.y,
+            input.z,
+        ),
     )
 }
-
 
 /// `donorConcatRotations` in `core/math.ts`: row-mat3 product with each
 /// component rounded to binary32 (`Math.fround`).
@@ -926,7 +954,11 @@ pub fn angle_normalize360(angle: f32) -> f32 {
 /// `angleNormalize180` in `core/math.ts`.
 pub fn angle_normalize180(angle: f32) -> f32 {
     let normalized = angle_normalize360(angle);
-    if normalized > 180.0 { normalized - 360.0 } else { normalized }
+    if normalized > 180.0 {
+        normalized - 360.0
+    } else {
+        normalized
+    }
 }
 
 /// `anglesToAxisInto` in `core/math.ts`: allocation-free axis for
@@ -960,9 +992,17 @@ pub fn project_point_on_plane_into(out: &mut MutableVec3, point: Vec3, normal: V
 
 /// `projectPointOnPlane` in `core/math.ts`.
 pub fn project_point_on_plane(point: Vec3, normal: Vec3) -> Vec3 {
-    let mut out = MutableVec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut out = MutableVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
     project_point_on_plane_into(&mut out, point, normal);
-    Vec3 { x: out.x, y: out.y, z: out.z }
+    Vec3 {
+        x: out.x,
+        y: out.y,
+        z: out.z,
+    }
 }
 
 /// `perpendicularVectorInto` in `core/math.ts`: allocation-free
@@ -1063,14 +1103,38 @@ pub fn empty_bounds() -> Bounds {
 pub fn add_point_to_bounds(bounds: &Bounds, point: Vec3) -> Bounds {
     Bounds {
         min: vec3(
-            if point.x < bounds.min.x { point.x } else { bounds.min.x },
-            if point.y < bounds.min.y { point.y } else { bounds.min.y },
-            if point.z < bounds.min.z { point.z } else { bounds.min.z },
+            if point.x < bounds.min.x {
+                point.x
+            } else {
+                bounds.min.x
+            },
+            if point.y < bounds.min.y {
+                point.y
+            } else {
+                bounds.min.y
+            },
+            if point.z < bounds.min.z {
+                point.z
+            } else {
+                bounds.min.z
+            },
         ),
         max: vec3(
-            if point.x > bounds.max.x { point.x } else { bounds.max.x },
-            if point.y > bounds.max.y { point.y } else { bounds.max.y },
-            if point.z > bounds.max.z { point.z } else { bounds.max.z },
+            if point.x > bounds.max.x {
+                point.x
+            } else {
+                bounds.max.x
+            },
+            if point.y > bounds.max.y {
+                point.y
+            } else {
+                bounds.max.y
+            },
+            if point.z > bounds.max.z {
+                point.z
+            } else {
+                bounds.max.z
+            },
         ),
     }
 }
@@ -1198,9 +1262,10 @@ pub fn look_at_mat4(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
     let mut backward_x = eye.x - target.x;
     let mut backward_y = eye.y - target.y;
     let mut backward_z = eye.z - target.z;
-    let backward_length =
-        dot_components(backward_x, backward_y, backward_z, backward_x, backward_y, backward_z)
-            .sqrt();
+    let backward_length = dot_components(
+        backward_x, backward_y, backward_z, backward_x, backward_y, backward_z,
+    )
+    .sqrt();
     if backward_length != 0.0 {
         let scale = 1.0f32 / backward_length;
         backward_x *= scale;
@@ -1210,8 +1275,7 @@ pub fn look_at_mat4(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
     let mut right_x = up.y * backward_z - up.z * backward_y;
     let mut right_y = up.z * backward_x - up.x * backward_z;
     let mut right_z = up.x * backward_y - up.y * backward_x;
-    let right_length =
-        dot_components(right_x, right_y, right_z, right_x, right_y, right_z).sqrt();
+    let right_length = dot_components(right_x, right_y, right_z, right_x, right_y, right_z).sqrt();
     if right_length != 0.0 {
         let scale = 1.0f32 / right_length;
         right_x *= scale;
@@ -1358,7 +1422,11 @@ mod math_batch_tests {
         );
         assert_eq!(
             vm_out,
-            MutableVec3::from(qvm_rotate_point_around_vector(direction, vec3(0.0, 1.0, 0.0), 90.0))
+            MutableVec3::from(qvm_rotate_point_around_vector(
+                direction,
+                vec3(0.0, 1.0, 0.0),
+                90.0
+            ))
         );
     }
 
@@ -1369,30 +1437,57 @@ mod math_batch_tests {
         let grown = add_point_to_bounds(&empty, vec3(1.0, 2.0, 3.0));
         assert_eq!(grown.min, vec3(1.0, 2.0, 3.0));
         assert_eq!(grown.max, vec3(1.0, 2.0, 3.0));
-        let a = Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 10.0) };
-        let b = Bounds { min: vec3(5.0, 5.0, 5.0), max: vec3(15.0, 15.0, 15.0) };
-        let c = Bounds { min: vec3(20.0, 20.0, 20.0), max: vec3(30.0, 30.0, 30.0) };
+        let a = Bounds {
+            min: vec3(0.0, 0.0, 0.0),
+            max: vec3(10.0, 10.0, 10.0),
+        };
+        let b = Bounds {
+            min: vec3(5.0, 5.0, 5.0),
+            max: vec3(15.0, 15.0, 15.0),
+        };
+        let c = Bounds {
+            min: vec3(20.0, 20.0, 20.0),
+            max: vec3(30.0, 30.0, 30.0),
+        };
         assert!(bounds_overlap(&a, &b));
         assert!(!bounds_overlap(&a, &c));
-        let radius = radius_from_bounds(&Bounds { min: vec3(0.0, 0.0, 0.0), max: vec3(3.0, 4.0, 0.0) });
+        let radius = radius_from_bounds(&Bounds {
+            min: vec3(0.0, 0.0, 0.0),
+            max: vec3(3.0, 4.0, 0.0),
+        });
         assert!((radius - 5.0).abs() < 1e-4);
     }
 
     #[test]
     fn plane_helpers_work() {
-        let plane = plane_from_points(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
-            .unwrap();
+        let plane = plane_from_points(
+            vec3(0.0, 0.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+        )
+        .unwrap();
         assert!((plane.normal.z + 1.0).abs() < 1e-5);
-        assert!(plane_from_points(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(2.0, 0.0, 0.0)).is_none());
+        assert!(plane_from_points(
+            vec3(0.0, 0.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+            vec3(2.0, 0.0, 0.0)
+        )
+        .is_none());
         let distance = distance_to_plane(&plane, vec3(0.0, 0.0, 2.0));
         assert!((distance + 2.0).abs() < 1e-5);
         let crossing = box_on_plane_side(
-            &Bounds { min: vec3(-1.0, -1.0, -1.0), max: vec3(1.0, 1.0, 1.0) },
+            &Bounds {
+                min: vec3(-1.0, -1.0, -1.0),
+                max: vec3(1.0, 1.0, 1.0),
+            },
             &plane,
         );
         assert_eq!(crossing, 3);
         let front = box_on_plane_side(
-            &Bounds { min: vec3(-1.0, -1.0, -2.0), max: vec3(1.0, 1.0, -1.0) },
+            &Bounds {
+                min: vec3(-1.0, -1.0, -2.0),
+                max: vec3(1.0, 1.0, -1.0),
+            },
             &plane,
         );
         assert_eq!(front, 1);
@@ -1405,7 +1500,11 @@ mod math_batch_tests {
         assert_eq!(m[11], -1.0);
         assert!(m[5] > 0.0);
         assert_eq!(multiply_mat4(identity, m), m);
-        let view = look_at_mat4(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0));
+        let view = look_at_mat4(
+            vec3(0.0, 0.0, 0.0),
+            vec3(0.0, 0.0, -1.0),
+            vec3(0.0, 1.0, 0.0),
+        );
         assert_eq!(view, identity_mat4());
     }
 
@@ -1419,8 +1518,16 @@ mod math_batch_tests {
 
     #[test]
     fn donor_concat_identity() {
-        let identity = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
-        let m = [vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0), vec3(7.0, 8.0, 9.0)];
+        let identity = [
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+        ];
+        let m = [
+            vec3(1.0, 2.0, 3.0),
+            vec3(4.0, 5.0, 6.0),
+            vec3(7.0, 8.0, 9.0),
+        ];
         assert_eq!(donor_concat_rotations(identity, m), m);
         assert_eq!(donor_concat_rotations(m, identity), m);
     }
@@ -1432,5 +1539,173 @@ mod math_batch_tests {
         assert!(out.x.abs() < 1e-6, "x={}", out.x);
         assert!((out.y - 1.0).abs() < 1e-6, "y={}", out.y);
         assert!(out.z.abs() < 1e-6, "z={}", out.z);
+    }
+}
+
+/// `Float32VectorView` in `src/core/math.ts`: shared guest storage keeps
+/// overlapping vectors and binary32 writes observable.
+#[derive(Clone, Debug)]
+pub struct Float32VectorView {
+    bytes: [u8; 12],
+}
+
+impl Float32VectorView {
+    pub fn new(bytes: [u8; 12]) -> Self {
+        Self { bytes }
+    }
+
+    pub fn zeroed() -> Self {
+        Self { bytes: [0u8; 12] }
+    }
+
+    pub fn from_vec3(x: f32, y: f32, z: f32) -> Self {
+        let mut view = Self::zeroed();
+        view.set_x(x);
+        view.set_y(y);
+        view.set_z(z);
+        view
+    }
+
+    pub fn bytes(&self) -> &[u8; 12] {
+        &self.bytes
+    }
+
+    pub fn get_x(&self) -> f32 {
+        f32::from_le_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]])
+    }
+    pub fn set_x(&mut self, value: f32) {
+        self.bytes[0..4].copy_from_slice(&value.to_le_bytes());
+    }
+    pub fn get_y(&self) -> f32 {
+        f32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]])
+    }
+    pub fn set_y(&mut self, value: f32) {
+        self.bytes[4..8].copy_from_slice(&value.to_le_bytes());
+    }
+    pub fn get_z(&self) -> f32 {
+        f32::from_le_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]])
+    }
+    pub fn set_z(&mut self, value: f32) {
+        self.bytes[8..12].copy_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn to_vec3(&self) -> Vec3 {
+        vec3(self.get_x(), self.get_y(), self.get_z())
+    }
+
+    /// 12-byte guest fit check (`data.byteLength - 12`).
+    pub fn fits_within(byte_length: usize, byte_offset: usize) -> bool {
+        byte_offset <= byte_length.saturating_sub(12)
+    }
+}
+
+impl Default for Float32VectorView {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// `mutableVec3` in `src/core/math.ts`.
+pub fn mutable_vec3(x: f32, y: f32, z: f32) -> Float32VectorView {
+    Float32VectorView::from_vec3(x, y, z)
+}
+
+/// Donor rule identifiers for the Q1/Q2 donors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DonorProfile {
+    Q1,
+    Q2,
+}
+
+/// `donorAngleVectors` in `src/core/math.ts` (donor rule, null outputs reuse scratch).
+pub fn donor_angle_vectors(
+    angles: Vec3,
+    forward: Option<&mut MutableVec3>,
+    right: Option<&mut MutableVec3>,
+    up: Option<&mut MutableVec3>,
+) {
+    let mut scratch_f = MutableVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let mut scratch_r = MutableVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let mut scratch_u = MutableVec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    angle_vectors_rule_into(
+        forward.unwrap_or(&mut scratch_f),
+        right.unwrap_or(&mut scratch_r),
+        up.unwrap_or(&mut scratch_u),
+        angles,
+        AngleMathRule::Donor,
+    );
+}
+
+/// Q1/Q2 donor math preset selector: Q1 and Q2 share the donor rule but keep
+/// distinct profiles for later numeric gating.
+pub fn donor_profile_rule(profile: DonorProfile) -> AngleMathRule {
+    match profile {
+        DonorProfile::Q1 => AngleMathRule::Donor,
+        DonorProfile::Q2 => AngleMathRule::Donor,
+    }
+}
+
+#[cfg(test)]
+mod float32_vector_view_tests {
+    use super::*;
+
+    #[test]
+    fn view_roundtrips_binary32() {
+        let mut view = Float32VectorView::from_vec3(1.5, -2.5, 3.25);
+        assert_eq!(view.get_x(), 1.5);
+        assert_eq!(view.get_y(), -2.5);
+        assert_eq!(view.get_z(), 3.25);
+        assert_eq!(view.to_vec3(), vec3(1.5, -2.5, 3.25));
+        view.set_x(4.0);
+        assert_eq!(view.get_x(), 4.0);
+        assert_eq!(mutable_vec3(0.0, 0.0, 0.0).to_vec3(), vec3(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn fits_requires_twelve_bytes() {
+        assert!(Float32VectorView::fits_within(12, 0));
+        assert!(Float32VectorView::fits_within(20, 8));
+        assert!(!Float32VectorView::fits_within(11, 0));
+        assert!(!Float32VectorView::fits_within(20, 9));
+    }
+
+    #[test]
+    fn donor_presets_agree() {
+        assert_eq!(donor_profile_rule(DonorProfile::Q1), AngleMathRule::Donor);
+        assert_eq!(donor_profile_rule(DonorProfile::Q2), AngleMathRule::Donor);
+        let mut forward = MutableVec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut right = MutableVec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut up = MutableVec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        donor_angle_vectors(
+            vec3(0.0, 0.0, 0.0),
+            Some(&mut forward),
+            Some(&mut right),
+            Some(&mut up),
+        );
+        assert!((forward.x - 1.0).abs() < 1e-6);
     }
 }

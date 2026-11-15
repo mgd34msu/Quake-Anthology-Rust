@@ -864,6 +864,416 @@ impl UnifiedRemoteSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Remote application host (`remote-application.ts`): `RemoteApplicationHost`,
+// `RemoteWorldFrontend`, `RemoteSeatPeer` and `PeerDirectoryAdmission`.
+// The unified datagram lane (`UnifiedRemoteSession` above) is one retained
+// local seat's channel; the host owns the peer directory above it (N seats,
+// a primary source, ordered retirement), reusing the `remote_seat_identities`
+// allocation kernel instead of reimplementing it.
+// ---------------------------------------------------------------------------
+
+/// Remote world frontend (`RemoteWorldFrontend` in `remote-application.ts`):
+/// the assets/art/audio/effects/scene surface one received server state is
+/// presented through. `RemoteSeatView` presentation itself stays host-bound;
+/// the headless frontend records which surfaces are bound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteWorldFrontend {
+    /// Content identity the frontend assets were loaded from.
+    pub content: String,
+    /// Whether audio is bound.
+    pub audio_bound: bool,
+    /// Whether effects are bound.
+    pub effects_bound: bool,
+    /// Whether scene queries are live.
+    pub scene_live: bool,
+}
+
+/// Peer-directory admission phase (`PeerDirectoryAdmission.phase`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerAdmissionPhase {
+    /// Admission requested, not yet published.
+    #[default]
+    Requested,
+    /// Admission published into the directory.
+    Published,
+}
+
+/// Peer-directory admission (`PeerDirectoryAdmission` in
+/// `remote-application.ts`): a content mount plus the admission
+/// suspension. The headless suspension is a generation token: travel or
+/// close bumps the generation, and a stale admission fails its currency
+/// check instead of admitting into a retired directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerDirectoryAdmission {
+    /// Mounted content identity the admission resolves against.
+    pub content: String,
+    /// Options snapshot the admission was requested under.
+    pub product: String,
+    /// Current phase.
+    pub phase: PeerAdmissionPhase,
+    generation: u64,
+}
+
+impl PeerDirectoryAdmission {
+    /// Request admission over `content` for `product`.
+    pub fn request(content: impl Into<String>, product: impl Into<String>, generation: u64) -> Self {
+        Self {
+            content: content.into(),
+            product: product.into(),
+            phase: PeerAdmissionPhase::Requested,
+            generation,
+        }
+    }
+
+    /// Generation this admission was requested under.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Fail closed unless the directory generation is still current.
+    /// (`PeerDirectoryAdmission.assertCurrent` in `remote-application.ts`.)
+    pub fn assert_current(&self, directory_generation: u64) -> Result<(), String> {
+        if directory_generation != self.generation {
+            return Err("Peer directory admission is stale".to_string());
+        }
+        Ok(())
+    }
+
+    /// Publish the admission into the directory.
+    pub fn publish(&mut self) -> Result<(), String> {
+        if self.phase != PeerAdmissionPhase::Requested {
+            return Err("Peer directory admission is already published".to_string());
+        }
+        self.phase = PeerAdmissionPhase::Published;
+        Ok(())
+    }
+}
+
+/// One remote seat peer (`RemoteSeatPeer` in `remote-application.ts`): a
+/// retained local seat's channel end. `UnifiedRemoteSession` is the wire
+/// lane; the peer adds the presentation bookkeeping (map, view generation,
+/// disconnect, userinfo) the host lifecycle drives.
+pub struct RemoteSeatPeer {
+    /// Seat index in the directory.
+    pub seat_index: usize,
+    /// Client slot reserved on the server.
+    pub client_slot: usize,
+    /// Wire lane for this seat.
+    pub session: UnifiedRemoteSession,
+    /// Map currently presented for this seat.
+    pub map: Option<String>,
+    /// View generation (bumped when the view is republished).
+    pub view_generation: u64,
+    /// Whether the peer has retired.
+    pub closed: bool,
+    /// Disconnect reason once the server drops this seat.
+    pub disconnected: Option<String>,
+    /// Last userinfo published for this seat.
+    pub userinfo: Option<String>,
+}
+
+impl RemoteSeatPeer {
+    /// Open a peer with a fresh wire lane.
+    pub fn open(seat_index: usize, client_slot: usize, userinfo: impl Into<String>) -> Self {
+        Self {
+            seat_index,
+            client_slot,
+            session: UnifiedRemoteSession::new(userinfo),
+            map: None,
+            view_generation: 1,
+            closed: false,
+            disconnected: None,
+            userinfo: None,
+        }
+    }
+
+    /// Whether this peer is live.
+    pub fn is_active(&self) -> bool {
+        !self.closed && self.disconnected.is_none()
+    }
+
+    /// Poll the wire lane once (`RemoteSeatPump` drain in
+    /// `remote-seat-pump.ts` over the unified lane).
+    pub fn poll(&mut self, incoming: &[Vec<u8>], now: u64) -> Result<RemotePollOutcome, String> {
+        let outcome = self.session.poll(incoming, now)?;
+        if let Some(reason) = &outcome.disconnected {
+            self.disconnected = Some(reason.clone());
+        }
+        Ok(outcome)
+    }
+}
+
+/// Remote advance outcome (`RemoteAdvanceOutcome` in `remote-application.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteAdvanceOutcome {
+    /// The advance boundary completed.
+    Complete,
+    /// The advance failed with a cause.
+    Failed(String),
+}
+
+/// Pending remote advance (`PendingRemoteAdvance` in `remote-application.ts`):
+/// the completion of one `advance` call plus the boundary signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRemoteAdvance {
+    /// Outcome of the advance once it settles.
+    pub outcome: RemoteAdvanceOutcome,
+    /// Whether the boundary was signalled.
+    pub boundary_signalled: bool,
+}
+
+/// Remote application host (`RemoteApplicationHost` in
+/// `remote-application.ts`): owns the peer directory, the primary source,
+/// the world frontend and the admission lifecycle. The headless host drives
+/// `UnifiedRemoteSession` lanes only; content download, Q3 guest
+/// presentation, GTV/demo sources and native family networks stay
+/// host-bound.
+pub struct RemoteApplicationHost {
+    /// Launch options snapshot.
+    pub options: ApplicationOptions,
+    /// Peer directory in seat order.
+    peers: Vec<RemoteSeatPeer>,
+    /// Active admission, when one is in flight.
+    admission: Option<PeerDirectoryAdmission>,
+    /// Published world frontend, when the primary world is up.
+    frontend: Option<RemoteWorldFrontend>,
+    /// Primary peer index into `peers` (None = initial source).
+    primary: Option<usize>,
+    /// Directory generation (bumped on travel/close to stale admissions).
+    generation: u64,
+    /// Allocated QPorts (`qports` in `remote-application.ts`).
+    qports: std::collections::HashSet<u16>,
+    closed: bool,
+}
+
+impl RemoteApplicationHost {
+    /// Open an empty host.
+    pub fn open(options: ApplicationOptions) -> Self {
+        Self {
+            options,
+            peers: Vec::new(),
+            admission: None,
+            frontend: None,
+            primary: None,
+            generation: 0,
+            qports: std::collections::HashSet::new(),
+            closed: false,
+        }
+    }
+
+    /// Directory generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the host has retired.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Peer directory in seat order.
+    pub fn peers(&self) -> &[RemoteSeatPeer] {
+        &self.peers
+    }
+
+    /// Active admission, when one is in flight.
+    pub fn admission(&self) -> Option<&PeerDirectoryAdmission> {
+        self.admission.as_ref()
+    }
+
+    /// Published world frontend, when the primary world is up.
+    pub fn frontend(&self) -> Option<&RemoteWorldFrontend> {
+        self.frontend.as_ref()
+    }
+
+    /// Allocate a QPort (`RemoteApplication.allocateQport`): a random value
+    /// whose low byte is neither zero nor already in use. The scan is
+    /// bounded (65536 probes); with all 255 usable low bytes gone the last
+    /// probed port is used rather than spinning forever.
+    pub fn allocate_qport(&mut self) -> u16 {
+        let mut port: u16 = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos() as u16)
+            .unwrap_or(0))
+            ^ ((self.qports.len() as u16) << 8);
+        for _ in 0..65536 {
+            if (port & 0xFF) != 0 && !self.qports.iter().any(|value| (value & 0xFF) == (port & 0xFF)) {
+                break;
+            }
+            port = port.wrapping_add(1);
+        }
+        self.qports.insert(port);
+        port
+    }
+
+    /// Request peer admission over `content`
+    /// (`PeerDirectoryAdmission` request in `remote-application.ts`).
+    pub fn request_admission(
+        &mut self,
+        content: impl Into<String>,
+        product: impl Into<String>,
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("Remote application has retired".to_string());
+        }
+        if self.admission.is_some() {
+            return Err("Peer directory admission is already in flight".to_string());
+        }
+        let admission = PeerDirectoryAdmission::request(content, product, self.generation);
+        self.admission = Some(admission);
+        Ok(())
+    }
+
+    /// Publish the in-flight admission
+    /// (`PeerDirectoryAdmission.publish`).
+    pub fn publish_admission(&mut self) -> Result<(), String> {
+        let admission = self.admission.as_mut().ok_or("Peer directory admission is not in flight".to_string())?;
+        admission.publish()
+    }
+
+    /// Cancel the in-flight admission, bumping the directory generation so
+    /// any staged admission fails its currency check.
+    pub fn cancel_admission(&mut self) -> Result<(), String> {
+        if self.admission.take().is_none() {
+            return Err("Peer directory admission is not in flight".to_string());
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Admit `count` local seats into the directory, reusing the
+    /// `remote_seat_identities` kernel (`prepareRemoteSeatIdentities`
+    /// retained-first planning). Retained peers keep their sessions.
+    pub fn admit_seats(&mut self, count: i64) -> Result<(), String> {
+        if self.closed {
+            return Err("Remote application has retired".to_string());
+        }
+        let retained: Vec<crate::remote_seat_identities::RemoteSeatIdentity> = self
+            .peers
+            .iter()
+            .map(|peer| crate::remote_seat_identities::RemoteSeatIdentity {
+                client_slot: peer.client_slot,
+                seat_index: peer.seat_index,
+            })
+            .collect();
+        let occupied_len = 8usize;
+        let mut occupied = vec![false; occupied_len];
+        for identity in &retained {
+            if identity.client_slot < occupied_len {
+                occupied[identity.client_slot] = true;
+            }
+        }
+        let plan = crate::remote_seat_identities::plan_remote_seat_identities(&retained, &occupied, count)?;
+        // Retained identities keep their sessions in place; only the tail
+        // (newly allocated) opens fresh peers. Dropped peers retire in
+        // reverse seat order (`retirePreviousWorld`).
+        let kept = retained.len().min(plan.len());
+        let dropped = self.peers.len().saturating_sub(kept);
+        for peer in self.peers.iter_mut().skip(kept).take(dropped).rev() {
+            peer.session.close();
+            peer.closed = true;
+        }
+        self.peers.truncate(kept);
+        for identity in plan.iter().skip(kept) {
+            self.peers.push(RemoteSeatPeer::open(
+                identity.seat_index,
+                identity.client_slot,
+                "\\name\\Player",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Promote a directory seat to the primary source
+    /// (`RemoteApplication` primary-peer promotion). Secondary seats wait
+    /// for the primary's level spawn (`loadedServerCount` gating).
+    pub fn promote_primary(&mut self, seat_index: usize) -> Result<(), String> {
+        let position = self
+            .peers
+            .iter()
+            .position(|peer| peer.seat_index == seat_index)
+            .ok_or("Remote seat is not in the directory".to_string())?;
+        if !self.peers[position].is_active() {
+            return Err("Remote seat is not active".to_string());
+        }
+        self.primary = Some(position);
+        Ok(())
+    }
+
+    /// Primary peer, when one has been promoted.
+    pub fn primary(&self) -> Option<&RemoteSeatPeer> {
+        self.primary.and_then(|position| self.peers.get(position))
+    }
+
+    /// Bind the world frontend for the primary world
+    /// (`RemoteWorldFrontend` publication).
+    pub fn bind_frontend(&mut self, content: impl Into<String>, map: impl Into<String>) -> Result<(), String> {
+        if self.closed {
+            return Err("Remote application has retired".to_string());
+        }
+        let content = content.into();
+        self.frontend = Some(RemoteWorldFrontend {
+            content: content.clone(),
+            audio_bound: true,
+            effects_bound: true,
+            scene_live: true,
+        });
+        let map = map.into();
+        for peer in &mut self.peers {
+            peer.map = Some(map.clone());
+            peer.view_generation += 1;
+        }
+        Ok(())
+    }
+
+    /// Poll every admitted peer once, in seat order. Disconnects are
+    /// recorded on the peers and returned in seat order.
+    pub fn poll_all(&mut self, incoming: &[Vec<u8>], now: u64) -> Result<Vec<RemotePollOutcome>, String> {
+        let mut outcomes = Vec::new();
+        for peer in &mut self.peers {
+            if peer.closed {
+                outcomes.push(RemotePollOutcome::default());
+                continue;
+            }
+            outcomes.push(peer.poll(incoming, now)?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Advance one remote frame boundary
+    /// (`RemoteApplication.advance` completion in `remote-application.ts`).
+    /// A closed host fails; otherwise the boundary completes.
+    pub fn advance(&mut self) -> PendingRemoteAdvance {
+        if self.closed {
+            return PendingRemoteAdvance {
+                outcome: RemoteAdvanceOutcome::Failed("Remote application has retired".to_string()),
+                boundary_signalled: false,
+            };
+        }
+        PendingRemoteAdvance {
+            outcome: RemoteAdvanceOutcome::Complete,
+            boundary_signalled: true,
+        }
+    }
+
+    /// `close` (`RemoteApplication.close`): retires peers in reverse seat
+    /// order, cancels any in-flight admission and bumps the generation so
+    /// staged admissions go stale. Idempotent.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for peer in self.peers.iter_mut().rev() {
+            peer.session.close();
+            peer.closed = true;
+        }
+        self.admission = None;
+        self.generation += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1425,69 @@ mod tests {
         assert_eq!(client.predicted_status(), None);
         // Submit before active is a no-op (returns Ok without prediction).
         assert!(client.submit(&[]).is_ok());
+    }
+
+    // -- W13 remote host tests ----------------------------------------------
+
+    #[test]
+    fn host_admits_peers_and_promotes_primary() {
+        let mut host = RemoteApplicationHost::open(ApplicationOptions::default());
+        host.request_admission("q2:base", "q2-classic-baseq2").unwrap();
+        assert_eq!(host.admission().unwrap().phase, PeerAdmissionPhase::Requested);
+        host.publish_admission().unwrap();
+        assert_eq!(host.admission().unwrap().phase, PeerAdmissionPhase::Published);
+        assert_eq!(
+            host.publish_admission(),
+            Err("Peer directory admission is already published".to_string())
+        );
+        host.admit_seats(2).unwrap();
+        assert_eq!(host.peers().len(), 2);
+        // Re-admitting retains the same sessions (no new peers).
+        host.admit_seats(2).unwrap();
+        assert_eq!(host.peers().len(), 2);
+        host.bind_frontend("q2:base", "maps/base1.bsp").unwrap();
+        assert_eq!(host.frontend().unwrap().content, "q2:base");
+        host.promote_primary(1).unwrap();
+        assert_eq!(host.primary().unwrap().seat_index, 1);
+        assert_eq!(host.promote_primary(9), Err("Remote seat is not in the directory".to_string()));
+        // An empty batch polls every peer: each queues a handshake hello.
+        let outcomes = host.poll_all(&[], 0).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(!outcomes[0].outgoing.is_empty());
+        // Advance completes while open.
+        let advance = host.advance();
+        assert_eq!(advance.outcome, RemoteAdvanceOutcome::Complete);
+        assert!(advance.boundary_signalled);
+        // QPorts never collide in the low byte and never zero it.
+        let first = host.allocate_qport();
+        let second = host.allocate_qport();
+        assert_ne!(first & 0xFF, 0);
+        assert_ne!(second & 0xFF, 0);
+        assert_ne!(first & 0xFF, second & 0xFF);
+    }
+
+    #[test]
+    fn host_admission_currency_and_retirement() {
+        let mut host = RemoteApplicationHost::open(ApplicationOptions::default());
+        host.request_admission("q2:base", "q2-classic-baseq2").unwrap();
+        assert!(host.admission().unwrap().assert_current(host.generation()).is_ok());
+        host.cancel_admission().unwrap();
+        assert!(host.admission().is_none());
+        let generation = host.generation();
+        let stale = PeerDirectoryAdmission::request("q2:base", "q2-classic-baseq2", generation - 1);
+        assert_eq!(
+            stale.assert_current(generation),
+            Err("Peer directory admission is stale".to_string())
+        );
+        host.admit_seats(3).unwrap();
+        host.close();
+        assert!(host.is_closed());
+        assert!(host.peers().iter().all(|peer| peer.closed));
+        let advance = host.advance();
+        assert_eq!(
+            advance.outcome,
+            RemoteAdvanceOutcome::Failed("Remote application has retired".to_string())
+        );
+        assert_eq!(host.request_admission("q2:base", "q2-classic-baseq2"), Err("Remote application has retired".to_string()));
     }
 }

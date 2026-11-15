@@ -167,3 +167,116 @@ mod q3_commands_tests {
         assert_eq!(concat_args(&args, 0), "say hello world");
     }
 }
+
+// --- Live layer: GameCommandRuntime decisions ---
+// Port of the pure command decisions in
+// `src/content/q3/team-arena/commands.ts` (`GameCommandRuntime`) over
+// the sanitizer/scoreboard kernels above. Entity-pool effects stay
+// host-bound; this layer emits the `scores` payload and gates.
+
+/// `scoreboard` entry formatting (`gameFormat " %i..."`).
+pub fn scoreboard_entry(
+    slot: i32,
+    score: i32,
+    ping: i32,
+    minutes: i32,
+    powerups: i32,
+    accuracy: i32,
+    impressive: i32,
+    excellent: i32,
+    gauntlet: i32,
+    defend: i32,
+    assist: i32,
+    perfect: i32,
+    captures: i32,
+) -> String {
+    format!(" {slot} {score} {ping} {minutes} {powerups} 0 {accuracy} {impressive} {excellent} {gauntlet} {defend} {assist} {perfect} {captures}")
+}
+
+/// `scores <count> <red> <blue><entries>` payload.
+pub fn scores_payload(count: i32, red: i32, blue: i32, entries: &str) -> String {
+    format!("scores {count} {red} {blue}{entries}")
+}
+
+/// `cheatsOk` gate.
+pub fn cheats_allowed(enabled: bool, health: i32) -> Result<(), String> {
+    if !enabled {
+        return Err("Cheats are not enabled on this server.".to_string());
+    }
+    if health <= 0 {
+        return Err("You must be alive to use this command.".to_string());
+    }
+    Ok(())
+}
+
+/// `clientNumberFromString` numeric arm guard.
+pub fn client_slot_from_string(text: &str, max_clients: usize) -> Option<Result<usize, String>> {
+    let first = text.chars().next().unwrap_or(' ');
+    if first.is_ascii_digit() {
+        let slot: i64 = text.parse().unwrap_or(0);
+        if slot < 0 || slot >= max_clients as i64 {
+            return Some(Err(format!("Bad client slot: {slot}")));
+        }
+        Some(Ok(slot as usize))
+    } else {
+        None
+    }
+}
+
+/// `give` award index for medal awards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GiveAward {
+    Excellent,
+    Impressive,
+    Gauntlet,
+    Defend,
+    Assist,
+}
+
+pub fn give_award_key(key: &str) -> Option<GiveAward> {
+    match key {
+        "excellent" => Some(GiveAward::Excellent),
+        "impressive" => Some(GiveAward::Impressive),
+        "gauntletaward" => Some(GiveAward::Gauntlet),
+        "defend" => Some(GiveAward::Defend),
+        "assist" => Some(GiveAward::Assist),
+        _ => None,
+    }
+}
+
+/// `teamCommand` switch throttle: 5 seconds.
+pub const SWITCH_TEAM_COOLDOWN: i32 = 5000;
+
+/// `setTeam` balance check: diff greater than one rejects.
+pub fn team_balance_rejects(team_red: bool, red_count: i32, blue_count: i32) -> bool {
+    if team_red {
+        red_count - blue_count > 1
+    } else {
+        blue_count - red_count > 1
+    }
+}
+
+#[cfg(test)]
+mod live_command_tests {
+    use super::*;
+
+    #[test]
+    fn scoreboard_and_gates() {
+        assert_eq!(
+            scoreboard_entry(3, 10, 999, 1, 0, 30, 1, 2, 3, 4, 5, 1, 0),
+            " 3 10 999 1 0 0 30 1 2 3 4 5 1 0"
+        );
+        assert_eq!(scores_payload(1, 5, 6, " entry"), "scores 1 5 6 entry");
+        assert!(cheats_allowed(true, 100).is_ok());
+        assert!(cheats_allowed(false, 100).is_err());
+        assert!(cheats_allowed(true, 0).is_err());
+        assert_eq!(client_slot_from_string("2", 64), Some(Ok(2usize)));
+        assert!(matches!(client_slot_from_string("99", 64), Some(Err(_))));
+        assert_eq!(client_slot_from_string("fred", 64), None);
+        assert_eq!(give_award_key("excellent"), Some(GiveAward::Excellent));
+        assert_eq!(give_award_key("unknown"), None);
+        assert_eq!(SWITCH_TEAM_COOLDOWN, 5000);
+        assert!(team_balance_rejects(true, 5, 2));
+        assert!(!team_balance_rejects(true, 3, 2));
+    }
+}

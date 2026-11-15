@@ -102,3 +102,187 @@ mod q3_players_tests {
         assert_eq!(animation_speed(false), 1.0);
     }
 }
+
+// --- Live layer: ClientInfoStore / PlayerPresenter ---
+// Port of `ClientInfoStore` and `PlayerPresenter` in
+// `src/content/q3/presentation/players.ts` over the pure kernels above.
+// Renderer/output hooks stay host-bound.
+
+/// `ClientInfoStore` canonical slots (`players.ts`).
+#[derive(Clone, Debug)]
+pub struct ClientInfoStore {
+    pub slots: Vec<String>,
+    pub valid: Vec<bool>,
+    pub color1: Vec<i32>,
+    pub color2: Vec<i32>,
+    pub team: Vec<i32>,
+    pub score: Vec<i32>,
+    pub breath_puff_time: Vec<i32>,
+}
+
+impl ClientInfoStore {
+    pub fn new(canonical: &[String]) -> Result<Self, String> {
+        if canonical.len() != 64 {
+            return Err("ClientInfoStore must use canonical cgs slots".to_string());
+        }
+        Ok(Self {
+            slots: canonical.to_vec(),
+            valid: vec![false; 64],
+            color1: vec![7; 64],
+            color2: vec![7; 64],
+            team: vec![0; 64],
+            score: vec![0; 64],
+            breath_puff_time: vec![0; 64],
+        })
+    }
+
+    pub fn canonical(&self, index: usize) -> &str {
+        &self.slots[index]
+    }
+
+    pub fn client_info(&self, index: usize) -> Result<(&str, bool, i32), String> {
+        if index >= 64 {
+            return Err("Player index outside 64".to_string());
+        }
+        Ok((&self.slots[index], self.valid[index], self.team[index]))
+    }
+
+    pub fn new_client_info(&mut self, index: usize) -> Result<(), String> {
+        if index >= 64 {
+            return Err("Player index outside 64".to_string());
+        }
+        self.valid[index] = true;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        for v in self.valid.iter_mut() {
+            *v = false;
+        }
+    }
+}
+
+/// `ClientInfoSettings` in `players.ts`.
+#[derive(Clone, Debug)]
+pub struct ClientInfoSettings {
+    pub game_type: i32,
+    pub max_clients: i32,
+    pub force_model: bool,
+    pub defer_players: bool,
+}
+
+impl ClientInfoSettings {
+    pub fn default_q3(game_type: i32, max_clients: i32) -> Self {
+        Self {
+            game_type,
+            max_clients,
+            force_model: false,
+            defer_players: false,
+        }
+    }
+}
+
+/// Powerup shader decision (`addRefEntityWithPowerups` in `players.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PowerupPass {
+    Base,
+    InvisSolo,
+    Quad,
+    Regen,
+    BattleSuit,
+}
+
+pub fn powerup_pass(powerups: i32, time: i32) -> Option<PowerupPass> {
+    // Invisibility replaces all passes.
+    if powerups & (1 << 3) != 0 {
+        return Some(PowerupPass::InvisSolo);
+    }
+    if powerups & (1 << 4) != 0 {
+        return Some(PowerupPass::Quad);
+    }
+    if powerups & (1 << 5) != 0 && regen_visible(time) {
+        return Some(PowerupPass::Regen);
+    }
+    if powerups & (1 << 6) != 0 {
+        return Some(PowerupPass::BattleSuit);
+    }
+    None
+}
+
+/// `PlayerPresenter` decisions over the pure kernels.
+pub struct PlayerPresenter {
+    pub time: i32,
+    pub rendering_third_person: bool,
+}
+
+impl PlayerPresenter {
+    pub fn new(time: i32, rendering_third_person: bool) -> Self {
+        Self {
+            time,
+            rendering_third_person,
+        }
+    }
+
+    /// `resetPlayerEntity` timing: error time clears, lerp snaps to trajectory.
+    pub fn reset_error_time() -> i32 {
+        -99999
+    }
+
+    /// Shadow plane placement: trace fractions gate visibility.
+    pub fn shadow_plane(fraction: f64, solid_clear: bool) -> Option<f64> {
+        if !solid_clear || fraction == 1.0 {
+            None
+        } else {
+            Some(fraction + 1.0)
+        }
+    }
+
+    /// Splash gate: point contents below the feet.
+    pub fn splash_visible(contents_below: i32, contents_above: i32) -> bool {
+        (contents_below & MASK_WATER) != 0 && (contents_above & (1 | MASK_WATER)) == 0
+    }
+
+    /// Haste trail gate on run/back animations.
+    pub fn haste_trail_wanted(animation_number: i32) -> bool {
+        // animationNumber & ~128 equals LEGS_RUN(24) or LEGS_BACK(25) in source; test via raw values.
+        let animation = animation_number & !128;
+        animation == 24 || animation == 25
+    }
+}
+
+#[cfg(test)]
+mod live_layer_player_tests {
+    use super::*;
+
+    #[test]
+    fn store_canonical() {
+        let slots = vec!["".to_string(); 64];
+        let mut store = ClientInfoStore::new(&slots).unwrap();
+        assert!(store.new_client_info(3).is_ok());
+        let (_, valid, _) = store.client_info(3).unwrap();
+        assert!(valid);
+        assert!(ClientInfoStore::new(&slots[..63].to_vec()).is_err());
+        assert!(store.client_info(64).is_err());
+        store.reset();
+        let (_, valid, _) = store.client_info(3).unwrap();
+        assert!(!valid);
+    }
+
+    #[test]
+    fn presenter_decisions() {
+        assert_eq!(PlayerPresenter::reset_error_time(), -99999);
+        assert_eq!(powerup_pass(1 << 3, 0), Some(PowerupPass::InvisSolo));
+        assert_eq!(powerup_pass(1 << 4, 0), Some(PowerupPass::Quad));
+        assert_eq!(powerup_pass(1 << 5, 100), Some(PowerupPass::Regen));
+        assert_eq!(powerup_pass(1 << 5, 200), None);
+        assert_eq!(PlayerPresenter::shadow_plane(1.0, true), None);
+        assert!(PlayerPresenter::shadow_plane(0.5, true).is_some());
+        assert!(PlayerPresenter::splash_visible(8, 0));
+        assert!(!PlayerPresenter::splash_visible(0, 0));
+        assert!(PlayerPresenter::haste_trail_wanted(24));
+        assert!(PlayerPresenter::haste_trail_wanted(25 + 128));
+        assert!(!PlayerPresenter::haste_trail_wanted(22));
+        let settings = ClientInfoSettings::default_q3(0, 64);
+        assert!(!settings.defer_players);
+    }
+}
