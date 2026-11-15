@@ -378,3 +378,6 @@ Supersedes gate/test rules above where they conflict:
   QVM resolver/observer/spatial, native live bindings, world-state
   replay, scene emission, bootstrap consumption). Compile/test
   debt deferred per protocol; next measurement = re-audit.
+- After Wave 8 integrated (25 files, +10,551 lines): ~35 more
+  formerly missing files gained counterparts → strict ported
+  ≈ 1,091/2,138 ≈ 51%. Interim goal % set to **51%**.
