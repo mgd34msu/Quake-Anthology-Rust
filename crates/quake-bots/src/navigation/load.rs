@@ -14,10 +14,13 @@
 //! borrowed asset can outlive the owned prepared value
 //! (one map load per session; mirrors the test-world leaks).
 
+use std::collections::HashSet;
+
 use super::aas::{parse_aas, AasAsset};
 use super::graph_build::{
     navigation_from_asset, NavAsset, NavMapIdentity, NavigationGraph, NavWorld as GraphNavWorld,
 };
+use super::estimates::GraphEstimateIndex;
 use super::nav::{parse_kex_navigation, KexNavigationAsset};
 use super::runtime::{NavWorld, NavigationRuntime};
 use super::NavigationProfile;
@@ -146,6 +149,38 @@ pub fn preload_navigation(
     })
 }
 
+/// Returns true exactly when [`NavigationRuntime::new`] is
+/// guaranteed to succeed for `graph`: it repeats every check the
+/// runtime constructor makes (duplicate node ids, edge
+/// identity/reference, edge cost) and re-runs the estimate-index
+/// validation it performs, all without borrowing the world.
+/// The caller borrows the world mutably only after this passes,
+/// so the runtime-construction `Err` arm below is unreachable
+/// and never has to return the world (the conditional-return
+/// limitation that otherwise blocks that arm).
+fn prepared_graph_runtime_valid(graph: &NavigationGraph) -> bool {
+    let mut node_ids: HashSet<u32> = HashSet::new();
+    for node in &graph.nodes {
+        if !node_ids.insert(node.id) {
+            return false;
+        }
+    }
+    let mut edge_ids: HashSet<u32> = HashSet::new();
+    for edge in &graph.edges {
+        if !node_ids.contains(&edge.from)
+            || !node_ids.contains(&edge.to)
+            || !edge_ids.insert(edge.id)
+        {
+            return false;
+        }
+        if !edge.travel_seconds.is_finite() || edge.travel_seconds < 0.0 {
+            return false;
+        }
+    }
+    let node_list: Vec<u32> = graph.nodes.iter().map(|node| node.id).collect();
+    GraphEstimateIndex::new(&node_list, &graph.edges).is_ok()
+}
+
 /// Attempts to build a runtime from a prepared asset; on failure
 /// the world is returned so the caller can fall back to
 /// constructed navigation (TS `loadPreparedNavigation` try/catch).
@@ -184,12 +219,17 @@ where
     match graph_result {
         Ok(mut graph) => {
             graph.map = map.clone();
+            if !prepared_graph_runtime_valid(&graph) {
+                return Err(world);
+            }
             match NavigationRuntime::new(graph, aas_static, heuristic, &mut *world) {
                 Ok(runtime) => Ok(LoadedNavigation {
                     runtime,
                     resource_path,
                 }),
-                Err(_) => Err(world),
+                Err(e) => unreachable!(
+                    "graph pre-validated for NavigationRuntime::new: {e}"
+                ),
             }
         }
         Err(_) => Err(world),

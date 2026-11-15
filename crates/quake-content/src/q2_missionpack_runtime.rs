@@ -446,7 +446,9 @@ mod runtime_tests {
         boss5.step_frame();
         assert_eq!(boss5.frame_index, 1);
         boss5.step(0.3);
-        assert_eq!(boss5.frame_index, 4);
+        // 0.3/0.1 is 2.9999999999999996 (IEEE-754, same in JS): floor -> 2 steps.
+        // TS: Math.floor(0.3/0.1) === 2, so 1 + 2 = 3, not 4.
+        assert_eq!(boss5.frame_index, 3);
         let mut dead = MonsterInstance::spawn("monster_gekk").unwrap();
         assert_eq!(dead.apply_damage(130.0), DamageOutcome::Dead);
         assert!(dead.dead && !dead.gibbed);
