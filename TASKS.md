@@ -381,3 +381,18 @@ Supersedes gate/test rules above where they conflict:
 - After Wave 8 integrated (25 files, +10,551 lines): ~35 more
   formerly missing files gained counterparts → strict ported
   ≈ 1,091/2,138 ≈ 51%. Interim goal % set to **51%**.
+
+## Re-audit after Wave 9 (2026-11-15)
+
+Totals: ported 1,097 (51.3%), partial 921, stub 3, missing 117
+(Phase 0: 731/975/30/402; first re-audit: 921/944/5/268).
+Weighted completion 72.9%. Goal % = strict ported share = **51%**.
+
+Per cluster P/Pa/S/M: q1 82/110/0/17 · q2a 16/113/0/3 ·
+q2b 56/92/0/4 · q3+rest 102/110/0/6 · compat+guest 183/84/1/7 ·
+app-sim 50/115/0/44 · app-rest+ui 42/179/0/10 ·
+world/move/render/net/bots 306/100/0/11 · foundations 260/18/2/15.
+
+Remaining work is now dominated by partials (live wiring inside
+ported kernels) plus 117 missing files concentrated in app
+simulation hosts (44), Q1 quakec/world (17), foundations (15).
