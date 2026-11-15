@@ -221,7 +221,7 @@ impl PlayerProgressStore {
         let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(error) => return Err(format!("player progress {file}: {error}")),
+            Err(error) => return Err(format!("player progress {}: {error}", file.display())),
         };
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,

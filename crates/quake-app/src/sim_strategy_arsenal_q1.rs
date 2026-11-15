@@ -357,7 +357,7 @@ impl Q1SelectedArsenal {
     }
 }
 
-fn ammo_name_for(weapon: &str) -> &'static str {
+fn ammo_name_for(weapon: &str) -> &str {
     match weapon {
         "shotgun" | "supershotgun" => "shells",
         "nailgun" | "supernailgun" => "nails",

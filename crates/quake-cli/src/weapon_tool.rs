@@ -460,14 +460,14 @@ fn run_qc_tool(
                     && !doc
                         .behaviors
                         .iter()
-                        .any(|entry| weapon_behavior_entry_id(entry).as_deref() == Some(id.as_str()))
+                        .any(|entry| weapon_behavior_entry_id(entry).ok().as_deref() == Some(id.as_str()))
                 {
                     return Err("Cannot change the artifact for unrelated existing behavior declarations".to_string());
                 }
             }
             doc.behaviors
                 .iter()
-                .filter(|entry| weapon_behavior_entry_id(entry).as_deref() != Some(id.as_str()))
+                .filter(|entry| weapon_behavior_entry_id(entry).ok().as_deref() != Some(id.as_str()))
                 .cloned()
                 .collect()
         }

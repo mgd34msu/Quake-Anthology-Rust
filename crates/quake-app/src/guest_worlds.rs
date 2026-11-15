@@ -701,10 +701,13 @@ impl RealGuestExecution {
         // DLL executes; the import IAT is patched into the image copy.
         {
             let recorded = Rc::clone(&import_calls);
-            let mut recorded = recorded;
             // Bind one host per import (distinct ids so the table
             // accepts each binding); each trap returns Int32(0).
-            let mut resolve = |import: &quake_guest::imports::MappedImport| -> Result<u64, String> {
+            // `GuestCallbackTable::bind` needs `&mut`, so binding happens
+            // eagerly here and the resolver below only looks up the trap
+            // by slot (keeping `bind_imports_mapped`'s `Fn` resolver).
+            let mut trap_by_slot: HashMap<u32, u64> = HashMap::new();
+            for import in &mapped.imports {
                 let label = import.library.clone();
                 let id = format!("null:{label}:{}", trap_addresses.len());
                 let host = GuestHostCallback {
@@ -729,13 +732,19 @@ impl RealGuestExecution {
                 };
                 let trap = table.bind(&mut memory, host)?;
                 trap_addresses.push(trap);
-                Ok(trap)
+                trap_by_slot.insert(import.slot_rva, trap);
+            }
+            let resolve = |import: &quake_guest::imports::MappedImport| -> Result<u64, String> {
+                trap_by_slot
+                    .get(&import.slot_rva)
+                    .copied()
+                    .ok_or_else(|| format!("unbound import {}", import.library))
             };
             quake_guest::imports::bind_imports_mapped(
                 &mut image,
                 &mapped.file,
                 &mapped.imports,
-                &mut resolve,
+                &resolve,
             )?;
         }
         // The null hosts push into this Rc during GetGameAPI and
@@ -1012,6 +1021,7 @@ impl GuestExecutionSeam for RealGuestExecution {
     fn client_connect(&mut self, slot: i32, userinfo: &str) -> Result<(bool, String), String> {
         let _ = slot;
         let info_ptr = self.write_cstring(userinfo)?;
+        let info_offset = info_ptr.byte_offset as u64;
         let edict = self.alloc_bytes(1024)?;
         let result = self.call_export(
             "ClientConnect",
@@ -1026,7 +1036,7 @@ impl GuestExecutionSeam for RealGuestExecution {
             Some(GuestStorage::Int32),
         )?;
         let allowed = matches!(result, GuestCallResult::Value(GuestCallValue::Int32(v)) if v != 0);
-        let stored = self.read_cstring(info_ptr.byte_offset as u64, 4096)?;
+        let stored = self.read_cstring(info_offset, 4096)?;
         Ok((allowed, stored))
     }
     fn client_begin(&mut self, slot: i32) -> Result<(), String> {
@@ -1083,7 +1093,7 @@ impl GuestExecutionSeam for RealGuestExecution {
             "level" => "WriteLevel",
             other => return Err(format!("Unknown save target {other}")),
         };
-        let (params, _) =
+        let (_, params, _) =
             classic_export(name).ok_or_else(|| format!("Unknown save export {name}"))?;
         let _ = params;
         if name == "WriteGame" {
@@ -1845,7 +1855,6 @@ mod tests {
             &[
                 (
                     -1,
-                    0,
                     0,
                     0,
                     0,

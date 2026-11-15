@@ -303,7 +303,7 @@ impl Q2ClientReceiver {
         self.last_frame = -1;
     }
 
-    fn cancel_loading(&mut self, commands: Option<&mut dyn Q2CommandSink>) {
+    fn cancel_loading(&mut self, commands: &mut Option<&mut dyn Q2CommandSink>) {
         self.loading_generation += 1;
         self.pending = None;
         if let Some(downloads) = &mut self.downloads {
@@ -324,7 +324,8 @@ impl Q2ClientReceiver {
             return Ok(Vec::new());
         }
         let records = self.reader.read(bytes)?;
-        self.dispatch(&records, now_ms, host, commands)?;
+        let mut commands = commands;
+        self.dispatch(&records, now_ms, host, &mut commands)?;
         Ok(records)
     }
 
@@ -340,14 +341,15 @@ impl Q2ClientReceiver {
             return Ok(());
         }
         self.reader.accept_decoded(records);
-        self.dispatch(records, now_ms, host, commands)
+        let mut commands = commands;
+        self.dispatch(records, now_ms, host, &mut commands)
     }
 
     /// `prepareGameState`: run downloads, then publish the state.
     pub fn prepare_game_state<H: Q2ReceiverHost>(
         &mut self,
         host: &mut H,
-        commands: Option<&mut dyn Q2CommandSink>,
+        commands: &mut Option<&mut dyn Q2CommandSink>,
     ) -> Result<(), String> {
         let Some(state) = self.pending.clone() else {
             return Ok(());
@@ -361,7 +363,7 @@ impl Q2ClientReceiver {
         }
         host.game_state(state.clone());
         self.pending = None;
-        if let Some(sink) = commands {
+        if let Some(sink) = commands.as_deref_mut() {
             sink.send_command(&format!("begin {}", state.server_count));
         }
         self.phase = Q2ReceiverPhase::Active;
@@ -372,9 +374,9 @@ impl Q2ClientReceiver {
         &mut self,
         text: &str,
         host: &mut H,
-        commands: Option<&mut dyn Q2CommandSink>,
+        commands: &mut Option<&mut dyn Q2CommandSink>,
     ) -> Result<(), String> {
-        let mut network = commands;
+        let network = commands;
         for line in text.split(['\n', ';']) {
             let words = q2_command_tokens(line);
             let Some(name) = words.first().map(|s| s.as_str()) else {
@@ -400,7 +402,7 @@ impl Q2ClientReceiver {
                     {
                         return Err("Q2 precache refers to another server generation".to_string());
                     }
-                    self.cancel_loading(network.as_deref_mut());
+                    self.cancel_loading(network);
                     self.pending = Some(Q2ApplicationGameState {
                         server_count: count,
                         config_strings: self
@@ -411,10 +413,10 @@ impl Q2ClientReceiver {
                             .collect(),
                         baselines: BTreeMap::new(),
                     });
-                    self.prepare_game_state(host, network.as_deref_mut())?;
+                    self.prepare_game_state(host, network)?;
                 }
                 "changing" => {
-                    self.cancel_loading(network.as_deref_mut());
+                    self.cancel_loading(network);
                     self.last_frame = -1;
                     self.phase = Q2ReceiverPhase::Loading;
                 }
@@ -432,14 +434,14 @@ impl Q2ClientReceiver {
         records: &[Q2ServerRecord],
         now_ms: u64,
         host: &mut H,
-        mut commands: Option<&mut dyn Q2CommandSink>,
+        commands: &mut Option<&mut dyn Q2CommandSink>,
     ) -> Result<(), String> {
         let _ = now_ms;
         for record in records {
             match &record.event {
                 Q2ServerEvent::CommandText { text } => {
                     let text = text.clone();
-                    self.server_commands(&text, host, commands.as_deref_mut())?;
+                    self.server_commands(&text, host, commands)?;
                     if self.phase == Q2ReceiverPhase::Closed {
                         return Ok(());
                     }
@@ -449,7 +451,7 @@ impl Q2ClientReceiver {
                     self.reader.config_strings.insert(*index, value.clone());
                 }
                 Q2ServerEvent::Disconnect => {
-                    self.cancel_loading(commands.as_deref_mut());
+                    self.cancel_loading(commands);
                     self.phase = Q2ReceiverPhase::Closed;
                     if self.source_is_demo {
                         self.demo_disconnected = true;
@@ -459,7 +461,7 @@ impl Q2ClientReceiver {
                     host.disconnected("Server disconnected");
                 }
                 Q2ServerEvent::Reconnect => {
-                    self.cancel_loading(commands.as_deref_mut());
+                    self.cancel_loading(commands);
                     self.last_frame = -1;
                     self.phase = Q2ReceiverPhase::Loading;
                     if let Some(sink) = commands.as_deref_mut() {
@@ -471,13 +473,13 @@ impl Q2ClientReceiver {
                         if let Some(downloads) = &mut self.downloads {
                             let outcome = downloads.receive_download(*percent, bytes.as_deref());
                             if outcome == "complete" {
-                                self.prepare_game_state(host, commands.as_deref_mut())?;
+                                self.prepare_game_state(host, commands)?;
                             }
                         }
                     }
                 }
                 Q2ServerEvent::LevelRestart => {
-                    self.cancel_loading(commands.as_deref_mut());
+                    self.cancel_loading(commands);
                     self.last_frame = -1;
                     self.phase = Q2ReceiverPhase::Loading;
                 }

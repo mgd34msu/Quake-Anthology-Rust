@@ -110,7 +110,6 @@ pub enum ClientInputSource {
 }
 
 /// One seat's prepared configuration (`PreparedProfileConfiguration.seats`).
-#[derive(Clone, Debug, PartialEq)]
 pub struct SeatConfiguration {
     /// Seat index.
     pub seat_index: usize,

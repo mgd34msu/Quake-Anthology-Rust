@@ -32,7 +32,7 @@ use quake_contracts::identity::{ActorId, IdentityOwner};
 use quake_contracts::math::{bounds, vec3, Bounds, Vec3};
 use quake_contracts::movement::{
     ActorAnimationState, AnimationState, ArsenalState, MovementState, Q1MovementState,
-    Q2MovementState, Q2RereleaseMovementState, Q3MovementState, QwMovementState, WeaponState,
+    Q3MovementState, QwMovementState, WeaponState,
 };
 use quake_contracts::protocol::{Q1UserCommand, Q2MovementState as ContractQ2State};
 use quake_contracts::scene_trace::TraceHit;

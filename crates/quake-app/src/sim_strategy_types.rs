@@ -328,7 +328,7 @@ pub fn supply_family_for_kind(kind: &str) -> Option<&'static str> {
 
 /// `travelSource` input: builds the source descriptor for `TravelContext`.
 pub fn travel_source_descriptor(context: &TravelContext) -> String {
-    match context.landmark {
+    match &context.landmark {
         Some(name) => format!("q2-landmark:{name}"),
         None => "shared".to_string(),
     }

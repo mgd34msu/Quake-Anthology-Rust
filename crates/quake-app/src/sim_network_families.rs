@@ -564,7 +564,7 @@ pub fn qw_visible(viewer_leaves: &[i64], target_leaves: &[i64], visible: impl Fn
 
 /// Spectator slots are capped by `maxspectators` (32 max).
 pub fn qw_spectator_limit(maxspectators: f64) -> usize {
-    (maxspectators.trunc()).clamp(0, 32) as usize
+    (maxspectators.trunc()).clamp(0.0, 32.0) as usize
 }
 
 // ---------------------------------------------------------------------------

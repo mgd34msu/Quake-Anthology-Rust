@@ -117,7 +117,7 @@ pub fn validate_quake_c_definition(
     if let Some(activate) = &definition.activate {
         check_callback_identity(activate, &definition.module, "quakec")?;
     }
-    for callback in [&definition.fire, &definition.activate] {
+    for callback in [Some(&definition.fire), definition.activate.as_ref()] {
         let Some(callback) = callback else {
             continue;
         };

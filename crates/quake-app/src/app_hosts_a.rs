@@ -1563,9 +1563,9 @@ pub struct FrameDiagnostic {
 /// Registers `timers` (on/off/reset/report/stamps) and `timerstamp`.
 /// The Rust `CommandBuffer` subset has no `exists`/`registerEngine`, so
 /// registration is direct and duplicates overwrite (TS would throw).
-pub fn register_diagnostic_tools(
+pub fn register_diagnostic_tools<C: Fn() -> f64 + 'static>(
     commands: &mut CommandBuffer,
-    timer: Arc<Mutex<OmniTimer<Arc<Mutex<f64>>>>>,
+    timer: Arc<Mutex<OmniTimer<C>>>,
     print: impl Fn(String) + Send + Sync + 'static,
 ) -> DiagnosticToolsRegistration {
     let print: Arc<dyn Fn(String) + Send + Sync> = Arc::new(print);
@@ -1616,8 +1616,8 @@ pub fn register_diagnostic_tools(
 
 /// Wall-clock millis for the timer epoch.
 pub fn wall_clock() -> Arc<Mutex<f64>> {
-    let start = Instant::now();
-    Arc::new(Mutex::new(0.0)).clone()
+    let _start = Instant::now();
+    Arc::new(Mutex::new(0.0))
 }
 
 /// Convenience: builds an `OmniTimer` over a real wall clock (ms from start).
@@ -1927,7 +1927,7 @@ fn _kernel_anchor() {
     let _ = source_command_text as fn(&str) -> String;
     let _ = recording_extension as fn(&str) -> &'static str;
     let _ = recording_needs_demos_prefix as fn(&str) -> bool;
-    let _ = quake_core::cvars::CvarFlag::Archive.as_u32;
+    let _ = quake_core::cvars::CvarFlag::Archive.as_u32();
     let _: Option<MountedContent> = None;
 }
 
@@ -1958,7 +1958,7 @@ mod hosts_a_tests {
     struct FakeFrame;
     impl FrameSource for FakeFrame {
         fn next_frame(&self) -> Result<(usize, usize, Vec<u8>), String> {
-            Ok((2, 2, vec![255, 0, 0, 255; 4]))
+            Ok((2, 2, vec![255, 0, 0, 255].repeat(4)))
         }
         fn map_name(&self) -> String {
             "start".to_string()
@@ -1996,7 +1996,7 @@ mod hosts_a_tests {
         let texture = TurntableTexture {
             width: 2,
             height: 2,
-            pixels: vec![255, 255, 255, 255; 4],
+            pixels: vec![255, 255, 255, 255].repeat(4),
             alpha_test: AlphaTest::None,
         };
         let vertex = |x: f32, y: f32, z: f32| TurntableVertex {

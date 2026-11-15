@@ -67,7 +67,7 @@ pub fn derive_clusters(leaf_clusters: &[i32], all_clusters: &[i32]) -> (Vec<i32>
 
 /// Build all links for linked entities (missing bounds is an error).
 pub fn build_links(
-    linked: &[(i32, Vec<i32>, Vec<i32>, bool)],
+    linked: &[(i32, Vec<i32>, Vec<i32>, Vec<i32>, bool)],
 ) -> Result<HashMap<i32, VisibilityLink>, String> {
     let mut links = HashMap::new();
     for (number, bounds_ok, leaf_areas, leaf_clusters, has_bounds) in linked {

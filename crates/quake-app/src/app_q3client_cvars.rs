@@ -18,9 +18,9 @@ pub const MAX_CVARS: usize = 1024;
 pub const INFO_STRING_MAXIMUM: usize = 1024;
 
 /// Info flag bits considered for Q3 projection.
-pub const INFO_FLAGS: u32 = (CvarFlag::UserInfo.as_u32())
-    | (CvarFlag::ServerInfo.as_u32())
-    | (CvarFlag::SystemInfo.as_u32());
+pub const INFO_FLAGS: u32 = (CvarFlag::UserInfo as u32)
+    | (CvarFlag::ServerInfo as u32)
+    | (CvarFlag::SystemInfo as u32);
 
 /// `Q2CvarFlag::Private` discriminant.
 pub const Q2_PRIVATE_FLAG: u32 = 64;

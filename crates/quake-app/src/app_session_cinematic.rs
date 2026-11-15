@@ -21,10 +21,7 @@ use serde_json::Value;
 
 use quake_persistence::save_value::SaveReader;
 
-use crate::scores::{
-    cinematic_extension, cinematic_format, cinematic_name, cinematic_parts_valid,
-    cinematic_path_dir,
-};
+use crate::scores::{cinematic_extension, cinematic_format, cinematic_name, cinematic_path_dir};
 
 static NEXT_CINEMATIC: AtomicU64 = AtomicU64::new(0);
 
@@ -489,7 +486,7 @@ where
     }
 
     /// `captureCheckpoint` in TS.
-    pub fn capture_checkpoint(&self) -> Result<Value, String> {
+    pub fn capture_checkpoint(&mut self) -> Result<Value, String> {
         if !self.is_live() {
             return Err("Cinematic checkpoint belongs to a retired request".to_string());
         }

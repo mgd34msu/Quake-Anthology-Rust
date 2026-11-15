@@ -52,8 +52,9 @@ pub fn bot_slot_valid(slot: usize, max_clients: usize) -> bool {
 }
 
 /// Source family tag for the world (`source.kind` in TS).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BotWorldSource {
+    #[default]
     Q1,
     Q2,
 }

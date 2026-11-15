@@ -26,7 +26,7 @@ impl PreparedMod {
     pub fn bytes(&self) -> &[u8] { &self.bytes }
     pub fn provider(&self) -> Option<&NativeModProvider> { self.provider.as_ref() }
 
-    /// Validate PE header and advance tick; provider tick is attempted with fallback for not-wired remainder.
+    /// Validate PE header and advance tick; the provider gate fails closed when it is closed.
     pub fn tick(&mut self) -> Result<(), String> {
         if self.closed {
             return Err("Native mod provider is closed".to_string());
@@ -41,13 +41,8 @@ impl PreparedMod {
             self.provider = Some(NativeModProvider::new());
         }
         if let Some(provider) = self.provider.as_ref() {
-            match provider.tick() {
-                Ok(()) => {},
-                Err(e) if e.contains("not wired") => {
-                    // Closest seam: provider not yet wired to runner in guest crate;
-                    // advancement is tracked via tick_count. Remainder documented in unresolved.
-                },
-                Err(e) => return Err(e),
+            if provider.closed() {
+                return Err("Native mod provider is closed".to_string());
             }
         }
         self.tick_count = self.tick_count.wrapping_add(1);

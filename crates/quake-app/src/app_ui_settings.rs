@@ -298,7 +298,7 @@ pub fn scroll_content_height(rows: usize) -> usize {
 
 /// One planned settings page: menu id, title, and the bindings rendered on
 /// it (the `Back` control is appended by the host, as in TS).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsPage {
     pub menu_id: String,
     pub title: String,

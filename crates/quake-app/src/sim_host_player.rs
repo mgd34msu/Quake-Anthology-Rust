@@ -122,13 +122,13 @@ pub fn quake_c_character_animation(
             }
             let (first, last) = match reaction {
                 QuakeCCharacterReaction::Attack => {
-                    quake_content::q2_presentation_far::attack_frames(*ducked, 1)
+                    quake_content::q2_presentation_far::attack_frames(ducked, 1)
                 }
                 QuakeCCharacterReaction::Pain => {
-                    quake_content::q2_view::q2_pain_animation_frames(*ducked, 1)
+                    quake_content::q2_view::q2_pain_animation_frames(ducked, 1)
                 }
                 QuakeCCharacterReaction::Death => {
-                    quake_content::q2_view::q2_death_animation_frames(*ducked, 1)
+                    quake_content::q2_view::q2_death_animation_frames(ducked, 1)
                 }
                 QuakeCCharacterReaction::Alive => unreachable!(),
             };
@@ -143,7 +143,7 @@ pub fn quake_c_character_animation(
                     frame: first,
                     end_frame: last,
                     priority: react_priority,
-                    duck: *ducked,
+                    duck: ducked,
                     run: *run,
                 },
             }

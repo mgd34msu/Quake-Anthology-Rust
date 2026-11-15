@@ -120,7 +120,7 @@ where
                             (owner.clone(), false)
                         }
                     };
-                    let mine = self.state.as_ref().map(|state| state.owner.clone());
+                    let mine = self.state.as_ref().and_then(|state| state.owner.clone());
                     let matches = same_presentation_owner(
                         mine.as_ref()
                             .map(|owner| (owner.provider.as_str(), owner.generation)),

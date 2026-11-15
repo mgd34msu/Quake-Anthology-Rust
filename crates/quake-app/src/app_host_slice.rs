@@ -39,7 +39,8 @@ use crate::app_audio_host::{
 use crate::app_capture::application_capture_root;
 use crate::app_ui_settings::{plan_settings_pages, SettingBinding, SettingsPage, SETTINGS_ROOT_MENU};
 use crate::menu_art::{is_menu_art, MenuArtRegistry, MENU_ART_MANIFEST};
-use crate::ui_controller::{NativeUiController, UiSkin};
+use crate::ui_controller::NativeUiController;
+use crate::ui_skin::UiSkin;
 use crate::ui_legacy::{UiItemDefinition, UiMenuDefinition, UiRect, UiWindowFlag};
 use crate::ui_runtime::{UiRuntime, UiRuntimeEvent};
 
@@ -64,7 +65,7 @@ impl WindowBackend {
 }
 
 /// Window open request (`SdlWindowOptions` subset).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowRequest {
     pub title: String,
     pub width: i64,
@@ -136,7 +137,7 @@ pub trait WindowHost {
 /// Quitting is idempotent, events for foreign windows are ignored, and a
 /// `quit` event requests exit without closing (the lifecycle in
 /// `bootstrap` closes after `run`, mirroring `main.ts`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowSlice {
     request: WindowRequest,
     opened: bool,
@@ -274,7 +275,7 @@ impl<H: AudioHost> AudioSlice<H> {
     /// Output-device fallback (`openOutputDevice` in `audio/output.ts`).
     pub fn open_device_fallback(
         device_name: Option<&str>,
-        try_open: impl Fn(Option<&str>) -> Result<(), String>,
+        try_open: impl FnMut(Option<&str>) -> Result<(), String>,
     ) -> Result<crate::app_audio_host::DeviceOpenOutcome, String> {
         open_output_device(device_name, try_open)
     }
@@ -1083,6 +1084,23 @@ mod tests {
                 viewport: rect.clone(),
                 safe_area: rect,
                 hud_scale: 1.0,
+                presentation: quake_contracts::content::PresentationSelection {
+                    doppler: quake_contracts::content::DopplerSelection::Disabled,
+                    environment: quake_contracts::content::EnvironmentSelection::Disabled,
+                    assets: String::new(),
+                    hud: quake_contracts::content::ProviderReference {
+                        provider: "p".to_string(),
+                        content: "c".to_string(),
+                    },
+                    effects: quake_contracts::content::ProviderReference {
+                        provider: "p".to_string(),
+                        content: "c".to_string(),
+                    },
+                    audio: quake_contracts::content::ProviderReference {
+                        provider: "p".to_string(),
+                        content: "c".to_string(),
+                    },
+                },
             },
             time_milliseconds: 0.0,
         };

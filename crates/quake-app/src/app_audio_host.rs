@@ -67,7 +67,7 @@ pub struct DeviceOpenOutcome {
     pub warning: Option<String>,
 }
 
-pub fn open_output_device(device_name: Option<&str>, try_open: impl Fn(Option<&str>) -> Result<(), String>) -> Result<DeviceOpenOutcome, String> {
+pub fn open_output_device(device_name: Option<&str>, mut try_open: impl FnMut(Option<&str>) -> Result<(), String>) -> Result<DeviceOpenOutcome, String> {
     match try_open(device_name) {
         Ok(()) => Ok(DeviceOpenOutcome {
             opened_default: device_name.is_none(),

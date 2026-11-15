@@ -405,16 +405,16 @@ pub fn register_mod_callbacks(
     Ok(tokens)
 }
 
-fn register_actor_replace<Request, Result>(
+fn register_actor_replace<Request, Output>(
     callback: ModCallbackBinding,
     time: Rc<dyn Fn() -> SourceTime>,
     execute: Executor,
-    operation: &mut ModOperation<Request, Result>,
+    operation: &mut ModOperation<Request, Output>,
     inputs_of: fn(&Request, SourceTime) -> InputMap,
 ) -> Result<u64, String>
 where
-    Request: Clone,
-    Result: BoolResult,
+    Request: Clone + 'static,
+    Output: BoolResult + 'static,
 {
     if callback.stage == ModCallbackStage::Observe {
         operation
@@ -422,7 +422,7 @@ where
                 provider: "mod-callbacks".to_string(),
                 id: callback.id.clone(),
                 order: 0,
-                kind: RegistrationKind::Observe(Rc::new(move |request: &Request, result: &Result| {
+                kind: RegistrationKind::Observe(Rc::new(move |request: &Request, result: &Output| {
                     let _ = result;
                     let inputs = inputs_of(request, time());
                     execute(&callback, &inputs);
@@ -437,12 +437,12 @@ where
                 provider: "mod-callbacks".to_string(),
                 id: callback.id.clone(),
                 order: 0,
-                kind: RegistrationKind::Replace(Rc::new(move |request: Request, next: &dyn Fn(Request) -> Result| {
+                kind: RegistrationKind::Replace(Rc::new(move |request: Request, next: &dyn Fn(Request) -> Output| {
                     let inputs = inputs_of(&request, time());
                     match execute(&callback, &inputs) {
                         // Decided: replace without running the canonical path
                         // (`result === null ? next(request) : result !== 0`).
-                        Some(value) => replace_value::<Result>(value != 0.0),
+                        Some(value) => replace_value::<Output>(value != 0.0),
                         None => next(request),
                     }
                 })),

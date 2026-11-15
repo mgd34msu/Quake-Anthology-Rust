@@ -579,14 +579,13 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     /// Restore a preserved client without allocating a new session
     /// client (TS `restoreClient`).
     pub fn restore_client(&mut self, stored: &BotStoredClient) -> Result<(), String> {
-        self.admit(
-            stored.client,
-            if stored.userinfo.is_empty() {
-                &self.director.game_userinfo(stored.client.slot)
-            } else {
-                &stored.userinfo
-            },
-        )
+        let fallback = self.director.game_userinfo(stored.client.slot);
+        let userinfo = if stored.userinfo.is_empty() {
+            &fallback
+        } else {
+            &stored.userinfo
+        };
+        self.admit(stored.client, userinfo)
     }
 
     /// Encode one command for a routed client (`encodeCommand`).

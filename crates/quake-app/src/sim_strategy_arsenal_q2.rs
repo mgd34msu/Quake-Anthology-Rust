@@ -364,7 +364,7 @@ impl Q2SelectedArsenal {
         let best_index = self
             .pickup_order
             .iter()
-            .position(|p| Some(p) == best.as_ref())
+            .position(|p| p == &best)
             .unwrap_or(usize::MAX);
         if selection == "always" || best_index > current_index {
             self.select(actor, &best);

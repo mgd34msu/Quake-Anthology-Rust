@@ -107,7 +107,7 @@ pub struct SourceRuntime {
 }
 
 impl SourceRuntime {
-    pub fn is_guest(self) -> bool {
+    pub fn is_guest(&self) -> bool {
         matches!(
             self.kind,
             SourceRuntimeKind::Quakec
@@ -926,10 +926,10 @@ impl SharedSimulation {
         }
         let mut archive =
             quake_content::archive_open::decode_archive(archive_bytes, format, archive_source)
-                .map_err(|e| format!("Map archive {archive_source}: {e}"))?;
+                .map_err(|e| format!("Map archive {archive_source}: {e:?}"))?;
         let matches = archive
             .find_entries(entry_path, "case-insensitive")
-            .map_err(|e| format!("Map archive {archive_source}: {e}"))?;
+            .map_err(|e| format!("Map archive {archive_source}: {e:?}"))?;
         let entry = matches
             .into_iter()
             .next()
@@ -937,7 +937,7 @@ impl SharedSimulation {
         let ordinal = entry.ordinal;
         let bytes = archive
             .read_entry(ordinal)
-            .map_err(|e| format!("Map archive entry {entry_path}: {e}"))?;
+            .map_err(|e| format!("Map archive entry {entry_path}: {e:?}"))?;
         archive.close();
         if quake_formats::classify_bsp(&bytes).is_ok() {
             self.install_map_bsp(&bytes, entry_path)
@@ -1438,7 +1438,7 @@ impl SharedSimulation {
                 record.active_weapon = selected;
             }
         }
-        self.emit_owned_print(name.to_string());
+        self.emit_owned_print(name);
     }
 
     /// Consume the unified host outbox: each `PendingCommand` is applied
@@ -2539,25 +2539,35 @@ pub fn plan_step(
     } else {
         fixed.unwrap() / 1000.0
     };
-    let mut map_deadlines = std::collections::HashSet::new();
+    let mut map_deadlines: Vec<f64> = Vec::new();
     if settlement_active {
-        map_deadlines.insert(map_start);
+        if !map_deadlines.contains(&map_start) {
+            map_deadlines.push(map_start);
+        }
     } else if map_run && profile.is_q3() {
         let frame = profile.fixed_ms().unwrap_or(16.0);
         let mut due = now_ms + frame;
         while due <= source_scheduling_ms {
-            map_deadlines.insert(due);
+            if !map_deadlines.contains(&due) {
+                map_deadlines.push(due);
+            }
             due += frame;
         }
     } else if map_run && fixed.is_some() {
         let step = fixed.unwrap();
         let mut due = map_start;
         while due <= source_scheduling_ms && due - map_start < Q2_CATCHUP_CAP_MS {
-            map_deadlines.insert(due + step);
+            let value = due + step;
+            if !map_deadlines.contains(&value) {
+                map_deadlines.push(value);
+            }
             due += step;
         }
     } else if map_run {
-        map_deadlines.insert(map_start + elapsed * 1000.0);
+        let value = map_start + elapsed * 1000.0;
+        if !map_deadlines.contains(&value) {
+            map_deadlines.push(value);
+        }
     }
     let map_end = map_deadlines
         .iter()
@@ -2565,16 +2575,22 @@ pub fn plan_step(
         .fold(0.0f64, |acc, value| acc.max(value));
     let mut deadlines = map_deadlines.clone();
     if deadlines.is_empty() {
-        deadlines.insert(map_end);
+        if !deadlines.contains(&map_end) {
+            deadlines.push(map_end);
+        }
     }
-    let mut q3_deadlines = std::collections::HashSet::new();
+    let mut q3_deadlines: Vec<f64> = Vec::new();
     if !paused {
         if let Some(frame) = selected_q3_server_frame_ms {
             if frame >= 1.0 {
                 let mut due = selected_q3_next;
                 while due <= selected_ms {
-                    deadlines.insert(due);
-                    q3_deadlines.insert(due);
+                    if !deadlines.contains(&due) {
+                        deadlines.push(due);
+                    }
+                    if !q3_deadlines.contains(&due) {
+                        q3_deadlines.push(due);
+                    }
                     due += frame;
                 }
             }

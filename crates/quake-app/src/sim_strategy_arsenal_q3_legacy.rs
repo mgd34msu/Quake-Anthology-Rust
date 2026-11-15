@@ -195,7 +195,7 @@ pub fn validate_legacy_restore(
             // have bodies too (live set is the primitive proof).
             // The host remainder upgrades this to `host.bodies.read`.
         }
-        references.extend(std::iter::empty());
+        references.extend(std::iter::empty::<u32>());
     }
     for stats in &source.statistics {
         if !live_actors.contains(&stats.actor) {

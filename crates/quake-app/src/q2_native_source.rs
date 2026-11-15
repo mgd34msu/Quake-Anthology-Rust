@@ -131,8 +131,8 @@ pub fn native_module_identity(prepared: &PreparedQ2NativeGuest) -> ModuleIdentit
     }
 }
 
-/// Native world tick; wired to PE validation and NativeModProvider seam.
-/// Advances tick_count as guest state; provider not-wired remainder is fallback-tracked.
+/// Native world tick; wired to PE validation and the NativeModProvider seam.
+/// Advances tick_count as guest state; the provider gate fails closed when it is closed.
 pub fn native_tick(prepared: &mut PreparedQ2NativeGuest) -> Result<(), String> {
     if prepared.closed {
         return Err("Q2 native provider is closed".to_string());
@@ -146,10 +146,8 @@ pub fn native_tick(prepared: &mut PreparedQ2NativeGuest) -> Result<(), String> {
         prepared.provider = Some(NativeModProvider::new());
     }
     if let Some(provider) = prepared.provider.as_ref() {
-        match provider.tick() {
-            Ok(()) => {},
-            Err(e) if e.contains("not wired") => {},
-            Err(e) => return Err(e),
+        if provider.closed() {
+            return Err("Native mod provider is closed".to_string());
         }
     }
     prepared.tick_count = prepared.tick_count.wrapping_add(1);

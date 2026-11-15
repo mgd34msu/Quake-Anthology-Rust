@@ -296,7 +296,7 @@ pub fn project_native_components(
         }
         let hud = &source.hud;
         let old_hud = old.and_then(|old| old.hud.as_ref());
-        let same_config = hud.is_some_and(|hud| {
+        let same_config = hud.as_ref().is_some_and(|hud| {
             old_hud.is_some_and(|old_hud| {
                 same_config_entries(&hud.configstrings, &old_hud.configstrings)
             })
@@ -348,7 +348,7 @@ pub fn project_native_components(
         frames.push(NativeFrameProjection {
             owner: source.owner.clone(),
             generation: source.generation,
-            viewer: source.viewer,
+            viewer: source.viewer.clone(),
             hud: hud.as_ref().map(|hud| {
                 let mut frame = json!({
                     "stats": hud.stats,
@@ -567,13 +567,13 @@ pub fn write_component_update_value(update: &UnifiedComponentUpdate) -> Value {
             let game_state = match &source.game_state {
                 None => Value::Null,
                 Some(state) => json!({
-                    "stringOffsets": state.string_offsets,
+                    "stringOffsets": state.string_offsets.to_vec(),
                     "stringData": state.string_data,
                     "dataCount": state.data_count,
                 }),
             };
             json!({
-                "owner": write_owner_value(&source.owner),
+                "owner": json!({ "provider": source.owner.provider, "generation": source.owner.generation }),
                 "identity": write_mod_identity_value(&source.identity),
                 "generation": source.generation,
                 "abi": source.abi,
@@ -750,15 +750,29 @@ pub struct ComponentFrame {
     pub bindings: Vec<ComponentBinding>,
 }
 
+fn guest_abi(
+    abi: quake_contracts::execution::QvmAbiProfile,
+) -> quake_guest::qvm_user_command::QvmAbiProfile {
+    match abi {
+        quake_contracts::execution::QvmAbiProfile::Modern => {
+            quake_guest::qvm_user_command::QvmAbiProfile::Modern
+        }
+        quake_contracts::execution::QvmAbiProfile::Base116n => {
+            quake_guest::qvm_user_command::QvmAbiProfile::LegacyBase
+        }
+    }
+}
+
 /// Encode a QVM player state record (`qvmPlayerStateBytes` +
 /// `writeSourceQvmPlayerState` over the `quake-guest` kernel).
 pub fn encode_qvm_player_record(
     abi: quake_contracts::execution::QvmAbiProfile,
     state: &quake_guest::qvm_player_record::QvmPlayerState,
 ) -> Result<Vec<u8>, String> {
-    let size = quake_guest::qvm_player_record::qvm_player_state_bytes(abi);
+    let guest = guest_abi(abi);
+    let size = quake_guest::qvm_player_record::qvm_player_state_bytes(guest);
     let mut bytes = vec![0u8; size];
-    quake_guest::qvm_player_record::write_source_qvm_player_state(&mut bytes, state, abi)?;
+    quake_guest::qvm_player_record::write_source_qvm_player_state(&mut bytes, state, guest)?;
     Ok(bytes)
 }
 
@@ -767,9 +781,10 @@ pub fn encode_qvm_entity_record(
     abi: quake_contracts::execution::QvmAbiProfile,
     state: &quake_guest::qvm_entity_record::QvmEntityState,
 ) -> Result<Vec<u8>, String> {
-    let size = quake_guest::qvm_entity_record::qvm_entity_state_bytes(abi);
+    let guest = guest_abi(abi);
+    let size = quake_guest::qvm_entity_record::qvm_entity_state_bytes(guest);
     let mut bytes = vec![0u8; size];
-    quake_guest::qvm_entity_record::write_source_qvm_entity_state(&mut bytes, state, abi)?;
+    quake_guest::qvm_entity_record::write_source_qvm_entity_state(&mut bytes, state, guest)?;
     Ok(bytes)
 }
 
@@ -901,10 +916,8 @@ fn save_hit_value(hit: &TraceHit) -> Value {
 }
 
 fn save_movement_value(state: &MovementState) -> Value {
-    use quake_contracts::movement::{
-        Q1MovementState, Q2MovementState, Q2RereleaseMovementState, Q3MovementState,
-        QwMovementState,
-    };
+    use quake_contracts::movement::{Q1MovementState, Q3MovementState, QwMovementState};
+    use quake_contracts::protocol::{Q2MovementState, Q2RereleaseMovementState};
     match state {
         MovementState::Q1Netquake(Q1MovementState {
             origin,

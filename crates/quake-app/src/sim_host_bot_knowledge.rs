@@ -183,7 +183,7 @@ fn riding(
     ContractVec3 {
         x: origin.x + (local_min.x + local_max.x) / 2.0,
         y: origin.y + (local_min.y + local_max.y) / 2.0,
-        z: origin.z + local_max.z - profile_min_z + 0.125,
+        z: origin.z + local_max.z - profile_min_z as f32 + 0.125,
     }
 }
 
@@ -258,9 +258,9 @@ pub fn application_train_connections<H: MoverRouteHost>(
             let travel_seconds = quake_bots::train_travel_seconds(
                 stop.wait,
                 quake_bots::dist3(
-                    next.origin.x - stop.origin.x,
-                    next.origin.y - stop.origin.y,
-                    next.origin.z - stop.origin.z,
+                    next.origin.x as f64 - stop.origin.x as f64,
+                    next.origin.y as f64 - stop.origin.y as f64,
+                    next.origin.z as f64 - stop.origin.z as f64,
                 ),
                 speed,
             );

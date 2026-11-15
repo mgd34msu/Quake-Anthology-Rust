@@ -192,7 +192,7 @@ impl ObservationRegistry {
         }
         let number = self.next;
         self.next += 1;
-        self.by_actor.insert(key, number);
+        self.by_actor.insert(key.clone(), number);
         self.actors.insert(number, key);
         number
     }

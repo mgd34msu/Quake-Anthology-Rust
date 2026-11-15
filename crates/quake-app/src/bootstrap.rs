@@ -1809,16 +1809,23 @@ pub fn open_archive_mount(
     use quake_content::mount_gate::{
         digest_bytes, Mount, MountKind, MountOptions, MountPlan, MountedContent, SourceInput,
     };
-    let mut archive = open_archive_file(archive_path, format)
-        .map_err(|error| format!("Open archive {archive_path}: {error}"))?;
+    let mut archive = open_archive_file(archive_path, format).map_err(|error| {
+        format!(
+            "Open archive {archive_path}: {}:{}: {}",
+            error.source, error.offset, error.message
+        )
+    })?;
     let mut members = Vec::new();
     for entry in archive.entries() {
         if entry.is_directory {
             continue;
         }
-        let bytes = archive
-            .read_entry(entry.ordinal)
-            .map_err(|error| format!("Read archive entry {}: {error}", entry.path))?;
+        let bytes = archive.read_entry(entry.ordinal).map_err(|error| {
+            format!(
+                "Read archive entry {}: {}:{}: {}",
+                entry.path, error.source, error.offset, error.message
+            )
+        })?;
         members.push((entry.path.clone(), bytes));
     }
     archive.close();

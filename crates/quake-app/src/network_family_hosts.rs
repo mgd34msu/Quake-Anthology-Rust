@@ -320,7 +320,7 @@ impl Q1Host {
     }
 
     pub fn disconnect(&mut self, player: &Q1ApplicationPlayer) {
-        self.players.remove(&player.client.slot());
+        self.players.remove(&(player.client.slot() as i32));
     }
 
     pub fn baselines(&self, states: &[Q1EntityState]) -> Vec<(u32, Q1EntityState)> {
@@ -426,7 +426,12 @@ impl Q2ResourceIndex {
         Self { models: HashMap::new(), sounds: HashMap::new(), images: HashMap::new(), configs: HashMap::new() }
     }
 
-    fn index(&mut self, path: &str, table: &mut HashMap<String, i32>, base: usize) -> Result<i32, String> {
+    fn index(
+        path: &str,
+        table: &mut HashMap<String, i32>,
+        configs: &mut HashMap<usize, String>,
+        base: usize,
+    ) -> Result<i32, String> {
         if path.is_empty() {
             return Ok(0);
         }
@@ -438,20 +443,20 @@ impl Q2ResourceIndex {
             return Err("Native Q2 resource table is full".to_string());
         }
         table.insert(path.to_string(), value);
-        self.configs.insert(base + value as usize, path.to_string());
+        configs.insert(base + value as usize, path.to_string());
         Ok(value)
     }
 
     pub fn model(&mut self, path: &str) -> Result<i32, String> {
-        self.index(path, &mut self.models, Q2_MODEL_BASE)
+        Self::index(path, &mut self.models, &mut self.configs, Q2_MODEL_BASE)
     }
 
     pub fn sound(&mut self, path: &str) -> Result<i32, String> {
-        self.index(path, &mut self.sounds, Q2_SOUND_BASE)
+        Self::index(path, &mut self.sounds, &mut self.configs, Q2_SOUND_BASE)
     }
 
     pub fn image(&mut self, path: &str) -> Result<i32, String> {
-        self.index(path, &mut self.images, Q2_IMAGE_BASE)
+        Self::index(path, &mut self.images, &mut self.configs, Q2_IMAGE_BASE)
     }
 }
 
@@ -535,7 +540,7 @@ impl Q2Host {
     }
 
     pub fn disconnect(&mut self, player: &Q2ApplicationPlayer) {
-        self.players.remove(&player.client.slot());
+        self.players.remove(&(player.client.slot() as i32));
     }
 
     pub fn set_config(&mut self, index: usize, value: &str) {
@@ -661,7 +666,7 @@ impl Q3Host {
     }
 
     pub fn disconnect(&mut self, player: &Q3ApplicationPlayer) {
-        self.players.remove(&player.client.slot());
+        self.players.remove(&(player.client.slot() as i32));
     }
 
     /// Q3 admission connectionless + userinfo gates from
@@ -763,8 +768,8 @@ impl QwHost {
     }
 
     pub fn disconnect(&mut self, player: &QwApplicationPlayer) {
-        self.players.remove(&player.client.slot());
-        self.roles.remove(&player.client.slot());
+        self.players.remove(&(player.client.slot() as i32));
+        self.roles.remove(&(player.client.slot() as i32));
     }
 
     pub fn role(&self, slot: i32) -> Option<QwRole> {

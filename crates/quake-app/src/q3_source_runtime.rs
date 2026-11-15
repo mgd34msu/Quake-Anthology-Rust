@@ -988,7 +988,7 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         }
         let capacity = self.server_state.cvars.get("sv_maxclients");
         let capacity_modified = capacity.as_ref().is_some_and(|read| read.modified);
-        let capacity_value = capacity.map(|read| read.integer_value).unwrap_or(0);
+        let capacity_value = capacity.map(|read| i64::from(read.integer_value)).unwrap_or(0);
         if capacity_modified || capacity_value != self.max_clients {
             return Ok(Q3RestartCompatibility::ClientCapacityChanged);
         }

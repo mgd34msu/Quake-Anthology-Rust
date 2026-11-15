@@ -177,7 +177,10 @@ pub fn save_audio_settings(
                 music_shuffle: saved.music_shuffle.unwrap_or(false),
                 menu_track: saved.menu_track.unwrap_or_else(|| "auto".to_string()),
             },
-            None => MusicPreferences::default(),
+            None => MusicPreferences {
+                music_shuffle: false,
+                menu_track: "auto".to_string(),
+            },
         },
     };
     let settings = AudioSettings {
@@ -1386,7 +1389,7 @@ pub fn controller_profile_path(
         }
         _ => "seat".to_string(),
     };
-    format!("controllers/seat-{}/name.json", seat_index + 1, name = name)
+    format!("controllers/seat-{}/{name}.json", seat_index + 1)
 }
 
 /// `GyroProfileIdentity` for a controller: a device identity needs a

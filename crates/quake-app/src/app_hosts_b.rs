@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use quake_contracts::content::ResourceProvenance;
 use quake_content::mount_gate::MountedContent;
 use quake_core::q3_cd_key::{Q3CdKeyState, Q3KeyBuild, Q3KeyStorage};
 use quake_foundation::{EventCursor, EventRing};
@@ -331,9 +332,10 @@ impl MountedImageReader {
         path: &str,
     ) -> Result<Option<ImageAsset>, String> {
         let opened = mounts.open(path)?;
-        let winner = opened
-            .as_ref()
-            .map(|opened| opened.reference.provenance.mount.identity.content.clone());
+        let winner = opened.as_ref().map(|opened| match &opened.reference.provenance {
+            ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+            ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
+        });
         self.winners.insert(path.to_string(), winner);
         Ok(opened.map(|opened| ImageAsset {
             source_path: opened.reference.requested_path.clone(),
@@ -365,9 +367,11 @@ impl MountedImageReader {
         // consult the opened list for a non-user provenance.
         let opened = mounts.open(path)?;
         let non_user = opened.as_ref().is_some_and(|opened| {
-            !self
-                .user_contents
-                .contains(&opened.reference.provenance.mount.identity.content)
+            let content = match &opened.reference.provenance {
+                ResourceProvenance::Archive { mount, .. } => &mount.content,
+                ResourceProvenance::Loose { mount, .. } => &mount.content,
+            };
+            !self.user_contents.contains(content)
         });
         if !non_user {
             return Ok(None);
@@ -1221,10 +1225,12 @@ impl MatchRankings {
                 .push((event.participant, event.score, event.won));
         }
         for (key, rows) in grouped {
-            let (rules, event) = key
-                .split_once('|')
-                .ok_or_else(|| "Invalid ranked-match key".to_string())?
-                .to_string();
+            let (rules, event) = {
+                let (rules, event) = key
+                    .split_once('|')
+                    .ok_or_else(|| "Invalid ranked-match key".to_string())?;
+                (rules.to_string(), event.to_string())
+            };
             let mut players: Vec<RankedPlayer> = Vec::new();
             for (participant, score, won) in rows {
                 let account = self.account(&participant)?;

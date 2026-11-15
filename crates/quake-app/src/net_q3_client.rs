@@ -306,7 +306,7 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
             .collect()
     }
 
-    fn lifecycle(&mut self, sink: &Q3Sink<'_>) {
+    fn lifecycle(&mut self, gamestate_seen: bool, non_delta_seen: bool) {
         {
             let connection = self.connection.as_ref().expect("connection present");
             let generation = connection.generation();
@@ -317,12 +317,12 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
                 self.entered = false;
             }
         }
-        if sink.events.gamestate.get() {
+        if gamestate_seen {
             if !self.host.downloading() {
                 self.primed = true;
             }
         }
-        if sink.events.non_delta_snapshot.get() && self.primed {
+        if non_delta_seen && self.primed {
             self.phase = Q3ClientPhase::Active;
         }
     }
@@ -372,8 +372,10 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
                 connection.receive_datagram(&payload, now as i32, &sink)?
             };
             if accepted.is_some() {
+                let gamestate_seen = sink.events.gamestate.get();
+                let non_delta_seen = sink.events.non_delta_snapshot.get();
                 self.last_received = now;
-                self.lifecycle(&sink);
+                self.lifecycle(gamestate_seen, non_delta_seen);
                 continue;
             }
             if let Ok(packet) = decode_connectionless(&payload, OobReceiver::Client, "q3-client") {
@@ -425,6 +427,7 @@ impl<T: Q3DatagramTransport, H: Q3ApplicationClientHost> Q3ClientNetwork<T, H> {
                     self.primed,
                     false,
                     self.host.downloading(),
+                    false,
                     lan,
                     self.max_packets,
                 )
