@@ -530,10 +530,14 @@ mod tests {
         assert!(table.admit(&first).unwrap());
         let saved = table.checkpoint().unwrap();
         assert_eq!(saved.len(), 1);
-        let (mut fresh, _) = binding(4, vec![], vec![]);
-        let saved2 = saved.clone();
-        assert!(fresh.restore(&saved2).is_ok());
-        assert_eq!(fresh.slots().len(), 1);
+        // TS `restore` validates through `validateRestore`: the saved
+        // actors must belong to this binding's live session, so a fresh
+        // binding from a new owner rejects them.
+        table.forget(&first);
+        assert!(table.restore(&saved).is_ok());
+        assert_eq!(table.slots().len(), 1);
+        let (mut foreign, _) = binding(4, vec![], vec![]);
+        assert!(foreign.restore(&saved).is_err());
     }
 
     #[test]

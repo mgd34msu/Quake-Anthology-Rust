@@ -382,8 +382,12 @@ mod tests {
     fn scalar_ranges() {
         assert_eq!(scalar(5.9, NativeScalar::Int32).unwrap(), GuestCallValue::Int32(5));
         assert!(scalar(f64::NAN, NativeScalar::Int32).is_err());
-        assert!(scalar(1e30, NativeScalar::Float32).is_err());
-        assert!(scalar(2e9, NativeScalar::Int32).is_err());
+        // TS `scalar` rejects float32 only when `Math.fround` overflows
+        // to a non-finite value; 1e30 stays finite as binary32.
+        assert_eq!(scalar(1e30, NativeScalar::Float32).unwrap(), GuestCallValue::Float32(1e30 as f32));
+        assert!(scalar(1e39, NativeScalar::Float32).is_err());
+        // 2e9 fits i32 (max 2147483647); 3e9 exceeds it (TS int32 range).
+        assert!(scalar(3e9, NativeScalar::Int32).is_err());
         assert!(scalar(-1.0, NativeScalar::Uint8).is_err());
         assert_eq!(scalar(255.0, NativeScalar::Uint8).unwrap(), GuestCallValue::Uint32(255));
         assert_eq!(scalar(-128.0, NativeScalar::Int8).unwrap(), GuestCallValue::Int32(-128));
@@ -415,11 +419,22 @@ mod tests {
         let table = GuestCallbackTable::new(4, 0x30_000);
         let mut runner = GuestCallRunner::new("native-mod-test".to_string(), 4, 0x31_000, table, None).unwrap();
         let mut state = test_state(Architecture::I386, 0x1000, 0x8000);
-        let mut run = |_state: &mut ProcessorState,
+        let mut run = |state: &mut ProcessorState,
                        _budget: u64,
                        return_address: u64,
                        _memory: &mut dyn X87Memory|
          -> quake_contracts::execution::GuestExecutionStop {
+            // Emulate `ret`: caller (cdecl) cleans the stack, so the
+            // runner sees rsp at entry_stack + pointer word (4).
+            let rsp = state
+                .registers
+                .read(crate::guest_regs::Register::Rsp, 32, false)
+                .unwrap();
+            state
+                .registers
+                .write(crate::guest_regs::Register::Rsp, 32, rsp + 4, false)
+                .unwrap();
+            state.instruction_pointer = return_address;
             quake_contracts::execution::GuestExecutionStop::Return {
                 instructions: 1,
                 byte_offset: return_address as i64,

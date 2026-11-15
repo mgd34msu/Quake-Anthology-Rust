@@ -350,7 +350,8 @@ mod tests {
         assert_eq!(check_slot(8, None).unwrap_err(), "Missing Quake Live export slot 8");
         assert!(check_slot(11, Some(0x4000)).is_err());
         assert!(console_command_result(&GuestCallResult::Value(GuestCallValue::Int32(1))).unwrap());
-        assert!(console_command_result(&GuestCallResult::Value(GuestCallValue::Int32(0))).is_err());
+        // TS `QuakeLiveGameModule.consoleCommand`: `return result.value !== 0`.
+        assert!(!console_command_result(&GuestCallResult::Value(GuestCallValue::Int32(0))).unwrap());
         assert!(console_command_result(&GuestCallResult::Void).is_err());
         assert!(client_connect_result(&GuestCallResult::Value(GuestCallValue::Pointer(None))).unwrap().is_none());
         assert!(client_connect_result(&GuestCallResult::Value(GuestCallValue::Int32(1))).is_err());

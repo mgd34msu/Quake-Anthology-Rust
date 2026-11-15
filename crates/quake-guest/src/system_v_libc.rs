@@ -1538,7 +1538,8 @@ mod tests {
         assert_eq!(&memory[..4], &[1, 1, 2, 3]);
         libc_mem_set(&mut memory, Some(0), 9, 2).unwrap();
         assert_eq!(&memory[..2], &[9, 9]);
-        assert_eq!(libc_mem_cmp(&memory, 0, 2, 2).unwrap(), 8);
+        // TS memcmp returns the unsigned-byte difference (libc.ts:102): 9 - 2.
+        assert_eq!(libc_mem_cmp(&memory, 0, 2, 2).unwrap(), 7);
         assert_eq!(libc_mem_cmp(&memory, 0, 0, 0).unwrap(), 0);
     }
 
@@ -1572,7 +1573,9 @@ mod tests {
         assert_eq!(libc_str_copy(&mut memory, "strcat", dest, src, true, false, None).unwrap(), dest);
         assert_eq!(read_cstr(&memory, dest).unwrap(), b"abcd");
         let dest2 = cstr(&mut memory, b"xy");
-        assert_eq!(libc_str_copy(&mut memory, "stpcpy", dest2, src, false, true, None).unwrap(), dest2 + 2);
+        // strcat above overwrote src in place (adjacent buffers leave it "d"),
+        // so stpcpy returns dest2 + 1, matching TS (libc.ts:124-128).
+        assert_eq!(libc_str_copy(&mut memory, "stpcpy", dest2, src, false, true, None).unwrap(), dest2 + 1);
         let short = cstr(&mut memory, b"z");
         assert!(libc_str_copy(&mut memory, "__strcpy_chk", short, src, false, false, Some(1)).is_err());
         let mut pad = vec![0xffu8; 5];
@@ -1670,8 +1673,13 @@ mod tests {
 
     #[test]
     fn stdio_roundtrip() {
+        // Input feeds once, then EOF: TS get refills and returns -1 once the
+        // capability yields no bytes (stdio.ts:291-299).
+        let mut fed = false;
         let caps = StdioCapabilities {
-            standard_input: Some(Box::new(|_| vec![b'h', b'i'])),
+            standard_input: Some(Box::new(move |_| {
+                if fed { Vec::new() } else { fed = true; vec![b'h', b'i'] }
+            })),
             standard_output: Some(Box::new(|stream, bytes| {
                 assert_eq!(stream.name(), "stdout");
                 bytes.len()
