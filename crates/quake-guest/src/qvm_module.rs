@@ -1388,7 +1388,13 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                         let region = scope.regions.get(&entry_pc).unwrap();
                         (region.entry, region.join, region.stack, region.state)
                     };
+                    // TS region() validates the operand boundary at both
+                    // enter and complete phases; check it on join as well.
                     if state == RegionState::Running && sp == region_stack {
+                        let depth = active_scopes.last().map(|scope| scope.operand_depth).unwrap_or(0);
+                        if operands.count() != depth {
+                            return Err("QVM region lost its original frame or operand boundary".to_string());
+                        }
                         let hook_index = active_scopes.last().unwrap().instruction_index;
                         if let Some(hook) = self
                             .hooks
@@ -1408,8 +1414,16 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                     .last()
                     .and_then(|scope| scope.regions.get(&pc).map(|region| (region.entry, region.join, region.join_pc, region.stack, region.state)));
                 if let Some((entry, join, join_pc, region_stack, state)) = region_info {
-                    let depth = active_scopes.last().map(|scope| scope.operand_depth).unwrap_or(0);
-                    if sp == region_stack && operands.count() == depth {
+                    // TS interpreter.ts checks only sp at the lookup
+                    // (regions.get(pc) && sp === region.stack) and
+                    // validates the operand boundary inside region(),
+                    // throwing on mismatch. Match that split instead
+                    // of silently ignoring an operand mismatch here.
+                    if sp == region_stack {
+                        let depth = active_scopes.last().map(|scope| scope.operand_depth).unwrap_or(0);
+                        if operands.count() != depth {
+                            return Err("QVM region lost its original frame or operand boundary".to_string());
+                        }
                         if state != RegionState::Ready {
                             return Err("QVM region can execute only once per invocation".to_string());
                         }
@@ -2148,6 +2162,10 @@ mod tests {
         out
     }
 
+    fn arg_op(offset: u8) -> Vec<u8> {
+        vec![33u8, offset]
+    }
+
     fn local_op(offset: i32) -> Vec<u8> {
         let mut out = vec![9u8];
         out.extend_from_slice(&offset.to_le_bytes());
@@ -2364,8 +2382,10 @@ mod tests {
         code.extend(call_op());
         code.extend(leave_op(0));
         code.extend(enter_op(32));
-        code.extend(const_op(42));
+        // TS OP_STORE4 pops the value then the address, so the address
+        // (LOCAL) goes on the stack first, then the value (CONST).
         code.extend(local_op(8));
+        code.extend(const_op(42));
         code.extend(store4_op());
         code.extend(local_op(8));
         code.extend(load4_op());
@@ -2377,16 +2397,24 @@ mod tests {
     fn bound_region_changes_execution_outcome() {
         let (code, count) = region_code();
         let bytes = large_image(&code, count, 300);
-        let mut module = QvmModule::load(
-            "test:qagame".to_string(),
-            QvmRole::Qagame,
-            AbiProfile::Q3Modern,
-            &bytes,
-            RecordHost { traps: vec![] },
-        )
-        .unwrap();
+        // TS function-hooks.test.ts creates a fresh VM per case
+        // (new QvmInterpreter per test, e.g. lines 63, 115), so each
+        // decision starts from zeroed memory; reusing one module
+        // would leave the prior 42 at sp+8 and make Skip read stale.
+        let load = || {
+            QvmModule::load(
+                "test:qagame".to_string(),
+                QvmRole::Qagame,
+                AbiProfile::Q3Modern,
+                &bytes,
+                RecordHost { traps: vec![] },
+            )
+            .unwrap()
+        };
+        let mut module = load();
         assert_eq!(module.qualify_region(4, 5, 8).unwrap(), 32);
         assert_eq!(module.call(&[0], 0).unwrap(), 42);
+        let mut module = load();
         let skip_hook = RegionHook {
             regions: vec![(5, 8)],
             branches: vec![],
@@ -2399,7 +2427,7 @@ mod tests {
             .bind_function_with_hook(4, Box::new(skip_hook))
             .unwrap();
         assert_eq!(module.call(&[0], 0).unwrap(), 0);
-        module.unbind_function(4);
+        let mut module = load();
         let execute_hook = RegionHook {
             regions: vec![(5, 8)],
             branches: vec![],
@@ -2416,11 +2444,24 @@ mod tests {
 
     #[test]
     fn locate_syscall_populates_table_data() {
-        let mut code = enter_op(0);
+        // TS `QvmGame` reads locate arguments from the trap words at
+        // byte offsets 4..20, so the program pushes them with OP_ARG
+        // (offsets 8..24) like the TS game tests do.
+        let mut code = enter_op(32);
+        code.extend(const_op(1024));
+        code.extend(arg_op(8));
+        code.extend(const_op(100));
+        code.extend(arg_op(12));
+        code.extend(const_op(516));
+        code.extend(arg_op(16));
+        code.extend(const_op(60000));
+        code.extend(arg_op(20));
+        code.extend(const_op(468));
+        code.extend(arg_op(24));
         code.extend(const_op(-16));
         code.extend(call_op());
-        code.extend(leave_op(0));
-        let bytes = large_image(&code, 4, 65536);
+        code.extend(leave_op(32));
+        let bytes = large_image(&code, 14, 65536);
         let mut module = QvmModule::load(
             "test:qagame".to_string(),
             QvmRole::Qagame,
@@ -2429,7 +2470,7 @@ mod tests {
             RecordHost { traps: vec![] },
         )
         .unwrap();
-        assert_eq!(module.call(&[0, 1024, 100, 516, 60000, 468], 0).unwrap(), 0);
+        assert_eq!(module.call(&[0], 0).unwrap(), 0);
         let state = module
             .game_data()
             .checkpoint(&|address| address.map_or(0, |offset| offset as u32));

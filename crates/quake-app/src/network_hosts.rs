@@ -1614,7 +1614,6 @@ impl UnifiedServerNetwork {
     {
         self.host.register_component_receiver_fn(receiver);
     }
-    }
 
     pub fn epoch(&self) -> u32 {
         self.epoch
