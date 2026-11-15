@@ -1,0 +1,316 @@
+# Quake Anthology TS → Rust — Audit and Task List
+
+Source of truth for the port. Re-read this file at the start of every
+continuation. Percentages in chat are forbidden unless computed from
+this file.
+
+## Baseline (measured 2026-11-15 by the orchestrator, this session)
+
+- Git: repository initialized this session; initial checkpoint commit
+  `d5f301a` ("Initial checkpoint: existing Rust port workspace before
+  Phase 0 audit", 2,034 files). `target/` (41 GB build output) is
+  untracked and must stay out of commits.
+- Tests: `CARGO_BUILD_JOBS=4 cargo test --workspace` → 4,479 passed,
+  0 failed.
+- CLI smoke (all exit 0, frame 60): `./target/debug/quake-anthology`,
+  `--game q1-classic-id1 --map start`, `--dedicated`. NOTE: frame 60
+  only exercises the canned simulation clock (see Task I); it is not
+  gameplay evidence.
+- Deterministic inventory (/tmp/inventory.py, orchestrator-run):
+  2,138 TS files; 797 have a snake_case Rust filename match; exported
+  function/const/class names with a snake_case Rust `pub fn` match:
+  43.9% overall (content 25.8%, network 30.5%, compat 39.9%,
+  formats 87.0%, contracts 96.7%). This is a name baseline only —
+  the classifications below come from reading bodies.
+
+## Audit method
+
+9 read-only audit workers (Muse Ember, `muse-ember-1.0`, effort
+`max`, one Workflow run, 2026-11-15), one per TS cluster below.
+Each classified every TS file in scope as **ported** (Rust behavior
+equivalent + tests exist), **partial** (some behavior, named gaps),
+**stub** (fails-closed / no-op / canned), or **missing**, opening
+TS+Rust bodies for partial/stub/missing claims (compat-guest worker
+used header/size/test triage for non-execution-path files; every file
+still classified). No cargo runs by workers; test presence is static
+(`#[test]`), test passage is the orchestrator baseline above.
+Prior percentages and phase claims in the old PORTING.md were ignored.
+
+## Audit totals (all 2,138 TS files classified)
+
+| Cluster | Files | Ported | Partial | Stub | Missing |
+|---|---:|---:|---:|---:|---:|
+| content/q1 | 209 | 31 | 115 | 0 | 63 |
+| content/q2 (base/foundation/multiplayer/equipment) | 132 | 17 | 101 | 0 | 14 |
+| content/q2 (missionpacks/rerelease) | 152 | 54 | 83 | 0 | 15 |
+| content/q3 + monsters/catalog/composition/mods/archive/mounts/legacy-script/root | 218 | 79 | 119 | 2 | 18 |
+| compat (q2/q3/qc/qvm) + guest | 275 | 62 | 89 | 10 | 114 |
+| app/bootstrap simulation+network | 209 | 4 | 124 | 12 | 69 |
+| app/bootstrap rest + ui + main/version | 231 | 5 | 194 | 3 | 29 |
+| world/movement/render/materials/camera/network/bots | 417 | 295 | 90 | 2 | 30 |
+| contracts/core/formats/foundation/persistence/platform/audio/text/input/settings/media/llm/console/debug/capture/types | 295 | 184 | 60 | 1 | 50 |
+| **Total** | **2,138** | **731 (34.2%)** | **975 (45.6%)** | **30 (1.4%)** | **402 (18.8%)** |
+
+Dominant pattern across content/compat/app: pure kernels, tables,
+constants and generated frame data are ported with tests; the live
+layer (registration functions, runtime classes, host classes,
+`register*` wiring, actor execution dispatch) is missing. In Q1
+content alone, 116/209 TS files are runtime-bound and Rust has 0
+registration functions.
+
+## Key execution true-states (from reading bodies)
+
+- **Simulation is a stub.** `SharedSimulation::tick`
+  (crates/quake-app/src/simulation_runtime.rs) advances a 16 ms clock
+  and frame counter for Q1/Q2/Q3 kinds only; guest kinds return Err;
+  no content/guest behavior is ever dispatched. Presentation assembly
+  returns canned rows (health 100, visible true).
+- **QuakeC:** interpreter subset executes (`qc_machine` opcode loop,
+  pure numbered builtins); full program parse, executor
+  capture/restore, named `ex_*` builtins, and host layers absent.
+- **QVM:** integer-subset stack machine executes (`qvm_exec`);
+  syscalls are validate/model only — no host dispatch; `QvmModule` /
+  `QvmGame` / `QvmCgame` wrappers missing.
+- **Native (PE/DLL/x86):** x86/x64 CPU execution cores are real;
+  PE load is parse/map/relocate-subset only; `GuestCallRunner`
+  missing; DLL host fails closed; System V libc/stdio/locale/iostream
+  and most Windows runtime missing.
+- **Render:** GL path does not draw (GlStub state-only, no FFI;
+  renderer is validation/planning; textures behind an unimplemented
+  device trait). CPU rasterizer is real but triangle assembly is
+  staged/serial. Materials are largely ported.
+- **Movement** uses real world collision via injected trace closures.
+- **Network:** UDP transport really binds/sends/receives; SOCKS async
+  control, DNS resolve, IPX host/DOSBox, HTTP downloads, unified
+  channel queue missing/partial.
+- **Bots:** AAS parse/reachability/estimates and decision helpers are
+  real on parsed data; Q3 dispatch, `botDeathmatch` tree, and runtime
+  route search/traversal are staged; nav load/preload missing.
+- **CLI:** ~18 of 55 TS flags; 10 parsed values are discarded;
+  unknown flags silently ignored (TS throws); dedicated mode ticks
+  the canned sim instead of serving; version string drift
+  (Cargo 1.2.7-dev vs TS 1.2.8-dev).
+- **Host-exclude-or-replace candidates** (decision needed at gate):
+  platform Bun-FFI SDL audio/render-context, IPX native sockets,
+  LLM fetch + browser OAuth (llm api/auth/auth-worker/codex/request),
+  console draw/llm host wiring, node:fs user file store. These are
+  counted above as missing/partial, not silently dropped.
+
+## Task weighting method (computed, not estimated)
+
+Remaining-work units per scope: R = 0.5·partial + 0.9·stub +
+1.0·missing (file counts from the audit table). Task weight =
+task R ÷ total R (936.5 units, including a fixed 20 units for the
+final audit). Content clusters are split 35% pure-kernel completion
+(Task E) / 65% live-runtime wiring (Task F), reflecting the workers'
+finding that most content partials already contain kernels and lack
+runtime registration. "Itself done" = audited ported files ÷ scope
+files (partial counts as not done). Goal % advances only by a task's
+weight when the orchestrator verifies it complete.
+
+| Task | Itself done | Weight (% of whole port) | Depends on |
+|---|---:|---:|---|
+| A Foundations completion | 62% (184/295) | 8.6% | — |
+| B World/movement completion | 78% (74/95) | 1.4% | A |
+| C Render completion (real drawing) | 82% (83/101, file count flatters) | 1.2% | A, B |
+| D1 QuakeC execution + hosts | 18% (7/38) | 2.6% | A, B |
+| D2 QVM module + syscall host | 19% (18/93) | 5.9% | A, B |
+| D3 Native execution (Q2/Q3 compat + PE runner) | 26% (37/144) | 9.3% | A, B |
+| E Content pure kernels (Q1/Q2/Q3) | 25% fully ported (181/711; kernels present in most partials) | 12.0% | A (Q1 quakec bindings also D1) |
+| F Content live runtime (registration/classes) | 0% (no registration functions) | 22.3% | B, D1, D2, D3, E |
+| G Bots runtime dispatch | 74% (70/94) | 1.4% | B, F |
+| H Network completion | 54% (68/127) | 4.2% | A |
+| I App simulation composition | 2% (4/209) | 15.1% | D1, D2, D3, F, G, H |
+| J App bootstrap / UI / CLI parity | 2% (5/231) | 13.7% | C, I |
+| K Final audit + docs | 0% | 2.1% | A–J |
+
+Weights sum to ~100% (rounding). C and B are small by file count
+but C (real GL drawing) is high-risk; file-count weights understate
+it — flagged here so nobody re-derives a different number later.
+
+## Tasks
+
+### A — Foundations completion
+Scope: TS contracts/core/formats/foundation/persistence/platform/
+audio/text/input/settings/media/console (295 files; llm/debug/
+capture/types included for the exclude-or-replace decisions).
+Rust: quake-contracts, quake-core, quake-formats, quake-foundation,
+quake-persistence, quake-platform, quake-audio.
+Gaps: 60 partial (cvar aliases/mirroring, config store IO, settings
+spec/layers store, text glyph resolution, png encoder, save
+sidecar/world-state restore), 50 missing (incl. llm 9, platform/host
+candidates above), 1 stub (vorbis decode).
+Done: every scoped TS file ported or excluded with recorded reason
+(host candidates decided at the Phase 0 gate); no "pure core/subset"
+headers remain in scope.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-contracts -p quake-core -p quake-formats -p quake-foundation -p quake-persistence -p quake-platform -p quake-audio` (serially if RAM requires).
+
+### B — World/movement completion
+Scope: TS world/ (61) + movement/ (34). Rust: quake-world,
+quake-movement.
+Gaps: Q3 BSP trace stub in q3_world, combat policies and
+weapon-behavior attachments missing, session/mods host traits,
+inventory/authority subsets, movement type files without tests.
+Done: Q3 trace returns real BSP traces with tests; policies and
+weapon behaviors execute; no staged host traits in scope.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-world -p quake-movement`.
+
+### C — Render completion (real drawing)
+Scope: TS render/ (79) + materials/ (20) + camera/ (2).
+Rust: quake-render.
+Gaps: GL renderer/textures/FBO are planning/staged with no draw
+calls; CPU slice C triangle assembly staged; scene world emission,
+q3 particle system, render patch, row worker missing.
+Done: a real frame is drawn through the GL path (FFI device
+implemented) and the CPU path assembles triangles end to end;
+tests prove frame submission → presented pixels (goldens), not
+just state validation.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-render` + a render
+smoke producing a non-empty frame artifact.
+
+### D1 — QuakeC execution + hosts
+Scope: TS compat/qc/ (38). Rust: quake-guest (qc_*).
+Gaps: full QcProgram parse, executor capture/preflight/restore +
+RawEntityTable, named `ex_*` builtins host layer, mod-provider
+(1,489 lines), mod-actors/clients/combat/environment/messages/
+pickups/protection/validation, client-host, entity-host completion.
+Done: a real QC program (progs.dat fixture) loads and executes
+through spawn/think/touch with host builtins dispatched; checkpoint
+capture/restore round-trips in tests.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-guest` + QC fixture
+execution test added by the worker.
+
+### D2 — QVM module + syscall host
+Scope: TS compat/qvm/ (93). Rust: quake-guest (qvm_*).
+Gaps: QvmModule/GuestExecutor, QvmGame/QvmCgame/UI roles, syscall
+host dispatch (currently validate/model only), bot-library and
+bot-navigation syscalls, file syscalls, game combat/inventory/
+pickups/weapons/input bindings, mod-provider/mod-clients/
+mod-presentation/mod-spatial.
+Done: a real QVM artifact loads and runs frames with syscalls
+dispatched to a host implementation in tests; trap faults remain
+only for genuinely unimplemented traps, enumerated in code.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-guest` + QVM
+artifact execution test.
+
+### D3 — Native execution (Q2/Q3 compat + PE runner)
+Scope: TS compat/q2/ (75) + compat/q3/ (7) + guest/ (62).
+Rust: quake-guest.
+Gaps: GuestCallRunner invoke loop, PE load → relocate → call entry,
+Q2 native mod provider dispatch (2,295→105 lines today), native
+combat/pickups/actors/clients/protection, rerelease host/imports/
+foreign-actors, Q3 native module (dllEntry/GetGameAPI), System V
+libc/stdio/locale/iostream/C++ runtime, Windows kernel/CRT
+completion, core callbacks/contracts, memory map/protect.
+Done: a native game DLL fixture loads, relocates, and its exported
+entry is invoked through the runner in tests; Q2/Q3 native syscall
+callbacks dispatch to host implementations.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-guest` + native
+fixture invocation test.
+
+### E — Content pure kernels (Q1/Q2/Q3)
+Scope: pure-behavior gaps inside TS content/** (711 files audited;
+181 ported, 418 partial, 2 stub, 110 missing across clusters).
+Rust: quake-content.
+Gaps include: Q1 grunt/monster/player/projectile actions as pure
+functions, content/q1/quakec bindings (12 missing; needs D1),
+Q2 species attack/pain/die logic, boss wrappers, checkpoints
+(ctf/player/weapons), Q3 combat/missile/mover/state kernels,
+composition save capture/restore, archive open/read handles,
+mounts MountedContent, catalog discovery/launch resolution.
+Done: scoped pure behavior matches TS with tests; no partial file
+remains whose *pure* logic is incomplete (runtime wiring is F).
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-content`.
+
+### F — Content live runtime (registration/classes)
+Scope: the runtime-bound layer of TS content/** — `register*`
+functions, runtime classes (Q1Foundation/Q1EntityServices/
+Q1MissionPackRuntime/MissionPackPlayers/RogueTeams/RogueRunes,
+Q2* entity/monster/player classes, Q2MissionPack*/Q2Rerelease
+module assembly, Q3 runtime/presenter classes), composition
+runtimes (Q1SourceComposition, Q2ProductRuntime), spawn/callback
+registration against the world/movement/guest hosts from B/D.
+Rust: quake-content + quake-world registration surfaces.
+Done: content registers into a live world; a map's entities spawn
+with working think/touch/pain/die callbacks for Q1, Q2, Q3 base
+games in integration tests.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-content -p quake-world`
++ spawn/callback integration tests.
+
+### G — Bots runtime dispatch
+Scope: TS bots/ runtime gaps (94 files; 70 ported).
+Rust: quake-bots.
+Gaps: botDeathmatch decision tree, bot*Aas dispatch, runtime route
+search/traversal, nav load/preload pipeline, knowledge-q1.
+Done: a bot in a test world selects goals, routes over AAS, and
+issues movement/attack inputs through the runtime (not helpers).
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-bots` + runtime
+route/decision integration test.
+
+### H — Network completion
+Scope: TS network/ (127). Rust: quake-network.
+Gaps: SOCKS async TCP control + association, DNS resolution, IPX
+host/DOSBox, HTTP download queue, unified channel queue/retry,
+services (online/downloads/rankings/admin), Q3 client storage,
+adapter context constructors, MVD broadcast/playback glue.
+Done: two endpoints exchange a session over UDP and the unified
+channel in loopback tests; SOCKS/DNS paths exercised with local
+fixtures; IPX decided (port or recorded exclusion) at the gate.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-network` + loopback
+session test.
+
+### I — App simulation composition
+Scope: TS app/bootstrap/simulation/ + app/bootstrap/network/
+(209 files; 4 ported, 12 stub). Rust: quake-app
+(simulation_runtime, source_hosts, quakec_source,
+native_mod_shell, q3_server_game, network_unified, transport,
+e2e_slice).
+Gaps: runtime.ts (12,667 lines) vs a 325-line canned clock;
+source-strategy, quakec-source, physics, players, events
+presentation capture, network host/remote/frame-codec layers
+(69 missing), bot/monster steps returning Err.
+Done: `SharedSimulation::tick` dispatches to real content/guest
+behavior for Q1/Q2/Q3 and guest kinds; presentation rows are
+derived from live state; CLI frame output reflects simulated
+state changes (not just a counter) in tests.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-app` + CLI smokes
+(default, --game/--map, --dedicated) showing stateful frames.
+
+### J — App bootstrap / UI / CLI parity
+Scope: TS app/bootstrap root+audio+effects+q3-client+
+rerelease-presentation (184) + ui/ (45) + main.ts/version.ts.
+Rust: quake-app, quake-cli.
+Gaps: Application/StartupApplication classes (Rust analogues are
+plan validators), NativeUiController + menu parse/execute,
+CLI flag surface (18/55, 10 values discarded, unknown flags
+ignored), splash, crash log assembly, signal handling, LLM
+settings migration (decision at gate), version drift 1.2.7/1.2.8.
+Done: CLI accepts the TS flag surface (values consumed, unknown
+flags error), default entry opens the real menu/startup flow
+against Task I's simulation, dedicated mode serves instead of
+ticking a canned sim.
+Verify: `CARGO_BUILD_JOBS=4 cargo test -p quake-app -p quake-cli`
++ CLI parity tests (flag table) + smokes from Task I.
+
+### K — Final audit + docs
+Scope: whole workspace. Re-run the Phase 0 classification against
+every TS file; every file ported or excluded with recorded reason
+in this file; no in-scope stubs remain; `cargo test --workspace`
+green; CLI smokes green; TASKS.md/PORTING.md/README.md state only
+measured facts (test counts from an actual run on that day).
+Verify: full workspace run + audit table regenerated + this file
+updated task-by-task with evidence links.
+
+## Execution rules (from the goal, condensed)
+
+- Orchestrator only integrates; porting by Muse Ember
+  (`muse-ember-1.0`) workers at effort `max`, in parallel with
+  disjoint file ownership (worktrees now possible: repo exists).
+- Workers never edit shared files (lib.rs, Cargo.toml, TASKS.md,
+  PORTING.md, README.md); orchestrator integrates serially,
+  re-runs crate tests, and only then marks progress.
+- Checkpoint commits at each verified task completion (named
+  files, `target/` excluded), proven with `git log`.
+- `CARGO_BUILD_JOBS=4`; full workspace runs only at milestones.
+- No phase-per-file doc churn; docs change only at milestones and
+  must match measurements taken that day.
