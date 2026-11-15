@@ -54,7 +54,6 @@ fn int32(value: i64) -> Result<i32, String> {
 
 /// Public inventory binding over a located public player record.
 pub struct PublicInventory<'a> {
-    data: &'a GameDataView,
     profile: PublicInventoryProfile,
     weapons: Vec<PublicWeapon>,
     client: i64,
@@ -63,7 +62,6 @@ pub struct PublicInventory<'a> {
 
 impl<'a> PublicInventory<'a> {
     pub fn new(
-        data: &'a GameDataView,
         profile: PublicInventoryProfile,
         weapons: Vec<PublicWeapon>,
         client: i64,
@@ -86,12 +84,12 @@ impl<'a> PublicInventory<'a> {
             }
             slots.push(definition.weapon);
         }
-        Ok(Self { data, profile, weapons, client, capacity })
+        Ok(Self { profile, weapons, client, capacity })
     }
 
-    fn view(&self) -> Result<usize, String> {
-        let base = self.data.public_player_bytes(self.client)?;
-        let length = crate::qvm_player_record::qvm_player_state_bytes(self.data.abi_profile);
+    fn view(&self, data: &GameDataView) -> Result<usize, String> {
+        let base = data.public_player_bytes(self.client)?;
+        let length = crate::qvm_player_record::qvm_player_state_bytes(data.abi_profile);
         if self.profile.weapons_offset + 4 > length || self.profile.ammo_offset + 64 > length {
             return Err("QVM inventory fields exceed the public player record".to_string());
         }
@@ -99,9 +97,9 @@ impl<'a> PublicInventory<'a> {
     }
 
     /// `read`: one entry per declared weapon/ammo item.
-    pub fn read(&self) -> Result<Vec<InventoryViewEntry>, String> {
-        let base = self.view()?;
-        let memory = self.data.memory();
+    pub fn read(&self, data: &GameDataView) -> Result<Vec<InventoryViewEntry>, String> {
+        let base = self.view(data)?;
+        let memory = data.memory();
         let weapons = memory.read_i32(base + self.profile.weapons_offset)?;
         let mut out = Vec::new();
         for definition in &self.weapons {
@@ -123,8 +121,8 @@ impl<'a> PublicInventory<'a> {
 
     /// `write`: capacity must match; weapons toggled by bit,
     /// ammo written as signed counters.
-    pub fn write(&mut self, entry: &InventoryEntry) -> Result<(), String> {
-        let base = self.view()?;
+    pub fn write(&mut self, data: &mut GameDataView, entry: &InventoryEntry) -> Result<(), String> {
+        let base = self.view(data)?;
         let mut field: Option<(bool, i32)> = None;
         for definition in self.weapons.clone() {
             if definition.item == entry.item {
@@ -139,10 +137,10 @@ impl<'a> PublicInventory<'a> {
             if (entry.count != 0 && entry.count != 1) || entry.capacity != 1 {
                 return Err("QVM weapon ownership requires a zero or one stack".to_string());
             }
-            let before = self.data.memory().read_i32(base + self.profile.weapons_offset)?;
+            let before = data.memory().read_i32(base + self.profile.weapons_offset)?;
             let bit = 1 << weapon;
             let value = if entry.count == 0 { before & !bit } else { before | bit };
-            self.data
+            data
                 .memory_mut()
                 .write_i32(base + self.profile.weapons_offset, value)?;
         } else {
@@ -150,7 +148,7 @@ impl<'a> PublicInventory<'a> {
             if entry.capacity != capacity {
                 return Err("QVM inventory cannot change source capacity".to_string());
             }
-            self.data
+            data
                 .memory_mut()
                 .write_i32(base + self.profile.ammo_offset + (weapon as usize) * 4, entry.count)?;
         }
@@ -159,9 +157,9 @@ impl<'a> PublicInventory<'a> {
 
     /// `qvmInventoryProjection`: borrowed source words without
     /// publishing temporary inventory as a committed grant.
-    pub fn projection(&self, item: &str, count: i32) -> Result<Vec<InventoryWord>, String> {
+    pub fn projection(&self, data: &GameDataView, item: &str, count: i32) -> Result<Vec<InventoryWord>, String> {
         let count = int32(count as i64)?;
-        let base = self.view()?;
+        let base = self.view(data)?;
         let definition = self
             .weapons
             .iter()
@@ -171,7 +169,7 @@ impl<'a> PublicInventory<'a> {
             if count != 0 && count != 1 {
                 return Err("Projected QVM ownership requires zero or one".to_string());
             }
-            let before = self.data.memory().read_i32(base + self.profile.weapons_offset)?;
+            let before = data.memory().read_i32(base + self.profile.weapons_offset)?;
             let mask = 1 << definition.weapon;
             let value = if count == 0 { before & !mask } else { before | mask };
             Ok(vec![InventoryWord { address: base + self.profile.weapons_offset, value }])
@@ -184,6 +182,25 @@ impl<'a> PublicInventory<'a> {
     }
 }
 
+fn resolve_item_address(
+    data: &GameDataView,
+    entity_stride: usize,
+    client_stride: usize,
+    client: i64,
+    field: &QvmItemField,
+) -> Result<usize, String> {
+    let base = match field.record.as_str() {
+        "client" => data.client_view(client)?,
+        "entity" => data.entity_view(client)?,
+        _ => return Err("Private QVM inventory field exceeds its source record".to_string()),
+    };
+    let length = if field.record == "client" { client_stride } else { entity_stride };
+    if field.offset < 0 || field.offset % 4 != 0 || (field.offset as usize) + 4 > length {
+        return Err("Private QVM inventory field exceeds its source record".to_string());
+    }
+    Ok(base + field.offset as usize)
+}
+
 /// Memory-backed item-storage access for private profiles.
 struct MemoryAccess<'a> {
     data: &'a GameDataView,
@@ -194,16 +211,7 @@ struct MemoryAccess<'a> {
 
 impl<'a> MemoryAccess<'a> {
     fn address(&self, field: &QvmItemField) -> Result<usize, String> {
-        let base = match field.record.as_str() {
-            "client" => self.data.client_view(self.client)?,
-            "entity" => self.data.entity_view(self.client)?,
-            _ => return Err("Private QVM inventory field exceeds its source record".to_string()),
-        };
-        let length = if field.record == "client" { self.client_stride } else { self.entity_stride };
-        if field.offset < 0 || field.offset % 4 != 0 || (field.offset as usize) + 4 > length {
-            return Err("Private QVM inventory field exceeds its source record".to_string());
-        }
-        Ok(base + field.offset as usize)
+        resolve_item_address(self.data, self.entity_stride, self.client_stride, self.client, field)
     }
 }
 
@@ -218,8 +226,32 @@ impl<'a> ItemStorageAccess for MemoryAccess<'a> {
         self.data.memory().read_i32(address as usize).unwrap_or(0)
     }
 
+    fn write(&mut self, _field: &QvmItemField, _value: i32) {
+        unreachable!("Private QVM inventory read access is read-only")
+    }
+}
+
+/// Mutable memory-backed access for private inventory writes.
+struct MemoryAccessMut<'a> {
+    data: &'a mut GameDataView,
+    entity_stride: usize,
+    client_stride: usize,
+    client: i64,
+}
+
+impl<'a> ItemStorageAccess for MemoryAccessMut<'a> {
+    fn read(&self, field: &QvmItemField) -> i32 {
+        resolve_item_address(self.data, self.entity_stride, self.client_stride, self.client, field)
+            .and_then(|address| self.data.memory().read_i32(address))
+            .unwrap_or(0)
+    }
+
+    fn global(&self, address: i32) -> i32 {
+        self.data.memory().read_i32(address as usize).unwrap_or(0)
+    }
+
     fn write(&mut self, field: &QvmItemField, value: i32) {
-        let address = self.address(field).unwrap();
+        let address = resolve_item_address(self.data, self.entity_stride, self.client_stride, self.client, field).unwrap();
         self.data.memory_mut().write_i32(address, value).unwrap();
     }
 }
@@ -294,7 +326,7 @@ impl PrivateInventory {
                 }
             })
             .ok_or_else(|| format!("QVM inventory did not admit {}", entry.item))?;
-        let mut access = MemoryAccess {
+        let mut access = MemoryAccessMut {
             data,
             entity_stride: self.entity_stride,
             client_stride: self.client_stride,
@@ -329,31 +361,31 @@ mod tests {
             PublicWeapon { weapon: 3, item: "rocket".to_string(), ammo: Some("rockets".to_string()) },
             PublicWeapon { weapon: 5, item: "rail".to_string(), ammo: None },
         ];
-        let mut binding = PublicInventory::new(&data, profile, weapons, 2, &capacity).unwrap();
+        let mut binding = PublicInventory::new(profile, weapons, 2, &capacity).unwrap();
         let base = data.public_player_bytes(2).unwrap();
         data.memory_mut().write_i32(base + 184, (1 << 3) | (1 << 5)).unwrap();
         data.memory_mut().write_i32(base + 248 + 3 * 4, 7).unwrap();
-        let entries = binding.read().unwrap();
+        let entries = binding.read(&data).unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].count, 1);
         assert_eq!(entries[1].count, 7);
         assert_eq!(entries[1].capacity, 100);
         binding
-            .write(&InventoryEntry { item: "rocket".to_string(), count: 0, capacity: 1 })
+            .write(&mut data, &InventoryEntry { item: "rocket".to_string(), count: 0, capacity: 1 })
             .unwrap();
         assert_eq!(data.memory().read_i32(base + 184).unwrap(), 1 << 5);
         binding
-            .write(&InventoryEntry { item: "rockets".to_string(), count: 12, capacity: 100 })
+            .write(&mut data, &InventoryEntry { item: "rockets".to_string(), count: 12, capacity: 100 })
             .unwrap();
         assert_eq!(data.memory().read_i32(base + 248 + 12).unwrap(), 12);
         assert!(binding
-            .write(&InventoryEntry { item: "rail".to_string(), count: 2, capacity: 1 })
+            .write(&mut data, &InventoryEntry { item: "rail".to_string(), count: 2, capacity: 1 })
             .is_err());
-        let words = binding.projection("rockets", 20).unwrap();
+        let words = binding.projection(&data, "rockets", 20).unwrap();
         assert_eq!(words, vec![InventoryWord { address: base + 248 + 12, value: 20 }]);
-        let words = binding.projection("rocket", 1).unwrap();
+        let words = binding.projection(&data, "rocket", 1).unwrap();
         assert_eq!(words[0].value, (1 << 5) | (1 << 3));
-        assert!(binding.projection("ghost", 1).is_err());
+        assert!(binding.projection(&data, "ghost", 1).is_err());
     }
 
     #[test]

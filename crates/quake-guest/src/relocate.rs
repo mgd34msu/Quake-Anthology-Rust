@@ -207,7 +207,7 @@ pub fn apply_relocations_full(
             let rva = page as usize + (entry & 0xfff) as usize;
             if kind == 10 && file.pointer_bytes == 8 {
                 range_check(image, file, rva, 8)?;
-                let value = read_u64(image, rva) as i128 + delta as i128;
+                let value = read_u64(image, rva)? as i128 + delta as i128;
                 patches.push(Patch {
                     rva,
                     width: 8,
@@ -215,7 +215,7 @@ pub fn apply_relocations_full(
                 });
             } else if file.pointer_bytes == 4 && kind == 3 {
                 range_check(image, file, rva, 4)?;
-                let value = read_u32(image, rva) as i128 + delta as i128;
+                let value = read_u32(image, rva)? as i128 + delta as i128;
                 patches.push(Patch {
                     rva,
                     width: 4,
@@ -224,7 +224,7 @@ pub fn apply_relocations_full(
             } else if file.pointer_bytes == 4 && (kind == 1 || kind == 2) {
                 range_check(image, file, rva, 2)?;
                 let add = if kind == 1 { delta >> 16 } else { delta };
-                let value = read_u16(image, rva) as i128 + add as i128;
+                let value = read_u16(image, rva)? as i128 + add as i128;
                 patches.push(Patch {
                     rva,
                     width: 2,

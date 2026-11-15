@@ -523,7 +523,7 @@ mod tests {
     fn mapped_image(bytes: &[u8]) -> (Vec<u8>, crate::pe::PeFile) {
         let file = crate::pe::parse_pe_full(bytes).unwrap();
         let mut image = vec![0u8; file.image_size as usize];
-        let header = file.header_size.min(bytes.len());
+        let header = (file.header_size as usize).min(bytes.len());
         image[..header].copy_from_slice(&bytes[..header]);
         for section in &file.sections {
             let start = section.raw_offset as usize;

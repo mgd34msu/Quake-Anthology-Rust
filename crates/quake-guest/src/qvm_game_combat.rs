@@ -354,7 +354,8 @@ mod tests {
         combat
             .damage(&mut data, &hit, None, &mut |d, words, _b| {
                 seen = words.clone();
-                d.memory_mut().write_i32(d.entity_view(3).unwrap(), 42).unwrap();
+                let view = d.entity_view(3).unwrap();
+                d.memory_mut().write_i32(view, 42).unwrap();
                 Ok(())
             })
             .unwrap();

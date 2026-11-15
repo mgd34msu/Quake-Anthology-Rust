@@ -95,7 +95,7 @@ pub fn qualify_qvm_region(instructions: &[QvmInstruction], owner: usize, entry: 
     let mut depth: HashMap<usize, usize> = HashMap::new();
     let mut pending: Vec<(usize, usize)> = vec![(entry, 0)];
     let mut joined = false;
-    let mut edge = |pending: &mut Vec<(usize, usize)>, from: usize, target: usize, count: usize| -> Result<(), String> {
+    let edge = |pending: &mut Vec<(usize, usize)>, from: usize, target: usize, count: usize| -> Result<(), String> {
         if target <= from || target > join {
             return Err("QVM region has an escaping or backward edge".to_string());
         }

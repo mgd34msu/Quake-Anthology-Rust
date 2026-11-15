@@ -60,7 +60,7 @@ impl ModClientBindings {
     /// Lowest free source slot, respecting reserved slots.
     pub fn slot(&mut self, actor: u64, reserved: &[usize]) -> Result<usize, String> {
         if let Some(entry) = self.entries.get(&actor) {
-            return self.require(actor).map(|entry| entry.slot);
+            return Ok(entry.slot);
         }
         let mut used: Vec<usize> = self.entries.values().map(|entry| entry.slot).collect();
         used.extend(reserved.iter().copied());

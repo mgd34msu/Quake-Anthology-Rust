@@ -53,7 +53,7 @@ where
         return_address: u64,
         memory: &mut dyn X87Memory,
     ) -> GuestExecutionStop {
-        FnMut::call_mut(self, (state, budget, return_address, memory))
+        (self)(state, budget, return_address, memory)
     }
 }
 
@@ -79,7 +79,7 @@ pub trait HostCallbackInvoke {
 
 impl<F> HostCallbackInvoke for F
 where
-    F: Fn(&mut RunnerScope, &CallbackContext, &[GuestCallValue])
+    F: Fn(&mut RunnerScope<'_>, &CallbackContext, &[GuestCallValue])
         -> Result<GuestCallResult, String>,
 {
     fn host_call(
@@ -88,7 +88,7 @@ where
         context: &CallbackContext,
         arguments: &[GuestCallValue],
     ) -> Result<GuestCallResult, String> {
-        Fn::call(self, (scope, context, arguments))
+        (self)(scope, context, arguments)
     }
 }
 
@@ -272,16 +272,22 @@ impl GuestCallbackTable {
     }
 
     pub fn unobserve(&mut self, address: u64, registration: u64) -> bool {
-        let Some(list) = self.observers.get_mut(&address) else {
-            return false;
+        let removed = {
+            let Some(list) = self.observers.get_mut(&address) else {
+                return false;
+            };
+            let before = list.len();
+            list.retain(|(id, _)| *id != registration);
+            list.len() != before
         };
-        let before = list.len();
-        list.retain(|(id, _)| *id != registration);
-        let removed = list.len() != before;
         if removed {
             self.changed_entries();
         }
-        if list.is_empty() {
+        if self
+            .observers
+            .get(&address)
+            .is_some_and(|list| list.is_empty())
+        {
             self.observers.remove(&address);
         }
         removed
@@ -339,16 +345,17 @@ impl GuestCallbackTable {
         memory
             .write(address, &[0xcc; 16])
             .map_err(|error| error.to_string())?;
+        let callback_id = callback.id.clone();
         self.by_id.insert(
-            callback.id.clone(),
+            callback_id.clone(),
             CallbackEntry {
-                id: callback.id.clone(),
+                id: callback_id.clone(),
                 byte_offset: address,
                 signature: callback.signature.clone(),
                 callback: Some(callback),
             },
         );
-        self.by_address.insert(address, callback.id.clone());
+        self.by_address.insert(address, callback_id);
         self.changed_entries();
         Ok(address)
     }
@@ -538,7 +545,7 @@ where
         fixed: &[GuestCallValue],
         context: &CallbackContext,
     ) -> Vec<GuestValueLayout> {
-        Fn::call(self, (callback, fixed, context))
+        (self)(callback, fixed, context)
     }
 }
 
@@ -552,10 +559,10 @@ pub trait InlineHook {
 
 impl<F> InlineHook for F
 where
-    F: Fn(&mut InlineContinuation) -> Result<(), String>,
+    F: Fn(&mut InlineContinuation<'_>) -> Result<(), String>,
 {
     fn hook(&self, continuation: &mut InlineContinuation<'_>) -> Result<(), String> {
-        Fn::call(self, (continuation,))
+        (self)(continuation)
     }
 }
 
@@ -964,6 +971,7 @@ impl GuestCallRunner {
             depth,
             open: true,
             consumed: false,
+            failed: None,
         };
         let intercept = region.intercept.clone();
         let result = intercept.hook(&mut continuation);
@@ -1023,9 +1031,17 @@ impl GuestCallRunner {
                 result: None,
                 variadic: false,
             },
-            invoke: Rc::new(|_, _, _| {
-                Err("Inline region cannot be invoked as an ABI callback".to_string())
-            }),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 _arguments: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> {
+                    Err(
+                        "Inline region cannot be invoked as an ABI callback"
+                            .to_string(),
+                    )
+                },
+            ),
         };
         self.callbacks.bind_entry(entry, dummy, accepts)?;
         self.regions.insert(
@@ -1275,12 +1291,17 @@ mod tests {
         let callback = GuestHostCallback {
             id: "host.add".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(|_, _, args| {
-                let GuestCallValue::Int32(value) = args[0] else {
-                    return Err("bad arg".to_string());
-                };
-                Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
-            }),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 args: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> {
+                    let GuestCallValue::Int32(value) = args[0] else {
+                        return Err("bad arg".to_string());
+                    };
+                    Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
+                },
+            ),
         };
         let address = table.bind(&mut memory, callback).unwrap();
         assert_eq!(address, 0x30000);
@@ -1293,7 +1314,12 @@ mod tests {
         let duplicate = GuestHostCallback {
             id: "host.add".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(|_, _, _| Ok(GuestCallResult::Void)),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 _arguments: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
+            ),
         };
         assert!(table.bind(&mut memory, duplicate).is_err());
 
@@ -1310,19 +1336,29 @@ mod tests {
         let rebound = GuestHostCallback {
             id: "host.add".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(|_, _, args| {
-                let GuestCallValue::Int32(value) = args[0] else {
-                    return Err("bad arg".to_string());
-                };
-                Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
-            }),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 args: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> {
+                    let GuestCallValue::Int32(value) = args[0] else {
+                        return Err("bad arg".to_string());
+                    };
+                    Ok(GuestCallResult::Value(GuestCallValue::Int32(value + 100)))
+                },
+            ),
         };
         assert_eq!(table.bind(&mut memory, rebound).unwrap(), address);
         let saved = table.checkpoint();
         let callback = GuestHostCallback {
             id: "host.add".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(|_, _, _| Ok(GuestCallResult::Void)),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 _arguments: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
+            ),
         };
         let restored = GuestCallbackTable::restore(4, &saved, &|id| {
             if id == "host.add" {
@@ -1343,7 +1379,12 @@ mod tests {
         let entry_callback = GuestHostCallback {
             id: "entry".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(|_, _, _| Ok(GuestCallResult::Void)),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 _arguments: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> { Ok(GuestCallResult::Void) },
+            ),
         };
         assert!(table
             .bind_entry(address, entry_callback, Rc::new(|| true))
@@ -1659,7 +1700,10 @@ mod tests {
         let host = GuestHostCallback {
             id: "host.add".to_string(),
             signature: cdecl_int32_int32(),
-            invoke: Rc::new(move |_, _, args| {
+            invoke: Rc::new(move |_scope: &mut RunnerScope<'_>,
+                            _context: &CallbackContext,
+                            args: &[GuestCallValue]|
+                            -> Result<GuestCallResult, String> {
                 received_host.borrow_mut().push(args[0].clone());
                 let GuestCallValue::Int32(value) = args[0] else {
                     return Err("bad arg".to_string());
@@ -1784,12 +1828,17 @@ mod tests {
                 }),
                 variadic: false,
             },
-            invoke: Rc::new(|_, _, args| {
-                let GuestCallValue::Int64(value) = args[0] else {
-                    return Err("bad arg".to_string());
-                };
-                Ok(GuestCallResult::Value(GuestCallValue::Int64(value + 7)))
-            }),
+            invoke: Rc::new(
+                |_scope: &mut RunnerScope<'_>,
+                 _context: &CallbackContext,
+                 args: &[GuestCallValue]|
+                 -> Result<GuestCallResult, String> {
+                    let GuestCallValue::Int64(value) = args[0] else {
+                        return Err("bad arg".to_string());
+                    };
+                    Ok(GuestCallResult::Value(GuestCallValue::Int64(value + 7)))
+                },
+            ),
         };
         let trap = table.bind(&mut memory, host).unwrap();
         let mut image = mapped.image.clone();
@@ -1936,7 +1985,8 @@ mod tests {
                 0x70000,
                 0x70100,
                 CallAbiKind::LinuxX8664,
-                Rc::new(move |continuation| {
+                Rc::new(move |continuation: &mut InlineContinuation<'_>|
+                -> Result<(), String> {
                     intercepted_next.set(true);
                     continuation.skip()
                 }),
@@ -2093,17 +2143,25 @@ mod tests {
                 }),
                 variadic: true,
             },
-            invoke: Rc::new(move |_, _, args| {
+            invoke: Rc::new(move |_scope: &mut RunnerScope<'_>,
+                            _context: &CallbackContext,
+                            args: &[GuestCallValue]|
+                            -> Result<GuestCallResult, String> {
                 received_host.borrow_mut().extend(args.iter().cloned());
                 Ok(GuestCallResult::Value(GuestCallValue::Int32(30)))
             }),
         };
         let trap = table.bind(&mut memory, host).unwrap();
-        let resolver: VariadicLayouts = Rc::new(|_, _, _| {
-            vec![GuestValueLayout::Scalar {
-                storage: GuestStorage::Int32,
-            }]
-        });
+        let resolver: VariadicLayouts = Rc::new(
+            |_callback: &GuestHostCallback,
+             _fixed: &[GuestCallValue],
+             _context: &CallbackContext|
+             -> Vec<GuestValueLayout> {
+                vec![GuestValueLayout::Scalar {
+                    storage: GuestStorage::Int32,
+                }]
+            },
+        );
         let mut runner = GuestCallRunner::new(
             "variadic-mod".to_string(),
             4,

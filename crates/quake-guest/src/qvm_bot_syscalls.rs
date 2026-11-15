@@ -1026,7 +1026,7 @@ pub fn qvm_bot_navigation_syscall(
             let info = nav.entity_info(word_at(words, 1));
             let offset = memory.span(word_at(words, 2), 140, 0)?.0;
             match info {
-                None => memory.write_bytes(offset, &vec![0u8; 140])?,
+                None => { memory.write_bytes(offset, &vec![0u8; 140])?; }
                 Some(info) => {
                     let mut view = memory.bytes()[offset..offset + 140].to_vec();
                     crate::qvm_bot_records::write_qvm_aas_entity_info(&mut view, &info)?;

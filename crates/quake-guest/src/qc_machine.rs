@@ -254,13 +254,15 @@ impl QcStrings {
         if magic != 0x3153_4351 || flag != (self.quakeworld as u32) {
             return Err(QcFault::new("incompatible string checkpoint", 0, 0));
         }
-        let arena = read_bytes(&mut cursor, read_u32(&mut cursor)?)?;
+        let arena_len = read_u32(&mut cursor)?;
+        let arena = read_bytes(&mut cursor, arena_len)?;
         let count = read_u32(&mut cursor)?;
         let mut entries: Vec<(usize, usize, String)> = Vec::new();
         for _ in 0..count {
             let offset = read_u32(&mut cursor)? as usize;
             let capacity = read_u32(&mut cursor)? as usize;
-            let name_bytes = read_bytes(&mut cursor, read_u32(&mut cursor)?)?;
+            let name_len = read_u32(&mut cursor)?;
+            let name_bytes = read_bytes(&mut cursor, name_len)?;
             let name = String::from_utf8_lossy(&name_bytes).to_string();
             if capacity < 1 || offset + capacity > arena.len() {
                 return Err(QcFault::new("invalid engine string checkpoint", 0, 0));

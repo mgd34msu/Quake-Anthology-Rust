@@ -6,7 +6,7 @@
 //! and pain/die field selection. The live `Id1DamageBinding`
 //! boundary stays host-side (content/q1 binding, not in quake-guest).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use quake_contracts::gameplay::{DamageRequest, DamageOutcome};
 use quake_contracts::mod_callbacks::{
@@ -47,8 +47,12 @@ pub fn validate_qc_mod_combat(
 /// `qcDamageInputs`: canonical damage request to callback inputs.
 /// `request.attack.attacker`/`inflictor` are optional in the crate
 /// contract; a missing edict projects to no actor.
-pub fn qc_damage_inputs(request: &DamageRequest, seconds: f64) -> HashMap<ModCallbackInput, ModRuntimeValue> {
-    HashMap::from([
+///
+/// The TS map preserves insertion order, so the Rust port returns an
+/// ordered pair list: `ModCallbackInput` carries no `Hash` bound in
+/// `quake-contracts` and this crate cannot add one.
+pub fn qc_damage_inputs(request: &DamageRequest, seconds: f64) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
+    vec![
         (ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(request.target.clone()))),
         (ModCallbackInput::Attacker, ModRuntimeValue::Actor(request.attack.attacker.clone())),
         (ModCallbackInput::Inflictor, ModRuntimeValue::Actor(request.attack.inflictor.clone())),
@@ -58,7 +62,7 @@ pub fn qc_damage_inputs(request: &DamageRequest, seconds: f64) -> HashMap<ModCal
         (ModCallbackInput::Direction, ModRuntimeValue::Vector(request.direction)),
         (ModCallbackInput::Normal, ModRuntimeValue::Vector(request.normal)),
         (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
-    ])
+    ]
 }
 
 /// Armor mask set from the id1 program binding
@@ -128,18 +132,19 @@ pub fn reaction_field(is_pain: bool) -> &'static str {
 }
 
 /// Pain call inputs (`actorReaction`): self/attacker/amount/time.
+/// Ordered pair list, same `Hash`-free contract as `qc_damage_inputs`.
 pub fn reaction_inputs(
     self_actor: quake_contracts::identity::ActorId,
     attacker: quake_contracts::identity::ActorId,
     damage: f64,
     seconds: f64,
-) -> HashMap<ModCallbackInput, ModRuntimeValue> {
-    HashMap::from([
+) -> Vec<(ModCallbackInput, ModRuntimeValue)> {
+    vec![
         (ModCallbackInput::SelfActor, ModRuntimeValue::Actor(Some(self_actor))),
         (ModCallbackInput::Attacker, ModRuntimeValue::Actor(Some(attacker))),
         (ModCallbackInput::Amount, ModRuntimeValue::Float(damage)),
         (ModCallbackInput::Time, ModRuntimeValue::Float(seconds)),
-    ])
+    ]
 }
 
 /// Damage outcome completion gate (`apply`): the shared authority
@@ -159,6 +164,24 @@ mod tests {
             .iter()
             .map(|name| (name.to_string(), "float".to_string()))
             .collect()
+    }
+
+    fn input_value<'a>(
+        inputs: &'a [(ModCallbackInput, ModRuntimeValue)],
+        key: ModCallbackInput,
+    ) -> Option<&'a ModRuntimeValue> {
+        inputs.iter().find(|(k, _)| *k == key).map(|(_, value)| value)
+    }
+
+    fn contains_input(inputs: &[(ModCallbackInput, ModRuntimeValue)], key: ModCallbackInput) -> bool {
+        inputs.iter().any(|(k, _)| *k == key)
+    }
+
+    fn float_value(inputs: &[(ModCallbackInput, ModRuntimeValue)], key: ModCallbackInput) -> Option<f64> {
+        match input_value(inputs, key) {
+            Some(ModRuntimeValue::Float(value)) => Some(*value),
+            _ => None,
+        }
     }
 
     fn request() -> DamageRequest {
@@ -204,13 +227,13 @@ mod tests {
         let req = request();
         let inputs = qc_damage_inputs(&req, 2.5);
         assert_eq!(inputs.len(), 9);
-        assert!(inputs.contains_key(&ModCallbackInput::SelfActor));
-        assert!(inputs.contains_key(&ModCallbackInput::Attacker));
-        assert!(inputs.contains_key(&ModCallbackInput::Inflictor));
-        assert!(matches!(inputs.get(&ModCallbackInput::Amount), Some(ModRuntimeValue::Float(value)) if *value == 25.0));
-        assert!(matches!(inputs.get(&ModCallbackInput::Knockback), Some(ModRuntimeValue::Float(value)) if *value == 30.0));
-        assert!(matches!(inputs.get(&ModCallbackInput::Time), Some(ModRuntimeValue::Float(value)) if *value == 2.5));
-        assert!(matches!(inputs.get(&ModCallbackInput::Point), Some(ModRuntimeValue::Vector(_))));
+        assert!(contains_input(&inputs, ModCallbackInput::SelfActor));
+        assert!(contains_input(&inputs, ModCallbackInput::Attacker));
+        assert!(contains_input(&inputs, ModCallbackInput::Inflictor));
+        assert_eq!(float_value(&inputs, ModCallbackInput::Amount), Some(25.0));
+        assert_eq!(float_value(&inputs, ModCallbackInput::Knockback), Some(30.0));
+        assert_eq!(float_value(&inputs, ModCallbackInput::Time), Some(2.5));
+        assert!(matches!(input_value(&inputs, ModCallbackInput::Point), Some(ModRuntimeValue::Vector(_))));
     }
 
     #[test]
@@ -234,7 +257,7 @@ mod tests {
         let owner = create_identity_owner("combat");
         let inputs = reaction_inputs(owner.actor(1, 0), owner.actor(2, 0), 10.0, 3.0);
         assert_eq!(inputs.len(), 4);
-        assert!(matches!(inputs.get(&ModCallbackInput::Amount), Some(ModRuntimeValue::Float(value)) if *value == 10.0));
+        assert_eq!(float_value(&inputs, ModCallbackInput::Amount), Some(10.0));
     }
 
     #[test]

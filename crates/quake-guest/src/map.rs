@@ -134,8 +134,8 @@ pub struct ImageReader<'a> {
     pub stage: &'a str,
 }
 
-impl ImageReader<'_> {
-    pub fn new(image: &[u8], file: &PeFile, base: u64, stage: &'a str) -> Self {
+impl<'a> ImageReader<'a> {
+    pub fn new(image: &'a [u8], file: &'a PeFile, base: u64, stage: &'a str) -> Self {
         Self {
             image,
             file,
@@ -371,7 +371,7 @@ pub fn map_pe_image_full(
         );
     }
     let mut image = vec![0u8; file.image_size as usize];
-    let header = file.header_size.min(bytes.len());
+    let header = (file.header_size as usize).min(bytes.len());
     image[..header].copy_from_slice(&bytes[..header]);
     for section in &file.sections {
         let start = section.raw_offset as usize;

@@ -645,7 +645,8 @@ mod tests {
         // section laid out at its RVA: rebuild the image by hand.
         let file = parse_pe_full(&bytes).unwrap();
         let mut image = vec![0u8; file.image_size as usize];
-        image[..bytes.len().min(image.len())].copy_from_slice(&bytes[..bytes.len().min(image.len())]);
+        let n = bytes.len().min(image.len());
+        image[..n].copy_from_slice(&bytes[..n]);
         // Section raw data (file 512..1024) lands at RVA 0x1000.
         image[0x1000..0x1000 + 512].copy_from_slice(&bytes[512..1024]);
         // UNWIND_INFO header: version 1, flags 0, count 0.

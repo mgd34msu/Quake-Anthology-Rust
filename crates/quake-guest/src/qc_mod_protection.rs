@@ -103,11 +103,12 @@ pub fn validate_selection(values: &[f64], mask: Option<f64>, field_is_count: boo
     if values.is_empty() {
         return Err("QC protection selection is not representable".to_string());
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: Vec<f64> = Vec::new();
     for value in values {
-        if !value.is_finite() || (*value as f32) as f64 != *value || !seen.insert(*value) {
+        if !value.is_finite() || (*value as f32) as f64 != *value || seen.contains(value) {
             return Err("QC protection selection is not representable".to_string());
         }
+        seen.push(*value);
     }
     if let Some(mask) = mask {
         if !(mask.trunc() == mask) || mask <= 0.0 || mask > 0x7f_ffff as f64 {
@@ -231,8 +232,8 @@ mod tests {
 
     #[test]
     fn selection_roundtrip() {
-        assert_eq!(selected_value(1.0 | 8.0, Some(8.0)), 8);
-        assert_eq!(selected_value(1.0 | 8.0, None), 9);
+        assert_eq!(selected_value(9.0, Some(8.0)), 8);
+        assert_eq!(selected_value(9.0, None), 9);
         assert_eq!(select_write(9.0, Some(8.0), 0.0), 1.0);
         assert_eq!(select_write(9.0, None, 2.0), 2.0);
     }

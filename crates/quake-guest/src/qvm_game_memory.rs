@@ -106,11 +106,11 @@ impl GameMemory {
 
     pub fn write_vec3(&mut self, offset: usize, value: Vec3) -> Result<Option<QvmCommittedWrite>, String> {
         check_range(self.allocation_len(), offset, 12)?;
-        self.memory.write_bytes(offset, &[
-            value.x.to_le_bytes(),
-            value.y.to_le_bytes(),
-            value.z.to_le_bytes(),
-        ])
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&value.x.to_le_bytes());
+        bytes[4..8].copy_from_slice(&value.y.to_le_bytes());
+        bytes[8..12].copy_from_slice(&value.z.to_le_bytes());
+        self.memory.write_bytes(offset, &bytes)
     }
 
     pub fn copy_bytes(&self, offset: usize, length: usize) -> Result<Vec<u8>, String> {

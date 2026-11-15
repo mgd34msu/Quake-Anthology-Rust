@@ -566,11 +566,11 @@ pub struct StageProgram {
     program: u32,
     depth_program: u32,
     uniforms: HashMap<String, i32>,
-    integers: HashMap<i32, i32>,
-    scalars: HashMap<i32, f32>,
-    vectors3: HashMap<i32, [f32; 3]>,
-    vectors4: HashMap<i32, [f32; 4]>,
-    matrices: HashMap<i32, [f32; 16]>,
+    integers: HashMap<String, i32>,
+    scalars: HashMap<String, f32>,
+    vectors3: HashMap<String, [f32; 3]>,
+    vectors4: HashMap<String, [f32; 4]>,
+    matrices: HashMap<String, [f32; 16]>,
     closed: bool,
 }
 
@@ -626,21 +626,21 @@ impl StageProgram {
 
     fn set_integer(&mut self, device: &mut dyn GlDevice, name: &str, value: i32) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.integers.get(&location) == Some(&value) {
+        if self.integers.get(name) == Some(&value) {
             return Ok(());
         }
         device.uniform1i(location, value);
-        self.integers.insert(location, value);
+        self.integers.insert(name.to_string(), value);
         Ok(())
     }
 
     fn set_scalar(&mut self, device: &mut dyn GlDevice, name: &str, value: f32) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.scalars.get(&location).is_some_and(|old| old.to_bits() == value.to_bits()) {
+        if self.scalars.get(name).is_some_and(|old| old.to_bits() == value.to_bits()) {
             return Ok(());
         }
         device.uniform1f(location, value);
-        self.scalars.insert(location, value);
+        self.scalars.insert(name.to_string(), value);
         Ok(())
     }
 
@@ -651,11 +651,11 @@ impl StageProgram {
         value: [f32; 3],
     ) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.vectors3.get(&location) == Some(&value) {
+        if self.vectors3.get(name) == Some(&value) {
             return Ok(());
         }
         device.uniform3f(location, value[0], value[1], value[2]);
-        self.vectors3.insert(location, value);
+        self.vectors3.insert(name.to_string(), value);
         Ok(())
     }
 
@@ -666,21 +666,21 @@ impl StageProgram {
         value: [f32; 4],
     ) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.vectors4.get(&location) == Some(&value) {
+        if self.vectors4.get(name) == Some(&value) {
             return Ok(());
         }
         device.uniform4f(location, value[0], value[1], value[2], value[3]);
-        self.vectors4.insert(location, value);
+        self.vectors4.insert(name.to_string(), value);
         Ok(())
     }
 
     fn set_matrix(&mut self, device: &mut dyn GlDevice, name: &str, value: [f32; 16]) -> Result<(), String> {
         let location = self.uniform(device, name)?;
-        if self.matrices.get(&location) == Some(&value) {
+        if self.matrices.get(name) == Some(&value) {
             return Ok(());
         }
         device.uniform_matrix4fv(location, value);
-        self.matrices.insert(location, value);
+        self.matrices.insert(name.to_string(), value);
         Ok(())
     }
 

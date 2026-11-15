@@ -333,7 +333,7 @@ pub fn qvm_common_syscall(
     if role == QvmRole::Qagame && trap == 41 {
         let pointer = word_at(words, 1);
         if pointer == 0 {
-            return services.real_time(None);
+            return services.real_time(None).map(Some);
         }
         let (offset, _) = memory.span(pointer, 36, 0)?;
         return services.real_time(Some(&mut |calendar: QvmCalendar| {

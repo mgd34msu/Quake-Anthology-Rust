@@ -123,7 +123,7 @@ pub fn sound_channel(channel: i32, quakeworld: bool) -> Result<SoundChannel, Str
 /// `* 255` scale, attenuation 0..=4.
 pub fn validate_sound_level(volume: f64, attenuation: f64) -> Result<(i32, f64), String> {
     let volume = volume.trunc() as i32;
-    if !volume.is_multiple_of(1) || !(0..=255).contains(&volume) {
+    if !(0..=255).contains(&volume) {
         return Err(format!("SV_StartSound: volume = {volume}"));
     }
     if !attenuation.is_finite() || !(0.0..=4.0).contains(&attenuation) {
@@ -152,7 +152,7 @@ pub fn validate_precache_load(loading: bool) -> Result<(), String> {
 /// `lightstyle` table gate (64 styles).
 pub fn validate_lightstyle(style: f64) -> Result<i32, String> {
     let style = style.trunc() as i32;
-    if !style.is_multiple_of(1) || !(0..64).contains(&style) {
+    if !(0..64).contains(&style) {
         return Err("lightstyle outside source style table".to_string());
     }
     Ok(style)
@@ -687,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn makestatic_resource() {
+    fn makestatic_resource_cases() {
         assert_eq!(makestatic_resource("", None, false, 0).unwrap(), None);
         assert_eq!(makestatic_resource("m", Some("m"), false, 3).unwrap(), Some(3));
         assert_eq!(makestatic_resource("*1", None, true, 1).unwrap(), Some(1));

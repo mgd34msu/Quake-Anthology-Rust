@@ -123,6 +123,7 @@ pub fn capture_qc_checkpoint(
 }
 
 /// `preflightQcCheckpoint` in `executor.ts`.
+#[derive(Debug)]
 pub struct QcPreflight {
     pub snapshot: QcMachineSnapshot,
     pub state: GuestPrivateState,
@@ -196,17 +197,17 @@ pub fn preflight_qc_checkpoint(
             machine.fail("unknown QuakeC host checkpoint")
         })?);
     }
-    let format_bytes = reader_bytes(bytes, &mut cursor, reader_u32(bytes, &mut cursor).ok_or_else(|| {
-        machine.fail("unknown QuakeC host checkpoint")
-    })?)
-    .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
+    let format_len = reader_u32(bytes, &mut cursor)
+        .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
+    let format_bytes = reader_bytes(bytes, &mut cursor, format_len)
+        .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     let format = String::from_utf8(format_bytes).map_err(|_| {
         machine.fail("invalid host state format")
     })?;
-    let state_bytes = reader_bytes(bytes, &mut cursor, reader_u32(bytes, &mut cursor).ok_or_else(|| {
-        machine.fail("unknown QuakeC host checkpoint")
-    })?)
-    .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
+    let state_len = reader_u32(bytes, &mut cursor)
+        .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
+    let state_bytes = reader_bytes(bytes, &mut cursor, state_len)
+        .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     let offset = reader_u32(bytes, &mut cursor)
         .ok_or_else(|| machine.fail("unknown QuakeC host checkpoint"))?;
     if offset as usize != variables_offset_bytes || bytes.len() - cursor != 0 {

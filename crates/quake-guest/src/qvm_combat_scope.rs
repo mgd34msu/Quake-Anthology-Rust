@@ -379,7 +379,6 @@ mod tests {
         assert!(outer_published.is_empty());
         // Manual push/pop via run gives innermost-frame semantics:
         // nested runs on the same actor, inner sees the store.
-        let mut inner_published = Vec::new();
         let mut scopes = DamageScopes::new();
         scopes.frames.push(DamageFrame { actor: 7, pointer: 1024 + 516, slot: 1, reacting: false });
         assert_eq!(scopes.current(1024 + 516), Some(0));

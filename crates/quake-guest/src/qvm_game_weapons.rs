@@ -44,8 +44,9 @@ pub fn score(data: &GameDataView, slot: i64, offset: usize) -> Result<i32, Strin
 /// `setScore` with the `sourceScore` int32 gate.
 pub fn set_score(data: &mut GameDataView, slot: i64, offset: usize, value: f64) -> Result<(), String> {
     let value = quake_contracts::source_match::source_score(value)?;
+    let view = data.client_view(slot)?;
     data.memory_mut()
-        .write_i32(data.client_view(slot)? + offset, value as i32)?;
+        .write_i32(view + offset, value as i32)?;
     Ok(())
 }
 

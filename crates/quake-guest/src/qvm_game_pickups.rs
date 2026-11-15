@@ -240,7 +240,7 @@ pub fn project(
 ) -> Result<Vec<(usize, i32)>, String> {
     let before = writes
         .iter()
-        .map(|&(address, _)| data.memory().read_i32(address))
+        .map(|&(address, _)| data.memory().read_i32(address).map(|value| (address, value)))
         .collect::<Result<Vec<_>, String>>()?;
     for &(address, value) in writes {
         data.memory_mut().write_i32(address, value)?;
