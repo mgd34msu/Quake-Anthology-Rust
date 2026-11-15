@@ -664,6 +664,7 @@ pub mod reach_geometry;
 pub mod reach_settings;
 pub mod reach_spatial;
 pub mod reach_special;
+pub mod rerelease_path;
 pub mod runtime;
 pub mod train;
 

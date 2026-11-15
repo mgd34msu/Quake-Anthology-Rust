@@ -1179,3 +1179,6 @@ mod qvm_input_tests {
         assert_eq!(key_for_physical(PHYS_MOUSE_BUTTON, 2), 180);
     }
 }
+pub mod gl_framebuffers;
+pub mod ipx_host;
+pub mod sdl_render_context;

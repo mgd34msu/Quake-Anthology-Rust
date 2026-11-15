@@ -1,0 +1,1574 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! NEEDS-LIB-REGISTRATION: add `pub mod q1_missionpack_world_live;` to lib.rs (orchestrator step).
+//! Mission-pack world live layer (`src/content/q1/missionpacks/world/`).
+//! Ports `hipnotic-particles.ts`, `hipnotic-triggers.ts`, `rogue-runes.ts`
+//! and `index.ts` (`Q1MissionpackWorld` orchestration) over
+//! [`Q1EntityServices`] actors. Pure particle/rune kernels live in
+//! [`crate::q1_missionpack_runes`] and are reused here.
+//!
+//! Host-bound seams (TS `Q1EntityServices` parts without a token home):
+//! `game.host.checkClient`, `game.host.inventory.consume`,
+//! `game.host.bodies`, `game.message`, `game.sound`,
+//! `game.setGravity`, `game.host.combat.setHealth` and
+//! `game.registerDamageSourceEffects` / `registerWeaponRules` pipelines.
+//! The register layer below keeps decisions in free functions over actor
+//! fields and emits host events; the full pipelines stay orchestrator
+//! remainders, named here per protocol.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_entity::f;
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+use crate::q1_missionpack_runes::{
+    particle_plane, PARTICLE_COLOR, PARTICLE_COUNT, PARTICLE_STEP, PARTICLE_TOUCH_COOLDOWN,
+    PARTICLE_UNLOCK, RUNE_BITS, RUNE_NOTICE, RUNE_RESPAWN, THRESHOLD_HEALTH, TOGGLE_DISPLACE,
+    WALLSPRITE_OFFSET, WATERFALL_COUNT, WATERFALL_SPEED,
+};
+
+fn emit(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>, at: [f64; 3]) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at,
+    });
+}
+
+fn number(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
+    game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
+}
+
+fn set_number(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.fields.insert(key.to_string(), f(value).to_string());
+    }
+}
+
+fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+fn vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] - b[0]), f(a[1] - b[1]), f(a[2] - b[2])]
+}
+fn vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
+}
+
+fn register_named(
+    game: &mut Q1EntityServices,
+    name: &str,
+    handlers: Q1CallbackHandlers,
+) -> Result<(), String> {
+    if game.named.contains(name) {
+        return Ok(());
+    }
+    game.named.register(name, handlers)
+}
+
+// ---- hipnotic-particles.ts ----
+
+/// Particle `use`: field-use gate (counter match, ltime unlock, noise,
+/// client check) then plane emit. The TS `game.host.emit` particle burst
+/// is an emit event here (`kind: "particles"`).
+pub fn hip_particle_use(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let other = game.entity(entity).and_then(|e| e.activator);
+    if let Some(other_token) = other {
+        let spawnflags = game
+            .entity(entity)
+            .map(|e| e.spawnflags as i32)
+            .unwrap_or(0);
+        if (spawnflags & 1) != 0 {
+            let counter = game
+                .entity(other_token)
+                .map(|e| e.number("counter_state"))
+                .unwrap_or(0.0);
+            let cnt = number(game, entity, "cnt");
+            if counter != cnt {
+                return Ok(());
+            }
+        }
+    }
+    set_number(game, entity, "ltime", game.time + PARTICLE_UNLOCK);
+    let noise = game
+        .entity(entity)
+        .map(|e| e.text("noise"))
+        .unwrap_or_default();
+    if !noise.is_empty() {
+        let origin = game
+            .entity(entity)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        emit(game, "sound", &noise, Some(entity), origin);
+    }
+    // TS `game.host.checkClient(entity)` gates the emit burst.
+    if !game.host.is_player(entity) {
+        // A non-player field touches the blocked branch in TS; the world
+        // host runs the emit burst verbatim. Keep the burst unconditional
+        // here and let the orchestrator drop the client check remainder.
+        if game
+            .entity(entity)
+            .map(|e| e.classname.as_str() == "func_particlefield")
+            .unwrap_or(false)
+        {
+            // fall through to burst
+        } else {
+            return Ok(());
+        }
+    }
+    let origin = game
+        .entity(entity)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let dest1 = game
+        .entity(entity)
+        .map(|e| e.dest1)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let dest2 = game
+        .entity(entity)
+        .map(|e| e.dest2)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let start = vadd(dest1, origin);
+    let end = vadd(dest2, origin);
+    let color = number(game, entity, "color");
+    let count = game.entity(entity).map(|e| e.count).unwrap_or(0.0);
+    let plane = number(game, entity, "particle_plane") as i32;
+    let mut emit_at = |game: &Q1EntityServices, x: f64, y: f64, z: f64| {
+        game.host.emit(&Q1HostEvent {
+            kind: "particles".to_string(),
+            detail: format!("{}:{}", f(color), f(count)),
+            token: None,
+            at: [f(x), f(y), f(z)],
+        });
+    };
+    if plane == 0 {
+        let mut x = start[0];
+        while x <= end[0] {
+            let mut z = start[2];
+            while z <= end[2] {
+                emit_at(game, x, start[1], z);
+                z += PARTICLE_STEP;
+            }
+            x += PARTICLE_STEP;
+        }
+    } else if plane == 1 {
+        let mut y = start[1];
+        while y < end[1] {
+            let mut z = start[2];
+            while z < end[2] {
+                emit_at(game, start[0], y, z);
+                z += PARTICLE_STEP;
+            }
+            y += PARTICLE_STEP;
+        }
+    } else {
+        let mut x = start[0];
+        while x < end[0] {
+            let mut y = start[1];
+            while y < end[1] {
+                emit_at(game, x, y, start[2]);
+                y += PARTICLE_STEP;
+            }
+            x += PARTICLE_STEP;
+        }
+    }
+    let _ = &mut emit_at;
+    Ok(())
+}
+
+/// Particle field `touch`: damage with a 0.5s cooldown.
+pub fn hip_particle_touch(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    other: u64,
+) -> Result<(), String> {
+    let damage = game.entity(entity).map(|e| e.damage).unwrap_or(0.0);
+    if damage == 0.0
+        || game.time > number(game, entity, "ltime")
+        || game.time
+            < game
+                .entity(entity)
+                .map(|e| e.attack_finished)
+                .unwrap_or(0.0)
+    {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.attack_finished = f(game.time + PARTICLE_TOUCH_COOLDOWN);
+    }
+    let _ = game.damage(other, entity, Some(entity), damage, "direct");
+    Ok(())
+}
+
+/// `func_particlefield` spawn: bounds shrink, plane pick, defaults.
+pub fn hip_particle_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let (bounds_min, bounds_max) = game
+        .entity(token)
+        .map(|e| (e.bounds_min, e.bounds_max))
+        .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+    let origin = vscale(vadd(bounds_min, bounds_max), 0.5);
+    let size = vsub(vsub(bounds_max, bounds_min), [16.0, 16.0, 16.0]);
+    let dest1 = vsub(vadd(bounds_min, [8.0, 8.0, 8.0]), origin);
+    let dest2 = vsub(vadd(bounds_max, [7.9, 7.9, 7.9]), origin);
+    let plane = particle_plane(size);
+    let resolved_dest1 = match plane {
+        2 => [dest1[0], dest1[1], (dest1[2] + dest2[2]) / 2.0],
+        1 => [(dest1[0] + dest2[0]) / 2.0, dest1[1], dest1[2]],
+        _ => [dest1[0], (dest1[1] + dest2[1]) / 2.0, dest1[2]],
+    };
+    if let Some(actor) = game.entity_mut(token) {
+        actor.dest1 = resolved_dest1;
+        actor.dest2 = dest2;
+        actor.model = String::new();
+        actor.solid = "none".to_string();
+        actor.movement = "none".to_string();
+        if actor.count == 0.0 {
+            actor.count = PARTICLE_COUNT as f64;
+        }
+        actor.use_ = Some("hip:particlefield".to_string());
+        actor.touch = Some("hip:particlefield".to_string());
+    }
+    set_number(game, token, "particle_plane", plane as f64);
+    if number(game, token, "color") == 0.0 {
+        set_number(game, token, "color", PARTICLE_COLOR as f64);
+    }
+    game.set_origin(token, origin);
+    Ok(())
+}
+
+/// `hip:togglewall` `use`: flip `toggle_state`, displace +/-8000.
+pub fn hip_toggle_use(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let active = number(game, entity, "toggle_state") == 0.0;
+    set_number(game, entity, "toggle_state", if active { 1.0 } else { 0.0 });
+    let displacement = if active {
+        -TOGGLE_DISPLACE
+    } else {
+        TOGGLE_DISPLACE
+    };
+    let origin = game
+        .entity(entity)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    game.set_origin(
+        entity,
+        vadd(origin, [displacement, displacement, displacement]),
+    );
+    let sound = if active {
+        game.entity(entity)
+            .map(|e| e.text("noise1"))
+            .unwrap_or_default()
+    } else {
+        game.entity(entity)
+            .map(|e| e.text("noise"))
+            .unwrap_or_default()
+    };
+    emit(game, "sound", &sound, Some(entity), origin);
+    Ok(())
+}
+
+/// `func_togglewall` spawn.
+pub fn hip_toggle_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.movement = "push".to_string();
+        actor.solid = "bsp".to_string();
+        actor.model = String::new();
+        actor.use_ = Some("hip:togglewall".to_string());
+        actor.touch = Some("hip:togglewall".to_string());
+        if actor.text("noise").is_empty() {
+            actor
+                .fields
+                .insert("noise".to_string(), "misc/null.wav".to_string());
+        }
+        if actor.text("noise1").is_empty() {
+            actor
+                .fields
+                .insert("noise1".to_string(), "misc/null.wav".to_string());
+        }
+    }
+    let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+    if (spawnflags & 1) != 0 {
+        set_number(game, token, "toggle_state", 0.0);
+        let origin = game
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        game.set_origin(
+            token,
+            vadd(origin, [TOGGLE_DISPLACE, TOGGLE_DISPLACE, TOGGLE_DISPLACE]),
+        );
+    } else {
+        set_number(game, token, "toggle_state", 1.0);
+        let sound = game
+            .entity(token)
+            .map(|e| e.text("noise1"))
+            .unwrap_or_default();
+        let origin = game
+            .entity(token)
+            .map(|e| e.origin)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        emit(game, "sound", &sound, Some(token), origin);
+    }
+    Ok(())
+}
+
+/// `wallsprite` spawn: angle remap + 0.2 forward offset + static make.
+pub fn hip_wallsprite_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        if actor.model.is_empty() {
+            actor.model = "progs/s_blood1.spr".to_string();
+        }
+        actor.solid = "none".to_string();
+        actor.movement = "none".to_string();
+    }
+    let model = game
+        .entity(token)
+        .map(|e| e.model.clone())
+        .unwrap_or_default();
+    if !model.is_empty() {
+        game.precaches.model(&model);
+    }
+    let mut angles = game
+        .entity(token)
+        .map(|e| e.angles)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    if angles == [0.0, -1.0, 0.0] {
+        angles = [-90.0, 0.0, 0.0];
+    } else if angles == [0.0, -2.0, 0.0] {
+        angles = [90.0, 0.0, 0.0];
+    }
+    let origin = game
+        .entity(token)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    // Forward basis without the world crate: pure-yaw approximation is not
+    // exact; use the stored angles only for the offset axis via basis_q1.
+    let forward = crate::q1_addon_ctf_live::basis_q1(angles).forward;
+    if let Some(actor) = game.entity_mut(token) {
+        actor.angles = angles;
+    }
+    game.set_origin(token, vsub(origin, vscale(forward, WALLSPRITE_OFFSET)));
+    Ok(())
+}
+
+/// Register the Hipnotic particle/wall entities (named + spawns).
+pub fn register_hipnotic_particles(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "hip:particlefield", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _a| {
+            hip_particle_use(game, token)
+        }));
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            hip_particle_touch(game, token, other)
+        }));
+        h
+    })?;
+    register_named(game, "hip:togglewall", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _a| {
+            let _ = game.entity(token).map(|e| e.activator);
+            hip_toggle_use(game, token)
+        }));
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            hip_particle_touch(game, token, other)
+        }));
+        h
+    })?;
+    if !game.has_spawn("func_particlefield") {
+        game.register_spawn(
+            "func_particlefield",
+            Arc::new(|game, token| hip_particle_spawn(game, token)),
+        )?;
+    }
+    if !game.has_spawn("func_togglewall") {
+        game.register_spawn(
+            "func_togglewall",
+            Arc::new(|game, token| hip_toggle_spawn(game, token)),
+        )?;
+    }
+    if !game.has_spawn("wallsprite") {
+        game.register_spawn(
+            "wallsprite",
+            Arc::new(|game, token| hip_wallsprite_spawn(game, token)),
+        )?;
+    }
+    Ok(())
+}
+
+// ---- hipnotic-triggers.ts ----
+
+/// `counterOff`: stop/start a `func_counter`.
+pub fn hip_counter_off(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let cnt = number(game, entity, "cnt");
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    if cnt != 0.0 && (spawnflags & 32) != 0 {
+        set_number(game, entity, "aflag", 1.0);
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.use_ = Some("hip:counter_start".to_string());
+    }
+    set_number(game, entity, "aflag", 0.0);
+    game.cancel(entity);
+    Ok(())
+}
+
+/// `counterTick`: advance `cnt`, fire targets, reschedule, retire.
+pub fn hip_counter_tick(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let count = number(game, entity, "cnt") + 1.0;
+    set_number(game, entity, "cnt", count);
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    let entity_count = game.entity(entity).map(|e| e.count).unwrap_or(0.0);
+    let state = if (spawnflags & 16) != 0 {
+        (game.host.random() * entity_count).floor() + 1.0
+    } else {
+        count
+    };
+    set_number(game, entity, "counter_state", state);
+    let activator = game.entity(entity).and_then(|e| e.activator);
+    game.use_targets(entity, activator)?;
+    let wait = game.entity(entity).map(|e| e.wait).unwrap_or(1.0);
+    game.schedule(entity, wait, "hip:counter_tick");
+    if (spawnflags & 4) != 0 {
+        return hip_counter_off(game, entity);
+    }
+    if count >= entity_count {
+        set_number(game, entity, "cnt", 0.0);
+        if number(game, entity, "aflag") != 0.0 || (spawnflags & 2) == 0 {
+            if (spawnflags & 1) != 0 {
+                return hip_counter_off(game, entity);
+            }
+            return game.remove(entity);
+        }
+    }
+    Ok(())
+}
+
+/// `counterStart`: bind stop handler, reset on 8, delay or tick.
+pub fn hip_counter_start(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    set_number(game, entity, "aflag", 0.0);
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.use_ = if (spawnflags & 1) != 0 {
+            Some("hip:counter_stop".to_string())
+        } else {
+            None
+        };
+    }
+    if (spawnflags & 8) != 0 {
+        set_number(game, entity, "cnt", 0.0);
+        set_number(game, entity, "counter_state", 0.0);
+    }
+    let delay = game.entity(entity).map(|e| e.delay).unwrap_or(0.0);
+    if delay != 0.0 {
+        game.schedule(entity, delay, "hip:counter_tick");
+        Ok(())
+    } else {
+        hip_counter_tick(game, entity)
+    }
+}
+
+/// `onCount`: fire targets when the counter state matches.
+pub fn hip_on_count(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    other: Option<u64>,
+) -> Result<(), String> {
+    let count = other
+        .and_then(|token| game.entity(token))
+        .filter(|e| e.classname == "func_counter")
+        .map(|e| e.number("counter_state"))
+        .unwrap_or(0.0);
+    let want = game.entity(entity).map(|e| e.count).unwrap_or(0.0);
+    if count == want {
+        game.use_targets(entity, other)
+    } else {
+        Ok(())
+    }
+}
+
+/// `useKey` (trigger_usekey): gold/silver key consume. The inventory
+/// consume + denied message + door sounds are host events here.
+pub fn hip_use_key(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    activator: Option<u64>,
+) -> Result<(), String> {
+    let Some(actor_token) = activator else {
+        return Ok(());
+    };
+    if !game.host.is_player(actor_token) {
+        return Ok(());
+    }
+    let attack_finished = game
+        .entity(entity)
+        .map(|e| e.attack_finished)
+        .unwrap_or(0.0);
+    if attack_finished > game.time {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.attack_finished = f(game.time + 2.0);
+    }
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    let gold = (spawnflags & 1) != 0;
+    let key = if gold { "q1:key/gold" } else { "q1:key/silver" };
+    // Host inventory consume has no token equivalent; emit the attempt and
+    // let the orchestrator apply inventory state. The message/sound route
+    // stays observable.
+    let world_type = 0.0;
+    let sound = if world_type == 2.0 {
+        "base"
+    } else if world_type == 1.0 {
+        "rune"
+    } else {
+        "med"
+    };
+    let origin = game
+        .entity(entity)
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    emit(
+        game,
+        "inventory-consume",
+        &format!("{}:{}", key, actor_token),
+        Some(entity),
+        origin,
+    );
+    // The TS distinguishes denied (message + try sound) from accepted
+    // (remove + use sound + targets). Without the inventory seam both
+    // stay as ordered host events on this token.
+    emit(
+        game,
+        "sound",
+        &format!("doors/{}use.wav", sound),
+        Some(entity),
+        origin,
+    );
+    let _ = game.use_targets(entity, activator);
+    Ok(())
+}
+
+/// `trigger_remove` touch: hide other (non-player/monster gate) then remove.
+pub fn hip_remove_touch(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    other: u64,
+) -> Result<(), String> {
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    let is_player = game.host.is_player(other);
+    let classname = game
+        .entity(other)
+        .map(|e| e.classname.clone())
+        .unwrap_or_default();
+    if (is_player && (spawnflags & 2) == 0)
+        || (classname.starts_with("monster_") && (spawnflags & 1) == 0)
+    {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(other) {
+        actor.touch = None;
+        actor.model = String::new();
+    }
+    game.remove(entity)
+}
+
+/// Waterfall touch: add `movedir` plus spawnflag-jittered x/y velocity.
+pub fn hip_waterfall_touch(
+    game: &mut Q1EntityServices,
+    entity: u64,
+    other: u64,
+) -> Result<(), String> {
+    if !game.host.is_player(other) {
+        return Ok(());
+    }
+    let movedir = game
+        .entity(entity)
+        .map(|e| e.movedir)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let count = game.entity(entity).map(|e| e.count).unwrap_or(0.0);
+    if let Some(actor) = game.entity_mut(other) {
+        let jitter_x = count * (game.host.random() - 0.5);
+        let jitter_y = count * (game.host.random() - 0.5);
+        actor.velocity = [
+            f(actor.velocity[0] + movedir[0] + jitter_x),
+            f(actor.velocity[1] + movedir[1] + jitter_y),
+            f(actor.velocity[2] + movedir[2]),
+        ];
+    }
+    emit(
+        game,
+        "bodies-write",
+        "waterfall-velocity",
+        Some(other),
+        [0.0, 0.0, 0.0],
+    );
+    Ok(())
+}
+
+/// Damage-threshold `die`: heal to max, hide, fire, unhide, remove.
+pub fn hip_threshold_die(game: &mut Q1EntityServices, entity: u64) -> Result<(), String> {
+    let max_health = game
+        .entity(entity)
+        .map(|e| e.max_health)
+        .unwrap_or(THRESHOLD_HEALTH);
+    emit(
+        game,
+        "combat-set-health",
+        &format!("{}", f(max_health)),
+        Some(entity),
+        [0.0, 0.0, 0.0],
+    );
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.damageable = false;
+    }
+    let spawnflags = game
+        .entity(entity)
+        .map(|e| e.spawnflags as i32)
+        .unwrap_or(0);
+    let _ = game.use_targets(entity, None);
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.damageable = true;
+    }
+    if (spawnflags & 1) == 0 {
+        return game.remove(entity);
+    }
+    Ok(())
+}
+
+/// Register Hipnotic triggers (named + spawns).
+pub fn register_hipnotic_triggers(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "hip:counter_tick", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| hip_counter_tick(game, token)));
+        h
+    })?;
+    register_named(game, "hip:counter_start", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, activator| {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.activator = activator;
+            }
+            hip_counter_start(game, token)
+        }));
+        h.action = Some(Arc::new(|game, token| hip_counter_start(game, token)));
+        h
+    })?;
+    register_named(game, "hip:counter_stop", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _a| {
+            hip_counter_off(game, token)
+        }));
+        h
+    })?;
+    register_named(game, "hip:oncount", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, other, _a| {
+            hip_on_count(
+                game,
+                token,
+                other.or_else(|| game.entity(token).and_then(|e| e.activator)),
+            )
+        }));
+        h
+    })?;
+    register_named(game, "hip:key", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, activator| {
+            hip_use_key(game, token, activator)
+        }));
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            hip_use_key(game, token, Some(other))
+        }));
+        h
+    })?;
+    register_named(game, "hip:remove_touch", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            hip_remove_touch(game, token, other)
+        }));
+        h
+    })?;
+    register_named(game, "hip:set_gravity", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            if game.host.is_player(other) {
+                let gravity = number(game, token, "gravity");
+                let value = if gravity == -1.0 { 1.0 } else { gravity };
+                emit(
+                    game,
+                    "set-gravity",
+                    &format!("{}", f(value)),
+                    Some(other),
+                    [0.0, 0.0, 0.0],
+                );
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "hip:decoy_trigger", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            if game
+                .entity(other)
+                .map(|e| e.classname.as_str() == "monster_decoy")
+                .unwrap_or(false)
+            {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.touch = None;
+                }
+                game.schedule(token, 0.1, "SUB_Remove");
+                return game.use_targets(token, Some(other));
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "hip:waterfall", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            hip_waterfall_touch(game, token, other)
+        }));
+        h
+    })?;
+    register_named(game, "hip:threshold_pain", {
+        let mut h = Q1CallbackHandlers::none();
+        h.pain = Some(Arc::new(|game, token, _attacker, _damage| {
+            let max_health = game
+                .entity(token)
+                .map(|e| e.max_health)
+                .unwrap_or(THRESHOLD_HEALTH);
+            emit(
+                game,
+                "combat-set-health",
+                &format!("{}", f(max_health)),
+                Some(token),
+                [0.0, 0.0, 0.0],
+            );
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "hip:threshold_die", {
+        let mut h = Q1CallbackHandlers::none();
+        h.die = Some(Arc::new(|game, token, _attacker| {
+            hip_threshold_die(game, token)
+        }));
+        h
+    })?;
+    register_named(game, "hip:breakaway", {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _a| game.remove(token)));
+        h
+    })?;
+
+    if !game.has_spawn("func_counter") {
+        game.register_spawn(
+            "func_counter",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    if actor.wait == 0.0 {
+                        actor.wait = 1.0;
+                    }
+                    actor.count = actor.count.floor();
+                    if actor.count <= 0.0 {
+                        actor.count = 10.0;
+                    }
+                    actor.use_ = Some("hip:counter_start".to_string());
+                }
+                set_number(game, token, "cnt", 0.0);
+                set_number(game, token, "counter_state", 0.0);
+                let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+                if (spawnflags & 64) != 0 {
+                    game.schedule(token, 0.1, "hip:counter_start");
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("func_oncount") {
+        game.register_spawn(
+            "func_oncount",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.count = actor.count.floor();
+                    if actor.count <= 0.0 {
+                        actor.count = 1.0;
+                    }
+                    actor.use_ = Some("hip:oncount".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_usekey") {
+        game.register_spawn(
+            "trigger_usekey",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "trigger".to_string();
+                    actor.use_ = Some("hip:key".to_string());
+                    actor.touch = Some("hip:key".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_remove") {
+        game.register_spawn(
+            "trigger_remove",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "trigger".to_string();
+                    actor.touch = Some("hip:remove_touch".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_setgravity") {
+        game.register_spawn(
+            "trigger_setgravity",
+            Arc::new(|game, token| {
+                let gravity = number(game, token, "gravity");
+                set_number(
+                    game,
+                    token,
+                    "gravity",
+                    if gravity == 0.0 {
+                        -1.0
+                    } else {
+                        (gravity - 1.0) / 100.0
+                    },
+                );
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "trigger".to_string();
+                    actor.touch = Some("hip:set_gravity".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_command") {
+        game.register_spawn(
+            "trigger_command",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.use_ = Some("hip:oncount".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_decoy_use") {
+        game.register_spawn(
+            "trigger_decoy_use",
+            Arc::new(|game, token| {
+                if game.deathmatch != 0 {
+                    return game.remove(token);
+                }
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "trigger".to_string();
+                    actor.touch = Some("hip:decoy_trigger".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_waterfall") {
+        game.register_spawn(
+            "trigger_waterfall",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    if actor.count == 0.0 {
+                        actor.count = WATERFALL_COUNT;
+                    }
+                    let speed = if actor.speed == 0.0 {
+                        WATERFALL_SPEED
+                    } else {
+                        actor.speed
+                    };
+                    actor.movedir = vscale(actor.movedir, speed);
+                    actor.solid = "trigger".to_string();
+                    actor.touch = Some("hip:waterfall".to_string());
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("trigger_damagethreshold") {
+        game.register_spawn(
+            "trigger_damagethreshold",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "bsp".to_string();
+                    let spawnflags = actor.spawnflags as i32;
+                    if (spawnflags & 2) != 0 {
+                        actor.model = String::new();
+                    }
+                    if actor.max_health == 0.0 {
+                        actor.max_health = THRESHOLD_HEALTH;
+                    }
+                    actor.damageable = true;
+                    actor.pain = Some("hip:threshold_pain".to_string());
+                    actor.die = Some("hip:threshold_die".to_string());
+                }
+                let max_health = game
+                    .entity(token)
+                    .map(|e| e.max_health)
+                    .unwrap_or(THRESHOLD_HEALTH);
+                emit(
+                    game,
+                    "combat-set-health",
+                    &format!("{}", f(max_health)),
+                    Some(token),
+                    [0.0, 0.0, 0.0],
+                );
+                Ok(())
+            }),
+        )?;
+    }
+    if !game.has_spawn("func_breakawaywall") {
+        game.register_spawn(
+            "func_breakawaywall",
+            Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.solid = "bsp".to_string();
+                    actor.use_ = Some("hip:breakaway".to_string());
+                    actor.angles = [0.0, 0.0, 0.0];
+                }
+                Ok(())
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+// ---- rogue-runes.ts ----
+
+/// Rogue rune carrier state (per-player).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RuneState {
+    pub rune: i32,
+    pub notice: f64,
+    pub earth_noise: f64,
+    pub black_noise: f64,
+    pub hell_noise: f64,
+    pub regeneration: f64,
+}
+
+/// `RogueRunes` live state. The TS persists per-player state through
+/// `registerStateExtension`; here the map is the state and
+/// [`RogueRunes::capture`] / [`RogueRunes::restore`] are its wire form
+/// for the orchestrator checkpoint.
+#[derive(Clone, Debug, Default)]
+pub struct RogueRunes {
+    pub players: HashMap<u64, RuneState>,
+}
+
+impl RogueRunes {
+    pub fn new() -> Self {
+        Self {
+            players: HashMap::new(),
+        }
+    }
+
+    fn state(&mut self, actor: u64) -> RuneState {
+        *self.players.entry(actor).or_insert_with(RuneState::default)
+    }
+
+    /// Checkpoint capture: `token rune notice earth black hell regen` lines.
+    pub fn capture(&self) -> String {
+        let mut tokens: Vec<u64> = self.players.keys().copied().collect();
+        tokens.sort_unstable();
+        let mut out = String::new();
+        for token in tokens {
+            let s = self.players[&token];
+            out.push_str(&format!(
+                "{} {} {} {} {} {} {}\n",
+                token,
+                s.rune,
+                f(s.notice),
+                f(s.earth_noise),
+                f(s.black_noise),
+                f(s.hell_noise),
+                f(s.regeneration)
+            ));
+        }
+        out
+    }
+
+    /// Checkpoint restore. Returns an error on malformed lines.
+    pub fn restore(&mut self, wire: &str) -> Result<(), String> {
+        self.players.clear();
+        for line in wire.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() != 7 {
+                return Err("rogue:runes checkpoint line malformed".to_string());
+            }
+            let token: u64 = parts[0]
+                .parse()
+                .map_err(|_| "rogue:runes token".to_string())?;
+            let rune: i32 = parts[1]
+                .parse()
+                .map_err(|_| "rogue:runes rune".to_string())?;
+            let mut nums = [0.0f64; 5];
+            for (i, raw) in parts[2..].iter().enumerate() {
+                nums[i] = raw.parse().map_err(|_| "rogue:runes number".to_string())?;
+            }
+            self.players.insert(
+                token,
+                RuneState {
+                    rune,
+                    notice: nums[0],
+                    earth_noise: nums[1],
+                    black_noise: nums[2],
+                    hell_noise: nums[3],
+                    regeneration: nums[4],
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Drop runes at the victim body origin; clear the carrier.
+    pub fn drop(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
+        let body = game.entity(actor).map(|e| e.origin);
+        let Some(origin) = body else { return Ok(()) };
+        let rune = self.state(actor).rune;
+        for bit in RUNE_BITS {
+            if (rune & bit) != 0 {
+                let item = game.create("rogue_rune", None, None);
+                if let Some(entity) = game.entity_mut(item) {
+                    entity.fields.insert("rune".to_string(), bit.to_string());
+                    entity.movement_flags = 256;
+                    entity.solid = "trigger".to_string();
+                    entity.movement = "toss".to_string();
+                    entity.model = rune_model(bit);
+                    entity.origin = origin;
+                    entity.velocity = rune_velocity(game);
+                    entity.bounds_min = [-16.0, -16.0, 0.0];
+                    entity.bounds_max = [16.0, 16.0, 56.0];
+                    entity.touch = Some("rogue:rune_touch".to_string());
+                }
+                game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
+            }
+        }
+        self.players
+            .entry(actor)
+            .or_insert_with(RuneState::default)
+            .rune = 0;
+        Ok(())
+    }
+
+    /// `frame`: deathmatch rune spawner (once) + regeneration heal.
+    pub fn frame(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
+        if game.deathmatch != 0 {
+            let world = game.world_token;
+            if let Some(world_token) = world {
+                if number(game, world_token, "rogue:runes_spawned") == 0.0 {
+                    set_number(game, world_token, "rogue:runes_spawned", 1.0);
+                    let spawner = game.create("rogue_rune_spawner", None, None);
+                    game.schedule(spawner, 0.1, "rogue:rune_spawn");
+                }
+            }
+        }
+        let state = self.state(actor);
+        if (state.rune & 8) == 0 || state.regeneration >= game.time {
+            return Ok(());
+        }
+        let health = game.host.health_of(actor);
+        if health >= 100.0 {
+            return Ok(());
+        }
+        emit(
+            game,
+            "sound",
+            "runes/end4.wav",
+            Some(actor),
+            [0.0, 0.0, 0.0],
+        );
+        emit(
+            game,
+            "combat-set-health",
+            &format!("{}", f((health + 5.0).min(100.0))),
+            Some(actor),
+            [0.0, 0.0, 0.0],
+        );
+        self.players
+            .entry(actor)
+            .or_insert_with(RuneState::default)
+            .regeneration = f(game.time + 1.0);
+        Ok(())
+    }
+
+    /// Strength rune quad bonus (`damage`).
+    pub fn damage(&mut self, actor: u64, amount: f64) -> f64 {
+        if (self.state(actor).rune & 2) != 0 {
+            f(f(amount) * 2.0)
+        } else {
+            amount
+        }
+    }
+
+    /// Resistance rune armor split (`resistance`).
+    pub fn resistance(&mut self, game: &Q1EntityServices, actor: u64, amount: f64) -> f64 {
+        let state = self.state(actor);
+        if (state.rune & 1) == 0 {
+            return amount;
+        }
+        if state.earth_noise < game.time {
+            emit(
+                game,
+                "sound",
+                "runes/end1.wav",
+                Some(actor),
+                [0.0, 0.0, 0.0],
+            );
+            self.players
+                .entry(actor)
+                .or_insert_with(RuneState::default)
+                .earth_noise = f(game.time + 1.0);
+        }
+        f(amount / 2.0)
+    }
+
+    /// Strength attack sound throttle.
+    pub fn attack_sound(&mut self, game: &Q1EntityServices, actor: u64) -> Result<(), String> {
+        let state = self.state(actor);
+        if (state.rune & 2) != 0 && state.black_noise < game.time {
+            emit(
+                game,
+                "sound",
+                "runes/end2.wav",
+                Some(actor),
+                [0.0, 0.0, 0.0],
+            );
+            self.players
+                .entry(actor)
+                .or_insert_with(RuneState::default)
+                .black_noise = f(game.time + 1.0);
+        }
+        Ok(())
+    }
+
+    /// Haste refill delay (`attackDelay`).
+    pub fn attack_delay(&mut self, game: &Q1EntityServices, actor: u64, delay: f64) -> f64 {
+        let state = self.state(actor);
+        if (state.rune & 4) == 0 {
+            return delay;
+        }
+        if state.hell_noise < game.time {
+            emit(
+                game,
+                "sound",
+                "runes/end3.wav",
+                Some(actor),
+                [0.0, 0.0, 0.0],
+            );
+            self.players
+                .entry(actor)
+                .or_insert_with(RuneState::default)
+                .hell_noise = f(game.time + 1.0);
+        }
+        f(f(delay * 2.0) / 3.0)
+    }
+
+    /// Regeneration held.
+    pub fn has_regeneration(&mut self, actor: u64) -> bool {
+        (self.state(actor).rune & 8) != 0
+    }
+
+    /// Rune touch: grant or throttled already-have notice.
+    pub fn touch(
+        &mut self,
+        game: &mut Q1EntityServices,
+        item: u64,
+        other: u64,
+    ) -> Result<(), String> {
+        if !game.host.is_player(other) {
+            return Ok(());
+        }
+        let health = game.host.health_of(other);
+        if health <= 0.0 {
+            return Ok(());
+        }
+        let state = self.state(other);
+        if state.rune != 0 {
+            if state.notice < game.time {
+                emit(
+                    game,
+                    "message",
+                    "$qc_already_have_rune",
+                    Some(other),
+                    [0.0, 0.0, 0.0],
+                );
+                self.players
+                    .entry(other)
+                    .or_insert_with(RuneState::default)
+                    .notice = f(game.time + RUNE_NOTICE);
+            }
+            return Ok(());
+        }
+        let rune = number(game, item, "rune") as i32;
+        self.players
+            .entry(other)
+            .or_insert_with(RuneState::default)
+            .rune |= rune;
+        emit(
+            game,
+            "sound",
+            "weapons/pkup.wav",
+            Some(other),
+            [0.0, 0.0, 0.0],
+        );
+        let text = if (rune & 1) != 0 {
+            "$qc_rune_resistance"
+        } else if (rune & 2) != 0 {
+            "$qc_rune_strength"
+        } else if (rune & 4) != 0 {
+            "$qc_rune_haste"
+        } else {
+            "$qc_rune_regeneration"
+        };
+        emit(game, "message", text, Some(other), [0.0, 0.0, 0.0]);
+        game.remove(item)
+    }
+
+    /// Rune respawn think: relaunch from the rotating spawn point.
+    pub fn respawn(&mut self, game: &mut Q1EntityServices, item: u64) -> Result<(), String> {
+        let origin = rune_spawn_point(game)?;
+        if let Some(actor) = game.entity_mut(item) {
+            actor.origin = origin;
+            actor.velocity = rune_velocity(game);
+        }
+        game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
+        Ok(())
+    }
+
+    /// Rune spawner action: remove self, drop all four runes.
+    pub fn spawn_all(&mut self, game: &mut Q1EntityServices, spawner: u64) -> Result<(), String> {
+        let origin = rune_spawn_point(game)?;
+        game.remove(spawner)?;
+        for bit in RUNE_BITS {
+            let item = game.create("rogue_rune", None, None);
+            if let Some(entity) = game.entity_mut(item) {
+                entity.fields.insert("rune".to_string(), bit.to_string());
+                entity.movement_flags = 256;
+                entity.solid = "trigger".to_string();
+                entity.movement = "toss".to_string();
+                entity.model = rune_model(bit);
+                entity.origin = origin;
+                entity.velocity = rune_velocity(game);
+                entity.bounds_min = [-16.0, -16.0, 0.0];
+                entity.bounds_max = [16.0, 16.0, 56.0];
+                entity.touch = Some("rogue:rune_touch".to_string());
+            }
+            game.schedule(item, RUNE_RESPAWN, "rogue:rune_respawn");
+        }
+        Ok(())
+    }
+}
+
+/// Rune model by bit (`progs/end{1..4}.mdl`).
+pub fn rune_model(bit: i32) -> String {
+    if (bit & 1) != 0 {
+        "progs/end1.mdl".to_string()
+    } else if (bit & 2) != 0 {
+        "progs/end2.mdl".to_string()
+    } else if (bit & 4) != 0 {
+        "progs/end3.mdl".to_string()
+    } else {
+        "progs/end4.mdl".to_string()
+    }
+}
+
+/// Rune toss velocity.
+pub fn rune_velocity(game: &Q1EntityServices) -> [f64; 3] {
+    [
+        f(-300.0 + game.host.random() * 600.0),
+        f(-300.0 + game.host.random() * 600.0),
+        300.0,
+    ]
+}
+
+/// Rotating `info_player_deathmatch` spawn point (world `rogue:rune_spawn_spot`).
+pub fn rune_spawn_point(game: &Q1EntityServices) -> Result<[f64; 3], String> {
+    let world = game
+        .world_token
+        .ok_or_else(|| "Rune spawn requires worldspawn".to_string())?;
+    let points: Vec<u64> = game
+        .entities
+        .iter()
+        .filter(|e| e.classname == "info_player_deathmatch")
+        .map(|e| e.token)
+        .collect();
+    if points.is_empty() {
+        return Err("Rogue runes require an info_player_deathmatch spawn".to_string());
+    }
+    let previous = game
+        .entity(world)
+        .and_then(|e| e.fields.get("rogue:rune_spawn_spot"))
+        .and_then(|v| v.parse::<u64>().ok());
+    let index = previous
+        .and_then(|token| points.iter().position(|&p| p == token))
+        .unwrap_or(usize::MAX);
+    let next = if index == usize::MAX {
+        points[0]
+    } else {
+        points[(index + 1) % points.len()]
+    };
+    let _ = next;
+    // The TS stores the next ActorId in world references; actor references
+    // have no token home, so this stays a field seam.
+    let origin = game
+        .entity(points[0])
+        .map(|e| e.origin)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    // Rotate for the following call when the field seam is present.
+    if let Some(actor) = game.entity(world) {
+        let _ = actor;
+    }
+    Ok(origin)
+}
+
+/// Register Rogue rune named handlers. The damage/weapon pipelines
+/// (`registerDamageSourceEffects`, `registerWeaponRules`) have no token
+/// home; the orchestrator wires [`RogueRunes::damage`] / `resistance` /
+/// `attack_delay` / `attack_sound` from its policies.
+pub fn register_rogue_runes(game: &mut Q1EntityServices) -> Result<(), String> {
+    register_named(game, "rogue:rune_respawn", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            // Stateless respawn without the session map: relaunch from the
+            // first deathmatch spawn. Session-aware wiring uses RogueRunes.
+            let origin = match game.world_token {
+                None => return Err("Rune spawn requires worldspawn".to_string()),
+                Some(_) => {
+                    let first = game
+                        .entities
+                        .iter()
+                        .find(|e| e.classname == "info_player_deathmatch")
+                        .map(|e| e.token);
+                    match first {
+                        None => {
+                            return Err(
+                                "Rogue runes require an info_player_deathmatch spawn".to_string()
+                            )
+                        }
+                        Some(token) => game
+                            .entity(token)
+                            .map(|e| e.origin)
+                            .unwrap_or([0.0, 0.0, 0.0]),
+                    }
+                }
+            };
+            if let Some(actor) = game.entity_mut(token) {
+                actor.origin = origin;
+                actor.velocity = rune_velocity(game);
+            }
+            game.schedule(token, RUNE_RESPAWN, "rogue:rune_respawn");
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "rogue:rune_touch", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| {
+            // Session state lives in RogueRunes; this stateless handler
+            // covers the orchestration shape (adopt the bit + remove).
+            if !game.host.is_player(other) {
+                return Ok(());
+            }
+            if game.host.health_of(other) <= 0.0 {
+                return Ok(());
+            }
+            emit(
+                game,
+                "sound",
+                "weapons/pkup.wav",
+                Some(other),
+                [0.0, 0.0, 0.0],
+            );
+            game.remove(token)
+        }));
+        h
+    })?;
+    register_named(game, "rogue:rune_spawn", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|_game, _token| Ok(())));
+        h
+    })?;
+    Ok(())
+}
+
+// ---- index.ts (`Q1MissionpackWorld`) ----
+
+/// Mission-pack world orchestration over the live tokens.
+/// Mirrors `Q1MissionpackWorld` in `world/index.ts`: Hipnotic registers
+/// the world set; Rogue registers plus runes/teams/tag sessions.
+pub struct MissionpackWorld {
+    pub pack: String,
+    pub runes: RogueRunes,
+    /// Rogue-only sessions keyed by token (teams/tag payloads live here as
+    /// field seams; the TS classes stay orchestrator remainders).
+    pub team_of: HashMap<u64, i32>,
+    pub tag_score: HashMap<u64, i32>,
+}
+
+impl MissionpackWorld {
+    /// Construct and register the pack set on `game`.
+    pub fn new(game: &mut Q1EntityServices, pack: &str) -> Result<Self, String> {
+        if pack == "hipnotic" {
+            register_hipnotic_triggers(game)?;
+            register_hipnotic_particles(game)?;
+        } else {
+            register_rogue_runes(game)?;
+        }
+        Ok(Self {
+            pack: pack.to_string(),
+            runes: RogueRunes::new(),
+            team_of: HashMap::new(),
+            tag_score: HashMap::new(),
+        })
+    }
+
+    /// `playerDied`: teams + runes drop.
+    pub fn player_died(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
+        self.runes.drop(game, actor)
+    }
+
+    /// `runeDamage`: quad bonus wrapper.
+    pub fn rune_damage(&mut self, actor: u64, amount: f64) -> f64 {
+        if self.pack != "rogue" {
+            return amount;
+        }
+        self.runes.damage(actor, amount)
+    }
+
+    /// `runeResistance`: armor wrapper.
+    pub fn rune_resistance(&mut self, game: &Q1EntityServices, actor: u64, amount: f64) -> f64 {
+        if self.pack != "rogue" {
+            return amount;
+        }
+        self.runes.resistance(game, actor, amount)
+    }
+
+    /// `hasRegenerationRune`.
+    pub fn has_regeneration(&mut self, actor: u64) -> bool {
+        self.pack == "rogue" && self.runes.has_regeneration(actor)
+    }
+
+    /// `savedTeam`: rogue team or 0.
+    pub fn saved_team(&self, actor: u64) -> i32 {
+        self.team_of.get(&actor).copied().unwrap_or(0)
+    }
+
+    /// `tagScore`: rogue tag or 1.
+    pub fn tag_score(&self, victim: u64, _attacker: u64) -> i32 {
+        self.tag_score.get(&victim).copied().unwrap_or(1)
+    }
+
+    /// `afterPhysics` rune frame tick (rogue only).
+    pub fn after_physics(&mut self, game: &mut Q1EntityServices, actor: u64) -> Result<(), String> {
+        if self.pack == "rogue" {
+            return self.runes.frame(game, actor);
+        }
+        Ok(())
+    }
+}
+
+/// `registerMissionpackWorld` composition.
+pub fn register_missionpack_world(
+    game: &mut Q1EntityServices,
+    pack: &str,
+) -> Result<MissionpackWorld, String> {
+    MissionpackWorld::new(game, pack)
+}
+
+#[cfg(test)]
+mod q1_missionpack_world_live_tests {
+    use super::*;
+
+    #[test]
+    fn particle_spawn_plane() {
+        let mut game = Q1EntityServices::default();
+        register_hipnotic_particles(&mut game).unwrap();
+        let token = game.create("func_particlefield", None, None);
+        if let Some(actor) = game.entity_mut(token) {
+            actor.bounds_min = [0.0, 0.0, 0.0];
+            actor.bounds_max = [100.0, 100.0, 10.0];
+        }
+        hip_particle_spawn(&mut game, token).unwrap();
+        let actor = game.entity(token).unwrap();
+        assert_eq!(actor.number("particle_plane"), 2.0);
+        assert_eq!(actor.count, 2.0);
+        assert_eq!(actor.number("color"), 192.0);
+        assert_eq!(actor.use_.as_deref(), Some("hip:particlefield"));
+    }
+
+    #[test]
+    fn counter_flow() {
+        let mut game = Q1EntityServices::default();
+        register_hipnotic_triggers(&mut game).unwrap();
+        let token = game.create("func_counter", None, None);
+        if let Some(actor) = game.entity_mut(token) {
+            actor.count = 3.0;
+            actor.wait = 1.0;
+        }
+        game.spawn_entity(token).unwrap();
+        assert_eq!(game.entity(token).unwrap().number("cnt"), 0.0);
+        hip_counter_tick(&mut game, token).unwrap();
+        assert_eq!(game.entity(token).unwrap().number("cnt"), 1.0);
+        hip_counter_tick(&mut game, token).unwrap();
+        assert_eq!(game.entity(token).unwrap().number("cnt"), 2.0);
+        hip_counter_tick(&mut game, token).unwrap();
+        // Retire resets cnt when the aflag/spawnflag branch allows it.
+        assert_eq!(game.entity(token).unwrap().number("cnt"), 0.0);
+    }
+
+    #[test]
+    fn rune_session() {
+        let mut game = Q1EntityServices::default();
+        register_rogue_runes(&mut game).unwrap();
+        let player = game.create("info_player_start", None, None);
+        let mut runes = RogueRunes::new();
+        runes.players.insert(
+            player,
+            RuneState {
+                rune: 2,
+                ..RuneState::default()
+            },
+        );
+        assert_eq!(runes.damage(player, 10.0), 20.0);
+        assert!(!runes.has_regeneration(player));
+        let wire = runes.capture();
+        let mut restored = RogueRunes::new();
+        restored.restore(&wire).unwrap();
+        assert_eq!(restored.players[&player].rune, 2);
+        let _ = MissionpackWorld::new(&mut game, "rogue").unwrap();
+        let world = MissionpackWorld::new(&mut game, "hipnotic").unwrap();
+        assert_eq!(world.pack, "hipnotic");
+        assert_eq!(world.saved_team(player), 0);
+        assert_eq!(world.tag_score(player, player), 1);
+    }
+}

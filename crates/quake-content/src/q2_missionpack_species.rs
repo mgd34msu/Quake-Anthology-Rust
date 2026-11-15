@@ -222,6 +222,51 @@ pub const SPECIES: &[Species] = &[
         scale: 1.0,
         initial_move: "infantry_move_stand",
     },
+    // Rogue jumpers (`missionpacks/monsters/rogue-jumpers.ts`): the
+    // berserk, mutant, and parasite definitions spread the base
+    // definitions, so the species rows keep the base stats.
+    Species {
+        classname: "monster_berserk",
+        kind: "berserk",
+        model: "models/monsters/berserk/tris.md2",
+        health: 240.0,
+        gib: -60.0,
+        mass: 250.0,
+        scale: 1.0,
+        initial_move: "berserk_move_stand",
+    },
+    Species {
+        classname: "monster_mutant",
+        kind: "mutant",
+        model: "models/monsters/mutant/tris.md2",
+        health: 300.0,
+        gib: -120.0,
+        mass: 300.0,
+        scale: 1.0,
+        initial_move: "mutant_move_stand",
+    },
+    Species {
+        classname: "monster_parasite",
+        kind: "parasite",
+        model: "models/monsters/parasite/tris.md2",
+        health: 175.0,
+        gib: -50.0,
+        mass: 250.0,
+        scale: 1.0,
+        initial_move: "parasite_move_stand",
+    },
+    // Xatrix brain (`missionpacks/monsters/xatrix-variants.ts`
+    // `xatrixBrainDefinition`): spreads the base brain definition.
+    Species {
+        classname: "monster_brain",
+        kind: "brain",
+        model: "models/monsters/brain/tris.md2",
+        health: 300.0,
+        gib: -150.0,
+        mass: 400.0,
+        scale: 1.0,
+        initial_move: "brain_move_stand",
+    },
 ];
 
 /// Shared monster-power inventory item (`power-armor.ts`).
@@ -276,6 +321,10 @@ mod missionpack_species_tests {
             "monster_widow2",
             "monster_chick_heat",
             "monster_kamikaze",
+            "monster_berserk",
+            "monster_mutant",
+            "monster_parasite",
+            "monster_brain",
         ] {
             assert!(species(wanted).is_some(), "{wanted}");
         }
@@ -283,6 +332,11 @@ mod missionpack_species_tests {
         assert_eq!(species("monster_widow2").unwrap().health, 2800.0);
         assert_eq!(species("monster_medic_commander").unwrap().health, 600.0);
         assert_eq!(species("monster_kamikaze").unwrap().mass, 100.0);
+        // Rogue jumpers + xatrix brain keep the base stats.
+        assert_eq!(species("monster_berserk").unwrap().health, 240.0);
+        assert_eq!(species("monster_mutant").unwrap().health, 300.0);
+        assert_eq!(species("monster_parasite").unwrap().health, 175.0);
+        assert_eq!(species("monster_brain").unwrap().health, 300.0);
         // Power armor (`power-armor.ts` initialize hooks).
         assert_eq!(power_armor("monster_boss5"), Some(("shield", 400)));
         assert_eq!(power_armor("monster_gladb"), Some(("shield", 400)));

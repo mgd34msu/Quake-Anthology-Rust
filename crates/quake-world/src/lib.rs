@@ -152,3 +152,5 @@ pub mod q1_client_visibility;
 pub mod q3_engine_world;
 pub mod world_navigation;
 pub mod world_prediction;
+pub mod q3_allocation;
+pub mod session_mods;

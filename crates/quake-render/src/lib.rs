@@ -109,3 +109,5 @@ pub use raster::{
 pub mod particles_q3_system;
 pub mod scene_world;
 pub mod q1_fog_state;
+pub mod camera_application;
+pub mod material2d;

@@ -290,3 +290,6 @@ pub mod q3_host;
 pub mod services_admin;
 pub mod demo_playback;
 pub mod recorded_source;
+pub mod ipx_host;
+pub mod kex_channel;
+pub mod q2_prediction;

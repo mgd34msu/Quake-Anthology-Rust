@@ -396,3 +396,5 @@ world/move/render/net/bots 306/100/0/11 · foundations 260/18/2/15.
 Remaining work is now dominated by partials (live wiring inside
 ported kernels) plus 117 missing files concentrated in app
 simulation hosts (44), Q1 quakec/world (17), foundations (15).
+- After Waves 6–10 integrated (missing-file wave): interim only;
+  replaced by the next 9-cluster re-audit.
