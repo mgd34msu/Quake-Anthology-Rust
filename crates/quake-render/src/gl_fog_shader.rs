@@ -10,7 +10,7 @@ pub const FOG_PASS_HEIGHT: i32 = 1;
 pub const FOG_PASS_SKY: i32 = 2;
 
 /// `FogPassKind` in `render/gl/fog-shader.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FogPassKind {
     Global,
     Height,

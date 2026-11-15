@@ -11,7 +11,7 @@
 //! `prepareView` emission needs the DecodedWorld contracts and the
 //! material batch pipeline and stays staged.
 
-use crate::materials::lighting::{Q2LightStyle, SurfaceDynamicLight};
+use crate::materials::lighting::Q2LightStyle;
 use crate::materials::fog::FogPlane;
 use crate::materials::q3_lighting::DynamicLight;
 use crate::view::{camera_frustum, model_scale, world_point, SceneCamera, ViewModelTransform};

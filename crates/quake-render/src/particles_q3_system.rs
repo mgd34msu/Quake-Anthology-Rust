@@ -214,7 +214,7 @@ pub fn load_particle_animations(
     register: &mut dyn FnMut(&str) -> Option<ParticleShader>,
     source: ParticleSource,
 ) -> ParticleAnimationFrames {
-    let load = |name: &str| -> Vec<Option<ParticleShader>> {
+    let mut load = |name: &str| -> Vec<Option<ParticleShader>> {
         let mut frames = Vec::with_capacity(animation_count(name));
         frames.push(register(&format!("{name}1")));
         for frame in 2..=animation_count(name) {

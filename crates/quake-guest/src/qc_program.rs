@@ -244,6 +244,7 @@ impl QcProgram {
                 type_word: definition.value_type.as_str().to_string(),
             })
             .collect()
+    }
 }
 
 /// Convert a program function to the machine's builtin-marked shape.

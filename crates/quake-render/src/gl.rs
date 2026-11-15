@@ -1015,14 +1015,6 @@ impl GlStub {
         Ok(())
     }
 
-    pub fn set_viewport(&mut self, x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
-        if !self.available {
-            return Err("OpenGL is unavailable".to_string());
-        }
-        self.state.viewport = [x, y, width, height];
-        Ok(())
-    }
-
     pub fn set_clear_color(&mut self, r: f32, g: f32, b: f32, a: f32) -> Result<(), String> {
         if !self.available {
             return Err("OpenGL is unavailable".to_string());

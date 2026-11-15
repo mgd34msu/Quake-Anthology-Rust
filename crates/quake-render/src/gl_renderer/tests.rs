@@ -493,9 +493,9 @@ fn executor_dispatch_produces_draw_calls() {
         fn image_applied(&mut self, operation: &ImageResourceOperation) {
             let entry = match operation {
                 ImageResourceOperation::TextureMode { .. } => "image texture-mode",
-                other => "image resource",
+                _ => "image resource",
             };
-            let _ = other;
+            let _ = operation;
             self.log.borrow_mut().push(entry.to_string());
         }
         fn swap(&mut self, backend: &mut dyn RendererBackend, _captures: &[u64]) {
