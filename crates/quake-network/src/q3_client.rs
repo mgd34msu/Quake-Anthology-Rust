@@ -436,7 +436,8 @@ impl Q3ContentReferences {
             by_mount.insert(pack.mount_id.clone(), pack.clone());
         }
         let catalog: Vec<PakCatalogEntry> = packs.iter().map(|pack| pack.pack.clone()).collect();
-        let references = PakReferences::new(catalog, checksum_feed, Box::new(|| 0.5))?;
+        let random: Box<dyn FnMut() -> f64> = Box::new(|| 0.5);
+        let references = PakReferences::new(catalog, checksum_feed, random)?;
         Ok(Self { packs, by_mount, references })
     }
 

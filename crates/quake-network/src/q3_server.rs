@@ -567,7 +567,7 @@ mod q3_server_tests {
         first.server_time = 100;
         let mut second = WireUserCommand::zero();
         second.server_time = 200;
-        connection.user_move(&bindings, &[first, second], 9).expect("move");
+        connection.user_move(&bindings, &[first.clone(), second], 9).expect("move");
         assert_eq!(connection.phase, Q3Phase::Active);
         assert_eq!(connection.delta_message, 9);
         assert_eq!(connection.last_user_command.server_time, 200);

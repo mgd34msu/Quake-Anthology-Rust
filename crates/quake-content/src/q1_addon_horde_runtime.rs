@@ -213,8 +213,9 @@ impl Q1Horde {
             Self::schedule(game, manager, "wave", 1.0);
             return Ok(());
         };
+        let wait = game.time + 5.0;
         if let Some(actor) = game.entity_mut(point) {
-            actor.wait = game.time + 5.0;
+            actor.wait = wait;
         }
         let _ = game.dispatch_use(point, Some(manager), game.entity(manager).and_then(|e| e.activator));
         let (origin, angles) = game.entity(point).map(|e| (e.origin, e.angles)).unwrap_or(([0.0; 3], [0.0; 3]));
@@ -589,8 +590,9 @@ fn register_door_touch(game: &mut Q1EntityServices) -> Result<(), String> {
                 if attack_finished > game.time {
                     return Ok(());
                 }
+                let attack_finished_until = game.time + 2.0;
                 if let Some(actor) = game.entity_mut(master) {
-                    actor.attack_finished = game.time + 2.0;
+                    actor.attack_finished = attack_finished_until;
                 }
                 let message = game.entity(master).map(|e| e.message.clone()).unwrap_or_default();
                 if !message.is_empty() {

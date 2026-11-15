@@ -330,7 +330,7 @@ impl Q1AddonContext {
             match kind {
                 "word" => {
                     let token = parts.next().and_then(|v| v.parse::<u64>().ok());
-                    let name = parts.next().to_string();
+                    let name = parts.next().unwrap_or_default().to_string();
                     let value = parts.next().and_then(|v| v.parse::<f64>().ok());
                     if let (Some(token), Some(value)) = (token, value) {
                         self.player_words.entry(token).or_default().insert(name, value);
@@ -338,7 +338,7 @@ impl Q1AddonContext {
                 }
                 "ref" => {
                     let token = parts.next().and_then(|v| v.parse::<u64>().ok());
-                    let name = parts.next().to_string();
+                    let name = parts.next().unwrap_or_default().to_string();
                     let target = match parts.next() {
                         Some("-") => None,
                         Some(v) => v.parse::<u64>().ok(),

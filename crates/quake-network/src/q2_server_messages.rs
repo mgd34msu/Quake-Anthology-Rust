@@ -22,11 +22,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use crate::q2_constants::ComError;
+use crate::q2_constants::{ComError, ERR_DROP};
 use crate::q2_message::{
     check_message_read, create_message, load_message, message_bytes, msg_read_byte,
     msg_read_long, msg_read_short, msg_read_string, msg_read_word, msg_write_byte,
-    msg_write_float, msg_write_long, msg_write_short, msg_write_string, Q2SzBuf, ERR_DROP,
+    msg_write_float, msg_write_long, msg_write_short, msg_write_string, Q2SzBuf,
 };
 
 /// `Com_Error` (`errors.ts`).

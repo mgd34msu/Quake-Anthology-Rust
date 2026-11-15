@@ -388,7 +388,7 @@ pub fn register_mg3_demodog(game: &mut crate::q1_entity_services::Q1EntityServic
         {
             let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
             handlers.touch = Some(std::sync::Arc::new(|game, token, other, _normal| {
-                if game.entity(token).map(|e| e.touch.as_deref()) == Some(format!("{DEMODOG_PREFIX}:jump_touch").as_str()) {
+                if game.entity(token).and_then(|e| e.touch.as_deref()) == Some(format!("{DEMODOG_PREFIX}:jump_touch").as_str()) {
                     if let Some(actor) = game.entity_mut(token) {
                         actor.touch = None;
                     }
@@ -548,9 +548,10 @@ pub fn register_ordinary_addon_monsters(game: &mut crate::q1_entity_services::Q1
             let health = species.health as f64;
             let species_name = species.species.to_string();
             let prefix_clone = prefix.clone();
-            let spawn = std::sync::Arc::new(move |game, token| {
+            let classname_captured = classname.clone();
+            let spawn = std::sync::Arc::new(move |game: &mut crate::q1_entity_services::Q1EntityServices, token: u64| {
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.fields.insert("addon.monsterClass".to_string(), classname.clone());
+                    actor.fields.insert("addon.monsterClass".to_string(), classname_captured.clone());
                     actor.max_health = health;
                     actor.pain = Some(format!("{prefix_clone}:monster_pain"));
                     actor.die = Some(format!("{prefix_clone}:monster_die"));
@@ -568,6 +569,7 @@ pub fn register_ordinary_addon_monsters(game: &mut crate::q1_entity_services::Q1
         }
     }
     if program == "mg3" {
+        let prefix_rocket = prefix.clone();
         game.register_spawn(
             "monster_ogre_rocket",
             std::sync::Arc::new(move |game, token| {
@@ -578,10 +580,10 @@ pub fn register_ordinary_addon_monsters(game: &mut crate::q1_entity_services::Q1
                     actor.fields.insert("projectiles_max".to_string(), "2".to_string());
                     actor.fields.insert("projectiles".to_string(), "2".to_string());
                     actor.max_health = 400.0;
-                    actor.pain = Some(format!("{prefix}:monster_pain"));
-                    actor.die = Some(format!("{prefix}:monster_die"));
+                    actor.pain = Some(format!("{prefix_rocket}:monster_pain"));
+                    actor.die = Some(format!("{prefix_rocket}:monster_die"));
                 }
-                ordinary_spawn_init(game, token, "ogre_rocket", &prefix)?;
+                ordinary_spawn_init(game, token, "ogre_rocket", &prefix_rocket)?;
                 Ok(())
             }),
         )?;
@@ -701,7 +703,8 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
         &format!("{prefix}:slime_missile_touch"),
         {
             let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
-            handlers.touch = Some(std::sync::Arc::new(|game, token, other, _normal| {
+            let touch_prefix = prefix.clone();
+            handlers.touch = Some(std::sync::Arc::new(move |game, token, other, _normal| {
                 if game.entity(token).and_then(|e| e.owner) == Some(other) {
                     return Ok(());
                 }
@@ -713,6 +716,7 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
                 }
                 let tar = game.create("monster_tarbaby", None, None);
                 let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+                let slime_text = game.entity(token).map(|e| e.text("slime")).unwrap_or_default();
                 if let Some(actor) = game.entity_mut(tar) {
                     actor.fields.insert("addon.monsterClass".to_string(), "monster_tarbaby".to_string());
                     actor.max_health = 80.0;
@@ -724,11 +728,11 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
                     actor.origin = [origin[0], origin[1], origin[2] + 25.0];
                     actor.bounds_min = [-16.0, -16.0, -24.0];
                     actor.bounds_max = [16.0, 16.0, 32.0];
-                    actor.fields.insert("slime".to_string(), game.entity(token).map(|e| e.text("slime")).unwrap_or_default());
+                    actor.fields.insert("slime".to_string(), slime_text);
                     actor.fields.insert("allowPathFind".to_string(), "1".to_string());
                     actor.fields.insert("combat_style".to_string(), "2".to_string());
                 }
-                game.schedule(tar, 0.1, &format!("{prefix}:slime_start_check"));
+                game.schedule(tar, 0.1, &format!("{touch_prefix}:slime_start_check"));
                 game.remove(token)?;
                 Ok(())
             }));
@@ -739,8 +743,9 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
         &format!("{prefix}:slime_start_check"),
         {
             let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
-            handlers.action = Some(std::sync::Arc::new(|game, token| {
-                game.schedule(token, 0.1, &format!("{prefix}:monster_found"));
+            let action_prefix = prefix.clone();
+            handlers.action = Some(std::sync::Arc::new(move |game, token| {
+                game.schedule(token, 0.1, &format!("{action_prefix}:monster_found"));
                 Ok(())
             }));
             handlers

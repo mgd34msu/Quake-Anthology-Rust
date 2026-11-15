@@ -566,7 +566,7 @@ impl KexLanHost {
             }
             ids.push(id);
         }
-        let first = self.players.iter().position(|player| Some(player.id) == ids.first()).unwrap_or(0) as u64;
+        let first = self.players.iter().position(|player| Some(player.id) == ids.first().copied()).unwrap_or(0) as u64;
         let mut payload = KexWriter::new();
         payload.string("CRANTIME")?;
         payload.integer(first)?;
@@ -778,7 +778,7 @@ mod q2_mvd_tests {
         assert_eq!(client2.players().len(), 2);
         host.set_attribute("map", "q2dm1").expect("attribute");
         assert_eq!(host.attributes().get("map").map(String::as_str), Some("q2dm1"));
-        let query_host = KexLanHost::new("h", 1, 8).expect("query host");
+        let mut query_host = KexLanHost::new("h", 1, 8).expect("query host");
         let mut query_writer = KexWriter::new();
         query_writer.string("CRANTIME").expect("q1");
         query_writer.string("QuakeII").expect("q2");

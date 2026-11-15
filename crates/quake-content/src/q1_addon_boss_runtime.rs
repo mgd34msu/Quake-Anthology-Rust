@@ -205,10 +205,11 @@ pub fn start_mg3_monster(game: &mut Q1EntityServices, token: u64, callback_prefi
                 actor.fields.insert("movetarget".to_string(), format!("{}", first));
                 actor.fields.insert("goalentity".to_string(), format!("{}", first));
             }
+            let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+            let target_origin = game.entity(first).map(|e| e.origin).unwrap_or(origin);
             if let Some(actor) = game.entity_mut(token) {
                 actor.monster_path = target.clone();
-                let origin = actor.origin;
-                actor.ideal_yaw = yaw_for(sub(game.entity(first).map(|e| e.origin).unwrap_or(origin), origin));
+                actor.ideal_yaw = yaw_for(sub(target_origin, origin));
             }
         }
     }
@@ -224,27 +225,30 @@ fn yaw_for(delta: [f64; 3]) -> f64 {
 
 /// Register the shared `:start`/`:walk` hooks (`registerMg3MonsterStartup`).
 pub fn register_mg3_monster_startup(game: &mut Q1EntityServices, name: &str) -> Result<(), String> {
+    let name_owned = name.to_string();
     game.named.register(
-        &format!("{name}:start"),
+        &format!("{name_owned}:start"),
         {
             let mut handlers = Q1CallbackHandlers::none();
+            let start_name = name_owned.clone();
             handlers.use_ = Some(Arc::new(move |game, token, _other, activator| {
                 if let Some(actor) = game.entity_mut(token) {
                     actor.activator = activator;
                 }
-                start_mg3_monster(game, token, name);
+                start_mg3_monster(game, token, &start_name);
                 Ok(())
             }));
             handlers
         },
     )?;
     game.named.register(
-        &format!("{name}:walk"),
+        &format!("{name_owned}:walk"),
         {
             let mut handlers = Q1CallbackHandlers::none();
+            let walk_name = name_owned.clone();
             handlers.use_ = Some(Arc::new(move |game, token, _other, _activator| {
                 if let Some(actor) = game.entity_mut(token) {
-                    actor.use_ = Some(format!("{name}:monster_use"));
+                    actor.use_ = Some(format!("{walk_name}:monster_use"));
                     actor.monster_pause_until = 0.0;
                 }
                 Ok(())
@@ -331,6 +335,8 @@ pub fn ghost_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String
         }
     }
     emit(game, "health", "10", Some(token), [0.0, 0.0, 0.0]);
+    let random_angle = if game.contains(token) { game.host.random() } else { 0.0 };
+    let random_count = if game.contains(token) { game.host.random() } else { 0.0 };
     if let Some(actor) = game.entity_mut(token) {
         actor.max_health = 10.0;
         actor.solid = "slidebox".to_string();
@@ -345,9 +351,9 @@ pub fn ghost_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String
         actor.bounds_max = [16.0, 16.0, 32.0];
         actor.dest1 = actor.origin;
         let wait = actor.wait;
-        let forward = crate::q1_registration::forward([0.0, game.host.random() * 360.0, 0.0]);
+        let forward = crate::q1_registration::forward([0.0, random_angle * 360.0, 0.0]);
         actor.dest2 = [actor.dest1[0] + forward[0] * wait, actor.dest1[1] + forward[1] * wait, actor.dest1[2] + forward[2] * wait];
-        actor.count = (game.host.random() * 5.0 + 0.5).floor() + 3.0;
+        actor.count = (random_count * 5.0 + 0.5).floor() + 3.0;
     }
     Ok(())
 }
@@ -362,10 +368,10 @@ pub fn ghost_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Resu
         }
         "ghost:ghost_stand5" => {
             let count = game.entity(token).map(|e| e.count).unwrap_or(0.0) - 1.0;
+            let forward = if count == 0.0 { crate::q1_registration::forward([0.0, game.host.random() * 360.0, 0.0]) } else { [0.0; 3] };
             if let Some(actor) = game.entity_mut(token) {
                 actor.count = count;
                 if count == 0.0 {
-                    let forward = crate::q1_registration::forward([0.0, game.host.random() * 360.0, 0.0]);
                     let wait = actor.wait;
                     actor.dest2 = [actor.dest1[0] + forward[0] * wait, actor.dest1[1] + forward[1] * wait, actor.dest1[2] + forward[2] * wait];
                 }
@@ -382,8 +388,9 @@ pub fn ghost_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Resu
             }
         }
         "ghost:ghost_run6" => {
+            let roll = if game.contains(token) { game.host.random() } else { 0.0 };
             if let Some(actor) = game.entity_mut(token) {
-                actor.count = (game.host.random() * 5.0 + 0.5).floor() + 3.0;
+                actor.count = (roll * 5.0 + 0.5).floor() + 3.0;
             }
         }
         "ghost:ghost_diea1" => {
@@ -550,6 +557,7 @@ pub fn register_orb(game: &mut Q1EntityServices) -> Result<(), String> {
 
 pub fn szombie_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     emit(game, "health", "60", Some(token), [0.0, 0.0, 0.0]);
+    let first_player = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
     if let Some(actor) = game.entity_mut(token) {
         actor.max_health = SZOMBIE_HEALTH as f64;
         actor.solid = "none".to_string();
@@ -567,7 +575,7 @@ pub fn szombie_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
         }
         actor.pain = Some("mg3:szombie:monster_pain".to_string());
         actor.die = Some("mg3:szombie:monster_die".to_string());
-        actor.monster_enemy = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
+        actor.monster_enemy = first_player;
         actor.frame = 174;
     }
     set_field(game, token, "combat_style", 2.0);
@@ -590,8 +598,9 @@ pub fn spawn_shub_zombie(game: &mut Q1EntityServices) -> Option<u64> {
     }
     let index = szombie_spawn_index(game.host.random(), eligible);
     let point = *points.get(index.min(points.len().saturating_sub(1)))?;
+    let wait = game.time + 8.0;
     if let Some(actor) = game.entity_mut(point) {
-        actor.wait = game.time + 8.0;
+        actor.wait = wait;
     }
     let zombie = game.create("monster_szombie", None, None);
     if let Some(actor) = game.entity_mut(zombie) {
@@ -722,6 +731,7 @@ pub fn register_sacrifice(game: &mut Q1EntityServices) -> Result<(), String> {
     game.register_spawn(
         "misc_sacrifice",
         Arc::new(|game, token| {
+            let roll = if game.entity(token).map(|e| (e.spawnflags as i64 & 2) != 0).unwrap_or(true) { 0.0 } else { game.host.random() };
             if let Some(actor) = game.entity_mut(token) {
                 actor.use_ = Some("mg3:sacrifice_gib".to_string());
                 actor.die = Some("mg3:sacrifice_gib".to_string());
@@ -740,7 +750,7 @@ pub fn register_sacrifice(game: &mut Q1EntityServices) -> Result<(), String> {
                     actor.fields.insert("dest".to_string(), format!("{} {} {}", origin[0], origin[1], origin[2]));
                 } else {
                     actor.model = "progs/player_hanging_animated.mdl".to_string();
-                    actor.count = 5.0 + (game.host.random() * 65.0 + 0.5).floor();
+                    actor.count = 5.0 + (roll * 65.0 + 0.5).floor();
                     actor.frame = actor.count as i32;
                 }
             }
@@ -821,9 +831,9 @@ pub fn spawn_spammer(game: &mut Q1EntityServices, owner: u64) -> u64 {
 pub fn spawn_swiper(game: &mut Q1EntityServices, owner: u64) -> u64 {
     let child = oldnew_child(game, owner);
     let (count, aflag) = game.entity(child).map(|e| (0.0, e.number("aflag"))).unwrap_or((0.0, 0.0));
+    let owner_angles = game.entity(owner).map(|e| e.angles).unwrap_or([0.0; 3]);
     if let Some(actor) = game.entity_mut(child) {
         actor.count = count;
-        let owner_angles = game.entity(owner).map(|e| e.angles).unwrap_or([0.0; 3]);
         actor.angles = owner_angles;
         actor.fields.insert("aflag".to_string(), format!("{}", crate::q1_entity::f(aflag)));
     }
@@ -840,6 +850,7 @@ pub fn spawn_eye(game: &mut Q1EntityServices, owner: u64) -> u64 {
     let eye = game.create("oldnew_eye", None, None);
     let origin = game.entity(owner).map(|e| e.origin).unwrap_or([0.0; 3]);
     let origin = [origin[0], origin[1], origin[2] + 300.0];
+    let first_player = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
     if let Some(actor) = game.entity_mut(eye) {
         actor.model = "progs/teleporter_eye.mdl".to_string();
         actor.solid = "slidebox".to_string();
@@ -855,7 +866,7 @@ pub fn spawn_eye(game: &mut Q1EntityServices, owner: u64) -> u64 {
         actor.origin = origin;
         actor.bounds_min = [-32.0, -32.0, -24.0];
         actor.bounds_max = [32.0, 32.0, 64.0];
-        if let Some(first) = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token) {
+        if let Some(first) = first_player {
             actor.monster_enemy = Some(first);
             actor.fields.insert("enemy".to_string(), format!("{}", first));
         }

@@ -188,7 +188,7 @@ impl DownloadSink {
         let staged = parent.join(&partial);
         File::create(&staged).map_err(|error| format!("Download staging failed: {error}"))?;
         Ok(Self {
-            parent,
+            parent: parent.clone(),
             staged,
             target: parent.join(&leaf),
             expected: DownloadExpectationKind::Protocol(expected),
@@ -819,13 +819,14 @@ mod services_downloads_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let address = listener.local_addr().expect("addr");
         let expected_digest = digest_of(&bytes);
+        let server_bytes = bytes.clone();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut request = [0u8; 4096];
             let _ = stream.read(&mut request);
-            let body = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+            let body = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", server_bytes.len());
             let mut full = body.into_bytes();
-            full.extend_from_slice(&bytes);
+            full.extend_from_slice(&server_bytes);
             stream.write_all(&full).expect("write");
         });
         let url = format!("http://{address}/pak.pak");

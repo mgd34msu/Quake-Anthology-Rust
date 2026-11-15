@@ -27,7 +27,7 @@ impl PakReferenceFlag {
 }
 
 /// `PakCatalogEntry` in `src/network/q3/pak-references.ts`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PakCatalogEntry {
     pub game: String,
     pub basename: String,
