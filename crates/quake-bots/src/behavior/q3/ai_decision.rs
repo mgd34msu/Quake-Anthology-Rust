@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Decision network helpers. Port of `bots/behavior/q3/ai-decision.ts`
-//! (pure decision constants; the `botDeathmatch*` tree remains staged).
+//! (`botDeathmatch` node dispatch via `run_ai_node` over the
+//! `DecisionHost` / `SeekHost` / `ActivateHost` seams).
 
 use super::ai_context::GameAiContext;
 use super::ai_state::BotState;
@@ -1616,17 +1617,33 @@ fn bot_goal_of(goal: super::ai_state::BotGoalState) -> crate::behavior::library:
 }
 
 /// Source `runAiNode` dispatch; false runs the next node in
-/// the same think.
+/// the same think. A scripted order re-enters `seek-ltg`
+/// first (except on the exempt nodes), exactly like the TS
+/// `botOrderActive` pre-check. `None` returns false (the
+/// `botDeathmatch` caller enters `seek-ltg` before dispatch,
+/// so no node is a caller error here rather than the TS panic).
 pub fn run_ai_node(
     switches: &mut Vec<String>,
     host: &mut impl LtgHost,
     state: &mut super::ai_state::BotState,
 ) -> bool {
+    if crate::behavior::orders::bot_order_active(state.scripted_order.as_ref())
+        && !matches!(
+            state.ai_node,
+            Some(AiNode::SeekLtg)
+                | Some(AiNode::SeekActivateEntity)
+                | Some(AiNode::Respawn)
+                | Some(AiNode::Observer)
+                | Some(AiNode::Intermission)
+        )
+    {
+        ai_enter_seek_ltg(switches, &*host, state, "scripted order");
+    }
     match state.ai_node {
         Some(AiNode::Intermission) => ai_node_intermission(switches, &*host, state),
         Some(AiNode::Observer) => ai_node_observer(switches, &*host, state),
         Some(AiNode::Stand) => ai_node_stand(switches, &*host, state),
-        Some(AiNode::SeekActivateEntity) => false,
+        Some(AiNode::SeekActivateEntity) => ai_node_seek_activate_entity(switches, &*host, state),
         Some(AiNode::SeekNbg) => ai_node_seek_nbg(switches, &*host, state),
         Some(AiNode::SeekLtg) => ai_node_seek_ltg(switches, host, state),
         Some(AiNode::BattleFight) => ai_node_battle_fight(switches, &*host, state),
@@ -1638,7 +1655,11 @@ pub fn run_ai_node(
     }
 }
 
-pub trait LtgHost: BattleHost {
+/// Long-term-goal host: the seek-ltg body plus the dispatch
+/// seams every node needs. `ActivateHost` is a supertrait so
+/// `run_ai_node` can dispatch `seek-activate-entity` through
+/// the same host (the TS dispatch shares one context).
+pub trait LtgHost: BattleHost + ActivateHost {
     fn chat_start(&self, state: &super::ai_state::BotState) -> bool;
     fn wants_to_camp(&self, state: &super::ai_state::BotState) -> bool;
     fn scripted_goal(

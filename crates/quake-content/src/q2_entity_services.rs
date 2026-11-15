@@ -187,3 +187,62 @@ mod q2_entity_services_tests {
         assert_eq!(next_sequence(&mut seq), 6);
     }
 }
+
+/// Member eligibility for `findTeams` under one master: the candidate is
+/// not the master, sorts after the master, shares the team name, and is
+/// not already a member (`flags & 0x400`).
+pub fn team_member_eligible(
+    is_self: bool,
+    member_slot: i32,
+    master_slot: i32,
+    team_match: bool,
+    already_member: bool,
+) -> bool {
+    !is_self && member_slot > master_slot && team_match && !already_member
+}
+
+/// Rerelease train repair applies to flagged `func_train` masters with
+/// spawnflag 8 (`G_FixTeams`).
+pub fn train_repair_applies(classname: &str, spawnflags: i32, flagged: bool) -> bool {
+    classname == "func_train" && (spawnflags & 8) != 0 && flagged
+}
+
+/// Team-master flag for a master: rerelease sets both 0x400 and 0x4000000
+/// for train repair detection; classic sets only the master link.
+pub fn team_master_flags(rerelease: bool) -> i32 {
+    if rerelease {
+        0x400 | 0x4000000
+    } else {
+        0x400
+    }
+}
+
+/// Fallback worldspawn source slot.
+pub const TEAM_WORLDSPAWN_SLOT: i32 = 0;
+
+#[cfg(test)]
+mod team_tests {
+    use super::*;
+
+    #[test]
+    fn member_eligibility() {
+        assert!(team_member_eligible(false, 5, 2, true, false));
+        assert!(!team_member_eligible(true, 5, 2, true, false));
+        assert!(!team_member_eligible(false, 2, 2, true, false));
+        assert!(!team_member_eligible(false, 1, 2, true, false));
+        assert!(!team_member_eligible(false, 5, 2, false, false));
+        assert!(!team_member_eligible(false, 5, 2, true, true));
+    }
+
+    #[test]
+    fn train_repair() {
+        assert!(train_repair_applies("func_train", 8, true));
+        assert!(train_repair_applies("func_train", 9, true));
+        assert!(!train_repair_applies("func_train", 0, true));
+        assert!(!train_repair_applies("func_plat", 8, true));
+        assert!(!train_repair_applies("func_train", 8, false));
+        assert_eq!(team_master_flags(true), 0x400 | 0x4000000);
+        assert_eq!(team_master_flags(false), 0x400);
+        assert_eq!(TEAM_WORLDSPAWN_SLOT, 0);
+    }
+}

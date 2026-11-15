@@ -875,3 +875,299 @@ fn activate_goal_flow_smoke() {
         )
     );
 }
+
+#[test]
+fn synthetic_aas_routes_and_moves_over_graph() {
+    // G-bots e2e: `botPointAreaNum` dispatch, route search over
+    // a synthetic AAS graph, and `moveToGoal` movement inputs.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::navigation::graph_build::{NavMapIdentity, NavigationGraph, TraceOutcome};
+    use crate::navigation::movement::{MovementKind, TraversalAdmission, TraversalRequest};
+    use crate::navigation::runtime::{NavRouteQuery, NavRouteResult, NavigationRoutePrediction};
+    use crate::navigation::{
+        MovementFamily, NavEntityState, NavigationEntityBinding, NavigationEdge, NavigationNode,
+        NavigationProfile, NavigationSource, TravelMode,
+    };
+    use quake_contracts::math::{bounds, vec3 as v3f, Bounds, Vec3};
+    fn vv(x: f32, y: f32, z: f32) -> Vec3 {
+        v3f(x, y, z)
+    }
+    struct World {
+        revision: u32,
+    }
+    impl crate::navigation::graph_build::NavWorld for World {
+        fn trace_for(
+            &self,
+            _p: &NavigationProfile,
+            _s: Vec3,
+            end: Vec3,
+        ) -> TraceOutcome {
+            TraceOutcome {
+                start_solid: false,
+                all_solid: false,
+                fraction: 1.0,
+                end,
+                plane_normal_z: Some(1.0),
+                hit_actor: None,
+            }
+        }
+        fn contents_for(&self, _p: &NavigationProfile, _point: Vec3) -> u32 {
+            0
+        }
+    }
+    impl crate::navigation::runtime::NavWorld for World {
+        fn revision(&self) -> u32 {
+            self.revision
+        }
+        fn pass_actor(&self) -> Option<u32> {
+            None
+        }
+        fn entity(&self, _b: &NavigationEntityBinding) -> Option<NavEntityState> {
+            None
+        }
+        fn hazard(&self, _b: Bounds) -> bool {
+            false
+        }
+        fn admit(
+            &mut self,
+            _r: &TraversalRequest,
+            _p: &NavigationProfile,
+        ) -> TraversalAdmission {
+            TraversalAdmission::Admitted {
+                seconds: 0.25,
+                trajectory: vec![vv(0.0, 0.0, 0.0), vv(1.0, 1.0, 1.0)],
+            }
+        }
+        fn begin_route(
+            &mut self,
+            _p: &NavigationProfile,
+        ) -> Box<dyn NavigationRoutePrediction> {
+            struct RP;
+            impl NavigationRoutePrediction for RP {
+                fn admit(&mut self, r: &TraversalRequest) -> TraversalAdmission {
+                    TraversalAdmission::Admitted {
+                        seconds: 0.25,
+                        trajectory: vec![r.from, r.to],
+                    }
+                }
+            }
+            Box::new(RP)
+        }
+    }
+    fn prof() -> NavigationProfile {
+        NavigationProfile {
+            shape_bounds: bounds(vv(-16.0, -16.0, -24.0), vv(16.0, 16.0, 0.0)),
+            crouched_shape_bounds: None,
+            has_crouch: false,
+            capabilities: [
+                TravelMode::Walk,
+                TravelMode::Jump,
+                TravelMode::Drop,
+                TravelMode::Swim,
+            ]
+            .into_iter()
+            .collect(),
+            team: None,
+            monster: false,
+            maximum_step: 18.0,
+            maximum_drop: 128.0,
+            minimum_floor_normal: 0.7,
+            movement_family: MovementFamily::Q2,
+            policy_family: MovementFamily::Q2,
+            movement_kind: MovementKind::Q2Classic,
+            movement_id: 7,
+        }
+    }
+    fn node(id: u32) -> NavigationNode {
+        NavigationNode {
+            id,
+            origin: vv(id as f32 * 10.0, 0.0, 0.0),
+            bounds: bounds(vv(id as f32 * 10.0 - 1.0, -1.0, -1.0), vv(id as f32 * 10.0 + 1.0, 1.0, 1.0)),
+            radius: 0.0,
+            contents: 0,
+            flags: 0,
+            presence: 0,
+            source_cluster: None,
+            source: NavigationSource::Constructed { surface: None, leaf: None },
+        }
+    }
+    fn edge(id: u32, from: u32, to: u32) -> NavigationEdge {
+        NavigationEdge {
+            id,
+            from,
+            to,
+            mode: TravelMode::Walk,
+            start: vv(from as f32 * 10.0, 0.0, 0.0),
+            end: vv(to as f32 * 10.0, 0.0, 0.0),
+            travel_seconds: 0.5,
+            source_travel_type: 2,
+            source_flags: 0,
+            hint: None,
+            entity: None,
+            source: NavigationSource::Constructed { surface: None, leaf: None },
+        }
+    }
+    struct AasHost {
+        runtime: Rc<RefCell<crate::navigation::runtime::NavigationRuntime<'static>>>,
+        origin: Vec3,
+    }
+    impl MovementHost for AasHost {
+        fn point_area(&self, origin: Vec3) -> i32 {
+            self.runtime
+                .borrow_mut()
+                .area_at(origin)
+                .ok()
+                .flatten()
+                .map(|id| id as i32)
+                .unwrap_or(0)
+        }
+        fn trace_areas(&self, _s: Vec3, _e: Vec3, _m: i64) -> Vec<(i32, Vec3)> {
+            vec![]
+        }
+        fn trace(
+            &self,
+            _s: Vec3,
+            end: Vec3,
+            pass: i32,
+            _mask: i32,
+        ) -> ServerTraceResult {
+            ServerTraceResult { solidity: "clear", fraction: 1.0, entity_num: pass, end }
+        }
+        fn point_contents(&self, _p: Vec3) -> i32 {
+            0
+        }
+        fn move_to_goal(
+            &self,
+            result: &mut BotMoveResult,
+            _handle: i32,
+            goal: &BotGoal,
+            _flags: i32,
+        ) {
+            let q = NavRouteQuery::new(self.origin, goal.origin);
+            match self.runtime.borrow_mut().route(&q) {
+                Ok(NavRouteResult::Route(route)) => {
+                    let next = if route.points.len() > 1 {
+                        route.points[1]
+                    } else {
+                        goal.origin
+                    };
+                    let dir = quake_core::math::sub3(next, self.origin);
+                    let len = quake_core::math::length3(dir);
+                    result.move_direction = if len > 0.001 {
+                        quake_core::math::normalize3(dir)
+                    } else {
+                        dir
+                    };
+                    result.ideal_view_angles =
+                        quake_core::math::vector_to_angles(result.move_direction);
+                    result.failure = false;
+                }
+                Ok(NavRouteResult::Unreachable) | Ok(NavRouteResult::NoRoute(_)) | Err(_) => {
+                    result.failure = true;
+                }
+            }
+        }
+        fn move_in_direction(
+            &self,
+            _h: i32,
+            _d: Vec3,
+            _s: f64,
+            _t: i32,
+        ) -> bool {
+            true
+        }
+        fn characteristic(&self, _s: &BotState, _i: Characteristic) -> f64 {
+            0.0
+        }
+        fn random(&self) -> f64 {
+            0.0
+        }
+        fn crandom(&self) -> f64 {
+            0.0
+        }
+        fn weapon_melee(&self, _s: &BotState) -> bool {
+            false
+        }
+        fn time(&self) -> f64 {
+            20.0
+        }
+        fn player_state(&self, _s: &BotState) -> MovePlayerState {
+            MovePlayerState {
+                origin: self.origin,
+                velocity: vv(0.0, 0.0, 0.0),
+                ground_entity_num: -1,
+                pm_flags: 0,
+                pm_time: 0,
+                viewheight: 56.0,
+                weapon: 0,
+            }
+        }
+        fn enemy_origin(&self, _e: i32) -> Vec3 {
+            vv(0.0, 0.0, 0.0)
+        }
+        fn travel_time(&self, state: &BotState, goal_area: i32, flags: i32) -> i32 {
+            let goal_origin = {
+                let rt = self.runtime.borrow();
+                match rt.node(goal_area as u32) {
+                    Some(n) => n.origin,
+                    None => return 0,
+                }
+            };
+            let mut q = NavRouteQuery::new(state.origin, goal_origin);
+            if flags != 0 {
+                q.travel_flags = Some(flags as f64);
+            }
+            match self.runtime.borrow_mut().route(&q) {
+                Ok(NavRouteResult::Route(route)) => (route.travel_seconds * 100.0) as i32,
+                _ => 0,
+            }
+        }
+        fn area_reachability(&self, _a: i32) -> i32 {
+            1
+        }
+    }
+    let world: &'static mut World = Box::leak(Box::new(World { revision: 5 }));
+    let graph = NavigationGraph {
+        map: NavMapIdentity { name: "m".to_string(), format: "q2".to_string(), digest: "d".to_string() },
+        profile: prof(),
+        nodes: vec![node(1), node(2), node(3)],
+        edges: vec![edge(0, 1, 2), edge(1, 2, 3)],
+        clusters: vec![],
+        rejected: vec![],
+    };
+    let runtime = crate::navigation::runtime::NavigationRuntime::new(graph, None, 1.0, world)
+        .expect("runtime");
+    let host = AasHost {
+        runtime: Rc::new(RefCell::new(runtime)),
+        origin: vv(0.0, 0.0, 0.0),
+    };
+    // Area dispatch over the synthetic graph.
+    assert_eq!(bot_point_area_num(&host, vv(0.0, 0.0, 0.0)), 1);
+    assert_eq!(bot_point_area_num(&host, vv(30.0, 0.0, 0.0)), 3);
+    // Route search to the goal area.
+    let mut state = BotState::new();
+    state.origin = vv(0.0, 0.0, 0.0);
+    state.area_num = 1;
+    assert!(host.travel_time(&state, 3, 0) > 0);
+    // Movement inputs toward the goal.
+    let goal = BotGoal {
+        origin: vv(30.0, 0.0, 0.0),
+        area: 3,
+        mins: vv(-8.0, -8.0, -8.0),
+        maxs: vv(8.0, 8.0, 8.0),
+        entity: 0,
+        number: 0,
+        flags: 0,
+        item_info: 0,
+    };
+    let mut result = BotMoveResult::new();
+    host.move_to_goal(&mut result, 0, &goal, 0);
+    assert!(!result.failure);
+    assert!(result.move_direction.x > 0.5);
+    // Unreachable goal reports failure.
+    let far = BotGoal { origin: vv(999.0, 0.0, 0.0), ..goal };
+    let mut result = BotMoveResult::new();
+    host.move_to_goal(&mut result, 0, &far, 0);
+    assert!(result.failure);
+}

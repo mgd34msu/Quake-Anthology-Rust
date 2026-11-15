@@ -1157,3 +1157,72 @@ fn ltg_dispatch_smoke() {
     assert_eq!(goal2.entity, 9);
     assert_eq!(state.reached_alt_route_goal_time, 0.0);
 }
+
+#[test]
+fn run_ai_node_scripted_redirects_to_seek_ltg() {
+    use crate::behavior::orders::{BotOrder, BotOrderProgress, BotOrderState};
+    use quake_contracts::math::vec3 as v3;
+    // Non-exempt node + active scripted order redirects to seek-ltg.
+    let mut host = StandHost {
+        time: 20.0,
+        infos: std::collections::HashMap::new(),
+        maxclients: 8,
+    };
+    let mut switches = Vec::new();
+    let mut state = BotState::new();
+    state.client = 1;
+    state.entity_num = 1;
+    state.ai_node = Some(AiNode::Stand);
+    state.stand_find_enemy_time = 100.0;
+    state.stand_time = 100.0;
+    state.set_inventory(
+        crate::behavior::q3::ai_definitions::BotInventory::HEALTH as usize,
+        100,
+    );
+    state.scripted_order = Some(BotOrderState {
+        order: BotOrder::Point {
+            point: v3(10.0, 0.0, 0.0),
+        },
+        progress: BotOrderProgress::InProgress,
+    });
+    assert!(run_ai_node(&mut switches, &mut host, &mut state));
+    assert_eq!(state.ai_node, Some(AiNode::SeekLtg));
+    assert!(switches
+        .iter()
+        .any(|line| line.contains("scripted order")));
+    // Exempt node is not redirected even with an active order.
+    let mut state = BotState::new();
+    state.client = 1;
+    state.entity_num = 1;
+    state.ai_node = Some(AiNode::SeekLtg);
+    state.scripted_order = Some(BotOrderState {
+        order: BotOrder::Point {
+            point: v3(10.0, 0.0, 0.0),
+        },
+        progress: BotOrderProgress::InProgress,
+    });
+    let switches_before = switches.len();
+    assert!(run_ai_node(&mut switches, &mut host, &mut state));
+    assert_eq!(state.ai_node, Some(AiNode::SeekLtg));
+    assert!(!switches[switches_before..]
+        .iter()
+        .any(|line| line.contains("scripted order")));
+}
+
+#[test]
+fn run_ai_node_seek_activate_dispatches_body() {
+    let mut host = StandHost {
+        time: 20.0,
+        infos: std::collections::HashMap::new(),
+        maxclients: 8,
+    };
+    let mut switches = Vec::new();
+    let mut state = BotState::new();
+    state.client = 1;
+    state.entity_num = 1;
+    state.ai_node = Some(AiNode::SeekActivateEntity);
+    // Empty activation stack: body transitions to seek-nbg
+    // (previously the dispatch returned false and hung).
+    assert!(!run_ai_node(&mut switches, &mut host, &mut state));
+    assert_eq!(state.ai_node, Some(AiNode::SeekNbg));
+}

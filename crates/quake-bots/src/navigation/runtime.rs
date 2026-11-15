@@ -7,8 +7,9 @@
 //! Directed source reachabilities, NAV conditional-node checks,
 //! and movement-backed route admission.
 //!
-//! Staged out: route search + traversal execution (`candidate`,
-//! `traverseEdge`, `admitEdge`) — the search loop lands next.
+//! Route search + traversal execution (`candidate`,
+//! `traverse_edge`, `admit_edge`, `route`) over the
+//! movement-backed admission loop.
 //!
 //! Note: the TS runtime keeps a memoizing `NavigationEstimates`
 //! with WeakMap-shared caches. Those caches are pure functions of

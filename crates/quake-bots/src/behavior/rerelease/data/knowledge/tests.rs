@@ -55,6 +55,41 @@ fn load_quake1_knowledge_cases() {
 }
 
 #[test]
+fn load_quake1_settings_fallback_chain() {
+    // PC absent: Consoles wins; both absent: Nintendo wins.
+    let consoles = |path: &str| match path {
+        "bots/weapons.txt" => Some(b"{}".to_vec()),
+        "bots/settings_Consoles.txt" => Some(b"skill console\n{\n aiming.max_acceleration 360\n}\n".to_vec()),
+        _ => None,
+    };
+    let knowledge = load_quake1_knowledge(&consoles)
+        .unwrap()
+        .expect("consoles settings");
+    assert_eq!(knowledge.skill_names(), vec!["console"]);
+    let nintendo = |path: &str| match path {
+        "bots/weapons.txt" => Some(b"{}".to_vec()),
+        "bots/settings_Nintendo.txt" => Some(b"skill switch\n{\n aiming.max_acceleration 360\n}\n".to_vec()),
+        _ => None,
+    };
+    let knowledge = load_quake1_knowledge(&nintendo)
+        .unwrap()
+        .expect("nintendo settings");
+    assert_eq!(knowledge.skill_names(), vec!["switch"]);
+    // PC wins when all three are mounted.
+    let all = |path: &str| match path {
+        "bots/weapons.txt" => Some(b"{}".to_vec()),
+        "bots/settings_PC.txt" => Some(b"skill pc\n{\n aiming.max_acceleration 360\n}\n".to_vec()),
+        "bots/settings_Consoles.txt" => Some(b"skill console\n{\n aiming.max_acceleration 360\n}\n".to_vec()),
+        "bots/settings_Nintendo.txt" => Some(b"skill switch\n{\n aiming.max_acceleration 360\n}\n".to_vec()),
+        _ => None,
+    };
+    let knowledge = load_quake1_knowledge(&all)
+        .unwrap()
+        .expect("pc settings win");
+    assert_eq!(knowledge.skill_names(), vec!["pc"]);
+}
+
+#[test]
 fn native_q3_weapon_projection() {
     use crate::behavior::library::weapons::{ProjectileInfo, WeaponInfo};
     let mut info = WeaponInfo::default();

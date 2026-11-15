@@ -155,3 +155,313 @@ mod foundation_tests {
         assert_eq!(Q2_ROGUE_TRANSIENT_SOUNDS.len(), 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2 monster definition assembly. Port of the assembly surface of
+// `src/content/q2/foundation/monsters/index.ts` (`Q2MonsterDefinition`,
+// `builtIn`, `q2SoldierVariants`) and
+// `src/content/q2/base/monsters/index.ts`
+// (`q2ClassicBaseMonsterDefinitions`). The per-frame AI wiring
+// (`MonsterContext`, `setMove`, weapon dispatch) stays host-bound; the
+// definition rows below are the exact source values the live runtime
+// registers.
+
+/// Monster move definition row (`Q2MonsterDefinition`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2MonsterDefinition {
+    pub classname: &'static str,
+    pub kind: &'static str,
+    pub model: &'static str,
+    pub health: f64,
+    pub gib_health: f64,
+    pub mass: f64,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub scale: f64,
+    pub initial_move: &'static str,
+    pub has_melee: bool,
+    pub has_ranged: bool,
+    pub blind_fire: bool,
+    pub skin: i32,
+    pub count: i32,
+    pub expansion: Option<&'static str>,
+}
+
+/// Normal humanoid bounds (`normalBounds`).
+pub const NORMAL_BOUNDS_MIN: [f64; 3] = [-16.0, -16.0, -24.0];
+/// Normal humanoid bounds (`normalBounds`).
+pub const NORMAL_BOUNDS_MAX: [f64; 3] = [16.0, 16.0, 32.0];
+/// Tank bounds.
+pub const TANK_BOUNDS_MIN: [f64; 3] = [-32.0, -32.0, -16.0];
+/// Tank bounds.
+pub const TANK_BOUNDS_MAX: [f64; 3] = [32.0, 32.0, 72.0];
+/// Boss3 rider bounds (`monster_boss3_stand` / Jorg / Makron).
+pub const BOSS3_BOUNDS_MIN: [f64; 3] = [-32.0, -32.0, 0.0];
+/// Boss3 rider bounds (`monster_boss3_stand` / Jorg / Makron).
+pub const BOSS3_BOUNDS_MAX: [f64; 3] = [32.0, 32.0, 90.0];
+
+/// Named source callbacks for animation identity (`monsters/actions.ts`).
+pub const Q2_MONSTER_ACTIONS: [&str; 65] = [
+    "InfantryMachineGun",
+    "infantry_attack4_refire",
+    "infantry_cock_gun",
+    "infantry_dead",
+    "infantry_duck_down",
+    "infantry_duck_hold",
+    "infantry_duck_up",
+    "infantry_fire",
+    "infantry_jump2_now",
+    "infantry_jump_now",
+    "infantry_jump_wait_land",
+    "infantry_run",
+    "infantry_set_firetime",
+    "infantry_shrink",
+    "infantry_smack",
+    "infantry_stand",
+    "infantry_swing",
+    "monster_check_prone",
+    "monster_done_dodge",
+    "monster_duck_down",
+    "monster_duck_hold",
+    "monster_duck_up",
+    "monster_footstep",
+    "soldier_attack1_refire1",
+    "soldier_attack1_refire2",
+    "soldier_attack1_shotgun_check",
+    "soldier_attack2_refire1",
+    "soldier_attack2_refire2",
+    "soldier_attack2_shotgun_check",
+    "soldier_attack3_refire",
+    "soldier_attack6_refire",
+    "soldier_attack6_refire1",
+    "soldier_attack6_refire2",
+    "soldier_attack6_shotgun_check",
+    "soldier_blind",
+    "soldier_blind_check",
+    "soldier_cock",
+    "soldier_dead",
+    "soldier_death_shrink",
+    "soldier_duck_down",
+    "soldier_duck_hold",
+    "soldier_duck_up",
+    "soldier_fire1",
+    "soldier_fire2",
+    "soldier_fire3",
+    "soldier_fire4",
+    "soldier_fire5",
+    "soldier_fire6",
+    "soldier_fire7",
+    "soldier_fire8",
+    "soldier_idle",
+    "soldier_run",
+    "soldier_stand",
+    "soldier_stand_up",
+    "soldier_start_charge",
+    "soldier_walk1_random",
+    "soldierh_hyper_laser_sound_end",
+    "soldierh_hyper_laser_sound_start",
+    "soldierh_hyper_refire1",
+    "soldierh_hyper_refire2",
+    "soldierh_hyperripper1",
+    "soldierh_hyperripper2",
+    "soldierh_hyperripper3",
+    "soldierh_hyperripper5",
+    "soldierh_hyperripper8",
+];
+
+/// Base entity classnames supplied by `q2/base/entities/index.ts`
+/// (`q2BaseEntityClassnames`).
+pub const Q2_BASE_ENTITY_CLASSNAMES: [&str; 38] = [
+    "func_plat",
+    "func_door_secret",
+    "trigger_elevator",
+    "func_conveyor",
+    "func_killbox",
+    "func_object",
+    "trigger_push",
+    "trigger_hurt",
+    "trigger_gravity",
+    "trigger_monsterjump",
+    "target_temp_entity",
+    "target_spawner",
+    "target_blaster",
+    "target_crosslevel_trigger",
+    "target_crosslevel_target",
+    "target_laser",
+    "target_lightramp",
+    "target_earthquake",
+    "target_character",
+    "target_string",
+    "func_clock",
+    "viewthing",
+    "misc_blackhole",
+    "misc_eastertank",
+    "misc_easterchick",
+    "misc_easterchick2",
+    "monster_commander_body",
+    "misc_bigviper",
+    "misc_viper_bomb",
+    "light_mine1",
+    "light_mine2",
+    "misc_gib_arm",
+    "misc_gib_leg",
+    "misc_teleporter",
+    "misc_teleporter_dest",
+    "turret_base",
+    "turret_breach",
+    "turret_driver",
+];
+
+/// Action index lookup: None for unknown names.
+pub fn monster_action_index(name: &str) -> Option<usize> {
+    Q2_MONSTER_ACTIONS.iter().position(|entry| *entry == name)
+}
+
+/// Classic base monster definitions (`q2ClassicBaseMonsterDefinitions`):
+/// the 20 species registered by the base game. Rerelease providers replace
+/// changed species; the rows below are the classic values.
+pub fn q2_classic_base_monster_definitions() -> Vec<Q2MonsterDefinition> {
+    vec![
+        Q2MonsterDefinition { classname: "monster_berserk", kind: "berserk", model: "models/monsters/berserk/tris.md2", health: 240.0, gib_health: -60.0, mass: 250.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "berserk_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_brain", kind: "brain", model: "models/monsters/brain/tris.md2", health: 300.0, gib_health: -150.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "brain_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_chick", kind: "chick", model: "models/monsters/bitch/tris.md2", health: 175.0, gib_health: -70.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "chick_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_flipper", kind: "flipper", model: "models/monsters/flipper/tris.md2", health: 50.0, gib_health: -30.0, mass: 100.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "flipper_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_floater", kind: "floater", model: "models/monsters/float/tris.md2", health: 200.0, gib_health: -80.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "floater_move_stand1", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_flyer", kind: "flyer", model: "models/monsters/flyer/tris.md2", health: 50.0, gib_health: 0.0, mass: 50.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "flyer_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_gladiator", kind: "gladiator", model: "models/monsters/gladiatr/tris.md2", health: 400.0, gib_health: -175.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "gladiator_move_stand", has_melee: true, has_ranged: true, blind_fire: true, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_gunner", kind: "gunner", model: "models/monsters/gunner/tris.md2", health: 175.0, gib_health: -70.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "gunner_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_hover", kind: "hover", model: "models/monsters/hover/tris.md2", health: 240.0, gib_health: -100.0, mass: 150.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "hover_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_medic", kind: "medic", model: "models/monsters/medic/tris.md2", health: 300.0, gib_health: -130.0, mass: 400.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "medic_move_stand", has_melee: false, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_mutant", kind: "mutant", model: "models/monsters/mutant/tris.md2", health: 300.0, gib_health: -120.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "mutant_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_parasite", kind: "parasite", model: "models/monsters/parasite/tris.md2", health: 175.0, gib_health: -50.0, mass: 250.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "parasite_move_stand", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_supertank", kind: "supertank", model: "models/monsters/boss1/tris.md2", health: 1500.0, gib_health: -500.0, mass: 800.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "supertank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_tank", kind: "tank", model: "models/monsters/tank/tris.md2", health: 750.0, gib_health: -200.0, mass: 500.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "tank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_tank_commander", kind: "tank", model: "models/monsters/tank/tris.md2", health: 1000.0, gib_health: -225.0, mass: 500.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "tank_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_boss2", kind: "boss2", model: "models/monsters/boss2/tris.md2", health: 2000.0, gib_health: -200.0, mass: 1000.0, bounds_min: TANK_BOUNDS_MIN, bounds_max: TANK_BOUNDS_MAX, scale: 1.0, initial_move: "boss2_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_jorg", kind: "jorg", model: "models/monsters/boss3/rider/tris.md2", health: 3000.0, gib_health: -2000.0, mass: 1000.0, bounds_min: BOSS3_BOUNDS_MIN, bounds_max: BOSS3_BOUNDS_MAX, scale: 1.0, initial_move: "jorg_move_stand", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "monster_makron", kind: "makron", model: "models/monsters/boss3/rider/tris.md2", health: 3000.0, gib_health: -2000.0, mass: 500.0, bounds_min: BOSS3_BOUNDS_MIN, bounds_max: BOSS3_BOUNDS_MAX, scale: 1.0, initial_move: "makron_move_sight", has_melee: true, has_ranged: true, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "misc_actor", kind: "actor", model: "players/male/tris.md2", health: 100.0, gib_health: -80.0, mass: 200.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "actor_move_stand", has_melee: false, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+        Q2MonsterDefinition { classname: "misc_insane", kind: "insane", model: "models/monsters/insane/tris.md2", health: 100.0, gib_health: -50.0, mass: 300.0, bounds_min: NORMAL_BOUNDS_MIN, bounds_max: NORMAL_BOUNDS_MAX, scale: 1.0, initial_move: "insane_move_stand_normal", has_melee: true, has_ranged: false, blind_fire: false, skin: 0, count: 0, expansion: None },
+    ]
+}
+
+/// Built-in infantry + soldier definitions (`builtIn`): infantry plus the
+/// edition-gated soldier family. `rerelease` selects the Xatrix roster.
+pub fn q2_builtin_monster_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
+    use crate::q2_soldier_variants::{INFANTRY_HEALTH, INFANTRY_MODEL, SOLDIER_VARIANTS, infantry_gib};
+    let edition = if rerelease { "rerelease" } else { "classic" };
+    let mut defs = vec![Q2MonsterDefinition {
+        classname: "monster_infantry",
+        kind: "infantry",
+        model: INFANTRY_MODEL,
+        health: INFANTRY_HEALTH,
+        gib_health: infantry_gib(rerelease),
+        mass: 200.0,
+        bounds_min: NORMAL_BOUNDS_MIN,
+        bounds_max: NORMAL_BOUNDS_MAX,
+        scale: 1.0,
+        initial_move: "infantry_move_stand",
+        has_melee: false,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }];
+    for variant in SOLDIER_VARIANTS {
+        let available = match variant.expansion {
+            None => true,
+            Some(ex) => ex == edition,
+        };
+        if !available {
+            continue;
+        }
+        defs.push(Q2MonsterDefinition {
+            classname: variant.classname,
+            kind: "soldier",
+            model: "models/monsters/soldier/tris.md2",
+            health: variant.health,
+            gib_health: -30.0,
+            mass: 100.0,
+            bounds_min: NORMAL_BOUNDS_MIN,
+            bounds_max: NORMAL_BOUNDS_MAX,
+            scale: 1.0,
+            initial_move: "soldier_move_stand1",
+            has_melee: false,
+            has_ranged: true,
+            blind_fire: variant.weapon != "machinegun",
+            skin: variant.skin,
+            count: variant.count,
+            expansion: variant.expansion,
+        });
+    }
+    defs
+}
+
+/// All monster definitions the foundation registers for an edition:
+/// built-ins plus the classic base roster.
+pub fn q2_all_monster_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
+    let mut all = q2_builtin_monster_definitions(rerelease);
+    all.extend(q2_classic_base_monster_definitions());
+    all
+}
+
+/// Lookup a definition by classname.
+pub fn monster_definition(defs: &[Q2MonsterDefinition], classname: &str) -> Option<&Q2MonsterDefinition> {
+    defs.iter().find(|entry| entry.classname == classname)
+}
+
+#[cfg(test)]
+mod monster_assembly_tests {
+    use super::*;
+
+    #[test]
+    fn classic_base_roster() {
+        let defs = q2_classic_base_monster_definitions();
+        assert_eq!(defs.len(), 20);
+        for entry in &defs {
+            assert!(entry.health > 0.0, "{}", entry.classname);
+            assert!(entry.model.ends_with("tris.md2"), "{}", entry.classname);
+            assert!(!entry.initial_move.is_empty());
+        }
+        let berserk = monster_definition(&defs, "monster_berserk").unwrap();
+        assert_eq!(berserk.health, 240.0);
+        assert_eq!(berserk.gib_health, -60.0);
+        assert_eq!(berserk.initial_move, "berserk_move_stand");
+        let tank_commander = monster_definition(&defs, "monster_tank_commander").unwrap();
+        assert_eq!(tank_commander.health, 1000.0);
+        let insane = monster_definition(&defs, "misc_insane").unwrap();
+        assert_eq!(insane.health, 100.0);
+        assert!(monster_definition(&defs, "monster_nope").is_none());
+    }
+
+    #[test]
+    fn builtin_edition_gating() {
+        let classic = q2_builtin_monster_definitions(false);
+        assert_eq!(classic.len(), 4);
+        assert!(monster_definition(&classic, "monster_infantry").is_some());
+        assert!(monster_definition(&classic, "monster_soldier").is_some());
+        assert!(monster_definition(&classic, "monster_soldier_ripper").is_none());
+        let rerelease = q2_builtin_monster_definitions(true);
+        assert_eq!(rerelease.len(), 7);
+        assert!(monster_definition(&rerelease, "monster_soldier_ripper").is_some());
+        assert!(monster_definition(&rerelease, "monster_soldier_lasergun").is_some());
+        let all = q2_all_monster_definitions(false);
+        assert_eq!(all.len(), 24);
+        let all_rerelease = q2_all_monster_definitions(true);
+        assert_eq!(all_rerelease.len(), 27);
+    }
+
+    #[test]
+    fn action_and_entity_tables() {
+        assert_eq!(Q2_MONSTER_ACTIONS.len(), 65);
+        assert_eq!(monster_action_index("soldier_stand"), Some(52));
+        assert_eq!(monster_action_index("infantry_stand"), Some(15));
+        assert_eq!(monster_action_index("nope"), None);
+        assert!(monster_action_index("InfantryMachineGun").is_some());
+        assert_eq!(Q2_BASE_ENTITY_CLASSNAMES.len(), 38);
+        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_plat"));
+        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"turret_driver"));
+        assert!(Q2_BASE_ENTITY_CLASSNAMES.contains(&"func_door_secret"));
+    }
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Navigation helpers. Port of `bots/behavior/q3/ai-navigation.ts`
-//! (pure navigation constants; `bot*Aas` dispatch remains staged).
+//! (`bot*Aas` dispatch via the `MovementHost` surface over
+//! the shared navigation graph).
 
 use super::ai_definitions::MAX_WAYPOINTS;
 use super::ai_state::{BotGoalState, BotWaypoint};

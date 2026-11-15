@@ -271,3 +271,133 @@ mod entities_tests {
         assert_eq!(vector_field(&f, "missing"), [0.0, 0.0, 0.0]);
     }
 }
+
+/// Entity kind for the live registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2EntityKind {
+    Monster,
+    Mover,
+    Scenery,
+    Trigger,
+    Turret,
+    Player,
+    Worldspawn,
+    Other,
+}
+
+/// Whether a classname is a monster for `G_FindTeams` / spawn purposes.
+/// The deathmatch skip uses the `monster_` prefix; `misc_actor` and
+/// `misc_insane` are monster definitions without the prefix.
+pub fn is_monster_classname(classname: &str) -> bool {
+    classname.starts_with("monster_") || classname == "misc_actor" || classname == "misc_insane"
+}
+
+/// Deathmatch monster skip (`deathmatch_skip` in `q2_callbacks`).
+pub fn deathmatch_skip_monster(mode: &str, classname: &str) -> bool {
+    mode == "deathmatch" && is_monster_classname(classname)
+}
+
+/// Mover classnames handled by the base mover module.
+pub fn is_mover_classname(classname: &str) -> bool {
+    matches!(
+        classname,
+        "func_plat"
+            | "func_door_secret"
+            | "trigger_elevator"
+            | "func_conveyor"
+            | "func_killbox"
+            | "func_object"
+            | "func_door"
+            | "func_door_rotating"
+            | "func_train"
+    )
+}
+
+/// Humanoid team flag (0x400) set by `findTeams`.
+pub const TEAM_MEMBER_FLAG: i32 = 0x400;
+/// Rerelease master flag (0x4000000) used alongside the member flag.
+pub const TEAM_MASTER_FLAG_RERELEASE: i32 = 0x4000000;
+
+/// Classify a classname for the entity class registry.
+pub fn entity_kind(classname: &str) -> Q2EntityKind {
+    if classname == "worldspawn" {
+        Q2EntityKind::Worldspawn
+    } else if classname == "player" {
+        Q2EntityKind::Player
+    } else if is_monster_classname(classname) {
+        Q2EntityKind::Monster
+    } else if is_mover_classname(classname) {
+        Q2EntityKind::Mover
+    } else if classname.starts_with("turret_") {
+        Q2EntityKind::Turret
+    } else if classname.starts_with("trigger_") {
+        Q2EntityKind::Trigger
+    } else if classname.starts_with("func_") || classname.starts_with("misc_") || classname.starts_with("light_") {
+        Q2EntityKind::Scenery
+    } else {
+        Q2EntityKind::Other
+    }
+}
+
+/// Team name of a spawn block, if any.
+pub fn team_name(fields: &Q2SpawnFields) -> Option<&str> {
+    fields.get("team").filter(|name| !name.is_empty())
+}
+
+/// Whether a monster gibs at a health value.
+pub fn will_gib(health: f64, gib_health: f64) -> bool {
+    health <= gib_health
+}
+
+#[cfg(test)]
+mod entity_kind_tests {
+    use super::*;
+
+    #[test]
+    fn monster_classification() {
+        assert!(is_monster_classname("monster_berserk"));
+        assert!(is_monster_classname("misc_actor"));
+        assert!(is_monster_classname("misc_insane"));
+        assert!(!is_monster_classname("func_plat"));
+        assert!(deathmatch_skip_monster("deathmatch", "monster_soldier"));
+        assert!(deathmatch_skip_monster("deathmatch", "misc_actor"));
+        assert!(!deathmatch_skip_monster("coop", "monster_soldier"));
+        assert!(!deathmatch_skip_monster("deathmatch", "item_health"));
+    }
+
+    #[test]
+    fn mover_and_kind() {
+        assert!(is_mover_classname("func_plat"));
+        assert!(is_mover_classname("func_door"));
+        assert!(is_mover_classname("func_train"));
+        assert!(!is_mover_classname("func_wall"));
+        assert_eq!(entity_kind("worldspawn"), Q2EntityKind::Worldspawn);
+        assert_eq!(entity_kind("player"), Q2EntityKind::Player);
+        assert_eq!(entity_kind("monster_soldier"), Q2EntityKind::Monster);
+        assert_eq!(entity_kind("func_plat"), Q2EntityKind::Mover);
+        assert_eq!(entity_kind("turret_base"), Q2EntityKind::Turret);
+        assert_eq!(entity_kind("trigger_push"), Q2EntityKind::Trigger);
+        assert_eq!(entity_kind("func_wall"), Q2EntityKind::Scenery);
+        assert_eq!(entity_kind("item_health"), Q2EntityKind::Other);
+        assert_eq!(TEAM_MEMBER_FLAG, 0x400);
+    }
+
+    #[test]
+    fn team_and_gib() {
+        let fields = Q2SpawnFields {
+            ordinal: 0,
+            classname: "func_plat".into(),
+            values: vec![("team".into(), "train".into())],
+        };
+        assert_eq!(team_name(&fields), Some("train"));
+        let fields = Q2SpawnFields {
+            ordinal: 0,
+            classname: "func_plat".into(),
+            values: vec![],
+        };
+        assert_eq!(team_name(&fields), None);
+        assert!(will_gib(-60.0, -60.0));
+        assert!(will_gib(-70.0, -60.0));
+        assert!(!will_gib(-40.0, -60.0));
+    }
+}
