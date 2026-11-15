@@ -519,6 +519,29 @@ crate-by-crate (orchestrator + Ember fix workers). Next:
 run test suites crate-by-crate and fix failures, port
 platform/controller.ts, close host-wiring partials, Task K.
 
+## Re-audit #6 (after host-wiring batch, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,357 (63.5%), partial 777, stub 2,
+missing 2. Weighted completion 81.6%.
+Goal % = strict ported share = **63%** (was 46% at #5, same
+criteria; 6,606 tests passing at audit time).
+
+Per cluster P/Pa/S/M: q1 191/18/0/0 · q2a 50/82/0/0 ·
+q2b 55/97/0/0 · q3+rest 101/117/0/0 · compat+guest 205/70/0/0 ·
+app-sim 121/88/0/0 · app-rest+ui 29/202/0/0 ·
+world/move/render/net/bots 383/33/0/1 · foundations 222/70/2/1.
+
+Missing (2): types/png.d.ts, network/services/download-types.ts
+(both type-only). Stubs (2): foundations FFI recording devices.
+controller.ts is ported; breadth remains closed.
+
+Top partial concentrations: app-rest live host wiring (202);
+Q3 live runtimes + presentation classes (117); Q2 live monster
+AI + foundation classes (179 across q2a/q2b); app-sim runtime
+depth + guest worlds (88); compat native-primary/qvm live
+binding classes (70); foundations FFI bodies (70); Q1 monster
+drivers (18).
+
 ## Test milestone (2026-11-15)
 
 `CARGO_BUILD_JOBS=4 cargo test --workspace`: **6,507 passed,
