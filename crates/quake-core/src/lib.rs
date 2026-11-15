@@ -113,3 +113,4 @@ pub mod console_discovery;
 
 pub mod cvar_numbers;
 pub mod settings_store;
+pub mod llm_client;

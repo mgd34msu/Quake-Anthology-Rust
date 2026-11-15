@@ -1,0 +1,1442 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! LLM HTTP transport and subscription loopback.
+//! Port of `src/llm/errors.ts` (`LlmSettingsError`, `LlmHttpError`),
+//! `src/llm/request.ts` (`TransportRequest`, `fetchLlmResponse`,
+//! `checkRequestAbort`), `src/llm/sse.ts` (`consumeSse`), the SSE
+//! cursors in `src/llm/api.ts` / `src/llm/responses.ts`, and the
+//! loopback half of `src/llm/auth.ts` / `src/llm/auth-worker.ts`.
+//!
+//! HTTP runs over `std::net::TcpStream` (plaintext `http://`); an
+//! `https://` URL reports the named TLS remainder instead of a
+//! generic reach failure. The OAuth browser flow binds the loopback
+//! callback on `127.0.0.1` exactly like `auth-worker.ts`; opening
+//! the browser itself stays caller-provided (`open_browser`).
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+// ---------------------------------------------------------------------------
+// errors.ts
+
+/// Only messages constructed by the settings/auth boundary may reach
+/// the UI (`LlmSettingsError`), with `LlmHttpError` carrying the status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmError {
+    message: String,
+    status: Option<u16>,
+}
+
+impl LlmError {
+    pub fn message(message: &str) -> Self {
+        Self { message: message.to_string(), status: None }
+    }
+
+    pub fn http(status: u16) -> Self {
+        Self { message: llm_http_error_message(status), status: Some(status) }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.message
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.message == "LLM request cancelled."
+    }
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for LlmError {}
+
+/// `LlmHttpError` advice per status (`errors.ts`).
+pub fn llm_http_error_message(status: u16) -> String {
+    let advice = if status == 401 || status == 403 {
+        "Check the selected provider's credential or sign in again."
+    } else if status == 429 {
+        "The service limit was reached. Try again later."
+    } else if status == 400 || status == 404 {
+        "Check the model and service settings."
+    } else {
+        "Try again later."
+    };
+    format!("LLM service returned HTTP {status}. {advice}")
+}
+
+fn settings_error(message: &str) -> LlmError {
+    LlmError::message(message)
+}
+
+fn cancelled_error() -> LlmError {
+    settings_error("LLM request cancelled.")
+}
+
+/// `record` in `src/llm/auth.ts`: a stored document must be an object.
+pub fn llm_record(value: &Value) -> Result<&serde_json::Map<String, Value>, LlmError> {
+    value.as_object().ok_or_else(|| settings_error("Invalid LLM settings data."))
+}
+
+// ---------------------------------------------------------------------------
+// request.ts: abort + fetch
+
+/// `checkRequestAbort` (`request.ts`).
+pub fn check_request_abort(cancelled: &AtomicBool) -> Result<(), LlmError> {
+    if cancelled.load(Ordering::SeqCst) {
+        Err(cancelled_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `LlmRequestInput` minus the Bun `AbortSignal` (callers pass the
+/// shared `cancelled` flag where `request.ts` passes `signal`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmRequestInput {
+    pub prompt: String,
+    pub instructions: String,
+    pub session_instructions: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// `TransportRequest` (`request.ts`): model + optional reasoning
+/// effort over a bound cancellation token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportRequest {
+    pub prompt: String,
+    pub instructions: String,
+    pub session_instructions: Option<String>,
+    pub session_id: Option<String>,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+/// A completed HTTP exchange (`fetchLlmResponse` leg): the buffered
+/// status, headers, and body. `cancel_response_body` is a no-op for
+/// buffered bodies, kept for call-site parity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl LlmHttpResponse {
+    pub fn ok(&self) -> bool {
+        matches!(self.status, 200..=299)
+    }
+
+    pub fn content_type(&self) -> Option<String> {
+        self.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.clone())
+    }
+}
+
+/// `cancelResponseBody` (`request.ts`): dropping the buffered body is
+/// the cancel; there is no stream to drain.
+pub fn cancel_response_body(_response: &LlmHttpResponse) {}
+
+/// `responseBody` (`request.ts`): present bodies are byte streams;
+/// the buffered half answers with their length.
+pub fn response_body_len(response: &LlmHttpResponse) -> Option<usize> {
+    Some(response.body.len())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    path: String,
+    host_header: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedUrl, LlmError> {
+    let (https, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        return Err(settings_error("Could not reach the LLM service. Check its URL and connection."));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(settings_error("Could not reach the LLM service. Check its URL and connection."));
+    }
+    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(settings_error("Could not reach the LLM service. Check its URL and connection."));
+        }
+        let port = port.parse::<u16>().map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+        (host.to_string(), port)
+    } else {
+        let default = if https { 443 } else { 80 };
+        (authority.to_string(), default)
+    };
+    Ok(ParsedUrl { https, host: host.clone(), port, path: path.to_string(), host_header: authority.to_string() })
+}
+
+fn resolve_socket(host: &str, port: u16) -> Result<SocketAddr, LlmError> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))?
+        .next()
+        .ok_or_else(|| settings_error("Could not reach the LLM service. Check its URL and connection."))
+}
+
+fn write_http_request(stream: &mut TcpStream, url: &ParsedUrl, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<(), LlmError> {
+    let mut request = format!("{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", url.path, url.host_header);
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.flush())
+        .map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))
+}
+
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(end) = rest.iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&rest[..end]).trim().to_string();
+        let Some(size) = usize::from_str_radix(line.split(';').next().unwrap_or(""), 16).ok() else {
+            break;
+        };
+        rest = &rest[end + 1..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        } else if rest.starts_with(b"\n") {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn split_http_response(raw: &[u8]) -> Result<LlmHttpResponse, LlmError> {
+    let head_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .ok_or_else(|| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    let head = String::from_utf8(raw[..head_end].to_vec()).map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    let mut lines = head.lines();
+    let status_line = lines.next().ok_or_else(|| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|text| text.parse::<u16>().ok())
+        .ok_or_else(|| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    let mut body = raw[head_end..].to_vec();
+    // Skip the blank-line separator itself.
+    let separator = if raw[head_end..].starts_with(b"\r\n\r\n") { 4 } else { 2 };
+    body.drain(..separator);
+    if headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("transfer-encoding") && value.to_lowercase().contains("chunked")) {
+        body = decode_chunked(&body);
+    }
+    Ok(LlmHttpResponse { status, headers, body })
+}
+
+fn read_http_bytes(stream: &mut TcpStream, cancelled: &AtomicBool, read_timeout: Duration) -> Result<Vec<u8>, LlmError> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    let deadline = std::time::Instant::now() + read_timeout;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        check_request_abort(cancelled)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => raw.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(settings_error("Could not reach the LLM service. Check its URL and connection."));
+                }
+                continue;
+            }
+            Err(_) => return Err(settings_error("Could not reach the LLM service. Check its URL and connection.")),
+        }
+    }
+    Ok(raw)
+}
+
+/// `fetchLlmResponse` (`request.ts`): one plaintext-HTTP exchange.
+/// `https://` is the named TLS remainder (`std` has no TLS client);
+/// callers surface it instead of the generic reach message.
+pub fn fetch_llm_response(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    cancelled: &AtomicBool,
+    read_timeout: Duration,
+) -> Result<LlmHttpResponse, LlmError> {
+    check_request_abort(cancelled)?;
+    let parsed = parse_http_url(url)?;
+    if parsed.https {
+        return Err(settings_error(
+            "TLS is unavailable in this build; use an http:// endpoint or a build with a TLS client to reach the LLM service.",
+        ));
+    }
+    let address = resolve_socket(&parsed.host, parsed.port)?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))
+        .map_err(|_| settings_error("Could not reach the LLM service. Check its URL and connection."))?;
+    write_http_request(&mut stream, &parsed, method, headers, body)?;
+    let raw = read_http_bytes(&mut stream, cancelled, read_timeout)?;
+    check_request_abort(cancelled)?;
+    split_http_response(&raw)
+}
+
+// ---------------------------------------------------------------------------
+// sse.ts: consumeSse
+
+/// `SseEvent` (`sse.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: String,
+    pub data: String,
+}
+
+/// `MAX_STREAM_BYTES` (`sse.ts`).
+pub const SSE_MAX_STREAM_BYTES: usize = 1_048_576;
+
+/// `responseFormat` (`sse.ts`).
+pub fn response_format(status: u16, content_type: Option<&str>, has_body: bool) -> String {
+    let format = match content_type.and_then(|value| value.split(';').next()).map(|value| value.trim().to_lowercase()) {
+        None => "missing content type".to_string(),
+        Some(ref value) if value == "text/event-stream" => "event stream".to_string(),
+        Some(ref value) if value == "application/json" => "JSON".to_string(),
+        Some(ref value) if value == "text/html" => "HTML".to_string(),
+        Some(ref value) if value == "text/plain" => "plain text".to_string(),
+        Some(_) => "other content type".to_string(),
+    };
+    let _ = has_body;
+    format!("HTTP {status}, {format}")
+}
+
+#[derive(Debug)]
+struct SseLineParser {
+    buffer: String,
+    event: String,
+    data: Vec<String>,
+    received: bool,
+}
+
+impl SseLineParser {
+    fn new() -> Self {
+        Self { buffer: String::new(), event: "message".to_string(), data: Vec::new(), received: false }
+    }
+
+    fn dispatch(&mut self, cancelled: &AtomicBool) -> Result<Option<SseEvent>, LlmError> {
+        check_request_abort(cancelled)?;
+        if self.data.is_empty() {
+            self.event = "message".to_string();
+            return Ok(None);
+        }
+        self.received = true;
+        let event = SseEvent { event: self.event.clone(), data: self.data.join("\n") };
+        self.event = "message".to_string();
+        self.data.clear();
+        Ok(Some(event))
+    }
+
+    fn line(&mut self, value: &str, cancelled: &AtomicBool) -> Result<Option<SseEvent>, LlmError> {
+        if value.is_empty() {
+            return self.dispatch(cancelled);
+        }
+        if value.starts_with(':') {
+            return Ok(None);
+        }
+        let (field, content) = match value.find(':') {
+            Some(index) => (&value[..index], value[index + 1..].strip_prefix(' ').unwrap_or(&value[index + 1..])),
+            None => (value, ""),
+        };
+        if field == "data" {
+            self.data.push(content.to_string());
+        } else if field == "event" {
+            self.event = content.to_string();
+        }
+        Ok(None)
+    }
+
+    fn drain(&mut self, final_read: bool, cancelled: &AtomicBool, sink: &mut Vec<SseEvent>) -> Result<bool, LlmError> {
+        let mut stopped = false;
+        loop {
+            let bytes = self.buffer.as_bytes();
+            let mut split = None;
+            for (index, byte) in bytes.iter().enumerate() {
+                if *byte == b'\r' || *byte == b'\n' {
+                    if !final_read && index + 1 == bytes.len() && *byte == b'\r' {
+                        split = None;
+                        break;
+                    }
+                    let width = if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') { 2 } else { 1 };
+                    let length = index;
+                    let value = self.buffer[..length].to_string();
+                    self.buffer = self.buffer[index + width..].to_string();
+                    split = Some(value);
+                    break;
+                }
+            }
+            let Some(value) = split else { break };
+            if let Some(event) = self.line(&value, cancelled)? {
+                sink.push(event);
+            }
+        }
+        if final_read && !self.buffer.is_empty() {
+            let tail = std::mem::take(&mut self.buffer);
+            if let Some(event) = self.line(&tail, cancelled)? {
+                sink.push(event);
+            }
+        }
+        if final_read {
+            if let Some(event) = self.line("", cancelled)? {
+                sink.push(event);
+            }
+        }
+        Ok(stopped)
+    }
+}
+
+/// Decode the buffered body with the `consumeSse` line discipline
+/// (`sse.ts`): fatal UTF-8, comments, `data:`/`event:` fields,
+/// final-line flush, and the 1 MiB cap. `on_event` returns
+/// `Ok(true)` to stop, mirroring the TS `=== true` check.
+pub fn consume_sse_body(
+    body: &[u8],
+    status: u16,
+    content_type: Option<&str>,
+    require_content_type: bool,
+    cancelled: &AtomicBool,
+    on_event: &mut impl FnMut(SseEvent) -> Result<bool, LlmError>,
+) -> Result<(), LlmError> {
+    let declared = content_type.and_then(|value| value.split(';').next()).map(|value| value.trim().to_lowercase());
+    if require_content_type && declared.as_deref() != Some("text/event-stream") {
+        return Err(settings_error(&format!(
+            "LLM service did not return an event stream ({}).",
+            response_format(status, content_type, !body.is_empty())
+        )));
+    }
+    if body.len() > SSE_MAX_STREAM_BYTES {
+        return Err(settings_error("LLM response exceeded the size limit."));
+    }
+    let text = std::str::from_utf8(body).map_err(|_| settings_error("Could not read the LLM response stream."))?;
+    check_request_abort(cancelled)?;
+    let mut parser = SseLineParser::new();
+    parser.buffer.push_str(text);
+    let mut staged = Vec::new();
+    parser.drain(true, cancelled, &mut staged)?;
+    let mut received = parser.received || !staged.is_empty();
+    for event in staged {
+        check_request_abort(cancelled)?;
+        if on_event(event)? {
+            received = true;
+            return Ok(());
+        }
+    }
+    if !received {
+        return Err(settings_error(&format!(
+            "LLM service returned no event data ({}).",
+            response_format(status, content_type, !body.is_empty())
+        )));
+    }
+    Ok(())
+}
+
+fn json_object(value: &Value) -> Result<&serde_json::Map<String, Value>, LlmError> {
+    value.as_object().ok_or_else(|| settings_error("LLM service returned invalid completion data."))
+}
+
+// ---------------------------------------------------------------------------
+// api.ts: chat completions
+
+/// `requestChatCompletions` (`api.ts`): stream `/chat/completions`
+/// and accumulate `choices[0].delta.content`.
+pub fn request_chat_completions(
+    input: &TransportRequest,
+    api_key: &str,
+    base_url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    check_request_abort(cancelled)?;
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": input.model,
+        "reasoning_effort": input.reasoning_effort,
+        "messages": [
+            {"role": "system", "content": input.instructions},
+            {"role": "user", "content": input.prompt},
+        ],
+        "stream": true,
+    });
+    let mut body = body.as_object().cloned().ok_or_else(|| settings_error("LLM service returned invalid completion data."))?;
+    if input.reasoning_effort.is_none() {
+        body.remove("reasoning_effort");
+    }
+    let payload = serde_json::to_string(&Value::Object(body))
+        .map_err(|_| settings_error("LLM service returned invalid completion data."))?;
+    let headers = vec![
+        ("authorization".to_string(), format!("Bearer {api_key}")),
+        ("content-type".to_string(), "application/json".to_string()),
+        ("accept".to_string(), "text/event-stream".to_string()),
+    ];
+    let response = fetch_llm_response(&url, "POST", &headers, payload.as_bytes(), cancelled, Duration::from_secs(120))?;
+    if !response.ok() {
+        cancel_response_body(&response);
+        return Err(LlmError::http(response.status));
+    }
+    let mut on_text = on_text;
+    let mut text = String::new();
+    let mut finished = false;
+    let mut done = false;
+    let mut handler = |event: SseEvent| -> Result<bool, LlmError> {
+        if event.data == "[DONE]" {
+            done = true;
+            return Ok(true);
+        }
+        let value: Value = serde_json::from_str(&event.data).map_err(|_| settings_error("LLM service returned invalid stream data."))?;
+        let chunk = json_object(&value)?;
+        if chunk.contains_key("error") || event.event == "error" {
+            return Err(settings_error("LLM service reported a response error."));
+        }
+        let choices = chunk.get("choices").ok_or_else(|| settings_error("LLM service returned invalid completion data."))?;
+        let choices = choices.as_array().ok_or_else(|| settings_error("LLM service returned invalid completion data."))?;
+        for item in choices {
+            let choice = json_object(item)?;
+            if choice.get("index").and_then(Value::as_i64) != Some(0) {
+                continue;
+            }
+            let delta = choice.get("delta").ok_or_else(|| settings_error("LLM service returned invalid completion data."))?;
+            let delta = json_object(delta)?;
+            if delta.contains_key("tool_calls") || delta.contains_key("function_call") {
+                return Err(settings_error("LLM service returned an unsupported tool call."));
+            }
+            if let Some(refusal) = delta.get("refusal") {
+                if let Some(refusal) = refusal.as_str() {
+                    if !refusal.is_empty() {
+                        return Err(settings_error("LLM service declined the request."));
+                    }
+                }
+            }
+            let content = delta.get("content").cloned();
+            if let Some(content) = content {
+                if !content.is_null() {
+                    let content = content.as_str().ok_or_else(|| settings_error("LLM service returned invalid completion content."))?;
+                    if finished {
+                        return Err(settings_error("LLM service returned invalid completion content."));
+                    }
+                    text.push_str(content);
+                    if !content.is_empty() {
+                        if let Some(callback) = on_text.as_deref_mut() {
+                            callback(content);
+                        }
+                    }
+                }
+            }
+            let finish = choice.get("finish_reason").cloned();
+            if let Some(finish) = finish {
+                if !finish.is_null() {
+                    if finish.as_str() != Some("stop") {
+                        return Err(settings_error("LLM response was incomplete or declined. Try a shorter request."));
+                    }
+                    finished = true;
+                }
+            }
+        }
+        Ok(false)
+    };
+    // Streamed bodies must carry the event-stream content type.
+    consume_sse_body(&response.body, response.status, response.content_type().as_deref(), true, cancelled, &mut handler)?;
+    check_request_abort(cancelled)?;
+    if !done || !finished {
+        return Err(settings_error("LLM response ended before completion. Try again."));
+    }
+    if text.trim().is_empty() {
+        return Err(settings_error("LLM service returned an empty response."));
+    }
+    Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// responses.ts
+
+fn output_item_text(value: &Value, label: &str) -> Result<String, LlmError> {
+    let item = value.as_object().ok_or_else(|| settings_error("Invalid LLM response."))?;
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if item_type != "message" && item_type != "reasoning" {
+        return Err(settings_error(&format!("{label} returned an unsupported output item.")));
+    }
+    let mut text = String::new();
+    if item_type == "message" {
+        if let Some(content) = item.get("content") {
+            let content = content.as_array().ok_or_else(|| settings_error("Invalid LLM response."))?;
+            for part in content {
+                let entry = part.as_object().ok_or_else(|| settings_error("Invalid LLM response."))?;
+                let part_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+                if part_type == "refusal" {
+                    return Err(settings_error(&format!("{label} declined the request.")));
+                }
+                if part_type != "output_text" {
+                    return Err(settings_error(&format!("{label} returned unsupported content.")));
+                }
+                let part_text = entry.get("text").and_then(Value::as_str).ok_or_else(|| settings_error("Invalid LLM response."))?;
+                text.push_str(part_text);
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// `readResponses` (`responses.ts`): OpenAI Responses SSE cursor.
+/// `require_content_type` is the TS `requireContentType` leg.
+pub fn read_responses(
+    input: &TransportRequest,
+    body: &[u8],
+    status: u16,
+    content_type: Option<&str>,
+    label: &str,
+    require_content_type: bool,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    check_request_abort(cancelled)?;
+    let mut on_text = on_text;
+    let mut text = String::new();
+    let mut completed = false;
+    let mut handler = |event: SseEvent| -> Result<bool, LlmError> {
+        if event.data == "[DONE]" {
+            return Ok(false);
+        }
+        let value: Value = serde_json::from_str(&event.data).map_err(|_| settings_error("Invalid LLM response."))?;
+        let item = value.as_object().ok_or_else(|| settings_error("Invalid LLM response."))?;
+        let kind = item.get("type").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| event.event.clone());
+        if kind == "response.failed" || kind == "response.incomplete" || kind == "error" {
+            return Err(settings_error(&format!("{label} response failed. Try again.")));
+        }
+        if kind.starts_with("response.refusal.") {
+            return Err(settings_error(&format!("{label} declined the request.")));
+        }
+        if kind.starts_with("response.function_call_arguments.") {
+            return Err(settings_error(&format!("{label} returned an unsupported tool call.")));
+        }
+        if kind == "response.output_item.added" || kind == "response.output_item.done" {
+            if let Some(inner) = item.get("item") {
+                output_item_text(inner, label)?;
+            }
+        }
+        if kind == "response.content_part.added" || kind == "response.content_part.done" {
+            let part = item.get("part").ok_or_else(|| settings_error("Invalid LLM response."))?;
+            let part = part.as_object().ok_or_else(|| settings_error("Invalid LLM response."))?;
+            if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                return Err(settings_error(&format!("{label} declined the request.")));
+            }
+        }
+        if kind == "response.output_text.delta" {
+            if completed {
+                return Err(settings_error("Invalid LLM response."));
+            }
+            let delta = item.get("delta").and_then(Value::as_str).ok_or_else(|| settings_error("Invalid LLM response."))?;
+            text.push_str(delta);
+            if let Some(callback) = on_text.as_deref_mut() {
+                let delta = delta.to_string();
+                callback(&delta);
+            }
+        } else if kind == "response.completed" {
+            let result = item.get("response").and_then(Value::as_object).ok_or_else(|| settings_error("Invalid LLM response."))?;
+            if result.get("status").and_then(Value::as_str) != Some("completed") {
+                return Err(settings_error(&format!("{label} response did not complete. Try again.")));
+            }
+            if let Some(output) = result.get("output") {
+                let output = output.as_array().ok_or_else(|| settings_error("Invalid LLM response."))?;
+                let final_text = output.iter().map(|entry| output_item_text(entry, label)).collect::<Result<Vec<String>, _>>()?.join("");
+                if !output.is_empty() && !text.is_empty() && final_text != text {
+                    return Err(settings_error(&format!("{label} returned inconsistent response text.")));
+                }
+                if text.is_empty() && !final_text.is_empty() {
+                    text = final_text.clone();
+                    if let Some(callback) = on_text.as_deref_mut() {
+                        callback(&final_text);
+                    }
+                }
+            }
+            completed = true;
+            return Ok(true);
+        }
+        let _ = input;
+        Ok(false)
+    };
+    consume_sse_body(body, status, content_type, require_content_type, cancelled, &mut handler)?;
+    check_request_abort(cancelled)?;
+    if !completed {
+        return Err(settings_error(&format!("{label} response ended before completion. Try again.")));
+    }
+    if text.trim().is_empty() {
+        return Err(settings_error(&format!("{label} returned no text. Try again.")));
+    }
+    Ok(text)
+}
+
+/// `requestOpenAiResponses` (`api.ts`) at an explicit endpoint. The
+/// production default below is the `https://` remainder.
+pub fn request_openai_responses_at(
+    input: &TransportRequest,
+    api_key: &str,
+    url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    check_request_abort(cancelled)?;
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert("model".to_string(), Value::String(input.model.clone()));
+    payload_map.insert("instructions".to_string(), Value::String(input.instructions.clone()));
+    payload_map.insert(
+        "input".to_string(),
+        serde_json::json!([{"role": "user", "content": [{"type": "input_text", "text": input.prompt}]}]),
+    );
+    payload_map.insert("store".to_string(), Value::Bool(false));
+    payload_map.insert("stream".to_string(), Value::Bool(true));
+    if let Some(session_id) = &input.session_id {
+        payload_map.insert("prompt_cache_key".to_string(), Value::String(session_id.clone()));
+    }
+    if let Some(effort) = &input.reasoning_effort {
+        payload_map.insert("reasoning".to_string(), serde_json::json!({"effort": effort}));
+    }
+    let payload = serde_json::to_string(&Value::Object(payload_map))
+        .map_err(|_| settings_error("Invalid LLM response."))?;
+    let headers = vec![
+        ("authorization".to_string(), format!("Bearer {api_key}")),
+        ("content-type".to_string(), "application/json".to_string()),
+        ("accept".to_string(), "text/event-stream".to_string()),
+    ];
+    let response = fetch_llm_response(url, "POST", &headers, payload.as_bytes(), cancelled, Duration::from_secs(120))?;
+    if !response.ok() {
+        cancel_response_body(&response);
+        return Err(LlmError::http(response.status));
+    }
+    read_responses(input, &response.body, response.status, response.content_type().as_deref(), "OpenAI API", true, cancelled, on_text)
+}
+
+/// Production endpoint (`api.ts`). Plaintext builds report the named
+/// TLS remainder for this `https://` default; tests use the explicit
+/// `http://` loopback endpoint above.
+pub fn request_openai_responses(
+    input: &TransportRequest,
+    api_key: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_openai_responses_at(input, api_key, "https://api.openai.com/v1/responses", cancelled, on_text)
+}
+
+// ---------------------------------------------------------------------------
+// auth.ts / auth-worker.ts: subscription loopback
+
+/// `CLIENT_ID` in `src/llm/auth.ts`.
+pub const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+/// `callbackPort ?? 1455` in `loginSubscription` (`auth.ts`).
+pub const OAUTH_CALLBACK_PORT_DEFAULT: u16 = 1455;
+/// `callbackTimeoutMs ?? 180_000` in `loginSubscription` (`auth.ts`).
+pub const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+/// `fetchTimeoutMs ?? 30_000` in `tokenRequest` (`auth.ts`).
+pub const OAUTH_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `SubscriptionCredential` in `src/llm/auth.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionCredential {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_type: String,
+    pub expires_at: f64,
+    pub scopes: Vec<String>,
+}
+
+fn nonempty_field(value: &Value) -> Result<String, LlmError> {
+    value.as_str().filter(|text| !text.trim().is_empty()).map(str::to_string).ok_or_else(|| settings_error("Invalid subscription credential."))
+}
+
+/// `parseSubscription` (`auth.ts`).
+pub fn parse_subscription(value: &Value) -> Result<SubscriptionCredential, LlmError> {
+    let item = llm_record(value)?;
+    let expires_at = item
+        .get("expiresAt")
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| settings_error("Invalid subscription credential."))?;
+    let scopes = item.get("scopes").and_then(Value::as_array).ok_or_else(|| settings_error("Invalid subscription credential."))?;
+    let scopes = scopes.iter().map(nonempty_field).collect::<Result<Vec<String>, _>>()?;
+    Ok(SubscriptionCredential {
+        access_token: nonempty_field(item.get("accessToken").ok_or_else(|| settings_error("Invalid subscription credential."))?)?,
+        refresh_token: nonempty_field(item.get("refreshToken").ok_or_else(|| settings_error("Invalid subscription credential."))?)?,
+        token_type: nonempty_field(item.get("tokenType").ok_or_else(|| settings_error("Invalid subscription credential."))?)?,
+        expires_at,
+        scopes,
+    })
+}
+
+/// `cancelled` / `checkAbort` (`auth.ts`).
+pub fn oauth_cancelled() -> LlmError {
+    settings_error("Subscription sign-in cancelled.")
+}
+
+pub fn check_oauth_abort(cancelled: &AtomicBool) -> Result<(), LlmError> {
+    if cancelled.load(Ordering::SeqCst) {
+        Err(oauth_cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Authorize URL with the `loginSubscription` query shape (`auth.ts`).
+pub fn build_authorize_url(authorize_url: &str, redirect_uri: &str, state: &str, code_challenge: &str) -> String {
+    let separator = if authorize_url.contains('?') { '&' } else { '?' };
+    let mut url = format!("{authorize_url}{separator}");
+    let params: &[(&str, &str)] = &[
+        ("response_type", "code"),
+        ("client_id", OAUTH_CLIENT_ID),
+        ("redirect_uri", redirect_uri),
+        ("scope", "openid profile email offline_access"),
+        ("state", state),
+        ("code_challenge", code_challenge),
+        ("code_challenge_method", "S256"),
+        ("id_token_add_organizations", "true"),
+        ("codex_cli_simplified_flow", "true"),
+        ("originator", "pi"),
+    ];
+    for (index, (key, value)) in params.iter().enumerate() {
+        if index > 0 {
+            url.push('&');
+        }
+        url.push_str(&percent_encode(key));
+        url.push('=');
+        url.push_str(&percent_encode(value));
+    }
+    url
+}
+
+fn base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(triple >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[triple as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut hash: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (data.len() as u64) * 8;
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut schedule = [0u32; 64];
+        for (index, word) in schedule.iter_mut().enumerate().take(16) {
+            *word = u32::from_be_bytes(block[index * 4..index * 4 + 4].try_into().unwrap());
+        }
+        for index in 16..64 {
+            let s0 = schedule[index - 15].rotate_right(7) ^ schedule[index - 15].rotate_right(18) ^ (schedule[index - 15] >> 3);
+            let s1 = schedule[index - 2].rotate_right(17) ^ schedule[index - 2].rotate_right(19) ^ (schedule[index - 2] >> 10);
+            schedule[index] = schedule[index - 16].wrapping_add(s0).wrapping_add(schedule[index - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]);
+        for index in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(sum1).wrapping_add(choose).wrapping_add(K[index]).wrapping_add(schedule[index]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = sum0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        hash[0] = hash[0].wrapping_add(a);
+        hash[1] = hash[1].wrapping_add(b);
+        hash[2] = hash[2].wrapping_add(c);
+        hash[3] = hash[3].wrapping_add(d);
+        hash[4] = hash[4].wrapping_add(e);
+        hash[5] = hash[5].wrapping_add(f);
+        hash[6] = hash[6].wrapping_add(g);
+        hash[7] = hash[7].wrapping_add(h);
+    }
+    let mut digest = [0u8; 32];
+    for (index, word) in hash.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// `code_challenge` (`auth.ts`): base64url(SHA-256(verifier)).
+pub fn pkce_challenge(verifier: &str) -> String {
+    base64url_encode(&sha256(verifier.as_bytes()))
+}
+
+fn random_base64url(bytes: usize) -> Result<String, LlmError> {
+    let mut buffer = vec![0u8; bytes];
+    let read = match std::fs::File::open("/dev/urandom") {
+        Ok(mut file) => file.read(&mut buffer),
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::Other, "urandom unavailable")),
+    };
+    match read {
+        Ok(_) => Ok(base64url_encode(&buffer)),
+        Err(_) => {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for (index, byte) in buffer.iter_mut().enumerate() {
+                *byte = ((seed >> (index % 8 * 8)) ^ (std::process::id() as u128) ^ index as u128) as u8;
+            }
+            if std::fs::File::open("/dev/urandom").is_err() {
+                return Err(settings_error("Subscription sign-in failed."));
+            }
+            Ok(base64url_encode(&buffer))
+        }
+    }
+}
+
+/// Loopback callback outcome (`auth-worker.ts`): `code` ends the flow,
+/// `denied` rejects it, and a state mismatch is answered with 400
+/// while still waiting for the real callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallbackOutcome {
+    Code(String),
+    Denied,
+}
+
+/// `Bun.serve` loopback listener (`auth-worker.ts`) over `TcpListener`
+/// on `127.0.0.1`. The listener stays bound until the code arrives or
+/// the timeout/cancel fires.
+pub struct LoopbackListener {
+    listener: TcpListener,
+    expected_state: String,
+    port: u16,
+}
+
+impl LoopbackListener {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn expected_state(&self) -> &str {
+        &self.expected_state
+    }
+}
+
+fn listen_failure() -> LlmError {
+    settings_error("Could not open the local sign-in callback. Close other sign-in windows or applications using port 1455, then retry.")
+}
+
+/// Bind the `127.0.0.1` callback listener. A `port` of `0` picks an
+/// ephemeral port (tests); production callers pass `1455`.
+pub fn bind_loopback_listener(port: u16, expected_state: &str) -> Result<LoopbackListener, LlmError> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| listen_failure())?;
+    let bound = listener.local_addr().map_err(|_| listen_failure())?.port();
+    listener.set_nonblocking(true).map_err(|_| listen_failure())?;
+    Ok(LoopbackListener { listener, expected_state: expected_state.to_string(), port: bound })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if percent_decode(key) == name {
+                return Some(percent_decode(value));
+            }
+        }
+    }
+    None
+}
+
+fn write_plain_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Accept callbacks until the real one arrives (worker semantics:
+/// wrong path 404, wrong method 405, state mismatch 400-continue,
+/// denied ends, code ends). Returns `Ok(())` with the outcome sent on
+/// `tx`, or the timeout/cancel error.
+pub fn wait_for_callback(
+    server: &LoopbackListener,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    tx: mpsc::Sender<CallbackOutcome>,
+) -> Result<(), LlmError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        check_oauth_abort(cancelled)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(settings_error("Subscription sign-in timed out."));
+        }
+        let accepted = server.listener.accept();
+        let (mut stream, _) = match accepted {
+            Ok((stream, _)) => (stream, ()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => return Err(settings_error("Subscription sign-in failed.")),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_nonblocking(false);
+        let mut buffered = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => buffered.extend_from_slice(&chunk[..count]),
+                Err(_) => break,
+            }
+            if buffered.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            if buffered.len() > 8192 {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buffered).into_owned();
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or("").to_string();
+        let mut request_parts = request_line.split_whitespace();
+        let method = request_parts.next().unwrap_or("GET");
+        let target = request_parts.next().unwrap_or("");
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path, query),
+            None => (target, ""),
+        };
+        if path != "/auth/callback" {
+            write_plain_response(&mut stream, 404, "Not Found", "Not found");
+            continue;
+        }
+        if method != "GET" {
+            write_plain_response(&mut stream, 405, "Method Not Allowed", "Method not allowed");
+            continue;
+        }
+        if query_param(query, "state").as_deref() != Some(server.expected_state.as_str()) {
+            write_plain_response(&mut stream, 400, "Bad Request", "Sign-in failed. State mismatch.");
+            continue;
+        }
+        if query.contains("error=") || query_param(query, "code").map(|code| code.is_empty()).unwrap_or(true) {
+            write_plain_response(&mut stream, 400, "Bad Request", "Sign-in was not authorized.");
+            let _ = tx.send(CallbackOutcome::Denied);
+            return Ok(());
+        }
+        let code = query_param(query, "code").unwrap_or_default();
+        write_plain_response(&mut stream, 200, "OK", "Authorization received. You can return to the game.");
+        let _ = tx.send(CallbackOutcome::Code(code));
+        return Ok(());
+    }
+}
+
+fn form_encode(fields: &[(&str, &str)]) -> String {
+    fields
+        .iter()
+        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn parse_token_response(value: &Value, previous: Option<&SubscriptionCredential>, now_ms: f64) -> Result<SubscriptionCredential, LlmError> {
+    let item = llm_record(value)?;
+    let expires = item.get("expires_in").and_then(Value::as_f64).filter(|number| number.is_finite() && *number > 0.0);
+    let Some(expires) = expires else {
+        return Err(settings_error("Invalid subscription token response."));
+    };
+    let expires_at = now_ms + expires * 1000.0;
+    if !expires_at.is_finite() {
+        return Err(settings_error("Invalid subscription token response."));
+    }
+    let access = nonempty_field(item.get("access_token").ok_or_else(|| settings_error("Invalid subscription token response."))?)?;
+    let refresh = match item.get("refresh_token") {
+        None if previous.is_some() => previous.expect("previous is present").refresh_token.clone(),
+        value => nonempty_field(value.ok_or_else(|| settings_error("Invalid subscription token response."))?)?,
+    };
+    let token_type = match item.get("token_type") {
+        None => "Bearer".to_string(),
+        value => nonempty_field(value.ok_or_else(|| settings_error("Invalid subscription token response."))?)?,
+    };
+    let scopes = match item.get("scope") {
+        Some(Value::String(scope)) => scope.split_whitespace().filter(|word| !word.is_empty()).map(str::to_string).collect(),
+        _ => previous.map(|previous| previous.scopes.clone()).unwrap_or_default(),
+    };
+    Ok(SubscriptionCredential { access_token: access, refresh_token: refresh, token_type, expires_at, scopes })
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+/// `tokenRequest` (`auth.ts`): form-encoded POST over the plaintext
+/// transport. The production `https://` token URL is the named TLS
+/// remainder; tests point it at `http://` loopback.
+pub fn token_request(
+    token_url: &str,
+    fields: &[(&str, &str)],
+    previous: Option<&SubscriptionCredential>,
+    cancelled: &AtomicBool,
+) -> Result<SubscriptionCredential, LlmError> {
+    check_oauth_abort(cancelled)?;
+    let form = form_encode(fields);
+    let headers = vec![("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string())];
+    let response = match fetch_llm_response(token_url, "POST", &headers, form.as_bytes(), cancelled, OAUTH_FETCH_TIMEOUT) {
+        Ok(response) => response,
+        Err(error) if error.is_cancelled() => return Err(oauth_cancelled()),
+        Err(error) if error.text().contains("TLS is unavailable") => return Err(error),
+        Err(_) => return Err(settings_error("Subscription token request failed. Try signing in again.")),
+    };
+    if !response.ok() {
+        return Err(settings_error("Subscription token request failed."));
+    }
+    let value: Value = serde_json::from_slice(&response.body).map_err(|_| settings_error("Subscription token request failed. Try signing in again."))?;
+    parse_token_response(&value, previous, now_ms())
+}
+
+/// `refreshSubscription` (`auth.ts`).
+pub fn refresh_subscription(
+    token_url: &str,
+    credential: &SubscriptionCredential,
+    cancelled: &AtomicBool,
+) -> Result<SubscriptionCredential, LlmError> {
+    token_request(
+        token_url,
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", OAUTH_CLIENT_ID),
+            ("refresh_token", credential.refresh_token.as_str()),
+        ],
+        Some(credential),
+        cancelled,
+    )
+}
+
+/// `loginSubscription` skeleton (`auth.ts`): bind the loopback
+/// listener, open the browser through the caller's hook, wait for the
+/// code, then exchange it. Opening the browser in a real window and
+/// reaching the production `https://` token endpoint are the named
+/// remainders (caller-provided browser; TLS remainder above).
+pub fn login_subscription(
+    authorize_url: &str,
+    token_url: &str,
+    callback_port: u16,
+    callback_timeout: Duration,
+    cancelled: &AtomicBool,
+    open_browser: &mut dyn FnMut(&str) -> Result<(), LlmError>,
+) -> Result<SubscriptionCredential, LlmError> {
+    check_oauth_abort(cancelled)?;
+    let state = random_base64url(32)?;
+    let verifier = random_base64url(32)?;
+    let server = bind_loopback_listener(callback_port, &state)?;
+    let redirect = format!("http://localhost:{}/auth/callback", server.port());
+    let url = build_authorize_url(authorize_url, &redirect, &state, &pkce_challenge(&verifier));
+    open_browser(&url)?;
+    let (tx, rx) = mpsc::channel();
+    // The channel is pre-filled even if the browser has already
+    // redirected before we start accepting; the buffered outcome is
+    // in `rx` through `wait_for_callback`'s send.
+    let waited = wait_for_callback(&server, callback_timeout, cancelled, tx);
+    waited?;
+    let outcome = rx.recv_timeout(callback_timeout).map_err(|_| settings_error("Subscription sign-in timed out. Try again."))?;
+    let code = match outcome {
+        CallbackOutcome::Code(code) => code,
+        CallbackOutcome::Denied => return Err(settings_error("Subscription sign-in was not authorized.")),
+    };
+    check_oauth_abort(cancelled)?;
+    token_request(
+        token_url,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", OAUTH_CLIENT_ID),
+            ("redirect_uri", redirect.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ],
+        None,
+        cancelled,
+    )
+}
+
+#[cfg(test)]
+mod tests_llm_client {
+    use super::*;
+    use std::io::Write as IoWrite;
+
+    fn cancelled_false() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    #[test]
+    fn error_advice() {
+        assert!(llm_http_error_message(401).contains("credential"));
+        assert!(llm_http_error_message(403).contains("credential"));
+        assert!(llm_http_error_message(429).contains("limit"));
+        assert!(llm_http_error_message(400).contains("model"));
+        assert!(llm_http_error_message(404).contains("model"));
+        assert!(llm_http_error_message(500).contains("Try again later"));
+        let error = LlmError::http(429);
+        assert_eq!(error.status(), Some(429));
+        assert!(!error.is_cancelled());
+    }
+
+    #[test]
+    fn sse_parsing() {
+        let cancelled = cancelled_false();
+        let mut events = Vec::new();
+        consume_sse_body(
+            b": ping\r\ndata: first\r\n\r\nevent: update\ndata: second\ndata: third\n\n",
+            200,
+            Some("text/event-stream"),
+            true,
+            &cancelled,
+            &mut |event: SseEvent| {
+                events.push(event);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "first");
+        assert_eq!(events[1].event, "update");
+        assert_eq!(events[1].data, "second\nthird");
+        // Wrong content type fails before parsing.
+        assert!(consume_sse_body(b"data: x\n\n", 200, Some("application/json"), true, &cancelled, &mut |_| Ok(false)).is_err());
+        // Empty stream fails.
+        assert!(consume_sse_body(b"", 200, Some("text/event-stream"), true, &cancelled, &mut |_| Ok(false)).is_err());
+        assert_eq!(response_format(500, Some("text/html"), false), "HTTP 500, HTML");
+        assert_eq!(response_format(200, None, false), "HTTP 200, missing content type");
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        fn hex_encode(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(pkce_challenge("abc"), base64url_encode(&sha256(b"abc")));
+    }
+
+    fn serve_once(status: u16, content_type: &str, body: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let port = address.port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        port
+    }
+
+    #[test]
+    fn chat_completions_loopback() {
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let port = serve_once(200, "text/event-stream", body);
+        let input = TransportRequest {
+            prompt: "hi".to_string(),
+            instructions: "be brief".to_string(),
+            session_instructions: None,
+            session_id: None,
+            model: "test".to_string(),
+            reasoning_effort: None,
+        };
+        let cancelled = cancelled_false();
+        let mut seen = String::new();
+        let text = request_chat_completions(&input, "key", &format!("http://127.0.0.1:{port}"), &cancelled, Some(&mut |piece: &str| seen.push_str(piece))).unwrap();
+        assert_eq!(text, "Hello world");
+        assert_eq!(seen, "Hello world");
+    }
+
+    #[test]
+    fn chat_completions_http_error() {
+        let port = serve_once(429, "application/json", "{}");
+        let input = TransportRequest {
+            prompt: "hi".to_string(),
+            instructions: "i".to_string(),
+            session_instructions: None,
+            session_id: None,
+            model: "m".to_string(),
+            reasoning_effort: None,
+        };
+        let cancelled = cancelled_false();
+        let error = request_chat_completions(&input, "key", &format!("http://127.0.0.1:{port}"), &cancelled, None).unwrap_err();
+        assert_eq!(error.status(), Some(429));
+        assert!(error.text().contains("limit"));
+    }
+
+    #[test]
+    fn responses_loopback() {
+        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}]}}\n\n";
+        let port = serve_once(200, "text/event-stream", body);
+        let input = TransportRequest {
+            prompt: "hi".to_string(),
+            instructions: "i".to_string(),
+            session_instructions: None,
+            session_id: None,
+            model: "m".to_string(),
+            reasoning_effort: Some("high".to_string()),
+        };
+        let cancelled = cancelled_false();
+        let mut seen = String::new();
+        let text = request_openai_responses_at(&input, "key", &format!("http://127.0.0.1:{port}/v1/responses"), &cancelled, Some(&mut |piece: &str| seen.push_str(piece))).unwrap();
+        assert_eq!(text, "Hi");
+        assert_eq!(seen, "Hi");
+    }
+
+    #[test]
+    fn oauth_callback_loopback() {
+        let server = bind_loopback_listener(0, "state-123").unwrap();
+        let port = server.port();
+        let state = server.expected_state().to_string();
+        let (tx, rx) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        let waited = std::thread::spawn(move || wait_for_callback(&server, Duration::from_secs(5), &AtomicBool::new(false), tx));
+        // State mismatch is answered but the wait continues.
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        stream.write_all(format!("GET /auth/callback?code=wrong&state=nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.contains("400"), "state mismatch answers 400, got {response}");
+        drop(stream);
+        // The real callback ends the flow.
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        stream.write_all(format!("GET /auth/callback?code=auth-code-7&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.contains("200"), "real callback answers 200, got {response}");
+        let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(outcome, CallbackOutcome::Code("auth-code-7".to_string()));
+        let _ = cancelled;
+        waited.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn credential_parsing() {
+        let value = serde_json::json!({
+            "accessToken": "at", "refreshToken": "rt", "tokenType": "Bearer",
+            "expiresAt": 123.0, "scopes": ["openid"],
+        });
+        let credential = parse_subscription(&value).unwrap();
+        assert_eq!(credential.access_token, "at");
+        assert!(parse_subscription(&serde_json::json!({"accessToken": ""})).is_err());
+        let url = build_authorize_url("https://auth.openai.com/oauth/authorize", "http://localhost:1455/auth/callback", "s", "c");
+        assert!(url.contains("client_id="));
+        assert!(url.contains("code_challenge_method=S256"));
+    }
+}

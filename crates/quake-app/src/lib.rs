@@ -230,3 +230,5 @@ pub mod ui_assets;
 pub mod sim_bot_rerelease;
 pub mod sim_guest_services;
 pub mod sim_network_families;
+pub mod sim_authoritative;
+pub mod sim_family_sessions;

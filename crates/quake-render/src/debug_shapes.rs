@@ -280,6 +280,15 @@ pub fn rerelease_debug_lifetime(seconds: f64) -> u32 {
     (scaled.trunc() as i64) as u32
 }
 
+/// Checked `rereleaseDebugLifetime`: TS throws
+/// `RangeError("Invalid debug lifetime")` on non-finite input.
+pub fn rerelease_debug_lifetime_checked(seconds: f64) -> Result<u32, String> {
+    if !seconds.is_finite() {
+        return Err("Invalid debug lifetime".to_string());
+    }
+    Ok(rerelease_debug_lifetime(seconds))
+}
+
 /// `Q2RereleaseEvent` debug-shapes payload in
 /// `content/q2/rerelease/debug-shapes.ts` (narrow variant; the full
 /// 25-variant union stays host-side).
@@ -302,5 +311,166 @@ pub fn q2_debug_shape(
     }
 }
 
+/// Checked `q2DebugShape`: fails on non-finite lifetimes per TS
+/// `rereleaseDebugLifetime` (no silent wrapping of `NaN`).
+pub fn q2_debug_shape_checked(
+    shape: &DebugShape,
+    color: Vec4f64,
+    lifetime_seconds: f64,
+    depth_test: bool,
+) -> Result<Q2DebugShapesEvent, String> {
+    Ok(Q2DebugShapesEvent {
+        lines: debug_shape_lines(shape, color, depth_test),
+        lifetime_milliseconds: rerelease_debug_lifetime_checked(lifetime_seconds)?,
+    })
+}
+
+/// Debug-shape draw emission (`{ kind: "draw", batches }` frame view
+/// operation in `src/app/bootstrap/presentation.ts`): debug lines
+/// projected into line batches after scene fog. `camera` is the
+/// submission-contract scene camera consumed by
+/// [`crate::debug_shapes_scene::prepare_debug_shapes`].
+pub fn debug_shape_draw_operation(
+    lines: &[DebugLine],
+    camera: &crate::submissions::SceneCamera,
+    white_image: crate::submissions::RendererImage,
+    line_width: f64,
+) -> Result<crate::submissions::RenderOperation, String> {
+    let batches = crate::debug_shapes_scene::prepare_debug_shapes(lines, camera, white_image, line_width)?;
+    Ok(crate::submissions::RenderOperation::Draw { batches })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod emission_tests {
+    use super::*;
+    use crate::submissions::SceneCamera;
+
+    fn camera() -> SceneCamera {
+        SceneCamera {
+            origin: quake_contracts::math::Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            axis: quake_contracts::math::Axis {
+                forward: quake_contracts::math::Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -1.0,
+                },
+                left: quake_contracts::math::Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                up: quake_contracts::math::Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+            projection: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -2.0, -1.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            viewport: crate::submissions::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 480.0,
+            },
+            clip: None,
+        }
+    }
+
+    #[test]
+    fn checked_lifetime_rejects_non_finite_per_ts() {
+        assert_eq!(rerelease_debug_lifetime_checked(1.5).expect("finite"), 1500);
+        assert_eq!(
+            rerelease_debug_lifetime_checked(-0.001).expect("negative wraps"),
+            4_294_967_295
+        );
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = rerelease_debug_lifetime_checked(value).expect_err("non-finite");
+            assert_eq!(error, "Invalid debug lifetime");
+        }
+    }
+
+    #[test]
+    fn checked_event_fails_without_silent_nan_wrap() {
+        let shape = DebugShape::Line {
+            start: Vec3f64 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            end: Vec3f64 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let color = Vec4f64 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        };
+        assert!(q2_debug_shape_checked(&shape, color, f64::NAN, true).is_err());
+        let event = q2_debug_shape_checked(&shape, color, 1.5, true).expect("valid");
+        assert_eq!(event.lifetime_milliseconds, 1500);
+        assert_eq!(event.lines.len(), 1);
+    }
+
+    #[test]
+    fn draw_operation_emits_line_batches() {
+        let camera = camera();
+        let lines = vec![DebugLine {
+            start: Vec3f64 {
+                x: 0.0,
+                y: 0.0,
+                z: -10.0,
+            },
+            end: Vec3f64 {
+                x: 0.0,
+                y: 10.0,
+                z: -10.0,
+            },
+            color: Vec4f64 {
+                x: 0.5,
+                y: 0.25,
+                z: 0.75,
+                w: 1.0,
+            },
+            depth_test: true,
+        }];
+        let operation = debug_shape_draw_operation(
+            &lines,
+            &camera,
+            crate::submissions::RendererImage { ordinal: 9 },
+            2.0,
+        )
+        .expect("emission");
+        match operation {
+            crate::submissions::RenderOperation::Draw { batches } => {
+                assert_eq!(batches.len(), 1);
+                assert!(matches!(
+                    &*batches[0].primitive,
+                    crate::submissions::BatchPrimitive::Lines { .. }
+                ));
+            }
+            _ => panic!("draw operation"),
+        }
+        assert!(
+            debug_shape_draw_operation(
+                &lines,
+                &camera,
+                crate::submissions::RendererImage { ordinal: 9 },
+                0.0,
+            )
+            .is_err()
+        );
+    }
+}

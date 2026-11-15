@@ -3021,3 +3021,4 @@ pub mod q3_mover_runtime;
 pub mod q3_spawn_handlers;
 pub mod q2_overlay_moves;
 pub mod q2_species_live;
+pub mod q1_missionpack_species_factories;

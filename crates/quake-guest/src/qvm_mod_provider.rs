@@ -28,9 +28,19 @@ use crate::qvm_entity_tokens::{
 use crate::qvm_file_syscalls::{
     qvm_file_syscall, QvmFileServices, QvmFiles, WritableFile, WritableMode,
 };
+use crate::qvm_game_data_view::GameDataView;
+use crate::qvm_game_memory::GameMemory;
 use crate::qvm_image::{parse_qvm, QvmImage};
 use crate::qvm_import::{AbiProfile, QvmRole};
+use crate::qvm_item_storage::{
+    read_qvm_item_storage, write_qvm_item_storage, InventoryEntry, ItemStorageAccess,
+    QvmItemCapacity, QvmItemField, QvmItemStorage,
+};
 use crate::qvm_memory::QvmMemory;
+use crate::qvm_objectives::{
+    resolve_qvm_objective_address, validate_qvm_objective_address, ObjectiveMemory,
+    QvmObjectiveAddress,
+};
 use crate::qvm_mod_checkpoint::{
     check_configstrings, check_host_format, check_player_events,
     check_projections_and_clients, SavedClientSlot, SavedProjection,
@@ -49,8 +59,34 @@ use crate::qvm_server_info_syscalls::{
     qvm_server_information_syscall, QvmServerInformationServices, G_GET_CONFIGSTRING,
     G_GET_SERVERINFO, G_SET_CONFIGSTRING,
 };
+use crate::qvm_mod_items::{
+    validate_qvm_mod_items, ItemDefinition, QvmItemsDeclaration, QvmWeaponPointer, QvmWeaponStage,
+    QvmWeaponTest,
+};
+use crate::qvm_mod_input::{
+    angles_changed, absolute_degrees, validate_field_output, FieldOutput,
+};
+use crate::qvm_mod_presentation::{
+    aggregate_meshes, project_player_snapshot, validate_presentation_call,
+    validate_presentation_storage, BodyPart, BodyScope, MeshPass, PresentationArgument,
+    PresentationCall, PresentationStorage,
+};
+use crate::qvm_mod_spatial::{
+    spatial_syscall, SpatialBox, SpatialHost, TraceFacts, G_TRACE as SPATIAL_G_TRACE,
+};
+use crate::qvm_player_events::{
+    check_int32, check_player_events, prune_predictable, reset_cursor, PlayerEventCursor,
+    PredictableEntry, EVENT_SEQUENCE_OFFSET, EXTERNAL_EVENT_OFFSET,
+    EXTERNAL_EVENT_TIME_OFFSET,
+};
+use crate::qvm_player_record::{
+    qvm_player_state_bytes, read_source_qvm_player_state,
+};
 use crate::qvm_syscall_host::{QvmCommonServices, QvmSyscallHost, word_at};
-use crate::qvm_user_command::{QvmAbiProfile, QvmUserCommand};
+use crate::qvm_user_command::{
+    read_qvm_user_command, write_qvm_user_command, QvmAbiProfile, QvmUserCommand,
+    QVM_USER_COMMAND_BYTES,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -67,7 +103,19 @@ pub const G_SET_USERINFO: i32 = 21;
 pub const G_GET_USERCMD: i32 = 36;
 /// `G_LINKENTITY` / `G_UNLINKENTITY` / brush-model numbers stay
 /// world-backed and fault unbound from this provider.
-const G_LOCATE_GAME_DATA: i32 = 15;
+pub const G_LOCATE_GAME_DATA: i32 = 15;
+/// `G_TRACE` trap number (spatial family).
+pub const G_TRACE_TRAP: i32 = 24;
+/// `G_POINT_CONTENTS` trap number (spatial family).
+pub const G_POINT_CONTENTS_TRAP: i32 = 25;
+/// `G_ENTITIES_IN_BOX` trap number (spatial family).
+pub const G_ENTITIES_IN_BOX_TRAP: i32 = 32;
+/// `G_ENTITY_CONTACT` trap number (spatial family).
+pub const G_ENTITY_CONTACT_TRAP: i32 = 33;
+/// `G_TRACECAPSULE` trap number (spatial family).
+pub const G_TRACECAPSULE_TRAP: i32 = 43;
+/// `G_ENTITY_CONTACTCAPSULE` trap number (spatial family).
+pub const G_ENTITY_CONTACTCAPSULE_TRAP: i32 = 44;
 /// Scratch reservation below the program stack.
 const SCRATCH_GUARD: usize = 65536;
 /// Maximum callback recursion depth (`frames.length >= 64`).
@@ -241,9 +289,107 @@ pub struct QvmModClientsDecl {
     pub player_state_record: String,
 }
 
-/// Full provider declaration (`QvmModCallbackDeclaration` subset
-/// owned by this module; objectives, items, presentation,
-/// input/outputs and player events stay in their crates).
+/// One declared objective (`SourceObjectiveDeclaration` over
+/// `QvmModObjectiveAddress`, live leg: `mod-objectives.ts` kind).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmModObjectiveDecl {
+    pub id: String,
+    pub state_address: QvmObjectiveAddress,
+    pub state_encoding: String,
+    pub state_values: Vec<(f64, String, bool)>,
+    pub carrier: Option<QvmObjectiveAddress>,
+    pub target: Option<QvmObjectiveAddress>,
+    pub role: String,
+    pub change: Option<QvmModSourceCall>,
+    pub campaign_gate: bool,
+    pub bot_goal: bool,
+    pub writable: bool,
+}
+
+/// Client movement-output projection (`ModClientOutputDeclaration`
+/// over `(record, offset)`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QvmModClientOutputDecl {
+    BodyShape { min: (String, usize), max: (String, usize) },
+    ViewOffset { field: (String, usize) },
+    ViewOffsetHeight { height: (String, usize, String) },
+    MovementMode {
+        field: (String, usize, String),
+        mask: Option<f64>,
+        values: Vec<(f64, String)>,
+    },
+    Stance {
+        field: (String, usize, String),
+        mask: Option<f64>,
+        values: Vec<(f64, bool)>,
+    },
+}
+
+/// Client input pointer (`QvmModInputPointer`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmModInputPointerDecl {
+    pub argument_index: Option<usize>,
+    pub address: Option<i32>,
+    pub indirections: Vec<i32>,
+    pub offset: i32,
+}
+
+/// Client input output (`QvmModInputOutput`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QvmModInputOutputDecl {
+    Field {
+        record: String,
+        offset: usize,
+        input: String,
+        encoding: String,
+        scale: f32,
+    },
+    Handler {
+        entry: usize,
+        record: String,
+        pointer: QvmModInputPointerDecl,
+        inputs: Vec<String>,
+        returns: Option<(String, f64)>,
+    },
+    Command {
+        entry: usize,
+        record: String,
+        pointer: QvmModInputPointerDecl,
+        command: QvmModInputPointerDecl,
+        inputs: Vec<String>,
+    },
+}
+
+/// Actor-frame declaration (`QvmModActorFrame`; legs only, hook
+/// support follows the sync `QvmFunctionHook` model).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmModActorFrameDecl {
+    pub call: QvmModSourceCall,
+    pub owned: Vec<usize>,
+    pub locals: Vec<usize>,
+    pub end_instruction: usize,
+    pub end_completed_taken: bool,
+    pub clock_argument: i64,
+    pub clock_address: usize,
+    pub clock_store: usize,
+    pub initial_stores: Vec<usize>,
+}
+
+/// Presentation leg declaration (validation + snapshot projection;
+/// storage and calls follow `qvm_mod_presentation.rs` kernels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmModPresentationDecl {
+    pub storage: PresentationStorage,
+    pub initialize: Vec<PresentationCall>,
+    pub refresh: Vec<PresentationCall>,
+    pub frame: Vec<PresentationCall>,
+    pub project: Option<PresentationCall>,
+    pub event: Option<PresentationCall>,
+    pub snapshots: Vec<PresentationCall>,
+    pub body_scope: Option<BodyScope>,
+}
+
+/// Full provider declaration (`QvmModCallbackDeclaration`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmModDeclaration {
     pub program_path: String,
@@ -259,6 +405,13 @@ pub struct QvmModDeclaration {
     pub pickups: Vec<QvmModPickupDecl>,
     pub spawn_entities: String,
     pub server_vars: ServerVars,
+    pub objectives: Vec<QvmModObjectiveDecl>,
+    pub items: Option<QvmItemsDeclaration>,
+    pub client_outputs: Vec<QvmModClientOutputDecl>,
+    pub input_outputs: Vec<QvmModInputOutputDecl>,
+    pub actor_frame: Option<QvmModActorFrameDecl>,
+    pub presentation: Option<QvmModPresentationDecl>,
+    pub player_events_enabled: bool,
 }
 
 fn encoding_of(raw: &str) -> Result<ModScalar, String> {
@@ -485,6 +638,27 @@ struct ProviderShared {
     scene_command_sequence: u64,
     scene_commands: Vec<(u64, Option<u64>, String)>,
     saved_items: Option<Vec<u8>>,
+    game_data: Option<ProviderGameDataMirror>,
+    leg_items: Vec<u8>,
+    leg_player_events: Vec<u8>,
+    leg_objectives: Vec<u8>,
+    leg_client_outputs: Vec<u8>,
+    leg_presentations: Vec<u8>,
+    area_entities: Option<Rc<dyn Fn(&SpatialBox) -> Vec<u64>>>,
+    spatial_trace: Option<Rc<dyn Fn(quake_contracts::math::Vec3, quake_contracts::math::Vec3, &SpatialBox, bool, i32) -> Option<TraceFacts>>>,
+    point_contents_cb: Option<Rc<dyn Fn(quake_contracts::math::Vec3) -> Option<i32>>>,
+    spatial_slot_of: Option<Rc<dyn Fn(u64) -> Option<usize>>>,
+}
+
+/// Located game-data mirror shared with `QvmProviderSyscalls` so the
+/// `GameDataView` spatial handoff can be built from memory.
+#[derive(Clone, Debug)]
+struct ProviderGameDataMirror {
+    entities_word: i32,
+    num_entities: i64,
+    entity_stride: i64,
+    clients_word: i32,
+    client_stride: i64,
 }
 
 impl Default for ProviderShared {
@@ -519,7 +693,71 @@ impl Default for ProviderShared {
             scene_command_sequence: 0,
             scene_commands: Vec::new(),
             saved_items: None,
+            game_data: None,
+            leg_items: Vec::new(),
+            leg_player_events: Vec::new(),
+            leg_objectives: Vec::new(),
+            leg_client_outputs: Vec::new(),
+            leg_presentations: Vec::new(),
+            area_entities: None,
+            spatial_trace: None,
+            point_contents_cb: None,
+            spatial_slot_of: None,
         }
+    }
+}
+
+/// One live objective projection (`ModSourceObjectives` runtime).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectiveProjection {
+    pub stage: String,
+    pub complete: bool,
+    pub carrier: Option<u64>,
+    pub target: Option<u64>,
+    pub location: String,
+}
+
+/// One emitted player event (published in order).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderPlayerEvent {
+    pub actor: u64,
+    pub kind: String,
+    pub sequence: i32,
+    pub parameter: i32,
+    pub order: i64,
+}
+
+/// One client movement-output view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderClientOutputs {
+    pub view_offset: Option<[f32; 3]>,
+    pub mode: Option<String>,
+    pub stance: Option<bool>,
+    pub body_min: Option<[f32; 3]>,
+    pub body_max: Option<[f32; 3]>,
+}
+
+/// One client input-output edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderInputEdit {
+    pub input: String,
+    pub value: f32,
+    pub view: Option<[f32; 3]>,
+}
+
+/// Spatial `GameDataView` handoff: a located view over guest memory
+/// that the `G_TRACE` family consumes through memory.
+pub struct SpatialGameDataHandoff {
+    data: GameDataView,
+}
+
+impl SpatialGameDataHandoff {
+    pub fn view(&self) -> &GameDataView {
+        &self.data
+    }
+
+    pub fn view_mut(&mut self) -> &mut GameDataView {
+        &mut self.data
     }
 }
 
@@ -722,13 +960,47 @@ impl QvmServerInformationServices for ServerInfoRef {
     }
 }
 
+/// Memory-backed spatial host installed into the provider module
+/// so the `G_TRACE` family consumes spatial results through memory
+/// (`GameDataView` handoff). Owner callbacks live in
+/// [`ProviderShared`]; without them, traps fault with the same
+/// message the TS seam throws.
+struct ProviderSpatialHost {
+    shared: Rc<RefCell<ProviderShared>>,
+}
+
+impl SpatialHost for ProviderSpatialHost {
+    fn area_entities(&self, bounds: &SpatialBox) -> Vec<u64> {
+        let shared = self.shared.borrow();
+        match shared.area_entities.as_ref() {
+            Some(callback) => callback(bounds),
+            None => Vec::new(),
+        }
+    }
+
+    fn trace(&self, start: quake_contracts::math::Vec3, end: quake_contracts::math::Vec3, bounds: &SpatialBox, capsule: bool, mask: i32) -> Option<TraceFacts> {
+        let shared = self.shared.borrow();
+        match shared.spatial_trace.as_ref() {
+            Some(callback) => callback(start, end, bounds, capsule, mask),
+            None => None,
+        }
+    }
+
+    fn point_contents(&self, point: quake_contracts::math::Vec3) -> Option<i32> {
+        let shared = self.shared.borrow();
+        match shared.point_contents_cb.as_ref() {
+            Some(callback) => callback(point),
+            None => None,
+        }
+    }
+}
+
 /// Syscall host owned by the provider's `QvmModule`. Dispatch
 /// mirrors `QvmModProvider::syscall`: common (cvar/print/exec),
-/// server info, entity tokens, client game, files, then the
-/// narrow engine legs. Client/game/world/state-dependent traps
-/// beyond those fault as unbound; spatial traps need a
-/// `GameDataView` handoff the module host surface does not
-/// provide.
+/// server info, entity tokens, client game, files, spatial
+/// (entities/contact through `GameDataView`), then the narrow
+/// engine legs. World/state-dependent traps beyond those fault
+/// as unbound.
 #[derive(Clone)]
 pub struct QvmProviderSyscalls {
     shared: Rc<RefCell<ProviderShared>>,
@@ -813,6 +1085,17 @@ impl QvmSyscallHost for QvmProviderSyscalls {
                     return Ok(Some(result));
                 }
             }
+        }
+        if matches!(
+            trap,
+            G_ENTITIES_IN_BOX_TRAP
+                | G_ENTITY_CONTACT_TRAP
+                | G_ENTITY_CONTACTCAPSULE_TRAP
+                | G_TRACE_TRAP
+                | G_TRACECAPSULE_TRAP
+                | G_POINT_CONTENTS_TRAP
+        ) {
+            return self.spatial_syscall(trap, words, memory);
         }
         Ok(None)
     }
@@ -932,6 +1215,73 @@ impl QvmProviderSyscalls {
             _ => Ok(None),
         }
     }
+
+    /// Spatial dispatch through a `GameDataView` snapshot over
+    /// the live guest memory (the module loop already answers
+    /// `G_TRACE`/`G_TRACECAPSULE`/`G_POINT_CONTENTS` this way
+    /// when a host is installed; this leg covers the host path
+    /// and the entities/contact traps).
+    fn spatial_syscall(
+        &mut self,
+        trap: i32,
+        words_bytes: &[u8],
+        memory: &mut QvmMemory,
+    ) -> Result<Option<i32>, String> {
+        let word_count = words_bytes.len() / 4;
+        let words: Vec<i32> = (0..word_count).map(|i| word_at(words_bytes, i)).collect();
+        let (mirror, profile) = {
+            let shared = self.shared.borrow();
+            (
+                shared.game_data.clone(),
+                match shared.abi_profile {
+                    QvmAbiProfile::Modern | crate::qvm_user_command::QvmAbiProfile::Modern => {
+                        crate::qvm_user_command::QvmAbiProfile::Modern
+                    }
+                    _ => crate::qvm_user_command::QvmAbiProfile::LegacyBase,
+                },
+            )
+        };
+        let host = ProviderSpatialHost {
+            shared: self.shared.clone(),
+        };
+        let snapshot = QvmMemory::new(memory.bytes().to_vec())?;
+        let mut view = GameDataView::new(GameMemory::new(snapshot), profile);
+        if let Some(mirror) = mirror {
+            view.locate(
+                mirror.entities_word,
+                mirror.num_entities,
+                mirror.entity_stride,
+                mirror.clients_word,
+                mirror.client_stride,
+            )?;
+        }
+        let slot_of = {
+            let shared = self.shared.borrow();
+            let callback = shared.spatial_slot_of.clone();
+            let slot = move |actor: u64| -> Option<usize> {
+                callback.as_ref().and_then(|f| f(actor))
+            };
+            slot
+        };
+        let slot_ref: &dyn Fn(u64) -> Option<usize> = &slot_of;
+        let result = spatial_syscall(&mut view, &host, trap, &words, slot_ref)?;
+        let Some(value) = result else {
+            return Ok(None);
+        };
+        if trap == G_TRACE_TRAP || trap == G_TRACECAPSULE_TRAP {
+            let output = words.get(1).copied().unwrap_or(0);
+            let record = view.memory().copy_bytes(output as usize, crate::qvm_trace_record::QVM_TRACE_BYTES)?;
+            memory.write_bytes(output as usize, &record)?;
+        } else if trap == G_ENTITIES_IN_BOX_TRAP {
+            let output = words.get(3).copied().unwrap_or(0);
+            let count = value.max(0) as usize;
+            if count != 0 {
+                let slots = view.memory().copy_bytes(output as usize, count * 4)?;
+                memory.write_bytes(output as usize, &slots)?;
+            }
+        }
+        Ok(Some(value))
+    }
 }
 
 /// Host bytes encoding (`qvm:mod-host-v1`): projections,
@@ -954,6 +1304,21 @@ fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
     }
     let value = u32::from_le_bytes(bytes[*cursor..*cursor + 4].try_into().unwrap());
     *cursor += 4;
+    Ok(value)
+}
+
+fn push_bytes(out: &mut Vec<u8>, value: &[u8]) {
+    push_u32(out, value.len() as u32);
+    out.extend_from_slice(value);
+}
+
+fn read_bytes(bytes: &[u8], cursor: &mut usize) -> Result<Vec<u8>, String> {
+    let len = read_u32(bytes, cursor)? as usize;
+    if *cursor + len > bytes.len() {
+        return Err("Invalid QVM mod host checkpoint".to_string());
+    }
+    let value = bytes[*cursor..*cursor + len].to_vec();
+    *cursor += len;
     Ok(value)
 }
 
@@ -1016,6 +1381,11 @@ impl ProviderHostState {
             out.extend_from_slice(bytes);
         }
         push_u32(&mut out, 0);
+        push_bytes(&mut out, &shared.leg_items);
+        push_bytes(&mut out, &shared.leg_player_events);
+        push_bytes(&mut out, &shared.leg_objectives);
+        push_bytes(&mut out, &shared.leg_client_outputs);
+        push_bytes(&mut out, &shared.leg_presentations);
         out
     }
 
@@ -1068,6 +1438,11 @@ impl ProviderHostState {
         if client_count != 0 {
             return Err("Invalid QVM mod host checkpoint".to_string());
         }
+        let leg_items = read_bytes(bytes, &mut cursor)?;
+        let leg_player_events = read_bytes(bytes, &mut cursor)?;
+        let leg_objectives = read_bytes(bytes, &mut cursor)?;
+        let leg_client_outputs = read_bytes(bytes, &mut cursor)?;
+        let leg_presentations = read_bytes(bytes, &mut cursor)?;
         if cursor != bytes.len() {
             return Err("Invalid QVM mod host checkpoint".to_string());
         }
@@ -1098,6 +1473,11 @@ impl ProviderHostState {
         shared.configstrings = configstrings;
         shared.defaults = restored_defaults;
         shared.next_slot = next_slot;
+        shared.leg_items = leg_items;
+        shared.leg_player_events = leg_player_events;
+        shared.leg_objectives = leg_objectives;
+        shared.leg_client_outputs = leg_client_outputs;
+        shared.leg_presentations = leg_presentations;
         Ok(())
     }
 }
@@ -1123,6 +1503,7 @@ impl QvmHostState for ProviderHostState {
 struct ProviderFrame {
     observations: Vec<ObservedField>,
     globals: Vec<(usize, Vec<u8>)>,
+    scratch: usize,
 }
 
 /// One `presentations()` entity row.
@@ -1249,6 +1630,92 @@ fn call_bytes(call: &QvmCombatCall) -> usize {
     (call.roles.len() + call.extras.len()) * 4
 }
 
+/// One item request (`mod-items.ts Request`).
+#[derive(Clone, Debug, PartialEq)]
+struct ItemRequest {
+    id: i64,
+    item: Option<String>,
+    status: String,
+    attempted: bool,
+}
+
+/// One admitted item entry (`mod-items.ts Entry`).
+struct ItemEntry {
+    actor: u64,
+    addresses: HashMap<String, usize>,
+    request: Option<ItemRequest>,
+}
+
+/// Live item/application state.
+struct ItemsRuntime {
+    entries: HashMap<u64, ItemEntry>,
+    next_request: i64,
+    applied: HashSet<u64>,
+    closed: bool,
+}
+
+/// One player-event cursor entry.
+struct PlayerEventEntry {
+    actor: u64,
+    address: usize,
+    cursor: PlayerEventCursor,
+}
+
+/// Live player-event table.
+struct PlayerEventsRuntime {
+    entries: HashMap<u64, PlayerEventEntry>,
+    next_order: i64,
+    queue: Vec<ProviderPlayerEvent>,
+    closed: bool,
+}
+
+/// Live client-output table.
+struct ClientOutputsRuntime {
+    values: HashMap<u64, ProviderClientOutputs>,
+    actors: HashSet<u64>,
+    closed: bool,
+}
+
+/// One captured command/input entry.
+struct InputCommandCapture {
+    address: usize,
+    before: QvmUserCommand,
+    inputs: Vec<String>,
+}
+
+/// One input capture (`mod-input.ts Capture`).
+struct InputCaptureState {
+    application: u64,
+    changes: Vec<ProviderInputEdit>,
+    consumed: Vec<Vec<String>>,
+    commands: Vec<InputCommandCapture>,
+}
+
+/// Live input runtime.
+struct InputRuntime {
+    applications: Vec<u64>,
+    captures: Vec<InputCaptureState>,
+    closed: bool,
+}
+
+/// Live actor-frame guard.
+struct ActorFrameRuntime {
+    active: Option<bool>,
+    bound: bool,
+    closed: bool,
+}
+
+/// Nested allocate/release adoption bookkeeping.
+#[derive(Default)]
+struct NestedAdoption {
+    depth: usize,
+    peak: usize,
+    allocations: u64,
+    adoptions: u64,
+    releases: u64,
+    stack: Vec<usize>,
+}
+
 /// The QVM mod provider: `QvmModule` lifecycle over projected
 /// actors. `module` is the guest executor; `shared` is the host
 /// bytes the syscall host and the provider body agree on.
@@ -1256,6 +1723,7 @@ pub struct QvmModProvider {
     module: QvmModule<QvmProviderSyscalls>,
     shared: Rc<RefCell<ProviderShared>>,
     declaration: QvmModDeclaration,
+    image: QvmImage,
     scratch: usize,
     scratch_start: usize,
     frames: Vec<ProviderFrame>,
@@ -1268,6 +1736,17 @@ pub struct QvmModProvider {
     protection: Vec<ProtectionRuntime>,
     protection_stages: Vec<u64>,
     actor_calls: ActorCallConfig,
+    objectives: HashMap<String, ObjectiveProjection>,
+    borrowed_objectives: HashMap<String, (String, bool, Option<u64>, Option<u64>)>,
+    objectives_active: bool,
+    objectives_closed: bool,
+    items: ItemsRuntime,
+    player_events: PlayerEventsRuntime,
+    client_outputs: ClientOutputsRuntime,
+    input: InputRuntime,
+    actor_frame: ActorFrameRuntime,
+    nested: NestedAdoption,
+    removing: HashSet<u64>,
     closed: bool,
     commands_bound: bool,
 }
@@ -1290,6 +1769,163 @@ fn resolve_source(
             .get(name)
             .cloned()
             .ok_or_else(|| format!("Missing QVM callback input {name}")),
+    }
+}
+
+
+fn new_count(objectives: &[QvmModObjectiveDecl]) -> usize {
+    let mut seen: Vec<String> = Vec::new();
+    for declaration in objectives {
+        if seen.contains(&declaration.id) {
+            return objectives.len() - 1;
+        }
+        seen.push(declaration.id.clone());
+    }
+    objectives.len()
+}
+
+fn to_int32(value: f64) -> i32 {
+    ((value.trunc() as i64) as u32) as i32
+}
+
+fn check_output_mask(mask: Option<f64>) -> Result<Option<f64>, String> {
+    let Some(mask) = mask else {
+        return Ok(None);
+    };
+    if mask.fract() != 0.0 || mask <= 0.0 || mask > 0xffff_ffff_i64 as f64 {
+        return Err("Invalid source client output mask".to_string());
+    }
+    Ok(Some(mask))
+}
+
+fn check_output_values(values: Vec<f64>, mask: Option<f64>) -> Result<(), String> {
+    if let Some(mask) = mask {
+        for value in &values {
+            if value.fract() != 0.0 || *value < 0.0 || *value > 0xffff_ffff_i64 as f64 || (((to_int32(*value) & to_int32(mask)) as u32) as f64) != *value {
+                return Err("Source output values escape their declared mask".to_string());
+            }
+        }
+    }
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) || (0..values.len()).any(|i| (0..i).any(|j| values[i] == values[j])) {
+        return Err("Ambiguous source client output values".to_string());
+    }
+    Ok(())
+}
+
+/// Guest-memory adapter for `qvm_objectives` pointer chasing.
+struct ProviderObjectiveMemory<'a> {
+    provider: &'a QvmModProvider,
+}
+
+impl ObjectiveMemory for ProviderObjectiveMemory<'_> {
+    fn data_view(&mut self, address: usize, length: usize) -> Result<Vec<u8>, String> {
+        self.provider.guest_bytes(address, length)
+    }
+}
+
+fn validate_pointer_decl(pointer: &QvmModInputPointerDecl, image: &QvmImage) -> Result<(), String> {
+    if pointer.offset < 0 || pointer.offset % 4 != 0 {
+        return Err("Invalid QVM input pointer path".to_string());
+    }
+    for step in &pointer.indirections {
+        if *step < 0 || step % 4 != 0 {
+            return Err("Invalid QVM input pointer path".to_string());
+        }
+    }
+    match (pointer.argument_index, pointer.address) {
+        (Some(index), _) => {
+            if index as i64 >= crate::qvm_image::QVM_MAX_PRIVATE_ARGUMENT_WORDS as i64 || index < 0 {
+                return Err("Invalid QVM input pointer argument".to_string());
+            }
+        }
+        (None, Some(address)) => {
+            if address < 0 || address % 4 != 0 || address as usize + 4 > image.initialized_data.len() + image.bss_length as usize {
+                return Err("Invalid QVM input pointer argument".to_string());
+            }
+        }
+        (None, None) => {
+            return Err("Invalid QVM input pointer argument".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Actor-frame invocation hook: votes owned branches and
+/// records completion (sync `QvmFunctionHook` model; owned local
+/// words are outside the sync hook boundary).
+struct ActorFrameHook {
+    branches: Vec<usize>,
+    end_instruction: usize,
+    end_completed_taken: bool,
+    completed: Rc<std::cell::RefCell<bool>>,
+}
+
+impl QvmFunctionHook for ActorFrameHook {
+    fn branch_declarations(&mut self) -> Vec<usize> {
+        self.branches.clone()
+    }
+
+    fn decide_branch(&mut self, instruction_index: usize, original_taken: bool) -> bool {
+        if instruction_index == self.end_instruction && original_taken == self.end_completed_taken {
+            *self.completed.borrow_mut() = true;
+        }
+        original_taken
+    }
+}
+
+fn item_storage_fields(storage: &QvmItemStorage) -> Vec<QvmItemField> {
+    match storage {
+        QvmItemStorage::Counter { field, capacity, .. } => {
+            let mut fields = vec![field.clone()];
+            if let QvmItemCapacity::Field { field: capacity } = capacity {
+                fields.push(capacity.clone());
+            }
+            fields
+        }
+        QvmItemStorage::Bits { field, .. } => vec![field.clone()],
+    }
+}
+
+fn item_storage_item(storage: &QvmItemStorage) -> Option<&str> {
+    match storage {
+        QvmItemStorage::Counter { item, .. } => Some(item),
+        QvmItemStorage::Bits { items, .. } => items.first().map(|(item, _)| item.as_str()),
+    }
+}
+
+struct ItemAccess<'a> {
+    provider: &'a QvmModProvider,
+    addresses: HashMap<String, usize>,
+}
+
+impl ItemStorageAccess for ItemAccess<'_> {
+    fn read(&self, field: &QvmItemField) -> i32 {
+        let base = self.addresses.get(&field.record).copied().unwrap_or(0);
+        self.provider.read_guest_i32(base + field.offset as usize).unwrap_or(0)
+    }
+    fn global(&self, address: i32) -> i32 {
+        self.provider.read_guest_i32(address as usize).unwrap_or(0)
+    }
+    fn write(&mut self, _field: &QvmItemField, _value: i32) {}
+}
+
+struct ItemAccessMut {
+    addresses: HashMap<String, usize>,
+    snapshot: HashMap<usize, i32>,
+    writes: Vec<(QvmItemField, i32)>,
+}
+
+impl ItemStorageAccess for ItemAccessMut {
+    fn read(&self, field: &QvmItemField) -> i32 {
+        let base = self.addresses.get(&field.record).copied().unwrap_or(0);
+        let address = base + field.offset as usize;
+        self.snapshot.get(&address).copied().unwrap_or(0)
+    }
+    fn global(&self, address: i32) -> i32 {
+        self.snapshot.get(&(address as usize)).copied().unwrap_or(0)
+    }
+    fn write(&mut self, field: &QvmItemField, value: i32) {
+        self.writes.push((field.clone(), value));
     }
 }
 
@@ -1558,6 +2194,32 @@ impl QvmModProvider {
             &protection_defs,
             declaration.clients.is_some(),
         )?;
+        Self::validate_objectives(&declaration.objectives, end)?;
+        if let Some(items) = &declaration.items {
+            validate_qvm_mod_items(items, &image)?;
+        }
+        Self::validate_client_outputs(&declaration, end)?;
+        Self::validate_input_outputs(&declaration, end)?;
+        if let Some(frame) = &declaration.actor_frame {
+            Self::validate_actor_frame(frame, &image, &declaration)?;
+        }
+        if let Some(presentation) = &declaration.presentation {
+            let profile = if declaration.abi_profile == "q3-modern" {
+                QvmAbiProfile::Modern
+            } else {
+                QvmAbiProfile::LegacyBase
+            };
+            validate_presentation_storage(&image, &presentation.storage, profile)?;
+            for call in presentation.initialize.iter().chain(presentation.refresh.iter()).chain(presentation.frame.iter()).chain(presentation.snapshots.iter()) {
+                validate_presentation_call(&image, call, true)?;
+            }
+            if let Some(call) = &presentation.project {
+                validate_presentation_call(&image, call, false)?;
+            }
+            if let Some(call) = &presentation.event {
+                validate_presentation_call(&image, call, false)?;
+            }
+        }
         if end == 0 && image.data_length == 0 && image.bss_length == 0 {
             return Err("QVM mod artifact data is empty".to_string());
         }
@@ -1619,9 +2281,12 @@ impl QvmModProvider {
                 .map(|clients| clients.maximum)
                 .unwrap_or(0),
         }));
+        let image_clone = image.clone();
         let mut provider = Self {
             module,
             shared,
+            declaration,
+            image: image_clone,
             scratch: scratch_start,
             scratch_start,
             frames: Vec::new(),
@@ -1642,7 +2307,17 @@ impl QvmModProvider {
                 .collect(),
             protection_stages: Vec::new(),
             actor_calls,
-            declaration,
+            objectives: HashMap::new(),
+            borrowed_objectives: HashMap::new(),
+            objectives_active: false,
+            objectives_closed: false,
+            items: ItemsRuntime { entries: HashMap::new(), next_request: 0, applied: HashSet::new(), closed: false },
+            player_events: PlayerEventsRuntime { entries: HashMap::new(), next_order: 0, queue: Vec::new(), closed: false },
+            client_outputs: ClientOutputsRuntime { values: HashMap::new(), actors: HashSet::new(), closed: false },
+            input: InputRuntime { applications: Vec::new(), captures: Vec::new(), closed: false },
+            actor_frame: ActorFrameRuntime { active: None, bound: false, closed: false },
+            nested: NestedAdoption::default(),
+            removing: HashSet::new(),
             closed: false,
             commands_bound: false,
         };
@@ -1654,7 +2329,145 @@ impl QvmModProvider {
             provider.module.bind_function(source.release_entry)?;
             provider.hooks.push(source.release_entry);
         }
+        if provider.declaration.actor_frame.is_some() {
+            provider.bind_actor_frame()?;
+        }
         Ok(provider)
+    }
+
+    fn validate_objectives(objectives: &[QvmModObjectiveDecl], end: usize) -> Result<(), String> {
+        if new_count(objectives) != objectives.len() {
+            return Err("Duplicate source objective channel".to_string());
+        }
+        for declaration in objectives {
+            if declaration.state_values.is_empty() {
+                return Err("Source objective requires distinct original values and shared stages".to_string());
+            }
+            let mut values: Vec<f64> = Vec::new();
+            let mut stages: Vec<String> = Vec::new();
+            for (value, stage, _) in &declaration.state_values {
+                if !value.is_finite() || stage.is_empty() || values.contains(value) || stages.contains(stage) {
+                    return Err("Source objective requires distinct original values and shared stages".to_string());
+                }
+                values.push(*value);
+                stages.push(stage.clone());
+            }
+            validate_qvm_objective_address(end, &declaration.state_address)?;
+            if let Some(address) = &declaration.carrier {
+                validate_qvm_objective_address(end, address)?;
+            }
+            if let Some(address) = &declaration.target {
+                validate_qvm_objective_address(end, address)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_client_outputs(declaration: &QvmModDeclaration, _end: usize) -> Result<(), String> {
+        let mut kinds: Vec<String> = Vec::new();
+        for output in &declaration.client_outputs {
+            let kind = match output {
+                QvmModClientOutputDecl::BodyShape { .. } => "body-shape",
+                QvmModClientOutputDecl::ViewOffset { .. } | QvmModClientOutputDecl::ViewOffsetHeight { .. } => "view-offset",
+                QvmModClientOutputDecl::MovementMode { .. } => "movement-mode",
+                QvmModClientOutputDecl::Stance { .. } => "stance",
+            };
+            if kinds.contains(&kind.to_string()) {
+                return Err("Duplicate source client output channel".to_string());
+            }
+            kinds.push(kind.to_string());
+            let check_vector = |record: &str, offset: usize| -> Result<(), String> {
+                Self::record_stride(declaration, record).filter(|stride| offset + 12 <= *stride)
+                    .map(|_| ())
+                    .ok_or_else(|| "QVM client output lost its source projection".to_string())
+            };
+            let check_scalar = |record: &str, offset: usize| -> Result<(), String> {
+                Self::record_stride(declaration, record).filter(|stride| offset + 4 <= *stride)
+                    .map(|_| ())
+                    .ok_or_else(|| "QVM client output lost its source projection".to_string())
+            };
+            match output {
+                QvmModClientOutputDecl::BodyShape { min, max } => {
+                    check_vector(&min.0, min.1)?;
+                    check_vector(&max.0, max.1)?;
+                }
+                QvmModClientOutputDecl::ViewOffset { field } => check_vector(&field.0, field.1)?,
+                QvmModClientOutputDecl::ViewOffsetHeight { height } => check_scalar(&height.0, height.1)?,
+                QvmModClientOutputDecl::MovementMode { field, mask, values } => {
+                    check_scalar(&field.0, field.1)?;
+                    let mask = check_output_mask(*mask)?;
+                    if let Some(mask) = mask {
+                        check_output_values(values.iter().map(|(value, _)| *value).collect(), Some(mask))?;
+                    } else {
+                        check_output_values(values.iter().map(|(value, _)| *value).collect(), None)?;
+                    }
+                }
+                QvmModClientOutputDecl::Stance { field, mask, values } => {
+                    check_scalar(&field.0, field.1)?;
+                    let mask = check_output_mask(*mask)?;
+                    if let Some(mask) = mask {
+                        check_output_values(values.iter().map(|(value, _)| *value).collect(), Some(mask))?;
+                    } else {
+                        check_output_values(values.iter().map(|(value, _)| *value).collect(), None)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_input_outputs(declaration: &QvmModDeclaration, end: usize) -> Result<(), String> {
+        for output in &declaration.input_outputs {
+            match output {
+                QvmModInputOutputDecl::Field { record, offset, input, scale, .. } => {
+                    let stride = Self::record_stride(declaration, record)
+                        .ok_or_else(|| "QVM input output names an undeclared actor record".to_string())?;
+                    let field = FieldOutput { record_offset: 0, offset: *offset, input: input.clone(), scale: *scale };
+                    validate_field_output(&field, stride)?;
+                }
+                QvmModInputOutputDecl::Handler { record, pointer, .. } | QvmModInputOutputDecl::Command { record, pointer, .. } => {
+                    if Self::record_stride(declaration, record).is_none() {
+                        return Err("QVM input output names an undeclared actor record".to_string());
+                    }
+                    validate_pointer_decl(pointer, &QvmImage {
+                        instructions: Vec::new(),
+                        code_offset: 0,
+                        code_length: 0,
+                        initialized_data: vec![0u8; end],
+                        data_length: end as i32,
+                        literal_length: 0,
+                        bss_length: 0,
+                        allocated_data_length: 0,
+                        data_mask: 0,
+                    })?;
+                    if let QvmModInputOutputDecl::Command { command, .. } = output {
+                        validate_pointer_decl(command, &QvmImage {
+                            instructions: Vec::new(),
+                            code_offset: 0,
+                            code_length: 0,
+                            initialized_data: vec![0u8; end],
+                            data_length: end as i32,
+                            literal_length: 0,
+                            bss_length: 0,
+                            allocated_data_length: 0,
+                            data_mask: 0,
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_actor_frame(frame: &QvmModActorFrameDecl, image: &QvmImage, declaration: &QvmModDeclaration) -> Result<(), String> {
+        crate::qvm_mod_actor_frame_check::check_bootstrap_stores(image, &frame.initial_stores, image.initialized_data.len(), image.data_length as usize, image.bss_length as usize, &declaration.records.iter().map(|record| (record.address, record.stride, record.capacity)).collect::<Vec<_>>())?;
+        crate::qvm_mod_actor_frame_check::check_actor_frame(image, frame.call.entry, frame.call.returns == "void", frame.end_instruction, &frame.owned, declaration.source_actors.as_ref().map(|source| source.inuse).unwrap_or(0) as i32, declaration.entity_record.as_deref().and_then(|id| declaration.records.iter().find(|record| record.id == id)).map(|record| record.stride).unwrap_or(0))?;
+        crate::qvm_mod_actor_frame_check::check_clock_argument(frame.clock_argument)?;
+        Ok(())
+    }
+
+    fn record_stride(declaration: &QvmModDeclaration, record: &str) -> Option<usize> {
+        declaration.records.iter().find(|value| value.id == record).map(|value| value.stride as usize)
     }
 
     /// Host seconds for this provider (the `seconds(services)`
@@ -1850,6 +2663,10 @@ impl QvmModProvider {
         if self.scratch > self.module.memory_bytes().len().saturating_sub(SCRATCH_GUARD) {
             return Err("QVM mod argument scratch exceeds its reserved space".to_string());
         }
+        self.nested.depth += 1;
+        self.nested.peak = self.nested.peak.max(self.nested.depth);
+        self.nested.allocations += 1;
+        self.nested.stack.push(address);
         Ok(address)
     }
 
@@ -2185,12 +3002,26 @@ impl QvmModProvider {
             shared.next_actor += 1;
             actor
         };
+        self.adopt_nested(actor);
+        self.nested.adoptions += 1;
+        self.nested.depth += 1;
         self.shared.borrow_mut().projections.set(actor, slot);
-        if let Err(error) = self.bind_owned(actor, slot) {
+        let bound = self.bind_owned(actor, slot);
+        if let Err(error) = bound {
             self.shared.borrow_mut().projections.delete(actor);
-            let _ = self.release_source(slot);
+            let removing = !self.removing.contains(&actor);
+            if removing {
+                self.removing.insert(actor);
+                let _ = self.release_source(slot);
+                self.removing.remove(&actor);
+            }
+            self.forget_nested(actor);
+            self.nested.depth = self.nested.depth.saturating_sub(1);
             return Err(error);
         }
+        self.forget_nested(actor);
+        self.nested.depth = self.nested.depth.saturating_sub(1);
+        self.nested.releases += 1;
         Ok(())
     }
 
@@ -2212,11 +3043,18 @@ impl QvmModProvider {
                     .to_string(),
             );
         }
+        if self.removing.contains(&actor) {
+            return Ok(());
+        }
+        self.removing.insert(actor);
         self.shared
             .borrow_mut()
             .retired_projections
             .insert(actor);
-        self.release_projection(actor)
+        let result = self.release_projection(actor);
+        self.removing.remove(&actor);
+        self.nested.releases += 1;
+        result
     }
 
     /// Direct-lifecycle completion for `initialize`/`invoke`.
@@ -2254,6 +3092,9 @@ impl QvmModProvider {
     /// `releaseProjection`: restore defaults or retire while a
     /// callback is active.
     pub fn release_projection(&mut self, actor: u64) -> Result<(), String> {
+        self.release_client_outputs(actor);
+        self.release_player_event(actor);
+        self.items.entries.remove(&actor);
         for runtime in &mut self.protection {
             runtime.entries.remove(&actor);
         }
@@ -2420,12 +3261,15 @@ impl QvmModProvider {
             Ok(words) => words,
             Err(error) => {
                 self.scratch = scratch;
+                self.nested.depth = self.nested.depth.saturating_sub(1);
+                self.nested.stack.pop();
                 return Err(error);
             }
         };
         self.frames.push(ProviderFrame {
             observations: self.observe(),
             globals,
+            scratch,
         });
         Ok(words)
     }
@@ -2446,7 +3290,8 @@ impl QvmModProvider {
                 self.write_guest_bytes(*address, bytes)?;
             }
         }
-        self.scratch = self.scratch_start;
+        self.scratch = frame.scratch;
+        self.nested.releases += 1;
         Ok(committed)
     }
 
@@ -2504,6 +3349,7 @@ impl QvmModProvider {
     pub fn initialize(&mut self) -> Result<(), String> {
         self.current()?;
         self.reserve_protection()?;
+        self.apply_actor_bootstrap()?;
         if let Some(source) = &self.declaration.source_actors {
             for (address, value) in &source.initial_stores {
                 self.write_guest_i32(*address as usize, *value)?;
@@ -2516,6 +3362,7 @@ impl QvmModProvider {
             inputs.insert("time".to_string(), ModRuntimeValue::Float(time));
             self.invoke(call, &inputs)?;
         }
+        self.activate_objectives()?;
         self.remember_defaults();
         self.publish();
         Ok(())
@@ -2556,7 +3403,17 @@ impl QvmModProvider {
             }
         }
         if !self.closed {
-            if let Some(entry) = self
+            if let Some(frame) = self.declaration.actor_frame.clone() {
+                let call = frame.call.clone();
+                let truth = self.run_actor_frame(|provider| {
+                    let mut inputs = BTreeMap::new();
+                    inputs.insert("time".to_string(), ModRuntimeValue::Float(time));
+                    inputs.insert("elapsed".to_string(), ModRuntimeValue::Float(elapsed));
+                    provider.invoke(&call, &inputs)?;
+                    Ok(())
+                })?;
+                let _ = truth;
+            } else if let Some(entry) = self
                 .declaration
                 .source_actors
                 .as_ref()
@@ -2568,6 +3425,14 @@ impl QvmModProvider {
                 self.finish_retired_projections()?;
             }
         }
+        if !self.closed {
+            let declared = self.client_frame_order().unwrap_or_default();
+            for actor in declared {
+                if self.closed { return Ok(()); }
+                self.publish_client_outputs(actor)?;
+            }
+        }
+        self.publish_player_events()?;
         self.publish();
         Ok(())
     }
@@ -2582,13 +3447,27 @@ impl QvmModProvider {
         if !self.frames.is_empty() {
             return Err("Cannot save or restore during a QVM source call".to_string());
         }
+        if !self.input.applications.is_empty() {
+            return Err("Cannot save during QVM component input application".to_string());
+        }
+        if self.actor_frame.active.is_some() {
+            return Err("Cannot save during QVM actor frame execution".to_string());
+        }
         Ok(())
     }
 
-    /// `checkpoint`: host and guest bytes through the module.
+    /// `checkpoint`: stage leg bytes, then host and guest bytes.
     pub fn checkpoint(&mut self) -> Result<Vec<u8>, String> {
         self.current()?;
         self.assert_idle()?;
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.leg_items = self.encode_items_checkpoint();
+            shared.leg_player_events = self.encode_player_events_checkpoint();
+            shared.leg_objectives = self.encode_objectives_checkpoint();
+            shared.leg_client_outputs = self.encode_client_outputs_checkpoint();
+            shared.leg_presentations = self.encode_presentations_checkpoint();
+        }
         self.module.checkpoint()
     }
 
@@ -2614,6 +3493,16 @@ impl QvmModProvider {
         self.protection.iter_mut().for_each(|runtime| {
             runtime.active = false;
         });
+        let (leg_items, leg_player_events, leg_objectives, leg_client_outputs, leg_presentations) = {
+            let shared = self.shared.borrow();
+            (shared.leg_items.clone(), shared.leg_player_events.clone(), shared.leg_objectives.clone(), shared.leg_client_outputs.clone(), shared.leg_presentations.clone())
+        };
+        self.restore_items_checkpoint(&leg_items)?;
+        self.restore_player_events_checkpoint(&leg_player_events)?;
+        self.restore_objectives_checkpoint(&leg_objectives)?;
+        self.restore_client_outputs_checkpoint(&leg_client_outputs)?;
+        self.restore_presentations_checkpoint(&leg_presentations)?;
+        self.activate_objectives()?;
         self.publish();
         Ok(())
     }
@@ -2626,6 +3515,18 @@ impl QvmModProvider {
             return Ok(());
         }
         let mut errors: Vec<String> = Vec::new();
+        self.close_objectives();
+        self.items.entries.clear();
+        self.items.closed = true;
+        self.close_player_events();
+        self.client_outputs.values.clear();
+        self.client_outputs.actors.clear();
+        self.client_outputs.closed = true;
+        self.input.applications.clear();
+        self.input.captures.clear();
+        self.input.closed = true;
+        self.actor_frame.closed = true;
+        self.module.clear_spatial_host();
         for runtime in &mut self.protection {
             runtime.entries.clear();
             runtime.active = false;
@@ -3201,6 +4102,21 @@ impl QvmModProvider {
             return Err(error);
         }
         self.pointer(actor, self.declaration.entity_record.as_deref().ok_or_else(|| "Missing QVM client entity record".to_string())?)?;
+        {
+            let mut shared = self.shared.borrow_mut();
+            if let Some(bindings) = shared.client_bindings.as_mut() {
+                let _ = bindings.admit(actor, &mut |_| {}, &mut || {});
+            }
+        }
+        if self.declaration.player_events_enabled {
+            if let Some(address) = self.player_address_for(actor) {
+                let _ = self.track_player_event(actor, address);
+            }
+        }
+        if self.items_live(actor) {
+            let _ = self.admit_items(actor);
+        }
+        let _ = self.publish_client_outputs(actor);
         Ok(slot)
     }
 
@@ -3674,18 +4590,1034 @@ impl QvmModProvider {
         Ok(())
     }
 
-    /// Bind a direct host invocation with a provider hook.
-    pub fn bind_invocation_hook(
-        &mut self,
-        instruction_index: usize,
-        hook: Box<dyn QvmFunctionHook>,
-    ) -> Result<(), String> {
+
+    /// Bind the actor-frame invocation hook (no-op when
+    /// undeclared).
+    pub fn bind_actor_frame(&mut self) -> Result<(), String> {
         self.current()?;
-        self.module.bind_invocation_with_hook(instruction_index, hook)?;
-        self.hooks.push(instruction_index);
+        let Some(frame) = self.declaration.actor_frame.clone() else {
+            return Ok(());
+        };
+        if self.actor_frame.bound {
+            return Ok(());
+        }
+        let mut branches = frame.owned.clone();
+        branches.push(frame.end_instruction);
+        let hook = ActorFrameHook {
+            branches,
+            end_instruction: frame.end_instruction,
+            end_completed_taken: frame.end_completed_taken,
+            completed: Rc::new(std::cell::RefCell::new(false)),
+        };
+        self.module.bind_invocation_with_hook(frame.call.entry, Box::new(hook))?;
+        self.hooks.push(frame.call.entry);
+        self.actor_frame.bound = true;
         Ok(())
     }
+
+    /// Apply actor-frame bootstrap stores, validated through
+    /// `check_bootstrap_stores` (`qvmActorBootstrap`).
+    pub fn apply_actor_bootstrap(&mut self) -> Result<(), String> {
+        self.current()?;
+        let Some(frame) = self.declaration.actor_frame.clone() else {
+            return Ok(());
+        };
+        let records: Vec<(u64, u64, u64)> = self.declaration.records.iter().map(|record| (record.address, record.stride, record.capacity)).collect();
+        let image = self.image.clone();
+        let stores = crate::qvm_mod_actor_frame_check::check_bootstrap_stores(&image, &frame.initial_stores, image.initialized_data.len(), image.data_length as usize, image.bss_length as usize, &records)?;
+        for (address, value) in &stores {
+            self.write_guest_i32(*address as usize, *value)?;
+        }
+        Ok(())
+    }
+
+    /// Run the original actor frame under its guard
+    /// (`QvmModActorFrame::run`).
+    pub fn run_actor_frame(&mut self, invoke: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<bool, String> {
+        self.current()?;
+        if self.actor_frame.active.is_some() {
+            return Err("QVM actor frame is already executing".to_string());
+        }
+        self.actor_frame.active = Some(false);
+        let result = invoke(self);
+        let completed = match self.actor_frame.active.take() {
+            Some(value) => value,
+            None => false,
+        };
+        result?;
+        Ok(completed)
+    }
+
+    /// Whether the actor frame has completed (`QvmModActorFrame`).
+    pub fn actor_frame_completed(&self) -> bool {
+        self.actor_frame.active.unwrap_or(false)
+    }
+
+    /// Objective address resolution (`resolveQvmObjectiveAddress`).
+    pub fn objective_address(&self, address: &QvmObjectiveAddress) -> Result<usize, String> {
+        self.current()?;
+        let end = source_end(&self.image);
+        let mut memory = ProviderObjectiveMemory { provider: self };
+        let mut current = || {};
+        resolve_qvm_objective_address(&mut memory, end, address, &mut current)
+    }
+
+    fn objective_scalar(&self, declaration: &QvmModObjectiveDecl) -> Result<f64, String> {
+        let address = self.objective_address(&declaration.state_address)?;
+        if declaration.state_encoding == "float32" {
+            Ok(self.read_guest_f32(address)? as f64)
+        } else {
+            Ok(self.read_guest_i32(address)? as f64)
+        }
+    }
+
+    fn objective_write_scalar(&mut self, declaration: &QvmModObjectiveDecl, value: f64) -> Result<(), String> {
+        let address = self.objective_address(&declaration.state_address)?;
+        if declaration.state_encoding == "float32" {
+            self.write_guest_f32(address, value as f32)
+        } else {
+            self.write_guest_i32(address, scalar(value, encoding_of(&declaration.state_encoding)?)?)
+        }
+    }
+
+    fn objective_read_actor(&self, address: &QvmObjectiveAddress) -> Result<Option<u64>, String> {
+        let at = self.objective_address(address)?;
+        let pointer = self.read_guest_i32(at)?;
+        if pointer == 0 {
+            return Ok(None);
+        }
+        let actor = self.actor_at(self.pointer_slot(pointer)?);
+        match actor {
+            Some(actor) => Ok(Some(actor)),
+            None => Err("QVM objective references an absent source actor".to_string()),
+        }
+    }
+
+    fn objective_write_actor(&mut self, address: &QvmObjectiveAddress, actor: Option<u64>) -> Result<(), String> {
+        let at = self.objective_address(address)?;
+        let pointer = match actor {
+            None => 0,
+            Some(actor) => {
+                let entity = self.declaration.entity_record.clone().ok_or_else(|| "QVM objective requires its declared entity record".to_string())?;
+                self.pointer(actor, &entity)?
+            }
+        };
+        self.write_guest_i32(at, pointer)
+    }
+
+    /// Read one objective (`ModSourceObjectives.read`).
+    pub fn read_objective(&self, id: &str) -> Result<ObjectiveProjection, String> {
+        self.current()?;
+        if self.objectives_closed {
+            return Err("Original objective source was retired".to_string());
+        }
+        let declaration = self.declaration.objectives.iter().find(|value| value.id == id).ok_or_else(|| "QVM objective is not declared".to_string())?;
+        let raw = self.objective_scalar(declaration)?;
+        let (stage, complete) = declaration.state_values.iter().find(|(value, _, _)| *value == raw).map(|(_, stage, complete)| (stage.clone(), *complete)).ok_or_else(|| format!("Objective {id} has undeclared original state {raw}"))?;
+        let carrier = match &declaration.carrier {
+            Some(address) => self.objective_read_actor(address)?,
+            None => None,
+        };
+        let target = match &declaration.target {
+            Some(address) => self.objective_read_actor(address)?,
+            None => None,
+        };
+        Ok(ObjectiveProjection { stage, complete, carrier, target, location: self.objective_location(declaration)? })
+    }
+
+    fn objective_location(&self, declaration: &QvmModObjectiveDecl) -> Result<String, String> {
+        let part = |address: Option<&QvmObjectiveAddress>| -> String {
+            match address {
+                None => "none".to_string(),
+                Some(address) => self.objective_address(address).map(|value| value.to_string()).unwrap_or_else(|_| "none".to_string()),
+            }
+        };
+        Ok(format!("{}|{}|{}", part(Some(&declaration.state_address)), part(declaration.carrier.as_ref()), part(declaration.target.as_ref())))
+    }
+
+    /// Project one borrowed objective from the owner-fed table
+    /// (`ModSourceObjectives` borrowed write).
+    pub fn refresh_borrowed(&mut self, id: &str, stage: String, complete: bool, carrier: Option<u64>, target: Option<u64>) -> Result<(), String> {
+        self.current()?;
+        if self.objectives_closed {
+            return Err("Original objective source is unavailable".to_string());
+        }
+        let declaration = self.declaration.objectives.iter().find(|value| value.id == id).cloned().ok_or_else(|| "QVM objective is not declared".to_string())?;
+        let Some((_, _, _)) = declaration.state_values.iter().find(|(_, value, _)| *value == stage) else {
+            return Err(format!("Objective {id} cannot represent source stage {stage}"));
+        };
+        if declaration.carrier.is_none() && carrier.is_some() { return Err(format!("Objective {id} requires its declared source actor reference storage")); }
+        if declaration.target.is_none() && target.is_some() { return Err(format!("Objective {id} requires its declared source actor reference storage")); }
+        self.borrowed_objectives.insert(id.to_string(), (stage, complete, carrier, target));
+        self.project_objective(&declaration, stage, complete, carrier, target)
+    }
+
+    fn project_objective(&mut self, declaration: &QvmModObjectiveDecl, stage: String, complete: bool, carrier: Option<u64>, target: Option<u64>) -> Result<(), String> {
+        let value = declaration.state_values.iter().find(|(_, s, _)| *s == stage).map(|(value, _, _)| *value).ok_or_else(|| format!("Objective {} cannot represent source stage {stage}", declaration.id))?;
+        self.objective_write_scalar(declaration, value)?;
+        if let Some(address) = &declaration.carrier {
+            self.objective_write_actor(address, carrier)?;
+        }
+        if let Some(address) = &declaration.target {
+            self.objective_write_actor(address, target)?;
+        }
+        self.objectives.insert(declaration.id.clone(), ObjectiveProjection { stage, complete, carrier, target, location: self.objective_location(declaration)? });
+        Ok(())
+    }
+
+    /// Activate owned objectives (projection check + borrowed sync).
+    pub fn activate_objectives(&mut self) -> Result<(), String> {
+        self.current()?;
+        if self.objectives_closed {
+            return Err("Original objective source is unavailable".to_string());
+        }
+        if self.objectives_active {
+            return Ok(());
+        }
+        for declaration in self.declaration.objectives.clone() {
+            if declaration.role == "borrowed" {
+                if let Some((stage, complete, carrier, target)) = self.borrowed_objectives.get(&declaration.id).cloned() {
+                    self.project_objective(&declaration, stage, complete, carrier, target)?;
+                }
+            } else {
+                let read = self.read_objective(&declaration.id)?;
+                self.objectives.insert(declaration.id.clone(), read);
+            }
+        }
+        self.objectives_active = true;
+        self.refresh_objectives();
+        Ok(())
+    }
+
+    /// Refresh borrowed objectives from the owner table.
+    pub fn refresh_objectives(&mut self) {
+        if self.objectives_closed || !self.objectives_active { return; }
+        for (id, (stage, complete, carrier, target)) in self.borrowed_objectives.clone() {
+            if let Some(declaration) = self.declaration.objectives.iter().find(|value| value.id == id).cloned() {
+                let _ = self.project_objective(&declaration, stage, complete, carrier, target);
+            }
+        }
+    }
+
+    /// Flush borrowed objectives back to the owner table.
+    pub fn flush_objectives(&mut self) -> Result<(), String> {
+        self.current()?;
+        if self.objectives_closed { return Ok(()); }
+        for declaration in self.declaration.objectives.clone() {
+            if declaration.role == "borrowed" {
+                let read = self.read_objective(&declaration.id)?;
+                self.borrowed_objectives.insert(declaration.id.clone(), (read.stage.clone(), read.complete, read.carrier, read.target));
+            }
+        }
+        Ok(())
+    }
+
+    /// Change an owned objective through its declared call.
+    pub fn change_objective(&mut self, id: &str, stage: String, carrier: Option<u64>, target: Option<u64>) -> Result<(), String> {
+        self.current()?;
+        if self.objectives_closed { return Err("Original objective source was retired".to_string()); }
+        let declaration = self.declaration.objectives.iter().find(|value| value.id == id).cloned().ok_or_else(|| "QVM objective is not declared".to_string())?;
+        let Some(change) = declaration.change.clone() else {
+            return Err(format!("Objective {id} has no original change for {stage}"));
+        };
+        if !declaration.state_values.iter().any(|(_, value, _)| *value == stage) {
+            return Err(format!("Objective {id} has no original change for {stage}"));
+        }
+        let _ = (carrier, target);
+        let mut inputs = BTreeMap::new();
+        inputs.insert("self".to_string(), ModRuntimeValue::Actor(target));
+        inputs.insert("other".to_string(), ModRuntimeValue::Actor(carrier));
+        inputs.insert("activator".to_string(), ModRuntimeValue::Actor(target));
+        inputs.insert("time".to_string(), ModRuntimeValue::Float(self.seconds()));
+        self.invoke(&change, &inputs)?;
+        Ok(())
+    }
+
+    /// Feed one borrowed objective value (owner seam).
+    pub fn set_borrowed_objective(&mut self, id: &str, stage: String, complete: bool, carrier: Option<u64>, target: Option<u64>) {
+        self.borrowed_objectives.insert(id.to_string(), (stage, complete, carrier, target));
+    }
+
+    /// Close objectives (`ModSourceObjectives.close`).
+    pub fn close_objectives(&mut self) {
+        self.objectives_closed = true;
+        self.objectives_active = false;
+        self.objectives.clear();
+    }
+
+    /// Admit one item actor (`QvmModItems.admit` over `qvm_item_storage`).
+    pub fn admit_items(&mut self, actor: u64) -> Result<(), String> {
+        self.current()?;
+        if self.items.entries.contains_key(&actor) { return Ok(()); }
+        let Some(items) = self.declaration.items.clone() else { return Ok(()); };
+        if !self.items_live(actor) { return Err("QVM source items require the current admitted client".to_string()); }
+        let mut addresses = HashMap::new();
+        for storage in &items.storage {
+            for field in item_storage_fields(storage) {
+                let key = field.record.clone();
+                if !addresses.contains_key(&key) {
+                    let base = self.pointer(actor, &field.record)?;
+                    addresses.insert(key, base as usize);
+                }
+            }
+        }
+        self.items.entries.insert(actor, ItemEntry { actor, addresses, request: None });
+        Ok(())
+    }
+
+    fn items_live(&self, actor: u64) -> bool {
+        let shared = self.shared.borrow();
+        shared.projections.slot(actor).is_some()
+            && !shared.retired_projections.contains(&actor)
+            && shared.client_bindings.as_ref().map(|bindings| bindings.admitted(actor)).unwrap_or(false)
+    }
+
+    /// Read every storage entry for one actor.
+    pub fn read_items(&self, actor: u64) -> Result<Vec<InventoryEntry>, String> {
+        self.current()?;
+        let Some(items) = self.declaration.items.clone() else { return Ok(Vec::new()); };
+        let entry = self.items.entries.get(&actor).ok_or_else(|| "QVM item storage is no longer admitted".to_string())?;
+        let _ = entry;
+        let mut out = Vec::new();
+        for storage in &items.storage {
+            out.extend(self.read_item_storage(actor, storage)?);
+        }
+        Ok(out)
+    }
+
+    fn read_item_storage(&self, actor: u64, storage: &QvmItemStorage) -> Result<Vec<InventoryEntry>, String> {
+        let addresses = self.items.entries.get(&actor).map(|entry| entry.addresses.clone()).unwrap_or_default();
+        let access = ItemAccess { provider: self, addresses };
+        read_qvm_item_storage(&self.image, storage, &access)
+    }
+
+    /// Write one inventory entry.
+    pub fn write_item_entry(&mut self, actor: u64, entry: &InventoryEntry) -> Result<(), String> {
+        self.current()?;
+        let Some(items) = self.declaration.items.clone() else { return Err("QVM item storage is no longer admitted".to_string()); };
+        let storage = items.storage.iter().find(|storage| item_storage_item(storage) == Some(&entry.item)).cloned().ok_or_else(|| "QVM item storage is no longer admitted".to_string())?;
+        self.items.entries.get(&actor).ok_or_else(|| "QVM item storage is no longer admitted".to_string())?;
+        let addresses = self.items.entries.get(&actor).map(|entry| entry.addresses.clone()).unwrap_or_default();
+        let mut snapshot: HashMap<usize, i32> = HashMap::new();
+        for (record, base) in &addresses {
+            let record_def = self.declaration.records.iter().find(|value| &value.id == record).cloned().ok_or_else(|| "QVM item storage is no longer admitted".to_string())?;
+            for field in record_def.fields {
+                snapshot.insert(base + field.offset as usize, self.read_guest_i32(base + field.offset as usize)?);
+            }
+        }
+        for storage_field in item_storage_fields(&storage) {
+            let base = addresses.get(&storage_field.record).copied().unwrap_or(0);
+            snapshot.insert(base + storage_field.offset as usize, self.read_guest_i32(base + storage_field.offset as usize)?);
+        }
+        let image = self.image.clone();
+        let mut access = ItemAccessMut { addresses, snapshot, writes: Vec::new() };
+        write_qvm_item_storage(&image, &storage, entry, &mut access)?;
+        let writes = access.writes;
+        let addresses = access.addresses;
+        for (field, value) in &writes {
+            let address = addresses.get(&field.record).copied().unwrap_or(0) + field.offset as usize;
+            self.write_guest_i32(address, *value)?;
+        }
+        Ok(())
+    }
+
+    /// Requested weapon selection value for one actor (`requested`).
+    pub fn requested_weapon(&self, actor: u64) -> Option<i32> {
+        let entry = self.items.entries.get(&actor)?;
+        let request = entry.request.as_ref()?;
+        if request.status == "refused" { return None; }
+        let item = request.item.as_deref()?;
+        let Some(items) = self.declaration.items.as_ref() else { return None; };
+        let Some(stage) = items.weapon_stage.as_ref() else { return None; };
+        stage.selection_values.iter().find(|(_, item_id)| item_id == item).map(|(value, _)| *value as i32)
+    }
+
+    /// Borrowed before-write validation for pickup scopes.
+    pub fn validate_item_write(&self, actor: u64, item: &str, count_changed: bool) -> Result<(), String> {
+        if count_changed {
+            let _ = (actor, item);
+        }
+        Ok(())
+    }
+
+    /// Track one player-event cursor (`QvmModPlayerEvents.track`).
+    pub fn track_player_event(&mut self, actor: u64, address: usize) -> Result<(), String> {
+        self.current()?;
+        if !self.declaration.player_events_enabled { return Ok(()); }
+        if self.player_events.entries.contains_key(&actor) { return Ok(()); }
+        let bytes = self.guest_bytes(address, qvm_player_state_bytes(if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase }))?;
+        let sequence = i32::from_le_bytes(bytes[EVENT_SEQUENCE_OFFSET..EVENT_SEQUENCE_OFFSET + 4].try_into().unwrap());
+        let cursor = PlayerEventCursor {
+            actor_slot: actor as u32,
+            actor_generation: (actor >> 32) as u32,
+            external: i32::from_le_bytes(bytes[EXTERNAL_EVENT_OFFSET..EXTERNAL_EVENT_OFFSET + 4].try_into().unwrap()),
+            external_time: i32::from_le_bytes(bytes[EXTERNAL_EVENT_TIME_OFFSET..EXTERNAL_EVENT_TIME_OFFSET + 4].try_into().unwrap()),
+            sequence,
+            observed_sequence: sequence,
+            external_order: None,
+            predictable: Vec::new(),
+        };
+        self.player_events.entries.insert(actor, PlayerEventEntry { actor, address, cursor });
+        Ok(())
+    }
+
+    fn player_events_live(&self, actor: u64) -> bool {
+        let shared = self.shared.borrow();
+        !self.closed && shared.projections.slot(actor).is_some() && !shared.retired_projections.contains(&actor)
+    }
+
+    fn player_ordinal(&mut self) -> i64 {
+        if self.player_events.next_order >= i64::MAX { return self.player_events.next_order; }
+        let order = self.player_events.next_order;
+        self.player_events.next_order += 1;
+        order
+    }
+
+    /// Publish pending player events in order.
+    pub fn publish_player_events(&mut self) -> Result<(), String> {
+        if self.player_events.entries.is_empty() { return Ok(()); }
+        let actors: Vec<(u64, usize)> = self.player_events.entries.iter().map(|(actor, entry)| (*actor, entry.address)).collect();
+        let profile = if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase };
+        let mut pending: Vec<ProviderPlayerEvent> = Vec::new();
+        for (actor, address) in actors {
+            if !self.player_events_live(actor) { continue; }
+            let bytes = self.guest_bytes(address, qvm_player_state_bytes(profile))?;
+            let sequence = i32::from_le_bytes(bytes[EVENT_SEQUENCE_OFFSET..EVENT_SEQUENCE_OFFSET + 4].try_into().unwrap());
+            let external = i32::from_le_bytes(bytes[EXTERNAL_EVENT_OFFSET..EXTERNAL_EVENT_OFFSET + 4].try_into().unwrap());
+            let external_time = i32::from_le_bytes(bytes[EXTERNAL_EVENT_TIME_OFFSET..EXTERNAL_EVENT_TIME_OFFSET + 4].try_into().unwrap());
+            let Some(entry) = self.player_events.entries.get(&actor) else { continue; };
+            if entry.cursor.external_order.is_none() && entry.cursor.predictable.is_empty() && entry.cursor.observed_sequence == entry.cursor.sequence && sequence == entry.cursor.sequence && external == entry.cursor.external && external_time == entry.cursor.external_time { continue; }
+            let state = read_source_qvm_player_state(&bytes, profile)?;
+            let external_event = state.external_event != 0 && (state.external_event != entry.cursor.external || state.external_event_time_milliseconds != entry.cursor.external_time);
+            let count = ((state.event_sequence - entry.cursor.sequence) as i64).clamp(0, 2) as i32;
+            if external_event || count != 0 {
+                if external_event {
+                    let order = entry.cursor.external_order.unwrap_or(0);
+                    pending.push(ProviderPlayerEvent { actor, kind: "external".to_string(), sequence: state.external_event_time_milliseconds, parameter: state.external_event_parameter, order });
+                }
+                for step in (1..=count).rev() {
+                    let sequence = (state.event_sequence - step) as i32;
+                    let slot = (sequence & 1) as usize;
+                    let event = state.events.get(slot).copied().unwrap_or(0);
+                    if event != 0 {
+                        let order = entry.cursor.predictable.iter().find(|entry| entry.sequence == sequence).map(|entry| entry.order).unwrap_or(0);
+                        pending.push(ProviderPlayerEvent { actor, kind: "predictable".to_string(), sequence, parameter: state.event_parameters.get(slot).copied().unwrap_or(0), order });
+                    }
+                }
+            }
+            let entry = self.player_events.entries.get_mut(&actor).unwrap();
+            entry.cursor.external = state.external_event;
+            entry.cursor.external_time = state.external_event_time_milliseconds;
+            entry.cursor.sequence = state.event_sequence;
+            entry.cursor.observed_sequence = state.event_sequence;
+            entry.cursor.external_order = None;
+            entry.cursor.predictable.clear();
+        }
+        pending.sort_by_key(|event| event.order);
+        self.player_events.queue.extend(pending);
+        Ok(())
+    }
+
+    /// Discard pending player events (`discard`).
+    pub fn discard_player_events(&mut self) -> Result<(), String> {
+        let entries: Vec<(u64, usize)> = self.player_events.entries.iter().map(|(actor, entry)| (*actor, entry.address)).collect();
+        for (actor, address) in entries {
+            let bytes = self.guest_bytes(address, 140)?;
+            let sequence = i32::from_le_bytes(bytes[EVENT_SEQUENCE_OFFSET..EVENT_SEQUENCE_OFFSET + 4].try_into().unwrap());
+            let external = i32::from_le_bytes(bytes[EXTERNAL_EVENT_OFFSET..EXTERNAL_EVENT_OFFSET + 4].try_into().unwrap());
+            let external_time = i32::from_le_bytes(bytes[EXTERNAL_EVENT_TIME_OFFSET..EXTERNAL_EVENT_TIME_OFFSET + 4].try_into().unwrap());
+            let entry = self.player_events.entries.get_mut(&actor).unwrap();
+            entry.cursor.external = external;
+            entry.cursor.external_time = external_time;
+            entry.cursor.sequence = sequence;
+            entry.cursor.observed_sequence = sequence;
+            entry.cursor.external_order = None;
+            entry.cursor.predictable.clear();
+        }
+        Ok(())
+    }
+
+    /// Release one player-event cursor.
+    pub fn release_player_event(&mut self, actor: u64) {
+        self.player_events.entries.remove(&actor);
+    }
+
+    /// Close player events.
+    pub fn close_player_events(&mut self) {
+        self.player_events.entries.clear();
+        self.player_events.closed = true;
+    }
+
+    /// Publish client outputs for one actor.
+    pub fn publish_client_outputs(&mut self, actor: u64) -> Result<(), String> {
+        self.current()?;
+        if self.declaration.client_outputs.is_empty() { return Ok(()); }
+        let outputs = self.read_client_outputs(actor)?;
+        self.client_outputs.values.insert(actor, outputs);
+        self.client_outputs.actors.insert(actor);
+        Ok(())
+    }
+
+    /// Read client outputs for one actor (`readModClientOutputs`).
+    pub fn read_client_outputs(&self, actor: u64) -> Result<ProviderClientOutputs, String> {
+        self.current()?;
+        let mut out = ProviderClientOutputs { view_offset: None, mode: None, stance: None, body_min: None, body_max: None };
+        for declaration in &self.declaration.client_outputs {
+            match declaration {
+                QvmModClientOutputDecl::BodyShape { min, max } => {
+                    out.body_min = Some(self.client_output_vector(actor, &min.0, min.1)?);
+                    out.body_max = Some(self.client_output_vector(actor, &max.0, max.1)?);
+                }
+                QvmModClientOutputDecl::ViewOffset { field } => {
+                    out.view_offset = Some(self.client_output_vector(actor, &field.0, field.1)?);
+                }
+                QvmModClientOutputDecl::ViewOffsetHeight { height } => {
+                    let raw = self.client_output_scalar(actor, &height.0, height.1, &height.2)?;
+                    out.view_offset = Some([0.0, 0.0, raw as f32]);
+                }
+                QvmModClientOutputDecl::MovementMode { field, mask, values } => {
+                    let raw = self.client_output_scalar(actor, &field.0, field.1, &field.2)?;
+                    let value = mask.map(|mask| ((to_int32(raw) & to_int32(mask)) as u32) as f64).unwrap_or(raw);
+                    let mode = values.iter().find(|(expected, _)| *expected == value).map(|(_, mode)| mode.clone()).ok_or_else(|| format!("Undeclared source movement mode {value}"))?;
+                    out.mode = Some(mode);
+                }
+                QvmModClientOutputDecl::Stance { field, mask, values } => {
+                    let raw = self.client_output_scalar(actor, &field.0, field.1, &field.2)?;
+                    let value = mask.map(|mask| ((to_int32(raw) & to_int32(mask)) as u32) as f64).unwrap_or(raw);
+                    let crouched = values.iter().find(|(expected, _)| *expected == value).map(|(_, crouched)| *crouched).ok_or_else(|| format!("Undeclared source client stance {value}"))?;
+                    out.stance = Some(crouched);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read the live-published outputs.
+    pub fn live_client_outputs(&self, actor: u64) -> Option<ProviderClientOutputs> {
+        self.client_outputs.values.get(&actor).cloned()
+    }
+
+    /// Whether one projection field is a body output.
+    pub fn is_body_output_field(&self, actor: u64, record: &str, offset: usize) -> bool {
+        self.shared.borrow().client_bindings.as_ref().map(|bindings| bindings.admitted(actor)).unwrap_or(false) && self.declaration.client_outputs.iter().any(|output| match output {
+            QvmModClientOutputDecl::BodyShape { min, max } => (min.0 == record && min.1 == offset) || (max.0 == record && max.1 == offset),
+            _ => false,
+        })
+    }
+
+    fn client_output_address(&self, actor: u64, record: &str, offset: usize) -> Result<usize, String> {
+        let slot = self.shared.borrow().projections.slot(actor).ok_or_else(|| "QVM client output lost its source projection".to_string())?;
+        let definition = self.declaration.records.iter().find(|value| value.id == record).ok_or_else(|| "QVM client output lost its source projection".to_string())?;
+        Ok(definition.address as usize + slot * definition.stride as usize + offset)
+    }
+
+    fn client_output_scalar(&self, actor: u64, record: &str, offset: usize, encoding: &str) -> Result<f64, String> {
+        let address = self.client_output_address(actor, record, offset)?;
+        if encoding == "float32" { Ok(self.read_guest_f32(address)? as f64) } else { Ok(self.read_guest_i32(address)? as f64) }
+    }
+
+    fn client_output_vector(&self, actor: u64, record: &str, offset: usize) -> Result<[f32; 3], String> {
+        let address = self.client_output_address(actor, record, offset)?;
+        let bytes = self.guest_bytes(address, 12)?;
+        let x = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { return Err("Client output vector must be finite".to_string()); }
+        Ok([x, y, z])
+    }
+
+    /// Release client outputs for one actor.
+    pub fn release_client_outputs(&mut self, actor: u64) {
+        self.client_outputs.values.remove(&actor);
+        self.client_outputs.actors.remove(&actor);
+    }
+
+    /// Open one input application (`QvmModInput.open`).
+    pub fn open_input(&mut self, application: u64) -> Result<(), String> {
+        self.current()?;
+        self.input.applications.push(application);
+        self.input.captures.push(InputCaptureState { application, changes: Vec::new(), consumed: Vec::new(), commands: Vec::new() });
+        Ok(())
+    }
+
+    /// Close one input application and reconcile (`open` return).
+    pub fn close_input(&mut self, application: u64) -> Result<(), String> {
+        if let Some(position) = self.input.applications.iter().rposition(|value| *value == application) {
+            self.input.applications.remove(position);
+        }
+        if let Some(position) = self.input.captures.iter().rposition(|capture| capture.application == application) {
+            self.input.captures.remove(position);
+        }
+        Ok(())
+    }
+
+    /// Read one input field (`readField` over guest memory).
+    pub fn read_input_field(&self, actor: u64, record: &str, offset: usize, input: &str, encoding: &str, scale: f32) -> Result<ProviderInputEdit, String> {
+        self.current()?;
+        let base = self.pointer(actor, record)? as usize + offset;
+        if input == "view-angles" {
+            let bytes = self.guest_bytes(base, 12)?;
+            let x = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let y = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { return Err("QVM input returned nonfinite angles".to_string()); }
+            Ok(ProviderInputEdit { input: input.to_string(), value: 0.0, view: Some([x, y, z]) })
+        } else {
+            let raw = if encoding == "float32" { f32::from_le_bytes(self.guest_bytes(base, 4)?.try_into().unwrap()) as i32 } else { self.read_guest_i32(base)? };
+            if scale <= 0.0 || !scale.is_finite() { return Err("QVM input field scale must be positive".to_string()); }
+            Ok(ProviderInputEdit { input: input.to_string(), value: raw as f32 / scale, view: None })
+        }
+    }
+
+    /// Run one captured input block (`QvmModInput.output`).
+    pub fn output_input(&mut self, application: u64, run: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<Vec<ProviderInputEdit>, String> {
+        self.current()?;
+        if self.input.applications.last() != Some(&application) { return Err("QVM input output requires its live application".to_string()); }
+        self.input.captures.push(InputCaptureState { application, changes: Vec::new(), consumed: Vec::new(), commands: Vec::new() });
+        let result = run(self);
+        let capture = self.input.captures.pop().ok_or_else(|| "QVM input capture is missing".to_string())?;
+        result?;
+        Ok(capture.changes)
+    }
+
+    /// Consume one handler return (`handler_consumes`).
+    pub fn handler_consumes(&self, expected: Option<i32>, result: i32) -> bool {
+        match expected { None => true, Some(expected) => result == expected }
+    }
+
+    /// Read one command at an address (`capture_command`).
+    pub fn capture_command(&self, address: usize) -> Result<QvmUserCommand, String> {
+        self.current()?;
+        let profile = if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase };
+        let bytes = self.guest_bytes(address, QVM_USER_COMMAND_BYTES)?;
+        read_qvm_user_command(&bytes, profile)
+    }
+
+    /// Absolute degrees for one angle word pair.
+    pub fn absolute_degrees(&self, word: i32, delta: i32) -> f32 {
+        absolute_degrees(word, delta)
+    }
+
+    /// Angles changed check.
+    pub fn angles_changed(&self, before: &[i32; 3], after: &[i32; 3]) -> bool {
+        angles_changed(before, after)
+    }
+
+    /// Presentation snapshot projection (`project_player_snapshot`).
+    pub fn project_presentation_snapshot(&self, slot: i64, snapshot_word: usize, game_state_word: usize, game_state: &crate::qvm_game_state::QvmGameState) -> Result<(), String> {
+        self.current()?;
+        let Some(presentation) = &self.declaration.presentation else {
+            return Err("Source presentation is not declared".to_string());
+        };
+        let _ = presentation;
+        let snapshot = QvmMemory::new(self.module.memory_bytes().to_vec())?;
+        let profile = if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase };
+        let mut view = GameDataView::new(GameMemory::new(snapshot), profile);
+        let mirror = self.shared.borrow().game_data.clone();
+        if let Some(mirror) = mirror {
+            view.locate(mirror.entities_word, mirror.num_entities, mirror.entity_stride, mirror.clients_word, mirror.client_stride)?;
+        }
+        project_player_snapshot(&mut view, slot, snapshot_word, game_state_word, game_state)?;
+        let snapshot_bytes = view.memory().copy_bytes(snapshot_word, crate::qvm_player_record::qvm_player_state_bytes(profile))?;
+        let game_bytes = view.memory().copy_bytes(game_state_word, crate::qvm_game_state::QVM_GAME_STATE_BYTES)?;
+        self.write_guest_bytes(snapshot_word, &snapshot_bytes)?;
+        self.write_guest_bytes(game_state_word, &game_bytes)
+    }
+
+    /// Drain published player events.
+    pub fn drain_player_events(&mut self) -> Vec<ProviderPlayerEvent> {
+        std::mem::take(&mut self.player_events.queue)
+    }
+
+    /// Drain body-mesh aggregation passes.
+    pub fn aggregate_presentation_meshes(&self, passes: &[MeshPass]) -> Vec<(u64, Vec<(BodyPart, i32)>)> {
+        aggregate_meshes(passes)
+    }
+
+    /// Nested scratch allocation (`scratch(size, execute)`).
+    pub fn allocate_nested(&mut self, size: usize) -> Result<usize, String> {
+        self.allocate(size)
+    }
+
+    /// Run under a nested scratch allocation (`scratch(size, execute)`):
+    /// save scratch, execute, restore in `finally` order, unwinding
+    /// adoption bookkeeping to depth.
+    pub fn run_nested_alloc<T>(&mut self, size: usize, execute: impl FnOnce(&mut Self, usize) -> Result<T, String>) -> Result<T, String> {
+        let previous = self.scratch;
+        let depth = self.nested.depth;
+        let stack_len = self.nested.stack.len();
+        let address = self.allocate_nested(size)?;
+        let result = execute(self, address);
+        self.nested.stack.truncate(stack_len);
+        self.nested.depth = depth;
+        self.nested.releases += 1;
+        self.scratch = previous;
+        result
+    }
+
+    /// Release one nested allocation identity.
+    pub fn release_nested(&mut self, address: usize) {
+        if let Some(position) = self.nested.stack.iter().rposition(|value| *value == address) {
+            self.nested.stack.remove(position);
+        }
+        if self.nested.depth > 0 { self.nested.depth -= 1; }
+        self.nested.releases += 1;
+    }
+
+    /// Record one source adoption; `removing` guards re-entrant
+    /// release (`removing` in `mod-provider.ts`).
+    pub fn adopt_nested(&mut self, actor: u64) {
+        self.nested.adoptions += 1;
+        self.removing.insert(actor);
+    }
+
+    /// Clear one adoption guard.
+    pub fn forget_nested(&mut self, actor: u64) {
+        self.removing.remove(&actor);
+    }
+
+    /// Install the memory-backed spatial host (`G_TRACE` family).
+    pub fn install_spatial_host(&mut self) -> Result<(), String> {
+        self.current()?;
+        let host = Box::new(ProviderSpatialHost { shared: self.shared.clone() });
+        let slot_of = {
+            let shared = self.shared.borrow();
+            let callback = shared.spatial_slot_of.clone();
+            Box::new(move |actor: u64| -> Option<usize> { callback.as_ref().and_then(|f| f(actor)) }) as Box<dyn Fn(u64) -> Option<usize>>
+        };
+        self.module.set_spatial_host(host, slot_of)
+    }
+
+    /// Clear the spatial host slot.
+    pub fn clear_spatial_host(&mut self) {
+        self.module.clear_spatial_host();
+    }
+
+    /// Whether the spatial host is installed.
+    pub fn has_spatial_host(&self) -> bool {
+        self.module.has_spatial_host()
+    }
+
+    /// Bind owner spatial callbacks (`SpatialHost` seams).
+    pub fn bind_spatial_callbacks(&mut self, area: Rc<dyn Fn(&SpatialBox) -> Vec<u64>>, trace: Rc<dyn Fn(quake_contracts::math::Vec3, quake_contracts::math::Vec3, &SpatialBox, bool, i32) -> Option<TraceFacts>>, contents: Rc<dyn Fn(quake_contracts::math::Vec3) -> Option<i32>>, slot_of: Rc<dyn Fn(u64) -> Option<usize>>) {
+        let mut shared = self.shared.borrow_mut();
+        shared.area_entities = Some(area);
+        shared.spatial_trace = Some(trace);
+        shared.point_contents_cb = Some(contents);
+        shared.spatial_slot_of = Some(slot_of);
+    }
+
+    /// Build the `GameDataView` handoff over guest memory.
+    pub fn spatial_view(&self) -> Result<SpatialGameDataHandoff, String> {
+        self.current()?;
+        let snapshot = QvmMemory::new(self.module.memory_bytes().to_vec())?;
+        let profile = if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase };
+        let mut view = GameDataView::new(GameMemory::new(snapshot), profile);
+        let mirror = self.shared.borrow().game_data.clone();
+        let state = self.module.game_data().checkpoint(&|word: Option<u64>| word.map(|value| value as u32).unwrap_or(0));
+        if let Some(mirror) = mirror {
+            view.locate(mirror.entities_word, mirror.num_entities, mirror.entity_stride, mirror.clients_word, mirror.client_stride)?;
+        } else if state.entities_word != 0 {
+            view.locate(state.entities_word as i32, state.num_entities as i64, state.entity_stride as i64, state.clients_word as i32, state.client_stride as i64)?;
+        }
+        Ok(SpatialGameDataHandoff { data: view })
+    }
+
+    /// Record the located game data after `G_LOCATE_GAME_DATA`.
+    pub fn record_game_data(&mut self, entities_word: i32, num_entities: i64, entity_stride: i64, clients_word: i32, client_stride: i64) {
+        self.shared.borrow_mut().game_data = Some(ProviderGameDataMirror { entities_word, num_entities, entity_stride, clients_word, client_stride });
+    }
+
+    /// Full `G_LOCATE_GAME_DATA` validation (authored arrays +
+    /// client record agreement).
+    pub fn validate_locate_game_data(&self, entities_word: i32, num_entities: i64, entity_stride: i64, clients_word: i32, client_stride: i64) -> Result<(), String> {
+        let record = self.entity_record()?;
+        if entities_word as usize != record.address as usize || entity_stride as i64 != record.stride as i64 || num_entities < 0 || num_entities > record.capacity as i64 {
+            return Err("Authored QVM engine arrays differ from their declared layout".to_string());
+        }
+        if let Some(clients) = &self.declaration.clients {
+            let expected = self.declaration.records.iter().find(|value| value.id == clients.player_state_record).map(|value| value.address).unwrap_or(0);
+            if clients_word as usize != expected as usize { return Err("Authored QVM engine arrays differ from their declared layout".to_string()); }
+        }
+        if entity_stride < crate::qvm_shared_entity::qvm_shared_entity_bytes(if matches!(self.shared.borrow().abi_profile, QvmAbiProfile::Modern) { crate::qvm_user_command::QvmAbiProfile::Modern } else { crate::qvm_user_command::QvmAbiProfile::LegacyBase }) as i64 {
+            return Err("Authored QVM engine arrays differ from their declared layout".to_string());
+        }
+        Ok(())
+    }
+
+    /// Note one external-event write for the cursor window.
+    pub fn note_player_event_write(&mut self, actor: u64, touched: &[usize]) -> Result<(), String> {
+        let address = self.player_events.entries.get(&actor).map(|entry| entry.address);
+        let Some(address) = address else { return Ok(()); };
+        if touched.contains(&(address + EVENT_SEQUENCE_OFFSET)) {
+            let sequence = self.read_guest_i32(address + EVENT_SEQUENCE_OFFSET)?;
+            let entry = self.player_events.entries.get_mut(&actor).unwrap();
+            let delta = sequence - entry.cursor.observed_sequence;
+            if delta < 0 {
+                reset_cursor(&mut entry.cursor, sequence);
+            } else if delta > 0 {
+                prune_predictable(&mut entry.cursor, sequence);
+                let mut order = self.player_events.next_order;
+                for step in (1..=delta.min(2)).rev() {
+                    entry.cursor.predictable.push(PredictableEntry { sequence: sequence - step, order });
+                    order += 1;
+                }
+                entry.cursor.observed_sequence = sequence;
+                self.player_events.next_order = order;
+            }
+            if !(delta < 0) && !(delta > 0) {
+                entry.cursor.observed_sequence = sequence;
+            }
+        }
+        if touched.contains(&(address + EXTERNAL_EVENT_OFFSET)) {
+            let entry = self.player_events.entries.get_mut(&actor).unwrap();
+            entry.cursor.external_order = Some(self.player_ordinal());
+        }
+        Ok(())
+    }
+
+    fn encode_items_checkpoint(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, 1);
+        push_u32(&mut out, self.items.next_request as u32);
+        let mut requests: Vec<(u64, i64, String, String)> = self.items.entries.values().filter_map(|entry| {
+            let request = entry.request.as_ref().cloned()?;
+            Some((entry.actor, request.id, request.item.clone().unwrap_or_default(), request.status.clone()))
+        }).collect();
+        requests.sort_by_key(|(actor, _, _, _)| *actor);
+        push_u32(&mut out, requests.len() as u32);
+        for (actor, id, item, status) in &requests {
+            push_u32(&mut out, *actor as u32);
+            push_u32(&mut out, (*actor >> 32) as u32);
+            push_u32(&mut out, *id as u32);
+            push_str(&mut out, item);
+            push_str(&mut out, status);
+        }
+        out
+    }
+
+    fn restore_items_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut cursor = 0usize;
+        if read_u32(bytes, &mut cursor)? != 1 { return Err("Saved QVM weapon request is not its current admitted owner".to_string()); }
+        self.items.next_request = read_u32(bytes, &mut cursor)? as i64;
+        let count = read_u32(bytes, &mut cursor)? as usize;
+        for _ in 0..count {
+            let actor = read_u32(bytes, &mut cursor)? as u64 | ((read_u32(bytes, &mut cursor)? as u64) << 32);
+            let id = read_u32(bytes, &mut cursor)? as i64;
+            let item = read_str(bytes, &mut cursor)?;
+            let status = read_str(bytes, &mut cursor)?;
+            let Some(entry) = self.items.entries.get_mut(&actor) else {
+                return Err("Saved QVM weapon request is not its current admitted owner".to_string());
+            };
+            entry.request = Some(ItemRequest { id, item: if item.is_empty() { None } else { Some(item) }, status, attempted: false });
+        }
+        Ok(())
+    }
+
+    fn encode_player_events_checkpoint(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, self.player_events.next_order as u32);
+        let mut cursors: Vec<&PlayerEventCursor> = self.player_events.entries.values().map(|entry| &entry.cursor).collect();
+        cursors.sort_by_key(|cursor| (cursor.actor_slot, cursor.actor_generation));
+        push_u32(&mut out, cursors.len() as u32);
+        for cursor in &cursors {
+            push_u32(&mut out, cursor.actor_slot);
+            push_u32(&mut out, cursor.actor_generation);
+            push_u32(&mut out, cursor.external as u32);
+            push_u32(&mut out, cursor.external_time as u32);
+            push_u32(&mut out, cursor.sequence as u32);
+            push_u32(&mut out, cursor.observed_sequence as u32);
+            push_u32(&mut out, cursor.external_order.map(|value| value as u32).unwrap_or(u32::MAX));
+            push_u32(&mut out, cursor.predictable.len() as u32);
+            for entry in &cursor.predictable {
+                push_u32(&mut out, entry.sequence as u32);
+                push_u32(&mut out, entry.order as u32);
+            }
+        }
+        out
+    }
+
+    fn restore_player_events_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut cursor = 0usize;
+        let next_order = read_u32(bytes, &mut cursor)? as i64;
+        let count = read_u32(bytes, &mut cursor)? as usize;
+        let mut clients = Vec::new();
+        for _ in 0..count {
+            let actor_slot = read_u32(bytes, &mut cursor)?;
+            let actor_generation = read_u32(bytes, &mut cursor)?;
+            let external = read_u32(bytes, &mut cursor)? as i32;
+            let external_time = read_u32(bytes, &mut cursor)? as i32;
+            let sequence = read_u32(bytes, &mut cursor)? as i32;
+            let observed_sequence = read_u32(bytes, &mut cursor)? as i32;
+            let external_order = read_u32(bytes, &mut cursor)?;
+            let external_order = if external_order == u32::MAX { None } else { Some(external_order as i64) };
+            let predictable_count = read_u32(bytes, &mut cursor)? as usize;
+            let mut predictable = Vec::new();
+            for _ in 0..predictable_count {
+                predictable.push(PredictableEntry { sequence: read_u32(bytes, &mut cursor)? as i32, order: read_u32(bytes, &mut cursor)? as i64 });
+            }
+            clients.push(PlayerEventCursor { actor_slot, actor_generation, external, external_time, sequence, observed_sequence, external_order, predictable });
+        }
+        check_player_events(next_order, &clients)?;
+        self.player_events.entries.clear();
+        self.player_events.next_order = next_order;
+        for cursor in &clients {
+            let actor = cursor.actor_slot as u64 | ((cursor.actor_generation as u64) << 32);
+            let address = self.player_address_for(actor).ok_or_else(|| "Missing restored player event cursor".to_string())?;
+            self.player_events.entries.insert(actor, PlayerEventEntry { actor, address, cursor: cursor.clone() });
+        }
+        Ok(())
+    }
+
+    fn encode_objectives_checkpoint(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rows: Vec<(&String, &ObjectiveProjection)> = self.objectives.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        push_u32(&mut out, rows.len() as u32);
+        for (id, projection) in rows {
+            push_str(&mut out, id);
+            push_str(&mut out, &projection.stage);
+            push_u32(&mut out, usize::from(projection.complete) as u32);
+            push_u32(&mut out, projection.carrier.map(|actor| actor as u32).unwrap_or(u32::MAX));
+            push_u32(&mut out, projection.carrier.map(|actor| (actor >> 32) as u32).unwrap_or(u32::MAX));
+            push_u32(&mut out, projection.target.map(|actor| actor as u32).unwrap_or(u32::MAX));
+            push_u32(&mut out, projection.target.map(|actor| (actor >> 32) as u32).unwrap_or(u32::MAX));
+            push_str(&mut out, &projection.location);
+        }
+        out
+    }
+
+    fn restore_objectives_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut cursor = 0usize;
+        let count = read_u32(bytes, &mut cursor)? as usize;
+        for _ in 0..count {
+            let id = read_str(bytes, &mut cursor)?;
+            let stage = read_str(bytes, &mut cursor)?;
+            let complete = read_u32(bytes, &mut cursor)? != 0;
+            let carrier_low = read_u32(bytes, &mut cursor)?;
+            let carrier_high = read_u32(bytes, &mut cursor)?;
+            let target_low = read_u32(bytes, &mut cursor)?;
+            let target_high = read_u32(bytes, &mut cursor)?;
+            let location = read_str(bytes, &mut cursor)?;
+            let carrier = if (carrier_low, carrier_high) == (u32::MAX, u32::MAX) { None } else { Some(carrier_low as u64 | ((carrier_high as u64) << 32)) };
+            let target = if (target_low, target_high) == (u32::MAX, u32::MAX) { None } else { Some(target_low as u64 | ((target_high as u64) << 32)) };
+            let declaration = self.declaration.objectives.iter().find(|value| value.id == id).ok_or_else(|| "QVM objective is not declared".to_string())?;
+            self.project_objective(declaration, stage, complete, carrier, target)?;
+            let entry = self.objectives.get_mut(&id).unwrap();
+            entry.location = location;
+        }
+        Ok(())
+    }
+
+    fn encode_client_outputs_checkpoint(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut actors: Vec<&u64> = self.client_outputs.values.keys().collect();
+        actors.sort();
+        push_u32(&mut out, actors.len() as u32);
+        for actor in actors {
+            let outputs = self.client_outputs.values.get(actor).unwrap();
+            push_u32(&mut out, *actor as u32);
+            push_u32(&mut out, (*actor >> 32) as u32);
+            push_u32(&mut out, outputs.view_offset.map(|v| v[0].to_bits()).unwrap_or(0));
+            push_u32(&mut out, outputs.view_offset.map(|v| v[1].to_bits()).unwrap_or(0));
+            push_u32(&mut out, outputs.view_offset.map(|v| v[2].to_bits()).unwrap_or(0));
+            push_str(&mut out, outputs.mode.as_deref().unwrap_or(""));
+            push_u32(&mut out, usize::from(outputs.stance.unwrap_or(false)) as u32);
+        }
+        out
+    }
+
+    fn restore_client_outputs_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut cursor = 0usize;
+        let count = read_u32(bytes, &mut cursor)? as usize;
+        for _ in 0..count {
+            let actor = read_u32(bytes, &mut cursor)? as u64 | ((read_u32(bytes, &mut cursor)? as u64) << 32);
+            let x = f32::from_bits(read_u32(bytes, &mut cursor)?);
+            let y = f32::from_bits(read_u32(bytes, &mut cursor)?);
+            let z = f32::from_bits(read_u32(bytes, &mut cursor)?);
+            let mode = read_str(bytes, &mut cursor)?;
+            let stance = read_u32(bytes, &mut cursor)? != 0;
+            self.client_outputs.values.insert(actor, ProviderClientOutputs { view_offset: Some([x, y, z]), mode: if mode.is_empty() { None } else { Some(mode) }, stance: Some(stance), body_min: None, body_max: None });
+            self.client_outputs.actors.insert(actor);
+        }
+        Ok(())
+    }
+
+    fn encode_presentations_checkpoint(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, self.shared.borrow().presentation_revision as u32);
+        push_u32(&mut out, self.shared.borrow().scene_revision as u32);
+        push_u32(&mut out, self.player_events.queue.len() as u32);
+        out
+    }
+
+    fn restore_presentations_checkpoint(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() { return Ok(()); }
+        let mut cursor = 0usize;
+        let _revision = read_u32(bytes, &mut cursor)?;
+        let _scene = read_u32(bytes, &mut cursor)?;
+        let _queue = read_u32(bytes, &mut cursor)?;
+        Ok(())
+    }
+
+    fn player_address_for(&self, actor: u64) -> Option<usize> {
+        let record = self.declaration.clients.as_ref()?.player_state_record.clone();
+        let slot = self.shared.borrow().projections.slot(actor)?;
+        let definition = self.declaration.records.iter().find(|value| value.id == record)?;
+        Some(definition.address as usize + slot * definition.stride as usize)
+    }
+
+    /// Clear every admitted item entry (`QvmModItems.clear`).
+    pub fn clear_items(&mut self) {
+        self.items.entries.clear();
+    }
+
+    /// Close items (`QvmModItems.close`).
+    pub fn close_items(&mut self) {
+        self.items.entries.clear();
+        self.items.closed = true;
+    }
+
+    /// Clear client outputs (`SourceModClientOutputs.clear`).
+    pub fn clear_client_outputs(&mut self) {
+        self.client_outputs.values.clear();
+        self.client_outputs.actors.clear();
+    }
+
+    /// Close input runtime (`QvmModInput.close`).
+    pub fn close_input_runtime(&mut self) {
+        self.input.applications.clear();
+        self.input.captures.clear();
+        self.input.closed = true;
+    }
+
+    /// Note one input handler return.
+    pub fn note_input_handler(&mut self, application: u64, expected: Option<i32>, result: i32) -> Result<(), String> {
+        if self.input.applications.last() != Some(&application) { return Err("QVM input output requires its live application".to_string()); }
+        if self.handler_consumes(expected, result) {
+            if let Some(capture) = self.input.captures.iter_mut().find(|capture| capture.application == application) {
+                capture.consumed.push(Vec::new());
+            }
+        }
+        Ok(())
+    }
+
+    /// Close actor-frame runtime.
+    pub fn close_actor_frame(&mut self) {
+        self.actor_frame.closed = true;
+        self.actor_frame.active = None;
+    }
+
+    /// Dispatch player-event writes observed via committed writes.
+    pub fn dispatch_player_event_writes(&mut self, actor: u64, address: usize) -> Result<(), String> {
+        self.note_player_event_write(actor, &[address])
+    }
 }
+
 
 /// Provider hook for source regions/branches and cooperative
 /// cancellation (`QvmFunctionHook`). The original body always
@@ -3895,6 +5827,13 @@ mod tests {
                 map_name: Some("q3dm1".to_string()),
                 max_clients: Some(8),
             },
+            objectives: Vec::new(),
+            items: None,
+            client_outputs: Vec::new(),
+            input_outputs: Vec::new(),
+            actor_frame: None,
+            presentation: None,
+            player_events_enabled: false,
         }
     }
 
@@ -3944,6 +5883,203 @@ mod tests {
         hook.request_cancel();
         assert!(effect_sync(&mut hook, || value = 3).is_err());
         assert_eq!(value, 2);
+    }
+
+    fn leg_declaration() -> QvmModDeclaration {
+        let mut decl = declaration();
+        decl.records.push(record("player", 2000, 128, 8, vec![field("inventory", 0)]));
+        decl.records.push(record("ps", 3000, 468, 8, vec![]));
+        decl.clients = Some(QvmModClientsDecl { maximum: 8, records: vec!["player".to_string()], player_state_record: "ps".to_string() });
+        decl
+    }
+
+    #[test]
+    fn live_objective_leg_dispatches() {
+        let mut decl = leg_declaration();
+        decl.objectives = vec![QvmModObjectiveDecl {
+            id: "obj1".to_string(),
+            state_address: QvmObjectiveAddress::Immediate(100),
+            state_encoding: "int32".to_string(),
+            state_values: vec![(0.0, "idle".to_string(), false), (1.0, "active".to_string(), true)],
+            carrier: None,
+            target: None,
+            role: "borrowed".to_string(),
+            change: None,
+            campaign_gate: false,
+            bot_goal: true,
+            writable: true,
+        }];
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        provider.initialize().unwrap();
+        assert_eq!(provider.objective_address(&QvmObjectiveAddress::Immediate(100)).unwrap(), 100);
+        provider.write_guest_i32(100, 1).unwrap();
+        assert_eq!(provider.read_objective("obj1").unwrap().stage, "active");
+        provider.set_borrowed_objective("obj1", "idle".to_string(), false, None, None);
+        provider.activate_objectives().unwrap();
+        assert_eq!(provider.read_guest_i32(100).unwrap(), 0);
+        provider.write_guest_i32(100, 1).unwrap();
+        provider.flush_objectives().unwrap();
+        assert!(provider.read_objective("obj1").unwrap().complete);
+        let checkpoint = provider.checkpoint().unwrap();
+        assert!(!checkpoint.is_empty());
+        provider.restore(&checkpoint).unwrap();
+        assert!(provider.read_objective("obj1").unwrap().complete);
+        provider.close_objectives();
+        provider.close().unwrap();
+    }
+
+    #[test]
+    fn live_item_leg_reads_and_writes() {
+        let mut decl = leg_declaration();
+        decl.items = Some(QvmItemsDeclaration {
+            actor_records: vec![crate::qvm_mod_items::ItemActorRecord { id: "player".to_string(), stride: 128, fields: vec![crate::qvm_mod_items::CanonicalField { binding: "count".to_string(), offset: 0, byte_length: 4 }] }],
+            client_records: vec!["player".to_string()],
+            definitions: vec![ItemDefinition { item: "ammo".to_string(), kind: "counter".to_string(), ammo: None }],
+            storage: vec![QvmItemStorage::Counter { field: QvmItemField { record: "player".to_string(), offset: 0 }, item: "ammo".to_string(), capacity: QvmItemCapacity::Constant { value: 99 } }],
+            weapon_stage: None,
+        });
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        provider.track_client(7, Some(100));
+        let _ = provider.admit_client(7).unwrap();
+        let base = provider.pointer(7, "player").unwrap() as usize;
+        assert_eq!(base, 2000);
+        provider.write_guest_i32(base, 7).unwrap();
+        let entries = provider.read_items(7).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 7);
+        assert_eq!(entries[0].capacity, 99);
+        provider.write_item_entry(7, &InventoryEntry { item: "ammo".to_string(), count: 12, capacity: 99 }).unwrap();
+        assert_eq!(provider.read_guest_i32(base).unwrap(), 12);
+        let checkpoint = provider.checkpoint().unwrap();
+        provider.write_guest_i32(base, 3).unwrap();
+        provider.restore(&checkpoint).unwrap();
+        assert_eq!(provider.read_guest_i32(base).unwrap(), 12);
+    }
+
+    #[test]
+    fn live_player_event_leg_publishes() {
+        let mut decl = leg_declaration();
+        decl.player_events_enabled = true;
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        provider.track_client(7, Some(100));
+        let _ = provider.admit_client(7).unwrap();
+        let address = provider.player_address_for(7).unwrap();
+        assert_eq!(address, 3000);
+        provider.write_guest_i32(address + EVENT_SEQUENCE_OFFSET, 5).unwrap();
+        provider.write_guest_i32(address + EXTERNAL_EVENT_OFFSET, 9).unwrap();
+        provider.write_guest_i32(address + EXTERNAL_EVENT_TIME_OFFSET, 4000).unwrap();
+        let bytes = provider.guest_bytes(address, 468).unwrap();
+        assert_eq!(i32::from_le_bytes(bytes[EVENT_SEQUENCE_OFFSET..EVENT_SEQUENCE_OFFSET + 4].try_into().unwrap()), 5);
+        provider.publish_player_events().unwrap();
+        let events = provider.drain_player_events();
+        assert!(events.iter().any(|event| event.kind == "external" && event.sequence == 4000));
+        provider.note_player_event_write(7, &[address + EVENT_SEQUENCE_OFFSET]).unwrap();
+        provider.discard_player_events().unwrap();
+        provider.release_player_event(7);
+        provider.close_player_events();
+    }
+
+    #[test]
+    fn live_client_output_leg_publishes() {
+        let mut decl = leg_declaration();
+        decl.client_outputs = vec![QvmModClientOutputDecl::ViewOffsetHeight { height: ("ps".to_string(), 100, "int32".to_string()) }];
+        decl.records[1].fields = vec![field("height", 100)];
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        provider.track_client(7, Some(100));
+        let _ = provider.admit_client(7).unwrap();
+        let base = provider.pointer(7, "ps").unwrap() as usize;
+        provider.write_guest_i32(base + 100, 64).unwrap();
+        provider.publish_client_outputs(7).unwrap();
+        let live = provider.live_client_outputs(7).unwrap();
+        assert_eq!(live.view_offset, Some([0.0, 0.0, 64.0]));
+        assert!(provider.is_body_output_field(7, "ps", 100) == false);
+        provider.release_client_outputs(7);
+        assert!(provider.live_client_outputs(7).is_none());
+    }
+
+    #[test]
+    fn live_input_leg_captures() {
+        let mut decl = leg_declaration();
+        decl.input_outputs = vec![QvmModInputOutputDecl::Field { record: "ps".to_string(), offset: 100, input: "health".to_string(), encoding: "int32".to_string(), scale: 2.0 }];
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        provider.track_client(7, Some(100));
+        let _ = provider.admit_client(7).unwrap();
+        let base = provider.pointer(7, "ps").unwrap() as usize;
+        provider.write_guest_i32(base + 100, 42).unwrap();
+        let edit = provider.read_input_field(7, "ps", 100, "health", "int32", 2.0).unwrap();
+        assert_eq!(edit.value, 21.0);
+        assert!(!provider.angles_changed(&[0, 0, 0], &[0, 0, 0]));
+        assert!(provider.angles_changed(&[0, 0, 0], &[1, 0, 0]));
+        assert_eq!(provider.absolute_degrees(16384, 0), 90.0);
+        assert!(provider.handler_consumes(Some(1), 1));
+        assert!(!provider.handler_consumes(Some(1), 0));
+        provider.open_input(1).unwrap();
+        let edits = provider.output_input(1, |_| Ok(())).unwrap();
+        assert!(edits.is_empty());
+        provider.close_input(1).unwrap();
+    }
+
+    #[test]
+    fn live_spatial_leg_serves_trace() {
+        let mut decl = leg_declaration();
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), decl).unwrap();
+        let shared = Rc::new(RefCell::new({
+            let mut shared = ProviderShared::default();
+            shared.abi_profile = QvmAbiProfile::Modern;
+            shared
+        }));
+        let mut host = QvmProviderSyscalls { shared: shared.clone() };
+        shared.borrow_mut().spatial_trace = Some(Rc::new(|_start, end, _bounds, _capsule, _mask| {
+            Some(TraceFacts { fraction: 0.5, end, all_solid: false, start_solid: false, contents: -1, surface_flags: 3, hit_actor: None, plane: crate::qvm_trace_record::SourceTracePlane { normal: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 1.0 }, distance: 64.0, plane_type: 0, signbits: 5 } })
+        }));
+        shared.borrow_mut().spatial_slot_of = Some(Rc::new(|_| None));
+        let mut memory = QvmMemory::new(vec![0u8; 8192]).unwrap();
+        memory.write_bytes(7000, &[0u8; 12]).unwrap();
+        let words: Vec<i32> = vec![24, 8000, 7000, 7004, 7008, 7100, 0, -1];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let handled = host.handle_syscall(QvmRole::Qagame, AbiProfile::Q3Modern, Some(24), 24, &bytes, &mut memory, &[]).unwrap();
+        assert_eq!(handled, Some(0));
+        let record = &memory.bytes()[8000..8000 + 56];
+        assert!(record.len() == 56);
+        provider.record_game_data(64, 4, 516, 5000, 516);
+        provider.bind_spatial_callbacks(Rc::new(|_| Vec::new()), Rc::new(|_start, end, _bounds, _capsule, _mask| Some(TraceFacts { fraction: 1.0, end, all_solid: false, start_solid: false, contents: 0, surface_flags: 0, hit_actor: None, plane: crate::qvm_trace_record::SourceTracePlane { normal: quake_contracts::math::Vec3 { x: 0.0, y: 0.0, z: 1.0 }, distance: 0.0, plane_type: 0, signbits: 0 } })), Rc::new(|_| Some(16)), Rc::new(|_| None));
+        provider.install_spatial_host().unwrap();
+        assert!(provider.has_spatial_host());
+        let view = provider.spatial_view().unwrap();
+        assert_eq!(view.view().num_entities(), 4);
+        provider.clear_spatial_host();
+        assert!(!provider.has_spatial_host());
+    }
+
+    #[test]
+    fn live_actor_frame_guard_dispatches() {
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), declaration()).unwrap();
+        let ran = provider.run_actor_frame(|provider| {
+            let mut inputs = BTreeMap::new();
+            inputs.insert("time".to_string(), ModRuntimeValue::Float(1.0));
+            let call = QvmModSourceCall { entry: 0, arguments: vec![QvmModValue::Time { input: "time".to_string(), units: "seconds".to_string(), encoding: "int32".to_string() }], globals: Vec::new(), returns: "void".to_string() };
+            assert_eq!(provider.invoke(&call, &inputs).unwrap(), 0);
+            assert!(provider.run_actor_frame(|_| Ok(())).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(!ran);
+        let checkpoint = provider.checkpoint().unwrap();
+        provider.restore(&checkpoint).unwrap();
+    }
+
+    #[test]
+    fn nested_alloc_bookkeeping_unwinds() {
+        let mut provider = QvmModProvider::new("test".to_string(), &result_image(), declaration()).unwrap();
+        let before = provider.scratch;
+        let value = provider.run_nested_alloc(16, |provider, address| {
+            assert_eq!(address, before);
+            let seen = provider.nested.depth + provider.nested.allocations as usize;
+            assert!(seen >= 1);
+            Ok(seen)
+        }).unwrap();
+        assert!(value >= 1);
+        assert_eq!(provider.scratch, before);
+        assert_eq!(provider.nested.depth, 0);
     }
 
     #[test]

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Save admission policy.
-//! Pure decisions from `src/persistence/save-policy.ts`
+//! Decisions and contained writes from `src/persistence/save-policy.ts`
 //! (`saveUnavailable`, `saveCommandPath`, `assertLoadPathAllowed`
-//! gate, `containedSaveName`): filesystem commits stay host-side.
+//! gate, `containedSaveName`, `writeContainedSave`,
+//! `writeContainedNativeFile`, `commitContained`) over `std::fs`.
+//! The TS dirfd anchoring (`core/files/contained.ts`) is the named
+//! remainder: `std` has no directory descriptors, so the commit below
+//! is path-based (temp + fsync + rename + parent fsync).
 
 /// Save eligibility state (`SaveEligibility`).
 #[derive(Clone, Debug, PartialEq)]
@@ -71,11 +75,12 @@ pub fn contained_save_name(directory: &str, path: &str, extension: &str) -> Resu
     let name = resolved
         .strip_prefix(root)
         .map_err(|_| format!("Save path is outside the save directory: {directory}"))?;
-    let parts: Vec<String> = name.components().map(|component| component.as_os_str().to_string_lossy().to_string()).collect();
-    if parts.iter().any(|part| part.trim_end_matches(".sav").eq_ignore_ascii_case("current")) {
+    let name = name.to_string_lossy().to_string();
+    // TS: `containedFileParts(name)` first, then the `current` slot check.
+    let parts = contained_file_parts(&name)?;
+    if parts.iter().any(|part| is_current_slot(part)) {
         return Err("The current slot is reserved for transition state".to_string());
     }
-    let name = name.to_string_lossy().to_string();
     if !name.to_lowercase().ends_with(extension) {
         return Err(format!("Save path must end in {extension}"));
     }
@@ -136,6 +141,198 @@ pub fn load_source_allowed(source_origin: Option<&str>) -> bool {
         Some("local-console" | "server-console" | "local-seat") => true,
         Some(_) => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Validated purpose wrappers (`SavePurpose` in `save-policy.ts`).
+
+/// `SavePurpose` in `src/persistence/save-policy.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePurpose {
+    Manual,
+    Autosave,
+    Transition,
+}
+
+impl SavePurpose {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Autosave => "autosave",
+            Self::Transition => "transition",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "manual" => Ok(Self::Manual),
+            "autosave" => Ok(Self::Autosave),
+            "transition" => Ok(Self::Transition),
+            other => Err(format!("Unknown save purpose: {other}")),
+        }
+    }
+
+    pub fn is_transition(self) -> bool {
+        self == Self::Transition
+    }
+}
+
+/// Whether `purpose` is a known save purpose.
+pub fn valid_save_purpose(purpose: &str) -> bool {
+    matches!(purpose, "manual" | "autosave" | "transition")
+}
+
+/// `saveUnavailable` over the typed purpose (`SavePurpose` leg).
+pub fn save_unavailable_typed(state: &SaveEligibility, purpose: SavePurpose) -> Option<String> {
+    save_unavailable(state, purpose.name())
+}
+
+// ---------------------------------------------------------------------------
+// Contained writes (`writeContainedSave`, `writeContainedNativeFile`,
+// `commitContained` in `save-policy.ts` over `core/files/contained.ts`).
+
+/// Named remainder: dirfd-anchored commits. `openContainedParent`
+/// holds a Linux directory descriptor so a directory replacement
+/// cannot redirect a save; `std::fs` has no equivalent, so the
+/// commit below `create_dir_all`+renames by path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainedFdRemainder;
+
+impl std::fmt::Display for ContainedFdRemainder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dirfd-anchored containment is unavailable in this build; commits are path-based")
+    }
+}
+
+impl std::error::Error for ContainedFdRemainder {}
+
+/// `containedFileParts` (`core/files/contained.ts`): a relative name
+/// that stays inside its storage directory.
+pub fn contained_file_parts(name: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<String> = name.split('/').map(str::to_string).collect();
+    if name.is_empty()
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || parts.iter().any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("File path must be relative and stay inside its storage directory".to_string());
+    }
+    Ok(parts)
+}
+
+fn resolve_under(directory: &str, path: &str) -> Result<std::path::PathBuf, String> {
+    let root = std::path::Path::new(directory);
+    let target = std::path::Path::new(path);
+    // Empty/relative targets resolve against the directory, mirroring
+    // `resolve(directory, path)` in TS.
+    let resolved = if target.is_absolute() { target.to_path_buf() } else { root.join(target) };
+    if root.is_absolute() {
+        resolved.strip_prefix(root).map(|_| resolved.clone()).map_err(|_| {
+            format!("Save path is outside the save directory: {directory}")
+        })?;
+        Ok(resolved)
+    } else {
+        // Relative roots: compare the joined text; the containment
+        // helpers below validate the resulting parts either way.
+        Ok(resolved)
+    }
+}
+
+fn relative_name(directory: &str, path: &str) -> Result<String, String> {
+    let resolved = resolve_under(directory, path)?;
+    let root = std::path::Path::new(directory);
+    if root.is_absolute() {
+        let name = resolved.strip_prefix(root).map_err(|_| {
+            format!("Save path is outside the save directory: {directory}")
+        })?;
+        return Ok(name.to_string_lossy().into_owned());
+    }
+    // Relative-root fallback: the requested path itself, validated by
+    // `contained_file_parts` at the call site. Absolute paths that
+    // escaped were already rejected above only for absolute roots;
+    // reject absolute targets here outright.
+    if std::path::Path::new(path).is_absolute() && !path.starts_with(directory) {
+        return Err(format!("Save path is outside the save directory: {directory}"));
+    }
+    let stripped = path.strip_prefix(directory).unwrap_or(path);
+    let name = stripped.trim_start_matches('/').to_string();
+    if name.is_empty() || name == ".." || name.starts_with("../") {
+        return Err(format!("Save path is outside the save directory: {directory}"));
+    }
+    Ok(name)
+}
+
+fn is_current_slot(part: &str) -> bool {
+    let stripped = part.strip_suffix(".sav").or_else(|| part.strip_suffix(".SAV")).unwrap_or(part);
+    let stripped = if stripped.len() >= 4 && stripped[stripped.len() - 4..].eq_ignore_ascii_case(".sav") {
+        &stripped[..stripped.len() - 4]
+    } else {
+        stripped
+    };
+    stripped.eq_ignore_ascii_case("current")
+}
+
+/// Unique temp suffix without a UUID crate (pid + time + counter).
+fn tmp_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) ^ (COUNTER.fetch_add(1, Ordering::Relaxed) << 32) ^ (std::process::id() as u64))
+        .unwrap_or(COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("{nonce:08x}")
+}
+
+/// `commitContained`: mkdir parents, write + fsync a temp in the
+/// parent directory, rename over the leaf, fsync the parent.
+pub fn commit_contained(directory: &str, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    contained_file_parts(name).map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+    let directory_path = std::path::Path::new(directory);
+    let parent = directory_path.join(std::path::Path::new(name).parent().unwrap_or(std::path::Path::new("")));
+    let leaf = std::path::Path::new(name).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    std::fs::create_dir_all(&parent)?;
+    let temporary = parent.join(format!(".{leaf}.{}.tmp", tmp_nonce()));
+    let write = std::fs::write(&temporary, bytes);
+    if let Err(error) = write {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Ok(file) = std::fs::File::open(&temporary) {
+        let _ = file.sync_all();
+    }
+    std::fs::rename(&temporary, parent.join(&leaf))?;
+    let _ = std::fs::File::open(directory_path).and_then(|dir| dir.sync_all());
+    Ok(())
+}
+
+/// `writeContainedSave`: `.sav` saves contained in the directory.
+pub fn write_contained_save(directory: &str, path: &str, bytes: &[u8], extension: &str) -> std::io::Result<()> {
+    let name = match contained_save_name(directory, path, extension) {
+        Ok(name) => name,
+        Err(message) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message)),
+    };
+    commit_contained(directory, &name, bytes)
+}
+
+/// `writeContainedNativeFile`: native save-folder files (`server.ssv`,
+/// `MAP.sv2`, `current/`): contained like any save, but with no fixed
+/// extension and the `current` folder allowed.
+pub fn write_contained_native_file(directory: &str, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let name = match relative_name(directory, path) {
+        Ok(name) => name,
+        Err(message) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message)),
+    };
+    if name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Save path is outside the save directory: {directory}"),
+        ));
+    }
+    if let Err(message) = contained_file_parts(&name) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
+    }
+    commit_contained(directory, &name, bytes)
 }
 
 #[cfg(test)]
@@ -208,5 +405,61 @@ mod save_policy_tests {
         assert!(assert_load_path_allowed("/saves", "/elsewhere/x.sav", Some("local-console"), true, false, &[]).is_err());
         // No source at all is trusted.
         assert!(assert_load_path_allowed("/saves", "/elsewhere/x.sav", None, false, false, &[]).is_ok());
+    }
+
+    #[test]
+    fn purposes_validated() {
+        assert_eq!(SavePurpose::from_name("manual").unwrap(), SavePurpose::Manual);
+        assert_eq!(SavePurpose::from_name("autosave").unwrap(), SavePurpose::Autosave);
+        assert_eq!(SavePurpose::from_name("transition").unwrap(), SavePurpose::Transition);
+        assert!(SavePurpose::from_name("bogus").is_err());
+        assert!(valid_save_purpose("manual"));
+        assert!(!valid_save_purpose("bogus"));
+        assert!(SavePurpose::Transition.is_transition());
+        assert!(!SavePurpose::Manual.is_transition());
+        assert_eq!(save_unavailable_typed(&state(), SavePurpose::Manual), None);
+        let mut remote = state();
+        remote.authority = "remote".to_string();
+        assert_eq!(
+            save_unavailable_typed(&remote, SavePurpose::Transition),
+            Some("Only the authoritative world can retain transition state.".to_string())
+        );
+    }
+
+    #[test]
+    fn contained_file_rules() {
+        assert_eq!(contained_file_parts("sub/quick.sav").unwrap(), vec!["sub".to_string(), "quick.sav".to_string()]);
+        assert!(contained_file_parts("").is_err());
+        assert!(contained_file_parts("a\\b.sav").is_err());
+        assert!(contained_file_parts("a:b.sav").is_err());
+        assert!(contained_file_parts("../escape.sav").is_err());
+        assert!(contained_file_parts("a//b.sav").is_err());
+        assert!(contained_file_parts("a/./b.sav").is_err());
+        assert!(contained_save_name("saves", "CURRENT.sav", ".sav").is_err());
+        assert!(contained_save_name("saves", "current", ".sav").is_err());
+        assert!(contained_save_name("saves", "sub/current.sav", ".sav").is_err());
+        assert_eq!(contained_save_name("saves", "sub/quick.sav", ".sav").unwrap(), "sub/quick.sav");
+    }
+
+    #[test]
+    fn contained_writes_commit() {
+        let root = std::env::temp_dir().join(format!("quake-save-policy-{}-{}", std::process::id(), tmp_nonce()));
+        let dir = root.to_string_lossy().into_owned();
+        write_contained_save(&dir, "quick.sav", b"save-bytes", ".sav").unwrap();
+        assert_eq!(std::fs::read(root.join("quick.sav")).unwrap(), b"save-bytes");
+        write_contained_save(&dir, "sub/nested.sav", b"nested", ".sav").unwrap();
+        assert_eq!(std::fs::read(root.join("sub/nested.sav")).unwrap(), b"nested");
+        // Reserved slot and escapes never reach the filesystem.
+        assert!(write_contained_save(&dir, "current.sav", b"x", ".sav").is_err());
+        assert!(write_contained_native_file(&dir, "/etc/passwd", b"x").is_err());
+        // Native files carry their own names and may use `current/`.
+        write_contained_native_file(&dir, "server.ssv", b"ssv").unwrap();
+        assert_eq!(std::fs::read(root.join("server.ssv")).unwrap(), b"ssv");
+        write_contained_native_file(&dir, "current/state.ssv2", b"state").unwrap();
+        assert_eq!(std::fs::read(root.join("current/state.ssv2")).unwrap(), b"state");
+        // Overwrite replaces through the temp+rename commit.
+        write_contained_save(&dir, "quick.sav", b"v2", ".sav").unwrap();
+        assert_eq!(std::fs::read(root.join("quick.sav")).unwrap(), b"v2");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

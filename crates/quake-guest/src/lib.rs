@@ -282,3 +282,5 @@ pub mod system_v_runtime;
 pub mod windows_msvc_locale;
 pub mod windows_msvc_streams;
 pub mod native_mod_armor_live;
+pub mod q2_classic_hosts;
+pub mod q2_classic_mod_live;

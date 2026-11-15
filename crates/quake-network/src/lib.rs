@@ -288,3 +288,5 @@ pub mod q1_host;
 pub mod q2_host;
 pub mod q3_host;
 pub mod services_admin;
+pub mod demo_playback;
+pub mod recorded_source;

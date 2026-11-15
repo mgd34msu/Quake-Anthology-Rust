@@ -14,8 +14,10 @@
 //! Surfaces are prepared inputs (bounds/plane/geometry/material), the
 //! `WorldScene::load` half of TS (async texture/shader loading from
 //! `DecodedWorld` through `SceneTextureLoader`/`SceneShaderRegistry`).
-//! Sky and fog-volume paths below return staged errors naming that
-//! remainder instead of panicking or emitting canned batches.
+//! Q1 sky surfaces emit solid/overlay batches via `Q1SkyLayers`; Q2
+//! sky images and Q3 compiled-sky box/cloud paths return staged
+//! errors naming that cross-crate remainder instead of panicking or
+//! emitting canned batches.
 
 use crate::geometry::geometry_bounds;
 use crate::materials::compile::CompiledMaterial;
@@ -23,9 +25,9 @@ use crate::materials::deform::{DeformView, RendererNoise};
 use crate::materials::evaluate::{prepare_material_batches, MaterialDrawContext};
 use crate::materials::geometry::MaterialGeometry;
 use crate::materials::legacy::{
-    prepare_legacy_material_batches, LegacyBatchTexturing, LegacyDrawBatch, LegacyMaterial,
-    LegacyMaterialDrawContext, LegacyMultitextureVertex, LegacyRenderVertex, Q1SurfaceKind,
-    SurfaceLighting,
+    prepare_legacy_material_batches, q1_sky_tex_coords, LegacyBatchTexturing, LegacyDrawBatch,
+    LegacyMaterial, LegacyMaterialDrawContext, LegacyMultitextureVertex, LegacyRenderVertex,
+    Q1SurfaceKind, SurfaceLighting,
 };
 use crate::materials::lighting::BuiltLightmapEncoding;
 use crate::materials::material_iterator::MaterialIteratorKind;
@@ -35,10 +37,11 @@ use crate::q1_fog::{fog_scene_operations, Q1SceneFog};
 use crate::shader_registry::SceneShaderBinding;
 use crate::submissions::{
     compiled_draw_group, finish_scene_operations, merge_draw_operations, source_draw_group,
-    sequence_draw_group, BatchPrimitive, BatchSpace, BatchTexturing, DrawBatch, MultitextureVertex,
-    RegisteredSceneMaterial, RendererImage, RenderOperation, RenderVertex,
-    SceneCamera as SubmissionsCamera, SceneOperation, SceneQ2Fog, SourceEntityOrder,
-    SourceSurfaceOrder, SourceViewOrder, SequencePhase, TextureBundle,
+    sequence_draw_group, BatchFog, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing,
+    BlendFactor, DrawBatch, MultitextureVertex, RegisteredSceneMaterial, RendererImage,
+    RenderOperation, RenderVertex, SceneCamera as SubmissionsCamera, SceneOperation, SceneQ2Fog,
+    SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder, SequencePhase, TextureBinding,
+    TextureBundle,
 };
 use crate::view::{
     bounds_in_frustum, camera_frustum, create_view_projector, local_point, model_scale,
@@ -71,6 +74,14 @@ pub struct WorldSurface {
     pub kind: WorldSurfaceKind,
 }
 
+/// Q1 sky solid/overlay layer pair (`WorldSurface.q1Sky` in
+/// `render/scene/world.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1SkyLayers {
+    pub solid: RendererImage,
+    pub overlay: RendererImage,
+}
+
 /// Prepared surface material (`WorldSurface` kind variant).
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldSurfaceKind {
@@ -79,6 +90,7 @@ pub enum WorldSurfaceKind {
         material: LegacyMaterial,
         shader: Option<RegisteredSceneMaterial>,
         fullbright: Option<RendererImage>,
+        q1_sky: Option<Q1SkyLayers>,
     },
     /// Q3 shader surface with its compiled material.
     Q3 {
@@ -113,8 +125,19 @@ impl WorldSurface {
                 material,
                 shader,
                 fullbright,
+                q1_sky: None,
             },
         }
+    }
+
+    /// Attach Q1 sky solid/overlay layers (`WorldSurface.q1Sky` in
+    /// `render/scene/world.ts`); sky surfaces without layers stay
+    /// staged (see `legacy_operations`).
+    pub fn with_q1_sky(mut self, solid: RendererImage, overlay: RendererImage) -> WorldSurface {
+        if let WorldSurfaceKind::Legacy { q1_sky, .. } = &mut self.kind {
+            *q1_sky = Some(Q1SkyLayers { solid, overlay });
+        }
+        self
     }
 
     /// Q3 shader surface; bounds from geometry.
@@ -192,6 +215,10 @@ pub struct WorldViewInput {
     pub entity_rgba: Vec4f64,
     pub depth_range: [f64; 2],
     pub q1_fog: Option<Q1SceneFog>,
+    /// Sky factor for Q1 sky batches (`SceneFog` `q1` variant `skyFactor`
+    /// in `contracts/render.ts`); supplied alongside `q1_fog` by the
+    /// fog sampler (`q1_fog_state`). Default `0.5` per `Q1MapFog`.
+    pub q1_sky_factor: f64,
     pub q2_fog: Option<SceneQ2Fog>,
     pub world_space_batches: bool,
     pub identity_light: f64,
@@ -222,6 +249,7 @@ impl WorldViewInput {
             },
             depth_range: [0.0, 1.0],
             q1_fog: None,
+            q1_sky_factor: 0.5,
             q2_fog: None,
             world_space_batches: false,
             identity_light: 1.0,
@@ -915,8 +943,9 @@ impl WorldScene {
             WorldSurfaceKind::Legacy {
                 material,
                 fullbright,
+                q1_sky,
                 ..
-            } => self.legacy_operations(surface, input, material, *fullbright, model, order),
+            } => self.legacy_operations(surface, input, material, *fullbright, *q1_sky, model, order),
             WorldSurfaceKind::Q3 {
                 compiled,
                 fog_index: _,
@@ -944,6 +973,7 @@ impl WorldScene {
         input: &WorldViewInput,
         material: &LegacyMaterial,
         fullbright: Option<RendererImage>,
+        q1_sky: Option<Q1SkyLayers>,
         model: Option<&ViewModelTransform>,
         _order: Option<SourceSurfaceOrder>,
     ) -> Result<Vec<SceneOperation>, String> {
@@ -957,10 +987,13 @@ impl WorldScene {
             }
         }
         if legacy_sky(material) {
-            return Err(
-                "Sky surface requires the sky geometry and layer path (staged; see unresolved)"
-                    .to_string(),
-            );
+            return match q1_sky {
+                Some(layers) => self.q1_sky_operations(surface, layers, input, model),
+                None => Err(
+                    "Sky surface requires Q1 sky solid/overlay layers (staged; Q2 sky images remain cross-crate)"
+                        .to_string(),
+                ),
+            };
         }
         let scale = match model {
             None => 1.0,
@@ -1011,6 +1044,103 @@ impl WorldScene {
                     .collect(),
             )])
         }
+    }
+
+    /// `WorldScene.q1SkyBatches` in `render/scene/world.ts`: Q1 sky
+    /// solid/overlay triangles, clip-space projected with
+    /// `q1_sky_tex_coords`, constant fog at the sampler sky factor.
+    fn q1_sky_operations(
+        &self,
+        surface: &WorldSurface,
+        layers: Q1SkyLayers,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> Result<Vec<SceneOperation>, String> {
+        let origin = f64_vec_of(input.camera.origin);
+        let projector = create_view_projector(&input.camera, model)?;
+        let fog = input
+            .q1_fog
+            .filter(|fog| fog.density > 0.0)
+            .map(|fog| BatchFog::Constant {
+                color: Vec3 {
+                    x: fog.color[0] as f32,
+                    y: fog.color[1] as f32,
+                    z: fog.color[2] as f32,
+                },
+                amount: input.q1_sky_factor,
+            });
+        let indices: Vec<u32> = surface
+            .geometry
+            .indices
+            .iter()
+            .map(|index| *index as u32)
+            .collect();
+        let batch = |image: RendererImage, overlay: bool| -> DrawBatch {
+            let vertices: Vec<RenderVertex> = surface
+                .geometry
+                .vertices
+                .iter()
+                .map(|vertex| {
+                    let position = projector_point(&projector, vertex.position);
+                    let tex = q1_sky_tex_coords(vertex.position, origin, input.time, overlay);
+                    RenderVertex {
+                        position: Vec4 {
+                            x: position.x as f32,
+                            y: position.y as f32,
+                            z: position.z as f32,
+                            w: position.w as f32,
+                        },
+                        tex_coord: Vec2 {
+                            x: tex.x as f32,
+                            y: tex.y as f32,
+                        },
+                        color: Vec4 {
+                            x: 1.0,
+                            y: 1.0,
+                            z: 1.0,
+                            w: 1.0,
+                        },
+                    }
+                })
+                .collect();
+            DrawBatch {
+                fog: fog.clone(),
+                texture_effect: None,
+                space: BatchSpace::Clip,
+                primitive: Rc::new(BatchPrimitive::Triangles),
+                indices: indices.clone(),
+                texture: Rc::new(TextureBinding::BindImage {
+                    image: Rc::new(image),
+                }),
+                state: crate::submissions::RenderState {
+                    blend_source: if overlay {
+                        BlendFactor::SrcAlpha
+                    } else {
+                        BlendFactor::One
+                    },
+                    blend_destination: if overlay {
+                        BlendFactor::OneMinusSrcAlpha
+                    } else {
+                        BlendFactor::Zero
+                    },
+                    depth_test: crate::submissions::DepthTest::LessEqual,
+                    depth_write: true,
+                    alpha_test: crate::submissions::AlphaTest::None,
+                    cull: crate::submissions::CullMode::None,
+                    depth_range: [0.0, 1.0],
+                    polygon_offset: None,
+                },
+                lighting: BatchLighting::Vertex,
+                texturing: BatchTexturing::Single { vertices },
+            }
+        };
+        Ok(vec![SceneOperation::Group(sequence_draw_group(
+            SequencePhase::Sky,
+            vec![
+                batch(layers.solid, false),
+                batch(layers.overlay, true),
+            ],
+        ))])
     }
 
     fn legacy_batches(
@@ -1205,8 +1335,17 @@ impl WorldScene {
         };
         let mut combined = self.prepare_world_operations(input, admission.as_deref_mut())?;
         for model in &input.inline_models {
+            // `WorldScene.prepareView` inline child input in
+            // `render/scene/world.ts`: per-model animation/entity
+            // overrides over the shared view input.
+            let mut child = input.clone();
+            child.animation_frame = model.animation_frame;
+            child.alternate_animation = model.alternate_animation;
+            if let Some(entity_rgba) = model.entity_rgba {
+                child.entity_rgba = entity_rgba;
+            }
             combined.extend(self.prepare_model(
-                input,
+                &child,
                 model.model,
                 &model.transform,
                 model.entity,
@@ -1666,5 +1805,142 @@ mod tests {
             .prepare_world_operations(&input, None)
             .expect_err("sky must stage");
         assert!(error.contains("Sky surface"));
+    }
+
+    fn sky_surface(index: usize) -> WorldSurface {
+        let material = LegacyMaterial::Q1(create_q1_material(
+            "sky",
+            RendererImage { ordinal: 7 },
+            SurfaceLighting::Unlit,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ));
+        WorldSurface::legacy(index, "sky", None, pane(32.0), material, None, None)
+            .with_q1_sky(
+                RendererImage { ordinal: 101 },
+                RendererImage { ordinal: 102 },
+            )
+    }
+
+    #[test]
+    fn fixture_world_emits_sky_batches() {
+        let scene = WorldScene::new(vec![sky_surface(0)]);
+        let mut input = WorldViewInput::new(camera(), vec![0]);
+        input.surface_masks = masks(&[0]);
+        input.q1_fog = Some(Q1SceneFog {
+            density: 0.02,
+            color: [0.5, 0.5, 0.5],
+        });
+        input.q1_sky_factor = 0.75;
+        let operations = scene
+            .prepare_world_operations(&input, None)
+            .expect("sky emission");
+        assert_eq!(operations.len(), 1);
+        let finished = finish_scene_operations(&operations).expect("finish");
+        let batches = draw_batches(&finished);
+        assert_eq!(batches.len(), 2);
+        let ordinals: Vec<u32> = batches
+            .iter()
+            .map(|batch| match &*batch.texture {
+                crate::submissions::TextureBinding::BindImage { image } => image.ordinal,
+                _ => panic!("bind image"),
+            })
+            .collect();
+        assert_eq!(ordinals, vec![101, 102]);
+        assert_eq!(batches[0].state.blend_source, crate::submissions::BlendFactor::One);
+        assert_eq!(
+            batches[1].state.blend_source,
+            crate::submissions::BlendFactor::SrcAlpha
+        );
+        for batch in &batches {
+            match batch.fog {
+                Some(crate::submissions::BatchFog::Constant { amount, .. }) => {
+                    assert_eq!(amount, 0.75);
+                }
+                other => panic!("constant sky fog, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_view_emits_sky_and_inline_batches() {
+        let scene = WorldScene::with_surfaces(
+            vec![sky_surface(0), wall_surface(1, "textures/wall", 64.0)],
+            vec![
+                ModelFaceRange { first: 0, count: 1 },
+                ModelFaceRange { first: 1, count: 1 },
+            ],
+            Vec::new(),
+            0,
+            RendererImage { ordinal: 0 },
+            RendererImage { ordinal: 0 },
+        );
+        let mut input = WorldViewInput::new(camera(), vec![0]);
+        input.surface_masks = masks(&[0, 1]);
+        input.inline_models = vec![InlineModel {
+            model: 1,
+            transform: identity_model(),
+            entity: SourceEntityOrder::World,
+            animation_frame: 0.0,
+            alternate_animation: false,
+            entity_rgba: Some(Vec4f64 {
+                x: 255.0,
+                y: 255.0,
+                z: 255.0,
+                w: 255.0,
+            }),
+        }];
+        let view = scene.prepare_view(&input, None).expect("view");
+        let batches = draw_batches(&view.operations);
+        // Sky solid+overlay plus the inline brush model batch.
+        assert_eq!(batches.len(), 3);
+        let ordinals: Vec<u32> = batches
+            .iter()
+            .map(|batch| match &*batch.texture {
+                crate::submissions::TextureBinding::BindImage { image } => image.ordinal,
+                _ => panic!("bind image"),
+            })
+            .collect();
+        assert!(ordinals.contains(&101));
+        assert!(ordinals.contains(&102));
+    }
+
+    #[test]
+    fn inline_entity_alpha_defers_translucent() {
+        let scene = WorldScene::with_surfaces(
+            vec![wall_surface(1, "textures/wall", 64.0)],
+            vec![
+                ModelFaceRange { first: 0, count: 0 },
+                ModelFaceRange { first: 1, count: 1 },
+            ],
+            Vec::new(),
+            0,
+            RendererImage { ordinal: 0 },
+            RendererImage { ordinal: 0 },
+        );
+        let mut input = WorldViewInput::new(camera(), vec![]);
+        input.surface_masks = masks(&[1]);
+        input.inline_models = vec![InlineModel {
+            model: 1,
+            transform: identity_model(),
+            entity: SourceEntityOrder::World,
+            animation_frame: 0.0,
+            alternate_animation: false,
+            entity_rgba: Some(Vec4f64 {
+                x: 255.0,
+                y: 255.0,
+                z: 255.0,
+                w: 0.0,
+            }),
+        }];
+        let view = scene.prepare_view(&input, None).expect("view");
+        let batches = draw_batches(&view.operations);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].state.depth_write, false);
+        assert_eq!(
+            batches[0].state.blend_source,
+            crate::submissions::BlendFactor::SrcAlpha
+        );
     }
 }

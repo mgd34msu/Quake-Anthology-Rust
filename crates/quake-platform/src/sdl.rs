@@ -774,3 +774,581 @@ mod sdl_audio_tests {
         assert_eq!(device.queued_frames().unwrap_err(), "SDL audio device is closed");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic loader records. Port of `src/platform/native-libraries.ts`
+// (`NativeLibrary`, `nativeLibraryCandidates`, `openNativeLibrary`,
+// `defaultOpenGlDriver`) plus the symbol tables of
+// `src/platform/audio.ts` (SDL2/SDL3 audio) and `src/platform/sdl.ts`
+// (SDL2 video). `std` has no `dlopen`, so the records model the
+// candidates and symbols; the real `dlopen` is the named remainder
+// below (`DlopenRemainder`).
+
+/// `NativeLibrary` in `src/platform/native-libraries.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeLibrary {
+    Sdl2,
+    Sdl3,
+    Gl,
+    VorbisFile,
+    TheoraDec,
+    Freetype,
+}
+
+impl NativeLibrary {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdl2 => "sdl2",
+            Self::Sdl3 => "sdl3",
+            Self::Gl => "gl",
+            Self::VorbisFile => "vorbisfile",
+            Self::TheoraDec => "theoradec",
+            Self::Freetype => "freetype",
+        }
+    }
+
+    /// Override environment variable (`variables` in TS).
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Self::Sdl2 => "QUAKE_SDL2_LIBRARY",
+            Self::Sdl3 => "QUAKE_SDL3_LIBRARY",
+            Self::Gl => "QUAKE_GL_LIBRARY",
+            Self::VorbisFile => "QUAKE_VORBISFILE_LIBRARY",
+            Self::TheoraDec => "QUAKE_THEORA_LIBRARY",
+            Self::Freetype => "QUAKE_FREETYPE_LIBRARY",
+        }
+    }
+
+    /// Linux sonames (`linuxNames` in TS).
+    pub fn linux_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Sdl2 => &["libSDL2-2.0.so.0", "libSDL2.so"],
+            Self::Sdl3 => &["libSDL3.so.0", "libSDL3.so"],
+            Self::Gl => &["libGL.so.1", "libGL.so"],
+            Self::VorbisFile => &["libvorbisfile.so.3", "libvorbisfile.so"],
+            Self::TheoraDec => &["libtheoradec.so.2", "libtheoradec.so"],
+            Self::Freetype => &["libfreetype.so.6", "libfreetype.so"],
+        }
+    }
+
+    /// Windows DLL names (`win32` leg of `nativeLibraryCandidates`).
+    pub fn windows_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Sdl3 => &["SDL3.dll"],
+            Self::Sdl2 => &["SDL2.dll"],
+            Self::Gl => &["opengl32.dll"],
+            Self::VorbisFile => &["libvorbisfile-3.dll", "vorbisfile.dll"],
+            Self::TheoraDec => &["libtheoradec-1.dll", "theoradec.dll"],
+            Self::Freetype => &["freetype.dll", "libfreetype-6.dll", "freetype6.dll"],
+        }
+    }
+
+    /// macOS bundle names (`darwin` leg, GL uses the system driver).
+    pub fn darwin_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Sdl3 => &["libSDL3.0.dylib", "libSDL3.dylib"],
+            Self::Sdl2 => &["libSDL2-2.0.0.dylib", "libSDL2.dylib"],
+            Self::Gl => &["/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib"],
+            Self::VorbisFile => &["libvorbisfile.3.dylib", "libvorbisfile.dylib"],
+            Self::TheoraDec => &["libtheoradec.2.dylib", "libtheoradec.dylib"],
+            Self::Freetype => &["libfreetype.6.dylib", "libfreetype.dylib"],
+        }
+    }
+}
+
+/// `NativeLibraryOptions` in `src/platform/native-libraries.ts`.
+#[derive(Clone, Debug, Default)]
+pub struct NativeLibraryOptions {
+    pub platform: Option<String>,
+    pub exec_path: Option<String>,
+    pub home_directory: Option<String>,
+    pub environment: std::collections::HashMap<String, String>,
+}
+
+impl NativeLibraryOptions {
+    /// Options from the process environment (`process.env` leg).
+    pub fn from_process(exec_path: &str, home_directory: &str) -> Self {
+        let mut environment = std::collections::HashMap::new();
+        for name in ["QUAKE_SDL2_LIBRARY", "QUAKE_SDL3_LIBRARY", "QUAKE_GL_LIBRARY", "QUAKE_VORBISFILE_LIBRARY", "QUAKE_THEORA_LIBRARY", "QUAKE_FREETYPE_LIBRARY"] {
+            if let Ok(value) = std::env::var(name) {
+                environment.insert(name.to_string(), value);
+            }
+        }
+        Self {
+            platform: None,
+            exec_path: Some(exec_path.to_string()),
+            home_directory: Some(home_directory.to_string()),
+            environment,
+        }
+    }
+
+    pub fn resolve_platform(&self) -> String {
+        self.platform.clone().unwrap_or_else(|| {
+            if cfg!(target_os = "windows") {
+                "win32".to_string()
+            } else if cfg!(target_os = "macos") {
+                "darwin".to_string()
+            } else if cfg!(target_os = "linux") {
+                "linux".to_string()
+            } else {
+                std::env::consts::OS.to_string()
+            }
+        })
+    }
+}
+
+fn join_posix(directory: &str, name: &str) -> String {
+    if directory.ends_with('/') {
+        format!("{directory}{name}")
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+fn posix_dirname(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(index) => path[..index].to_string(),
+        None => ".".to_string(),
+    }
+}
+
+/// `nativeLibraryCandidates` (`native-libraries.ts`): ordered loader
+/// inputs, not evidence that a library exists or can be loaded.
+pub fn native_library_candidates(kind: NativeLibrary, options: &NativeLibraryOptions) -> Result<Vec<String>, String> {
+    let variable = kind.env_var();
+    if let Some(override_value) = options.environment.get(variable) {
+        if override_value.is_empty() || override_value.contains('\0') {
+            return Err(format!("{variable} must be nonempty and contain no NUL"));
+        }
+        return Ok(vec![override_value.clone()]);
+    }
+    let platform = options.resolve_platform();
+    let exec_path = options.exec_path.clone().unwrap_or_else(|| "/quake-anthology".to_string());
+    let executable_directory = posix_dirname(&exec_path);
+    let mut names: Vec<String> = Vec::new();
+    let mut installed: Vec<String> = Vec::new();
+    match platform.as_str() {
+        "linux" => names.extend(kind.linux_names().iter().map(ToString::to_string)),
+        "win32" => names.extend(kind.windows_names().iter().map(ToString::to_string)),
+        "darwin" => {
+            names.extend(kind.darwin_names().iter().map(ToString::to_string));
+            for directory in ["/opt/homebrew/lib", "/usr/local/lib"] {
+                for name in &names {
+                    if !name.starts_with('/') {
+                        installed.push(join_posix(directory, name));
+                    }
+                }
+            }
+            if kind == NativeLibrary::Sdl2 || kind == NativeLibrary::Sdl3 {
+                let framework = if kind == NativeLibrary::Sdl3 { "SDL3.framework/SDL3" } else { "SDL2.framework/SDL2" };
+                let home = options.home_directory.clone().unwrap_or_else(|| "/home/user".to_string());
+                for directory in [
+                    executable_directory.clone(),
+                    join_posix(&home, "Library/Frameworks"),
+                    "/Library/Frameworks".to_string(),
+                ] {
+                    installed.push(join_posix(&directory, framework));
+                }
+            }
+        }
+        other => return Err(format!("Native {} libraries are unsupported on {other}", kind.name())),
+    }
+    let mut candidates: Vec<String> = names.iter().map(|name| join_posix(&executable_directory, name)).collect();
+    candidates.extend(installed);
+    candidates.extend(names);
+    Ok(candidates)
+}
+
+/// `defaultOpenGlDriver` (`native-libraries.ts`).
+pub fn default_open_gl_driver(platform: &str) -> Result<String, String> {
+    match platform {
+        "linux" => Ok("libGL.so.1".to_string()),
+        "darwin" => Ok("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib".to_string()),
+        "win32" => Ok("opengl32.dll".to_string()),
+        other => Err(format!("OpenGL is unsupported on {other}")),
+    }
+}
+
+/// Aggregate loader failure (`openNativeLibrary`): every attempted
+/// candidate with its failure message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeLoadFailure {
+    pub candidate: String,
+    pub message: String,
+}
+
+/// `openNativeLibrary` (`native-libraries.ts`): try each candidate
+/// through `opener` (the `dlopen` call site). The real `dlopen`
+/// needs an FFI crate, so the opener is injected; a build without
+/// one passes a closure that always fails and receives the full
+/// aggregate error.
+pub fn open_native_library<T>(
+    kind: NativeLibrary,
+    options: &NativeLibraryOptions,
+    opener: &mut dyn FnMut(&str) -> Result<T, String>,
+) -> Result<T, Vec<NativeLoadFailure>> {
+    let candidates = native_library_candidates(kind, options).map_err(|message| {
+        vec![NativeLoadFailure { candidate: String::new(), message }]
+    })?;
+    let mut failures = Vec::new();
+    for candidate in &candidates {
+        match opener(candidate) {
+            Ok(loaded) => return Ok(loaded),
+            Err(message) => failures.push(NativeLoadFailure { candidate: candidate.clone(), message }),
+        }
+    }
+    Err(failures)
+}
+
+/// Named remainder: real `dlopen` symbol resolution. `std` has no
+/// `dlopen`/`dlsym`; a build with an FFI crate implements `opener`
+/// as `dlopen(path, table)` and resolves `table` below. Until then
+/// every candidate fails and the aggregate above is the error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DlopenRemainder;
+
+impl std::fmt::Display for DlopenRemainder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dlopen is unavailable in this build; pass a real loader opener to open_native_library")
+    }
+}
+
+impl std::error::Error for DlopenRemainder {}
+
+/// One `dlopen` symbol record: name plus argument/return shapes
+/// (`args`/`returns` in the TS `dlopen` tables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlSymbol {
+    pub name: &'static str,
+    pub args: &'static [&'static str],
+    pub returns: &'static str,
+}
+
+fn sym(name: &'static str, args: &'static [&'static str], returns: &'static str) -> SdlSymbol {
+    SdlSymbol { name, args, returns }
+}
+
+/// SDL2 audio symbol table (`loadSdl2` in `audio.ts`).
+pub const SDL2_AUDIO_SYMBOLS: &[SdlSymbol] = &[
+    sym("SDL_SetMainReady", &[], "void"),
+    sym("SDL_InitSubSystem", &["u32"], "i32"),
+    sym("SDL_SetHint", &["buffer", "buffer"], "i32"),
+    sym("SDL_GetHint", &["buffer"], "ptr"),
+    sym("SDL_QuitSubSystem", &["u32"], "void"),
+    sym("SDL_GetError", &[], "cstring"),
+    sym("SDL_GetNumAudioDevices", &["i32"], "i32"),
+    sym("SDL_GetAudioDeviceName", &["i32", "i32"], "cstring"),
+    sym("SDL_GetPerformanceCounter", &[], "u64"),
+    sym("SDL_GetPerformanceFrequency", &[], "u64"),
+    sym("SDL_OpenAudioDevice", &["ptr", "i32", "buffer", "buffer", "i32"], "u32"),
+    sym("SDL_QueueAudio", &["u32", "buffer", "u32"], "i32"),
+    sym("SDL_GetQueuedAudioSize", &["u32"], "u32"),
+    sym("SDL_PauseAudioDevice", &["u32", "i32"], "void"),
+    sym("SDL_ClearQueuedAudio", &["u32"], "void"),
+    sym("SDL_CloseAudioDevice", &["u32"], "void"),
+];
+
+/// SDL3 audio symbol table (`loadSdl3` in `audio.ts`).
+pub const SDL3_AUDIO_SYMBOLS: &[SdlSymbol] = &[
+    sym("SDL_SetMainReady", &[], "void"),
+    sym("SDL_InitSubSystem", &["u32"], "bool"),
+    sym("SDL_SetHint", &["buffer", "buffer"], "bool"),
+    sym("SDL_GetHint", &["buffer"], "ptr"),
+    sym("SDL_QuitSubSystem", &["u32"], "void"),
+    sym("SDL_GetError", &[], "cstring"),
+    sym("SDL_GetAudioPlaybackDevices", &["buffer"], "ptr"),
+    sym("SDL_GetAudioDeviceName", &["u32"], "cstring"),
+    sym("SDL_free", &["ptr"], "void"),
+    sym("SDL_GetAudioDeviceFormat", &["u32", "buffer", "buffer"], "bool"),
+    sym("SDL_GetAudioStreamDevice", &["ptr"], "u32"),
+    sym("SDL_GetAudioStreamFormat", &["ptr", "buffer", "ptr"], "bool"),
+    sym("SDL_OpenAudioDeviceStream", &["u32", "buffer", "ptr", "ptr"], "ptr"),
+    sym("SDL_GetAudioStreamQueued", &["ptr"], "i32"),
+    sym("SDL_PutAudioStreamData", &["ptr", "buffer", "i32"], "bool"),
+    sym("SDL_ClearAudioStream", &["ptr"], "bool"),
+    sym("SDL_PauseAudioStreamDevice", &["ptr"], "bool"),
+    sym("SDL_ResumeAudioStreamDevice", &["ptr"], "bool"),
+    sym("SDL_DestroyAudioStream", &["ptr"], "void"),
+    sym("SDL_GetPerformanceCounter", &[], "u64"),
+    sym("SDL_GetPerformanceFrequency", &[], "u64"),
+];
+
+/// SDL2 video symbol table (`loadSdl` in `sdl.ts`, window/context,
+/// clipboard, display, input, renderer, events, GL). Audio shares
+/// `SDL_InitSubSystem`/`SDL_SetHint` with the audio tables above.
+pub const SDL2_VIDEO_SYMBOLS: &[SdlSymbol] = &[
+    sym("SDL_SetMainReady", &[], "void"),
+    sym("SDL_InitSubSystem", &["u32"], "i32"),
+    sym("SDL_SetHint", &["buffer", "buffer"], "i32"),
+    sym("SDL_QuitSubSystem", &["u32"], "void"),
+    sym("SDL_GetError", &[], "cstring"),
+    sym("SDL_OpenURL", &["buffer"], "i32"),
+    sym("SDL_GetClipboardText", &[], "ptr"),
+    sym("SDL_SetClipboardText", &["buffer"], "i32"),
+    sym("SDL_free", &["ptr"], "void"),
+    sym("SDL_ShowWindow", &["ptr"], "void"),
+    sym("SDL_GetWindowPosition", &["ptr", "buffer", "buffer"], "void"),
+    sym("SDL_SetWindowPosition", &["ptr", "i32", "i32"], "void"),
+    sym("SDL_RaiseWindow", &["ptr"], "void"),
+    sym("SDL_MaximizeWindow", &["ptr"], "void"),
+    sym("SDL_MinimizeWindow", &["ptr"], "void"),
+    sym("SDL_RestoreWindow", &["ptr"], "void"),
+    sym("SDL_GetWindowDisplayMode", &["ptr", "buffer"], "i32"),
+    sym("SDL_HideWindow", &["ptr"], "void"),
+    sym("SDL_CreateWindow", &["buffer", "i32", "i32", "i32", "i32", "u32"], "ptr"),
+    sym("SDL_DestroyWindow", &["ptr"], "void"),
+    sym("SDL_GetWindowID", &["ptr"], "u32"),
+    sym("SDL_GetWindowFlags", &["ptr"], "u32"),
+    sym("SDL_SetWindowSize", &["ptr", "i32", "i32"], "void"),
+    sym("SDL_GetWindowSize", &["ptr", "buffer", "buffer"], "void"),
+    sym("SDL_GetWindowSizeInPixels", &["ptr", "buffer", "buffer"], "void"),
+    sym("SDL_SetWindowFullscreen", &["ptr", "u32"], "i32"),
+    sym("SDL_GetWindowDisplayIndex", &["ptr"], "i32"),
+    sym("SDL_GetNumVideoDisplays", &[], "i32"),
+    sym("SDL_GetDisplayBounds", &["i32", "buffer"], "i32"),
+    sym("SDL_GetDisplayName", &["i32"], "cstring"),
+    sym("SDL_GetNumDisplayModes", &["i32"], "i32"),
+    sym("SDL_GetDisplayMode", &["i32", "i32", "buffer"], "i32"),
+    sym("SDL_GetCurrentDisplayMode", &["i32", "buffer"], "i32"),
+    sym("SDL_GetClosestDisplayMode", &["i32", "buffer", "buffer"], "ptr"),
+    sym("SDL_SetWindowDisplayMode", &["ptr", "buffer"], "i32"),
+    sym("SDL_GetWindowGammaRamp", &["ptr", "buffer", "buffer", "buffer"], "i32"),
+    sym("SDL_SetWindowGammaRamp", &["ptr", "buffer", "buffer", "buffer"], "i32"),
+    sym("SDL_CalculateGammaRamp", &["f32", "buffer"], "void"),
+    sym("SDL_GetTicks", &[], "u32"),
+    sym("SDL_SetRelativeMouseMode", &["i32"], "i32"),
+    sym("SDL_GetRelativeMouseMode", &[], "i32"),
+    sym("SDL_StartTextInput", &[], "void"),
+    sym("SDL_StopTextInput", &[], "void"),
+    sym("SDL_NumJoysticks", &[], "i32"),
+    sym("SDL_JoystickOpen", &["i32"], "ptr"),
+    sym("SDL_JoystickClose", &["ptr"], "void"),
+    sym("SDL_JoystickInstanceID", &["ptr"], "i32"),
+    sym("SDL_JoystickName", &["ptr"], "cstring"),
+    sym("SDL_JoystickNumAxes", &["ptr"], "i32"),
+    sym("SDL_JoystickNumButtons", &["ptr"], "i32"),
+    sym("SDL_JoystickNumHats", &["ptr"], "i32"),
+    sym("SDL_JoystickNumBalls", &["ptr"], "i32"),
+    sym("SDL_JoystickGetAxis", &["ptr", "i32"], "i16"),
+    sym("SDL_JoystickGetHat", &["ptr", "i32"], "u8"),
+    sym("SDL_JoystickGetButton", &["ptr", "i32"], "u8"),
+    sym("SDL_JoystickUpdate", &[], "void"),
+    sym("SDL_CreateRenderer", &["ptr", "i32", "u32"], "ptr"),
+    sym("SDL_DestroyRenderer", &["ptr"], "void"),
+    sym("SDL_GetRendererOutputSize", &["ptr", "buffer", "buffer"], "i32"),
+    sym("SDL_CreateTexture", &["ptr", "u32", "i32", "i32", "i32"], "ptr"),
+    sym("SDL_DestroyTexture", &["ptr"], "void"),
+    sym("SDL_SetTextureBlendMode", &["ptr", "i32"], "i32"),
+    sym("SDL_UpdateTexture", &["ptr", "ptr", "buffer", "i32"], "i32"),
+    sym("SDL_RenderCopy", &["ptr", "ptr", "ptr", "ptr"], "i32"),
+    sym("SDL_RenderPresent", &["ptr"], "void"),
+    sym("SDL_RenderReadPixels", &["ptr", "ptr", "u32", "buffer", "i32"], "i32"),
+    sym("SDL_PumpEvents", &[], "void"),
+    sym("SDL_PeepEvents", &["buffer", "i32", "i32", "u32", "u32"], "i32"),
+    sym("SDL_PushEvent", &["buffer"], "i32"),
+    sym("SDL_EventState", &["u32", "i32"], "u8"),
+    sym("SDL_GL_SetAttribute", &["i32", "i32"], "i32"),
+    sym("SDL_GL_LoadLibrary", &["ptr"], "i32"),
+    sym("SDL_GL_UnloadLibrary", &[], "void"),
+    sym("SDL_GL_GetAttribute", &["i32", "buffer"], "i32"),
+    sym("SDL_GL_CreateContext", &["ptr"], "ptr"),
+    sym("SDL_GL_DeleteContext", &["ptr"], "void"),
+    sym("SDL_GL_MakeCurrent", &["ptr", "ptr"], "i32"),
+    sym("SDL_GL_GetDrawableSize", &["ptr", "buffer", "buffer"], "void"),
+    sym("SDL_GL_GetProcAddress", &["buffer"], "ptr"),
+    sym("SDL_GL_SwapWindow", &["ptr"], "void"),
+    sym("SDL_GL_SetSwapInterval", &["i32"], "i32"),
+    sym("SDL_GL_GetSwapInterval", &[], "i32"),
+];
+
+/// Audio/Video subsystems (`audioSubsystem`/`videoSubsystem`).
+pub const SDL_AUDIO_SUBSYSTEM: u32 = 0x10;
+pub const SDL_VIDEO_SUBSYSTEM: u32 = 0x20;
+
+/// Native signed-16 audio format (`signed16Native` in `audio.ts`).
+pub fn signed16_native(little_endian: bool) -> u32 {
+    if little_endian { 0x8010 } else { 0x9010 }
+}
+
+/// `visualAttempts` in `src/platform/sdl.ts`: GLW_SetMode's sixteen
+/// visual attempts, including the depth/stencil fallthrough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualAttempt {
+    pub component: i64,
+    pub depth: i64,
+    pub stencil: i64,
+}
+
+fn reduce_bits(bits: i64) -> i64 {
+    if bits == 24 {
+        16
+    } else if bits == 16 {
+        8
+    } else {
+        bits
+    }
+}
+
+/// Enumerate the sixteen GL visual attempts for the requested
+/// color/depth/stencil precisions.
+pub fn visual_attempts(requested_color: i64, requested_depth: i64, requested_stencil: i64) -> Vec<VisualAttempt> {
+    let mut color = requested_color;
+    let mut depth = requested_depth;
+    let mut stencil = requested_stencil;
+    let mut out = Vec::with_capacity(16);
+    for index in 0..16 {
+        if index == 4 {
+            depth = reduce_bits(depth);
+            stencil = reduce_bits(stencil);
+        }
+        if index == 8 && color == 24 {
+            color = 16;
+        }
+        if index == 12 {
+            stencil = reduce_bits(stencil);
+        }
+        let candidate_color = if index % 4 == 3 && color == 24 { 16 } else { color };
+        out.push(VisualAttempt {
+            component: if candidate_color == 24 { 8 } else { 4 },
+            depth: if index % 4 == 2 { reduce_bits(depth) } else { depth },
+            stencil: if index % 4 == 1 {
+                if stencil == 24 {
+                    16
+                } else if stencil == 16 {
+                    8
+                } else {
+                    0
+                }
+            } else {
+                stencil
+            },
+        });
+    }
+    out
+}
+
+/// `sourceVisualPrecision` (`sdl.ts`): a zero cvar float selects 24;
+/// otherwise truncate toward zero as a signed 32-bit integer.
+pub fn source_visual_precision(value: f64) -> Result<i64, String> {
+    let numeric = value as f32;
+    if numeric == 0.0 {
+        return Ok(24);
+    }
+    let integer = numeric.trunc() as i64;
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&integer) {
+        return Err("Must be a signed 32-bit integer".to_string());
+    }
+    Ok(integer)
+}
+
+/// `validateRefreshLimits` (`sdl.ts`).
+pub fn validate_refresh_limits(min: i64, max: i64) -> Result<(), String> {
+    if !(-0x8000_0000..=0x7fff_ffff).contains(&min) || !(-0x8000_0000..=0x7fff_ffff).contains(&max) {
+        return Err("Must be a signed 32-bit integer".to_string());
+    }
+    if min != 0 && max != 0 && min > max {
+        return Err("r_minDisplayRefresh must be less than or equal to r_maxDisplayRefresh".to_string());
+    }
+    Ok(())
+}
+
+/// Backend selection (`audio()` in `audio.ts`): explicit SDL3
+/// overrides are authoritative; otherwise SDL3 wins with an SDL2
+/// fallback. Pure record; the `dlopen` is the remainder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdlAudioBackendKind {
+    Sdl3,
+    Sdl2,
+}
+
+pub fn prefer_audio_backend(has_sdl3_override: bool, sdl3_loadable: bool) -> SdlAudioBackendKind {
+    if sdl3_loadable || has_sdl3_override {
+        SdlAudioBackendKind::Sdl3
+    } else {
+        SdlAudioBackendKind::Sdl2
+    }
+}
+
+#[cfg(test)]
+mod sdl_loader_tests {
+    use super::*;
+
+    #[test]
+    fn candidates_linux_override_and_order() {
+        let mut options = NativeLibraryOptions::default();
+        options.platform = Some("linux".to_string());
+        options.exec_path = Some("/games/quake/quake-anthology".to_string());
+        options.environment.insert("QUAKE_SDL3_LIBRARY".to_string(), "/opt/sdl3/lib.so".to_string());
+        assert_eq!(
+            native_library_candidates(NativeLibrary::Sdl3, &options).unwrap(),
+            vec!["/opt/sdl3/lib.so".to_string()]
+        );
+        options.environment.clear();
+        let candidates = native_library_candidates(NativeLibrary::Sdl2, &options).unwrap();
+        assert_eq!(candidates[0], "/games/quake/libSDL2-2.0.so.0");
+        assert_eq!(candidates[1], "/games/quake/libSDL2.so");
+        assert_eq!(candidates[2], "libSDL2-2.0.so.0");
+        assert_eq!(default_open_gl_driver("linux").unwrap(), "libGL.so.1");
+        assert!(default_open_gl_driver("plan9").is_err());
+        assert_eq!(NativeLibrary::Sdl3.env_var(), "QUAKE_SDL3_LIBRARY");
+        assert_eq!(NativeLibrary::Gl.linux_names(), &["libGL.so.1", "libGL.so"]);
+    }
+
+    #[test]
+    fn candidates_darwin_and_windows() {
+        let mut options = NativeLibraryOptions::default();
+        options.platform = Some("darwin".to_string());
+        options.exec_path = Some("/app/quake".to_string());
+        options.home_directory = Some("/home/u".to_string());
+        let darwin = native_library_candidates(NativeLibrary::Sdl3, &options).unwrap();
+        assert!(darwin.iter().any(|path| path == "/opt/homebrew/lib/libSDL3.0.dylib"));
+        assert!(darwin.iter().any(|path| path.contains("SDL3.framework/SDL3")));
+        options.platform = Some("win32".to_string());
+        let windows = native_library_candidates(NativeLibrary::Sdl2, &options).unwrap();
+        assert!(windows.iter().any(|path| path == "SDL2.dll"));
+        options.platform = Some("freebsd".to_string());
+        assert!(native_library_candidates(NativeLibrary::Sdl2, &options).is_err());
+    }
+
+    #[test]
+    fn opener_aggregate() {
+        let mut options = NativeLibraryOptions::default();
+        options.platform = Some("linux".to_string());
+        options.exec_path = Some("/x/y".to_string());
+        let mut opener = |path: &str| -> Result<String, String> {
+            if path.ends_with("libSDL2.so") {
+                Ok(path.to_string())
+            } else {
+                Err("not found".to_string())
+            }
+        };
+        assert_eq!(open_native_library(NativeLibrary::Sdl2, &options, &mut opener).unwrap(), "/x/libSDL2.so");
+        let mut failing = |_: &str| -> Result<String, String> { Err("nope".to_string()) };
+        let failures = open_native_library(NativeLibrary::Sdl2, &options, &mut failing).unwrap_err();
+        assert!(!failures.is_empty());
+        assert!(failures.iter().all(|failure| failure.message == "nope"));
+    }
+
+    #[test]
+    fn symbol_tables_and_visuals() {
+        assert_eq!(SDL2_AUDIO_SYMBOLS.len(), 16);
+        assert_eq!(SDL3_AUDIO_SYMBOLS.len(), 21);
+        assert_eq!(SDL2_VIDEO_SYMBOLS.len(), 82);
+        assert_eq!(SDL_AUDIO_SUBSYSTEM, 0x10);
+        assert_eq!(SDL_VIDEO_SUBSYSTEM, 0x20);
+        assert_eq!(signed16_native(true), 0x8010);
+        assert_eq!(signed16_native(false), 0x9010);
+        let attempts = visual_attempts(24, 24, 24);
+        assert_eq!(attempts.len(), 16);
+        assert_eq!(attempts[0], VisualAttempt { component: 8, depth: 24, stencil: 24 });
+        assert_eq!(attempts[1], VisualAttempt { component: 8, depth: 24, stencil: 16 });
+        assert_eq!(source_visual_precision(0.0).unwrap(), 24);
+        assert_eq!(source_visual_precision(24.9).unwrap(), 24);
+        assert!(validate_refresh_limits(200, 100).is_err());
+        assert!(validate_refresh_limits(0, 100).is_ok());
+        assert_eq!(prefer_audio_backend(false, true), SdlAudioBackendKind::Sdl3);
+        assert_eq!(prefer_audio_backend(false, false), SdlAudioBackendKind::Sdl2);
+        assert_eq!(prefer_audio_backend(true, false), SdlAudioBackendKind::Sdl3);
+    }
+}

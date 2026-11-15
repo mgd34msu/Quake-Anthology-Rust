@@ -12,6 +12,14 @@ use super::botdata::{
     WeaponEntry,
 };
 
+#[path = "knowledge_q1.rs"]
+pub mod knowledge_q1;
+
+#[path = "q1_bot_chat.rs"]
+pub mod q1_bot_chat;
+
+pub use knowledge_q1::load_quake1_knowledge;
+
 pub const GAME_TYPES: [&str; 5] = ["deathmatch", "tdm", "coop", "horde", "ctf"];
 
 pub struct BotDataFiles {
@@ -484,39 +492,9 @@ impl BotKnowledge {
     }
 }
 
-/// `loadQuake1Knowledge` in
-/// `src/bots/behavior/rerelease/data/knowledge-q1.ts`. Weapons are
-/// required (else `None`); settings fall back PC/Consoles/Nintendo
-/// and throw when nothing mounts. The rest may be missing.
-pub fn load_quake1_knowledge(
-    read: &impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<Option<BotKnowledge>, String> {
-    let weapons = super::read_bot_source_text(read, "bots/weapons.txt");
-    let Some(weapons) = weapons else {
-        return Ok(None);
-    };
-    let settings = super::read_bot_source_text(read, "bots/settings_PC.txt")
-        .or_else(|| super::read_bot_source_text(read, "bots/settings_Consoles.txt"))
-        .or_else(|| super::read_bot_source_text(read, "bots/settings_Nintendo.txt"));
-    let Some(settings) = settings else {
-        return Err("Quake rerelease bot weapons were mounted without source skill settings".to_string());
-    };
-    let optional = |name: &str| super::read_bot_source_text(read, name).unwrap_or_default();
-    let files = BotDataFiles {
-        weapons,
-        settings,
-        characters: optional("bots/characters.txt"),
-        items: optional("bots/items.txt"),
-        monsters: optional("bots/monsters.txt"),
-        interactables: optional("bots/interactables.txt"),
-        game_rules: optional("bots/game_rules.txt"),
-        teams: optional("bots/teams.txt"),
-        chats: optional("bots/chats.txt"),
-        // The Q1 loader does not supply dangers; parsed as empty.
-        dangers: String::new(),
-    };
-    Ok(Some(BotKnowledge::new(&files, "q1", &|_: &str| None::<f64>)))
-}
+// `loadQuake1Knowledge` (`src/bots/behavior/rerelease/data/knowledge-q1.ts`)
+// lives in the `knowledge_q1` submodule and is re-exported at the top of
+// this file so `knowledge::load_quake1_knowledge` keeps its path.
 
 pub struct BotWeaponContext {
     pub items: i64,

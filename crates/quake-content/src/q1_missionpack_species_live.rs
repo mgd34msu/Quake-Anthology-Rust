@@ -313,7 +313,7 @@ pub fn pack_species(pack: &str) -> Vec<&'static PackSpecies> {
     ALL_SPECIES.iter().filter(|s| s.pack == pack).collect()
 }
 
-fn species_by_classname(classname: &str) -> Option<&'static PackSpecies> {
+pub(crate) fn species_by_classname(classname: &str) -> Option<&'static PackSpecies> {
     ALL_SPECIES.iter().find(|s| s.classname == classname)
 }
 
@@ -338,7 +338,7 @@ pub fn lavaman_awake_health(skill: i32) -> f64 {
 
 // --- Spawn bodies / framework body ---
 
-fn set_field(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
+pub(crate) fn set_field(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
     if let Some(a) = game.entity_mut(token) {
         a.fields.insert(key.to_string(), f(value).to_string());
     }
@@ -346,7 +346,7 @@ fn set_field(game: &mut Q1EntityServices, token: u64, key: &str, value: f64) {
 
 /// Framework spawn body for a pack species (TS `spawnDefault` parity):
 /// model, health, solid, movement, bounds and start scheduling.
-fn spawn_default(game: &mut Q1EntityServices, token: u64, spec: &PackSpecies) -> Result<(), String> {
+pub(crate) fn spawn_default(game: &mut Q1EntityServices, token: u64, spec: &PackSpecies) -> Result<(), String> {
     if let Some(a) = game.entity_mut(token) {
         a.model = format!("progs/{}.mdl", spec.model);
         a.max_health = spec.health as f64;
@@ -375,7 +375,7 @@ fn spawn_default(game: &mut Q1EntityServices, token: u64, spec: &PackSpecies) ->
     Ok(())
 }
 
-fn spec(token: u64, classname: &str) -> Result<&'static PackSpecies, String> {
+pub(crate) fn spec(token: u64, classname: &str) -> Result<&'static PackSpecies, String> {
     let _ = token;
     species_by_classname(classname).ok_or_else(|| format!("Unknown mission pack monster {classname}"))
 }
@@ -529,10 +529,20 @@ pub fn spawn_eel(game: &mut Q1EntityServices, token: u64) -> Result<(), String> 
 }
 
 /// `gremlin.ts` spawn: yaw word + 101 max health. `authoredGremlins++`
-/// and the shell inventory live on registry/host seams.
+/// lives on the `MissionMonsterRegistry` (see `register_gremlin_spawn`);
+/// the stolen-weapon state and the four ammo pools ride actor fields
+/// (the host inventory seam has no in-crate home).
 pub fn spawn_gremlin(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     if let Some(a) = game.entity_mut(token) {
         a.fields.insert("yaw_speed".to_string(), "40".to_string());
+        a.fields.insert("stoleweapon".to_string(), "0".to_string());
+        a.fields.insert("gorging".to_string(), "0".to_string());
+        a.fields.insert("currentammo".to_string(), "0".to_string());
+        a.fields.insert("gremlin:weapon".to_string(), String::new());
+        a.fields.insert("ammo_shells".to_string(), "0".to_string());
+        a.fields.insert("ammo_nails".to_string(), "0".to_string());
+        a.fields.insert("ammo_rockets".to_string(), "0".to_string());
+        a.fields.insert("ammo_cells".to_string(), "0".to_string());
     }
     spawn_default(game, token, spec(token, "monster_gremlin")?)?;
     if let Some(a) = game.entity_mut(token) {
@@ -707,7 +717,7 @@ pub fn spawn_fn_for(classname: &str) -> Option<SpeciesSpawnFn> {
 pub fn definition(pack: &str, species: &PackSpecies, skill: i32) -> PackMonsterDefinition {
     let health = match species.species {
         "armagon" => armagon_health(skill),
-        "dragon" => 4000,
+        "dragon" => dragon_health(skill) as i32,
         _ => species.health,
     };
     PackMonsterDefinition {

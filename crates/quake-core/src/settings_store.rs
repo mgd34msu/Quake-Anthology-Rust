@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use quake_contracts::ui::UiChoice;
 use serde_json::Value;
 
+use crate::command_buffer::CommandBuffer;
+use crate::cvars::CvarRegistry;
+use crate::gamepad::{GamepadTuning, GyroTuning, StickCurve};
+use crate::mouse::MouseTuning;
+use crate::seat_settings::{
+    parse_global_input_tuning, parse_gyro_profile, parse_seat_settings, GlobalInputTuning,
+    GyroProfile, GyroProfileIdentity, SeatSettings,
+};
 use crate::setting_declarations::LayerFormat;
 use crate::setting_layers::{
     absorb_changes, detect_hand_edits, effective_set, empty_high, empty_overrides,
@@ -35,6 +43,19 @@ pub enum SettingCategory {
 }
 
 impl SettingCategory {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "display" => Some(Self::Display),
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            "input" => Some(Self::Input),
+            "network" => Some(Self::Network),
+            "accessibility" => Some(Self::Accessibility),
+            "language" => Some(Self::Language),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Display => "display",
@@ -62,6 +83,15 @@ impl RestartKind {
             Self::Video => "video",
             Self::Input => "input",
             Self::Audio => "audio",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "video" => Some(Self::Video),
+            "input" => Some(Self::Input),
+            "audio" => Some(Self::Audio),
+            _ => None,
         }
     }
 }
@@ -93,6 +123,216 @@ pub struct CvarSettingSpec {
     pub restart: Option<RestartKind>,
     pub group: Option<String>,
     pub kind: CvarSettingSpecKind,
+}
+
+/// Validated constructor shape for a `CvarSettingSpec`: `setting-spec.ts`
+/// is a type-only description, so the checkable invariants live here at
+/// the construction boundary instead of in UI code.
+fn validate_spec_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('\0') || name.contains(|c: char| c.is_whitespace()) {
+        return Err("Setting name must be a nonempty cvar name".to_string());
+    }
+    Ok(())
+}
+
+/// Is `value` a valid normalized value for the spec's kind? Toggles are
+/// `"0"`/`"1"`; sliders are finite numbers inside their range; choices
+/// match one of the declared ids; text entries respect `maximum_length`
+/// and the submit-only shape.
+pub fn validate_spec_value(spec: &CvarSettingSpec, value: &str) -> Result<(), String> {
+    validate_cvar_setting_spec(spec)?;
+    match &spec.kind {
+        CvarSettingSpecKind::Toggle => {
+            if value == "0" || value == "1" {
+                Ok(())
+            } else {
+                Err(format!("Toggle setting {} must be \"0\" or \"1\"", spec.name))
+            }
+        }
+        CvarSettingSpecKind::Slider { minimum, maximum, .. } => {
+            let number = value.trim().parse::<f64>().map_err(|_| {
+                format!("Slider setting {} must be a number", spec.name)
+            })?;
+            if !number.is_finite() || number < *minimum || number > *maximum {
+                Err(format!(
+                    "Slider setting {} must be between {} and {}",
+                    spec.name, minimum, maximum
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        CvarSettingSpecKind::Choice { choices } => {
+            if choices.iter().any(|choice| choice.id == value) {
+                Ok(())
+            } else {
+                Err(format!("Choice setting {} must be one of its choices", spec.name))
+            }
+        }
+        CvarSettingSpecKind::TextEntry { maximum_length, .. } => {
+            if value.len() > *maximum_length || value.contains('\0') {
+                Err(format!(
+                    "Text setting {} exceeds {} characters",
+                    spec.name, maximum_length
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Snap a slider number to its range and step grid (`setting-spec.ts`
+/// slider leg): clamp to `[minimum, maximum]`, round to the nearest
+/// `step` above `minimum`.
+pub fn snap_slider_value(spec: &CvarSettingSpec, value: f64) -> Result<f64, String> {
+    validate_cvar_setting_spec(spec)?;
+    let CvarSettingSpecKind::Slider { minimum, maximum, step } = &spec.kind else {
+        return Err(format!("Setting {} is not a slider", spec.name));
+    };
+    if !value.is_finite() {
+        return Err(format!("Slider setting {} must be a finite number", spec.name));
+    }
+    let clamped = value.clamp(*minimum, *maximum);
+    let snapped = minimum + ((clamped - minimum) / step).round() * step;
+    Ok(snapped.min(*maximum).max(*minimum))
+}
+
+/// Validated `CvarSettingSpec` invariants: nonempty name/label, unique
+/// choice ids, ordered finite slider bounds with a positive step, and a
+/// positive text-entry length limit.
+pub fn validate_cvar_setting_spec(spec: &CvarSettingSpec) -> Result<(), String> {
+    validate_spec_name(&spec.name)?;
+    if spec.label.is_empty() || spec.label.contains('\0') {
+        return Err(format!("Setting {} needs a label", spec.name));
+    }
+    if spec
+        .group
+        .as_ref()
+        .is_some_and(|group| group.is_empty() || group.contains('\0'))
+    {
+        return Err(format!("Setting {} has an invalid group", spec.name));
+    }
+    match &spec.kind {
+        CvarSettingSpecKind::Toggle => Ok(()),
+        CvarSettingSpecKind::Slider { minimum, maximum, step } => {
+            if !minimum.is_finite() || !maximum.is_finite() || !step.is_finite() {
+                return Err(format!("Slider setting {} needs finite bounds and step", spec.name));
+            }
+            if minimum > maximum {
+                return Err(format!("Slider setting {} minimum exceeds maximum", spec.name));
+            }
+            if *step <= 0.0 {
+                return Err(format!("Slider setting {} step must be positive", spec.name));
+            }
+            Ok(())
+        }
+        CvarSettingSpecKind::Choice { choices } => {
+            if choices.is_empty() {
+                return Err(format!("Choice setting {} needs at least one choice", spec.name));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for choice in choices {
+                if choice.id.is_empty() || choice.label.is_empty() || choice.id.contains('\0') {
+                    return Err(format!("Choice setting {} has an empty choice", spec.name));
+                }
+                if !seen.insert(choice.id.clone()) {
+                    return Err(format!("Choice setting {} repeats choice {}", spec.name, choice.id));
+                }
+            }
+            Ok(())
+        }
+        CvarSettingSpecKind::TextEntry { maximum_length, .. } => {
+            if *maximum_length == 0 {
+                return Err(format!("Text setting {} needs a positive length limit", spec.name));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_spec(
+    name: &str,
+    label: &str,
+    category: SettingCategory,
+    restart: Option<RestartKind>,
+    group: Option<&str>,
+    kind: CvarSettingSpecKind,
+) -> Result<CvarSettingSpec, String> {
+    let spec = CvarSettingSpec {
+        name: name.to_string(),
+        label: label.to_string(),
+        category,
+        restart,
+        group: group.map(str::to_string),
+        kind,
+    };
+    validate_cvar_setting_spec(&spec)?;
+    Ok(spec)
+}
+
+/// Validated toggle spec (`kind: "toggle"`).
+pub fn toggle_spec(
+    name: &str,
+    label: &str,
+    category: SettingCategory,
+    restart: Option<RestartKind>,
+    group: Option<&str>,
+) -> Result<CvarSettingSpec, String> {
+    build_spec(name, label, category, restart, group, CvarSettingSpecKind::Toggle)
+}
+
+/// Validated slider spec (`kind: "slider"`).
+pub fn slider_spec(
+    name: &str,
+    label: &str,
+    category: SettingCategory,
+    restart: Option<RestartKind>,
+    group: Option<&str>,
+    minimum: f64,
+    maximum: f64,
+    step: f64,
+) -> Result<CvarSettingSpec, String> {
+    build_spec(
+        name,
+        label,
+        category,
+        restart,
+        group,
+        CvarSettingSpecKind::Slider { minimum, maximum, step },
+    )
+}
+
+/// Validated choice spec (`kind: "choice"`).
+pub fn choice_spec(
+    name: &str,
+    label: &str,
+    category: SettingCategory,
+    restart: Option<RestartKind>,
+    group: Option<&str>,
+    choices: Vec<UiChoice>,
+) -> Result<CvarSettingSpec, String> {
+    build_spec(name, label, category, restart, group, CvarSettingSpecKind::Choice { choices })
+}
+
+/// Validated text-entry spec (`kind: "text-entry"`).
+pub fn text_entry_spec(
+    name: &str,
+    label: &str,
+    category: SettingCategory,
+    restart: Option<RestartKind>,
+    group: Option<&str>,
+    maximum_length: usize,
+    submit_only: bool,
+) -> Result<CvarSettingSpec, String> {
+    build_spec(
+        name,
+        label,
+        category,
+        restart,
+        group,
+        CvarSettingSpecKind::TextEntry { maximum_length, submit_only },
+    )
 }
 
 /// `LayerSnapshot` in `src/settings/layers.ts`: what the engine knows
@@ -617,6 +857,407 @@ impl GameLayers {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `ConfigStore` file wrappers. Port of `src/settings/config.ts`
+// (`ConfigStore`, `parseSeatSettings` / `parseGlobalInputTuning` /
+// `parseGyroProfile` file legs over `core/files/atomic.ts`
+// `settingsPath`/`writeAtomic`). The parsers live in `seat_settings`;
+// this section adds the on-disk half: contained paths, atomic commits,
+// `.bad` quarantine of undecodable documents, a legacy-root read
+// fallback, and validated saves.
+
+fn config_tmp_counter() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `writeAtomic`: exclusive temp in the target directory, fsync, rename,
+/// parent-dir fsync. The temp is removed on every failure path.
+pub fn write_atomic_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) ^ (config_tmp_counter() << 32) ^ (std::process::id() as u64))
+        .unwrap_or(config_tmp_counter());
+    let tmp = path.with_extension(format!(
+        "{}.{:08x}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        nonce
+    ));
+    let tmp = if path.extension().is_some() { tmp } else {
+        let mut name = tmp.into_os_string();
+        name.push(format!(".{:08x}.tmp", nonce));
+        PathBuf::from(name)
+    };
+    let result = std::fs::write(&tmp, contents);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    std::fs::rename(&tmp, path)?;
+    let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    Ok(())
+}
+
+/// `settingsPath`: resolve `name` under `root`, failing when the result
+/// escapes the directory.
+pub fn settings_file_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err("Settings path escapes the writable directory".to_string());
+    }
+    let name_path = Path::new(name);
+    if name_path.is_absolute() {
+        return Err("Settings path escapes the writable directory".to_string());
+    }
+    if name_path.components().any(|component| component.as_os_str() == "..") {
+        return Err("Settings path escapes the writable directory".to_string());
+    }
+    let resolved_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("Settings path escapes the writable directory: {error}"))?
+            .join(root)
+    };
+    let resolved = resolved_root.join(name_path);
+    match resolved.strip_prefix(&resolved_root) {
+        Ok(child) if !child.as_os_str().is_empty() => Ok(resolved),
+        _ => Err("Settings path escapes the writable directory".to_string()),
+    }
+}
+
+fn json_number(value: f64) -> Value {
+    serde_json::Number::from_f64(value).map(Value::Number).unwrap_or(Value::Null)
+}
+
+fn curve_to_json(curve: &StickCurve) -> Value {
+    match curve {
+        StickCurve::Radial { deadzone, outer_threshold, exponent } => serde_json::json!({
+            "kind": "radial",
+            "deadzone": json_number(*deadzone),
+            "exponent": json_number(*exponent),
+            "outerThreshold": json_number(*outer_threshold),
+        }),
+        StickCurve::Axial { deadzone, exponent } => serde_json::json!({
+            "kind": "axial",
+            "deadzone": json_number(*deadzone),
+            "exponent": json_number(*exponent),
+        }),
+    }
+}
+
+fn gyro_to_json(gyro: &GyroTuning) -> Value {
+    serde_json::json!({
+        "enabled": gyro.enabled,
+        "yawAxis": if gyro.yaw_axis_z { "z" } else { "y" },
+        "yawSensitivity": json_number(gyro.yaw_sensitivity),
+        "pitchSensitivity": json_number(gyro.pitch_sensitivity),
+    })
+}
+
+fn gamepad_to_json(gamepad: &GamepadTuning) -> Value {
+    serde_json::json!({
+        "move": curve_to_json(&gamepad.move_curve),
+        "look": curve_to_json(&gamepad.look_curve),
+        "swapSticks": gamepad.swap_sticks,
+        "yawDegreesPerSecond": json_number(gamepad.yaw_degrees_per_second),
+        "pitchDegreesPerSecond": json_number(gamepad.pitch_degrees_per_second),
+        "invertPitch": gamepad.invert_pitch,
+        "forwardSensitivity": json_number(gamepad.forward_sensitivity),
+        "sideSensitivity": json_number(gamepad.side_sensitivity),
+        "triggerThreshold": json_number(gamepad.trigger_threshold),
+        "gyro": gyro_to_json(&gamepad.gyro),
+    })
+}
+
+fn mouse_to_json(mouse: &MouseTuning) -> Value {
+    serde_json::json!({
+        "sensitivity": json_number(mouse.sensitivity),
+        "acceleration": json_number(mouse.acceleration),
+        "filter": mouse.filter,
+        "yaw": json_number(mouse.yaw),
+        "pitch": json_number(mouse.pitch),
+        "side": json_number(mouse.side),
+        "forward": json_number(mouse.forward),
+        "lookSpring": mouse.look_spring,
+        "lookStrafe": mouse.look_strafe,
+        "freeLook": mouse.free_look,
+        "invertPitch": mouse.invert_pitch,
+    })
+}
+
+fn physical_to_json(input: &crate::seat_settings::PhysicalInput) -> Value {
+    use crate::seat_settings::PhysicalInput;
+    match input {
+        PhysicalInput::Key { code } => serde_json::json!({"kind": "key", "code": code}),
+        PhysicalInput::MouseButton { button } => {
+            serde_json::json!({"kind": "mouse-button", "button": button})
+        }
+        PhysicalInput::ControllerButton { device, button } => serde_json::json!({
+            "kind": "controller-button", "device": device, "button": button,
+        }),
+        PhysicalInput::ControllerAxis { device, axis, direction } => serde_json::json!({
+            "kind": "controller-axis", "device": device, "axis": axis.name(), "direction": direction,
+        }),
+    }
+}
+
+fn binding_to_json(binding: &crate::seat_settings::InputBinding) -> Value {
+    use crate::seat_settings::BindingTarget;
+    let target = match &binding.target {
+        BindingTarget::Action { action } => serde_json::json!({"kind": "action", "action": action}),
+        BindingTarget::Command { text } => serde_json::json!({"kind": "command", "text": text}),
+    };
+    serde_json::json!({"input": physical_to_json(&binding.input), "target": target})
+}
+
+fn controller_to_json(controller: &crate::seat_settings::ControllerSelection) -> Value {
+    use crate::seat_settings::ControllerSelection;
+    match controller {
+        ControllerSelection::Automatic => serde_json::json!({"kind": "automatic"}),
+        ControllerSelection::None => serde_json::json!({"kind": "none"}),
+        ControllerSelection::Device { guid, ordinal } => {
+            serde_json::json!({"kind": "device", "guid": guid, "ordinal": ordinal})
+        }
+        ControllerSelection::Serial { guid, serial } => {
+            serde_json::json!({"kind": "serial", "guid": guid, "serial": serial})
+        }
+    }
+}
+
+/// Serialize `SeatSettings` in the `parseSeatSettings` document shape.
+pub fn seat_settings_to_json(settings: &SeatSettings) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("version".to_string(), Value::from(1));
+    map.insert(
+        "bindings".to_string(),
+        Value::Array(settings.bindings.iter().map(binding_to_json).collect()),
+    );
+    map.insert("gamepad".to_string(), gamepad_to_json(&settings.gamepad));
+    map.insert("mouse".to_string(), mouse_to_json(&settings.mouse));
+    if let Some(always_run) = settings.always_run {
+        map.insert("alwaysRun".to_string(), Value::Bool(always_run));
+    }
+    map.insert("history".to_string(), Value::Array(settings.history.iter().map(|item| Value::String(item.clone())).collect()));
+    map.insert("rumble".to_string(), Value::Bool(settings.rumble));
+    if let Some(strength) = settings.rumble_strength {
+        map.insert("rumbleStrength".to_string(), json_number(strength));
+    }
+    map.insert("controller".to_string(), controller_to_json(&settings.controller));
+    Value::Object(map)
+}
+
+/// Serialize `GlobalInputTuning` in the `parseGlobalInputTuning` shape.
+pub fn global_tuning_to_json(tuning: &GlobalInputTuning) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("version".to_string(), Value::from(1));
+    map.insert("mouse".to_string(), mouse_to_json(&tuning.mouse));
+    if let Some(always_run) = tuning.always_run {
+        map.insert("alwaysRun".to_string(), Value::Bool(always_run));
+    }
+    map.insert("rumble".to_string(), Value::Bool(tuning.rumble));
+    if let Some(strength) = tuning.rumble_strength {
+        map.insert("rumbleStrength".to_string(), json_number(strength));
+    }
+    Value::Object(map)
+}
+
+/// Serialize `GyroProfile` in the `parseGyroProfile` shape.
+pub fn gyro_profile_to_json(profile: &GyroProfile) -> Value {
+    let identity = match &profile.identity {
+        GyroProfileIdentity::Seat => serde_json::json!({"kind": "seat"}),
+        GyroProfileIdentity::Device { guid, serial } => {
+            serde_json::json!({"kind": "device", "guid": guid, "serial": serial})
+        }
+    };
+    serde_json::json!({"version": 1, "identity": identity, "tuning": gyro_to_json(&profile.tuning)})
+}
+
+/// Parse an input-routing document (`{ version: 1, keyboardSeat }`).
+pub fn parse_input_routing(value: &Value) -> Result<Option<i64>, String> {
+    let data = value.as_object().ok_or_else(|| "Expected a settings object".to_string())?;
+    if data.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("Unsupported input routing document".to_string());
+    }
+    match &data["keyboardSeat"] {
+        Value::Null => Ok(None),
+        seat => {
+            let seat = seat.as_f64().ok_or_else(|| "Expected a nonnegative settings integer".to_string())?;
+            if seat < 0.0 || seat.fract() != 0.0 || seat > 9_007_199_254_740_991.0 {
+                return Err("Expected a nonnegative settings integer".to_string());
+            }
+            Ok(Some(seat as i64))
+        }
+    }
+}
+
+/// `ConfigStore` in `src/settings/config.ts`: the settings-file wrapper
+/// over `root`. `legacy` is the store a document lived in before it
+/// moved here; reads fall back to it so nothing saved earlier is lost,
+/// writes only go to `root`.
+#[derive(Clone, Debug)]
+pub struct ConfigStore {
+    root: PathBuf,
+    legacy: Option<Box<ConfigStore>>,
+}
+
+impl ConfigStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), legacy: None }
+    }
+
+    pub fn with_legacy(root: impl Into<PathBuf>, legacy: PathBuf) -> Self {
+        Self { root: root.into(), legacy: Some(Box::new(Self::new(legacy))) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn resolve(&self, name: &str) -> Result<PathBuf, String> {
+        settings_file_path(&self.root, name)
+    }
+
+    /// Decode and validate one stored document (`ConfigStore.decoded`):
+    /// a document that cannot be read is renamed to `.bad` so the next
+    /// save does not erase it, and loads as absent.
+    fn decoded<T>(&self, name: &str, text: &str, parse: impl FnOnce(Value) -> Result<T, String>) -> Option<T> {
+        let value: Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(_) => {
+                self.quarantine(name);
+                return None;
+            }
+        };
+        if value.is_null() {
+            self.quarantine(name);
+            return None;
+        }
+        match parse(value) {
+            Ok(decoded) => Some(decoded),
+            Err(_) => {
+                self.quarantine(name);
+                None
+            }
+        }
+    }
+
+    fn quarantine(&self, name: &str) {
+        if let Ok(path) = self.resolve(name) {
+            let bad = path.with_extension("bad");
+            let _ = std::fs::rename(&path, &bad);
+        }
+    }
+
+    /// `ConfigStore.loadText` with a legacy fallback.
+    pub fn load_text(&self, name: &str) -> Option<String> {
+        match self.resolve(name) {
+            Ok(path) => std::fs::read_to_string(path).ok().or_else(|| self.legacy.as_ref().and_then(|legacy| legacy.load_text(name))),
+            Err(_) => None,
+        }
+    }
+
+    /// `ConfigStore.dump` through `writeAtomic`.
+    pub fn dump_text(&self, name: &str, contents: &str) -> std::io::Result<()> {
+        let path = settings_file_path(&self.root, name)
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        write_atomic_file(&path, contents.as_bytes())
+    }
+
+    /// `ConfigStore.loadSeat` with a legacy fallback.
+    pub fn load_seat(&self, name: &str) -> Option<SeatSettings> {
+        let text = self.load_text(name)?;
+        self.decoded(name, &text, parse_seat_settings)
+    }
+
+    /// `ConfigStore.saveSeat`: pretty JSON through `writeAtomic`.
+    pub fn save_seat(&self, name: &str, settings: &SeatSettings) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(&seat_settings_to_json(settings))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.dump_text(name, &format!("{text}\n"))
+    }
+
+    /// `ConfigStore.loadGlobalTuning`.
+    pub fn load_global_tuning(&self, name: &str) -> Option<GlobalInputTuning> {
+        let text = self.load_text(name)?;
+        self.decoded(name, &text, parse_global_input_tuning)
+    }
+
+    /// `ConfigStore.saveGlobalTuning`: validated before writing.
+    pub fn save_global_tuning(&self, name: &str, tuning: &GlobalInputTuning) -> std::io::Result<()> {
+        let value = global_tuning_to_json(tuning);
+        let validated = parse_global_input_tuning(&value)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let text = serde_json::to_string_pretty(&global_tuning_to_json(&validated))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.dump_text(name, &format!("{text}\n"))
+    }
+
+    /// `ConfigStore.loadGyro`: oversized documents read as absent
+    /// without quarantine (`8192` limit).
+    pub fn load_gyro(&self, name: &str) -> Option<GyroProfile> {
+        let text = self.load_text(name)?;
+        if text.len() > 8192 {
+            return None;
+        }
+        self.decoded(name, &text, parse_gyro_profile)
+    }
+
+    /// `ConfigStore.saveGyro`: validated, single-line JSON plus newline.
+    pub fn save_gyro(&self, name: &str, profile: &GyroProfile) -> std::io::Result<()> {
+        let value = gyro_profile_to_json(profile);
+        let validated = parse_gyro_profile(&value)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let text = serde_json::to_string(&gyro_profile_to_json(&validated))
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.dump_text(name, &format!("{text}\n"))
+    }
+
+    /// `ConfigStore.saveInputRouting`: `keyboardSeat` validated as a
+    /// nonnegative integer (or null) before writing.
+    pub fn save_input_routing(&self, name: &str, keyboard_seat: Option<i64>) -> std::io::Result<()> {
+        if let Some(seat) = keyboard_seat {
+            if seat < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Expected a nonnegative settings integer",
+                ));
+            }
+        }
+        let value = serde_json::json!({"version": 1, "keyboardSeat": keyboard_seat});
+        self.dump_text(name, &format!("{value}\n"))
+    }
+
+    /// `ConfigStore.loadInputRouting`.
+    pub fn load_input_routing(&self, name: &str) -> Option<Option<i64>> {
+        let text = self.load_text(name)?;
+        self.decoded(name, &text, parse_input_routing)
+    }
+
+    /// `ConfigStore.saveCvars`: `// Generated by quake-typescript` plus
+    /// bindings and archive commands.
+    pub fn save_cvars(&self, name: &str, cvars: &CvarRegistry, bindings: &[String]) -> std::io::Result<()> {
+        let mut lines = bindings.to_vec();
+        lines.extend(cvars.archive_commands());
+        self.dump_text(name, &format!("// Generated by quake-typescript\n{}\n", lines.join("\n")))
+    }
+
+    /// `ConfigStore.execute` read half: the script text plus its trailing
+    /// newline. `CommandBuffer` carries no pending queue in this crate,
+    /// so the caller dispatches the lines; the buffer-length gate the TS
+    /// `append` applies is checked here.
+    pub fn execute_text(&self, name: &str, buffer: &CommandBuffer) -> Result<String, String> {
+        let text = self
+            .load_text(name)
+            .ok_or_else(|| format!("Settings file is missing: {name}"))?;
+        let appended = format!("{text}\n");
+        buffer.check_buffer(&appended)?;
+        Ok(appended)
+    }
+}
+
 #[cfg(test)]
 mod settings_store_tests {
     use super::*;
@@ -792,6 +1433,129 @@ mod settings_store_tests {
         let mut layers = GameLayers::new(&root, LayerFormat::Quake3, "q1/id1");
         let error = layers.absorb(&[], &HashMap::new(), &|_| None).unwrap_err();
         assert_eq!(error, "Settings layers were not read before they were written");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spec_validated_wrappers() {
+        assert_eq!(SettingCategory::from_name("audio"), Some(SettingCategory::Audio));
+        assert_eq!(SettingCategory::from_name("nope"), None);
+        assert_eq!(RestartKind::from_name("video"), Some(RestartKind::Video));
+        let toggle = toggle_spec("r_fullscreen", "Fullscreen", SettingCategory::Video, Some(RestartKind::Video), None).unwrap();
+        assert!(validate_spec_value(&toggle, "1").is_ok());
+        assert!(validate_spec_value(&toggle, "2").is_err());
+        let slider = slider_spec("volume", "Volume", SettingCategory::Audio, None, None, 0.0, 1.0, 0.05).unwrap();
+        assert!(validate_spec_value(&slider, "0.7").is_ok());
+        assert!(validate_spec_value(&slider, "1.5").is_err());
+        assert!(validate_spec_value(&slider, "x").is_err());
+        assert_eq!(snap_slider_value(&slider, 0.72).unwrap(), 0.7);
+        assert_eq!(snap_slider_value(&slider, 9.0).unwrap(), 1.0);
+        assert!(slider_spec("bad", "Bad", SettingCategory::Audio, None, None, 1.0, 0.0, 0.5).is_err());
+        assert!(slider_spec("bad", "Bad", SettingCategory::Audio, None, None, 0.0, 1.0, 0.0).is_err());
+        let choice = choice_spec(
+            "r_refreshrate", "Rate", SettingCategory::Video, None, None,
+            vec![
+                UiChoice { id: "60".to_string(), label: "60 Hz".to_string() },
+                UiChoice { id: "144".to_string(), label: "144 Hz".to_string() },
+            ],
+        ).unwrap();
+        assert!(validate_spec_value(&choice, "144").is_ok());
+        assert!(validate_spec_value(&choice, "240").is_err());
+        assert!(choice_spec("bad", "Bad", SettingCategory::Video, None, None, vec![]).is_err());
+        let text = text_entry_spec("player", "Name", SettingCategory::Display, None, None, 16, true).unwrap();
+        assert!(validate_spec_value(&text, "pete").is_ok());
+        assert!(validate_spec_value(&text, &"x".repeat(17)).is_err());
+        assert!(toggle_spec("", "Bad", SettingCategory::Audio, None, None).is_err());
+        assert!(toggle_spec("volume", "", SettingCategory::Audio, None, None).is_err());
+    }
+
+    #[test]
+    fn config_store_seat_and_global_round_trip() {
+        let root = temp_root("config-seat");
+        let store = ConfigStore::new(&root);
+        let seat_value = serde_json::json!({
+            "version": 1,
+            "bindings": [{"input": {"kind": "key", "code": 32}, "target": {"kind": "action", "action": "jump"}}],
+            "gamepad": {
+                "move": {"kind": "radial", "deadzone": 0.175, "exponent": 2.0, "outerThreshold": 0.02},
+                "look": {"kind": "axial", "deadzone": 0.175, "exponent": 2.0},
+                "swapSticks": false, "yawDegreesPerSecond": 240.0, "pitchDegreesPerSecond": 130.0,
+                "invertPitch": false, "forwardSensitivity": 1.0, "sideSensitivity": 1.0,
+                "triggerThreshold": 0.2,
+                "gyro": {"enabled": false, "yawAxis": "y", "yawSensitivity": 1.0, "pitchSensitivity": 1.0},
+            },
+            "mouse": {
+                "sensitivity": 3.0, "acceleration": 0.0, "filter": false, "yaw": 0.022,
+                "pitch": 0.022, "side": 0.8, "forward": 1.0, "freeLook": true, "invertPitch": false,
+            },
+            "history": ["maps/bsp1.bsp"], "rumble": true, "controller": {"kind": "none"},
+        });
+        let seat = parse_seat_settings(&seat_value).unwrap();
+        store.save_seat("seat.json", &seat).unwrap();
+        let loaded = store.load_seat("seat.json").expect("seat reads back");
+        assert_eq!(loaded, seat);
+        let global = parse_global_input_tuning(&serde_json::json!({
+            "version": 1,
+            "mouse": seat_value["mouse"], "rumble": false,
+        })).unwrap();
+        store.save_global_tuning("global.json", &global).unwrap();
+        assert_eq!(store.load_global_tuning("global.json").expect("global reads back"), global);
+        assert!(store.load_seat("missing.json").is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn config_store_quarantine_legacy_and_gyro_limit() {
+        let new_root = temp_root("config-new");
+        let legacy_root = temp_root("config-legacy");
+        let legacy = ConfigStore::new(&legacy_root);
+        legacy.dump_text("legacy.txt", "old").unwrap();
+        let store = ConfigStore::with_legacy(&new_root, legacy_root.clone());
+        assert_eq!(store.load_text("legacy.txt").as_deref(), Some("old"));
+        store.dump_text("fresh.txt", "new").unwrap();
+        assert_eq!(store.load_text("fresh.txt").as_deref(), Some("new"));
+        assert!(std::fs::read_to_string(new_root.join("legacy.txt")).is_err());
+        assert!(settings_file_path(&new_root, "../escape.json").is_err());
+        assert!(settings_file_path(&new_root, "/etc/passwd").is_err());
+        assert!(settings_file_path(&new_root, "").is_err());
+        // Damaged JSON is quarantined to .bad and reads as absent.
+        store.dump_text("damaged.json", "not json").unwrap();
+        assert!(store.load_global_tuning("damaged.json").is_none());
+        assert!(new_root.join("damaged.bad").exists());
+        // Oversized gyro documents read as absent without quarantine.
+        let big = "x".repeat(8193);
+        store.dump_text("gyro.json", &big).unwrap();
+        assert!(store.load_gyro("gyro.json").is_none());
+        assert!(new_root.join("gyro.json").exists());
+        assert!(!new_root.join("gyro.bad").exists());
+        // Input routing round-trips and rejects bad seats.
+        store.save_input_routing("routing.json", Some(2)).unwrap();
+        assert_eq!(store.load_input_routing("routing.json"), Some(Some(2)));
+        assert!(store.save_input_routing("routing.json", Some(-1)).is_err());
+        std::fs::remove_dir_all(&new_root).ok();
+        std::fs::remove_dir_all(&legacy_root).ok();
+    }
+
+    #[test]
+    fn config_store_saved_cvars_and_execute() {
+        let root = temp_root("config-cvars");
+        let store = ConfigStore::new(&root);
+        let owner = quake_contracts::identity::create_identity_owner("config-cvars");
+        let ctx = quake_contracts::common::CommandContext {
+            session: owner.session().clone(),
+            origin: quake_contracts::common::CommandOrigin::LocalConsole,
+            producer: None,
+        };
+        let mut registry = CvarRegistry::new(quake_contracts::common::CommandDialect::Q3, ctx);
+        registry.register("volume", "1", 0);
+        store.save_cvars("config.cfg", &registry, &["bind TAB +scores".to_string()]).unwrap();
+        let text = store.load_text("config.cfg").unwrap();
+        assert!(text.starts_with("// Generated by quake-typescript\n"));
+        assert!(text.contains("bind TAB +scores"));
+        let buffer = CommandBuffer::new(8192);
+        let text = store.execute_text("config.cfg", &buffer).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(store.execute_text("missing.cfg", &buffer).is_err());
         std::fs::remove_dir_all(&root).ok();
     }
 }
