@@ -368,3 +368,9 @@ Supersedes gate/test rules above where they conflict:
 - 2026-11-15 after Wave 7 integrated (unverified per protocol):
   Wave 6-7 added ~60 new modules across guest/app/content/network;
   goal % will be recomputed by the next 9-cluster re-audit.
+- 2026-11-15 after Wave 7 integrated (waves 6+7: 94 files,
+  +57,751 lines since re-audit): ~135 formerly missing TS files
+  gained Rust counterparts per worker reports (65 + 70) →
+  strict ported ≈ 1,056/2,138 ≈ 49%. Export-name proxy
+  44.9%→45.7%→46.6%. Interim goal % set to **49%**; next
+  9-cluster re-audit replaces it.
