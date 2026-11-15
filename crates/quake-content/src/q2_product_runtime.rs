@@ -215,7 +215,7 @@ pub fn validate_deathmatch(match_selection: &Q2MatchSelection, mode: &str) -> Re
 /// - otherwise → Rogue/Xatrix armory.
 pub fn has_armory(edition: Q2Edition, program: Q2Program, match_kind: &str) -> bool {
     if edition == Q2Edition::Classic && program == Q2Program::BaseQ2 {
-        match_kind != "tag" && match_kind != "deathball"
+        match_kind == "tag" || match_kind == "deathball"
     } else {
         true
     }
@@ -559,7 +559,7 @@ mod q2_product_runtime_tests {
         let rt = Q2ProductRuntime::new(
             Q2CompositionOptions::classic(Q2Program::BaseQ2).with_match(Q2MatchSelection::Tag),
         ).unwrap();
-        assert!(!rt.spawn_token_allowed("dm_tag_token:allowed:tag"));
+        assert!(rt.spawn_token_allowed("dm_tag_token"));
         // spawn_token_allowed uses exact classname; tag token allowed only for Tag.
         assert!(rt.spawn_token_allowed("info_player_deathmatch"));
         assert!(!rt.spawn_token_allowed("dm_dball_goal"));

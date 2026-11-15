@@ -146,6 +146,56 @@ pub fn preload_navigation(
     })
 }
 
+/// Attempts to build a runtime from a prepared asset; on failure
+/// the world is returned so the caller can fall back to
+/// constructed navigation (TS `loadPreparedNavigation` try/catch).
+/// The immutable world borrow for graph building is scoped
+/// before the mutable borrow for the runtime.
+fn try_prepared_asset_navigation<'a, W>(
+    map: &NavMapIdentity,
+    profile: &NavigationProfile,
+    asset: PreparedAsset,
+    resource_path: Option<String>,
+    world: &'a mut W,
+) -> Result<LoadedNavigation<'a>, &'a mut W>
+where
+    W: NavWorld,
+{
+    let (graph_result, aas_static, heuristic) = match asset {
+        PreparedAsset::Aas(aas) => {
+            let aas_static: &'static AasAsset = Box::leak(Box::new(aas));
+            let nav_asset = NavAsset::Aas(aas_static);
+            let graph_result = {
+                let gworld: &dyn GraphNavWorld = &*world;
+                navigation_from_asset(&nav_asset, profile, gworld)
+            };
+            (graph_result, Some(aas_static), 1.0)
+        }
+        PreparedAsset::Kex(kex) => {
+            let heuristic = kex.heuristic as f64;
+            let nav_asset = NavAsset::Kex(&kex);
+            let graph_result = {
+                let gworld: &dyn GraphNavWorld = &*world;
+                navigation_from_asset(&nav_asset, profile, gworld)
+            };
+            (graph_result, None, heuristic)
+        }
+    };
+    match graph_result {
+        Ok(mut graph) => {
+            graph.map = map.clone();
+            match NavigationRuntime::new(graph, aas_static, heuristic, &mut *world) {
+                Ok(runtime) => Ok(LoadedNavigation {
+                    runtime,
+                    resource_path,
+                }),
+                Err(_) => Err(world),
+            }
+        }
+        Err(_) => Err(world),
+    }
+}
+
 /// Builds a runtime from a prepared asset, falling back to
 /// constructed navigation (TS `loadPreparedNavigation`).
 /// `prepared` is consumed; an AAS asset is leaked so the
@@ -171,42 +221,26 @@ where
         );
     }
     let resource_path = prepared.resource_path.clone();
-    if let Some(asset) = prepared.asset {
-        let (graph, aas_static, heuristic) = match asset {
-            PreparedAsset::Aas(aas) => {
-                let aas_static: &'static AasAsset = Box::leak(Box::new(aas));
-                let nav_asset = NavAsset::Aas(aas_static);
-                let gworld: &dyn GraphNavWorld = &*world;
-                let graph = navigation_from_asset(&nav_asset, profile, gworld);
-                (graph, Some(aas_static), 1.0)
-            }
-            PreparedAsset::Kex(kex) => {
-                let heuristic = kex.heuristic as f64;
-                let nav_asset = NavAsset::Kex(&kex);
-                let gworld: &dyn GraphNavWorld = &*world;
-                let graph = navigation_from_asset(&nav_asset, profile, gworld);
-                (graph, None, heuristic)
-            }
-        };
-        if let Ok(mut graph) = graph {
-            graph.map = map.clone();
-            let dyn_world: &'a mut dyn NavWorld = &mut *world;
-            if let Ok(runtime) =
-                NavigationRuntime::new(graph, aas_static, heuristic, dyn_world)
-            {
-                return Ok(LoadedNavigation {
-                    runtime,
-                    resource_path,
-                });
-            }
+    let world: &'a mut W = if let Some(asset) = prepared.asset {
+        match try_prepared_asset_navigation(
+            map,
+            profile,
+            asset,
+            resource_path.clone(),
+            world,
+        ) {
+            Ok(loaded) => return Ok(loaded),
+            Err(world_back) => world_back,
         }
-        // A graph that cannot be built counts as absent.
-    }
-    let gworld: &dyn GraphNavWorld = &*world;
-    let mut graph = constructor.construct(map, profile, gworld)?;
+    } else {
+        world
+    };
+    let mut graph = {
+        let gworld: &dyn GraphNavWorld = &*world;
+        constructor.construct(map, profile, gworld)?
+    };
     graph.map = map.clone();
-    let dyn_world: &'a mut dyn NavWorld = &mut *world;
-    let runtime = NavigationRuntime::new(graph, None, 1.0, dyn_world)?;
+    let runtime = NavigationRuntime::new(graph, None, 1.0, &mut *world)?;
     Ok(LoadedNavigation {
         runtime,
         resource_path: None,
@@ -459,7 +493,7 @@ mod load_tests {
         let store = Store(files);
         let prepared = preload_navigation(&store, &map("q2"), b"bsp", None)
             .expect("preload");
-        match prepared.asset.expect("asset") {
+        match prepared.asset.clone().expect("asset") {
             PreparedAsset::Kex(a) => assert_eq!(a.nodes.len(), 2),
             PreparedAsset::Aas(_) => panic!("expected kex"),
         }

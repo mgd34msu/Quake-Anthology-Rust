@@ -326,6 +326,9 @@ impl Q1EntityServices {
     ) -> u64 {
         let slot = match source_ordinal {
             None => {
+                if self.next_dynamic_slot <= self.max_clients {
+                    self.next_dynamic_slot = self.max_clients + 1;
+                }
                 let slot = self.next_dynamic_slot;
                 self.next_dynamic_slot += 1;
                 slot
@@ -506,7 +509,7 @@ impl Q1EntityServices {
             actor.next_think = due;
             actor.think = Some(name.to_string());
         }
-        self.scheduled.retain(|t| t.token != token);
+        self.scheduled.retain(|t| t.token != token && t.name != name);
         self.sequence = self.sequence.wrapping_add(1);
         self.scheduled.push(ScheduledThink {
             due,

@@ -96,14 +96,51 @@ pub fn ordinary_classnames() -> Vec<&'static str> {
         .collect()
 }
 
+/// Fallback species for rerelease definitions missing from the generated
+/// species table (chick_heat and boss5 are second definitions of chick /
+/// supertank in TS `createRereleaseChickDefinitions` /
+/// `createRereleaseSupertankDefinitions` and must appear in the full roster).
+pub const CHICK_HEAT_SPECIES: Species = Species {
+    classname: "monster_chick_heat",
+    kind: "chick_heat",
+    model: "models/monsters/bitch/tris.md2",
+    health: 175.0,
+    gib: -70.0,
+    mass: 200.0,
+    scale: 1.0,
+    initial_move: "chick_move_stand",
+};
+pub const BOSS5_SPECIES: Species = Species {
+    classname: "monster_boss5",
+    kind: "boss5",
+    model: "models/monsters/boss1/tris.md2",
+    health: 1500.0,
+    gib: -500.0,
+    mass: 800.0,
+    scale: 1.0,
+    initial_move: "supertank_move_stand",
+};
+
+/// Lookup that also covers the second definitions missing from the table.
+fn species_or_fallback(classname: &str) -> Option<&'static Species> {
+    if let Some(found) = species(classname) {
+        return Some(found);
+    }
+    match classname {
+        "monster_chick_heat" => Some(&CHICK_HEAT_SPECIES),
+        "monster_boss5" => Some(&BOSS5_SPECIES),
+        _ => None,
+    }
+}
+
 /// Ordinary definitions (species rows only), TS order.
 pub fn ordinary_definitions() -> Vec<&'static Species> {
-    ORDINARY_CLASSNAMES.iter().filter_map(|c| species(c)).collect()
+    ORDINARY_CLASSNAMES.iter().filter_map(|c| species_or_fallback(c)).collect()
 }
 
 /// Full definitions (species rows only), TS order.
 pub fn full_definitions() -> Vec<&'static Species> {
-    FULL_CLASSNAMES.iter().filter_map(|c| species(c)).collect()
+    FULL_CLASSNAMES.iter().filter_map(|c| species_or_fallback(c)).collect()
 }
 
 /// Tank-stand classname (`rereleaseTankStandModule`).

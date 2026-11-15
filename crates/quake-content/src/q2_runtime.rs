@@ -865,7 +865,7 @@ impl<H: Q2Host> Q2Foundation<H> {
         };
         if think == "monster_stand" || think == "soldier_stand" || think == "infantry_stand" {
             self.advance_monster_frame(actor)
-        } else if think == "plat_go_down" || think == "plat_go_up" {
+        } else if think == "plat_go_down" || think == "plat_go_up" || think == "plat_hit_bottom" || think == "plat_hit_top" {
             self.advance_plat(actor)
         } else if think == "player_think" {
             self.player_think(actor)

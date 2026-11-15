@@ -418,7 +418,7 @@ impl MonsterDriver {
             Some(a) if a != self.entity => a,
             _ => return,
         };
-        if host.classname(atk) == self.classname && self.species != "army" {
+        if host.classname(atk) == self.classname && self.species != "army" && !host.is_player(atk) {
             return;
         }
         if self.state.enemy == Some(atk) {

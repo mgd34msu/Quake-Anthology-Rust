@@ -214,7 +214,7 @@ impl BaseProviderState {
         pair_states: (String, String),
         boss_health: Option<i32>,
     ) -> LightningOutcome {
-        if self.lightning_end >= time + 1.0 {
+        if self.lightning_end > time {
             return LightningOutcome { fired: false, armed: false, boss_shock: None, schedule_next: false };
         }
         if !electrodes_valid {

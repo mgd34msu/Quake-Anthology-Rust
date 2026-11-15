@@ -236,7 +236,7 @@ impl MonsterInstance {
         self.health -= damage;
         if self.health <= 0.0 {
             self.dead = true;
-            if self.gib_health < 0.0 && self.health <= self.gib_health {
+            if self.health <= self.gib_health {
                 self.gibbed = true;
                 DamageOutcome::Gibbed
             } else {
