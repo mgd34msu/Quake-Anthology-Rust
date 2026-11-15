@@ -2,9 +2,12 @@
 //! Unified save envelope.
 //! Port of `encodeSaveImage` / `decodeSaveImage` from
 //! `src/persistence/save-image.ts`.
-//! `readSaveHeader` async file read stays host-bound (node fs).
+//! The `*_file` helpers are the synchronous `std::fs` form of the
+//! async `node:fs` reads/writes the TS hosts; `readSaveHeader` reads
+//! the file prefix the same way.
 
 use serde_json::Value;
+use std::path::Path;
 
 use crate::recipe::read_content_id;
 use crate::save_image::{parse_save_image, save_image_to_json, SaveImage};
@@ -172,6 +175,52 @@ pub fn read_save_header(bytes: &[u8]) -> Option<SaveHeader> {
     read_save_header_value(&decode_checkpoint_value(&bytes[start..start + length]).ok()?).ok()
 }
 
+/// Encode `image` and write it to `path`, creating parent
+/// directories (`writeContainedSave`'s write half over `std::fs`).
+pub fn write_save_image_file(image: &SaveImage, path: &Path) -> Result<(), SaveFormatError> {
+    let bytes = encode_save_image(image).map_err(|message| SaveFormatError {
+        path: "save.encode".to_string(),
+        message,
+    })?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| SaveFormatError {
+                path: "save.write".to_string(),
+                message: error.to_string(),
+            })?;
+        }
+    }
+    std::fs::write(path, bytes).map_err(|error| SaveFormatError {
+        path: "save.write".to_string(),
+        message: error.to_string(),
+    })
+}
+
+/// Read and decode the save at `path`.
+pub fn read_save_image_file(path: &Path) -> Result<SaveImage, SaveFormatError> {
+    let bytes = std::fs::read(path).map_err(|error| SaveFormatError {
+        path: "save.read".to_string(),
+        message: error.to_string(),
+    })?;
+    decode_save_image(&bytes)
+}
+
+/// Header-only read of the save file at `path`: `None` when the
+/// file is absent or does not carry a v4/v5 header.
+pub fn read_save_header_file(path: &Path) -> Result<Option<SaveHeader>, SaveFormatError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SaveFormatError {
+                path: "save.read".to_string(),
+                message: error.to_string(),
+            })
+        }
+    };
+    Ok(read_save_header(&bytes))
+}
+
 #[cfg(test)]
 mod save_envelope_tests {
     use super::*;
@@ -209,5 +258,55 @@ mod save_envelope_tests {
     #[test]
     fn rejects_bad_magic() {
         assert!(decode_save_image(b"QTSAVE9\nnope").is_err());
+    }
+
+    fn file_image() -> SaveImage {
+        let value = serde_json::json!({
+            "schemaVersion": 4,
+            "nextEventSequence": 5,
+            "actors": [{
+                "slot": 0, "generation": 1,
+                "lifetime": {"kind": "active", "owner": "q1:logic", "definition": "q1:monster_ogre"},
+            }],
+            "providers": [],
+            "bodies": [{"actor": {"slot": 0, "generation": 1}, "linkCount": 2}],
+            "combat": [{"actor": {"slot": 0, "generation": 1}, "state": {}}],
+            "inventories": [{"actor": {"slot": 0, "generation": 1}, "entries": []}],
+            "thinks": [],
+            "recipe": {
+                "map": {
+                    "geometry": {"requestedPath": "maps/e1m1.bsp"},
+                    "entities": {"content": "q1:id1:base:1"},
+                },
+            },
+        });
+        parse_save_image(&value).unwrap()
+    }
+
+    #[test]
+    fn save_load_round_trip_through_tempdir() {
+        let root = std::env::temp_dir().join(format!(
+            "quake-save-envelope-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("slots").join("slot1.qtsave");
+        let image = file_image();
+        write_save_image_file(&image, &path).unwrap();
+        let decoded = read_save_image_file(&path).unwrap();
+        assert_eq!(decoded.actors, image.actors);
+        assert_eq!(decoded.bodies, image.bodies);
+        assert_eq!(decoded.combat, image.combat);
+        assert_eq!(decoded.next_event_sequence, 5);
+        let header = read_save_header_file(&path).unwrap().unwrap();
+        assert_eq!(header.map, "maps/e1m1.bsp");
+        assert_eq!(header.content, "q1:id1:base:1");
+        assert_eq!(read_save_header_file(&root.join("absent.qtsave")).unwrap(), None);
+        assert!(read_save_image_file(&root.join("absent.qtsave")).is_err());
+        let bad = root.join("bad.qtsave");
+        std::fs::write(&bad, b"QTSAVE9\nnope").unwrap();
+        assert!(read_save_image_file(&bad).is_err());
+        assert_eq!(read_save_header_file(&bad).unwrap(), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

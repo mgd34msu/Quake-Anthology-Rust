@@ -112,3 +112,4 @@ pub use random::RandomStep;
 pub mod console_discovery;
 
 pub mod cvar_numbers;
+pub mod settings_store;

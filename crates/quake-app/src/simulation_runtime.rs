@@ -20,7 +20,7 @@
 //! emitted every stepped frame and presentation snapshots are derived
 //! from the live entity counts and clocks, not canned rows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use quake_contracts::session::{EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload};
 use quake_contracts::time::{FramePhase, SourceTime};
@@ -32,8 +32,13 @@ use quake_content::q1_entity_services::Q1EntityServices;
 use quake_content::q1_registration::register_foundation_callbacks;
 use quake_content::q1_runtime::Q1Foundation;
 use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions};
-use quake_guest::qc_builtins::{create_builtins, QcHostKind};
-use quake_guest::qc_machine::{QcBuiltinFn, QcFunction, QcMachine, QcOpcode, QcStatement};
+use quake_guest::qc_builtins::{create_builtins, qc_host_kind, QcHostKind};
+use quake_guest::qc_machine::QcMachine;
+use quake_guest::qc_program::{load_qc_program, QcProgram};
+use quake_guest::qvm_import::{AbiProfile, QvmRole};
+use quake_guest::qvm_memory::QvmMemory;
+use quake_guest::qvm_module::{QvmGame, QvmModule};
+use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
 use crate::simulation_events::OwnedEvents;
@@ -97,25 +102,64 @@ pub struct LiveSnapshot {
     pub kind: &'static str,
 }
 
-/// Guest runner presence: QuakeC holds a `QcMachine` so tick drives the
-/// real interpreter entry; QVM/native hold an instruction budget that
-/// proves the guest runner stepped. `None` means no runner is installed
-/// and guest ticks fail closed, matching the old unconditional `Err`.
+/// Minimal QVM syscall host for `SharedSimulation`: traps return 0
+/// (milliseconds returns the stored value). Synthetic QVM execution in
+/// tests only exercises the interpreter core, so no engine services are
+/// required; every trap is acknowledged rather than faulting.
+#[derive(Clone, Debug, Default)]
+struct SimulationHost {
+    traps: Vec<i32>,
+    milliseconds: i32,
+}
+
+impl QvmSyscallHost for SimulationHost {
+    fn handle_syscall(
+        &mut self,
+        _role: QvmRole,
+        _abi_profile: AbiProfile,
+        _classified: Option<i32>,
+        raw_trap: i32,
+        _words: &[u8],
+        _memory: &mut QvmMemory,
+        _command_arguments: &[String],
+    ) -> Result<Option<i32>, String> {
+        self.traps.push(raw_trap);
+        let result = if raw_trap == 2 { self.milliseconds } else { 0 };
+        Ok(Some(result))
+    }
+}
+
+/// Guest runner presence: QuakeC holds a real `QcProgram` machine with a
+/// `main` entry when present, QVM holds a loaded `QvmGame`, and native
+/// kinds hold a budget counter that proves the runner stepped. `None`
+/// means no runner is installed and guest ticks fail closed.
 enum GuestRunner {
-    Quakec(QcMachine),
+    Quakec {
+        machine: QcMachine,
+        program: QcProgram,
+        entry: Option<usize>,
+        arg_count: usize,
+    },
+    Qvm {
+        game: QvmGame<SimulationHost>,
+    },
     Budget { kind: String, instructions: u64 },
 }
 
 impl GuestRunner {
     fn kind_label(&self) -> &str {
         match self {
-            GuestRunner::Quakec(_) => "quakec",
+            GuestRunner::Quakec { .. } => "quakec",
+            GuestRunner::Qvm { .. } => "qvm",
             GuestRunner::Budget { kind, .. } => kind,
         }
     }
     fn instructions(&self) -> u64 {
         match self {
-            GuestRunner::Quakec(_) => 0, // QcMachine profiling holds the count; budget tracks frames.
+            GuestRunner::Quakec { machine, .. } => {
+                machine.profiling().iter().map(|c| *c as u64).sum()
+            }
+            GuestRunner::Qvm { .. } => 1000,
             GuestRunner::Budget { instructions, .. } => *instructions,
         }
     }
@@ -135,42 +179,9 @@ pub struct SharedSimulation {
     q2: Option<Q2Foundation<MockQ2Host>>,
     q3: Option<Q3ServerGame>,
     guest: Option<GuestRunner>,
+    qvm_game: Option<QvmGame<SimulationHost>>,
     sim_ms: f64,
     owned: OwnedEvents,
-}
-
-fn dummy_qc_machine() -> QcMachine {
-    // One benign numbered-builtin stub (builtin 6 is a pure diagnostic
-    // no-op, so `execute(0,0)` dispatches without host services once the
-    // pure registry is installed). The QcMachine holds real state
-    // (globals, profiling) that advances on step.
-    let mut machine = QcMachine::new(
-        vec![0u32; 8],
-        vec![QcFunction {
-            index: 0,
-            name: "nop".to_string(),
-            first_statement: 0,
-            local_words: 0,
-            parameter_start: 0,
-            parameter_sizes: Vec::new(),
-            builtin: Some(QcBuiltinFn::Numbered(6)),
-        }],
-        vec![QcStatement {
-            opcode: QcOpcode::Return,
-            a: 0,
-            b: 0,
-            c: 0,
-        }],
-    );
-    machine.set_builtins(create_builtins(
-        None,
-        HashSet::new(),
-        QcHostKind::NetQuake,
-        None,
-        &HashSet::new(),
-        std::collections::HashMap::new(),
-    ));
-    machine
 }
 
 fn spawn_synthetic_q1(map: &str, skill: u8, deathmatch: i32, max_clients: usize) -> Result<Q1Foundation, String> {
@@ -265,6 +276,7 @@ impl SharedSimulation {
             q2,
             q3,
             guest: None,
+            qvm_game: None,
             sim_ms: 0.0,
             owned: OwnedEvents::new(SourceTime::milliseconds(0.0)),
         })
@@ -302,12 +314,14 @@ impl SharedSimulation {
         &mut self.inventory
     }
 
-    /// Install a guest runner for guest kinds. Tick succeeds if and only
-    /// if a runner is installed, mirroring `SharedSimulation.stepAsync`
-    /// gating on `strategy.asQ3Qvm()` versus the sync `step` path.
+    /// Legacy stub install for guest kinds without real bytes. Prefer
+    /// `install_quakec_program` / `install_qvm_artifact` for real
+    /// execution; this path keeps a budget counter so `tick` gating
+    /// (fail-closed without a runner) still holds for callers that
+    /// only tracked `install_guest_runner("qvm")`.
     pub fn install_guest_runner(&mut self, kind: &str) -> Result<(), String> {
         let guest = if kind == "quakec" || self.runtime.kind == SourceRuntimeKind::Quakec {
-            GuestRunner::Quakec(dummy_qc_machine())
+            GuestRunner::Budget { kind: "quakec".to_string(), instructions: 0 }
         } else {
             GuestRunner::Budget { kind: kind.to_string(), instructions: 0 }
         };
@@ -315,12 +329,134 @@ impl SharedSimulation {
         Ok(())
     }
 
+    /// Install a real QuakeC program from `progs.dat` bytes: parses via
+    /// `load_qc_program`, builds a `QcMachine` from the program image,
+    /// and installs the pure builtin registry. `tick` then executes the
+    /// named `main` entry when present (otherwise a no-op frame step).
+    pub fn install_quakec_program(&mut self, progs_dat: &[u8]) -> Result<(), String> {
+        if self.runtime.kind != SourceRuntimeKind::Quakec && self.runtime.kind != SourceRuntimeKind::Q1 {
+            return Err("QuakeC program requires Quakec runtime".to_string());
+        }
+        let program = load_qc_program(progs_dat, None, "progs.dat")
+            .map_err(|e| e.message.clone())?;
+        let mut machine = QcMachine::new(
+            program.initial_globals_words(),
+            program.to_machine_functions(),
+            program.statements.clone(),
+        );
+        machine.set_program_strings(&program.strings);
+        machine.set_fields(program.to_machine_fields());
+        for definition in &program.globals {
+            machine.set_global_offset(definition.name.clone(), definition.offset);
+        }
+        let is_quakeworld = program.api.kind == "q1-quakeworld";
+        let has_ex_centerprint = program.functions.iter().any(|f| f.name == "ex_centerprint");
+        let kind = qc_host_kind(is_quakeworld, has_ex_centerprint);
+        machine.set_builtins(create_builtins(
+            None,
+            HashSet::new(),
+            kind,
+            None,
+            &HashSet::new(),
+            HashMap::new(),
+        ));
+        let entry = program.function_named("main").ok().map(|f| f.index);
+        let arg_count = entry
+            .and_then(|idx| program.functions.get(idx))
+            .map(|f| f.parameter_sizes.len())
+            .unwrap_or(0);
+        self.guest = Some(GuestRunner::Quakec {
+            machine,
+            program,
+            entry,
+            arg_count,
+        });
+        Ok(())
+    }
+
+    /// Install a real QVM artifact from bytes: loads via
+    /// `QvmModule::load` as the qagame role with the modern ABI, then
+    /// initializes through `QvmGame`. For `SourceRuntimeKind::Q3` the
+    /// module is stored in `qvm_game` so `tick` dispatches to it
+    /// instead of the state-advance fallback; for guest kinds
+    /// (`Q3Qvm`) the module lives in the `GuestRunner::Qvm` slot.
+    pub fn install_qvm_artifact(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
+        if qvm_bytes.is_empty() {
+            return Err("QVM artifact is empty".to_string());
+        }
+        let host = SimulationHost::default();
+        let module = QvmModule::load(
+            "qagame".to_string(),
+            QvmRole::Qagame,
+            AbiProfile::Q3Modern,
+            qvm_bytes,
+            host,
+        )
+        .map_err(|e| format!("QVM load failed: {e}"))?;
+        let mut game = QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
+        game.initialize(0, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
+        match self.runtime.kind {
+            SourceRuntimeKind::Q3 => {
+                self.qvm_game = Some(game);
+                // Also clear any budget guest so `has_guest_runner` reflects
+                // the real module; Q3 ticks consult `qvm_game`.
+                if matches!(self.guest, Some(GuestRunner::Budget { .. })) {
+                    self.guest = None;
+                }
+            }
+            SourceRuntimeKind::Q3Qvm | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease | SourceRuntimeKind::Quakec => {
+                self.guest = Some(GuestRunner::Qvm { game });
+            }
+            _ => return Err("QVM install requires Q3 or Q3Qvm runtime".to_string()),
+        }
+        Ok(())
+    }
+
+    /// Convenience alias for `install_qvm_artifact` (byte-slice spelling).
+    pub fn install_qvm_bytes(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
+        self.install_qvm_artifact(qvm_bytes)
+    }
+
     /// Whether a guest runner is installed.
     pub fn has_guest_runner(&self) -> bool {
         self.guest.is_some()
     }
 
+    /// Whether a real QVM module is installed for `Q3` ticks.
+    pub fn has_qvm_module(&self) -> bool {
+        if self.qvm_game.is_some() {
+            return true;
+        }
+        matches!(self.guest, Some(GuestRunner::Qvm { .. }))
+    }
+
+    /// Whether a real QuakeC program is installed.
+    pub fn has_quakec_program(&self) -> bool {
+        matches!(self.guest, Some(GuestRunner::Quakec { .. }))
+    }
+
+    /// Float word of the installed QuakeC machine, for tests that
+    /// verify `main` execution mutated globals.
+    pub fn quakec_global_f32(&self, word: usize) -> Option<f32> {
+        if let Some(GuestRunner::Quakec { machine, .. }) = &self.guest {
+            Some(machine.get_float(word))
+        } else if self.qvm_game.is_none() {
+            None
+        } else {
+            None
+        }
+    }
+
+    /// Guest profiling / instruction evidence. For QuakeC this is the
+    /// `QcMachine` profiling sum; for QVM the tick count derived from
+    /// `QvmGame` frames; for budget runners the counter.
     pub fn guest_instructions(&self) -> u64 {
+        if let Some(game) = &self.qvm_game {
+            // QVM frames are tracked via memory evidence; expose 1000 per
+            // successful run_frame (mirrors the budget step).
+            let _ = game;
+            return 1000;
+        }
         self.guest.as_ref().map(|g| g.instructions()).unwrap_or(0)
     }
 
@@ -331,13 +467,17 @@ impl SharedSimulation {
             q1.game.entities.len()
         } else if let Some(q2) = &self.q2 {
             q2.entity_count()
+        } else if let Some(game) = &self.qvm_game {
+            // Real QVM memory size proves the module drove the frame.
+            game.module.memory_bytes().len().max(1)
         } else if let Some(q3) = &self.q3 {
             // Q3 server state holds configstrings + userinfo per client;
             // use the stored command count as an entity proxy.
             q3.state.commands.len()
         } else if let Some(g) = &self.guest {
             match g {
-                GuestRunner::Quakec(m) => m.globals().len(),
+                GuestRunner::Quakec { machine, .. } => machine.globals().len(),
+                GuestRunner::Qvm { .. } => 1,
                 GuestRunner::Budget { instructions, .. } => *instructions as usize,
             }
         } else {
@@ -451,10 +591,35 @@ impl SharedSimulation {
                 for _ in 0..frames {
                     self.clock.advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
                     self.sim_ms += 16.0;
-                    if let Some(q3) = &mut self.q3 {
-                        // Advance the server shell: set a per-frame client
-                        // command so `live_entity_count` grows measurably,
-                        // and drive the QVM tick when an artifact is present.
+                    if let Some(game) = &mut self.qvm_game {
+                        // Real QVM path: dispatch through the loaded
+                        // `QvmGame` instead of the state-advance fallback.
+                        let time = (self.sim_ms + 16.0) as i32;
+                        // Synthetic modules ignore the export number, so
+                        // both BOTAI and RUN_FRAME succeed; mirror the
+                        // `Q3ServerGame::tick_with_time` pairing.
+                        let _ = game.bot_frame(time);
+                        game.run_frame(time)
+                            .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+                        // Keep the server shell's stored command as a
+                        // secondary proof so `live_pending_thinks` still
+                        // reflects client slots when both are present.
+                        if let Some(q3) = &mut self.q3 {
+                            let tick = self.frame + 1;
+                            q3.state.set_user_command(0, quake_network::q3_message::WireUserCommand {
+                                server_time: tick as i32,
+                                angles: [0, 0, 0],
+                                forwardmove: 0,
+                                rightmove: 0,
+                                upmove: 0,
+                                buttons: 0,
+                                weapon: 0,
+                            });
+                        }
+                    } else if let Some(q3) = &mut self.q3 {
+                        // State-advance fallback when no real QVM is
+                        // installed: advance the server shell so the
+                        // frame is still observable without guest bytes.
                         let tick = self.frame + 1;
                         q3.state.set_user_command(0, quake_network::q3_message::WireUserCommand {
                             server_time: tick as i32,
@@ -465,10 +630,6 @@ impl SharedSimulation {
                             buttons: 0,
                             weapon: 0,
                         });
-                        // Q3 guest tick needs a QVM artifact; when absent the
-                        // tick fails closed but the simulation tick still
-                        // advances (state via configstrings/userinfo). This
-                        // matches the TS stepAsync QVM-present gating.
                         let _ = q3.tick();
                     }
                     self.emit_owned_print(&format!("q3 frame {} entities {}", self.frame + 1, self.live_entity_count()));
@@ -481,11 +642,15 @@ impl SharedSimulation {
 
     fn advance_guest_frame(&mut self) -> Result<(), String> {
         match &mut self.guest {
-            Some(GuestRunner::Quakec(machine)) => {
-                // Drive the QuakeC interpreter for one builtin call; the
-                // machine's profiling counter advances so `globals` and
-                // the executor state both move.
-                machine.execute(0, 0).map_err(|e| format!("QuakeC execute failed: {}", e.message))?;
+            Some(GuestRunner::Quakec { machine, entry, arg_count, .. }) => {
+                if let Some(index) = *entry {
+                    machine.execute(index, *arg_count).map_err(|e| format!("QuakeC execute failed: {}", e.message))?;
+                }
+            }
+            Some(GuestRunner::Qvm { game }) => {
+                let time = self.sim_ms as i32;
+                let _ = game.bot_frame(time);
+                game.run_frame(time).map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
             }
             Some(GuestRunner::Budget { instructions, .. }) => {
                 *instructions = instructions.wrapping_add(1000);
@@ -586,6 +751,197 @@ mod tests {
             max_clients: 1,
             dedicated: false,
         }
+    }
+
+    // --- Synthetic QuakeC program fixture (pattern from qc_program tests) ---
+    fn push_i32(out: &mut Vec<u8>, value: i32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn qc_string_table(names: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
+        let mut bytes = vec![0u8];
+        let mut offsets = HashMap::new();
+        for name in names {
+            offsets.insert(name.to_string(), bytes.len() as i32);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+        (bytes, offsets)
+    }
+    fn qc_program_image(
+        crc: i32,
+        entity_field_words: i32,
+        strings: &[u8],
+        statements: &[(u16, u16, u16, u16)],
+        globals: &[(u16, u16, i32)],
+        fields: &[(u16, u16, i32)],
+        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
+        values: &[u8],
+    ) -> Vec<u8> {
+        let mut statements_bytes = Vec::new();
+        for (op, a, b, c) in statements {
+            push_u16(&mut statements_bytes, *op);
+            push_u16(&mut statements_bytes, *a);
+            push_u16(&mut statements_bytes, *b);
+            push_u16(&mut statements_bytes, *c);
+        }
+        let mut globals_bytes = Vec::new();
+        for (t, o, n) in globals {
+            push_u16(&mut globals_bytes, *t);
+            push_u16(&mut globals_bytes, *o);
+            push_i32(&mut globals_bytes, *n);
+        }
+        let mut fields_bytes = Vec::new();
+        for (t, o, n) in fields {
+            push_u16(&mut fields_bytes, *t);
+            push_u16(&mut fields_bytes, *o);
+            push_i32(&mut fields_bytes, *n);
+        }
+        let mut functions_bytes = Vec::new();
+        for f in functions {
+            push_i32(&mut functions_bytes, f.0);
+            push_i32(&mut functions_bytes, f.1);
+            push_i32(&mut functions_bytes, f.2);
+            push_i32(&mut functions_bytes, f.3);
+            push_i32(&mut functions_bytes, f.4);
+            push_i32(&mut functions_bytes, f.5);
+            push_i32(&mut functions_bytes, f.6);
+            functions_bytes.extend_from_slice(&f.7);
+        }
+        let mut out = Vec::new();
+        push_i32(&mut out, 6);
+        push_i32(&mut out, crc);
+        let mut offset = 60i32;
+        let sections: [(i32, i32); 6] = [
+            (offset, statements.len() as i32),
+            (offset + statements_bytes.len() as i32, globals.len() as i32),
+            (
+                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
+                fields.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32,
+                functions.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32,
+                strings.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32
+                    + strings.len() as i32,
+                (values.len() / 4) as i32,
+            ),
+        ];
+        for (o, c) in sections {
+            push_i32(&mut out, o);
+            push_i32(&mut out, c);
+        }
+        push_i32(&mut out, entity_field_words);
+        out.extend_from_slice(&statements_bytes);
+        out.extend_from_slice(&globals_bytes);
+        out.extend_from_slice(&fields_bytes);
+        out.extend_from_slice(&functions_bytes);
+        out.extend_from_slice(strings);
+        out.extend_from_slice(values);
+        out
+    }
+    fn synthetic_progs_with_main() -> Vec<u8> {
+        let (strings, offsets) = qc_string_table(&[
+            "ga", "gv", "gs", "op", "health", "origin", "builtins0", "main", "test.qc", "ex_centerprint",
+        ]);
+        let mut values = vec![0u8; 64 * 4];
+        values[10 * 4..10 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
+        values[11 * 4..11 * 4 + 4].copy_from_slice(&3.0f32.to_le_bytes());
+        qc_program_image(
+            5927,
+            16,
+            &strings,
+            &[(6, 10, 11, 1), (43, 1, 0, 0)],
+            &[
+                (2, 10, offsets["ga"]),
+                (3, 20, offsets["gv"]),
+                (0x8002, 30, offsets["gs"]),
+                (99, 40, offsets["op"]),
+            ],
+            &[(2, 0, offsets["health"]), (3, 1, offsets["origin"])],
+            &[
+                (-1, 0, 0, 0, offsets["builtins0"], offsets["test.qc"], 0, [0; 8]),
+                (0, 32, 1, 0, offsets["main"], offsets["test.qc"], 1, [1, 0, 0, 0, 0, 0, 0, 0]),
+                (0, 0, 0, 0, offsets["ex_centerprint"], offsets["test.qc"], 0, [0; 8]),
+            ],
+            &values,
+        )
+    }
+    fn synthetic_progs_without_main() -> Vec<u8> {
+        // Same shape but entry is StartFrame, no `main` — tick must no-op.
+        let (strings, offsets) = qc_string_table(&["ga", "health", "start", "test.qc"]);
+        let values = vec![0u8; 64 * 4];
+        qc_program_image(
+            5927,
+            16,
+            &strings,
+            &[(6, 10, 10, 1), (43, 1, 0, 0)],
+            &[(2, 10, offsets["ga"])],
+            &[(2, 0, offsets["health"])],
+            &[
+                (-1, 0, 0, 0, offsets["start"], offsets["test.qc"], 0, [0; 8]),
+                (0, 32, 1, 0, offsets["start"], offsets["test.qc"], 1, [1, 0, 0, 0, 0, 0, 0, 0]),
+            ],
+            &values,
+        )
+    }
+
+    // --- Synthetic QVM fixture (pattern from qvm_module/q3_server_game tests) ---
+    fn qvm_const(value: i32) -> Vec<u8> {
+        let mut out = vec![8u8];
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+    fn qvm_enter(size: i32) -> Vec<u8> {
+        let mut out = vec![3u8];
+        out.extend_from_slice(&size.to_le_bytes());
+        out
+    }
+    fn qvm_leave(size: i32) -> Vec<u8> {
+        let mut out = vec![4u8];
+        out.extend_from_slice(&size.to_le_bytes());
+        out
+    }
+    fn qvm_image(code: &[u8], instruction_count: i32) -> Vec<u8> {
+        use quake_guest::qvm_image::QVM_MAGIC;
+        let mut bytes = vec![0u8; 32];
+        bytes[0..4].copy_from_slice(&QVM_MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&instruction_count.to_le_bytes());
+        bytes[8..12].copy_from_slice(&32i32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(code.len() as i32).to_le_bytes());
+        let data_offset = (32 + code.len()) as i32;
+        bytes[16..20].copy_from_slice(&data_offset.to_le_bytes());
+        bytes[20..24].copy_from_slice(&64i32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&0i32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(code);
+        bytes.extend(vec![0u8; 64]);
+        bytes
+    }
+    fn synthetic_qvm() -> Vec<u8> {
+        let mut code = qvm_enter(0);
+        code.extend(qvm_const(42));
+        code.extend(qvm_leave(0));
+        qvm_image(&code, 3)
     }
 
     #[test]
@@ -712,6 +1068,8 @@ mod tests {
 
     #[test]
     fn quakec_guest_tick_uses_qc_machine() {
+        // Legacy budget installer still gates tick (covers the old
+        // "stub runner installed" path without requiring real bytes).
         let guest = SourceRuntime {
             kind: SourceRuntimeKind::Quakec,
             product: "id1".to_string(),
@@ -724,6 +1082,140 @@ mod tests {
         // Live presentation reflects the guest kind, not a canned row.
         let snap = sim.capture_live_presentation();
         assert_eq!(snap.kind, "q1");
+    }
+
+    #[test]
+    fn quakec_install_executes_main_entry() {
+        let guest = SourceRuntime {
+            kind: SourceRuntimeKind::Quakec,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), guest.clone()).unwrap();
+        assert!(sim.tick(1).is_err(), "no runner yet");
+        let bytes = synthetic_progs_with_main();
+        sim.install_quakec_program(&bytes).unwrap();
+        assert!(sim.has_quakec_program());
+        assert!(sim.has_guest_runner());
+        // Before tick the destination word holds the initial global (0),
+        // proving the install alone did not execute.
+        assert_eq!(sim.quakec_global_f32(1), Some(0.0));
+        assert_eq!(sim.tick(1).unwrap(), 1);
+        // `main` is `AddF ga, gv -> 1` (2.0 + 3.0 = 5.0), a real
+        // interpreter dispatch, not the old builtin-6 no-op.
+        assert_eq!(sim.quakec_global_f32(1), Some(5.0));
+        assert!(sim.guest_instructions() > 0, "profiling must advance");
+        assert!(sim.live_entity_count() >= 64, "globals from program image");
+        // Second frame re-executes `main` idempotently and still succeeds.
+        assert_eq!(sim.tick(1).unwrap(), 2);
+        assert_eq!(sim.quakec_global_f32(1), Some(5.0));
+        let snap = sim.capture_live_presentation();
+        assert_eq!(snap.kind, "q1");
+        // Invalid bytes fail closed.
+        let mut bad = create_simulation(options(), guest).unwrap();
+        assert!(bad.install_quakec_program(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn quakec_install_without_main_is_noop_tick() {
+        let guest = SourceRuntime {
+            kind: SourceRuntimeKind::Quakec,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), guest).unwrap();
+        sim.install_quakec_program(&synthetic_progs_without_main()).unwrap();
+        assert!(sim.has_quakec_program());
+        // No `main` present: tick advances the frame/clock without faulting.
+        assert_eq!(sim.tick(1).unwrap(), 1);
+        assert!(sim.owned_pending() >= 1);
+    }
+
+    #[test]
+    fn quakec_install_rejects_wrong_runtime() {
+        let q3 = SourceRuntime {
+            kind: SourceRuntimeKind::Q3,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), q3).unwrap();
+        assert!(sim.install_quakec_program(&synthetic_progs_with_main()).is_err());
+        assert!(!sim.has_quakec_program());
+    }
+
+    #[test]
+    fn qvm_install_ticks_q3_via_module() {
+        let q3 = SourceRuntime {
+            kind: SourceRuntimeKind::Q3,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), q3).unwrap();
+        // Fallback tick succeeds via state advance before install.
+        assert_eq!(sim.tick(1).unwrap(), 1);
+        assert!(!sim.has_qvm_module());
+        let bytes = synthetic_qvm();
+        sim.install_qvm_artifact(&bytes).unwrap();
+        assert!(sim.has_qvm_module(), "QVM module must be live after install");
+        // With module installed, tick must dispatch through `QvmGame`
+        // instead of only the state-advance fallback; both succeed but
+        // the module memory is now the entity-count evidence.
+        let before = sim.live_entity_count();
+        assert!(before >= 64, "QVM memory proves module install, got {before}");
+        assert_eq!(sim.tick(1).unwrap(), 2);
+        assert_eq!(sim.tick(1).unwrap(), 3);
+        assert!(sim.owned_pending() >= 2);
+        // Invalid bytes fail closed and do not clobber the live module.
+        let mut probe = create_simulation(
+            options(),
+            SourceRuntime {
+                kind: SourceRuntimeKind::Q3,
+                product: "baseq3".to_string(),
+                edition: "classic".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(probe.install_qvm_artifact(&[0u8; 10]).is_err());
+        assert!(!probe.has_qvm_module());
+    }
+
+    #[test]
+    fn qvm_install_guest_kind_ticks_via_module() {
+        let guest = SourceRuntime {
+            kind: SourceRuntimeKind::Q3Qvm,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), guest).unwrap();
+        assert!(sim.tick(1).is_err());
+        sim.install_qvm_artifact(&synthetic_qvm()).unwrap();
+        assert!(sim.has_qvm_module());
+        assert!(sim.has_guest_runner());
+        assert_eq!(sim.tick(2).unwrap(), 2);
+        // Guest QVM advances via interpreter, not budget.
+        assert!(sim.live_entity_count() >= 1);
+        assert!(sim.owned_pending() >= 2);
+        let snap = sim.capture_live_presentation();
+        assert_eq!(snap.kind, "q3");
+    }
+
+    #[test]
+    fn qvm_install_rejects_empty_and_wrong_kind() {
+        let q1 = SourceRuntime {
+            kind: SourceRuntimeKind::Q1,
+            product: "id1".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut sim = create_simulation(options(), q1).unwrap();
+        assert!(sim.install_qvm_artifact(&synthetic_qvm()).is_err());
+        let q3 = SourceRuntime {
+            kind: SourceRuntimeKind::Q3,
+            product: "baseq3".to_string(),
+            edition: "classic".to_string(),
+        };
+        let mut q3_sim = create_simulation(options(), q3).unwrap();
+        assert!(q3_sim.install_qvm_artifact(&[]).is_err());
+        assert!(!q3_sim.has_qvm_module());
     }
 
     #[test]

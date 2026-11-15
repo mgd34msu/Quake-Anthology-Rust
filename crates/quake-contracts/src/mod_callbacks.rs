@@ -41,7 +41,7 @@ pub enum ModClientInputOutput {
 }
 
 /// `ModCallbackInput` in `src/contracts/mod-callbacks.ts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModCallbackInput {
     ViewAngles,
     Attack,

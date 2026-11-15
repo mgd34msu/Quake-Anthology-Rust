@@ -259,3 +259,7 @@ pub mod qvm_mod_presentation;
 pub mod qvm_mod_spatial;
 pub mod qvm_module;
 pub mod qvm_syscall_host;
+pub mod native_mod_clients;
+pub mod native_mod_combat;
+pub mod q3_native_module;
+pub mod system_v_libc;

@@ -8,9 +8,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use quake_contracts::mods::{mod_selection_key, ModSelection};
 use quake_foundation::BoundedQueue;
+use quake_network::q1_discovery::Q1Protocol;
 
-use crate::app_options::{parse_application_command, ApplicationCommand, ApplicationOptions};
+use crate::app_options::{
+    parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides, MatchRules,
+    NetworkConfig, NetworkTransport, Q2Protocol,
+};
 use crate::simulation_runtime::{
     create_simulation, SimulationOptions, SourceRuntime, SourceRuntimeKind, SharedSimulation,
 };
@@ -241,12 +246,105 @@ fn runtime_for_product(product: &str) -> (SourceRuntimeKind, String) {
     (kind, edition)
 }
 
+/// Bind host/port recorded for a server network config (`--bind` is folded
+/// into `NetworkConfig` as `host`; there is no separate bind field on
+/// `ApplicationOptions`). `None` for offline and client configs.
+fn network_bind_of(network: &NetworkConfig) -> Option<(&str, i64)> {
+    match network {
+        NetworkConfig::NativeServer { host, port }
+        | NetworkConfig::Q2Server { host, port }
+        | NetworkConfig::UnifiedServer { host, port } => Some((host.as_str(), *port)),
+        _ => None,
+    }
+}
+
+/// `--q2-protocol` / `--q1-protocol` source-family gates
+/// (`application.ts`: "requires a Quake II/ I source game").
+fn validate_protocol_gates(options: &ApplicationOptions) -> Result<(), String> {
+    let (kind, _) = runtime_for_product(&options.product);
+    if options.q2_protocol.is_some() && kind != SourceRuntimeKind::Q2 {
+        return Err("--q2-protocol requires a Quake II source game".to_string());
+    }
+    if options.q1_protocol.is_some() && kind != SourceRuntimeKind::Q1 {
+        return Err("--q1-protocol requires a Quake I source game".to_string());
+    }
+    if options.q1_protocol.is_some() && options.product == "q1-quakeworld" {
+        return Err("--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string());
+    }
+    Ok(())
+}
+
+/// Mod selections are validated even when constructed programmatically
+/// (CLI parsing already validates via `read_mod_selection`/`readModSelection`).
+fn validate_mods(options: &ApplicationOptions) -> Result<(), String> {
+    for selection in &options.mods {
+        mod_selection_key(selection)?;
+    }
+    Ok(())
+}
+
+/// Recorded bind for server configs must be bindable: non-empty host and a
+/// port in `0..=65535` (CLI parsing already bounds the port).
+fn validate_network_bind(options: &ApplicationOptions) -> Result<(), String> {
+    if let Some((host, port)) = network_bind_of(&options.network) {
+        if host.is_empty() {
+            return Err("Network bind requires a host address".to_string());
+        }
+        if !(0..=65535).contains(&port) {
+            return Err("Network bind port must be between 0 and 65535".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Validates a server-profile JSON text shape (`{ version: 1, overrides:
+/// [...] }`) without definition lookup: definition owner checks need the
+/// recipe's `serverDefinitionsForSelection` (`application.ts`), which the
+/// headless bootstrap does not assemble. Returns the raw text on success.
+fn validate_server_profile_text(text: &str) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|cause| format!("Server profile is not valid JSON: {cause}"))?;
+    let Some(record) = value.as_object() else {
+        return Err("Expected a server profile object".to_string());
+    };
+    if record.get("version").and_then(|value| value.as_i64()) != Some(1) {
+        return Err("Unsupported server profile".to_string());
+    }
+    if !record.get("overrides").is_some_and(|value| value.is_array()) {
+        return Err("Unsupported server profile".to_string());
+    }
+    Ok(())
+}
+
+/// Reads the server-profile file named by `server_profile_path`
+/// (`application.ts`: `JSON.parse(await Bun.file(path).text())`), falling
+/// back to the inline `server_profile` text. Path wins when both are set,
+/// matching TS. Returns the raw JSON text for the simulation layer to
+/// validate with definitions; definition owner checks stay with the
+/// recipe-owned `parse_server_profile`.
+fn load_server_profile_text(options: &ApplicationOptions) -> Result<Option<String>, String> {
+    if let Some(path) = &options.server_profile_path {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("Server profile {path}: {error}"))?;
+        validate_server_profile_text(&text)?;
+        return Ok(Some(text));
+    }
+    if let Some(text) = &options.server_profile {
+        validate_server_profile_text(text)?;
+        return Ok(Some(text.clone()));
+    }
+    Ok(None)
+}
+
 fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulation, String> {
     if options.network.is_client() {
         return Err(
             "Remote clients require RemoteApplication without a local simulation".to_string(),
         );
     }
+    validate_protocol_gates(options)?;
+    validate_mods(options)?;
+    validate_network_bind(options)?;
     let (kind, edition) = runtime_for_product(&options.product);
     let runtime = SourceRuntime {
         kind,
@@ -278,6 +376,11 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
 
 /// Headless equivalent of `Application` in `application.ts`:
 /// owns one authoritative simulation and steps it until the frame limit.
+/// Startup commands parsed by `parseApplicationCommand` are queued in
+/// `pending_commands` at open (TS: `PreparedStartup.commands` /
+/// `requestedCommands` admission); display overrides, network/bind,
+/// protocols, rules, mods and the server profile are recorded from
+/// `ApplicationOptions` instead of being discarded.
 pub struct Application {
     pub options: ApplicationOptions,
     simulation: Option<SharedSimulation>,
@@ -285,6 +388,8 @@ pub struct Application {
     stopping: bool,
     closed: bool,
     recent_output: BoundedQueue<String>,
+    pending_commands: Vec<String>,
+    server_profile_text: Option<String>,
     dedicated_faults: [u64; DEDICATED_FAULT_LIMIT],
     dedicated_fault_count: usize,
 }
@@ -293,6 +398,8 @@ impl Application {
     /// `Application.open` / `openApplication` headless equivalent.
     pub fn open(options: ApplicationOptions) -> Result<Self, String> {
         let simulation = simulation_for_options(&options)?;
+        let server_profile_text = load_server_profile_text(&options)?;
+        let pending_commands = options.startup_commands.clone();
         Ok(Self {
             options,
             simulation: Some(simulation),
@@ -300,6 +407,8 @@ impl Application {
             stopping: false,
             closed: false,
             recent_output: BoundedQueue::new(RECENT_OUTPUT_CAPACITY),
+            pending_commands,
+            server_profile_text,
             dedicated_faults: [0; DEDICATED_FAULT_LIMIT],
             dedicated_fault_count: 0,
         })
@@ -331,6 +440,82 @@ impl Application {
 
     pub fn recent_output_mut(&mut self) -> &mut BoundedQueue<String> {
         &mut self.recent_output
+    }
+
+    /// Startup commands queued at open, in argv order.
+    pub fn pending_startup_commands(&self) -> &[String] {
+        &self.pending_commands
+    }
+
+    /// Drains the startup-command queue (TS: `requestedCommands.take`).
+    pub fn take_pending_startup_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    /// Loaded server-profile JSON text (from `server_profile_path` or the
+    /// inline `server_profile`), validated for `{ version: 1, overrides }`
+    /// shape. Definition owner checks need the recipe's definitions and
+    /// stay with `parse_server_profile`.
+    pub fn server_profile_text(&self) -> Option<&str> {
+        self.server_profile_text.as_deref()
+    }
+
+    /// `--rules` match rules (`--rules stats->mode` resolution is already
+    /// applied by `parseApplicationCommand`; recorded here for the
+    /// simulation layer, which owns the rule effects).
+    pub fn rules(&self) -> Option<MatchRules> {
+        self.options.rules
+    }
+
+    /// `--mod` selections in argv order.
+    pub fn mods(&self) -> &[ModSelection] {
+        &self.options.mods
+    }
+
+    /// Network selection (`--listen*` / `--connect*` / offline).
+    pub fn network(&self) -> &NetworkConfig {
+        &self.options.network
+    }
+
+    /// IPX transport selection (`--ipx-native` / `--ipx-dosbox`).
+    pub fn network_transport(&self) -> &Option<NetworkTransport> {
+        &self.options.network_transport
+    }
+
+    /// LAN-only peer filtering (`--lan-only`).
+    pub fn trusted_networks_only(&self) -> bool {
+        self.options.trusted_networks_only
+    }
+
+    /// Bind host/port for a dedicated server (`--bind` folded into the
+    /// server `NetworkConfig` host). `None` for offline/client configs.
+    pub fn network_bind(&self) -> Option<(&str, i64)> {
+        network_bind_of(&self.options.network)
+    }
+
+    /// `--q1-protocol` NetQuake profile.
+    pub fn q1_protocol(&self) -> Option<Q1Protocol> {
+        self.options.q1_protocol
+    }
+
+    /// `--q2-protocol` Quake II protocol.
+    pub fn q2_protocol(&self) -> Option<&Q2Protocol> {
+        self.options.q2_protocol.as_ref()
+    }
+
+    /// Display overrides (`--width`/`--height`/`--gamma` last-wins).
+    pub fn display_overrides(&self) -> &DisplayOverrides {
+        &self.options.display_overrides
+    }
+
+    /// Server-profile path (`--server-profile`).
+    pub fn server_profile_path(&self) -> Option<&str> {
+        self.options.server_profile_path.as_deref()
+    }
+
+    /// Inline server profile text (programmatic; CLI sets the path).
+    pub fn server_profile(&self) -> Option<&str> {
+        self.options.server_profile.as_deref()
     }
 
     /// Host `print`: retains output for the crash log.
@@ -421,6 +606,17 @@ pub struct StartupPlan {
     pub map: Option<String>,
     pub renderer: String,
     pub content_root: Option<String>,
+    pub rules: Option<MatchRules>,
+    pub mods: Vec<ModSelection>,
+    pub network: NetworkConfig,
+    pub network_transport: Option<NetworkTransport>,
+    pub trusted_networks_only: bool,
+    pub q1_protocol: Option<Q1Protocol>,
+    pub q2_protocol: Option<Q2Protocol>,
+    pub server_profile: Option<String>,
+    pub server_profile_path: Option<String>,
+    pub display_overrides: DisplayOverrides,
+    pub startup_commands: Vec<String>,
     pub options: ApplicationOptions,
 }
 
@@ -430,13 +626,40 @@ impl StartupPlan {
         let product = Some(options.product.clone());
         let map = Some(options.map.clone());
         let content_root = Some(options.corpus_root.clone());
+        let rules = options.rules;
+        let mods = options.mods.clone();
+        let network = options.network.clone();
+        let network_transport = options.network_transport.clone();
+        let trusted_networks_only = options.trusted_networks_only;
+        let q1_protocol = options.q1_protocol;
+        let q2_protocol = options.q2_protocol.clone();
+        let server_profile = options.server_profile.clone();
+        let server_profile_path = options.server_profile_path.clone();
+        let display_overrides = options.display_overrides.clone();
+        let startup_commands = options.startup_commands.clone();
         Self {
             product,
             map,
             renderer,
             content_root,
+            rules,
+            mods,
+            network,
+            network_transport,
+            trusted_networks_only,
+            q1_protocol,
+            q2_protocol,
+            server_profile,
+            server_profile_path,
+            display_overrides,
+            startup_commands,
             options,
         }
+    }
+
+    /// Bind host/port recorded for a dedicated server launch.
+    pub fn network_bind(&self) -> Option<(&str, i64)> {
+        network_bind_of(&self.network)
     }
 }
 
@@ -620,6 +843,348 @@ mod tests {
         options.frame_limit = Some(2);
         let mut application = Application::open(options).unwrap();
         assert_eq!(application.run().unwrap(), 2);
+    }
+
+    #[test]
+    fn plan_records_startup_commands() {
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game", "q1-classic-id1", "+sv_maxspeed", "500", "+say", "hello",
+        ]))
+        .unwrap();
+        assert_eq!(plan.startup_commands.len(), 2);
+        assert!(plan.startup_commands[0].starts_with("sv_maxspeed"));
+        assert!(plan.startup_commands[1].starts_with("say"));
+        // No commands: empty queue, not a default placeholder.
+        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1"])).unwrap();
+        assert!(plan.startup_commands.is_empty());
+    }
+
+    #[test]
+    fn application_queues_startup_commands() {
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.startup_commands = vec!["sv_maxspeed 500".to_string(), "map e1m1".to_string()];
+        let mut application = Application::open(options).unwrap();
+        assert_eq!(
+            application.pending_startup_commands().to_vec(),
+            vec!["sv_maxspeed 500".to_string(), "map e1m1".to_string()]
+        );
+        // Options blob still carries the source values.
+        assert_eq!(application.options().startup_commands.len(), 2);
+        // Draining empties the queue; a second take gives nothing.
+        let taken = application.take_pending_startup_commands();
+        assert_eq!(taken.len(), 2);
+        assert!(application.pending_startup_commands().is_empty());
+        assert!(application.take_pending_startup_commands().is_empty());
+        // Empty startup commands queue as empty.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let application = Application::open(options).unwrap();
+        assert!(application.pending_startup_commands().is_empty());
+    }
+
+    #[test]
+    fn plan_records_display_overrides() {
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q1-classic-id1",
+            "--width",
+            "1280",
+            "--height",
+            "720",
+            "--gamma",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(plan.display_overrides.width, Some(1280));
+        assert_eq!(plan.display_overrides.height, Some(720));
+        assert_eq!(plan.display_overrides.gamma, Some(2.0));
+        assert_eq!(plan.options.width, 1280);
+        assert_eq!(plan.options.height, 720);
+        assert_eq!(plan.options.gamma, 2.0);
+        // Defaults leave overrides empty while effective size stays default.
+        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1"])).unwrap();
+        assert_eq!(plan.display_overrides.width, None);
+        assert_eq!(plan.display_overrides.height, None);
+        assert_eq!(plan.display_overrides.gamma, None);
+        assert_eq!(plan.options.width, 960);
+        // Application exposes the same overrides.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.width = 800;
+        options.display_overrides.width = Some(800);
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.display_overrides().width, Some(800));
+    }
+
+    #[test]
+    fn plan_and_application_record_network_and_bind() {
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q1-classic-id1",
+            "--dedicated",
+            "--listen",
+            "27960",
+            "--bind",
+            "127.0.0.1",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            plan.network,
+            NetworkConfig::NativeServer { ref host, ref port }
+                if host.as_str() == "127.0.0.1" && *port == 27960
+        ));
+        assert_eq!(plan.network.kind_str(), "native-server");
+        assert_eq!(plan.network_bind(), Some(("127.0.0.1", 27960)));
+        assert!(plan.options.dedicated);
+        // Dedicated application records the same bind and runs.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.dedicated = true;
+        options.network = NetworkConfig::NativeServer {
+            host: "127.0.0.1".to_string(),
+            port: 27960,
+        };
+        options.frame_limit = Some(2);
+        let mut application = Application::open(options).unwrap();
+        assert_eq!(application.network_bind(), Some(("127.0.0.1", 27960)));
+        assert_eq!(application.network().kind_str(), "native-server");
+        assert_eq!(application.run().unwrap(), 2);
+        // Offline has no bind.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.network_bind(), None);
+        assert!(application.network().is_offline());
+        // Unified and Q2 server kinds also record their bind.
+        let mut options = ApplicationOptions::default();
+        options.product = "q2-classic-baseq2".to_string();
+        options.network = NetworkConfig::Q2Server {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.network_bind(), Some(("0.0.0.0", 27960)));
+    }
+
+    #[test]
+    fn network_transport_and_trusted_recorded() {
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q1-classic-id1",
+            "--listen",
+            "27960",
+            "--ipx-dosbox",
+            "relay:213",
+            "--lan-only",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            plan.network_transport,
+            Some(NetworkTransport::IpxDosbox { ref relay }) if relay.as_str() == "relay:213"
+        ));
+        assert!(plan.trusted_networks_only);
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.network = NetworkConfig::NativeServer {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        options.network_transport = Some(NetworkTransport::IpxNative);
+        options.trusted_networks_only = true;
+        let application = Application::open(options).unwrap();
+        assert_eq!(
+            application.network_transport(),
+            &Some(NetworkTransport::IpxNative)
+        );
+        assert!(application.trusted_networks_only());
+    }
+
+    #[test]
+    fn rules_recorded_without_mode_reresolution() {
+        let plan = Bootstrap::plan_from_args(&args(&["--game", "q1-classic-id1", "--rules", "ctf"]))
+            .unwrap();
+        assert_eq!(plan.rules, Some(MatchRules::Ctf));
+        // Options parse already resolved mode to deathmatch; bootstrap
+        // records rules without re-resolving.
+        assert_eq!(plan.options.mode, crate::app_options::GameMode::Deathmatch);
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.rules = Some(MatchRules::Standard);
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.rules(), Some(MatchRules::Standard));
+        // Absent rules record as None (standard singleplayer default).
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.rules(), None);
+    }
+
+    #[test]
+    fn mods_recorded_and_validated() {
+        let plan = Bootstrap::plan_from_args(&args(&["--mod", "prod/comp", "--game", "q1-classic-id1"]))
+            .unwrap();
+        assert_eq!(plan.mods.len(), 1);
+        assert_eq!(plan.mods[0].product, "prod");
+        assert_eq!(plan.mods[0].id, "comp");
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.mods = vec![ModSelection {
+            product: "prod".to_string(),
+            id: "comp".to_string(),
+        }];
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.mods().len(), 1);
+        assert_eq!(application.mods()[0].id, "comp");
+        // Programmatically invalid mod selection fails closed at open.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.mods = vec![ModSelection {
+            product: "bad product".to_string(),
+            id: "comp".to_string(),
+        }];
+        assert!(Application::open(options).is_err());
+    }
+
+    #[test]
+    fn protocols_recorded_and_gated() {
+        // Q2 protocol with a Q2 product: recorded and accepted.
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q2-classic-baseq2",
+            "--listen-q2",
+            "27960",
+            "--q2-protocol",
+            "34",
+        ]))
+        .unwrap();
+        assert_eq!(
+            plan.q2_protocol,
+            Some(crate::app_options::Q2Protocol::Classic { version: 34 })
+        );
+        assert_eq!(plan.q1_protocol, None);
+        let mut options = ApplicationOptions::default();
+        options.product = "q2-classic-baseq2".to_string();
+        options.q2_protocol = Some(crate::app_options::Q2Protocol::Classic { version: 34 });
+        options.network = NetworkConfig::Q2Server {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.q2_protocol().map(|protocol| protocol.version()), Some(34));
+        // Q2 protocol with a Q1 product fails the source-family gate.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.q2_protocol = Some(crate::app_options::Q2Protocol::Classic { version: 34 });
+        options.network = NetworkConfig::Q2Server {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        assert_eq!(
+            Application::open(options).err().unwrap(),
+            "--q2-protocol requires a Quake II source game"
+        );
+        // Q1 protocol with a Q1 product: recorded and accepted.
+        let plan = Bootstrap::plan_from_args(&args(&[
+            "--game",
+            "q1-classic-id1",
+            "--listen",
+            "27960",
+            "--q1-protocol",
+            "666",
+        ]))
+        .unwrap();
+        assert_eq!(plan.q1_protocol, Some(Q1Protocol::FitzQuake));
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.q1_protocol = Some(Q1Protocol::NetQuake);
+        options.network = NetworkConfig::NativeServer {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.q1_protocol(), Some(Q1Protocol::NetQuake));
+        // Q1 protocol with a Q2 product fails the source-family gate.
+        let mut options = ApplicationOptions::default();
+        options.product = "q2-classic-baseq2".to_string();
+        options.q1_protocol = Some(Q1Protocol::NetQuake);
+        options.network = NetworkConfig::NativeServer {
+            host: "0.0.0.0".to_string(),
+            port: 27960,
+        };
+        assert_eq!(
+            Application::open(options).err().unwrap(),
+            "--q1-protocol requires a Quake I source game"
+        );
+    }
+
+    #[test]
+    fn server_profile_path_loaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "quake-bootstrap-profile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.json");
+        std::fs::write(&path, "{\"version\":1,\"overrides\":[]}").unwrap();
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.server_profile_path = Some(path.to_string_lossy().to_string());
+        let application = Application::open(options).unwrap();
+        assert_eq!(
+            application.server_profile_text(),
+            Some("{\"version\":1,\"overrides\":[]}")
+        );
+        assert_eq!(application.server_profile_path().map(str::to_string), Some(path.to_string_lossy().to_string()));
+        // Plan records the path.
+        let plan = StartupPlan::from_options(application.options().clone());
+        assert_eq!(plan.server_profile_path, Some(path.to_string_lossy().to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Missing file fails closed.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.server_profile_path =
+            Some("/quake-missing-server-profile-xyz.json".to_string());
+        assert!(Application::open(options).is_err());
+        // Invalid JSON fails closed; wrong version fails closed.
+        let dir = std::env::temp_dir().join(format!(
+            "quake-bootstrap-profile-bad-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "not json").unwrap();
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.server_profile_path = Some(bad.to_string_lossy().to_string());
+        assert!(Application::open(options).is_err());
+        std::fs::write(&bad, "{\"version\":2,\"overrides\":[]}").unwrap();
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.server_profile_path = Some(bad.to_string_lossy().to_string());
+        assert!(Application::open(options).is_err());
+        // Inline profile text is validated the same way.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        options.server_profile = Some("{\"version\":1,\"overrides\":[]}".to_string());
+        let application = Application::open(options).unwrap();
+        assert_eq!(
+            application.server_profile_text(),
+            Some("{\"version\":1,\"overrides\":[]}")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Absent profile leaves no text.
+        let mut options = ApplicationOptions::default();
+        options.product = "q1-classic-id1".to_string();
+        let application = Application::open(options).unwrap();
+        assert_eq!(application.server_profile_text(), None);
+        assert_eq!(application.server_profile_path(), None);
     }
 
     #[test]

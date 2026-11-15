@@ -301,6 +301,87 @@ pub fn validate_native_mod_items(declaration: &Declaration, pointer_bytes: i64) 
     Ok(())
 }
 
+/// `validateCounter` in `native-mod-items.ts`: float stores admit
+/// any finite count; integer stores bound by their width.
+pub fn validate_counter(value: f64, encoding: Scalar) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err("Native inventory requires a finite source count".to_string());
+    }
+    if matches!(encoding, Scalar::Float32 | Scalar::Float64) {
+        return Ok(());
+    }
+    let bits = storage_bytes(encoding) * 8;
+    let signed = matches!(encoding, Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64);
+    let bound = 2f64.powi((bits - if signed { 1 } else { 0 }) as i32);
+    if value != value.trunc() {
+        return Err("Native inventory count exceeds its original integer storage".to_string());
+    }
+    let low = if signed { -bound } else { 0.0 };
+    if value < low || value >= bound {
+        return Err("Native inventory count exceeds its original integer storage".to_string());
+    }
+    Ok(())
+}
+
+/// Counter read policy name (`NativeModItems::read`).
+pub fn counter_arithmetic(encoding: Scalar) -> &'static str {
+    match encoding {
+        Scalar::Float32 => "binary32",
+        Scalar::Int32 => "int32",
+        _ => "binary64",
+    }
+}
+
+/// Packed write bit toggle (`NativeModItems::write`, bits leg):
+/// nil clears the bit, non-zero sets it, truncated to store width.
+pub fn packed_write(previous: i64, mask: i64, count: i64, encoding: Scalar) -> i64 {
+    let next = if count == 0 { previous & !mask } else { previous | mask };
+    let bits = storage_bytes(encoding) * 8;
+    if bits >= 64 {
+        return next;
+    }
+    if matches!(encoding, Scalar::Int8 | Scalar::Int16 | Scalar::Int32 | Scalar::Int64) {
+        let shift = 64 - bits as u32;
+        (next << shift) >> shift
+    } else {
+        next & ((1i64 << bits) - 1)
+    }
+}
+
+/// Saved weapon request row (`NativeItemCheckpoint`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRequest {
+    pub actor_slot: u32,
+    pub actor_generation: u32,
+    pub id: usize,
+    pub item: Option<String>,
+    pub status: String,
+}
+
+/// `readNativeItemCheckpoint` validation leg: version literal 1,
+/// monotonically unique ids and actors, selection membership.
+pub fn validate_item_checkpoint(next_request: usize, requests: &[SavedRequest], selection_items: &[String]) -> Result<(), String> {
+    let mut ids: HashSet<usize> = HashSet::new();
+    let mut actors: HashSet<(u32, u32)> = HashSet::new();
+    for request in requests {
+        let key = (request.actor_slot, request.actor_generation);
+        if request.id < 1
+            || request.id > next_request
+            || !ids.insert(request.id)
+            || !actors.insert(key)
+            || !matches!(request.status.as_str(), "pending" | "accepted" | "refused")
+        {
+            return Err("Saved native request differs from its source declaration".to_string());
+        }
+        if let Some(item) = &request.item {
+            if !selection_items.iter().any(|value| value == item) {
+                return Err("Saved native request differs from its source declaration".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 trait PowerOfTwo {
     fn is_power_of_two_within(self, limit: i64) -> bool;
 }
@@ -382,6 +463,20 @@ mod tests {
         let mut declaration = make_declaration();
         declaration.items.as_mut().unwrap().definitions.push(ItemDefinition { item: "a:rockets".to_string(), is_weapon: false, ammo: None });
         assert_eq!(validate_native_mod_items(&declaration, 8).unwrap_err(), "Native item definition lacks source storage");
+    }
+
+    #[test]
+    fn counter_and_checkpoint_kernels() {
+        assert!(validate_counter(10.0, Scalar::Int32).is_ok());
+        assert!(validate_counter(-1.0, Scalar::Uint8).is_err());
+        assert!(validate_counter(3.5, Scalar::Int32).is_err());
+        assert!(validate_counter(1e9, Scalar::Float32).is_ok());
+        assert_eq!(counter_arithmetic(Scalar::Float32), "binary32");
+        assert_eq!(counter_arithmetic(Scalar::Int32), "int32");
+        assert_eq!(packed_write(0, 2, 1, Scalar::Int32), 2);
+        assert_eq!(packed_write(3, 2, 0, Scalar::Int32), 1);
+        assert!(validate_item_checkpoint(2, &[SavedRequest { actor_slot: 1, actor_generation: 0, id: 1, item: Some("w:blaster".to_string()), status: "pending".to_string() }], &["w:blaster".to_string()]).is_ok());
+        assert!(validate_item_checkpoint(1, &[SavedRequest { actor_slot: 1, actor_generation: 0, id: 2, item: None, status: "pending".to_string() }], &[]).is_err());
     }
 
     #[test]

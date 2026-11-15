@@ -1,9 +1,268 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Native mod provider validation.
-//! Port of `validateNativeModDeclaration` from
-//! `src/compat/q2/native-mod-provider.ts` (record subset).
+//! Native mod provider dispatch over the guest call runner.
+//! Dispatch seam of `NativeModProvider` in
+//! `src/compat/q2/native-mod-provider.ts`: build one `GuestCallRequest`
+//! per source call and drive it through `GuestCallRunner::invoke`.
+//! Scalar conversion, value layout, and numeric result extraction
+//! mirror the `scalar` / `layout` / `numberResult` helpers plus
+//! `storageBytes` in the same file. The full provider lifecycle
+//! (`initialize` / `project` / `release` / checkpoint) stays host-side
+//! (`ModHostServices`); only the dispatch leg lives here.
+//!
+//! NEEDS-LIB-REGISTRATION: no new module for this file (registered).
 
 use std::collections::HashSet;
+
+use quake_contracts::execution::{GuestCallResult, GuestCallValue, GuestStorage, GuestValueLayout};
+
+use crate::abi_plan::{CallAbiKind, GuestCallSignature, I386Call};
+use crate::guest_runner::{GuestCallRequest, GuestCallRunner, GuestCpuDrive};
+use crate::guest_regs::ProcessorState;
+use crate::x87::X87Memory;
+
+/// Native scalar kinds (`NativeModScalar`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeScalar {
+    Int8,
+    Uint8,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Int64,
+    Uint64,
+    Float32,
+    Float64,
+}
+
+fn scalar_storage(kind: NativeScalar) -> GuestStorage {
+    match kind {
+        NativeScalar::Int8 => GuestStorage::Int8,
+        NativeScalar::Uint8 => GuestStorage::Uint8,
+        NativeScalar::Int16 => GuestStorage::Int16,
+        NativeScalar::Uint16 => GuestStorage::Uint16,
+        NativeScalar::Int32 => GuestStorage::Int32,
+        NativeScalar::Uint32 => GuestStorage::Uint32,
+        NativeScalar::Int64 => GuestStorage::Int64,
+        NativeScalar::Uint64 => GuestStorage::Uint64,
+        NativeScalar::Float32 => GuestStorage::Float32,
+        NativeScalar::Float64 => GuestStorage::Float64,
+    }
+}
+
+fn integer_max(kind: NativeScalar) -> Option<i64> {
+    match kind {
+        NativeScalar::Int8 => Some(127),
+        NativeScalar::Int16 => Some(32767),
+        NativeScalar::Uint8 => Some(255),
+        NativeScalar::Uint16 => Some(65535),
+        NativeScalar::Int32 => Some(0x7fff_ffff),
+        NativeScalar::Uint32 => Some(0xffff_ffff),
+        NativeScalar::Int64 | NativeScalar::Uint64 => None,
+        NativeScalar::Float32 | NativeScalar::Float64 => None,
+    }
+}
+
+fn scalar_name(kind: NativeScalar) -> &'static str {
+    match kind {
+        NativeScalar::Int8 => "int8",
+        NativeScalar::Uint8 => "uint8",
+        NativeScalar::Int16 => "int16",
+        NativeScalar::Uint16 => "uint16",
+        NativeScalar::Int32 => "int32",
+        NativeScalar::Uint32 => "uint32",
+        NativeScalar::Int64 => "int64",
+        NativeScalar::Uint64 => "uint64",
+        NativeScalar::Float32 => "float32",
+        NativeScalar::Float64 => "float64",
+    }
+}
+
+/// `scalar` in `native-mod-provider.ts`: convert a source number to
+/// the call value for `kind`, rejecting out-of-range magnitudes with
+/// the TS `RangeError` text.
+pub fn scalar(value: f64, kind: NativeScalar) -> Result<GuestCallValue, String> {
+    if !value.is_finite() {
+        return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+    }
+    match kind {
+        NativeScalar::Float32 => {
+            let rounded = value as f32;
+            if !rounded.is_finite() {
+                return Err("Native mod value exceeds float32".to_string());
+            }
+            Ok(GuestCallValue::Float32(rounded))
+        }
+        NativeScalar::Float64 => Ok(GuestCallValue::Float64(value)),
+        NativeScalar::Int64 => {
+            let integer = value.trunc();
+            if integer < -9_223_372_036_854_775_808.0 || integer > 9_223_372_036_854_775_807.0 {
+                return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+            }
+            Ok(GuestCallValue::Int64(integer as i64))
+        }
+        NativeScalar::Uint64 => {
+            let integer = value.trunc();
+            if integer < 0.0 || integer > 9_223_372_036_854_775_807.0 {
+                return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+            }
+            Ok(GuestCallValue::Uint64(integer as u64))
+        }
+        _ => {
+            let integer = value.trunc();
+            if !integer.is_finite() {
+                return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+            }
+            let maximum = integer_max(kind).unwrap_or(0);
+            if kind == NativeScalar::Int8 || kind == NativeScalar::Int16 {
+                if integer < -maximum as f64 - 1.0 || integer > maximum as f64 {
+                    return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+                }
+                Ok(GuestCallValue::Int32(integer as i32))
+            } else if kind == NativeScalar::Uint8 || kind == NativeScalar::Uint16 {
+                if integer < 0.0 || integer > maximum as f64 {
+                    return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+                }
+                Ok(GuestCallValue::Uint32(integer as u32))
+            } else if kind == NativeScalar::Int32 {
+                if integer < -2_147_483_648.0 || integer > 2_147_483_647.0 {
+                    return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+                }
+                Ok(GuestCallValue::Int32(integer as i32))
+            } else {
+                if integer < 0.0 || integer > 0xffff_ffff_f64 {
+                    return Err(format!("Native mod value exceeds {}", scalar_name(kind)));
+                }
+                Ok(GuestCallValue::Uint32(integer as u32))
+            }
+        }
+    }
+}
+
+/// `storageBytes` leg used for field sizes: width of a scalar store.
+pub fn storage_bytes(kind: NativeScalar) -> usize {
+    match kind {
+        NativeScalar::Int8 | NativeScalar::Uint8 => 1,
+        NativeScalar::Int16 | NativeScalar::Uint16 => 2,
+        NativeScalar::Int32 | NativeScalar::Uint32 | NativeScalar::Float32 => 4,
+        NativeScalar::Int64 | NativeScalar::Uint64 | NativeScalar::Float64 => 8,
+    }
+}
+
+/// `numberResult` in `native-mod-provider.ts`: a void result reads as
+/// zero; aggregates and pointers cannot feed a numeric callback.
+pub fn number_result(result: &GuestCallResult) -> Result<f64, String> {
+    match result {
+        GuestCallResult::Void => Ok(0.0),
+        GuestCallResult::Value(value) => match value {
+            GuestCallValue::Pointer(_) | GuestCallValue::Aggregate { .. } => {
+                Err("Native mod operation must return a scalar".to_string())
+            }
+            GuestCallValue::Int32(value) => Ok(*value as f64),
+            GuestCallValue::Uint32(value) => Ok(*value as f64),
+            GuestCallValue::Int64(value) => Ok(*value as f64),
+            GuestCallValue::Uint64(value) => Ok(*value as f64),
+            GuestCallValue::Float32(value) => Ok(*value as f64),
+            GuestCallValue::Float64(value) => Ok(*value),
+        },
+    }
+}
+
+/// Value kinds that cross the call boundary (`NativeModValue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeValueKind {
+    Scalar(NativeScalar),
+    Time(NativeScalar),
+    Vector,
+    String,
+    Client,
+    Actor,
+    Address,
+    Userinfo,
+    UserCommand,
+}
+
+/// `layout` in `native-mod-provider.ts`: storage layout for a value.
+pub fn layout(kind: NativeValueKind) -> GuestValueLayout {
+    let storage = match kind {
+        NativeValueKind::Scalar(scalar) => scalar_storage(scalar),
+        NativeValueKind::Time(encoding) => scalar_storage(encoding),
+        NativeValueKind::Client => GuestStorage::Int32,
+        NativeValueKind::Actor
+        | NativeValueKind::Address
+        | NativeValueKind::Vector
+        | NativeValueKind::String
+        | NativeValueKind::Userinfo
+        | NativeValueKind::UserCommand => GuestStorage::Pointer,
+    };
+    GuestValueLayout::Scalar { storage }
+}
+
+/// One native source call dispatch target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeEntry {
+    /// Named image export (`{ kind: "export", name }`).
+    Export(String),
+    /// Image-relative offset from the module base.
+    Rva(u64),
+}
+
+/// One native source call (`NativeModSourceCall` dispatch subset).
+#[derive(Clone, Debug)]
+pub struct NativeSourceCall {
+    pub entry: NativeEntry,
+    pub signature: GuestCallSignature,
+    pub arguments: Vec<GuestCallValue>,
+}
+
+/// Build the `GuestCallRequest` for one source call.
+pub fn native_call_request(
+    module: &str,
+    target: u64,
+    call: &NativeSourceCall,
+    instruction_budget: u64,
+) -> GuestCallRequest {
+    GuestCallRequest {
+        module: module.to_string(),
+        target,
+        signature: call.signature.clone(),
+        arguments: call.arguments.clone(),
+        instruction_budget,
+    }
+}
+
+/// Dispatch one synthetic native entry through `GuestCallRunner::invoke`.
+pub fn invoke_native_call(
+    runner: &mut GuestCallRunner,
+    state: &mut ProcessorState,
+    memory: &mut dyn X87Memory,
+    run_slice: &mut dyn GuestCpuDrive,
+    module: &str,
+    target: u64,
+    call: &NativeSourceCall,
+    instruction_budget: u64,
+) -> Result<GuestCallResult, String> {
+    let request = native_call_request(module, target, call, instruction_budget);
+    runner.invoke(state, memory, run_slice, request)
+}
+
+/// Windows-i386 cdecl scalar signature helper.
+pub fn cdecl_signature(
+    parameters: Vec<GuestStorage>,
+    result: Option<GuestStorage>,
+) -> GuestCallSignature {
+    GuestCallSignature {
+        abi: CallAbiKind::WindowsI386 {
+            call: I386Call::Cdecl,
+        },
+        parameters: parameters
+            .into_iter()
+            .map(|storage| GuestValueLayout::Scalar { storage })
+            .collect(),
+        result: result.map(|storage| GuestValueLayout::Scalar { storage }),
+        variadic: false,
+    }
+}
 
 /// Actor record header (subset).
 #[derive(Clone, Debug)]
@@ -77,6 +336,22 @@ impl Default for NativeModProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
+    use crate::guest_runner::GuestCallbackTable;
+    use crate::memory::GuestMemory;
+
+    fn test_state(architecture: Architecture, ip: u64, stack: u64) -> ProcessorState {
+        create_guest_processor_state(ProcessorInitialState {
+            architecture,
+            instruction_pointer: ip,
+            stack_pointer: stack,
+            flags: 0x202,
+            x87_control_word: 0x37f,
+            mxcsr: 0x1f80,
+            mxcsr_mask: 0xffff,
+        })
+        .unwrap()
+    }
 
     #[test]
     fn records_and_fields() {
@@ -101,5 +376,66 @@ mod tests {
         assert!(provider.tick().is_err());
         provider.close();
         assert!(provider.tick().is_err());
+    }
+
+    #[test]
+    fn scalar_ranges() {
+        assert_eq!(scalar(5.9, NativeScalar::Int32).unwrap(), GuestCallValue::Int32(5));
+        assert!(scalar(f64::NAN, NativeScalar::Int32).is_err());
+        assert!(scalar(1e30, NativeScalar::Float32).is_err());
+        assert!(scalar(2e9, NativeScalar::Int32).is_err());
+        assert!(scalar(-1.0, NativeScalar::Uint8).is_err());
+        assert_eq!(scalar(255.0, NativeScalar::Uint8).unwrap(), GuestCallValue::Uint32(255));
+        assert_eq!(scalar(-128.0, NativeScalar::Int8).unwrap(), GuestCallValue::Int32(-128));
+        assert_eq!(storage_bytes(NativeScalar::Float64), 8);
+    }
+
+    #[test]
+    fn results_and_layouts() {
+        assert_eq!(number_result(&GuestCallResult::Void).unwrap(), 0.0);
+        assert_eq!(number_result(&GuestCallResult::Value(GuestCallValue::Int32(-3))).unwrap(), -3.0);
+        assert!(number_result(&GuestCallResult::Value(GuestCallValue::Pointer(None))).is_err());
+        assert_eq!(
+            layout(NativeValueKind::Client),
+            GuestValueLayout::Scalar { storage: GuestStorage::Int32 }
+        );
+        assert_eq!(
+            layout(NativeValueKind::UserCommand),
+            GuestValueLayout::Scalar { storage: GuestStorage::Pointer }
+        );
+        assert_eq!(
+            layout(NativeValueKind::Time(NativeScalar::Float32)),
+            GuestValueLayout::Scalar { storage: GuestStorage::Float32 }
+        );
+    }
+
+    #[test]
+    fn provider_dispatches_synthetic_entry() {
+        let mut memory = GuestMemory::new(0x100_000);
+        let table = GuestCallbackTable::new(4, 0x30_000);
+        let mut runner = GuestCallRunner::new("native-mod-test".to_string(), 4, 0x31_000, table, None).unwrap();
+        let mut state = test_state(Architecture::I386, 0x1000, 0x8000);
+        let mut run = |_state: &mut ProcessorState,
+                       _budget: u64,
+                       return_address: u64,
+                       _memory: &mut dyn X87Memory|
+         -> crate::guest_runner::GuestExecutionStop {
+            crate::guest_runner::GuestExecutionStop::Return {
+                instructions: 1,
+                byte_offset: return_address as i64,
+            }
+        };
+        let call = NativeSourceCall {
+            entry: NativeEntry::Export("SyntheticExport".to_string()),
+            signature: cdecl_signature(vec![GuestStorage::Int32], Some(GuestStorage::Int32)),
+            arguments: vec![GuestCallValue::Int32(41)],
+        };
+        let result = invoke_native_call(&mut runner, &mut state, &mut memory, &mut run, "native-mod-test", 0x1000, &call, 1000).unwrap();
+        // The synthetic drive returns with eax untouched (fresh state),
+        // so the int32 result reads back as zero.
+        assert_eq!(result, GuestCallResult::Value(GuestCallValue::Int32(0)));
+        let request = native_call_request("native-mod-test", 0x1000, &call, 0);
+        assert_eq!(request.target, 0x1000);
+        assert_eq!(request.arguments.len(), 1);
     }
 }

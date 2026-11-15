@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Windows guest contracts.
-//! Port of `src/guest/runtime/windows/contracts.ts`.
+//! Port of `src/guest/runtime/windows/contracts.ts` (`canonical`,
+//! capabilities subset, coverage, `UnsupportedWindowsImport`).
 
 use std::collections::HashMap;
 
@@ -58,6 +59,17 @@ pub fn initialize_valid(budget: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// `canonical`: lowercase the `.dll` basename (`\` / `/` separators).
+pub fn canonical_library(library: &str) -> String {
+    let base = library.replace('\\', "/").rsplit('/').next().unwrap_or(library);
+    let lowered = base.to_ascii_lowercase();
+    if lowered.ends_with(".dll") {
+        lowered
+    } else {
+        format!("{lowered}.dll")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +92,13 @@ mod tests {
         assert!(!coverage.supported);
         assert!(initialize_valid(0).is_err());
         assert!(initialize_valid(100).is_ok());
+    }
+
+    #[test]
+    fn canonical_names() {
+        assert_eq!(canonical_library("kernel32.dll"), "kernel32.dll");
+        assert_eq!(canonical_library("C:\\Windows\\KERNEL32"), "kernel32.dll");
+        assert_eq!(canonical_library("ucrtbase.dll"), "ucrtbase.dll");
+        assert_eq!(canonical_library("libstdc++"), "libstdc++.dll");
     }
 }

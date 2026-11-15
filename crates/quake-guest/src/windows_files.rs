@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Windows file host.
-//! Port of `WindowsFile` from
-//! `src/guest/runtime/windows/contracts.ts`.
+//! Port of `WindowsFile` / `handleAt` / `FlushFileBuffers` from
+//! `src/guest/runtime/windows/contracts.ts` and
+//! `src/guest/runtime/windows/kernel.ts` (`installFiles`).
 
 use std::collections::HashMap;
 
@@ -25,12 +26,15 @@ impl WindowsFiles {
         handle
     }
 
+    /// `WindowsFile.read(offset, length)`: short read at EOF (the TS
+    /// `Uint8Array.slice` semantics), `Err` only for unknown handles.
     pub fn read(&self, handle: u32, offset: usize, length: usize) -> Result<Vec<u8>, String> {
         let data = self.files.get(&handle).ok_or("Windows file is not open")?;
-        if offset + length > data.len() {
-            return Err("Windows file read is out of range".to_string());
+        if offset >= data.len() {
+            return Ok(Vec::new());
         }
-        Ok(data[offset..offset + length].to_vec())
+        let end = (offset + length).min(data.len());
+        Ok(data[offset..end].to_vec())
     }
 
     pub fn write(&mut self, handle: u32, offset: usize, bytes: &[u8]) -> Result<usize, String> {
@@ -62,6 +66,20 @@ impl WindowsFiles {
             .map(|_| ())
             .ok_or_else(|| "Windows file is not open".to_string())
     }
+
+    /// Whether the handle is open (`handleAt` lookup).
+    pub fn is_open(&self, handle: u32) -> bool {
+        self.files.contains_key(&handle)
+    }
+
+    /// `FlushFileBuffers`: success while the handle is open.
+    pub fn flush(&self, handle: u32) -> Result<(), String> {
+        if self.files.contains_key(&handle) {
+            Ok(())
+        } else {
+            Err("Windows file is not open".to_string())
+        }
+    }
 }
 
 
@@ -81,5 +99,22 @@ mod tests {
         assert_eq!(files.size(handle).unwrap(), 3);
         files.close(handle).unwrap();
         assert!(files.close(handle).is_err());
+    }
+
+    #[test]
+    fn short_read_flush_and_is_open() {
+        let mut files = WindowsFiles::new();
+        let handle = files.open();
+        assert!(files.is_open(handle));
+        files.write(handle, 0, b"abc").unwrap();
+        // Short read at EOF and empty reads past the end (TS `slice`).
+        assert_eq!(files.read(handle, 1, 10).unwrap(), b"bc");
+        assert_eq!(files.read(handle, 10, 4).unwrap(), Vec::<u8>::new());
+        assert!(files.flush(handle).is_ok());
+        assert!(files.flush(handle + 99).is_err());
+        files.close(handle).unwrap();
+        assert!(!files.is_open(handle));
+        assert!(files.flush(handle).is_err());
+        assert!(files.read(handle, 0, 1).is_err());
     }
 }

@@ -303,3 +303,474 @@ mod tests {
         assert!(stub.polls_quit());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Buffered SDL audio device. Port of `src/platform/audio.ts`
+// (`SdlAudioOptions`, `SdlAudioDevice`, `SdlAudioUnavailableError`).
+// No SDL FFI backend exists in this crate (`SdlStub` states it as
+// "no FFI"), so the queued audio lives in memory: the device exposes
+// the exact format validation, probing, queueing, pause and playback
+// accounting of the TS class over a buffered port. SDL2/SDL3 library
+// loading, device enumeration, hardware buffer negotiation and the
+// performance-counter clock are the OS-backend remainder; the buffered
+// device accepts any valid device name and reports an empty output
+// list until that backend lands.
+
+/// `SdlAudioOptions` in `src/platform/audio.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SdlAudioOptions {
+    pub sample_rate: i64,
+    pub channels: u8,
+    pub sample_bits: u8,
+    pub device_name: Option<String>,
+    pub buffer_frames: i64,
+}
+
+impl Default for SdlAudioOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: 44100,
+            channels: 2,
+            sample_bits: 16,
+            device_name: None,
+            buffer_frames: 1024,
+        }
+    }
+}
+
+/// An unavailable native device leaves source `SNDDMA_Init`
+/// unstarted (`SdlAudioUnavailableError`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SdlAudioUnavailableError(pub String);
+
+impl std::fmt::Display for SdlAudioUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SdlAudioUnavailableError {}
+
+/// Audio open failure: `Invalid` mirrors the plain `Error`s the TS
+/// class throws for bad options, `Unavailable` the
+/// `SdlAudioUnavailableError` device failures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SdlAudioError {
+    Invalid(String),
+    Unavailable(SdlAudioUnavailableError),
+}
+
+impl std::fmt::Display for SdlAudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SdlAudioError::Invalid(message) => write!(f, "{message}"),
+            SdlAudioError::Unavailable(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SdlAudioError {}
+
+impl SdlAudioError {
+    pub fn invalid(message: &str) -> Self {
+        Self::Invalid(message.to_string())
+    }
+
+    pub fn unavailable(message: &str) -> Self {
+        Self::Unavailable(SdlAudioUnavailableError(message.to_string()))
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+/// `state` in `src/platform/audio.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdlAudioState {
+    Paused,
+    Playing,
+    Closed,
+}
+
+struct BufferedPort {
+    queue: std::collections::VecDeque<u8>,
+}
+
+impl BufferedPort {
+    fn queued_bytes(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        self.queue.extend(bytes.iter().copied());
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+}
+
+/// Buffered `SdlAudioDevice` (`src/platform/audio.ts`).
+pub struct SdlAudioDevice {
+    device: Option<BufferedPort>,
+    pub sample_rate: i64,
+    pub channels: u8,
+    pub sample_bits: u8,
+    pub device_name: Option<String>,
+    pub buffer_frames: i64,
+    pub max_queued_frames: i64,
+    elapsed_playing: std::time::Duration,
+    playing_since: Option<std::time::Instant>,
+}
+
+pub const SDL_AUDIO_MAX_SAFE_FRAMES: i64 = 9_007_199_254_740_991;
+
+impl SdlAudioDevice {
+    fn validate(options: &SdlAudioOptions) -> Result<(), SdlAudioError> {
+        if !(8000..=192000).contains(&options.sample_rate) {
+            return Err(SdlAudioError::invalid(
+                "Audio sample rate must be an integer in 8000..192000 Hz",
+            ));
+        }
+        if options.channels != 1 && options.channels != 2 {
+            return Err(SdlAudioError::invalid("Audio channels must be mono or stereo"));
+        }
+        if options.sample_bits != 8 && options.sample_bits != 16 {
+            return Err(SdlAudioError::invalid("Audio sample bits must be 8 or 16"));
+        }
+        if let Some(name) = &options.device_name {
+            if name.is_empty() || name.contains('\0') {
+                return Err(SdlAudioError::invalid(
+                    "Audio device name must be nonempty and contain no NUL",
+                ));
+            }
+        }
+        if !(1..=32768).contains(&options.buffer_frames) {
+            return Err(SdlAudioError::invalid(
+                "Audio buffer frames must be an integer in 1..32768",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enumerated output names. The SDL backend is the OS-backend
+    /// remainder, so the buffered device enumerates none.
+    pub fn output_device_names() -> Vec<String> {
+        Vec::new()
+    }
+
+    /// `SdlAudioDevice.open` over the buffered port.
+    pub fn open(options: SdlAudioOptions) -> Result<Self, SdlAudioError> {
+        Self::validate(&options)?;
+        let mut port = BufferedPort {
+            queue: std::collections::VecDeque::new(),
+        };
+        // Both adapters must expose exact input-byte counts while
+        // paused, including resampling tails: probe then clear.
+        let channels = options.channels as usize;
+        let probe_bytes: Vec<u8> = if options.sample_bits == 16 {
+            vec![0u8; channels * 8 * 2]
+        } else {
+            vec![128u8; channels * 8]
+        };
+        port.put(&probe_bytes);
+        let queued_bytes = port.queued_bytes();
+        port.clear();
+        if queued_bytes != probe_bytes.len() || port.queued_bytes() != 0 {
+            return Err(SdlAudioError::unavailable(
+                "SDL audio driver cannot report exact queued input frames at this sample rate",
+            ));
+        }
+        Ok(Self {
+            device: Some(port),
+            sample_rate: options.sample_rate,
+            channels: options.channels,
+            sample_bits: options.sample_bits,
+            device_name: options.device_name,
+            buffer_frames: options.buffer_frames,
+            max_queued_frames: options.sample_rate * 2,
+            elapsed_playing: std::time::Duration::ZERO,
+            playing_since: None,
+        })
+    }
+
+    fn opened(&self) -> Result<(), String> {
+        if self.device.is_none() {
+            return Err("SDL audio device is closed".to_string());
+        }
+        Ok(())
+    }
+
+    fn frame_bytes(&self) -> usize {
+        self.channels as usize * (self.sample_bits as usize / 8)
+    }
+
+    fn playing_duration(&self) -> std::time::Duration {
+        match self.playing_since {
+            None => self.elapsed_playing,
+            Some(started) => self.elapsed_playing + started.elapsed(),
+        }
+    }
+
+    /// Queued input frames, `SdlAudioDevice.queuedFrames`.
+    pub fn queued_frames(&self) -> Result<i64, String> {
+        self.opened()?;
+        let bytes = self.device.as_ref().map(|port| port.queued_bytes()).unwrap_or(0);
+        let frame_bytes = self.frame_bytes();
+        if frame_bytes == 0 || bytes % frame_bytes != 0 {
+            return Err("SDL queued audio size is not frame aligned".to_string());
+        }
+        Ok((bytes / frame_bytes) as i64)
+    }
+
+    /// Logical playing time, including empty-queue silence; not a
+    /// speaker-position measurement (`playbackFrames`).
+    pub fn playback_frames(&self) -> Result<i64, String> {
+        self.opened()?;
+        let nanos = self.playing_duration().as_nanos() as u128;
+        let frames = nanos * self.sample_rate as u128 / 1_000_000_000u128;
+        if frames > SDL_AUDIO_MAX_SAFE_FRAMES as u128 {
+            return Err("SDL playback clock exceeds safe frame positions".to_string());
+        }
+        Ok(frames as i64)
+    }
+
+    fn queue_bytes(&mut self, bytes: &[u8], format16: bool) -> Result<(), String> {
+        self.opened()?;
+        if format16 != (self.sample_bits == 16) {
+            return Err("Audio samples do not match the device format".to_string());
+        }
+        let channels = self.channels as usize;
+        let samples = if format16 { bytes.len() / 2 } else { bytes.len() };
+        if samples % channels != 0 {
+            return Err("Audio sample count is not channel aligned".to_string());
+        }
+        let frames = (samples / channels) as i64;
+        if self.queued_frames()? + frames > self.max_queued_frames {
+            return Err("SDL audio queue exceeds the two-second limit".to_string());
+        }
+        if !bytes.is_empty() {
+            if let Some(port) = self.device.as_mut() {
+                port.put(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue 16-bit samples (`Int16Array` leg of `queue`).
+    pub fn queue_i16(&mut self, samples: &[i16]) -> Result<(), String> {
+        if self.sample_bits != 16 {
+            return Err("Audio samples do not match the device format".to_string());
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.queue_bytes(&bytes, true)
+    }
+
+    /// Queue 8-bit samples (`Uint8Array` leg of `queue`).
+    pub fn queue_u8(&mut self, samples: &[u8]) -> Result<(), String> {
+        if self.sample_bits != 8 {
+            return Err("Audio samples do not match the device format".to_string());
+        }
+        self.queue_bytes(samples, false)
+    }
+
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.opened()?;
+        if let Some(port) = self.device.as_mut() {
+            port.clear();
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<(), String> {
+        self.opened()?;
+        if self.playing_since.is_none() {
+            return Ok(());
+        }
+        self.elapsed_playing = self.playing_duration();
+        self.playing_since = None;
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> Result<(), String> {
+        self.opened()?;
+        if self.playing_since.is_some() {
+            return Ok(());
+        }
+        self.playing_since = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        self.resume()
+    }
+
+    /// True when a named output is no longer enumerated (unplugged);
+    /// the system default follows SDL's own rerouting. The buffered
+    /// device has no enumeration to compare against.
+    pub fn removed(&self) -> Result<bool, String> {
+        self.opened()?;
+        Ok(false)
+    }
+
+    pub fn state(&self) -> SdlAudioState {
+        match &self.device {
+            None => SdlAudioState::Closed,
+            Some(_) if self.playing_since.is_none() => SdlAudioState::Paused,
+            Some(_) => SdlAudioState::Playing,
+        }
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        let device = self.device.take();
+        if device.is_none() {
+            return Ok(());
+        }
+        self.playing_since = None;
+        Ok(())
+    }
+
+    /// `queuedBytes`: bytes the port would report to SDL.
+    pub fn queued_bytes(&self) -> Result<usize, String> {
+        self.opened()?;
+        Ok(self.device.as_ref().map(|port| port.queued_bytes()).unwrap_or(0))
+    }
+}
+
+impl Drop for SdlAudioDevice {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod sdl_audio_tests {
+    use super::*;
+
+    fn stereo16() -> SdlAudioOptions {
+        SdlAudioOptions::default()
+    }
+
+    #[test]
+    fn open_defaults_and_probes() {
+        let device = SdlAudioDevice::open(stereo16()).unwrap();
+        assert_eq!(device.sample_rate, 44100);
+        assert_eq!(device.channels, 2);
+        assert_eq!(device.sample_bits, 16);
+        assert_eq!(device.buffer_frames, 1024);
+        assert_eq!(device.max_queued_frames, 88200);
+        assert_eq!(device.state(), SdlAudioState::Paused);
+        assert_eq!(device.queued_frames().unwrap(), 0);
+        assert_eq!(device.queued_bytes().unwrap(), 0);
+        assert_eq!(SdlAudioDevice::output_device_names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn open_rejects_bad_options() {
+        let mut too_low = stereo16();
+        too_low.sample_rate = 7999;
+        assert_eq!(
+            SdlAudioDevice::open(too_low).err().unwrap().to_string(),
+            "Audio sample rate must be an integer in 8000..192000 Hz"
+        );
+        let mut bad_channels = stereo16();
+        bad_channels.channels = 3;
+        assert_eq!(
+            SdlAudioDevice::open(bad_channels).err().unwrap().to_string(),
+            "Audio channels must be mono or stereo"
+        );
+        let mut bad_bits = stereo16();
+        bad_bits.sample_bits = 24;
+        assert_eq!(
+            SdlAudioDevice::open(bad_bits).err().unwrap().to_string(),
+            "Audio sample bits must be 8 or 16"
+        );
+        let mut bad_name = stereo16();
+        bad_name.device_name = Some("".to_string());
+        assert_eq!(
+            SdlAudioDevice::open(bad_name).err().unwrap().to_string(),
+            "Audio device name must be nonempty and contain no NUL"
+        );
+        let mut bad_buffer = stereo16();
+        bad_buffer.buffer_frames = 0;
+        assert_eq!(
+            SdlAudioDevice::open(bad_buffer).err().unwrap().to_string(),
+            "Audio buffer frames must be an integer in 1..32768"
+        );
+        assert!(!SdlAudioError::invalid("x").is_unavailable());
+        assert!(SdlAudioError::unavailable("x").is_unavailable());
+    }
+
+    #[test]
+    fn queues_aligns_and_caps() {
+        let mut device = SdlAudioDevice::open(stereo16()).unwrap();
+        device.queue_i16(&[100, -100, 200, -200]).unwrap();
+        assert_eq!(device.queued_frames().unwrap(), 2);
+        assert_eq!(device.queued_bytes().unwrap(), 8);
+        // Odd sample count is not channel aligned.
+        assert_eq!(
+            device.queue_i16(&[1, 2, 3]).unwrap_err(),
+            "Audio sample count is not channel aligned"
+        );
+        // 8-bit leg mismatches a 16-bit device.
+        assert_eq!(
+            device.queue_u8(&[128]).unwrap_err(),
+            "Audio samples do not match the device format"
+        );
+        // The two-second cap holds.
+        let mut capped = SdlAudioDevice::open(stereo16()).unwrap();
+        capped.queue_i16(&vec![0i16; (capped.max_queued_frames as usize) * 2]).unwrap();
+        assert_eq!(capped.queued_frames().unwrap(), capped.max_queued_frames);
+        assert_eq!(
+            capped.queue_i16(&[0, 0]).unwrap_err(),
+            "SDL audio queue exceeds the two-second limit"
+        );
+        // Empty queue is a no-op success.
+        capped.clear().unwrap();
+        assert_eq!(capped.queued_frames().unwrap(), 0);
+    }
+
+    #[test]
+    fn eight_bit_and_mono() {
+        let mut device = SdlAudioDevice::open(SdlAudioOptions {
+            sample_rate: 8000,
+            channels: 1,
+            sample_bits: 8,
+            device_name: Some("device-a".to_string()),
+            buffer_frames: 64,
+        })
+        .unwrap();
+        assert_eq!(device.device_name.as_deref(), Some("device-a"));
+        device.queue_u8(&[0, 255, 128]).unwrap();
+        assert_eq!(device.queued_frames().unwrap(), 3);
+        assert_eq!(device.queued_bytes().unwrap(), 3);
+    }
+
+    #[test]
+    fn pause_resume_close() {
+        let mut device = SdlAudioDevice::open(stereo16()).unwrap();
+        device.pause().unwrap();
+        assert_eq!(device.state(), SdlAudioState::Paused);
+        device.resume().unwrap();
+        assert_eq!(device.state(), SdlAudioState::Playing);
+        device.start().unwrap();
+        assert_eq!(device.state(), SdlAudioState::Playing);
+        let first = device.playback_frames().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(device.playback_frames().unwrap() >= first);
+        device.pause().unwrap();
+        assert_eq!(device.state(), SdlAudioState::Paused);
+        let frozen = device.playback_frames().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(device.playback_frames().unwrap(), frozen);
+        assert_eq!(device.removed().unwrap(), false);
+        device.close().unwrap();
+        assert_eq!(device.state(), SdlAudioState::Closed);
+        device.close().unwrap();
+        assert_eq!(device.queued_frames().unwrap_err(), "SDL audio device is closed");
+    }
+}

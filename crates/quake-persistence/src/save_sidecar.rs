@@ -5,10 +5,11 @@
 //! `src/persistence/q2-save-folder.ts`.
 
 use quake_foundation::sha256;
+use std::path::Path;
 
 use crate::container;
 use crate::save_image::{parse_save_image, SaveImage};
-use crate::save_value::decode_checkpoint_value;
+use crate::save_value::{decode_checkpoint_value, SaveFormatError};
 use crate::write::write_save_image;
 
 /// Signature prefixing every sidecar file.
@@ -118,6 +119,37 @@ pub fn decode_save_sidecar(bytes: &[u8], digest: &[u8; 32]) -> Option<SaveImage>
     parse_save_image(&value).ok()
 }
 
+/// Encode a sidecar and write it to `path`, creating parent
+/// directories (`writeSavedGame`'s sidecar write over `std::fs`).
+pub fn write_save_sidecar_file(
+    digest: &[u8; 32],
+    image: &SaveImage,
+    path: &Path,
+) -> Result<(), SaveFormatError> {
+    let bytes = encode_save_sidecar(digest, image);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| SaveFormatError {
+                path: "save.write".to_string(),
+                message: error.to_string(),
+            })?;
+        }
+    }
+    std::fs::write(path, bytes).map_err(|error| SaveFormatError {
+        path: "save.write".to_string(),
+        message: error.to_string(),
+    })
+}
+
+/// The image in the sidecar file at `path` when it was written
+/// beside exactly the original content `digest` names; `None` when
+/// the file is absent, mismatched, or unreadable (`readSavedGame`'s
+/// sidecar probe).
+pub fn read_save_sidecar_file(path: &Path, digest: &[u8; 32]) -> Option<SaveImage> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_save_sidecar(&bytes, digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +185,25 @@ mod tests {
         assert_eq!(decode_save_sidecar(&bytes, &[0u8; 32]), None);
         assert_eq!(decode_save_sidecar(&bytes[..10], &digest), None);
         assert_eq!(decode_save_sidecar(&[], &digest), None);
+    }
+
+    #[test]
+    fn sidecar_round_trips_through_tempdir() {
+        let root = std::env::temp_dir().join(format!(
+            "quake-save-sidecar-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("saves").join("slot1.qtsave");
+        let image = sample_image();
+        let digest = digest_bytes(b"original files");
+        write_save_sidecar_file(&digest, &image, &path).unwrap();
+        let loaded = read_save_sidecar_file(&path, &digest).expect("sidecar loads");
+        assert_eq!(loaded.actors, image.actors);
+        assert_eq!(loaded.next_event_sequence, 3);
+        assert_eq!(read_save_sidecar_file(&path, &[0u8; 32]), None);
+        assert_eq!(read_save_sidecar_file(&root.join("absent.qtsave"), &digest), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
