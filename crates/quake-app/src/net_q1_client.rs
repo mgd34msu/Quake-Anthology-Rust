@@ -505,9 +505,9 @@ mod tests {
             MoveCommand {
                 acknowledged_server_time_seconds: command.acknowledged_server_time_seconds,
                 view_angles: [
-                    command.view_angles.x,
-                    command.view_angles.y,
-                    command.view_angles.z,
+                    command.view_angles.x as f64,
+                    command.view_angles.y as f64,
+                    command.view_angles.z as f64,
                 ],
                 forward_move: command.forward_move as i32,
                 side_move: command.side_move as i32,

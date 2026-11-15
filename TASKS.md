@@ -509,3 +509,12 @@ classes), EngineSession + BSPTree scene + guest memory views
 platform FFI bodies (foundations). Next: port controller.ts,
 close pure-Rust wiring gaps, then compile/test debt pass
 (serialized cargo), then Task K.
+
+## Compile milestone (2026-11-15)
+
+`CARGO_BUILD_JOBS=4 cargo check --workspace` and
+`cargo check --workspace --tests` both pass with 0 errors
+(all 16 crates). Compile debt from waves 6–14 paid down
+crate-by-crate (orchestrator + Ember fix workers). Next:
+run test suites crate-by-crate and fix failures, port
+platform/controller.ts, close host-wiring partials, Task K.

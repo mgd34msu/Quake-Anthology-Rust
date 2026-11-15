@@ -64,26 +64,26 @@ mod knowledge_q1_tests {
     use std::collections::HashMap;
 
     fn q1_fixture() -> HashMap<String, Vec<u8>> {
-        let mut m = HashMap::new();
+        let mut m: HashMap<String, Vec<u8>> = HashMap::new();
         m.insert(
-            "bots/weapons.txt",
+            "bots/weapons.txt".to_string(),
             b"{\n name nailgun\n number 7\n priority 10\n}\n".to_vec(),
         );
         m.insert(
-            "bots/settings_PC.txt",
+            "bots/settings_PC.txt".to_string(),
             b"skill practice\n{\n aiming.max_acceleration 360\n}\n".to_vec(),
         );
-        m.insert("bots/characters.txt", b"{\n name Ranger\n}\n".to_vec());
+        m.insert("bots/characters.txt".to_string(), b"{\n name Ranger\n}\n".to_vec());
         m.insert(
-            "bots/items.txt",
+            "bots/items.txt".to_string(),
             b"{\n name item_health\n flags health\n}\n".to_vec(),
         );
         m.insert(
-            "bots/monsters.txt",
+            "bots/monsters.txt".to_string(),
             b"{\n classname monster_shambler\n}\n".to_vec(),
         );
         m.insert(
-            "bots/chats.txt",
+            "bots/chats.txt".to_string(),
             b"{\n locstring $greeting\n type connected\n time 45\n chance 100\n team false\n}\n"
                 .to_vec(),
         );

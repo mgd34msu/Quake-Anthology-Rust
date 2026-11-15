@@ -3162,7 +3162,7 @@ mod frame_emission_tests {
             client: i32,
             command: &crate::behavior::q3::ai_input::InputUserCommand,
         ) {
-            self.sent.push((client, InputUserCommand {
+            self.sent.push((client, crate::behavior::q3::ai_input::InputUserCommand {
                 server_time: command.server_time,
                 buttons: command.buttons,
                 weapon: command.weapon,

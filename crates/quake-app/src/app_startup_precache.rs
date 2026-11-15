@@ -226,8 +226,13 @@ mod tests {
         append_normalized(
             &mut requests,
             "c1",
-            &["", "progs/a.mdl", "*dyn"],
-            &["", "foo.wav", "sound/bar.wav", "*dyn"],
+            &["".to_string(), "progs/a.mdl".to_string(), "*dyn".to_string()],
+            &[
+                "".to_string(),
+                "foo.wav".to_string(),
+                "sound/bar.wav".to_string(),
+                "*dyn".to_string(),
+            ],
         );
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().any(|r| r.path == "sound/foo.wav"));

@@ -512,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn goal_status_translation() {
+    fn goal_status_translation_cases() {
         assert_eq!(move_to_point_status(10.0, 4.0, 0, 1), 3);
         assert_eq!(move_to_point_status(1.0, 4.0, 0, 0), 3);
         assert_eq!(goal_status_translation(0, 0), 0);

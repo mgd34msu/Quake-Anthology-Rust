@@ -906,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn q1_board_diff() {
+    fn q1_board_diff_updates() {
         let mut board = HashMap::new();
         let mut live = HashMap::new();
         live.insert(0, Q1BoardRow { name: "a".to_string(), colors: 5, frags: 1 });

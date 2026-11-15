@@ -1293,10 +1293,10 @@ mod tests {
         assert!(records.actor(&mut registry, 1022).is_err());
         assert!(records.actor(&mut registry, 2000).is_err());
         // Allocating reference binds on demand; ranges read as None.
-        let referenced = records.reference(&mut registry, 3).unwrap().unwrap();
+        let referenced = Q3GuestRecords::reference(&mut records, &mut registry, 3).unwrap().unwrap();
         assert_eq!(records.slot(&registry, &referenced), Some(3));
-        assert!(records.reference(&mut registry, 1022).unwrap().is_none());
-        assert!(records.reference(&mut registry, -1).unwrap().is_none());
+        assert!(Q3GuestRecords::reference(&mut records, &mut registry, 1022).unwrap().is_none());
+        assert!(Q3GuestRecords::reference(&mut records, &mut registry, -1).unwrap().is_none());
         assert_eq!(records.actor_count(), 2);
         // Foreign proxies need a matching source binding.
         let foreign = registry.allocate_at_source("q3:base", 5, "test");
@@ -1427,7 +1427,7 @@ mod tests {
         assert_eq!(runtime.restart_compatibility().unwrap(), Q3RestartCompatibility::ClientCapacityChanged);
         // A bad carry kind fails at construction.
         let bad = Q3SourceSessionCarry { kind: "q1".to_string(), world: String::new(), clients: Vec::new() };
-        assert!(Q3SourceRuntime::new_with_session_carry(&session, &options(), "q3dm1", "q3:base".to_string(), SessionActorRegistry::new(64), Some(bad)).is_err());
+        assert!(Q3SourceRuntime::<TestHost>::new_with_session_carry(&session, &options(), "q3dm1", "q3:base".to_string(), SessionActorRegistry::new(64), Some(bad)).is_err());
         // Close retires the round.
         runtime.close();
         assert!(runtime.is_retired());

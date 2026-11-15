@@ -475,6 +475,6 @@ mod tests {
         assert!(memory.write_string(0, "hi", 8).is_err());
         let region = memory.span(200, 32, 0).unwrap();
         memory.region_fill(region, 0, 4, 0xff).unwrap();
-        assert_eq!(memory.span_bytes(region).iter().take(4).sum::<u8>(), 0x3fc);
+        assert_eq!(memory.span_bytes(region).iter().take(4).map(|b| *b as u16).sum::<u16>(), 0x3fc);
     }
 }

@@ -767,7 +767,7 @@ mod tests {
         assert_eq!(bind_line("bind mouse1 +attack extra"), None);
     }
 
-    fn layout(format: &str) -> NativeConfigLayout {
+    fn layout_fixture(format: &str) -> NativeConfigLayout {
         NativeConfigLayout {
             format: format.to_string(),
             script: "config.cfg".to_string(),
@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn snapshot_and_read_script() {
-        let layout = layout("quake3");
+        let layout = layout_fixture("quake3");
         let texts = vec![Some(
             "seta volume \"0.7\"\nbind mouse1 \"+attack\"\n".to_string(),
         )];
@@ -806,7 +806,7 @@ mod tests {
         assert!(empty.script.is_none());
         assert!(native_read_bindings(&layout, &[None], None).is_none());
         // KEX translation: star commands and key names land in ours.
-        let kex = layout("kex-quake");
+        let kex = layout_fixture("kex-quake");
         let translated = translate_bind("kex-quake", ("mouse_left".to_string(), "*in_attack".to_string())).unwrap();
         assert_eq!(translated, ("mouse1".to_string(), "+attack".to_string()));
         assert_eq!(written_bind("kex-quake", "mouse1", "+attack"), "bind mouse_left \"*in_attack\"");
@@ -815,7 +815,7 @@ mod tests {
 
     #[test]
     fn layered_merges_effective() {
-        let layout = layout("quake3");
+        let layout = layout_fixture("quake3");
         let texts = vec![Some("seta volume \"0.5\"\n".to_string())];
         let mut effective = EffectiveSet::default();
         effective.cvars.insert("volume".to_string(), "0.9".to_string());

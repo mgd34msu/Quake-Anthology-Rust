@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_words() {
+    fn wrap_words_cases() {
         assert_eq!(wrap_words("hello world foo", 5), vec!["hello", "world", "foo"]);
         assert_eq!(wrap_words("a b c", 11), vec!["a b c"]);
         assert!(wrap_words("", 10).is_empty());

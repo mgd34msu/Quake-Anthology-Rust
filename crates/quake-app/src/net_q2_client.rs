@@ -336,13 +336,14 @@ impl Q2ClientReceiver {
         now_ms: u64,
         host: &mut H,
         commands: Option<&mut dyn Q2CommandSink>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Q2ServerRecord>, String> {
         if self.phase == Q2ReceiverPhase::Closed {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.reader.accept_decoded(records);
         let mut commands = commands;
-        self.dispatch(records, now_ms, host, &mut commands)
+        self.dispatch(records, now_ms, host, &mut commands)?;
+        Ok(records.to_vec())
     }
 
     /// `prepareGameState`: run downloads, then publish the state.

@@ -2866,7 +2866,7 @@ mod tests {
         bytes.extend(12u32.to_le_bytes());
         bytes.extend_from_slice(&(2 * 64u32).to_le_bytes());
         let mut offset = 12u32 + 128;
-        for (path, payload) in [("bots/weapons.txt", b"native"), ("bots/a.txt", b"a")] {
+        for (path, payload) in [("bots/weapons.txt", &b"native"[..]), ("bots/a.txt", &b"a"[..])] {
             let mut entry = vec![0u8; 64];
             entry[..path.len()].copy_from_slice(path.as_bytes());
             entry[56..60].copy_from_slice(&offset.to_le_bytes());

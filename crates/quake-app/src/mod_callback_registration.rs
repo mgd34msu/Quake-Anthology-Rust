@@ -486,7 +486,7 @@ mod tests {
             attack: AttackProvenance {
                 sequence: 0,
                 time: SourceTime::Seconds(0.0),
-                attacker: Some(attacker),
+                attacker: Some(attacker.clone()),
                 inflictor: Some(attacker),
                 originating_projectile: None,
                 weapon: None,

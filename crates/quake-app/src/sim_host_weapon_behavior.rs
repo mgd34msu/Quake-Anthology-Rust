@@ -336,7 +336,7 @@ pub trait Q3NativeGuestHost {
 mod tests {
     use super::*;
 
-    fn module(id: &str, digest: &str) -> ModuleIdentity {
+    fn make_module(id: &str, digest: &str) -> ModuleIdentity {
         ModuleIdentity {
             id: id.to_string(),
             digest: digest.to_string(),
@@ -346,7 +346,7 @@ mod tests {
     }
 
     fn quake_c_definition() -> WeaponBehaviorDefinition {
-        let module = module("q1:custom", "digest-a");
+        let module = make_module("q1:custom", "digest-a");
         WeaponBehaviorDefinition {
             id: "behavior-a".to_string(),
             role: "projectile".to_string(),
@@ -357,7 +357,7 @@ mod tests {
                 function_index: 2,
             }),
             fire: WeaponBehaviorCallback::Quakec {
-                module: module("q1:custom", "digest-a"),
+                module: make_module("q1:custom", "digest-a"),
                 function_index: 1,
             },
         }
@@ -370,7 +370,7 @@ mod tests {
             WeaponBehaviorSourceKind::QuakeC
         );
         let mut qvm = quake_c_definition();
-        let module = module("q3:custom", "digest-b");
+        let module = make_module("q3:custom", "digest-b");
         qvm.fire = WeaponBehaviorCallback::Qvm {
             module: module.clone(),
             instruction_index: 3,
@@ -382,7 +382,7 @@ mod tests {
         );
         let mut native = qvm.clone();
         native.fire = WeaponBehaviorCallback::NativeArtifact {
-            module: module("q3:custom", "digest-b"),
+            module: make_module("q3:custom", "digest-b"),
             image_offset: 0,
             abi_kind: String::new(),
             abi_call: String::new(),
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn qvm_definition_gate() {
-        let module = module("q3:custom", "digest-b");
+        let module = make_module("q3:custom", "digest-b");
         let definition = WeaponBehaviorDefinition {
             id: "behavior-b".to_string(),
             role: "projectile".to_string(),

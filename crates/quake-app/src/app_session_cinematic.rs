@@ -831,7 +831,7 @@ mod tests_cinematic {
         );
         let files = std::collections::HashMap::new();
         assert_eq!(
-            prepare_with(request("nope"), files).unwrap_err(),
+            prepare_with(request("nope"), files).err().unwrap(),
             "Missing campaign cinematic: video/nope.roq"
         );
     }

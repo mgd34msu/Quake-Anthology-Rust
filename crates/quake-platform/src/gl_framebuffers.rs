@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn resolution_failure_names_the_procedure() {
-        let error = load_gl_framebuffers(&FailingContext).unwrap_err();
+        let error = load_gl_framebuffers(&FailingContext).err().expect("failing context");
         assert!(error.contains("glGenFramebuffers"));
         assert!(error.contains("no context"));
     }

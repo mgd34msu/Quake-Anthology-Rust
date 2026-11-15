@@ -534,7 +534,7 @@ mod tests {
         }
     }
 
-    fn world() -> SharedBotWorld {
+    fn fresh_world() -> SharedBotWorld {
         SharedBotWorld::new(&q1_runtime(), 8, "start", 800.0, 100).unwrap()
     }
 
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn entity_allocation_and_retire() {
-        let mut world = world();
+        let mut world = fresh_world();
         world.observe(&[7, 9]);
         assert_eq!(world.entity_id(7).unwrap(), 64);
         assert_eq!(world.entity_id(9).unwrap(), 65);
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn userinfo_and_models() {
-        let mut world = world();
+        let mut world = fresh_world();
         world.observe(&[7]);
         world.set_userinfo(1, "alive");
         assert_eq!(world.userinfo(1), "alive");
@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn checkpoint_round_trip() {
-        let mut world = world();
+        let mut world = fresh_world();
         world.observe(&[7, 9]);
         world.entity_id(7).unwrap();
         world.entity_id(9).unwrap();
@@ -633,7 +633,7 @@ mod tests {
         let image = world.checkpoint();
         assert_eq!(image.version, 1);
         assert_eq!(image.source, "q1");
-        let mut restored = world();
+        let mut restored = fresh_world();
         restored.observe(&[7, 9]);
         restored.restore_checkpoint(&image).unwrap();
         assert_eq!(restored.checkpoint(), image);
