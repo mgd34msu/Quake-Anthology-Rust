@@ -629,13 +629,7 @@ impl SessionMods {
         let mut appearances: HashMap<ActorId, Vec<SimulationPresentation>> = HashMap::new();
         for entry in &self.active {
             for (actor, group) in entry.runtime.appearance_overrides() {
-                let mut grouped: HashMap<ActorId, Vec<SimulationPresentation>> = HashMap::new();
-                for appearance in group {
-                    grouped.entry(actor).or_default().push(appearance);
-                }
-                for (actor, presentations) in grouped {
-                    appearances.insert(actor, presentations);
-                }
+                appearances.insert(actor, group);
             }
         }
         Ok(appearances)
@@ -649,8 +643,8 @@ impl SessionMods {
         }
         self.busy = true;
         let result = (|| {
-            for entry in &mut self.active {
-                entry.runtime.advance(frame)?;
+            for index in 0..self.active.len() {
+                self.active[index].runtime.advance(frame)?;
                 self.assert_open()?;
             }
             Ok(())
@@ -725,10 +719,10 @@ impl SessionMods {
     pub fn checkpoint_for_travel(&mut self) -> Result<ModTravelCheckpoint, String> {
         self.exclusive(|this| {
             let mut mods = Vec::new();
-            for entry in &mut this.active {
-                let index = this.prepared_index(&entry.identity.selection)?;
+            for entry_index in 0..this.active.len() {
+                let index = this.prepared_index(&this.active[entry_index].identity.selection)?;
                 let state = if this.prepared[&index].prepared.travel() == Some(TravelKind::Retain) {
-                    Some(entry.runtime.checkpoint()?)
+                    Some(this.active[entry_index].runtime.checkpoint()?)
                 } else {
                     None
                 };
@@ -737,7 +731,7 @@ impl SessionMods {
                     this.validate_state(&index, state)?;
                 }
                 mods.push(quake_contracts::mods::ModTravelEntry {
-                    identity: entry.identity.clone(),
+                    identity: this.active[entry_index].identity.clone(),
                     state,
                 });
             }
@@ -960,13 +954,13 @@ impl SessionMods {
 
     fn capture(&mut self) -> Result<ModSessionCheckpoint, String> {
         let mut mods = Vec::new();
-        for entry in &mut self.active {
-            let state = entry.runtime.checkpoint()?;
+        for index in 0..self.active.len() {
+            let state = self.active[index].runtime.checkpoint()?;
             self.assert_open()?;
-            let key = mod_selection_key(&entry.identity.selection)?;
+            let key = mod_selection_key(&self.active[index].identity.selection)?;
             self.validate_state(&key, &state)?;
             mods.push(quake_contracts::mods::ModCheckpoint {
-                identity: entry.identity.clone(),
+                identity: self.active[index].identity.clone(),
                 state,
             });
         }

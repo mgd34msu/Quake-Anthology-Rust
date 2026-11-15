@@ -323,11 +323,11 @@ impl SequenceMarker for i64 {
 pub fn qw_prediction_profile(base: &QwMovementProfile) -> QwMovementProfile {
     QwMovementProfile {
         fields: quake_contracts::movement::MovementProfileFields {
-            id: base.fields.id,
+            id: base.fields.id.clone(),
             clock: quake_contracts::time::ClockProfile::Q1Quakeworld {
                 maximum_command_milliseconds: 50,
             },
-            numeric: base.fields.numeric,
+            numeric: base.fields.numeric.clone(),
         },
         parameters: base.parameters.clone(),
     }

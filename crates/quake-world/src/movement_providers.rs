@@ -143,14 +143,14 @@ impl MovementProviderRegistry {
 
     /// Select the provider for a family, or report the absence.
     pub fn select(&self, family: MovementFamily) -> Result<&dyn MovementProvider, String> {
-        self.providers.get(&family).map(|provider| **provider as &dyn _).ok_or_else(|| {
+        self.providers.get(&family).map(|provider| provider.as_ref()).ok_or_else(|| {
             format!("no movement provider registered for family: {}", family.kind())
         })
     }
 
     /// Borrow the provider for a family, if registered.
     pub fn get(&self, family: MovementFamily) -> Option<&dyn MovementProvider> {
-        self.providers.get(&family).map(|provider| **provider as &dyn _)
+        self.providers.get(&family).map(|provider| provider.as_ref())
     }
 
     /// Registered families.

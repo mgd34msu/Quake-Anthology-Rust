@@ -141,5 +141,3 @@ pub use suite::{
 pub mod qc_keys;
 pub mod mod_selection;
 pub mod world_state;
-pub mod savereader_goldens;
-pub mod sb_goldens;

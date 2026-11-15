@@ -703,7 +703,7 @@ pub fn suppresses_profile_bindings(format: &str, loaded_files: usize, bound: boo
 /// `filterArchive()` in `settings/native-config.ts`: classic games
 /// answer everything from their own files; rerelease games leave
 /// unknown names to the user store.
-pub fn filter_archive_names<'a, T: ?Sized>(
+pub fn filter_archive_names<'a, T>(
     entries: &'a [T],
     loaded_files: usize,
     format: &str,

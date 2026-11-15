@@ -56,6 +56,7 @@ pub trait Q3GameEngine {
 }
 
 /// Entity types (`EntityType` in `content/q3/base/shared/definitions.ts`).
+#[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q3EntityType {
     Item = 2,

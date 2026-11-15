@@ -494,18 +494,23 @@ impl GameAi {
     /// [`crate::behavior::q3::ai_context::GameAiContext::restore_save_state`].
     pub fn restore_save_state(&mut self, value: &serde_json::Value) -> Result<(), String> {
         let reader = quake_persistence::save_value::SaveReader::with_path(value, "bot.ai");
-        let err = |e: quake_persistence::save_value::SaveFormatError| e.to_string();
+        fn err(e: quake_persistence::save_value::SaveFormatError) -> String { e.to_string() }
         let number = |name: &str| {
             reader
                 .field(name)
-                .map_err(err.clone())?
+                .map_err(err)?
                 .number()
-                .map_err(err.clone())
+                .map_err(err)
         };
         self.clock.local_time_ms = number("localTime")? as i32;
         self.clock.botlib_residual_ms = number("botlibResidual")? as i32;
         self.clock.last_bot_think_time = number("lastBotThinkTime")? as i32;
-        let context = reader.field("context").map_err(err.clone())?.clone();
+        let context = reader
+            .field("context")
+            .map_err(err)?
+            .raw()
+            .cloned()
+            .ok_or_else(|| "bot.ai context is missing".to_string())?;
         self.context.restore_save_state(&context)
     }
 

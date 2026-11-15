@@ -87,4 +87,3 @@ mod tests {
         assert_eq!(reader.entries.len(), 0);
     }
 }
-pub mod pal_goldens;

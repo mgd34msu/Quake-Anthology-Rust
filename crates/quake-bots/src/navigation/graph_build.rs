@@ -5,12 +5,14 @@
 //! The world is staged behind `NavWorld` (trace + contents);
 //! the live scene providers implement it later.
 
+use std::collections::HashMap;
+
 use quake_contracts::math::{vec3, Vec3};
 
 use super::aas::AasAsset;
 use super::nav::{KexKind, KexNavigationAsset, TraversalHint};
 use super::{
-    aas_travel_mode, at, crouched_profile, distance, kex_travel_mode, navigation_clusters,
+    aas_travel_mode, at, crouched_profile, distance, kex_travel_mode, midpoint, navigation_clusters,
     translated, validate_profile, NavKind, NavigationEdge, NavigationEntityBinding, NavigationNode,
     NavigationProfile, NavigationSource, TravelMode,
 };
@@ -514,7 +516,7 @@ pub fn construct_navigation(
     let crouched = crouched_profile(profile);
     let mut grounded_cache: HashMap<String, Option<Vec3>> = HashMap::new();
     let grounded_once = |posture: &NavigationProfile, point: Vec3, cache: &mut HashMap<String, Option<Vec3>>| -> Option<Vec3> {
-        let key = grounded_key(posture != profile, point);
+        let key = grounded_key(!std::ptr::eq(posture, profile), point);
         if let Some(cached) = cache.get(&key) {
             return *cached;
         }

@@ -316,7 +316,7 @@ pub fn encode_combat_state_value(state: &SavedCombatState) -> Value {
         "mass": state.mass,
         "canTakeDamage": state.can_take_damage,
         "invulnerable": state.invulnerable,
-        "team": state.team.clone().unwrap_or(Value::Null),
+        "team": state.team.clone().map(Value::from).unwrap_or(Value::Null),
     });
     if let Some(v) = state.no_knockback {
         value["noKnockback"] = json!(v);
@@ -1278,7 +1278,7 @@ pub struct CopiedPoweredSet {
 
 /// Inputs the host collects after component source state and its
 /// combat layers have been attached, for `finish()`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DeferredFinishInputs<'a> {
     pub combat: &'a [FullCombatCheckpoint],
     pub inventories: &'a [FullInventoryCheckpoint],
@@ -1298,6 +1298,17 @@ pub struct DeferredFinishInputs<'a> {
     pub storage: &'a dyn Fn(&SavedActorId) -> StorageKind,
     pub legacy: bool,
     pub placeholder: &'a str,
+}
+
+impl std::fmt::Debug for DeferredFinishInputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredFinishInputs")
+            .field("combat", &self.combat)
+            .field("inventories", &self.inventories)
+            .field("recorded", &self.recorded)
+            .field("legacy", &self.legacy)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct RestoreCompletion {
