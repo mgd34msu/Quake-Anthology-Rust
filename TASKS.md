@@ -324,3 +324,5 @@ re-audit after Wave 5.
 - 2026-11-15 after Waves 1–4 green (5,055 tests): A 62→75, B 78→90,
   C 82→90, D1 18→70, D2 19→65, D3 26→60, E 25→45, F 0→40, G 74→85,
   H 54→75, I 2→35, J 2→30 (itself-done %). Weighted Σ ≈ 29.8 → **30%**.
+- 2026-11-15 after Wave 5 green (5,147 tests): A 75→80, D1 70→78,
+  D2 65→75, D3 60→70, I 35→45. Weighted Σ ≈ 33.5 → **34%**.

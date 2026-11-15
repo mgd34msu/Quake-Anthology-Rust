@@ -2672,6 +2672,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(client.phase(), crate::remote_application::RemotePhase::Loading);
+        // Publish a frame: the client becomes active (`unified-client.ts`
+        // only flips to `active` on the first acknowledged frame, and
+        // `componentCommand` refuses any other state).
+        let frame_out = server.publish(1, &[], &[], 50).unwrap();
+        let _frame_in = client
+            .poll(
+                &frame_out.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                50,
+            )
+            .unwrap();
+        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
         // Register a receiver that admits.
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls_clone = calls.clone();
@@ -2681,17 +2692,29 @@ mod tests {
         });
         // Send a component-command via the client lane.
         client.component_command("q3:game", 2, &["jump".to_string()]).unwrap();
-        let cmd_out = client.poll(&[], 50).unwrap();
+        let cmd_out = client.poll(&[], 60).unwrap();
         // Flush server and check the receiver was called.
-        let _ = server.poll(
+        let poll_out = server.poll(
             &cmd_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
-            50,
+            60,
         );
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].1, "q3:game");
         assert_eq!(recorded[0].2, 2);
         assert_eq!(recorded[0].3, vec!["jump".to_string()]);
+        drop(recorded);
+        // Admitted (`true`): the peer survives and the client stays active.
+        assert_eq!(server.peer_count(), 1);
+        assert_eq!(server.host().player_count(), 1);
+        let feedback = client
+            .poll(
+                &poll_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                60,
+            )
+            .unwrap();
+        assert_eq!(feedback.disconnected, None);
+        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
     }
 
     #[test]
@@ -2722,18 +2745,43 @@ mod tests {
                 40,
             )
             .unwrap();
+        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Loading);
+        // Publish a frame: the client becomes active (`unified-client.ts`
+        // only flips to `active` on the first acknowledged frame).
+        let frame_out = server.publish(1, &[], &[], 50).unwrap();
+        let _frame_in = client
+            .poll(
+                &frame_out.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                50,
+            )
+            .unwrap();
+        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Active);
         // No receiver registered: component-command should drop the peer.
         client.component_command("q3:game", 1, &["x".to_string()]).unwrap();
         let cmd_out = client.poll(&[], 60).unwrap();
+        assert!(!cmd_out.outgoing.is_empty());
         let before = server.peer_count();
         assert_eq!(before, 1);
-        let _poll = server.poll(
+        let poll_out = server.poll(
             &cmd_out.outgoing.iter().map(|b| (address.clone(), b.clone())).collect::<Vec<_>>(),
             60,
         );
-        // The peer is now closing; a second poll retires it after the disconnect flush.
-        // At minimum the host did not admit a component command.
-        assert!(!server.host().players().is_empty() || server.peer_count() >= 0);
+        // The host retired the player and logged the exact TS rejection.
+        assert_eq!(server.host().player_count(), 0);
+        assert!(server.logs().iter().any(|line| line.contains("No component command receiver")));
+        // The disconnect carrying the exact reason reaches the client.
+        let disconnect_in = client
+            .poll(
+                &poll_out.outgoing.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+                60,
+            )
+            .unwrap();
+        assert_eq!(disconnect_in.disconnected.as_deref(), Some("No component command receiver"));
+        // TS unified-client.ts:98-102 sets rejected then close() sets closed.
+        assert_eq!(client.phase(), crate::remote_application::RemotePhase::Closed);
+        // The closing peer retires after the disconnect flush window.
+        let _ = server.poll(&[], 2000);
+        assert_eq!(server.peer_count(), 0);
     }
 
     #[test]
