@@ -398,3 +398,17 @@ ported kernels) plus 117 missing files concentrated in app
 simulation hosts (44), Q1 quakec/world (17), foundations (15).
 - After Waves 6–10 integrated (missing-file wave): interim only;
   replaced by the next 9-cluster re-audit.
+
+## Re-audit #2 (after Wave 10, 2026-11-15)
+
+Totals: ported 1,178 (55.1%), partial 866, stub 2, missing 92.
+Weighted completion 75.4%. Goal % = strict ported share = **55%**.
+
+Per cluster P/Pa/S/M: q1 92/117/0/0 · q2a 16/113/0/3 ·
+q2b 56/92/0/4 · q3+rest 148/70/0/0 · compat+guest 208/62/0/5 ·
+app-sim 50/115/0/44 · app-rest+ui 42/179/0/10 ·
+world/move/render/net/bots 306/100/0/11 · foundations 260/18/2/15.
+
+Remaining work is partial-depth (live registration/host wiring
+inside files whose kernels exist), concentrated in app bootstrap
+classes, app simulation hosts, Q1/Q2 addon/base live classes.
