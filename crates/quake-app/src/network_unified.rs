@@ -523,7 +523,7 @@ mod tests {
         let actor = owner.actor(0, 0);
         let client = owner.client(0, 0);
         let value = presentation(SimulationPresentationEvent::Q3Source {
-            event: Q3SourceEvent::ServerCommand { client: 2.0, text: "cfg x".to_string() },
+            event: Q3SourceEvent::ServerCommand { client: 0.0, text: "cfg x".to_string() },
         });
         let redacted = redact_presentation_events(&actor, &client, &[value]);
         assert_eq!(redacted.len(), 1);

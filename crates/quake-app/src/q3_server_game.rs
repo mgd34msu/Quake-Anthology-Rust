@@ -10,7 +10,7 @@ use crate::q3_server_state::Q3ServerState;
 use quake_guest::pe::parse_pe;
 use quake_guest::qvm_import::{AbiProfile, QvmRole};
 use quake_guest::qvm_memory::QvmMemory;
-use quake_guest::qvm_module::{QvmGame, QvmModule};
+use quake_guest::qvm_module::{QvmGame, QvmHostState, QvmModule};
 use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
 /// `Q3GuestModule`.
@@ -85,6 +85,26 @@ impl QvmSyscallHost for Q3TestHost {
         // G_MILLISECONDS (2) returns current host time; others return 0.
         let result = if raw_trap == 2 { self.milliseconds } else { 0 };
         Ok(Some(result))
+    }
+}
+
+/// Bound checkpoint services (`QvmHostState` in `qvm_module.rs`): the
+/// Q3 guest runtime always supplies host state beside the interpreter,
+/// mirroring the TS `hostState` bound in `guest-runtime.ts`.
+#[derive(Clone, Debug, Default)]
+struct Q3CheckpointHost;
+
+impl QvmHostState for Q3CheckpointHost {
+    fn checkpoint_bytes(&mut self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (Vec::new(), Vec::new(), Vec::new())
+    }
+    fn restore_bytes(
+        &mut self,
+        _host_bytes: &[u8],
+        _random_bytes: &[u8],
+        _callback_bytes: &[u8],
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -244,13 +264,14 @@ impl Q3ServerGame {
         // Load QVM guest if bytes present (lazy at initialize, also tick lazily)
         if matches!(self.module, Q3GuestModule::Qvm { .. }) && !self.vm_bytes.is_empty() && self.game.is_none() {
             let host = Q3TestHost { traps: Vec::new(), milliseconds: self.host_milliseconds };
-            let module = QvmModule::load(
+            let mut module = QvmModule::load(
                 "qagame".to_string(),
                 QvmRole::Qagame,
                 AbiProfile::Q3Modern,
                 &self.vm_bytes,
                 host,
             ).map_err(|e| format!("QVM load failed: {e}"))?;
+            module.set_host_state(Box::new(Q3CheckpointHost));
             let mut game = QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
             game.initialize(self.frame_time, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
             self.game = Some(game);
@@ -273,8 +294,9 @@ impl Q3ServerGame {
                 if self.game.is_none() {
                     // lazy load
                     let host = Q3TestHost { traps: Vec::new(), milliseconds: time_ms };
-                    let module = QvmModule::load("qagame".to_string(), QvmRole::Qagame, AbiProfile::Q3Modern, &self.vm_bytes, host)
+                    let mut module = QvmModule::load("qagame".to_string(), QvmRole::Qagame, AbiProfile::Q3Modern, &self.vm_bytes, host)
                         .map_err(|e| format!("QVM load failed: {e}"))?;
+                    module.set_host_state(Box::new(Q3CheckpointHost));
                     let mut game = QvmGame::new(module).map_err(|e| format!("QvmGame init failed: {e}"))?;
                     game.initialize(time_ms, 42, false).map_err(|e| format!("QVM GAME_INIT failed: {e}"))?;
                     self.game = Some(game);

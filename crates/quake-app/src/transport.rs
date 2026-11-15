@@ -79,16 +79,28 @@ fn hex_byte(value: &str) -> Result<u8, String> {
 /// hexadecimal digits. Returns the IPX network address.
 pub fn parse_ipx_remote(text: &str, default_port: u32) -> Result<NetworkAddress, String> {
     let stripped = text.strip_prefix("ipx:").unwrap_or(text);
-    let (head, socket) = match stripped.rsplit_once(':') {
-        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
-            (head, Some(tail.parse::<u32>().map_err(|_| "Invalid IPX socket".to_string())?))
+    // TS regex `^(?:ipx:)?([0-9a-fA-F]{8})[.:]([0-9a-fA-F]{12})(?::([0-9]+))?$`:
+    // the first '.' or ':' ends the 8-digit network; a second ':' ends
+    // the 12-digit node and starts the decimal socket.
+    let sep_index = match (stripped.find('.'), stripped.find(':')) {
+        (Some(dot), Some(colon)) => dot.min(colon),
+        (Some(dot), None) => dot,
+        (None, Some(colon)) => colon,
+        (None, None) => {
+            return Err("IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits".to_string());
         }
-        _ => (stripped, None),
     };
-    let (network, node) = head
-        .split_once('.')
-        .or_else(|| head.split_once(':'))
-        .ok_or("IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits")?;
+    let network = &stripped[..sep_index];
+    let rest = &stripped[sep_index + 1..];
+    let (node, socket) = match rest.split_once(':') {
+        Some((node, socket)) => {
+            if socket.is_empty() || !socket.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits".to_string());
+            }
+            (node, Some(socket.parse::<u32>().map_err(|_| "Invalid IPX socket".to_string())?))
+        }
+        None => (rest, None),
+    };
     if network.len() != 8 || node.len() != 12 || !network.chars().all(|c| c.is_ascii_hexdigit()) || !node.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("IPX address must be NETWORK.NODE[:SOCKET] with 8 and 12 hexadecimal digits".to_string());
     }

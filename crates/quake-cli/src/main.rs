@@ -5,7 +5,8 @@
 
 mod redact;
 
-use quake_app::app_options::ApplicationOptions;
+use quake_app::app_options::{ApplicationOptions, ApplicationRenderer, GameMode, RendererSelection};
+use quake_contracts::content::GameFamily;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -205,12 +206,8 @@ fn integer(value: &str, label: &str, minimum: i64, maximum: i64) -> Result<i64, 
 }
 
 /// `family()` in `options.ts`.
-fn family(value: &str) -> Result<String, String> {
-    if value == "q1" || value == "q2" || value == "q3" {
-        Ok(value.to_string())
-    } else {
-        Err(format!("Unknown game family: {}", value))
-    }
+fn family(value: &str) -> Result<GameFamily, String> {
+    GameFamily::from_str(value).ok_or_else(|| format!("Unknown game family: {}", value))
 }
 
 /// `^[a-zA-Z0-9][a-zA-Z0-9._+-]*$` (product ids in mods/movement).
@@ -671,15 +668,15 @@ fn apply_value_flag(
                 "q2-q1-q3" => {
                     options.app.product = "q2-classic-baseq2".to_string();
                     options.app.map = "maps/base1.bsp".to_string();
-                    options.app.movement = "q1".to_string();
-                    options.app.character = "q3".to_string();
+                    options.app.movement = GameFamily::Q1;
+                    options.app.character = GameFamily::Q3;
                     options.app.character_model = "sarge".to_string();
                 }
                 "q1-q2" => {
                     options.app.product = "q1-rerelease-id1".to_string();
                     options.app.map = "maps/e1m1.bsp".to_string();
-                    options.app.movement = "q2".to_string();
-                    options.app.character = "q2".to_string();
+                    options.app.movement = GameFamily::Q2;
+                    options.app.character = GameFamily::Q2;
                     options.app.character_model = "male".to_string();
                 }
                 _ => return Err(format!("Unknown launch preset: {}", value)),
@@ -743,7 +740,7 @@ fn apply_value_flag(
         }
         "--movement" => {
             if value == "q1" || value == "q2" || value == "q3" {
-                options.app.movement = value.to_string();
+                options.app.movement = family(value)?;
                 options.movement_product = None;
             } else {
                 if !product_id(value) {
@@ -783,11 +780,10 @@ fn apply_value_flag(
             options.render_worker = Some(value == "1");
         }
         "--renderer" => {
-            if value != "cpu" && value != "gl" {
-                return Err(format!("Unknown renderer: {}", value));
-            }
-            options.app.renderer = value.to_string();
-            options.app.renderer_selection = "explicit".to_string();
+            let renderer = ApplicationRenderer::from_str(value)
+                .ok_or_else(|| format!("Unknown renderer: {}", value))?;
+            options.app.renderer = renderer;
+            options.app.renderer_selection = RendererSelection::Explicit;
         }
         "--width" => {
             let width = integer(value, flag, 64, 16384)?;
@@ -808,8 +804,8 @@ fn apply_value_flag(
             options.app.seats = integer(value, flag, 1, 4)?;
             options.explicit_rules.capacity = true;
         }
-        "--seed" => options.app.seed = integer(value, flag, 0, 0xffff_ffff)?,
-        "--frames" => options.app.frame_limit = Some(integer(value, flag, 1, MAX_SAFE_INTEGER)?),
+        "--seed" => options.app.seed = integer(value, flag, 0, 0xffff_ffff)? as u64,
+        "--frames" => options.app.frame_limit = Some(integer(value, flag, 1, MAX_SAFE_INTEGER)? as u64),
         "--listen" | "--listen-q2" | "--listen-unified" => {
             let kind = match flag {
                 "--listen-unified" => "unified-server",
@@ -855,7 +851,7 @@ fn apply_value_flag(
             bind.clone_from(&value.to_string());
         }
         "--skill" => {
-            options.app.skill = integer(value, flag, 0, 3)?;
+            options.app.skill = integer(value, flag, 0, 3)? as u8;
             options.explicit_rules.skill = true;
         }
         "--bot-skill" => options.bot_skill = Some(integer(value, flag, 1, 5)?),
@@ -869,10 +865,9 @@ fn apply_value_flag(
             options.rules = Some(value.to_string());
         }
         "--mode" => {
-            if !["singleplayer", "coop", "deathmatch"].contains(&value) {
-                return Err(format!("Unknown game mode: {}", value));
-            }
-            options.app.mode = value.to_string();
+            let mode = GameMode::from_str(value)
+                .ok_or_else(|| format!("Unknown game mode: {}", value))?;
+            options.app.mode = mode;
             options.explicit_rules.mode = true;
         }
         _ => return Err(format!("Unknown option: {}", flag)),
@@ -895,10 +890,11 @@ fn finalize_command(
 ) -> Result<Command, String> {
     if options.rules.as_deref() == Some("ctf")
         || options.rules.as_deref() == Some("lmctf")
-        || options.app.product == "q2-classic-ctf"
-        || options.app.product == "q2-classic-lmctf"
+        || (options.rules.is_none()
+            && (options.app.product == "q2-classic-ctf"
+                || options.app.product == "q2-classic-lmctf"))
     {
-        options.app.mode = "deathmatch".to_string();
+        options.app.mode = GameMode::Deathmatch;
     }
     options.bind = bind.clone();
     options.app.corpus_root = content_root.unwrap_or_default();
@@ -978,27 +974,28 @@ fn finalize_command(
         return Err("--q1-protocol selects NetQuake; QuakeWorld uses native protocol 28".to_string());
     }
     if options.explicit_rules.mode
-        && options.app.mode == "singleplayer"
+        && options.app.mode == GameMode::Singleplayer
         && (options.app.seats > 1 || network_kind != "offline")
     {
         return Err(
             "--mode singleplayer conflicts with --seats above 1 and with network options".to_string(),
         );
     }
-    if network_kind != "offline" && options.app.mode == "singleplayer" {
-        options.app.mode = if (network_kind == "native-server" || network_kind == "unified-server")
-            && (options.app.product.starts_with("q3-") || options.app.product == "q1-quakeworld")
-        {
-            "deathmatch".to_string()
-        } else {
-            "coop".to_string()
-        };
+    if network_kind != "offline" && options.app.mode == GameMode::Singleplayer {
+        options.app.mode =
+            if (network_kind == "native-server" || network_kind == "unified-server")
+                && (options.app.product.starts_with("q3-") || options.app.product == "q1-quakeworld")
+            {
+                GameMode::Deathmatch
+            } else {
+                GameMode::Coop
+            };
     }
-    if options.app.seats > 1 && options.app.mode == "singleplayer" {
-        options.app.mode = "coop".to_string();
+    if options.app.seats > 1 && options.app.mode == GameMode::Singleplayer {
+        options.app.mode = GameMode::Coop;
     }
     if ["ctf", "lmctf", "tag", "deathball"].contains(&options.rules.as_deref().unwrap_or("")) {
-        options.app.mode = "deathmatch".to_string();
+        options.app.mode = GameMode::Deathmatch;
     }
     if menu && (options.app.dedicated || network_kind != "offline") {
         return Err("--menu requires a local, non-dedicated application".to_string());
@@ -1066,9 +1063,9 @@ fn run_application(options: CliOptions) -> i32 {
     let simulation = SimulationOptions {
         recipe: options.app.product.clone(),
         map: options.app.map.clone(),
-        mode: options.app.mode.clone(),
-        skill: options.app.skill as u8,
-        seed: options.app.seed as u64,
+        mode: options.app.mode.as_str().to_string(),
+        skill: options.app.skill,
+        seed: options.app.seed,
         max_clients: options.app.seats as usize,
         dedicated: options.app.dedicated,
     };
@@ -1184,15 +1181,15 @@ mod tests {
     #[test]
     fn unknown_flags_error() {
         assert_eq!(
-            parse_args(&args(&["--bogus"])).unwrap_err(),
+            parse_args(&args(&["--bogus", "value"])).unwrap_err(),
             "Unknown option: --bogus"
         );
         assert_eq!(
-            parse_args(&args(&["positional"])).unwrap_err(),
+            parse_args(&args(&["positional", "value"])).unwrap_err(),
             "Unknown option: positional"
         );
         assert_eq!(
-            parse_args(&args(&["--game", "x", "--bogus"])).unwrap_err(),
+            parse_args(&args(&["--game", "x", "--bogus", "value"])).unwrap_err(),
             "Unknown option: --bogus"
         );
     }
@@ -1335,8 +1332,8 @@ mod tests {
         let options = run_options(&["--preset", "q1-q2"]);
         assert_eq!(options.app.product, "q1-rerelease-id1");
         assert_eq!(options.app.map, "maps/e1m1.bsp");
-        assert_eq!(options.app.movement, "q2");
-        assert_eq!(options.app.character, "q2");
+        assert_eq!(options.app.movement, GameFamily::Q2);
+        assert_eq!(options.app.character, GameFamily::Q2);
         assert_eq!(options.app.character_model, "male");
         assert_eq!(
             parse_args(&args(&["--preset", "nope"])).unwrap_err(),
@@ -1357,7 +1354,7 @@ mod tests {
         let options = run_options(&["--movement", "qw"]);
         assert_eq!(options.movement_product.as_deref(), Some("q1-quakeworld"));
         let options = run_options(&["--movement", "qw", "--movement", "q2"]);
-        assert_eq!(options.app.movement, "q2");
+        assert_eq!(options.app.movement, GameFamily::Q2);
         assert_eq!(options.movement_product, None);
         assert_eq!(
             parse_args(&args(&["--movement", "bad product!"])).unwrap_err(),
@@ -1469,11 +1466,11 @@ mod tests {
 
     #[test]
     fn rules_and_mode_resolution() {
-        assert_eq!(run_options(&["--rules", "ctf"]).app.mode, "deathmatch");
-        assert_eq!(run_options(&["--game", "q2-classic-ctf"]).app.mode, "deathmatch");
-        assert_eq!(run_options(&["--seats", "2"]).app.mode, "coop");
+        assert_eq!(run_options(&["--rules", "ctf"]).app.mode, GameMode::Deathmatch);
+        assert_eq!(run_options(&["--game", "q2-classic-ctf"]).app.mode, GameMode::Deathmatch);
+        assert_eq!(run_options(&["--seats", "2"]).app.mode, GameMode::Coop);
         // A multiplayer listen bumps an implicit singleplayer session.
-        assert_eq!(run_options(&["--listen", "27015"]).app.mode, "coop");
+        assert_eq!(run_options(&["--listen", "27015"]).app.mode, GameMode::Coop);
         assert_eq!(
             parse_args(&args(&["--mode", "singleplayer", "--seats", "2"])).unwrap_err(),
             "--mode singleplayer conflicts with --seats above 1 and with network options"

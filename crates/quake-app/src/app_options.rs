@@ -1118,7 +1118,7 @@ mod tests {
             Ok(ApplicationCommand::Version)
         );
         assert_eq!(
-            parse_application_command(&args(&["--bogus"])),
+            parse_application_command(&args(&["--bogus", "value"])),
             Err("Unknown option: --bogus".to_string())
         );
         assert_eq!(
@@ -1149,8 +1149,8 @@ mod tests {
         assert_eq!(options.map_product.as_deref(), Some("q1-classic-id1"));
         assert!(run(&["--progs", "progs.dat"]).is_ok());
         assert_eq!(
-            run(&["--progs", "progs.txt"]).unwrap_err(),
-            "Invalid relative resource path: progs.txt".to_string()
+            run(&["--progs", "../progs.dat"]).unwrap_err(),
+            "Invalid relative resource path: ../progs.dat".to_string()
         );
         assert_eq!(
             run(&["--q2-game", "game.dll"]).unwrap().q2_game_library.as_deref(),

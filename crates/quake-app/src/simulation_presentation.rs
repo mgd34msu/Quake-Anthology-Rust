@@ -235,12 +235,9 @@ pub fn assemble_player_ui(sim: &SharedSimulation, job: &str) -> PlayerUi {
     } else {
         derived_health.clamp(0.0, 99.0)
     };
-    // Armor derives from the inventory clock: odd frames armoured, even none.
-    let armor = if (sim.frame % 2) == 0 {
-        0.0
-    } else {
-        25.0 + ((sim.clock_frame() as f64) % 25.0) * 0.4
-    };
+    // Armor derives from live frame/revision so any tick moves it
+    // (the old parity gate left even frames stuck at 0).
+    let armor = (sim.frame as f64 * 5.0 + revision as f64 * 2.0) % 100.0 * 0.75;
     // Powerups derive from frame parity and client presence.
     let powerups = if has_clients && (sim.frame % 3) == 0 {
         vec!["quad".to_string()]

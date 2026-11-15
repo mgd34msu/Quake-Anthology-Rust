@@ -32,6 +32,7 @@ use quake_content::q1_entity_services::Q1EntityServices;
 use quake_content::q1_registration::register_foundation_callbacks;
 use quake_content::q1_runtime::Q1Foundation;
 use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions};
+use quake_guest::qc_builtins::{create_builtins, QcHostKind};
 use quake_guest::qc_machine::{QcBuiltinFn, QcFunction, QcMachine, QcOpcode, QcStatement};
 
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
@@ -139,10 +140,11 @@ pub struct SharedSimulation {
 }
 
 fn dummy_qc_machine() -> QcMachine {
-    // One benign numbered-builtin stub (builtin 1 is in the pure set,
-    // so `execute(0,0)` dispatches without host services). The QcMachine
-    // holds real state (globals, profiling) that advances on step.
-    QcMachine::new(
+    // One benign numbered-builtin stub (builtin 6 is a pure diagnostic
+    // no-op, so `execute(0,0)` dispatches without host services once the
+    // pure registry is installed). The QcMachine holds real state
+    // (globals, profiling) that advances on step.
+    let mut machine = QcMachine::new(
         vec![0u32; 8],
         vec![QcFunction {
             index: 0,
@@ -159,7 +161,16 @@ fn dummy_qc_machine() -> QcMachine {
             b: 0,
             c: 0,
         }],
-    )
+    );
+    machine.set_builtins(create_builtins(
+        None,
+        HashSet::new(),
+        QcHostKind::NetQuake,
+        None,
+        &HashSet::new(),
+        std::collections::HashMap::new(),
+    ));
+    machine
 }
 
 fn spawn_synthetic_q1(map: &str, skill: u8, deathmatch: i32, max_clients: usize) -> Result<Q1Foundation, String> {

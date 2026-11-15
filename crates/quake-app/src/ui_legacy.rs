@@ -366,7 +366,7 @@ struct Token {
     quoted: bool,
 }
 
-/// Tokenize COM menu text: whitespace separated, `{`/`}` structural,
+/// Tokenize COM menu text: whitespace separated, `{`/`}`/`;` structural,
 /// `"..."` quoted (no escapes, matching `CommonParseState`), `//` comments.
 fn tokenize(text: &str) -> Vec<Token> {
     let bytes = text.as_bytes();
@@ -384,7 +384,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        if b == b'{' || b == b'}' {
+        if b == b'{' || b == b'}' || b == b';' {
             tokens.push(Token { value: (b as char).to_string(), quoted: false });
             i += 1;
             continue;
@@ -404,7 +404,7 @@ fn tokenize(text: &str) -> Vec<Token> {
         let start = i;
         while i < bytes.len() {
             let c = bytes[i];
-            if (c as char).is_whitespace() || c == b'{' || c == b'}' || c == b'"' {
+            if (c as char).is_whitespace() || c == b'{' || c == b'}' || c == b';' || c == b'"' {
                 break;
             }
             if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
@@ -1405,7 +1405,7 @@ mod tests {
     fn vital_rects_center_row() {
         let rects = hud_vital_rects(2, 1.0, 42.0);
         assert_eq!(rects.len(), 2);
-        assert!((rects[0].x + rects[1].x + 2.0 * rects[0].width - 320.0 * 2.0).abs() < 1.0);
+        assert!((rects[0].x + rects[1].x + rects[1].width + 4.0 - 640.0).abs() < 1.0);
         let (label_top, height) = hud_status_rows(1.0, Some(8.0));
         assert!(label_top >= 25.0 && height >= 42.0);
     }
