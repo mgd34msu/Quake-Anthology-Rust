@@ -359,3 +359,9 @@ Supersedes gate/test rules above where they conflict:
   the port, when tests are rewritten for Rust.
 - Goal % is recomputed and reported at every green-wave commit
   from this file's weights until the next full re-audit replaces it.
+- 2026-11-15 after Wave 6 integrated (+31,654 lines across 58 files
+  since re-audit): ~65 formerly missing TS files gained full Rust
+  counterparts per worker reports → strict ported ≈ 986/2,138 ≈ 46%.
+  Name-match proxy 805→819 files, export coverage 44.9%→45.7%
+  (undercounts: most Wave 6 work filled already-named partials).
+  Interim goal % set to **46%** until the next 9-cluster re-audit.
