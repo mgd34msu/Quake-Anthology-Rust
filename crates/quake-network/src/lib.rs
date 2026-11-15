@@ -277,3 +277,10 @@ pub mod q3_server_authorization;
 
 pub mod value_guards;
 pub mod diagnostics;
+pub mod q1_decoder_checkpoint;
+pub mod q2_mvd;
+pub mod q2_server_messages;
+pub mod q3_client;
+pub mod q3_server;
+pub mod services_downloads;
+pub mod services_online;

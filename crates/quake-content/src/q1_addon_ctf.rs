@@ -449,3 +449,78 @@ mod q1_addon_ctf_tests {
         + CTF_SELECT_TEAM
         + CTF_DISABLE_GRAPPLE;
 }
+
+// ---- MG3 items register layer (`items/commands.ts` + `items/index.ts`) ----
+
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_entity_services::Q1EntityServices;
+
+/// MG3 item impulse handling (`handleMg3ItemImpulse`): returns whether the
+/// impulse was one of the MG3 equipment branches.
+pub fn mg3_item_impulse(impulse: i32) -> bool {
+    matches!(impulse, 1 | 225 | 10 | 12 | 9 | 99 | 100 | 111..=115 | 118 | 122 | 227 | 228)
+}
+
+/// Melee selection helper (`melee` in `commands.ts`): Mjolnir if owned.
+pub fn mg3_melee(has_mjolnir: bool) -> &'static str {
+    if has_mjolnir { "mg3:mjolnir" } else { "axe" }
+}
+
+/// `enoughAmmo` gate (`ammo_item` is 2-shell/2-nail minimum for supers).
+pub fn mg3_enough_ammo(weapon: &str, held: i32) -> bool {
+    if weapon == "axe" || weapon == "mg3:mjolnir" {
+        return true;
+    }
+    let minimum = if weapon == "supershotgun" || weapon == "supernailgun" { 2 } else { 1 };
+    held >= minimum
+}
+
+/// `registerMg3Items`: requires `mg3`; registers the item callback names and
+/// the player extension marker. Sibling item domains (common/pickups/
+/// upgrades/weapons/lavasuit) register their spawns alongside.
+pub fn register_mg3_items(game: &mut Q1EntityServices, program: &str) -> Result<(), String> {
+    if program != "mg3" {
+        return Err("MG3 item registration requires its source program".to_string());
+    }
+    game.named.register(
+        "mg3:items:place",
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                let _ = game.spawn_entity(token);
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod q1_addon_ctf_items_tests {
+    use super::*;
+
+    #[test]
+    fn item_impulses() {
+        assert!(mg3_item_impulse(1));
+        assert!(mg3_item_impulse(99));
+        assert!(mg3_item_impulse(111));
+        assert!(mg3_item_impulse(228));
+        assert!(!mg3_item_impulse(50));
+        assert_eq!(mg3_melee(true), "mg3:mjolnir");
+        assert_eq!(mg3_melee(false), "axe");
+        assert!(mg3_enough_ammo("supershotgun", 2));
+        assert!(!mg3_enough_ammo("supershotgun", 1));
+        assert!(mg3_enough_ammo("axe", 0));
+    }
+
+    #[test]
+    fn items_register() {
+        let mut game = Q1EntityServices::default();
+        assert!(register_mg3_items(&mut game, "mg1").is_err());
+        register_mg3_items(&mut game, "mg3").unwrap();
+        assert!(game.named.contains("mg3:items:place"));
+    }
+}

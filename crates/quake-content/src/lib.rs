@@ -3001,3 +3001,8 @@ pub mod q2_product_runtime;
 pub mod q2_rerelease_module;
 pub mod q2_runtime;
 pub mod q3_presentation_runtime;
+pub mod q1_addon_boss_runtime;
+pub mod q1_addon_context;
+pub mod q1_addon_ctf_runtime;
+pub mod q1_addon_frames;
+pub mod q1_addon_horde_runtime;

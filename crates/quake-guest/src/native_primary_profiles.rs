@@ -3,6 +3,14 @@
 //! Pure digest-gated data of `src/compat/q2/native-primary-drop-profile.ts`
 //! and `src/compat/q2/native-primary-inventory-profile.ts`: per-build
 //! client record offsets, entry maps, and inventory counts.
+//!
+//! Compatibility section (appended): ports of
+//! `src/compat/q2/native-primary-profiles.ts` readers,
+//! `src/compat/q2/native-primary-validation.ts`
+//! (`validateNativePrimary`), and `src/compat/q2/compatibility.ts`
+//! (`parseNativeCompatibility`) over `serde_json` + `PeFile`.
+//!
+//! NEEDS-LIB-REGISTRATION: already registered (`pub mod native_primary_profiles;`).
 
 use crate::native_primary_player_profile::{XATRIX_1998_DIGEST, XATRIX_DIGEST};
 
@@ -377,7 +385,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn command_profiles_gate_and_shape() {
         let classic = native_primary_command_profile(XATRIX_DIGEST).unwrap();
         assert_eq!(classic.items.stride, 76);
@@ -408,3 +415,372 @@ mod tests {
         assert_eq!(native_primary_inventory_profile("sha256:0000"), None);
     }
 }
+
+// --- `native-primary-profiles.ts` / `compatibility.ts` /
+// --- `native-primary-validation.ts` compatibility section ---
+
+use serde_json::Value;
+
+/// Declared primary service offsets (JSON `primary` slice).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredPrimary {
+    pub digest: String,
+    pub edition: String,
+    pub entity_client: i64,
+    pub inventory_client: i64,
+    pub inventory_cursor: i64,
+    pub inventory_count: i64,
+    pub command_weapon: i64,
+    pub drop_weapon: i64,
+    pub drop_cursor: i64,
+    pub items_table: i64,
+    pub items_stride: i64,
+    pub items_count: i64,
+    pub items_classname: i64,
+    pub items_flags: i64,
+    pub supply_flags: i64,
+    pub weapon_flag: i64,
+    pub time_address: i64,
+    pub dispatcher_rva: i64,
+    pub spawn_entry: i64,
+    pub client_byte_length: i64,
+}
+
+fn json_field<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
+    value
+        .get(key)
+        .ok_or_else(|| format!("native compatibility missing field {key}"))
+}
+
+fn json_int(value: &Value, key: &str) -> Result<i64, String> {
+    let field = json_field(value, key)?;
+    field
+        .as_i64()
+        .ok_or_else(|| format!("native compatibility field {key} must be an integer"))
+}
+
+fn json_offset(value: &Value, key: &str) -> Result<i64, String> {
+    let offset = json_int(value, key)?;
+    crate::native_primary_reader::native_offset(offset)
+}
+
+fn json_digest(value: &Value, key: &str) -> Result<String, String> {
+    let field = json_field(value, key)?;
+    let digest = field
+        .as_str()
+        .ok_or_else(|| format!("native compatibility field {key} must be a digest"))?;
+    if !digest.starts_with("sha256:") || digest.len() != 71 {
+        return Err("native primary declaration differs from the selected artifact or API".to_string());
+    }
+    Ok(digest.to_string())
+}
+
+fn json_string(value: &Value, key: &str) -> Result<String, String> {
+    json_field(value, key)?
+        .as_str()
+        .map(|value| value.to_string())
+        .ok_or_else(|| format!("native compatibility field {key} must be a string"))
+}
+
+/// `parseNativeCompatibility` in `compatibility.ts`.
+pub fn parse_native_compatibility(
+    document: &Value,
+    requested_path: &str,
+    requested_digest: &str,
+    requested_api: i64,
+) -> Result<Option<DeclaredPrimary>, String> {
+    if document.get("version").and_then(|value| value.as_i64()) != Some(1) {
+        return Err("native-compatibility.json version must be 1".to_string());
+    }
+    let modules = document
+        .get("modules")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| "native-compatibility.json requires modules".to_string())?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut selected: Option<DeclaredPrimary> = None;
+    for entry in modules {
+        let path = json_string(entry, "artifactPath")?;
+        let key = path.to_lowercase();
+        if seen.contains(&key) {
+            return Err("duplicate native module declaration".to_string());
+        }
+        seen.push(key.clone());
+        let digest = json_digest(entry, "artifactDigest")?;
+        let api = json_int(entry, "apiVersion")?;
+        if api != 3 && api != 2023 {
+            return Err("native primary declaration differs from the selected artifact or API".to_string());
+        }
+        if key != requested_path.to_lowercase() {
+            continue;
+        }
+        if digest != requested_digest || api != requested_api {
+            return Err("native primary declaration differs from the selected artifact or API".to_string());
+        }
+        let primary = json_field(entry, "primary")?;
+        let weapons = json_field(primary, "weapons")?;
+        let entity = json_field(weapons, "entity")?;
+        let inventory = json_field(primary, "inventory")?;
+        let commands = json_field(primary, "commands")?;
+        let drop = json_field(primary, "drop")?;
+        let pickups = json_field(primary, "pickups")?;
+        let drop_client = json_field(drop, "client")?;
+        let command_client = json_field(commands, "client")?;
+        let command_items = json_field(commands, "items")?;
+        let supply = json_field(pickups, "supply")?;
+        let pickup_items = json_field(pickups, "items")?;
+        let dispatcher = json_field(weapons, "dispatcher")?;
+        let time = json_field(weapons, "time")?;
+        let spawn = json_field(weapons, "spawn")?;
+        let client = json_field(weapons, "client")?;
+        let entity_client = json_offset(entity, "client")?;
+        let inventory_client = json_offset(inventory, "client")?;
+        let command_pointer = json_offset(command_client, "pointer")?;
+        let drop_pointer = json_offset(drop_client, "pointer")?;
+        let supply_client = json_offset(supply, "client")?;
+        let command_inventory = json_offset(command_client, "inventory")?;
+        let drop_inventory = json_offset(drop_client, "inventory")?;
+        let supply_inventory = json_offset(supply, "inventory")?;
+        let command_table = json_offset(command_items, "table")?;
+        let pickup_table = json_offset(pickup_items, "table")?;
+        let command_stride = json_int(command_items, "stride")?;
+        let pickup_stride = json_int(pickup_items, "stride")?;
+        let command_count = json_int(command_items, "count")?;
+        let pickup_count = json_int(pickup_items, "count")?;
+        let inventory_count = json_int(inventory, "count")?;
+        if entity_client != inventory_client
+            || command_pointer != inventory_client
+            || drop_pointer != inventory_client
+            || supply_client != inventory_client
+            || command_inventory != supply_inventory
+            || drop_inventory != supply_inventory
+            || command_inventory != json_offset(inventory, "inventory")?
+        {
+            return Err("primary services disagree about their source client or item storage".to_string());
+        }
+        if command_table != pickup_table
+            || command_stride != pickup_stride
+            || command_count != pickup_count
+            || command_count > inventory_count
+        {
+            return Err("primary services disagree about their source client or item storage".to_string());
+        }
+        let dispatcher_entry = json_field(dispatcher, "entry")?;
+        if json_string(dispatcher_entry, "kind")? != "rva" {
+            return Err("Primary source dispatcher requires a declared executable address".to_string());
+        }
+        let dispatcher_rva = json_offset(dispatcher_entry, "rva")?;
+        selected = Some(DeclaredPrimary {
+            digest: digest.clone(),
+            edition: if api == 3 { "classic".to_string() } else { "rerelease".to_string() },
+            entity_client,
+            inventory_client,
+            inventory_cursor: json_offset(inventory, "cursor")?,
+            inventory_count,
+            command_weapon: json_offset(command_client, "weapon")?,
+            drop_weapon: json_offset(drop_client, "weapon")?,
+            drop_cursor: json_offset(drop_client, "cursor")?,
+            items_table: command_table,
+            items_stride: command_stride,
+            items_count: command_count,
+            items_classname: json_offset(command_items, "classname")?,
+            items_flags: json_offset(command_items, "flags")?,
+            supply_flags: json_offset(supply, "flags")?,
+            weapon_flag: json_int(command_items, "weaponFlag")?,
+            time_address: json_offset(time, "address")?,
+            dispatcher_rva,
+            spawn_entry: json_offset(spawn, "entry")?,
+            client_byte_length: json_int(client, "byteLength")?,
+        });
+    }
+    Ok(selected)
+}
+
+#[allow(dead_code)]
+fn scalar_width(encoding: &str) -> Result<i64, String> {
+    match encoding {
+        "int8" | "uint8" => Ok(1),
+        "int16" | "uint16" => Ok(2),
+        "int32" | "uint32" | "float32" => Ok(4),
+        "int64" | "uint64" | "float64" => Ok(8),
+        _ => Err("Native primary field has no declared source record".to_string()),
+    }
+}
+
+fn image_bound(offset: i64, bytes: i64, pe: &crate::pe::PeFile, execute: bool) -> Result<(), String> {
+    if offset < 0 || bytes < 1 || offset + bytes > pe.image_size as i64 {
+        return Err("Native primary field exceeds its declared source record".to_string());
+    }
+    let offset = offset as u32;
+    let end = offset + bytes as u32;
+    let ok = pe.sections.iter().any(|section| {
+        offset >= section.rva
+            && end <= section.rva + section.mapped_size
+            && if execute {
+                section.permissions.contains("execute")
+            } else {
+                section.permissions != "none"
+            }
+    });
+    if !ok {
+        return Err("Native primary address has no matching image section".to_string());
+    }
+    Ok(())
+}
+
+fn record_bound(offset: i64, bytes: i64, limit: i64) -> Result<(), String> {
+    if offset < 0 || bytes < 1 || offset + bytes > limit {
+        return Err("Native primary field exceeds its declared source record".to_string());
+    }
+    Ok(())
+}
+
+/// `validateNativePrimary` in `native-primary-validation.ts` (declared slice).
+pub fn validate_native_primary(primary: &DeclaredPrimary, pe: &crate::pe::PeFile) -> Result<(), String> {
+    let client_bytes = primary.client_byte_length;
+    image_bound(primary.dispatcher_rva, 1, pe, true)?;
+    image_bound(primary.spawn_entry, 1, pe, true)?;
+    image_bound(primary.time_address, 4, pe, false)?;
+    image_bound(primary.items_table, primary.items_count * primary.items_stride, pe, false)?;
+    record_bound(primary.entity_client, 4, client_bytes)?;
+    record_bound(primary.inventory_cursor, 4, client_bytes)?;
+    record_bound(primary.command_weapon, pe.pointer_bytes as i64, client_bytes)?;
+    record_bound(primary.drop_weapon, pe.pointer_bytes as i64, client_bytes)?;
+    record_bound(primary.items_classname, pe.pointer_bytes as i64, primary.items_stride)?;
+    record_bound(primary.items_flags, 4, primary.items_stride)?;
+    record_bound(primary.supply_flags, 4, primary.items_stride)?;
+    if primary.weapon_flag != 1 && primary.weapon_flag != 2 {
+        return Err("Native primary interfaces disagree about original source fields".to_string());
+    }
+    if primary.inventory_client != primary.entity_client || primary.inventory_cursor != primary.drop_cursor {
+        return Err("Native primary interfaces disagree about original source fields".to_string());
+    }
+    if primary.command_weapon != primary.drop_weapon {
+        return Err("Native primary interfaces disagree about original source fields".to_string());
+    }
+    let expected_client = if primary.edition == "classic" { 84 } else { 120 };
+    if primary.inventory_client != expected_client {
+        return Err("Native client pointer differs from the selected public game API".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    fn pe() -> crate::pe::PeFile {
+        crate::pe::PeFile {
+            is_64bit: false,
+            pointer_bytes: 4,
+            preferred_base: 0x100000,
+            entry_point_rva: 0x1000,
+            image_size: 0x10000,
+            header_size: 0x400,
+            section_alignment: 0x1000,
+            file_alignment: 0x200,
+            characteristics: 2,
+            dll_characteristics: 0,
+            sections: vec![
+                crate::pe::PeSection {
+                    name: ".text".to_string(),
+                    rva: 0x1000,
+                    virtual_size: 0x1000,
+                    mapped_size: 0x1000,
+                    raw_offset: 0x400,
+                    raw_size: 0x1000,
+                    characteristics: 0,
+                    permissions: "read-execute",
+                },
+                crate::pe::PeSection {
+                    name: ".data".to_string(),
+                    rva: 0x2000,
+                    virtual_size: 0x1000,
+                    mapped_size: 0x1000,
+                    raw_offset: 0x1400,
+                    raw_size: 0x1000,
+                    characteristics: 0,
+                    permissions: "read-write",
+                },
+            ],
+            directories: vec![],
+        }
+    }
+
+    fn primary_value() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "modules": [{
+                "artifactPath": "game.dll",
+                "artifactDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "apiVersion": 3,
+                "primary": {
+                    "weapons": {
+                        "dispatcher": {"entry": {"kind": "rva", "rva": 0x1000}, "record": "entity", "argument": 0, "arguments": 1},
+                        "spawn": {"entry": 0x1010},
+                        "time": {"address": 0x2000, "encoding": "int32", "milliseconds": 16},
+                        "entity": {"client": 84},
+                        "client": {"byteLength": 4096}
+                    },
+                    "inventory": {"client": 84, "inventory": 100, "count": 48, "cursor": 96},
+                    "commands": {"client": {"pointer": 84, "weapon": 200, "inventory": 100}, "items": {"table": 0x2000, "stride": 76, "count": 4, "classname": 0, "flags": 8, "weaponFlag": 1}},
+                    "drop": {"client": {"pointer": 84, "inventory": 100, "weapon": 200, "cursor": 96}},
+                    "pickups": {"supply": {"client": 84, "inventory": 100, "flags": 8}, "items": {"table": 0x2000, "stride": 76, "count": 4}}
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn parse_selects_declared_module() {
+        let value = primary_value();
+        let primary = parse_native_compatibility(
+            &value,
+            "GAME.DLL",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            3,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(primary.edition, "classic");
+        assert_eq!(primary.inventory_client, 84);
+        validate_native_primary(&primary, &pe()).unwrap();
+    }
+
+    #[test]
+    fn parse_rejects_digest_mismatch() {
+        let value = primary_value();
+        let error = parse_native_compatibility(&value, "game.dll", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 3)
+            .unwrap_err();
+        assert!(error.contains("differs from the selected artifact"));
+    }
+
+    #[test]
+    fn parse_rejects_disagreeing_services() {
+        let mut value = primary_value();
+        value["modules"][0]["primary"]["inventory"]["client"] = serde_json::json!(85);
+        let error = parse_native_compatibility(
+            &value,
+            "game.dll",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            3,
+        )
+        .unwrap_err();
+        assert!(error.contains("disagree"));
+    }
+
+    #[test]
+    fn validate_rejects_unmapped_entries() {
+        let mut primary = parse_native_compatibility(
+            &primary_value(),
+            "game.dll",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            3,
+        )
+        .unwrap()
+        .unwrap();
+        primary.spawn_entry = 0x9000;
+        let error = validate_native_primary(&primary, &pe()).unwrap_err();
+        assert!(error.contains("no matching image section"));
+    }
+}
+

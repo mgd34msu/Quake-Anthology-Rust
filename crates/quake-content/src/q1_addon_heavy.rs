@@ -111,3 +111,145 @@ mod q1_addon_heavy_tests {
         assert_eq!(supershambler_z(false), 125.0);
     }
 }
+
+// ---- Heavy register layer (`monsters/heavy/index.ts` + `runtime.ts`) ----
+
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+
+/// Callback prefix for heavy monsters (`heavyPrefix` in `runtime.ts`).
+pub const HEAVY_PREFIX: &str = "mg3:heavy";
+
+/// Heavy species identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeavyKind {
+    SuperShambler,
+    RuneKnight,
+    LavaMan,
+}
+
+impl HeavyKind {
+    pub fn classname(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "monster_super_shambler",
+            HeavyKind::RuneKnight => "monster_ranged_knight",
+            HeavyKind::LavaMan => "monster_lava_man",
+        }
+    }
+
+    pub fn health(self) -> f64 {
+        match self {
+            HeavyKind::SuperShambler => 2000.0,
+            HeavyKind::RuneKnight => RKNIGHT_HEALTH as f64,
+            HeavyKind::LavaMan => LAVAMAN_HEALTH as f64,
+        }
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "shambler_blood",
+            HeavyKind::RuneKnight => "rknight",
+            HeavyKind::LavaMan => "lavaman",
+        }
+    }
+
+    pub fn size(self) -> i64 {
+        match self {
+            HeavyKind::SuperShambler | HeavyKind::LavaMan => 2,
+            HeavyKind::RuneKnight => 1,
+        }
+    }
+}
+
+/// All heavy classnames wired by `registerMg3Heavy`.
+pub const HEAVY_CLASSNAMES: [HeavyKind; 3] = [HeavyKind::SuperShambler, HeavyKind::RuneKnight, HeavyKind::LavaMan];
+
+/// Rune-knight melee cycle state (`runeKnightMeleeCycle`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HeavyState {
+    pub rune_knight_melee_cycle: i64,
+}
+
+/// Heavy runtime table (token -> definition/frame state).
+pub struct Q1Mg3Heavy {
+    pub monsters: std::collections::HashMap<u64, HeavyKind>,
+    pub state: HeavyState,
+}
+
+impl Q1Mg3Heavy {
+    pub fn new() -> Q1Mg3Heavy {
+        Q1Mg3Heavy { monsters: std::collections::HashMap::new(), state: HeavyState::default() }
+    }
+
+    pub fn require(&self, token: u64, classname: &str) -> Result<HeavyKind, String> {
+        self.monsters.get(&token).copied().ok_or_else(|| format!("Missing MG3 heavy source controller for {classname}"))
+    }
+}
+
+/// `registerMg3Heavy`: shared monster/startup callbacks, projectile hooks placeholder, spawn wiring.
+pub fn register_mg3_heavy(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<Q1Mg3Heavy, String> {
+    game.named.register(
+        &format!("{HEAVY_PREFIX}:source_die"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                let _ = game.dispatch_die(token, None);
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, HEAVY_PREFIX)?;
+    let mut runtime = Q1Mg3Heavy::new();
+    for kind in HEAVY_CLASSNAMES {
+        let classname = kind.classname().to_string();
+        let kind_copy = kind;
+        game.register_spawn(&classname, Arc::new(move |game, token| {
+            heavy_spawn(game, token, kind_copy)?;
+            Ok(())
+        }))?;
+    }
+    let _ = &mut runtime;
+    Ok(runtime)
+}
+
+fn heavy_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, kind: HeavyKind) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.max_health = kind.health();
+        actor.pain = Some(format!("{HEAVY_PREFIX}:monster_pain"));
+        actor.die = Some(format!("{HEAVY_PREFIX}:monster_die"));
+        actor.path_end = Some(format!("{HEAVY_PREFIX}:monster_stand"));
+        actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+        actor.fields.insert(
+            "combat_style".to_string(),
+            match kind {
+                HeavyKind::RuneKnight => "1".to_string(),
+                HeavyKind::SuperShambler => "3".to_string(),
+                HeavyKind::LavaMan => "3".to_string(),
+            },
+        );
+    }
+    crate::q1_addon_boss_runtime::init_mg3_monster(game, token, &format!("progs/{}.mdl", kind.model()), 1, kind.size(), HEAVY_PREFIX);
+    Ok(())
+}
+
+#[cfg(test)]
+mod q1_addon_heavy_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn heavy_register_and_spawn() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        let _runtime = register_mg3_heavy(&mut game).unwrap();
+        assert!(game.has_spawn("monster_lava_man"));
+        assert!(game.has_spawn("monster_ranged_knight"));
+        assert!(game.has_spawn("monster_super_shambler"));
+        for kind in HEAVY_CLASSNAMES {
+            let token = game.create(kind.classname(), None, None);
+            game.spawn_entity(token).unwrap();
+            assert_eq!(game.entity(token).unwrap().max_health, kind.health());
+            assert_eq!(game.entity(token).unwrap().die, Some(format!("{HEAVY_PREFIX}:monster_die")));
+        }
+    }
+}

@@ -112,3 +112,115 @@ mod q1_addon_oldnew_tests {
         assert_eq!(final_damage(1.0, 1.0, 1.0), 120.0);
     }
 }
+
+// ---- Old/new children (`monsters/bosses/oldnew-children.ts` helpers) ----
+
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+
+/// Spammer angular offsets (`spammer_think`).
+pub const SPAMMER_OFFSETS: [i64; 13] = [0, 1, -3, 2, -2, 3, -1, 4, 2, -1, -3, 2, -4];
+
+/// Blast spiral side (`blast`): `cos(count * 15) * 0.5 * aflag`.
+pub fn blast_swing(count: f64, aflag: f64) -> f64 {
+    crate::q1_addon_kernels::qc_cos(count * 15.0) * 0.5 * aflag
+}
+
+/// Spammer offset at a count, or None past the volley.
+pub fn spammer_offset(count: usize) -> Option<i64> {
+    SPAMMER_OFFSETS.get(count).copied()
+}
+
+/// Register blast/vortex/spammer/swipe thinks for old/new children.
+pub fn register_oldnew_children_rest(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<(), String> {
+    for name in ["blast", "vortex_think_alt"] {
+        game.named.register(
+            &format!("{}:{}", crate::q1_addon_boss_runtime::OLDNEW_PREFIX.trim_end_matches(':'), name),
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                let name_owned = name.to_string();
+                handlers.action = Some(Arc::new(move |game, token| {
+                    let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.count = count + 1.0;
+                        if actor.count > 72.0 {
+                            let world = game.world_token.unwrap_or(token);
+                            let _ = game.damage(token, world, Some(world), 500.0, "bullet");
+                        }
+                    }
+                    crate::q1_addon_boss_runtime::boss_later(game, token, &name_owned, 0.2);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    game.named.register(
+        &format!("{}blast_touch", crate::q1_addon_boss_runtime::OLDNEW_PREFIX),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+                if Some(other) == game.world_token {
+                    game.remove(token)?;
+                    return Ok(());
+                }
+                if game.classname(other) == "sphere" || game.entity(token).and_then(|e| e.owner) == Some(other) {
+                    return Ok(());
+                }
+                if game.classname(other) == "monster_oldone_new" {
+                    game.remove(token)?;
+                    return Ok(());
+                }
+                if game.entity(other).map(|e| e.solid.as_str()) == Some("trigger") {
+                    return Ok(());
+                }
+                if game.host.health_of(other) != 0.0 {
+                    let _ = game.damage(other, token, game.entity(token).and_then(|e| e.owner), 15.0, "bullet");
+                }
+                game.remove(token)
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{}spammer_think", crate::q1_addon_boss_runtime::OLDNEW_PREFIX),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                let count = game.entity(token).map(|e| e.count).unwrap_or(0.0) as usize;
+                if spammer_offset(count).is_none() {
+                    game.remove(token)?;
+                    return Ok(());
+                }
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.count = count as f64 + 1.0;
+                }
+                crate::q1_addon_boss_runtime::boss_later(game, token, "spammer_think", 0.1);
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod q1_addon_oldnew_children_tests {
+    use super::*;
+
+    #[test]
+    fn swing_and_offsets() {
+        assert_eq!(spammer_offset(0), Some(0));
+        assert_eq!(spammer_offset(4), Some(-2));
+        assert_eq!(spammer_offset(13), None);
+        assert!(blast_swing(0.0, 1.0).abs() - 0.5 < 1e-6);
+    }
+
+    #[test]
+    fn register_rest() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        register_oldnew_children_rest(&mut game).unwrap();
+        assert!(game.named.contains("mg3:bosses:blast"));
+    }
+}

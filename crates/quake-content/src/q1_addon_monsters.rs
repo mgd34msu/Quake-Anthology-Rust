@@ -344,3 +344,427 @@ mod q1_addon_monsters_tests {
         assert_eq!(ogre_nail_max(false, 0.9), 0);
     }
 }
+
+// ---- Demodog (`monsters/demodog.ts`) ----
+
+/// Demodog callback prefix.
+pub const DEMODOG_PREFIX: &str = "mg3:demodog";
+/// Demodog health.
+pub const DEMODOG_HEALTH: f64 = 25.0;
+
+/// Demodog `tryAttack` gate: melee at range 0, else the 80..150 leap band.
+pub fn demodog_try_attack(enemy_range: i32, distance: f64) -> Option<&'static str> {
+    if enemy_range == 0 {
+        Some("melee")
+    } else if (80.0..=150.0).contains(&distance) {
+        Some("missile")
+    } else {
+        None
+    }
+}
+
+/// Demodog spawn + grenade hooks (`registerMg3Demodog` core).
+pub fn demodog_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.classname = "monster_dog".to_string();
+        actor.fields.insert("aflag".to_string(), "1".to_string());
+        actor.wait = 0.0;
+        actor.max_health = DEMODOG_HEALTH;
+        actor.pain = Some(format!("{DEMODOG_PREFIX}:monster_pain"));
+        actor.die = Some(format!("{DEMODOG_PREFIX}:monster_die"));
+        actor.path_end = Some(format!("{DEMODOG_PREFIX}:monster_stand"));
+        actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+        actor.fields.insert("combat_style".to_string(), "2".to_string());
+    }
+    crate::q1_addon_boss_runtime::init_mg3_monster(game, token, "progs/dog_explosive.mdl", 1, 2, DEMODOG_PREFIX);
+    Ok(())
+}
+
+/// Register the demodog controller.
+pub fn register_mg3_demodog(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<(), String> {
+    crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, DEMODOG_PREFIX)?;
+    game.named.register(
+        &format!("{DEMODOG_PREFIX}:jump_touch"),
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.touch = Some(std::sync::Arc::new(|game, token, other, _normal| {
+                if game.entity(token).map(|e| e.touch.as_deref()) == Some(format!("{DEMODOG_PREFIX}:jump_touch").as_str()) {
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.touch = None;
+                    }
+                }
+                let _ = other;
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{DEMODOG_PREFIX}:grenade_explode"),
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.action = Some(std::sync::Arc::new(|game, token| {
+                let inflictor = token;
+                let attacker = game.entity(token).and_then(|e| e.owner);
+                let amount = game.entity(token).map(|e| e.damage).unwrap_or(60.0);
+                let _ = game.radius_damage(inflictor, attacker, amount, game.world_token, "grenade");
+                let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+                game.host.emit(&crate::q1_entity_services::Q1HostEvent {
+                    kind: "effect".to_string(),
+                    detail: "explosion".to_string(),
+                    token: None,
+                    at: origin,
+                });
+                game.remove(token)
+            }));
+            handlers
+        },
+    )?;
+    game.register_spawn(
+        "monster_demodog",
+        std::sync::Arc::new(|game, token| demodog_spawn(game, token)),
+    )?;
+    Ok(())
+}
+
+// ---- Infected (`monsters/infected/{controller,index}.ts`) ----
+
+/// Infected callback prefix.
+pub const INFECTED_PREFIX: &str = "mg3:infected";
+
+/// Infected spawn lifecycle (`Q1Infected.spawn`).
+pub fn infected_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, kind: &str) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.fields.insert("infected".to_string(), "1".to_string());
+        let health = match kind {
+            "army" => 30.0,
+            "knight" => 75.0,
+            "enforcer" => 80.0,
+            _ => 300.0,
+        };
+        actor.max_health = health;
+        actor.pain = Some(format!("{INFECTED_PREFIX}:monster_pain"));
+        actor.die = Some(format!("{INFECTED_PREFIX}:monster_die"));
+        actor.path_end = Some(format!("{INFECTED_PREFIX}:monster_stand"));
+        if kind == "knight" || kind == "hellknight" {
+            actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+            actor.fields.insert("combat_style".to_string(), if kind == "knight" { "2".to_string() } else { "3".to_string() });
+        }
+    }
+    let size = match kind {
+        "army" | "knight" => 1,
+        _ => 2,
+    };
+    crate::q1_addon_boss_runtime::init_mg3_monster(game, token, &format!("progs/{}.mdl", match kind {
+        "army" => "soldier",
+        "knight" => "knight",
+        "enforcer" => "enforcer",
+        _ => "hknight",
+    }), 1, size, INFECTED_PREFIX);
+    Ok(())
+}
+
+/// Register the infected controller set.
+pub fn register_mg3_infected(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<(), String> {
+    crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, INFECTED_PREFIX)?;
+    game.named.register(
+        &format!("{INFECTED_PREFIX}:resurrect"),
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.action = Some(std::sync::Arc::new(|game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("aflag".to_string(), "0".to_string());
+                    actor.fields.insert("infected.risen".to_string(), "1".to_string());
+                    actor.pain = Some(format!("{INFECTED_PREFIX}:monster_pain"));
+                }
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    for (classname, kind) in [
+        ("monster_army_infected", "army"),
+        ("monster_knight_infected", "knight"),
+        ("monster_enforcer_infected", "enforcer"),
+        ("monster_hell_knight_infected", "hellknight"),
+    ] {
+        game.register_spawn(
+            classname,
+            std::sync::Arc::new(move |game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("infected.kind".to_string(), kind.to_string());
+                }
+                infected_spawn(game, token, kind)
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+// ---- Ordinary (`monsters/ordinary/{attack,index,rocket-ogre,slime}.ts`) ----
+
+/// `mg3OrdinaryAttack` chance ladder for shammers/ogres/wizards.
+pub fn ordinary_attack_chance(classname: &str, range: i32, enemy_visible: bool) -> Option<f64> {
+    if !enemy_visible {
+        return None;
+    }
+    match (classname, range) {
+        ("monster_shambler" | "monster_ogre" | "monster_wizard", 0) => Some(0.9),
+        ("monster_wizard", 1) => Some(0.6),
+        ("monster_wizard", 2) => Some(0.2),
+        _ => None,
+    }
+}
+
+/// Demon vertical band + distance gate (`mg3OrdinaryAttack` demon branch).
+pub fn demon_jump_allowed(own_z: f64, target_z: f64, target_height: f64, distance: f64, roll: f64) -> bool {
+    if own_z > target_z + target_height * 0.75 || own_z < target_z + target_height * 0.25 {
+        return false;
+    }
+    distance >= 100.0 && !(distance > 200.0 && roll < 0.9)
+}
+
+/// Rocket-ogre spawn words (`Q1OrdinaryMonster.spawn`).
+pub fn rocket_ogre_spawn_words() -> (i32, i32) {
+    (2, 2)
+}
+
+/// Slime split (`tarbabyDie2`): the `slime` counter gates missile spawns.
+pub fn slime_missile_count(slime: f64) -> f64 {
+    slime
+}
+
+/// Register the ordinary addon monster set (`registerOrdinaryAddonMonsters`
+/// core): every base-species classname plus the rocket ogre and slime.
+/// Sibling-specific actions (classic/army/chthon/nightmare) plug in through
+/// the frame tables; spawns only need the shared init/start lifecycle.
+pub fn register_ordinary_addon_monsters(game: &mut crate::q1_entity_services::Q1EntityServices, program: &str) -> Result<(), String> {
+    let prefix = format!("{program}:ordinary");
+    crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, &prefix)?;
+    for species in crate::q1_species::BASE_SPECIES {
+        for classname in species.classnames {
+            let classname = classname.to_string();
+            let model = species.model.to_string();
+            let health = species.health as f64;
+            let species_name = species.species.to_string();
+            let prefix_clone = prefix.clone();
+            let spawn = std::sync::Arc::new(move |game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("addon.monsterClass".to_string(), classname.clone());
+                    actor.max_health = health;
+                    actor.pain = Some(format!("{prefix_clone}:monster_pain"));
+                    actor.die = Some(format!("{prefix_clone}:monster_die"));
+                    actor.path_end = Some(format!("{prefix_clone}:monster_stand"));
+                    actor.monster_species = Some(species_name.clone());
+                }
+                ordinary_spawn_init(game, token, &model, &prefix_clone)?;
+                Ok(())
+            });
+            if game.has_spawn(&classname) {
+                game.replace_spawn(&classname, spawn)?;
+            } else {
+                game.register_spawn(&classname, spawn)?;
+            }
+        }
+    }
+    if program == "mg3" {
+        game.register_spawn(
+            "monster_ogre_rocket",
+            std::sync::Arc::new(move |game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("addon.monsterClass".to_string(), "monster_ogre_rocket".to_string());
+                    actor.classname = "monster_ogre".to_string();
+                    actor.fields.insert("aflag".to_string(), "1".to_string());
+                    actor.fields.insert("projectiles_max".to_string(), "2".to_string());
+                    actor.fields.insert("projectiles".to_string(), "2".to_string());
+                    actor.max_health = 400.0;
+                    actor.pain = Some(format!("{prefix}:monster_pain"));
+                    actor.die = Some(format!("{prefix}:monster_die"));
+                }
+                ordinary_spawn_init(game, token, "ogre_rocket", &prefix)?;
+                Ok(())
+            }),
+        )?;
+        game.register_spawn(
+            "monster_slime",
+            std::sync::Arc::new(move |game, token| {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("slime".to_string(), "2".to_string());
+                    actor.classname = "monster_tarbaby".to_string();
+                    actor.fields.insert("aflag".to_string(), "1".to_string());
+                    actor.fields.insert("addon.monsterClass".to_string(), "monster_tarbaby".to_string());
+                    actor.max_health = 80.0;
+                }
+                ordinary_spawn_init(game, token, "tarbaby", &prefix)?;
+                Ok(())
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn ordinary_spawn_init(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    model: &str,
+    prefix: &str,
+) -> Result<(), String> {
+    let spawnflags = game.entity(token).map(|e| e.spawnflags as i64).unwrap_or(0);
+    let species = game.entity(token).and_then(|e| e.monster_species.clone()).unwrap_or_default();
+    let _ = spawnflags;
+    if let Some(actor) = game.entity_mut(token) {
+        if species == "zombie" && (actor.spawnflags as i64 & 1) != 0 {
+            actor.solid = "slidebox".to_string();
+            actor.movement = "none".to_string();
+            actor.model = "progs/zombie.mdl".to_string();
+            actor.bounds_min = [-16.0, -16.0, -24.0];
+            actor.bounds_max = [16.0, 16.0, 40.0];
+            return Ok(());
+        }
+        actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+    }
+    crate::q1_addon_boss_runtime::init_mg3_monster(game, token, &format!("progs/{model}.mdl"), 1, 1, prefix);
+    Ok(())
+}
+
+/// Register the full addon monster set (`monsters/index.ts`).
+pub fn register_addon_monsters(game: &mut crate::q1_entity_services::Q1EntityServices, program: &str) -> Result<(), String> {
+    register_ordinary_addon_monsters(game, program)?;
+    if program == "mg3" {
+        register_mg3_demodog(game)?;
+        register_mg3_infected(game)?;
+        crate::q1_addon_heavy::register_mg3_heavy(game)?;
+        crate::q1_addon_boss_runtime::register_addon_bosses(game)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod q1_addon_monsters_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn demodog_register_and_spawn() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        register_mg3_demodog(&mut game).unwrap();
+        assert!(game.has_spawn("monster_demodog"));
+        let token = game.create("monster_demodog", None, None);
+        game.spawn_entity(token).unwrap();
+        assert_eq!(game.entity(token).unwrap().classname, "monster_dog");
+        assert_eq!(demodog_try_attack(0, 200.0), Some("melee"));
+        assert_eq!(demodog_try_attack(2, 100.0), Some("missile"));
+        assert_eq!(demodog_try_attack(2, 50.0), None);
+    }
+
+    #[test]
+    fn infected_register_and_spawn() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        register_mg3_infected(&mut game).unwrap();
+        assert!(game.has_spawn("monster_knight_infected"));
+        let token = game.create("monster_knight_infected", None, None);
+        game.spawn_entity(token).unwrap();
+        assert_eq!(game.entity(token).unwrap().text("infected.kind"), "knight");
+    }
+
+    #[test]
+    fn ordinary_register_and_rocket() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        register_ordinary_addon_monsters(&mut game, "mg3").unwrap();
+        assert!(game.has_spawn("monster_army"));
+        assert!(game.has_spawn("monster_ogre_rocket"));
+        assert!(game.has_spawn("monster_slime"));
+        let token = game.create("monster_ogre_rocket", None, None);
+        game.spawn_entity(token).unwrap();
+        let actor = game.entity(token).unwrap();
+        assert_eq!(actor.classname, "monster_ogre");
+        assert_eq!(actor.text("projectiles_max"), "2");
+        assert_eq!(ordinary_attack_chance("monster_wizard", 1, true), Some(0.6));
+        assert!(demon_jump_allowed(0.0, 0.0, 100.0, 150.0, 0.5));
+    }
+
+    #[test]
+    fn full_monster_set() {
+        let mut game = crate::q1_entity_services::Q1EntityServices::default();
+        register_addon_monsters(&mut game, "mg3").unwrap();
+        assert!(game.has_spawn("monster_ghost"));
+        assert!(game.has_spawn("monster_lava_man"));
+        assert!(game.has_spawn("monster_demodog"));
+    }
+}
+
+// ---- Slime/rocket touches (`ordinary/slime.ts`, `ordinary/rocket-ogre.ts`) ----
+
+/// Register slime missile + start-check + ogre missile touch hooks.
+pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityServices, program: &str) -> Result<(), String> {
+    let prefix = format!("{program}:ordinary");
+    game.named.register(
+        &format!("{prefix}:slime_missile_touch"),
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.touch = Some(std::sync::Arc::new(|game, token, other, _normal| {
+                if game.entity(token).and_then(|e| e.owner) == Some(other) {
+                    return Ok(());
+                }
+                if game.host.health_of(other) != 0.0 {
+                    let target = token;
+                    let _ = game.radius_damage(target, Some(token), TARBaby_RADIUS as f64, None, "grenade");
+                    game.remove(token)?;
+                    return Ok(());
+                }
+                let tar = game.create("monster_tarbaby", None, None);
+                let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+                if let Some(actor) = game.entity_mut(tar) {
+                    actor.fields.insert("addon.monsterClass".to_string(), "monster_tarbaby".to_string());
+                    actor.max_health = 80.0;
+                    actor.damageable = true;
+                    actor.aimed_damage = true;
+                    actor.solid = "slidebox".to_string();
+                    actor.movement = "step".to_string();
+                    actor.model = "progs/tarbaby.mdl".to_string();
+                    actor.origin = [origin[0], origin[1], origin[2] + 25.0];
+                    actor.bounds_min = [-16.0, -16.0, -24.0];
+                    actor.bounds_max = [16.0, 16.0, 32.0];
+                    actor.fields.insert("slime".to_string(), game.entity(token).map(|e| e.text("slime")).unwrap_or_default());
+                    actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+                    actor.fields.insert("combat_style".to_string(), "2".to_string());
+                }
+                game.schedule(tar, 0.1, &format!("{prefix}:slime_start_check"));
+                game.remove(token)?;
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{prefix}:slime_start_check"),
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.action = Some(std::sync::Arc::new(|game, token| {
+                game.schedule(token, 0.1, &format!("{prefix}:monster_found"));
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        "mg3:ordinary:T_OgreMissileTouch",
+        {
+            let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
+            handlers.touch = Some(std::sync::Arc::new(|game, token, other, _normal| {
+                if game.entity(token).and_then(|e| e.owner) == Some(other) {
+                    return Ok(());
+                }
+                let classname = game.classname(other);
+                let early = game.entity(token).map(|e| e.number("ammo_nails")).unwrap_or(0.0) > game.time;
+                let amount = rocket_ogre_damage(&classname, early) as f64;
+                if game.host.health_of(other) != 0.0 {
+                    let _ = game.damage(other, token, game.entity(token).and_then(|e| e.owner), amount, "rocket");
+                }
+                let _ = game.radius_damage(token, game.entity(token).and_then(|e| e.owner), 40.0, Some(other), "rocket");
+                game.remove(token)
+            }));
+            handlers
+        },
+    )?;
+    Ok(())
+}
