@@ -422,6 +422,9 @@ pub struct WorldWords {
 }
 
 impl WorldWords {
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn set(&mut self, name: &str, value: f64) {
         self.words.insert(name.to_string(), f(value));
     }
@@ -430,7 +433,7 @@ impl WorldWords {
     }
     pub fn capture(&self) -> Vec<(String, f64)> {
         let mut out: Vec<(String, f64)> = self.words.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         out
     }
 }

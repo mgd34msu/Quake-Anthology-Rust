@@ -407,7 +407,7 @@ pub fn q2_all_monster_definitions(rerelease: bool) -> Vec<Q2MonsterDefinition> {
 }
 
 /// Lookup a definition by classname.
-pub fn monster_definition(defs: &[Q2MonsterDefinition], classname: &str) -> Option<&Q2MonsterDefinition> {
+pub fn monster_definition<'a>(defs: &'a [Q2MonsterDefinition], classname: &str) -> Option<&'a Q2MonsterDefinition> {
     defs.iter().find(|entry| entry.classname == classname)
 }
 

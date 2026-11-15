@@ -1046,7 +1046,7 @@ impl<H: Q2Host> Q2Foundation<H> {
         entity.health = 100.0;
         entity.view_height = 22.0;
         entity.think = Some("player_think".to_string());
-        let state = Q2PlayerState::new(slot as i32, entered_at.max(now));
+        let mut state = Q2PlayerState::new(slot as i32, entered_at.max(now));
         state.air_finished = now + 12.0;
         entity.player = Some(Q2PlayerRuntime {
             state,

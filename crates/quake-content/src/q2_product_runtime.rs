@@ -249,6 +249,7 @@ pub fn save_record_count(
 // Q2ProductRuntime (index.ts)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub struct Q2ProductRuntime {
     pub edition: Q2Edition,
     pub program: Q2Program,

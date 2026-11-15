@@ -88,11 +88,7 @@ impl Default for RefDef {
     fn default() -> Self {
         RefDef {
             view_origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            view_axis: [
-                Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            ],
+            view_axis: Axis::default(),
             x: 0,
             y: 0,
             width: 0,
@@ -515,7 +511,7 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
         self.state.client_frame = self.state.client_frame.wrapping_add(1);
 
         self.state.refdef.view_origin = camera.origin;
-        self.state.refdef.view_axis = camera.axis;
+        self.state.refdef.view_axis = camera.axis.clone();
         self.state.refdef.x = camera.viewport.x;
         self.state.refdef.y = camera.viewport.y;
         self.state.refdef.width = camera.viewport.width;
@@ -678,7 +674,7 @@ impl<H: Q3FrameHost> Q3PresentationFrameRuntime<H> {
             // refdef.viewOrigin = add3(base, scale3(viewAxis[1], -separation))
             self.state.refdef.view_origin = add3(
                 base,
-                scale3(self.state.refdef.view_axis[1], -separation),
+                scale3(self.state.refdef.view_axis.left, -separation),
             );
         }
         self.host.render_scene(&self.state.refdef);
@@ -982,11 +978,11 @@ mod q3_presentation_runtime_tests {
         };
         let camera = SceneCamera {
             origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-            axis: [
-                Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            ],
+            axis: Axis {
+                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            },
             viewport: Viewport {
                 x: 0,
                 y: 0,
@@ -1014,11 +1010,11 @@ mod q3_presentation_runtime_tests {
         cam_proj[5] = 1.0;
         let camera = SceneCamera {
             origin: Vec3 { x: 10.0, y: 20.0, z: 30.0 },
-            axis: [
-                Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                Vec3 { x: 0.0, y: 0.0, z: 1.0 },
-            ],
+            axis: Axis {
+                forward: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                left: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                up: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            },
             viewport: Viewport {
                 x: 5,
                 y: 6,

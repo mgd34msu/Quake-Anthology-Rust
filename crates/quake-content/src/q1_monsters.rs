@@ -245,7 +245,7 @@ impl MonsterDriver {
     pub fn spec(&self) -> crate::q1_species::Species {
         // Re-fetch by classname so callers can read the generated table.
         // Falls back to a minimal spec if the name was mutated.
-        species_by_classname(&self.classname).expect("driver species must be registered")
+        species_by_classname(&self.classname).cloned().expect("driver species must be registered")
     }
 
     pub fn eye(&self) -> [f64; 3] {
@@ -977,7 +977,8 @@ impl MonsterDriver {
             self.next_frame = "zombie_cruc1".to_string();
             return SpawnOutcome { crucified, boss: false, oldone: false, start_pending: false };
         }
-        host.schedule_frame(self.entity, 0.1 + host.random() * 0.5);
+        let delay = 0.1 + host.random() * 0.5;
+        host.schedule_frame(self.entity, delay);
         SpawnOutcome { crucified, boss: false, oldone: false, start_pending: true }
     }
 
@@ -1359,7 +1360,7 @@ mod monster_tests {
         host.live.insert(3);
         let out = fresh.spawn(&mut host);
         assert!(!out.boss);
-        assert_eq!(host.health(&3), 200.0);
+        assert_eq!(host.health(3), 200.0);
         // night pain extends cooldown to time+5
         let mut n = MonsterDriver::new(4, "monster_knight", [0.0, 0.0, 0.0], "base").unwrap();
         host.live.insert(4);
