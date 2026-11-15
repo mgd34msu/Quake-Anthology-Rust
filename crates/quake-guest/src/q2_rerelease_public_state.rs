@@ -221,7 +221,7 @@ pub fn client_layout() -> GuestLayout {
 }
 
 /// `serverEntityLayout` in `layouts.ts` (only the published members;
-/// `sv.velocity`/`sv.mins`/`sv.maxs` are the body fields).
+/// `sv.velocity` plus the top-level `mins`/`maxs` are the body fields).
 pub fn server_entity_layout() -> GuestLayout {
     let armor_info = structure(
         "armorInfo_t",
@@ -502,8 +502,8 @@ impl<'a> RereleasePublicEdict<'a> {
         let next_origin = origin.unwrap_or_else(|| self.vector("s.origin"));
         let angles = self.vector("s.angles");
         let next_velocity = velocity.unwrap_or_else(|| self.vector("sv.velocity"));
-        let min = self.vector("sv.mins");
-        let max = self.vector("sv.maxs");
+        let min = self.vector("mins");
+        let max = self.vector("maxs");
         let previous = self.cache.borrow().clone();
         let body = BodyState {
             origin: next_origin,
@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(edict.byte_length % 8, 0);
         let client = field(&edict, "client");
         let velocity = field(&edict, "sv.velocity");
-        let mins = field(&edict, "sv.mins");
+        let mins = field(&edict, "mins");
         assert!(velocity > client);
         assert!(mins > velocity);
         assert!(field(&edict, "svflags") > 0);

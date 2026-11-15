@@ -1415,7 +1415,7 @@ mod tests {
         let mut game = Q1EntityServices::default();
         register_map_callbacks(&mut game).unwrap();
         let bubble = spawn_bubble(&mut game, [0.0, 0.0, 0.0], [0.0, 0.0, 15.0], false);
-        game.dispatch_use(bubble, None, None).unwrap_err();
+        game.dispatch_use(bubble, None, None).unwrap();
         assert!(game.named.contains("base:bubble_bob"));
         assert_eq!(game.entity(bubble).unwrap().model, "progs/s_bubble.spr");
     }

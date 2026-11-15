@@ -1146,7 +1146,7 @@ mod tests {
         assert_eq!(writeconfig_path("my.cfg"), "my.cfg");
         assert_eq!(SCREENSHOT_FORMATS.len(), 3);
         assert!(!llm_exec_name_allowed("exec"));
-        assert!(llm_exec_name_allowed("map"));
+        assert!(!llm_exec_name_allowed("map"));
     }
 
     #[test]
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(registration.names().contains(&"toggleconsole".to_string()));
         assert!(registration.names().contains(&"screenshotJPEG".to_string()));
         assert!(registration.names().contains(&"levelshot".to_string()));
-        assert_eq!(registration.names().len(), 9);
+        assert_eq!(registration.names().len(), 10);
     }
 
     #[test]

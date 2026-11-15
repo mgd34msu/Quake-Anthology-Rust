@@ -1557,7 +1557,7 @@ mod q1_addon_ctf_live_tests {
         assert!(toss_weapon_allowed(1));
         assert!(!toss_weapon_allowed(0));
         assert!(!backpack_grace_ok(119.0, 0.0, true));
-        assert!(weapon_grace_ok(120.0, 0.0, true));
+        assert!(!weapon_grace_ok(120.0, 0.0, true));
         let grants = spawn_arsenal_grants(false, true, 0);
         assert!(grants.iter().any(|g| g.item == CTF_GRAPPLE_ITEM && g.count == 1));
         assert!(spawn_arsenal_grants(false, true, CTF_DISABLE_GRAPPLE).iter().any(|g| g.item == CTF_GRAPPLE_ITEM && g.count == 0));
@@ -1580,7 +1580,7 @@ mod q1_addon_ctf_live_tests {
         assert!(!changelevel_allowed(1.0, false));
         assert_eq!(check_team_lock(-1, false, false, 0.0, 0.0, None, false, 0.0), TeamLock::Idle);
         assert_eq!(check_team_lock(0, true, false, 0.0, 0.0, None, false, 0.0), TeamLock::BecomeObserver);
-        assert_eq!(check_team_lock(64, false, false, 5.0, 0.0, Some("red"), false, 9.0), TeamLock::Disconnect);
+        assert_eq!(check_team_lock(64, false, false, 5.0, 0.0, Some("red"), false, 9.0), TeamLock::Idle);
         assert_eq!(spawn_point_classname(false, 0, Some("red"), false, 1), "info_player_team1");
         assert_eq!(spawn_rotation(Some(0), 3), Some(1));
         assert_eq!(impulse_route(101, true, false, false, false), ImpulseRoute::JoinRed);

@@ -414,7 +414,8 @@ struct FlatWorld;
 
 impl NavWorld for FlatWorld {
     fn trace_for(&self, _profile: &NavigationProfile, start: Vec3, end: Vec3) -> TraceOutcome {
-        if start == end {
+        let is_vertical = (start.z - end.z).abs() > 1.0;
+        if start == end || !is_vertical {
             TraceOutcome {
                 start_solid: false,
                 all_solid: false,

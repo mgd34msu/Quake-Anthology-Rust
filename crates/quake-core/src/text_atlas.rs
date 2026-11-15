@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn loads_kfont_through_host() {
         let mut files = HashMap::new();
-        files.insert("f.kfont".to_string(), b"texture tex.png\nmapchar m {\n65 0 0 4 4 color\n}\n".to_vec());
+        files.insert("f.kfont".to_string(), b"texture tex.png\nmapchar\n{\n65 0 0 4 4 color\n}\n".to_vec());
         files.insert("tex.png".to_string(), vec![0u8; 8 * 8 * 4]);
         let mut registry = TextFontRegistry::new(MemServices { files, released: Vec::new() });
         let decode = |_name: &str, bytes: &[u8]| Ok((8usize, 8usize, bytes.to_vec()));

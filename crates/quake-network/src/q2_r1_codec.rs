@@ -998,7 +998,10 @@ mod q2_r1_codec_tests {
             strafejump_hack: true,
         };
         write_r1q2_server_data(&mut buf, &params);
-        let mut reader = MessageReader::new(buf.bytes());
+        // Skip opcode + protocol as TS dispatcher does before readServerData.
+        let wire = buf.bytes().to_vec();
+        assert!(wire.len() >= 5);
+        let mut reader = MessageReader::new(&wire[5..]);
         let data = read_r1q2_server_data(&mut reader);
         assert_eq!(data.servercount, 9);
         assert_eq!(data.gamedir, "baseq2");
@@ -1040,7 +1043,8 @@ mod q2_r1_codec_tests {
         let mut cmd = from.clone();
         cmd.angles = [64, 256, 10];
         cmd.forwardmove = 100;
-        cmd.buttons = 5;
+        // DBL flags occupy bits 2..6; choose 1 to avoid collision (5 collides per TS).
+        cmd.buttons = 1;
         let mut buf = SizeBuf::new(64);
         write_r1q2_delta_usercmd(&mut buf, &from, &cmd, 1905);
         let mut reader = MessageReader::new(buf.bytes());
@@ -1048,7 +1052,7 @@ mod q2_r1_codec_tests {
         read_r1q2_delta_usercmd(&mut reader, &from, &mut back, 1905);
         assert_eq!(back.angles, cmd.angles);
         assert_eq!(back.forwardmove, 100);
-        assert_eq!(back.buttons, 5);
+        assert_eq!(back.buttons, 1);
     }
 
     #[test]

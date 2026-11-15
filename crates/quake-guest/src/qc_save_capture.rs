@@ -652,6 +652,9 @@ mod tests {
         )
         .unwrap();
         let mut machine = QcMachine::new(vec![0; 64], Vec::new(), Vec::new());
+        // Production installs program strings (qc_mod_provider.rs);
+        // without them `save_qc_global_pairs` faults on string globals.
+        machine.set_program_strings(&program.strings);
         machine.set_entities(entities);
         (machine, program)
     }

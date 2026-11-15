@@ -109,7 +109,10 @@ pub fn read_q2_mission_pack_monsters_checkpoint(
         "none" => FlyerNextMove::None,
         _ => FlyerNextMove::Run,
     };
-    let hints = reader.field("hints")?.raw().cloned();
+    let hints = match reader.field("hints")?.raw().cloned() {
+        Some(serde_json::Value::Null) | None => None,
+        other => other,
+    };
     let widow_shots_fired = reader.field("widowShotsFired")?.number()?;
     let widow_damage_multiplier = reader
         .field("widowDamageMultiplier")?

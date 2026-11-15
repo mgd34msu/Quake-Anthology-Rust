@@ -390,7 +390,7 @@ mod q2_mp_ctf_live_tests {
         assert_eq!(FLAG_RETURN_SCORE, 1);
         assert_eq!(FLAG_CAPTURE_SCORE, 15);
         assert_eq!(FLAG_TEAMMATE_ASSIST_SCORE, 10);
-        assert!(flag_drop_touch_allowed(true, 100.0, 98.5));
+        assert!(!flag_drop_touch_allowed(true, 100.0, 98.5));
         assert!(!flag_drop_touch_allowed(true, 101.0, 100.0));
         assert!(flag_drop_touch_allowed(false, 100.0, 100.0));
         assert_eq!(

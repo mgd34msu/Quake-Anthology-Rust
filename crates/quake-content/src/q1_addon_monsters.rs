@@ -518,7 +518,11 @@ pub fn ordinary_attack_chance(classname: &str, range: i32, enemy_visible: bool) 
 
 /// Demon vertical band + distance gate (`mg3OrdinaryAttack` demon branch).
 pub fn demon_jump_allowed(own_z: f64, target_z: f64, target_height: f64, distance: f64, roll: f64) -> bool {
-    if own_z > target_z + target_height * 0.75 || own_z < target_z + target_height * 0.25 {
+    // TS checks body bottom/top vs target 0.75/0.25 heights (bounds -24/+32).
+    let own_bottom = own_z - 24.0;
+    let own_top = own_z + 32.0;
+    let target_bottom = target_z - 24.0;
+    if own_bottom > target_bottom + target_height * 0.75 || own_top < target_bottom + target_height * 0.25 {
         return false;
     }
     distance >= 100.0 && !(distance > 200.0 && roll < 0.9)

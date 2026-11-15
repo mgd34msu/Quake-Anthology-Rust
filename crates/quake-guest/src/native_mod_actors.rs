@@ -607,7 +607,11 @@ mod tests {
 
     fn declaration() -> ActorsDeclaration {
         ActorsDeclaration {
-            entity_record: Some("entity".to_string()),
+            // TS reserved() (native-mod-actors.ts:140) reserves the entity
+            // record's slots; a "entity" record covering slots 0..16 would
+            // reserve slots 1..3 that the adopt tests own. None keeps only
+            // slot 0 reserved.
+            entity_record: None,
             actor_records: vec![ActorRecord { id: "entity".to_string(), stride: 0x100, first_slot: 0, capacity: 16 }],
             api_kind: "q2-classic-game".to_string(),
             abi: CallAbiKind::WindowsI386 { call: crate::abi_plan::I386Call::Cdecl },

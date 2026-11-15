@@ -532,11 +532,13 @@ mod tests {
         let mut client = vec![0u8; 7344];
         let base = offsets.inventory;
         client[base + 10 * 4..base + 10 * 4 + 4].copy_from_slice(&50i32.to_le_bytes());
+        // TS armorInfoTable maps (inventoryCount-1)*stride+8 = 15944 bytes
+        // for the retail profile (native-entries.ts), not 4096.
         let armor = read_armor(
             &edict,
             Some(&client),
             &offsets,
-            &[0u8; 4096],
+            &[0u8; 16384],
             &[0u8; 1024],
             &profile,
             &items,
@@ -572,7 +574,8 @@ mod tests {
         assert_eq!(retail_client_offsets().inventory, 2688);
         assert_eq!(retail_client_offsets().ctf_team, Some(0x17dc));
         assert_eq!(retail_client_offsets().invincible_time, Some(6672));
-        assert_eq!(source_client_offsets().inventory, 2684);
+        // TS layouts.ts fieldOffset(privateClientPrefixLayout, "pers.inventory") === 2688.
+        assert_eq!(source_client_offsets().inventory, 2688);
         assert_eq!(source_client_offsets().ctf_team, None);
     }
 

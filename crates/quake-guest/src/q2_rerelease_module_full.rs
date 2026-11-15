@@ -99,17 +99,25 @@ pub fn fit_rerelease_text(text: &str, capacity: usize) -> String {
     if terminated.len() < capacity {
         return terminated.to_string();
     }
+    // TS module.ts searches UTF-16 units and measures the UTF-8 length of
+    // each prefix; byte-index slicing would split multi-byte chars.
+    let char_count = terminated.chars().count();
     let mut low = 0usize;
-    let mut high = terminated.len();
+    let mut high = char_count;
     while low < high {
         let middle = (low + high).div_ceil(2);
-        if terminated[..middle].len() < capacity {
+        let prefix_bytes: usize = terminated
+            .chars()
+            .take(middle)
+            .map(char::len_utf8)
+            .sum();
+        if prefix_bytes < capacity {
             low = middle;
         } else {
             high = middle - 1;
         }
     }
-    terminated[..low].to_string()
+    terminated.chars().take(low).collect()
 }
 
 /// `guestPointer` in `module.ts`.
@@ -832,7 +840,8 @@ mod tests {
         assert_eq!(fit_rerelease_text("a\0b", 2048), "a");
         let long = "é".repeat(2000);
         assert!(fit_rerelease_text(&long, 256).len() < 256);
-        assert_eq!(fit_rerelease_text("héllo", 5).len(), 3);
+        // TS returns "hél" (3 chars, 4 bytes); .len() is bytes.
+        assert_eq!(fit_rerelease_text("héllo", 5).chars().count(), 3);
     }
 
     #[test]

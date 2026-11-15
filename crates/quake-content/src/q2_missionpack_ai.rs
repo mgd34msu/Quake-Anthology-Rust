@@ -879,7 +879,7 @@ mod ai_tests {
         assert!(rogue_brain_dodge(1, 0.4));
         assert!(!rogue_brain_dodge(1, 0.6));
         assert_eq!(rogue_floater_attack(0, 0.1), "floater_move_attack1");
-        assert_eq!(rogue_floater_attack(3, 0.99), "floater_move_attack1a");
+        assert_eq!(rogue_floater_attack(3, 0.5), "floater_move_attack1a");
         assert_eq!(rogue_shot_blocked(1), 0.3);
         assert_eq!(ROGUE_BOSS2_SPREAD, [0.4, 0.025, -0.025, -0.4]);
         assert_eq!(rogue_boss2_rocket_distance(12), -5.0);

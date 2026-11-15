@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::qc_machine::QcOpcode;
-use crate::qc_program::{signed_qc_branch, QcProgram};
+use crate::qc_program::{signed_qc_branch, QcProgram, QcValueType};
 
 /// Pinned id1-family digests (`id1-program.ts`).
 pub const NETQUAKE_DIGEST: &str =
@@ -463,14 +463,21 @@ pub fn qc_armor_stage(
     {
         return Err("armor region bounds".to_string());
     }
-    let in_frame = |w: i32| {
+    // TS `local(word, type)`: word must be in the frame AND carry a global
+    // of the right type (entity for target, float for damage/saved).
+    let typed_frame = |w: i32, ty: QcValueType| {
         w >= func.parameter_start as i32
             && w < func.parameter_start as i32 + func.local_words as i32
+            && program
+                .globals
+                .iter()
+                .any(|global| global.offset as i32 == w && global.value_type == ty)
     };
-    for w in [target, damage, saved] {
-        if !in_frame(w) {
-            return Err("typed frame words".to_string());
-        }
+    if !typed_frame(target, QcValueType::Entity)
+        || !typed_frame(damage, QcValueType::Float)
+        || !typed_frame(saved, QcValueType::Float)
+    {
+        return Err("typed frame words".to_string());
     }
     if target == damage || target == saved || damage == saved {
         return Err("overlapping frame words".to_string());
@@ -1691,7 +1698,9 @@ mod tests {
         assert_eq!(derived_damage_multiplier_shape("netquake", true, 4), 4);
         assert_eq!(derived_damage_multiplier_shape("quakeworld", true, 4), 1);
         assert_eq!(derived_damage_multiplier_shape("quakeworld", false, 4), 8);
-        assert!(is_temporary_word(&derived_program(), 28, 0, 0));
+        // TS temporary(word, owner): named words count when inside the
+        // owner's frame (T_Damage: parameter_start 28, local_words 10).
+        assert!(is_temporary_word(&derived_program(), 28, 28, 10));
     }
 
     #[test]

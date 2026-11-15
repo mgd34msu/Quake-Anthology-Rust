@@ -248,14 +248,14 @@ impl SystemVGuestRuntime {
             instruction_budget: 100_000,
         };
         // TS allocates 0x11000 and puts the thread pointer at +0x10000.
-        let tls_area = runtime.allocate(0x11000)?;
+        let tls_area = runtime.alloc_static(0x11000)?;
         runtime.thread_pointer = tls_area + 0x10000;
         runtime.write_pointer(runtime.thread_pointer, runtime.thread_pointer)?;
         runtime.write_pointer(
             runtime.thread_pointer + 2 * runtime.pointer_bytes as u64,
             runtime.thread_pointer,
         )?;
-        let dtv_allocation = runtime.allocate(1026 * 2 * runtime.pointer_bytes as usize)?;
+        let dtv_allocation = runtime.alloc_static(1026 * 2 * runtime.pointer_bytes as usize)?;
         runtime.dtv = dtv_allocation + 2 * runtime.pointer_bytes as u64;
         runtime.write_unsigned(dtv_allocation, runtime.pointer_bytes as usize, 1024)?;
         runtime.write_unsigned(runtime.dtv, runtime.pointer_bytes as usize, 1)?;
@@ -263,10 +263,10 @@ impl SystemVGuestRuntime {
             runtime.thread_pointer + runtime.pointer_bytes as u64,
             runtime.dtv,
         )?;
-        runtime.errno_address = runtime.allocate(4)?;
+        runtime.errno_address = runtime.alloc_static(4)?;
         runtime.argv_address = runtime.strings(argv)?;
         runtime.envp_address = runtime.strings(environment)?;
-        runtime.empty_string_representation = runtime.allocate(4 * runtime.pointer_bytes as usize)?;
+        runtime.empty_string_representation = runtime.alloc_static(4 * runtime.pointer_bytes as usize)?;
         runtime.register_data(
             "libstdc++.so.6",
             "_ZNSs4_Rep20_S_empty_rep_storageE",
@@ -432,13 +432,21 @@ impl SystemVGuestRuntime {
 
     /// `allocate`: bump over the flat memory (`0x10000000` cap).
     pub fn allocate(&mut self, size: usize) -> Result<u64, String> {
+        let base = self.alloc_static(size)?;
+        let actual = size.max(1);
+        self.heap.insert(base, actual);
+        Ok(base)
+    }
+
+    /// Untracked bump allocation: TS statics use `memory.allocate` directly
+    /// and never enter `#heap`, so they stay out of `heap_state`.
+    fn alloc_static(&mut self, size: usize) -> Result<u64, String> {
         if size > 0x1000_0000 {
             return Err("System V guest allocation exceeds supported size".to_string());
         }
         let actual = size.max(1);
         let base = self.memory.len() as u64;
         self.memory.resize((base + actual as u64) as usize, 0);
-        self.heap.insert(base, actual);
         Ok(base)
     }
 
@@ -476,11 +484,11 @@ impl SystemVGuestRuntime {
     }
 
     fn strings(&mut self, values: &[&str]) -> Result<u64, String> {
-        let vector = self.allocate(values.len() * self.pointer_bytes as usize + self.pointer_bytes as usize)?;
+        let vector = self.alloc_static(values.len() * self.pointer_bytes as usize + self.pointer_bytes as usize)?;
         for (index, value) in values.iter().enumerate() {
             let mut bytes = value.as_bytes().to_vec();
             bytes.push(0);
-            let address = self.allocate(bytes.len())?;
+            let address = self.alloc_static(bytes.len())?;
             self.write_bytes(address, &bytes)?;
             self.write_pointer(vector + (index as u64) * (self.pointer_bytes as u64), address)?;
         }
@@ -525,7 +533,7 @@ impl SystemVGuestRuntime {
         if self.symbols.contains_key(&key) {
             return Err(format!("Duplicate System V symbol {key}"));
         }
-        let address = self.allocate(8)?;
+        let address = self.alloc_static(8)?;
         self.symbols.insert(
             key,
             SymbolEntry {
@@ -675,7 +683,7 @@ impl SystemVGuestRuntime {
         let is_data = name.starts_with("_ZTV") || name.starts_with("_ZTI");
         if is_data {
             // TS reserves 4096 bytes; readable while loading, none after.
-            let address = self.allocate(4096)?;
+            let address = self.alloc_static(4096)?;
             let key = symbol_key(library, name, version);
             self.symbols.insert(
                 key,
@@ -1259,6 +1267,7 @@ mod tests {
         bytes[6] = 1;
         bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
         bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
         bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
         bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
         bytes[54..56].copy_from_slice(&56u16.to_le_bytes());

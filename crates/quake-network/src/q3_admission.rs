@@ -914,7 +914,10 @@ mod tests {
         assert!(admission.bindings.admitted.is_empty());
         let reply = decode_connectionless(&admission.bindings.sent[0], Receiver::Client, "test")
             .unwrap();
-        assert!(reply.line.contains("Server uses protocol version 68."));
+        // Reply is "print\nServer uses..." → line is "print", payload holds reason.
+        let decoded_text = String::from_utf8_lossy(&admission.bindings.sent[0]).to_string();
+        assert!(decoded_text.contains("Server uses protocol version 68."));
+        assert_eq!(reply.line, "print");
     }
 
     #[test]

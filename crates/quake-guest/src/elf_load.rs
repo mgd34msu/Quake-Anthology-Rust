@@ -1261,6 +1261,7 @@ mod tests {
         bytes[6] = 1; // version
         bytes[16..18].copy_from_slice(&object_type.to_le_bytes());
         bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
         bytes[24..32].copy_from_slice(&entry.to_le_bytes());
         bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
         bytes[52..54].copy_from_slice(&64u16.to_le_bytes());

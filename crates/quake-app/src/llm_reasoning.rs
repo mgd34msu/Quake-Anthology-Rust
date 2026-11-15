@@ -872,6 +872,8 @@ mod tests {
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Read headers until \r\n\r\n then consume the Content-Length body
+            // so POST clients don't RST the server before it responds.
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
@@ -879,6 +881,30 @@ mod tests {
                 }
                 if request.len() > 65536 {
                     break;
+                }
+            }
+            if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+                let mut remaining: usize = 0;
+                for line in header.lines() {
+                    if let Some(v) = line.split_once(':') {
+                        if v.0.trim() == "content-length" {
+                            remaining = v.1.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let already_have = request.len() - (header_end + 4);
+                if already_have < remaining {
+                    let mut need = remaining - already_have;
+                    while need > 0 {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                need = need.saturating_sub(count);
+                                request.extend_from_slice(&chunk[..count]);
+                            }
+                        }
+                    }
                 }
             }
             let response = format!(

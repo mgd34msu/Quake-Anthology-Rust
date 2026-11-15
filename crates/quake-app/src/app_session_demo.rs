@@ -1361,8 +1361,26 @@ mod tests_demo {
             Some("2 demo(s) in loop\n")
         );
         let handle = commands.latest_handle().unwrap();
+        // TS complete requires the published source to be the demo itself
+        commands.host_mut().state = DemoClientState::Demo {
+            family: DemoFamily::Q1,
+            request: DemoRequest {
+                family: DemoFamily::Q1,
+                name: "one.dem".to_string(),
+                timedemo: false,
+            },
+        };
         commands.complete(handle, DemoCompletion::Eof).unwrap();
         assert_eq!(commands.host().staged.len(), 2);
+        // Second complete for same handle is idempotent (already completed)
+        commands.host_mut().state = DemoClientState::Demo {
+            family: DemoFamily::Q1,
+            request: DemoRequest {
+                family: DemoFamily::Q1,
+                name: "two.dem".to_string(),
+                timedemo: false,
+            },
+        };
         commands.complete(handle, DemoCompletion::Eof).unwrap();
         assert_eq!(commands.host().staged.len(), 2);
     }

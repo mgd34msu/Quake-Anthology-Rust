@@ -139,7 +139,7 @@ pub fn flag_status_ctf(value: &str) -> (i32, i32) {
     } else {
         (bytes[0] as i32) - 48
     };
-    let blue = if bytes.len() == 1 {
+    let blue = if bytes.len() < 2 {
         0
     } else {
         (bytes[1] as i32) - 48

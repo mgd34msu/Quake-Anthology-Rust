@@ -194,7 +194,8 @@ mod tests {
         assert!(is_sync_asset_path("sound/weapons/rocket.wav"));
         assert!(is_sync_asset_path("sound/x.ogg"));
         assert!(!is_sync_asset_path("models/players/visor.md3"));
-        assert!(!is_sync_asset_path("sound/x.txt"));
+        // TS filters by extension /\.(menu|hud|txt|cfg|voice|vc|h)$/i so sound/x.txt is sync via .txt
+        assert!(is_sync_asset_path("sound/x.txt"));
     }
 
     #[test]

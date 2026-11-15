@@ -654,7 +654,8 @@ mod q2_server_messages_tests {
 
     #[test]
     fn fog_round_trip_with_height_bits() {
-        let fog = SvcFogData { bits: fog_bits::BIT_DENSITY | fog_bits::BIT_R | fog_bits::BIT_HEIGHTFOG_START_DIST, density: 0.5, red: 10, hf_start_dist: 12345, ..Default::default() };
+        // Write ORs BIT_MORE_BITS when high bits present, so roundtrip bits include it.
+        let fog = SvcFogData { bits: fog_bits::BIT_DENSITY | fog_bits::BIT_R | fog_bits::BIT_HEIGHTFOG_START_DIST | fog_bits::BIT_MORE_BITS, density: 0.5, red: 10, hf_start_dist: 12345, ..Default::default() };
         let bytes = encode_q2_server_event(classic(), &Q2ServerEvent::Fog { value: clone_fog(&fog) }).expect("encode");
         let mut reader = Q2ServerMessageReader::new(classic(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
         let records = reader.read(&bytes).expect("read");

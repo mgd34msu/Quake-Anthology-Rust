@@ -123,6 +123,8 @@ fn team_ai_leadership_smoke() {
     context
         .configstrings
         .insert(545, "\\n\\B\\t\\2\\".to_string());
+    context.states.acquire(0).inuse = true;
+    context.states.acquire(1).inuse = true;
     let mut state = crate::behavior::q3::ai_state::BotState::new();
     state.client = 0;
     // No leader: ask/become timers arm; no crash.

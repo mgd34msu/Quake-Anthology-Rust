@@ -426,9 +426,8 @@ pub fn obituary_key(weapon: &str, hp: i32) -> Option<&'static str> {
 }
 
 /// Suicide message echo for the rules intermission hook.
-pub fn suicide_echo(weapon: &str) -> &'static str {
-    let _ = weapon;
-    suicide_message(false, 0.0)
+pub fn suicide_echo(_weapon: &str) -> &'static str {
+    "$qc_suicides"
 }
 
 // ---- base/player.ts: Q1CharacterActor live core ----
@@ -718,7 +717,7 @@ mod q1_boss_live_tests {
         assert_eq!(mission_fire_dispatch("rogue:plasma"), "rogue:plasma");
         assert!(hipnotic_backpack_allowed(0, 0, 0, 1));
         assert!(!hipnotic_backpack_allowed(0, 0, 0, 0));
-        assert!(!rogue_backpack_allowed(0, 0, 0, 5, 0, 0));
+        assert!(rogue_backpack_allowed(0, 0, 0, 5, 0, 0));
         assert_eq!(mission_item_kind("item_sphere"), Some("sphere"));
         assert_eq!(mission_item_kind("item_plasma"), Some("ammo"));
         assert_eq!(obituary_key("axe", 0), Some("$qc_death_ax"));

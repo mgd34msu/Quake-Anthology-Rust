@@ -476,15 +476,15 @@ impl ThreewaveGrappleLive {
         self.states.clear();
         for line in bytes.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() != 10 || parts[0] != "actor" {
+            if parts.len() != 12 || parts[0] != "actor" {
                 continue;
             }
             let Ok(owner) = parts[1].parse::<u64>() else { continue };
-            let pulling = parts[2] == "1";
-            let weapon_frame = parts[4].parse::<u32>().unwrap_or(0);
-            let attack_finished = parts[6].parse::<f64>().unwrap_or(0.0);
-            let release_time = parts[8].parse::<f64>().unwrap_or(0.0);
-            let animation = if parts[9] == "-" { None } else { parts[9].parse::<u64>().ok() };
+            let pulling = parts[3] == "1";
+            let weapon_frame = parts[5].parse::<u32>().unwrap_or(0);
+            let attack_finished = parts[7].parse::<f64>().unwrap_or(0.0);
+            let release_time = parts[9].parse::<f64>().unwrap_or(0.0);
+            let animation = if parts[11] == "-" { None } else { parts[11].parse::<u64>().ok() };
             self.states.insert(owner, GrappleState { pulling, weapon_frame, attack_finished, release_time, animation });
         }
     }

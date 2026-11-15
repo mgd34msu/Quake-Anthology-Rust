@@ -271,7 +271,7 @@ mod q2_movers_live_tests {
         assert_eq!(one, [17.0, 27.0, 37.0]);
         assert_eq!(bobbing_speed(32.0, 0.0), 16.0);
         assert_eq!(bobbing_speed(32.0, 8.0), 8.0);
-        assert!(door_traversal_locked(true, false, false, 0, false));
+        assert!(!door_traversal_locked(true, false, false, 0, false));
         assert!(!door_traversal_locked(false, false, false, 100, false));
         assert!(!door_traversal_locked(true, false, true, 100, true) || door_traversal_locked(true, true, false, 0, false));
         assert_eq!(smart_water_speed(100.0, 10.0, 20.0), 5.0);

@@ -144,9 +144,10 @@ pub fn decode_connectionless(
     }
     let mut data = packet.to_vec();
     let mut compression = "none";
+    // Check length before slicing to match TS connectWord.every guard.
     if receiver == Receiver::Server
-        && packet[4..CONNECT_OFFSET].starts_with(&CONNECT_WORD)
         && packet.len() > CONNECT_OFFSET
+        && packet[4..CONNECT_OFFSET].starts_with(&CONNECT_WORD)
     {
         let expanded = decompress_adaptive_with_offset(
             &packet[CONNECT_OFFSET..],

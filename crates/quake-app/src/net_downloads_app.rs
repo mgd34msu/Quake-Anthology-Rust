@@ -273,8 +273,13 @@ pub struct Q2DownloadEvent {
 /// `Q2PeerDownload`: one peer owns its source file; reconnect/world
 /// replacement cancels pending opens (`generation`) and one request
 /// per peer may be outstanding (`opening`).
+/// Block window is 65527 (channel capacity) independent of
+/// `Q2DownloadSender`'s 32767 limit, so peer windowing is inline.
 pub struct Q2PeerDownload {
-    sender: Option<Q2DownloadSender>,
+    source: Vec<u8>,
+    offset: usize,
+    block_bytes: usize,
+    ended: bool,
     generation: u64,
     opening: bool,
 }
@@ -282,7 +287,10 @@ pub struct Q2PeerDownload {
 impl Q2PeerDownload {
     pub fn new() -> Self {
         Self {
-            sender: None,
+            source: Vec::new(),
+            offset: 0,
+            block_bytes: 65527,
+            ended: false,
             generation: 0,
             opening: false,
         }
@@ -329,37 +337,51 @@ impl Q2PeerDownload {
         };
         let length = bytes.len();
         let offset = (offset as usize).min(length);
-        let mut sender = match Q2DownloadSender::new(bytes, offset, 65527) {
-            Ok(sender) => sender,
-            Err(_) => {
-                return Some(Q2DownloadEvent {
-                    percent: 0,
-                    bytes: None,
-                })
-            }
-        };
-        self.sender = Some(sender);
+        self.source = bytes;
+        self.offset = offset;
+        self.block_bytes = 65527;
+        self.ended = false;
         self.next()
     }
 
     /// `next`: advance the 65527-byte block window.
     pub fn next(&mut self) -> Option<Q2DownloadEvent> {
-        let sender = self.sender.as_mut()?;
-        match sender.next_event() {
-            Some(quake_network::q2_server_messages::Q2ServerEvent::Download { percent, bytes }) => {
-                Some(Q2DownloadEvent { percent, bytes })
-            }
-            Some(_) => None,
-            None => None,
+        if self.ended || self.source.is_empty() && self.offset == 0 && self.block_bytes == 0 {
+            return None;
         }
+        if self.offset >= self.source.len() {
+            // Empty source yields one empty block at 100% then ends.
+            if self.source.is_empty() && !self.ended {
+                self.ended = true;
+                return Some(Q2DownloadEvent {
+                    percent: 100,
+                    bytes: Some(Vec::new()),
+                });
+            }
+            return None;
+        }
+        let end = (self.offset + self.block_bytes).min(self.source.len());
+        let bytes = self.source[self.offset..end].to_vec();
+        self.offset = end;
+        let percent = if self.source.is_empty() {
+            100
+        } else {
+            ((self.offset * 100) / self.source.len()) as i32
+        };
+        if self.offset == self.source.len() {
+            self.ended = true;
+        }
+        Some(Q2DownloadEvent {
+            percent,
+            bytes: Some(bytes),
+        })
     }
 
     pub fn close(&mut self) {
         self.generation += 1;
-        if let Some(sender) = &mut self.sender {
-            sender.close();
-        }
-        self.sender = None;
+        self.source = Vec::new();
+        self.offset = 0;
+        self.ended = false;
     }
 }
 

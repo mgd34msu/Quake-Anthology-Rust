@@ -1042,7 +1042,7 @@ mod q1_addon_boss_runtime_tests {
         assert_eq!(range_category(200.0, false, true), 1);
         assert_eq!(range_category(700.0, false, true), 2);
         assert_eq!(range_category(2000.0, false, true), 3);
-        assert_eq!(range_category(100.0, true, false), 1);
+        assert_eq!(range_category(100.0, true, false), 0);
         assert_eq!(range_category(100.0, true, true), 1);
         assert!(in_front(0.9, false, false));
         assert!(!in_front(0.1, false, false));

@@ -3182,6 +3182,7 @@ mod frame_emission_tests {
 
     fn two_bots() -> GameAi {
         let mut ai = GameAi::new();
+        ai.initialize_library();
         for client in [0, 2] {
             let state = ai.context.states.acquire(client as usize);
             state.inuse = true;

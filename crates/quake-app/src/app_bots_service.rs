@@ -554,7 +554,12 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     /// Admit one client slot (`prepare` + `restoreClient` admission
     /// leg): connection record, world projection connect/begin.
     pub fn admit(&mut self, client: BotClientId, userinfo: &str) -> Result<(), String> {
-        self.require_active()?;
+        if self.closed {
+            return Err("Bot transport is closed".to_string());
+        }
+        if matches!(self.phase, BotRestartPhase::Detached { .. }) {
+            return Err("Bot transport is detached for restart".to_string());
+        }
         let slot = client.slot;
         if self.connections.contains_key(&slot) {
             return Err(format!("Bot client slot {slot} is already connected"));

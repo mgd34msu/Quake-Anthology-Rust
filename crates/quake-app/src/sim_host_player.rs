@@ -327,7 +327,8 @@ mod tests {
                 maximum_command_milliseconds: 200,
             },
         );
-        assert_eq!(projected.time, SourceTime::milliseconds(1500.0));
+        // TS: world starts interval (q1) => start=1500, provider ends (q3) => start+elapsed=1600
+        assert_eq!(projected.time, SourceTime::milliseconds(1600.0));
         assert_eq!(projected.elapsed, SourceTime::milliseconds(100.0));
         assert_eq!(projected.frame, 7);
     }

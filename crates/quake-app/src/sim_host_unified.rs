@@ -657,13 +657,13 @@ mod wire_tests {
         data[2] = 0;
         assert!(validate_component_state(&offsets, &data, 16).is_ok());
         assert!(validate_component_state(&offsets[..100], &data, 16).is_err());
-        // Offset escaping data_count fails.
+        // Offset escaping data_count fails; within count but with large count it is valid (a\0 at 4 <16)
         let mut offsets = vec![0i64; 1024];
         offsets[1] = 3;
         let mut data = vec![0u8; 16];
         data[3] = b'a';
         assert!(validate_component_state(&offsets, &data, 4).is_err());
-        assert!(validate_component_state(&offsets, &data, 16).is_err());
+        assert!(validate_component_state(&offsets, &data, 16).is_ok());
         // Commands: contiguous sequences required.
         let commands = vec![(5i64, vec!["a".to_string()]), (6i64, vec!["b".to_string()])];
         assert!(validate_component_commands(&commands).is_ok());
@@ -1743,7 +1743,7 @@ mod event_tests {
             time: SourceTime::seconds(2.0),
             audience: EventAudience::World,
             payload: quake_contracts::session::SimulationEventPayload::Sound {
-                resource: "sound:q1:base".to_string(),
+                resource: format!("resource:unified:{}", "a".repeat(64)),
                 actor: None,
                 origin: Vec3 {
                     x: 1.0,

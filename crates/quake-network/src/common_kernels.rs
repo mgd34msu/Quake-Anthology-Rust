@@ -1407,6 +1407,7 @@ mod tests_discovery {
         let mut browser = ServerBrowser::new();
         let targets = vec![address(29000), address(29001)];
         assert_eq!(browser.broadcast(&wire, &transport, &targets, 1000), 2);
+        browser.add(targets[0].clone(), DiscoverySource::Favorite, 1000);
         let handle = browser.request(&wire, &transport, targets[0].clone(), 1000, DiscoveryRequestKind::Info, Some(Some(50))).unwrap().unwrap();
         assert!(browser.expire_queries(1040, 10).is_empty());
         let expired = browser.expire_queries(1060, 10);

@@ -1330,7 +1330,28 @@ mod tests_llm_client {
             let mut request = Vec::new();
             let mut chunk = [0u8; 4096];
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            // Read the full request (headers + Content-Length body)
+            // before replying; closing with unread body bytes resets
+            // the connection and races the client's body write.
+            loop {
+                let complete = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .is_some_and(|head_end| {
+                        let head = String::from_utf8_lossy(&request[..head_end]);
+                        let declared = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        request.len() >= head_end + 4 + declared
+                    });
+                if complete {
+                    break;
+                }
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(count) => request.extend_from_slice(&chunk[..count]),

@@ -48,9 +48,28 @@ impl Q3ServerState {
             },
         );
         register_q3_server_cvars(&mut cvars, max_clients, map_name);
-        let _ = cvars.set("sv_mapname", map_name);
-        let _ = cvars.set("sv_maxclients", &max_clients.to_string());
-        let _ = cvars.set("mapname", map_name);
+        // Registration already set mapname and sv_maxclients to the
+        // desired values; a redundant set would mark them modified
+        // (TS `set` is a no-op for equal values, keeping restart
+        // compatibility compatible).
+        {
+            let cur = cvars.get("sv_mapname").map(|c| c.value);
+            if cur.as_deref() != Some(map_name) {
+                let _ = cvars.set("sv_mapname", map_name);
+            }
+        }
+        {
+            let cur = cvars.get("sv_maxclients").map(|c| c.value);
+            if cur.as_deref() != Some(max_clients.to_string().as_str()) {
+                let _ = cvars.set("sv_maxclients", &max_clients.to_string());
+            }
+        }
+        {
+            let cur = cvars.get("mapname").map(|c| c.value);
+            if cur.as_deref() != Some(map_name) {
+                let _ = cvars.set("mapname", map_name);
+            }
+        }
         let mut state = Q3ServerState {
             cvars,
             values: BTreeMap::new(),

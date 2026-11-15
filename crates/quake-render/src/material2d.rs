@@ -208,10 +208,10 @@ mod tests {
         assert_eq!(
             geometry.vertices[0].color,
             Vec4f64 {
-                x: 255.0,
-                y: 127.5,
+                x: 1.0,
+                y: 0.5,
                 z: 0.0,
-                w: 63.75
+                w: 0.25
             }
         );
     }

@@ -345,7 +345,7 @@ pub fn missile_trail_decision(weapon: i32, no_projectile_trail: bool) -> Missile
     if no_projectile_trail {
         return MissileTrailDecision::NoTrail;
     }
-    MissileTrailDecision::Grapple
+    MissileTrailDecision::Smoke
 }
 
 /// `bullet`/`tracer` gating kernels from `weapons.ts`.

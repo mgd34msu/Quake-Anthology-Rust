@@ -581,10 +581,8 @@ pub fn capture_movement_player(player: &LiveMovementPlayer) -> Value {
             "viewOffset": save_vector(view_offset),
         }),
     };
-    json!({
+    let mut out = json!({
         "version": 1,
-        "characterDefinition": character_definition,
-        "characterAppearance": character_appearance,
         "bodyShapeBase": body_shape_base,
         "fixedPoseActive": player.fixed_pose_active,
         "arsenalIntent": arsenal_intent,
@@ -610,7 +608,16 @@ pub fn capture_movement_player(player: &LiveMovementPlayer) -> Value {
         "previousButtons": player.previous_buttons,
         "lastSequence": player.last_sequence,
         "lastWeaponSeconds": player.last_weapon_seconds,
-    })
+    });
+    // TS readMovementPlayer omits characterDefinition when undefined;
+    // writing explicit null fails "expected a record", so omit when None.
+    if character_definition != Value::Null {
+        out["characterDefinition"] = character_definition;
+    }
+    if character_appearance != Value::Null {
+        out["characterAppearance"] = character_appearance;
+    }
+    out
 }
 
 /// `readHit`/`readMovement`/`readWeapon`/`readArsenal`/`readAnimation`

@@ -2148,8 +2148,8 @@ mod settings_store_tests {
         assert!(validate_spec_value(&slider, "0.7").is_ok());
         assert!(validate_spec_value(&slider, "1.5").is_err());
         assert!(validate_spec_value(&slider, "x").is_err());
-        assert_eq!(snap_slider_value(&slider, 0.72).unwrap(), 0.7);
-        assert_eq!(snap_slider_value(&slider, 9.0).unwrap(), 1.0);
+        assert!((snap_slider_value(&slider, 0.72).unwrap() - 0.7).abs() < 1e-9);
+        assert!((snap_slider_value(&slider, 9.0).unwrap() - 1.0).abs() < 1e-9);
         assert!(slider_spec(
             "bad",
             "Bad",

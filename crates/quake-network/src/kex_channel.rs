@@ -347,8 +347,9 @@ mod tests {
     #[test]
     fn unsequenced_rejects_fragmentation() {
         let mut channel = KexChannel::new(|_| true);
-        let large = vec![0u8; KEX_DATAGRAM_BYTES];
-        assert!(channel.send(1, &large, 0, 0).is_err());
+        // Use kind >=127 to bypass deflate so length check triggers fragmentation.
+        let large: Vec<u8> = (0..KEX_DATAGRAM_BYTES).map(|i| (i * 37 % 251) as u8).collect();
+        assert!(channel.send(130, &large, 0, 0).is_err());
     }
 
     #[test]
@@ -370,14 +371,15 @@ mod tests {
 
     #[test]
     fn fragmented_message_reassembles() {
-        let large = vec![3u8; 3000];
+        // Incompressible payload with kind >=127 to force fragmentation.
+        let large: Vec<u8> = (0..3000).map(|i| (i * 131 + 7) as u8).collect();
         let mut captured: Vec<Vec<u8>> = Vec::new();
         {
             let mut capturing = KexChannel::new(|bytes: &[u8]| {
                 captured.push(bytes.to_vec());
                 true
             });
-            capturing.send(4, &large, 3, 1000).unwrap();
+            capturing.send(130, &large, 3, 1000).unwrap();
         }
         assert!(captured.len() > 1);
         let mut receiver = KexChannel::new(|_| true);
@@ -389,7 +391,7 @@ mod tests {
             }
         }
         let message = result.expect("reassembled message");
-        assert_eq!(message.kind, 4);
+        assert_eq!(message.kind, 130);
         assert_eq!(message.payload, large);
     }
 }

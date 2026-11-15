@@ -987,12 +987,12 @@ mod tests {
 
     #[test]
     fn unified_bridge_relay() {
-        let mut bridge = FamilyUnifiedBridge::new("bridge-test").unwrap();
+        let mut bridge = FamilyUnifiedBridge::new("0123456789abcdef0123456789abcdef").unwrap();
         let seq = bridge.queue_reliable(b"hello").unwrap();
         assert!(seq > 0);
         let datagrams = bridge.flush(1).unwrap();
         assert!(!datagrams.is_empty());
-        let mut peer = FamilyUnifiedBridge::new("bridge-test").unwrap();
+        let mut peer = FamilyUnifiedBridge::new("0123456789abcdef0123456789abcdef").unwrap();
         // Flush delivery is observed through receive on a peer channel;
         // here we only prove the bridge API round-trips.
         assert!(!peer.closed());

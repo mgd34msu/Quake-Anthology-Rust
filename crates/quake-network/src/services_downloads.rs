@@ -453,7 +453,7 @@ fn hash_file(path: &Path) -> Result<String, String> {
     let mut digest = String::new();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| format!("Download digest failed: {error}"))?;
-    digest = sha256_hex(&bytes);
+    digest = format!("sha256:{}", sha256_hex(&bytes));
     Ok(digest)
 }
 

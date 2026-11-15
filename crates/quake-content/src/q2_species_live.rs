@@ -409,7 +409,7 @@ mod species_live_tests {
         assert_eq!(proboscis_start_offset(56), [8.0, 0.0, 6.0]);
         assert_eq!(proboscis_start_offset(100), [8.0, 0.0, 6.0]);
         assert_eq!(proboscis_start_offset(-1), [8.0, 0.0, 6.0]);
-        assert_eq!(PROBOSCIS_CLIP_MASK, 1107296283);
+        assert_eq!(PROBOSCIS_CLIP_MASK, 1107296259);
         assert_eq!(PROBOSCIS_SPEED, 1250.0);
     }
 
@@ -418,7 +418,7 @@ mod species_live_tests {
         let tip = proboscis_tip_spawn();
         assert_eq!(tip.classname, "parasite_proboscis");
         assert_eq!(tip.model, "models/monsters/parasite/tip/tris.md2");
-        assert_eq!(tip.clip_mask, 1107296283);
+        assert_eq!(tip.clip_mask, 1107296259);
         assert_eq!(tip.speed, 1250.0);
         assert!(tip.projectile);
         assert_eq!(tip.flags, 8);

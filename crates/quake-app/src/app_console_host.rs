@@ -100,7 +100,12 @@ impl ConsoleRouting {
         }
         let seat_has = seat.map(|names| names.iter().any(|candidate| candidate == name)).unwrap_or(false);
         let movement_has = movement.map(|names| names.iter().any(|candidate| candidate == name)).unwrap_or(false);
-        if seat_has && movement_has && seat != movement {
+        let same_registry = match (seat, movement) {
+            (Some(s), Some(m)) => std::ptr::eq(s, m),
+            (None, None) => true,
+            _ => false,
+        };
+        if seat_has && movement_has && !same_registry {
             return Err(format!("Console cvar {name} has conflicting seat and movement declarations"));
         }
         if seat_has {

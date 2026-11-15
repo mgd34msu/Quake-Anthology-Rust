@@ -520,8 +520,8 @@ impl<S: FrameSource> CaptureSlice<S> {
         let filename = screenshot_name(&self.naming, index);
         let path = quake_formats::capture::join_folder(&self.root, &filename);
         let encoded = encode_screenshot(width, height, &pixels, format, quality)?;
-        self.enqueue(PendingCaptureWrite { path, bytes: encoded });
-        Ok(self.next_shot_path())
+        self.enqueue(PendingCaptureWrite { path: path.clone(), bytes: encoded });
+        Ok(path)
     }
 
     /// Derives a 128x128 levelshot from the next frame (`makeLevelshot`).

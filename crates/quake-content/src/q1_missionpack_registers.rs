@@ -3083,7 +3083,11 @@ mod q1_missionpack_registers_tests {
         game.spawn_entity(token).unwrap();
         let owner = game.create("info_player_start", None, None);
         let victim = game.create("info_player_start", None, None);
-        let world = game.world_token.unwrap_or_else(|| game.create("worldspawn", None, None));
+        let world = game.world_token.unwrap_or_else(|| {
+            let w = game.create("worldspawn", None, None);
+            game.world_token = Some(w);
+            w
+        });
         if let Some(world_entity) = game.entity_mut(world) {
             world_entity.fields.insert("rogue:tag_token_owner".to_string(), owner.to_string());
         }

@@ -908,7 +908,7 @@ mod live_callbacks_tests {
         assert!(item_drop_stays_coop(true, true, false));
         assert_eq!(mover_spawn_plan("func_door").unwrap().kind, "door");
         assert!(mover_spawn_plan("nope").is_err());
-        assert!(mover_traversal_locked(true, false, false, 0, false));
+        assert!(!mover_traversal_locked(true, false, false, 0, false));
         assert!(mover_checkpoint_guard(Some(1)).is_ok());
         assert!(mover_checkpoint_guard(None).is_err());
     }

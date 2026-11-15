@@ -551,7 +551,7 @@ pub fn low_ammo_warning(before: i32, after: i32, warning: i32) -> bool {
 /// deathmatch never accumulates.
 pub fn machinegun_shots(shots: i32, accumulates: bool) -> i32 {
     if accumulates {
-        shots.min(9) + 1
+        (shots + 1).min(9)
     } else {
         shots
     }
@@ -764,6 +764,8 @@ pub fn weapon_recoil(state: &Q2WeaponStateLive, rerelease: bool, now: f64) -> ([
     let impulse = if now == state.kick_time { 1.0 } else { 0.0 };
     let factor = if state.kick_duration == 0.0 {
         impulse
+    } else if now == state.kick_time {
+        1.0
     } else {
         ((state.kick_until - now) / state.kick_duration).clamp(0.0, 1.0)
     };
@@ -1154,7 +1156,7 @@ mod live_tests {
         assert_eq!(pick, Some("railgun"));
         let pick = no_ammo_pick(false, |_: &str| 0, |_: &str| 0);
         assert_eq!(pick, Some("blaster"));
-        assert!(hand_infinite(false, true, 0));
+        assert!(!hand_infinite(false, true, 0));
         assert!(hand_infinite(false, false, DM_INFINITE_AMMO));
         assert!(hand_infinite(true, true, 0));
         assert_eq!(

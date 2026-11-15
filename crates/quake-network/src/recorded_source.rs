@@ -185,9 +185,10 @@ pub fn seed_packet_record(
     seconds: f64,
     outgoing: i64,
 ) -> QuakeWorldSeedRecord {
+    // TS qw-recording uses 4-byte int32 header.
     let mut bytes = Vec::with_capacity(8 + payload.len());
-    bytes.extend_from_slice(&(index + 1).to_le_bytes());
-    bytes.extend_from_slice(&(outgoing - 1).to_le_bytes());
+    bytes.extend_from_slice(&((index + 1) as i32).to_le_bytes());
+    bytes.extend_from_slice(&((outgoing - 1) as i32).to_le_bytes());
     bytes.extend_from_slice(payload);
     QuakeWorldSeedRecord::Packet {
         seconds,

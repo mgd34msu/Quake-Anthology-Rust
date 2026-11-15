@@ -1019,6 +1019,12 @@ mod q1_addon_horde_runtime_tests {
         }
     }
 
+    struct PlayerHost(u64);
+    impl crate::q1_entity_services::Q1FoundationHost for PlayerHost {
+        fn is_player(&self, token: u64) -> bool { token == self.0 }
+        fn health_of(&self, token: u64) -> f64 { if token == self.0 { 100.0 } else { 0.0 } }
+    }
+
     #[test]
     fn ammo_definitions() {
         assert_eq!(horde_ammo_definition(1, true).amount, 40.0);
@@ -1063,6 +1069,7 @@ mod q1_addon_horde_runtime_tests {
         assert!(!Q1Horde::prepare(&mut game, manager));
         // With a live player, prepare computes sizes and spawn_wave spawns.
         let player = game.create("player", None, None);
+        game.host = std::sync::Arc::new(PlayerHost(player));
         assert!(Q1Horde::prepare(&mut game, manager));
         let before = game.entities.len();
         Q1Horde::spawn_wave(&mut game, manager, &TestServices).unwrap();

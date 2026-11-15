@@ -45,7 +45,7 @@ use crate::qvm_mod_checkpoint::{
     check_configstrings, check_host_format, check_player_events as check_checkpoint_player_events,
     check_projections_and_clients, SavedClientSlot, SavedProjection,
 };
-use crate::qvm_mod_clients::ModClientBindings;
+use crate::qvm_mod_clients::{ClientSlot, ModClientBindings};
 use crate::qvm_mod_fields::{client_record, scalar, ModScalar};
 use crate::qvm_mod_validation::{
     validate_qvm_mod_header, QvmCallback, QvmClients as ValidationClients, QvmModArtifact,
@@ -1522,7 +1522,23 @@ impl ProviderHostState {
             push_u32(&mut out, bytes.len() as u32);
             out.extend_from_slice(bytes);
         }
-        push_u32(&mut out, 0);
+        // TS `clientSlots: this.clientBindings?.checkpoint()...`
+        // (`mod-provider.ts`); decode validates client projections
+        // against these, so they must round-trip.
+        let client_slots: Vec<ClientSlot> = shared
+            .client_bindings
+            .as_ref()
+            .map(|bindings| bindings.checkpoint(false))
+            .transpose()
+            .unwrap_or_default()
+            .unwrap_or_default();
+        push_u32(&mut out, client_slots.len() as u32);
+        for slot in &client_slots {
+            push_u32(&mut out, slot.actor as u32);
+            push_u32(&mut out, (slot.actor >> 32) as u32);
+            push_u32(&mut out, slot.slot as u32);
+            push_u32(&mut out, usize::from(slot.admitted) as u32);
+        }
         push_bytes(&mut out, &shared.leg_items);
         push_bytes(&mut out, &shared.leg_player_events);
         push_bytes(&mut out, &shared.leg_objectives);
@@ -1577,8 +1593,18 @@ impl ProviderHostState {
             cursor += len;
         }
         let client_count = read_u32(bytes, &mut cursor)? as usize;
-        if client_count != 0 {
-            return Err("Invalid QVM mod host checkpoint".to_string());
+        let mut client_slots: Vec<SavedClientSlot> = Vec::new();
+        for _ in 0..client_count {
+            let actor_slot = read_u32(bytes, &mut cursor)?;
+            let actor_generation = read_u32(bytes, &mut cursor)?;
+            let slot = read_u32(bytes, &mut cursor)? as usize;
+            let admitted = read_u32(bytes, &mut cursor)? != 0;
+            client_slots.push(SavedClientSlot {
+                actor_slot,
+                actor_generation,
+                slot,
+                admitted,
+            });
         }
         let leg_items = read_bytes(bytes, &mut cursor)?;
         let leg_player_events = read_bytes(bytes, &mut cursor)?;
@@ -1590,7 +1616,6 @@ impl ProviderHostState {
         }
         check_host_format("qvm:mod-host-v1", 0, 0)?;
         check_configstrings(&indexes)?;
-        let client_slots: Vec<SavedClientSlot> = Vec::new();
         check_projections_and_clients(
             &projections,
             &client_slots,
@@ -1611,6 +1636,19 @@ impl ProviderHostState {
             if let Some(event) = &projection.event {
                 shared.event_keys.insert(projection.actor_slot as u64, event.clone());
             }
+        }
+        if let Some(bindings) = shared.client_bindings.as_mut() {
+            // TS `clientBindings.restore(image.clientSlots...)`
+            // (`mod-provider.ts`).
+            let entries: Vec<ClientSlot> = client_slots
+                .iter()
+                .map(|entry| ClientSlot {
+                    actor: entry.actor_slot as u64 | ((entry.actor_generation as u64) << 32),
+                    slot: entry.slot,
+                    admitted: entry.admitted,
+                })
+                .collect();
+            bindings.restore(&entries);
         }
         shared.configstrings = configstrings;
         shared.defaults = restored_defaults;
@@ -3607,13 +3645,20 @@ impl QvmModProvider {
     pub fn checkpoint(&mut self) -> Result<Vec<u8>, String> {
         self.current()?;
         self.assert_idle()?;
+        // Encoders borrow `shared` (presentation revisions); encode before
+        // the borrow_mut below to avoid a RefCell double borrow.
+        let leg_items = self.encode_items_checkpoint();
+        let leg_player_events = self.encode_player_events_checkpoint();
+        let leg_objectives = self.encode_objectives_checkpoint();
+        let leg_client_outputs = self.encode_client_outputs_checkpoint();
+        let leg_presentations = self.encode_presentations_checkpoint();
         {
             let mut shared = self.shared.borrow_mut();
-            shared.leg_items = self.encode_items_checkpoint();
-            shared.leg_player_events = self.encode_player_events_checkpoint();
-            shared.leg_objectives = self.encode_objectives_checkpoint();
-            shared.leg_client_outputs = self.encode_client_outputs_checkpoint();
-            shared.leg_presentations = self.encode_presentations_checkpoint();
+            shared.leg_items = leg_items;
+            shared.leg_player_events = leg_player_events;
+            shared.leg_objectives = leg_objectives;
+            shared.leg_client_outputs = leg_client_outputs;
+            shared.leg_presentations = leg_presentations;
         }
         self.module.checkpoint()
     }
@@ -4959,6 +5004,10 @@ impl QvmModProvider {
             if declaration.role == "borrowed" {
                 let read = self.read_objective(&declaration.id)?;
                 self.borrowed_objectives.insert(declaration.id.clone(), (read.stage.clone(), read.complete, read.carrier, read.target));
+                // TS `flush()` re-projects the accepted value
+                // (`write(declaration, accepted)`); keep the cache in sync
+                // so checkpoint encode/restore agree with guest bytes.
+                self.project_objective(&declaration, read.stage.clone(), read.complete, read.carrier, read.target)?;
             }
         }
         Ok(())
@@ -5910,7 +5959,11 @@ mod tests {
         let mut code = enter_op(0);
         code.extend(const_op(42));
         code.extend(leave_op(0));
-        image(&code, 3, 4096)
+        // `leg_declaration`'s ps record spans up to 6744 (sourceEnd must
+        // cover it), and `allocate`'s scratch guard needs
+        // next-pow2(total) - total > 64 KiB (TS `stackPointer - 65536`):
+        // total 131088 allocates 262144, leaving 131056 of scratch room.
+        image(&code, 3, 131088)
     }
 
     fn image(code: &[u8], instruction_count: i32, data_length: i32) -> Vec<u8> {
@@ -6040,9 +6093,12 @@ mod tests {
 
     fn leg_declaration() -> QvmModDeclaration {
         let mut decl = declaration();
-        decl.records.push(record("player", 2000, 128, 8, vec![field("inventory", 0)]));
+        // Stride 124: 2000 + 8*124 = 2992 must end before ps@3000
+        // (TS rejects overlapping actor arrays).
+        decl.records.push(record("player", 2000, 124, 8, vec![field("inventory", 0)]));
         decl.records.push(record("ps", 3000, 468, 8, vec![]));
-        decl.clients = Some(QvmModClientsDecl { maximum: 8, records: vec!["player".to_string()], player_state_record: "ps".to_string() });
+        // TS requires the player-state record inside `clients.records`.
+        decl.clients = Some(QvmModClientsDecl { maximum: 8, records: vec!["player".to_string(), "ps".to_string()], player_state_record: "ps".to_string() });
         decl
     }
 
@@ -6068,7 +6124,9 @@ mod tests {
         provider.write_guest_i32(100, 1).unwrap();
         assert_eq!(provider.read_objective("obj1").unwrap().stage, "active");
         provider.set_borrowed_objective("obj1", "idle".to_string(), false, None, None);
-        provider.activate_objectives().unwrap();
+        // TS `activate()` early-returns when active; `refresh()` re-publishes
+        // borrowed objectives (world/session/mod-objectives.ts).
+        provider.refresh_objectives();
         assert_eq!(provider.read_guest_i32(100).unwrap(), 0);
         provider.write_guest_i32(100, 1).unwrap();
         provider.flush_objectives().unwrap();
@@ -6085,7 +6143,9 @@ mod tests {
     fn live_item_leg_reads_and_writes() {
         let mut decl = leg_declaration();
         decl.items = Some(QvmItemsDeclaration {
-            actor_records: vec![crate::qvm_mod_items::ItemActorRecord { id: "player".to_string(), stride: 128, fields: vec![crate::qvm_mod_items::CanonicalField { binding: "count".to_string(), offset: 0, byte_length: 4 }] }],
+            // A canonical "count" field at offset 0 would overlap the
+            // storage field; TS rejects that overlap (mod-items.ts).
+            actor_records: vec![crate::qvm_mod_items::ItemActorRecord { id: "player".to_string(), stride: 128, fields: vec![] }],
             client_records: vec!["player".to_string()],
             definitions: vec![ItemDefinition { item: "ammo".to_string(), kind: "counter".to_string(), ammo: None }],
             storage: vec![QvmItemStorage::Counter { field: QvmItemField { record: "player".to_string(), offset: 0 }, item: "ammo".to_string(), capacity: QvmItemCapacity::Constant { value: 99 } }],

@@ -466,6 +466,8 @@ mod tests {
         let mut arsenal = Q2SelectedArsenal::new("p".to_string());
         arsenal.admit(7).unwrap();
         let mut turn = arsenal.capture_turn(7).unwrap();
+        // TS: validation only when firing != null; set weapon to trigger credit gate
+        turn.firing_weapon = Some("blaster".to_string());
         turn.firing_credit = 1.5;
         assert!(
             arsenal.restore_turn(7, turn.clone()).is_err(),

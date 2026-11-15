@@ -1757,6 +1757,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded, profile);
+        // TS path is guid+sha(serial): different serial looks at a different file
+        assert_eq!(load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("other")).unwrap(), None);
+        // Identity mismatch at the same path does error
+        let other_path = controller_profile_path(0, Some(&"a".repeat(32)), Some("other"));
+        store.save_gyro(&other_path, &profile).unwrap();
         assert!(load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("other")).is_err());
         let known = load_gyro_profile(&store, 0, Some(&"a".repeat(32)), Some("s1"));
         assert!(known.is_ok());

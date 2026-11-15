@@ -266,6 +266,8 @@ pub fn rerelease_transcode_ok(kinds: &[&str]) -> Result<(), String> {
 /// Frame entity filter (non-beam/non-shadow sound entities stay in
 /// `phs`, everything else in `pvs`; must carry a model or be within
 /// 400 units unless it is a close sound).
+/// TS network.ts: renderfx 128 returns phsVisible directly, otherwise
+/// requires model or distance <=400.
 pub fn rerelease_frame_visible(
     has_model: bool,
     is_beam: bool,
@@ -286,10 +288,10 @@ pub fn rerelease_frame_visible(
     if !kind_visible {
         return false;
     }
-    if has_sound {
+    if has_sound || is_beam || is_shadow {
         return true;
     }
-    has_model || is_shadow || distance <= 400.0
+    has_model || distance <= 400.0
 }
 
 /// Sound attenuation fallback ladder.
@@ -903,7 +905,9 @@ mod tests {
         assert!(!qw_setinfo_valid("*spectator", "1", 0));
         assert!(!qw_setinfo_valid("bad\"key", "v", 0));
         assert!(!qw_setinfo_valid(&"k".repeat(64), "v", 0));
-        assert!(!qw_setinfo_valid("name", "Bob", 150));
+        // 150+4+3+2=159 <=196 valid; use 190 to exceed
+        assert!(qw_setinfo_valid("name", "Bob", 150));
+        assert!(!qw_setinfo_valid("name", "Bob", 190));
         assert!(qw_download_path_ok("progs/player.mdl"));
         assert!(!qw_download_path_ok("../etc/passwd"));
         assert!(!qw_download_path_ok("nodir.file"));

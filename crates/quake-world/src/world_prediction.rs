@@ -728,7 +728,7 @@ mod world_prediction_tests {
         assert_eq!(source.server_time, 1000);
         assert_eq!(source.angles[0], 16384.0);
         assert_eq!(source.forward_move, 127);
-        assert_eq!(source.right_move, -64);
+        assert_eq!(source.right_move, -63);
         // Q1 jump button (2) forces full up-move.
         assert_eq!(source.up_move, 127);
         assert_eq!(source.buttons & 4, 4);

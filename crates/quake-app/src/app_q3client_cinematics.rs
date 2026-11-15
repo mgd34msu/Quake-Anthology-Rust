@@ -273,7 +273,8 @@ mod tests {
             CinematicSlots::validate_checkpoint(&[(0, "video/missing.roq")], &sources).is_err()
         );
         let (dir, _name, _format) = cinematic_record("video/intro.roq");
-        assert_eq!(dir, "video/video/intro.roq");
+        // TS campaign-cinematic: path kept if already prefixed with video/
+        assert_eq!(dir, "video/intro.roq");
         assert!(cinematic_record_valid("video/intro.roq"));
     }
 }

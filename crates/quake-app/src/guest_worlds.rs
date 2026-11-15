@@ -1578,9 +1578,11 @@ mod tests {
         let optional = 64 + 24;
         bytes[optional] = 0x0b;
         bytes[optional + 1] = 0x01;
-        bytes[optional + 16] = 0x10;
+        bytes[optional + 16] = 0x00;
+        bytes[optional + 17] = 0x10;
         bytes[optional + 28] = 0x00;
-        bytes[optional + 29] = 0x40;
+        bytes[optional + 29] = 0x00;
+        bytes[optional + 30] = 0x40;
         bytes[optional + 32] = 0x00;
         bytes[optional + 33] = 0x10;
         bytes[optional + 36] = 0x00;

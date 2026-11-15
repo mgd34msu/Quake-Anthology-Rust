@@ -359,7 +359,7 @@ mod tests {
             bounds: bounds(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)),
             radius: 64.0,
             contents: 0,
-            flags: 0,
+            flags: 16,
             presence: 0,
             source_cluster: None,
             source: NavigationSource::Nav {

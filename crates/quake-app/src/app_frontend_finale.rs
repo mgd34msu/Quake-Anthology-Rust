@@ -381,7 +381,8 @@ mod tests_finale {
         };
         finale.draw(&mut sink, 1.0);
         assert_eq!(sink.pics, 1);
-        assert_eq!(sink.texts.len(), 2);
+        // TS: remaining = max(0,trunc(8*(1.0-1.0)))+1 =1, so one 40-char line with maxGlyphs 1, then break
+        assert_eq!(sink.texts.len(), 1);
         assert_eq!(sink.texts[0].1, 1);
     }
 

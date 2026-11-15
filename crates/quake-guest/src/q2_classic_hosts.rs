@@ -495,6 +495,8 @@ pub fn classic_printf(
                 "{prefix}{rest:0>width$}",
                 width = (width as usize).saturating_sub(2)
             );
+        } else if fill_zero {
+            text = format!("{text:0>width$}", width = width as usize);
         } else {
             text = format!("{text:>width$}", width = width as usize);
         }
@@ -2413,7 +2415,8 @@ mod q2_classic_hosts_tests {
     use crate::guest_runner::GuestCallbackTable;
 
     fn memory() -> GuestMemory {
-        GuestMemory::new(0x20000)
+        // Callback traps live at 0x30000; the binding test needs that span.
+        GuestMemory::new(0x40000)
     }
 
     #[test]

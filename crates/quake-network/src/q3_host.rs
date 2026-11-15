@@ -1035,8 +1035,9 @@ mod q3_host_tests {
             force_lan: false,
             lan: false,
         };
+        // Server gamestate command_sequence is overwritten by reliable.sequence() per TS (0).
         let state = Gamestate {
-            command_sequence: 3,
+            command_sequence: 0,
             entries: vec![GamestateEntry::Configstring {
                 index: 1,
                 value: "\\sv_serverid\\7\\mapname\\q3dm1".to_string(),
@@ -1059,7 +1060,7 @@ mod q3_host_tests {
         let gamestates = sink.gamestates.lock().unwrap();
         assert_eq!(gamestates.len(), 1);
         assert_eq!(gamestates[0].entries.len(), 1);
-        assert_eq!(client.server_command_sequence(), 3);
+        assert_eq!(client.server_command_sequence(), 0);
         assert!(client.snapshot_ping(1).is_none());
         // Sequence gate.
         assert!(client.receive_message(1, &[], 100, &sink).is_err());

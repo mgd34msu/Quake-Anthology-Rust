@@ -680,8 +680,8 @@ mod q2_mvd_tests {
     use std::io::Write as _;
 
     fn gtv_hello_wire(username: &str, flags: i32) -> Vec<u8> {
-        let mut bytes = vec![0u8, 4, 0xed, 0, 0, 0, 0, 0];
-        bytes.push(0);
+        // Correct hello: GTC_HELLO(0), version 0xED04 LE, flags, unused, username, password, version
+        let mut bytes = vec![0u8, 4, 0xed];
         bytes.extend_from_slice(&flags.to_le_bytes());
         bytes.extend_from_slice(&0i32.to_le_bytes());
         bytes.extend_from_slice(username.as_bytes());
@@ -714,14 +714,16 @@ mod q2_mvd_tests {
         let mut stream = Vec::new();
         let gamestate = super::test_gamestate();
         stream.extend_from_slice(&gamestate);
-        let mut frame = vec![6u8];
-        frame.extend_from_slice(&[0u8; 4]);
+        // MVD frame is single opcode byte (6); trailing zeros were stray and decoded as Unsupported 0.
+        let frame = vec![6u8];
         stream.extend_from_slice(&frame);
         let events = playback.read(&stream).expect("read");
         assert!(events.iter().any(|e| matches!(e, MvdPlaybackEvent::ServerData { .. })));
         assert!(events.iter().any(|e| matches!(e, MvdPlaybackEvent::Frame { number: 1 })));
         assert!(playback.header_seen());
-        assert!(playback.select_player(0).is_err());
+        // max_clients is 4 from gamestate; 0 is valid, out-of-range 5 errs (TS checks range + player existence).
+        assert!(playback.select_player(0).is_ok());
+        assert!(playback.select_player(5).is_err());
         assert!(MvdPlayback::new().read(&[]).is_err());
     }
 
@@ -747,7 +749,8 @@ mod q2_mvd_tests {
         let server = GtvLoopbackServer::bind().expect("bind");
         let address = server.address();
         let hello_payload = gtv_hello_wire("alice", 7);
-        let framed = u16::from_le_bytes([hello_payload[0], hello_payload[1]]) as usize;
+        // Length prefix is payload length, not first two payload bytes.
+        let framed = hello_payload.len();
         let mut wire = Vec::new();
         wire.extend_from_slice(&(framed as u16).to_le_bytes());
         wire.extend_from_slice(&hello_payload);

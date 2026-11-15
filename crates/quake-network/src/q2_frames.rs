@@ -341,7 +341,9 @@ mod tests {
         let mut history = Q2FrameHistory::new(16).unwrap();
         let baselines = HashMap::new();
         let bytes = encode_q2_frame(&protocol, &first, None, &baselines, 64).unwrap();
-        let mut reader = MessageReader::new(&bytes);
+        // TS Q2ServerMessageReader consumes svc_frame (20) before history.read.
+        assert_eq!(bytes[0], 20);
+        let mut reader = MessageReader::new(&bytes[1..]);
         let back = history.read(&protocol, &mut reader, true).unwrap();
         assert_eq!(back.server_frame, 10);
         assert_eq!(back.delta_frame, -1);
@@ -360,14 +362,14 @@ mod tests {
         // With the delta parent stored, the frame is valid.
         let mut bounded = Q2FrameHistory::new(16).unwrap();
         bounded.accept(first.clone());
-        let mut reader = MessageReader::new(&bytes);
+        let mut reader = MessageReader::new(&bytes[1..]);
         let back = bounded.read(&protocol, &mut reader, true).unwrap();
         assert!(back.valid);
         assert_eq!(back.entities, next.entities);
         // Without the parent, the delta is invalid.
         let mut orphan = Q2FrameHistory::new(1).unwrap();
         orphan.accept(test_frame(99, vec![]));
-        let mut reader = MessageReader::new(&bytes);
+        let mut reader = MessageReader::new(&bytes[1..]);
         let back = orphan.read(&protocol, &mut reader, true).unwrap();
         assert!(!back.valid);
     }

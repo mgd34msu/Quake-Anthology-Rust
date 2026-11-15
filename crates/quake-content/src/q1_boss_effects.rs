@@ -141,8 +141,8 @@ mod q1_boss_effects_tests {
         assert_eq!(PAIN_LIGHTNING_STYLE, 3);
         assert_eq!(PAIN_LIGHTNING_SOUND, "misc/power.wav");
         let forward = pain_lightning_forward(angles);
-        // Yaw 90 points +Y; pitch 270 points -Z (down) under Q1 basis.
-        assert!(forward[1].abs() > 0.99);
+        // Yaw 90 points +Y; pitch 270 points +Z (up) under Q1 basis.
+        assert!(forward[2].abs() > 0.99);
         let end = pain_lightning_end([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
         assert_eq!(end, [1000.0, 0.0, 0.0]);
     }

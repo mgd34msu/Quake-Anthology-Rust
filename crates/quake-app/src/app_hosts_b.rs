@@ -848,8 +848,8 @@ impl<T: LobbyTransitions> LocalLobbySession<T> {
                 next.match_generation,
                 &bound.0,
                 &bound.1,
-                None,
-                None,
+                Some(next.composition_digest.as_str()),
+                Some(next.snapshot_schema),
             );
             match published {
                 Ok(published) => {

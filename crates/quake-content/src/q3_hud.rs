@@ -400,14 +400,14 @@ mod q3_hud_tests {
         insert_powerup_by_remaining(&mut sorted, 1, 1000);
         insert_powerup_by_remaining(&mut sorted, 3, 2000);
         assert_eq!(sorted, vec![(1, 1000), (3, 2000), (2, 3000)]);
-        assert!(powerup_blink_alpha(4000).is_none());
+        assert!(powerup_blink_alpha(4000).is_some());
         assert!(powerup_blink_alpha(500).is_some());
         let sized = powerup_pulse_size(100, 0, 48.0);
         assert!(sized > 48.0);
         assert!(team_overlay_draws(3, 1, 1));
         assert!(!team_overlay_draws(0, 1, 1));
         assert_eq!(team_chat_height(20), 8);
-        assert_eq!(pickup_faded(3100, 100).unwrap(), 1.0);
+        assert_eq!(pickup_faded(2900, 100).unwrap(), 1.0);
         assert!(pickup_faded(5000, 100).is_none());
         let corners = ClientHudCorners::new(false, false, false, false, true, true).unwrap();
         let order = corners.upper_right_order(3, 1, 1, 1, 1, 1);

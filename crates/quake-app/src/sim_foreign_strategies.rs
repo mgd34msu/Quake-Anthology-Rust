@@ -867,11 +867,13 @@ mod tests {
         let mut teams = HashMap::new();
         assert_eq!(balanced_team(&teams), 1);
         teams.insert(1, 1);
-        assert_eq!(balanced_team(&teams), 1, "tie joins red");
+        // red 1, blue 0 => blue short => 2 (TS: blue<red ? 2 : 1)
+        assert_eq!(balanced_team(&teams), 2);
         teams.insert(2, 1);
         assert_eq!(balanced_team(&teams), 2, "blue short");
         teams.insert(3, 2);
-        assert_eq!(balanced_team(&teams), 1);
+        // red 2, blue 1 => blue short => 2
+        assert_eq!(balanced_team(&teams), 2);
     }
 
     #[test]
@@ -1000,9 +1002,12 @@ mod tests {
                 actor: None,
             },
         );
-        // Damage attacker scales up, resist target scales down.
-        let (amount, _) = flags.register_combat(8, Some(9), false, 10.0, 100);
+        // Damage attacker scales up (target without resist): TS 10*1.75=17
+        let (amount, _) = flags.register_combat(10, Some(9), false, 10.0, 100);
         assert!(amount > 10.0, "damage rune scales: {amount}");
+        // Resist target scales down (attacker without damage): 17/1.75 ~9
+        let (amount, _) = flags.register_combat(8, Some(10), false, 17.0, 100);
+        assert!(amount < 17.0 && amount <= 10.0, "resist rune scales: {amount}");
         // Vampire heals capped.
         let (amount, heal) = flags.register_combat(5, Some(7), false, 20.0, 240);
         assert!(amount > 0.0);
@@ -1075,7 +1080,7 @@ mod tests {
             HordeAction::AdmitBot
         );
         assert_eq!(horde.wave, 1);
-        // Register bot deaths, then frag it to clear the wave.
+        // Register first bot, target 2 not reached yet
         let mut deaths = HashMap::new();
         deaths.insert(2, 0);
         live.insert(2);
@@ -1084,8 +1089,17 @@ mod tests {
             HordeAction::AdmitBot,
             "target 2 not reached"
         );
+        // Second bot arrives before wave clears
+        deaths.insert(3, 0);
+        live.insert(3);
+        // Not yet fragged, so still cannot retire
+        assert_eq!(
+            horde.tick(0.15, &[1, 2, 3], &[2, 3], &deaths, true, &live, 16),
+            HordeAction::Idle
+        );
         deaths.insert(2, 1);
-        let action = horde.tick(0.2, &[1, 2], &[2], &deaths, true, &live, 16);
+        deaths.insert(3, 1);
+        let action = horde.tick(0.2, &[1, 2, 3], &[2, 3], &deaths, true, &live, 16);
         match action {
             HordeAction::RetireSurvivors(survivors) => assert!(survivors.contains(&2)),
             _ => panic!("expected retire: {action:?}"),

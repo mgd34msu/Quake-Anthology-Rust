@@ -109,13 +109,19 @@ impl<H: EffectsHost> ApplicationEffectsKernel<H> {
         for event in events {
             if let Some(revision) = event.owner_revision {
                 let key = owner_key("world");
-                let current = self.seen_owners.get(&key).copied().unwrap_or(revision);
-                if revision < current {
-                    // Stale owner revision: dropped like a retired owner.
-                    continue;
-                }
-                if revision > current {
-                    self.seen_owners.insert(key, revision);
+                match self.seen_owners.get(&key) {
+                    Some(&current) => {
+                        if revision < current {
+                            // Stale owner revision: dropped like a retired owner.
+                            continue;
+                        }
+                        if revision > current {
+                            self.seen_owners.insert(key.clone(), revision);
+                        }
+                    }
+                    None => {
+                        self.seen_owners.insert(key.clone(), revision);
+                    }
                 }
             }
             if self.host.is_handled(event) {

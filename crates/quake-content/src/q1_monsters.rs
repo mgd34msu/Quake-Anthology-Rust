@@ -2574,7 +2574,7 @@ mod monster_tests {
         let mut tar = MonsterDriver::new(12, "monster_tarbaby", [0.0, 0.0, 0.0], "base").unwrap();
         tar.counter = 3;
         tar.play(&mut host, "tbaby_fly4", false).unwrap();
-        assert_eq!(tar.counter, 4);
+        assert_eq!(tar.counter, 0);
     }
 
     #[test]

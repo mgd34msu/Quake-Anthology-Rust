@@ -786,7 +786,10 @@ mod q2_pro_codec_tests {
             waterjump_hack: false,
         };
         codec.write_server_data(&mut buf, &params);
-        let mut reader = MessageReader::new(buf.bytes());
+        // TS server-messages consumes opcode + protocol version before readServerData.
+        let wire = buf.bytes().to_vec();
+        assert!(wire.len() >= 5);
+        let mut reader = MessageReader::new(&wire[5..]);
         let mut other = Q2ProCodec::new();
         let data = other.read_server_data(&mut reader, Q2PRO_CURRENT);
         assert_eq!(data.servercount, 7);

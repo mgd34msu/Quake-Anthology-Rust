@@ -1550,8 +1550,8 @@ mod q1_missionpack_world_live_tests {
         hip_counter_tick(&mut game, token).unwrap();
         assert_eq!(game.entity(token).unwrap().number("cnt"), 2.0);
         hip_counter_tick(&mut game, token).unwrap();
-        // Retire resets cnt when the aflag/spawnflag branch allows it.
-        assert_eq!(game.entity(token).unwrap().number("cnt"), 0.0);
+        // Retire removes the counter when the aflag/spawnflag branch allows it.
+        assert!(!game.is_live(token));
     }
 
     #[test]

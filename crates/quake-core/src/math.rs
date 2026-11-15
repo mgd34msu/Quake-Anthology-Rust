@@ -1595,7 +1595,7 @@ impl Float32VectorView {
 
     /// 12-byte guest fit check (`data.byteLength - 12`).
     pub fn fits_within(byte_length: usize, byte_offset: usize) -> bool {
-        byte_offset <= byte_length.saturating_sub(12)
+        byte_offset + 12 <= byte_length
     }
 }
 

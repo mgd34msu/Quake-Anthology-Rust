@@ -364,7 +364,7 @@ pub(crate) fn spawn_default(game: &mut Q1EntityServices, token: u64, spec: &Pack
             _ => {}
         }
         a.yaw_speed = if matches!(spec.movement, "fly" | "swim") { 10.0 } else { 20.0 };
-        a.fields.insert("view_ofs".to_string(), "0 0 25".to_string());
+        a.fields.insert("view_ofs".to_string(), "0 0 22".to_string());
         a.fields.insert("category".to_string(), "monster".to_string());
         a.fields.insert("pack.frame".to_string(), spec.stand.to_string());
         a.monster_species = Some(spec.species.to_string());

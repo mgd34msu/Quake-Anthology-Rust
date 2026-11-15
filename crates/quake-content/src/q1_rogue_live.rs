@@ -663,7 +663,7 @@ mod tests {
         let a = game.entity(plasma).expect("plasma exists");
         assert_eq!(a.classname, "plasma");
         assert_eq!(a.effects, 4);
-        assert_eq!(a.velocity, [0.01, 0.0, 0.0]);
+        assert_eq!(a.velocity, [0.01f32 as f64, 0.0, 0.0]);
         game.step_time(0.1).unwrap();
         let a = game.entity(plasma).expect("plasma still live");
         assert!((a.velocity[0] - 1250.0).abs() < 0.01);

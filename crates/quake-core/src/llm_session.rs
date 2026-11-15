@@ -1419,7 +1419,10 @@ mod tests {
         assert!(wrapped.contains("Assistant: a"));
         assert!(wrapped.contains("Current request:\nnext"));
         assert_eq!(compose_instructions("primer", ""), "primer");
-        assert_eq!(compose_instructions("", "turn"), "turn");
+        assert_eq!(
+            compose_instructions("", "turn"),
+            "Instructions for the current request:\nturn"
+        );
         assert!(compose_instructions("p", "t").contains("Instructions for the current request:"));
         let mut mut_many: Vec<LlmSessionTurn> = (0..20)
             .map(|i| LlmSessionTurn {

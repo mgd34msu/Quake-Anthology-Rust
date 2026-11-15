@@ -549,7 +549,8 @@ mod q3_client_tests {
     #[test]
     fn system_info_server_id_parses() {
         assert_eq!(parse_system_info_server_id("\\sv_serverid\\42\\sv_fps\\90"), 42);
-        assert_eq!(parse_system_info_server_id("sv_serverid\\7"), 0);
+        // TS q3InfoValue splits on "\" and starts at 0 when no leading backslash, so sv_serverid\7 parses to 7.
+        assert_eq!(parse_system_info_server_id("sv_serverid\\7"), 7);
         assert_eq!(parse_system_info_server_id("\\SV_SERVERID\\-3"), -3);
     }
 
@@ -561,8 +562,9 @@ mod q3_client_tests {
         remote.lan = false;
         remote.local = false;
         remote.downloading = false;
-        assert!(!ready_to_send(&remote, 1000, 0));
-        assert!(ready_to_send(&remote, 2000, 1900));
+        // TS gate: real_time - last <1000 blocks; 2000-1500=500 <1000 → false. 2000-0=2000 passes.
+        assert!(!ready_to_send(&remote, 1500, 0));
+        assert!(ready_to_send(&remote, 0, 1900));
         let cinematic = Q3SendReadiness { real_time: 5000, active: true, primed: true, cinematic: true, downloading: false, local: true, lan: true, maximum_packets: 125 };
         assert!(!ready_to_send(&cinematic, 0, 0));
     }

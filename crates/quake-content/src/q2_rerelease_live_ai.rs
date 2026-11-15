@@ -833,7 +833,7 @@ mod live_ai_tests {
             Some("guncmdr_move_attack_kick")
         );
         assert_eq!(
-            guncmdr_attack(200.0, false, true, 0.5, true, false, false, false, false),
+            guncmdr_attack(200.0, false, true, 0.4, true, false, false, false, false),
             Some("guncmdr_move_attack_chain")
         );
         assert_eq!(

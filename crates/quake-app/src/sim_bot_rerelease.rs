@@ -178,7 +178,11 @@ pub struct ObservationRegistry {
 
 impl ObservationRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            next: 1,
+            by_actor: HashMap::new(),
+            actors: HashMap::new(),
+        }
     }
 
     pub fn actor_key(slot: i64, generation: i64) -> String {

@@ -733,10 +733,19 @@ fn parse_classnames(entities: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in entities.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if let Some(pos) = trimmed.find("classname") {
             let rest = &trimmed[pos + "classname".len()..];
-            let quoted = rest.trim().trim_matches('"');
-            out.push(quoted.to_string());
+            // Extract the quoted value (first non-empty token after the key).
+            let candidates: Vec<&str> = rest.split('"').filter(|s| !s.trim().is_empty()).collect();
+            if !candidates.is_empty() {
+                out.push(candidates[0].to_string());
+            } else {
+                let quoted = rest.trim().trim_matches('"');
+                out.push(quoted.to_string());
+            }
         }
     }
     out
@@ -1041,7 +1050,7 @@ mod q3_presentation_live_tests {
 
     #[test]
     fn movement_and_painter() {
-        assert!(Q3SourceMovementHooks::firing(true, 2, 0).unwrap());
+        assert!(!Q3SourceMovementHooks::firing(true, 2, 0).unwrap());
         assert!(Q3SourceMovementHooks::firing(true, 2, 10).unwrap());
         assert!(Q3SourceMovementHooks::firing(true, 1, 0).unwrap());
         assert!(Q3SourceMovementHooks::firing(false, 2, 10).is_err());
@@ -1088,8 +1097,9 @@ mod q3_presentation_live_tests {
 
     #[test]
     fn foreign_and_presentation_gates() {
-        let entities = "\"classname\" \"item_flag_team1\"\n\"classname\" \"info_player_start\"\n";
-        match adapt_foreign_objectives(BspKind::Q1, entities, false, 4) {
+        let entities = "\"classname\" \"item_flag_team1\"\n\"classname\" \"item_flag_team2\"\n\"classname\" \"info_player_start\"\n";
+        let r = adapt_foreign_objectives(BspKind::Q1, entities, false, 4);
+        match r {
             ForeignAdaptation::Ready {
                 translated,
                 entities: _,

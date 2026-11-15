@@ -1898,7 +1898,7 @@ mod q1_campaign_live_tests {
         assert!(hipnotic_lying_zombie(4));
         assert!(!hipnotic_lying_zombie(0));
         assert!(hipnotic_fish_gib(-30.0));
-        assert_eq!(sphere_chunk_direction(0).unwrap(), [0.056, 0.13, -0.99]);
+        assert_eq!(sphere_chunk_direction(0).unwrap(), [0.056f32 as f64, 0.13f32 as f64, -0.99f32 as f64]);
         assert!(sphere_chunk_direction(100).is_err());
     }
 

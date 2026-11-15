@@ -4325,6 +4325,7 @@ mod orchestration_tests {
             )
             .is_err());
         // Active settlement requires an empty 100 ms input.
+        // TS: early throw before try does not transition to failed
         let mut sim = q1_sim();
         sim.mark_round_active(0);
         assert!(sim
@@ -4336,7 +4337,7 @@ mod orchestration_tests {
                 None
             )
             .is_err());
-        assert_eq!(sim.settlement(), RoundSettlement::Failed);
+        assert_eq!(sim.settlement(), RoundSettlement::Active { completed: 0 });
         // Ready settlement consumes back to none.
         let mut sim = q1_sim();
         sim.mark_round_ready();

@@ -646,6 +646,12 @@ pub fn register_mg3_items(game: &mut Q1EntityServices, program: &str) -> Result<
 mod q1_mg3_live_tests {
     use super::*;
 
+    struct PlayerHost(u64);
+    impl crate::q1_entity_services::Q1FoundationHost for PlayerHost {
+        fn is_player(&self, token: u64) -> bool { token == self.0 }
+        fn health_of(&self, _token: u64) -> f64 { 100.0 }
+    }
+
     #[test]
     fn upgrade_flags_and_maxima() {
         assert_eq!(mg3_upgrade_flag("map2b"), 8192);
@@ -706,8 +712,9 @@ mod q1_mg3_live_tests {
     #[test]
     fn give_next_upgrade() {
         let mut game = Q1EntityServices::default();
-        register_mg3_items(&mut game, "mg3").unwrap();
         let player = game.create("info_player_start", None, None);
+        game.host = std::sync::Arc::new(PlayerHost(player));
+        register_mg3_items(&mut game, "mg3").unwrap();
         assert!(give_next_mg3_upgrade(&mut game, "health", player));
         assert_eq!(num(&game, player, "parm10"), 1.0);
         assert!(give_next_mg3_upgrade(&mut game, "health", player));

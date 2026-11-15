@@ -354,8 +354,7 @@ impl MsvcStreams {
 
     /// `field(object, offset)`: `*(ptr)(object + offset)` target.
     fn field(&self, object: u64, offset: u64) -> Result<u64, String> {
-        let slot = self.read_pointer(object + offset)?;
-        self.read_pointer(slot)
+        self.read_pointer(object + offset)
     }
 
     /// `available(object, input)`: bytes between cursor and end.
@@ -389,18 +388,18 @@ impl MsvcStreams {
     /// slot 6); this is the cursor fast path.
     pub fn get_byte(&mut self, object: u64, consume: bool) -> Result<i32, String> {
         if self.available(object, true)? > 0 {
-            let next_slot = object + if consume { 64 } else { 56 };
-            let next = self.field(object, 56)?;
-            let character = self.read_u8(next)?;
-            let _ = self.read_pointer(next_slot)?;
             if consume {
-                let cursor_slot = self.field(object, 56)?;
-                self.write_pointer(cursor_slot, next + 1)?;
+                let next_slot = self.field(object, 56)?;
+                let next = self.read_pointer(next_slot)?;
+                self.write_pointer(next_slot, next + 1)?;
                 let count_address = self.field(object, 80)?;
                 let count = self.read_i32(count_address)?;
                 self.write_i32(count_address, count - 1)?;
+                Ok(self.read_u8(next)? as i32)
+            } else {
+                let cursor = self.field(object, 56)?;
+                Ok(self.read_u8(cursor)? as i32)
             }
-            Ok(character as i32)
         } else {
             Ok(-1)
         }
@@ -464,7 +463,8 @@ mod tests {
         assert_eq!(streams.format_integer(0, 0, b' ', -7, 32).unwrap(), "-7");
         assert_eq!(streams.format_integer(0x800 | 0x8, 0, b' ', 255, 64).unwrap(), "0xff");
         assert_eq!(streams.format_integer(0x400, 0, b' ', 8, 32).unwrap(), "10");
-        assert_eq!(streams.format_integer(0x4, 0, b' ', 42, 32).unwrap(), "2A");
+        // TS streams.ts: flags & 4 is uppercase only; hex needs basefield 0x800.
+        assert_eq!(streams.format_integer(0x800 | 0x4, 0, b' ', 42, 32).unwrap(), "2A");
         assert_eq!(streams.format_integer(0, 6, b' ', 42, 32).unwrap(), "    42");
         assert_eq!(streams.format_integer(0x40, 6, b' ', 42, 32).unwrap(), "42    ");
         assert_eq!(streams.format_integer(0x100, 6, b'0', 42, 32).unwrap(), "000042");

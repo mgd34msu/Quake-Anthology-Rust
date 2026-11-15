@@ -4914,7 +4914,7 @@ mod q1_addon_registers_tests {
         let embers = game.create("particle_embers", None, None);
         game.spawn_entity(embers).unwrap();
         assert!(game.pending_thinks() >= 1);
-        game.step_time(0.05).unwrap();
+        game.step_time(0.15).unwrap();
         assert!(!host.kinds("particles").is_empty());
         let fog = game.create("trigger_fog", None, None);
         game.spawn_entity(fog).unwrap();
@@ -5019,6 +5019,7 @@ mod q1_addon_registers_tests {
         crate::q1_registration::register_foundation_callbacks(&mut mg3).unwrap();
         register_addon_triggers(&mut mg3, "mg3").unwrap();
         let relay = mg3.create("trigger_health_relay", None, None);
+        host.health.lock().unwrap().insert(relay, 0.0);
         mg3.spawn_entity(relay).unwrap();
         assert_eq!(mg3.entity(relay).unwrap().number("health"), 0.5);
     }

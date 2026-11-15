@@ -718,7 +718,8 @@ mod tests {
     fn info_string_set_remove() {
         let input = "\\name\\Bob\\skill\\3\\";
         assert_eq!(info_set(input, "skill", "4"), Ok("\\name\\Bob\\skill\\4\\".to_string()));
-        assert_eq!(info_set(input, "newkey", "v"), Ok("\\name\\Bob\\skill\\3\\newkey\\v".to_string()));
+        // TS Info_SetValueForKey preserves the original tail (trailing \); Rust left has it
+        assert_eq!(info_set(input, "newkey", "v"), Ok("\\name\\Bob\\skill\\3\\newkey\\v\\".to_string()));
         assert_eq!(info_remove(input, "name"), "\\skill\\3\\".to_string());
         assert_eq!(info_set("x", "bad;key", "v"), Ok("x".to_string()));
         assert_eq!(info_set("x", "k", "v;v"), Ok("x".to_string()));

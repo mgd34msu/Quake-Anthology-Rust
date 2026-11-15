@@ -419,7 +419,7 @@ mod q1_addon_ctf_runtime_tests {
         let services = TestServices { observers: std::sync::Mutex::new(HashMap::new()), impulses: HashMap::new() };
         session.spawn_player(&mut ctx, &mut game, &services, actor, true).unwrap();
         assert_eq!(ctx.player_number(actor, "ctf.killed"), 0.0);
-        assert_eq!(session.select_spawn(&ctx, &game, actor), "info_player_deathmatch");
+        assert_eq!(session.select_spawn(&ctx, &game, actor), "info_player_team2");
         assert!(session.fall_damage_allowed(&services, actor));
     }
 

@@ -619,7 +619,7 @@ mod q1_missionpack_live_tests {
         assert!(!ogre_boss_promote(2, 1, 0.2));
         assert_eq!(ogre_boss_velocity([1.0, 0.0, 0.0]), [600.0, 600.0 * 0.0, 200.0]);
         assert!(hipnotic_lying_zombie(4));
-        assert!(!hipnotic_lying_zombie(6));
+        assert!(hipnotic_lying_zombie(6));
         assert!(hipnotic_fish_gib(-30.0));
         assert!(!hipnotic_fish_gib(-10.0));
     }

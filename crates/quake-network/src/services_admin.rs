@@ -274,7 +274,8 @@ impl SourceChatFlood {
                 seconds: (self.locked_until - now).trunc(),
             };
         }
-        let previous = self.times[(self.head + 10 - self.messages) % 10];
+        // TS: (head - messages + 11) % 10
+        let previous = self.times[(self.head + 11 - self.messages) % 10];
         if !paused && previous != 0.0 && now - previous < self.seconds {
             self.locked_until = now + self.lock_seconds;
             return ChatCheck::Flood {

@@ -154,7 +154,7 @@ pub fn kfont_glyph(font: &KfontFont, codepoint: i64) -> Option<KfontChar> {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = "texture gfx/conchars.png\nunicode\nmapchar main {\n65 0 0 8 12 color\n66 8 0 8 12 color\n8364 16 0 16 12 color\n}\n";
+    const SAMPLE: &str = "texture gfx/conchars.png\nunicode\nmapchar\n{\n65 0 0 8 12 color\n66 8 0 8 12 color\n8364 16 0 16 12 color\n}\n";
 
     #[test]
     fn parses_texture_and_glyphs() {
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_and_missing_texture() {
-        assert_eq!(parse_kfont("mapchar m {\n65 0 0 8 12 color\n}\n"), None);
-        assert_eq!(parse_kfont("texture t.png\nmapchar m {\n65 nope 0 8 12 color\n}\n"), None);
+        assert_eq!(parse_kfont("mapchar\n{\n65 0 0 8 12 color\n}\n"), None);
+        assert_eq!(parse_kfont("texture t.png\nmapchar\n{\n65 nope 0 8 12 color\n}\n"), None);
     }
 }

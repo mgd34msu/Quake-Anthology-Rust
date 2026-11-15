@@ -964,7 +964,7 @@ impl Application {
             return Err("Local player preparation failed".to_string());
         };
         if let Some(simulation) = self.simulation.as_mut() {
-            simulation.add_client(format!("seat-{}", added.seat_index))?;
+            simulation.add_client(format!("seat-{}-{}", added.seat_index, added.client_index))?;
         }
         self.local_seats = plan.next;
         Ok(added)

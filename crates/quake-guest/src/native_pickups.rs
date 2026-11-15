@@ -889,7 +889,12 @@ mod tests {
     }
 
     fn actor_pair() -> (ActorId, ActorId) {
-        let owner = create_identity_owner("test");
+        // `host().current` must equal the frame's actors exactly
+        // (TS `current` checks host.current(...)?.equals(offer...)), so
+        // both call sites share one process-wide test owner.
+        static OWNER: std::sync::OnceLock<quake_contracts::identity::IdentityOwner> =
+            std::sync::OnceLock::new();
+        let owner = OWNER.get_or_init(|| create_identity_owner("test"));
         (owner.actor(1, 0), owner.actor(2, 0))
     }
 
@@ -898,20 +903,27 @@ mod tests {
         PickupHost {
             module_digest: "sha256:test".to_string(),
             image_base: 0x100000,
-            read_i32: Box::new(|_addr| if _addr == 0x100000 + 0x4000 + 0 { 0 } else { 0 }),
+            read_i32: Box::new(|addr| {
+                if addr == 0x500000 + 32 || addr == 0x600000 + 32 {
+                    1
+                } else {
+                    0
+                }
+            }),
             read_u32: Box::new(|_addr| 0),
             read_i16: Box::new(|_addr| 0),
-            read_f32: Box::new(|_addr| 1.5f32),
+            // Whole seconds: `describe` rejects fractional clocks.
+            read_f32: Box::new(|_addr| 2.0f32),
             read_i64: Box::new(|_addr| 1500),
             read_u8: Box::new(|addr| if addr == 0x700000 { 0 } else { 0 }),
             read_pointer: Box::new(|addr| {
-                if addr == 0x100000 + 20 {
+                if addr == 0x100000 + 20 || addr == 0x500000 + 20 {
                     Some(0x100000 + 0x4000)
                 } else if addr == 0x100000 + 0x4000 + 8 {
                     Some(0x100000 + 0x3000)
                 } else if addr == 0x100000 + 0x4000 + 0 {
                     Some(0x700000)
-                } else if addr == 0x100000 + 40 {
+                } else if addr == 0x100000 + 40 || addr == 0x600000 + 40 {
                     Some(0x800000)
                 } else {
                     None
@@ -924,7 +936,13 @@ mod tests {
                 if address == 0x500000 { Some(pickup.clone()) } else if address == 0x600000 { Some(recipient.clone()) } else { None }
             }),
             admission: Box::new(|offer, run| run(Selection::Replacement)),
-            invoke: Box::new(|_addr, _sig, _args| Ok(GuestCallResult::Void)),
+            invoke: Box::new(|addr, _sig, _args| {
+                if addr == 0x100000 + 0x6000 {
+                    Ok(GuestCallResult::Value(GuestCallValue::Int32(1)))
+                } else {
+                    Ok(GuestCallResult::Void)
+                }
+            }),
             capture: Box::new(|| crate::abi_snapshot::capture_processor_state(&crate::guest_regs::create_guest_processor_state(crate::guest_regs::ProcessorInitialState {
                 architecture: crate::guest_regs::Architecture::I386,
                 instruction_pointer: 0x1000,

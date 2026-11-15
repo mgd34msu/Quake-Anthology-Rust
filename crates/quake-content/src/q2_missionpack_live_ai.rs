@@ -412,7 +412,7 @@ pub const MEDIC_REINFORCEMENTS: &[&str] = &[
 
 /// Medic commander gate (mass > 400).
 pub fn is_medic_commander(mass: f64) -> bool {
-    mass > MP_MEDIC_COMMANDER_MASS
+    mass > crate::q2_missionpack_support::MP_MEDIC_MASS
 }
 
 /// Medic command slots by skill (3/4/6).
@@ -809,7 +809,7 @@ pub fn widow_check_attack(
     skill: i32,
 ) -> Option<&'static str> {
     if random < 0.8 && slots_left >= WIDOW_SPAWN_SLOTS && distance > WIDOW_SPAWN_RANGE {
-        return Some("missileBlocked");
+        return Some("missile");
     }
     if trace_blocks {
         if is_player && slots_left >= WIDOW_SPAWN_SLOTS {
@@ -1413,7 +1413,7 @@ mod live_ai_tests {
             Some("missile")
         );
         assert_eq!(
-            widow_check_attack(200.0, 0, 0.5, true, true, false, false, 0.0, 0.0, 1),
+            widow_check_attack(200.0, 2, 0.9, true, true, false, false, 0.0, 0.0, 1),
             Some("blind")
         );
         assert_eq!(
