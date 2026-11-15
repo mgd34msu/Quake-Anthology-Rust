@@ -412,3 +412,35 @@ world/move/render/net/bots 306/100/0/11 · foundations 260/18/2/15.
 Remaining work is partial-depth (live registration/host wiring
 inside files whose kernels exist), concentrated in app bootstrap
 classes, app simulation hosts, Q1/Q2 addon/base live classes.
+
+## Re-audit #3 (after Waves 11–12, 2026-11-15)
+
+Totals: ported 1,342 (62.8%), partial 767, stub 4, missing 25.
+Weighted completion 80.7%. Goal % = strict ported share = **63%**.
+
+Per cluster P/Pa/S/M: q1 161/48/0/0 · q2a 42/88/0/2 ·
+q2b 64/85/0/3 · q3+rest 147/70/1/0 · compat+guest 173/102/0/0 ·
+app-sim 61/147/0/1 · app-rest+ui 98/116/1/16 ·
+world/move/render/net/bots 360/55/0/2 · foundations 236/56/2/1.
+
+Missing (25): q2 targets.ts + ctf/checkpoint.ts; q2b modes/index,
+projectiles/index, monsters/types (barrels); app-sim
+q3-source-legacy.ts; app-rest 16 (client-bootstrap, precache,
+startup-config, ui.ts, effects/q2-view, q3-client assets/
+cinematics/collision/cvars/guest-collision/scene/visibility,
+server-master-list, ui/common/index, ui/hud/wheel,
+ui/library/menu); world q2pro.ts + r1q2.ts codecs;
+foundations types/png.d.ts.
+Stubs (4): q3 presentation/media.ts (consts only),
+weapon-behavior-tool (CLI), platform/gl.ts + platform/sdl.ts
+(recording/buffered devices).
+
+Top partial gaps: app-sim runtime.ts (12,667L) + source-strategy
+(4,296L) dispatch/travel/inventory; app-rest application.ts
+(9,449L) local world/seat/mount orchestration + remote-application;
+Q2 live classes (Q2ItemModule, Q2Monsters runner, Q2Weapons,
+Q2Ballistics, Q2EntityServices, movers, perception); Q1 missionpack
+world registers (17), MG3 items, final/oldnew bosses; Q2b monster
+AI overrides; Q3 presentation runtimes; compat primary-player,
+formatGuestBuffer, browser/render syscall dispatch, native-input;
+foundations commands/cvars hubs, core/math donor views.
