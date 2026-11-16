@@ -7,9 +7,16 @@
 //! `src/compat/qvm/interpreter.ts` resolver / observer / function-call
 //! seam (`bindFunctionResolver`, `observeFunction`, `QvmFunctionCall`).
 //! Entry dispatch runs the release interpreter over the parsed image;
-//! syscalls route through `qvm_syscall_host`, with the optional
-//! GameDataView-backed spatial slot answering `G_TRACE` /
-//! `G_POINT_CONTENTS` when a provider is installed.
+//! syscalls route through `dispatch_syscall_words` (the
+//! `createQvmSystemCall` seam): `G_LOCATE_GAME_DATA` locates locally
+//! and is then offered to the host, the optional GameDataView-backed
+//! spatial slot answers the qagame spatial traps when installed,
+//! and every other trap reaches `qvm_syscall_host` intrinsics and
+//! then `QvmSyscallHost::handle_syscall`. Traps no layer handles
+//! fault as unbound; see `dispatch_syscall_words` for the full
+//! disposition list. `invoke_source_callback` dispatches original
+//! OP_CALL convention pointers (source function vs negative syscall
+//! pointer) through the same path.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +37,9 @@ use crate::qvm_regions::{
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_game_memory::GameMemory;
 use crate::qvm_mod_spatial::{spatial_syscall, SpatialHost, SlotOf};
-use crate::qvm_syscall_host::{legacy_supported, run_system_call, word_at, QvmSyscallHost};
+use crate::qvm_syscall_host::{
+    classify, legacy_supported, run_system_call, word_at, QvmSyscallHost,
+};
 use crate::qvm_trace_record::QVM_TRACE_BYTES;
 use crate::qvm_user_command::QvmAbiProfile;
 
@@ -171,6 +180,12 @@ pub const G_TRACE: i32 = 24;
 pub const G_POINT_CONTENTS: i32 = 25;
 /// Guest `g_public.h` trap number for capsule trace.
 pub const G_TRACECAPSULE: i32 = 43;
+/// Guest `g_public.h` trap number for entities-in-box queries.
+pub const G_ENTITIES_IN_BOX: i32 = 32;
+/// Guest `g_public.h` trap number for entity contact.
+pub const G_ENTITY_CONTACT: i32 = 33;
+/// Guest `g_public.h` trap number for capsule entity contact.
+pub const G_ENTITY_CONTACTCAPSULE: i32 = 44;
 
 /// One transient argument-word edit (`mod-actors.ts` `proceed` edits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -946,9 +961,13 @@ impl<H: QvmSyscallHost> QvmModule<H> {
     }
 
     /// Install the optional spatial provider (GameDataView-backed
-    /// `SpatialHost`). When installed, `G_TRACE` / `G_TRACECAPSULE` /
-    /// `G_POINT_CONTENTS` for qagame are answered from it; otherwise
-    /// they fault as unbound syscalls like `rejectQvmSyscall`.
+    /// `SpatialHost`). When installed, the qagame spatial traps
+    /// (`G_TRACE` / `G_TRACECAPSULE` / `G_POINT_CONTENTS` /
+    /// `G_ENTITIES_IN_BOX` / `G_ENTITY_CONTACT` /
+    /// `G_ENTITY_CONTACTCAPSULE`) are answered from it; without a
+    /// provider they reach `QvmSyscallHost::handle_syscall` like
+    /// every other trap and fault as unbound only when the host
+    /// also declines them, matching `rejectQvmSyscall`.
     pub fn set_spatial_host(
         &mut self,
         host: Box<dyn SpatialHost>,
@@ -1474,12 +1493,16 @@ impl<H: QvmSyscallHost> QvmModule<H> {
         })
     }
 
-    /// Dispatch `G_TRACE` / `G_TRACECAPSULE` / `G_POINT_CONTENTS` to
-    /// the optional spatial provider. The provider answers through a
+    /// Dispatch the qagame spatial traps (`G_TRACE` /
+    /// `G_TRACECAPSULE` / `G_POINT_CONTENTS` / `G_ENTITIES_IN_BOX` /
+    /// `G_ENTITY_CONTACT` / `G_ENTITY_CONTACTCAPSULE`) to the
+    /// optional spatial provider. The provider answers through a
     /// [`GameDataView`] snapshot (`GameMemory` over the guest bytes)
     /// so the existing `spatial_syscall` seam runs unchanged; trace
-    /// record bytes are copied back to the live allocation. Without
-    /// a provider this faults as `QvmUnboundSyscallError`.
+    /// record bytes and entities-in-box slot words are copied back
+    /// to the live allocation. `dispatch_syscall_words` calls this
+    /// only when a provider is installed; the unbound fault here
+    /// guards direct misuse.
     fn dispatch_spatial(&mut self, trap: i32, words_bytes: &[u8]) -> Result<i32, String> {
         if self.abi_profile != AbiProfile::Q3Modern && !legacy_supported(self.role, trap) {
             return Err(format!(
@@ -1520,8 +1543,102 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             let output = words.get(1).copied().unwrap_or(0);
             let record = view.memory().copy_bytes(output as usize, QVM_TRACE_BYTES)?;
             self.memory.write_bytes(output as usize, &record)?;
+        } else if trap == G_ENTITIES_IN_BOX {
+            let output = words.get(3).copied().unwrap_or(0);
+            let count = value.max(0) as usize;
+            if count != 0 {
+                let slots = view.memory().copy_bytes(output as usize, count * 4)?;
+                self.memory.write_bytes(output as usize, &slots)?;
+            }
         }
         Ok(value)
+    }
+
+    /// One system call over a trap-word window (trap number first):
+    /// `createQvmSystemCall` in `syscalls.ts`, the `QvmGame` locate
+    /// wrap in `game.ts`, and the optional spatial slot. Guest
+    /// OP_CALL traps and `invoke_source_callback` share this path.
+    ///
+    /// Trap disposition, in order:
+    ///
+    /// 1. `G_LOCATE_GAME_DATA` (15, qagame only): the entities and
+    ///    clients tables are located locally, then the trap is
+    ///    offered to `QvmSyscallHost::handle_syscall`; a host
+    ///    `Some` wins and a host `None` completes with 0, matching
+    ///    the TS `QvmGame` host wrap.
+    /// 2. Qagame spatial traps (24/25/32/33/43/44) when a spatial
+    ///    provider is installed: answered by `dispatch_spatial`.
+    /// 3. Every remaining trap: `run_system_call` applies the
+    ///    legacy ABI gate, runs the engine intrinsics (the
+    ///    memory/math/vector/snap trap family in
+    ///    `qvm_syscall_host`), and reaches the host.
+    ///
+    /// Genuinely unimplemented traps are exactly those no layer
+    /// handles: non-intrinsic traps the installed host declines
+    /// with `None` fault as `Unbound {role} QVM syscall {trap}`,
+    /// and legacy-ABI traps outside `legacy_supported` fault with
+    /// `Legacy QVM ABI service {role}/{trap} is not implemented`
+    /// before the host is reached.
+    fn dispatch_syscall_words(&mut self, words_bytes: &[u8]) -> Result<i32, String> {
+        if words_bytes.len() < 4 {
+            return Err("QVM syscall is truncated".to_string());
+        }
+        let trap = word_at(words_bytes, 0);
+        if self.role == QvmRole::Qagame && trap == G_LOCATE_GAME_DATA {
+            if words_bytes.len() < 24 {
+                return Err("QVM syscall is truncated".to_string());
+            }
+            let entities_word = word_at(words_bytes, 1);
+            let num_entities = word_at(words_bytes, 2);
+            let entity_stride = word_at(words_bytes, 3);
+            let clients_word = word_at(words_bytes, 4);
+            let client_stride = word_at(words_bytes, 5);
+            let abi_profile = abi_for_game_data(self.abi_profile);
+            self.game_data.locate(
+                entities_word as i64 as u64,
+                num_entities as i64,
+                entity_stride as i64,
+                clients_word as i64 as u64,
+                client_stride as i64,
+                abi_profile,
+            )?;
+            let role = self.role;
+            let abi = self.abi_profile;
+            let classified = classify(role, abi, trap);
+            let command_args = self.command_arguments.clone();
+            let offered = {
+                let memory = &mut self.memory;
+                self.host.handle_syscall(
+                    role,
+                    abi,
+                    classified,
+                    trap,
+                    words_bytes,
+                    memory,
+                    &command_args,
+                )?
+            };
+            return Ok(offered.unwrap_or(0));
+        }
+        if self.role == QvmRole::Qagame
+            && self.spatial_host.is_some()
+            && matches!(
+                trap,
+                G_TRACE
+                    | G_POINT_CONTENTS
+                    | G_TRACECAPSULE
+                    | G_ENTITIES_IN_BOX
+                    | G_ENTITY_CONTACT
+                    | G_ENTITY_CONTACTCAPSULE
+            )
+        {
+            return self.dispatch_spatial(trap, words_bytes);
+        }
+        let role = self.role;
+        let abi = self.abi_profile;
+        let command_args = self.command_arguments.clone();
+        let memory = &mut self.memory;
+        run_system_call(role, abi, &mut self.host, words_bytes, memory, &command_args)
     }
 }
 
@@ -1625,6 +1742,43 @@ impl<H: QvmSyscallHost> QvmModule<H> {
             }
         }
         self.invoke_callback(module, *instruction_index, &words)
+    }
+
+    /// Original OP_CALL callback (`invokeSourceCallback` in
+    /// `module.ts`): the convention permits both source functions
+    /// and negative syscall pointers. A nonnegative `pointer`
+    /// invokes the source function at that instruction index with
+    /// `args`; a negative `pointer` builds the trap words
+    /// (`-1 - pointer` first, then `args`) and dispatches them
+    /// through the same locate/spatial/intrinsic/host path as
+    /// interpreter traps (`dispatch_syscall_words`, the TS
+    /// `sourceSystemCall`). Rust `i32` words enforce the TS
+    /// integer-range check (`Invalid original QVM callback words`)
+    /// by type. The Rust loop is synchronous, so this runs between
+    /// source calls and reentry while active faults like `call`;
+    /// TS threads it through the suspended `QvmFunctionCall` and
+    /// may answer asynchronously.
+    pub fn invoke_source_callback(
+        &mut self,
+        pointer: i32,
+        args: &[i32],
+    ) -> Result<i32, String> {
+        self.live()?;
+        if pointer >= 0 {
+            return self.call(args, pointer as usize);
+        }
+        if self.counter_scope.is_some() {
+            return Err(
+                "QVM counter evaluation cannot call an engine service".to_string()
+            );
+        }
+        let trap = (-1i32).wrapping_sub(pointer);
+        let mut words_bytes = Vec::with_capacity((args.len() + 1) * 4);
+        words_bytes.extend_from_slice(&trap.to_le_bytes());
+        for value in args {
+            words_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.dispatch_syscall_words(&words_bytes)
     }
 
     pub fn restart(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -2469,66 +2623,13 @@ impl<H: QvmSyscallHost> QvmModule<H> {
                             return Err("QVM counter evaluation cannot call an engine service".to_string());
                         }
                         let trap_number = -1 - target;
-                        if self.role == QvmRole::Qagame && trap_number == G_LOCATE_GAME_DATA {
-                            self.write_word(sp + 4, trap_number)?;
-                            let window_start = sp + 4;
-                            let window_len = self.memory.bytes().len() - window_start;
-                            let words_bytes = self.memory.bytes()[window_start..window_start + window_len].to_vec();
-                            let entities_word = word_at(&words_bytes, 1);
-                            let num_entities = word_at(&words_bytes, 2);
-                            let entity_stride = word_at(&words_bytes, 3);
-                            let clients_word = word_at(&words_bytes, 4);
-                            let client_stride = word_at(&words_bytes, 5);
-                            let abi_profile = abi_for_game_data(self.abi_profile);
-                            self.game_data.locate(
-                                entities_word as i64 as u64,
-                                num_entities as i64,
-                                entity_stride as i64,
-                                clients_word as i64 as u64,
-                                client_stride as i64,
-                                abi_profile,
-                            )?;
-                            operands.push(0)?;
-                            pc = if self.semantics == QvmSemantics::Compiled {
-                                return_pc
-                            } else {
-                                self.read_word(sp)? as usize
-                            };
-                            continue;
-                        }
-                        if self.role == QvmRole::Qagame
-                            && (trap_number == G_TRACE
-                                || trap_number == G_POINT_CONTENTS
-                                || trap_number == G_TRACECAPSULE)
-                        {
-                            self.write_word(sp + 4, trap_number)?;
-                            let window_start = sp + 4;
-                            let window_len = self.memory.bytes().len() - window_start;
-                            let words_bytes = self.memory.bytes()
-                                [window_start..window_start + window_len]
-                            .to_vec();
-                            let value = self.dispatch_spatial(trap_number, &words_bytes)?;
-                            operands.push(value)?;
-                            pc = if self.semantics == QvmSemantics::Compiled {
-                                return_pc
-                            } else {
-                                self.read_word(sp)? as usize
-                            };
-                            continue;
-                        }
                         self.write_word(sp + 4, trap_number)?;
                         let window_start = sp + 4;
                         let window_len = self.memory.bytes().len() - window_start;
                         let words_bytes = self.memory.bytes()[window_start..window_start + window_len].to_vec();
-                        let role = self.role;
-                        let abi = self.abi_profile;
-                        let command_args = self.command_arguments.clone();
                         let program_stack = self.program_stack;
                         self.program_stack = sp - 4;
-                        let host_result = {
-                            let memory = &mut self.memory;
-                            run_system_call(role, abi, &mut self.host, &words_bytes, memory, &command_args)
-                        };
+                        let host_result = self.dispatch_syscall_words(&words_bytes);
                         self.program_stack = program_stack;
                         let value = host_result?;
                         operands.push(value)?;
@@ -3005,12 +3106,13 @@ mod tests {
             let trap = word_at(words, 0);
             assert_eq!(trap, raw_trap);
             self.traps.push(trap);
-            // G_MILLISECONDS (2) returns 42; BOTLIB_SETUP (200) returns 7.
-            Ok(Some(match trap {
-                2 => 42,
-                200 => 7,
-                _ => 0,
-            }))
+            // G_MILLISECONDS (2) returns 42; BOTLIB_SETUP (200) returns 7;
+            // every other trap stays unhandled so it faults as unbound.
+            Ok(match trap {
+                2 => Some(42),
+                200 => Some(7),
+                _ => None,
+            })
         }
     }
 
