@@ -1165,6 +1165,10 @@ pub trait Q2CommandLiveHost {
     fn targets(&self, name: &str) -> Vec<u32> { Vec::new() }
     /// `host.callbacks.use(target, activator, caller)`.
     fn use_callback(&mut self, target: u32, activator: u32, caller: u32) {}
+    /// `Q2RereleasePlayers.extension !== null` (help routing presence).
+    fn has_rerelease_help_extension(&self) -> bool { false }
+    /// `Q2RereleasePlayerExtension.help(entity, game)`.
+    fn rerelease_help_extension(&mut self, actor: u32) {}
 }
 
 /// Executing context (`Q2PlayerContext` + entity fields the bodies write).
@@ -1707,6 +1711,80 @@ pub fn run_q2_client_command_live<H: Q2CommandLiveHost>(
         _ => {}
     }
     Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch entry points (`Q2Players.clientCommand` / `chatAllowed` in
+// `base/player/index.ts`, `Q2RereleasePlayers.clientCommand` in
+// `rerelease/players.ts`). `context()` throws for unadmitted players, so
+// the executing context is optional: `None` is that missing state.
+// ---------------------------------------------------------------------------
+
+/// `context()` admission failure (`"Q2 player has not been admitted"`).
+pub const NOT_ADMITTED_MESSAGE: &str = "Q2 player has not been admitted";
+
+/// `Q2Players.clientCommand`: build the context (admission throw when the
+/// player has no state), then `runQ2ClientCommand`.
+pub fn client_command_live<H: Q2CommandLiveHost>(
+    host: &mut H,
+    ctx: Option<&mut Q2CommandContext>,
+    players: &[CommandPlayer],
+    intermission_playing: bool,
+    source_command: &str,
+    args: &[String],
+) -> Result<bool, String> {
+    match ctx {
+        None => Err(NOT_ADMITTED_MESSAGE.to_string()),
+        Some(ctx) => run_q2_client_command_live(
+            host,
+            ctx,
+            players,
+            intermission_playing,
+            source_command,
+            args,
+        ),
+    }
+}
+
+/// `Q2Players.chatAllowed`: false without a live entity or an admitted
+/// state; the admitted check short-circuits before `context()` can throw,
+/// then `q2ChatAllowed` runs.
+pub fn actor_chat_allowed_live<H: Q2CommandLiveHost>(
+    host: &mut H,
+    ctx: Option<&mut Q2CommandContext>,
+    entity_exists: bool,
+) -> bool {
+    if !entity_exists {
+        return false;
+    }
+    match ctx {
+        None => false,
+        Some(ctx) => live_chat_allowed(host, ctx),
+    }
+}
+
+/// `Q2RereleasePlayers.clientCommand`: a non-deathmatch `help` with an
+/// extension installed routes to `extension.help` and returns true without
+/// building a context; everything else falls through to the base dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn rerelease_client_command_live<H: Q2CommandLiveHost>(
+    host: &mut H,
+    actor: u32,
+    mode: &str,
+    ctx: Option<&mut Q2CommandContext>,
+    players: &[CommandPlayer],
+    intermission_playing: bool,
+    source_command: &str,
+    args: &[String],
+) -> Result<bool, String> {
+    if source_command.to_lowercase() == "help"
+        && mode != "deathmatch"
+        && host.has_rerelease_help_extension()
+    {
+        host.rerelease_help_extension(actor);
+        return Ok(true);
+    }
+    client_command_live(host, ctx, players, intermission_playing, source_command, args)
 }
 
 
