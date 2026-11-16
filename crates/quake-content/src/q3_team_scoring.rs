@@ -167,6 +167,87 @@ pub fn print_message(text: &str) -> String {
     message.chars().take(PRINT_MAX).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Execution support for `TeamRuntime` over `EntityPool` (consumed by
+// `q3_team`): entity-event numbers (`EntityEvent` in
+// `src/movement/q3/constants.ts`), flag powerups (`Powerup`), award
+// e-flag bits (`AWARDS` in `team.ts`), and the shared four-slot team
+// score storage step behind `addTeamScore`.
+// ---------------------------------------------------------------------------
+
+/// `EntityEvent.EV_GLOBAL_TEAM_SOUND`.
+pub const EV_GLOBAL_TEAM_SOUND: i32 = 47;
+/// `EntityEvent.EV_POWERUP_REGEN`.
+pub const EV_POWERUP_REGEN: i32 = 63;
+/// `EntityEvent.EV_OBELISKEXPLODE`.
+pub const EV_OBELISKEXPLODE: i32 = 69;
+/// `EntityEvent.EV_OBELISKPAIN` (omitted from the `eventnames` table).
+pub const EV_OBELISKPAIN: i32 = 70;
+
+/// `Powerup.PW_REDFLAG` / `PW_BLUEFLAG` / `PW_NEUTRALFLAG`.
+pub const PW_REDFLAG: i32 = 7;
+pub const PW_BLUEFLAG: i32 = 8;
+pub const PW_NEUTRALFLAG: i32 = 9;
+
+/// Award e-flag bits written by `TeamRuntime::award`.
+pub const AWARD_CAPTURE: i32 = 0x800;
+pub const AWARD_DEFEND: i32 = 0x10000;
+pub const AWARD_ASSIST: i32 = 0x20000;
+/// `AWARDS` mask cleared before an award bit is set.
+pub const AWARDS_MASK: i32 = 0x8 | 0x40 | 0x800 | 0x8000 | 0x10000 | 0x20000;
+
+/// Flag powerup carried for `team`'s flag (free = neutral flag).
+pub fn flag_powerup(team: i32) -> i32 {
+    if team == TEAM_RED {
+        PW_REDFLAG
+    } else if team == TEAM_BLUE {
+        PW_BLUEFLAG
+    } else {
+        PW_NEUTRALFLAG
+    }
+}
+
+/// `flagTeam` in `team.ts`: item tag -> owning team (`None` = not a flag).
+pub fn flag_team_for_powerup(tag: i32) -> Option<i32> {
+    if tag == PW_REDFLAG {
+        Some(TEAM_RED)
+    } else if tag == PW_BLUEFLAG {
+        Some(TEAM_BLUE)
+    } else if tag == PW_NEUTRALFLAG {
+        Some(TEAM_FREE)
+    } else {
+        None
+    }
+}
+
+/// Slot of `team` in the shared four-team score storage.
+pub fn team_score_index(team: i32) -> Option<usize> {
+    if (0..4).contains(&team) {
+        Some(team as usize)
+    } else {
+        None
+    }
+}
+
+/// `addTeamScore` storage step: decide the sound from the pre-increment
+/// scores, then add `score` to `team`'s slot. Returns the
+/// `GlobalTeamSound` for the broadcast temp entity.
+pub fn increment_team_score(scores: &mut crate::PlayerStateSlots, team: i32, score: i32) -> i32 {
+    let red = scores.get(TEAM_RED as usize);
+    let blue = scores.get(TEAM_BLUE as usize);
+    let sound = score_sound(red, blue, team == TEAM_RED, score);
+    if let Some(index) = team_score_index(team) {
+        scores.set(index, scores.get(index).wrapping_add(score));
+    }
+    sound
+}
+
+/// Obelisk-attacked announce window: open once the last announce is
+/// strictly older than `time - 20000` (`checkObeliskAttack`).
+pub fn obelisk_attack_window_open(stamp: i32, time: i32) -> bool {
+    stamp < time.wrapping_sub(20000)
+}
+
 #[cfg(test)]
 mod q3_team_scoring_tests {
     use super::*;

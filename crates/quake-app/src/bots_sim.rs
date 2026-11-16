@@ -652,6 +652,113 @@ pub struct BotWorldCheckpoint {
     pub model_base: i32,
 }
 
+// ---------------------------------------------------------------------------
+// Live execution (`src/bots/behavior/director.ts` `createRound`
+// user-command closure + `bots.ts` admission): Q3 `InputUserCommand`
+// (signed move bytes, encoded angle words) back to the transport
+// `BotUsercmd` (source velocity units, degrees), and admission
+// settings parsed from the bot userinfo string.
+// ---------------------------------------------------------------------------
+
+use quake_bots::behavior::q3::ai_input::{InputUserCommand, ATTACK, USE_HOLDABLE};
+
+use crate::bot_commands::{BotUsercmd, BOT_BUTTON_ATTACK, BOT_BUTTON_JUMP, BOT_BUTTON_USE};
+
+/// Lift one live `GameAi` input emission into the transport command
+/// shape. Move bytes expand with the Q3 `* 320 / 127` scale (the
+/// inverse of `rerelease_bot_command`'s Q3 re-scale, mirroring the
+/// `protocol_to_bot_usercmd` Q3 arm); encoded angle words become
+/// degrees (`* 360 / 65536`). Q3 carries jump as a positive up-move,
+/// so it folds back into [`BOT_BUTTON_JUMP`]; attack/use map onto
+/// their transport bits and every other Q3 button is dropped (the
+/// transport dialect has no bit for it).
+pub fn input_to_bot_usercmd(command: &InputUserCommand) -> BotUsercmd {
+    let expand = |byte: i32| byte as f64 * 320.0 / 127.0;
+    let degrees = |word: f32| word as f64 * 360.0 / 65536.0;
+    let mut buttons = 0i64;
+    if command.buttons & ATTACK != 0 {
+        buttons |= BOT_BUTTON_ATTACK;
+    }
+    if command.buttons & USE_HOLDABLE != 0 {
+        buttons |= BOT_BUTTON_USE;
+    }
+    if command.up_move > 0 {
+        buttons |= BOT_BUTTON_JUMP;
+    }
+    BotUsercmd {
+        buttons,
+        forwardmove: expand(command.forward_move),
+        sidemove: expand(command.right_move),
+        upmove: expand(command.up_move),
+        view_angles: (
+            degrees(command.angles.x),
+            degrees(command.angles.y),
+            degrees(command.angles.z),
+        ),
+    }
+}
+
+/// One `\key\value` field from a bot userinfo string (`Info_ValueForKey`
+/// shape: leading backslash, bare trailing keys read empty).
+pub fn bot_userinfo_field(userinfo: &str, key: &str) -> Option<String> {
+    let mut fields = userinfo.split('\\').peekable();
+    // Skip the empty prefix before the leading backslash.
+    if fields.peek().is_some_and(|first| first.is_empty()) {
+        fields.next();
+    }
+    while let Some(name) = fields.next() {
+        let value = fields.next().unwrap_or_default();
+        if name == key {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Admission settings carried by the bot userinfo (`BotAISetupClient`
+/// inputs in `director.ts`): character file, skill, and team. Missing
+/// fields fall back to the free-for-all defaults the catalog applies
+/// for an unspecified bot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotAdmissionSettings {
+    pub character_file: String,
+    pub skill: f64,
+    pub team: String,
+}
+
+impl Default for BotAdmissionSettings {
+    fn default() -> Self {
+        Self {
+            character_file: String::new(),
+            skill: 4.0,
+            team: "free".to_string(),
+        }
+    }
+}
+
+/// Parse [`BotAdmissionSettings`] from a bot userinfo string.
+pub fn bot_admission_settings(userinfo: &str) -> BotAdmissionSettings {
+    let mut settings = BotAdmissionSettings::default();
+    if let Some(character) = bot_userinfo_field(userinfo, "character") {
+        if !character.is_empty() {
+            settings.character_file = character;
+        }
+    }
+    if let Some(skill) = bot_userinfo_field(userinfo, "skill") {
+        if let Ok(skill) = skill.parse::<f64>() {
+            if skill.is_finite() {
+                settings.skill = skill;
+            }
+        }
+    }
+    if let Some(team) = bot_userinfo_field(userinfo, "team") {
+        if !team.is_empty() {
+            settings.team = team;
+        }
+    }
+    settings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

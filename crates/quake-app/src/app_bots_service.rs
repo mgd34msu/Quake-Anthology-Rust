@@ -11,15 +11,17 @@
 //! and the [`SourceBotDirector`] (behavior). Here the transport is
 //! fully real and the director is behind [`BotDirectorSeam`]; the
 //! production wiring is [`SourceDirectorBinding`], which owns a real
-//! `quake-bots` `SourceBotDirector` plus the transport-side maps and
-//! drives every seam method (allocate / actor / encode / snapshot /
-//! frame / lifecycle / userinfo / reset / restart / console / drop /
-//! checkpoint / close) for real over the shared scene and director
-//! host closures. The in-file [`FakeDirector`] exercises the same
-//! transport in tests; the production AI round group
-//! (`GameAi`/`GameBotCatalog` dispatch inside the director round
-//! closures) stays staged, so `frame` dispatches through the live
-//! director state machine and drains its output ring.
+//! `quake-bots` `SourceBotDirector`, a live `GameAi`, and a
+//! [`BotWorldHost`](crate::bot_world_host::BotWorldHost), and drives
+//! every seam method (allocate / actor / encode / snapshot / frame /
+//! lifecycle / userinfo / reset / restart / console / drop /
+//! checkpoint / close) for real: admission publishes a `GameAi` bot
+//! state (library goal/weapon/chat handles, host connection),
+//! `frame` runs `SourceBotDirector::frame_with_ai` over the world
+//! host (goal selection, AAS routing, combat, `botUpdateInput`
+//! emission) and issues the recorded inputs as transport commands.
+//! The in-file [`FakeDirector`] exercises the same transport in tests
+//! without the brain.
 //!
 //! `createSharedBotWorld` is [`crate::bots_sim::SharedBotWorld`];
 //! the world checkpoint/restore hooks ride the seam as opaque images.
@@ -1226,19 +1228,38 @@ struct BindingInner {
     shared_world_image: String,
 }
 
-/// Production [`BotDirectorSeam`] binding over a real
-/// [`SourceBotDirector`]. The director is constructed and loaded
-/// once; every seam method delegates to the director (frame output,
-/// orchestration checkpoint/restore) or to the shared
-/// [`BindingInner`] (allocation, actor/userinfo lifecycle, encode
-/// conversion, snapshot ordering, resets, drops, console capture,
-/// round phases, opaque owner images). The AI/catalog round group
-/// inside the director stays staged (no-op round closures), so a
-/// loaded director with no AI divides frames through its live state
-/// machine and drains its output ring; `snapshot`/`point_contents`
-/// serve the host closures the AI reads.
+/// Production [`BotDirectorSeam`] binding: a real
+/// [`SourceBotDirector`] (admission-ordered output ring,
+/// orchestration checkpoint/restore) composed with a live
+/// `quake-bots` [`GameAi`] brain and the game-side
+/// [`BotWorldHost`](crate::bot_world_host::BotWorldHost) (BSP traces
+/// over `quake-world` hulls, AAS goal/routing queries, per-client
+/// player mirrors). Admission (`client_connect`) publishes a
+/// `GameAi` bot state with real library handles and connects the
+/// world host; `frame` dispatches
+/// `SourceBotDirector::frame_with_ai` (per-bot deathmatch think:
+/// goal selection, route search, combat, then `botUpdateInput`
+/// emission through the host) and issues every recorded input as a
+/// transport [`BotUsercmd`]. The shared [`BindingInner`] keeps the
+/// transport-side maps (allocation, actor/userinfo lifecycle,
+/// snapshot ordering, resets, drops, console capture, round phases,
+/// opaque owner images); `snapshot`/`point_contents` serve the
+/// director host closures the orchestration layer reads.
+///
+/// The director round closures stay empty on purpose: the TS
+/// `createRound` setup/loadMap/startFrame group is the `GameAi`
+/// itself here, driven directly through `frame_with_ai` instead of
+/// through `DirectorRound::start_frame`, so a frame thinks exactly
+/// once. `GameAi::setup` runs at construction over the binding's
+/// library (see [`Self::with_library_files`]); when the mounted
+/// library configs fail to initialize, `frame` falls back to the
+/// think+emit tail (`GameAi::ai` + `emit_connected_inputs`) so input
+/// issuance never depends on the library cadence leg.
 pub struct SourceDirectorBinding {
     director: SourceBotDirector,
+    ai: quake_bots::behavior::q3::ai_main::GameAi,
+    host: crate::bot_world_host::BotWorldHost,
+    library_ready: bool,
     inner: Rc<RefCell<BindingInner>>,
     owner: IdentityOwner,
 }
@@ -1311,7 +1332,12 @@ fn protocol_to_bot_usercmd(command: &ProtocolUserCommand) -> BotUsercmd {
 impl SourceDirectorBinding {
     /// Construct and load the director with the given identity
     /// owner, capacities, occupied human slots, Q3 product tag,
-    /// and shared scene for the host point-contents closure.
+    /// and shared scene for the host point-contents closure. The
+    /// `GameAi` library serves empty (valid) configs for the six
+    /// library config names and nothing else, so the brain
+    /// initializes and frames live with no mounted bot definitions;
+    /// callers with real bot files use
+    /// [`Self::with_library_files`].
     pub fn new(
         owner: IdentityOwner,
         max_clients: i32,
@@ -1319,6 +1345,34 @@ impl SourceDirectorBinding {
         occupied: Vec<u32>,
         product: &'static str,
         scene: &'static dyn quake_contracts::scene_trace::SceneQueries,
+    ) -> Self {
+        let files: Rc<dyn Fn(&str) -> Option<Vec<u8>>> = Rc::new(|path: &str| {
+            const LIBRARY_CONFIGS: [&str; 6] = [
+                "weapons.c", "items.c", "syn.c", "rnd.c", "match.c", "rchat.c",
+            ];
+            if LIBRARY_CONFIGS
+                .iter()
+                .any(|name| path == *name || path.ends_with(name))
+            {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        });
+        Self::with_library_files(owner, max_clients, entity_count, occupied, product, scene, files)
+    }
+
+    /// [`Self::new`] with a caller-mounted library file provider
+    /// (`weapons.c` / `items.c` / character and weight files) for the
+    /// live `GameAi` library.
+    pub fn with_library_files(
+        owner: IdentityOwner,
+        max_clients: i32,
+        entity_count: i32,
+        occupied: Vec<u32>,
+        product: &'static str,
+        scene: &'static dyn quake_contracts::scene_trace::SceneQueries,
+        library_files: Rc<dyn Fn(&str) -> Option<Vec<u8>>>,
     ) -> Self {
         let inner = Rc::new(RefCell::new(BindingInner {
             max_clients,
@@ -1405,11 +1459,267 @@ impl SourceDirectorBinding {
         };
         let mut director = SourceBotDirector::new(options, round);
         director.load(false);
+        // Live brain + world host (TS `createRound` AI group):
+        // `GameAi::setup` registers the bot cvars and initializes the
+        // library over the mounted files; the host starts open-space
+        // until the sim shell installs a hull/AAS through
+        // [`Self::host_mut`].
+        let mut ai = quake_bots::behavior::q3::ai_main::GameAi::new();
+        ai.context.library = Self::live_library(library_files);
+        {
+            let cell = ai.context.cvar("sv_maxclients");
+            cell.value = max_clients.max(0).to_string();
+            cell.integer_value = max_clients.max(0);
+        }
+        let library_ready = ai.setup(false);
+        let mut host = crate::bot_world_host::BotWorldHost::new_open();
+        host.set_maxclients(max_clients);
+        host.set_missionpack(product == "missionpack");
         Self {
             director,
+            ai,
+            host,
+            library_ready,
             inner,
             owner,
         }
+    }
+
+    /// Live `BotLibrary` over the mounted files: deterministic cyclic
+    /// random, silent print/client-command legs, no log file (the
+    /// application bot log is owned by [`open_application_bot_log`]).
+    fn live_library(
+        files: Rc<dyn Fn(&str) -> Option<Vec<u8>>>,
+    ) -> quake_bots::behavior::q3::library::BotLibrary {
+        struct CyclicRandom {
+            counter: i64,
+        }
+        impl quake_bots::behavior::library::weights::BotRandom for CyclicRandom {
+            fn next_int(&mut self) -> i64 {
+                self.counter = (self.counter + 1) % 32768;
+                self.counter
+            }
+        }
+        quake_bots::behavior::q3::library::BotLibrary::new(
+            quake_bots::behavior::q3::library::SourceBotLibraryOptions {
+                files,
+                random: Rc::new(RefCell::new(CyclicRandom { counter: 0 })),
+                debug: false,
+                print: Rc::new(|_, _| {}),
+                client_command: Rc::new(|_, _| {}),
+                open_log: Rc::new(|_| Err("application bots keep no library log".to_string())),
+                resume_log: None,
+            },
+        )
+    }
+
+    /// The live brain (per-client `BotState`s, clock, library).
+    pub fn ai(&self) -> &quake_bots::behavior::q3::ai_main::GameAi {
+        &self.ai
+    }
+
+    pub fn ai_mut(&mut self) -> &mut quake_bots::behavior::q3::ai_main::GameAi {
+        &mut self.ai
+    }
+
+    /// The game-side world host (hull/AAS install, entity mirrors).
+    pub fn host(&self) -> &crate::bot_world_host::BotWorldHost {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut crate::bot_world_host::BotWorldHost {
+        &mut self.host
+    }
+
+    /// Whether `GameAi::setup` initialized the library at
+    /// construction. When false, `frame` uses the think+emit tail
+    /// instead of the library-cadence `start_frame` dispatch.
+    pub fn library_ready(&self) -> bool {
+        self.library_ready
+    }
+
+    /// Whether `client` currently holds a live (in-use) bot brain.
+    pub fn is_live_bot(&self, client: u32) -> bool {
+        self.ai
+            .context
+            .states
+            .get(client as usize)
+            .is_some_and(|state| state.inuse)
+    }
+
+    /// Number of live bot brains (`GameAiContext.numBots`).
+    pub fn live_bot_count(&self) -> i32 {
+        self.ai.context.num_bots
+    }
+
+    /// Feed one bot's live player mirror (origin/viewheight/health)
+    /// into the world host; the next think copies it into the brain
+    /// state (`AiHost::copy_player_state`).
+    pub fn set_bot_origin(
+        &mut self,
+        client: u32,
+        origin: quake_contracts::math::Vec3,
+        viewheight: f32,
+        health: i32,
+    ) {
+        self.host
+            .upsert_player(client as i32, origin, viewheight, health);
+    }
+
+    /// Feed one bot's live velocity into the world host mirror.
+    pub fn set_bot_velocity(&mut self, client: u32, velocity: quake_contracts::math::Vec3) {
+        self.host.set_player_velocity(client as i32, velocity);
+    }
+
+    /// Scripted move order (`director.requestMoveToPoint`): status
+    /// `2` while in progress, `0` when the client holds no live bot
+    /// or the point is non-finite. The order lands on the live brain
+    /// state, where the world host's goal selection reads it first.
+    pub fn move_to_point(&mut self, client: u32, point: quake_contracts::math::Vec3) -> i32 {
+        if ![point.x, point.y, point.z].iter().all(|v| v.is_finite()) {
+            return 0;
+        }
+        self.set_live_order(
+            client,
+            quake_bots::behavior::orders::BotOrder::Point { point },
+        )
+    }
+
+    /// Scripted follow order (`director.requestFollowEntity`).
+    pub fn follow_actor(&mut self, client: u32, entity: i32, generation: i64) -> i32 {
+        if entity < 0 || entity as i64 >= self.inner.borrow().entity_count.max(0) as i64 {
+            return 0;
+        }
+        self.set_live_order(
+            client,
+            quake_bots::behavior::orders::BotOrder::Follow {
+                entity: quake_bots::behavior::orders::BotOrderEntity {
+                    number: entity,
+                    generation,
+                },
+            },
+        )
+    }
+
+    fn set_live_order(
+        &mut self,
+        client: u32,
+        order: quake_bots::behavior::orders::BotOrder,
+    ) -> i32 {
+        use quake_bots::behavior::orders::{bot_order_status, same_bot_order};
+        let Some(state) = self.ai.context.states.get_mut(client as usize) else {
+            return 0;
+        };
+        if !state.inuse {
+            return 0;
+        }
+        if let Some(active) = &state.scripted_order {
+            if same_bot_order(&active.order, &order) {
+                return bot_order_status(state.scripted_order.as_ref());
+            }
+        }
+        state.scripted_order = Some(quake_bots::behavior::orders::BotOrderState {
+            order,
+            progress: quake_bots::behavior::orders::BotOrderProgress::InProgress,
+        });
+        2
+    }
+
+    /// Clear one bot's scripted order (`director.clearGoal`).
+    pub fn clear_goal(&mut self, client: u32) {
+        if let Some(state) = self.ai.context.states.get_mut(client as usize) {
+            if state.inuse {
+                state.scripted_order = None;
+            }
+        }
+    }
+
+    /// Scripted-order status for one bot (`director.goalStatus`).
+    pub fn goal_status(&self, client: u32) -> i32 {
+        match self.ai.context.states.get(client as usize) {
+            Some(state) if state.inuse => {
+                quake_bots::behavior::orders::bot_order_status(state.scripted_order.as_ref())
+            }
+            _ => 0,
+        }
+    }
+
+    /// Publish (or refresh) the live brain + host connection for
+    /// `slot` (`BotAISetupClient` publication tail): library
+    /// goal/weapon/move/chat handles, admission settings from the
+    /// userinfo, think scheduling, host connect. Re-admission of an
+    /// already-live slot (round-restart reconnect) refreshes the
+    /// userinfo/host legs without double-counting the bot.
+    fn admit_live_bot(&mut self, slot: u32, userinfo: &str) {
+        let client = slot as i32;
+        let already_live = self.is_live_bot(slot);
+        if !already_live {
+            let settings = crate::bots_sim::bot_admission_settings(userinfo);
+            let gs = self.ai.context.library.goals.alloc_goal_state(client);
+            let ws = self.ai.context.library.weapons.allocate_state();
+            let cs = self.ai.context.library.chat.allocate();
+            let state = self.ai.context.states.acquire(slot as usize);
+            state.gs = gs;
+            state.ws = ws as i32;
+            // The library move-state store is parameterized by a
+            // `quake-bots`-private host type, so app admission cannot
+            // allocate `ms`; 0 is the library's no-handle value and
+            // the world host's movement legs ignore the handle.
+            state.ms = 0;
+            state.cs = cs as i32;
+            state.settings.character_file = settings.character_file;
+            state.settings.skill = settings.skill as i32;
+            state.settings.team = settings.team;
+            state.inuse = true;
+            state.client = client;
+            state.entity_num = client;
+            state.setup_count = 4;
+            state.setup = quake_bots::behavior::q3::ai_state::BotSetupProgress::Complete;
+            self.ai.context.num_bots += 1;
+            self.ai.schedule_think();
+        }
+        self.host.connect(client, userinfo);
+        if !already_live {
+            self.host.upsert_player(
+                client,
+                quake_contracts::math::vec3(0.0, 0.0, 0.0),
+                56.0,
+                100,
+            );
+        }
+    }
+
+    /// Retire the live brain + host connection for `slot`
+    /// (`BotAIShutdownClient` frees): library handles returned,
+    /// state cleared, bot count decremented.
+    fn retire_live_bot(&mut self, slot: u32) {
+        let client = slot as i32;
+        self.host.disconnect(client);
+        let cells = self
+            .ai
+            .context
+            .states
+            .get(slot as usize)
+            .filter(|state| state.inuse)
+            .map(|state| (state.ms, state.gs, state.cs, state.ws));
+        let Some((_ms, gs, cs, ws)) = cells else {
+            return;
+        };
+        // `ms` is never app-allocated (see `admit_live_bot`), so only
+        // the goal/chat/weapon handles return to the library here.
+        if gs != 0 {
+            self.ai.context.library.goals.free_goal_state(gs);
+        }
+        if cs != 0 {
+            self.ai.context.library.chat.free(cs as usize);
+        }
+        if ws != 0 {
+            self.ai.context.library.weapons.free_state(ws as usize);
+        }
+        if let Some(state) = self.ai.context.states.get_mut(slot as usize) {
+            state.clear();
+        }
+        self.ai.context.num_bots = (self.ai.context.num_bots - 1).max(0);
     }
 
     fn next_free_slot(inner: &BindingInner) -> Option<u32> {
@@ -1458,16 +1768,25 @@ impl BotDirectorSeam for SourceDirectorBinding {
 
     fn encode_command(
         &mut self,
-        _client: u32,
+        client: u32,
         command: &BotUsercmd,
     ) -> Result<EncodedBotCommand, String> {
         let elapsed = self.inner.borrow().elapsed_ms;
         let ms = elapsed as i64;
         let wire = rerelease_bot_command(command, "q3", ms, ms);
         let use_holdable = (command.buttons & crate::bot_commands::BOT_BUTTON_USE) != 0;
+        // The selected weapon rides the live brain state
+        // (`state.weaponNum`, chosen by the think's weapon select).
+        let weapon = self
+            .ai
+            .context
+            .states
+            .get(client as usize)
+            .filter(|state| state.inuse)
+            .map(|state| state.weapon_num as i64);
         Ok(EncodedBotCommand {
             command: wire,
-            weapon: None,
+            weapon,
             use_holdable,
         })
     }
@@ -1494,46 +1813,107 @@ impl BotDirectorSeam for SourceDirectorBinding {
             inner.snapshots.clear();
             inner.frames += 1;
         }
-        let raw: Vec<ActorCommand> = self.director.frame(time_ms as i32);
-        raw.into_iter()
-            .map(|command| {
+        // Live dispatch (TS `director.frame` + `createRound`
+        // user-command closure): one `GameAi` think over the world
+        // host, then issue every emitted input. The director ring
+        // leg (`frame_with_ai`'s drained `ActorCommand`s) carries
+        // commands admitted through `admit_bot_command`; the world
+        // host records its emissions locally, so those drain here
+        // and lift through the Q3 byte->velocity conversion. Either
+        // leg alone may be empty on a given frame; together they are
+        // the frame's issued inputs, in admission order.
+        let milliseconds = time_ms as i32;
+        self.host.set_time(time_ms / 1000.0);
+        let mut out: Vec<(BotActorId, BotUsercmd)> = Vec::new();
+        if self.library_ready {
+            let ring: Vec<ActorCommand> =
+                self.director
+                    .frame_with_ai(&mut self.ai, &mut self.host, milliseconds);
+            out.extend(ring.into_iter().map(|command| {
                 let actor = BotActorId {
                     slot: command.actor.slot(),
                     generation: command.actor.generation(),
                 };
                 (actor, protocol_to_bot_usercmd(&command.command))
-            })
-            .collect()
+            }));
+        } else {
+            // Uninitialized library: `GameAi::start_frame`'s cadence
+            // leg would fault, so run its think+emit tail directly
+            // (per-bot `ai` for connected brains, then the shared
+            // `botUpdateInput` emission).
+            let clients: Vec<i32> = (0..self.ai.context.states.slot_count())
+                .filter(|index| {
+                    self.ai
+                        .context
+                        .states
+                        .get(*index)
+                        .is_some_and(|state| state.inuse)
+                        && self.host.is_connected(*index as i32)
+                })
+                .map(|index| index as i32)
+                .collect();
+            let think_seconds = (elapsed_ms.max(0.0) / 1000.0) as f32 as f64;
+            for client in clients {
+                self.ai.ai(&mut self.host, client, think_seconds);
+            }
+            self.ai.emit_connected_inputs(
+                &mut self.host,
+                milliseconds,
+                elapsed_ms.max(0.0) as i32,
+            );
+        }
+        for (client, input) in self.host.drain_sent() {
+            if client < 0 {
+                continue;
+            }
+            let Some(actor) = self.actor(client as u32) else {
+                continue;
+            };
+            out.push((actor, crate::bots_sim::input_to_bot_usercmd(&input)));
+        }
+        out
     }
 
     fn client_connect(&mut self, slot: u32, userinfo: &str) -> Result<(), String> {
-        let mut inner = self.inner.borrow_mut();
-        if slot as i64 >= inner.max_clients.max(0) as i64 {
-            return Err(format!("Bot client slot {slot} out of range"));
+        {
+            let mut inner = self.inner.borrow_mut();
+            // The brain store holds 128 slots; refuse past it exactly
+            // like an out-of-range client instead of faulting inside
+            // `BotStateStore::acquire`.
+            if slot as i64 >= inner.max_clients.max(0) as i64 || slot >= 128 {
+                return Err(format!("Bot client slot {slot} out of range"));
+            }
+            if !inner.actors.contains_key(&slot) {
+                let owned = self
+                    .owner
+                    .owned_actor(self.owner.actor(slot, 1), "q3:bot".to_string());
+                inner.actors.insert(slot, owned);
+            }
+            inner.allocated.remove(&slot);
+            inner.userinfos.insert(slot, userinfo.to_string());
         }
-        if !inner.actors.contains_key(&slot) {
-            let owned = self
-                .owner
-                .owned_actor(self.owner.actor(slot, 1), "q3:bot".to_string());
-            inner.actors.insert(slot, owned);
-        }
-        inner.allocated.remove(&slot);
-        inner.userinfos.insert(slot, userinfo.to_string());
+        self.admit_live_bot(slot, userinfo);
         Ok(())
     }
 
     fn client_begin(&mut self, slot: u32) -> Result<(), String> {
-        let inner = self.inner.borrow();
-        if slot as i64 >= inner.max_clients.max(0) as i64 {
-            return Err(format!("Bot begin slot {slot} out of range"));
+        {
+            let inner = self.inner.borrow();
+            if slot as i64 >= inner.max_clients.max(0) as i64 {
+                return Err(format!("Bot begin slot {slot} out of range"));
+            }
+            if !inner.actors.contains_key(&slot) {
+                return Err("Bot begin has no actual player".to_string());
+            }
         }
-        if !inner.actors.contains_key(&slot) {
+        if !self.is_live_bot(slot) {
             return Err("Bot begin has no actual player".to_string());
         }
         Ok(())
     }
 
     fn shutdown_client(&mut self, slot: u32, _restart: bool) {
+        self.retire_live_bot(slot);
         let mut inner = self.inner.borrow_mut();
         inner.actors.remove(&slot);
         inner.allocated.remove(&slot);
@@ -1543,10 +1923,22 @@ impl BotDirectorSeam for SourceDirectorBinding {
 
     fn reset_view(&mut self, actor: BotActorId, angles: [f32; 3]) {
         self.inner.borrow_mut().resets_view.push((actor, angles));
+        if let Some(state) = self.ai.context.states.get_mut(actor.slot as usize) {
+            if state.inuse {
+                let view = quake_contracts::math::vec3(angles[0], angles[1], angles[2]);
+                state.viewangles = view;
+                state.ideal_viewangles = view;
+            }
+        }
     }
 
     fn reset_weapon(&mut self, actor: BotActorId) {
         self.inner.borrow_mut().resets_weapon.push(actor);
+        if let Some(state) = self.ai.context.states.get_mut(actor.slot as usize) {
+            if state.inuse {
+                state.weapon_num = 0;
+            }
+        }
     }
 
     fn game_userinfo(&self, slot: u32) -> String {
@@ -1555,6 +1947,13 @@ impl BotDirectorSeam for SourceDirectorBinding {
 
     fn set_game_userinfo(&mut self, slot: u32, userinfo: &str) {
         self.inner.borrow_mut().userinfos.insert(slot, userinfo.to_string());
+        // Keep the world host's deathmatch userinfo mirror in step so
+        // the brain reads the same string the transport reports.
+        quake_bots::behavior::q3::ai_main::DeathmatchHost::set_userinfo(
+            &self.host,
+            slot as i32,
+            userinfo,
+        );
     }
 
     fn begin_round_restart(&mut self) {
@@ -1585,6 +1984,7 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn drop_client(&mut self, slot: u32, reason: &str) {
+        self.retire_live_bot(slot);
         let mut inner = self.inner.borrow_mut();
         inner.drops.push((slot, reason.to_string()));
         inner.actors.remove(&slot);
@@ -1594,12 +1994,55 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn capture_save_state(&self) -> String {
-        self.director.checkpoint_orchestration().to_string()
+        // Director orchestration (command sequences) plus the live
+        // brain image (clock + context states), so a restored
+        // binding resumes thinking where the checkpoint left off.
+        serde_json::json!({
+            "director": self.director.checkpoint_orchestration(),
+            "ai": self.ai.capture_save_state(),
+        })
+        .to_string()
     }
 
     fn restore_save_state(&mut self, image: &str) -> Result<(), String> {
         let value: serde_json::Value =
             serde_json::from_str(image).map_err(|error| format!("Invalid bot director restore image: {error}"))?;
+        // Bare director images (pre-live checkpoints) restore as
+        // orchestration only; wrapped images restore both owners.
+        let (director_image, ai_image) = match value.get("director") {
+            Some(director) => (director.clone(), value.get("ai").cloned()),
+            None => (value.clone(), None),
+        };
+        if let Some(ai_image) = &ai_image {
+            self.ai.restore_save_state(ai_image)?;
+            // Reconnect the world host for every restored brain so
+            // the next frame thinks/emits without a fresh admission.
+            let userinfos: Vec<(i32, String)> = {
+                let inner = self.inner.borrow();
+                inner
+                    .userinfos
+                    .iter()
+                    .map(|(slot, userinfo)| (*slot as i32, userinfo.clone()))
+                    .collect()
+            };
+            for index in 0..self.ai.context.states.slot_count() {
+                let inuse = self
+                    .ai
+                    .context
+                    .states
+                    .get(index)
+                    .is_some_and(|state| state.inuse);
+                if !inuse {
+                    continue;
+                }
+                let userinfo = userinfos
+                    .iter()
+                    .find(|(slot, _)| *slot == index as i32)
+                    .map(|(_, userinfo)| userinfo.clone())
+                    .unwrap_or_default();
+                self.host.connect(index as i32, &userinfo);
+            }
+        }
         let inner = self.inner.clone();
         let resolve = |saved: &SavedActorId| -> Option<OwnedActor> {
             let inner = inner.borrow();
@@ -1609,7 +2052,7 @@ impl BotDirectorSeam for SourceDirectorBinding {
                 .filter(|owned| owned.id().generation() == saved.generation)
                 .cloned()
         };
-        self.director.restore_orchestration(&value, &resolve);
+        self.director.restore_orchestration(&director_image, &resolve);
         Ok(())
     }
 
@@ -1641,6 +2084,19 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn close(&mut self, _restart: bool) {
+        let live: Vec<u32> = (0..self.ai.context.states.slot_count())
+            .filter(|index| {
+                self.ai
+                    .context
+                    .states
+                    .get(*index)
+                    .is_some_and(|state| state.inuse)
+            })
+            .map(|index| index as u32)
+            .collect();
+        for slot in live {
+            self.retire_live_bot(slot);
+        }
         let mut inner = self.inner.borrow_mut();
         inner.closed = true;
         inner.actors.clear();
@@ -1981,8 +2437,9 @@ mod tests {
         binding.bind_restarted_round().unwrap();
         binding.resume_round_bots();
         assert_eq!(binding.inner.borrow().phase, "active");
-        // Frame dispatches through the loaded director (staged AI:
-        // empty output) and counts the frame.
+        // Frame dispatches through the live brain; every admitted
+        // bot was shut down or dropped above, so no input issues.
+        assert_eq!(binding.live_bot_count(), 0);
         let out = binding.frame(16.0, 50.0);
         assert!(out.is_empty());
         assert_eq!(binding.inner.borrow().frames, 1);
@@ -2028,7 +2485,14 @@ mod tests {
         assert_eq!(bots.next_free_slot(), Some(0));
         bots.admit(BotClientId { slot: 0, generation: 1 }, "\\name\\hero").unwrap();
         assert!(bots.is_bot(BotActorId { slot: 0, generation: 1 }));
-        assert!(bots.frame(100.0, 100.0).unwrap().is_empty());
+        // Live execution: admission published a brain, and the frame
+        // thinks over the world host and issues its input.
+        assert!(bots.director().library_ready());
+        assert_eq!(bots.director().live_bot_count(), 1);
+        assert!(bots.director().is_live_bot(0));
+        let issued = bots.frame(100.0, 100.0).unwrap();
+        assert_eq!(issued.len(), 1);
+        assert_eq!(issued[0].0, BotActorId { slot: 0, generation: 1 });
         let checkpoint = bots.checkpoint().unwrap();
         assert_eq!(checkpoint.version, 1);
         assert!(checkpoint.director.contains("\"version\""));

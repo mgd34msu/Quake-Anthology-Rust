@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 gib kernels. Pure core of
-//! `src/content/q2/foundation/monsters/gibs.ts`.
+//! Q2 gib kernels and `throwGib`/`throwHead` spawn execution. Pure
+//! core of `src/content/q2/foundation/monsters/gibs.ts`, plus the
+//! entity-creation plans (`GibCreationPlan`) and the director-seam
+//! execution (`throw_gib`/`throw_head` over `Q2GibDirectorHost`) that
+//! drive them in TS order.
 
 /// Gib base flag.
 pub const GIB_FLAG: i32 = 2048;
@@ -172,19 +175,14 @@ pub fn gib_velocity(
         source_velocity[2] + impulse[2] * scale,
     ]
 }
-/// `throwGib` placement tries: head in rerelease retries up to 3
-/// times while contents & 3 != 0; classic single placement.
+/// `throwGib` maximum placement tries. The TS placement block runs
+/// only when `!head || rerelease`: classic heads keep the source
+/// origin (0 tries, no placement draws), classic non-heads place
+/// once, and rerelease (head or not) retries up to 3 times while
+/// `pointContents(origin) & 3 != 0`.
 pub fn gib_placement_tries(head: bool, rerelease: bool) -> i32 {
-    if rerelease && (head || true) {
-        // Non-head rerelease also retries; the loop count is 3 in
-        // both cases, but placement is skipped for classic heads.
-        if head || rerelease {
-            GIB_PLACE_TRIES
-        } else {
-            1
-        }
-    } else if head && !rerelease {
-        1
+    if head && !rerelease {
+        0
     } else if rerelease {
         GIB_PLACE_TRIES
     } else {
@@ -305,11 +303,530 @@ pub fn gib_angles(rerelease: bool, existing: [f64; 3], rand: [f64; 3]) -> [f64; 
         existing
     }
 }
-/// Case-insensitive moat check for `pointContents`.
+/// `pointContents` placement gate: `(contents & 3) != 0`.
 pub fn gib_contents_solid(contents: i32) -> bool {
     (contents & GIB_PLACE_MASK) != 0
 }
 
+// ---------------------------------------------------------------------------
+// `throwGib`/`throwHead` spawn execution (`gibs.ts` lines 55-131):
+// entity-creation plans built and driven over the director seam.
+// Random draws are consumed in TS order: placement crandoms per try
+// (skipped for classic heads), impulse (crand, crand, rand), angular
+// velocity (1 crand for classic heads, else 3 rands), rerelease
+// angles (3 rands), lifetime (1 rand). `pointContents` is probed
+// only in rerelease (once per try in the loop condition, short-
+// circuited at 3 tries, plus once for the fatal gate after it).
+// ---------------------------------------------------------------------------
+
+/// Classname passed to `game.create` for non-head gibs; rerelease
+/// also stamps it as the resulting classname.
+pub const GIB_CREATE_CLASSNAME: &str = "gib";
+/// `throwGib` frame reset.
+pub const GIB_FRAME: i32 = 0;
+/// `throwGib` oldFrame reset.
+pub const GIB_OLD_FRAME: i32 = -1;
+/// Classic gib scale (rerelease inherits the source scale).
+pub const GIB_CLASSIC_SCALE: f64 = 1.0;
+/// Combat-create armor kinds (`regular`/`powered` both "none").
+pub const GIB_COMBAT_ARMOR_NONE: &str = "none";
+/// Head loop-stop emit fields (`game.host.emit` sound stop).
+pub const GIB_LOOP_STOP_PATH: &str = "";
+pub const GIB_LOOP_STOP_CHANNEL: i32 = 0;
+pub const GIB_LOOP_STOP_VOLUME: f64 = 0.0;
+pub const GIB_LOOP_STOP_ATTENUATION: f64 = 1.0;
+pub const GIB_LOOP_STOP_ACTION: &str = "stop";
+/// `q2GibCallbacks` registration table (`game.sourceCallbacks.register`
+/// runs as the first `throwGib` statement).
+pub const GIB_THINK_CALLBACKS: [&str; 2] = [GIB_FREE_CALLBACK, GIB_THINK_CALLBACK];
+pub const GIB_DIE_CALLBACKS: [&str; 1] = [GIB_DIE_CALLBACK];
+pub const GIB_TOUCH_CALLBACKS: [&str; 2] = [GIB_TOUCH_CALLBACK, GIB_TOUCH_UPRIGHT_CALLBACK];
+
+/// `crandom()` (`host.random() * 2 - 1`) for one host draw.
+pub fn gib_crandom(random: f64) -> f64 {
+    random * 2.0 - 1.0
+}
+
+/// Source snapshot: `game.body(self)` reads plus `self.skin`/`self.scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GibSourceSnapshot {
+    /// `body.origin` (also the classic-head placement origin and the
+    /// loop-stop emit origin).
+    pub origin: [f64; 3],
+    /// `body.velocity`.
+    pub velocity: [f64; 3],
+    /// `body.bounds.min`.
+    pub bounds_min: [f64; 3],
+    /// `body.bounds.max`.
+    pub bounds_max: [f64; 3],
+    /// `self.skin` (used only when `skinned`).
+    pub skin: i32,
+    /// `self.scale` (used only in rerelease).
+    pub scale: f64,
+}
+
+impl Default for GibSourceSnapshot {
+    fn default() -> Self {
+        Self {
+            origin: [0.0, 0.0, 0.0],
+            velocity: [0.0, 0.0, 0.0],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [0.0, 0.0, 0.0],
+            skin: 0,
+            scale: GIB_CLASSIC_SCALE,
+        }
+    }
+}
+
+/// Gib snapshot taken after create/reuse, before `throwGib` writes:
+/// the fresh `create("gib")` entity, or `self` itself for heads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GibEntitySnapshot {
+    /// Existing classname (kept in classic, overwritten in rerelease).
+    pub classname: String,
+    /// Existing effects (classic `(effects | 2) & ~0x4000`).
+    pub effects: i32,
+    /// Existing flags (`flags |= 2048 | extra`).
+    pub flags: i32,
+    /// Existing server flags (`(serverFlags & ~4) | extra`).
+    pub server_flags: i32,
+    /// Existing angular velocity (x/z survive for classic heads).
+    pub angular_velocity: [f64; 3],
+    /// `game.body(gib).angles` (the classic result angles).
+    pub angles: [f64; 3],
+    /// `game.host.combat.read(gib) !== null`: selects combat
+    /// `setTraits` over `create`.
+    pub has_combat: bool,
+}
+
+impl Default for GibEntitySnapshot {
+    fn default() -> Self {
+        Self {
+            classname: GIB_CREATE_CLASSNAME.to_string(),
+            effects: 0,
+            flags: 0,
+            server_flags: 0,
+            angular_velocity: [0.0, 0.0, 0.0],
+            angles: [0.0, 0.0, 0.0],
+            has_combat: false,
+        }
+    }
+}
+
+/// Combat step: `combat.create` when the gib has no combat record,
+/// otherwise `combat.setTraits({ canTakeDamage: true })`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GibCombatPlan {
+    /// `combat.create(gib.actor, { ... })`.
+    Create {
+        health: f64,
+        armor_regular: &'static str,
+        armor_powered: &'static str,
+        mass: i32,
+        can_take_damage: bool,
+        invulnerable: bool,
+        /// TS `team: null`.
+        team: Option<u32>,
+    },
+    /// `combat.setTraits(gib.actor, { canTakeDamage })`.
+    SetCanTakeDamage { can_take_damage: bool },
+}
+
+/// Head loop-stop emit (`{ kind: "sound", path: "", loop: "stop" }`).
+/// The actor is the gib; filled in by the execution seam.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GibLoopStopPlan {
+    /// Source body origin (not the placement origin).
+    pub origin: [f64; 3],
+    pub path: &'static str,
+    pub channel: i32,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub reliable: bool,
+    pub loop_action: &'static str,
+}
+
+/// Full `throwGib` entity-creation plan: every field write and
+/// service call of the TS spawn, as one pure value. `throw_gib_plan`
+/// returns `None` for the TS `return null` path (rerelease non-head
+/// still inside contents after placement); the executor then removes
+/// the gib it created and yields no actor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GibCreationPlan {
+    /// Always true: registration runs before anything else.
+    pub register_callbacks: bool,
+    /// Head: the gib is the dying actor itself (`gib = self`).
+    pub reuse_source: bool,
+    /// `game.create(classname)` for non-heads; `None` for heads.
+    pub create_classname: Option<&'static str>,
+    /// Echoed `Q2GibOptions`.
+    pub options: GibOptions,
+    /// Edition (`game.options.edition === "rerelease"`).
+    pub rerelease: bool,
+    /// Placement tries actually consumed (0 for classic heads).
+    pub placement_tries: i32,
+    /// `gib.model`.
+    pub model: String,
+    /// Heads clear `model2`/`model3`/`model4` to "".
+    pub cleared_models: Option<[&'static str; 3]>,
+    /// Heads stop the dying actor's looping sound.
+    pub loop_stop: Option<GibLoopStopPlan>,
+    /// Resulting classname ("gib" in rerelease, else existing).
+    pub classname: String,
+    pub frame: i32,
+    pub old_frame: i32,
+    /// `skinned ? self.skin : 0`.
+    pub skin: i32,
+    pub effects: i32,
+    /// Rerelease only; `None` leaves render flags untouched.
+    pub render_flags: Option<i32>,
+    pub flags: i32,
+    pub server_flags: i32,
+    pub clip_mask: i32,
+    /// `rerelease ? self.scale : 1`.
+    pub scale: f64,
+    pub angular_velocity: [f64; 3],
+    /// `game.move` origin (placement result).
+    pub origin: [f64; 3],
+    /// `game.move` velocity (clipped).
+    pub velocity: [f64; 3],
+    /// `game.move` angles.
+    pub angles: [f64; 3],
+    /// `game.move` bounds: always zero/zero.
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    /// `game.move` ground: always `None` (TS null).
+    pub ground: Option<u32>,
+    /// `game.move` link argument: always false.
+    pub move_link: bool,
+    /// Combat create vs setTraits.
+    pub combat: GibCombatPlan,
+    /// `gib.die = gibDie`.
+    pub die: &'static str,
+    /// `gib.pain = null`.
+    pub pain: Option<&'static str>,
+    /// `gib.use = null`.
+    pub use_callback: Option<&'static str>,
+    /// Upright/organic touch, or `None` (TS null).
+    pub touch: Option<&'static str>,
+    /// `game.solid(gib, "none")`.
+    pub solid: &'static str,
+    /// `game.motion(gib, "bounce" | "toss")`.
+    pub motion: &'static str,
+    /// `game.schedule` delay (`10 + random * 10`).
+    pub schedule_delay: f64,
+    /// `game.schedule` think (`freeGib`).
+    pub schedule_think: &'static str,
+    /// `game.link(gib)`.
+    pub link: bool,
+    /// `game.show(gib)`.
+    pub show: bool,
+}
+
+/// Director/world seam for gib spawn execution. Covers the
+/// `Q2GameServices` surface `throwGib` touches (`sourceCallbacks.register`,
+/// `create`/`remove`/`body`/`move`/`solid`/`motion`/`schedule`/`link`/
+/// `show`, `options.edition`) and the `Q2FoundationHost` queries
+/// (`random`/`pointContents`/`combat`/`emit`). All methods default
+/// to no-ops so existing hosts keep compiling.
+pub trait Q2GibDirectorHost {
+    fn edition_rerelease(&self) -> bool {
+        false
+    }
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    /// `crandom()` over this host's random stream.
+    fn crandom(&mut self) -> f64 {
+        gib_crandom(self.random())
+    }
+    fn point_contents(&self, _point: [f64; 3]) -> i32 {
+        0
+    }
+    /// `game.sourceCallbacks.register(q2GibCallbacks)`.
+    fn register_gib_callbacks(&mut self) {}
+    /// `game.create(classname)`; returns the new actor id.
+    fn create_gib_entity(&mut self, _classname: &str) -> u32 {
+        0
+    }
+    /// `game.remove(gib)` (placement-failure path).
+    fn remove_gib_entity(&mut self, _actor: u32) {}
+    /// `game.body(self)` + `self.skin`/`self.scale`.
+    fn gib_source_snapshot(&self, _actor: u32) -> GibSourceSnapshot {
+        GibSourceSnapshot::default()
+    }
+    /// Gib entity/body/combat state after create/reuse.
+    fn gib_entity_snapshot(&self, _actor: u32) -> GibEntitySnapshot {
+        GibEntitySnapshot::default()
+    }
+    /// Plain field writes: model, cleared attached models, classname,
+    /// frame/oldFrame, skin, effects, renderFlags, flags, serverFlags,
+    /// clipMask, scale, angularVelocity, die/pain/use/touch.
+    fn configure_gib(&mut self, _actor: u32, _plan: &GibCreationPlan) {}
+    /// `game.host.emit({ kind: "sound", loop: "stop", ... })` (heads).
+    fn emit_gib_loop_stop(&mut self, _actor: u32, _stop: &GibLoopStopPlan) {}
+    /// `game.move(gib, { origin, velocity, angles, bounds zero/zero,
+    /// ground: null }, false)`.
+    fn move_gib(&mut self, _actor: u32, _plan: &GibCreationPlan) {}
+    /// `combat.create` / `combat.setTraits` per the plan.
+    fn apply_gib_combat(&mut self, _actor: u32, _combat: &GibCombatPlan) {}
+    fn solid_gib(&mut self, _actor: u32, _solid: &str) {}
+    fn motion_gib(&mut self, _actor: u32, _motion: &str) {}
+    fn schedule_gib(&mut self, _actor: u32, _delay: f64, _think: &str) {}
+    fn link_gib(&mut self, _actor: u32) {}
+    fn show_gib(&mut self, _actor: u32) {}
+}
+
+/// Build the `throwGib` creation plan over the director seam. The
+/// gib entity must already exist (created, or the source for heads);
+/// `gib` is its pre-write snapshot. Returns `None` exactly where TS
+/// removes the gib and returns null. Draw order and `pointContents`
+/// probing follow TS (see the section note above).
+pub fn throw_gib_plan(
+    host: &mut dyn Q2GibDirectorHost,
+    source: &GibSourceSnapshot,
+    gib: &GibEntitySnapshot,
+    model: &str,
+    damage: f64,
+    options: GibOptions,
+) -> Option<GibCreationPlan> {
+    let rerelease = host.edition_rerelease();
+    let half = gib_half_extents(source.bounds_min, source.bounds_max);
+    let center = gib_center(source.origin, source.bounds_min, half, rerelease);
+    let mut origin = source.origin;
+    let mut placement_tries = 0;
+    if !options.head || rerelease {
+        loop {
+            let px = host.crandom();
+            let py = host.crandom();
+            let pz = host.crandom();
+            origin = [
+                center[0] + px * half[0],
+                center[1] + py * half[1],
+                center[2] + pz * half[2],
+            ];
+            placement_tries += 1;
+            if !(rerelease
+                && placement_tries < GIB_PLACE_TRIES
+                && gib_contents_solid(host.point_contents(origin)))
+            {
+                break;
+            }
+        }
+        if rerelease && gib_contents_solid(host.point_contents(origin)) && !options.head {
+            return None;
+        }
+    }
+    let impulse_x = host.crandom();
+    let impulse_y = host.crandom();
+    let impulse_rand_z = host.random();
+    let velocity = gib_clip(gib_velocity(
+        source.velocity,
+        gib_impulse_vec(impulse_x, impulse_y, impulse_rand_z),
+        damage,
+        options.metallic,
+    ));
+    let angular_velocity = if options.head && !rerelease {
+        let crand_y = host.crandom();
+        gib_angular_velocity(true, false, gib.angular_velocity, crand_y, [0.0, 0.0, 0.0])
+    } else {
+        let ax = host.random();
+        let ay = host.random();
+        let az = host.random();
+        gib_angular_velocity(
+            options.head,
+            rerelease,
+            gib.angular_velocity,
+            0.0,
+            [ax, ay, az],
+        )
+    };
+    let angles = if rerelease {
+        let ax = host.random();
+        let ay = host.random();
+        let az = host.random();
+        gib_angles(true, gib.angles, [ax, ay, az])
+    } else {
+        gib.angles
+    };
+    let schedule_delay = gib_lifetime(host.random());
+    Some(GibCreationPlan {
+        register_callbacks: true,
+        reuse_source: options.head,
+        create_classname: if options.head {
+            None
+        } else {
+            Some(GIB_CREATE_CLASSNAME)
+        },
+        options,
+        rerelease,
+        placement_tries,
+        model: model.to_string(),
+        cleared_models: if options.head {
+            Some(GIB_HEAD_CLEARED_MODELS)
+        } else {
+            None
+        },
+        loop_stop: if options.head {
+            Some(GibLoopStopPlan {
+                origin: source.origin,
+                path: GIB_LOOP_STOP_PATH,
+                channel: GIB_LOOP_STOP_CHANNEL,
+                volume: GIB_LOOP_STOP_VOLUME,
+                attenuation: GIB_LOOP_STOP_ATTENUATION,
+                reliable: false,
+                loop_action: GIB_LOOP_STOP_ACTION,
+            })
+        } else {
+            None
+        },
+        classname: gib_classname(rerelease, &gib.classname),
+        frame: GIB_FRAME,
+        old_frame: GIB_OLD_FRAME,
+        skin: if options.skinned { source.skin } else { 0 },
+        effects: gib_effects(rerelease, gib.effects),
+        render_flags: if rerelease {
+            Some(GIB_RENDER_FLAGS)
+        } else {
+            None
+        },
+        flags: gib_flags(gib.flags, rerelease),
+        server_flags: gib_server_flags(gib.server_flags, rerelease),
+        clip_mask: gib_clip_mask(),
+        scale: if rerelease {
+            source.scale
+        } else {
+            GIB_CLASSIC_SCALE
+        },
+        angular_velocity,
+        origin,
+        velocity,
+        angles,
+        bounds_min: [0.0, 0.0, 0.0],
+        bounds_max: [0.0, 0.0, 0.0],
+        ground: None,
+        move_link: false,
+        combat: if gib.has_combat {
+            GibCombatPlan::SetCanTakeDamage {
+                can_take_damage: true,
+            }
+        } else {
+            GibCombatPlan::Create {
+                health: GIB_COMBAT_HEALTH,
+                armor_regular: GIB_COMBAT_ARMOR_NONE,
+                armor_powered: GIB_COMBAT_ARMOR_NONE,
+                mass: GIB_COMBAT_MASS,
+                can_take_damage: true,
+                invulnerable: false,
+                team: None,
+            }
+        },
+        die: gib_die_callback(),
+        pain: None,
+        use_callback: None,
+        touch: gib_touch(rerelease, options.upright, options.metallic),
+        solid: gib_solid(),
+        motion: gib_motion(options.metallic),
+        schedule_delay,
+        schedule_think: GIB_FREE_CALLBACK,
+        link: true,
+        show: true,
+    })
+}
+
+/// `throwHead` plan: `throwGib` with `{ head: true }` only.
+pub fn throw_head_plan(
+    host: &mut dyn Q2GibDirectorHost,
+    source: &GibSourceSnapshot,
+    gib: &GibEntitySnapshot,
+    model: &str,
+    damage: f64,
+) -> Option<GibCreationPlan> {
+    throw_gib_plan(
+        host,
+        source,
+        gib,
+        model,
+        damage,
+        GibOptions {
+            head: true,
+            metallic: false,
+            skinned: false,
+            upright: false,
+        },
+    )
+}
+
+/// Execute `throwGib` over the director seam, in TS order: register
+/// callbacks, snapshot the source body, create (or reuse for heads),
+/// build the plan (placement may fail), remove-and-return-`None` on
+/// failure, then configure fields, stop the head loop sound, move,
+/// apply combat, set solid/motion, schedule `freeGib`, link, show.
+/// Returns the gib actor (the source actor for heads).
+pub fn throw_gib(
+    host: &mut dyn Q2GibDirectorHost,
+    source: u32,
+    model: &str,
+    damage: f64,
+    options: GibOptions,
+) -> Option<u32> {
+    host.register_gib_callbacks();
+    let source_snapshot = host.gib_source_snapshot(source);
+    let gib = if options.head {
+        source
+    } else {
+        host.create_gib_entity(GIB_CREATE_CLASSNAME)
+    };
+    let gib_snapshot = host.gib_entity_snapshot(gib);
+    let plan = match throw_gib_plan(
+        host,
+        &source_snapshot,
+        &gib_snapshot,
+        model,
+        damage,
+        options,
+    ) {
+        Some(plan) => plan,
+        None => {
+            host.remove_gib_entity(gib);
+            return None;
+        }
+    };
+    host.configure_gib(gib, &plan);
+    if let Some(stop) = &plan.loop_stop {
+        host.emit_gib_loop_stop(gib, stop);
+    }
+    host.move_gib(gib, &plan);
+    host.apply_gib_combat(gib, &plan.combat);
+    host.solid_gib(gib, plan.solid);
+    host.motion_gib(gib, plan.motion);
+    host.schedule_gib(gib, plan.schedule_delay, plan.schedule_think);
+    host.link_gib(gib);
+    host.show_gib(gib);
+    Some(gib)
+}
+
+/// Execute `throwHead`: `throwGib` with `{ head: true }` only, so
+/// the dying actor itself becomes the gib.
+pub fn throw_head(
+    host: &mut dyn Q2GibDirectorHost,
+    source: u32,
+    model: &str,
+    damage: f64,
+) -> Option<u32> {
+    throw_gib(
+        host,
+        source,
+        model,
+        damage,
+        GibOptions {
+            head: true,
+            metallic: false,
+            skinned: false,
+            upright: false,
+        },
+    )
+}
 #[cfg(test)]
 mod q2_gibs_tests {
     use super::*;

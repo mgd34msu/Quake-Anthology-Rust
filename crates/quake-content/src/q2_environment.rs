@@ -382,7 +382,16 @@ pub struct WorldEffectsInputs {
 
 /// `q2WorldEffects` sequencing. Returns events in source order and the next
 /// state. The noclip/spectator early-out writes `air_finished = now+12` only.
+/// The two host-random 50/50 sound rolls take their `< 0.5` outcomes
+/// (`*gurp2.wav` / `player/burn2.wav`); see [`q2_world_effects_coined`].
 pub fn q2_world_effects(state: &mut WorldEffectsState, inputs: &WorldEffectsInputs) -> Vec<EnvEvent> {
+    q2_world_effects_coined(state, inputs, true, true)
+}
+
+/// [`q2_world_effects`] with the host-random rolls supplied: `gurp_coin` /
+/// `burn_coin` are the TS `game.host.random() < 0.5` results (`*gurp2.wav` /
+/// `player/burn2.wav` when true, `*gurp1.wav` / `player/burn1.wav` otherwise).
+pub fn q2_world_effects_coined(state: &mut WorldEffectsState, inputs: &WorldEffectsInputs, gurp_coin: bool, burn_coin: bool) -> Vec<EnvEvent> {
     let now = inputs.now;
     if state.noclip || state.spectator {
         state.air_finished = now + 12.0;
@@ -458,8 +467,10 @@ pub fn q2_world_effects(state: &mut WorldEffectsState, inputs: &WorldEffectsInpu
             events.push(EnvEvent::Sound {
                 path: if inputs.health <= state.drown_damage as f64 {
                     "player/drown1.wav"
-                } else {
+                } else if gurp_coin {
                     "*gurp2.wav"
+                } else {
+                    "*gurp1.wav"
                 },
                 channel: 2,
             });
@@ -478,7 +489,7 @@ pub fn q2_world_effects(state: &mut WorldEffectsState, inputs: &WorldEffectsInpu
         if inputs.water_type & 8 != 0 {
             if inputs.health > 0.0 && state.pain_debounce <= now && inputs.invulnerability_until < now {
                 events.push(EnvEvent::Sound {
-                    path: "player/burn2.wav",
+                    path: if burn_coin { "player/burn2.wav" } else { "player/burn1.wav" },
                     channel: 2,
                 });
                 state.pain_debounce = now + 1.0;
@@ -570,7 +581,7 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
     let (capped, landmark_free_fall, landmark_noise_time) = if inputs.landmark_free_fall {
         (landmark_fall_cap(delta), false, Some(inputs.now + 0.1))
     } else {
-        (delta, true, None)
+        (delta, inputs.landmark_free_fall, None)
     };
     let outcome = fall_outcome(capped, inputs.in_deathmatch_noflag);
     match outcome {
@@ -630,5 +641,241 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
             landmark_noise_time,
             landmark_free_fall,
         },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution (`q2WorldEffects` / `q2EnvironmentDamage` /
+// `q2FallingDamage` in `src/content/q2/base/player/environment.ts`,
+// executing through `Q2CharacterContext`: `game.sound`, `hooks.noise`,
+// `game.host.combat`, and the `environmentDamage` combat application in
+// `src/content/q2/base/player/index.ts`). The event-returning sequencing
+// above stays for plan consumers; this layer mutates `Q2PlayerState` /
+// entity flags and drives the host seams in source order.
+// ---------------------------------------------------------------------------
+
+use quake_contracts::gameplay::{AttackProvenance, DamageRequest};
+use quake_contracts::identity::ActorId;
+use quake_contracts::math::Vec3 as ContractVec3;
+
+use crate::q2_items::Q2PowerupsLive;
+use crate::q2_player_rules::Q2PlayerState;
+use crate::q2_port_absences::Q2PlayerMovement;
+
+/// Water-entry entity flag (`entity.flags |= 8`).
+pub const FL_INWATER: i32 = 8;
+
+/// Entity subset `q2WorldEffects` touches (`entity.actor.id`, `entity.flags`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentEntity {
+    pub actor: ActorId,
+    pub flags: i32,
+}
+
+/// Host seam for world-effects execution (`Q2CharacterServices` +
+/// `Q2FoundationHost` subset used by `environment.ts`).
+pub trait Q2WorldEffectsHost {
+    /// `game.host.now()`.
+    fn now(&self) -> f64;
+    /// `game.host.random()` (drawn lazily at the TS roll points).
+    fn random(&mut self) -> f64;
+    /// `game.host.combat.read(actor)?.health`.
+    fn combat_health(&self, actor: &ActorId) -> Option<f64>;
+    /// `game.body(entity).origin`.
+    fn body_origin(&self, actor: &ActorId) -> [f64; 3];
+    /// `game.body(entity).velocity`.
+    fn body_velocity(&self, actor: &ActorId) -> [f64; 3];
+    /// `game.sound(entity, path, channel)` (one-shot presentation sound).
+    fn sound(&mut self, actor: &ActorId, path: &str, channel: i32);
+    /// `hooks.noise(actor, origin)` (PlayerNoise).
+    fn noise(&mut self, actor: &ActorId, origin: [f64; 3]);
+    /// `game.host.worldActor()`.
+    fn world_actor(&self) -> ActorId;
+    /// `game.attack(inflictor, attacker, means, flags, null)`.
+    fn game_attack(&mut self, inflictor: &ActorId, attacker: Option<&ActorId>, means: i32, flags: i32) -> AttackProvenance;
+    /// `game.host.combat.apply(request)` (TS ignores the outcome here).
+    fn combat_apply(&mut self, request: DamageRequest);
+}
+
+/// `Q2CharacterActor.context` noise gate (`character.ts`): PlayerNoise is
+/// suppressed during a landmark fall, for 0.1 s after it, and while the
+/// entity carries flag `0x8000`. Context adapters apply it around
+/// [`Q2WorldEffectsHost::noise`]; `environment.ts` itself calls the hook
+/// unconditionally.
+pub fn character_noise_suppressed(state: &Q2PlayerState, entity_flags: i32, now: f64) -> bool {
+    state.landmark_free_fall || state.landmark_noise_time >= now || (entity_flags & 0x8000) != 0
+}
+
+fn contract_vec3(value: [f64; 3]) -> ContractVec3 {
+    ContractVec3 {
+        x: value[0] as f32,
+        y: value[1] as f32,
+        z: value[2] as f32,
+    }
+}
+
+/// `q2EnvironmentDamage` with its `Q2PlayerContext.environmentDamage`
+/// application (`index.ts`): the attack is minted as
+/// `game.attack(entity, world, means, flags, null)` with the inflictor
+/// then overridden to the world actor, and applied directly with zero
+/// knockback at the body origin (upward direction for means 22 falls).
+pub fn q2_environment_damage(host: &mut dyn Q2WorldEffectsHost, actor: &ActorId, amount: f64, means: i32, flags: i32) {
+    let world = host.world_actor();
+    let mut attack = host.game_attack(actor, Some(&world), means, flags);
+    attack.inflictor = Some(world);
+    let point = host.body_origin(actor);
+    host.combat_apply(DamageRequest {
+        attack,
+        target: actor.clone(),
+        amount,
+        knockback: 0.0,
+        direction: if means == 22 {
+            contract_vec3([0.0, 0.0, 1.0])
+        } else {
+            ContractVec3::default()
+        },
+        point: contract_vec3(point),
+        normal: ContractVec3::default(),
+        delivery: "direct".to_string(),
+    });
+}
+
+/// `q2WorldEffects` execution: water transitions, drowning, lava/slime
+/// damage, with sound/noise/combat legs in source order.
+pub fn q2_world_effects_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    entity: &mut EnvironmentEntity,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    powerups: &Q2PowerupsLive,
+) {
+    let now = host.now();
+    if state.noclip || state.spectator {
+        state.air_finished = now + 12.0;
+        return;
+    }
+    let level = movement.water_level;
+    let old = state.old_water_level;
+    let breather = powerups.breather_until > now;
+    let suit = powerups.enviro_until > now;
+    state.old_water_level = level;
+    let actor = entity.actor.clone();
+    if old == 0 && level != 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(
+            &actor,
+            if movement.water_type & 8 != 0 { "player/lava_in.wav" } else { "player/watr_in.wav" },
+            4,
+        );
+        entity.flags |= FL_INWATER;
+    }
+    if old != 0 && level == 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(&actor, "player/watr_out.wav", 4);
+        entity.flags &= !FL_INWATER;
+    }
+    if old != 3 && level == 3 {
+        host.sound(&actor, "player/watr_un.wav", 4);
+    }
+    if old == 3 && level != 3 {
+        if state.air_finished < now {
+            host.sound(&actor, "player/gasp1.wav", 2);
+            let origin = host.body_origin(&actor);
+            host.noise(&actor, origin);
+        } else if state.air_finished < now + 11.0 {
+            host.sound(&actor, "player/gasp2.wav", 2);
+        }
+    }
+    if level == 3 {
+        if breather || suit {
+            state.air_finished = now + 10.0;
+            let remaining = ((powerups.breather_until - now) * 10.0).round() as i64;
+            if remaining % 25 == 0 {
+                host.sound(
+                    &actor,
+                    if state.breather_sound == 0 { "player/u_breath1.wav" } else { "player/u_breath2.wav" },
+                    0,
+                );
+                state.breather_sound ^= 1;
+                let origin = host.body_origin(&actor);
+                host.noise(&actor, origin);
+            }
+        }
+        let health = host.combat_health(&actor).unwrap_or(0.0);
+        if let Some(new_damage) = drown_tick(state.air_finished, state.next_drown_time, now, health, state.drown_damage) {
+            state.next_drown_time = now + 1.0;
+            state.drown_damage = new_damage;
+            let path = if health <= state.drown_damage as f64 {
+                "player/drown1.wav"
+            } else if host.random() < 0.5 {
+                "*gurp2.wav"
+            } else {
+                "*gurp1.wav"
+            };
+            host.sound(&actor, path, 2);
+            state.pain_debounce = now;
+            q2_environment_damage(host, &actor, state.drown_damage as f64, 17, 2);
+        }
+    } else {
+        state.air_finished = now + 12.0;
+        state.drown_damage = 2;
+    }
+    if level != 0 && (movement.water_type & (8 | 16)) != 0 {
+        if (movement.water_type & 8) != 0 {
+            let health = host.combat_health(&actor).unwrap_or(0.0);
+            if health > 0.0 && state.pain_debounce <= now && powerups.invuln_until < now {
+                let path = if host.random() < 0.5 { "player/burn2.wav" } else { "player/burn1.wav" };
+                host.sound(&actor, path, 2);
+                state.pain_debounce = now + 1.0;
+            }
+            q2_environment_damage(host, &actor, ((if suit { 1 } else { 3 }) * level) as f64, 19, 0);
+        }
+        if (movement.water_type & 16) != 0 && !suit {
+            q2_environment_damage(host, &actor, level as f64, 18, 0);
+        }
+    }
+}
+
+/// `q2FallingDamage` execution: landmark cap, footstep / short / heavy
+/// fall events and crater damage (means 22) in source order.
+pub fn q2_falling_damage_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    actor: &ActorId,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    deathmatch: bool,
+    deathmatch_flags: i32,
+) {
+    if !movement.animate_q2 || state.noclip || state.spectator {
+        return;
+    }
+    let velocity_z = host.body_velocity(actor)[2];
+    let Some(mut delta) = fall_delta(state.old_velocity[2], velocity_z, movement.grounded, movement.water_level) else {
+        return;
+    };
+    if state.landmark_free_fall {
+        delta = landmark_fall_cap(delta);
+        state.landmark_free_fall = false;
+        state.landmark_noise_time = host.now() + 0.1;
+    }
+    if delta < 15.0 {
+        state.event = "q2:footstep".to_string();
+        return;
+    }
+    state.fall_value = (delta * 0.5).min(40.0);
+    state.fall_time = host.now() + 0.3;
+    if delta > 30.0 {
+        if host.combat_health(actor).unwrap_or(0.0) > 0.0 {
+            state.event = if delta >= 55.0 { "q2:fall-far" } else { "q2:fall" }.to_string();
+        }
+        state.pain_debounce = host.now();
+        if !deathmatch || (deathmatch_flags & 8) == 0 {
+            let amount = (((delta - 30.0) / 2.0).trunc() as i32).max(1);
+            q2_environment_damage(host, actor, amount as f64, 22, 0);
+        }
+    } else {
+        state.event = "q2:fall-short".to_string();
     }
 }
