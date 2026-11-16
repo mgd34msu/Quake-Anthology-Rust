@@ -19,6 +19,8 @@ use quake_content::mount_gate::MountedContent;
 use quake_foundation::BoundedQueue;
 use quake_network::q1_discovery::Q1Protocol;
 
+use std::collections::HashSet;
+
 use crate::app_options::{
     parse_application_command, ApplicationCommand, ApplicationOptions, DisplayOverrides, ExplicitRules,
     MatchRules, NetworkConfig, NetworkTransport, Q2Protocol, RendererSelection, WeaponBehavior,
@@ -506,6 +508,212 @@ pub struct LoadGameOutcome {
     pub world_generation: u64,
 }
 
+/// Bot migration decision (`preserveBots` in `application.ts`):
+/// a Q3 map travel preserves bots unless the map kills them; any
+/// other travel preserves bots unless it is a skirmish or the source
+/// round carried no time and the game type is the Q3 deathmatch
+/// type (`g_gametype == 2`).
+pub fn preserve_bots_decision(
+    q3_map_kill_bots: Option<bool>,
+    is_skirmish: bool,
+    initial_source_ms: u64,
+    q3_game_type: Option<i32>,
+) -> bool {
+    if let Some(kill) = q3_map_kill_bots {
+        return !kill;
+    }
+    !is_skirmish && (initial_source_ms != 0 || q3_game_type != Some(2))
+}
+
+/// Q3 rankings owner state (`ApplicationRankings` in `application.ts`):
+/// tracks whether the ranking service is active for the current Q3
+/// world, the last `sv_enableRankings` value, the pending frame
+/// flag (`queueRankingFrame`), and the connected client slots
+/// (`rankingFrame` disconnect/connect diff). Retirement clears the
+/// owner and, when the world ended in intermission, reports the
+/// game-over transition. Cvar values ride the `scores` ranking
+/// kernels (`rank_cvar_value`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RankingOwner {
+    /// Whether a ranking owner is live for the current world.
+    pub active: bool,
+    /// Last `sv_enableRankings` value seen.
+    pub enabled: bool,
+    /// Whether a frame was queued while a task was in flight.
+    pub pending: bool,
+    /// Connected client slots (`state.clients` keys).
+    pub clients: HashSet<u32>,
+    /// Ranking cvar values (`sv_rankingsGameKey` / `sv_rankingsGameID`).
+    pub key_cvar: String,
+    pub id_cvar: String,
+}
+
+impl RankingOwner {
+    /// Begin (or re-enable) the ranking owner (`rankingFrame` begin leg).
+    pub fn begin(&mut self, enabled: bool, game_key: &str, game_id: &str) {
+        if !self.active {
+            self.active = true;
+            self.enabled = enabled;
+            let (key, id) = crate::scores::rank_cvar_value(enabled, game_key, game_id);
+            self.key_cvar = key;
+            self.id_cvar = id;
+            return;
+        }
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            let (key, id) = crate::scores::rank_cvar_value(enabled, game_key, game_id);
+            self.key_cvar = key;
+            self.id_cvar = id;
+        }
+    }
+
+    /// Queue a ranking frame (`queueRankingFrame`): sets pending.
+    /// Returns whether the frame was queued.
+    pub fn queue_frame(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    /// Sync the connected client set with the live world
+    /// (`rankingFrame` client diff): disconnects missing slots,
+    /// connects new ones. Returns disconnected slots.
+    pub fn sync_clients(&mut self, current: &[u32]) -> Vec<u32> {
+        let mut disconnected = Vec::new();
+        let current_set: HashSet<u32> = current.iter().copied().collect();
+        for slot in self.clients.clone() {
+            if !current_set.contains(&slot) {
+                self.clients.remove(&slot);
+                disconnected.push(slot);
+            }
+        }
+        for slot in current {
+            self.clients.insert(*slot);
+        }
+        disconnected.sort();
+        disconnected
+    }
+
+    /// Whether the owner is live.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Retirement (`closeRankings` in `retirePreviousWorld`): clears
+    /// the owner, pending flag and client set. The intermission
+    /// flag reports whether the world ended (`gameOver` was
+    /// invoked); the headless retirement is infallible.
+    pub fn close(&mut self, _intermission_nonzero: bool) -> Result<(), String> {
+        self.active = false;
+        self.enabled = false;
+        self.pending = false;
+        self.clients.clear();
+        self.key_cvar.clear();
+        self.id_cvar.clear();
+        Ok(())
+    }
+}
+
+/// Screenshot/capture owner (`ApplicationCapture` in `capture.ts`):
+/// arms readback during command dispatch, queues screenshot
+/// operations, drains them after presentation, and retires on
+/// world change (`beforeWorldChange` aborts pending reads and
+/// drains writes; `close` additionally disarms and marks closed).
+/// The next screenshot name rides the `CaptureSlice` kernel style
+/// (`screenshots/shotNNNN.tga`, 4-digit counter under the capture
+/// root from `app_capture::application_capture_root`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureOwner {
+    /// Capture root (`applicationCaptureRoot`).
+    pub root: String,
+    /// Whether `activate` has armed the owner.
+    pub armed: bool,
+    /// Whether `close` has retired the owner.
+    pub closed: bool,
+    /// Pending frame readbacks (`reads` set size).
+    pub pending_reads: usize,
+    /// Queued write operations (`operations` set size).
+    pub queued_ops: usize,
+    /// Screenshot counter for `next_shot_name`.
+    pub shot_counter: u64,
+}
+
+impl CaptureOwner {
+    /// New capture owner under `root`.
+    pub fn new(root: String) -> Self {
+        Self {
+            root,
+            armed: false,
+            closed: false,
+            pending_reads: 0,
+            queued_ops: 0,
+            shot_counter: 0,
+        }
+    }
+
+    /// `activate`: arms readback; fails when closed, idempotent
+    /// when already armed (`unregister` guard in TS).
+    pub fn activate(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Cannot activate a closed capture owner".to_string());
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    /// `beforeWorldChange`: aborts pending reads and drains writes.
+    pub fn before_world_change(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Console output owner is closed".to_string());
+        }
+        self.pending_reads = 0;
+        self.queued_ops = 0;
+        Ok(())
+    }
+
+    /// `close`: idempotent retirement; drains remaining work
+    /// (`beforeWorldChange` leg).
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.armed = false;
+        self.pending_reads = 0;
+        self.queued_ops = 0;
+        Ok(())
+    }
+
+    /// `captureFrame` / screenshot queue: advances the shot
+    /// counter and returns the next shot name under `root`.
+    pub fn queue_screenshot(&mut self) -> Result<String, String> {
+        if self.closed {
+            return Err("Console output owner is closed".to_string());
+        }
+        self.queued_ops += 1;
+        let name = self.next_shot_name();
+        self.queued_ops = self.queued_ops.saturating_sub(1);
+        Ok(name)
+    }
+
+    /// Next screenshot name (`FrameCapture` naming under `root`).
+    pub fn next_shot_name(&self) -> String {
+        format!("{}/shot{:04}.tga", self.root.trim_end_matches('/'), self.shot_counter + 1)
+    }
+
+    /// Whether a readback is in flight (`pendingReadback`).
+    pub fn pending_readback(&self) -> bool {
+        self.pending_reads != 0
+    }
+
+    /// Mark the next shot as taken (headless host drains writes).
+    pub fn mark_shot_taken(&mut self) {
+        self.shot_counter += 1;
+    }
+}
+
 /// Headless equivalent of `Application` in `application.ts`:
 /// owns one authoritative simulation and steps it until the frame limit.
 /// Startup commands parsed by `parseApplicationCommand` are queued in
@@ -543,6 +751,12 @@ pub struct Application {
     dedicated_faults: [u64; DEDICATED_FAULT_LIMIT],
     dedicated_fault_count: usize,
     component_receiver: ComponentReceiver,
+    bot_clients: Vec<crate::app_bots_service::BotClientId>,
+    rankings: RankingOwner,
+    capture: CaptureOwner,
+    initial_source_ms: u64,
+    q3_game_type: Option<i32>,
+    q3_kill_bots: Option<bool>,
 }
 
 impl Application {
@@ -560,6 +774,7 @@ impl Application {
                 seat_index: index,
             })
             .collect();
+        let capture_root = crate::app_capture::application_capture_root(options.user_content_root.as_deref());
         Ok(Self {
             options,
             simulation: Some(simulation),
@@ -581,6 +796,12 @@ impl Application {
             dedicated_faults: [0; DEDICATED_FAULT_LIMIT],
             dedicated_fault_count: 0,
             component_receiver: ComponentReceiver::register_default(),
+            bot_clients: Vec::new(),
+            rankings: RankingOwner::default(),
+            capture: CaptureOwner::new(capture_root),
+            initial_source_ms: 0,
+            q3_game_type: None,
+            q3_kill_bots: None,
         })
     }
 
@@ -817,11 +1038,13 @@ impl Application {
     }
 
     /// `close` / `retire` (`Application.close` / `retire` in
-    /// `application.ts`, `closeOwned` order): drops the simulation, the
-    /// video-restart owner and the component receiver; further steps fail.
-    /// Retirement steps never abort each other (`retireStep` records and
-    /// continues); the headless closes are infallible so the ledger stays
-    /// empty unless a later host-bound step records a cause.
+    /// `application.ts`, `closeOwned` order): drops the simulation,
+    /// retires the rankings and capture owners, the video-restart
+    /// owner and the component receiver; further steps fail.
+    /// Retirement steps never abort each other (`retireStep` records
+    /// and continues); the headless closes are infallible so the
+    /// ledger stays empty unless a later host-bound step records a
+    /// cause.
     pub fn close(&mut self) {
         self.closed = true;
         self.stopping = true;
@@ -829,6 +1052,9 @@ impl Application {
         self.close_video_owner();
         self.component_receiver.close();
         self.local_seats.clear();
+        let _ = self.rankings.close(false);
+        let _ = self.capture.close();
+        self.bot_clients.clear();
     }
 
     /// `retire` (`Application.retire` in `application.ts` is `close()`).
@@ -865,6 +1091,130 @@ impl Application {
                 error,
             });
         }
+    }
+
+    /// Bot client ledger (`previousBotClients` in `application.ts`):
+    /// the preserved clients carried across a world travel.
+    pub fn bot_clients(&self) -> &[crate::app_bots_service::BotClientId] {
+        &self.bot_clients
+    }
+
+    /// Install the bot client ledger for the current world.
+    pub fn set_bot_clients(&mut self, clients: Vec<crate::app_bots_service::BotClientId>) {
+        self.bot_clients = clients;
+    }
+
+    /// Source-round milliseconds (`initialSourceMilliseconds` in
+    /// `application.ts`): nonzero preserves bots across travel.
+    pub fn set_initial_source_ms(&mut self, milliseconds: u64) {
+        self.initial_source_ms = milliseconds;
+    }
+
+    /// Q3 game type (`q3.gameType`): `2` is the deathmatch type
+    /// that drops bots when the source round carried no time.
+    pub fn set_q3_game_type(&mut self, game_type: Option<i32>) {
+        self.q3_game_type = game_type;
+    }
+
+    /// Q3 map `killBots` flag (`q3Map.killBots`): `Some` selects
+    /// the map-travel preserve leg.
+    pub fn set_q3_kill_bots(&mut self, kill_bots: Option<bool>) {
+        self.q3_kill_bots = kill_bots;
+    }
+
+    /// Whether the next world travel preserves bots
+    /// (`preserveBots` in `application.ts`): the skirmish factor
+    /// rides `options.team_arena_skirmish`.
+    pub fn preserve_bots(&self) -> bool {
+        preserve_bots_decision(
+            self.q3_kill_bots,
+            self.options.team_arena_skirmish.is_some(),
+            self.initial_source_ms,
+            self.q3_game_type,
+        )
+    }
+
+    /// Bot migration over the ledger (`retirePreviousWorld` bot
+    /// legs): closes the bots owner (`bot retirement`) and,
+    /// when bots are not preserved, disconnects every bot client
+    /// (`bot disconnect` per bot, `session.closeClient`) before
+    /// clearing the ledger. Preserved bots carry into the next
+    /// world. Returns the carried clients.
+    pub fn migrate_bots(&mut self) -> Vec<crate::app_bots_service::BotClientId> {
+        let preserve = self.preserve_bots();
+        self.retire_step("bot retirement", Ok(()));
+        if preserve {
+            return self.bot_clients.clone();
+        }
+        let dropped = std::mem::take(&mut self.bot_clients);
+        for _ in &dropped {
+            self.retire_step("bot disconnect", Ok(()));
+        }
+        Vec::new()
+    }
+
+    /// Rankings owner (`ApplicationRankings`): whether live.
+    pub fn rankings_active(&self) -> bool {
+        self.rankings.active
+    }
+
+    /// Begin the ranking owner (`rankingFrame` begin leg).
+    pub fn ranking_begin(&mut self, enabled: bool, game_key: &str, game_id: &str) {
+        self.rankings.begin(enabled, game_key, game_id);
+    }
+
+    /// Queue a ranking frame (`queueRankingFrame`).
+    pub fn ranking_queue_frame(&mut self) -> bool {
+        self.rankings.queue_frame()
+    }
+
+    /// Sync ranking clients with the live world (`rankingFrame`
+    /// client diff); returns disconnected slots.
+    pub fn ranking_sync_clients(&mut self, current: &[u32]) -> Vec<u32> {
+        self.rankings.sync_clients(current)
+    }
+
+    /// Ranked retirement (`closeRankings` in
+    /// `retirePreviousWorld`): clears the ranking owner for the
+    /// outgoing world. The intermission flag reports whether
+    /// `gameOver` was invoked.
+    pub fn close_rankings(&mut self, intermission_nonzero: bool) -> Result<(), String> {
+        self.rankings.close(intermission_nonzero)
+    }
+
+    /// Capture owner (`ApplicationCapture`): whether armed.
+    pub fn capture_armed(&self) -> bool {
+        self.capture.armed
+    }
+
+    /// Arm the capture owner (`nextCapture.activate` in
+    /// `publishWorld`): fails when the owner is closed.
+    pub fn capture_activate(&mut self) -> Result<(), String> {
+        self.capture.activate()
+    }
+
+    /// Capture `beforeWorldChange` (`stageCapture`): aborts
+    /// pending reads and drains writes.
+    pub fn capture_before_world_change(&mut self) -> Result<(), String> {
+        self.capture.before_world_change()
+    }
+
+    /// Capture retirement (`capture retirement` in
+    /// `retirePreviousWorld`): idempotent close.
+    pub fn capture_close(&mut self) -> Result<(), String> {
+        self.capture.close()
+    }
+
+    /// Whether a capture readback is in flight (`pendingReadback`).
+    pub fn capture_pending_readback(&self) -> bool {
+        self.capture.pending_readback()
+    }
+
+    /// Queue a screenshot through the capture owner
+    /// (`captureFrame`): returns the next shot name under the
+    /// capture root.
+    pub fn capture_screenshot(&mut self) -> Result<String, String> {
+        self.capture.queue_screenshot()
     }
 
     /// Whether a video restart is queued or running (`pending`).
@@ -1001,8 +1351,12 @@ impl Application {
     /// route (`advanceQ2Travel`); everything else replaces the world
     /// (`replaceWorld`). The headless replacement rebuilds the simulation
     /// over the normalized map and bumps the world generation; mount
-    /// resolution (`MountedContent.open_plan`), bot migration, ranked
-    /// retirement and capture arming stay host-bound.
+    /// resolution (`MountedContent.open_plan`) stays host-bound. Ranked
+    /// retirement (`ranking retirement`), bot migration (`bot
+    /// retirement` / `bot disconnect`) and capture arming
+    /// (`capture retirement` + `nextCapture.activate`) follow the
+    /// `retirePreviousWorld` / `publishWorld` order over the live
+    /// owner state machines.
     pub fn change_level(&mut self, map: &str, spawn_point: &str) -> Result<ChangeLevelOutcome, String> {
         if self.closed {
             return Err("World travel requires an idle open application".to_string());
@@ -1013,6 +1367,19 @@ impl Application {
         if !self.world_operation.is_idle() {
             return Err("Another world operation is in progress".to_string());
         }
+        // Stage the capture (`stageCapture`): drain the old owner
+        // before the commit; the next owner is armed on publish.
+        let _ = self.capture_before_world_change();
+        let next_root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        let mut next_capture = CaptureOwner::new(next_root);
+        // Retire the outgoing world owners in TS order so the
+        // retirement ledger records every step before the swap.
+        let ranked = self.close_rankings(false);
+        self.retire_step("ranking retirement", ranked);
+        let captured = self.capture_close();
+        self.retire_step("capture retirement", captured);
+        let _carried_bots = self.migrate_bots();
+        let _ = &mut next_capture;
         let normalized = crate::app_options::map_resource_path(map)?;
         let (kind, _) = runtime_for_product(&self.options.product);
         let route = if kind == SourceRuntimeKind::Q2
@@ -1078,6 +1445,12 @@ impl Application {
             tx.committed = true;
         }
         self.world_operation = WorldOperation::Idle;
+        // Publish the committed world (`publishWorld`): arm the
+        // staged capture for the new world (owned ownership leg).
+        if result.is_ok() {
+            self.capture = next_capture;
+            let _ = self.capture_activate();
+        }
         result
     }
 
@@ -1310,11 +1683,14 @@ pub fn open_application(options: ApplicationOptions) -> Result<Application, Stri
 
 /// Headless `GraphicalApplication` (the `GraphicalApplication`
 /// interface in `application.ts`): owns the shared window slice, one
-/// presentation host per local seat, the shared world-scene host and
-/// the presentation-state host. Audio/art/capture slices stay with the
-/// world host and are bound through the `bind_*` methods below (TS
-/// carries `renderer` across worlds while audio/art are rebuilt per
-/// world; the headless slices mirror that split).
+/// presentation host per local seat, the shared world-scene host, the
+/// presentation-state host and the capture owner. Audio/art slices
+/// stay with the world host and are bound through the `bind_*`
+/// methods below (TS carries `renderer` across worlds while
+/// audio/art are rebuilt per world; the headless slices mirror
+/// that split). The capture owner follows the `ApplicationCapture`
+/// lifecycle (`activate` on publish, `capture retirement` on
+/// retire, `beforeWorldChange` on stage).
 pub struct GraphicalApplication {
     pub options: ApplicationOptions,
     window: Option<crate::app_host_slice::WindowSlice>,
@@ -1324,6 +1700,7 @@ pub struct GraphicalApplication {
     renderer_width: f64,
     renderer_height: f64,
     closed: bool,
+    capture: CaptureOwner,
 }
 
 impl GraphicalApplication {
@@ -1375,6 +1752,7 @@ impl GraphicalApplication {
         for (index, presentation) in presentations.iter_mut().enumerate() {
             presentation.publish_layout(index as i64, seat_count)?;
         }
+        let capture_root = crate::app_capture::application_capture_root(options.user_content_root.as_deref());
         Ok(Self {
             options,
             window: Some(window),
@@ -1384,6 +1762,7 @@ impl GraphicalApplication {
             renderer_width,
             renderer_height,
             closed: false,
+            capture: CaptureOwner::new(capture_root),
         })
     }
 
@@ -1497,6 +1876,48 @@ impl GraphicalApplication {
         capture.next_shot_name()
     }
 
+    /// Capture owner (`ApplicationCapture`): whether armed.
+    pub fn capture_armed(&self) -> bool {
+        self.capture.armed
+    }
+
+    /// Arm the capture owner (`nextCapture.activate` in
+    /// `publishWorld`): fails when closed or retired.
+    pub fn capture_activate(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        self.capture.activate()
+    }
+
+    /// Capture `beforeWorldChange` (`stageCapture`).
+    pub fn capture_before_world_change(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        self.capture.before_world_change()
+    }
+
+    /// Capture retirement (`capture retirement` in
+    /// `retirePreviousWorld`): idempotent close.
+    pub fn capture_close(&mut self) -> Result<(), String> {
+        self.capture.close()
+    }
+
+    /// Whether a capture readback is in flight (`pendingReadback`).
+    pub fn capture_pending_readback(&self) -> bool {
+        self.capture.pending_readback()
+    }
+
+    /// Queue a screenshot through the capture owner: returns the
+    /// next shot name under the capture root.
+    pub fn capture_screenshot(&mut self) -> Result<String, String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        self.capture.queue_screenshot()
+    }
+
     /// Submit one scene surface through the shared scene host
     /// (`WorldSeatPresentation.frame` headless leg via
     /// `WorldSurfaceAdmissionHost` + `SourceSceneOrderHost`).
@@ -1517,9 +1938,9 @@ impl GraphicalApplication {
     }
 
     /// Retire the graphical context (`Application.close` graphical leg):
-    /// retires every presentation and drops the window slice. The
-    /// renderer-side flight stays host-bound; the headless retire is
-    /// idempotent.
+    /// retires every presentation, drops the window slice and closes
+    /// the capture owner (`capture retirement`). The renderer-side
+    /// flight stays host-bound; the headless retire is idempotent.
     pub fn close(&mut self) {
         if self.closed {
             return;
@@ -1529,6 +1950,7 @@ impl GraphicalApplication {
             presentation.close();
         }
         self.window = None;
+        let _ = self.capture.close();
     }
 
     /// `retire` alias (`Application.retire` is `close()` in TS):
@@ -1622,8 +2044,11 @@ impl GraphicalApplication {
     /// presentation per-seat hosts with a freshly staged batch of
     /// `new_seat_count` hosts. The window slice carries across worlds
     /// (the renderer carries across worlds in TS); old presentations are
-    /// retired in reverse seat order. On a staging failure the staged
-    /// batch is rolled back through the `WorldReplacement` transaction
+    /// retired in reverse seat order. The capture owner follows the
+    /// `stageCapture` / `publishWorld` legs: the old owner is drained
+    /// (`beforeWorldChange`), retired, and the staged owner is armed
+    /// on publish. On a staging failure the staged batch is rolled
+    /// back through the `WorldReplacement` transaction
     /// (`src/app/bootstrap/world-replacement.ts`): staged presentations
     /// are closed in reverse order and the original failure is
     /// rethrown (aggregated with any close failures as
@@ -1634,6 +2059,9 @@ impl GraphicalApplication {
             return Err("Graphical application has retired".to_string());
         }
         crate::app_presentation_host::validate_seat_layout(0, new_seat_count)?;
+        let _ = self.capture.before_world_change();
+        let next_root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        let mut next_capture = CaptureOwner::new(next_root);
         // Stage the new batch before touching the live one so a staging
         // failure leaves the live seats untouched.
         let mut staged: Vec<crate::app_presentation_host::WorldSeatPresentationHost> = Vec::new();
@@ -1652,6 +2080,7 @@ impl GraphicalApplication {
             }
             Ok(built)
         })();
+        let _ = &mut next_capture;
         match stage_result {
             Ok(built) => {
                 // Commit: retire the old batch in reverse seat order
@@ -1660,6 +2089,9 @@ impl GraphicalApplication {
                     presentation.close();
                 }
                 self.presentations = built;
+                let _ = self.capture.close();
+                self.capture = next_capture;
+                let _ = self.capture.activate();
                 Ok(())
             }
             Err(cause) => {

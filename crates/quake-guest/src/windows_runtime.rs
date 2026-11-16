@@ -2,11 +2,13 @@
 //! Windows guest runtime host.
 //! Port of `src/guest/runtime/windows/runtime.ts`
 //! (`WindowsGuestRuntime` heap / reservation / TLS / FLS / library
-//! bookkeeping subset). The guest-memory-backed surfaces (TEB/PEB setup,
-//! DLL loading, PE export resolution, CFG) stay on the Rust runner side;
-//! this module owns the handle/index tables the services consult.
+//! bookkeeping subset). TEB/PEB setup, DLL loading, PE export
+//! resolution, and control-flow-guard table handling drive the live
+//! `WindowsRuntimeLive` layer over the handle/index tables.
 
 use std::collections::{HashMap, HashSet};
+
+use crate::exports::{ExportSymbol, ExportTarget, PeExport, PeImageExports, resolve_pe_export};
 
 /// Address.
 pub type GuestAddress = u64;
@@ -179,10 +181,12 @@ impl Default for WindowsGuestRuntime {
 
 // -----------------------------------------------------------------
 // LIVE LAYER: WindowsGuestRuntime TEB/PEB + DLL + initialize/attachRunner
-// (guest/runtime/windows/runtime.ts). Host seams are guest memory and
-// the GuestCallRunner — traits only where TS is host-shaped. TEB/PEB
-// layout, DLL load refcounts, initialize/attachRunner bookkeeping are
-// live over the existing heap/TLS/FLS tables.
+// + PE export resolution + CFG (guest/runtime/windows/runtime.ts).
+// Host seams are guest memory and the GuestCallRunner — traits only
+// where TS is host-shaped. TEB/PEB layout, DLL load refcounts,
+// initialize/attachRunner bookkeeping, export forwarder resolution,
+// and control-flow-guard table handling are live over the existing
+// heap/TLS/FLS tables.
 // -----------------------------------------------------------------
 
 
@@ -208,7 +212,35 @@ impl GuestImage {
     pub fn write_u32(&mut self, offset: usize, value: u32) { self.bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
 }
 
-/// Live Windows runtime: TEB/PEB setup + DLL load + attach/initialize.
+/// One prepared PE image for export resolution (`PeImage` in
+/// `guest/pe/image.ts`): identity, load base, and export table.
+#[derive(Clone, Debug)]
+pub struct LiveImage {
+    pub id: String,
+    pub base: u64,
+    pub byte_length: u64,
+    pub exports: Vec<PeExport>,
+}
+
+fn symbol_name(symbol: &ExportSymbol) -> String {
+    match symbol {
+        ExportSymbol::Name { name, .. } => name.clone(),
+        ExportSymbol::Ordinal(ordinal) => format!("#{ordinal}"),
+    }
+}
+
+fn find_export<'a>(exports: &'a [PeExport], name: &str) -> Option<&'a PeExport> {
+    if let Some(digits) = name.strip_prefix('#') {
+        if let Ok(ordinal) = digits.parse::<u16>() {
+            return exports.iter().find(|entry| matches!(&entry.symbol, ExportSymbol::Ordinal(found) if *found == ordinal));
+        }
+        return None;
+    }
+    exports.iter().find(|entry| matches!(&entry.symbol, ExportSymbol::Name { name: found, .. } if found == name))
+}
+
+/// Live Windows runtime: TEB/PEB setup + DLL load + attach/initialize
+/// + PE export resolution + CFG.
 #[derive(Clone, Debug)]
 pub struct WindowsRuntimeLive {
     pub teb_offset: usize,
@@ -224,6 +256,11 @@ pub struct WindowsRuntimeLive {
     pub cfg_targets: std::collections::HashSet<u64>,
     pub runner_attached: bool,
     pub budget: u64,
+    pub images: Vec<LiveImage>,
+    pub data_exports: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    pub host_imports: std::collections::HashMap<(String, String), u64>,
+    pub cfg_check: Option<u64>,
+    pub cfg_dispatch: Option<u64>,
 }
 
 impl WindowsRuntimeLive {
@@ -247,7 +284,7 @@ impl WindowsRuntimeLive {
         let tid_off = if width==4{0x24}else{0x48};
         image.write_u32(teb+pid_off, process_id);
         image.write_u32(teb+tid_off, thread_id);
-        Self{ teb_offset: teb, peb_offset: peb, static_tls_offset: tls, process_id, thread_id, image, libraries: std::collections::HashMap::new(), library_refs: std::collections::HashMap::new(), initialized: std::collections::HashSet::new(), prepared: std::collections::HashSet::new(), cfg_targets: std::collections::HashSet::new(), runner_attached: false, budget: 1_000_000 }
+        Self{ teb_offset: teb, peb_offset: peb, static_tls_offset: tls, process_id, thread_id, image, libraries: std::collections::HashMap::new(), library_refs: std::collections::HashMap::new(), initialized: std::collections::HashSet::new(), prepared: std::collections::HashSet::new(), cfg_targets: std::collections::HashSet::new(), runner_attached: false, budget: 1_000_000, images: Vec::new(), data_exports: std::collections::HashMap::new(), host_imports: std::collections::HashMap::new(), cfg_check: None, cfg_dispatch: None }
     }
     pub fn last_error_offset(&self)->usize{ self.teb_offset + if self.image.pointer_bytes==4 {0x34} else {0x68} }
     pub fn last_error(&self)->u32{ let o=self.last_error_offset(); u32::from_le_bytes(self.image.bytes[o..o+4].try_into().unwrap()) }
@@ -291,6 +328,270 @@ impl WindowsRuntimeLive {
     }
     pub fn detach(&mut self, module_id: &str){ self.initialized.remove(module_id); }
     pub fn is_initialized(&self, module_id:&str)->bool{self.initialized.contains(module_id)}
+    /// Register a prepared PE image for export resolution.
+    pub fn register_image(&mut self, library: &str, base: u64, byte_length: u64, exports: Vec<PeExport>) {
+        let key = canonical_library(library);
+        self.images.retain(|item| canonical_library(&item.id) != key);
+        self.images.push(LiveImage { id: library.to_string(), base, byte_length, exports });
+        self.libraries.entry(key).or_insert(base);
+    }
+    /// `resolvePeExport`: follow forwarder chains over registered images.
+    /// Returns `(image_id, guest_address)` with base applied to the RVA.
+    pub fn resolve_export(&self, library: &str, symbol: ExportSymbol) -> Result<(String, u64), String> {
+        let wanted = canonical_library(library);
+        let image = self
+            .images
+            .iter()
+            .find(|item| canonical_library(&item.id) == wanted)
+            .ok_or_else(|| format!("PE exports: unresolved library {library}"))?;
+        let pointer_bytes = self.image.pointer_bytes as u8;
+        let start = PeImageExports { id: image.id.clone(), pointer_bytes, exports: image.exports.clone() };
+        let images = self.images.clone();
+        let resolved = resolve_pe_export(&start, symbol, &|forwarded: &str| {
+            let key = canonical_library(forwarded);
+            images
+                .iter()
+                .find(|item| canonical_library(&item.id) == key)
+                .map(|item| PeImageExports { id: item.id.clone(), pointer_bytes, exports: item.exports.clone() })
+        })?;
+        let base = images
+            .iter()
+            .find(|item| item.id == resolved.image_id)
+            .map(|item| item.base)
+            .unwrap_or(0);
+        Ok((resolved.image_id.clone(), base.wrapping_add(resolved.address)))
+    }
+    /// `resolveAddress`: walk export chains to a guest address.
+    pub fn resolve_address(&self, library: &str, name: &str) -> Option<u64> {
+        let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut current_library = library.to_string();
+        let mut current_name = name.to_string();
+        for _ in 0..128 {
+            let normalized = canonical_library(&current_library);
+            let seen_names = seen.entry(normalized.clone()).or_default();
+            if seen_names.contains(&current_name) {
+                return None;
+            }
+            seen_names.insert(current_name.clone());
+            let image = self.images.iter().find(|item| canonical_library(&item.id) == normalized);
+            let Some(image) = image else {
+                if let Some(address) = self.host_imports.get(&(normalized.clone(), current_name.clone())) {
+                    return Some(*address);
+                }
+                if let Some(map) = self.data_exports.get(&normalized) {
+                    return map.get(&current_name).copied();
+                }
+                return None;
+            };
+            let exported = find_export(&image.exports, &current_name)?;
+            match exported.target.clone() {
+                ExportTarget::Address(rva) => return Some(image.base.wrapping_add(rva)),
+                ExportTarget::Forward { library: forwarded, symbol } => {
+                    current_library = forwarded;
+                    current_name = symbol_name(&symbol);
+                }
+            }
+        }
+        None
+    }
+    /// `resolve` (data, guest-image, then host arms).
+    pub fn resolve_import(&self, library: &str, symbol: &ExportSymbol) -> Result<u64, String> {
+        let normalized = canonical_library(library);
+        let name = symbol_name(symbol);
+        if let Some(address) = self.data_exports.get(&normalized).and_then(|map| map.get(&name)) {
+            return Ok(*address);
+        }
+        if self.images.iter().any(|item| canonical_library(&item.id) == normalized) {
+            let (_, address) = self.resolve_export(library, symbol.clone())?;
+            return Ok(address);
+        }
+        if let Some(address) = self.host_imports.get(&(normalized.clone(), name.clone())) {
+            return Ok(*address);
+        }
+        Err(format!("unresolved import {normalized}!{name}"))
+    }
+    /// `registerData`: record a data export address.
+    pub fn register_data(&mut self, library: &str, name: &str, address: u64) -> Result<u64, String> {
+        let normalized = canonical_library(library);
+        let duplicate = self
+            .data_exports
+            .get(&normalized)
+            .is_some_and(|map| map.contains_key(name))
+            || self.host_imports.contains_key(&(normalized.clone(), name.to_string()));
+        if duplicate {
+            return Err(format!("Duplicate Windows data export {normalized}!{name}"));
+        }
+        self.data_exports.entry(normalized.clone()).or_default().insert(name.to_string(), address);
+        if !self.libraries.contains_key(&normalized) {
+            let handle = 0x1000_0000u64.wrapping_add(self.libraries.len() as u64);
+            self.libraries.insert(normalized, handle);
+        }
+        Ok(address)
+    }
+    /// Install a host service address (`register`/`service` subset).
+    pub fn register_host_import(&mut self, library: &str, name: &str, address: u64) -> bool {
+        let normalized = canonical_library(library);
+        let key = (normalized.clone(), name.to_string());
+        if self.host_imports.contains_key(&key)
+            || self.data_exports.get(&normalized).is_some_and(|map| map.contains_key(name))
+        {
+            return false;
+        }
+        self.host_imports.insert(key, address);
+        if !self.libraries.contains_key(&normalized) {
+            let handle = 0x1000_0000u64.wrapping_add(self.libraries.len() as u64);
+            self.libraries.insert(normalized, handle);
+        }
+        true
+    }
+    /// `libraryHandle` lookup over images and supported tables.
+    pub fn resolve_library_handle(&self, library: &str) -> Option<u64> {
+        let normalized = canonical_library(library);
+        if let Some(image) = self.images.iter().find(|item| canonical_library(&item.id) == normalized) {
+            return Some(image.base);
+        }
+        let has_host = self.host_imports.keys().any(|(key, _)| *key == normalized);
+        let has_data = self.data_exports.get(&normalized).is_some_and(|map| !map.is_empty());
+        if has_host || has_data {
+            self.libraries.get(&normalized).copied()
+        } else {
+            None
+        }
+    }
+    /// `libraryName`: handle to canonical library name.
+    pub fn library_name(&self, handle: u64) -> Option<String> {
+        for (name, address) in &self.libraries {
+            if *address == handle {
+                return Some(name.clone());
+            }
+        }
+        for image in &self.images {
+            if image.base == handle {
+                return Some(canonical_library(&image.id));
+            }
+        }
+        None
+    }
+    /// `prepareImage`: register + mark prepared (import binding and
+    /// TLS setup are renderer-side; prepare gates init).
+    pub fn prepare_image(&mut self, library: &str) -> Result<(), String> {
+        let normalized = canonical_library(library);
+        if self.prepared.contains(&normalized) {
+            return Ok(());
+        }
+        if !self.images.iter().any(|item| canonical_library(&item.id) == normalized) {
+            return Err(format!("Windows image {library} is not registered"));
+        }
+        self.prepared.insert(normalized);
+        Ok(())
+    }
+    pub fn set_cfg_checks(&mut self, check: Option<u64>, dispatch: Option<u64>) {
+        self.cfg_check = check;
+        self.cfg_dispatch = dispatch;
+    }
+    /// `#prepareCfg`: validate the load-configuration target table
+    /// and populate `cfgTargets` (`control-flow-guard` in `runtime.ts`).
+    pub fn prepare_cfg(
+        &mut self,
+        guard_flags: u32,
+        dll_characteristics: u16,
+        config_bytes: &[u8],
+        table_bytes: &[u8],
+        image_base: u64,
+        image_len: u64,
+    ) -> Result<(), String> {
+        if (dll_characteristics & 0x4000) == 0 || (guard_flags & 0x100) == 0 {
+            return Ok(());
+        }
+        let width = self.image.pointer_bytes;
+        let table_offset = if width == 4 { 80 } else { 128 };
+        if config_bytes.len() < table_offset + width * 2 {
+            return Err("Truncated CFG load configuration".to_string());
+        }
+        let read_ptr = |bytes: &[u8], offset: usize| -> u64 {
+            if width == 4 {
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as u64
+            } else {
+                u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+            }
+        };
+        let table = read_ptr(config_bytes, table_offset);
+        let count = read_ptr(config_bytes, table_offset + width);
+        let extra = (guard_flags >> 28) as usize;
+        let stride = extra + 4;
+        if count > image_len / stride as u64 {
+            return Err("Invalid CFG target count".to_string());
+        }
+        if count != 0 && table == 0 {
+            return Err("Null CFG target table".to_string());
+        }
+        let needed = (count as usize).checked_mul(stride).unwrap_or(usize::MAX);
+        if table_bytes.len() < needed {
+            return Err("Truncated CFG target table".to_string());
+        }
+        let mut previous: i64 = -1;
+        for index in 0..count as usize {
+            let entry = &table_bytes[index * stride..(index + 1) * stride];
+            let rva = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as u64;
+            let flags = if extra == 0 { 0u64 } else { entry[4] as u64 };
+            if (rva as i64) <= previous
+                || rva >= image_len
+                || (flags & !3) != 0
+                || entry[5..].iter().any(|&byte| byte != 0)
+            {
+                return Err("Invalid/unsupported CFG function metadata".to_string());
+            }
+            previous = rva as i64;
+            if (flags & 1) != 0 || ((flags & 2) != 0 && (guard_flags & 0x8000) != 0) {
+                continue;
+            }
+            let address = image_base.wrapping_add(rva);
+            if address == 0 {
+                return Err("Invalid/unsupported CFG function metadata".to_string());
+            }
+            self.cfg_targets.insert(address);
+        }
+        if self.cfg_check.is_none() {
+            self.cfg_check = self.resolve_address("quake-runtime.dll", "guard-check");
+        }
+        if self.cfg_dispatch.is_none() {
+            self.cfg_dispatch = self.resolve_address("quake-runtime.dll", "guard-dispatch-check");
+        }
+        Ok(())
+    }
+    /// `#validateCfg`: an indirect target must be a recorded CFG
+    /// target (or a bound host trap) with a mapped address.
+    pub fn validate_cfg(&self, target: u64, has_bound_trap: bool) -> Result<(), String> {
+        let valid = self.cfg_targets.contains(&target) || has_bound_trap;
+        if !valid || target == 0 {
+            return Err(format!("invalid indirect target 0x{target:x}"));
+        }
+        Ok(())
+    }
+    /// Patch the load-configuration guard slots with recorded checks.
+    pub fn patch_cfg_slots(&mut self, check_slot: Option<usize>, dispatch_slot: Option<usize>) -> Result<(), String> {
+        let width = self.image.pointer_bytes;
+        let in_image = |image: &GuestImage, slot: usize| -> bool {
+            slot.checked_add(width).is_some_and(|end| end <= image.bytes.len())
+        };
+        if let Some(slot) = check_slot {
+            if let Some(value) = self.cfg_check {
+                if !in_image(&self.image, slot) {
+                    return Err("Unmapped CFG pointer slot".to_string());
+                }
+                self.image.write_ptr(slot, value);
+            }
+        }
+        if let Some(slot) = dispatch_slot {
+            if let Some(value) = self.cfg_dispatch {
+                if !in_image(&self.image, slot) {
+                    return Err("Unmapped CFG pointer slot".to_string());
+                }
+                self.image.write_ptr(slot, value);
+            }
+        }
+        Ok(())
+    }
 }
 
 

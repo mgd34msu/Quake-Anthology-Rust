@@ -648,6 +648,273 @@ impl FrontendDraft {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live catalog discovery over `std::fs`
+// (`prepareMaps` + `prepareMods` in `startup-selection.ts` over the
+// `InstalledCatalog` product table: loose maps, loose player models
+// and skins are enumerated from the corpus tree; archive members stay
+// host-bound because the walk needs filenames only).
+// ---------------------------------------------------------------------------
+
+/// List directory entries as sorted file names (empty when the
+/// directory is missing or unreadable; a missing install simply
+/// holds no files, mirroring the TS `readdir` ENOENT legs).
+fn sorted_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Live map choices for one product over `std::fs`
+/// (`catalog.mapsFor` loose leg in `prepareMaps`): `*.bsp` files
+/// under `<corpus>/<content_directory>/maps/` (or directly under
+/// `<content_directory>` when the `maps` subdir is absent).
+/// Choice ids are `maps/<name>` and labels are `<name>`; sorted
+/// for determinism. Empty when no maps are installed.
+pub fn discover_map_choices_live(
+    corpus_root: &str,
+    content_directory: &str,
+) -> Vec<SelectionChoice> {
+    let base = std::path::Path::new(corpus_root).join(content_directory);
+    let maps_dir = base.join("maps");
+    let mut files = Vec::new();
+    if maps_dir.is_dir() {
+        for name in sorted_names(&maps_dir) {
+            if name.to_ascii_lowercase().ends_with(".bsp") {
+                files.push(name);
+            }
+        }
+    } else if base.is_dir() {
+        for name in sorted_names(&base) {
+            if name.to_ascii_lowercase().ends_with(".bsp") {
+                files.push(name);
+            }
+        }
+    }
+    files.sort();
+    files
+        .into_iter()
+        .map(|name| {
+            let id = format!("maps/{name}");
+            SelectionChoice::available(id, name.clone())
+        })
+        .collect()
+}
+
+/// Live character-model choices over `std::fs`
+/// (`looseModels` in `prepareMaps`): Q2 `players/*/tris.md2`
+/// plus Q3 `models/players/*.md3` under `<content_directory>`.
+/// Choice ids are the product-relative paths.
+pub fn discover_model_choices_live(
+    corpus_root: &str,
+    content_directory: &str,
+) -> Vec<SelectionChoice> {
+    let base = std::path::Path::new(corpus_root).join(content_directory);
+    let mut ids = Vec::new();
+    // Q2 loose player models: players/<name>/tris.md2.
+    let players = base.join("players");
+    if players.is_dir() {
+        for name in sorted_names(&players) {
+            let dir = players.join(&name);
+            if dir.is_dir() && dir.join("tris.md2").exists() {
+                ids.push(format!("players/{name}/tris.md2"));
+            }
+        }
+    }
+    // Q3 player models: models/players/*.md3.
+    let q3_players = base.join("models").join("players");
+    if q3_players.is_dir() {
+        for name in sorted_names(&q3_players) {
+            if name.to_ascii_lowercase().ends_with(".md3") {
+                ids.push(format!("models/players/{name}"));
+            }
+        }
+    }
+    ids.sort();
+    ids.into_iter()
+        .map(|id| SelectionChoice::available(id.clone(), id.clone()))
+        .collect()
+}
+
+/// Live skin choices over `std::fs`: `*.pcx` skins beside the
+/// player models (`players/*/skin.pcx` and `models/players/*.pcx`).
+/// Choice ids are the product-relative paths.
+pub fn discover_skin_choices_live(
+    corpus_root: &str,
+    content_directory: &str,
+) -> Vec<SelectionChoice> {
+    let base = std::path::Path::new(corpus_root).join(content_directory);
+    let mut ids = Vec::new();
+    let players = base.join("players");
+    if players.is_dir() {
+        for name in sorted_names(&players) {
+            let dir = players.join(&name);
+            if !dir.is_dir() {
+                continue;
+            }
+            for file in sorted_names(&dir) {
+                if file.to_ascii_lowercase().ends_with(".pcx") {
+                    ids.push(format!("players/{name}/{file}"));
+                }
+            }
+        }
+    }
+    let q3_players = base.join("models").join("players");
+    if q3_players.is_dir() {
+        for name in sorted_names(&q3_players) {
+            if name.to_ascii_lowercase().ends_with(".pcx") {
+                ids.push(format!("models/players/{name}"));
+            }
+        }
+    }
+    ids.sort();
+    ids.into_iter()
+        .map(|id| {
+            let label = std::path::Path::new(&id)
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| id.clone());
+            SelectionChoice::available(id, label)
+        })
+        .collect()
+}
+
+/// Live product choices from the installed-products table
+/// (`productChoice` in `startup-selection.ts`): installed
+/// products are selectable; missing ones carry the unavailable
+/// reason naming the content directory from the expectation
+/// table.
+pub fn live_product_choices(
+    catalog: &quake_content::catalog_products::InstalledCatalog,
+) -> Vec<SelectionChoice> {
+    let expectations = quake_content::catalog_products::EXPECTED_PRODUCTS;
+    catalog
+        .products
+        .iter()
+        .map(|product| {
+            if product.installed {
+                SelectionChoice::available(product.id.clone(), product.id.clone())
+            } else {
+                let expectation = expectations.iter().find(|e| e.id == product.id);
+                let reason = expectation
+                    .map(|e| format!("Install {}.{} (missing game data)", e.title, e.content_directory))
+                    .unwrap_or_else(|| "Install game data".to_string());
+                SelectionChoice::unavailable(product.id.clone(), product.id.clone(), reason)
+            }
+        })
+        .collect()
+}
+
+/// Live choice table for one field over `std::fs`: maps, models
+/// and skins enumerate the corpus tree for the product's
+/// content directory; products enumerate the installed catalog;
+/// all other fields fall back to empty (the host supplies the
+/// static tables for modes/rules/skill and the like).
+pub fn live_choices_for_field(
+    field: FrontendField,
+    catalog: &quake_content::catalog_products::InstalledCatalog,
+    corpus_root: &str,
+    product_id: &str,
+) -> Vec<SelectionChoice> {
+    let expectation = quake_content::catalog_products::EXPECTED_PRODUCTS
+        .iter()
+        .find(|e| e.id == product_id);
+    let content_directory = expectation.map(|e| e.content_directory).unwrap_or("");
+    match field {
+        FrontendField::Product | FrontendField::MapProduct => live_product_choices(catalog),
+        FrontendField::Map => {
+            if content_directory.is_empty() {
+                Vec::new()
+            } else {
+                discover_map_choices_live(corpus_root, content_directory)
+            }
+        }
+        FrontendField::Model => discover_model_choices_live(corpus_root, content_directory),
+        FrontendField::Skin => discover_skin_choices_live(corpus_root, content_directory),
+        FrontendField::Character => {
+            // Character choices are the family products (q1/q2/q3).
+            let mut choices = Vec::new();
+            for family in ["q1", "q2", "q3"] {
+                choices.push(SelectionChoice::available(family.to_string(), family.to_string()));
+            }
+            choices
+        }
+        FrontendField::Mode => vec![
+            SelectionChoice::available("singleplayer", "Single player"),
+            SelectionChoice::available("coop", "Cooperative"),
+            SelectionChoice::available("deathmatch", "Deathmatch"),
+        ],
+        FrontendField::Rules => vec![
+            SelectionChoice::available("standard", "Standard"),
+            SelectionChoice::available("ctf", "Capture the Flag"),
+            SelectionChoice::available("lmctf", "Loki's Minions CTF"),
+            SelectionChoice::available("tag", "Tag"),
+            SelectionChoice::available("deathball", "Deathball"),
+            SelectionChoice::available("horde", "Horde"),
+        ],
+        FrontendField::Skill => vec![
+            SelectionChoice::available("0", "Easy"),
+            SelectionChoice::available("1", "Normal"),
+            SelectionChoice::available("2", "Hard"),
+            SelectionChoice::available("3", "Nightmare"),
+        ],
+        FrontendField::Seats => vec![
+            SelectionChoice::available("1", "1"),
+            SelectionChoice::available("2", "2"),
+            SelectionChoice::available("3", "3"),
+            SelectionChoice::available("4", "4"),
+        ],
+        FrontendField::Renderer => vec![
+            SelectionChoice::available("gl", "OpenGL"),
+            SelectionChoice::available("cpu", "Software"),
+        ],
+        FrontendField::Doppler => vec![
+            SelectionChoice::available("source", "Game default"),
+            SelectionChoice::available("disabled", "Off"),
+        ],
+        FrontendField::Environment => vec![
+            SelectionChoice::available("disabled", "Off"),
+            SelectionChoice::available("audio-content", "Game default"),
+            SelectionChoice::available("q2-rerelease-baseq2", "Quake II environments"),
+        ],
+        FrontendField::Movement => vec![
+            SelectionChoice::available("q1", "Quake"),
+            SelectionChoice::available("q2", "Quake II"),
+            SelectionChoice::available("q3", "Quake III Arena"),
+        ],
+        FrontendField::Weapons => {
+            let mut choices = vec![SelectionChoice::available("native", "Native weapons")];
+            choices.extend(live_product_choices(catalog));
+            choices
+        }
+        FrontendField::Enemies => vec![
+            SelectionChoice::available("native", "Native enemies"),
+            SelectionChoice::available("custom", "Custom roster"),
+        ],
+        FrontendField::Grapple | FrontendField::GrappleStyle => vec![
+            SelectionChoice::available("native", "Native"),
+            SelectionChoice::available("disabled", "Off"),
+            SelectionChoice::available("slot", "Weapon slot"),
+            SelectionChoice::available("offhand", "Offhand"),
+        ],
+        FrontendField::Grenades => vec![
+            SelectionChoice::available("native", "Native"),
+            SelectionChoice::available("disabled", "Off"),
+            SelectionChoice::available("enabled", "On"),
+        ],
+        FrontendField::TopColor | FrontendField::BottomColor => (0..16)
+            .map(|color| {
+                SelectionChoice::available(color.to_string(), color.to_string())
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

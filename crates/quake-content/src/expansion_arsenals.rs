@@ -183,6 +183,136 @@ pub fn q2_pickup_order_filtered(active: &[&str]) -> Vec<&'static str> {
     Q2_PICKUP_ORDER.iter().copied().filter(|item| active.contains(item)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Live registration legs (`registerSelectedQ1MissionWeapons` /
+// `registerSelectedQ2MissionWeapons` in TS, live wiring)
+// ---------------------------------------------------------------------------
+//
+// The pure tables above decide *which* arsenal a program registers;
+// the live legs below carry the *wiring* against host-shaped services.
+// Host traits abstract the Q1/Q2 entity services without importing the
+// foundation hosts, so composition can dispatch impulses and frames.
+
+/// Q1 arsenal host seam (`Q1EntityServices` + `Q1AddonServices` in TS).
+/// Each method maps to one registration or dispatch the TS performs.
+pub trait Q1ArsenalHost {
+    fn register_hipnotic(&mut self);
+    fn hipnotic_impulse(&mut self, impulse: i32) -> bool;
+    fn register_rogue(&mut self);
+    fn rogue_impulse(&mut self, impulse: i32) -> bool;
+    fn rogue_enable_combos(&mut self);
+    fn register_mg3(&mut self);
+    fn mg3_impulse(&mut self, impulse: i32) -> bool;
+    fn base_impulse(&mut self, impulse: i32) -> bool;
+    fn frame(&mut self, elapsed: f64);
+}
+
+/// Handle returned by `register_q1_arsenal` (the `{ impulse, frame,
+/// preparePickup }` object in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q1RegisteredArsenal {
+    pub program: SelectedQ1Program,
+    pub route: Q1ArsenalRoute,
+}
+
+/// The live leg of `registerSelectedQ1MissionWeapons`: perform the
+/// program's registration on the host and return the controller.
+pub fn register_q1_arsenal<H: Q1ArsenalHost>(host: &mut H, program: SelectedQ1Program) -> Q1RegisteredArsenal {
+    let route = q1_arsenal_route(program);
+    match route {
+        Q1ArsenalRoute::Hipnotic => host.register_hipnotic(),
+        Q1ArsenalRoute::Rogue => host.register_rogue(),
+        Q1ArsenalRoute::Mg3 => host.register_mg3(),
+        Q1ArsenalRoute::Default => {}
+    }
+    Q1RegisteredArsenal { program, route }
+}
+
+impl Q1RegisteredArsenal {
+    /// Impulse dispatch: `missionWeaponImpulse` / `arsenal.impulse` /
+    /// `handleMg3ItemImpulse || q1WeaponImpulse` / `q1WeaponImpulse`.
+    pub fn impulse<H: Q1ArsenalHost>(&self, host: &mut H, impulse: i32) -> bool {
+        match self.route {
+            Q1ArsenalRoute::Hipnotic => host.hipnotic_impulse(impulse),
+            Q1ArsenalRoute::Rogue => host.rogue_impulse(impulse),
+            Q1ArsenalRoute::Mg3 => host.mg3_impulse(impulse) || host.base_impulse(impulse),
+            Q1ArsenalRoute::Default => host.base_impulse(impulse),
+        }
+    }
+
+    /// Per-frame tick: non-trivial only for MG3 (`context.frame`).
+    pub fn frame<H: Q1ArsenalHost>(&self, host: &mut H, elapsed: f64) {
+        if q1_arsenal_frames(self.program) {
+            host.frame(elapsed);
+        }
+    }
+
+    /// Pickup preparation: `arsenal.players.enableCombos` only for Rogue.
+    pub fn prepare_pickup<H: Q1ArsenalHost>(&self, host: &mut H) {
+        if q1_arsenal_prepares_pickup(self.program) {
+            host.rogue_enable_combos();
+        }
+    }
+}
+
+/// Q2 weapon-set seam (`Q2Weapons` in TS).
+pub trait Q2WeaponSet {
+    fn register_mission(&mut self, pack: &str, edition: &str);
+    fn set_fallback_order(&mut self, order: &[&str]);
+    fn registered_definitions(&self) -> Vec<String>;
+}
+
+/// Q2 mission host seam (`Q2GameServices` + projectiles/weapons in TS).
+pub trait Q2MissionHost {
+    /// Construct mission projectiles over the base weapon set.
+    fn register_projectiles(&mut self);
+    fn register_callbacks(&mut self);
+    fn base_weapon_inventory(&self) -> Vec<(String, i32)>;
+    fn mission_weapon_inventory(&self, pack: &str, edition: &str) -> Vec<(String, i32)>;
+}
+
+/// Result of `registerSelectedQ2MissionWeapons`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2RegisteredArsenal {
+    pub inventory_definitions: Vec<(String, i32)>,
+    pub pickup_order: Vec<String>,
+}
+
+/// The live leg of `registerSelectedQ2MissionWeapons`: register the
+/// mission packs, install the rerelease fallback order, and filter the
+/// shared pickup order to the registered definitions.
+pub fn register_q2_arsenal<H: Q2MissionHost, W: Q2WeaponSet>(
+    host: &mut H,
+    weapons: &mut W,
+    program: SelectedQ2Program,
+    edition: &str,
+) -> Q2RegisteredArsenal {
+    let packs = q2_mission_packs(edition, program);
+    host.register_projectiles();
+    for pack in &packs {
+        weapons.register_mission(pack, edition);
+    }
+    host.register_callbacks();
+    if q2_installs_fallback_order(edition) {
+        weapons.set_fallback_order(Q2_FALLBACK_ORDER);
+    }
+    let definitions = weapons.registered_definitions();
+    let mut inventory_definitions = host.base_weapon_inventory();
+    for pack in &packs {
+        inventory_definitions.extend(host.mission_weapon_inventory(pack, edition));
+    }
+    let active: Vec<String> = definitions.clone();
+    let pickup_order: Vec<String> = Q2_PICKUP_ORDER
+        .iter()
+        .filter(|item| active.iter().any(|definition| definition == *item))
+        .map(|item| item.to_string())
+        .collect();
+    Q2RegisteredArsenal {
+        inventory_definitions,
+        pickup_order,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

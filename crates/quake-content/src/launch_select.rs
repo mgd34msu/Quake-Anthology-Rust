@@ -160,6 +160,200 @@ pub fn family_bound_match(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Options for `prepareLaunchMountPlan` over a sync installed catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrepareLaunchMountPlanOptions {
+    pub choice: LaunchChoice,
+    pub preset: LaunchPreset,
+    pub id: Option<String>,
+    pub geometry_content: String,
+    pub assets_content: String,
+    pub rules_content: Option<String>,
+    pub explicit_presentation: bool,
+    pub additional_contents: Vec<String>,
+    /// Execution artifacts `(path, content)` for non-TS modules. When
+    /// a path has a single source content, a `prefixOrder` pinning that
+    /// artifact path to its content's mounts is added.
+    pub execution_artifacts: Vec<(String, String)>,
+    /// Owner/role keys for execution modules (`provider/role`).
+    pub execution_roles: Vec<String>,
+}
+
+/// `orderForContent` in `content/catalog/launch.ts`: the mounted order
+/// for one content id within an already-built plan.
+pub fn order_for_content(
+    catalog: &crate::catalog_index::SyncInstalledCatalog,
+    plan: &crate::mount_gate::MountPlan,
+    content: &str,
+) -> Result<Vec<String>, String> {
+    let first = catalog.mounts_for(content)?;
+    let by_path: std::collections::HashMap<String, String> = plan
+        .mounts
+        .iter()
+        .map(|mount| {
+            let path = match &mount.kind {
+                crate::mount_gate::MountKind::Archive { archive_path, .. } => archive_path.clone(),
+                crate::mount_gate::MountKind::Loose { root_path } => root_path.clone(),
+            };
+            (path, mount.identity.id.clone())
+        })
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for mount in &first {
+        let path = match &mount.kind {
+            crate::mount_gate::MountKind::Archive { archive_path, .. } => archive_path.clone(),
+            crate::mount_gate::MountKind::Loose { root_path } => root_path.clone(),
+        };
+        if let Some(id) = by_path.get(&path) {
+            if seen.insert(id.clone()) {
+                order.push(id.clone());
+            }
+        }
+    }
+    for id in &plan.default_order {
+        if seen.insert(id.clone()) {
+            order.push(id.clone());
+        }
+    }
+    Ok(order)
+}
+
+/// `requiredContent` in `content/catalog/launch.ts` (sync subset):
+/// geometry, assets, and every provider content referenced by the
+/// selected launch.
+pub fn required_contents(
+    selected: &SelectedLaunch,
+    geometry_content: &str,
+    assets_content: &str,
+    additional: &[String],
+) -> Vec<String> {
+    let mut out = vec![geometry_content.to_string(), assets_content.to_string()];
+    out.extend(additional.iter().cloned());
+    // Provider contents are staged as plain strings in `SelectedLaunch`;
+    // the provider field itself is not a content id in the staging, so
+    // the caller-supplied geometry/assets/additional cover the required
+    // set. Deduplicate preserving order.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|content| seen.insert(content.clone()));
+    let _ = selected;
+    out
+}
+
+/// `prepareLaunchMountPlan` in `content/catalog/launch.ts` (sync core
+/// over `SyncInstalledCatalog`): select, validate, require, and build
+/// the launch mount plan with artifact prefix orders.
+pub fn prepare_launch_mount_plan(
+    catalog: &crate::catalog_index::SyncInstalledCatalog,
+    options: &PrepareLaunchMountPlanOptions,
+) -> Result<(SelectedLaunch, crate::mount_gate::MountPlan), String> {
+    // 1. Select (with id override).
+    let mut selected = select_launch(&options.choice, &options.preset)?;
+    if let Some(id) = &options.id {
+        selected.id = id.clone();
+        selected.preset = options.preset.id.clone();
+    }
+    // Canonical weapon source mapping is identity in the staged preset
+    // (providers are already canonical strings); the catalog lookup is
+    // performed when requiring contents.
+    // 2. Validate launch roles against the geometry world family.
+    let world_family = catalog
+        .product(&options.geometry_content)
+        .map(|product| product.family.clone())
+        .unwrap_or_else(|_| "q2".to_string());
+    let map_entities = ProviderReference {
+        provider: selected.map.clone(),
+        content: options.geometry_content.clone(),
+    };
+    // For validation, ensure the map provider is family-qualified; staged
+    // preset maps may be bare names, so only validate when they carry a family.
+    if map_entities.provider.contains(':') {
+        validate_launch_roles(&selected, &map_entities, &world_family)?;
+    } else {
+        // Still check family-bound match against the known world.
+        if let Some(bound) = family_bound_match(&selected.match_) {
+            if world_family != bound {
+                return Err(format!(
+                    "Launch match provider {} requires a {bound} world, but map entities are {world_family}",
+                    selected.match_
+                ));
+            }
+        }
+    }
+    // 3. Require every required content exists in the catalog.
+    let required = required_contents(&selected, &options.geometry_content, &options.assets_content, &options.additional_contents);
+    for content in &required {
+        catalog.require(content)?;
+    }
+    for content in &options.additional_contents {
+        if !required.contains(content) {
+            catalog.require(content)?;
+        }
+    }
+    if let Some(rules) = &options.rules_content {
+        catalog.require(rules)?;
+    }
+    // 4. Execution-role conflict check.
+    let mut seen_roles = std::collections::HashSet::new();
+    for role in &options.execution_roles {
+        if !seen_roles.insert(role.clone()) {
+            return Err(format!("Conflicting execution modules for {role}"));
+        }
+    }
+    // 5. Base plan via `createMountPlan`.
+    let plan_id = quake_contracts::content::create_mount_plan_id("launch", &selected.id);
+    let base = catalog.create_mount_plan(&crate::catalog_index::MountPlanSelection {
+        id: plan_id,
+        assets: options.assets_content.clone(),
+        geometry: options.geometry_content.clone(),
+        rules: options.rules_content.clone(),
+        explicit_presentation: options.explicit_presentation,
+        additional: required.clone(),
+    })?;
+    // 6. Artifact prefix orders.
+    let mut artifacts: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new();
+    for (path, content) in &options.execution_artifacts {
+        let normalized = crate::mount_gate::MountOptions {
+            pure_archives: Vec::new(),
+            q3_demo: false,
+            links: Vec::new(),
+            loose_case_insensitive: true,
+        };
+        // Normalization is validated by the mount plan layer; here we
+        // mirror `normalizeResourcePath` failure by skipping invalid paths.
+        if crate::paths::normalize_resource_path(path).is_err() {
+            // Invalid artifact path is a programming error, surfaced as
+            // a require failure in TS; return an error.
+            return Err(format!("Invalid artifact path: {path}"));
+        }
+        artifacts.entry(path.clone()).or_default().insert(content.clone());
+        let _ = normalized;
+    }
+    let mut artifact_orders: Vec<crate::mount_gate::PrefixOrder> = Vec::new();
+    for (prefix, sources) in &artifacts {
+        if sources.len() != 1 {
+            continue;
+        }
+        let content = sources.iter().next().unwrap();
+        let mounts = order_for_content(catalog, &base, content)?;
+        artifact_orders.push(crate::mount_gate::PrefixOrder {
+            prefix: prefix.clone(),
+            mounts,
+        });
+    }
+    let mut prefix_orders = artifact_orders;
+    prefix_orders.extend(base.prefix_orders.clone());
+    Ok((
+        selected,
+        crate::mount_gate::MountPlan {
+            id: base.id.clone(),
+            mounts: base.mounts.clone(),
+            default_order: base.default_order.clone(),
+            prefix_orders,
+        },
+    ))
+}
+
 /// `validateLaunchRoles` in `content/catalog/launch.ts`.
 pub fn validate_launch_roles(
     launch: &SelectedLaunch,

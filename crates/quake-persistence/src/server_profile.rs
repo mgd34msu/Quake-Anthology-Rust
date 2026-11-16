@@ -2,10 +2,12 @@
 //! Server setting + profile kernels.
 //! Port of `settings/server/profile.ts` (`parseServerSetting`,
 //! `collectServerSettings`, `parseServerProfile`,
-//! `captureServerProfile`, `applyServerProfile`). The owner I/O
+//! `captureServerProfile`, `applyServerProfile`), the bound layer
 //! (`readServerSetting`/`writeServerSetting` over
-//! `ServerSettingsOwner`) stays host-bound.
+//! `ServerSettingsOwner`), and the `q2-owner.ts` cvar save/restore
+//! (`savedQ2ServerCvarsHave`, `restoreQ2ServerCvars`).
 
+use quake_core::cvars::{CvarRegistry, CvarSaveState, CvarState};
 use std::collections::HashSet;
 use serde_json::Value;
 
@@ -176,6 +178,124 @@ pub fn apply_server_profile(
         }
     }
     Ok(validated)
+}
+
+/// `ServerSettingTarget` in `settings/server/types.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerSettingTarget {
+    Value { name: String },
+    Bit { name: String, mask: i64, inverted: bool },
+}
+
+/// `ServerSettingValues` in `settings/server/types.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerSettingValues {
+    pub desired: String,
+    pub effective: String,
+}
+
+/// `ServerSettingStatus` in `settings/server/types.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerSettingStatus {
+    pub desired: String,
+    pub effective: String,
+    pub pending: bool,
+    pub apply_at: String,
+}
+
+/// `ServerSettingsOwner` in `settings/server/types.ts`: the
+/// configuration owner a [`BoundServerSetting`] writes through.
+pub trait ServerSettingsOwner {
+    /// `read` in `settings/server/types.ts`.
+    fn read(&mut self, target: &ServerSettingTarget) -> Result<ServerSettingValues, String>;
+    /// `write` in `settings/server/types.ts`.
+    fn write(&mut self, target: &ServerSettingTarget, value: &str, apply_at: &str) -> Result<(), String>;
+}
+
+/// `BoundServerSetting` in `settings/server/types.ts`. The definition's
+/// target and `applyAt` ride alongside it because the staged
+/// [`ServerSettingDefinition`] carries only `target_name`.
+pub struct BoundServerSetting<O> {
+    pub definition: ServerSettingDefinition,
+    pub target: ServerSettingTarget,
+    pub apply_at: String,
+    pub owner: O,
+}
+
+/// `readServerSetting` in `settings/server/profile.ts`.
+pub fn read_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSetting<O>) -> Result<ServerSettingStatus, String> {
+    let values = binding.owner.read(&binding.target)?;
+    let pending = values.desired != values.effective;
+    Ok(ServerSettingStatus {
+        desired: values.desired,
+        effective: values.effective,
+        pending,
+        apply_at: binding.apply_at.clone(),
+    })
+}
+
+/// `writeServerSetting` in `settings/server/profile.ts`.
+pub fn write_server_setting<O: ServerSettingsOwner>(binding: &mut BoundServerSetting<O>, value: &str) -> Result<ServerSettingStatus, String> {
+    let parsed = parse_server_setting(&binding.definition, value)?;
+    let target = binding.target.clone();
+    let apply_at = binding.apply_at.clone();
+    binding.owner.write(&target, &parsed, &apply_at)?;
+    read_server_setting(binding)
+}
+
+/// `savedQ2ServerCvarsHave` in `settings/server/q2-owner.ts`.
+pub fn saved_q2_server_cvars_have(registry: &CvarRegistry, state: &CvarSaveState, name: &str) -> Result<bool, String> {
+    let mut validated = CvarRegistry::new(registry.dialect, registry.context.clone());
+    validated.restore_save_state(state)?;
+    Ok(validated.find(name).is_some())
+}
+
+/// `restoreQ2ServerCvars` in `settings/server/q2-owner.ts`: validates
+/// the saved state through a throwaway registry, then restores it
+/// merged with the live registry's registered defaults.
+pub fn restore_q2_server_cvars(registry: &mut CvarRegistry, state: &CvarSaveState) -> Result<(), String> {
+    let mut validated = CvarRegistry::new(registry.dialect, registry.context.clone());
+    validated.restore_save_state(state)?;
+    let saved = validated.capture_save_state()?;
+    let saved_names: HashSet<&str> = saved.order.iter().map(String::as_str).collect();
+    let missing: Vec<_> = registry
+        .snapshots(0)
+        .into_iter()
+        .filter(|variable| !saved_names.contains(variable.name.as_str()))
+        .collect();
+    let mut variables = saved.variables.clone();
+    let mut order = Vec::with_capacity(missing.len() + saved.order.len());
+    for variable in &missing {
+        variables.push(CvarState {
+            index: variables.len(),
+            name: variable.name.clone(),
+            value: variable.value.clone(),
+            reset_value: variable.reset_value.clone(),
+            latched_value: variable.latched_value.clone(),
+            flags: variable.flags,
+            modified: variable.modified,
+            modification_count: variable.modification_count,
+            numeric_value: variable.numeric_value,
+            integer_value: variable.integer_value,
+        });
+        order.push(variable.name.clone());
+    }
+    order.extend(saved.order.iter().cloned());
+    registry.restore_save_state(&CvarSaveState {
+        dialect: saved.dialect,
+        variables,
+        order,
+        changed_flags: saved.changed_flags,
+        cheats_enabled: saved.cheats_enabled,
+        server_active: saved.server_active,
+        client_connected: saved.client_connected,
+        high_characters: saved.high_characters,
+        client_info: saved.client_info,
+        server_info: saved.server_info,
+        userinfo_dirty: saved.userinfo_dirty,
+        console_variables: saved.console_variables,
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

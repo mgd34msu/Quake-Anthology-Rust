@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 client cinematics live layer.
 //! Port of `src/app/bootstrap/q3-client/cinematics.ts`
-//! (`ApplicationQ3Cinematics`): 16-slot allocation, `playMode`/
-//! `playGuest` bit mapping, `runGuest`/`stopGuest` status codes, and
-//! checkpoint version/slot validation. Decoders, image allocation,
-//! and the PCM mixer stay host-bound; this module owns slot
-//! occupancy, path/extension gating, and checkpoint facts over the
-//! existing `scores` cinematic record layouts.
+//! (`ApplicationQ3Cinematics`) over `media/playback.ts`
+//! (`CinematicPlayback`) and `media/audio.ts` (`CinematicMixer`):
+//! 16-slot allocation, `playMode`/`playGuest` bit mapping,
+//! `runGuest`/`stopGuest` status codes, decoder/mixer playback
+//! state (tick/pause/skip/stop, loop/hold/ended, PCM lane
+//! gain/sample checkpoints), and checkpoint version/slot
+//! validation. Actual frame decoding and image allocation stay
+//! host-bound; this module owns playback state, slot occupancy,
+//! path/extension gating, decoder facts, mixer lanes, and
+//! checkpoint facts over the existing `scores` cinematic record
+//! layouts.
 
 use std::collections::{HashMap, HashSet};
 
@@ -210,6 +215,489 @@ pub fn cinematic_record(path: &str) -> (String, String, String) {
 /// Parts validation over `scores`.
 pub fn cinematic_record_valid(path: &str) -> bool {
     cinematic_parts_valid(path)
+}
+
+/// Playback status (`CinematicStatus` in `media/types.ts` plus
+/// the `"looped"` decoder status in `media/playback.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackStatus {
+    Playing,
+    Paused,
+    Held,
+    Ended,
+    Stopped,
+    Looped,
+}
+
+impl PlaybackStatus {
+    /// Status name for the `guest_*_status` kernels.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlaybackStatus::Playing => "playing",
+            PlaybackStatus::Paused => "paused",
+            PlaybackStatus::Held => "held",
+            PlaybackStatus::Ended => "ended",
+            PlaybackStatus::Stopped => "stopped",
+            PlaybackStatus::Looped => "looped",
+        }
+    }
+
+    /// From a status name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "playing" => Some(PlaybackStatus::Playing),
+            "paused" => Some(PlaybackStatus::Paused),
+            "held" => Some(PlaybackStatus::Held),
+            "ended" => Some(PlaybackStatus::Ended),
+            "stopped" => Some(PlaybackStatus::Stopped),
+            "looped" => Some(PlaybackStatus::Looped),
+            _ => None,
+        }
+    }
+}
+
+/// Decoder facts for one movie (`CinematicSource` + playback
+/// decoder checkpoint in `media/playback.ts`): resolved path,
+/// extension, prepared flag and decoded-frame count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecoderState {
+    pub path: String,
+    pub extension: String,
+    pub prepared: bool,
+    pub decoded_frames: u64,
+}
+
+impl DecoderState {
+    /// Prepare a decoder (`prepare` leg): resolves the name,
+    /// gates on the supported extension (`roq`/`cin`/`ogv`/`pcx`).
+    pub fn prepare(path: &str) -> Result<Self, String> {
+        let resolved = resolve_cinematic_name(path);
+        let extension = cinematic_extension_of(&resolved)
+            .ok_or_else(|| format!("Unsupported cinematic format: {}", cinematic_extension(&resolved).to_ascii_lowercase()))?;
+        Ok(Self {
+            path: resolved,
+            extension,
+            prepared: true,
+            decoded_frames: 0,
+        })
+    }
+}
+
+/// One PCM mixer lane (`captureStreamCheckpoint` /
+/// `restoreStreamCheckpoint` in `media/audio.ts`): gain, audience
+/// seat and accumulated sample count for one movie slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixerLane {
+    pub gain: f64,
+    pub audience: String,
+    pub samples: u64,
+}
+
+impl MixerLane {
+    /// New lane for a mode (`silent` starts at gain 0, else 1).
+    pub fn new(mode: &CinematicMode) -> Self {
+        Self {
+            gain: if mode.silent { 0.0 } else { 1.0 },
+            audience: "seat".to_string(),
+            samples: 0,
+        }
+    }
+}
+
+/// Playback state machine (`CinematicPlayback` in
+/// `media/playback.ts`): status (`playing`/`paused`/`held`/
+/// `ended`/`stopped` plus the `looped` decoder status), frame
+/// revision, position and loop/hold behaviour over the existing
+/// `CinematicMode` bit mapping. `tick` advances the clock,
+/// loops or holds at the duration boundary, and ends otherwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybackState {
+    pub status: PlaybackStatus,
+    pub decoder_status: PlaybackStatus,
+    pub frame_index: u64,
+    pub revision: u64,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub loop_flag: bool,
+    pub hold: bool,
+    pub silent: bool,
+    pub shader: bool,
+    pub completed: bool,
+    pub closed: bool,
+}
+
+impl PlaybackState {
+    /// New playing state for a mode and duration.
+    pub fn new(mode: &CinematicMode, duration_ms: i64) -> Self {
+        Self {
+            status: PlaybackStatus::Playing,
+            decoder_status: PlaybackStatus::Playing,
+            frame_index: 0,
+            revision: 0,
+            position_ms: 0,
+            duration_ms: duration_ms.max(0),
+            loop_flag: mode.loop_flag,
+            hold: mode.hold,
+            silent: mode.silent,
+            shader: mode.shader,
+            completed: false,
+            closed: false,
+        }
+    }
+
+    /// `sourceStatus` in `media/playback.ts`: while playing the
+    /// decoder status (which reports `looped` once), otherwise
+    /// the playback status.
+    pub fn source_status(&self) -> PlaybackStatus {
+        if self.status == PlaybackStatus::Playing {
+            self.decoder_status
+        } else {
+            self.status
+        }
+    }
+
+    /// One tick at clock `now_ms`: advances position, increments
+    /// the frame revision while playing, and either loops
+    /// (`looped`), holds (`held`) or ends (`ended`) at the
+    /// duration boundary. Paused/held/ended/stopped states are
+    /// stable (no advance).
+    pub fn tick(&mut self, now_ms: i64) -> PlaybackStatus {
+        if self.completed {
+            return self.status;
+        }
+        if self.status != PlaybackStatus::Playing {
+            return self.status;
+        }
+        self.position_ms = now_ms.max(0);
+        self.frame_index += 1;
+        self.revision += 1;
+        if self.duration_ms <= 0 {
+            self.status = PlaybackStatus::Ended;
+            self.decoder_status = PlaybackStatus::Ended;
+            self.completed = true;
+            return self.status;
+        }
+        if now_ms >= self.duration_ms {
+            if self.loop_flag {
+                self.position_ms %= self.duration_ms;
+                self.decoder_status = PlaybackStatus::Looped;
+                // The next tick reports `playing` again until the
+                // next wrap (TS `decoderStatus` stays `looped`
+                // until the next decoder tick).
+                return self.status;
+            }
+            if self.hold {
+                self.status = PlaybackStatus::Held;
+                self.decoder_status = PlaybackStatus::Held;
+            } else {
+                self.status = PlaybackStatus::Ended;
+                self.decoder_status = PlaybackStatus::Ended;
+                self.completed = true;
+            }
+        } else {
+            self.decoder_status = PlaybackStatus::Playing;
+        }
+        self.status
+    }
+
+    /// `runGuest` code for this playback at `now_ms`
+    /// (`runGuest` movie leg over `guest_movie_status`).
+    pub fn tick_guest_code(&mut self, now_ms: i64) -> i32 {
+        let status = self.tick(now_ms);
+        guest_movie_status(status.name())
+    }
+
+    /// `pause(paused)` in `media/playback.ts`.
+    pub fn pause(&mut self, paused: bool) {
+        if paused && self.status == PlaybackStatus::Playing {
+            self.status = PlaybackStatus::Paused;
+        } else if !paused && self.status == PlaybackStatus::Paused {
+            self.status = PlaybackStatus::Playing;
+        }
+    }
+
+    /// `skip` in `media/playback.ts`.
+    pub fn skip(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.status = PlaybackStatus::Ended;
+        self.decoder_status = PlaybackStatus::Ended;
+        self.completed = true;
+    }
+
+    /// `stop` in `media/playback.ts`.
+    pub fn stop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.status = PlaybackStatus::Stopped;
+        self.decoder_status = PlaybackStatus::Stopped;
+        self.completed = true;
+        self.closed = true;
+    }
+}
+
+/// One movie checkpoint entry (`captureCheckpoint` movie leg in
+/// `cinematics.ts` over `CinematicPlayback.captureCheckpoint`
+/// plus the mixer PCM lane).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckpointMovie {
+    pub index: usize,
+    pub asset: String,
+    pub mode: CinematicMode,
+    pub playback: PlaybackState,
+    pub mixer_gain: f64,
+    pub mixer_samples: u64,
+}
+
+/// Whole-owner checkpoint (`captureCheckpoint` in
+/// `cinematics.ts`): versioned, idle-checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CinematicCheckpoint {
+    pub version: i64,
+    pub sources: Vec<String>,
+    pub movies: Vec<CheckpointMovie>,
+}
+
+/// Live cinematic owner (`ApplicationQ3Cinematics` in
+/// `cinematics.ts`): slot occupancy plus per-slot playback and
+/// mixer state, decoder facts, pending-load accounting and
+/// checkpoint capture/restore over the `scores` record layouts.
+#[derive(Clone, Debug, Default)]
+pub struct CinematicOwner {
+    slots: CinematicSlots,
+    playbacks: HashMap<usize, PlaybackState>,
+    mixer: HashMap<usize, MixerLane>,
+    decoders: HashMap<usize, DecoderState>,
+    closed: bool,
+    restoring: bool,
+    pending_loads: usize,
+}
+
+impl CinematicOwner {
+    /// Empty owner.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the owner is closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Pending loads (`pendingLoads` in `cinematics.ts`); the
+    /// checkpoint requires an idle live owner.
+    pub fn pending_loads(&self) -> usize {
+        self.pending_loads
+    }
+
+    /// `playMode` in `cinematics.ts`: prepares the decoder,
+    /// allocates the first free slot, creates playback + mixer
+    /// state, and returns the handle index.
+    pub fn play(&mut self, path: &str, mode: &CinematicMode, duration_ms: i64) -> Result<usize, String> {
+        if self.restoring {
+            return Err("Cinematic restore has not completed".to_string());
+        }
+        if self.closed {
+            return Err("UI cinematics are closed".to_string());
+        }
+        // `playGuest` dedup: an existing movie path reuses its handle.
+        if let Some(index) = self.slots.handle_for_path(path) {
+            return Ok(index);
+        }
+        let index = self.slots.allocate().ok_or_else(|| "CIN_HandleForVideo: none free".to_string())?;
+        let decoder = DecoderState::prepare(path)?;
+        self.pending_loads += 1;
+        // The headless decode is synchronous (no bytes I/O).
+        self.pending_loads = self.pending_loads.saturating_sub(1);
+        self.decoders.insert(index, decoder);
+        self.slots.insert_movie(index, path)?;
+        self.playbacks.insert(index, PlaybackState::new(mode, duration_ms));
+        self.mixer.insert(index, MixerLane::new(mode));
+        Ok(index)
+    }
+
+    /// `playGuest` movie leg (bit without `GUEST_SYSTEM`): maps
+    /// the guest bits to a mode, prepares, dedups by source path
+    /// and plays; returns `-1` for a missing/unsupported decoder
+    /// (`MissingCinematicError` leg in TS), otherwise the handle.
+    pub fn play_guest(&mut self, path: &str, bits: i32, duration_ms: i64) -> Result<i32, String> {
+        let mode = CinematicMode::from_guest_bits(bits);
+        match self.play(path, &mode, duration_ms) {
+            Ok(index) => Ok(index as i32),
+            Err(error) if error.contains("Unsupported") || error.contains("Missing") => Ok(-1),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `runGuest` for a movie handle at `now_ms`: ticks the
+    /// playback and maps the source status via
+    /// `guest_movie_status`; ends/stops the slot on `stopped`.
+    pub fn run_guest(&mut self, handle: usize, now_ms: i64) -> i32 {
+        let Some(state) = self.playbacks.get_mut(&handle) else {
+            return guest_status::STOPPED;
+        };
+        let code = state.tick_guest_code(now_ms);
+        // Accumulate PCM samples while playing and audible.
+        let silent = state.silent;
+        let playing = state.status == PlaybackStatus::Playing;
+        if let Some(lane) = self.mixer.get_mut(&handle) {
+            if playing && !silent {
+                lane.samples += 480;
+            }
+        }
+        let stopped = code == guest_status::STOPPED;
+        if stopped {
+            self.stop(handle);
+        }
+        code
+    }
+
+    /// `stopGuest` in `cinematics.ts`: clears the slot and
+    /// playback, always reports `stopped`.
+    pub fn stop_guest(&mut self, handle: usize) -> i32 {
+        self.stop(handle);
+        guest_status::STOPPED
+    }
+
+    /// `stop` in `cinematics.ts`.
+    pub fn stop(&mut self, handle: usize) -> bool {
+        self.pending_loads = self.pending_loads.saturating_sub(0);
+        let mut stopped = false;
+        if let Some(state) = self.playbacks.get_mut(&handle) {
+            state.stop();
+            stopped = true;
+        }
+        self.playbacks.remove(&handle);
+        self.mixer.remove(&handle);
+        self.decoders.remove(&handle);
+        stopped |= self.slots.stop(handle);
+        stopped
+    }
+
+    /// Checkpoint sources (`sources` in `captureCheckpoint`).
+    pub fn checkpoint_sources(&self) -> Vec<String> {
+        self.decoders
+            .values()
+            .map(|decoder| decoder.path.clone())
+            .collect()
+    }
+
+    /// `captureCheckpoint` in `cinematics.ts`: requires an idle
+    /// live owner; builds the versioned checkpoint with slot
+    /// validation over [`CinematicSlots::validate_checkpoint`].
+    pub fn capture_checkpoint(&self) -> Result<CinematicCheckpoint, String> {
+        if self.closed || self.restoring || self.pending_loads != 0 {
+            return Err("Cinematic checkpoint requires an idle live owner".to_string());
+        }
+        let sources = self.checkpoint_sources();
+        let source_set: HashSet<String> = sources.iter().cloned().collect();
+        let movies: Vec<CheckpointMovie> = {
+            let mut owned = Vec::new();
+            let mut slots: Vec<(usize, String)> = self
+                .playbacks
+                .iter()
+                .map(|(index, state)| {
+                    let path = self.decoders.get(index).map(|d| d.path.clone()).unwrap_or_default();
+                    (*index, path)
+                })
+                .collect();
+            slots.sort_by_key(|(index, _)| *index);
+            let refs: Vec<(usize, &str)> = slots.iter().map(|(index, path)| (*index, path.as_str())).collect();
+            CinematicSlots::validate_checkpoint(&refs, &source_set)?;
+            for (index, _) in slots {
+                let Some(state) = self.playbacks.get(&index) else {
+                    continue;
+                };
+                let decoder = self.decoders.get(&index);
+                let asset = decoder.map(|d| d.path.clone()).unwrap_or_default();
+                let lane = self.mixer.get(&index);
+                owned.push(CheckpointMovie {
+                    index,
+                    asset,
+                    mode: CinematicMode {
+                        loop_flag: state.loop_flag,
+                        hold: state.hold,
+                        silent: state.silent,
+                        shader: state.shader,
+                    },
+                    playback: state.clone(),
+                    mixer_gain: lane.map(|lane| lane.gain).unwrap_or(0.0),
+                    mixer_samples: lane.map(|lane| lane.samples).unwrap_or(0),
+                });
+            }
+            owned
+        };
+        Ok(CinematicCheckpoint {
+            version: CHECKPOINT_VERSION,
+            sources,
+            movies,
+        })
+    }
+
+    /// `restoreCheckpoint` in `cinematics.ts`: requires an
+    /// unpublished empty owner; validates version, unique slots
+    /// under 16 and present sources, then recreates playback,
+    /// decoder and mixer state.
+    pub fn restore_checkpoint(&mut self, checkpoint: &CinematicCheckpoint) -> Result<(), String> {
+        if self.closed
+            || self.restoring
+            || self.playbacks.len() != 0
+            || self.decoders.len() != 0
+            || self.pending_loads != 0
+        {
+            return Err("Cinematic restore requires an unpublished empty owner".to_string());
+        }
+        if checkpoint.version != CHECKPOINT_VERSION {
+            return Err("invalid cinematic checkpoint version".to_string());
+        }
+        let sources: HashSet<String> = checkpoint.sources.iter().cloned().collect();
+        let refs: Vec<(usize, &str)> = checkpoint
+            .movies
+            .iter()
+            .map(|movie| (movie.index, movie.asset.as_str()))
+            .collect();
+        CinematicSlots::validate_checkpoint(&refs, &sources)?;
+        self.restoring = true;
+        let result = (|| -> Result<(), String> {
+            for movie in &checkpoint.movies {
+                let decoder = DecoderState::prepare(&movie.asset)?;
+                self.decoders.insert(movie.index, decoder);
+                self.slots.insert_movie(movie.index, &movie.asset)?;
+                self.playbacks.insert(movie.index, movie.playback.clone());
+                self.mixer.insert(
+                    movie.index,
+                    MixerLane {
+                        gain: movie.mixer_gain,
+                        audience: "seat".to_string(),
+                        samples: movie.mixer_samples,
+                    },
+                );
+            }
+            Ok(())
+        })();
+        self.restoring = false;
+        if result.is_err() {
+            for index in checkpoint.movies.iter().map(|movie| movie.index).collect::<Vec<_>>() {
+                self.stop(index);
+            }
+            self.decoders.clear();
+        }
+        result
+    }
+
+    /// `close` in `cinematics.ts`.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for index in self.playbacks.keys().cloned().collect::<Vec<_>>() {
+            self.stop(index);
+        }
+        self.decoders.clear();
+    }
 }
 
 #[cfg(test)]

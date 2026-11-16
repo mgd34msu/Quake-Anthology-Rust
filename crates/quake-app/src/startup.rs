@@ -492,6 +492,168 @@ pub fn product_choice_table(discovered: &[DiscoveredProduct]) -> Vec<(String, St
     choices
 }
 
+/// Catalog generation validation (`discoverInstalledContent` in
+/// `content/catalog/index.ts`): the generation must be a
+/// nonnegative safe integer.
+pub fn validate_catalog_generation(generation: i64) -> Result<(), String> {
+    if generation < 0 {
+        return Err("Catalog generation must be a nonnegative integer".to_string());
+    }
+    Ok(())
+}
+
+/// One discovered mod candidate (`discoverMods` in
+/// `content/catalog/index.ts`): a sibling subdirectory holding
+/// playable content under a base game directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredMod {
+    /// Mod package id (directory name).
+    pub name: String,
+    /// Content directory (`<base>/<name>`).
+    pub content_directory: String,
+    /// Archive file names in game priority order.
+    pub archives: Vec<String>,
+    /// Program file names found at the mod root.
+    pub program_names: Vec<String>,
+    /// `description.txt` text, when present.
+    pub description: Option<String>,
+}
+
+/// Full startup-selection catalog over `std::fs`
+/// (`discoverInstalledContent` + `createStartupSelection` in
+/// `content/catalog/index.ts` / `startup-selection.ts`): the
+/// base products over [`discover_products_sync`], the mods over
+/// [`discover_mods_sync`] for each base game directory, and the
+/// addon roots over [`walk_root_sync`] (Nightdive/Steam fallback
+/// copies). Over `std::fs`; archive byte inspection stays
+/// host-bound (the walk needs filenames only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullDiscoveredCatalog {
+    /// Base products including discovered mods as installed entries.
+    pub products: Vec<DiscoveredProduct>,
+    /// Discovered mods (corpus + user roots).
+    pub mods: Vec<DiscoveredMod>,
+    /// Archive files found under the addon roots.
+    pub addon_archives: Vec<String>,
+}
+
+/// Discover the full catalog over `std::fs`: base products,
+/// mods per base directory, and addon-root archives. The
+/// generation drives the catalog epoch (validated for
+/// nonnegativity); `discover_mods` mirrors the TS `discoverMods`
+/// flag.
+pub fn discover_selection_catalog_full(
+    corpus_root: &str,
+    user_root: Option<&str>,
+    addon_roots: &[String],
+    generation: i64,
+    discover_mods: bool,
+) -> Result<FullDiscoveredCatalog, String> {
+    validate_catalog_generation(generation)?;
+    let mut products = discover_selection_catalog(corpus_root, user_root)?;
+    let mut mods = Vec::new();
+    let mut addon_archives = Vec::new();
+    // Mods for each distinct base directory in the expectation table.
+    let mut base_directories: Vec<String> = Vec::new();
+    for expectation in quake_content::catalog_products::EXPECTED_PRODUCTS {
+        let base = expectation.content_directory.rsplit('/').next_back().unwrap_or(expectation.content_directory);
+        // The TS walk enumerates `root/<base_directory>`; the base
+        // directory is the first path component of the expectation.
+        let base_dir = expectation.content_directory.split('/').next().unwrap_or(expectation.content_directory);
+        let _ = base;
+        if !base_directories.iter().any(|dir| dir == base_dir) {
+            base_directories.push(base_dir.to_string());
+        }
+    }
+    if discover_mods {
+        for base_dir in &base_directories {
+            for root in [corpus_root, user_root.unwrap_or(corpus_root)].iter().copied() {
+                let mut found = quake_content::catalog_index::discover_mods_sync(root, base_dir)?;
+                for candidate in found.drain(..) {
+                    if mods.iter().any(|m: &DiscoveredMod| m.content_directory == candidate.content_directory) {
+                        continue;
+                    }
+                    mods.push(DiscoveredMod {
+                        name: candidate.name.clone(),
+                        content_directory: candidate.content_directory.clone(),
+                        archives: candidate.archives,
+                        program_names: candidate.program_names,
+                        description: candidate.description,
+                    });
+                }
+            }
+        }
+    }
+    // Addon roots: fallback copies, highest priority first.
+    for root in addon_roots {
+        let scan = quake_content::catalog_index::walk_root_sync(root)?;
+        addon_archives.extend(scan.archives);
+    }
+    addon_archives.sort();
+    // Discovered mods join the installed-products table as
+    // installed entries when their archives are non-empty (the
+    // expectation table has no static rows for mods).
+    let mut known_ids: Vec<String> = products.iter().map(|p| p.id.clone()).collect();
+    for found_mod in &mods {
+        if found_mod.archives.is_empty() && found_mod.program_names.is_empty() {
+            continue;
+        }
+        // Mod product id: `<base>-mod-<name>` mirrors
+        // `remoteContentProductId` derivation for discovered mods.
+        let id = format!("{}-mod-{}", found_mod.content_directory.split('/').next().unwrap_or(""), found_mod.name.to_lowercase().replace('-', "_"));
+        if known_ids.contains(&id) {
+            continue;
+        }
+        known_ids.push(id.clone());
+        products.push(DiscoveredProduct {
+            id,
+            installed: true,
+            archives: found_mod.archives.clone(),
+        });
+    }
+    Ok(FullDiscoveredCatalog {
+        products,
+        mods,
+        addon_archives,
+    })
+}
+
+/// Build the [`quake_content::catalog_products::InstalledCatalog`]
+/// for the full discovery (`createStartupSelection`): base
+/// products with archives are installed; discovered mods with
+/// archives are installed under their derived ids.
+pub fn full_catalog_as_installed(
+    full: &FullDiscoveredCatalog,
+) -> quake_content::catalog_products::InstalledCatalog {
+    let mut installed = selection_catalog_as_installed(&full.products);
+    // Mod entries already carry `installed: true`; they have no
+    // static expectation rows, so append them with family/edition/
+    // campaign derived from the content directory prefix.
+    let existing: Vec<String> = installed.products.iter().map(|p| p.id.clone()).collect();
+    for entry in &full.products {
+        if existing.contains(&entry.id) {
+            continue;
+        }
+        let family = entry
+            .id
+            .split('-')
+            .next()
+            .unwrap_or("q1")
+            .to_string();
+        installed.products.push(quake_content::catalog_products::CatalogProduct {
+            id: entry.id.clone(),
+            family,
+            edition: "classic".to_string(),
+            campaign: entry.id.clone(),
+            base_product: None,
+            required_programs: Vec::new(),
+            native_programs: Vec::new(),
+            installed: entry.installed,
+        });
+    }
+    installed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

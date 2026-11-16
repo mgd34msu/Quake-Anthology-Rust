@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! PCM streams and the resampling raw stream (port of `src/audio/streams.ts`).
-//! The Vorbis branch of `openPcmBytes`/`decodeSoundBytes` is native FFI and
-//! stays host-side (see `vorbis.rs`); the memory stream and the
+//! The Vorbis stream owner (`VorbisPcmStream`) and its decode leg run over
+//! the [`VorbisHost`] seam (see `vorbis.rs`); the `OggS` byte path in
+//! `openPcmBytes`/`decodeSoundBytes` stays host-side (native FFI), since
+//! bytes need a temp-file + FFI open. The memory stream and the
 //! `RawAudioStream` resampler are pure. All math is f64 to match TS.
 //! Fractional frame/rate inputs are unrepresentable in the i64 parameters
 //! (the TS RangeError branches for them cannot be observed here).
 
+use crate::vorbis::{VorbisHost, VorbisMetadata};
 use crate::wav::PcmSound;
 use quake_persistence::save_value::SaveReader;
 use serde_json::{json, Value};
@@ -45,7 +48,8 @@ pub struct MemoryPcmStream {
 }
 
 /// `decodeSoundBytes` in `audio/streams.ts` (WAV branch).
-/// The `OggS` Vorbis branch stays host-bound (native FFI).
+/// The `OggS` Vorbis branch stays host-bound (native FFI); the
+/// path-based decode leg is [`decode_vorbis_sound`] over [`VorbisHost`].
 pub fn decode_sound_bytes(bytes: &[u8], source: &str) -> Result<PcmSound, String> {
     if bytes.len() >= 4 && bytes[0..4] == [0x4f, 0x67, 0x67, 0x53] {
         return Err("Vorbis decoding requires the native audio host".to_string());
@@ -125,6 +129,113 @@ impl MemoryPcmStream {
     pub fn close(&mut self) {
         self.closed = true;
     }
+}
+
+/// `VorbisPcmStream` in `audio/streams.ts`: the Vorbis branch of the
+/// `PcmStream` interface, owning a [`VorbisHost`] decoder. Opening a
+/// path, reading, seeking, and closing delegate to the host; the `OggS`
+/// byte path stays host-side (see the module docs).
+pub struct VorbisPcmStream<H: VorbisHost> {
+    host: H,
+    metadata: VorbisMetadata,
+    closed: bool,
+}
+
+impl<H: VorbisHost> VorbisPcmStream<H> {
+    /// `VorbisPcmStream.open` in `audio/streams.ts`.
+    pub fn open(mut host: H, path: &str) -> Result<Self, String> {
+        let metadata = host.open(path).map_err(|err| err.to_string())?;
+        Ok(Self { host, metadata, closed: false })
+    }
+
+    /// Sample rate in Hz (`decoder.metadata.sampleRate`).
+    pub fn sample_rate(&self) -> u32 {
+        self.metadata.sample_rate
+    }
+
+    /// Channel count (`decoder.metadata.channels`).
+    pub fn channels(&self) -> u8 {
+        self.metadata.channels
+    }
+
+    /// Total PCM frames (`decoder.metadata.totalFrames`; 0 until the
+    /// host reports a total, which in the TS always holds post-open).
+    pub fn frame_count(&self) -> i64 {
+        self.metadata.total_frames.unwrap_or(0)
+    }
+
+    /// Current PCM position (`decoder.positionFrames`).
+    pub fn position_frames(&self) -> Result<i64, String> {
+        if self.closed {
+            return Err("PCM stream closed".to_string());
+        }
+        self.host.position_frames().map_err(|err| err.to_string())
+    }
+
+    /// `PcmStream.read` delegating to `decoder.read`.
+    pub fn read(&mut self, max_frames: i64) -> Result<Option<PcmSound>, String> {
+        if self.closed {
+            return Err("PCM stream closed".to_string());
+        }
+        if !(1..=1_048_576).contains(&max_frames) {
+            return Err("Vorbis read frame limit must be in 1..1048576".to_string());
+        }
+        let Some(chunk) = self
+            .host
+            .read(max_frames as usize)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PcmSound {
+            samples: chunk.samples,
+            channels: chunk.channels as u16,
+            sample_rate: chunk.sample_rate,
+            frame_count: chunk.frames,
+            loop_start: None,
+        }))
+    }
+
+    /// `PcmStream.seek` delegating to `decoder.seek`.
+    pub fn seek(&mut self, frame: i64) -> Result<(), String> {
+        if self.closed {
+            return Err("PCM stream closed".to_string());
+        }
+        if frame < 0 || self.metadata.total_frames.is_some_and(|total| frame > total) {
+            return Err("Vorbis seek frame is outside the stream".to_string());
+        }
+        self.host.seek(frame).map_err(|err| err.to_string())
+    }
+
+    /// `PcmStream.close` delegating to `decoder.close` (idempotent).
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.host.close().map_err(|err| err.to_string())
+    }
+}
+
+/// `decodeSoundBytes` Vorbis decode leg in `audio/streams.ts`: reads the
+/// whole stream through [`VorbisPcmStream`] until EOF.
+pub fn decode_vorbis_sound<H: VorbisHost>(host: H, path: &str) -> Result<PcmSound, String> {
+    let mut stream = VorbisPcmStream::open(host, path)?;
+    let mut samples = Vec::new();
+    while let Some(chunk) = stream.read(16384)? {
+        samples.extend_from_slice(&chunk.samples);
+    }
+    let channels = stream.channels();
+    let sample_rate = stream.sample_rate();
+    stream.close()?;
+    let frame_count = samples.len() / channels as usize;
+    Ok(PcmSound {
+        samples,
+        channels: channels as u16,
+        sample_rate,
+        frame_count,
+        loop_start: None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1104,6 +1104,90 @@ impl DigestCache {
 }
 
 // ---------------------------------------------------------------------------
+// Mount preparation scope (`MountPreparationScope` in `mounts/index.ts`)
+// ---------------------------------------------------------------------------
+//
+// A single preparation operation owns verified descriptors shared by
+// product views. Archives are verified once against the [`DigestCache`]
+// and then opened via `archive_open`; subsequent `open` calls within the
+// scope reuse the verified digests. The scope is closed explicitly;
+// async disposal in TS maps to the synchronous `close`.
+
+/// A single preparation operation owns verified descriptors shared by
+/// product views (`MountPreparationScope` in `mounts/index.ts`).
+pub struct MountPreparationScope {
+    cache: DigestCache,
+    closed: bool,
+}
+
+impl MountPreparationScope {
+    /// New scope backed by a disk cache file.
+    pub fn new(cache_file: std::path::PathBuf) -> Self {
+        Self {
+            cache: DigestCache::new(cache_file),
+            closed: false,
+        }
+    }
+
+    /// New scope with a caller-provided cache.
+    pub fn with_cache(cache: DigestCache) -> Self {
+        Self {
+            cache,
+            closed: false,
+        }
+    }
+
+    /// Whether the scope is closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `assertOpen` in `mounts/index.ts`.
+    pub fn assert_open(&self) -> Result<(), String> {
+        if self.closed {
+            Err("Mount preparation scope is closed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Explicit close (sync disposal). Dropping the scope also closes
+    /// every cached archive handle implicitly.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Borrow the digest cache for inspection or seeding.
+    pub fn digest_cache(&mut self) -> &mut DigestCache {
+        &mut self.cache
+    }
+
+    /// Flush the digest cache to disk.
+    pub fn save(&mut self) -> Result<(), String> {
+        self.cache.save()
+    }
+
+    /// `open` in `mounts/index.ts`: verify each archive's bytes against
+    /// the mount digest (via the shared [`DigestCache`]) and open the
+    /// resolved plan. Q3 demo restriction requires `pk3` archives.
+    pub fn open(&mut self, plan: MountPlan, options: MountOptions) -> Result<MountedFileReader, String> {
+        self.assert_open()?;
+        if options.q3_demo {
+            for mount in &plan.mounts {
+                if let MountKind::Archive { format, archive_path, .. } = &mount.kind {
+                    if format != "pk3" {
+                        return Err(format!("Restricted Q3 content requires PK3 archives: {archive_path}"));
+                    }
+                }
+            }
+        }
+        let reader = MountedFileReader::open_plan(plan, options, &mut self.cache)?;
+        self.assert_open()?;
+        Ok(reader)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // File-backed mounted reader (`content/mounts/index.ts` `openMountPlan`,
 // `MountedContentReader`)
 // ---------------------------------------------------------------------------
@@ -1173,6 +1257,36 @@ impl MountedFileReader {
 
     pub fn opened_resources(&self) -> &[ResolvedResource] {
         &self.opened
+    }
+
+    /// Plan id (`plan.id` in `mounts/index.ts`).
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
+    /// Mounts in the plan (`plan.mounts`).
+    pub fn mounts(&self) -> &[Mount] {
+        &self.mounts
+    }
+
+    /// Default mount order (`plan.defaultOrder`).
+    pub fn default_order(&self) -> &[String] {
+        &self.default_order
+    }
+
+    /// Prefix-specific orders (`plan.prefixOrders`).
+    pub fn prefix_orders(&self) -> &[PrefixOrder] {
+        &self.prefix_orders
+    }
+
+    /// Pure archive digests.
+    pub fn pure_archives(&self) -> &[String] {
+        &self.pure_archives
+    }
+
+    /// Whether the Q3 demo restriction is active.
+    pub fn q3_demo(&self) -> bool {
+        self.q3_demo
     }
 
     fn mount_index(&self, mount_id: &str) -> Option<usize> {
@@ -1689,6 +1803,275 @@ impl MountedFileReader {
             }
         }
         Ok(names)
+    }
+}
+
+/// A borrowed ordered reader (`MountedContentReader` in `mounts/index.ts`
+/// `borrowOrderedReader`): a read view over the same verified archives
+/// with an overridden `defaultOrder` / `prefixOrders`. The reader cannot
+/// close its parent; the parent must stay open for its lifetime.
+pub struct BorrowedMountedReader<'a> {
+    parent: &'a MountedFileReader,
+    plan_id: String,
+    default_order: Vec<String>,
+    prefix_orders: Vec<PrefixOrder>,
+    opened: std::cell::RefCell<Vec<ResolvedResource>>,
+}
+
+impl<'a> BorrowedMountedReader<'a> {
+    fn new(
+        parent: &'a MountedFileReader,
+        plan_id: String,
+        default_order: Vec<String>,
+        prefix_orders: Vec<PrefixOrder>,
+    ) -> Self {
+        Self {
+            parent,
+            plan_id,
+            default_order,
+            prefix_orders,
+            opened: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Plan id of the borrowed view.
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
+    /// Default order of the borrowed view.
+    pub fn default_order(&self) -> &[String] {
+        &self.default_order
+    }
+
+    /// Prefix orders of the borrowed view.
+    pub fn prefix_orders(&self) -> &[PrefixOrder] {
+        &self.prefix_orders
+    }
+
+    fn mount_index(&self, mount_id: &str) -> Option<usize> {
+        self.parent.mount_index(mount_id)
+    }
+
+    fn prefix_order(&self, requested: &str) -> Option<(String, Vec<String>)> {
+        let lowered = requested.to_ascii_lowercase();
+        self.prefix_orders
+            .iter()
+            .find(|order| lowered.starts_with(&order.prefix.to_ascii_lowercase()))
+            .map(|order| (order.prefix.clone(), order.mounts.clone()))
+    }
+
+    fn probe(&self, mount_index: usize, member_path: &str) -> Result<bool, String> {
+        self.parent.probe(mount_index, member_path)
+    }
+
+    /// `open` over the borrowed order. Unresolvable names are a miss.
+    pub fn open(&self, path: &str) -> Result<Option<OpenedResource>, String> {
+        let requested = match normalize_resource_path(path) {
+            Ok(requested) => requested,
+            Err(_) => return Ok(None),
+        };
+        for (rank, id) in self.default_order.iter().enumerate() {
+            let Some(mount_index) = self.mount_index(id) else {
+                continue;
+            };
+            if self.parent.mounts[mount_index].user {
+                continue;
+            }
+            if let Some(read) = self.parent.read_source(mount_index, &requested)? {
+                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = ResourceResolution::DefaultOrder {
+                    plan: self.plan_id.clone(),
+                    rank: rank as i64,
+                };
+                let digest = digest_bytes(&read.bytes);
+                let byte_length = read.bytes.len() as i64;
+                let reference = ResolvedResource {
+                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    requested_path: requested.clone(),
+                    provenance,
+                    digest,
+                    byte_length,
+                    resolution,
+                };
+                // register locally (parent also registers) — borrowed view keeps its own opened set.
+                {
+                    let mut opened = self.opened.borrow_mut();
+                    if !opened.iter().any(|entry| entry.id == reference.id) {
+                        opened.push(reference.clone());
+                    }
+                }
+                return Ok(Some(OpenedResource { reference, bytes: read.bytes }));
+            }
+        }
+        for link in &self.parent.links {
+            if !requested.starts_with(&link.source_prefix) {
+                continue;
+            }
+            let Some(mount_index) = self.mount_index(&link.mount) else {
+                return Err(format!("Unknown link mount: {}", link.mount));
+            };
+            let target = normalize_resource_path(&format!(
+                "{}{}",
+                link.target_prefix,
+                &requested[link.source_prefix.len()..]
+            ))?;
+            return Ok(self.parent.read_source(mount_index, &target)?.map(|read| {
+                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = ResourceResolution::Link {
+                    plan: self.plan_id.clone(),
+                    source_prefix: link.source_prefix.clone(),
+                    target_path: target.clone(),
+                };
+                let digest = digest_bytes(&read.bytes);
+                let byte_length = read.bytes.len() as i64;
+                let reference = ResolvedResource {
+                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    requested_path: requested.clone(),
+                    provenance,
+                    digest,
+                    byte_length,
+                    resolution,
+                };
+                {
+                    let mut opened = self.opened.borrow_mut();
+                    if !opened.iter().any(|entry| entry.id == reference.id) {
+                        opened.push(reference.clone());
+                    }
+                }
+                OpenedResource { reference, bytes: read.bytes }
+            }));
+        }
+        let prefix = self.prefix_order(&requested);
+        let order = match &prefix {
+            Some((_, mounts)) => mounts.clone(),
+            None => self.default_order.clone(),
+        };
+        for (rank, id) in order.iter().enumerate() {
+            let Some(mount_index) = self.mount_index(id) else {
+                return Err(format!("Unknown mounted source: {id}"));
+            };
+            if self.parent.mounts[mount_index].user {
+                continue;
+            }
+            if let Some(read) = self.parent.read_source(mount_index, &requested)? {
+                let provenance = self.parent.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = match &prefix {
+                    Some((prefix, _)) => ResourceResolution::PrefixOrder {
+                        plan: self.plan_id.clone(),
+                        rank: rank as i64,
+                        prefix: prefix.clone(),
+                    },
+                    None => ResourceResolution::DefaultOrder {
+                        plan: self.plan_id.clone(),
+                        rank: rank as i64,
+                    },
+                };
+                let digest = digest_bytes(&read.bytes);
+                let byte_length = read.bytes.len() as i64;
+                let reference = ResolvedResource {
+                    id: create_resource_id(&requested, &provenance, &digest, byte_length, &resolution),
+                    requested_path: requested.clone(),
+                    provenance,
+                    digest,
+                    byte_length,
+                    resolution,
+                };
+                {
+                    let mut opened = self.opened.borrow_mut();
+                    if !opened.iter().any(|entry| entry.id == reference.id) {
+                        opened.push(reference.clone());
+                    }
+                }
+                return Ok(Some(OpenedResource { reference, bytes: read.bytes }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `resolve` over the borrowed order.
+    pub fn resolve(&self, path: &str) -> Result<Option<ResolvedResource>, String> {
+        Ok(self.open(path)?.map(|opened| opened.reference))
+    }
+
+    /// `read` by path over the borrowed order.
+    pub fn read_path(&self, path: &str) -> Result<Vec<u8>, String> {
+        match self.open(path)? {
+            Some(opened) => Ok(opened.bytes),
+            None => Err(format!("Resource not found: {path}")),
+        }
+    }
+
+    /// `exists` over the borrowed order without reading bytes.
+    pub fn exists(&self, path: &str) -> Result<bool, String> {
+        let requested = normalize_resource_path(path)?;
+        for id in &self.default_order {
+            let Some(mount_index) = self.mount_index(id) else {
+                continue;
+            };
+            if !self.parent.mounts[mount_index].user {
+                continue;
+            }
+            if self.probe(mount_index, &requested)? {
+                return Ok(true);
+            }
+        }
+        let prefix = self.prefix_order(&requested).map(|(_, mounts)| mounts);
+        let order = prefix.unwrap_or_else(|| self.default_order.clone());
+        for id in &order {
+            let Some(mount_index) = self.mount_index(id) else {
+                return Err(format!("Unknown mounted source: {id}"));
+            };
+            if self.parent.mounts[mount_index].user {
+                continue;
+            }
+            if self.probe(mount_index, &requested)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+// Borrowed-view helpers on the file-backed reader.
+impl MountedFileReader {
+    /// `borrowOrderedReader` in `mounts/index.ts`: verify the borrowed
+    /// order against the parent's mounts and return a read view that
+    /// shares the parent's verified archives. The pure policy of the
+    /// parent is applied; the borrowed order itself must include every
+    /// fallback mount exactly once.
+    pub fn borrow_ordered_reader(
+        &self,
+        id: String,
+        default_order: Vec<String>,
+        prefix_orders: Vec<PrefixOrder>,
+    ) -> Result<BorrowedMountedReader<'_>, String> {
+        let mut mounts = std::collections::HashMap::new();
+        for mount in &self.mounts {
+            mounts.insert(mount.identity.id.clone(), mount);
+        }
+        // validate orders like `resolveOrder`
+        let validate = |order: &[String]| -> Result<(), String> {
+            let mut seen = std::collections::HashSet::new();
+            for mount_id in order {
+                if !mounts.contains_key(mount_id) {
+                    return Err(format!("Mount order refers to unknown mount: {mount_id}"));
+                }
+                if !seen.insert(mount_id.clone()) {
+                    return Err(format!("Mount order repeats mount: {mount_id}"));
+                }
+            }
+            if seen.len() != mounts.len() {
+                return Err("Mount order must include every fallback mount".to_string());
+            }
+            Ok(())
+        };
+        validate(&default_order)?;
+        for order in &prefix_orders {
+            normalize_resource_path(order.prefix.trim_end_matches('/'))?;
+            validate(&order.mounts)?;
+        }
+        Ok(BorrowedMountedReader::new(self, id, default_order, prefix_orders))
     }
 }
 

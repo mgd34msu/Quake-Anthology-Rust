@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Cinematic playback.
 //! Pure core of `src/media/playback.ts`: the per-movie pause clock and the
-//! format-dispatch state machine. CIN and OGV owners stay deferred.
+//! format-dispatch state machine. CIN and OGV owners live alongside RoQ;
+//! OGV frame timing is elapsed-relative (Theora pixel decode stays
+//! host-side, so OGV ticks track status only).
 
-use crate::roq_playback::{RoqPlayback, PlaybackState};
+use crate::cin_playback::{CinPlayback, CinPlaybackState};
+use crate::ogg::OggMovie;
+use crate::ogg_playback::{OgvPlayback, OgvStatus};
+use crate::roq_playback::{PlaybackState, RoqPlayback};
 
 /// Playback status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +88,8 @@ impl PlaybackClock {
 /// Cinematic movie kinds.
 pub enum Movie {
     Roq(Box<RoqPlayback>),
+    Cin(Box<CinPlayback>),
+    Ogv(Box<OgvPlayback>),
     Image(CinematicFrame),
 }
 
@@ -90,6 +97,8 @@ pub enum Movie {
 pub struct CinematicPlayback {
     movie: Movie,
     clock: PlaybackClock,
+    should_loop: bool,
+    hold: bool,
     state: CinematicStatus,
     decoder_status: DecoderStatus,
     picture: Option<CinematicFrame>,
@@ -115,6 +124,8 @@ impl CinematicPlayback {
         Ok(CinematicPlayback {
             movie: Movie::Image(frame.clone()),
             clock,
+            should_loop: false,
+            hold: false,
             state: CinematicStatus::Held,
             decoder_status: DecoderStatus::Held,
             picture: Some(frame),
@@ -133,10 +144,62 @@ impl CinematicPlayback {
         Ok(CinematicPlayback {
             movie: Movie::Roq(Box::new(playback)),
             clock: PlaybackClock::new(wall_start)?,
+            should_loop,
+            hold,
             state: CinematicStatus::Playing,
             decoder_status: DecoderStatus::Playing,
             picture: None,
             dirty: false,
+            revision: 0,
+            completed: false,
+            closed: false,
+            completion: None,
+            audio_resets: 0,
+        })
+    }
+
+    /// New CIN playback over bytes.
+    pub fn cin(data: Vec<u8>, should_loop: bool, hold: bool, silent: bool, wall_start: f64) -> Result<Self, String> {
+        let playback = CinPlayback::from_bytes(data, should_loop, hold, silent, wall_start)?;
+        let picture = playback.presentation().map(|frame| CinematicFrame {
+            rgba: frame.rgba,
+            width: frame.width as usize,
+            height: frame.height as usize,
+            index: frame.index,
+            loop_index: frame.loop_index,
+            source_time: frame.source_time as i64,
+            time: frame.time,
+        });
+        Ok(CinematicPlayback {
+            movie: Movie::Cin(Box::new(playback)),
+            clock: PlaybackClock::new(wall_start)?,
+            should_loop,
+            hold,
+            state: CinematicStatus::Playing,
+            decoder_status: DecoderStatus::Playing,
+            picture,
+            dirty: true,
+            revision: 0,
+            completed: false,
+            closed: false,
+            completion: None,
+            audio_resets: 0,
+        })
+    }
+
+    /// New OGV playback over a movie. Frame timing is elapsed-relative
+    /// (Theora pixel decode stays host-side, so ticks track status only).
+    pub fn ogv(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, should_loop: bool, hold: bool, wall_start: f64) -> Result<Self, String> {
+        let playback = OgvPlayback::new(movie, frame_milliseconds, width, height, 0.0)?;
+        Ok(CinematicPlayback {
+            movie: Movie::Ogv(Box::new(playback)),
+            clock: PlaybackClock::new(wall_start)?,
+            should_loop,
+            hold,
+            state: CinematicStatus::Playing,
+            decoder_status: DecoderStatus::Playing,
+            picture: None,
+            dirty: true,
             revision: 0,
             completed: false,
             closed: false,
@@ -165,48 +228,84 @@ impl CinematicPlayback {
         let mut changed = self.dirty;
         self.dirty = false;
         if matches!(self.state, CinematicStatus::Playing) {
-            if let Movie::Roq(playback) = &mut self.movie {
-                let elapsed = self.clock.sample(wall);
-                match playback.run(elapsed)? {
-                    crate::roq_playback::PlaybackTick::Unchanged { status } => {
-                        self.decoder_status = match status {
-                            PlaybackState::Playing => DecoderStatus::Playing,
-                            PlaybackState::Held => DecoderStatus::Held,
-                            PlaybackState::Ended => DecoderStatus::Ended,
-                            PlaybackState::Looped => DecoderStatus::Looped,
-                        };
-                    }
-                    crate::roq_playback::PlaybackTick::Frame { status, frame } => {
-                        self.decoder_status = match status {
-                            PlaybackState::Playing => DecoderStatus::Playing,
-                            PlaybackState::Held => DecoderStatus::Held,
-                            PlaybackState::Ended => DecoderStatus::Ended,
-                            PlaybackState::Looped => DecoderStatus::Looped,
-                        };
-                        self.picture = Some(CinematicFrame {
-                            rgba: frame.rgba,
-                            width: frame.width as usize,
-                            height: frame.height as usize,
-                            index: frame.index,
-                            loop_index: frame.loop_index,
-                            source_time: frame.source_time,
-                            time: frame.time,
-                        });
-                        self.revision += 1;
-                        changed = true;
+            let elapsed = self.clock.sample(wall);
+            match &mut self.movie {
+                Movie::Roq(playback) => {
+                    match playback.run(elapsed)? {
+                        crate::roq_playback::PlaybackTick::Unchanged { status } => {
+                            self.decoder_status = match status {
+                                PlaybackState::Playing => DecoderStatus::Playing,
+                                PlaybackState::Held => DecoderStatus::Held,
+                                PlaybackState::Ended => DecoderStatus::Ended,
+                                PlaybackState::Looped => DecoderStatus::Looped,
+                            };
+                        }
+                        crate::roq_playback::PlaybackTick::Frame { status, frame } => {
+                            self.decoder_status = match status {
+                                PlaybackState::Playing => DecoderStatus::Playing,
+                                PlaybackState::Held => DecoderStatus::Held,
+                                PlaybackState::Ended => DecoderStatus::Ended,
+                                PlaybackState::Looped => DecoderStatus::Looped,
+                            };
+                            self.picture = Some(CinematicFrame {
+                                rgba: frame.rgba,
+                                width: frame.width as usize,
+                                height: frame.height as usize,
+                                index: frame.index,
+                                loop_index: frame.loop_index,
+                                source_time: frame.source_time,
+                                time: frame.time,
+                            });
+                            self.revision += 1;
+                            changed = true;
+                        }
                     }
                 }
-                match self.decoder_status {
-                    DecoderStatus::Held => {
-                        self.state = CinematicStatus::Held;
-                        self.clock.pause(true, wall);
+                Movie::Cin(playback) => {
+                    let tick = playback.run(elapsed, true)?;
+                    self.decoder_status = match tick.status {
+                        CinPlaybackState::Playing => DecoderStatus::Playing,
+                        CinPlaybackState::Held => DecoderStatus::Held,
+                        CinPlaybackState::Ended => DecoderStatus::Ended,
+                        CinPlaybackState::Looped => DecoderStatus::Looped,
+                    };
+                    if tick.changed {
+                        if let Some(frame) = tick.frame {
+                            self.picture = Some(CinematicFrame {
+                                rgba: frame.rgba,
+                                width: frame.width as usize,
+                                height: frame.height as usize,
+                                index: frame.index,
+                                loop_index: frame.loop_index,
+                                source_time: frame.source_time as i64,
+                                time: frame.time,
+                            });
+                            self.revision += 1;
+                            changed = true;
+                        }
                     }
-                    DecoderStatus::Ended => {
-                        self.state = CinematicStatus::Ended;
-                        self.finish("finished", wall);
-                    }
-                    _ => {}
                 }
+                Movie::Ogv(playback) => {
+                    let tick = playback.run(elapsed, self.should_loop, self.hold)?;
+                    self.decoder_status = match tick.status {
+                        OgvStatus::Playing => DecoderStatus::Playing,
+                        OgvStatus::Looped => DecoderStatus::Looped,
+                        OgvStatus::Held => DecoderStatus::Held,
+                        OgvStatus::Ended => DecoderStatus::Ended,
+                    };
+                }
+                Movie::Image(_) => {}
+            }
+            match self.decoder_status {
+                DecoderStatus::Held => {
+                    self.state = CinematicStatus::Held;
+                    self.clock.pause(true, wall);
+                }
+                DecoderStatus::Ended => {
+                    self.state = CinematicStatus::Ended;
+                    self.finish("finished", wall);
+                }
+                _ => {}
             }
         }
         Ok(CinematicTick { status: self.state, frame: self.picture.clone(), changed })
@@ -260,6 +359,11 @@ impl CinematicPlayback {
     }
 
     fn release_input(&mut self) {
+        match &mut self.movie {
+            Movie::Cin(playback) => playback.close(),
+            Movie::Ogv(playback) => playback.close(),
+            Movie::Roq(_) | Movie::Image(_) => {}
+        }
         self.closed = true;
     }
 }

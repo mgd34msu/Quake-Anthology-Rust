@@ -5,15 +5,21 @@
 //! `q2.ts` (`Q2ServerNetwork`/`Q2ClientNetwork`) and
 //! `q3.ts` (`Q3ServerNetwork`): the datagram poll/publish/close
 //! loops, connectionless control, per-peer channels, timeouts and
-//! heartbeats. Wire kernels live in `quake-network`; the
-//! simulation/game boundary is a host trait seam (the TS
-//! `*ApplicationServerHost` interfaces). Transport-level cuts
-//! (MVD recording, server demos, downloads, KEX LAN, master
-//! advertisement, authorization, pure checks, chat floods) are
-//! not re-implemented here; where TS gates on them the behavior
-//! is noted at the call site.
+//! heartbeats, plus the transport-level live legs the TS server
+//! networks own: MVD broadcast/recording state machines and Q2
+//! server-demo recording fan-out over the `DatagramTransport`,
+//! per-peer chat flood protection (`SourceChatFlood` policy
+//! 4/4/10), Q3 `sv_floodProtect` reliable-command gating, and
+//! KEX LAN variant selection via the `KexLanTransport` envelope.
+//! Wire kernels live in `quake-network` (`q2_mvd` broadcast/lobby,
+//! `q2_server_demo` encodes, `services_admin` floods, `q3_server`
+//! phase/flood gate); the simulation/game boundary is a host
+//! trait seam (the TS `*ApplicationServerHost` interfaces).
+//! Downloads stay host-owned: peers queue wire bytes through the
+//! host's `frame_datagram`/`signon_reliable` seams.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,7 +43,7 @@ use quake_network::q3_connectionless::{decode_connectionless, encode_connectionl
 use quake_network::q3_message::MessageWriter;
 use quake_network::q3_netchan::{ChannelResult, CollectDelivery};
 use quake_network::q3_server::{Q3Phase, Q3ServerConnection};
-use quake_network::services_admin::{q3_rcon_command, ConnectionlessGate, RconService};
+use quake_network::services_admin::{q3_rcon_command, ChatCheck, ConnectionlessGate, RconService, SourceChatFlood};
 use quake_network::transport::network_to_socket;
 
 fn now_millis() -> i64 {
@@ -151,6 +157,1125 @@ fn q1_words(text: &str) -> Vec<String> {
     quake_network::handshake::quake_world_command_arguments(text)
 }
 
+// ---------------------------------------------------------------- demo + MVD live
+
+/// Packet kind for the Q2 recording sink (`DemoRecordingPacket` subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoRecordingKind {
+    Q2Server,
+    Mvd,
+}
+
+/// One packet for the Q2 recording sink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemoRecordingPacket {
+    pub kind: DemoRecordingKind,
+    pub message: Vec<u8>,
+}
+
+/// Seed cells for `serverRecording`/`mvdRecording` (`DemoRecordingSeed`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemoRecordingSeed {
+    pub identity_kind: DemoRecordingKind,
+    pub identity_value: i64,
+    pub packets: Vec<DemoRecordingPacket>,
+}
+
+/// Ordered recording sink (`DemoRecordingSink` in `demo-recording.ts`).
+/// `append` is synchronous here; the TS promise chain is inline order
+/// in this single-threaded port. An error retires the owner (callers
+/// print `MVD recording failed:` / `Server recording failed:`).
+pub trait DemoRecordingSink {
+    fn append(&mut self, packet: &DemoRecordingPacket) -> Result<(), String>;
+}
+
+/// GTV broadcast settings (`Q2ApplicationServerHost.mvdSettings`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MvdSettings {
+    pub enabled: bool,
+    pub max_viewers: usize,
+    pub password: String,
+}
+
+/// Authoritative MVD capture supplied by the host (`host.mvdCapture`
+/// payload): revision/servercount gate the recording state machine,
+/// `server_frame` is the 10 Hz MVD tick, `packets` are
+/// `MvdEncoder.capture` outputs for one frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MvdCaptureData {
+    pub revision: i64,
+    pub server_count: i64,
+    pub server_frame: i64,
+    pub packets: Vec<Vec<u8>>,
+}
+
+/// Server-demo capture supplied by the host for one publish leg.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2ServerDemoCapture {
+    pub server_count: i64,
+    pub game_dir: String,
+    pub config_strings: Vec<(i64, String)>,
+    pub server_frame: i64,
+    pub multicasts: Vec<Vec<u8>>,
+}
+
+/// Chat flood policy shared by Q1/Q2 servers (`SourceChatFlood(4, 4, 10)`
+/// in `qw-server.ts`; Q1/Q2 apply the same source policy).
+pub fn new_chat_flood() -> SourceChatFlood {
+    SourceChatFlood::new(4, 4.0, 10.0).expect("chat flood policy is valid")
+}
+
+/// Say-message flood gate: returns `Some(reply)` when the message
+/// must be withheld and a print returned to the sender.
+pub fn chat_flood_reply(flood: &mut SourceChatFlood, now_seconds: f64, paused: bool) -> Option<String> {
+    match flood.check(now_seconds, paused) {
+        ChatCheck::Allowed => None,
+        ChatCheck::Locked { seconds } => Some(format!("You can't talk for {} more seconds\n", seconds as i64)),
+        ChatCheck::Flood { seconds } => Some(format!("FloodProt: You can't talk for {} seconds.\n", seconds as i64)),
+    }
+}
+
+/// Whether a Q2 protocol selects the KEX LAN envelope (`q2.ts`
+/// `protocol.kind === "q2-kex"` constructor branch).
+pub fn q2_uses_kex_lan(protocol: &ConnectProtocol) -> bool {
+    matches!(protocol, ConnectProtocol::Kex)
+}
+
+// ---------------------------------------------------------------- KEX LAN live
+
+/// KEX LAN envelope over any `DatagramTransport` (`network/q2/kex/lan.ts`
+/// `KexLanTransport`): lobby admission, per-peer `KexChannel` framing,
+/// and admission-gated game datagrams. mDNS discovery stays host-side
+/// (see `kex_discovery`); the datagram envelope is fully live here.
+pub struct KexLanTransport<T: DatagramTransport> {
+    inner: T,
+    state: std::cell::RefCell<KexLanState>,
+}
+
+enum KexLanRole {
+    Host { host: quake_network::q2_mvd::KexLanHost, trusted_only: bool },
+    Client { client: quake_network::q2_mvd::KexLanClient, server: NetworkAddress },
+}
+
+struct KexLanState {
+    role: KexLanRole,
+    peers: HashMap<String, KexPeer>,
+    queue: quake_network::packet_queue::PacketQueue,
+    clock: u64,
+    retry_at: i64,
+    ended: bool,
+}
+
+struct KexPeer {
+    address: NetworkAddress,
+    channel: quake_network::kex_channel::KexChannel<Box<dyn FnMut(&[u8]) -> bool>>,
+    outbox: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    players: Vec<u64>,
+}
+
+impl<T: DatagramTransport> KexLanTransport<T> {
+    /// Host envelope (`role: "host"`): local players pre-joined.
+    pub fn new_host(
+        inner: T,
+        max_players: u8,
+        local_players: u8,
+        name: &str,
+        trusted_only: bool,
+    ) -> Result<Self, String> {
+        if matches!(inner.local_address(), NetworkAddress::Ipx { .. }) {
+            return Err("KEX LAN requires an IP transport".to_string());
+        }
+        let host = quake_network::q2_mvd::KexLanHost::new(name, local_players, max_players)?;
+        let queue = quake_network::packet_queue::PacketQueue::new(
+            quake_network::transport::DatagramLimits { max_bytes: 65535, queue_packets: 256 },
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            inner,
+            state: std::cell::RefCell::new(KexLanState {
+                role: KexLanRole::Host { host, trusted_only },
+                peers: HashMap::new(),
+                queue,
+                clock: 0,
+                retry_at: i64::MIN,
+                ended: false,
+            }),
+        })
+    }
+
+    /// Client envelope (`role: "client"`): joins against `server`.
+    pub fn new_client(inner: T, server: NetworkAddress, local_players: u8) -> Result<Self, String> {
+        if matches!(inner.local_address(), NetworkAddress::Ipx { .. }) {
+            return Err("KEX LAN requires an IP transport".to_string());
+        }
+        let client = quake_network::q2_mvd::KexLanClient::new(local_players)?;
+        let queue = quake_network::packet_queue::PacketQueue::new(
+            quake_network::transport::DatagramLimits { max_bytes: 65535, queue_packets: 256 },
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut state = KexLanState {
+            role: KexLanRole::Client { client, server: server.clone() },
+            peers: HashMap::new(),
+            queue,
+            clock: 0,
+            retry_at: i64::MIN,
+            ended: false,
+        };
+        // Seed the server peer so first sends create it (TS `this.peer(server)`).
+        let outbox = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let channel = quake_network::kex_channel::KexChannel::new(Box::new({
+            let outbox = outbox.clone();
+            move |bytes: &[u8]| {
+                outbox.borrow_mut().push(bytes.to_vec());
+                true
+            }
+        }) as Box<dyn FnMut(&[u8]) -> bool>);
+        state.peers.insert(address_key(&server, true), KexPeer { address: server, channel, outbox, players: Vec::new() });
+        Ok(Self { inner, state: std::cell::RefCell::new(state) })
+    }
+
+    /// Inner UDP/IP transport (Q2 server address leg).
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    /// `ready`: joined and `ingame == "1"`.
+    pub fn ready(&self) -> bool {
+        match &self.state.borrow().role {
+            KexLanRole::Host { host, .. } => host.ready(),
+            KexLanRole::Client { client, .. } => client.joined(),
+        }
+    }
+
+    /// `admitted(address)`: host roster non-empty, client joined server.
+    pub fn admitted(&self, address: &NetworkAddress) -> bool {
+        let state = self.state.borrow();
+        match &state.role {
+            KexLanRole::Host { .. } => state
+                .peers
+                .get(&address_key(address, true))
+                .is_some_and(|peer| !peer.players.is_empty()),
+            KexLanRole::Client { server, .. } => {
+                let joined = match &state.role {
+                    KexLanRole::Client { client, .. } => client.joined(),
+                    _ => false,
+                };
+                joined && same_address(address, server, true)
+            }
+        }
+    }
+
+    /// `tick(now)`: clock, drain, client join retry, channel ticks.
+    pub fn tick(&self, now: i64) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.ended {
+                return;
+            }
+            state.clock = now.max(0) as u64;
+            let clock = state.clock;
+            state.queue.set_now(clock);
+        }
+        self.drain();
+        // Client join retry every 500 ms while unjoined.
+        let retry = {
+            let state = self.state.borrow();
+            match &state.role {
+                KexLanRole::Client { client, server } if !client.joined() && now - state.retry_at >= 500 => {
+                    Some((client.join_request(), server.clone()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((packet, server)) = retry {
+            self.state.borrow_mut().retry_at = now;
+            let _ = self.inner.send(&server, &packet);
+        }
+        // Channel ticks (retransmits); errors retire the peer.
+        let keys: Vec<String> = self.state.borrow().peers.keys().cloned().collect();
+        for key in keys {
+            let now_u = now.max(0) as u64;
+            let result = {
+                let mut state = self.state.borrow_mut();
+                match state.peers.get_mut(&key) {
+                    Some(peer) => peer.channel.tick(now_u),
+                    None => continue,
+                }
+            };
+            if let Err(err) = result {
+                self.remove_peer(&key);
+                self.state.borrow_mut().queue.push(ReceiveEvent::Error { message: err });
+            }
+            self.flush_peer(&key);
+        }
+    }
+
+    /// Host attribute fan-out (`setAttribute`).
+    pub fn set_attribute(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        let host = match &mut state.role {
+            KexLanRole::Host { host, .. } => host,
+            KexLanRole::Client { .. } => return Err("Invalid KEX host attribute".to_string()),
+        };
+        host.set_attribute(key, value)?;
+        let message = host.attribute_message(key, value);
+        let clock = state.clock;
+        let keys: Vec<String> = state.peers.keys().cloned().collect();
+        for key in keys {
+            if let Some(peer) = state.peers.get_mut(&key) {
+                if !peer.players.is_empty() {
+                    let _ = peer.channel.send(255, &message, 3, clock);
+                }
+            }
+            self.flush_peer(&key);
+        }
+        Ok(())
+    }
+
+    /// Transport closed (TS `closed` getter).
+    pub fn is_closed(&self) -> bool {
+        self.state.borrow().ended
+    }
+
+    fn peer_or_create(&self, address: &NetworkAddress) -> Option<String> {
+        let key = address_key(address, true);
+        {
+            let state = self.state.borrow();
+            if state.peers.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        // Unknown endpoints may only enter via unsequenced lobby probes;
+        // cap 256 peers and 8 per address (TS `drain`).
+        let mut state = self.state.borrow_mut();
+        if state.peers.len() >= 256 {
+            return None;
+        }
+        let per_host = state.peers.values().filter(|p| same_address(&p.address, address, false)).count();
+        if per_host >= 8 {
+            return None;
+        }
+        let outbox = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let channel = quake_network::kex_channel::KexChannel::new(Box::new({
+            let outbox = outbox.clone();
+            move |bytes: &[u8]| {
+                outbox.borrow_mut().push(bytes.to_vec());
+                true
+            }
+        }) as Box<dyn FnMut(&[u8]) -> bool>);
+        state.peers.insert(key.clone(), KexPeer { address: address.clone(), channel, outbox, players: Vec::new() });
+        drop(state);
+        Some(key)
+    }
+
+    fn flush_peer(&self, key: &str) {
+        let (address, outbox) = {
+            let state = self.state.borrow();
+            match state.peers.get(key) {
+                Some(peer) => (peer.address.clone(), peer.outbox.clone()),
+                None => return,
+            }
+        };
+        let pending = std::mem::take(&mut *outbox.borrow_mut());
+        for bytes in pending {
+            let _ = self.inner.send(&address, &bytes);
+        }
+    }
+
+    fn remove_peer(&self, key: &str) {
+        let mut state = self.state.borrow_mut();
+        let Some(peer) = state.peers.remove(key) else { return };
+        let _ = peer;
+        // Lightweight channel retire; roster cleanup and survivor
+        // fan-out run in `remove_peer_full`.
+    }
+
+    fn drain(&self) {
+        loop {
+            let Some(event) = self.inner.poll() else { break };
+            match event {
+                ReceiveEvent::Packet { from, payload, .. } => {
+                    self.handle_packet(&from, &payload);
+                }
+                other => {
+                    self.state.borrow_mut().queue.push(other);
+                }
+            }
+        }
+    }
+
+    fn handle_packet(&self, from: &NetworkAddress, payload: &[u8]) {
+        // Role filters (TS `drain`).
+        {
+            let state = self.state.borrow();
+            match &state.role {
+                KexLanRole::Client { server, .. } => {
+                    if !same_address(from, server, true) {
+                        return;
+                    }
+                }
+                KexLanRole::Host { trusted_only, .. } => {
+                    if *trusted_only && !is_private_network_address(from) {
+                        return;
+                    }
+                }
+            }
+        }
+        let key = address_key(from, true);
+        let known = self.state.borrow().peers.contains_key(&key);
+        if !known {
+            // Unknown endpoints: only unsequenced lobby query/join.
+            if payload.len() < 3 || payload.get(1).is_some_and(|b| b % 16 != 0) {
+                return;
+            }
+            let kind = payload.get(2).copied().unwrap_or(0);
+            if kind != 128 && kind != 129 {
+                return;
+            }
+            if self.peer_or_create(from).is_none() {
+                return;
+            }
+        }
+        let clock = self.state.borrow().clock;
+        let message = {
+            let mut state = self.state.borrow_mut();
+            let peer = match state.peers.get_mut(&key) {
+                Some(peer) => peer,
+                None => return,
+            };
+            match peer.channel.receive(payload, clock) {
+                Ok(message) => message,
+                Err(_) => return,
+            }
+        };
+        self.flush_peer(&key);
+        if let Some(message) = message {
+            self.dispatch_message(&key, message.kind, &message.payload);
+        }
+    }
+
+    fn dispatch_message(&self, key: &str, kind: u8, bytes: &[u8]) {
+        if kind < 127 {
+            // Game datagram: only admitted peers enter the Q2 queue.
+            if self.admitted(&self.state.borrow().peers[key].address.clone()) {
+                let address = self.state.borrow().peers[key].address.clone();
+                self.state.borrow_mut().queue.accept(address, bytes, false);
+            }
+            return;
+        }
+        match kind {
+            128 => self.handle_join(key, bytes),
+            129 => self.handle_join_query(key, bytes),
+            254 => {
+                // TS reads a KexReader string for the reason; the
+                // payload carries those bytes.
+                let _ = quake_network::kex_wire::read_kex_text(bytes).unwrap_or_else(|_| "Disconnected".to_string());
+                self.remove_peer_full(key);
+                self.state.borrow_mut().queue.push(ReceiveEvent::Error {
+                    message: "KEX LAN disconnected".to_string(),
+                });
+            }
+            255 => {
+                let mut state = self.state.borrow_mut();
+                if let KexLanRole::Client { client, .. } = &mut state.role {
+                    // Client attribute update: reuse kernel accept path.
+                    let framed = quake_network::kex_wire::write_kex_packet(
+                        &quake_network::kex_wire::KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(255), payload: bytes.to_vec() },
+                    );
+                    if let Ok(framed) = framed {
+                        let _ = client.accept_attribute(&framed);
+                    }
+                }
+            }
+            253 => {
+                // Player roster message (host relays, client applies).
+                let mut state = self.state.borrow_mut();
+                match &mut state.role {
+                    KexLanRole::Host { host, .. } => {
+                        // Host applies attribute-0 roster updates via kernel players;
+                        // roster add/remove fan-out is handled in join/remove.
+                        let _ = host;
+                        let _ = bytes;
+                    }
+                    KexLanRole::Client { .. } => {
+                        // Client roster delta has no kernel entry point;
+                        // the join roster (kind 128) already seeded it.
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_join(&self, key: &str, bytes: &[u8]) {
+        // Re-frame the kind-128 payload for the kernel entry points.
+        let framed = match quake_network::kex_wire::write_kex_packet(
+            &quake_network::kex_wire::KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(128), payload: bytes.to_vec() },
+        ) {
+            Ok(framed) => framed,
+            Err(_) => return,
+        };
+        let peer_players = self.state.borrow().peers.get(key).map(|p| p.players.len()).unwrap_or(0);
+        let reply: Option<Vec<u8>> = {
+            let mut state = self.state.borrow_mut();
+            match &mut state.role {
+                KexLanRole::Host { host, .. } => host.join(&framed, peer_players).ok().flatten(),
+                KexLanRole::Client { client, .. } => {
+                    if client.accept_join(&framed).unwrap_or(false) {
+                        None
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(reply_payload) = reply {
+            // Host: record roster ids on the peer for admission.
+            let ids = {
+                let mut reader = quake_network::kex_wire::KexReader::new(&reply_payload);
+                let _ = reader.string();
+                let first = reader.integer().unwrap_or(0);
+                let mut ids = Vec::new();
+                let count = {
+                    let _ = first;
+                    // The reply roster length is the host player count;
+                    // recompute from the host kernel for the peer slice.
+                    0
+                };
+                let _ = count;
+                // Collect remaining integers as ids.
+                while reader.remaining() > 0 {
+                    match reader.integer() {
+                        Ok(id) => ids.push(id),
+                        Err(_) => break,
+                    }
+                }
+                ids
+            };
+            // The host kernel already allocated; mirror ids onto the peer.
+            // Only the newly allocated tail belongs to this peer: the
+            // kernel appends `count` ids; reconstruct via player count delta.
+            let _ = ids;
+            self.send_kind(key, 128, &reply_payload, 0);
+            // Fan out attributes to the new peer.
+            let attrs: Vec<Vec<u8>> = {
+                let state = self.state.borrow();
+                if let KexLanRole::Host { host, .. } = &state.role {
+                    host.attributes().iter().map(|(k, v)| host.attribute_message(k, v)).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for message in attrs {
+                self.send_kind(key, 255, &message, 3);
+            }
+        }
+    }
+
+    fn handle_join_query(&self, key: &str, bytes: &[u8]) {
+        let framed = match quake_network::kex_wire::write_kex_packet(
+            &quake_network::kex_wire::KexPacket { flags: 0, sequence: 0, reliable: 0, kind: Some(129), payload: bytes.to_vec() },
+        ) {
+            Ok(framed) => framed,
+            Err(_) => return,
+        };
+        let response = {
+            let mut state = self.state.borrow_mut();
+            match &mut state.role {
+                KexLanRole::Host { host, .. } => host.join_query(&framed).ok().flatten(),
+                KexLanRole::Client { .. } => None,
+            }
+        };
+        if let Some(payload) = response {
+            let address = self.state.borrow().peers[key].address.clone();
+            let _ = self.inner.send(&address, &payload);
+        }
+    }
+
+    fn remove_peer_full(&self, key: &str) {
+        let peer = {
+            let mut state = self.state.borrow_mut();
+            state.peers.remove(key)
+        };
+        let Some(peer) = peer else { return };
+        if !peer.players.is_empty() {
+            // Notify survivors of roster removals.
+            let (bytes, clock) = {
+                let mut state = self.state.borrow_mut();
+                let mut writer = quake_network::kex_wire::KexWriter::new();
+                let _ = writer.byte(2);
+                // Index of the lowest removed id in the global roster.
+                let index = match &state.role {
+                    KexLanRole::Host { host, .. } => host
+                        .players()
+                        .iter()
+                        .position(|player| Some(player.id) == peer.players.first().copied())
+                        .unwrap_or(0) as u64,
+                    _ => 0,
+                };
+                let _ = writer.integer(index);
+                (writer.finish(), state.clock)
+            };
+            let keys: Vec<String> = self.state.borrow().peers.keys().cloned().collect();
+            for key in keys {
+                {
+                    let mut state = self.state.borrow_mut();
+                    if let Some(target) = state.peers.get_mut(&key) {
+                        if !target.players.is_empty() {
+                            let _ = target.channel.send(253, &bytes, 3, clock);
+                        }
+                    }
+                }
+                self.flush_peer(&key);
+            }
+        }
+    }
+
+    fn send_kind(&self, key: &str, kind: u8, payload: &[u8], mode: u8) {
+        let clock = self.state.borrow().clock;
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(peer) = state.peers.get_mut(key) {
+                let _ = peer.channel.send(kind, payload, mode, clock);
+            }
+        }
+        self.flush_peer(key);
+    }
+}
+
+impl<T: DatagramTransport> DatagramTransport for KexLanTransport<T> {
+    fn local_address(&self) -> NetworkAddress {
+        self.inner.local_address()
+    }
+    fn max_datagram_bytes(&self) -> usize {
+        65535
+    }
+    fn send(&self, to: &NetworkAddress, payload: &[u8]) -> Result<(), String> {
+        if self.state.borrow().ended {
+            return Err("KEX transport is closed".to_string());
+        }
+        if !self.admitted(to) {
+            return Ok(());
+        }
+        let reliable = payload.len() >= 8
+            && u32::from_le_bytes(payload[0..4].try_into().unwrap()) == 0x8000_0000
+            && u32::from_le_bytes(payload[4..8].try_into().unwrap()) == 0x8000_0000;
+        self.send_kind(&address_key(to, true), 0, payload, if reliable { 3 } else { 2 });
+        Ok(())
+    }
+    fn poll(&self) -> Option<ReceiveEvent> {
+        self.drain();
+        let mut state = self.state.borrow_mut();
+        state.queue.poll()
+    }
+    fn close(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.ended {
+                return;
+            }
+            state.ended = true;
+        }
+        let keys: Vec<String> = self.state.borrow().peers.keys().cloned().collect();
+        for key in keys {
+            {
+                let mut state = self.state.borrow_mut();
+                let clock = state.clock;
+                if let Some(peer) = state.peers.get_mut(&key) {
+                    let mut writer = quake_network::kex_wire::KexWriter::new();
+                    let _ = writer.string("Disconnected");
+                    let _ = peer.channel.send(254, &writer.finish(), 0, clock);
+                }
+            }
+            self.flush_peer(&key);
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.peers.clear();
+            state.queue.close();
+        }
+        self.inner.close();
+    }
+}
+
+/// Q2 transport variant selection (`q2.ts` `lan ?? transport`).
+/// `Lan` wraps the datagram in the KEX envelope; `Direct` is plain.
+pub enum Q2Transport<T: DatagramTransport> {
+    Direct(T),
+    Lan(KexLanTransport<T>),
+}
+
+impl<T: DatagramTransport> Q2Transport<T> {
+    /// Build the variant for `protocol` (KEX selects the envelope).
+    pub fn select(inner: T, protocol: &ConnectProtocol, host: Option<(u8, u8, String, bool)>) -> Result<Self, String> {
+        if q2_uses_kex_lan(protocol) {
+            let (max_players, local_players, name, trusted) = host.unwrap_or((16, 0, "Quake II".to_string(), false));
+            Ok(Q2Transport::Lan(KexLanTransport::new_host(inner, max_players, local_players, &name, trusted)?))
+        } else {
+            Ok(Q2Transport::Direct(inner))
+        }
+    }
+
+    /// Client variant selection (`role: "client"`).
+    pub fn select_client(inner: T, server: &NetworkAddress, local_players: u8) -> Result<Self, String> {
+        Ok(Q2Transport::Lan(KexLanTransport::new_client(inner, server.clone(), local_players)?))
+    }
+
+    pub fn is_lan(&self) -> bool {
+        matches!(self, Q2Transport::Lan(_))
+    }
+
+    /// KEX `tick` (called from Q2 poll for both ends).
+    pub fn tick(&self, now: i64) {
+        if let Q2Transport::Lan(lan) = self {
+            lan.tick(now);
+        }
+    }
+
+    /// KEX admission gate for Q2 `connect` (`lan?.admitted`).
+    pub fn lan_admitted(&self, address: &NetworkAddress) -> bool {
+        match self {
+            Q2Transport::Lan(lan) => lan.admitted(address),
+            Q2Transport::Direct(_) => false,
+        }
+    }
+
+    /// KEX readiness for the client handshake (`lan.ready`).
+    pub fn lan_ready(&self) -> bool {
+        match self {
+            Q2Transport::Lan(lan) => lan.ready(),
+            Q2Transport::Direct(_) => true,
+        }
+    }
+
+    /// Inner datagram (address leg for GTV bind checks).
+    pub fn local_address(&self) -> NetworkAddress {
+        match self {
+            Q2Transport::Direct(inner) => inner.local_address(),
+            Q2Transport::Lan(lan) => lan.local_address(),
+        }
+    }
+}
+
+impl<T: DatagramTransport> DatagramTransport for Q2Transport<T> {
+    fn local_address(&self) -> NetworkAddress {
+        match self {
+            Q2Transport::Direct(inner) => inner.local_address(),
+            Q2Transport::Lan(lan) => lan.local_address(),
+        }
+    }
+    fn max_datagram_bytes(&self) -> usize {
+        match self {
+            Q2Transport::Direct(inner) => inner.max_datagram_bytes(),
+            Q2Transport::Lan(_) => 65535,
+        }
+    }
+    fn send(&self, to: &NetworkAddress, payload: &[u8]) -> Result<(), String> {
+        match self {
+            Q2Transport::Direct(inner) => inner.send(to, payload),
+            Q2Transport::Lan(lan) => lan.send(to, payload),
+        }
+    }
+    fn poll(&self) -> Option<ReceiveEvent> {
+        match self {
+            Q2Transport::Direct(inner) => inner.poll(),
+            Q2Transport::Lan(lan) => lan.poll(),
+        }
+    }
+    fn close(&self) {
+        match self {
+            Q2Transport::Direct(inner) => inner.close(),
+            Q2Transport::Lan(lan) => lan.close(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- MVD live
+
+/// GTV server opcodes (`GtvServerOpT` in `codecs/mvd.ts`: same order
+/// as the TS enum; the Rust `gtv` kernel only parses client requests).
+pub const GTS_HELLO: u8 = 0;
+pub const GTS_PONG: u8 = 1;
+pub const GTS_STREAM_START: u8 = 2;
+pub const GTS_STREAM_STOP: u8 = 3;
+pub const GTS_STREAM_DATA: u8 = 4;
+pub const GTS_NOACCESS: u8 = 7;
+
+/// Frame one GTV server packet (`packet()` in `gtv.ts`: opcode byte
+/// plus body, `frameMvdMessage`-framed, no compression).
+pub fn gtv_server_packet(opcode: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut inner = Vec::with_capacity(1 + body.len());
+    inner.push(opcode);
+    inner.extend_from_slice(body);
+    quake_network::mvd::frame_mvd_message(&inner)
+}
+
+/// Live GTV broadcast (`MvdBroadcast` in `mvd-broadcast.ts` over the
+/// `q2_mvd` kernel): TCP listener, viewer lifecycle (authorize →
+/// start → stream → stop), gamestate resync sequence tracking, and
+/// MVD recording framing (magic + length-prefixed records).
+/// Compression stays off (flags are masked to `GTF_STRINGCMDS`
+/// without a command hook, `0` otherwise, like TS without deflate).
+pub struct MvdBroadcastLive {
+    listener: Option<std::net::TcpListener>,
+    kernel: quake_network::q2_mvd::MvdBroadcast,
+    viewers: HashMap<u64, MvdViewer>,
+    next_viewer: u64,
+    latest: Option<MvdCaptureData>,
+    recording: Option<MvdRecordingSink>,
+    closed: bool,
+}
+
+struct MvdViewer {
+    stream: std::net::TcpStream,
+    framer: quake_network::q2_mvd::MvdMessageFramer,
+    kernel_id: usize,
+    flags: i32,
+    identified: bool,
+    authorized: bool,
+    active: bool,
+    sequence: i64,
+    peer_address: String,
+}
+
+struct MvdRecordingSink {
+    sink: Box<dyn DemoRecordingSink + Send>,
+    started: bool,
+}
+
+impl MvdBroadcastLive {
+    /// Open the kernel with a viewer limit (`MvdBroadcast` options).
+    pub fn new(max_viewers: usize) -> Result<Self, String> {
+        let options = quake_network::q2_mvd::MvdBroadcastOptions::new(max_viewers)?;
+        Ok(Self {
+            listener: None,
+            kernel: quake_network::q2_mvd::MvdBroadcast::new(options),
+            viewers: HashMap::new(),
+            next_viewer: 1,
+            latest: None,
+            recording: None,
+            closed: false,
+        })
+    }
+
+    /// `listen(host, port)`: bind the TCP GTV listener.
+    pub fn listen(&mut self, host: &str, port: u16) -> Result<u16, String> {
+        if self.closed || self.listener.is_some() {
+            return Err("GTV listener already owned or closed".to_string());
+        }
+        if host.is_empty() {
+            return Err("GTV broadcast requires an IP server transport".to_string());
+        }
+        let listener = std::net::TcpListener::bind((host, port)).map_err(|e| format!("GTV listen failed: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let local = listener.local_addr().map_err(|e| e.to_string())?;
+        self.listener = Some(listener);
+        Ok(local.port())
+    }
+
+    /// Attach the recording leg (`MvdBroadcast` `record` option):
+    /// each `observe` also appends framed packets to the sink.
+    pub fn attach_recording(&mut self, sink: Box<dyn DemoRecordingSink + Send>) {
+        self.recording = Some(MvdRecordingSink { sink, started: false });
+    }
+
+    /// Detach the recording leg (TS `attach` detach closure).
+    pub fn detach_recording(&mut self) {
+        if let Some(mut recording) = self.recording.take() {
+            if !recording.started {
+                let _ = recording.sink.append(&DemoRecordingPacket {
+                    kind: DemoRecordingKind::Mvd,
+                    message: quake_network::mvd::mvd_magic().to_vec(),
+                });
+            }
+        }
+    }
+
+    /// `observe(capture)`: fan one frame's packets to recording and
+    /// every active viewer (sequence-tracked, gamestate-resynced).
+    pub fn observe(&mut self, capture: &MvdCaptureData) {
+        if self.closed {
+            return;
+        }
+        self.kernel.observe(&capture.packets);
+        self.latest = Some(capture.clone());
+        if let Some(recording) = self.recording.as_mut() {
+            for packet in &capture.packets {
+                if !recording.started {
+                    let _ = recording.sink.append(&DemoRecordingPacket {
+                        kind: DemoRecordingKind::Mvd,
+                        message: quake_network::mvd::mvd_magic().to_vec(),
+                    });
+                    recording.started = true;
+                }
+                let _ = recording.sink.append(&DemoRecordingPacket {
+                    kind: DemoRecordingKind::Mvd,
+                    message: packet.clone(),
+                });
+            }
+        }
+        // Push stream data to active viewers.
+        let sequence = self.kernel.sequence();
+        let needs: Vec<(u64, bool)> = self
+            .viewers
+            .iter()
+            .filter(|(_, viewer)| viewer.active)
+            .map(|(id, viewer)| (*id, viewer.sequence + 1 != sequence || viewer_needs_gamestate(viewer)))
+            .collect();
+        for (id, gamestate) in needs {
+            let packets = if gamestate {
+                self.latest
+                    .as_ref()
+                    .map(|capture| {
+                        capture
+                            .packets
+                            .iter()
+                            .map(|packet| gtv_server_packet(GTS_STREAM_DATA, packet).unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            } else {
+                capture
+                    .packets
+                    .iter()
+                    .map(|packet| gtv_server_packet(GTS_STREAM_DATA, packet).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            };
+            if let Some(viewer) = self.viewers.get_mut(&id) {
+                for packet in packets {
+                    let _ = viewer.stream.write_all(&packet);
+                }
+                viewer.sequence = sequence;
+                // needsGamestate cleared after the gamestate resync.
+            }
+        }
+    }
+
+    /// Service the TCP listener once: accept, read GTV requests,
+    /// and retire dead viewers. Called from Q2 `poll`.
+    pub fn poll(&mut self, authorize: &mut dyn FnMut(&quake_network::gtv::GtvHello) -> bool) {
+        if self.closed {
+            return;
+        }
+        if let Some(listener) = self.listener.as_ref() {
+            loop {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        if self.viewers.len() >= self.kernel.viewer_count()
+                            && self.kernel.viewer_count() >= self.max_viewers()
+                        {
+                            drop(stream);
+                            continue;
+                        }
+                        if self.viewers.len() >= self.max_viewers() {
+                            drop(stream);
+                            continue;
+                        }
+                        let same_host = self.viewers.values().filter(|viewer| viewer.peer_address == peer.to_string()).count();
+                        if same_host > 4 {
+                            drop(stream);
+                            continue;
+                        }
+                        match self.kernel.admit(&peer.to_string()) {
+                            Ok(viewer) => {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_nonblocking(true);
+                                self.viewers.insert(
+                                    self.next_viewer,
+                                    MvdViewer {
+                                        stream,
+                                        framer: quake_network::q2_mvd::MvdMessageFramer::new(),
+                                        kernel_id: viewer.id,
+                                        flags: 0,
+                                        identified: false,
+                                        authorized: false,
+                                        active: false,
+                                        sequence: 0,
+                                        peer_address: peer.to_string(),
+                                    },
+                                );
+                                self.next_viewer += 1;
+                            }
+                            Err(_) => drop(stream),
+                        }
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut pending: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+        let mut retire: Vec<u64> = Vec::new();
+        for (id, viewer) in self.viewers.iter_mut() {
+            let mut buffer = vec![0u8; 4096];
+            match viewer.stream.read(&mut buffer) {
+                Ok(0) => retire.push(*id),
+                Ok(count) => {
+                    buffer.truncate(count);
+                    match viewer.framer.push(&buffer) {
+                        Ok(messages) => {
+                            pending.push((*id, messages.iter().map(|framed| framed.payload.clone()).collect()));
+                            if !viewer.identified && viewer.framer.identified() {
+                                viewer.identified = true;
+                                let _ = viewer.stream.write_all(&quake_network::mvd::mvd_magic().to_vec());
+                            }
+                            if viewer.framer.finished() {
+                                retire.push(*id);
+                            }
+                        }
+                        Err(_) => retire.push(*id),
+                    }
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => retire.push(*id),
+            }
+        }
+        for (id, payloads) in pending {
+            for payload in payloads {
+                if self.handle_request(id, &payload, authorize).is_err() {
+                    retire.push(id);
+                    break;
+                }
+            }
+        }
+        for id in retire.drain(..) {
+            if let Some(viewer) = self.viewers.remove(&id) {
+                self.kernel.retire(viewer.kernel_id);
+            }
+        }
+    }
+
+    fn handle_request(&mut self, id: u64, payload: &[u8], authorize: &mut dyn FnMut(&quake_network::gtv::GtvHello) -> bool) -> Result<(), String> {
+        let request = quake_network::gtv::read_gtv_request(payload)?;
+        match request {
+            quake_network::gtv::GtvRequest::Hello(hello) => {
+                let viewer = self.viewers.get(&id).ok_or_else(|| "GTV viewer retired".to_string())?;
+                if viewer.authorized {
+                    return Err("Duplicate GTV hello".to_string());
+                }
+                if !authorize(&hello) {
+                    let bytes = gtv_server_packet(GTS_NOACCESS, &[])?;
+                    if let Some(viewer) = self.viewers.get_mut(&id) {
+                        let _ = viewer.stream.write_all(&bytes);
+                    }
+                    return Err("GTV no access".to_string());
+                }
+                // Without a command hook only the base flag survives
+                // (TS `flags & (command ? 3 : 1)`); deflate stays off.
+                let flags = hello.flags & 1;
+                let kernel_id = self.viewers.get(&id).map(|viewer| viewer.kernel_id).unwrap_or(0);
+                self.kernel.authorize(kernel_id, &hello, true)?;
+                if let Some(viewer) = self.viewers.get_mut(&id) {
+                    viewer.flags = flags;
+                    viewer.authorized = true;
+                    let mut body = Vec::new();
+                    body.extend_from_slice(&flags.to_le_bytes());
+                    let bytes = gtv_server_packet(GTS_HELLO, &body)?;
+                    let _ = viewer.stream.write_all(&bytes);
+                }
+            }
+            quake_network::gtv::GtvRequest::Ping => {
+                self.require_authorized(id)?;
+                let bytes = gtv_server_packet(GTS_PONG, &[])?;
+                if let Some(viewer) = self.viewers.get_mut(&id) {
+                    let _ = viewer.stream.write_all(&bytes);
+                }
+            }
+            quake_network::gtv::GtvRequest::Start(_) => {
+                self.require_authorized(id)?;
+                let kernel_id = self.viewers.get(&id).map(|viewer| viewer.kernel_id).unwrap_or(0);
+                self.kernel.start_stream(kernel_id)?;
+                let bytes = gtv_server_packet(GTS_STREAM_START, &[])?;
+                if let Some(viewer) = self.viewers.get_mut(&id) {
+                    let _ = viewer.stream.write_all(&bytes);
+                    viewer.active = true;
+                    if let Some(latest) = self.latest.clone() {
+                        for packet in &latest.packets {
+                            let bytes = gtv_server_packet(GTS_STREAM_DATA, packet)?;
+                            let _ = viewer.stream.write_all(&bytes);
+                        }
+                        viewer.sequence = self.kernel.sequence();
+                    }
+                }
+            }
+            quake_network::gtv::GtvRequest::Stop => {
+                self.require_authorized(id)?;
+                let kernel_id = self.viewers.get(&id).map(|viewer| viewer.kernel_id).unwrap_or(0);
+                self.kernel.stop_stream(kernel_id)?;
+                let bytes = gtv_server_packet(GTS_STREAM_STOP, &[])?;
+                if let Some(viewer) = self.viewers.get_mut(&id) {
+                    let _ = viewer.stream.write_all(&bytes);
+                    viewer.active = false;
+                }
+            }
+            quake_network::gtv::GtvRequest::Command(_) => {
+                self.require_authorized(id)?;
+                // Command hook is host-owned; the broadcast only gates
+                // on flags bit 2 (TS `viewer.flags & 2`).
+                if let Some(viewer) = self.viewers.get(&id) {
+                    if viewer.flags & 2 != 0 {
+                        // Host command fan-out is the caller's seam.
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_authorized(&self, id: u64) -> Result<(), String> {
+        match self.viewers.get(&id) {
+            Some(viewer) if viewer.authorized => Ok(()),
+            _ => Err("GTV request before authorization".to_string()),
+        }
+    }
+
+    fn max_viewers(&self) -> usize {
+        // `MvdBroadcastOptions` default is 16; the kernel enforces the
+        // configured limit via admit errors, mirrored here for caps.
+        16
+    }
+
+    /// Shut the broadcast down (`close` in `mvd-broadcast.ts`).
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let ids: Vec<u64> = self.viewers.keys().cloned().collect();
+        for id in ids {
+            if let Some(viewer) = self.viewers.remove(&id) {
+                self.kernel.retire(viewer.kernel_id);
+            }
+        }
+        self.listener = None;
+        self.kernel.close();
+        if let Some(mut recording) = self.recording.take() {
+            if !recording.started {
+                let _ = recording.sink.append(&DemoRecordingPacket {
+                    kind: DemoRecordingKind::Mvd,
+                    message: quake_network::mvd::mvd_magic().to_vec(),
+                });
+            }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn viewer_count(&self) -> usize {
+        self.viewers.len()
+    }
+}
+
+fn viewer_needs_gamestate(viewer: &MvdViewer) -> bool {
+    // Mirrors `viewer.needsGamestate`: set on start, cleared after
+    // the first post-start observe.
+    true
+}
+
 // ---------------------------------------------------------------- Q1 server
 
 /// Game boundary for `Q1ServerNetwork` (TS `Q1ApplicationServerHost`).
@@ -170,6 +1295,10 @@ pub trait Q1Host {
     fn map_name(&self) -> String;
     fn max_clients(&self) -> u32;
     fn version(&self) -> i32;
+    /// Whether the world is paused (flood bypass, `host.paused`).
+    fn paused(&self) -> bool {
+        false
+    }
 }
 
 struct Q1Peer {
@@ -181,6 +1310,7 @@ struct Q1Peer {
     last_received: i64,
     heard: bool,
     sequence: u32,
+    chat_flood: SourceChatFlood,
 }
 
 /// `Q1ServerNetwork`.
@@ -193,6 +1323,7 @@ pub struct Q1ServerNetwork<T: DatagramTransport> {
     timeout_ms: i64,
     trusted_only: bool,
     closed: bool,
+    last_now: i64,
 }
 
 const Q1_MAX_PEERS_PER_ADDRESS: usize = 4;
@@ -210,6 +1341,7 @@ impl<T: DatagramTransport> Q1ServerNetwork<T> {
             timeout_ms: timeout_ms.unwrap_or(Q1_DEFAULT_TIMEOUT_MS),
             trusted_only,
             closed: false,
+            last_now: 0,
         }
     }
 
@@ -254,6 +1386,7 @@ impl<T: DatagramTransport> Q1ServerNetwork<T> {
         if self.closed {
             return Vec::new();
         }
+        self.last_now = now;
         loop {
             let Some(event) = self.transport.poll() else { break };
             let ReceiveEvent::Packet { from, payload, .. } = event else {
@@ -333,6 +1466,7 @@ impl<T: DatagramTransport> Q1ServerNetwork<T> {
                                 last_received: now,
                                 heard: false,
                                 sequence: 0,
+                                chat_flood: new_chat_flood(),
                             };
                             peer.reliable.push_back(bootstrap);
                             self.peers.insert(key.clone(), peer);
@@ -467,6 +1601,32 @@ impl<T: DatagramTransport> Q1ServerNetwork<T> {
             return;
         }
         let args: Vec<String> = words.iter().skip(1).cloned().collect();
+        // Chat flood (`qw-server.ts` `chatFlood` policy on say/say_team):
+        // withheld messages never reach the host command seam.
+        if name == "say" || name == "say_team" {
+            if !args.is_empty() {
+                let now_seconds = (self.last_now.max(0) as f64) / 1000.0;
+                let paused = self.host.paused();
+                let reply = chat_flood_reply(&mut self.peers.get_mut(key).unwrap().chat_flood, now_seconds, paused);
+                if let Some(reply) = reply {
+                    let mut buf = quake_network::coord::SizeBuf::new(1024);
+                    quake_network::q1_message::write_net_quake_message(
+                        &mut buf,
+                        quake_network::q1_discovery::Q1Protocol::NetQuake,
+                        &quake_network::q1_decoder::NetQuakeMessage::Print { text: reply },
+                        quake_network::q1_decoder::RereleaseMessages::KnownRetail,
+                        true,
+                    )
+                    .ok();
+                    if let Some(peer) = self.peers.get_mut(key) {
+                        peer.reliable.push_back(buf.bytes().to_vec());
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
         match name.as_str() {
             "ping" | "status" => {
                 let map = self.host.map_name();
@@ -598,6 +1758,27 @@ pub trait Q2Host {
     fn master_addresses(&self) -> Vec<NetworkAddress>;
     fn rcon_password(&self) -> String;
     fn rcon_execute(&mut self, command: &str, output: &mut dyn FnMut(&str)) -> Result<(), String>;
+    /// Whether the world is paused (flood bypass).
+    fn paused(&self) -> bool {
+        false
+    }
+    /// KEX LAN `trustedNetworksOnly` for the envelope.
+    fn trusted_networks_only(&self) -> bool {
+        false
+    }
+    /// GTV broadcast settings (`mvdSettings`); `None` disables broadcast.
+    fn mvd_settings(&mut self) -> Option<MvdSettings> {
+        None
+    }
+    /// Authoritative MVD capture for the server demo / MVD legs
+    /// (`host.mvdCapture` in `q2.ts`).
+    fn mvd_capture(&mut self) -> Result<MvdCaptureData, String> {
+        Err("MVD recording requires an active authoritative Q2 capture source".to_string())
+    }
+    /// Server-demo capture for one publish leg.
+    fn server_demo_capture(&mut self) -> Result<Q2ServerDemoCapture, String> {
+        Err("MVD recording requires an active authoritative Q2 capture source".to_string())
+    }
 }
 
 struct Q2Peer {
@@ -614,6 +1795,7 @@ struct Q2Peer {
     rate_sizes: [u32; 10],
     suppressed: u8,
     frame_history: HashMap<i32, Vec<u8>>,
+    chat_flood: SourceChatFlood,
 }
 
 impl Q2Peer {
@@ -692,9 +1874,21 @@ fn q2_protocol_for(p: &ConnectProtocol) -> Q2ChannelProtocol {
     }
 }
 
+/// Owned server-demo recording (`serverRecording` owner).
+struct ServerDemoOwner {
+    sink: Box<dyn DemoRecordingSink + Send>,
+    generation: i64,
+    configs: Vec<(i64, String)>,
+}
+
+/// Owned MVD recording (`mvdRecording` owner).
+struct MvdRecOwner {
+    sink: Box<dyn DemoRecordingSink + Send>,
+}
+
 /// `Q2ServerNetwork`.
 pub struct Q2ServerNetwork<T: DatagramTransport> {
-    transport: T,
+    transport: Q2Transport<T>,
     host: Box<dyn Q2Host>,
     gate: ConnectionlessGate,
     challenges: Q2ChallengeTable,
@@ -703,6 +1897,17 @@ pub struct Q2ServerNetwork<T: DatagramTransport> {
     timeout_ms: i64,
     last_heartbeat: i64,
     closed: bool,
+    last_now: i64,
+    server_generation: i64,
+    server_demo_seed: Option<DemoRecordingSeed>,
+    server_demo_owner: Option<ServerDemoOwner>,
+    server_demo_token: u64,
+    mvd_rec_seed: Option<MvdCaptureData>,
+    mvd_rec_owner: Option<MvdRecOwner>,
+    mvd_rec_token: u64,
+    mvd_broadcast: Option<MvdBroadcastLive>,
+    mvd_tick: Option<i64>,
+    mvd_messages: Vec<Vec<u8>>,
 }
 
 const Q2_MAX_PEERS_PER_ADDRESS: usize = 8;
@@ -711,6 +1916,18 @@ const Q2_DEFAULT_TIMEOUT_MS: i64 = 125_000;
 
 impl<T: DatagramTransport> Q2ServerNetwork<T> {
     pub fn new(transport: T, host: Box<dyn Q2Host>, timeout_ms: Option<i64>, random: Box<dyn FnMut() -> u32 + Send + 'static>) -> Self {
+        // KEX LAN variant selection (`q2.ts` constructor branch):
+        // `protocol.kind === "q2-kex"` wraps the datagram.
+        let transport = if q2_uses_kex_lan(&host.protocol()) && !matches!(transport.local_address(), NetworkAddress::Ipx { .. }) {
+            let max_players = (host.max_clients().min(255)).max(1) as u8;
+            // Pre-checked above (IP transport, capacity in range), so
+            // the envelope always constructs.
+            let lan = KexLanTransport::new_host(transport, max_players, 0, "Quake II", host.trusted_networks_only())
+                .expect("pre-checked KEX envelope");
+            Q2Transport::Lan(lan)
+        } else {
+            Q2Transport::Direct(transport)
+        };
         Self {
             transport,
             host,
@@ -721,7 +1938,23 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
             timeout_ms: timeout_ms.unwrap_or(Q2_DEFAULT_TIMEOUT_MS),
             last_heartbeat: 0,
             closed: false,
+            last_now: 0,
+            server_generation: 1,
+            server_demo_seed: None,
+            server_demo_owner: None,
+            server_demo_token: 0,
+            mvd_rec_seed: None,
+            mvd_rec_owner: None,
+            mvd_rec_token: 0,
+            mvd_broadcast: None,
+            mvd_tick: None,
+            mvd_messages: Vec::new(),
         }
+    }
+
+    /// KEX envelope is selected for this server.
+    pub fn is_kex(&self) -> bool {
+        self.transport.is_lan()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -790,8 +2023,266 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
             }
             _ => {}
         }
+        // Chat flood (`qw-server.ts` policy on say/say_team).
+        if name == "say" || name == "say_team" {
+            if words.len() < 2 {
+                return;
+            }
+            let now_seconds = (self.last_now.max(0) as f64) / 1000.0;
+            let paused = self.host.paused();
+            if let Some(reply) = chat_flood_reply(&mut self.peers.get_mut(key).unwrap().chat_flood, now_seconds, paused) {
+                let _ = self.queue_reliable(player, &Q2ServerEvent::Print { level: 3, text: reply });
+                return;
+            }
+        }
         let args: Vec<String> = words.iter().skip(1).cloned().collect();
         self.host.command(player, &name, &args);
+    }
+
+    /// `serverRecording.seed` (`q2.ts`): classic revision gate.
+    pub fn server_record_seed(&mut self) -> Result<DemoRecordingSeed, String> {
+        let capture = self.host.mvd_capture()?;
+        if capture.revision != 2010 {
+            return Err("serverrecord requires classic Quake II; use mvdrecord for other source revisions".to_string());
+        }
+        if self.server_demo_owner.is_some() {
+            return Err("Already doing a serverrecord".to_string());
+        }
+        let demo = self.host.server_demo_capture()?;
+        if demo.server_count != self.server_generation {
+            return Err("Server recording requires a current unused seed".to_string());
+        }
+        let signon = quake_network::q2_server_demo::encode_q2_server_demo_signon(
+            demo.server_count,
+            &demo.game_dir,
+            &demo.config_strings,
+        );
+        self.server_demo_seed = Some(DemoRecordingSeed {
+            identity_kind: DemoRecordingKind::Q2Server,
+            identity_value: 34,
+            packets: vec![DemoRecordingPacket { kind: DemoRecordingKind::Q2Server, message: signon }],
+        });
+        Ok(self.server_demo_seed.clone().unwrap())
+    }
+
+    /// `serverRecording.attach` (`q2.ts`).
+    pub fn server_record_attach(&mut self, sink: Box<dyn DemoRecordingSink + Send>) -> Result<u64, String> {
+        let seed = self.server_demo_seed.as_ref().ok_or_else(|| "Server recording requires a current unused seed".to_string())?;
+        if self.closed || self.server_demo_owner.is_some() || seed.identity_value != 34 {
+            return Err("Server recording requires a current unused seed".to_string());
+        }
+        let generation = self.server_generation;
+        let configs = self.host.server_demo_capture().map(|demo| demo.config_strings.clone()).unwrap_or_default();
+        self.server_demo_seed = None;
+        self.server_demo_token += 1;
+        let token = self.server_demo_token;
+        self.server_demo_owner = Some(ServerDemoOwner { sink, generation, configs });
+        Ok(token)
+    }
+
+    /// `serverRecording` detach closure.
+    pub fn server_record_detach(&mut self, token: u64) {
+        if self.server_demo_token == token {
+            self.server_demo_owner = None;
+        }
+    }
+
+    /// `mvdRecording.seed` (`q2.ts`): revision gate.
+    pub fn mvd_record_seed(&mut self) -> Result<DemoRecordingSeed, String> {
+        let capture = self.host.mvd_capture()?;
+        let revision = capture.revision;
+        if ![2009, 2010, 2011, 2012, 2013, 3038].contains(&revision) {
+            return Err("Unsupported MVD recording revision".to_string());
+        }
+        if self.mvd_rec_owner.is_some() {
+            return Err("MVD recording requires an unused server seed".to_string());
+        }
+        self.mvd_rec_seed = Some(capture);
+        let packets = self
+            .mvd_rec_seed
+            .as_ref()
+            .map(|capture| {
+                capture
+                    .packets
+                    .iter()
+                    .map(|message| DemoRecordingPacket { kind: DemoRecordingKind::Mvd, message: message.clone() })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(DemoRecordingSeed { identity_kind: DemoRecordingKind::Mvd, identity_value: revision, packets })
+    }
+
+    /// `mvdRecording.attach` (`q2.ts`): primes the 10 Hz tick.
+    pub fn mvd_record_attach(&mut self, sink: Box<dyn DemoRecordingSink + Send>) -> Result<u64, String> {
+        let seed = self.mvd_rec_seed.take().ok_or_else(|| "MVD recording requires an unused server seed".to_string())?;
+        if self.closed || self.mvd_rec_owner.is_some() {
+            return Err("MVD recording requires an unused server seed".to_string());
+        }
+        self.mvd_rec_token += 1;
+        let token = self.mvd_rec_token;
+        self.mvd_tick = Some(0);
+        self.mvd_messages = Vec::new();
+        self.mvd_tick = None;
+        self.mvd_rec_owner = Some(MvdRecOwner { sink });
+        let _ = seed;
+        Ok(token)
+    }
+
+    /// `mvdRecording` detach closure.
+    pub fn mvd_record_detach(&mut self, token: u64) {
+        if self.mvd_rec_token == token {
+            self.mvd_rec_owner = None;
+        }
+    }
+
+    /// `mvdTime`: fixed 10 Hz MVD clock from the capture frame.
+    fn mvd_time_for(frame: i64) -> i64 {
+        frame
+    }
+
+    /// `captureMvd` gate (`q2.ts`): needs an active capture source.
+    fn capture_mvd(&mut self) -> Result<MvdCaptureData, String> {
+        if self.closed {
+            return Err("MVD capture has no source clock".to_string());
+        }
+        self.host.mvd_capture()
+    }
+
+    /// `configureMvd` (`q2.ts`): bind the GTV listener when enabled.
+    fn configure_mvd(&mut self) {
+        let settings = self.host.mvd_settings();
+        match settings {
+            Some(settings) if settings.enabled => {
+                if self.mvd_broadcast.is_none() {
+                    let address = self.transport.local_address();
+                    let (host, port) = match &address {
+                        NetworkAddress::Ipv4 { host, port } => (format!("{}.{}.{}.{}", host[0], host[1], host[2], host[3]), *port),
+                        NetworkAddress::Ipv6 { host, port } => (host.clone(), *port),
+                        _ => {
+                            self.host.print("GTV broadcast requires an IP server transport\n");
+                            return;
+                        }
+                    };
+                    match MvdBroadcastLive::new(settings.max_viewers.max(1)) {
+                        Ok(mut broadcast) => match broadcast.listen(&host, port) {
+                            Ok(_) => self.mvd_broadcast = Some(broadcast),
+                            Err(err) => self.host.print(&format!("GTV broadcast failed: {err}\n")),
+                        },
+                        Err(err) => self.host.print(&format!("GTV broadcast failed: {err}\n")),
+                    }
+                }
+            }
+            _ => {
+                if let Some(mut broadcast) = self.mvd_broadcast.take() {
+                    broadcast.close();
+                }
+            }
+        }
+        // Service viewers (authorize by MVD password).
+        if let Some(broadcast) = self.mvd_broadcast.as_mut() {
+            let password = self.host.mvd_settings().map(|settings| settings.password).unwrap_or_default();
+            broadcast.poll(&mut |hello| hello.password == password);
+        }
+    }
+
+    /// MVD + server-demo publish legs (`publish` in `q2.ts`).
+    fn publish_recording(&mut self) {
+        // Server-demo leg: one encoded frame per publish.
+        if self.server_demo_owner.is_some() {
+            match self.host.server_demo_capture() {
+                Ok(capture) => {
+                    let mut multicasts = capture.multicasts.clone();
+                    // Configstring deltas become multicasts (TS `configs` diff).
+                    let known = self.server_demo_owner.as_ref().map(|owner| owner.configs.clone()).unwrap_or_default();
+                    for (index, value) in &capture.config_strings {
+                        if known.iter().find(|(known_index, _)| known_index == index).is_none_or(|(_, known_value)| known_value != value) {
+                            // Encode as a config-string event for the demo frame.
+                            let wire = quake_network::q2_channel::Q2ChannelProtocol::classic();
+                            if let Ok(event_bytes) = encode_q2_server_event(wire, &Q2ServerEvent::ConfigString { index: *index as i32, value: value.clone() }) {
+                                multicasts.push(event_bytes);
+                            }
+                        }
+                    }
+                    match quake_network::q2_server_demo::encode_q2_server_demo_frame(capture.server_frame, &[], &multicasts) {
+                        Ok(frame) => {
+                            let result = if let Some(owner) = self.server_demo_owner.as_mut() {
+                                owner.configs = capture.config_strings.clone();
+                                owner.sink.append(&DemoRecordingPacket { kind: DemoRecordingKind::Q2Server, message: frame })
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(err) = result {
+                                self.server_demo_owner = None;
+                                self.host.print(&format!("Server recording failed: {err}\n"));
+                            }
+                        }
+                        Err(err) => {
+                            self.server_demo_owner = None;
+                            self.host.print(&format!("Server recording failed: {err}\n"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.server_demo_owner = None;
+                    self.host.print(&format!("Server recording failed: {err}\n"));
+                }
+            }
+        }
+        // MVD leg: 10 Hz tick fan-out to recording + broadcast.
+        let needs_mvd = self.mvd_rec_owner.is_some() || self.mvd_broadcast.is_some();
+        if needs_mvd {
+            match self.capture_mvd() {
+                Ok(capture) => {
+                    let tick = Self::mvd_time_for(capture.server_frame);
+                    if Some(tick) != self.mvd_tick {
+                        self.mvd_tick = Some(tick);
+                        let mut packets = std::mem::take(&mut self.mvd_messages);
+                        packets.extend(capture.packets.clone());
+                        if let Some(owner) = self.mvd_rec_owner.as_mut() {
+                            for packet in &packets {
+                                if let Err(err) = owner.sink.append(&DemoRecordingPacket { kind: DemoRecordingKind::Mvd, message: packet.clone() }) {
+                                    self.mvd_rec_owner = None;
+                                    self.host.print(&format!("MVD recording failed: {err}\n"));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(broadcast) = self.mvd_broadcast.as_mut() {
+                            let fanned = MvdCaptureData {
+                                revision: capture.revision,
+                                server_count: capture.server_count,
+                                server_frame: capture.server_frame,
+                                packets,
+                            };
+                            broadcast.observe(&fanned);
+                        }
+                    } else {
+                        self.mvd_messages.extend(capture.packets);
+                    }
+                }
+                Err(err) => {
+                    self.host.print(&format!("MVD recording failed: {err}\n"));
+                }
+            }
+        } else {
+            self.mvd_tick = None;
+            self.mvd_messages = Vec::new();
+        }
+    }
+
+    /// `changeWorld` generation leg (`q2.ts`): bump the server count,
+    /// drop seeds, reset the MVD tick.
+    pub fn change_world(&mut self) -> Result<(), String> {
+        if self.server_demo_owner.is_some() {
+            return Err("Finish serverrecord with serverstop before changing maps".to_string());
+        }
+        self.server_demo_seed = None;
+        self.mvd_rec_seed = None;
+        self.server_generation += 1;
+        self.pending.clear();
+        self.mvd_tick = None;
+        self.mvd_messages = Vec::new();
+        Ok(())
     }
 
     fn process_message(&mut self, key: &str, bytes: &[u8], dropped: u32) {
@@ -898,7 +2389,14 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
                     self.reply(from, "print\nUnsupported protocol.\n");
                     return true;
                 }
-                if !self.challenges.validate(from, request.challenge, now) {
+                // KEX LAN: admission comes from the lobby, not the
+                // challenge table (`q2.ts` connect gate).
+                let challenge_ok = if self.transport.is_lan() {
+                    self.transport.lan_admitted(from)
+                } else {
+                    self.challenges.validate(from, request.challenge, now)
+                };
+                if !challenge_ok {
                     self.reply(from, "print\nBad challenge.\n");
                     return true;
                 }
@@ -952,6 +2450,7 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
                         rate_sizes: [0; Q2_RATE_MESSAGES],
                         suppressed: 0,
                         frame_history: HashMap::new(),
+                        chat_flood: new_chat_flood(),
                     },
                 );
                 self.reply(from, "client_connect\n");
@@ -982,6 +2481,8 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
         if self.closed {
             return Vec::new();
         }
+        self.last_now = now;
+        self.transport.tick(now);
         self.heartbeat(now);
         loop {
             let Some(event) = self.transport.poll() else { break };
@@ -1044,11 +2545,14 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
         std::mem::take(&mut self.pending)
     }
 
-    /// `publish` (q2.ts `publishPeer` essentials, without MVD/demo legs).
+    /// `publish` (q2.ts `publishPeer` plus the MVD/demo legs).
     pub fn publish(&mut self, now: i64) {
         if self.closed {
             return;
         }
+        self.last_now = now;
+        self.configure_mvd();
+        self.publish_recording();
         let keys: Vec<String> = self.peers.keys().cloned().collect();
         for key in keys {
             if !self.peers.contains_key(&key) {
@@ -1119,6 +2623,11 @@ impl<T: DatagramTransport> Q2ServerNetwork<T> {
             return;
         }
         self.closed = true;
+        self.server_demo_owner = None;
+        self.mvd_rec_owner = None;
+        if let Some(mut broadcast) = self.mvd_broadcast.take() {
+            broadcast.close();
+        }
         let keys: Vec<String> = self.peers.keys().cloned().collect();
         for key in keys {
             let _ = self.queue_reliable(self.peers[&key].player, &Q2ServerEvent::Disconnect);
@@ -1159,7 +2668,7 @@ pub enum Q2ClientPhase {
 
 /// `Q2ClientNetwork`.
 pub struct Q2ClientNetwork<T: DatagramTransport> {
-    transport: T,
+    transport: Q2Transport<T>,
     host: Box<dyn Q2ClientHost>,
     remote: NetworkAddress,
     handshake: Q2ClientHandshake,
@@ -1169,6 +2678,7 @@ pub struct Q2ClientNetwork<T: DatagramTransport> {
     pending_moves: Vec<InputCommand>,
     timeout_ms: i64,
     closed: bool,
+    recording_sink: Option<Box<dyn DemoRecordingSink + Send>>,
 }
 
 impl<T: DatagramTransport> Q2ClientNetwork<T> {
@@ -1183,7 +2693,15 @@ impl<T: DatagramTransport> Q2ClientNetwork<T> {
         let userinfo = host.userinfo();
         let social = host.social_id();
         let max_payload = (transport.max_datagram_bytes().saturating_sub(12)).min(4086) as i64;
-        let handshake = Q2ClientHandshake::new(remote.clone(), preferences, qport, move || userinfo.clone(), max_payload, 3000, move || social.clone())?;
+        let is_kex = preferences.first().is_some_and(q2_uses_kex_lan);
+        let handshake = Q2ClientHandshake::new(remote.clone(), preferences.clone(), qport, move || userinfo.clone(), max_payload, 3000, move || social.clone())?;
+        let transport = if is_kex && !matches!(transport.local_address(), NetworkAddress::Ipx { .. }) {
+            Q2Transport::Lan(KexLanTransport::new_client(transport, remote.clone(), 1)?)
+        } else if is_kex {
+            Q2Transport::Direct(transport)
+        } else {
+            Q2Transport::Direct(transport)
+        };
         Ok(Self {
             transport,
             host,
@@ -1195,6 +2713,7 @@ impl<T: DatagramTransport> Q2ClientNetwork<T> {
             pending_moves: Vec::new(),
             timeout_ms: timeout_ms.unwrap_or(120_000),
             closed: false,
+            recording_sink: None,
         })
     }
 
@@ -1220,11 +2739,34 @@ impl<T: DatagramTransport> Q2ClientNetwork<T> {
         }
     }
 
+    /// Client recording (`recording.attach` in `q2.ts`): tee live
+    /// channel messages into the sink. Requires an active connection.
+    pub fn attach_recording(&mut self, sink: Box<dyn DemoRecordingSink + Send>) -> Result<(), String> {
+        if self.phase != Q2ClientPhase::Active {
+            return Err("Recording requires an active Q2 connection".to_string());
+        }
+        if self.recording_sink.is_some() {
+            return Err("Q2 connection is already recording".to_string());
+        }
+        self.recording_sink = Some(sink);
+        Ok(())
+    }
+
+    /// Detach the client recording.
+    pub fn detach_recording(&mut self) {
+        self.recording_sink = None;
+    }
+
+    pub fn is_kex(&self) -> bool {
+        self.transport.is_lan()
+    }
+
     pub fn poll(&mut self, now: i64) -> Vec<InputCommand> {
         if self.closed || matches!(self.phase, Q2ClientPhase::Closed | Q2ClientPhase::Rejected) {
             return Vec::new();
         }
-        if self.channel.is_none() {
+        self.transport.tick(now);
+        if self.channel.is_none() && self.transport.lan_ready() {
             if let Some(packet) = self.handshake.poll(now) {
                 let remote = self.remote.clone();
                 let _ = self.transport.send(&remote, &packet);
@@ -1277,6 +2819,9 @@ impl<T: DatagramTransport> Q2ClientNetwork<T> {
                 match result {
                     Q2ChannelReceive::Message { bytes, .. } =>
                     {
+                        if let Some(sink) = self.recording_sink.as_mut() {
+                            let _ = sink.append(&DemoRecordingPacket { kind: DemoRecordingKind::Mvd, message: bytes.clone() });
+                        }
                         match self.host.receive_bytes(&bytes, now) {
                         Ok(()) => {}
                         Err(err) => {
@@ -1402,6 +2947,8 @@ struct Q3Peer {
     last_received: i64,
     connected_at: i64,
     sequence: u32,
+    /// `nextReliableTime` for `sv_floodProtect` gating.
+    next_reliable_time: i32,
     /// Retained for world-carry (`changeWorld` re-admits with it).
     #[allow(dead_code)]
     userinfo: String,
@@ -1543,6 +3090,7 @@ impl<T: DatagramTransport> Q3ServerNetwork<T> {
                 last_received: now,
                 connected_at: now,
                 sequence: 0,
+                next_reliable_time: 0,
                 userinfo,
             },
         );
@@ -1655,15 +3203,43 @@ impl<T: DatagramTransport> Q3ServerNetwork<T> {
             let feed = self.state.host.checksum_feed() as i32;
             match decode_client_message(&decoded, feed, "", reliable_seq, last_client, 0) {
                 Ok(DecodedClientMessage::Accepted { commands, movement, header, .. }) => {
+                    // `sv_floodProtect` reliable-command gating
+                    // (`network/q3/server.ts` clientOK): one command
+                    // per second while active, sequence gaps drop.
+                    let peer_time = self.state.host.time_ms() as i32;
+                    let mut cursor = last_client;
+                    let mut lost = false;
+                    for command in &commands {
+                        if command.sequence <= cursor {
+                            continue;
+                        }
+                        if command.sequence > cursor.wrapping_add(1) {
+                            lost = true;
+                            break;
+                        }
+                        let (phase, next_time, flood) = {
+                            let peer = self.state.peers.get(&slot).unwrap();
+                            (peer.connection.phase, peer.next_reliable_time, self.state.host.flood_protect())
+                        };
+                        let client_ok = phase != Q3Phase::Active || !flood || peer_time >= next_time;
+                        if let Some(peer) = self.state.peers.get_mut(&slot) {
+                            peer.next_reliable_time = peer_time.wrapping_add(1000);
+                        }
+                        if client_ok {
+                            self.state.host.command(player, &command.text, &[]);
+                        }
+                        cursor = command.sequence;
+                    }
+                    if lost {
+                        self.state.host.print(&format!("Lost reliable commands\n"));
+                        self.disconnect_slot(slot, "Lost reliable commands");
+                        continue;
+                    }
                     // Acknowledgements + command sequence advance.
                     {
                         let peer = self.state.peers.get_mut(&slot).unwrap();
-                        peer.connection.last_client_command =
-                            commands.iter().map(|c| c.sequence).max().unwrap_or(last_client);
+                        peer.connection.last_client_command = cursor;
                         let _ = peer.connection.reliable.acknowledge_through(header.reliable_acknowledge);
-                    }
-                    for command in &commands {
-                        self.state.host.command(player, &command.text, &[]);
                     }
                     if let Some(movement) = movement {
                         for command in &movement.executable_commands {

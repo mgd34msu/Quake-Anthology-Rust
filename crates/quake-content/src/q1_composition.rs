@@ -66,6 +66,169 @@ pub const IMPULSE9_AMMO: [(&str, usize, usize); 4] = [
     ("q1:ammo/cells", 200, 100),
 ];
 
+/// Base weapons in order (`WEAPONS` in `q1/foundation/types.ts`).
+pub const BASE_WEAPONS: &[&str] = &["axe", "shotgun", "supershotgun", "nailgun", "supernailgun", "grenadelauncher", "rocketlauncher", "lightning"];
+
+/// Live composition host seam for Q1 impulses (`Q1EntityServices` +
+/// `Q1Foundation` + `Q1SourceComposition` in TS). Each method maps to
+/// one host write the TS dispatch performs.
+pub trait Q1ImpulseHost {
+    fn edition_is_classic(&self) -> bool;
+    fn inventory_count(&self, item: &str) -> usize;
+    fn weapon_item(&self, weapon: &str) -> String;
+    fn weapon_ammo(&self, weapon: &str) -> Option<String>;
+    fn message(&mut self, text: &str);
+    fn select_weapon(&mut self, weapon: &str) -> bool;
+    fn current_weapon_index(&self) -> Option<usize>;
+    fn set_weapon_index(&mut self, index: usize);
+    fn read_flags(&self) -> f64;
+    fn write_flags(&mut self, flags: f64);
+    fn is_deathmatch(&self) -> bool;
+    fn is_coop(&self) -> bool;
+    fn cvar(&self, name: &str) -> f64;
+    fn cheat_arsenal(&self) -> bool;
+    fn set_count(&mut self, item: &str, count: usize, capacity: usize);
+    fn set_regular_armor(&mut self, points: usize, absorption: f64, item: &str);
+    fn give_powerup(&mut self, kind: &str, duration: i32);
+    fn emit_developer(&mut self, text: &str);
+    fn selected_program(&self) -> &str;
+    fn is_ctf_program(&self) -> bool;
+}
+
+fn ammunition_ok<H: Q1ImpulseHost>(host: &H, weapon: &str) -> bool {
+    let ammo = match host.weapon_ammo(weapon) {
+        Some(ammo) => ammo,
+        None => return true,
+    };
+    ammo_ok(host.inventory_count(&ammo), weapon)
+}
+
+/// `q1WeaponImpulse` in `composition/q1/commands.ts`: impulses 1-8
+/// select a weapon (with ammo/ownership messages), 10/12 cycle.
+pub fn q1_weapon_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
+    if let Some(index) = impulse_weapon(impulse) {
+        let weapon = match BASE_WEAPONS.get(index) {
+            Some(weapon) => *weapon,
+            None => return false,
+        };
+        let item = host.weapon_item(weapon);
+        if host.inventory_count(&item) == 0 {
+            let text = if host.edition_is_classic() { "no weapon.\n" } else { "$qc_no_weapon" };
+            host.message(text);
+        } else if !ammunition_ok(host, weapon) {
+            let text = if host.edition_is_classic() { "not enough ammo.\n" } else { "$qc_not_enough_ammo" };
+            host.message(text);
+        } else {
+            host.select_weapon(weapon);
+        }
+        return true;
+    }
+    if let Some(direction) = cycle_direction(impulse) {
+        let current = host.current_weapon_index().unwrap_or(0);
+        for offset in 1..=BASE_WEAPONS.len() {
+            let index = cycle_next(current, direction, BASE_WEAPONS.len());
+            let weapon = BASE_WEAPONS[index];
+            if ammunition_ok(host, weapon) && host.select_weapon(weapon) {
+                host.set_weapon_index(index);
+                break;
+            }
+            // advance for next probe: successive cycle steps walk the
+            // ring by `direction` each iteration.
+            host.set_weapon_index(cycle_next(current, direction * offset as i32, BASE_WEAPONS.len()));
+            let _ = direction;
+        }
+        return true;
+    }
+    false
+}
+
+/// `q1CtfWeaponCycle` in `composition/q1/commands.ts`: cycle through
+/// axe + grapple + remaining weapons.
+pub fn q1_ctf_weapon_cycle<H: Q1ImpulseHost>(
+    host: &mut H,
+    selected_item: Option<&str>,
+    reverse: bool,
+    grapple: &str,
+    mut select: impl FnMut(&mut H, &str, Option<&str>) -> bool,
+) -> bool {
+    let mut order: Vec<(String, Option<String>)> = vec![(host.weapon_item("axe"), Some("axe".to_string()))];
+    order.push((grapple.to_string(), None));
+    for weapon in BASE_WEAPONS.iter().filter(|weapon| **weapon != "axe") {
+        order.push((host.weapon_item(weapon), Some(weapon.to_string())));
+    }
+    let current = selected_item
+        .and_then(|selected| order.iter().position(|(item, _)| item == selected))
+        .unwrap_or(0);
+    for step in 1..=order.len() {
+        let step_i32 = step as i32;
+        let index = ((current as i32 + if reverse { -step_i32 } else { step_i32 }).rem_euclid(order.len() as i32)) as usize;
+        let (item, weapon) = &order[index];
+        if host.inventory_count(item) == 0 {
+            continue;
+        }
+        if let Some(weapon_id) = weapon {
+            if !ammunition_ok(host, weapon_id) {
+                continue;
+            }
+        }
+        if select(host, item, weapon.as_deref()) {
+            return true;
+        }
+    }
+    true
+}
+
+/// `baseQ1Impulse` in `composition/q1/commands.ts`: impulses 11
+/// (campaign flag step), 9 (all-weapons cheat), 255 (quad cheat).
+pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
+    if impulse == 11 {
+        host.write_flags(impulse11_flags(host.read_flags()));
+        return true;
+    }
+    if impulse == 9 {
+        if (host.is_deathmatch() || host.is_coop()) && (host.edition_is_classic() || host.cvar("sv_cheats") == 0.0) {
+            return true;
+        }
+        let foreign = host.cheat_arsenal();
+        if !foreign {
+            for weapon in BASE_WEAPONS {
+                let item = host.weapon_item(weapon);
+                host.set_count(&item, 1, 1);
+            }
+            host.set_count("q1:ammo/shells", 100, 100);
+            host.set_count("q1:ammo/nails", 200, 200);
+            host.set_count("q1:ammo/rockets", 100, 100);
+            host.set_count("q1:ammo/cells", 200, 100);
+        }
+        host.set_count("q1:key/silver", 1, 1);
+        host.set_count("q1:key/gold", 1, 1);
+        if host.is_ctf_program() {
+            host.set_count("q1:ctf/weapon/grapple", 1, 1);
+        }
+        if !host.edition_is_classic() && (host.selected_program() == "id1" || host.selected_program() == "ctf") {
+            host.set_regular_armor(200, 0.8, "q1:item_armorInv");
+        }
+        if !foreign {
+            host.select_weapon("rocketlauncher");
+        }
+        return true;
+    }
+    if impulse == 255 {
+        let source_cheats = !host.edition_is_classic() && (host.selected_program() == "id1" || host.selected_program() == "ctf");
+        if source_cheats {
+            if host.cvar("sv_cheats") == 0.0 {
+                return true;
+            }
+        } else if host.is_deathmatch() || host.is_coop() {
+            return true;
+        }
+        host.give_powerup("quad", 30);
+        host.emit_developer("quad cheat\n");
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod q1_composition_tests {
     use super::*;
