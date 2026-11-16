@@ -53,6 +53,27 @@ pub const MASK_WATER: i32 = 8 | 16 | 32;
 pub const FL_NOTARGET: i32 = 32;
 /// Rerelease mask bit.
 pub const RERELEASE_MASK: i32 = 0x40000000;
+/// `monsterSolidMask`: rerelease adds `RERELEASE_MASK`.
+pub fn monster_solid_mask(rerelease: bool) -> i32 {
+    MASK_MONSTER_SOLID | if rerelease { RERELEASE_MASK } else { 0 }
+}
+/// `attackTraceMask`: rerelease adds `RERELEASE_MASK`.
+pub fn attack_trace_mask(rerelease: bool) -> i32 {
+    MASK_SHOT | if rerelease { RERELEASE_MASK } else { 0 }
+}
+/// `waterAboveWaistAt`: waterlevel above waist at `point`, probed from
+/// the feet (`z + mins_z + 1`) up at rises 0, 26, 48; every probe must
+/// carry `MASK_WATER` bits, so an unwatered first probe means none.
+pub fn water_above_waist_at(
+    point_contents: &dyn Fn([f64; 3]) -> i32,
+    point: [f64; 3],
+    mins_z: f64,
+) -> bool {
+    let feet = [point[0], point[1], point[2] + mins_z + 1.0];
+    [0.0, 26.0, 48.0]
+        .iter()
+        .all(|rise| (point_contents([feet[0], feet[1], feet[2] + rise]) & MASK_WATER) != 0)
+}
 
 // Rerelease-y.
 #[cfg(test)]
