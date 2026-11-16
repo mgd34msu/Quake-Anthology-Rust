@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 accelerated platform movement. Port of the pure core of
-//! `src/content/q2/foundation/motion.ts` (g_func.c Move_Calc / Think_AccelMove).
-//! The think-callback class wiring is host machinery; the float algorithm is
-//! ported exactly here, f64 throughout (the TS uses plain numbers).
+//! Q2 accelerated platform movement. Port of
+//! `src/content/q2/foundation/motion.ts` (g_func.c Move_Calc / Think_AccelMove):
+//! the float kernels first (f64 throughout; the TS uses plain numbers), then
+//! the live `Q2LinearMotion` think-callback wiring (`moveTo` + the five
+//! thinks, executed over the `LinearMotionWorld` director seam).
 
 /// Entity speed/accel/decel rates (distance per 100ms tick units).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -356,14 +357,19 @@ mod motion_tests {
 
 // ---------------------------------------------------------------------------
 // Live linear motion (`Q2LinearMotion` in `foundation/motion.ts`): the
-// `moveTo` / `Move_Begin` / `Move_Final` / `Think_AccelMove` /
-// `Move_Accel_Curve` / `Move_Done` think steppers, executing in-crate
-// against an in-memory world (trait seam). The float kernels above are
-// reused verbatim; the checkpoint types are the same data the save path
-// stores.
+// think-callback wiring (`callbacks` names under the instance prefix,
+// registered by `moveTo`) and the `moveTo` / `Move_Begin` / `Move_Final`
+// / `Think_AccelMove` / `Move_Accel_Curve` / `Move_Done` steppers,
+// executing in-crate against an in-memory world (trait seam) via
+// `LinearMotionLive::step`. The float kernels above are reused
+// verbatim; the checkpoint types are the same data the save path stores.
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
+
+/// Default think-callback prefix (`Q2LinearMotion` constructor default;
+/// the mover modules instantiate `q2:base/linear` / `q2:foundation/linear`).
+pub const LINEAR_CALLBACK_PREFIX: &str = "q2:linear";
 
 /// Think name (`Q2LinearMotion.callbacks`): uniform-speed begin.
 pub const LINEAR_THINK_BEGIN: &str = "q2:linear/Move_Begin";
@@ -375,6 +381,18 @@ pub const LINEAR_THINK_DONE: &str = "q2:linear/Move_Done";
 pub const LINEAR_THINK_ACCELERATE: &str = "q2:linear/Think_AccelMove";
 /// Think name (`Q2LinearMotion.callbacks`): rerelease curve step.
 pub const LINEAR_THINK_CURVE: &str = "q2:linear/Move_Accel_Curve";
+
+/// Think names for one callback prefix (`Q2LinearMotion.callbacks.think`
+/// keys, in TS definition order: done, final, begin, accelerate, curve).
+pub fn linear_think_names(prefix: &str) -> [String; 5] {
+    [
+        format!("{prefix}/Move_Done"),
+        format!("{prefix}/Move_Final"),
+        format!("{prefix}/Move_Begin"),
+        format!("{prefix}/Think_AccelMove"),
+        format!("{prefix}/Move_Accel_Curve"),
+    ]
+}
 
 /// Live linear move state (one `LinearMove` in `motion.ts`).
 #[derive(Clone, Debug, PartialEq)]
@@ -393,9 +411,16 @@ pub struct LinearMoveRuntime {
     pub curve: Option<LinearCurveCheckpoint>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LinearMotionLive {
+    callback_prefix: String,
     moves: HashMap<u32, LinearMoveRuntime>,
+}
+
+impl Default for LinearMotionLive {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// In-memory world seam the steppers execute against (`Q2GameServices`
@@ -420,17 +445,81 @@ pub trait LinearMotionWorld {
     fn lm_schedule(&mut self, slot: u32, delay: f64, think: &str);
     /// Run the `done` callback after `Move_Done` (TS `state.done(entity, game)`).
     fn lm_run_done(&mut self, slot: u32, done: &str) -> Result<(), String>;
+    /// Register the linear think callbacks (TS `moveTo`'s
+    /// `game.sourceCallbacks.register(this.callbacks)`). Hosts that
+    /// pre-register the names (the foundation constructor) may keep the
+    /// no-op default.
+    fn lm_register_thinks(&mut self, _thinks: &[String]) {}
 }
 
 impl LinearMotionLive {
-    /// Empty live table.
+    /// Empty live table under the default prefix (`q2:linear`).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_prefix(LINEAR_CALLBACK_PREFIX)
+    }
+
+    /// Empty live table under one think-callback prefix (TS constructor;
+    /// `q2:base/linear` / `q2:foundation/linear` in the mover modules).
+    pub fn with_prefix(callback_prefix: &str) -> Self {
+        LinearMotionLive {
+            callback_prefix: callback_prefix.to_string(),
+            moves: HashMap::new(),
+        }
+    }
+
+    /// This instance's think-callback prefix.
+    pub fn callback_prefix(&self) -> &str {
+        &self.callback_prefix
+    }
+
+    /// `callbacks` getter: this instance's think names, in TS order.
+    pub fn callbacks(&self) -> [String; 5] {
+        linear_think_names(&self.callback_prefix)
+    }
+
+    fn think(&self, leaf: &str) -> String {
+        format!("{}/{}", self.callback_prefix, leaf)
     }
 
     /// True when a move is active for the slot.
     pub fn is_active(&self, slot: u32) -> bool {
         self.moves.contains_key(&slot)
+    }
+
+    /// Active destination for the slot (TS `destination(entity)`).
+    pub fn destination(&self, slot: u32) -> Option<[f64; 3]> {
+        self.moves.get(&slot).map(|state| state.destination)
+    }
+
+    /// True when `think` is one of this instance's think callbacks.
+    pub fn handles_think(&self, think: &str) -> bool {
+        self.callbacks().iter().any(|name| name == think)
+    }
+
+    /// Execute one think callback by name over the world (the
+    /// `callbacks.think` wiring): `Ok(true)` when this instance owned
+    /// the think, `Ok(false)` when the name belongs to another module.
+    pub fn step(
+        &mut self,
+        world: &mut dyn LinearMotionWorld,
+        slot: u32,
+        think: &str,
+    ) -> Result<bool, String> {
+        let [done, final_think, begin, accelerate, curve] = self.callbacks();
+        if think == begin {
+            self.begin(world, slot)?;
+        } else if think == final_think {
+            self.final_step(world, slot)?;
+        } else if think == done {
+            self.done_step(world, slot)?;
+        } else if think == accelerate {
+            self.accelerate_step(world, slot)?;
+        } else if think == curve {
+            self.curve_step(world, slot)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// `moveTo`: start a linear move to `destination` ending in `done`.
@@ -443,6 +532,8 @@ impl LinearMotionLive {
         destination: [f64; 3],
         done: &str,
     ) -> Result<(), String> {
+        // TS `moveTo` registers the think callbacks before anything else.
+        world.lm_register_thinks(&self.callbacks());
         let (speed, accel, decel) = world
             .lm_entity_rates(slot)
             .ok_or_else(|| "Q2 mover callback has no active move".to_string())?;
@@ -489,7 +580,8 @@ impl LinearMotionLive {
             if world.lm_is_anchor(slot) {
                 return self.begin(world, slot);
             }
-            world.lm_schedule(slot, frame, LINEAR_THINK_BEGIN);
+            let begin = self.think("Move_Begin");
+            world.lm_schedule(slot, frame, &begin);
             return Ok(());
         }
         if world.lm_rerelease() && frame != 0.1 {
@@ -499,7 +591,9 @@ impl LinearMotionLive {
             } else {
                 Vec::new()
             };
-            // Pre-sample the curve exactly like TS `moveTo`.
+            // Pre-sample the curve exactly like TS `moveTo`: the TS loop
+            // runs on the live state itself, so the probe end-state
+            // (residual remaining + ramp speeds) persists on the move.
             let mut probe = LinearMoveState::from_runtime(&state);
             let rates = MoverRates {
                 speed,
@@ -520,6 +614,11 @@ impl LinearMotionLive {
             if subframes != 0.0 {
                 positions.push(distance);
             }
+            state.remaining = probe.remaining;
+            state.current_speed = probe.current_speed;
+            state.move_speed = probe.move_speed;
+            state.next_speed = probe.next_speed;
+            state.decel_distance = probe.decel_distance;
             state.curve = Some(LinearCurveCheckpoint {
                 positions,
                 frame: if subframes != 0.0 { 1 } else { 0 },
@@ -527,10 +626,12 @@ impl LinearMotionLive {
                 subframes,
             });
             self.moves.insert(slot, state);
-            world.lm_schedule(slot, frame, LINEAR_THINK_CURVE);
+            let curve = self.think("Move_Accel_Curve");
+            world.lm_schedule(slot, frame, &curve);
             return Ok(());
         }
-        world.lm_schedule(slot, frame, LINEAR_THINK_ACCELERATE);
+        let accelerate = self.think("Think_AccelMove");
+        world.lm_schedule(slot, frame, &accelerate);
         Ok(())
     }
 
@@ -563,7 +664,8 @@ impl LinearMotionLive {
         if let Some(state) = self.moves.get_mut(&slot) {
             state.remaining -= frames as f64 * cruise * frame;
         }
-        world.lm_schedule(slot, frames as f64 * frame, LINEAR_THINK_FINAL);
+        let final_think = self.think("Move_Final");
+        world.lm_schedule(slot, frames as f64 * frame, &final_think);
         Ok(())
     }
 
@@ -609,7 +711,8 @@ impl LinearMotionLive {
                 delta[2] / frame,
             ],
         );
-        world.lm_schedule(slot, frame, LINEAR_THINK_DONE);
+        let done = self.think("Move_Done");
+        world.lm_schedule(slot, frame, &done);
         Ok(())
     }
 
@@ -672,7 +775,8 @@ impl LinearMotionLive {
                 direction[2] * scale,
             ],
         );
-        world.lm_schedule(slot, frame, LINEAR_THINK_ACCELERATE);
+        let accelerate = self.think("Think_AccelMove");
+        world.lm_schedule(slot, frame, &accelerate);
         Ok(())
     }
 
@@ -683,79 +787,59 @@ impl LinearMotionLive {
         slot: u32,
     ) -> Result<(), String> {
         let frame = world.lm_frame_seconds();
-        let (direction, reference) = {
-            let state = self.state(slot)?;
-            (state.direction, state.reference)
-        };
-        let (frame_index, subframe, subframes, positions_len) = {
-            let state = self.state(slot)?;
-            match &state.curve {
-                None => {
-                    return Err("Q2 rerelease accelerated move has no curve".to_string())
-                }
-                Some(curve) => (
-                    curve.frame,
-                    curve.subframe,
-                    curve.subframes,
-                    curve.positions.len(),
-                ),
+        // Advance and sample exactly like TS `curve`: reset the subframe
+        // one global frame after the last subframe, finish at the curve
+        // end, then interpolate (`subframe++`) or take the whole-frame
+        // sample (`frame++` before the missing-sample check).
+        let sampled = {
+            let state = self.moves.get_mut(&slot).ok_or_else(|| {
+                "Q2 mover callback has no active move".to_string()
+            })?;
+            let direction = state.direction;
+            let reference = state.reference;
+            let curve = state.curve.as_mut().ok_or_else(|| {
+                "Q2 rerelease accelerated move has no curve".to_string()
+            })?;
+            if curve.subframes != 0.0
+                && curve.subframe as f64 == curve.subframes + 1.0
+            {
+                curve.subframe = 0;
+                curve.frame += 1;
             }
-        };
-        let _ = positions_len;
-        // Advance exactly like TS `curve`: reset subframe one global frame
-        // after the last subframe, then sample.
-        let (next_frame, next_subframe) =
-            if subframes != 0.0 && subframe as f64 == subframes + 1.0 {
-                (frame_index + 1, 0)
-            } else {
-                (frame_index, subframe)
-            };
-        if let Some(state) = self.moves.get_mut(&slot) {
-            if let Some(curve) = &mut state.curve {
-                curve.frame = next_frame;
-                curve.subframe = next_subframe;
-            }
-        }
-        let state = self.state(slot)?;
-        let curve = state.curve.as_ref().unwrap();
-        if curve.frame as usize == curve.positions.len() {
-            return self.final_step(world, slot);
-        }
-        let distance = if curve.subframes != 0.0 {
-            let from = curve
-                .positions
-                .get((curve.frame - 1) as usize)
-                .copied();
-            let to = curve.positions.get(curve.frame as usize).copied();
-            match (from, to) {
-                (Some(from), Some(to)) => {
-                    from + ((to - from) * (curve.subframe as f64 + 1.0))
-                        / (curve.subframes + 1.0)
-                }
-                _ => {
+            if curve.frame as usize == curve.positions.len() {
+                None
+            } else if curve.subframes != 0.0 {
+                let from = curve
+                    .frame
+                    .checked_sub(1)
+                    .and_then(|index| curve.positions.get(index as usize).copied());
+                let to = curve.positions.get(curve.frame as usize).copied();
+                let (Some(from), Some(to)) = (from, to) else {
                     return Err(
-                        "Q2 accelerated move references a missing curve sample".to_string()
-                    )
-                }
-            }
-        } else {
-            match curve.positions.get(curve.frame as usize).copied() {
-                Some(sample) => sample,
-                None => {
-                    return Err(
-                        "Q2 accelerated move references a missing curve sample".to_string()
-                    )
-                }
-            }
-        };
-        if let Some(state) = self.moves.get_mut(&slot) {
-            if let Some(curve) = &mut state.curve {
+                        "Q2 accelerated move references a missing curve sample"
+                            .to_string(),
+                    );
+                };
+                let distance = from
+                    + ((to - from) * (curve.subframe as f64 + 1.0))
+                        / (curve.subframes + 1.0);
                 curve.subframe += 1;
-                if curve.subframes == 0.0 {
-                    curve.frame += 1;
-                }
+                Some((direction, reference, distance))
+            } else {
+                let sample = curve.positions.get(curve.frame as usize).copied();
+                curve.frame += 1;
+                let Some(distance) = sample else {
+                    return Err(
+                        "Q2 accelerated move references a missing curve sample"
+                            .to_string(),
+                    );
+                };
+                Some((direction, reference, distance))
             }
-        }
+        };
+        let Some((direction, reference, distance)) = sampled else {
+            return self.final_step(world, slot);
+        };
         let target = [
             reference[0] + direction[0] * distance,
             reference[1] + direction[1] * distance,
@@ -772,21 +856,24 @@ impl LinearMotionLive {
                 (target[2] - origin[2]) / frame,
             ],
         );
-        world.lm_schedule(slot, frame, LINEAR_THINK_CURVE);
+        let curve = self.think("Move_Accel_Curve");
+        world.lm_schedule(slot, frame, &curve);
         Ok(())
     }
 
     /// `Move_Done`: stop, forget the move, run the `done` callback.
+    /// The velocity zeroing comes first, so a missing move still stops
+    /// the body before the lookup fails (TS `done` order).
     pub fn done_step(
         &mut self,
         world: &mut dyn LinearMotionWorld,
         slot: u32,
     ) -> Result<(), String> {
+        world.lm_set_velocity(slot, [0.0, 0.0, 0.0]);
         let state = self
             .moves
             .remove(&slot)
             .ok_or_else(|| "Q2 mover callback has no active move".to_string())?;
-        world.lm_set_velocity(slot, [0.0, 0.0, 0.0]);
         world.lm_run_done(slot, &state.done)
     }
 
