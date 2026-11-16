@@ -298,3 +298,4 @@ pub mod app_selected_weapon;
 pub mod app_startup_saves;
 pub mod net_q2_guest_hosts;
 pub mod sim_monster_navigation;
+pub mod sim_equipment_runtime;

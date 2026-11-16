@@ -13,8 +13,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_content::q3_effects::{ClientEffects, EffectImportsHost, EffectOptions};
+use quake_content::q3_local_entities::LocalEntitySystem;
+use quake_content::q3_marks::ImpactMarkSystem;
+use quake_content::q3_scene::DynamicLight;
 use quake_contracts::math::Vec3;
 use quake_formats::normals::ALIAS_NORMALS;
+use quake_movement::constants::EntityEvent;
 
 /// Presentation-owner key (`presentationOwnerKey` in TS).
 pub fn owner_key(owner: &str) -> String {
@@ -1987,6 +1992,418 @@ impl<H: EffectsHost> ApplicationEffectsKernel<H> {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+}
+
+// --- Q3 application effects host ---
+// Port of `src/app/bootstrap/effects/q3.ts` (`Q3ApplicationEffects`):
+// source cgame effect producers joined to shared assets, collision and
+// drawing. Asset loading, collision queries, and renderer-side material
+// registration stay behind the [`Q3EffectsAssetHost`] seam; event
+// dispatch, the sound queue, effect planning over the
+// `quake_content::q3_effects` kernels, and frame lifecycle are real.
+
+/// Sound capacity for the Q3 effect ring (`new EventRing(8192)` in TS).
+pub const Q3_EFFECT_SOUND_CAPACITY: usize = 8192;
+
+/// How `SourceEffectSound.playback` targets a sound (`source_ql`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceEffectPlayback {
+    /// Play once.
+    Once,
+    /// Follow an actor.
+    Actor(i32),
+    /// Loop at a velocity following an actor.
+    Loop { actor: i32, velocity: Vec3 },
+}
+
+/// One Q3 effect sound (`SourceEffectSound` in `effects/q3.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceEffectSound {
+    /// Content identifier.
+    pub content: String,
+    /// Registered sound path.
+    pub path: String,
+    /// Fixed world origin.
+    pub origin: Vec3,
+    /// Playback channel.
+    pub channel: i32,
+    /// Playback volume (0..=1).
+    pub volume: f64,
+    /// Engine time in seconds (`state.time / 1000` in TS).
+    pub seconds: f64,
+    /// Playback target.
+    pub playback: SourceEffectPlayback,
+}
+
+/// Q3 effect media name tables (`create` in `effects/q3.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3EffectMediaNames {
+    /// Shader names from `common` plus the product variant.
+    pub shaders: Vec<&'static str>,
+    /// Model paths from `common` plus the product variant.
+    pub models: Vec<&'static str>,
+    /// Sound paths from the product variant.
+    pub sounds: Vec<&'static str>,
+    /// Local-entity number shaders (`gfx/2d/numbers/*`).
+    pub number_shaders: Vec<&'static str>,
+}
+
+/// `create` media tables in `effects/q3.ts`: `baseq3` versus
+/// `missionpack` variants over the shared `common` table.
+pub fn q3_effect_media_names(missionpack: bool) -> Q3EffectMediaNames {
+    let mut shaders = vec![
+        "waterBubble",
+        "smokePuffRagePro",
+        "bloodExplosion",
+        "smokePuff",
+        "bloodTrail",
+        "bloodMark",
+        "burnMark",
+    ];
+    let mut models = vec![
+        "models/gibs/skull.md3",
+        "models/gibs/brain.md3",
+        "models/gibs/abdomen.md3",
+        "models/gibs/arm.md3",
+        "models/gibs/chest.md3",
+        "models/gibs/fist.md3",
+        "models/gibs/foot.md3",
+        "models/gibs/forearm.md3",
+        "models/gibs/intestine.md3",
+        "models/gibs/leg.md3",
+        "models/weapons2/shells/s_shell.md3",
+    ];
+    let mut sounds: Vec<&'static str> = Vec::new();
+    if missionpack {
+        shaders.extend_from_slice(&[
+            "lightningBolt",
+            "rocketExplosion",
+            "teleportEffect",
+        ]);
+        models.extend_from_slice(&[
+            "models/powerups/pop.md3",
+            "models/weaphits/kamboom2.md3",
+            "models/weaphits/boom01.md3",
+            "models/powerups/shield/impact.md3",
+            "models/powerups/shield/juicer.md3",
+            "models/weaphits/kamwave.md3",
+        ]);
+        sounds.extend_from_slice(&[
+            "sound/items/obelisk_hit_01.wav",
+            "sound/items/obelisk_hit_02.wav",
+            "sound/items/obelisk_hit_03.wav",
+            "sound/items/invul_impact_01.wav",
+            "sound/items/invul_impact_02.wav",
+            "sound/items/invul_impact_03.wav",
+            "sound/items/invul_juiced.wav",
+            "sound/items/kam_explode.wav",
+            "sound/items/kam_implode.wav",
+        ]);
+    } else {
+        shaders.push("teleportEffect");
+        models.push("models/misc/telep.md3");
+    }
+    let number_shaders = vec![
+        "gfx/2d/numbers/zero_32b",
+        "gfx/2d/numbers/one_32b",
+        "gfx/2d/numbers/two_32b",
+        "gfx/2d/numbers/three_32b",
+        "gfx/2d/numbers/four_32b",
+        "gfx/2d/numbers/five_32b",
+        "gfx/2d/numbers/six_32b",
+        "gfx/2d/numbers/seven_32b",
+        "gfx/2d/numbers/eight_32b",
+        "gfx/2d/numbers/nine_32b",
+        "gfx/2d/numbers/minus_32b",
+    ];
+    Q3EffectMediaNames {
+        shaders,
+        models,
+        sounds,
+        number_shaders,
+    }
+}
+
+/// One recorded producer step (`spawnEffect`, `smokePuff`, `gibPlayer`
+/// legs of the TS `event` dispatch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3EffectCommand {
+    /// `spawn` (teleport in/out), `smoke-puff` (jump pad), `gib`.
+    pub kind: &'static str,
+    /// World origin.
+    pub origin: Vec3,
+    /// Effect start in milliseconds.
+    pub start: i32,
+    /// Effect end in milliseconds.
+    pub end: i32,
+}
+
+/// Host seam for Q3 effect asset loading and hardware classification
+/// (`ApplicationAssets`, `SoundBank`, `q3EffectHardware` in TS).
+pub trait Q3EffectsAssetHost {
+    /// Whether the hardware classification is `ragepro`.
+    fn ragepro_hardware(&self) -> bool;
+}
+
+/// Q3 application effects host (`Q3ApplicationEffects` in
+/// `effects/q3.ts`): `ClientEffects` over the `q3_effects` kernels,
+/// the `LocalEntitySystem` pool, the impact-mark store, and the
+/// bounded sound queue. Scene admission/rendering stays host-side via
+/// the frame summary.
+pub struct Q3ApplicationEffects {
+    /// Effect clock in milliseconds, set by `event`/`prepare`.
+    pub time: i32,
+    missionpack: bool,
+    effects: ClientEffects,
+    system: LocalEntitySystem,
+    marks: ImpactMarkSystem,
+    sounds: Vec<SourceEffectSound>,
+    sound_paths: HashMap<i32, String>,
+    rng_seed: u32,
+    commands: Vec<Q3EffectCommand>,
+    lights: Vec<DynamicLight>,
+    closed: bool,
+}
+
+impl Q3ApplicationEffects {
+    /// New host for a product (`baseq3` or `missionpack`), with the
+    /// effect options `create` installs (`blood`/`gibs`/`scorePlum`
+    /// on, no projectile-trail suppression).
+    pub fn new(missionpack: bool, ragepro: bool) -> Self {
+        let options = EffectOptions {
+            no_projectile_trail: false,
+            blood: true,
+            gibs: true,
+            score_plum: true,
+            ragepro,
+        };
+        Self {
+            time: 0,
+            missionpack,
+            effects: ClientEffects::new(options, 0),
+            system: LocalEntitySystem::new(missionpack),
+            marks: ImpactMarkSystem::new(),
+            sounds: Vec::new(),
+            sound_paths: HashMap::new(),
+            rng_seed: 0x92,
+            commands: Vec::new(),
+            lights: Vec::new(),
+            closed: false,
+        }
+    }
+
+    /// New host for a product and a hardware-classifying host.
+    pub fn with_host(missionpack: bool, host: &impl Q3EffectsAssetHost) -> Self {
+        Self::new(missionpack, host.ragepro_hardware())
+    }
+
+    /// Registers a sound handle so `start_sound` can resolve it
+    /// (`names` map in `create`).
+    pub fn register_sound(&mut self, pcm: i32, path: &str) {
+        self.sound_paths.insert(pcm, path.to_string());
+    }
+
+    /// Whether the host is closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Recorded producer commands since `prepare`/last drain.
+    pub fn commands(&self) -> &[Q3EffectCommand] {
+        &self.commands
+    }
+
+    /// Admitted lights this frame.
+    pub fn lights(&self) -> &[DynamicLight] {
+        &self.lights
+    }
+
+    /// Admits one dynamic light (`addLight` in `prepare`).
+    pub fn admit_light(&mut self, light: DynamicLight) {
+        self.lights.push(light);
+    }
+
+    /// Active local entities in the pool.
+    pub fn active_count(&self) -> i32 {
+        self.system.pool.active_count()
+    }
+
+    /// Stored impact marks.
+    pub fn active_mark_count(&self) -> usize {
+        self.marks.active_mark_count()
+    }
+
+    fn next_rand(&mut self) -> i32 {
+        // `GameRandom` stand-in: 15-bit step matching the smoke seed stream.
+        self.rng_seed = self.rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((self.rng_seed >> 8) & 0x7fff) as i32
+    }
+
+    /// `sourceSound` in `create`: `null` handles are ignored; a handle
+    /// without registration is an error.
+    pub fn start_sound(
+        &mut self,
+        pcm: i32,
+        origin: Vec3,
+        channel: i32,
+        volume: f64,
+        actor: Option<i32>,
+    ) -> Result<(), String> {
+        let Some(path) = self.sound_paths.get(&pcm).cloned() else {
+            return Err("Q3 local sound lacks source registration".to_string());
+        };
+        if self.sounds.len() >= Q3_EFFECT_SOUND_CAPACITY {
+            return Err("Q3 effect sound ring is full".to_string());
+        }
+        self.sounds.push(SourceEffectSound {
+            content: if self.missionpack {
+                "missionpack".to_string()
+            } else {
+                "baseq3".to_string()
+            },
+            path,
+            origin,
+            channel,
+            volume,
+            seconds: self.time as f64 / 1000.0,
+            playback: match actor {
+                None => SourceEffectPlayback::Once,
+                Some(actor) => SourceEffectPlayback::Actor(actor),
+            },
+        });
+        Ok(())
+    }
+
+    /// `event` in `effects/q3.ts`: entity-event dispatch with the
+    /// `& ~0x300` mask. Handled events return `true`, others `false`.
+    pub fn event(&mut self, raw_event: i32, time_ms: i32, origin: Vec3) -> bool {
+        self.time = time_ms;
+        self.effects.time = time_ms;
+        let event = EntityEvent::from_i32(raw_event & !0x300);
+        match event {
+            Some(EntityEvent::PlayerTeleportIn) | Some(EntityEvent::PlayerTeleportOut) => {
+                let end = quake_content::q3_effects::spawn_end_time(time_ms);
+                self.commands.push(Q3EffectCommand {
+                    kind: "spawn",
+                    origin,
+                    start: time_ms,
+                    end,
+                });
+                true
+            }
+            Some(EntityEvent::JumpPad) => {
+                let plan = self.effects.smoke_plan(time_ms, time_ms, 1000.0);
+                self.commands.push(Q3EffectCommand {
+                    kind: "smoke-puff",
+                    origin,
+                    start: plan.start,
+                    end: plan.end,
+                });
+                true
+            }
+            Some(EntityEvent::GibPlayer) => {
+                let end = quake_content::q3_effects::spawn_end_time(time_ms);
+                self.commands.push(Q3EffectCommand {
+                    kind: "gib",
+                    origin,
+                    start: time_ms,
+                    end,
+                });
+                true
+            }
+            Some(
+                EntityEvent::None
+                | EntityEvent::Footstep
+                | EntityEvent::FootstepMetal
+                | EntityEvent::Footsplash
+                | EntityEvent::Footwade
+                | EntityEvent::Swim
+                | EntityEvent::Step4
+                | EntityEvent::Step8
+                | EntityEvent::Step12
+                | EntityEvent::Step16
+                | EntityEvent::FallShort
+                | EntityEvent::FallMedium
+                | EntityEvent::FallFar
+                | EntityEvent::Jump
+                | EntityEvent::WaterTouch
+                | EntityEvent::WaterLeave
+                | EntityEvent::WaterUnder
+                | EntityEvent::WaterClear
+                | EntityEvent::NoAmmo
+                | EntityEvent::ChangeWeapon
+                | EntityEvent::Pain
+                | EntityEvent::Death1
+                | EntityEvent::Death2
+                | EntityEvent::Death3
+                | EntityEvent::Obituary
+                | EntityEvent::StopLoopingSound
+                | EntityEvent::Taunt,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// `prepare` in `effects/q3.ts`: advances the clock, drops captured
+    /// lights, and steps the local-entity system so expired slots are
+    /// freed. Returns the freed-slot count.
+    pub fn prepare(&mut self, time_ms: i32) -> usize {
+        self.time = time_ms;
+        self.effects.time = time_ms;
+        self.lights.clear();
+        self.system.step(time_ms).len()
+    }
+
+    /// `frame` summary: local entities, lights, pending sounds and
+    /// recorded commands for the scene admission leg.
+    pub fn frame_counts(&self) -> (i32, usize, usize, usize) {
+        (
+            self.active_count(),
+            self.lights.len(),
+            self.sounds.len(),
+            self.commands.len(),
+        )
+    }
+
+    /// `drainSounds` in `effects/q3.ts`.
+    pub fn drain_sounds(&mut self) -> Vec<SourceEffectSound> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// `resetRound` in `effects/q3.ts`.
+    pub fn reset_round(&mut self) {
+        self.system.pool.initialize();
+        self.marks.reset();
+        self.commands.clear();
+        self.lights.clear();
+        self.sounds.clear();
+    }
+
+    /// `close` in `effects/q3.ts`.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.reset_round();
+    }
+}
+
+impl EffectImportsHost for Q3ApplicationEffects {
+    fn random_integer(&mut self) -> i32 {
+        self.next_rand()
+    }
+
+    fn start_sound(&mut self, origin: [f64; 3], _entity: i32, channel: i32, sound: i32) {
+        let _ = self.start_sound(
+            sound,
+            Vec3 {
+                x: origin[0] as f32,
+                y: origin[1] as f32,
+                z: origin[2] as f32,
+            },
+            channel,
+            1.0,
+            None,
+        );
     }
 }
 

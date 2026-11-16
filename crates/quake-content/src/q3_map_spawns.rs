@@ -26,6 +26,18 @@ pub const MISSIONPACK_OBELISKS: [&str; 3] =
 
 /// `func_group` reuses the `info_null` handler.
 pub const FUNC_GROUP_ALIAS: &str = "info_null";
+/// `func_group` classname.
+pub const FUNC_GROUP: &str = "func_group";
+/// Trigger spawn handler classnames in registration order
+/// (`triggerSpawnHandlers` in `src/content/q3/base/game/triggers.ts`).
+pub const TRIGGER_SPAWN_CLASSNAMES: [&str; 6] = [
+    "trigger_multiple",
+    "trigger_always",
+    "trigger_push",
+    "trigger_teleport",
+    "trigger_hurt",
+    "func_timer",
+];
 
 pub const TEAM_RED: i32 = 1;
 pub const TEAM_BLUE: i32 = 2;
@@ -523,6 +535,149 @@ pub const FINAL_CVARS: [GameCvar; 9] = [
         team_shader: false,
     },
 ];
+
+// ---------------------------------------------------------------------------
+// `createQ3SpawnHandlers` / `findQ3EntityTeams`.
+// Port of `src/content/q3/base/map-spawns.ts`. The handler families
+// reuse the classname tables in `q3_misc_spawn`, `q3_mover_runtime`,
+// `q3_targets` and the trigger table above; `func_group` aliases the
+// `info_null` handler and the obelisks are missionpack-only.
+// ---------------------------------------------------------------------------
+
+use crate::game_state::{EntityPool, GameFlags};
+use crate::q3_misc_spawn::MISC_SPAWN_CLASSNAMES;
+use crate::q3_mover_runtime::MoverSpawnRuntime;
+use crate::q3_targets::target_spawn_handlers;
+
+/// `Q3SpawnHandlersHost` in `src/content/q3/base/map-spawns.ts`:
+/// the product plus the misc/mover/trigger/target/team runtime
+/// families. The families are the existing runtime modules; only the
+/// product changes the assembled table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3SpawnHandlersHost {
+    pub missionpack: bool,
+}
+
+/// Handler family behind one classname.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnHandlerKind {
+    PlayerStart,
+    DeathmatchPoint,
+    Empty,
+    TeamPoint,
+    Misc,
+    Mover,
+    Trigger,
+    Target,
+    ObeliskRed,
+    ObeliskBlue,
+    ObeliskNeutral,
+}
+
+/// All source classname routes in `createQ3SpawnHandlers` order,
+/// including the two intentionally empty native spawn functions.
+/// `func_group` reuses the `info_null` handler; the three obelisks
+/// are appended only for `missionpack`.
+pub fn create_q3_spawn_handlers(host: &Q3SpawnHandlersHost) -> Result<Vec<&'static str>, String> {
+    let movers = MoverSpawnRuntime { time: 0 };
+    let mut handlers: Vec<&'static str> = Vec::new();
+    handlers.extend_from_slice(&DIRECT_SPAWN_HANDLERS);
+    handlers.extend_from_slice(MISC_SPAWN_CLASSNAMES);
+    handlers.extend_from_slice(movers.handlers());
+    handlers.extend_from_slice(&TRIGGER_SPAWN_CLASSNAMES);
+    handlers.extend_from_slice(target_spawn_handlers());
+    if !handlers.iter().any(|classname| *classname == FUNC_GROUP_ALIAS) {
+        return Err("Source info_null handler is unavailable".to_string());
+    }
+    handlers.push(FUNC_GROUP);
+    if host.missionpack {
+        handlers.extend_from_slice(&MISSIONPACK_OBELISKS);
+    }
+    Ok(handlers)
+}
+
+/// The handler family for one classname under the product, or `None`
+/// when the source dispatch would find no handler.
+pub fn spawn_handler_kind(classname: &str, missionpack: bool) -> Option<SpawnHandlerKind> {
+    if classname == "info_player_start" {
+        return Some(SpawnHandlerKind::PlayerStart);
+    }
+    if classname == "info_player_deathmatch" {
+        return Some(SpawnHandlerKind::DeathmatchPoint);
+    }
+    if is_empty_spawn(classname) {
+        return Some(SpawnHandlerKind::Empty);
+    }
+    if DIRECT_SPAWN_HANDLERS.contains(&classname) {
+        return Some(SpawnHandlerKind::TeamPoint);
+    }
+    if classname == FUNC_GROUP || MISC_SPAWN_CLASSNAMES.contains(&classname) {
+        return Some(SpawnHandlerKind::Misc);
+    }
+    let movers = MoverSpawnRuntime { time: 0 };
+    if movers.handlers().contains(&classname)
+    {
+        return Some(SpawnHandlerKind::Mover);
+    }
+    if TRIGGER_SPAWN_CLASSNAMES.contains(&classname) {
+        return Some(SpawnHandlerKind::Trigger);
+    }
+    if target_spawn_handlers().contains(&classname) {
+        return Some(SpawnHandlerKind::Target);
+    }
+    if missionpack {
+        if classname == MISSIONPACK_OBELISKS[0] {
+            return Some(SpawnHandlerKind::ObeliskRed);
+        }
+        if classname == MISSIONPACK_OBELISKS[1] {
+            return Some(SpawnHandlerKind::ObeliskBlue);
+        }
+        if classname == MISSIONPACK_OBELISKS[2] {
+            return Some(SpawnHandlerKind::ObeliskNeutral);
+        }
+    }
+    None
+}
+
+/// `findQ3EntityTeams` in `src/content/q3/base/map-spawns.ts`
+/// (`G_FindTeams`): preserves prepended teammate order and transfers
+/// each slave's targetname to its master.
+pub fn find_q3_entity_teams(pool: &mut EntityPool) -> TeamCounts {
+    let limit = (pool.num_entities().max(0) as usize).min(pool.entities.len());
+    let mut teams = 0;
+    let mut entities = 0;
+    for index in 1..limit {
+        let master = &pool.entities[index];
+        if !master.inuse || master.team.is_none() || master.flags & GameFlags::TEAMSLAVE != 0 {
+            continue;
+        }
+        let master_team = master.team.clone();
+        pool.entities[index].teammaster = Some(index);
+        teams += 1;
+        entities += 1;
+        for next in index + 1..limit {
+            let entity = &pool.entities[next];
+            if !entity.inuse
+                || entity.team.is_none()
+                || entity.flags & GameFlags::TEAMSLAVE != 0
+                || entity.team != master_team
+            {
+                continue;
+            }
+            entities += 1;
+            let slave_target = pool.entities[next].targetname.take();
+            let head = pool.entities[index].teamchain;
+            pool.entities[next].teamchain = head;
+            pool.entities[index].teamchain = Some(next);
+            pool.entities[next].teammaster = Some(index);
+            pool.entities[next].flags |= GameFlags::TEAMSLAVE;
+            if let Some(targetname) = slave_target {
+                pool.entities[index].targetname = Some(targetname);
+            }
+        }
+    }
+    TeamCounts { teams, entities }
+}
 
 /// Total game cvars for a product.
 pub fn game_cvar_total(missionpack: bool) -> usize {

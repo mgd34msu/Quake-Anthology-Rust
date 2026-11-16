@@ -371,3 +371,4 @@ mod cmd_tests {
 }
 
 pub mod q2_dimensions;
+pub mod q3_prediction;

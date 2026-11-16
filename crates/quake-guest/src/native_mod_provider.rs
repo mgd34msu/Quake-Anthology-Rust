@@ -5,9 +5,13 @@
 //! per source call and drive it through `GuestCallRunner::invoke`.
 //! Scalar conversion, value layout, and numeric result extraction
 //! mirror the `scalar` / `layout` / `numberResult` helpers plus
-//! `storageBytes` in the same file. The full provider lifecycle
-//! (`initialize` / `project` / `release` / checkpoint) stays host-side
-//! (`ModHostServices`); only the dispatch leg lives here.
+//! `storageBytes` in the same file. The dispatch shell above owns
+//! `NativeModProvider` (`invoke_source` / `advance`); the lifecycle
+//! (`initialize` / `project` / `release` / checkpoint) lives in
+//! `ProviderLifecycle` over the same guest types (the TS ownership
+//! boundary against `ModHostServices` is the `cleanup` / `has_client`
+//! / `seed` / `resolve` closures that keep hosted memory, entities
+//! and presentation on the host).
 //!
 //! NEEDS-LIB-REGISTRATION: no new module for this file (registered).
 
@@ -285,6 +289,24 @@ pub fn validate_record(record: &NativeRecord) -> Result<(), String> {
     }
     if !(1..=65536).contains(&record.capacity) {
         return Err("Invalid native mod actor record".to_string());
+    }
+    Ok(())
+}
+
+/// `validateRecords` range overlap in `native-mod-provider.ts`:
+/// every actor array range `[address, address+bytes)` must be
+/// disjoint from the previous ranges. Ranges are the hosted
+/// `(address, bytes)` pairs the caller resolved from
+/// `records` (`stride` or `stride*capacity` per record).
+pub fn validate_record_ranges(ranges: &[(u64, usize)]) -> Result<(), String> {
+    for (index, (address, bytes)) in ranges.iter().enumerate() {
+        for (previous_address, previous_bytes) in ranges.iter().take(index) {
+            let address_end = (*address as u128).saturating_add(*bytes as u128);
+            let previous_end = (*previous_address as u128).saturating_add(*previous_bytes as u128);
+            if (*address as u128) < previous_end && (*previous_address as u128) < address_end {
+                return Err("Overlapping native actor arrays".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -1821,6 +1843,31 @@ impl ProviderLifecycle {
         self.bump_presentation_generation();
     }
 
+    /// `advance` in `native-mod-provider.ts`: drain the deferred
+    /// releases, then publish the frame (`publish()` + `beginFrame`
+    /// tail). The owned-actor advance and entity-event clearing
+    /// stay host-side; this leg is the release-drain plus the
+    /// presentation publish the guest tables own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_frame(
+        &mut self,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        has_client: &dyn Fn(&ActorId) -> bool,
+        cleanup: &dyn Fn(&ActorId),
+        instruction_budget: u64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        let drained = self.release_pending(runner, state, memory, run_slice, image_base, exports, has_client, cleanup, instruction_budget)?;
+        if !self.provider.closed() {
+            self.publish_presentation(true);
+        }
+        Ok(drained)
+    }
+
     /// `close`: drive `closing` then closed; double close is a
     /// no-op (TS `close` early-returns when closed/closing). Later
     /// lifecycle legs fail closed. TS `close` drops the pending
@@ -1833,6 +1880,46 @@ impl ProviderLifecycle {
         self.closing = true;
         self.provider.close();
         self.pending_releases.clear();
+    }
+
+    /// `close` with per-subsystem cleanup aggregation
+    /// (`close` in `native-mod-provider.ts` collects an
+    /// `AggregateError("Native mod cleanup failed")` across the
+    /// hosted subsystems). `cleanups` run in order; the provider's
+    /// own projection / appearance / fog / pending tables clear
+    /// regardless, and any subsystem failure fails the close.
+    pub fn close_with_cleanup(&mut self, cleanups: &[&dyn Fn() -> Result<(), String>]) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+        if self.provider.closed() || self.closing {
+            for cleanup in cleanups {
+                if let Err(error) = cleanup() {
+                    errors.push(error);
+                }
+            }
+            self.provider.close();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err("Native mod cleanup failed".to_string())
+            }
+        } else {
+            self.closing = true;
+            for cleanup in cleanups {
+                if let Err(error) = cleanup() {
+                    errors.push(error);
+                }
+            }
+            self.provider.close();
+            self.projections.clear();
+            self.appearance_actors.clear();
+            self.presentation_fog.clear();
+            self.pending_releases.clear();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err("Native mod cleanup failed".to_string())
+            }
+        }
     }
 
     pub fn closed(&self) -> bool {
@@ -2307,6 +2394,7 @@ mod tests {
                     linked: true,
                 }],
             }),
+            presentation: Default::default(),
             items_present: true,
             items_requests: vec![],
         };
@@ -2321,6 +2409,7 @@ mod tests {
             }],
             clients: vec![],
             owned: snapshot.owned.clone(),
+            presentation: Default::default(),
             items_present: true,
             items_requests: vec![],
         };
@@ -2340,6 +2429,7 @@ mod tests {
                 deferred: vec![],
                 actors: vec![],
             }),
+            presentation: Default::default(),
             items_present: true,
             items_requests: vec![],
         };
@@ -2362,6 +2452,7 @@ mod tests {
             ],
             clients: vec![],
             owned: None,
+            presentation: Default::default(),
             items_present: true,
             items_requests: vec![],
         };
@@ -2387,6 +2478,7 @@ mod tests {
             actors: vec![],
             clients: vec![],
             owned: None,
+            presentation: Default::default(),
             items_present: false,
             items_requests: vec![],
         };
@@ -2466,6 +2558,7 @@ mod tests {
             actors: vec![],
             clients: vec![],
             owned: None,
+            presentation: Default::default(),
             items_present: false,
             items_requests: vec![],
         };

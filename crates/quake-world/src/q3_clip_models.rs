@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Clip handles (`world/collision/q3/clip-models.ts`): the map's inline
-//! model indexes plus the source's single reusable temporary box hull.
-//! The temporary storage path (decoded maps carry none) is not ported.
+//! model indexes plus the source's single reusable temporary box hull,
+//! including the `CollisionBoxStorage` ("world" vs "private") path.
 
 use crate::cells::FVec3;
 use crate::q3_model::{TempModel, TempShape};
@@ -44,15 +44,87 @@ enum ClipModel {
     Box { model: Rc<TempModel> },
 }
 
+/// Temp box-hull storage (`CollisionBoxStorage` in
+/// `world/collision/q3/map-resource.ts`): the source's single reusable
+/// box brush/brush bounds. Decoded maps carry `None`; source maps share
+/// the world storage. The Rust analogue is the world's `TempBoxState`
+/// (world-shared) versus a per-`SourceClipModels` private box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemporaryStorage {
+    World,
+    Private,
+}
+
 /// `SourceClipModels` in `q3/clip-models.ts`. Borrows the world; the
-/// temporary box state is cached in the world.
+/// temporary box state is cached in the world for `World` storage and
+/// in the instance for `Private` storage.
 pub struct SourceClipModels<'w, 'a> {
     world: &'w CollisionWorld<'a>,
+    storage: TemporaryStorage,
+    private_bounds: std::cell::Cell<Bounds>,
+    private_box: std::cell::RefCell<Option<Rc<TempModel>>>,
 }
 
 impl<'w, 'a> SourceClipModels<'w, 'a> {
     pub fn new(world: &'w CollisionWorld<'a>) -> Self {
-        Self { world }
+        Self::with_storage(world, TemporaryStorage::World)
+    }
+
+    /// `SourceClipModels` with the `temporaryStorage` ("world"/"private")
+    /// selector (`world/collision/q3/clip-models.ts` ctor).
+    pub fn with_storage(world: &'w CollisionWorld<'a>, storage: TemporaryStorage) -> Self {
+        let initial = if storage == TemporaryStorage::World {
+            world.box_bounds()
+        } else {
+            Bounds {
+                min: vec3(0.0, 0.0, 0.0),
+                max: vec3(0.0, 0.0, 0.0),
+            }
+        };
+        Self {
+            world,
+            storage,
+            private_bounds: std::cell::Cell::new(initial),
+            private_box: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Current temporary-storage selector.
+    pub fn storage(&self) -> TemporaryStorage {
+        self.storage
+    }
+
+    /// Whether this instance shares the world's box storage
+    /// (`world.boxStorage !== null`).
+    pub fn uses_shared_storage(&self) -> bool {
+        self.storage == TemporaryStorage::World
+    }
+
+    /// Effective bounds for the temporary box hull
+    /// (`boxStorage?.bounds ?? #bounds`).
+    fn effective_bounds(&self) -> Bounds {
+        match self.storage {
+            TemporaryStorage::World => self.world.box_bounds(),
+            TemporaryStorage::Private => self.private_bounds.get(),
+        }
+    }
+
+    /// `CollisionBoxStorage.setBounds` analogue: write the hull bounds into
+    /// the shared (world) or private storage.
+    fn set_storage_bounds(&self, bounds: Bounds) {
+        match self.storage {
+            TemporaryStorage::World => {
+                self.world.box_state_mut().bounds = bounds;
+            }
+            TemporaryStorage::Private => {
+                self.private_bounds.set(bounds);
+            }
+        }
+    }
+
+    /// `boxStorage?.bounds` for checkpoint capture.
+    pub fn storage_bounds(&self) -> Bounds {
+        self.effective_bounds()
     }
 
     pub fn model_count(&self) -> usize {
@@ -94,37 +166,67 @@ impl<'w, 'a> SourceClipModels<'w, 'a> {
     }
 
     fn box_model(&self) -> Rc<TempModel> {
-        let mut state = self.world.box_state_mut();
-        if state.model.is_none() {
-            state.model = Some(Rc::new(TempModel::new_box_with_counters(
-                state.bounds,
-                self.world.counters.clone(),
-            )));
+        match self.storage {
+            TemporaryStorage::World => {
+                let mut state = self.world.box_state_mut();
+                if state.model.is_none() {
+                    state.model = Some(Rc::new(TempModel::new_box_with_counters(
+                        state.bounds,
+                        self.world.counters.clone(),
+                    )));
+                }
+                state.model.clone().unwrap()
+            }
+            TemporaryStorage::Private => {
+                let mut slot = self.private_box.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(Rc::new(TempModel::new_box_with_counters(
+                        self.private_bounds.get(),
+                        self.world.counters.clone(),
+                    )));
+                }
+                slot.clone().unwrap()
+            }
         }
-        state.model.clone().unwrap()
     }
 
+    /// `tempBoxModel` in `q3/clip-models.ts`: with `CollisionBoxStorage`
+    /// (`World`) the hull goes through `boxStorage.setBounds`; with private
+    /// storage the capsule call leaves the box brush intact while the box
+    /// call rebuilds the owned `TempCollisionModel`.
     pub fn temp_box_model(&self, mins: Vec3, maxs: Vec3, capsule: bool) -> i32 {
         let bounds = Bounds {
             min: vec3(mins.x, mins.y, mins.z),
             max: vec3(maxs.x, maxs.y, maxs.z),
         };
-        let mut state = self.world.box_state_mut();
-        state.bounds = bounds;
+        // `setBounds` updates the storage bounds for both box and capsule
+        // when the world storage is present; for private storage the box
+        // branch below rebuilds the model.
+        self.set_storage_bounds(bounds);
         if capsule {
             return SOURCE_CAPSULE_MODEL_HANDLE;
         }
-        state.model = Some(Rc::new(TempModel::new_box_with_counters(
-            bounds,
-            self.world.counters.clone(),
-        )));
+        match self.storage {
+            TemporaryStorage::World => {
+                self.world.box_state_mut().model = Some(Rc::new(TempModel::new_box_with_counters(
+                    bounds,
+                    self.world.counters.clone(),
+                )));
+            }
+            TemporaryStorage::Private => {
+                *self.private_box.borrow_mut() = Some(Rc::new(TempModel::new_box_with_counters(
+                    bounds,
+                    self.world.counters.clone(),
+                )));
+            }
+        }
         SOURCE_BOX_MODEL_HANDLE
     }
 
     pub fn model_bounds(&self, handle: i32) -> Bounds {
         match self.resolve(handle) {
             ClipModel::Inline { index } => self.world.model_bounds(index as usize),
-            ClipModel::Box { .. } => self.world.box_bounds(),
+            ClipModel::Box { .. } => self.effective_bounds(),
         }
     }
 
@@ -351,17 +453,26 @@ impl<'w, 'a> SourceClipModels<'w, 'a> {
         capsule
     }
 
+    /// `captureTemporaryCheckpoint` in `clip-models.ts`
+    /// (`boxStorage?.bounds ?? #bounds`).
     pub fn capture_temporary_checkpoint(&self) -> TempCheckpoint {
-        let bounds = self.world.box_bounds();
+        let bounds = self.effective_bounds();
         TempCheckpoint {
             bounds,
             box_bounds: self.box_model().bounds(),
         }
     }
 
+    /// `restoreTemporaryCheckpoint` in `clip-models.ts`
+    /// (`tempBoxModel(box…false); tempBoxModel(bounds…true)`).
     pub fn restore_temporary_checkpoint(&self, value: &TempCheckpoint) {
         self.temp_box_model(value.box_bounds.min, value.box_bounds.max, false);
         self.temp_box_model(value.bounds.min, value.bounds.max, true);
+    }
+
+    /// World-shared storage is live (`world.boxStorage !== null`).
+    pub fn has_shared_box_storage(&self) -> bool {
+        self.uses_shared_storage()
     }
 }
 

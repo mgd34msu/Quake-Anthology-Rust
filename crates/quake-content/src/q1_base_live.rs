@@ -1211,13 +1211,17 @@ impl MonsterHost for LiveMonsterHost<'_> {
     }
 }
 
-/// `registerMonsterCallbacks` (`monsters.ts`) + the legacy
-/// `creatures.ts` callbacks + `base:wizard_fastfire`.
+/// `registerMonsterCallbacks` (`monsters.ts` + `creatures.ts` legacy +
+/// `monster-actions.ts` `monsterJumpTouch` / `wizardFastFire`).
 /// Driver-backed handlers look the driver up by token; actors with no
 /// driver (host-spawned) are rejected (`Missing Q1 monster controller`).
+/// All ten callbacks are registered: monster_frame, monster_route,
+/// monster_start, monster_stand, monster_found, monster_pain, monster_die,
+/// monster_use, boss_awake, monster_jump_touch.
 pub fn register_base_monster_callbacks(
+    game: &mut Q1EntityServices,
     monsters: Arc<std::sync::Mutex<BaseMonsters>>,
-) -> Result<Vec<(&'static str, Q1CallbackHandlers)>, String> {
+) -> Result<(), String> {
     let prefix = monsters.lock().unwrap().prefix.clone();
     let monster_frame = format!("{prefix}:monster_frame");
     let monster_route = format!("{prefix}:monster_route");
@@ -1229,43 +1233,256 @@ pub fn register_base_monster_callbacks(
     let monster_use = format!("{prefix}:monster_use");
     let boss_awake = format!("{prefix}:boss_awake");
     let monster_jump = format!("{prefix}:monster_jump_touch");
-    let mut out: Vec<(&'static str, Q1CallbackHandlers)> = Vec::new();
-    let mut h = Q1CallbackHandlers::none();
-    let m = monsters.clone();
-    h.action = Some(Arc::new(move |game, token| {
-        let mut guard = m.lock().unwrap();
-        let Some(mut driver) = guard.drivers.remove(&token) else {
-            return Err(format!(
-                "Missing Q1 monster controller for {}",
-                game.classname(token)
-            ));
-        };
-        let next = driver.next_frame.clone();
-        let classic = !game.edition_rerelease;
-        let mut host = LiveMonsterHost {
-            game: &mut *game,
-            monsters: &mut *guard,
-        };
-        let _ = driver.play(&mut host, &next, classic);
-        guard.drivers.insert(token, driver);
-        Ok(())
-    }));
-    out.push((
-        Box::leak(monster_frame.clone().into_boxed_str()) as &'static str,
-        h,
-    ));
-    let _ = (
-        monster_route,
-        monster_start,
-        monster_stand,
-        monster_found,
-        monster_pain,
-        monster_die,
-        monster_use,
-        boss_awake,
-        monster_jump,
-    );
-    Ok(out)
+
+    // monster_frame: play nextFrame
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.action = Some(Arc::new(move |game, token| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!(
+                    "Missing Q1 monster controller for {}",
+                    game.classname(token)
+                ));
+            };
+            let next = driver.next_frame.clone();
+            let classic = !game.edition_rerelease;
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let _ = driver.play(&mut host, &next, classic);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.monster_mode = driver.state.mode.clone();
+                actor.monster_enemy = driver.state.enemy.map(|e| e as u64);
+            }
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_frame, h)?;
+    }
+    // monster_route: updateRoute + idealYaw facing
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.action = Some(Arc::new(move |game, token| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            // Resolve route goal from driver.state.path via game.find
+            let route = if driver.state.path.is_empty() {
+                None
+            } else {
+                game.find(&driver.state.path).into_iter().next().map(|t| t as u32)
+            };
+            // Need pause_until already set via set_route; here just update_route
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            driver.update_route(&mut host, route);
+            if let Some(goal) = route {
+                let target_origin = game.entity(goal as u64).map(|e| e.origin).unwrap_or([0.0; 3]);
+                let my_origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+                let delta = [target_origin[0] - my_origin[0], target_origin[1] - my_origin[1], target_origin[2] - my_origin[2]];
+                driver.ideal_yaw = crate::q1_types::yaw_for(delta);
+            }
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_route, h)?;
+    }
+    // monster_start: spawn -> start lifecycle (droptofloor + stand/walk)
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.action = Some(Arc::new(move |game, token| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let path = driver.state.path.clone();
+            let path_corner = if path.is_empty() {
+                false
+            } else {
+                game.find(&path).into_iter().next().map(|t| game.classname(t) == "path_corner").unwrap_or(false)
+            };
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            driver.start(&mut host, path_corner);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_finished = driver.state.attack_finished;
+                actor.damageable = driver.damageable;
+                actor.monster_mode = driver.state.mode.clone();
+            }
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_start, h)?;
+    }
+    // monster_stand: stand frame
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.action = Some(Arc::new(move |game, token| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let stand = driver.spec().stand.to_string();
+            let classic = !game.edition_rerelease;
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let _ = driver.play(&mut host, &stand, classic);
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_stand, h)?;
+    }
+    // monster_found: if enemy != null then found(enemy)
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.action = Some(Arc::new(move |game, token| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            if let Some(enemy) = driver.state.enemy {
+                let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+                driver.found(&mut host, enemy);
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.monster_enemy = Some(enemy as u64);
+                    actor.monster_mode = driver.state.mode.clone();
+                }
+            }
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_found, h)?;
+    }
+    // monster_pain: pain + nightmare +5 extend
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.pain = Some(Arc::new(move |game, token, attacker: Option<u64>, damage: f64| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let attacker_u32 = attacker.map(|a| a as u32);
+            let skill = game.skill;
+            let time_now = game.time;
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            // LiveMonsterHost health is stubbed to 0; use real health via game.host.health_of fallback not available here
+            // Use driver.health field for pain frame logic
+            let attacker_opt = attacker_u32;
+            driver.pain(&mut host, attacker_opt, damage, skill);
+            if skill == 3 {
+                driver.state.pain_finished = crate::q1_entity::f(time_now + 5.0);
+                if let Some(actor) = host_game(&mut host).entity_mut(token) {
+                    // actor field painFinished mirroring
+                    actor.fields.insert("painFinished".to_string(), format!("{}", driver.state.pain_finished));
+                }
+            }
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_pain, h)?;
+    }
+    // monster_die: die(attacker)
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.die = Some(Arc::new(move |game, token, attacker: Option<u64>| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let attacker_u32 = attacker.map(|a| a as u32);
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let _ = driver.die(&mut host, attacker_u32, &mut |_| {});
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_die, h)?;
+    }
+    // monster_use: mission use gate else pickup-player found schedule
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.use_ = Some(Arc::new(move |game, token, _other, activator: Option<u64>| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            // TS: if mission?.use(activator)===true return; else if enemy!==null etc return; else set enemy and schedule found
+            // LiveMonsterHost has no mission gate; treat as no mission.
+            if driver.state.enemy.is_some() {
+                guard.drivers.insert(token, driver);
+                return Ok(());
+            }
+            let Some(act) = activator else {
+                guard.drivers.insert(token, driver);
+                return Ok(());
+            };
+            if !game.host.is_player(act) {
+                guard.drivers.insert(token, driver);
+                return Ok(());
+            }
+            // invisible/notarget check via host seam not available; assume eligible.
+            driver.state.enemy = Some(act as u32);
+            let found_name = format!("{prefix}:monster_found");
+            // Schedule found after 0.1
+            let found_clone = found_name.clone();
+            let _ = game.schedule(token, 0.1, &found_clone);
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_use, h)?;
+    }
+    // boss_awake: boss riser
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.use_ = Some(Arc::new(move |game, token, _other, activator: Option<u64>| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let skill = game.skill;
+            let boss_health = if skill == 0 { 1.0 } else { 3.0 };
+            if let Some(actor) = game.entity_mut(token) {
+                actor.model = "progs/boss.mdl".to_string();
+                actor.solid = "slidebox".to_string();
+                actor.damageable = false;
+                actor.max_health = boss_health;
+            }
+            // setHealth via host (stub) + driver health
+            driver.health = boss_health;
+            if let Some(act) = activator {
+                driver.state.enemy = Some(act as u32);
+            }
+            emit(game, "effect", "lava-splash", Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]));
+            let classic = !game.edition_rerelease;
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            let _ = driver.play(&mut host, "boss_rise1", classic);
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&boss_awake, h)?;
+    }
+    // monster_jump_touch: airborne damage + landing
+    {
+        let mut h = Q1CallbackHandlers::none();
+        let m = monsters.clone();
+        h.touch = Some(Arc::new(move |game, token, other, _normal| {
+            let mut guard = m.lock().unwrap();
+            let Some(mut driver) = guard.drivers.remove(&token) else {
+                return Err(format!("Missing Q1 monster controller for {}", game.classname(token)));
+            };
+            let mut host = LiveMonsterHost { game: &mut *game, monsters: &mut *guard };
+            driver.monster_jump_touch(&mut host, other as u32);
+            guard.drivers.insert(token, driver);
+            Ok(())
+        }));
+        game.named.register(&monster_jump, h)?;
+    }
+    Ok(())
 }
 
 /// Finale / lightning named callbacks (`provider.ts`).
@@ -1363,6 +1580,14 @@ pub fn register_q1_base_live(game: &mut Q1EntityServices) -> Result<(), String> 
     register_map_callbacks(game)?;
     register_projectile_callbacks(game)?;
     register_lightning_finale_callbacks(game)?;
+    // Register base monster callbacks (all 10) — ensures foundation
+    // monsters are wired. The driver registry is owned by the closures;
+    // spawn the monsters via `BaseMonsters::spawn_monster` with the same
+    // Arc if you need custom prefix/lifetime.
+    {
+        let monsters = Arc::new(std::sync::Mutex::new(BaseMonsters::new("base")));
+        register_base_monster_callbacks(game, monsters)?;
+    }
     for classname in crate::q1_map_entities::REMAINING_MAP_CLASSNAMES {
         game.register_spawn(
             classname,

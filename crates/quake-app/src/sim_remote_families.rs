@@ -15,7 +15,9 @@ use std::collections::HashMap;
 
 use quake_contracts::identity::{ActorId, ProviderId, SeatId, SessionId};
 use quake_contracts::math::Vec3;
+use quake_network::kex_usercmd::Usercmd;
 use quake_network::q1_wire::Q1ExtendedEntityState;
+use quake_network::q2_adapters::{from_q2_command, ContractCommand};
 use quake_persistence::unified_components::{
     ComponentCommand, UnifiedComponentSource, UnifiedComponentUpdate, UnifiedNativeFrame,
 };
@@ -800,6 +802,136 @@ pub struct Q2RemotePresentationOptions {
     pub protocol_kind: String,
     pub protocol_version: i64,
     pub userinfo: String,
+}
+
+// ---------------------------------------------------------------------------
+// q2-remote-view.ts (view position, command, stance smoothing, continuity)
+// ---------------------------------------------------------------------------
+
+/// `q2RemoteViewPosition` result: eye origin alongside the sampled stance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2RemoteViewPosition {
+    pub origin: Vec3,
+    pub view_height: f32,
+}
+
+/// `q2RemoteViewPosition`: project origin/offset into the remote eye
+/// origin. Rerelease folds the offset z into the origin; classic
+/// carries stance in the sampled `view_height` instead.
+pub fn q2_remote_view_position(
+    rerelease: bool,
+    origin: Vec3,
+    offset: Vec3,
+    view_height: f32,
+) -> Q2RemoteViewPosition {
+    Q2RemoteViewPosition {
+        origin: Vec3 {
+            x: origin.x + offset.x,
+            y: origin.y + offset.y,
+            z: origin.z + if rerelease { offset.z } else { 0.0 },
+        },
+        view_height,
+    }
+}
+
+/// `q2RemoteCommand`: subtract the source delta angles before
+/// encoding the selected command wire format. `player_rerelease`
+/// selects the movement edition; mismatched editions fail.
+pub fn q2_remote_command(
+    command: &ContractCommand,
+    player_rerelease: bool,
+    delta_angles: [f32; 3],
+    delta_angle_shorts: [i16; 3],
+) -> Result<Usercmd, String> {
+    match (command, player_rerelease) {
+        (ContractCommand::Rerelease(rerelease), true) => {
+            let shifted = ContractCommand::Rerelease(
+                quake_network::q2_adapters::ContractQ2RereleaseCommand {
+                    milliseconds: rerelease.milliseconds,
+                    angles: [
+                        (rerelease.angles[0] as f64 - delta_angles[0] as f64) as f32,
+                        (rerelease.angles[1] as f64 - delta_angles[1] as f64) as f32,
+                        (rerelease.angles[2] as f64 - delta_angles[2] as f64) as f32,
+                    ],
+                    forward_move: rerelease.forward_move,
+                    side_move: rerelease.side_move,
+                    buttons: rerelease.buttons,
+                    server_frame: rerelease.server_frame,
+                },
+            );
+            Ok(from_q2_command(&shifted))
+        }
+        (ContractCommand::Classic(_), false) => {
+            let mut wire = from_q2_command(command);
+            for index in 0..3 {
+                wire.angles[index] =
+                    wire.angles[index].wrapping_sub(delta_angle_shorts[index]);
+            }
+            Ok(wire)
+        }
+        _ => Err("Q2 command and server movement editions differ".to_string()),
+    }
+}
+
+/// `Q2RereleaseViewHeight`: source camera state, reversing from the
+/// previous stance over 100 ms after each change.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q2RereleaseViewHeight {
+    state: Option<(f64, f64, f64)>,
+}
+
+impl Q2RereleaseViewHeight {
+    pub fn new() -> Self {
+        Q2RereleaseViewHeight { state: None }
+    }
+
+    /// `reset()`.
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    /// `sample(height, timeMilliseconds)`.
+    pub fn sample(&mut self, height: f64, time_milliseconds: f64) -> f64 {
+        let state = match self.state {
+            Some(state) => state,
+            None => {
+                self.state = Some((height, height, time_milliseconds));
+                self.state.expect("just set")
+            }
+        };
+        let (previous, current, changed_at) = if state.1 != height {
+            let updated = (state.1, height, time_milliseconds);
+            self.state = Some(updated);
+            updated
+        } else {
+            state
+        };
+        let elapsed = (time_milliseconds - changed_at).max(0.0).min(100.0);
+        current + (previous - current) * (100.0 - elapsed) * 0.01
+    }
+}
+
+/// `q2RereleaseViewContinuous`: rerelease `check_player_lerp`
+/// continuity (consecutive frame, not a full event, ≤256 units,
+/// render-flag 16 stable).
+pub fn q2_rerelease_view_continuous(
+    previous: Vec3,
+    current: Vec3,
+    previous_frame: i64,
+    current_frame: i64,
+    event: i64,
+    previous_render_flags: i32,
+    current_render_flags: i32,
+) -> bool {
+    let axis = (previous.x as f64 - current.x as f64)
+        .abs()
+        .max((previous.y as f64 - current.y as f64).abs())
+        .max((previous.z as f64 - current.z as f64).abs());
+    current_frame == previous_frame + 1
+        && event != 6
+        && event != 7
+        && axis <= 256.0
+        && (previous_render_flags ^ current_render_flags) & 16 == 0
 }
 
 // ---------------------------------------------------------------------------

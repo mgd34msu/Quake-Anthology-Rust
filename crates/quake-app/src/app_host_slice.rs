@@ -37,7 +37,7 @@ use crate::app_audio_host::{
     open_output_device, ApplicationAudioKernel, AudioHost, DEFAULT_EFFECTS_VOLUME,
 };
 use crate::app_capture::application_capture_root;
-use crate::app_ui_settings::{SettingBinding, SettingsPage};
+use crate::app_ui_settings::{SettingBinding, SettingsPage, SETTINGS_ROOT_MENU};
 use crate::menu_art::{is_menu_art, MenuArtRegistry, MENU_ART_MANIFEST};
 use crate::ui_controller::NativeUiController;
 use crate::ui_skin::UiSkin;

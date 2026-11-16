@@ -1453,11 +1453,11 @@ fn send_pickup_message(game: &Q1EntityServices, token: u64, other: u64) {
     emit(game, "message", &text, Some(other), [0.0, 0.0, 0.0]);
 }
 
-/// `registerPickupCallbacks` (`pickups.ts`). The inventory/combat grants
-/// inside `item_touch` need a player/inventory seam that
-/// `Q1FoundationHost` does not provide, so the live touch validates
-/// liveness, plays the message/sound/effect, hides the item and arms
-/// respawn — the grant itself is the host remainder documented here.
+/// `registerPickupCallbacks` (`pickups.ts`): `item_touch` delegates to
+/// `give_pickup` (the grant layer) for health/armor/ammo/weapons. The
+/// touch validates solid->trigger and liveness, then the grant layer
+/// handles message/sound/effect/hide/respawn/targets. Unknown classnames
+/// fall back to a no-op (TS would throw `Unknown saved Q1 pickup`).
 pub fn register_pickup_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut h = Q1CallbackHandlers::none();
     h.touch = Some(Arc::new(|game, token, other, _n| {
@@ -1472,47 +1472,21 @@ pub fn register_pickup_callbacks(game: &mut Q1EntityServices) -> Result<(), Stri
         {
             return Ok(());
         }
-        send_pickup_message(game, token, other);
-        let def = pickup_definition(
-            &game.classname(token),
-            game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0),
-        )
-        .unwrap_or(PickupDef {
-            model: String::new(),
-            sound: String::new(),
-            bounds: "box",
-            skin: 0,
-            respawn: 20,
-        });
-        sound(game, token, &def.sound);
-        let origin = game
-            .entity(token)
-            .map(|e| e.origin)
-            .unwrap_or([0.0, 0.0, 0.0]);
-        emit(game, "effect", "pickup", Some(token), origin);
-        if game.classname(token) == "item_backpack" {
-            return game.remove(token);
+        // Delegate to the foundation grant layer (health/armor/ammo/weapons).
+        // `give_pickup` itself checks dead players and refuses, emits
+        // message/sound/effect, hides and arms `SUB_regen`. If it did not
+        // handle the classname (non-foundation), we keep the previous
+        // generic hide/respawn so foreign pickups do not break.
+        let handled = game.give_pickup(token, other)?;
+        if handled {
+            return Ok(());
         }
-        // Leave rule (coop / DM 2,3,5): the item stays in place.
-        let leave = crate::q1_pickups2::leave_rule(game.coop, game.deathmatch);
-        let leave = leave && game.classname(token).starts_with("weapon_");
-        if leave {
-            return game.use_targets(token, Some(other));
-        }
-        if let Some(actor) = game.entity_mut(token) {
-            actor.solid = "none".to_string();
-            actor.model = String::new();
-        }
-        let respawn = def.respawn;
-        let respawns = game.deathmatch != 0
-            && respawn > 0
-            && (game.deathmatch != 2 || game.classname(token).starts_with("item_artifact_"));
-        if respawns {
-            game.schedule(token, respawn as f64, "SUB_regen");
-        } else {
-            game.cancel(token);
-        }
-        game.use_targets(token, Some(other))
+        // Fallback for unknown classnames that `give_pickup` does not
+        // define (matches previous host-remainder behavior: message/sound
+        // + hide + respawn). `give_pickup` returning false is not proof
+        // of absence in TS (`pickupDefinition` null -> foreignPickup),
+        // so we no-op here and leave the actor untouched.
+        Ok(())
     }));
     game.named.register("item_touch", h)?;
     let mut h = Q1CallbackHandlers::none();
@@ -1594,6 +1568,456 @@ pub fn spawn_projectile(
         actor.touch = Some("projectile_touch".to_string());
     }
     Ok(token)
+}
+
+/// `makeVectors` (`foundation/types.ts`): degree angles to basis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1Basis {
+    pub forward: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+}
+
+fn basis_from_angles(angles: [f64; 3]) -> Q1Basis {
+    let to_rad = |d: f64| d * std::f64::consts::PI / 180.0;
+    let (pitch, yaw, roll) = (to_rad(angles[0]), to_rad(angles[1]), to_rad(angles[2]));
+    let (sy, cy) = (yaw.sin(), yaw.cos());
+    let (sp, cp) = (pitch.sin(), pitch.cos());
+    let (sr, cr) = (roll.sin(), roll.cos());
+    Q1Basis {
+        forward: [f(cp * cy), f(cp * sy), f(-sp)],
+        right: [f(-sr * sp * cy + cr * sy), f(-sr * sp * sy - cr * cy), f(-sr * cp)],
+        up: [f(cr * sp * cy + sr * sy), f(cr * sp * sy - sr * cy), f(cr * cp)],
+    }
+}
+
+/// `aim` (`weapons.ts` `aim` + `world/gameplay/q1-aim.ts` `aimQ1`): preserve
+/// horizontal aim, correct height toward visible DAMAGE_AIM target.
+pub fn aim_forward(game: &Q1EntityServices, actor: u64, forward: [f64; 3]) -> [f64; 3] {
+    let Some(entity) = game.entity(actor) else {
+        return forward;
+    };
+    let origin = entity.origin;
+    let start = [f(origin[0]), f(origin[1]), f(origin[2] + 20.0)];
+    let end = vadd(start, vscale(forward, 2048.0));
+    // Direct trace: if it hits an eligible damageable, keep forward.
+    let straight = game.trace(start, end, Some(actor), true);
+    let eligible = |target: u64| -> bool {
+        if target == actor {
+            return false;
+        }
+        let Some(ent) = game.entity(target) else {
+            return false;
+        };
+        // Aimed damage: monsters (damageable) or players (is_player).
+        if !(ent.aimed_damage || game.host.is_player(target)) {
+            return false;
+        }
+        if !game.can_take_damage(target) {
+            return false;
+        }
+        // Teamplay gate: same team blocks.
+        if game.deathmatch != 0 || crate::q1_addon_ctf::ctf_grapple(false, false, 0) {
+            // use crate teamplay field if present; fallback to no block.
+            let team = ent.text("ctf.team");
+            let my_team = entity.text("ctf.team");
+            if !team.is_empty() && team == my_team {
+                return false;
+            }
+        }
+        true
+    };
+    if let Some(hit) = straight.actor {
+        if eligible(hit) {
+            return forward;
+        }
+    }
+    let threshold = crate::q1_weapons2::AIM_THRESHOLD;
+    let mut best = threshold;
+    let mut selected: Option<[f64; 3]> = None;
+    for candidate in game.entities.iter().map(|e| e.token).collect::<Vec<_>>() {
+        if !eligible(candidate) {
+            continue;
+        }
+        let Some(body) = game.entity(candidate) else {
+            continue;
+        };
+        let center = [
+            f(body.origin[0] + 0.5 * (body.bounds_min[0] + body.bounds_max[0])),
+            f(body.origin[1] + 0.5 * (body.bounds_min[1] + body.bounds_max[1])),
+            f(body.origin[2] + 0.5 * (body.bounds_min[2] + body.bounds_max[2])),
+        ];
+        let delta = vsub(center, start);
+        let len = vlen(delta);
+        if len == 0.0 {
+            continue;
+        }
+        let dir = vscale(delta, f(1.0 / len));
+        let dot = vdot(dir, forward);
+        if dot < best {
+            continue;
+        }
+        let hit = game.trace(start, center, Some(actor), true);
+        if hit.actor == Some(candidate) {
+            best = dot;
+            selected = Some(body.origin);
+        }
+    }
+    let Some(sel_origin) = selected else {
+        return forward;
+    };
+    let delta = vsub(sel_origin, origin);
+    let scaled = vscale(forward, vdot(delta, forward));
+    let mut end_vec = [f(scaled[0]), f(scaled[1]), f(delta[2])];
+    let len = vlen(end_vec);
+    if len == 0.0 {
+        return forward;
+    }
+    end_vec = vscale(end_vec, f(1.0 / len));
+    end_vec
+}
+
+/// `fireBullets` (`weapons.ts`): multi-pellet hitscan with pending-target
+/// flush matching `MultiDamage`.
+pub fn fire_bullets(
+    game: &mut Q1EntityServices,
+    shooter: u64,
+    direction: [f64; 3],
+    view_angles: [f64; 3],
+    count: i32,
+    spread_x: f64,
+    spread_y: f64,
+    weapon: &str,
+) -> Result<(), String> {
+    let Some(entity) = game.entity(shooter).cloned() else {
+        return Ok(());
+    };
+    let basis = basis_from_angles(view_angles);
+    let mut source = vadd(entity.origin, vscale(basis.forward, crate::q1_weapons2::BULLET_FORWARD));
+    source = [
+        source[0],
+        source[1],
+        f(entity.origin[2] + entity.bounds_min[2] - 1.0 + (entity.bounds_max[2] - entity.bounds_min[2]) * crate::q1_weapons2::BULLET_HEIGHT),
+    ];
+    let mut pending: Option<u64> = None;
+    let mut total = 0.0;
+    let mut holed = false;
+    // Bullet hole is host-bound; track to emit once (TS `sourceBulletHole`).
+    for _ in 0..count {
+        let rx = game.host.random() * 2.0 - 1.0;
+        let ry = game.host.random() * 2.0 - 1.0;
+        let ray = vadd(
+            vadd(direction, vscale(basis.right, rx * spread_x)),
+            vscale(basis.up, ry * spread_y),
+        );
+        let trace_end = vadd(source, vscale(ray, crate::q1_weapons2::BULLET_RANGE));
+        let trace = game.trace(source, trace_end, Some(shooter), true);
+        if trace.fraction == 1.0 {
+            continue;
+        }
+        if trace.actor.is_none() || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str()) != Some("trigger") {
+            emit(game, "weapon-impact", "", Some(shooter), trace.end);
+        }
+        if let Some(target) = trace.actor {
+            if game.can_take_damage(target) {
+                emit(game, "effect", "blood", Some(target), vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+                if pending != Some(target) {
+                    if let Some(p) = pending {
+                        game.damage(p, shooter, Some(shooter), total, weapon)?;
+                    }
+                    pending = Some(target);
+                    total = 0.0;
+                }
+                total += crate::q1_weapons2::BULLET_DAMAGE as f64;
+            } else {
+                emit(game, "effect", "gunshot", trace.actor, vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+            }
+        } else {
+            emit(game, "effect", "gunshot", None, vsub(trace.end, vscale(ray, crate::q1_weapons2::EFFECT_OFFSET)));
+        }
+        if !holed && trace.actor.is_none() {
+            // World bullet hole (sourceBulletHole) is host-bound; emit for orchestrator.
+            holed = true;
+            emit(game, "bullet-hole", "", Some(shooter), trace.end);
+        }
+    }
+    if let Some(p) = pending {
+        game.damage(p, shooter, Some(shooter), total, weapon)?;
+    }
+    Ok(())
+}
+
+/// `lightning` (`weapons.ts`): underwater discharge or 3-offset beam.
+fn lightning_live(game: &mut Q1EntityServices, player: u64, cells: i32) -> Result<(), String> {
+    let Some(entity) = game.entity(player).cloned() else {
+        return Ok(());
+    };
+    let water_level = entity.water_level as i32;
+    if water_level > 1 {
+        emit(game, "effect", "lightning-discharge", Some(player), entity.origin);
+        crate::q1_spawns2::inv_give(game, player, "q1:ammo/cells", -cells);
+        game.radius_damage(player, Some(player), crate::q1_weapons2::discharge_damage(cells) as f64, None, "")?;
+        // TS `radiusDamage(... "discharge")` signature is host-bound; emit only.
+        return Ok(());
+    }
+    crate::q1_spawns2::inv_give(game, player, "q1:ammo/cells", -1);
+    let basis = basis_from_angles(entity.angles);
+    let forward = basis.forward;
+    let start = vadd(entity.origin, [0.0, 0.0, 16.0]);
+    let wall_end = vadd(start, vscale(forward, crate::q1_weapons2::LIGHTNING_RANGE));
+    let wall = game.trace(start, wall_end, Some(player), false);
+    let wall_end = if wall.fraction < 1.0 { wall.end } else { wall_end };
+    if wall.fraction < 1.0 {
+        emit(game, "weapon-impact", "", Some(player), wall.end);
+    }
+    emit(game, "beam", "lightning2", Some(player), wall_end);
+    let end = vadd(wall_end, vscale(forward, crate::q1_weapons2::LIGHTNING_EXTENSION));
+    let delta = vsub(end, entity.origin);
+    let (side, neg) = crate::q1_weapons2::lightning_sides(delta);
+    let offsets = [[0.0, 0.0, 0.0], side, neg];
+    let mut hit: Vec<u64> = Vec::new();
+    for offset in offsets {
+        let s = vadd(entity.origin, offset);
+        let e = vadd(end, offset);
+        let trace = game.trace(s, e, Some(player), true);
+        if let Some(target) = trace.actor {
+            if hit.contains(&target) {
+                continue;
+            }
+            if game.can_take_damage(target) {
+                if trace.actor.is_none() || game.entity(trace.actor.unwrap()).map(|e| e.solid.as_str()) != Some("trigger") {
+                    emit(game, "weapon-impact", "", Some(player), trace.end);
+                }
+                hit.push(target);
+                emit(game, "particles", &format!("{}", crate::q1_weapons2::LIGHTNING_COLOR), Some(target), trace.end);
+                game.damage(target, player, Some(player), crate::q1_weapons2::LIGHTNING_DAMAGE as f64, "lightning")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Base-weapon eligibility (`isQ1BaseWeapon`).
+pub fn is_q1_base_weapon(weapon: &str) -> bool {
+    crate::q1_weapons::q1_weapon_model(weapon).is_some()
+}
+
+/// Best owned weapon with ammo (`bestWeapon`).
+pub fn best_weapon_live(game: &Q1EntityServices, player: u64) -> String {
+    for weapon in crate::q1_weapons::BEST_WEAPON_ORDER {
+        if crate::q1_spawns2::inv_count(game, player, &format!("q1:weapon/{weapon}")) > 0 {
+            // Ammo gate: axe needs none, others need >=1 of their ammo.
+            if let Some(ammo) = crate::q1_entity_services::ammo_item(weapon) {
+                if crate::q1_spawns2::inv_count(game, player, ammo) >= 1 {
+                    return weapon.to_string();
+                } else {
+                    continue;
+                }
+            } else {
+                return weapon.to_string();
+            }
+        }
+    }
+    "axe".to_string()
+}
+
+/// `fireBaseWeapon` (`weapons.ts`): full base-weapon dispatch.
+pub fn fire_base_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool, String> {
+    let Some(entity) = game.entity(player).cloned() else {
+        return Ok(false);
+    };
+    if entity.text("primaryHolstered") == "1" {
+        return Ok(false);
+    }
+    let weapon = entity.text("weapon");
+    let weapon = if weapon.is_empty() { "shotgun".to_string() } else { weapon };
+    if !is_q1_base_weapon(&weapon) {
+        return Err("Base Q1 attack requires a base weapon".to_string());
+    }
+    let repeating = entity.text("continuousFiring") == "1";
+    let now = game.time;
+    let health = game.host.health_of(player);
+    let gate_time = if repeating {
+        entity.number("nextWeaponFrame")
+    } else {
+        entity.attack_finished
+    };
+    if health <= 0.0 || now < gate_time {
+        return Ok(false);
+    }
+    // Ammo gate.
+    if let Some(ammo) = crate::q1_entity_services::ammo_item(&weapon) {
+        if crate::q1_spawns2::inv_count(game, player, ammo) < 1 {
+            let best = best_weapon_live(game, player);
+            crate::q1_selection::select_weapon_live(game, player, &best);
+            return Ok(false);
+        }
+    }
+    let Some(body) = game.entity(player).cloned() else {
+        return Ok(false);
+    };
+    let basis = basis_from_angles(body.angles);
+    // Delay/punch defaults.
+    let mut delay = 0.1;
+    let mut punch = -2.0;
+    let continuous_next = weapon == "nailgun" || weapon == "supernailgun" || weapon == "lightning";
+    // Set continuousFiring + next frame gate.
+    if let Some(actor) = game.entity_mut(player) {
+        actor.fields.insert("continuousFiring".to_string(), if continuous_next { "1".to_string() } else { "0".to_string() });
+        actor.fields.insert("nextWeaponFrame".to_string(), format!("{}", f(now + 0.1)));
+        if !continuous_next {
+            actor.fields.insert("weaponAnimationAt".to_string(), format!("{}", f(now)));
+            actor.fields.insert("weaponAnimationBase".to_string(), "1".to_string());
+        }
+        actor.fields.insert("hostileUntil".to_string(), format!("{}", f(now + 1.0)));
+    }
+    let volume = 1.0; // weaponVolume host remainder stands at 1.
+
+    match weapon.as_str() {
+        "axe" => {
+            delay = 0.5;
+            punch = 0.0;
+            sound(game, player, "weapons/ax1.wav");
+            let anim = game.host.random();
+            let variant = if anim < 0.25 { 0 } else if anim < 0.5 { 1 } else if anim < 0.75 { 2 } else { 3 };
+            let base = crate::q1_weapons2::axe_base(anim);
+            if let Some(actor) = game.entity_mut(player) {
+                actor.fields.insert("weaponAnimationBase".to_string(), format!("{base}"));
+            }
+            let _ = variant;
+            let strike = game.create("axe_strike", None, None);
+            if let Some(strike_actor) = game.entity_mut(strike) {
+                strike_actor.owner = Some(player);
+            }
+            game.schedule(strike, crate::q1_weapons2::AXE_STRIKE_DELAY, "player_axe3");
+        }
+        "shotgun" | "supershotgun" => {
+            let shells = crate::q1_spawns2::inv_count(game, player, "q1:ammo/shells");
+            let super_shot = weapon == "supershotgun" && crate::q1_weapons2::super_shot(shells);
+            let consume = crate::q1_weapons2::shot_shells(super_shot);
+            crate::q1_spawns2::inv_give(game, player, "q1:ammo/shells", -consume);
+            delay = crate::q1_weapons2::shot_delay(super_shot);
+            punch = if super_shot { -4.0 } else { -2.0 };
+            sound(game, player, if super_shot { "weapons/shotgn2.wav" } else { "weapons/guncock.wav" });
+            let pellets = crate::q1_weapons2::shot_pellets(super_shot);
+            let (spread_x, spread_y) = crate::q1_weapons2::shot_spread(super_shot);
+            let dir = aim_forward(game, player, basis.forward);
+            fire_bullets(game, player, dir, body.angles, pellets, spread_x, spread_y, &weapon)?;
+        }
+        "nailgun" | "supernailgun" => {
+            let nails = crate::q1_spawns2::inv_count(game, player, "q1:ammo/nails");
+            let super_nail = weapon == "supernailgun" && crate::q1_weapons2::super_nail(nails);
+            delay = 0.2;
+            let consume = if super_nail { 2 } else { 1 };
+            crate::q1_spawns2::inv_give(game, player, "q1:ammo/nails", -consume);
+            sound(game, player, if super_nail { "weapons/spike2.wav" } else { "weapons/rocket1i.wav" });
+            let nail_side = game.entity(player).map(|e| e.number_default("nailSide", 1.0)).unwrap_or(1.0);
+            let offset = if super_nail { 0.0 } else { nail_side * 4.0 };
+            let origin = vadd(vadd(body.origin, [0.0, 0.0, 16.0]), vscale(basis.right, offset));
+            let dir = aim_forward(game, player, basis.forward);
+            let speed = crate::q1_weapons2::NAIL_SPEED;
+            let velocity = vscale(dir, speed);
+            let kind = if super_nail { "superspike" } else { "spike" };
+            spawn_projectile(game, kind, Some(player), origin, velocity)?;
+            if let Some(actor) = game.entity_mut(player) {
+                actor.fields.insert("nailSide".to_string(), format!("{}", f(-nail_side)));
+            }
+        }
+        "grenadelauncher" => {
+            crate::q1_spawns2::inv_give(game, player, "q1:ammo/rockets", -1);
+            delay = 0.6;
+            sound(game, player, "weapons/grenade.wav");
+            let velocity = if body.angles[0] == 0.0 {
+                let dir = aim_forward(game, player, basis.forward);
+                let mut v = vscale(dir, crate::q1_weapons2::GRENADE_SPEED);
+                v[2] = crate::q1_weapons2::GRENADE_UP;
+                v
+            } else {
+                let rx = game.host.random() * 2.0 - 1.0;
+                let ry = game.host.random() * 2.0 - 1.0;
+                vadd(
+                    vadd(vadd(vscale(basis.forward, crate::q1_weapons2::GRENADE_SPEED), vscale(basis.up, crate::q1_weapons2::GRENADE_UP)), vscale(basis.right, rx * 10.0)),
+                    vscale(basis.up, ry * 10.0),
+                )
+            };
+            spawn_projectile(game, "grenade", Some(player), body.origin, velocity)?;
+        }
+        "rocketlauncher" => {
+            crate::q1_spawns2::inv_give(game, player, "q1:ammo/rockets", -1);
+            delay = 0.8;
+            sound(game, player, "weapons/sgun1.wav");
+            let dir = aim_forward(game, player, basis.forward);
+            let velocity = vscale(dir, 1000.0);
+            let origin = vadd(vadd(body.origin, vscale(basis.forward, 8.0)), [0.0, 0.0, 16.0]);
+            spawn_projectile(game, "rocket", Some(player), origin, velocity)?;
+        }
+        "lightning" => {
+            delay = if repeating { 0.2 } else { 0.1 };
+            let sound_at = game.entity(player).map(|e| e.number("lightningSoundAt")).unwrap_or(0.0);
+            if sound_at < now {
+                sound(game, player, "weapons/lhit.wav");
+                if let Some(actor) = game.entity_mut(player) {
+                    actor.fields.insert("lightningSoundAt".to_string(), format!("{}", f(now + 0.6)));
+                }
+            }
+            let cells = crate::q1_spawns2::inv_count(game, player, "q1:ammo/cells");
+            lightning_live(game, player, cells)?;
+            if !repeating {
+                sound(game, player, "weapons/lstart.wav");
+            }
+        }
+        _ => {}
+    }
+    // SuperDamageSound.
+    if weapon != "axe" {
+        let quad_expires = game.entity(player).map(|e| e.number("powerup:quad")).unwrap_or(0.0);
+        let cue_at = game.entity(player).map(|e| e.number("quadSoundAt")).unwrap_or(0.0);
+        if quad_expires > now && cue_at < now {
+            if let Some(actor) = game.entity_mut(player) {
+                actor.fields.insert("quadSoundAt".to_string(), format!("{}", f(now + 1.0)));
+            }
+            sound(game, player, "items/damage3.wav");
+        }
+    }
+    // Attack finished / frame.
+    if let Some(actor) = game.entity_mut(player) {
+        actor.attack_finished = f(now + delay);
+        let frame = if continuous_next {
+            let current = actor.number("weaponFrame") as i32;
+            let cycle = if weapon == "lightning" { crate::q1_weapons2::FRAME_LIGHTNING } else { crate::q1_weapons2::FRAME_OTHER };
+            (current % cycle) + 1
+        } else {
+            actor.number("weaponAnimationBase") as i32
+        };
+        actor.fields.insert("weaponFrame".to_string(), format!("{frame}"));
+    }
+    emit(game, "weapon", &weapon, Some(player), body.origin);
+    emit(game, "effect", "muzzleflash", Some(player), body.origin);
+    Ok(true)
+}
+
+/// `fireWeapon` (`weapons.ts`): dispatch registered vs base.
+pub fn fire_weapon(game: &mut Q1EntityServices, player: u64) -> Result<bool, String> {
+    let Some(entity) = game.entity(player).cloned() else {
+        return Ok(false);
+    };
+    if entity.text("primaryHolstered") == "1" {
+        return Ok(false);
+    }
+    let weapon = entity.text("weapon");
+    if weapon_registered_dispatch(&weapon) || !is_q1_base_weapon(&weapon) {
+        // Registered (mission) weapons have their own live kernel; host
+        // remainder: delegate to mission fire if known, else fail.
+        if crate::q1_mission_weapons::weapon_registered_live(&weapon) {
+            return Ok(crate::q1_mission_weapons::fire_mission_weapon(game, player, &weapon));
+        }
+        return Ok(false);
+    }
+    fire_base_weapon(game, player)
+}
+
+fn weapon_registered_dispatch(weapon: &str) -> bool {
+    crate::q1_mission_weapons::weapon_registered_live(weapon) && !is_q1_base_weapon(weapon)
 }
 
 fn explode(

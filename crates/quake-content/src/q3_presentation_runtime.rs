@@ -1178,6 +1178,126 @@ pub fn scene_scope_rejects_primary(scene_only: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Presentation factories (`createQ3ClientPresentation`,
+// `createQ3ScenePresentation`). Port of `createQ3Presentation` in
+// `src/content/q3/presentation/client.ts`: the shared validation /
+// initialization core over `ClientGameState` / `ClientGameStaticState`,
+// with the client wrapper registering the cgame console commands and the
+// scene wrapper returning the supplemental subset (never primary input,
+// UI or movement). Renderer/world dispatch stays host-bound.
+// ---------------------------------------------------------------------------
+
+/// `Q3ClientPresentation` in `src/content/q3/presentation/client.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3ClientPresentation {
+    pub state: ClientGameState,
+    pub static_state: ClientGameStaticState,
+    pub config_strings: Vec<String>,
+    /// Media registration phases in source order.
+    pub registration_phases: Vec<&'static str>,
+    /// Cgame console commands registered on the session.
+    pub registered_commands: Vec<String>,
+    closed: bool,
+}
+
+impl Q3ClientPresentation {
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `close`: releases the frame runtime and clears scene state.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+/// `Q3ScenePresentation` in `src/content/q3/presentation/client.ts`:
+/// the supplemental scene subset (no HUD, status, input or console).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3ScenePresentation {
+    pub state: ClientGameState,
+    pub static_state: ClientGameStaticState,
+    pub config_strings: Vec<String>,
+    /// Media registration phases in source order.
+    pub registration_phases: Vec<&'static str>,
+    closed: bool,
+}
+
+impl Q3ScenePresentation {
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `close`: releases the frame runtime and clears scene state.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+fn create_q3_presentation(
+    session: &dyn Q3PresentationSession,
+) -> Result<(ClientGameState, ClientGameStaticState, Vec<String>), String> {
+    session.assert_current()?;
+    let product = session.product().to_string();
+    let mut state = ClientGameState::new(
+        &product,
+        session.client_number(),
+        session.server_message_sequence(),
+    )?;
+    let mut static_state = ClientGameStaticState::new(&product);
+    static_state.server_command_sequence = session.last_executed_server_command();
+    let config_strings = session.get_game_state();
+    let version = validate_config_string(20, &config_strings)?;
+    check_game_version(&version)?;
+    static_state.level_start_time =
+        quake_core::game_numeric::game_atoi(&validate_config_string(21, &config_strings)?);
+    state.weapon_select = crate::q3_arsenal::WP_MACHINEGUN;
+    state.info_screen_text = String::new();
+    Ok((state, static_state, config_strings))
+}
+
+/// `createQ3ClientPresentation` in `src/content/q3/presentation/client.ts`:
+/// primary cgame presentation. The `hud`/`status` gate of the TS type is
+/// structural here (scene scopes cannot reach this constructor's
+/// primary-only registrations).
+pub fn create_q3_client_presentation(
+    session: &dyn Q3PresentationSession,
+) -> Result<Q3ClientPresentation, String> {
+    scene_scope_rejects_primary(false)?;
+    let (state, static_state, config_strings) = create_q3_presentation(session)?;
+    let mut registered_commands = Vec::new();
+    for name in crate::q3_console::client_command_names(&state.product) {
+        session.register_cgame_command(name);
+        registered_commands.push(name.to_string());
+    }
+    Ok(Q3ClientPresentation {
+        state,
+        static_state,
+        config_strings,
+        registration_phases: crate::q3_presentation_live::REGISTRATION_PHASES.to_vec(),
+        registered_commands,
+        closed: false,
+    })
+}
+
+/// `createQ3ScenePresentation` in `src/content/q3/presentation/client.ts`:
+/// supplemental scene presentation. Shares the cgame initialization but
+/// never registers primary console commands or takes over input, UI or
+/// movement.
+pub fn create_q3_scene_presentation(
+    session: &dyn Q3PresentationSession,
+) -> Result<Q3ScenePresentation, String> {
+    let (state, static_state, config_strings) = create_q3_presentation(session)?;
+    Ok(Q3ScenePresentation {
+        state,
+        static_state,
+        config_strings,
+        registration_phases: crate::q3_presentation_live::REGISTRATION_PHASES.to_vec(),
+        closed: false,
+    })
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::*;
