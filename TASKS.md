@@ -519,6 +519,29 @@ crate-by-crate (orchestrator + Ember fix workers). Next:
 run test suites crate-by-crate and fix failures, port
 platform/controller.ts, close host-wiring partials, Task K.
 
+## Re-audit #9 (after closures batches 4–8, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,426 (66.7%), partial 701, stub 0,
+missing 10 (auditor file sums 2,137; inventory is 2,138).
+Weighted completion 83.1%. Goal % = strict ported share = **67%**.
+
+Per cluster P/Pa/S/M: q1 196/13/0/0 · q2a 41/90/0/0 ·
+q2b 57/95/0/0 · q3+rest 179/39/0/0 · compat+guest 232/43/0/0 ·
+app-sim 54/155/0/0 · app-rest+ui 38/184/0/9 ·
+world/move/render/net/bots 367/50/0/0 · foundations 262/32/0/1.
+
+Missing (10): app/bootstrap base-arena-menu, base-arena-select-
+menu, component-scene, q2-match-ui, q3-selected-weapon,
+remote-seat-source, seat-hud-state, selected-q3-presentation,
+startup-saves + types/png.d.ts. Stubs: 0.
+
+## Execution protocol update (user direction, 2026-11-15)
+
+Port only. Workers no longer write new tests; the existing
+6,754-test suite remains the verification gate and must stay
+green (compile check + full run at integration). Test-count
+changes from here come only from tests already in flight.
+
 ## Re-audit #8 (after closures batch 3, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,407 (65.8%), partial 725, stub 5,
