@@ -129,6 +129,74 @@ pub trait Q2Host {
     fn set_solid(&mut self, actor: &ActorId, solid: &str);
     fn set_motion(&mut self, actor: &ActorId, kind: &str);
     fn diagnostic(&mut self, message: String);
+    // --- Remaining pure methods (`foundation/host.ts` `Q2FoundationHost`
+    // pure reads) kept as defaulted seams so existing hosts keep compiling.
+    // Host-bound scene writes (`emit`, `transition`, combat) stay host-owned;
+    // the defaults below are the honest fallbacks documented per method.
+    fn frame_seconds(&self) -> f64 {
+        crate::q2_foundation::Q2_FRAME_SECONDS
+    }
+    fn gravity(&self) -> f64 {
+        crate::q2_foundation::Q2_GRAVITY
+    }
+    fn touch_triggers(&mut self, _actor: &ActorId) {}
+    fn point_contents(&self, _point: [f64; 3]) -> i32 {
+        0
+    }
+    fn in_pvs(&self, _a: [f64; 3], _b: [f64; 3]) -> bool {
+        true
+    }
+    fn in_phs(&self, _a: [f64; 3], _b: [f64; 3]) -> bool {
+        true
+    }
+    fn areas_connected(&self, _a: [f64; 3], _b: [f64; 3]) -> bool {
+        true
+    }
+    fn nearby(&self, _origin: [f64; 3], _radius: f64) -> Vec<ActorId> {
+        Vec::new()
+    }
+    fn players(&self) -> Vec<ActorId> {
+        Vec::new()
+    }
+    fn world_actor(&self) -> Option<ActorId> {
+        None
+    }
+    fn is_player(&self, _actor: &ActorId) -> bool {
+        false
+    }
+    fn is_monster(&self, _actor: &ActorId) -> bool {
+        false
+    }
+    fn inline_model_bounds(&self, _model: i32) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+    fn set_area_portal(&mut self, _portal: i32, _open: bool) {}
+    fn player_view_state(&self, _player: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+    fn key_consumed(&mut self, _player: &ActorId) {}
+    fn prepare_level_change(&mut self, _map: &str, _server_flags: i32) {}
+    fn transition(&mut self, _intent: &str) {}
+}
+
+/// Monster admission hook (`runtime.ts` `monsterAdmission`).
+/// `resolve` maps an authored classname+fields to the definition a
+/// primary host would substitute; `spawn` admits the replacement body.
+/// Hosts that own monster authorities implement both; the in-crate
+/// `Q2Foundation` uses the definition table when this is `None`.
+pub trait MonsterAdmission {
+    fn resolve(&self, classname: &str, fields: &Q2SpawnFields) -> Option<Q2MonsterDefinition>;
+    fn spawn(&self, actor: &ActorId, fields: &Q2SpawnFields, definition: &Q2MonsterDefinition);
+}
+
+/// Keep-set filter for `load` (`runtime.ts` `load(source, keep)`):
+/// worldspawn (ordinal 0) always spawns; other ordinals spawn only when
+/// `keep` is `None` or contains the ordinal.
+pub fn keep_spawn(keep: Option<&std::collections::HashSet<usize>>, ordinal: usize) -> bool {
+    match keep {
+        None => true,
+        Some(set) => ordinal == 0 || set.contains(&ordinal),
+    }
 }
 
 /// Deterministic mock host for in-crate tests.
@@ -336,6 +404,7 @@ pub struct Q2Foundation<H: Q2Host> {
     unsupported: HashSet<String>,
     counters: Q2Counters,
     sequence: i32,
+    monster_admission: Option<Box<dyn MonsterAdmission>>,
 }
 
 impl<H: Q2Host> Q2Foundation<H> {
@@ -354,6 +423,14 @@ impl<H: Q2Host> Q2Foundation<H> {
             registered.insert(def.classname.to_string());
             monster_defs.insert(def.classname.to_string(), def);
         }
+        // Boss3 stand spawn module (`boss3-stand.ts` `q2Boss3StandModule`):
+        // registered so `load` admits it; the live behavior is the
+        // `Boss3StandSpawn` plan (deathmatch-gated) rather than a
+        // monster definition.
+        registered.insert("monster_boss3_stand".to_string());
+        // Actor target module (`actor.ts` `createActorTargetModule`):
+        // `target_actor` is a trigger spawn module, not a species.
+        registered.insert("target_actor".to_string());
         let max_clients = options.max_clients;
         Self {
             host,
@@ -369,6 +446,7 @@ impl<H: Q2Host> Q2Foundation<H> {
             unsupported: HashSet::new(),
             counters: Q2Counters::default(),
             sequence: 0,
+            monster_admission: None,
         }
     }
 
@@ -378,6 +456,17 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     pub fn is_registered(&self, classname: &str) -> bool {
         self.registered.contains(classname)
+    }
+
+    /// Install the monster admission hook (`runtime.ts`
+    /// `monsterAdmission`); replaces any previous hook.
+    pub fn set_monster_admission(&mut self, admission: Option<Box<dyn MonsterAdmission>>) {
+        self.monster_admission = admission;
+    }
+
+    /// Borrow the admission hook (for host-driven `resolve`/`spawn`).
+    pub fn monster_admission(&self) -> Option<&dyn MonsterAdmission> {
+        self.monster_admission.as_deref()
     }
 
     pub fn monster_definition(&self, classname: &str) -> Option<&Q2MonsterDefinition> {
@@ -576,19 +665,118 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 
     /// Authored map admission (`Q2Foundation::load`).
+    /// Defaults to the full keep-set (`None`) and the installed
+    /// `monster_admission` hook (if any).
     pub fn load(&mut self, source: &str) -> Result<Q2SpawnReport, String> {
+        self.load_with_keep(source, None)
+    }
+
+    /// `load` with an explicit keep-set (`runtime.ts`
+    /// `load(source, keep)`): worldspawn always spawns; other ordinals
+    /// spawn only when kept.
+    pub fn load_with_keep(
+        &mut self,
+        source: &str,
+        keep: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<Q2SpawnReport, String> {
+        let taken = self.monster_admission.take();
+        let admission = taken.as_deref().map(|a| a as &dyn MonsterAdmission);
+        let result = self.load_impl(source, keep, admission);
+        self.monster_admission = taken;
+        result
+    }
+
+    /// `load` with a caller-supplied admission hook overriding the
+    /// installed one for this call.
+    pub fn load_with_admission(
+        &mut self,
+        source: &str,
+        keep: Option<&std::collections::HashSet<usize>>,
+        admission: Option<&dyn MonsterAdmission>,
+    ) -> Result<Q2SpawnReport, String> {
+        self.load_impl(source, keep, admission)
+    }
+
+    /// Two-pass `load` implementation matching `runtime.ts`
+    /// (`Q2Foundation::load`): a first pass resolves admission
+    /// replacements (skipping inhibited / deathmatch-`monster_` rows),
+    /// a second pass spawns with keep-filtering, inhibit-gating, and
+    /// admission replacement.
+    fn load_impl(
+        &mut self,
+        source: &str,
+        keep: Option<&std::collections::HashSet<usize>>,
+        admission: Option<&dyn MonsterAdmission>,
+    ) -> Result<Q2SpawnReport, String> {
         let rerelease = self.rerelease();
-        let fields = parse_q2_entities(source, rerelease)?;
+        let parsed = parse_q2_entities(source, rerelease)?;
         let deathmatch = self.options.mode == Q2GameMode::Deathmatch;
         let coop = self.options.mode == Q2GameMode::Coop;
+        // First pass: resolve replacements.
+        let mut replacements: std::collections::HashMap<usize, ()> =
+            std::collections::HashMap::new();
+        // We store the resolved definition classname to avoid holding a
+        // borrow across `resolve`; the admission hook owns the table.
+        // The second pass re-resolves for the spawn call.
+        let mut replacement_ordinals: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        if let Some(admission) = admission {
+            for field in &parsed {
+                if !keep_spawn(keep, field.ordinal) {
+                    continue;
+                }
+                if inhibit_q2_spawn(field, deathmatch, rerelease, coop, self.options.skill) {
+                    continue;
+                }
+                if deathmatch && field.classname.starts_with("monster_") {
+                    continue;
+                }
+                if admission.resolve(&field.classname, field).is_some() {
+                    replacement_ordinals.insert(field.ordinal);
+                    replacements.insert(field.ordinal, ());
+                }
+            }
+        }
         let mut inhibited_ordinals: Vec<usize> = Vec::new();
         let mut entities: Vec<ActorId> = Vec::new();
         let mut monsters: Vec<ActorId> = Vec::new();
         let mut unsupported_now: Vec<String> = Vec::new();
-        for field in fields {
-            if inhibit_q2_spawn(&field, deathmatch, rerelease, coop, self.options.skill) {
-                inhibited_ordinals.push(field.ordinal);
+        for field in parsed {
+            let ordinal = field.ordinal;
+            if !keep_spawn(keep, ordinal) {
                 continue;
+            }
+            if inhibit_q2_spawn(&field, deathmatch, rerelease, coop, self.options.skill) {
+                inhibited_ordinals.push(ordinal);
+                continue;
+            }
+            if replacement_ordinals.contains(&ordinal) {
+                if let Some(admission) = admission {
+                    if let Some(def) = admission.resolve(&field.classname, &field) {
+                        let actor = self.allocate_actor(&field);
+                        let id = actor.id().clone();
+                        // Replacement body: allocate the actor slot, then
+                        // let the admission hook admit the definition body.
+                        // The in-crate entity is attached with the definition
+                        // stats so `monsters` counts it uniformly.
+                        let mut replacement = Q2SpawnFields {
+                            ordinal,
+                            classname: field.classname.clone(),
+                            values: field.values.clone(),
+                        };
+                        replacement.values.push((
+                            "health".to_string(),
+                            (def.health as i32).to_string(),
+                        ));
+                        let replaced_id = self.attach(actor.clone(), replacement);
+                        if self.entities.get(&replaced_id).map(|e| e.monster_kind.is_some()).unwrap_or(false) {
+                            monsters.push(replaced_id.clone());
+                        }
+                        entities.push(replaced_id.clone());
+                        admission.spawn(&replaced_id, &field, &def);
+                        continue;
+                    }
+                }
             }
             let was_registered = self.is_registered(&field.classname);
             let id = self.spawn(field);

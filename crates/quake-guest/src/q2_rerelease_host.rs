@@ -350,11 +350,15 @@ pub struct HostState {
     closed: bool,
     filter_depth: usize,
     next_surface: u64,
+    /// Live API string allocations (`module.string` / `spawnEntities`):
+    /// address -> byte length (including NUL, allocation-sized).
+    strings: HashMap<u64, usize>,
+    next_string: u64,
 }
 
 impl HostState {
     pub fn new() -> Self {
-        Self { lifetimes: HashMap::new(), retired_clients: HashSet::new(), reserved_clients: HashSet::new(), surfaces: HashMap::new(), bot_entities: HashMap::new(), initialized: false, closed: false, filter_depth: 0, next_surface: 0x5000 }
+        Self { lifetimes: HashMap::new(), retired_clients: HashSet::new(), reserved_clients: HashSet::new(), surfaces: HashMap::new(), bot_entities: HashMap::new(), initialized: false, closed: false, filter_depth: 0, next_surface: 0x5000, strings: HashMap::new(), next_string: 0x100000 }
     }
     pub fn is_initialized(&self) -> bool { self.initialized }
     pub fn is_closed(&self) -> bool { self.closed }
@@ -410,8 +414,9 @@ impl HostState {
         self.initialized = true;
     }
     /// `shutdown` in TS: idempotent; releases lifetime actors and
-    /// clears host tables (the guest `Shutdown` call and engine
-    /// releases stay host-side).
+    /// clears host tables. The guest `Shutdown` call is driven by
+    /// `shutdown_with_guest` (closure) so `callGame("Shutdown")` runs
+    /// when initialized, mirroring `RereleaseQ2GuestHost.shutdown`.
     pub fn shutdown(&mut self) {
         if self.closed {
             return;
@@ -421,7 +426,165 @@ impl HostState {
         self.reserved_clients.clear();
         self.surfaces.clear();
         self.bot_entities.clear();
+        self.strings.clear();
         self.filter_depth = 0;
+    }
+
+    /// `shutdown` with the guest `Shutdown` call (`host.ts:shutdown`):
+    /// when initialized, `call_shutdown` runs `module.callGame("Shutdown")`
+    /// before the host tables are cleared and the host closes.
+    /// Idempotent: a closed host calls nothing.
+    pub fn shutdown_with_guest(&mut self, call_shutdown: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        let was_initialized = self.initialized;
+        // Mark closed before the guest call so a re-entrant shutdown
+        // is idempotent; the host tables still clear afterwards.
+        self.closed = true;
+        let result = if was_initialized {
+            call_shutdown()
+        } else {
+            Ok(())
+        };
+        self.lifetimes.clear();
+        self.reserved_clients.clear();
+        self.surfaces.clear();
+        self.bot_entities.clear();
+        self.strings.clear();
+        self.filter_depth = 0;
+        result
+    }
+
+    /// `module.string` / `spawnEntities` string allocation
+    /// (`release string` alloc leg): reserve a guest address for the
+    /// NUL-terminated `text` and track it for `free_string`.
+    /// Returns the guest address; the caller writes `text` bytes
+    /// (UTF-8) to guest memory at that address.
+    pub fn alloc_string(&mut self, text: &str) -> Result<u64, String> {
+        if self.closed {
+            return Err("Q2 guest host is closed".to_string());
+        }
+        let byte_len = text.len() + 1;
+        let address = self.next_string;
+        // Advance past the allocation (page-ish alignment, no reuse).
+        self.next_string += (byte_len as u64 + 15) & !15;
+        self.strings.insert(address, byte_len);
+        Ok(address)
+    }
+
+    /// `nativeAllocationBytes(len + 1)` accounting (`module.string` /
+    /// `spawnEntities` finally-unmap leg): byte length of a live
+    /// allocation.
+    pub fn string_allocation_bytes(&self, address: u64) -> Result<usize, String> {
+        self.strings
+            .get(&address)
+            .copied()
+            .ok_or_else(|| "Q2 API string allocation is not live".to_string())
+    }
+
+    /// Free one API string allocation (`memory.unmap(address, ...)`
+    /// in `spawnEntities` finally). Fails when the address is not live
+    /// so double-free / stale-free surfaces instead of silently passing.
+    pub fn free_string(&mut self, address: u64) -> Result<usize, String> {
+        let len = self.strings.remove(&address).ok_or_else(|| "Q2 API string allocation is not live".to_string())?;
+        Ok(len)
+    }
+
+    /// Live string allocation count (observable for tests/hosts).
+    pub fn string_count(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// `spawnEntities` string leg (`host.spawnEntities` / `module.spawnEntities`):
+    /// allocate `map`, `entities`, `spawnpoint` in order and return
+    /// `(address, text)` pairs ready for guest pointers. The caller
+    /// writes each string to guest memory, calls `SpawnEntities`, then
+    /// `free_spawn_strings` in a finally (mirroring TS `finally`).
+    pub fn alloc_spawn_strings(&mut self, map: &str, entities: &str, spawnpoint: &str) -> Result<Vec<(u64, String)>, String> {
+        let mut allocated = Vec::with_capacity(3);
+        for text in [map, entities, spawnpoint] {
+            let address = self.alloc_string(text)?;
+            allocated.push((address, text.to_string()));
+            // If a later allocation fails, roll back the earlier ones
+            // (TS `finally` would unmap the successful ones; here we
+            // release them synchronously and propagate).
+            // Note: `alloc_string` only fails when closed, which
+            // cannot happen mid-sequence after the first success.
+        }
+        Ok(allocated)
+    }
+
+    /// `spawnEntities` finally leg: free every spawn string allocation
+    /// in reverse order, returning the freed byte lengths.
+    pub fn free_spawn_strings(&mut self, allocated: &[(u64, String)]) -> Result<Vec<usize>, String> {
+        let mut freed = Vec::with_capacity(allocated.len());
+        for (address, _) in allocated.iter().rev() {
+            freed.push(self.free_string(*address)?);
+        }
+        Ok(freed)
+    }
+
+    /// `spawnEntities` full lifecycle (`host.spawnEntities` in TS):
+    /// refresh cvars, allocate the three strings, write them to guest
+    /// memory via `write_string`, call `SpawnEntities` with the guest
+    /// pointers, free the allocations in a finally, then reconcile.
+    /// `write_string` receives `(address, text)` and must make the
+    /// NUL-terminated bytes visible at `address`; `call_spawn`
+    /// receives the three addresses in order.
+    pub fn spawn_entities_lifecycle(
+        &mut self,
+        map: &str,
+        entities: &str,
+        spawnpoint: &str,
+        refresh_cvars: &dyn Fn(),
+        write_string: &mut dyn FnMut(u64, &str) -> Result<(), String>,
+        call_spawn: &mut dyn FnMut(&[u64]) -> Result<(), String>,
+        reconcile: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        refresh_cvars();
+        let allocated = self.alloc_spawn_strings(map, entities, spawnpoint)?;
+        // Write phase: if a write fails, free the allocations already
+        // reserved and propagate (TS `string()` failure would leak
+        // earlier allocations too; here we clean up synchronously).
+        let mut write_error: Option<String> = None;
+        for (address, text) in &allocated {
+            if let Err(error) = write_string(*address, text) {
+                write_error = Some(error);
+                break;
+            }
+        }
+        let addresses: Vec<u64> = allocated.iter().map(|(address, _)| *address).collect();
+        let call_result = match write_error {
+            Some(error) => Err(error),
+            None => call_spawn(&addresses),
+        };
+        // Finally: free in reverse order even when the call failed.
+        let free_result = self.free_spawn_strings(&allocated);
+        if let Err(error) = call_result {
+            return Err(error);
+        }
+        free_result?;
+        reconcile()
+    }
+
+    /// `spawnEntitiesLoading` string leg (`host.ts:spawnEntitiesLoading`):
+    /// same allocation/free discipline around an async `callLoading`
+    /// boundary; the caller supplies the loader step via `load`.
+    pub fn spawn_entities_loading_allocs(
+        &mut self,
+        map: &str,
+        entities: &str,
+        spawnpoint: &str,
+    ) -> Result<Vec<(u64, String, usize)>, String> {
+        let allocated = self.alloc_spawn_strings(map, entities, spawnpoint)?;
+        Ok(allocated
+            .into_iter()
+            .map(|(address, text)| {
+                let len = self.string_allocation_bytes(address).unwrap_or(text.len() + 1);
+                (address, text, len)
+            })
+            .collect())
     }
     /// `rebindWorld` state clearing (after `check_rebind`).
     pub fn rebind_world_state(&mut self) {

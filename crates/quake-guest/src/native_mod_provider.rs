@@ -577,10 +577,35 @@ pub struct SavedOwned {
     pub actors: Vec<SavedOwnedActor>,
 }
 
+/// Saved presentation fog entry (`presentation.fog` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPresentationFog {
+    pub actor: SavedActorRef,
+    pub value: i32,
+}
+
+/// Saved presentation client entry (`presentation.clients` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPresentationClient {
+    pub actor: SavedActorRef,
+    pub layout: String,
+    pub inventory: Vec<i64>,
+}
+
+/// Saved presentation checkpoint (`presentation` in `SavedNativeMod`).
+/// `fog` holds per-recipient fog values; `clients` holds per-client
+/// layout/inventory; `generation` is the presentation revision.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativePresentationCheckpoint {
+    pub fog: Vec<SavedPresentationFog>,
+    pub clients: Vec<SavedPresentationClient>,
+    pub generation: u64,
+}
+
 /// Decoded native-mod checkpoint snapshot (`SavedNativeMod`).
 /// This is the in-memory shape `readCheckpoint` returns after
 /// validating owner / module / edition / map, capacity, uniqueness,
-/// client mirroring, owned/deferred, and items gates.
+/// client mirroring, owned/deferred, presentation, and items gates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeModCheckpointSnapshot {
     pub map: String,
@@ -588,6 +613,7 @@ pub struct NativeModCheckpointSnapshot {
     pub actors: Vec<SavedProjection>,
     pub clients: Vec<SavedClient>,
     pub owned: Option<SavedOwned>,
+    pub presentation: NativePresentationCheckpoint,
     pub items_present: bool,
     /// Actor refs requesting items (admission gate).
     pub items_requests: Vec<SavedActorRef>,
@@ -815,12 +841,46 @@ fn checkpoint_snapshot_to_json(snapshot: &NativeModCheckpointSnapshot) -> JsonVa
             JsonValue::Object(m)
         })
         .collect();
+    let presentation_fog: Vec<JsonValue> = snapshot
+        .presentation
+        .fog
+        .iter()
+        .map(|f| {
+            let mut m = JsonMap::new();
+            let mut actor = JsonMap::new();
+            actor.insert("slot".to_string(), JsonValue::from(f.actor.slot));
+            actor.insert("generation".to_string(), JsonValue::from(f.actor.generation));
+            m.insert("actor".to_string(), JsonValue::Object(actor));
+            m.insert("value".to_string(), JsonValue::from(f.value));
+            JsonValue::Object(m)
+        })
+        .collect();
+    let presentation_clients: Vec<JsonValue> = snapshot
+        .presentation
+        .clients
+        .iter()
+        .map(|c| {
+            let mut m = JsonMap::new();
+            let mut actor = JsonMap::new();
+            actor.insert("slot".to_string(), JsonValue::from(c.actor.slot));
+            actor.insert("generation".to_string(), JsonValue::from(c.actor.generation));
+            m.insert("actor".to_string(), JsonValue::Object(actor));
+            m.insert("layout".to_string(), JsonValue::from(c.layout.clone()));
+            m.insert("inventory".to_string(), JsonValue::Array(c.inventory.iter().map(|v| JsonValue::from(*v)).collect()));
+            JsonValue::Object(m)
+        })
+        .collect();
+    let mut presentation = JsonMap::new();
+    presentation.insert("fog".to_string(), JsonValue::Array(presentation_fog));
+    presentation.insert("clients".to_string(), JsonValue::Array(presentation_clients));
+    presentation.insert("generation".to_string(), JsonValue::from(snapshot.presentation.generation));
     let mut top = JsonMap::new();
     top.insert("map".to_string(), JsonValue::from(snapshot.map.clone()));
     top.insert("edition".to_string(), JsonValue::from(snapshot.edition.clone()));
     top.insert("actors".to_string(), JsonValue::Array(actors));
     top.insert("clients".to_string(), JsonValue::Array(clients));
     top.insert("owned".to_string(), owned_value);
+    top.insert("presentation".to_string(), JsonValue::Object(presentation));
     top.insert("items_present".to_string(), JsonValue::from(snapshot.items_present));
     top.insert("items_requests".to_string(), JsonValue::Array(requests));
     JsonValue::Object(top)
@@ -954,7 +1014,70 @@ fn snapshot_from_json(value: &JsonValue) -> Result<NativeModCheckpointSnapshot, 
                 .collect::<Result<Vec<_>, _>>()
         })
         .unwrap_or_else(|| Ok(Vec::new()))?;
-    Ok(NativeModCheckpointSnapshot { map, edition, actors, clients, owned, items_present, items_requests })
+    let presentation = match value.get("presentation") {
+        None | Some(JsonValue::Null) => NativePresentationCheckpoint::default(),
+        Some(pres) => {
+            let fog_result: Result<Vec<SavedPresentationFog>, String> = match pres.get("fog").and_then(|v| v.as_array()) {
+                None => Ok(Vec::new()),
+                Some(arr) => arr
+                    .iter()
+                    .map(|entry| -> Result<SavedPresentationFog, String> {
+                        let actor_obj = entry.get("actor").ok_or_else(|| "Duplicate native mod presentation recipient".to_string())?;
+                        let actor = SavedActorRef {
+                            slot: json_i64(actor_obj, "slot")?,
+                            generation: json_i64(actor_obj, "generation")?,
+                        };
+                        let val = json_i64(entry, "value")? as i32;
+                        Ok(SavedPresentationFog { actor, value: val })
+                    })
+                    .collect(),
+            };
+            let fog = fog_result?;
+            if {
+                let mut seen = std::collections::HashSet::new();
+                let mut dup = false;
+                for f in &fog {
+                    if !seen.insert((f.actor.slot, f.actor.generation)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                dup
+            } {
+                return Err("Duplicate native mod presentation recipient".to_string());
+            }
+            let clients_result: Result<Vec<SavedPresentationClient>, String> = match pres.get("clients").and_then(|v| v.as_array()) {
+                None => Ok(Vec::new()),
+                Some(arr) => arr
+                    .iter()
+                    .map(|entry| -> Result<SavedPresentationClient, String> {
+                        let actor_obj = entry.get("actor").ok_or_else(|| "Duplicate native client presentation".to_string())?;
+                        let actor = SavedActorRef {
+                            slot: json_i64(actor_obj, "slot")?,
+                            generation: json_i64(actor_obj, "generation")?,
+                        };
+                        let layout = entry
+                            .get("layout")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "Duplicate native client presentation".to_string())?
+                            .to_string();
+                        let inventory: Vec<i64> = match entry.get("inventory").and_then(|v| v.as_array()) {
+                            None => Vec::new(),
+                            Some(inv) => inv
+                                .iter()
+                                .map(|v| v.as_i64().ok_or_else(|| "Duplicate native client presentation".to_string()))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        };
+                        Ok(SavedPresentationClient { actor, layout, inventory })
+                    })
+                    .collect(),
+            };
+            let clients = clients_result?;
+            let generation = pres.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+            NativePresentationCheckpoint { fog, clients, generation }
+        }
+    };
+    Ok(NativeModCheckpointSnapshot { map, edition, actors, clients, owned, presentation, items_present, items_requests })
 }
 
 /// `validateNativeModCheckpoint` in `native-mod-provider.ts`:
@@ -1035,6 +1158,14 @@ pub struct ProviderLifecycle {
     /// Restored projection table (`projections` in TS): first-set
     /// order, re-seeded from the checkpoint snapshot on restore.
     projections: Vec<(ActorId, usize)>,
+    /// Actors whose appearance signature changed (`appearanceActors`
+    /// in TS): seeded on restore from `actors[].appearance` and
+    /// tracked on `publish`.
+    appearance_actors: Vec<ActorId>,
+    /// Presentation revision (`host.presentation.generation` in TS).
+    presentation_generation: u64,
+    /// Presentation fog values (`host.presentation` fog map in TS).
+    presentation_fog: Vec<(ActorId, i32)>,
 }
 
 impl ProviderLifecycle {
@@ -1051,6 +1182,9 @@ impl ProviderLifecycle {
             lifecycle: false,
             pending_releases: Vec::new(),
             projections: Vec::new(),
+            appearance_actors: Vec::new(),
+            presentation_generation: 0,
+            presentation_fog: Vec::new(),
         }
     }
 
@@ -1216,6 +1350,43 @@ impl ProviderLifecycle {
             .map(|(_, slot)| *slot)
     }
 
+    /// Actors whose appearance signature changed (`appearanceActors`
+    /// in TS). Seeded on restore from `actors[].appearance`.
+    pub fn appearance_actors(&self) -> &[ActorId] {
+        &self.appearance_actors
+    }
+
+    /// Presentation generation (`host.presentation.generation`).
+    pub fn presentation_generation(&self) -> u64 {
+        self.presentation_generation
+    }
+
+    /// Presentation fog table (`host.presentation` fog map).
+    pub fn presentation_fog(&self) -> &[(ActorId, i32)] {
+        &self.presentation_fog
+    }
+
+    /// Mark one actor's appearance as changed (`publish` tail in TS).
+    pub fn mark_appearance_changed(&mut self, actor: ActorId) {
+        if !self.appearance_actors.contains(&actor) {
+            self.appearance_actors.push(actor);
+        }
+    }
+
+    /// Bump the presentation generation (`publish` / `beginFrame` in TS).
+    pub fn bump_presentation_generation(&mut self) {
+        self.presentation_generation += 1;
+    }
+
+    /// Set the presentation fog for one actor (host `setFog` leg).
+    pub fn set_presentation_fog(&mut self, actor: ActorId, value: i32) {
+        if let Some(entry) = self.presentation_fog.iter_mut().find(|(entry, _)| *entry == actor) {
+            entry.1 = value;
+        } else {
+            self.presentation_fog.push((actor, value));
+        }
+    }
+
     /// `releasePending` in `native-mod-provider.ts`: drain the
     /// queued actors in first-queued order unless a callback frame
     /// or a lifecycle is active or the provider is closed (the TS
@@ -1367,10 +1538,11 @@ impl ProviderLifecycle {
     /// `restore(record)`: validate the checkpoint and restore the
     /// provider lifecycle. Mirrors `NativeModProvider.restore`:
     /// owner gate, snapshot structural validation, map gate (when
-    /// the snapshot carries its map), then `host.restore` seeding
-    /// and `publish`. Here `host.restore` is the dispatch-side
-    /// `initialize(restoring)` leg plus projection seeding;
-    /// `is_live` / actor resolution stays host-side.
+    /// the snapshot carries its map), presentation fog liveness,
+    /// then appearance seeding, projection seeding and `publish`.
+    /// Here `host.restore` is the dispatch-side `initialize(restoring)`
+    /// leg plus projection seeding; `is_live` / actor resolution and
+    /// the hosted presentation restore stay behind closures.
     pub fn restore(
         &mut self,
         record: &ProviderCheckpoint,
@@ -1393,14 +1565,14 @@ impl ProviderLifecycle {
         if !self.map.is_empty() && !snapshot.map.is_empty() && snapshot.map != self.map {
             return Err("Native mod source save belongs to another map".to_string());
         }
-        // Seed projections: TS re-seeds each projection with
-        // `seed(actor, slot, false)`; our dispatch stores the slot
-        // table host-side, so this leg validates liveness shape
-        // (slot < capacity) via `validate_checkpoint_snapshot` above
-        // and marks the provider ready for dispatch. The live
+        // TS `restore` also clears `pendingReleases`, `appearanceActors`,
+        // and validates the presentation fog recipients. The live
         // projection table is seeded by `restore_seeded`.
-        // TS `restore` also clears `pendingReleases`.
         self.pending_releases.clear();
+        self.appearance_actors.clear();
+        // Seed appearance set from the snapshot flags (`appearance`
+        // per `SavedProjection` entry). Resolution to live actors
+        // happens in `restore_seeded` via `resolve`.
         self.restoring = true;
         self.ready = true;
         Ok(snapshot)
@@ -1412,13 +1584,15 @@ impl ProviderLifecycle {
     /// clear the projection table, bind each actor to its slot,
     /// and run the hosted `seed(actor, slot, false)` leg per
     /// entry. `resolve` is the `referenceSaved` leg (None = the
-    /// saved actor is unavailable).
+    /// saved actor is unavailable). Appearance actors are re-seeded
+    /// from `actors[].appearance`; the presentation is restored
+    /// (fog/generation) and `publish(false)` bumps the generation.
     pub fn restore_seeded(
         &mut self,
         record: &ProviderCheckpoint,
         declaration: &NativeModDeclaration,
         resolve: &dyn Fn(&SavedActorRef) -> Option<ActorId>,
-        seed: &dyn Fn(&ActorId, usize),
+        seed: &dyn Fn(&ActorId, usize, bool),
     ) -> Result<NativeModCheckpointSnapshot, String> {
         let snapshot = self.restore(record, declaration)?;
         let mut resolved = Vec::with_capacity(snapshot.actors.len());
@@ -1428,14 +1602,81 @@ impl ProviderLifecycle {
             }
             let actor = resolve(&entry.actor)
                 .ok_or("Saved native projection actor is unavailable".to_string())?;
-            resolved.push((actor, entry.slot as usize));
+            resolved.push((actor, entry.slot as usize, entry.appearance));
+        }
+        // Validate presentation fog recipients (`saved.presentation.fog`
+        // in TS): every fog actor must resolve live.
+        for fog in &snapshot.presentation.fog {
+            resolve(&fog.actor)
+                .ok_or("Saved native presentation player is unavailable".to_string())?;
         }
         self.projections.clear();
-        for (actor, slot) in &resolved {
+        self.appearance_actors.clear();
+        for (actor, slot, appearance) in &resolved {
             self.projections.push((actor.clone(), *slot));
-            seed(actor, *slot);
+            // TS `seed(actor, slot, false)`: constants off on restore.
+            seed(actor, *slot, false);
+            if *appearance {
+                self.appearance_actors.push(actor.clone());
+            }
         }
+        // Presentation restore: adopt the saved generation/fog and run
+        // the hosted `publish(false)` tail (bumps generation).
+        self.presentation_generation = snapshot.presentation.generation;
+        self.presentation_fog.clear();
+        for fog in &snapshot.presentation.fog {
+            if let Some(actor) = resolve(&fog.actor) {
+                self.presentation_fog.push((actor, fog.value));
+            }
+        }
+        // TS `host.presentation.restore` + `publish(false)`; the hosted
+        // presentation publish is observed via the generation bump.
+        self.bump_presentation_generation();
         Ok(snapshot)
+    }
+
+    /// `restore(record)` with presentation restore (TS `restore` tail):
+    /// full projection seeding plus hosted presentation restore.
+    /// `resolve` maps every saved ref to a live actor; `seed` is the
+    /// `seed(actor, slot, false)` leg; `restore_presentation` performs
+    /// the hosted `host.presentation.restore` call.
+    pub fn restore_seeded_with_presentation(
+        &mut self,
+        record: &ProviderCheckpoint,
+        declaration: &NativeModDeclaration,
+        resolve: &dyn Fn(&SavedActorRef) -> Option<ActorId>,
+        seed: &dyn Fn(&ActorId, usize, bool),
+        restore_presentation: &dyn Fn(&NativePresentationCheckpoint),
+    ) -> Result<NativeModCheckpointSnapshot, String> {
+        let snapshot = self.restore_seeded(record, declaration, resolve, seed)?;
+        restore_presentation(&snapshot.presentation);
+        Ok(snapshot)
+    }
+
+    /// `checkpoint` capture of the live presentation state
+    /// (`host.presentation.checkpoint()` in TS).
+    pub fn capture_presentation(&self) -> NativePresentationCheckpoint {
+        NativePresentationCheckpoint {
+            fog: self
+                .presentation_fog
+                .iter()
+                .map(|(actor, value)| SavedPresentationFog {
+                    actor: SavedActorRef {
+                        slot: actor.slot() as i64,
+                        generation: actor.generation() as i64,
+                    },
+                    value: *value,
+                })
+                .collect(),
+            clients: Vec::new(),
+            generation: self.presentation_generation,
+        }
+    }
+
+    /// `publish` / `beginFrame` presentation bump (`publish(false)` in TS).
+    pub fn publish_presentation(&mut self, events: bool) {
+        let _ = events;
+        self.bump_presentation_generation();
     }
 
     /// `close`: drive `closing` then closed; double close is a

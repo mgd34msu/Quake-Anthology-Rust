@@ -6,6 +6,11 @@
 use crate::q2_base_items::{base_item_classnames, item_spawn};
 use crate::q2_player::SPAWN_CLASSNAMES;
 
+/// Q2 gravity (`host.ts` `gravity()`).
+pub const Q2_GRAVITY: f64 = 800.0;
+/// Classic think cadence (`host.ts` `frameSeconds()`).
+pub const Q2_FRAME_SECONDS: f64 = 0.1;
+
 /// Saved actor id: (slot, generation).
 pub type SavedActor = (i32, i32);
 

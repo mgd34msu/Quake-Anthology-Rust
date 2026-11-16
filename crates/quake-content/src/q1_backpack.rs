@@ -424,6 +424,10 @@ pub fn register_rogue_toss_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         let Some(def) = TOSS_WEAPONS.iter().find(|d| d.classname == classname) else {
             return Ok(());
         };
+        // TS `runtime.player(other)` must resolve: non-players cannot take.
+        if !game.host.is_player(other) {
+            return Ok(());
+        }
         let owner = game.entity(item).and_then(|e| e.owner);
         let next_think = game.entity(item).map(|e| e.next_think).unwrap_or(0.0);
         if Some(other) == owner && next_think - game.time > 119.0 {
@@ -434,6 +438,7 @@ pub fn register_rogue_toss_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         }
         emit_bp(game, "message", def.name, Some(other));
         emit_bp(game, "sound", "weapons/pkup.wav", Some(other));
+        emit_bp(game, "pickup", "", Some(other));
         inv_give_bp(game, other, &weapon_item_bp(def.weapon), 1);
         let _ = game.remove(item);
         let cur = game.entity(other).map(|e| e.text("weapon")).unwrap_or_else(|| "shotgun".to_string());

@@ -297,3 +297,5 @@ pub mod q2_frames;
 pub mod q3_browser_view;
 pub mod q2_pro_codec;
 pub mod q2_r1_codec;
+pub mod q2_client_messages;
+pub mod q2_rerelease_codec;

@@ -188,8 +188,7 @@ pub fn choose_best_live(game: &Q1EntityServices, player: u64) -> String {
     };
     for weapon in order {
         if owns_live(game, player, weapon) {
-            let req = if weapon == "supershotgun" || weapon == "supernailgun" { 2 } else { 1 };
-            if has_ammo_live(game, player, weapon, req) {
+            if has_ammo_live(game, player, weapon, ammo_required(weapon)) {
                 return weapon.to_string();
             }
         }

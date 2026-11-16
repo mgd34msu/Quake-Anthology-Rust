@@ -156,6 +156,14 @@ pub struct LinkCollision {
 /// World effects bound by `engine()` in TS (`services.engine.physics`,
 /// `services.bodies`, scene topology). Genuinely host-shaped:
 /// the destination world owns collision, bodies and topology.
+///
+/// Combat revision, event-bus and scene-queue legs are sibling
+/// host seams over the same service: the world owns authoritative
+/// combat mutations, the simulation event ring, and the scene
+/// publication. The provider keeps its own revision counters and
+/// bounded queue; these legs are the notification/event sink the
+/// provider drives. Defaults are no-op so existing test doubles
+/// keep working; a live host overrides them for real dispatch.
 pub trait LinkServices {
     fn physics_available(&self) -> bool;
     fn resolve_owned(&self, actor: u64) -> Option<u64>;
@@ -169,6 +177,48 @@ pub trait LinkServices {
     fn leaf_areas(&self, min: [f32; 3], max: [f32; 3]) -> Option<Vec<i64>>;
     fn adjust_area_portal_state(&mut self, first: i64, second: i64, open: bool);
     fn areas_connected(&self, first: i64, second: i64) -> Option<bool>;
+    /// Combat revision observed by the host (`services.combat` in TS).
+    /// The provider bumps its own counter on every guest damage apply;
+    /// the host publishes the authoritative revision here.
+    fn combat_revision(&self) -> u64 {
+        0
+    }
+    /// Host notification that the guest applied combat (`damage` / `write_health`).
+    fn note_combat_applied(&mut self) {}
+    /// Host health read for `health` projection fields (`services.combat.read`).
+    fn combat_health(&self, _owner: u64) -> Option<i32> {
+        None
+    }
+    /// Host health write for `health` projection fields (`services.combat.setHealth`).
+    fn combat_set_health(&mut self, _owner: u64, _health: i32) {}
+    /// Host protection inventory gate (`services.combat.protectionInventoryItems`).
+    fn combat_protection_items(&self, _owner: u64, _channel: i64) -> Vec<String> {
+        Vec::new()
+    }
+    /// Event-bus sink (`services.engine.events.emit` in `mod-provider.ts`).
+    fn emit_source_event(&mut self, _event: &EmittedSourceEvent) {}
+    /// Scene-queue observation (`sceneCommands` in `mod-provider.ts`).
+    fn observe_scene_command(&mut self, _sequence: u64, _recipient: Option<u64>, _text: &str) {}
+}
+
+/// One scene-queue entry (`sceneCommands` bounded queue in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneCommandEntry {
+    pub sequence: u64,
+    pub recipient: Option<u64>,
+    pub text: String,
+}
+
+/// One emitted source event (`emit` in `mod-provider.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmittedSourceEvent {
+    pub actor: Option<u64>,
+    pub kind: String,
+    pub event: i32,
+    pub etype: i32,
+    pub origin: [f32; 3],
+    pub time_ms: i64,
+    pub text: Option<String>,
 }
 
 /// One runtime callback value (`ModRuntimeValue`).
@@ -427,6 +477,9 @@ pub struct QvmModActorFrameDecl {
 
 /// Presentation leg declaration (validation + snapshot projection;
 /// storage and calls follow `qvm_mod_presentation.rs` kernels).
+/// `runtime` is `"qvm-scene"` or `"qvm-player-events"` (TS
+/// `QvmModPresentationDeclaration.runtime`); defaults to `"qvm-scene"`
+/// for test fixtures that omit it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmModPresentationDecl {
     pub storage: PresentationStorage,
@@ -437,6 +490,7 @@ pub struct QvmModPresentationDecl {
     pub event: Option<PresentationCall>,
     pub snapshots: Vec<PresentationCall>,
     pub body_scope: Option<BodyScope>,
+    pub runtime: String,
 }
 
 /// Full provider declaration (`QvmModCallbackDeclaration`).
@@ -826,7 +880,11 @@ struct ProviderShared {
     scene_dirty: bool,
     scene_revision: u64,
     scene_command_sequence: u64,
-    scene_commands: Vec<(u64, Option<u64>, String)>,
+    scene_commands: Vec<SceneCommandEntry>,
+    scene_commands_dropped: u64,
+    combat_revision: u64,
+    emitted_events: Vec<EmittedSourceEvent>,
+    is_scene_runtime: bool,
     saved_items: Option<Vec<u8>>,
     game_data: Option<ProviderGameDataMirror>,
     leg_items: Vec<u8>,
@@ -939,6 +997,10 @@ impl Default for ProviderShared {
             scene_revision: 0,
             scene_command_sequence: 0,
             scene_commands: Vec::new(),
+            scene_commands_dropped: 0,
+            combat_revision: 0,
+            emitted_events: Vec::new(),
+            is_scene_runtime: false,
             saved_items: None,
             game_data: None,
             leg_items: Vec::new(),
@@ -1191,16 +1253,50 @@ impl QvmServerInformationServices for ServerInfoRef {
     }
 
     fn configstring_set(&mut self, index: usize, value: &str) {
-        let mut shared = self.shared.borrow_mut();
-        if shared.configstrings.get(&(index as i32)).cloned().unwrap_or_default() == value {
-            return;
-        }
-        shared
-            .configstrings
-            .insert(index as i32, value.to_string());
-        shared.presentation_revision += 1;
-        shared.presentation_dirty = true;
-        shared.scene_dirty = true;
+        let services = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.configstrings.get(&(index as i32)).cloned().unwrap_or_default() == value {
+                return;
+            }
+            shared
+                .configstrings
+                .insert(index as i32, value.to_string());
+            shared.presentation_revision += 1;
+            shared.presentation_dirty = true;
+            // TS `setConfigstring` also enqueues `cs ${index} ${json}`
+            // through `sceneCommand` when on the qvm-scene runtime.
+            if shared.is_scene_runtime {
+                shared.scene_command_sequence += 1;
+                let sequence = shared.scene_command_sequence;
+                let text = format!("cs {index} {}", serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string()));
+                if shared.scene_commands.len() >= 64 {
+                    shared.scene_commands.remove(0);
+                    shared.scene_commands_dropped += 1;
+                }
+                shared
+                    .scene_commands
+                    .push(SceneCommandEntry {
+                        sequence,
+                        recipient: None,
+                        text: text.clone(),
+                    });
+                shared.scene_dirty = true;
+                // Observe over the host seam.
+                let services = shared.link_services.clone();
+                drop(shared);
+                if let Some(services) = services {
+                    services
+                        .borrow_mut()
+                        .observe_scene_command(sequence, None, &text);
+                }
+                return;
+            }
+            shared.scene_dirty = true;
+            shared.link_services.clone()
+        };
+        // Non-scene runtime: nothing extra to observe (TS returns early
+        // from `sceneCommand` for non-scene presentations).
+        let _ = services;
     }
 
     fn info_string(&self) -> String {
@@ -2776,6 +2872,11 @@ impl QvmModProvider {
         } else {
             AbiProfile::Legacy
         };
+        let is_scene_runtime = declaration
+            .presentation
+            .as_ref()
+            .map(|p| p.runtime.as_str())
+            == Some("qvm-scene");
         let shared = Rc::new(RefCell::new(ProviderShared {
             abi_profile: if abi_profile == AbiProfile::Q3Modern {
                 QvmAbiProfile::Modern
@@ -2793,6 +2894,7 @@ impl QvmModProvider {
                 .as_deref()
                 .and_then(|id| declaration.records.iter().find(|record| record.id == id))
                 .map(|record| (record.address as usize, record.stride as usize, record.capacity as usize)),
+            is_scene_runtime,
             ..Default::default()
         }));
         let host = QvmProviderSyscalls {
@@ -3889,12 +3991,240 @@ impl QvmModProvider {
         result
     }
 
-    /// `publish`: scene dirty + revision bump. Event emission
-    /// stays with the world seam.
+    /// `publish`: scene dirty + revision bump + entity-event bus.
+    /// Mirrors `publish()` in `mod-provider.ts`: mark scene/presentation
+    /// dirty, publish player events, then (when not on the `qvm-scene`
+    /// runtime) walk owned actors, compare the guest `event:eType` key
+    /// against the last emitted key, and emit through the event bus.
+    /// The scene revision itself bumps in `scene_publication` (TS
+    /// `scenePublication`), not here.
     pub fn publish(&mut self) {
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.scene_dirty = true;
+            shared.presentation_dirty = true;
+        }
+        // Player events publish even on the scene runtime (TS calls
+        // `playerEvents.publish()` before the early return).
+        let _ = self.publish_player_events();
+        if self.declaration.presentation.as_ref().map(|p| p.runtime.as_str()) == Some("qvm-scene") {
+            return;
+        }
+        let owned: Vec<u64> = {
+            let shared = self.shared.borrow();
+            shared.owned.iter().copied().collect()
+        };
+        let event_type_threshold = self
+            .declaration
+            .source_actors
+            .as_ref()
+            .map(|source| source.event_entity_type)
+            .unwrap_or(f64::INFINITY);
+        // Collect entity snapshots first to avoid holding the shared borrow
+        // across guest-memory reads that may re-enter the provider.
+        let mut snapshots: Vec<(u64, usize, i32, i32, [f32; 3])> = Vec::new();
+        for actor in &owned {
+            let slot = {
+                let shared = self.shared.borrow();
+                shared.projections.slot(*actor)
+            };
+            let Some(slot) = slot else { continue };
+            let Ok(address) = self.entity_address(slot) else { continue };
+            // Read via the shared-entity view when available; otherwise
+            // fall back to the raw guest word read for event/eType.
+            let (event, etype, origin) = {
+                // `entity_address` is the sharedEntity_t base; event/eType
+                // live in the `s` prefix (offsets 180/184 modern).
+                let bytes = match self.guest_bytes(address, 208) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                let read_i32 = |offset: usize| -> i32 {
+                    if offset + 4 > bytes.len() {
+                        0
+                    } else {
+                        i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+                    }
+                };
+                // Modern layout: event at 180, eType at 4? Check
+                // qvm_entity_record offsets: e_type at 4, event at 180.
+                let e_type = read_i32(4);
+                let event = read_i32(180);
+                let origin = {
+                    let read_f32 = |offset: usize| -> f32 {
+                        if offset + 4 > bytes.len() {
+                            0.0
+                        } else {
+                            f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+                        }
+                    };
+                    // origin at 40 (modern entityState_t origin).
+                    [read_f32(40), read_f32(44), read_f32(48)]
+                };
+                (event, e_type, origin)
+            };
+            // Linked gate via the `r` tail linked byte (offset 424+ in
+            // sharedEntity_t); when the mirror is absent, fall back to
+            // requiring the projection to exist (always true here).
+            // For the publish loop the TS `entity.r.linked` read is
+            // approximated by checking the linked flag word when the
+            // shared-entity mirror is present.
+            let linked = self.entity_linked(slot).unwrap_or(true);
+            if !linked {
+                continue;
+            }
+            snapshots.push((*actor, slot, event, etype, origin));
+        }
+        let now_ms = (self.seconds() * 1000.0) as i64;
+        let mut events: Vec<EmittedSourceEvent> = Vec::new();
+        for (actor, _slot, event, etype, origin) in snapshots {
+            if event == 0 && (etype as f64) < event_type_threshold {
+                self.shared.borrow_mut().event_keys.remove(&actor);
+                continue;
+            }
+            let key = format!("{event}:{etype}");
+            {
+                let shared = self.shared.borrow();
+                if shared.event_keys.get(&actor).map(String::as_str) == Some(key.as_str()) {
+                    continue;
+                }
+            }
+            self.shared.borrow_mut().event_keys.insert(actor, key);
+            events.push(EmittedSourceEvent {
+                actor: Some(actor),
+                kind: "entity-event".to_string(),
+                event,
+                etype,
+                origin,
+                time_ms: now_ms,
+                text: None,
+            });
+        }
+        if events.is_empty() {
+            return;
+        }
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.emitted_events.extend(events.iter().cloned());
+        }
+        // Forward to the host event bus over `LinkServices`.
+        if let Some(services) = self.shared.borrow().link_services.clone() {
+            let mut services = services.borrow_mut();
+            for event in &events {
+                services.emit_source_event(event);
+            }
+        }
+    }
+
+    /// `sceneCommand`: bounded scene-queue push (`sceneCommands` in TS).
+    /// Drop-oldest at capacity 64, mirroring `BoundedQueue`.
+    pub fn scene_command(&mut self, text: &str, recipient: Option<u64>) {
+        if self.declaration.presentation.as_ref().map(|p| p.runtime.as_str()) != Some("qvm-scene") {
+            return;
+        }
         let mut shared = self.shared.borrow_mut();
+        shared.scene_command_sequence += 1;
+        let sequence = shared.scene_command_sequence;
+        let entry = SceneCommandEntry {
+            sequence,
+            recipient,
+            text: text.to_string(),
+        };
+        // BoundedQueue drop-oldest at 64.
+        if shared.scene_commands.len() >= 64 {
+            shared.scene_commands.remove(0);
+            shared.scene_commands_dropped += 1;
+        }
+        // Observe over the host seam before storing locally.
+        let observe = shared.link_services.clone();
+        shared.scene_commands.push(entry);
         shared.scene_dirty = true;
-        shared.presentation_dirty = true;
+        drop(shared);
+        if let Some(services) = observe {
+            services.borrow_mut().observe_scene_command(sequence, recipient, text);
+        }
+    }
+
+    /// Snapshot of retained scene commands (`sceneCommands.toArray()`).
+    pub fn scene_commands_snapshot(&self) -> Vec<SceneCommandEntry> {
+        self.shared.borrow().scene_commands.clone()
+    }
+
+    /// Sequence counter (`sceneCommandSequence`).
+    pub fn scene_command_sequence(&self) -> u64 {
+        self.shared.borrow().scene_command_sequence
+    }
+
+    /// Dropped scene commands (bounded-queue telemetry).
+    pub fn scene_commands_dropped(&self) -> u64 {
+        self.shared.borrow().scene_commands_dropped
+    }
+
+    /// Scene revision (`sceneRevision`).
+    pub fn scene_revision(&self) -> u64 {
+        self.shared.borrow().scene_revision
+    }
+
+    /// `scenePublication` revision bump (`++this.sceneRevision` in TS).
+    /// Called by the presentation layer when it materializes a new
+    /// publication; returns the new revision.
+    pub fn bump_scene_revision(&mut self) -> u64 {
+        let mut shared = self.shared.borrow_mut();
+        shared.scene_revision += 1;
+        shared.scene_revision
+    }
+
+    /// Combat revision (`services.combat` revision leg).
+    /// Bumped on every guest damage apply and health write; the host
+    /// may also publish its authoritative revision via `LinkServices`.
+    pub fn combat_revision(&self) -> u64 {
+        self.shared.borrow().combat_revision
+    }
+
+    /// Bump the combat revision and notify the host seam.
+    pub fn bump_combat_revision(&mut self) {
+        let services = {
+            let mut shared = self.shared.borrow_mut();
+            shared.combat_revision += 1;
+            shared.link_services.clone()
+        };
+        if let Some(services) = services {
+            services.borrow_mut().note_combat_applied();
+        }
+    }
+
+    /// Drain emitted source events recorded since `publish` / `emit`
+    /// (`engine.events.emit` would drain via the simulation ring;
+    /// here the provider retains them for the host to consume).
+    pub fn drain_emitted_events(&mut self) -> Vec<EmittedSourceEvent> {
+        std::mem::take(&mut self.shared.borrow_mut().emitted_events)
+    }
+
+    /// Retained emitted events (even if not yet drained).
+    pub fn emitted_events_snapshot(&self) -> Vec<EmittedSourceEvent> {
+        self.shared.borrow().emitted_events.clone()
+    }
+
+    /// `emit` in `mod-provider.ts`: record one source event and forward
+    /// to the host event bus.
+    pub fn emit_event(&mut self, event: EmittedSourceEvent) {
+        let services = {
+            let mut shared = self.shared.borrow_mut();
+            shared.emitted_events.push(event.clone());
+            shared.link_services.clone()
+        };
+        if let Some(services) = services {
+            services.borrow_mut().emit_source_event(&event);
+        }
+    }
+
+    /// Whether the entity at `slot` is currently linked (`entity.r.linked`).
+    fn entity_linked(&self, slot: usize) -> Result<bool, String> {
+        let address = self.entity_address(slot)?;
+        // sharedEntity_t `linked` is the first byte of the `r` tail
+        // (offset 424 modern). Read one byte; treat nonzero as linked.
+        let bytes = self.guest_bytes(address + 424, 1)?;
+        Ok(bytes.first().copied().unwrap_or(0) != 0)
     }
 
     /// `initialize`: bootstrap stores, then every declared
@@ -4335,6 +4665,9 @@ impl QvmModProvider {
     }
 
     /// Write health through to client (`writeHealth`).
+    /// Host health (`services.combat.setHealth`) is also forwarded via
+    /// the combat seam when `LinkServices` provides it, and the combat
+    /// revision bumps.
     pub fn write_health(&mut self, actor: u64, health: i32) -> Result<(), String> {
         let combat = self
             .declaration
@@ -4353,6 +4686,12 @@ impl QvmModProvider {
                 self.write_guest_i32(address + client.health, health)?;
             }
         }
+        // Host combat seam: mirror the write to the authoritative store
+        // and bump the revision so projections observe the change.
+        if let Some(services) = self.shared.borrow().link_services.clone() {
+            services.borrow_mut().combat_set_health(actor, health);
+        }
+        self.bump_combat_revision();
         Ok(())
     }
 
@@ -4539,9 +4878,9 @@ impl QvmModProvider {
     }
 
     /// `damage`: run source damage with before/after observer
-    /// bookkeeping (`damage` + `flush`). The world combat
-    /// revision stays at the seam; health/armor deltas are the
-    /// guest words.
+    /// bookkeeping (`damage` + `flush`). Bumps the combat revision
+    /// (host `services.combat` leg) so checkpoints and projections
+    /// observe the mutation.
     pub fn damage(&mut self, request: &DamageRequest) -> Result<DamageOutcome, String> {
         self.flush_damage(request.target);
         let before = self.combat_state(request.target)?;
@@ -4564,6 +4903,11 @@ impl QvmModProvider {
         let frame = self.damage_frames.get_mut(index).unwrap();
         frame.applied = frame.health_before - state.health;
         frame.finished = true;
+        // Notify the host combat seam and bump the revision.
+        if let Some(services) = self.shared.borrow().link_services.clone() {
+            services.borrow_mut().note_combat_applied();
+        }
+        self.shared.borrow_mut().combat_revision += 1;
         Ok(DamageOutcome { applied: frame.applied })
     }
 

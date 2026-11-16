@@ -27,6 +27,7 @@ use quake_contracts::world::TouchContact;
 use crate::qc_builtins::QcHostHandler;
 use crate::qc_entities::QcEntityMemory;
 use crate::qc_machine::{QcFault, QcMachine};
+use crate::qc_pusher_host::{QcPhysicalServices, QcPusherHost, QuakeCPhysicsLegs, QuakeCPhysicsOutcome};
 use crate::qc_world_host::{qc_link_bounds_profile, QcWorldHost};
 
 /// Ground classification.
@@ -1153,6 +1154,164 @@ impl QcMovementHost {
         )?;
         (self.world.link)(slot);
         Ok(())
+    }
+}
+
+/// Production binding of [`QuakeCPhysicsLegs`] to the movement host
+/// (`executeQuakeCPhysics` caller wiring in `actor-execution.ts`).
+///
+/// The binding owns the five legs as boxed closures over the movement
+/// host and the shared machine cell, so
+/// [`QcPusherHost::execute_quake_c_physics`] is callable end-to-end
+/// in-crate: `execute_physics` builds the legs and dispatches through
+/// the pusher host.
+///
+/// - `run_think` → [`QcMovementHost::run_think`] with the bound frame
+///   clock (`frame_time` / `frame_elapsed`),
+/// - `check_water` → [`QcMovementHost::check_water_transition`] with
+///   the bound splash sink,
+/// - `physics_step` → the caller-supplied shared-step closure
+///   (`context.physics.step(actor, elapsed)`) captured at construction,
+/// - `motion_angular` → the caller-supplied `source.motion(actor, body)`
+///   angular-velocity leg (or a default that reads `avelocity`),
+/// - `noclip` → [`QcMovementHost::move_q1_noclip`].
+pub struct QcPhysicsBinding {
+    host: Rc<QcMovementHost>,
+    machine: Rc<RefCell<QcMachine>>,
+    run_think: Box<dyn Fn(&OwnedActor) -> Result<(), QcFault>>,
+    check_water: Box<dyn Fn(&OwnedActor) -> Result<(), QcFault>>,
+    physics_step: Box<dyn Fn(&OwnedActor, f32) -> Result<(), QcFault>>,
+    motion_angular: Box<dyn Fn(&OwnedActor) -> Option<Vec3>>,
+    noclip: Box<dyn Fn(&OwnedActor, Vec3, f32) -> Result<(), QcFault>>,
+}
+
+impl QcPhysicsBinding {
+    /// Build the production binding over `host` and the shared `machine`.
+    /// `frame_time` / `frame_elapsed` drive the think gate (`runThink`).
+    /// `physics_step` is the shared `context.physics.step`; `motion`
+    /// is `source.motion`; `splash` is the water-splash sound sink
+    /// (`checkWaterTransition` when the `h2ohit1.wav` event fires).
+    pub fn new(
+        host: Rc<QcMovementHost>,
+        machine: Rc<RefCell<QcMachine>>,
+        frame_time: f32,
+        frame_elapsed: f32,
+        physics_step: Rc<dyn Fn(&OwnedActor, f32) -> Result<(), QcFault>>,
+        motion_angular: Rc<dyn Fn(&OwnedActor) -> Option<Vec3>>,
+        splash: Rc<dyn Fn(&ActorId)>,
+    ) -> Self {
+        let host_run = Rc::clone(&host);
+        let machine_run = Rc::clone(&machine);
+        let run_think = Box::new(move |actor: &OwnedActor| -> Result<(), QcFault> {
+            let mut machine = machine_run.borrow_mut();
+            host_run.run_think(&mut machine, actor, frame_time, frame_elapsed)?;
+            Ok(())
+        });
+        let host_water = Rc::clone(&host);
+        let machine_water = Rc::clone(&machine);
+        let splash_water = Rc::clone(&splash);
+        let check_water = Box::new(move |actor: &OwnedActor| -> Result<(), QcFault> {
+            let mut machine = machine_water.borrow_mut();
+            host_water.check_water_transition(&mut machine, actor, &*splash_water)?;
+            Ok(())
+        });
+        let host_noclip = Rc::clone(&host);
+        let machine_noclip = Rc::clone(&machine);
+        let noclip = Box::new(move |actor: &OwnedActor, angular: Vec3, elapsed: f32| -> Result<(), QcFault> {
+            let mut machine = machine_noclip.borrow_mut();
+            host_noclip.move_q1_noclip(&mut machine, actor, angular, elapsed)?;
+            Ok(())
+        });
+        let physics_step_box = Box::new(move |actor: &OwnedActor, elapsed: f32| -> Result<(), QcFault> {
+            physics_step(actor, elapsed)
+        });
+        let motion_box = Box::new(move |actor: &OwnedActor| -> Option<Vec3> {
+            motion_angular(actor)
+        });
+        Self {
+            host,
+            machine,
+            run_think,
+            check_water,
+            physics_step: physics_step_box,
+            motion_angular: motion_box,
+            noclip,
+        }
+    }
+
+    /// Build the binding with a default `avelocity` motion leg:
+    /// reads the entity `avelocity` word as the angular velocity
+    /// (`source.motion` fallback when the caller has no motion service).
+    /// Returns `None` when the actor has no source slot or no body.
+    pub fn with_default_motion(
+        host: Rc<QcMovementHost>,
+        machine: Rc<RefCell<QcMachine>>,
+        frame_time: f32,
+        frame_elapsed: f32,
+        physics_step: Rc<dyn Fn(&OwnedActor, f32) -> Result<(), QcFault>>,
+        splash: Rc<dyn Fn(&ActorId)>,
+    ) -> Self {
+        let host_motion = Rc::clone(&host);
+        let machine_motion = Rc::clone(&machine);
+        let motion_angular: Rc<dyn Fn(&OwnedActor) -> Option<Vec3>> = Rc::new(move |actor: &OwnedActor| -> Option<Vec3> {
+            let machine = machine_motion.borrow();
+            let slot = host_motion.slot_of(actor.id())?;
+            let reference = machine.entity_reference(slot).ok()? as i64;
+            let velocity = machine.entity_vector(reference, "avelocity").ok()?;
+            Some(Vec3 { x: velocity[0], y: velocity[1], z: velocity[2] })
+        });
+        Self::new(host, machine, frame_time, frame_elapsed, physics_step, motion_angular, splash)
+    }
+
+    /// Borrow the legs for [`QcPusherHost::execute_quake_c_physics`].
+    pub fn legs(&self) -> QuakeCPhysicsLegs<'_> {
+        QuakeCPhysicsLegs {
+            run_think: &*self.run_think,
+            check_water: &*self.check_water,
+            physics_step: &*self.physics_step,
+            motion_angular: &*self.motion_angular,
+            noclip: &*self.noclip,
+        }
+    }
+
+    /// Full `executeQuakeCPhysics` dispatch through the pusher host
+    /// with the bound legs (think/step/noclip wiring end-to-end).
+    pub fn execute_physics(
+        &self,
+        pusher: &Rc<QcPusherHost>,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        let legs = self.legs();
+        let mut machine = self.machine.borrow_mut();
+        pusher.execute_quake_c_physics(&mut machine, physical, actor, elapsed_seconds, &legs)
+    }
+
+    /// `executeQuakeCActor` dispatch (reserved-client + think gate,
+    /// then movetype dispatch) with the bound legs.
+    pub fn execute_actor(
+        &self,
+        pusher: &Rc<QcPusherHost>,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+        reserved_client: &dyn Fn(&OwnedActor) -> bool,
+        run_actor_once: &dyn Fn(&OwnedActor) -> bool,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        let legs = self.legs();
+        let mut machine = self.machine.borrow_mut();
+        pusher.execute_quake_c_actor(&mut machine, physical, actor, elapsed_seconds, reserved_client, run_actor_once, &legs)
+    }
+
+    /// The movement host this binding drives.
+    pub fn host(&self) -> &Rc<QcMovementHost> {
+        &self.host
+    }
+
+    /// The shared machine cell this binding drives.
+    pub fn machine(&self) -> &Rc<RefCell<QcMachine>> {
+        &self.machine
     }
 }
 

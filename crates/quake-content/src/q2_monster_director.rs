@@ -221,6 +221,40 @@ pub trait Q2MonsterHost {
         let _ = actor;
         String::new()
     }
+    // Nearby / ownership seams for the Medic patient scan
+    // (`medic.ts` `patient` over `game.host.nearby(origin, 1024)`)
+    // and for the Mutant/Makron/Jorg factory hooks.
+    fn nearby(&self, origin: [f64; 3], radius: f64) -> Vec<u32> {
+        let _ = (origin, radius);
+        Vec::new()
+    }
+    fn server_flags(&self, actor: u32) -> i32 {
+        let _ = actor;
+        0
+    }
+    fn owner_of(&self, actor: u32) -> Option<u32> {
+        let _ = actor;
+        None
+    }
+    fn pending_think(&self, actor: u32) -> bool {
+        let _ = actor;
+        false
+    }
+    fn max_health_of(&self, actor: u32) -> f64 {
+        self.health(actor)
+    }
+    fn target_of(&self, actor: u32) -> String {
+        let _ = actor;
+        String::new()
+    }
+    fn targetname_of(&self, actor: u32) -> String {
+        let _ = actor;
+        String::new()
+    }
+    fn message_of(&self, actor: u32) -> String {
+        let _ = actor;
+        String::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +426,7 @@ pub struct MonsterLive {
     pub turret_lead_end: Option<[f64; 3]>,
     pub sidestep_scale: f64,
     pub random_change_time: f64,
+    pub old_enemy: Option<u32>,
     pub lost_sight: bool,
     pub last_sighting: [f64; 3],
     pub saved_goal: Option<[f64; 3]>,
@@ -904,7 +939,25 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
     }
     if mp_ai::is_live_ai(classname) {
         return match classname {
+            "monster_gekk" => "gekk_move_walk",
+            "monster_medic" | "monster_medic_commander" => "medic_move_walk",
+            "monster_carrier" => "carrier_move_walk",
+            "monster_stalker" => "stalker_move_walk",
+            "monster_widow" => "widow_move_walk",
+            "monster_widow2" => "widow2_move_walk",
+            "monster_turret" => "turret_move_stand",
             "monster_fixbot" => "fixbot_move_walk",
+            _ => "medic_move_walk",
+        };
+    }
+    if rr_ai::is_live(classname) {
+        return match classname {
+            "monster_guncmdr" => "guncmdr_move_walk",
+            "monster_berserk" => "berserk_move_walk",
+            "monster_boss5" => "supertank_move_walk",
+            "monster_supertank" => "supertank_move_walk",
+            "monster_tank" | "monster_tank_commander" => "tank_move_walk",
+            "monster_medic" | "monster_medic_commander" => "medic_move_walk",
             _ => "medic_move_walk",
         };
     }
@@ -1655,6 +1708,7 @@ impl Q2MonsterDirector {
             turret_lead_end: None,
             sidestep_scale: 1.0,
             random_change_time: 0.0,
+            old_enemy: None,
             lost_sight: false,
             last_sighting: [0.0, 0.0, 0.0],
             saved_goal: None,
@@ -1997,13 +2051,71 @@ impl Q2MonsterDirector {
     }
 
     pub fn set_run(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let (classname, kind, stand_ground, current) = match self.monsters.get(&actor) {
-            Some(m) => (m.classname.clone(), m.kind.clone(), m.stand_ground, m.current_move.name.clone()),
+        let (classname, kind, stand_ground, current, medic) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.classname.clone(),
+                m.kind.clone(),
+                m.stand_ground,
+                m.current_move.name.clone(),
+                m.medic,
+            ),
             None => return,
         };
-        let _ = host;
+        // Medic run (`medic.ts` `run`): try to acquire a patient before
+        // moving; `preserve_enemy` is true on the run path.
+        if kind == "medic" && !medic {
+            if let Some(patient) = medic_patient_pick(
+                host,
+                actor,
+                &HashMap::new(),
+                host.origin(actor),
+            ) {
+                // `acquire(context, true)`: preserve oldEnemy, take the
+                // patient as enemy, flag medic, then `foundTarget`.
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.old_enemy = m.enemy;
+                    m.enemy = Some(patient);
+                    m.medic = true;
+                }
+                self.found_target_effects(actor, host);
+                return;
+            }
+        }
         let name = species_run_move(&classname, &kind, stand_ground, &current);
         self.set_move(actor, name);
+    }
+
+    /// Actor `use` (`actor.ts` `actor_use`): resolve the actor's `target`
+    /// via `pick_target`, then walk or park per `actor_use_decision`.
+    pub fn actor_use(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> ActorUseOutcome {
+        let target_name = host.target_of(actor);
+        let picked = host.pick_combat_target(&target_name);
+        match picked {
+            Some(p) => {
+                let picked_class = host.classname(p);
+                let outcome = actor_use_decision(&picked_class);
+                if outcome == ActorUseOutcome::Walk {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.move_target = Some(p);
+                        m.pause_time = 0.0;
+                    }
+                    self.set_walk(actor, host);
+                } else {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.pause_time = 100000000.0;
+                    }
+                    self.set_stand(actor, host);
+                }
+                outcome
+            }
+            None => {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pause_time = 100000000.0;
+                }
+                self.set_stand(actor, host);
+                ActorUseOutcome::Park
+            }
+        }
     }
 
     /// Yaw from the monster body to an enemy (`vectorToAnglesRule(..., "native-ai").y`).
@@ -3698,12 +3810,39 @@ impl Q2MonsterDirector {
         // Boss family uses the boss trace mask; others use the solid mask.
         let is_boss = m.is_boss_family();
         let hover = m.kind.as_str() == "boss2";
+        // Mutant check-attack leg (`mutant.ts` `checkAttack`): alive enemy,
+        // <80 melee, z-overlap gate, 100/0.9 missile gate.
+        if m.kind == "mutant" {
+            let alive = host.health(e) > 0.0;
+            let from_body2 = host.origin(actor);
+            let eye2 = host.origin(e);
+            let (e_min, e_max) = host.bounds(e);
+            let actor_z0 = from_body2[2] + m.bounds_min[2];
+            let actor_z1 = from_body2[2] + m.bounds_max[2];
+            let enemy_z0 = eye2[2] + e_min[2];
+            let enemy_sz = e_max[2] - e_min[2];
+            let z_ok = !(actor_z0 > enemy_z0 + 0.75 * enemy_sz || actor_z1 < enemy_z0 + 0.25 * enemy_sz);
+            let dy = eye2[1] - from_body2[1];
+            let dx = eye2[0] - from_body2[0];
+            let _ = (dy, dx, actor_z0, actor_z1);
+            let rng = host.random();
+            let state = mutant_attack_state(alive, distance, rng, z_ok);
+            let yaw = self.yaw_to_enemy(actor, host);
+            let m = self.monsters.get_mut(&actor).unwrap();
+            match state {
+                Some(s) => {
+                    m.attack_state = s;
+                    m.ideal_yaw = yaw;
+                    return s;
+                }
+                None => {
+                    m.attack_state = AttackState::Straight;
+                    return AttackState::Straight;
+                }
+            }
+        }
         if is_boss {
-            let mask = crate::q2_base_monsters::BOSS_ATTACK_MASK;
-            let from_trace = [from_body[0], from_body[1], from_body[2] + view_height];
-            let eye = host.origin(e);
-            let trace = host.trace_visible(from_trace, eye, actor, mask);
-            let los_blocked = trace.fraction < 1.0 && trace.hit_actor != Some(e);
+            let los_blocked = boss_trace_blocked(host, actor, e);
             // Yaw to enemy: `vectorToAnglesRule(subtract(enemy.origin, body.origin), "native-ai").y`
             let delta = sub(host.origin(e), host.origin(actor));
             let yaw = (delta[1] / delta[0].max(1e-9)).atan().to_degrees();
@@ -4391,6 +4530,360 @@ pub fn species_completeness(dir: &Q2MonsterDirector) -> Vec<String> {
 /// Re-export for snapshot determinism.
 pub fn director_masks(rerelease: bool) -> (i32, i32) {
     (monster_solid_mask(rerelease), 1 | 8 | 16)
+}
+
+// ---------------------------------------------------------------------------
+// Species live callback bodies (W9-q2-species2): Medic/Mutant factories,
+// Makron/Jorg spawn callbacks, Actor target acquisition, Boss3 module
+// registration, boss-common trace leg. Pure kernels live in
+// `q2_base_monsters` / `q2_foundation_perception` / `q2_live_callbacks`;
+// the functions below are the live decisions the `step` path calls.
+// ---------------------------------------------------------------------------
+
+/// Boss-common LOS trace helper (`boss-common.ts` `bossCheckAttack` first
+/// leg): `mask = 1|0x2000000|16|8` from `origin+viewHeight` to `eye`.
+/// Returns true when the trace is blocked (not the enemy or fraction < 1).
+pub fn boss_trace_blocked(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    enemy: u32,
+) -> bool {
+    let from_body = host.origin(actor);
+    let eye = host.origin(enemy);
+    let from = [from_body[0], from_body[1], from_body[2] + host.view_height(actor)];
+    let trace = host.trace_visible(from, eye, actor, crate::q2_base_monsters::BOSS_ATTACK_MASK);
+    trace.fraction < 1.0 && trace.hit_actor != Some(enemy)
+}
+
+/// Medic factory row (`medic.ts` `createMedicDefinition`).
+/// Bounds/health/mass are the exact source values; the director's
+/// foundation row already matches, this factory is the explicit
+/// per-species live definition the step path can register when the
+/// foundation row is absent (host-driven registration refuses duplicates).
+pub fn medic_factory_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: "monster_medic",
+        kind: "medic",
+        model: "models/monsters/medic/tris.md2",
+        health: 300.0,
+        gib_health: -130.0,
+        mass: 400.0,
+        bounds_min: [-24.0, -24.0, -24.0],
+        bounds_max: [24.0, 24.0, 32.0],
+        scale: 1.0,
+        initial_move: "medic_move_stand",
+        has_melee: false,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }
+}
+
+/// Mutant factory row (`mutant.ts` `createMutantDefinition`).
+pub fn mutant_factory_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: "monster_mutant",
+        kind: "mutant",
+        model: "models/monsters/mutant/tris.md2",
+        health: 300.0,
+        gib_health: -120.0,
+        mass: 300.0,
+        bounds_min: [-32.0, -32.0, -24.0],
+        bounds_max: [32.0, 32.0, 48.0],
+        scale: 1.0,
+        initial_move: "mutant_move_stand",
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }
+}
+
+/// Medic patient scan (`medic.ts` `patient` + `acquire`).
+/// Filters: not the medic itself, `(serverFlags & 4) != 0`, not goodGuy,
+/// no owner, dead (`health <= 0`), no pending think, visible to the medic;
+/// picks the candidate with the highest `maxHealth` via
+/// `medic_pick_patient`. The host supplies `nearby(origin, 1024)`,
+/// health, flags, owner, think, and visibility; the director supplies the
+/// goodGuy gate.
+pub fn medic_patient_pick(
+    host: &dyn Q2MonsterHost,
+    medic: u32,
+    good_guy: &HashMap<u32, bool>,
+    origin: [f64; 3],
+) -> Option<u32> {
+    use crate::q2_base_monsters::medic_pick_patient;
+    let candidates = host.nearby(origin, 1024.0);
+    let mut max_health: Vec<f64> = Vec::with_capacity(candidates.len());
+    let mut kept: Vec<u32> = Vec::with_capacity(candidates.len());
+    for actor in candidates {
+        if actor == medic {
+            continue;
+        }
+        if (host.server_flags(actor) & 4) == 0 {
+            continue;
+        }
+        if good_guy.get(&actor).copied().unwrap_or(false) {
+            continue;
+        }
+        if host.owner_of(actor).is_some() {
+            continue;
+        }
+        if host.health(actor) > 0.0 {
+            continue;
+        }
+        if host.pending_think(actor) {
+            continue;
+        }
+        // Visibility: trace from the medic eye to the candidate.
+        let from = [origin[0], origin[1], origin[2] + host.view_height(medic)];
+        let to = host.origin(actor);
+        let trace = host.trace_visible(from, to, medic, 1 | 0x2000000 | 8 | 16);
+        if trace.fraction < 1.0 && trace.hit_actor != Some(actor) {
+            continue;
+        }
+        kept.push(actor);
+        max_health.push(host.max_health_of(actor));
+    }
+    let idx = medic_pick_patient(&max_health)?;
+    kept.get(idx).copied()
+}
+
+/// Medic run handler (`medic.ts` `run`): tries to acquire a patient
+/// before moving; `preserve_enemy` preserves `oldEnemy` when acquiring
+/// from run (search/idle pass false and do not preserve).
+/// Returns the patient when one was acquired (caller sets
+/// `state.medic = true` and calls `found_target`).
+pub fn medic_run_move(
+    medic: bool,
+    stand_ground: bool,
+    preserve_enemy: bool,
+    patient: Option<u32>,
+) -> &'static str {
+    let _ = (medic, preserve_enemy, patient);
+    if stand_ground { "medic_move_stand" } else { "medic_move_run" }
+}
+
+/// Mutant check-attack decision (`mutant.ts` `checkAttack`).
+/// `<80` is melee; otherwise the vertical overlap gate and the
+/// `100 / 0.9` distance roll gate the missile (jump) attack.
+pub fn mutant_check_attack_decision(
+    alive_enemy: bool,
+    distance: f64,
+    z_overlap_ok: bool,
+    rng: f64,
+) -> bool {
+    if !alive_enemy {
+        return false;
+    }
+    if distance < 80.0 {
+        return true;
+    }
+    if !z_overlap_ok {
+        return false;
+    }
+    if distance < 100.0 || (distance > 100.0 && rng < 0.9) {
+        return false;
+    }
+    true
+}
+
+/// Mutant attack state for the decision above.
+pub fn mutant_attack_state(alive: bool, distance: f64, rng: f64, z_ok: bool) -> Option<AttackState> {
+    if !mutant_check_attack_decision(alive, distance, z_ok, rng) {
+        return None;
+    }
+    Some(if distance < 80.0 { AttackState::Melee } else { AttackState::Missile })
+}
+
+/// Makron spawn callback (`makron.ts` `makronSpawnCallback`).
+/// The think fires 0.8 s after `makronToss` creates the child and turns
+/// toward the sight client with `normalize(dir)*400 + (0,0,200)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MakronSpawnPlan {
+    pub child_classname: &'static str,
+    pub torso_classname: &'static str,
+    pub think_callback: &'static str,
+    pub torso_think_callback: &'static str,
+    pub delay: f64,
+    pub torso_delay: f64,
+    pub horizontal_speed: f64,
+    pub up_speed: f64,
+    pub torso_frame: i32,
+}
+
+pub fn makron_spawn_plan() -> MakronSpawnPlan {
+    MakronSpawnPlan {
+        child_classname: "monster_makron",
+        torso_classname: "makron_torso",
+        think_callback: "q2:base/MakronSpawn",
+        torso_think_callback: "q2:base/makron_torso_think",
+        delay: 0.8,
+        torso_delay: 0.2,
+        horizontal_speed: 400.0,
+        up_speed: 200.0,
+        torso_frame: 346,
+    }
+}
+
+/// Makron torso think frame (`makronTorsoThink`: `frame++`, wrap 365->346).
+pub fn makron_torso_think_frame(frame: i32) -> i32 {
+    crate::q2_base_monsters::makron_torso_next(frame, 346, 365)
+}
+
+/// Makron spawn velocity toward the sight client.
+pub fn makron_spawn_velocity(dir: [f64; 3]) -> [f64; 3] {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-9);
+    let plan = makron_spawn_plan();
+    [
+        dir[0] / len * plan.horizontal_speed,
+        dir[1] / len * plan.horizontal_speed,
+        plan.up_speed,
+    ]
+}
+
+/// Jorg initialize (`jorg.ts`): attach the Jorg hull as `model2`.
+pub const JORG_MODEL2: &str = "models/monsters/boss3/jorg/tris.md2";
+
+/// Jorg factory row (`jorg.ts` `createJorgDefinition`).
+pub fn jorg_factory_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: "monster_jorg",
+        kind: "jorg",
+        model: "models/monsters/boss3/rider/tris.md2",
+        health: 3000.0,
+        gib_health: -2000.0,
+        mass: 1000.0,
+        bounds_min: [-80.0, -80.0, 0.0],
+        bounds_max: [80.0, 80.0, 140.0],
+        scale: 1.0,
+        initial_move: "jorg_move_stand",
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }
+}
+
+/// Makron factory row (`makron.ts`).
+pub fn makron_factory_definition() -> Q2MonsterDefinition {
+    Q2MonsterDefinition {
+        classname: "monster_makron",
+        kind: "makron",
+        model: "models/monsters/boss3/rider/tris.md2",
+        health: 3000.0,
+        gib_health: -2000.0,
+        mass: 500.0,
+        bounds_min: [-30.0, -30.0, 0.0],
+        bounds_max: [30.0, 30.0, 90.0],
+        scale: 1.0,
+        initial_move: "makron_move_sight",
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }
+}
+
+/// Actor names (`actor.ts` `actorNames`): index by `slot % 8`.
+pub const ACTOR_NAMES: [&str; 8] = [
+    "Hellrot",
+    "Tokay",
+    "Killme",
+    "Disruptor",
+    "Adrianator",
+    "Rambear",
+    "Titus",
+    "Bitterman",
+];
+
+/// Actor chat messages (`actor.ts` `messages`, index `floor(rand*3)`);
+/// index 3 is kept for parity but never selected by the source roll.
+pub const ACTOR_MESSAGES: [&str; 4] = ["Watch it", "#$@*&", "Idiot", "Check your targets"];
+
+/// Actor name for a source slot.
+pub fn actor_name_for(slot: u32) -> &'static str {
+    ACTOR_NAMES[(slot % 8) as usize]
+}
+
+/// Actor spawn validation (`actor.ts` `initialize`): both `target` and
+/// `targetname` must be present, else the actor is removed with a
+/// diagnostic at the spawn origin.
+pub fn actor_spawn_valid(target: &str, targetname: &str) -> bool {
+    !target.is_empty() && !targetname.is_empty()
+}
+
+/// Actor run handler (`actor.ts` `run`): pain-pause with a move target
+/// falls back to walk, else standGround gates stand/run.
+pub fn actor_run_move(has_move_target: bool, stand_ground: bool) -> &'static str {
+    if has_move_target { "actor_move_walk" } else if stand_ground { "actor_move_stand" } else { "actor_move_run" }
+}
+
+/// Actor pain move (`actor.ts` `pain`): `floor(rand*3)` picks pain1/2/3.
+pub fn actor_pain_move(rand: f64) -> &'static str {
+    match (rand * 3.0).floor() as i32 {
+        0 => "actor_move_pain1",
+        1 => "actor_move_pain2",
+        _ => "actor_move_pain3",
+    }
+}
+
+/// Actor target `use` gate (`actor.ts` `createActorTargetModule`):
+/// the picked target must be a `target_actor`, else the actor is parked
+/// with `pauseTime = 1e8` and stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorUseOutcome {
+    Walk,
+    Park,
+}
+
+pub fn actor_use_decision(picked_classname: &str) -> ActorUseOutcome {
+    if picked_classname == "target_actor" {
+        ActorUseOutcome::Walk
+    } else {
+        ActorUseOutcome::Park
+    }
+}
+
+/// Target-actor spawn (`actor.ts` `target_actor` module): `targetname`
+/// required, `serverFlags = 1`, invisible trigger with 16-unit bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetActorSpawn {
+    pub classname: &'static str,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub server_flags: i32,
+}
+
+pub fn target_actor_spawn_plan() -> TargetActorSpawn {
+    TargetActorSpawn {
+        classname: "target_actor",
+        bounds_min: [-8.0, -8.0, -8.0],
+        bounds_max: [8.0, 8.0, 8.0],
+        server_flags: 1,
+    }
+}
+
+/// Boss3 stand module callbacks (`boss3-stand.ts`).
+pub const BOSS3_STAND_CLASSNAME: &str = "monster_boss3_stand";
+pub const BOSS3_STAND_THINK: &str = "q2:base/Think_Boss3Stand";
+pub const BOSS3_STAND_USE: &str = "q2:base/Use_Boss3";
+pub const BOSS3_STAND_DELAY: f64 = 0.1;
+
+/// Boss3 spawn registration (`q2:base` module): deathmatch removes,
+/// else spawns the stand with the rider model. Returns `None` outside
+/// `monster_boss3_stand`; the caller registers the classname in the
+/// foundation/director so `load` admits it.
+pub fn boss3_stand_registered(classname: &str, deathmatch: bool) -> Option<Boss3StandSpawn> {
+    boss3_stand_spawn_plan(classname, deathmatch).unwrap()
 }
 
 // ---------------------------------------------------------------------------

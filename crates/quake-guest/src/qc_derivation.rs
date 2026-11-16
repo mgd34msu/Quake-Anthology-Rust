@@ -1130,12 +1130,13 @@ pub fn qc_declared_pickup_stages(
 
 // ---- weapon-stage.ts / weapon-stage-declaration.ts ----
 
-/// Repeat gate (`RepeatGate` in TS).
+/// Repeat gate (`RepeatGate` in TS: `released` word + `value` 0/1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepeatGate {
     pub region_function: i32,
     pub entry: i32,
     pub exit: i32,
+    pub released_word: i32,
     pub released_value: i32,
 }
 
@@ -1182,7 +1183,7 @@ pub fn is_temporary_word(
     let named = program
         .globals
         .iter()
-        .any(|g| g.offset as i32 == word && !g.name.is_empty());
+        .any(|g| g.offset as i32 == word && !g.name.is_empty() && g.name != "IMMEDIATE");
     !named || (word >= parameter_start && word < parameter_start + local_words)
 }
 
@@ -1208,9 +1209,12 @@ fn is_pure_scalar(opcode: QcOpcode) -> bool {
     )
 }
 
-/// `qcDerivedRepeats`: next-shot release gates (LoadF + pure prefix + join).
+/// `qcDerivedRepeats`: next-shot release gates (LoadF + pure prefix +
+/// `If`/`IfNot` join with the Call0 release + Return tail).
 pub fn qc_derived_repeats(program: &QcProgram, continuations: &[i32]) -> Vec<RepeatGate> {
     let mut repeats = Vec::new();
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    let words = program.initial_globals_words();
     for &index in continuations {
         let Ok(owner) = program.function_at(index as usize) else {
             continue;
@@ -1241,19 +1245,45 @@ pub fn qc_derived_repeats(program: &QcProgram, continuations: &[i32]) -> Vec<Rep
                 written.insert(oc);
                 exit += 1;
             }
+            if exit <= entry || exit + 2 >= end {
+                continue;
+            }
             let Ok((join_op, join_a, join_b, _)) = qc_statement_at(program, exit) else {
                 continue;
             };
-            if !matches!(join_op, QcOpcode::If | QcOpcode::IfNot) || !written.contains(&join_a) {
+            let Ok((release_op, release_a, _, _)) = qc_statement_at(program, exit + 1) else {
+                continue;
+            };
+            let Ok((returned_op, returned_a, _, _)) = qc_statement_at(program, exit + 2) else {
+                continue;
+            };
+            if !matches!(join_op, QcOpcode::If | QcOpcode::IfNot)
+                || signed_qc_branch(join_b) != 3
+                || !written.contains(&join_a)
+                || !is_temporary_word(program, join_a, parameter_start, local_words)
+                || release_op != QcOpcode::Call0
+                || returned_op != QcOpcode::Return
+                || returned_a != 0
+                || ranges.iter().any(|&(r_entry, r_exit)| entry <= r_exit && exit >= r_entry)
+            {
                 continue;
             }
-            let released = if join_op == QcOpcode::IfNot { 1 } else { 0 };
-            let _ = join_b;
+            if release_a < 0 || (release_a as usize) * 4 + 4 > program.initial_globals.len() {
+                continue;
+            }
+            let Ok(callee) = program.function_at(words[release_a as usize] as usize) else {
+                continue;
+            };
+            if qc_stage_function(program, &callee.name).is_none() {
+                continue;
+            }
+            ranges.push((entry, exit));
             repeats.push(RepeatGate {
                 region_function: index,
                 entry,
                 exit,
-                released_value: released,
+                released_word: join_a,
+                released_value: if join_op == QcOpcode::IfNot { 1 } else { 0 },
             });
         }
     }
@@ -1324,11 +1354,20 @@ pub fn qc_weapon_stage(program: &QcProgram) -> Result<WeaponStageSummary, String
     } else {
         (229, 6083, 4114, 1)
     };
-    let (sel_idx, sel_first) = if qw { (191, 5465) } else { (228, 6007) };
+    let (sel_idx, sel_first, sel_start, sel_locals) = if qw {
+        (191, 5465, 3585, 9)
+    } else {
+        (228, 6007, 4093, 3)
+    };
     let dispatch = program
         .function_named("W_WeaponFrame")
         .map_err(|e| e.to_string())?;
-    if dispatch.index as i32 != dispatch_idx || dispatch.first_statement != dispatch_first {
+    if dispatch.index as i32 != dispatch_idx
+        || dispatch.first_statement != dispatch_first
+        || dispatch.local_words != 0
+        || !dispatch.parameter_sizes.is_empty()
+        || dispatch.named_builtin
+    {
         return Err("Unsupported original weapon stage W_WeaponFrame".to_string());
     }
     let put = program
@@ -1338,13 +1377,21 @@ pub fn qc_weapon_stage(program: &QcProgram) -> Result<WeaponStageSummary, String
         || put.first_statement != put_first
         || put.parameter_start as i32 != put_start
         || put.local_words as i32 != put_locals
+        || !put.parameter_sizes.is_empty()
+        || put.named_builtin
     {
         return Err("Unsupported original client stage PutClientInServer".to_string());
     }
     let sel = program
         .function_named("SelectSpawnPoint")
         .map_err(|e| e.to_string())?;
-    if sel.index as i32 != sel_idx || sel.first_statement != sel_first {
+    if sel.index as i32 != sel_idx
+        || sel.first_statement != sel_first
+        || sel.parameter_start as i32 != sel_start
+        || sel.local_words as i32 != sel_locals
+        || !sel.parameter_sizes.is_empty()
+        || sel.named_builtin
+    {
         return Err("Unsupported original client stage SelectSpawnPoint".to_string());
     }
     let derived = qc_derived_weapon_stage(program);
@@ -1775,6 +1822,83 @@ pub fn invoke_qc_client_stage(
     machine.set_int(4, saved_arg0);
     executed?;
     Ok(value)
+}
+
+/// `QcWeaponStageBinding` (weapon-stage.ts): selection gates new attacks;
+/// committed melee hits and source animation finish normally.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QcWeaponStageBinding {
+    pub stage: WeaponStageSummary,
+}
+
+impl QcWeaponStageBinding {
+    pub fn new(stage: WeaponStageSummary) -> Self {
+        Self { stage }
+    }
+
+    /// `settled`: the entity's `think` is not one of the continuations.
+    pub fn settled(&self, machine: &QcMachine, reference: i32) -> Result<bool, String> {
+        let think_off = machine.field_offset("think").map_err(|f: QcFault| f.message.clone())?;
+        let entities = machine
+            .entities_handle()
+            .ok_or_else(|| "QC weapon stage has no entity store".to_string())?;
+        let think = entities.borrow().read_int(reference as i64, think_off as u64)?;
+        Ok(!self.stage.continuations.contains(&think))
+    }
+
+    fn selected_self(&self, machine: &QcMachine, selected: &dyn Fn(i32) -> bool) -> Result<bool, String> {
+        let self_off = machine.global_offset("self").map_err(|f: QcFault| f.message.clone())?;
+        Ok(selected(machine.get_int(self_off)))
+    }
+
+    /// `composeFunctions` gate: true ⇒ run the dispatcher, false ⇒ skip it
+    /// (`execute.skip([0, 0, 0])`).
+    pub fn dispatcher_selected(&self, machine: &QcMachine, selected: &dyn Fn(i32) -> bool) -> Result<bool, String> {
+        self.selected_self(machine, selected)
+    }
+
+    /// `composeRegions` gate for one repeat: true ⇒ execute the region as
+    /// written; false ⇒ execute it, then [`Self::force_repeat_gate`].
+    pub fn repeat_gate_selected(
+        &self,
+        machine: &QcMachine,
+        gate: &RepeatGate,
+        selected: &dyn Fn(i32) -> bool,
+    ) -> Result<bool, String> {
+        let _ = gate;
+        self.selected_self(machine, selected)
+    }
+
+    /// `composeRegions` unselected tail: force the released word to the
+    /// release value (`setFloat(released, value)`).
+    pub fn force_repeat_gate(machine: &mut QcMachine, gate: &RepeatGate) {
+        if gate.released_word >= 0 {
+            machine.set_float(gate.released_word as usize, gate.released_value as f32);
+        }
+    }
+}
+
+/// `readQcPickupCaller` (pickup-callers.ts). The canonical decode lives in
+/// `quake_persistence::qc_pickup_callers`; this guest-side entry keeps the
+/// derivation module's name for the same declaration input.
+pub fn read_qc_pickup_caller(
+    reader: &quake_persistence::save_value::SaveReader<'_>,
+) -> Result<
+    quake_persistence::qc_pickup_callers::QcPickupCaller,
+    quake_persistence::save_value::SaveFormatError,
+> {
+    quake_persistence::qc_pickup_callers::read_qc_pickup_caller(reader)
+}
+
+/// `readQcWeaponStageDeclaration` (weapon-stage-declaration.ts). The
+/// canonical decode lives in `quake_persistence::weapon_stage`.
+pub fn read_qc_weapon_stage_declaration(
+    reader: quake_persistence::save_value::SaveReader<'_>,
+) -> Result<
+    quake_persistence::weapon_stage::WeaponStageDeclaration,
+    quake_persistence::save_value::SaveFormatError,
+> {
+    quake_persistence::weapon_stage::read_weapon_stage_declaration(reader)
 }
 
 #[cfg(test)]

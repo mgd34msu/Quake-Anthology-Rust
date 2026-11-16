@@ -32,7 +32,9 @@ use quake_contracts::time::SourceTime;
 
 /// `ModHostServices` in `mods.ts`: the shared registrations a
 /// mod initializes against. Borrowed services stay owned by
-/// the world; the seed and clock time are values.
+/// the world; the seed and clock time are values. The bundle is
+/// `Copy` so the session owner can hand it to each prepared mod.
+#[derive(Clone, Copy)]
 pub struct ModHostServices<'a> {
     /// `ModHostServices.seed`.
     pub seed: u64,
@@ -118,6 +120,7 @@ impl<'a> ModHostInitialization<'a> {
             restoring: self.restoring,
             instance: self.instance.clone(),
             scope: &mut *self.scope,
+            services: Some(*self.services),
         }
     }
 }

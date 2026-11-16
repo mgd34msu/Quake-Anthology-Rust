@@ -384,12 +384,15 @@ pub trait ModRuntime: SessionResource {
 }
 
 /// `ModInitialization` in `mods.ts` (sync subset): the instance
-/// provider, the restoring flag, and the per-mod resource scope.
-/// `services`/`nextFrame` host wiring lives with the adapter.
+/// provider, the restoring flag, the per-mod resource scope, and the
+/// concrete in-crate host services (`ModHostServices` in `mods.ts`,
+/// exposed by [`crate::mods_host`]). `nextFrame` host wiring lives
+/// with the adapter.
 pub struct ModInitialization<'a> {
     pub restoring: bool,
     pub instance: ProviderId,
     pub scope: &'a mut ResourceScope,
+    pub services: Option<crate::mods_host::ModHostServices<'a>>,
 }
 
 /// One prepared component (`PreparedMod` in `mods.ts`).
@@ -446,12 +449,14 @@ pub struct QvmPresentationHandle {
 /// `SessionModsOptions` in `mods.ts` (sync port): `require_owner`
 /// marks the `services.engine` requirement (presentation
 /// ownership), `binder` is the `SessionModsOptions.presentation`
-/// seam.
-pub struct SessionModsOptions {
+/// seam, and `services` carries the concrete in-crate host
+/// (`ModHostServices`) that prepared mods initialize against.
+pub struct SessionModsOptions<'a> {
     pub prepared: Vec<Box<dyn PreparedMod>>,
     pub enabled: Vec<ModSelection>,
     pub require_owner: bool,
     pub binder: Option<Box<dyn PresentationBinder>>,
+    pub services: Option<crate::mods_host::ModHostServices<'a>>,
 }
 
 fn same_module(
@@ -512,8 +517,10 @@ struct ActiveMod {
 /// `SessionMods` in `mods.ts`: source adapters own execution;
 /// this owner orders and releases their shared registrations.
 /// Synchronous port: TS promise/exclusive surfaces collapse to
-/// direct calls behind the `busy` guard.
-pub struct SessionMods {
+/// direct calls behind the `busy` guard. The concrete in-crate host
+/// (`ModHostServices`) is retained and handed to each prepared mod
+/// through [`ModInitialization::services`] during `apply`.
+pub struct SessionMods<'a> {
     prepared: HashMap<String, PreparedEntry>,
     active: Vec<ActiveMod>,
     closed: bool,
@@ -521,11 +528,12 @@ pub struct SessionMods {
     next_order: i64,
     require_owner: bool,
     binder: Option<Box<dyn PresentationBinder>>,
+    services: Option<crate::mods_host::ModHostServices<'a>>,
 }
 
-impl SessionMods {
+impl<'a> SessionMods<'a> {
     /// `new SessionMods(options)`: prepared table construction.
-    pub fn new(options: SessionModsOptions) -> Result<Self, String> {
+    pub fn new(options: SessionModsOptions<'a>) -> Result<Self, String> {
         let mut prepared: HashMap<String, PreparedEntry> = HashMap::new();
         for entry in options.prepared {
             let key = mod_selection_key(&entry.description().selection)?;
@@ -549,6 +557,9 @@ impl SessionMods {
                 },
             );
         }
+        if let Some(services) = &options.services {
+            services.validate()?;
+        }
         Ok(Self {
             prepared,
             active: Vec::new(),
@@ -557,12 +568,18 @@ impl SessionMods {
             next_order: 0,
             require_owner: options.require_owner,
             binder: options.binder,
+            services: options.services,
         })
+    }
+
+    /// The retained concrete host services (`SessionModsOptions.services`).
+    pub fn services(&self) -> Option<crate::mods_host::ModHostServices<'a>> {
+        self.services
     }
 
     /// `SessionMods.open(options, saved?, travel?)`.
     pub fn open(
-        mut options: SessionModsOptions,
+        mut options: SessionModsOptions<'a>,
         saved: Option<ModSessionCheckpoint>,
         travel: Option<ModTravelCheckpoint>,
     ) -> Result<Self, String> {
@@ -1042,6 +1059,7 @@ impl SessionMods {
                         restoring,
                         instance: instance.clone(),
                         scope,
+                        services: self.services,
                     };
                     self.assert_open()?;
                     context.scope.assert_open()?;
@@ -1216,7 +1234,7 @@ mod tests {
         }
     }
 
-    fn options(items: Vec<FakePrepared>, enabled: Vec<ModSelection>) -> SessionModsOptions {
+    fn options(items: Vec<FakePrepared>, enabled: Vec<ModSelection>) -> SessionModsOptions<'static> {
         SessionModsOptions {
             prepared: items
                 .into_iter()
@@ -1225,6 +1243,7 @@ mod tests {
             enabled,
             require_owner: false,
             binder: None,
+            services: None,
         }
     }
 

@@ -637,10 +637,12 @@ pub fn capture_mission_pack_travel_live(game: &Q1EntityServices, actor: u64, pac
     }
     let weapon = game.entity(actor).map(|e| e.text("weapon")).filter(|w| !w.is_empty());
     let max_health = game.entity(actor).map(|e| e.number("maxHealth")).filter(|v| *v > 0.0);
+    // TS: classic pins maxHealth 100 and never resets in deathmatch;
+    // rerelease keeps the player's max and resets in deathmatch.
     if game.edition_rerelease {
         capture_q1_travel_live(game, actor, weapon, max_health, true)
     } else {
-        capture_q1_travel_live(game, actor, weapon, max_health, true)
+        capture_q1_travel_live(game, actor, weapon, Some(100.0), false)
     }
 }
 

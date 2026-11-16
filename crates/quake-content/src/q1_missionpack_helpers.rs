@@ -122,6 +122,17 @@ fn emit_h(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>)
     });
 }
 
+/// Model resolution for the missile factory: TS passes the full
+/// `progs/....mdl` path and sets it verbatim; a bare stem is expanded
+/// to the same path for direct callers.
+fn missile_model(model: &str) -> String {
+    if model.starts_with("progs/") {
+        model.to_string()
+    } else {
+        format!("progs/{model}.mdl")
+    }
+}
+
 /// `helpers.ts missile` factory: (owner, classname, model, origin,
 /// velocity, touch, seconds=5). POINT bounds, `SUB_Remove` schedule.
 pub fn create_missile_live(
@@ -137,7 +148,7 @@ pub fn create_missile_live(
     let entity = game.create(classname, None, None);
     if let Some(a) = game.entity_mut(entity) {
         a.owner = owner;
-        a.model = format!("progs/{model}.mdl");
+        a.model = missile_model(model);
         a.movement = "flymissile".to_string();
         a.solid = "bbox".to_string();
         a.origin = origin;
