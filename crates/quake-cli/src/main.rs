@@ -6,7 +6,11 @@
 mod redact;
 mod weapon_tool;
 
-use quake_app::app_options::{ApplicationOptions, ApplicationRenderer, GameMode, RendererSelection};
+use quake_app::app_options::{
+    ApplicationOptions, ApplicationRenderer, DisplayOverrides as AppDisplayOverrides,
+    ExplicitRules as AppExplicitRules, GameMode, MatchRules, NetworkConfig, NetworkTransport,
+    Q2Protocol as AppQ2Protocol, RendererSelection, WeaponBehavior as AppWeaponBehavior,
+};
 use quake_app::bootstrap;
 use quake_app::splash;
 use quake_contracts::content::GameFamily;
@@ -285,8 +289,12 @@ fn read_mod_selection(value: &str) -> Result<ModSelection, String> {
     };
     let product = &value[..slash];
     let id = &value[slash + 1..];
-    if slash < 1 || !product_id(product) || !mod_component_id(id) {
+    if slash < 1 {
         return Err("Mod selection must be PRODUCT/COMPONENT_ID".to_string());
+    }
+    // `modSelectionKey` throws its own message on a malformed half.
+    if !product_id(product) || !mod_component_id(id) {
+        return Err("Mod selection requires a package and an authored component ID".to_string());
     }
     Ok(ModSelection {
         product: product.to_string(),
@@ -297,10 +305,12 @@ fn read_mod_selection(value: &str) -> Result<ModSelection, String> {
 /// `mapResourcePath` in `options.ts`.
 fn map_resource_path(name: &str) -> Result<String, String> {
     let normalized = name.replace('\\', "/");
-    let body = normalized.strip_prefix("maps/").unwrap_or(&normalized);
-    let body = body.strip_suffix(".bsp").unwrap_or(body);
-    let valid = !body.is_empty()
-        && body
+    // TS regex `^(?:maps/)?[a-zA-Z0-9_/-]+(?:\.bsp)?$`: the optional
+    // prefix uses only run characters, so validity is a non-empty run
+    // plus an optional `.bsp` suffix (`maps/` and `maps/.bsp` pass).
+    let core = normalized.strip_suffix(".bsp").unwrap_or(&normalized);
+    let valid = !core.is_empty()
+        && core
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '/' | '-'))
         && !normalized.split('/').any(|part| part == "..");
@@ -435,32 +445,115 @@ fn command_separator_offset(text: &str) -> usize {
     text.len()
 }
 
-/// Quote-aware whitespace split (first-token checks only).
-fn tokenize_command(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut in_token = false;
-    for ch in text.chars() {
-        if ch == '"' {
-            quoted = !quoted;
-            in_token = true;
-            continue;
+/// `sourceCommandText` validation in `core/commands/text.ts`: text is
+/// truncated at the first NUL and every remaining unit must be a
+/// source byte (<= 255).
+fn validate_source_bytes(text: &str) -> Result<(), String> {
+    let prefix = text.split('\0').next().unwrap_or("");
+    if prefix.chars().any(|ch| ch as u32 > 255) {
+        return Err("Command text requires source bytes".to_string());
+    }
+    Ok(())
+}
+
+/// `whitespace` (source mode) in `core/commands/text.ts`.
+fn command_whitespace(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 32 || code >= 128
+}
+
+fn starts_with_pair(chars: &[char], offset: usize, first: char, second: char) -> bool {
+    chars.get(offset) == Some(&first) && chars.get(offset + 1) == Some(&second)
+}
+
+/// `parseToken` (q3, source mode) in `core/commands/text.ts`.
+/// Returns the token value and the offset just past it.
+fn parse_command_token(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut offset = start;
+    loop {
+        while offset < chars.len() && command_whitespace(chars[offset]) {
+            offset += 1;
         }
-        if !quoted && ch.is_whitespace() {
-            if in_token {
-                tokens.push(std::mem::take(&mut current));
-                in_token = false;
+        if starts_with_pair(chars, offset, '/', '/') {
+            return None;
+        }
+        if starts_with_pair(chars, offset, '/', '*') {
+            let mut end = None;
+            let mut scan = offset + 2;
+            while scan + 1 < chars.len() {
+                if chars[scan] == '*' && chars[scan + 1] == '/' {
+                    end = Some(scan);
+                    break;
+                }
+                scan += 1;
             }
+            offset = match end {
+                Some(index) => index + 2,
+                None => chars.len(),
+            };
             continue;
         }
-        current.push(ch);
-        in_token = true;
+        break;
     }
-    if in_token {
-        tokens.push(current);
+    if offset >= chars.len() {
+        return None;
     }
-    tokens
+    let quoted = chars[offset] == '"';
+    if quoted {
+        offset += 1;
+    }
+    let token_start = offset;
+    if quoted {
+        while offset < chars.len() && chars[offset] != '"' {
+            offset += 1;
+        }
+    } else {
+        while offset < chars.len() && !command_whitespace(chars[offset]) {
+            if chars[offset] == '"'
+                || starts_with_pair(chars, offset, '/', '/')
+                || starts_with_pair(chars, offset, '/', '*')
+            {
+                break;
+            }
+            offset += 1;
+        }
+    }
+    let value: String = chars[token_start..offset].iter().collect();
+    if quoted && offset < chars.len() && chars[offset] == '"' {
+        offset += 1;
+    }
+    Some((value, offset))
+}
+
+/// `tokenizeCommand` (q3, source mode) in `core/commands/text.ts`:
+/// `argv` only (the CLI checks leading tokens).
+fn tokenize_command(text: &str) -> Result<Vec<String>, String> {
+    validate_source_bytes(text)?;
+    let truncated = text.split('\0').next().unwrap_or("");
+    let chars: Vec<char> = truncated.chars().collect();
+    let mut argv = Vec::new();
+    let mut offset = 0;
+    let mut stored_bytes = 0usize;
+    while offset < chars.len() {
+        while offset < chars.len() && command_whitespace(chars[offset]) {
+            offset += 1;
+        }
+        let Some((value, end)) = parse_command_token(&chars, offset) else {
+            break;
+        };
+        offset = end;
+        if argv.len() < 1024 {
+            stored_bytes += value.chars().count() + 1;
+            if stored_bytes > 9216 {
+                return Err("Command tokens overflow source cmd_tokenized".to_string());
+            }
+            argv.push(value);
+        }
+        if argv.len() == 1024 {
+            break;
+        }
+    }
+    Ok(argv)
 }
 
 /// `readStartupCommand` in `app/bootstrap/startup-commands.ts`.
@@ -477,6 +570,9 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
         if next.starts_with('+') || next.starts_with("--") {
             break;
         }
+        // `operand`: source-byte validation precedes the
+        // quote/line-break rejection.
+        validate_source_bytes(&next)?;
         if next.contains('"') || next.contains('\r') || next.contains('\n') || next.contains('\0') {
             return Err(
                 "Startup argument cannot contain quotes or line breaks; use a quoted +command batch or exec a cfg file."
@@ -489,19 +585,15 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
         text.push('"');
         end += 1;
     }
-    if text.contains('\0') {
-        return Err("Startup argument cannot contain quotes or line breaks; use a quoted +command batch or exec a cfg file.".to_string());
-    }
-    if text.chars().any(|ch| ch as u32 > 255) {
-        return Err("Command text requires source bytes".to_string());
-    }
-    if text.contains('\r') || text.contains('\n') {
+    validate_source_bytes(&text)?;
+    if text.contains('\r')
+        || text.contains('\n')
+        || text.contains('\0')
+        || command_separator_offset(&text) < text.len()
+    {
         return Err("Use a separate +command for each startup command.".to_string());
     }
-    if command_separator_offset(&text) < text.len() {
-        return Err("Use a separate +command for each startup command.".to_string());
-    }
-    let tokens = tokenize_command(&text);
+    let tokens = tokenize_command(&text)?;
     if tokens.is_empty() {
         return Err("Expected +command".to_string());
     }
@@ -531,8 +623,11 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
 /// `startupRequestsWorld` in `startup-commands.ts`.
 fn startup_requests_world(commands: &[String]) -> bool {
     commands.iter().any(|line| {
+        // Lines already passed `read_startup_command` tokenization, so
+        // this cannot newly fail; no tokens means no world request.
         let head = tokenize_command(line)
-            .first()
+            .ok()
+            .and_then(|tokens| tokens.into_iter().next())
             .map(|token| token.to_lowercase())
             .unwrap_or_default();
         ["map", "devmap", "spmap", "spdevmap"].contains(&head.as_str())
@@ -546,9 +641,6 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
             return Ok(Command::WeaponBehaviorHelp);
         }
         return weapon_tool::parse_weapon_behavior_tool(&argv[1..]).map(Command::WeaponBehavior);
-    }
-    if argv.first().map(String::as_str) == Some("--splash-child") {
-        return Err("--splash-child is not available in the Rust CLI".to_string());
     }
 
     let mut options = CliOptions::default();
@@ -569,6 +661,19 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
             let (text, end) = read_startup_command(argv, index)?;
             options.startup_commands.push(text);
             index = end + 1;
+            continue;
+        }
+        // `--menu`/`--steam` are consumed before the launch-selection
+        // test, as in `parseApplicationCommand`.
+        if flag == "--menu" {
+            menu = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--steam" {
+            options.steam = true;
+            content_root = None;
+            index += 1;
             continue;
         }
         if ![
@@ -596,17 +701,6 @@ fn parse_args(argv: &[String]) -> Result<Command, String> {
             return Ok(Command::Version);
         }
         match flag.as_str() {
-            "--menu" => {
-                menu = true;
-                index += 1;
-                continue;
-            }
-            "--steam" => {
-                options.steam = true;
-                content_root = None;
-                index += 1;
-                continue;
-            }
             "--lan-only" => {
                 options.trusted_networks_only = true;
                 index += 1;
@@ -1046,7 +1140,142 @@ fn finalize_command(
         return Err("--menu requires a local, non-dedicated application".to_string());
     }
     options.is_menu = menu || !explicit_launch;
+    sync_app_options(&mut options)?;
     Ok(Command::Run(options))
+}
+
+/// Mirror CLI-local selections into `ApplicationOptions` so the
+/// application layer receives every parsed flag (`parseApplicationCommand`
+/// writes them directly in TS). The CLI-local fields stay populated
+/// for the headless runner and tests.
+fn sync_app_options(options: &mut CliOptions) -> Result<(), String> {
+    options.app.trusted_networks_only = options.trusted_networks_only;
+    options.app.network_transport =
+        options.network_transport.as_ref().map(|transport| {
+            if transport.kind == "ipx-native" {
+                NetworkTransport::IpxNative
+            } else {
+                NetworkTransport::IpxDosbox {
+                    relay: transport.relay.clone().unwrap_or_default(),
+                }
+            }
+        });
+    options.app.network = match &options.network {
+        NetworkSpec::Offline => NetworkConfig::Offline,
+        NetworkSpec::Server { kind, host, port } => match kind.as_str() {
+            "native-server" => NetworkConfig::NativeServer {
+                host: host.clone(),
+                port: *port,
+            },
+            "unified-server" => NetworkConfig::UnifiedServer {
+                host: host.clone(),
+                port: *port,
+            },
+            _ => NetworkConfig::Q2Server {
+                host: host.clone(),
+                port: *port,
+            },
+        },
+        NetworkSpec::Client { kind, remote } => match kind.as_str() {
+            "q1-client" => NetworkConfig::Q1Client {
+                remote: remote.clone(),
+            },
+            "qw-client" => NetworkConfig::QwClient {
+                remote: remote.clone(),
+            },
+            "q3-client" => NetworkConfig::Q3Client {
+                remote: remote.clone(),
+            },
+            "unified-client" => NetworkConfig::UnifiedClient {
+                remote: remote.clone(),
+            },
+            _ => NetworkConfig::Q2Client {
+                remote: remote.clone(),
+            },
+        },
+    };
+    options.app.q2_protocol = options.q2_protocol.as_ref().map(|protocol| {
+        match protocol.kind.as_str() {
+            // Revisions are parser invariants for these kinds.
+            "q2-r1q2" => AppQ2Protocol::R1Q2 {
+                version: protocol.version,
+                revision: protocol.revision.unwrap_or(1904),
+            },
+            "q2-private-classic" => AppQ2Protocol::PrivateClassic {
+                version: protocol.version,
+            },
+            "q2-kex" => AppQ2Protocol::Kex {
+                version: protocol.version,
+            },
+            "q2-rerelease" => AppQ2Protocol::Rerelease {
+                version: protocol.version,
+            },
+            "q2-q2pro" => AppQ2Protocol::Q2Pro {
+                version: protocol.version,
+                revision: protocol.revision.unwrap_or(1026),
+            },
+            _ => AppQ2Protocol::Classic {
+                version: protocol.version,
+            },
+        }
+    });
+    // `Q1Protocol` lives in `quake-network`, which this crate does not
+    // depend on directly and `quake-app` does not re-export; recover
+    // the `defaultNetQuakeProfile` value through the app parser. The
+    // version was already validated, and the probe carries `--listen`
+    // so the app parser's host requirement is met.
+    if let Some(version) = options.q1_protocol {
+        let probe = quake_app::app_options::parse_application_command(&[
+            "--listen".to_string(),
+            "27015".to_string(),
+            "--q1-protocol".to_string(),
+            version.to_string(),
+        ])?;
+        if let Some(probe_options) = probe.options() {
+            options.app.q1_protocol = probe_options.q1_protocol;
+        }
+    }
+    options.app.weapon_behavior =
+        options.weapon_behavior.as_ref().map(|selection| AppWeaponBehavior {
+            product: selection.product.clone(),
+            id: selection.id.clone(),
+        });
+    options.app.render_worker = options.render_worker;
+    options.app.rules = options
+        .rules
+        .as_deref()
+        .and_then(|rules| MatchRules::from_str(rules));
+    options.app.bot_skill = options.bot_skill.map(|skill| skill as u8);
+    options.app.console_debug = options.console_debug;
+    options.app.hidden = options.hidden;
+    options.app.allow_load_paths = options.allow_load_paths;
+    options.app.startup_commands = options.startup_commands.clone();
+    options.app.display_overrides = AppDisplayOverrides {
+        width: options.display_overrides.width,
+        height: options.display_overrides.height,
+        gamma: options.display_overrides.gamma,
+    };
+    options.app.explicit_rules = AppExplicitRules {
+        skill: options.explicit_rules.skill,
+        mode: options.explicit_rules.mode,
+        capacity: options.explicit_rules.capacity,
+    };
+    options.app.movement_product = options.movement_product.clone();
+    options.app.user_content_root = options.user_content_root.clone();
+    options.app.map_product = options.map_product.clone();
+    options.app.quake_c_program = options.quake_c_program.clone();
+    options.app.q2_game_library = options.q2_game_library.clone();
+    options.app.vm_game = options.vm_game;
+    options.app.server_profile_path = options.server_profile_path.clone();
+    options.app.mods = options
+        .mods
+        .iter()
+        .map(|selection| quake_contracts::mods::ModSelection {
+            product: selection.product.clone(),
+            id: selection.id.clone(),
+        })
+        .collect();
+    Ok(())
 }
 
 /// Simulation frame cap: `--frames` or the historical 60-frame default.
