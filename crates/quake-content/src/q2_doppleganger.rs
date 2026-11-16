@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 doppleganger kernels. Pure core of
 //! `src/content/q2/missionpacks/doppleganger.ts`: spawn offsets,
-//! yaw quantization, retaliation sphere choice, and timeouts.
+//! yaw quantization, retaliation sphere choice, timeouts, and the
+//! `use` / `fire` / `die` decision and field-stamp cores.
 
 /// Spawn forward distance.
 pub const FORWARD_DISTANCE: f64 = 48.0;
@@ -158,9 +159,12 @@ pub enum DopplegangerBodyAction {
     FrameOnly,
 }
 
+/// Jitter target yaw spread (`random * 350`, second draw in TS).
+pub const JITTER_YAW_SPREAD: f64 = 350.0;
+
 /// Jitter target yaw: `random * 350` (second draw in TS).
 pub fn jitter_yaw(random: f64) -> f64 {
-    random * 350.0
+    random * JITTER_YAW_SPREAD
 }
 
 /// Jitter timestamp after a jitter: `now + 1`.
@@ -213,16 +217,34 @@ pub trait DopplegangerHost {
     fn frame_seconds(&self) -> f64;
 }
 
-/// `bodyThink` over the host: draws now/roll/jitter and steps.
+/// `bodyThink` over the host, with the TS draw order: the steer leg
+/// draws neither `now` nor `random`; the tolerance leg draws `now`
+/// once, `random` only when the timestamp is due, and a second
+/// `random` plus a second `now` only when the jitter fires.
 pub fn body_think_over_host(
     state: &mut DopplegangerBodyState,
     host: &mut dyn DopplegangerHost,
     angles_y: f64,
 ) -> DopplegangerBodyAction {
-    let now = host.now();
-    let roll = host.random();
-    let jitter_draw = host.random();
-    body_think_step(state, angles_y, now, roll, jitter_draw)
+    let yaw = quantized_yaw(angles_y);
+    let action = if (state.pos1_y - yaw).abs() < YAW_TOLERANCE {
+        if state.timestamp < host.now() && host.random() < JITTER_CHANCE {
+            state.pos1_y = jitter_yaw(host.random());
+            state.timestamp = jitter_timestamp(host.now());
+            DopplegangerBodyAction::Jitter {
+                yaw: state.pos1_y,
+                timestamp: state.timestamp,
+            }
+        } else {
+            DopplegangerBodyAction::FrameOnly
+        }
+    } else {
+        DopplegangerBodyAction::Steer {
+            yaw: body_yaw_step(angles_y, state.pos1_y, state.speed),
+        }
+    };
+    state.frame = body_frame(state.frame);
+    action
 }
 
 /// `doppleganger_timeout`: explode the chained body then the base.
@@ -262,6 +284,17 @@ pub fn dopple_pain(attacker: i32) -> i32 {
     attacker
 }
 
+/// Base render flags (`0x8000`).
+pub const BASE_RENDER_FLAGS: i32 = 0x8000;
+/// Base motion kind (`game.motion(base, "toss")`).
+pub const BASE_MOTION: &str = "toss";
+/// Base solid kind (`game.solid(base, "box")`).
+pub const BASE_SOLID: &str = "box";
+/// Base combat mass (0).
+pub const BASE_MASS: f64 = 0.0;
+/// Base armor kind for both channels (`{ kind: "none" }`).
+pub const BASE_ARMOR_KIND: &str = "none";
+
 /// `fire` spawn spec (host stamps `game.create` / `game.move`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DopplegangerFireSpec {
@@ -274,6 +307,28 @@ pub struct DopplegangerFireSpec {
     pub bounds_min: [f64; 3],
     pub bounds_max: [f64; 3],
     pub addressable: bool,
+    /// `base.renderFlags = 0x8000`.
+    pub render_flags: i32,
+    /// `base.damageableTarget = true`.
+    pub damageable_target: bool,
+    /// `base.pain` / `base.die` callback keys.
+    pub pain_name: &'static str,
+    pub die_name: &'static str,
+    /// `game.motion` / `game.solid` kinds for the base.
+    pub motion: &'static str,
+    pub solid: &'static str,
+    /// `game.move` velocity (`zero`).
+    pub velocity: [f64; 3],
+    /// Combat-create fields: mass 0, no armor, damageable, mortal,
+    /// no team (`team: null`).
+    pub mass: f64,
+    pub armor_regular: &'static str,
+    pub armor_powered: &'static str,
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+    pub team: Option<&'static str>,
+    /// Think scheduled after [`DopplegangerFireSpec::timeout`].
+    pub timeout_name: &'static str,
 }
 
 /// `fire` spec: base `doppleganger` (health 30, timeout 30) + body.
@@ -288,12 +343,300 @@ pub fn dopple_fire_spec() -> DopplegangerFireSpec {
         bounds_min: BASE_BOUNDS_MIN,
         bounds_max: BASE_BOUNDS_MAX,
         addressable: true,
+        render_flags: BASE_RENDER_FLAGS,
+        damageable_target: true,
+        pain_name: DOPPLE_PAIN_NAMES[0],
+        die_name: DOPPLE_DIE_NAMES[0],
+        motion: BASE_MOTION,
+        solid: BASE_SOLID,
+        velocity: [0.0, 0.0, 0.0],
+        mass: BASE_MASS,
+        armor_regular: BASE_ARMOR_KIND,
+        armor_powered: BASE_ARMOR_KIND,
+        can_take_damage: true,
+        invulnerable: false,
+        team: None,
+        timeout_name: DOPPLE_THINK_NAMES[0],
     }
 }
 
 /// `use` spawn point (48 forward) ready for the clearance host checks.
 pub fn dopple_use_point(origin: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
     spawn_point(origin, forward)
+}
+
+// ---------------------------------------------------------------------------
+// Live remainder: `callbacks` / `use` / `fire` stamping / `die`
+// (`doppleganger.ts`). The host still performs, in TS order, the
+// weapons-input lookup, the `findRogueSpawnPoint` /
+// `checkRogueGroundSpawnPoint` traces, the inventory consume,
+// `rogueSpawnGrow`, callback registration, `game.create` /
+// `game.move` / `game.motion` / `game.solid` / combat create /
+// `game.schedule` / `game.show`, the enemy `bodies.read`,
+// `spheres.launch` plus the launched sphere's `pain` call (which
+// forwards the opaque `reaction.attack` provenance verbatim), and
+// `explode`. Below is the pure decision/field core of those steps.
+// ---------------------------------------------------------------------------
+
+/// Full `callbacks.think` keys: the spread `rogueSpawnCallbacks`
+/// think first, then this class's timeout and body thinks.
+pub const DOPPLE_CALLBACK_THINK_NAMES: &[&str] = &[
+    "q2:rogue/spawngrow_think",
+    "doppleganger_timeout",
+    "body_think",
+];
+/// `use` inventory item and count (`inventory.consume(actor, id, 1)`).
+pub const USE_ITEM_ID: &str = "q2:item_doppleganger";
+pub const USE_ITEM_COUNT: i32 = 1;
+/// `rogueSpawnGrow(game, point, 0)` size on a successful `use`.
+pub const USE_SPAWN_GROW_SIZE: i32 = 0;
+
+/// `use` angles: the current weapon-input angles when present, else
+/// the owner body angles (`inputs.get(id)?.angles ?? body.angles`).
+pub fn dopple_use_angles(input: Option<[f64; 3]>, body: [f64; 3]) -> [f64; 3] {
+    input.unwrap_or(body)
+}
+
+/// Yaw-only native forward: `angleVectorsRule({x: 0, y: yaw, z: 0},
+/// "native").forward` is `[cos(yaw), sin(yaw), 0]` in doubles.
+pub fn dopple_yaw_forward(yaw_degrees: f64) -> [f64; 3] {
+    let yaw = yaw_degrees * std::f64::consts::PI / 180.0;
+    [yaw.cos(), yaw.sin(), 0.0]
+}
+
+/// `use` candidate handed to `findRogueSpawnPoint`: the yaw-only
+/// forward and `origin + forward * 48`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerUseCandidate {
+    pub forward: [f64; 3],
+    pub point: [f64; 3],
+}
+
+/// Build the `use` candidate from the owner origin and the
+/// input/body angles. The host runs `findRogueSpawnPoint(point,
+/// bounds, 32)`, then `checkRogueGroundSpawnPoint(found, bounds,
+/// 64, -1)` ([`SPAWN_CLEARANCE`] / [`SPAWN_GROUND`] / [`SPAWN_DROP`]).
+pub fn dopple_use_candidate(
+    origin: [f64; 3],
+    input_angles: Option<[f64; 3]>,
+    body_angles: [f64; 3],
+) -> DopplegangerUseCandidate {
+    let forward = dopple_yaw_forward(dopple_use_angles(input_angles, body_angles)[1]);
+    DopplegangerUseCandidate {
+        forward,
+        point: spawn_point(origin, forward),
+    }
+}
+
+/// One `use` outcome, in TS check order. Every reject is the TS
+/// `return false`; `Fire` is `return true` after the host runs
+/// `rogueSpawnGrow(point, grow_size)` and then `fire(point, forward)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DopplegangerUseOutcome {
+    /// `findRogueSpawnPoint` returned null.
+    NoSpawnPoint,
+    /// `checkRogueGroundSpawnPoint` failed.
+    NoGround,
+    /// The inventory consume of [`USE_ITEM_ID`] failed.
+    NotConsumed,
+    /// Grow at `point`, then fire from `point` along `forward`.
+    Fire {
+        point: [f64; 3],
+        forward: [f64; 3],
+        grow_size: i32,
+    },
+}
+
+impl DopplegangerUseOutcome {
+    /// The TS `use` return value.
+    pub fn fired(&self) -> bool {
+        matches!(self, Self::Fire { .. })
+    }
+}
+
+/// `use` decision order: spawn point, then ground, then consume.
+/// The host must keep the TS short-circuits: evaluate `ground_ok`
+/// only when `point` is `Some`, and attempt the consume only when
+/// the ground check passed.
+pub fn dopple_use_outcome(
+    point: Option<[f64; 3]>,
+    ground_ok: bool,
+    consumed: bool,
+    forward: [f64; 3],
+) -> DopplegangerUseOutcome {
+    let Some(point) = point else {
+        return DopplegangerUseOutcome::NoSpawnPoint;
+    };
+    if !ground_ok {
+        return DopplegangerUseOutcome::NoGround;
+    }
+    if !consumed {
+        return DopplegangerUseOutcome::NotConsumed;
+    }
+    DopplegangerUseOutcome::Fire {
+        point,
+        forward,
+        grow_size: USE_SPAWN_GROW_SIZE,
+    }
+}
+
+/// `fire` base angles: `vectorToAnglesRule(direction, "native")`
+/// with pitch overwritten to 0, so only the wrapped yaw survives
+/// (yaw 0 for a vertical direction, roll always 0).
+pub fn dopple_base_angles(direction: [f64; 3]) -> [f64; 3] {
+    if direction[0] == 0.0 && direction[1] == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let mut yaw = direction[1].atan2(direction[0]) * 180.0 / std::f64::consts::PI;
+    if yaw < 0.0 {
+        yaw += 360.0;
+    }
+    [0.0, yaw, 0.0]
+}
+
+/// `fire` team links between the owner, base, and body actors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DopplegangerLinks {
+    /// `base.teamMaster = owner.actor.id`.
+    pub base_team_master: i32,
+    /// `body.teamMaster = base.actor.id`.
+    pub body_team_master: i32,
+    /// `base.teamChain = body.actor.id` (read by `timeout`).
+    pub base_team_chain: i32,
+}
+
+/// Team links for the three actor ids created/used by `fire`.
+pub fn dopple_links(owner_id: i32, base_id: i32, body_id: i32) -> DopplegangerLinks {
+    DopplegangerLinks {
+        base_team_master: owner_id,
+        body_team_master: base_id,
+        base_team_chain: body_id,
+    }
+}
+
+/// Owner fields copied verbatim onto the decoy body in `fire`,
+/// in TS order.
+pub const BODY_COPY_FIELDS: &[&str] = &[
+    "model",
+    "model2",
+    "model3",
+    "model4",
+    "frame",
+    "oldFrame",
+    "skin",
+    "effects",
+    "renderFlags",
+    "scale",
+];
+
+/// The copied owner appearance ([`BODY_COPY_FIELDS`]) for the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerBodyAppearance<'a> {
+    pub model: &'a str,
+    pub model2: &'a str,
+    pub model3: &'a str,
+    pub model4: &'a str,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub skin: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub scale: f64,
+}
+
+/// `fire` body stamp: copied appearance and speed, moved to
+/// `start + 8z` at the owner body angles, shown, and scheduled
+/// after one host frame (`frameSeconds()` — not the 0.1-second
+/// `bodyThink` reschedule). `body.teamMaster` is in [`dopple_links`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerBodySpec<'a> {
+    pub classname: &'static str,
+    pub appearance: DopplegangerBodyAppearance<'a>,
+    pub speed: f64,
+    pub origin: [f64; 3],
+    /// Owner body angles verbatim (not the pitch-zeroed base angles).
+    pub angles: [f64; 3],
+    pub first_think_delay: f64,
+    pub think_name: &'static str,
+}
+
+/// Body spec for `fire(owner, game, start, direction)`.
+pub fn dopple_body_spec<'a>(
+    appearance: DopplegangerBodyAppearance<'a>,
+    start: [f64; 3],
+    owner_angles: [f64; 3],
+    frame_seconds: f64,
+) -> DopplegangerBodySpec<'a> {
+    DopplegangerBodySpec {
+        classname: DOPPLE_BODY_CLASSNAME,
+        appearance,
+        speed: BODY_SPEED,
+        origin: body_spawn_point(start),
+        angles: owner_angles,
+        first_think_delay: frame_seconds,
+        think_name: DOPPLE_THINK_NAMES[1],
+    }
+}
+
+/// `length(subtract(enemy.origin, self.origin))` (`Math.hypot`).
+pub fn dopple_enemy_distance(enemy_origin: [f64; 3], self_origin: [f64; 3]) -> f64 {
+    (enemy_origin[0] - self_origin[0])
+        .hypot(enemy_origin[1] - self_origin[1])
+        .hypot(enemy_origin[2] - self_origin[2])
+}
+
+/// Sphere launched by `die`, plus the pain forwarded to it: the
+/// host calls `spheres.launch(entity, game, kind, dopple)` and then,
+/// when the sphere has a pain callback, calls it with `self` set to
+/// the sphere actor, the death reaction's `attack` provenance
+/// forwarded verbatim, and the attacker/damage/kick below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerSphereLaunch {
+    pub kind: &'static str,
+    /// The `dopple = true` launch flag.
+    pub dopple: bool,
+    /// `reaction.attacker`, forwarded verbatim (may be absent).
+    pub pain_attacker: Option<i32>,
+    pub pain_damage: f64,
+    pub pain_kick: f64,
+}
+
+/// Full `die` outcome: the optional retaliation launch, then the
+/// unconditional timeout fall-through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerDieOutcome {
+    pub launch: Option<DopplegangerSphereLaunch>,
+    pub timeout: DopplegangerTimeout,
+}
+
+/// Full `die`: launch only when the recorded enemy body reads back
+/// (`enemy_origin` present) and the enemy is not the team master,
+/// kind by origin distance (>768 hunter, else vengeance) with the
+/// zero-damage pain forward; always fall through to [`dopple_timeout`].
+pub fn dopple_die(
+    enemy_origin: Option<[f64; 3]>,
+    enemy_id: Option<i32>,
+    team_master: Option<i32>,
+    self_origin: [f64; 3],
+    reaction_attacker: Option<i32>,
+    body_present: bool,
+) -> DopplegangerDieOutcome {
+    let launch = match enemy_origin {
+        Some(origin) if enemy_id.is_some() && enemy_id != team_master => {
+            Some(DopplegangerSphereLaunch {
+                kind: dopple_retaliate(dopple_enemy_distance(origin, self_origin)),
+                dopple: true,
+                pain_attacker: reaction_attacker,
+                pain_damage: 0.0,
+                pain_kick: 0.0,
+            })
+        }
+        _ => None,
+    };
+    DopplegangerDieOutcome {
+        launch,
+        timeout: dopple_timeout(body_present),
+    }
 }
 
 #[cfg(test)]
