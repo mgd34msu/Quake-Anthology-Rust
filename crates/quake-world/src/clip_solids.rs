@@ -290,6 +290,91 @@ pub fn prepare_q1_clip_solids(hulls: &[Q1Hull]) -> PreparedClipDeriver {
     }
 }
 
+#[cfg(test)]
+mod clip_solids_tests {
+    use super::*;
+    use crate::collision::{Q1ClipChild, Q1ClipNode, Q1Hull};
+    use quake_contracts::math::{vec3, Plane};
+
+    fn envelope() -> Bounds {
+        Bounds {
+            min: vec3(-50.0, -50.0, -50.0),
+            max: vec3(50.0, 50.0, 50.0),
+        }
+    }
+
+    fn hull(first_clipnode: i32) -> Q1Hull {
+        Q1Hull {
+            planes: vec![Plane {
+                normal: vec3(1.0, 0.0, 0.0),
+                distance: 0.0,
+            }],
+            clipnodes: vec![Q1ClipNode {
+                plane: 0,
+                children: [
+                    Q1ClipChild::Contents { value: -1 },
+                    Q1ClipChild::Contents { value: -2 },
+                ],
+            }],
+            first_clipnode,
+            last_clipnode: 0,
+            clip_bounds: Bounds {
+                min: vec3(-16.0, -16.0, -24.0),
+                max: vec3(16.0, 16.0, 24.0),
+            },
+        }
+    }
+
+    #[test]
+    fn unused_hulls_yield_nothing() {
+        // Only hull 0 (skipped) or contents other than -1/-2: unused.
+        let hulls = vec![hull(-1)];
+        assert!(derive_q1_clip_solids(&hulls, &envelope()).is_empty());
+        let hulls = vec![hull(0), hull(-3)];
+        assert!(derive_q1_clip_solids(&hulls, &envelope()).is_empty());
+    }
+
+    #[test]
+    fn solid_hull_keeps_envelope() {
+        // first_clipnode -2: no free cells, nothing subtracted.
+        let hulls = vec![hull(-1), hull(-2)];
+        let solids = derive_q1_clip_solids(&hulls, &envelope());
+        assert_eq!(solids.len(), 1);
+        let (min, max) = cell_bounds(&solids[0]);
+        assert_eq!(min, FVec3 { x: -50.0, y: -50.0, z: -50.0 });
+        assert_eq!(max, FVec3 { x: 50.0, y: 50.0, z: 50.0 });
+    }
+
+    #[test]
+    fn empty_hull_clears_envelope() {
+        // first_clipnode -1: the whole free envelope, expanded, covers
+        // the query envelope, so no solids remain.
+        let hulls = vec![hull(-1), hull(-1)];
+        let solids = derive_q1_clip_solids(&hulls, &envelope());
+        assert!(solids.is_empty());
+    }
+
+    #[test]
+    fn prepared_matches_derive_for_solid() {
+        let hulls = vec![hull(-1), hull(-2)];
+        let mut prepared = prepare_q1_clip_solids(&hulls);
+        assert_eq!(prepared.derive(&envelope()).map(|cells| cells.len()), Some(1));
+        // Envelope outside the prepared bounds reports None.
+        let far = Bounds {
+            min: vec3(100000.0, 0.0, 0.0),
+            max: vec3(100100.0, 10.0, 10.0),
+        };
+        assert!(prepared.derive(&far).is_none());
+    }
+
+    #[test]
+    fn prepared_without_hulls_is_empty() {
+        let hulls: Vec<Q1Hull> = Vec::new();
+        let mut prepared = prepare_q1_clip_solids(&hulls);
+        assert_eq!(prepared.derive(&envelope()), Some(Vec::new()));
+    }
+}
+
 impl PreparedClipDeriver {
     pub fn derive(&mut self, envelope: &Bounds) -> Option<Vec<ConvexCell>> {
         if !self.used {

@@ -209,6 +209,100 @@ pub fn powerup_pass(powerups: i32, time: i32) -> Option<PowerupPass> {
     None
 }
 
+/// `PlayerPresenter` host seam: renderer/world stay behind.
+pub trait PlayerPresenterHost {
+    /// Reset one entity's presentation state (host entity store).
+    fn reset_entity(&mut self, index: usize);
+    /// Whether player models are deferred (`cg_deferPlayers`).
+    fn defer_players(&self) -> bool;
+    /// Load deferred models now (host resource loads).
+    fn load_deferred(&mut self) -> Result<(), String>;
+}
+
+/// Deferred-loading queue entry (`deferredPlayerLoading`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeferredLoad {
+    pub client: i32,
+    pub info_len: usize,
+}
+
+/// Presenter extension: deferred queue + spectator string + water/sphere state.
+pub struct PlayerPresenterExtended {
+    pub deferred: Vec<DeferredLoad>,
+    pub deferred_loading: i32,
+    pub spectator_list: String,
+    pub spectator_len: i32,
+    pub breath_puff: Vec<i32>,
+}
+
+impl PlayerPresenterExtended {
+    pub fn new() -> Self {
+        Self {
+            deferred: Vec::new(),
+            deferred_loading: 0,
+            spectator_list: String::new(),
+            spectator_len: 0,
+            breath_puff: vec![0; 64],
+        }
+    }
+
+    /// Build the spectator string (max 1023 chars, `name + 5 spaces`).
+    pub fn build_spectator_string(&mut self, names: &[String], teams: &[i32]) -> String {
+        self.spectator_list.clear();
+        for (i, name) in names.iter().enumerate() {
+            if i >= 64 {
+                break;
+            }
+            if teams.get(i).copied().unwrap_or(0) == 3 /* TEAM_SPECTATOR */ {
+                self.spectator_list.push_str(name);
+                self.spectator_list.push_str("     ");
+                if self.spectator_list.len() > 1023 {
+                    self.spectator_list.truncate(1023);
+                    break;
+                }
+            }
+        }
+        if self.spectator_list.len() != self.spectator_len as usize {
+            self.spectator_len = self.spectator_list.len() as i32;
+        }
+        self.spectator_list.clone()
+    }
+
+    /// Defer-load due after 10 draws (`CG_DrawOldScoreboard` threshold).
+    pub fn deferred_due(&self) -> bool {
+        self.deferred_loading > 10
+    }
+
+    /// Queue a player for deferred loading.
+    pub fn queue_deferred(&mut self, client: i32, info_len: usize) {
+        self.deferred.push(DeferredLoad { client, info_len });
+        self.deferred_loading = self.deferred.len() as i32;
+    }
+
+    /// Drain deferred queue (host loads).
+    pub fn drain(&mut self) -> Vec<DeferredLoad> {
+        let out = std::mem::take(&mut self.deferred);
+        self.deferred_loading = 0;
+        out
+    }
+
+    /// Breath puff phase (time/100 & 1).
+    pub fn breath_phase(time: i32) -> i32 {
+        (time / 100) & 1
+    }
+
+    /// Powerup visibility mask for `addRefEntityWithPowerups`.
+    pub fn powerup_visible_mask(powerups: i32, time: i32) -> i32 {
+        match powerup_pass(powerups, time) {
+            Some(PowerupPass::InvisSolo) => 1,
+            Some(PowerupPass::Quad) => 2,
+            Some(PowerupPass::Regen) => 4,
+            Some(PowerupPass::BattleSuit) => 8,
+            Some(PowerupPass::Base) | None => 0,
+        }
+    }
+}
+
 /// `PlayerPresenter` decisions over the pure kernels.
 pub struct PlayerPresenter {
     pub time: i32,
@@ -284,5 +378,18 @@ mod live_layer_player_tests {
         assert!(!PlayerPresenter::haste_trail_wanted(22));
         let settings = ClientInfoSettings::default_q3(0, 64);
         assert!(!settings.defer_players);
+        // extended presenter
+        let mut ext = PlayerPresenterExtended::new();
+        let names = vec!["Alice".to_string(), "Bob".to_string(), "Spec".to_string()];
+        let teams = vec![1, 2, 3];
+        let list = ext.build_spectator_string(&names, &teams);
+        assert!(list.contains("Spec"));
+        ext.queue_deferred(1, 5);
+        assert!(!ext.deferred_due());
+        for _ in 0..11 { ext.queue_deferred(2, 5); }
+        assert!(ext.deferred_due());
+        assert_eq!(ext.drain().len(), 12);
+        assert_eq!(PlayerPresenterExtended::breath_phase(150), 1);
+        assert_eq!(PlayerPresenterExtended::powerup_visible_mask(1<<3, 0), 1);
     }
 }

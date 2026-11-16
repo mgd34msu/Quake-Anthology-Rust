@@ -253,6 +253,80 @@ pub fn read_qvm_item_catalog(
     Ok(items)
 }
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: QvmSourceItemCatalog (compat/qvm/item-catalog.ts live
+// wrapper). Host seam is QvmMemory (genuinely host-shaped guest memory).
+// Reset/records/close are live: read-through cache, write observation
+// invalidation, closed guard, lazy live-source selection.
+// -----------------------------------------------------------------
+
+use crate::qvm_memory::{QvmCommittedWrite, QvmMemory, QvmWriteRange};
+use std::collections::HashSet as _HashSetCat;
+
+/// Live item catalog over guest memory.
+pub struct QvmSourceItemCatalogLive {
+    pub layout: QvmItemLayout,
+    pub memory: QvmMemory,
+    pub initialized: Vec<u8>,
+    cached: Option<Vec<QvmCatalogRecord>>,
+    watched: Vec<QvmWriteRange>,
+    closed: bool,
+}
+
+impl QvmSourceItemCatalogLive {
+    pub fn new(layout: QvmItemLayout, memory: QvmMemory, initialized: Vec<u8>) -> Self {
+        Self { layout, memory, initialized, cached: None, watched: Vec::new(), closed: false }
+    }
+    /// `reset`: drop observation, clear cache (mirrors TS exactly).
+    pub fn reset(&mut self) {
+        self.watched.clear();
+        self.cached = None;
+    }
+    /// `records`: cached read; installs write observation for live source.
+    pub fn records(&mut self) -> Result<&[QvmCatalogRecord], String> {
+        if self.closed { return Err("QVM item catalog owner is retired".to_string()); }
+        if self.cached.is_some() {
+            return Ok(self.cached.as_ref().unwrap());
+        }
+        let is_live = self.layout.live_source;
+        let layout = self.layout.clone();
+        let records = if is_live {
+            let data = self.memory.bytes().to_vec();
+            read_qvm_item_records(&data, &layout, None)?
+        } else {
+            let data = self.initialized.clone();
+            read_qvm_item_records(&data, &layout, None)?
+        };
+        self.cached = Some(records);
+        if self.layout.live_source && !self.watched.is_empty() {
+            let watched = self.watched.clone();
+            let _ = self.memory.observe(&watched);
+        }
+        Ok(self.cached.as_ref().unwrap())
+    }
+    /// Observe a committed write: clears cache if it intersects watched ranges.
+    pub fn on_committed_write(&mut self, write: &QvmCommittedWrite) {
+        for range in &write.ranges {
+            for watched in &self.watched {
+                if range.byte_offset < watched.byte_offset + watched.byte_length && watched.byte_offset < range.byte_offset + range.before.len() {
+                    self.cached = None;
+                    return;
+                }
+            }
+        }
+    }
+    pub fn install_watch(&mut self, ranges: Vec<QvmWriteRange>) {
+        self.watched = ranges;
+        let _ = self.memory.observe(&self.watched);
+    }
+    pub fn close(&mut self) { self.reset(); self.closed = true; }
+    pub fn is_closed(&self)->bool{self.closed}
+    pub fn cached_len(&self)->Option<usize>{self.cached.as_ref().map(|v| v.len())}
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,3 +427,52 @@ mod tests {
         assert!(read_qvm_item_records(&data, &too_big, None).is_err());
     }
 }
+
+// LIVE LAYER TESTS
+
+#[cfg(test)]
+mod live_layer_tests_catalog {
+    use super::*;
+    use crate::qvm_memory::QvmMemory;
+    fn test_layout() -> QvmItemLayout {
+        QvmItemLayout{ address: QvmTablePointer::Immediate(8), count: QvmTableCount::Immediate(1), live_source: true, stride: 32, fields: ItemFields{ class_name:0, pickup_name:4, type_offset:8, tag:12 }, weapon_type:1, ammo_type:2 }
+    }
+    fn memory_with_table() -> QvmMemory {
+        let mut data = vec![0u8;256];
+        // strings at 72
+        data[72..75].copy_from_slice(b"w\0\0");
+        data[75..78].copy_from_slice(b"p\0\0");
+        data[8..12].copy_from_slice(&72i32.to_le_bytes());
+        data[12..16].copy_from_slice(&75i32.to_le_bytes());
+        data[16..20].copy_from_slice(&1i32.to_le_bytes());
+        data[20..24].copy_from_slice(&3i32.to_le_bytes());
+        QvmMemory::new(data).unwrap()
+    }
+    #[test]
+    fn records_cache_and_reset() {
+        let layout = test_layout();
+        let memory = memory_with_table();
+        let mut cat = QvmSourceItemCatalogLive::new(layout, memory, vec![]);
+        let first = cat.records().unwrap().len();
+        assert_eq!(first, 1);
+        assert_eq!(cat.cached_len(), Some(1));
+        cat.reset();
+        assert_eq!(cat.cached_len(), None);
+        let again = cat.records().unwrap().len();
+        assert_eq!(again,1);
+        cat.close();
+        assert!(cat.records().is_err());
+    }
+    #[test]
+    fn on_write_invalidates() {
+        let layout = test_layout();
+        let memory = memory_with_table();
+        let mut cat = QvmSourceItemCatalogLive::new(layout, memory, vec![]);
+        cat.install_watch(vec![crate::qvm_memory::QvmWriteRange{ byte_offset:0, byte_length:32 }]);
+        cat.records().unwrap();
+        let write = crate::qvm_memory::QvmCommittedWrite{ sequence:1, ranges: vec![crate::qvm_memory::QvmCommittedBytes{ byte_offset:5, before: vec![0], after: vec![1] }] };
+        cat.on_committed_write(&write);
+        assert_eq!(cat.cached_len(), None);
+    }
+}
+

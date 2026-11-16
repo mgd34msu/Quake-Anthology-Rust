@@ -218,3 +218,84 @@ where
     }
     Ok(results)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_skip_whitespace_and_comments() {
+        // `ModelTokens` in `formats/q3-model/text.ts` skips whitespace,
+        // `//` line comments and `/* */` block comments.
+        let mut tokens = ModelTokens::new("  a // tail\n b /* mid */ c ", "model.md5");
+        assert_eq!(tokens.token().unwrap(), "a");
+        assert_eq!(tokens.token().unwrap(), "b");
+        assert_eq!(tokens.token().unwrap(), "c");
+        assert!(tokens.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn quoted_tokens_stay_together() {
+        // Quoted tokens in `formats/q3-model/text.ts` carry their inner text.
+        let mut tokens = ModelTokens::new("\"hello world\" end", "model.md5");
+        assert_eq!(tokens.token().unwrap(), "hello world");
+        assert_eq!(tokens.token().unwrap(), "end");
+    }
+
+    #[test]
+    fn unterminated_quote_errors() {
+        // `ModelTokens` in `formats/q3-model/text.ts` reports an
+        // unterminated quoted token with source and offset.
+        let mut tokens = ModelTokens::new("\"open", "model.md5");
+        let error = tokens.next().unwrap_err();
+        assert_eq!(error.message, "unterminated quoted token");
+        assert_eq!(error.source, "model.md5");
+    }
+
+    #[test]
+    fn number_and_vector_grammar() {
+        // `number`/`float`/`vector` in `formats/q3-model/text.ts` parse
+        // `( x y z )` with binary32 rounding on floats.
+        let mut tokens = ModelTokens::new("1.5 ( 1 2.5 -3 )", "model.md5");
+        assert_eq!(tokens.number().unwrap(), 1.5);
+        let vector = tokens.vector().unwrap();
+        assert_eq!(vector, ModelVector { x: 1.0, y: 2.5, z: -3.0 });
+        tokens.end().unwrap();
+    }
+
+    #[test]
+    fn integer_range_is_enforced() {
+        // `integer` in `formats/q3-model/text.ts` rejects non-integers
+        // and out-of-range values.
+        let mut tokens = ModelTokens::new("3 9", "model.md5");
+        assert_eq!(tokens.integer(0, 5).unwrap(), 3);
+        assert!(tokens.integer(0, 5).is_err());
+    }
+
+    #[test]
+    fn indexed_records_order_by_index() {
+        // `indexedRecords` in `formats/q3-model/text.ts` collects the
+        // unordered records into index order.
+        let mut tokens = ModelTokens::new("item 1 two item 0 one", "model.md5");
+        let values = indexed_records(&mut tokens, 2, "item", |tokens| tokens.token())
+            .unwrap();
+        assert_eq!(values, vec!["one".to_string(), "two".to_string()]);
+    }
+
+    #[test]
+    fn indexed_records_reject_duplicates_and_gaps() {
+        // Duplicate and missing `indexedRecords` entries in
+        // `formats/q3-model/text.ts` are errors.
+        let mut tokens = ModelTokens::new("item 0 a item 0 b", "model.md5");
+        assert!(indexed_records(&mut tokens, 2, "item", |tokens| tokens.token()).is_err());
+        let mut tokens = ModelTokens::new("item 0 a item 2 c", "model.md5");
+        assert!(indexed_records(&mut tokens, 2, "item", |tokens| tokens.token()).is_err());
+    }
+
+    #[test]
+    fn at_reports_missing_label() {
+        // `at` in `formats/q3-model/text.ts`.
+        assert_eq!(at(&["x", "y"], 1, "node").unwrap(), "y");
+        assert_eq!(at(&["x"], 2, "node").unwrap_err(), "Missing node 2");
+    }
+}

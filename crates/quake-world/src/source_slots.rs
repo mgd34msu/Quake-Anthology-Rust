@@ -229,3 +229,249 @@ impl<S: SourceSlotStorage> SourceActorSlots<S> {
         Ok(count)
     }
 }
+
+#[cfg(test)]
+mod source_slots_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    struct Memory {
+        count: usize,
+        free: Vec<bool>,
+        freed_at: Vec<SourceTime>,
+    }
+
+    impl SourceSlotStorage for Memory {
+        fn count(&self) -> usize {
+            self.count
+        }
+
+        fn set_count(&mut self, count: usize) -> Result<(), String> {
+            while self.free.len() < count {
+                self.free.push(false);
+                self.freed_at.push(SourceTime::Seconds(0.0));
+            }
+            self.count = count;
+            Ok(())
+        }
+
+        fn read(&self, slot: usize) -> SourceSlotState {
+            SourceSlotState {
+                free: self.free.get(slot).copied().unwrap_or(false),
+                freed_at: self.freed_at.get(slot).copied().unwrap_or(SourceTime::Seconds(0.0)),
+            }
+        }
+
+        fn initialize(&mut self, slot: usize, _actor: &OwnedActor) {
+            while self.free.len() <= slot {
+                self.free.push(false);
+                self.freed_at.push(SourceTime::Seconds(0.0));
+            }
+            self.free[slot] = false;
+        }
+
+        fn clear_freed(&mut self, slot: usize, now: SourceTime) -> Result<(), String> {
+            while self.free.len() <= slot {
+                self.free.push(false);
+                self.freed_at.push(SourceTime::Seconds(0.0));
+            }
+            self.free[slot] = true;
+            self.freed_at[slot] = now;
+            Ok(())
+        }
+
+        fn can_free(&self, _slot: usize) -> bool {
+            true
+        }
+    }
+
+    struct NeverFree {
+        inner: Memory,
+    }
+
+    impl SourceSlotStorage for NeverFree {
+        fn count(&self) -> usize {
+            self.inner.count()
+        }
+
+        fn set_count(&mut self, count: usize) -> Result<(), String> {
+            self.inner.set_count(count)
+        }
+
+        fn read(&self, slot: usize) -> SourceSlotState {
+            self.inner.read(slot)
+        }
+
+        fn initialize(&mut self, slot: usize, actor: &OwnedActor) {
+            self.inner.initialize(slot, actor)
+        }
+
+        fn clear_freed(&mut self, slot: usize, now: SourceTime) -> Result<(), String> {
+            self.inner.clear_freed(slot, now)
+        }
+
+        fn can_free(&self, _slot: usize) -> bool {
+            false
+        }
+    }
+
+    fn slot_manager(
+        first: u32,
+        capacity: u32,
+        initial: usize,
+        now: f64,
+    ) -> SourceActorSlots<Memory> {
+        let mut storage = Memory {
+            count: initial,
+            free: vec![false; initial],
+            freed_at: vec![SourceTime::Seconds(0.0); initial],
+        };
+        storage.set_count(initial).unwrap();
+        SourceActorSlots::new(
+            SessionActorRegistry::new(16),
+            SourceActorSlotsOptions {
+                provider: "test".to_string(),
+                capacity,
+                lifetime: quake_edict_lifetime(first, LifetimeExhaustion::Fatal),
+                storage,
+                now: Box::new(move || SourceTime::Seconds(now)),
+                unlink: Box::new(|_| {}),
+                exhausted: Box::new(|_| {}),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn allocate_extends_high_water() {
+        let mut slots = slot_manager(0, 4, 0, 1.0);
+        let first = slots.allocate("d:a").unwrap();
+        assert_eq!(slots.at(0), Some(first.clone()));
+        // Next allocation extends the high-water mark.
+        let second = slots.allocate("d:b").unwrap();
+        assert_eq!(slots.at(1), Some(second));
+        // Out-of-range bind is rejected.
+        assert!(slots.bind_existing(99, "d:c").is_err());
+    }
+
+    #[test]
+    fn cooldown_reuse() {
+        let mut slots = slot_manager(0, 4, 0, 5.0);
+        let first = slots.allocate("d:a").unwrap();
+        slots.free(&first).unwrap();
+        // Freed at 5.0, now 5.0: needs >0.5 gap, so the freed slot is
+        // skipped; the manager extends past the high-water mark.
+        let second = slots.allocate("d:b").unwrap();
+        assert_eq!(slots.at(0), None);
+        assert_eq!(slots.at(1), Some(second));
+    }
+
+    #[test]
+    fn qw_exhaustion_overwrites_last() {
+        // Fatal exhaustion errors.
+        let mut slots = slot_manager(0, 2, 0, 1.0);
+        let first = slots.allocate("d:a").unwrap();
+        let second = slots.allocate("d:b").unwrap();
+        assert_eq!(slots.at(0), Some(first));
+        assert!(slots.allocate("d:c").is_err());
+        let _ = second;
+
+        // QW exhaustion unlinks and overwrites the final edict.
+        let unlinked = Rc::new(RefCell::new(Vec::new()));
+        let unlinked_clone = Rc::clone(&unlinked);
+        let mut storage = Memory {
+            count: 1,
+            free: vec![false],
+            freed_at: vec![SourceTime::Seconds(0.0)],
+        };
+        storage.set_count(1).unwrap();
+        let mut slots = SourceActorSlots::new(
+            SessionActorRegistry::new(16),
+            SourceActorSlotsOptions {
+                provider: "test".to_string(),
+                capacity: 1,
+                lifetime: quake_edict_lifetime(0, LifetimeExhaustion::QwLastSlot),
+                storage,
+                now: Box::new(|| SourceTime::Seconds(1.0)),
+                unlink: Box::new(move |actor| {
+                    unlinked_clone.borrow_mut().push(actor.id().slot());
+                }),
+                exhausted: Box::new(|_| {}),
+            },
+        )
+        .unwrap();
+        let first = slots.allocate("d:a").unwrap();
+        let second = slots.allocate("d:b").unwrap();
+        assert_ne!(first.id(), second.id());
+        assert_eq!(unlinked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn reusable_after_bounds() {
+        let policy = quake_edict_lifetime(0, LifetimeExhaustion::Fatal);
+        // Freed before time 2: always reusable.
+        assert!(policy
+            .reusable_after(SourceTime::Seconds(1.0), SourceTime::Seconds(1.0))
+            .unwrap());
+        // Freed at/after 2: needs a >0.5 gap.
+        assert!(policy
+            .reusable_after(SourceTime::Seconds(5.0), SourceTime::Seconds(5.6))
+            .unwrap());
+        assert!(!policy
+            .reusable_after(SourceTime::Seconds(5.0), SourceTime::Seconds(5.4))
+            .unwrap());
+    }
+
+    #[test]
+    fn never_free_stays_owned() {
+        let mut storage = Memory {
+            count: 1,
+            free: vec![false],
+            freed_at: vec![SourceTime::Seconds(0.0)],
+        };
+        storage.set_count(1).unwrap();
+        let mut slots = SourceActorSlots::new(
+            SessionActorRegistry::new(16),
+            SourceActorSlotsOptions {
+                provider: "test".to_string(),
+                capacity: 4,
+                lifetime: quake_edict_lifetime(0, LifetimeExhaustion::Fatal),
+                storage: NeverFree { inner: storage },
+                now: Box::new(|| SourceTime::Seconds(1.0)),
+                unlink: Box::new(|_| {}),
+                exhausted: Box::new(|_| {}),
+            },
+        )
+        .unwrap();
+        let actor = slots.allocate("d:a").unwrap();
+        assert!(!slots.free(&actor).unwrap());
+        // Still bound at its slot after the refused free.
+        assert!(slots.at(1).is_some());
+    }
+
+    #[test]
+    fn invalid_ranges_rejected() {
+        let mut storage = Memory {
+            count: 0,
+            free: Vec::new(),
+            freed_at: Vec::new(),
+        };
+        storage.set_count(0).unwrap();
+        let bad = SourceActorSlots::new(
+            SessionActorRegistry::new(16),
+            SourceActorSlotsOptions {
+                provider: "test".to_string(),
+                capacity: 4,
+                lifetime: quake_edict_lifetime(2, LifetimeExhaustion::Fatal),
+                storage,
+                now: Box::new(|| SourceTime::Seconds(1.0)),
+                unlink: Box::new(|_| {}),
+                exhausted: Box::new(|_| {}),
+            },
+        );
+        // High-water count 0 is below firstDynamicSlot 2.
+        assert!(bad.is_err());
+    }
+}

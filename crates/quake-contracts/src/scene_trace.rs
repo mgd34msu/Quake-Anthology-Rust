@@ -175,6 +175,98 @@ pub struct LeafQueryResult {
     pub overflow: bool,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(fraction: f32) -> TraceFields {
+        TraceFields {
+            fraction,
+            end: Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+            start_solid: false,
+            all_solid: false,
+            contact: TraceContact::None,
+            hit: TraceHit::None,
+        }
+    }
+
+    #[test]
+    fn trace_fields_project_from_every_family() {
+        // `TraceResult` in `contracts/scene-trace.ts` shares `TraceFields`
+        // across the Q1/Q2/Q3 variants.
+        let q1 = TraceResult::Q1 {
+            fields: fields(1.0),
+            in_open: true,
+            in_water: false,
+            source_plane: Plane {
+                normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                distance: 0.0,
+            },
+            surface_flags: None,
+            contents: None,
+        };
+        assert_eq!(q1.fields().fraction, 1.0);
+        assert_eq!(q1.kind_family(), crate::scene::CollisionFamily::Q1);
+    }
+
+    #[test]
+    fn point_contents_q2_carries_stored_and_merged() {
+        // `PointContentsResult` Q2 keeps stored and merged contents apart
+        // (`LeafContentsKind` in `contracts/scene-trace.ts`).
+        let result = PointContentsResult::Q2 {
+            stored: 5,
+            merged: 7,
+        };
+        match result {
+            PointContentsResult::Q2 { stored, merged } => {
+                assert_eq!(stored, 5);
+                assert_eq!(merged, 7);
+            }
+            _ => panic!("expected Q2 variant"),
+        }
+        assert_eq!(result.kind_family(), crate::scene::CollisionFamily::Q2);
+        let q3 = PointContentsResult::Q3 { contents: 1 };
+        assert_eq!(q3.kind_family(), crate::scene::CollisionFamily::Q3);
+    }
+
+    #[test]
+    fn trace_query_round_trips_shape_and_policy() {
+        // `TraceQuery` in `contracts/scene-trace.ts` carries the shape,
+        // target and per-family policy together.
+        let query = TraceQuery {
+            start: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            end: Vec3 { x: 10.0, y: 0.0, z: 0.0 },
+            shape: TraceShape::Point,
+            target: QueryTarget::World,
+            policy: TracePolicy::Q2 {
+                contents_mask: 1,
+                leaf_contents: LeafContentsKind::Merged,
+            },
+            pass_actor: None,
+        };
+        assert!(matches!(query.shape, TraceShape::Point));
+        assert!(matches!(
+            query.policy,
+            TracePolicy::Q2 {
+                leaf_contents: LeafContentsKind::Merged,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn q1_derived_flag_is_kept() {
+        // Q1 box queries take the derived cell-sweep path when flagged
+        // (`derived?: true` in `contracts/scene-trace.ts`).
+        let policy = TracePolicy::Q1 {
+            movement: Q1MoveKind::Normal,
+            hull: Some(2),
+            derived: true,
+        };
+        assert!(matches!(policy, TracePolicy::Q1 { derived: true, .. }));
+    }
+}
+
 pub trait SceneQueries {
     fn trace(&self, query: &TraceQuery) -> TraceResult;
     fn point_contents(&self, query: &PointContentsQuery) -> PointContentsResult;

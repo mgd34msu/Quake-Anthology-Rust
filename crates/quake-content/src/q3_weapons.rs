@@ -498,3 +498,116 @@ pub fn rail_trail_length(start: [f64; 3], end: [f64; 3]) -> f64 {
 pub fn plasma_trail_wanted(weapon: i32) -> bool {
     weapon != 0
 }
+
+// --- ClientWeaponRuntime view-model state ---
+// Port of `ClientWeaponRuntime` in `src/content/q3/presentation/weapons.ts`
+// (extends `ClientWeaponSelection` with view-model recoil/attachment).
+
+/// `ClientWeaponRuntime` host seam (view-model origin/hands).
+pub trait ClientWeaponHost {
+    fn time(&self) -> i32;
+    /// Current view-weapon yaw/pitch offset (host view angles).
+    fn view_yaw_pitch(&self) -> (f64, f64);
+    /// Whether the view-weapon is hidden (host entity check).
+    fn is_hidden(&self) -> bool;
+    /// Emit a view-model muzzle event (host effect).
+    fn emit_muzzle(&mut self, weapon: i32, powered: bool);
+}
+
+/// View-model state (pure).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewModelState {
+    /// View-weapon recoil phase (0..255).
+    pub recoil: u8,
+    pub yaw_offset: f64,
+    pub pitch_offset: f64,
+    /// Last muzzle flash time.
+    pub muzzle_time: i32,
+}
+
+impl Default for ViewModelState {
+    fn default() -> Self {
+        Self {
+            recoil: 0,
+            yaw_offset: 0.0,
+            pitch_offset: 0.0,
+            muzzle_time: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClientWeaponRuntime {
+    selection: ClientWeaponSelection,
+    view: ViewModelState,
+}
+
+impl ClientWeaponRuntime {
+    pub fn new(selection: ClientWeaponSelection) -> Self {
+        Self {
+            selection,
+            view: ViewModelState::default(),
+        }
+    }
+
+    /// Recoil decay (one frame).
+    pub fn step_recoil(&mut self, elapsed_ms: i32) {
+        let steps = elapsed_ms.max(0) as u8;
+        self.view.recoil = self.view.recoil.saturating_sub(steps);
+    }
+
+    /// Fire path: kicks recoil and timestamps muzzle.
+    pub fn on_fire(&mut self, time: i32, weapon: i32) {
+        self.view.recoil = self.view.recoil.wrapping_add(64);
+        self.view.muzzle_time = time;
+        let _ = weapon;
+    }
+
+    /// View-model origin offset for the frame.
+    pub fn origin_offset(&self) -> [f64; 3] {
+        // Recoil pushes the view model back (-z); yaw/pitch offsets from selection follow.
+        let r = self.view.recoil as f64;
+        let back = f(f(r * 0.05));
+        [self.view.yaw_offset, self.view.pitch_offset, -back]
+    }
+
+    pub fn time(&self) -> i32 {
+        self.selection.time
+    }
+
+    pub fn selection(&self) -> &ClientWeaponSelection {
+        &self.selection
+    }
+
+    pub fn view(&self) -> &ViewModelState {
+        &self.view
+    }
+
+    pub fn selection_mut(&mut self) -> &mut ClientWeaponSelection {
+        &mut self.selection
+    }
+
+    /// Apply bot-follow gate (selection.follow short-circuits).
+    pub fn follow(&self) -> bool {
+        self.selection.follow
+    }
+}
+
+#[cfg(test)]
+mod view_model_tests {
+    use super::*;
+
+    #[test]
+    fn recoil_state_machine() {
+        let mut rt = ClientWeaponRuntime::new(ClientWeaponSelection::new(2));
+        rt.selection_mut().time = 100;
+        rt.on_fire(100, 5);
+        assert_ne!(rt.view().recoil, 0);
+        assert_eq!(rt.view().muzzle_time, 100);
+        let origin = rt.origin_offset();
+        assert!(origin[2] < 0.0);
+        rt.step_recoil(64);
+        assert_eq!(rt.view().recoil, 0);
+        assert!(!rt.follow());
+    }
+}

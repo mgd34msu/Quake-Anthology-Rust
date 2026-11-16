@@ -91,6 +91,127 @@ pub fn spawn_ammo(team_game: bool) -> i32 {
     }
 }
 
+// --- Live layer: ClientSpawnRuntime state machine ---
+// Port of `ClientSpawnRuntime` in `src/content/q3/team-arena/client-spawn.ts`
+// (spawn selection caps + dead/corpse/bot-clip terms). BSP trace/release stays host-bound.
+
+/// `ClientSpawnHost` seam (point collection + die/respawn).
+pub trait ClientSpawnHost {
+    /// Farthest/nearest point for one gametype (already filtered).
+    fn deathmatch_point(&self) -> Option<[f64; 3]>;
+    /// Team-specific point.
+    fn team_point(&self, team: i32) -> Option<[f64; 3]>;
+    /// Random selection (host random).
+    fn random_unit(&self) -> f64;
+    /// Whether the candidate has a line of sight to enemies (host trace).
+    fn visible(&self, point: [f64; 3]) -> bool;
+}
+
+/// Spawn pose on selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPose {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub view_angle: [f64; 3],
+}
+
+/// Live spawn runtime (pure decisions over kernel caps).
+#[derive(Clone, Debug)]
+pub struct ClientSpawnRuntime {
+    pub time: i32,
+    pub num_points: i32,
+    pub team: i32,
+    pub game_type: i32,
+}
+
+impl ClientSpawnRuntime {
+    pub fn new(time: i32, game_type: i32, team: i32) -> Self {
+        Self {
+            time,
+            num_points: 0,
+            team,
+            game_type,
+        }
+    }
+
+    /// Nearest-point gate: scans candidates, returns the index of the closest.
+    pub fn nearest_index(distances: &[f64]) -> Option<usize> {
+        let mut best = NEAREST_DEFAULT;
+        let mut index: Option<usize> = None;
+        for (i, d) in distances.iter().enumerate() {
+            if *d < best {
+                best = *d;
+                index = Some(i);
+            }
+        }
+        index
+    }
+
+    /// Choose a spawn point for one candidate set (returns the pose origin).
+    /// `points` is the filtered list (capped at 128/64/32 per gametype).
+    pub fn select_origin(&self, points: &[[f64; 3]], distances: &[f64]) -> Option<[f64; 3]> {
+        if points.is_empty() || distances.is_empty() {
+            return None;
+        }
+        let idx = Self::nearest_index(distances)?;
+        points.get(idx).copied()
+    }
+
+    /// Farthest-half fallback pick (mirrors `SpawnDeathmatchPoint` random gate).
+    pub fn farthest_pick(&self, points: usize, unit: f64) -> i32 {
+        if points == 0 {
+            return -1;
+        }
+        farthest_index(unit, points as i32)
+    }
+
+    /// Spawn pose up-bias (9.0) applied to the origin Z.
+    pub fn pose_with_offset(origin: [f64; 3]) -> SpawnPose {
+        SpawnPose {
+            origin: [origin[0], origin[1], origin[2] + SPAWN_POSE_UP],
+            angles: [0.0, 0.0, 0.0],
+            view_angle: [0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Body-queue size gate (8).
+    pub fn body_queue_fits(queue_len: usize) -> bool {
+        queue_len < BODY_QUEUE_SIZE
+    }
+
+    /// Drop-notify gate (corpse not dropped within 6500 ms).
+    pub fn should_drop(time: i32, stamp: i32) -> bool {
+        body_expired(time, stamp)
+    }
+
+    /// Corpse limb animation from legs (kernel wrapper).
+    pub fn corpse_legs(legs_anim: i32) -> i32 {
+        corpse_anim(legs_anim)
+    }
+}
+
+#[cfg(test)]
+mod live_spawn_tests {
+    use super::*;
+
+    #[test]
+    fn selection_and_pose() {
+        let points = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        assert_eq!(ClientSpawnRuntime::nearest_index(&[5.0, 2.0]), Some(1));
+        assert_eq!(ClientSpawnRuntime::nearest_index(&[]), None);
+        let rt = ClientSpawnRuntime::new(0, 0, 0);
+        assert_eq!(rt.select_origin(&points, &[5.0, 2.0]), Some([10.0, 0.0, 0.0]));
+        assert_eq!(rt.farthest_pick(10, 0.99), 4);
+        assert_eq!(rt.farthest_pick(0, 0.5), -1);
+        let pose = ClientSpawnRuntime::pose_with_offset([1.0, 2.0, 3.0]);
+        assert_eq!(pose.origin[2], 12.0);
+        assert!(ClientSpawnRuntime::body_queue_fits(7));
+        assert!(!ClientSpawnRuntime::body_queue_fits(8));
+        assert!(ClientSpawnRuntime::should_drop(7000, 0));
+        assert_eq!(ClientSpawnRuntime::corpse_legs(BOTH_DEATH1), BOTH_DEAD1);
+    }
+}
+
 #[cfg(test)]
 mod q3_client_spawn_tests {
     use super::*;

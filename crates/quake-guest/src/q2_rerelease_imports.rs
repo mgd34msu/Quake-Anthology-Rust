@@ -1356,6 +1356,111 @@ pub fn dispatch_core_import(
 // Tests
 // ---------------------------------------------------------------------
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: RereleaseNavigationImports invoke dispatch
+// (compat/q2/rerelease/navigation.ts). Host seams are NavigationRuntime
+// availability, actor resolution, and guest memory — traits only where
+// TS is host-shaped. GetPathToGoal/Bot_MoveToPoint/Bot_FollowActor
+// dispatch is live over read/write kernels.
+// -----------------------------------------------------------------
+
+/// Navigation services seam (host-shaped).
+pub trait RereleaseNavServices {
+    fn runtime_available(&self) -> bool;
+    fn rerelease_path_to_goal(&self, request: &PathRequest) -> PathInfo;
+    fn move_to_point(&mut self, actor: u64, point: Vec3, tolerance: f32) -> i64;
+    fn follow_actor(&mut self, actor: u64, target: u64) -> i64;
+}
+
+/// Live navigation dispatch over a raw guest memory image.
+pub struct RereleaseNavigationImportsLive<S: RereleaseNavServices, A: Fn(u64)->Option<u64> > {
+    pub memory: Vec<u8>,
+    pub services: S,
+    pub actor: A,
+}
+
+impl<S: RereleaseNavServices, A: Fn(u64)->Option<u64>> RereleaseNavigationImportsLive<S, A> {
+    pub fn new(memory: Vec<u8>, services: S, actor: A) -> Self { Self{ memory, services, actor } }
+    fn read_vec(&self, address: u64) -> Result<Vec3, String> {
+        let base = address as usize;
+        if base+12 > self.memory.len() { return Err("Nonfinite Q2 navigation point".to_string()); }
+        let v = Vec3{
+            x: f32::from_le_bytes(self.memory[base..base+4].try_into().unwrap()),
+            y: f32::from_le_bytes(self.memory[base+4..base+8].try_into().unwrap()),
+            z: f32::from_le_bytes(self.memory[base+8..base+12].try_into().unwrap()),
+        };
+        if !v.x.is_finite()||!v.y.is_finite()||!v.z.is_finite(){ return Err("Nonfinite Q2 navigation point".to_string()); }
+        Ok(v)
+    }
+    /// Invoke one of the three navigation imports.
+    pub fn invoke(&mut self, name: &str, args: &[ImportValue]) -> Result<ImportResult, String> {
+        if name != "GetPathToGoal" {
+            let actor_ptr = match args.get(0) { Some(ImportValue::Pointer(p)) => p.ok_or("Bot_MoveToPoint requires a pointer")?, _ => return Err("Bot_MoveToPoint requires a pointer".to_string()) };
+            let actor = (self.actor)(actor_ptr);
+            if name == "Bot_FollowActor" {
+                let target_ptr = match args.get(1) { Some(ImportValue::Pointer(p)) => p.ok_or("Bot_FollowActor requires a pointer")?, _ => return Err("Bot_FollowActor requires a pointer".to_string()) };
+                let target = (self.actor)(target_ptr);
+                let code = if actor.is_none()||target.is_none(){0}else{ self.services.follow_actor(actor.unwrap(), target.unwrap()) };
+                return Ok(ImportResult::Int(code as i32));
+            }
+            // Bot_MoveToPoint
+            let point_ptr = match args.get(1) { Some(ImportValue::Pointer(p)) => p.ok_or("Bot_MoveToPoint requires a point pointer")?, _ => return Err("Bot_MoveToPoint requires a point".to_string()) };
+            let point = self.read_vec(point_ptr)?;
+            let tolerance = match args.get(2) { Some(ImportValue::Float32(v)) => *v, _ => return Err("Invalid Q2 bot movement tolerance".to_string()) };
+            if !tolerance.is_finite()||tolerance<0.0{ return Err("Invalid Q2 bot movement tolerance".to_string()); }
+            let code = if actor.is_none(){0}else{ self.services.move_to_point(actor.unwrap(), point, tolerance) };
+            return Ok(ImportResult::Int(code as i32));
+        }
+        // GetPathToGoal
+        let request_ptr = match args.get(0) { Some(ImportValue::Pointer(p)) => p.ok_or("GetPathToGoal requires a request pointer")?, _ => return Err("GetPathToGoal requires a request".to_string()) };
+        let output_ptr = match args.get(1) { Some(ImportValue::Pointer(p)) => p.ok_or("GetPathToGoal requires an output pointer")?, _ => return Err("GetPathToGoal requires an output".to_string()) };
+        // Range checks mirror TS memory.check
+        if (request_ptr as usize)+80 > self.memory.len() { return Err("Q2 navigation request is out of range".to_string()); }
+        if (output_ptr as usize)+40 > self.memory.len() { return Err("Q2 navigation output is out of range".to_string()); }
+        let request = read_path_request(&self.memory, request_ptr)?;
+        // Buffer + count at 64/72
+        let buf_ptr_bytes: [u8;8] = self.memory[(request_ptr as usize)+64..(request_ptr as usize)+72].try_into().unwrap();
+        let count_bytes: [u8;8] = self.memory[(request_ptr as usize)+72..(request_ptr as usize)+80].try_into().unwrap();
+        let buffer = u64::from_le_bytes(buf_ptr_bytes);
+        let count = i64::from_le_bytes(count_bytes);
+        if count < 0 || count > 0x7fff_ffff || (count>0 && buffer==0) { return Err("Invalid Q2 navigation point buffer".to_string()); }
+        if count>0 && (buffer as usize)+(count as usize)*12 > self.memory.len() { return Err("Invalid Q2 navigation point buffer".to_string()); }
+        let info = self.services.rerelease_path_to_goal(&request);
+        // Write points clamped to count
+        let point_buffer = if buffer==0 && count==0 { None } else { Some(buffer) };
+        // Extend memory if needed for buffer writes that exceed current len but within caller's image
+        // For live, we require memory already sized; write in place.
+        let mut mem = std::mem::take(&mut self.memory);
+        // Pad if needed
+        let need = (buffer as usize)+(count as usize)*12;
+        if need > mem.len() { mem.resize(need,0); }
+        let need2 = (output_ptr as usize)+40;
+        if need2 > mem.len() { mem.resize(need2,0); }
+        self.memory = mem;
+        write_path_info(&mut self.memory, output_ptr, &info, point_buffer, count)?;
+        Ok(ImportResult::Bool(info.code < 5))
+    }
+}
+
+/// Straight-line fallback path (when navigation runtime is absent).
+pub fn straight_line_path(request: &PathRequest) -> PathInfo {
+    let dx = request.goal.x - request.start.x;
+    let dy = request.goal.y - request.start.y;
+    let dz = request.goal.z - request.start.z;
+    let distance_squared = dx*dx + dy*dy + dz*dz;
+    PathInfo {
+        code: 0,
+        distance_squared,
+        points: vec![request.goal],
+        first: request.start,
+        second: request.goal,
+        link_type: 0,
+    }
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,5 +1932,49 @@ mod tests {
     }
 }
 
+// LIVE LAYER TESTS
 
+#[cfg(test)]
+mod live_layer_tests_nav {
+    use super::*;
+    struct Services { runtime: bool }
+    impl RereleaseNavServices for Services {
+        fn runtime_available(&self)->bool{self.runtime}
+        fn rerelease_path_to_goal(&self, request: &PathRequest)->PathInfo{ straight_line_path(request) }
+        fn move_to_point(&mut self, _a: u64, _p: Vec3, _t: f32)->i64{ 3 }
+        fn follow_actor(&mut self, _a: u64, _t: u64)->i64{ 1 }
+    }
+    #[test]
+    fn dispatch_follow_and_move() {
+        let mut mem = vec![0u8; 512];
+        mem[100..112].copy_from_slice(&[0,0,0,0,0,0,0,0,0,0,0,0]);
+        let services = Services{ runtime: true };
+        let mut dispatch = RereleaseNavigationImportsLive::new(mem, services, |a| if a==10 {Some(10)} else if a==20 {Some(20)} else {None});
+        let follow = dispatch.invoke("Bot_FollowActor", &[ImportValue::Pointer(Some(10)), ImportValue::Pointer(Some(20))]).unwrap();
+        assert_eq!(follow, ImportResult::Int(1));
+        // null actor -> 0
+        let follow_null = dispatch.invoke("Bot_FollowActor", &[ImportValue::Pointer(Some(99)), ImportValue::Pointer(Some(20))]).unwrap();
+        assert_eq!(follow_null, ImportResult::Int(0));
+        let move_res = dispatch.invoke("Bot_MoveToPoint", &[ImportValue::Pointer(Some(10)), ImportValue::Pointer(Some(100)), ImportValue::Float32(2.0)]).unwrap();
+        assert_eq!(move_res, ImportResult::Int(3));
+        assert!(dispatch.invoke("Bot_MoveToPoint", &[ImportValue::Pointer(Some(10)), ImportValue::Pointer(Some(100)), ImportValue::Float32(-1.0)]).is_err());
+    }
+    #[test]
+    fn dispatch_path_to_goal() {
+        let mut mem = vec![0u8; 1024];
+        // request at 0: start (0,0,0), goal (3,4,0), flags 0, move etc, buffer at 64, count at 72
+        mem[0..4].copy_from_slice(&0f32.to_le_bytes());
+        mem[12..16].copy_from_slice(&3f32.to_le_bytes());
+        mem[16..20].copy_from_slice(&4f32.to_le_bytes());
+        mem[64..72].copy_from_slice(&200u64.to_le_bytes());
+        mem[72..80].copy_from_slice(&1i64.to_le_bytes());
+        let services = Services{ runtime: true };
+        let mut dispatch = RereleaseNavigationImportsLive::new(mem, services, |_| None);
+        let res = dispatch.invoke("GetPathToGoal", &[ImportValue::Pointer(Some(0)), ImportValue::Pointer(Some(300))]).unwrap();
+        assert_eq!(res, ImportResult::Bool(true));
+        let out_count = i32::from_le_bytes(dispatch.memory[300..304].try_into().unwrap());
+        assert_eq!(out_count, 1);
+        assert_eq!(f32::from_le_bytes(dispatch.memory[304..308].try_into().unwrap()), 25.0);
+    }
+}
 

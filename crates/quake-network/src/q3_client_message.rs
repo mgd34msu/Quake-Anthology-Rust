@@ -94,7 +94,7 @@ fn move_key(
 pub fn begin_client_message(
     header: &ClientHeader,
     commands: &[ReliableCommand],
-) -> std::result::Result<MessageWriter, String> {
+) -> std::result::Result<MessageWriter<'static>, String> {
     let mut writer = MessageWriter::new(MAX_MESSAGE_LENGTH);
     writer.write_long(header.server_id)?;
     writer.write_long(header.message_acknowledge)?;

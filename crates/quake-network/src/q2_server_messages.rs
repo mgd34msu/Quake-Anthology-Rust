@@ -11,13 +11,14 @@
 //! center-print, stuff-text/layout, config-string, download
 //! (none/block/stream with `flate2` raw-deflate inflation), setting,
 //! seat, muzzle flash, fog, inventory, server-data header for the
-//! classic layout, and the `Q2DownloadSender` block window.
+//! classic layout, the KEX compressed configstring blast (opcode 22,
+//! zlib via `flate2`), and the `Q2DownloadSender` block window.
 //! Host-bound: the `Q2WireCodec` codec contexts (vanilla/r1/q2pro/
 //! kex/rerelease delta-entity, frame history, z-packet nesting,
-//! KEX blasts) are not ported yet, so `server-data` baseline/frame/
-//! sound/temp-entity payloads beyond the classic server-data header
-//! surface as `Unbound`. Those opcodes still validate their wire
-//! envelope and preserve the raw bytes.
+//! spawn-baseline blast) are not ported yet, so `server-data`
+//! baseline/frame/sound/temp-entity payloads beyond the classic
+//! server-data header surface as `Unbound`. Those opcodes still
+//! validate their wire envelope and preserve the raw bytes.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -206,6 +207,11 @@ pub enum Q2ServerEvent {
     Inventory { counts: Vec<i32> },
     MuzzleFlash { entity: i32, flash: i32, monster: bool, silenced: bool },
     Fog { value: SvcFogData },
+    Damage { indicators: Vec<crate::kex_messages::DamageIndicator> },
+    LocalizedPrint { value: crate::kex_messages::Locprint },
+    Poi { value: crate::kex_messages::Poi },
+    HelpPath { value: crate::kex_messages::HelpPath },
+    Achievement { text: String },
     Raw { opcode: i32, payload: Vec<u8> },
 }
 
@@ -391,6 +397,29 @@ impl Q2ServerMessageReader {
             }
             let raw_opcode = msg_read_byte(buf);
             let opcode = raw_opcode;
+            // KEX configblast (`server-messages.ts` case 22): a zlib
+            // blob of (index, value) pairs expands into config-string
+            // records under the same opcode.
+            if opcode == 22 && self.is_kex() {
+                let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                let mut reader = crate::coord::MessageReader::new(&remaining);
+                let blasts = crate::kex_messages::read_configblast_kex(&mut reader)
+                    .map_err(|_| "Truncated Q2 configblast".to_string())?;
+                buf.readcount += reader.offset;
+                for item in blasts {
+                    if item.index >= self.options.max_config_strings {
+                        return Err("KEX configblast index exceeds selected layout".to_string());
+                    }
+                    self.config_strings.insert(item.index, item.value.clone());
+                    records.push(self.record(
+                        opcode,
+                        start,
+                        buf,
+                        Q2ServerEvent::ConfigString { index: item.index, value: item.value },
+                    ));
+                }
+                continue;
+            }
             let event = match opcode {
                 6 => Q2ServerEvent::Nop,
                 7 => Q2ServerEvent::Disconnect,
@@ -409,12 +438,87 @@ impl Q2ServerMessageReader {
                     Q2ServerEvent::Inventory { counts }
                 }
                 24 => {
+                    if self.is_kex() {
+                        Q2ServerEvent::LevelRestart
+                    } else {
+                        let index = msg_read_long(buf) as i64;
+                        let value = msg_read_long(buf) as i64;
+                        Q2ServerEvent::Setting { index, value }
+                    }
+                }
+                22 if !self.is_kex() => self.download(buf, DownloadCompression::Block)?,
+                25 if !self.is_kex() && !self.is_rerelease() => {
+                    self.stream = StreamMode::Config;
+                    continue;
+                }
+                26 if !self.is_kex() && !self.is_rerelease() => {
+                    self.stream = StreamMode::Baseline;
+                    continue;
+                }
+                23 if !self.is_kex() => {
+                    self.stream = StreamMode::GamestateConfig;
+                    continue;
+                }
+                25 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let indicators = crate::kex_messages::read_damage_kex(&mut reader);
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::Damage { indicators }
+                }
+                26 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let value = crate::kex_messages::read_locprint_kex(&mut reader)
+                        .map_err(|_| "Truncated Q2 locprint".to_string())?;
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::LocalizedPrint { value }
+                }
+                30 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let value = crate::kex_messages::read_poi_kex(&mut reader);
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::Poi { value }
+                }
+                31 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let value = crate::kex_messages::read_help_path_kex(&mut reader);
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::HelpPath { value }
+                }
+                32 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let (entity, weapon) = crate::kex_messages::read_muzzleflash3_kex(&mut reader);
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::MuzzleFlash { entity, flash: weapon, monster: true, silenced: false }
+                }
+                33 => {
+                    let remaining = buf.data[buf.readcount..buf.cursize].to_vec();
+                    let mut reader = crate::coord::MessageReader::new(&remaining);
+                    let text = crate::kex_messages::read_achievement_kex(&mut reader);
+                    buf.readcount += reader.offset;
+                    Q2ServerEvent::Achievement { text }
+                }
+                35 if self.is_rerelease() => self.download(buf, DownloadCompression::Stream)?,
+                37 if self.is_rerelease() => {
                     let index = msg_read_long(buf) as i64;
                     let value = msg_read_long(buf) as i64;
-                    let _ = (index, value);
-                    // KEX/rerelease `level-restart` shares opcode 24; the
-                    // kernel keeps the classic layout unless KEX is bound.
                     Q2ServerEvent::Setting { index, value }
+                }
+                36 if self.is_rerelease() => {
+                    self.stream = StreamMode::GamestateConfig;
+                    continue;
+                }
+                38 if self.is_rerelease() => {
+                    self.stream = StreamMode::Config;
+                    continue;
+                }
+                39 if self.is_rerelease() => {
+                    self.stream = StreamMode::Baseline;
+                    continue;
                 }
                 21 if self.is_kex() => {
                     // Splitclient seat marker (single byte).
@@ -459,6 +563,13 @@ impl Q2ServerMessageReader {
     fn is_kex(&self) -> bool {
         matches!(self.protocol.kind, Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo)
     }
+
+    fn is_rerelease(&self) -> bool {
+        matches!(
+            self.protocol.kind,
+            Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic
+        )
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -485,7 +596,20 @@ pub fn encode_q2_server_event(protocol: Q2ChannelProtocol, event: &Q2ServerEvent
     buf.readcount = 0;
     let kex = matches!(protocol.kind, Q2ChannelProtocolKind::Kex | Q2ChannelProtocolKind::KexDemo);
     let rerelease = matches!(protocol.kind, Q2ChannelProtocolKind::Rerelease | Q2ChannelProtocolKind::PrivateClassic);
-    let _ = (kex, rerelease);
+    // `encodeQ2ServerEvent` (`server-write.ts`): rerelease service
+    // messages cannot fit the classic wire.
+    let needs_rerelease_wire = matches!(
+        event,
+        Q2ServerEvent::Fog { .. }
+            | Q2ServerEvent::Damage { .. }
+            | Q2ServerEvent::LocalizedPrint { .. }
+            | Q2ServerEvent::Poi { .. }
+            | Q2ServerEvent::HelpPath { .. }
+            | Q2ServerEvent::Achievement { .. }
+    );
+    if needs_rerelease_wire && !kex && !rerelease {
+        return Err("Q2 rerelease service message cannot fit selected protocol".to_string());
+    }
     match event {
         Q2ServerEvent::Nop => msg_write_byte(&mut buf, 6).map_err(|e| e.to_string())?,
         Q2ServerEvent::Disconnect => msg_write_byte(&mut buf, 7).map_err(|e| e.to_string())?,
@@ -563,6 +687,52 @@ pub fn encode_q2_server_event(protocol: Q2ChannelProtocol, event: &Q2ServerEvent
         Q2ServerEvent::Fog { value } => {
             msg_write_byte(&mut buf, 27).map_err(|e| e.to_string())?;
             write_q2_fog(&mut buf, value).map_err(|e| e.to_string())?;
+        }
+        Q2ServerEvent::Damage { indicators } => {
+            msg_write_byte(&mut buf, 25).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, indicators.len() as i32).map_err(|e| e.to_string())?;
+            for damage in indicators {
+                let encoded = (damage.damage & 31)
+                    | if damage.health { 32 } else { 0 }
+                    | if damage.armor { 64 } else { 0 }
+                    | if damage.shield { 128 } else { 0 };
+                msg_write_byte(&mut buf, encoded).map_err(|e| e.to_string())?;
+                let direction = [damage.direction[0] as f32, damage.direction[1] as f32, damage.direction[2] as f32];
+                crate::q2_message::msg_write_dir(&mut buf, Some(direction)).map_err(|e| e.to_string())?;
+            }
+        }
+        Q2ServerEvent::LocalizedPrint { value } => {
+            msg_write_byte(&mut buf, 26).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, value.flags).map_err(|e| e.to_string())?;
+            msg_write_string(&mut buf, Some(&value.base)).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, value.args.len() as i32).map_err(|e| e.to_string())?;
+            for arg in &value.args {
+                msg_write_string(&mut buf, Some(arg)).map_err(|e| e.to_string())?;
+            }
+        }
+        Q2ServerEvent::Poi { value } => {
+            msg_write_byte(&mut buf, 30).map_err(|e| e.to_string())?;
+            msg_write_short(&mut buf, value.key).map_err(|e| e.to_string())?;
+            msg_write_short(&mut buf, value.time).map_err(|e| e.to_string())?;
+            for component in value.pos {
+                msg_write_float(&mut buf, component as f32).map_err(|e| e.to_string())?;
+            }
+            msg_write_short(&mut buf, value.image).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, value.color).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, value.flags).map_err(|e| e.to_string())?;
+        }
+        Q2ServerEvent::HelpPath { value } => {
+            msg_write_byte(&mut buf, 31).map_err(|e| e.to_string())?;
+            msg_write_byte(&mut buf, if value.start { 1 } else { 0 }).map_err(|e| e.to_string())?;
+            for component in value.pos {
+                msg_write_float(&mut buf, component as f32).map_err(|e| e.to_string())?;
+            }
+            let direction = [value.dir[0] as f32, value.dir[1] as f32, value.dir[2] as f32];
+            crate::q2_message::msg_write_dir(&mut buf, Some(direction)).map_err(|e| e.to_string())?;
+        }
+        Q2ServerEvent::Achievement { text } => {
+            msg_write_byte(&mut buf, 33).map_err(|e| e.to_string())?;
+            msg_write_string(&mut buf, Some(text)).map_err(|e| e.to_string())?;
         }
         Q2ServerEvent::Raw { .. } => return Err("Raw server events are not encodable".to_string()),
     }
@@ -654,10 +824,13 @@ mod q2_server_messages_tests {
 
     #[test]
     fn fog_round_trip_with_height_bits() {
+        // `encodeQ2ServerEvent` (`server-write.ts`) gates fog on
+        // kex/rerelease wire; the classic protocol rejects it.
         // Write ORs BIT_MORE_BITS when high bits present, so roundtrip bits include it.
+        let rerelease = Q2ChannelProtocol { kind: Q2ChannelProtocolKind::Rerelease, version: 2024 };
         let fog = SvcFogData { bits: fog_bits::BIT_DENSITY | fog_bits::BIT_R | fog_bits::BIT_HEIGHTFOG_START_DIST | fog_bits::BIT_MORE_BITS, density: 0.5, red: 10, hf_start_dist: 12345, ..Default::default() };
-        let bytes = encode_q2_server_event(classic(), &Q2ServerEvent::Fog { value: clone_fog(&fog) }).expect("encode");
-        let mut reader = Q2ServerMessageReader::new(classic(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
+        let bytes = encode_q2_server_event(rerelease, &Q2ServerEvent::Fog { value: clone_fog(&fog) }).expect("encode");
+        let mut reader = Q2ServerMessageReader::new(rerelease, Q2ServerMessageOptions::new(2080, 256).expect("options"));
         let records = reader.read(&bytes).expect("read");
         assert_eq!(records[0].event, Q2ServerEvent::Fog { value: fog });
     }
@@ -706,6 +879,94 @@ mod q2_server_messages_tests {
     fn unbound_opcode_rejected() {
         let mut reader = Q2ServerMessageReader::new(classic(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
         assert!(reader.read(&[19u8, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn kex_configblast_expands() {
+        use std::io::Write as _;
+        let mut inflated = Vec::new();
+        inflated.extend_from_slice(&7i16.to_le_bytes());
+        inflated.extend_from_slice(b"sv_map=dm1\0");
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&inflated).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut bytes = vec![22u8];
+        bytes.extend_from_slice(&(compressed.len() as i16).to_le_bytes());
+        bytes.extend_from_slice(&(inflated.len() as i16).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+        let mut reader = Q2ServerMessageReader::new(kex(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
+        let records = reader.read(&bytes).expect("read");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].opcode, 22);
+        assert_eq!(
+            records[0].event,
+            Q2ServerEvent::ConfigString { index: 7, value: "sv_map=dm1".to_string() }
+        );
+        assert_eq!(reader.config_strings.get(&7).map(|s| s.as_str()), Some("sv_map=dm1"));
+    }
+
+    #[test]
+    fn kex_service_events_round_trip() {
+        let cases = vec![
+            Q2ServerEvent::Damage {
+                indicators: vec![crate::kex_messages::DamageIndicator {
+                    damage: 15,
+                    health: true,
+                    armor: true,
+                    shield: false,
+                    direction: [0.0, 0.0, 1.0],
+                }],
+            },
+            Q2ServerEvent::LocalizedPrint {
+                value: crate::kex_messages::Locprint {
+                    flags: 3,
+                    base: "hello".to_string(),
+                    args: vec!["a".to_string(), "b".to_string()],
+                },
+            },
+            Q2ServerEvent::Poi {
+                value: crate::kex_messages::Poi {
+                    key: 7,
+                    time: 99,
+                    pos: [1.0, 2.0, 3.0],
+                    image: 4,
+                    color: 1,
+                    flags: 2,
+                },
+            },
+            Q2ServerEvent::HelpPath {
+                value: crate::kex_messages::HelpPath {
+                    start: true,
+                    pos: [1.0, 2.0, 3.0],
+                    dir: [0.0, 0.0, 1.0],
+                },
+            },
+            Q2ServerEvent::Achievement { text: "win".to_string() },
+        ];
+        for event in cases {
+            let bytes = encode_q2_server_event(kex(), &event).expect("encode");
+            let mut reader = Q2ServerMessageReader::new(kex(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
+            let records = reader.read(&bytes).expect("read");
+            assert_eq!(records.len(), 1, "event {event:?}");
+            assert_eq!(records[0].event, event);
+        }
+    }
+
+    #[test]
+    fn classic_rejects_rerelease_events() {
+        let event = Q2ServerEvent::Achievement { text: "win".to_string() };
+        assert!(encode_q2_server_event(classic(), &event).is_err());
+        let fog = SvcFogData { bits: 2, red: 10, ..Default::default() };
+        assert!(encode_q2_server_event(classic(), &Q2ServerEvent::Fog { value: fog }).is_err());
+    }
+
+    #[test]
+    fn kex_level_restart_decode() {
+        let bytes = encode_q2_server_event(kex(), &Q2ServerEvent::LevelRestart).expect("encode");
+        assert_eq!(bytes, vec![24u8]);
+        let mut reader = Q2ServerMessageReader::new(kex(), Q2ServerMessageOptions::new(2080, 256).expect("options"));
+        let records = reader.read(&bytes).expect("read");
+        assert_eq!(records[0].event, Q2ServerEvent::LevelRestart);
     }
 
     #[test]

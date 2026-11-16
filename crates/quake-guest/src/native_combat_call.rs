@@ -398,6 +398,76 @@ pub fn read_native_combat_call(
     Ok(call)
 }
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: lowerNativeCombatArguments + readNativeCombatField
+// (compat/q2/native-combat-call.ts). Host seams are guest memory and
+// CPU argument extraction — traits only where TS is host-shaped.
+// Lowering reorders semantic fields, decodes value defaults, and
+// resolves image-relative address defaults with indirections.
+// -----------------------------------------------------------------
+
+
+
+/// Read a single combat field from intercepted arguments by position.
+pub fn read_native_combat_field(call: &CombatCall, field: &Field, args: &[quake_contracts::execution::GuestCallValue]) -> Result<quake_contracts::execution::GuestCallValue, String> {
+    if args.len() != call.arguments.len() { return Err("Native combat invocation differs from its declared signature".to_string()); }
+    let idx = call.arguments.iter().position(|a| matches!(a, Argument::Field(f) if f==field)).ok_or("Native combat field is not declared")?;
+    Ok(args[idx].clone())
+}
+
+/// Lower semantic values onto the declared argument list.
+/// `semantic` are values for fields(operation) in order; `original`
+/// optionally carries captured values for passthrough; `image_base`
+/// resolves address defaults; `decode` supplies value-default bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_native_combat_arguments(
+    call: &CombatCall,
+    operation: Operation,
+    semantic: &[quake_contracts::execution::GuestCallValue],
+    original: Option<&[quake_contracts::execution::GuestCallValue]>,
+    decode_value: impl Fn(&[i64], &str) -> quake_contracts::execution::GuestCallValue,
+    resolve_address: impl Fn(Option<i64>, &[i64]) -> Result<Option<quake_contracts::execution::GuestAddress>, String>,
+) -> Result<Vec<quake_contracts::execution::GuestCallValue>, String> {
+    let semantic_fields = fields(operation, 8); // width resolved by caller semantics; 8 here for max set
+    // Caller passes pointer_bytes-specific semantic; we validate length against call's fields.
+    // Instead validate against operation fields at the same width the caller used:
+    // we check semantic length equals operation field count for either width by trying both.
+    let is_semantic_len = semantic.len() == fields(operation,4).len() || semantic.len() == fields(operation,8).len();
+    if !is_semantic_len { return Err("Native combat continuation changed its argument extent".to_string()); }
+    if let Some(orig)=original { if orig.len() != call.arguments.len() { return Err("Native combat continuation changed its argument extent".to_string()); } }
+    let mut out = Vec::with_capacity(call.arguments.len());
+    for (index, argument) in call.arguments.iter().enumerate() {
+        match argument {
+            Argument::Field(field) => {
+                // Find semantic position: index of field in operation order (try 8 then 4)
+                let pos = fields(operation,8).iter().position(|f| f==field).or_else(|| fields(operation,4).iter().position(|f| f==field));
+                let pos = pos.ok_or("Missing native combat field")?;
+                let value = semantic.get(pos).ok_or("Missing native combat field")?;
+                out.push(value.clone());
+            }
+            Argument::Value{storage, bytes, ..} => {
+                if let Some(orig)=original {
+                    out.push(orig[index].clone());
+                } else {
+                    out.push(decode_value(bytes, storage));
+                }
+            }
+            Argument::Address{rva, indirections} => {
+                if let Some(orig)=original {
+                    out.push(orig[index].clone());
+                } else {
+                    let address = resolve_address(*rva, indirections)?;
+                    out.push(quake_contracts::execution::GuestCallValue::Pointer(address));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,3 +590,42 @@ mod tests {
         assert_eq!(decoded, stock_native_combat_call(Operation::Damage, 4));
     }
 }
+
+// LIVE LAYER TESTS
+
+#[cfg(test)]
+mod live_layer_tests_combat {
+    use super::*;
+    use quake_contracts::execution::GuestCallValue;
+    #[test]
+    fn read_field_by_position() {
+        let call = stock_native_combat_call(Operation::Damage, 4);
+        let values: Vec<GuestCallValue> = (0..10).map(GuestCallValue::Int32).collect();
+        let v = read_native_combat_field(&call, &Field::Amount, &values).unwrap();
+        assert_eq!(v, GuestCallValue::Int32(6));
+        assert!(read_native_combat_field(&call, &Field::Sparks, &values).is_err());
+    }
+    #[test]
+    fn lowering_reorders_and_decodes() {
+        let mut call = stock_native_combat_call(Operation::Damage, 4);
+        // Insert a value default at front
+        call.arguments.insert(0, Argument::Value{ storage: "int32".to_string(), bytes: vec![1,2,3,4], layout: None });
+        let semantic: Vec<GuestCallValue> = (0..10).map(|i| GuestCallValue::Int32(i+100)).collect();
+        let lowered = lower_native_combat_arguments(&call, Operation::Damage, &semantic, None, |bytes, _| GuestCallValue::Int32(bytes[0] as i32), |rva, _| Ok(Some(quake_contracts::execution::GuestAddress{ address_space: "test".to_string(), byte_offset: rva.unwrap_or(0) }))).unwrap();
+        assert_eq!(lowered.len(), 11);
+        assert_eq!(lowered[0], GuestCallValue::Int32(1));
+        // Field target is now at index 1 and should be semantic[0]
+        assert_eq!(lowered[1], GuestCallValue::Int32(100));
+        // Original passthrough
+        let original: Vec<GuestCallValue> = (0..11).map(GuestCallValue::Int32).collect();
+        let lowered2 = lower_native_combat_arguments(&call, Operation::Damage, &semantic, Some(&original), |_,_| GuestCallValue::Int32(0), |_,_| Ok(None)).unwrap();
+        assert_eq!(lowered2[0], GuestCallValue::Int32(0));
+    }
+    #[test]
+    fn lowering_rejects_extent() {
+        let call = stock_native_combat_call(Operation::Damage, 4);
+        let short = vec![GuestCallValue::Int32(1); 3];
+        assert!(lower_native_combat_arguments(&call, Operation::Damage, &short, None, |_,_| GuestCallValue::Int32(0), |_,_| Ok(None)).is_err());
+    }
+}
+

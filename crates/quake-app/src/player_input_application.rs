@@ -73,6 +73,14 @@ pub enum CommandKind {
 /// `movementApplicationFrame` clock leg: Q3 clamps the command
 /// delta to 0..=1000 ms; QW sums command slices; NetQuake and QW
 /// reuse the frame.
+///
+/// For QW the clock total is the sum over `quakeWorldCommandSlices`
+/// leaves (`command.milliseconds` split by the profile clock's
+/// `maximumCommandMilliseconds`), exactly as TS
+/// `player-input-application.ts` accumulates `slice.milliseconds`.
+/// The floor-halving split drops remainders, so a 255 ms command
+/// under a 100 ms maximum sums to 4×63 = 252 ms (never the raw
+/// command milliseconds and never a constant zero).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameClock {
     Unchanged,
@@ -93,10 +101,25 @@ pub fn frame_clock(
             Ok(FrameClock::Milliseconds(milliseconds as f64))
         }
         CommandKind::Q1Quakeworld => {
-            if quakworld_clock.is_none() {
+            let Some(maximum) = quakworld_clock else {
                 return Ok(FrameClock::Unchanged);
+            };
+            // TS validates the source byte before slicing: integer
+            // 0..=255, positive maximum (RangeError otherwise).
+            if !command_milliseconds.is_finite()
+                || command_milliseconds.fract() != 0.0
+                || !(0.0..=255.0).contains(&command_milliseconds)
+            {
+                return Err(
+                    "QuakeWorld command milliseconds must fit its source byte".to_string()
+                );
             }
-            Ok(FrameClock::Milliseconds(0.0))
+            let slices = quake_movement::q1_quakeworld_decisions::command_slices(
+                command_milliseconds as i32,
+                maximum,
+            )?;
+            let total: f64 = slices.iter().map(|slice| slice.milliseconds as f64).sum();
+            Ok(FrameClock::Milliseconds(total))
         }
         CommandKind::Q2Classic | CommandKind::Q2Rerelease => {
             Ok(FrameClock::Milliseconds(command_milliseconds))
@@ -260,5 +283,43 @@ mod tests {
             frame_clock(CommandKind::Q2Classic, 0, 0, None, 16.0).unwrap(),
             FrameClock::Milliseconds(16.0)
         );
+    }
+
+    #[test]
+    fn qw_clock_sums_command_slices() {
+        use quake_movement::q1_quakeworld_decisions::command_slices;
+        // Small commands pass through as one leaf.
+        assert_eq!(
+            frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(100), 50.0).unwrap(),
+            FrameClock::Milliseconds(50.0)
+        );
+        assert_eq!(
+            frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(100), 0.0).unwrap(),
+            FrameClock::Milliseconds(0.0)
+        );
+        // Over-maximum commands are halved (floor), so the leaf sum
+        // can be less than the raw command milliseconds.
+        let cases = [(200i32, 100i32, 200.0f64), (101, 100, 100.0), (255, 100, 252.0)];
+        for (ms, maximum, expected) in cases {
+            let slices = command_slices(ms, maximum).unwrap();
+            let sum: f64 = slices.iter().map(|s| s.milliseconds as f64).sum();
+            assert_eq!(sum, expected, "slice sum for {ms} under {maximum}");
+            assert_eq!(
+                frame_clock(
+                    CommandKind::Q1Quakeworld,
+                    0,
+                    0,
+                    Some(maximum),
+                    ms as f64
+                )
+                .unwrap(),
+                FrameClock::Milliseconds(expected)
+            );
+        }
+        // TS RangeError legs: non-integer, out-of-byte, bad maximum.
+        assert!(frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(100), 12.5).is_err());
+        assert!(frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(100), 256.0).is_err());
+        assert!(frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(100), -1.0).is_err());
+        assert!(frame_clock(CommandKind::Q1Quakeworld, 0, 0, Some(0), 10.0).is_err());
     }
 }

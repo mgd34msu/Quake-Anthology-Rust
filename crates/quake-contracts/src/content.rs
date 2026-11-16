@@ -261,8 +261,22 @@ pub struct ResolvedResourceReferenceStripped {
     pub byte_length: i64,
 }
 
-/// `ExecutableRecipe` subset in `src/contracts/content.ts` (pure data shape).
+/// `ResolvedResourceReference` in `contracts/content.ts`: the selected
+/// byte identity with provenance, digest and precedence decision.
 #[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedResourceReference {
+    pub id: String,
+    pub requested_path: String,
+    pub provenance: ResourceProvenance,
+    pub digest: String,
+    pub byte_length: i64,
+    pub resolution: ResourceResolution,
+}
+
+/// `ExecutableRecipe` subset in `src/contracts/content.ts` (pure data shape).
+/// Carries `FrameOrdering` (no `PartialEq` in `contracts/time.ts`), so the
+/// recipe keeps `Clone`/`Debug` only.
+#[derive(Clone, Debug)]
 pub struct ExecutableRecipe {
     pub schema_version: u32,
     pub id: String,
@@ -273,7 +287,88 @@ pub struct ExecutableRecipe {
     pub equipment: EquipmentSelection,
     pub enemies: EnemySelection,
     pub presentation: PresentationSelection,
+    pub engine_behavior: ProviderReference,
+    pub combat: ProviderReference,
+    pub inventory: ProviderReference,
+    pub match_: ProviderReference,
+    pub transition: ProviderReference,
+    pub execution: Vec<ExecutionSelection>,
+    pub mounts: ResolvedMountPlan,
+    pub resources: Vec<ResolvedResourceReference>,
+    pub timing: Vec<ProviderTiming>,
+    pub ordering: crate::time::FrameOrdering,
+    pub weapon_behaviors: Vec<ResolvedWeaponBehaviorSelection>,
+    pub recipe_map: ResolvedMap,
+    pub campaign: CampaignSelection,
 }
+
+/// `ContentIdentity` in `contracts/content.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentIdentity {
+    pub family: GameFamily,
+    pub edition: String,
+    pub package: String,
+    pub revision: String,
+}
+
+/// `createContentId` in `contracts/content.ts`: takes the identity record.
+pub fn create_content_id_identity(identity: &ContentIdentity) -> String {
+    create_content_id(
+        identity.family,
+        &identity.edition,
+        &identity.package,
+        &identity.revision,
+    )
+}
+
+/// `ResolvedWeaponBehaviorSelection` in `contracts/content.ts`:
+/// the component kind plus the source reference, artifact and definition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolvedWeaponBehaviorComponent {
+    Qvm {
+        abi_profile: String,
+        layout: crate::weapon_behaviors::QvmWeaponBehaviorLayout,
+    },
+    RereleaseNative {
+        declaration: crate::native_weapon::NativeWeaponBehaviorDeclaration,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedWeaponBehaviorSelection {
+    pub component: Option<ResolvedWeaponBehaviorComponent>,
+    pub source: ProviderReference,
+    pub artifact: ResolvedResourceReferenceStripped,
+    pub definition: crate::weapon_behaviors::WeaponBehaviorDefinition,
+}
+
+/// `ExecutionModule<TArtifact>` / `ExecutionSelection` in `contracts/content.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExecutionSelection {
+    Typescript {
+        owner: ProviderReference,
+        implementation: ProviderIdString,
+        role: String,
+    },
+    Quakec {
+        owner: ProviderReference,
+        role: String,
+        artifact: String,
+    },
+    Qvm {
+        owner: ProviderReference,
+        artifact: String,
+        role: String,
+    },
+    Native {
+        owner: ProviderReference,
+        artifact: String,
+        role: String,
+        profile: String,
+    },
+}
+
+pub type ProviderIdString = String;
 
 #[cfg(test)]
 mod tests {
@@ -329,6 +424,61 @@ mod tests {
         assert_eq!(content.identity().generation, 1);
         let loose = LooseMount { identity: mount, root_path: "/games".to_string() };
         assert_eq!(ContentMount::Loose(loose).identity().generation, 1);
+    }
+
+    #[test]
+    fn content_identity_builds_id() {
+        // `ContentIdentity`/`createContentId` in `contracts/content.ts`.
+        let identity = ContentIdentity {
+            family: GameFamily::Q3,
+            edition: "classic".to_string(),
+            package: "baseq3".to_string(),
+            revision: "1".to_string(),
+        };
+        assert_eq!(create_content_id_identity(&identity), "q3:classic:baseq3:1");
+    }
+
+    #[test]
+    fn weapon_behavior_selection_carries_source_and_definition() {
+        // `ResolvedWeaponBehaviorSelection` in `contracts/content.ts`
+        // carries the source reference, artifact and definition; the
+        // component may be absent (pure TS behavior).
+        let selection = ResolvedWeaponBehaviorSelection {
+            component: None,
+            source: ProviderReference {
+                provider: "weapons".to_string(),
+                content: "q3:classic:baseq3:1".to_string(),
+            },
+            artifact: ResolvedResourceReferenceStripped {
+                id: "resource:x".to_string(),
+                requested_path: "weapons.dat".to_string(),
+                digest: create_content_digest(&"ab".repeat(32)),
+                byte_length: 10,
+            },
+            definition: crate::weapon_behaviors::WeaponBehaviorDefinition {
+                id: "shotgun".to_string(),
+                role: "primary".to_string(),
+                aspect: "fire".to_string(),
+                module: crate::mods::ModuleIdentity {
+                    id: "weapons".to_string(),
+                    artifact_path: "weapons.qvm".to_string(),
+                    digest: create_content_digest(&"ab".repeat(32)),
+                    revision: "1".to_string(),
+                },
+                activate: None,
+                fire: crate::weapon_behaviors::WeaponBehaviorCallback::Qvm {
+                    module: crate::mods::ModuleIdentity {
+                        id: "weapons".to_string(),
+                        artifact_path: "weapons.qvm".to_string(),
+                        digest: create_content_digest(&"ab".repeat(32)),
+                        revision: "1".to_string(),
+                    },
+                    instruction_index: 0,
+                },
+            },
+        };
+        assert!(selection.component.is_none());
+        assert_eq!(selection.definition.id, "shotgun");
     }
 
     #[test]

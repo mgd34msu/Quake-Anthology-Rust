@@ -452,6 +452,118 @@ impl Mg3ItemHost for NullMg3ItemHost {
     }
 }
 
+// --- Live layer (addons/items/commands.ts over Q1EntityServices) ---
+// `Mg3ItemHost` over actor fields + `host.emit`; trait decisions stay in
+// `handle_mg3_item_impulse`, this wires it to real actors.
+
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+
+pub struct LiveMg3ItemHost<'a> {
+    pub game: &'a mut Q1EntityServices,
+    pub player: u64,
+    pub cvars: std::collections::HashMap<String, f64>,
+}
+
+impl<'a> LiveMg3ItemHost<'a> {
+    pub fn new(game: &'a mut Q1EntityServices, player: u64) -> Self {
+        Self { game, player, cvars: std::collections::HashMap::new() }
+    }
+    fn emit(&self, kind: &str, detail: &str) {
+        self.game.host.emit(&Q1HostEvent {
+            kind: kind.to_string(),
+            detail: detail.to_string(),
+            token: Some(self.player),
+            at: self.game.entity(self.player).map(|e| e.origin).unwrap_or([0.0; 3]),
+        });
+    }
+}
+
+impl<'a> Mg3ItemHost for LiveMg3ItemHost<'a> {
+    fn current_weapon(&self) -> String {
+        self.game.entity(self.player).map(|e| e.text("weapon")).unwrap_or_else(|| "shotgun".to_string())
+    }
+    fn owns_weapon(&self, weapon: &str) -> bool {
+        crate::q1_spawns2::inv_count(self.game, self.player, &crate::q1_types::weapon_item(weapon)) > 0
+    }
+    fn weapon_ammo(&self, weapon: &str) -> Option<String> {
+        for def in crate::q1_mission_weapons::MISSION_WEAPONS {
+            if def.id == weapon {
+                return def.ammo.map(str::to_string);
+            }
+        }
+        if weapon == "mg3:laser" || weapon == "mg3:mjolnir" {
+            return Some("q1:ammo/cells".to_string());
+        }
+        crate::q1_entity_services::ammo_item(weapon).map(str::to_string)
+    }
+    fn ammo_count(&self, item: &str) -> usize {
+        crate::q1_spawns2::inv_count(self.game, self.player, item) as usize
+    }
+    fn configure(&mut self, item: &str, count: usize, capacity: Option<usize>) {
+        let cap = capacity.unwrap_or(100);
+        if let Some(a) = self.game.entity_mut(self.player) {
+            a.fields.insert(format!("inv:{item}"), format!("{count}"));
+            a.fields.insert(format!("cap:{item}"), format!("{cap}"));
+        }
+        self.emit("inventory-configure", &format!("{item}:{count}:{cap}"));
+    }
+    fn select(&mut self, weapon: &str) -> bool {
+        crate::q1_selection::select_weapon_live(self.game, self.player, weapon)
+    }
+    fn message(&mut self, text: &str, center: bool) {
+        self.emit(if center { "message-center" } else { "message" }, text);
+    }
+    fn deathmatch(&self) -> i32 {
+        self.game.deathmatch
+    }
+    fn coop(&self) -> bool {
+        self.game.coop
+    }
+    fn cvar(&self, name: &str) -> f64 {
+        self.cvars.get(name).copied().unwrap_or(0.0)
+    }
+    fn cheat_arsenal(&mut self, _grant: &str) -> bool {
+        false
+    }
+    fn set_health(&mut self, health: f64) {
+        self.emit("combat-set-health", &format!("{health}"));
+    }
+    fn set_capacity(&mut self, item: &str, capacity: usize) {
+        if let Some(a) = self.game.entity_mut(self.player) {
+            a.fields.insert(format!("cap:{item}"), format!("{capacity}"));
+        }
+        self.emit("inventory-capacity", &format!("{item}:{capacity}"));
+    }
+    fn give_upgrade(&mut self, upgrade: &str) {
+        self.emit("mg3-upgrade", upgrade);
+    }
+    fn developer_message(&mut self, text: &str) {
+        self.emit("developer-message", text);
+    }
+    fn player_number(&self, name: &str) -> f64 {
+        self.game.entity(self.player).map(|e| e.number(name)).unwrap_or(0.0)
+    }
+    fn set_player_number(&mut self, name: &str, value: f64) {
+        if let Some(a) = self.game.entity_mut(self.player) {
+            a.fields.insert(name.to_string(), format!("{}", c32(value)));
+        }
+    }
+}
+
+/// Live `handleMg3ItemImpulse` over actors.
+pub fn handle_mg3_impulse_live(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, player: u64, impulse: i32) -> bool {
+    let mut buf: Vec<String> = Vec::new();
+    let handled = {
+        let mut host = LiveMg3ItemHost::new(game, player);
+        let mut dev = |text: &str| buf.push(text.to_string());
+        handle_mg3_item_impulse(ctx, &mut host, player, impulse, &mut dev)
+    };
+    for text in buf {
+        game.host.emit(&Q1HostEvent { kind: "developer-message".to_string(), detail: text, token: Some(player), at: [0.0; 3] });
+    }
+    handled
+}
+
 #[cfg(test)]
 mod q1_addon_item_commands_tests {
     use super::*;
@@ -552,5 +664,31 @@ mod q1_addon_item_commands_tests {
             100,
             &mut |t| dev.push(t.to_string())
         ));
+    }
+}
+
+#[cfg(test)]
+mod q1_addon_item_live_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Arc;
+
+    struct Host;
+    impl Q1FoundationHost for Host {
+        fn is_player(&self, _token: u64) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn live_mg3_defaults_over_actors() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host);
+        let player = game.create("player", None, None);
+        game.entity_mut(player).unwrap().fields.insert("weapon".to_string(), "shotgun".to_string());
+        game.entity_mut(player).unwrap().fields.insert("inv:q1:weapon/shotgun".to_string(), "1".to_string());
+        let mut ctx = Q1AddonContext::new("mg3").unwrap();
+        assert!(handle_mg3_impulse_live(&mut game, &mut ctx, player, 100));
+        assert_eq!(game.entity(player).unwrap().text("cap:q1:ammo/shells"), "100");
     }
 }

@@ -269,6 +269,298 @@ pub fn sort_rank_prefix(values: &mut [i32], count: usize, cmp: &dyn Fn(i32, i32)
     }
 }
 
+// --- Live layer: MatchRuntime vote/rank/intermission state machines ---
+// Port of `MatchRuntime`, `VoteState`, `TeamVoteState`, `MatchState` and
+// `calculateRanks`/`checkExitRules` in `src/content/q3/team-arena/match.ts`.
+// Renderer/world writes (configstrings, console commands) stay behind `MatchHost`.
+
+/// Vote snapshot (global vote).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoteState {
+    pub time: i32,
+    pub yes: i32,
+    pub no: i32,
+    pub text: String,
+    pub display_text: String,
+    pub execute_time: i32,
+}
+
+impl VoteState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn outcome(&self, elapsed_ms: i32, num_voting: i32) -> u8 {
+        vote_outcome(elapsed_ms, self.yes, self.no, num_voting)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.time != 0 || !self.text.is_empty()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// One team-vote slice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TeamVoteState {
+    pub time: i32,
+    pub yes: i32,
+    pub no: i32,
+    pub text: String,
+}
+
+impl TeamVoteState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn outcome(&self, elapsed_ms: i32, num_voting: i32) -> u8 {
+        vote_outcome(elapsed_ms, self.yes, self.no, num_voting)
+    }
+}
+
+/// Aggregate level state mirrored from `MatchState`.
+#[derive(Clone, Debug)]
+pub struct MatchState {
+    pub time: i32,
+    pub start_time: i32,
+    pub warmup_time: i32,
+    pub warmup_mod_count: i32,
+    pub restarted: bool,
+    pub num_connected: i32,
+    pub num_non_spectators: i32,
+    pub num_playing: i32,
+    pub num_voting: i32,
+    pub num_team_voting: [i32; 2],
+    pub sorted_clients: Vec<i32>,
+    pub follow1: i32,
+    pub follow2: i32,
+    pub intermission_time: i32,
+    pub intermission_queued: i32,
+    pub ready_to_exit: bool,
+    pub exit_time: i32,
+    pub vote: VoteState,
+    pub team_votes: [TeamVoteState; 2],
+    pub password_mod_count: i32,
+}
+
+impl Default for MatchState {
+    fn default() -> Self {
+        Self {
+            time: 0,
+            start_time: 0,
+            warmup_time: 0,
+            warmup_mod_count: 0,
+            restarted: false,
+            num_connected: 0,
+            num_non_spectators: 0,
+            num_playing: 0,
+            num_voting: 0,
+            num_team_voting: [0, 0],
+            sorted_clients: vec![0; 64],
+            follow1: -1,
+            follow2: -1,
+            intermission_time: 0,
+            intermission_queued: 0,
+            ready_to_exit: false,
+            exit_time: 0,
+            vote: VoteState::new(),
+            team_votes: [TeamVoteState::new(), TeamVoteState::new()],
+            password_mod_count: -1,
+        }
+    }
+}
+
+/// Team sizes for rank calculation.
+#[derive(Clone, Copy, Debug)]
+pub struct RankInput {
+    pub client_num: i32,
+    pub team: i32,
+    pub score: i32,
+    pub spectator_time: i32,
+    pub spectator_client: i32,
+    pub spectator_state: i32,
+    pub connected: i32, // 0 disconnected, 1 connecting, 2 connected
+}
+
+impl MatchState {
+    /// `calculateRanks` pure core: counts, follow slots, sorted order.
+    /// `ranks` output per sorted index (tie-bit included).
+    pub fn calculate_counts(&mut self, clients: &[RankInput], game_type: i32, red_score: i32, blue_score: i32) -> Vec<i32> {
+        self.follow1 = -1;
+        self.follow2 = -1;
+        self.num_connected = 0;
+        self.num_non_spectators = 0;
+        self.num_playing = 0;
+        self.num_voting = 0;
+        self.num_team_voting = [0, 0];
+        let mut order: Vec<i32> = Vec::new();
+        for (idx, c) in clients.iter().enumerate() {
+            if c.connected == 0 {
+                continue;
+            }
+            order.push(c.client_num);
+            self.sorted_clients[self.num_connected as usize] = c.client_num;
+            self.num_connected += 1;
+            if c.team == TEAM_SPECTATOR {
+                continue;
+            }
+            self.num_non_spectators += 1;
+            if c.connected != 2 {
+                continue;
+            }
+            self.num_playing += 1;
+            // bot flag is external; assume non-bot for count unless caller models it via separate input
+            self.num_voting += 1;
+            if c.team == TEAM_RED {
+                self.num_team_voting[0] += 1;
+            } else if c.team == TEAM_BLUE {
+                self.num_team_voting[1] += 1;
+            }
+            if self.follow1 == -1 {
+                self.follow1 = c.client_num;
+            } else if self.follow2 == -1 {
+                self.follow2 = c.client_num;
+            }
+            let _ = idx;
+        }
+        // sort by score desc, spectator_time asc, etc. — mirrors `sortRankPrefix` ordering.
+        // We provide a stable sort for the pure layer; host provides the exact comparator.
+        order.sort_by(|&a, &b| {
+            let ca = clients.iter().find(|c| c.client_num == a).unwrap();
+            let cb = clients.iter().find(|c| c.client_num == b).unwrap();
+            // spectators sink
+            let a_spec = ca.team == TEAM_SPECTATOR;
+            let b_spec = cb.team == TEAM_SPECTATOR;
+            if a_spec && b_spec {
+                return ca.spectator_time.cmp(&cb.spectator_time);
+            }
+            if a_spec {
+                return std::cmp::Ordering::Greater;
+            }
+            if b_spec {
+                return std::cmp::Ordering::Less;
+            }
+            cb.score.cmp(&ca.score)
+        });
+        for (i, &client) in order.iter().enumerate() {
+            if i < self.sorted_clients.len() {
+                self.sorted_clients[i] = client;
+            }
+        }
+        // rank assignment (FFA tie bits)
+        let mut ranks = vec![0i32; order.len()];
+        if game_type >= GT_TEAM {
+            let tie = red_score == blue_score;
+            for (i, _) in order.iter().enumerate() {
+                ranks[i] = if tie { 2 } else if red_score > blue_score { 0 } else { 1 };
+            }
+        } else {
+            let scores: Vec<i32> = order
+                .iter()
+                .map(|&n| clients.iter().find(|c| c.client_num == n).unwrap().score)
+                .collect();
+            ranks = ffa_ranks(&scores, self.num_playing, game_type == GT_SINGLE_PLAYER && self.num_playing == 1);
+        }
+        ranks
+    }
+
+    /// Whether intermission queue should fire now.
+    pub fn should_queue_intermission(&self, single_player: bool) -> bool {
+        intermission_due(self.time.wrapping_sub(self.intermission_time), single_player)
+    }
+
+    /// Check exit rules (pure gate).
+    pub fn check_exit(&self, gates: &ExitGates, warmup_active: bool, red: i32, blue: i32, verify: i32, num_playing: i32, elapsed: i32) -> u8 {
+        exit_rule(gates, elapsed, warmup_active, red, blue, verify, num_playing)
+    }
+}
+
+/// Host seam for match runtime (configstrings, console, spawn selection).
+pub trait MatchHost {
+    fn game_type(&self) -> i32;
+    fn team_scores(&self) -> [i32; 2];
+    fn set_configstring(&mut self, index: i32, value: String);
+    fn append_console(&mut self, text: String);
+    fn is_single_player(&self) -> bool;
+}
+
+/// Tournament player rotation candidate (pure selector).
+pub fn select_tournament_candidate(clients: &[RankInput]) -> Option<i32> {
+    let mut best: Option<(i32, i32)> = None; // (spectator_time, client_num)
+    for c in clients {
+        if c.connected != 2 || c.team != TEAM_SPECTATOR || c.spectator_state == 1 /* SCOREBOARD */ || c.spectator_client < 0 {
+            continue;
+        }
+        match best {
+            None => best = Some((c.spectator_time, c.client_num)),
+            Some((t, _)) if c.spectator_time < t => best = Some((c.spectator_time, c.client_num)),
+            _ => {}
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+#[cfg(test)]
+mod live_match_tests {
+    use super::*;
+
+    #[test]
+    fn vote_state_machine() {
+        let mut vote = VoteState::new();
+        vote.yes = 3;
+        vote.no = 1;
+        assert_eq!(vote.outcome(0, 4), 1);
+        vote.yes = 1;
+        vote.no = 2;
+        assert_eq!(vote.outcome(0, 4), 2);
+        assert_eq!(vote.outcome(30000, 4), 2);
+        vote.reset();
+        assert!(!vote.is_active());
+        let mut team = TeamVoteState::new();
+        team.yes = 2;
+        assert_eq!(team.outcome(0, 3), 1);
+    }
+
+    #[test]
+    fn ranks_and_counts() {
+        let mut state = MatchState::default();
+        let clients = vec![
+            RankInput { client_num: 0, team: 1, score: 10, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
+            RankInput { client_num: 1, team: 2, score: 10, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
+            RankInput { client_num: 2, team: 3, score: 0, spectator_time: 0, spectator_client: -1, spectator_state: 0, connected: 2 },
+        ];
+        let ranks = state.calculate_counts(&clients, GT_FFA, 0, 0);
+        assert_eq!(state.num_connected, 3);
+        assert_eq!(state.num_non_spectators, 2);
+        assert_eq!(state.num_playing, 2);
+        assert_eq!(ranks[0] & !RANK_TIE, 0);
+        assert_eq!(ranks[1] & !RANK_TIE, 0);
+        // team path: tied -> rank 2
+        let mut state2 = MatchState::default();
+        let ranks2 = state2.calculate_counts(&clients, GT_TEAM, 5, 5);
+        assert_eq!(ranks2[0], 2);
+        let ranks3 = state2.calculate_counts(&clients, GT_TEAM, 6, 5);
+        assert_eq!(ranks3[0], 0);
+    }
+
+    #[test]
+    fn tournament_and_exit() {
+        let clients = vec![
+            RankInput { client_num: 5, team: 3, score: 0, spectator_time: 100, spectator_client: 1, spectator_state: 0, connected: 2 },
+            RankInput { client_num: 6, team: 3, score: 0, spectator_time: 50, spectator_client: 1, spectator_state: 0, connected: 2 },
+        ];
+        assert_eq!(select_tournament_candidate(&clients), Some(6));
+        let state = MatchState::default();
+        assert!(!state.should_queue_intermission(false));
+        let gates = ExitGates { time_limit: 10, frag_limit: 5, capture_limit: 0, game_type: GT_FFA };
+        assert_eq!(state.check_exit(&gates, false, 0, 0, 0, 4, 600_000), 1);
+        assert_eq!(state.check_exit(&gates, true, 0, 0, 0, 4, 600_000), 0);
+    }
+}
+
 #[cfg(test)]
 mod q3_match_tests {
     use super::*;

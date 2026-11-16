@@ -3,8 +3,8 @@
 //! Port of the message readers in `createKexContext` in
 //! `src/network/q2/codecs/kexdemo.ts`: damage indicators,
 //! POI, help path, muzzleflash3, achievement, locprint,
-//! splitclient, and sound. Compressed configstrings stay
-//! with the zlib dependency.
+//! splitclient, sound, and the compressed configstring blast
+//! (zlib via `flate2`, mirroring `inflateSync` in the TS port).
 
 use crate::coord::MessageReader;
 
@@ -23,13 +23,20 @@ pub struct DamageIndicator {
     pub direction: [f64; 3],
 }
 
-/// `readDamageKex`.
+/// `readDamageKex` (`createKexContext` in
+/// `src/network/q2/codecs/kexdemo.ts`): count byte, then per
+/// indicator an encoded byte plus a vertex-normal `MSG_ReadDir`
+/// byte.
 pub fn read_damage_kex(reader: &mut MessageReader<'_>) -> Vec<DamageIndicator> {
     let count = reader.byte() as usize;
     let mut result = Vec::new();
     for i in 0..count {
         let encoded = reader.byte() as i32;
-        let direction = [reader.float() as f64, reader.float() as f64, reader.float() as f64];
+        let dir_index = reader.byte() as usize;
+        let direction = crate::q2_anorms::BYTE_DIRS
+            .get(dir_index)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
         if i >= MAX_DAMAGE_INDICATORS {
             continue;
         }
@@ -75,13 +82,18 @@ pub struct HelpPath {
     pub dir: [f64; 3],
 }
 
-/// `readHelpPathKex`.
+/// `readHelpPathKex` (`createKexContext` in
+/// `src/network/q2/codecs/kexdemo.ts`): start byte, three floats,
+/// then a vertex-normal `MSG_ReadDir` byte.
 pub fn read_help_path_kex(reader: &mut MessageReader<'_>) -> HelpPath {
-    HelpPath {
-        start: reader.byte() != 0,
-        pos: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
-        dir: [reader.float() as f64, reader.float() as f64, reader.float() as f64],
-    }
+    let start = reader.byte() != 0;
+    let pos = [reader.float() as f64, reader.float() as f64, reader.float() as f64];
+    let dir_index = reader.byte() as usize;
+    let dir = crate::q2_anorms::BYTE_DIRS
+        .get(dir_index)
+        .copied()
+        .unwrap_or([0.0, 0.0, 0.0]);
+    HelpPath { start, pos, dir }
 }
 
 /// `readMuzzleflash3Kex`.
@@ -122,6 +134,55 @@ pub fn read_locprint_kex(reader: &mut MessageReader<'_>) -> Result<Locprint, Str
 /// `readSplitclientKex`.
 pub fn read_splitclient_kex(reader: &mut MessageReader<'_>) -> i32 {
     reader.byte() as i32
+}
+
+/// `KexConfigstringRecordT` in `src/network/q2/codecs/kexdemo.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigStringRecord {
+    pub index: i32,
+    pub value: String,
+}
+
+/// zlib-decompress (RFC 1950) with the expected uncompressed length
+/// as the output bound, like `inflateSync`'s `maxOutputLength`.
+fn zlib_inflate(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut inflated = Vec::new();
+    let mut limited = decoder.take(uncompressed_len as u64 + 1);
+    limited
+        .read_to_end(&mut inflated)
+        .map_err(|_| "kexdemo: zlib inflate failed".to_string())?;
+    if inflated.len() != uncompressed_len {
+        return Err("kexdemo: zlib inflate failed".to_string());
+    }
+    Ok(inflated)
+}
+
+/// `readConfigblastKex` (`createKexContext` in
+/// `src/network/q2/codecs/kexdemo.ts`): two `MSG_ReadWord` lengths,
+/// a zlib blob (`inflateSync`), then `(index, value)` pairs.
+pub fn read_configblast_kex(
+    reader: &mut MessageReader<'_>,
+) -> Result<Vec<ConfigStringRecord>, String> {
+    let compressed_len = reader.short() as u32 as usize;
+    let uncompressed_len = reader.short() as u32 as usize;
+    let compressed = reader.read_data(compressed_len);
+    if reader.badread {
+        return Err("kexdemo: truncated configblast".to_string());
+    }
+    let inflated = zlib_inflate(&compressed, uncompressed_len)?;
+    let mut buf = MessageReader::new(&inflated);
+    let mut records = Vec::new();
+    while buf.offset < buf.len() {
+        let index = buf.short() as u32 as i32;
+        let value = buf.string(2047);
+        records.push(ConfigStringRecord { index, value });
+        if buf.badread {
+            break;
+        }
+    }
+    Ok(records)
 }
 
 /// KEX sound bits.
@@ -198,16 +259,16 @@ mod kex_messages_tests {
 
     #[test]
     fn damage() {
-        let mut bytes = vec![1u8, 0b1100_1111];
-        for value in [1.0f32, 2.0, 3.0] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
+        // TS `readDamageKex`: count, encoded byte, MSG_ReadDir byte
+        // (vertex-normal index). Index 5 is [0,0,1] in bytedirs.
+        let bytes = vec![1u8, 0b1100_1111, 5u8];
         let mut reader = MessageReader::new(&bytes);
         let indicators = read_damage_kex(&mut reader);
         assert_eq!(indicators.len(), 1);
         assert_eq!(indicators[0].damage, 15);
         assert!(indicators[0].shield);
-        assert_eq!(indicators[0].direction, [1.0, 2.0, 3.0]);
+        assert!(indicators[0].armor);
+        assert_eq!(indicators[0].direction, [0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -247,5 +308,43 @@ mod kex_messages_tests {
         assert_eq!(read_muzzleflash3_kex(&mut MessageReader::new(&[1, 0, 2, 0])), (1, 2));
         assert_eq!(read_achievement_kex(&mut MessageReader::new(b"win\0")), "win");
         assert_eq!(read_splitclient_kex(&mut MessageReader::new(&[3u8])), 3);
+    }
+
+    #[test]
+    fn configblast_round_trip() {
+        use std::io::Write as _;
+        // Build the inflated payload: (index, value) pairs.
+        let mut inflated = Vec::new();
+        inflated.extend_from_slice(&7i16.to_le_bytes());
+        inflated.extend_from_slice(b"sv_map=dm1\0");
+        inflated.extend_from_slice(&42i16.to_le_bytes());
+        inflated.extend_from_slice(b"hello\0");
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&inflated).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(compressed.len() as i16).to_le_bytes());
+        bytes.extend_from_slice(&(inflated.len() as i16).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+        let mut reader = MessageReader::new(&bytes);
+        let records = read_configblast_kex(&mut reader).unwrap();
+        assert_eq!(
+            records,
+            vec![
+                ConfigStringRecord {
+                    index: 7,
+                    value: "sv_map=dm1".to_string()
+                },
+                ConfigStringRecord {
+                    index: 42,
+                    value: "hello".to_string()
+                },
+            ]
+        );
+        // Length mismatch surfaces as an error, not partial records.
+        let mut bad = bytes.clone();
+        bad[3] = 255;
+        let mut reader = MessageReader::new(&bad);
+        assert!(read_configblast_kex(&mut reader).is_err());
     }
 }

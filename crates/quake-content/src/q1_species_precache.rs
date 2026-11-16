@@ -234,6 +234,132 @@ pub fn army_precache_count() -> usize {
     ARMY_MODELS.len() + ARMY_SOUNDS.len()
 }
 
+// --- Live layer (base/species.ts `precacheId1Monster`) ---
+// Drives the live `PrecacheRegistry`; unknown species fails closed.
+
+use crate::q1_entity_services::Q1EntityServices;
+
+pub fn precache_id1_monster_live(game: &mut Q1EntityServices, species: &str) -> Result<(), String> {
+    match species {
+        "army" => {
+            for m in ARMY_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in ARMY_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "dog" => {
+            for m in DOG_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in DOG_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "knight" => {
+            for m in KNIGHT_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in KNIGHT_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "enforcer" => {
+            for m in ENFORCER_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in ENFORCER_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "demon" => {
+            for m in DEMON_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in DEMON_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "ogre" => {
+            for m in OGRE_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in OGRE_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "hellknight" => {
+            for m in HELLKNIGHT_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in HELLKNIGHT_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "shambler" => {
+            for m in SHAMBLER_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in SHAMBLER_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "wizard" => {
+            for m in WIZARD_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in WIZARD_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "shalrath" => {
+            for m in SHALRATH_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in SHALRATH_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "tarbaby" => {
+            game.precaches.model_checked(&army_model(TARBABY_MODEL))?;
+            for s in TARBABY_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "fish" => {
+            game.precaches.model_checked(&army_model(FISH_MODEL))?;
+            for s in FISH_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "zombie" => {
+            for m in ZOMBIE_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in ZOMBIE_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "boss" => {
+            for m in BOSS_MODELS {
+                game.precaches.model_checked(&army_model(m))?;
+            }
+            for s in BOSS_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        "oldone" => {
+            game.precaches.model_checked(&army_model(OLDONE_MODEL))?;
+            for s in OLDONE_SOUNDS {
+                game.precaches.sound_checked(s)?;
+            }
+        }
+        other => return Err(format!("No id1 base monster precaches for {other}")),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod q1_species_precache_tests {
     use super::*;
@@ -248,5 +374,32 @@ mod q1_species_precache_tests {
         assert!(army_model_valid("gib3"));
         assert!(!army_model_valid("gib4"));
         assert_eq!(army_precache_count(), 12);
+    }
+}
+
+#[cfg(test)]
+mod q1_species_precache_live_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Arc;
+
+    struct Host;
+    impl Q1FoundationHost for Host {}
+
+    #[test]
+    fn precache_all_species() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host);
+        for species in [
+            "army", "dog", "knight", "enforcer", "demon", "ogre", "hellknight", "shambler", "wizard",
+            "shalrath", "tarbaby", "fish", "zombie", "boss", "oldone",
+        ] {
+            precache_id1_monster_live(&mut game, species).expect(species);
+        }
+        let snap = game.precaches.snapshot();
+        assert!(snap.models.contains(&"progs/soldier.mdl".to_string()));
+        assert!(snap.models.contains(&"progs/oldone.mdl".to_string()));
+        assert!(snap.sounds.contains(&"soldier/sight1.wav".to_string()));
+        assert!(precache_id1_monster_live(&mut game, "nope").is_err());
     }
 }

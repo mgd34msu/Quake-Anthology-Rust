@@ -213,3 +213,157 @@ pub trait SourceMatchServices {
     fn objectives(&mut self) -> Vec<ObjectiveRow>;
     fn gates(&mut self) -> Vec<MissionGate>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team_values() -> Vec<SourceTeamValue> {
+        vec![
+            SourceTeamValue {
+                value: 0.0,
+                team: None,
+            },
+            SourceTeamValue {
+                value: 1.0,
+                team: Some("red".to_string()),
+            },
+            SourceTeamValue {
+                value: 2.0,
+                team: Some("blue".to_string()),
+            },
+        ]
+    }
+
+    struct FakePlayer {
+        team: Option<String>,
+        score: f64,
+    }
+
+    impl SourceMatchPlayer for FakePlayer {
+        fn owner(&self) -> &ProviderId {
+            static OWNER: ProviderId = String::new();
+            &OWNER
+        }
+        fn team(&self) -> Option<String> {
+            self.team.clone()
+        }
+        fn score(&self) -> f64 {
+            self.score
+        }
+        fn set_team(&mut self, team: Option<String>) {
+            self.team = team;
+        }
+        fn set_score(&mut self, score: f64) {
+            self.score = score;
+        }
+    }
+
+    struct FakeServices {
+        team: Option<String>,
+        score: f64,
+    }
+
+    impl SourceMatchServices for FakeServices {
+        fn player(&mut self, _actor: &ActorId) -> Result<Option<Box<dyn SourceMatchPlayer>>, String> {
+            Ok(Some(Box::new(FakePlayer {
+                team: self.team.clone(),
+                score: self.score,
+            })))
+        }
+        fn bind_objective(&mut self, _b: Box<dyn SourceObjectiveBinding>) -> Result<u64, String> {
+            Err("not used".to_string())
+        }
+        fn unbind_objective(&mut self, _t: u64) -> bool {
+            false
+        }
+        fn objective(&mut self, _id: &str) -> Option<SourceObjectiveState> {
+            None
+        }
+        fn change_objective(
+            &mut self,
+            _id: &str,
+            _r: SourceObjectiveChange,
+        ) -> Result<Option<SourceObjectiveState>, String> {
+            Ok(None)
+        }
+        fn objectives(&mut self) -> Vec<ObjectiveRow> {
+            Vec::new()
+        }
+        fn gates(&mut self) -> Vec<MissionGate> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn team_round_trip_matches_ts() {
+        // `sourceTeam`/`originalTeam` in `contracts/source-match.ts` map
+        // the declared original values to shared team identities.
+        let values = team_values();
+        assert_eq!(source_team(&values, 1.0).unwrap(), Some("red".to_string()));
+        assert_eq!(source_team(&values, 0.0).unwrap(), None);
+        assert_eq!(original_team(&values, &Some("blue".to_string())).unwrap(), 2.0);
+        assert!(source_team(&values, 9.0).is_err());
+        assert!(original_team(&values, &Some("green".to_string())).is_err());
+    }
+
+    #[test]
+    fn field_validation_matches_ts() {
+        // `validateSourceMatchField` requires distinct values and
+        // identities; empty teams are rejected.
+        assert!(validate_source_match_field(&SourceMatchField::Score).is_ok());
+        assert!(validate_source_match_field(&SourceMatchField::Team {
+            values: team_values()
+        })
+        .is_ok());
+        assert!(validate_source_match_field(&SourceMatchField::Team { values: vec![] }).is_err());
+        let dup = vec![
+            SourceTeamValue {
+                value: 1.0,
+                team: Some("red".to_string()),
+            },
+            SourceTeamValue {
+                value: 1.0,
+                team: Some("blue".to_string()),
+            },
+        ];
+        assert!(validate_source_match_field(&SourceMatchField::Team { values: dup }).is_err());
+    }
+
+    #[test]
+    fn score_requires_int32() {
+        // `sourceScore` in `contracts/source-match.ts`.
+        assert_eq!(source_score(42.0).unwrap(), 42.0);
+        assert!(source_score(1.5).is_err());
+    }
+
+    #[test]
+    fn score_field_reads_player_score() {
+        let mut services = Some(FakeServices {
+            team: None,
+            score: 7.0,
+        });
+        let owner = crate::identity::create_identity_owner("test");
+        let actor = owner.actor(1, 1);
+        assert_eq!(
+            read_source_match_field(&mut services, &actor, &SourceMatchField::Score).unwrap(),
+            7.0
+        );
+        write_source_match_field(&mut services, &actor, &SourceMatchField::Score, 3.0).unwrap();
+    }
+
+    #[test]
+    fn services_required_error_matches_ts() {
+        // `readSourceMatchField` without destination services throws
+        // "Component match fields require destination match services".
+        let mut none: Option<FakeServices> = None;
+        let owner = crate::identity::create_identity_owner("test");
+        let actor = owner.actor(1, 1);
+        let err = read_source_match_field(&mut none, &actor, &SourceMatchField::Score)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Component match fields require destination match services"
+        );
+    }
+}

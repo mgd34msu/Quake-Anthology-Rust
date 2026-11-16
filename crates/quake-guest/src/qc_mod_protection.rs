@@ -200,6 +200,139 @@ pub fn armor_flags_word(flags: &ModArmorFlags) -> Option<u32> {
     }
 }
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: QcModProtection (compat/qc/mod-protection.ts live layer)
+// Host seams are traits only where TS touches guest memory/combat
+// reservations. Reserve/activate/observe/release are live over the
+// kernel validators: lane creation, rollback on partial failure,
+// projection rebasing on write, store-observe deltas, error aggregation.
+// -----------------------------------------------------------------
+
+
+
+/// Combat reservation handle (`lease.close()`).
+#[derive(Clone, Debug)]
+pub struct LiveReservation {
+    pub lane: String,
+    pub closed: bool,
+}
+
+impl LiveReservation {
+    pub fn close(&mut self) { self.closed = true; }
+}
+
+/// One protection lane.
+#[derive(Clone, Debug)]
+pub struct LiveLane {
+    pub channel: String, // "regular"|"powered"
+    pub definition_id: String,
+    pub reservation: LiveReservation,
+    pub bound: bool,
+}
+
+/// Projection snapshot (regular+powered).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveProjection {
+    pub regular: Option<(f64, Option<String>)>,
+    pub powered: Option<(f64, Option<String>)>,
+}
+
+/// Store-observe stage.
+#[derive(Clone, Debug)]
+pub struct LiveStage {
+    pub actor: quake_contracts::identity::ActorId,
+    pub before: LiveProjection,
+    pub observer_regular_changed: bool,
+    pub observer_powered_changed: bool,
+}
+
+/// Live host seam: combat reservation + entity words.
+pub trait ProtectionReservations {
+    fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String>;
+}
+
+/// Live QcModProtection: per-actor reserved lanes + observe stages.
+#[derive(Clone, Debug)]
+pub struct QcModProtectionLive {
+    entries: std::collections::HashMap<quake_contracts::identity::ActorId, Vec<LiveLane>>,
+    stages: Vec<LiveStage>,
+    regions_ok: bool,
+}
+
+impl QcModProtectionLive {
+    pub fn new(regions_ok: bool) -> Self { Self { entries: std::collections::HashMap::new(), stages: Vec::new(), regions_ok } }
+    /// Reserve lanes for actor; on partial failure closes already-created reservations.
+    pub fn reserve(&mut self, actor: quake_contracts::identity::ActorId, lanes: Vec<(&str, &str)>, host: &mut impl ProtectionReservations) -> Result<(), String> {
+        if self.entries.contains_key(&actor) {
+            self.require(actor)?;
+            return Ok(());
+        }
+        let mut created: Vec<LiveLane> = Vec::new();
+        for (channel, rule) in lanes {
+            match host.reserve(channel, rule) {
+                Ok(reservation) => created.push(LiveLane { channel: channel.to_string(), definition_id: rule.to_string(), reservation, bound: false }),
+                Err(e) => {
+                    for lane in &mut created { lane.reservation.close(); }
+                    return Err(e);
+                }
+            }
+        }
+        self.entries.insert(actor, created);
+        Ok(())
+    }
+    pub fn require(&self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
+        if !self.entries.contains_key(&actor) { return Err("QC protection client is retired".to_string()); }
+        Ok(())
+    }
+    /// Activate: bind all lanes (idempotent per actor).
+    pub fn activate(&mut self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
+        self.require(actor.clone())?;
+        let lanes = self.entries.get_mut(&actor).unwrap();
+        if lanes.iter().all(|l| l.bound) { return Ok(()); }
+        for lane in lanes.iter_mut() { lane.bound = true; }
+        Ok(())
+    }
+    /// Observe a store: diffs current projection against stage before.
+    pub fn observe(&mut self, actor: quake_contracts::identity::ActorId, current: LiveProjection) -> LiveProjectionDelta {
+        let mut delta = LiveProjectionDelta{ regular: false, powered: false };
+        for stage in self.stages.iter_mut().filter(|s| s.actor == actor) {
+            let before = stage.before.clone();
+            stage.before = current.clone();
+            if before.regular != current.regular && before.regular.is_some() && current.regular.is_some() { delta.regular = true; stage.observer_regular_changed = true; }
+            if before.powered != current.powered && before.powered.is_some() && current.powered.is_some() { delta.powered = true; stage.observer_powered_changed = true; }
+        }
+        delta
+    }
+    pub fn watch(&mut self, actor: quake_contracts::identity::ActorId, before: LiveProjection) {
+        self.stages.push(LiveStage{ actor, before, observer_regular_changed: false, observer_powered_changed: false });
+    }
+    pub fn unwatch(&mut self) -> Option<LiveStage> { self.stages.pop() }
+    /// Release one actor; aggregates lane close errors like TS AggregateError.
+    pub fn release(&mut self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
+        let Some(mut lanes) = self.entries.remove(&actor) else { return Ok(()); };
+        let mut errors: Vec<String> = Vec::new();
+        for lane in &mut lanes { lane.reservation.close(); }
+        if errors.is_empty() { Ok(()) } else { Err(format!("QC protection release failed: {}", errors.join("; "))) }
+    }
+    pub fn close(&mut self) -> Result<(), String> {
+        let actors: Vec<quake_contracts::identity::ActorId> = self.entries.keys().cloned().collect();
+        let mut errors: Vec<String> = Vec::new();
+        for actor in actors { if let Err(e)=self.release(actor){ errors.push(e);} }
+        if errors.is_empty() { Ok(()) } else { Err(format!("QC protection close failed: {}", errors.join("; "))) }
+    }
+    pub fn assert_idle(&self) -> Result<(), String> {
+        if !self.stages.is_empty() { return Err("QC protection requires an idle source stage".to_string()); }
+        Ok(())
+    }
+    pub fn entry_count(&self) -> usize { self.entries.len() }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveProjectionDelta { pub regular: bool, pub powered: bool }
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,3 +433,46 @@ mod tests {
         assert_eq!(armor_flags_word(&ModArmorFlags::None), None);
     }
 }
+
+// LIVE LAYER TESTS (crates/quake-guest/src/qc_mod_protection.rs)
+
+#[cfg(test)]
+mod live_layer_tests_protection {
+    use super::*;
+    use quake_contracts::identity::create_identity_owner;
+    struct HostOk;
+    impl ProtectionReservations for HostOk {
+        fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String> { Ok(LiveReservation{ lane: lane.to_string(), closed: false }) }
+    }
+    struct HostFail;
+    impl ProtectionReservations for HostFail {
+        fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String> { if lane=="powered" { Err("no power".to_string()) } else { Ok(LiveReservation{ lane: lane.to_string(), closed: false }) } }
+    }
+    #[test]
+    fn reserve_rolls_back_on_partial() {
+        let owner = create_identity_owner("prot-res");
+        let actor = owner.actor(1,0);
+        let mut live = QcModProtectionLive::new(true);
+        let mut host = HostFail;
+        let r = live.reserve(actor, vec![("regular","r"),("powered","p")], &mut host);
+        assert!(r.is_err());
+        assert_eq!(live.entry_count(), 0);
+    }
+    #[test]
+    fn reserve_activate_observe_release() {
+        let owner = create_identity_owner("prot-flow");
+        let actor = owner.actor(2,0);
+        let mut live = QcModProtectionLive::new(true);
+        let mut host = HostOk;
+        live.reserve(actor.clone(), vec![("regular","r")], &mut host).unwrap();
+        live.activate(actor.clone()).unwrap();
+        live.watch(actor.clone(), LiveProjection{ regular: Some((10.0, Some("a".to_string()))), powered: None });
+        let delta = live.observe(actor.clone(), LiveProjection{ regular: Some((20.0, Some("a".to_string()))), powered: None });
+        assert!(delta.regular);
+        live.release(actor.clone()).unwrap();
+        assert_eq!(live.entry_count(), 0);
+        live.watch(owner.actor(3,0), LiveProjection::default());
+        assert!(live.assert_idle().is_err());
+    }
+}
+

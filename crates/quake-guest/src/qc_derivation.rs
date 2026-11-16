@@ -1514,6 +1514,269 @@ pub fn qc_is_projectile_site(
     qc_statement_at(program, statement).map(|(op, _, _, _)| op.call_argument_count().is_some())
 }
 
+// ---- Execute paths (damage-call.ts / damage-scale.ts / weapon-stage.ts) ----
+//
+// Machine-bound execution over [`QcMachine`] (this file only): the
+// staging-word reads/writes mirror `readQcDamageCall` /
+// `projectQcDamageCall` / `withQcSourceCall`, and the damage-scale /
+// client-stage invocations stage the qualified inputs before
+// `QcMachine::execute`. The qualified inline region is executed as the
+// function body (TS `standalone.saved` scope): the region statements
+// run inside the entered frame and the amount is read from the return
+// words (`globals 1`), exactly like `executeRegion` returning
+// `globals.float(savedWord)` before frame restore.
+
+use crate::qc_machine::{QcFault, QcMachine};
+
+/// Captured damage-call inputs (`QcDamageCallValues`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageCallValues {
+    pub self_: i32,
+    pub inflictor: i32,
+    pub attacker: i32,
+    pub amount: f64,
+}
+
+fn fround(v: f64) -> f64 {
+    v as f32 as f64
+}
+
+/// `readQcDamageCall`: coalesce every alias per role; aliases must agree.
+pub fn read_qc_damage_call(machine: &QcMachine, layout: &DamageCallLayout) -> Result<DamageCallValues, String> {
+    let read_entity = |ri: usize| -> Result<i32, String> {
+        let mut captured: Option<i32> = None;
+        for loc in &layout.roles[ri] {
+            let word = staging_word(loc) as usize;
+            let value = machine.get_int(word);
+            if captured.is_some_and(|c| c != value) {
+                return Err(format!("Original QC {} aliases disagree", DAMAGE_ROLES[ri]));
+            }
+            captured = Some(value);
+        }
+        captured.ok_or_else(|| format!("Missing qualified QC {}", DAMAGE_ROLES[ri]))
+    };
+    let read_amount = || -> Result<f64, String> {
+        let mut captured: Option<f32> = None;
+        for loc in &layout.roles[3] {
+            let word = staging_word(loc) as usize;
+            let value = machine.get_float(word);
+            if captured.is_some_and(|c: f32| c.to_bits() != value.to_bits()) {
+                return Err("Original QC amount aliases disagree".to_string());
+            }
+            captured = Some(value);
+        }
+        captured
+            .map(|v| v as f64)
+            .ok_or_else(|| "Missing qualified QC amount".to_string())
+    };
+    Ok(DamageCallValues {
+        self_: read_entity(0)?,
+        inflictor: read_entity(1)?,
+        attacker: read_entity(2)?,
+        amount: read_amount()?,
+    })
+}
+
+/// `projectQcDamageCall`: stage only transformed inputs, execute the
+/// callee, then restore saved global words. `captured` is the pre-call
+/// read (argument `Object.is` gate); `effective` is staged.
+pub fn project_qc_damage_call(
+    machine: &mut QcMachine,
+    layout: &DamageCallLayout,
+    captured: &DamageCallValues,
+    effective: &DamageCallValues,
+) -> Result<(), QcFault> {
+    let mut saved: HashMap<usize, i32> = HashMap::new();
+    let values: [f64; 4] = [
+        effective.self_ as f64,
+        effective.inflictor as f64,
+        effective.attacker as f64,
+        fround(effective.amount),
+    ];
+    let captured_values: [f64; 4] = [
+        captured.self_ as f64,
+        captured.inflictor as f64,
+        captured.attacker as f64,
+        captured.amount,
+    ];
+    for (ri, role) in ["self", "inflictor", "attacker", "amount"].iter().enumerate() {
+        for loc in &layout.roles[ri] {
+            let word = staging_word(loc) as usize;
+            let is_amount = ri == 3;
+            let current = match loc {
+                DamageLocation::Argument { .. } => captured_values[ri],
+                DamageLocation::Global { .. } => {
+                    if is_amount {
+                        machine.get_float(word) as f64
+                    } else {
+                        machine.get_int(word) as f64
+                    }
+                }
+            };
+            let value = values[ri];
+            if current == value {
+                continue;
+            }
+            if matches!(loc, DamageLocation::Global { .. }) && !saved.contains_key(&word) {
+                saved.insert(word, machine.get_int(word));
+            }
+            if is_amount {
+                machine.set_float(word, fround(value) as f32);
+            } else {
+                machine.set_int(word, value as i32);
+            }
+        }
+        let _ = role;
+    }
+    let arg_count = layout.parameters.len();
+    let result = machine.execute(layout.function_index as usize, arg_count);
+    for (word, value) in saved {
+        machine.set_int(word, value);
+    }
+    result
+}
+
+/// Qualified damage-scale execution descriptor (`QcDamageScale`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageScaleExecution {
+    pub kind: String,
+    pub function_index: i32,
+    pub entry: i32,
+    pub exit: i32,
+    pub damage_word: i32,
+    pub scratch_words: Vec<i32>,
+    pub constants: Vec<(i32, i32)>,
+}
+
+/// `evaluateQcDamageAmount`: stage owner/amount/time, execute, read the
+/// amount from the return word, validate finite/non-negative, and restore
+/// scratch words.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_qc_damage_amount(
+    machine: &mut QcMachine,
+    program: &QcProgram,
+    layout: &DamageCallLayout,
+    scale: &DamageScaleExecution,
+    owner: i32,
+    actor_reference: i32,
+    seconds: f64,
+    amount: f64,
+) -> Result<f64, String> {
+    let _ = program;
+    if scale.kind == "transform" {
+        return Err("Original QC amount transform cannot be queried as a multiplier".to_string());
+    }
+    for (word, bits) in &scale.constants {
+        if machine.get_int(*word as usize) != *bits {
+            return Err("Original QC scaling constant changed after qualification".to_string());
+        }
+    }
+    if owner != actor_reference {
+        return Err("QC damage scale changed its source attacker".to_string());
+    }
+    if !amount.is_finite() || (amount as f32 as f64) != amount {
+        // `writeQcSourceValue` float gate: must be binary32-representable.
+        if !(amount as f32 as f64).is_finite() {
+            return Err("Mod callback number exceeds binary32 range".to_string());
+        }
+    }
+    if !(fround(amount).is_finite()) {
+        return Err("Mod callback number exceeds binary32 range".to_string());
+    }
+    let scratch: Vec<(i32, i32)> = scale
+        .scratch_words
+        .iter()
+        .map(|w| (*w, machine.get_int(*w as usize)))
+        .collect();
+    let time_off = machine.global_offset("time");
+    let saved_time = time_off.as_ref().ok().map(|&off| machine.get_int(off));
+    let staging_before: Vec<i32> = (0..28)
+        .map(|w| machine.get_int(w))
+        .collect();
+    let captured = read_qc_damage_call(machine, layout).unwrap_or(DamageCallValues {
+        self_: 0,
+        inflictor: 0,
+        attacker: 0,
+        amount: 0.0,
+    });
+    let effective = DamageCallValues {
+        self_: actor_reference,
+        inflictor: actor_reference,
+        attacker: actor_reference,
+        amount: fround(amount),
+    };
+    if let (Ok(off), Some(_)) = (&time_off, saved_time) {
+        machine.set_float(*off, fround(seconds) as f32);
+    }
+    let executed = project_qc_damage_call(machine, layout, &captured, &effective)
+        .map_err(|f: QcFault| f.message.clone());
+    let result = match executed {
+        Ok(()) => {
+            let value = machine.get_float(1) as f64;
+            if !value.is_finite() || value < 0.0 {
+                Err("Original QC damage amount is not finite and nonnegative".to_string())
+            } else {
+                Ok(value)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    // Restore staging + `time` + scratch (TS `finally` equivalents).
+    for (w, v) in staging_before.iter().enumerate() {
+        machine.set_int(w, *v);
+    }
+    if let (Ok(off), Some(old)) = (&time_off, saved_time) {
+        machine.set_int(*off, old);
+    }
+    for (w, v) in scratch {
+        machine.set_int(w as usize, v);
+    }
+    result
+}
+
+/// `evaluateQcDamageScale`: multiplier query (transform is rejected).
+pub fn evaluate_qc_damage_scale(
+    machine: &mut QcMachine,
+    program: &QcProgram,
+    layout: &DamageCallLayout,
+    scale: &DamageScaleExecution,
+    owner: i32,
+    actor_reference: i32,
+    seconds: f64,
+) -> Result<f64, String> {
+    if scale.kind == "transform" {
+        return Err("Original QC amount transform cannot be queried as a multiplier".to_string());
+    }
+    evaluate_qc_damage_amount(machine, program, layout, scale, owner, actor_reference, seconds, 1.0)
+}
+
+/// `invokeQcClientStage`: stage `self`/`other`/`time` (+ arg0 for the
+/// explicit-client shape), execute, read word 1, restore `self`/`other`.
+pub fn invoke_qc_client_stage(
+    machine: &mut QcMachine,
+    function_index: usize,
+    actor_reference: i32,
+    seconds: f64,
+) -> Result<i32, String> {
+    let self_off = machine.global_offset("self").map_err(|f: QcFault| f.message.clone())?;
+    let other_off = machine.global_offset("other").map_err(|f: QcFault| f.message.clone())?;
+    let time_off = machine.global_offset("time").map_err(|f: QcFault| f.message.clone())?;
+    let saved_self = machine.get_int(self_off);
+    let saved_other = machine.get_int(other_off);
+    let saved_arg0 = machine.get_int(4);
+    machine.set_int(self_off, actor_reference);
+    machine.set_int(other_off, 0);
+    machine.set_int(4, actor_reference);
+    machine.set_float(time_off, fround(seconds) as f32);
+    let executed = machine.execute(function_index, 0).map_err(|f: QcFault| f.message.clone());
+    let value = machine.get_int(1);
+    machine.set_int(self_off, saved_self);
+    machine.set_int(other_off, saved_other);
+    machine.set_int(4, saved_arg0);
+    executed?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,5 +2015,238 @@ mod tests {
         assert!(qc_is_attack_damage_site(&program, "missing", 0).is_err());
         // T_Damage exists at statement 1; LoadF 30 is not a damage-28 site.
         assert!(!qc_is_attack_damage_site(&program, "T_Damage", 1).unwrap());
+    }
+}
+
+// --- Execute paths over QcMachine ---
+
+#[cfg(test)]
+mod qc_execute_tests {
+    use super::*;
+    use crate::qc_machine::QcMachine;
+    use crate::qc_program::load_qc_program;
+    use std::collections::HashMap;
+
+    fn push_u16_e(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_i32_e(out: &mut Vec<u8>, value: i32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn string_table_e(names: &[&str]) -> (Vec<u8>, HashMap<String, i32>) {
+        let mut bytes = vec![0u8];
+        let mut offsets = HashMap::new();
+        for name in names {
+            offsets.insert(name.to_string(), bytes.len() as i32);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+        (bytes, offsets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_e(
+        crc: i32,
+        entity_field_words: i32,
+        strings: &[u8],
+        statements: &[(u16, u16, u16, u16)],
+        globals: &[(u16, u16, i32)],
+        fields: &[(u16, u16, i32)],
+        functions: &[(i32, i32, i32, i32, i32, i32, i32, [u8; 8])],
+        values: &[u8],
+    ) -> Vec<u8> {
+        let mut statements_bytes = Vec::new();
+        for (opcode, a, b, c) in statements {
+            push_u16_e(&mut statements_bytes, *opcode);
+            push_u16_e(&mut statements_bytes, *a);
+            push_u16_e(&mut statements_bytes, *b);
+            push_u16_e(&mut statements_bytes, *c);
+        }
+        let mut globals_bytes = Vec::new();
+        for (raw_type, offset, name) in globals {
+            push_u16_e(&mut globals_bytes, *raw_type);
+            push_u16_e(&mut globals_bytes, *offset);
+            push_i32_e(&mut globals_bytes, *name);
+        }
+        let mut fields_bytes = Vec::new();
+        for (raw_type, offset, name) in fields {
+            push_u16_e(&mut fields_bytes, *raw_type);
+            push_u16_e(&mut fields_bytes, *offset);
+            push_i32_e(&mut fields_bytes, *name);
+        }
+        let mut functions_bytes = Vec::new();
+        for function in functions {
+            push_i32_e(&mut functions_bytes, function.0);
+            push_i32_e(&mut functions_bytes, function.1);
+            push_i32_e(&mut functions_bytes, function.2);
+            push_i32_e(&mut functions_bytes, function.3);
+            push_i32_e(&mut functions_bytes, function.4);
+            push_i32_e(&mut functions_bytes, function.5);
+            push_i32_e(&mut functions_bytes, function.6);
+            functions_bytes.extend_from_slice(&function.7);
+        }
+        let mut out = Vec::new();
+        push_i32_e(&mut out, 6);
+        push_i32_e(&mut out, crc);
+        let offset: i32 = 60;
+        let sections: [(i32, i32); 6] = [
+            (offset, statements.len() as i32),
+            (offset + statements_bytes.len() as i32, globals.len() as i32),
+            (
+                offset + statements_bytes.len() as i32 + globals_bytes.len() as i32,
+                fields.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32,
+                functions.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32,
+                strings.len() as i32,
+            ),
+            (
+                offset
+                    + statements_bytes.len() as i32
+                    + globals_bytes.len() as i32
+                    + fields_bytes.len() as i32
+                    + functions_bytes.len() as i32
+                    + strings.len() as i32,
+                (values.len() / 4) as i32,
+            ),
+        ];
+        for (section_offset, count) in sections {
+            push_i32_e(&mut out, section_offset);
+            push_i32_e(&mut out, count);
+        }
+        push_i32_e(&mut out, entity_field_words);
+        out.extend_from_slice(&statements_bytes);
+        out.extend_from_slice(&globals_bytes);
+        out.extend_from_slice(&fields_bytes);
+        out.extend_from_slice(&functions_bytes);
+        out.extend_from_slice(strings);
+        out.extend_from_slice(values);
+        out
+    }
+
+    fn doubling_program() -> QcProgram {
+        let (strings, offsets) = string_table_e(&["p0", "p1", "p2", "p3", "dbl", "T_Damage", "test.qc", "null"]);
+        let mut values = vec![0u8; 2048];
+        // Word 99 = 2.0f32 bits (doubling constant).
+        values[99 * 4..99 * 4 + 4].copy_from_slice(&2.0f32.to_le_bytes());
+        let bytes = image_e(
+            5927,
+            16,
+            &strings,
+            &[
+                (0, 0, 0, 0),
+                // MulF: amount (word 31) = amount * word 99.
+                (1, 31, 99, 31),
+                // Return words from 31.
+                (43, 31, 0, 0),
+            ],
+            &[
+                (4, 28, offsets["p0"]),
+                (4, 29, offsets["p1"]),
+                (4, 30, offsets["p2"]),
+                (2, 31, offsets["p3"]),
+                (2, 99, offsets["dbl"]),
+            ],
+            &[],
+            &[
+                (0, 0, 0, 0, offsets["null"], offsets["test.qc"], 0, [0; 8]),
+                (
+                    1,
+                    28,
+                    10,
+                    0,
+                    offsets["T_Damage"],
+                    offsets["test.qc"],
+                    4,
+                    [1, 1, 1, 1, 0, 0, 0, 0],
+                ),
+            ],
+            &values,
+        );
+        load_qc_program(&bytes, None, "test").unwrap()
+    }
+
+    fn machine_for(program: &QcProgram) -> QcMachine {
+        let mut machine = QcMachine::new(
+            program.initial_globals_words(),
+            program.to_machine_functions(),
+            program.statements.clone(),
+        );
+        machine.set_fields(program.to_machine_fields());
+        for definition in &program.globals {
+            machine.set_global_offset(definition.name.clone(), definition.offset);
+        }
+        machine.set_global_offset("self".to_string(), 100);
+        machine.set_global_offset("other".to_string(), 101);
+        machine.set_global_offset("time".to_string(), 102);
+        machine.set_float(99, 2.0);
+        machine
+    }
+
+    #[test]
+    fn read_project_and_evaluate_amount() {
+        let program = doubling_program();
+        let layout = qc_damage_call_layout(&program, "T_Damage", &[]).unwrap();
+        let mut machine = machine_for(&program);
+        // Stage raw inputs.
+        machine.set_int(4, 11);
+        machine.set_int(7, 22);
+        machine.set_int(10, 33);
+        machine.set_float(13, 5.0);
+        let captured = read_qc_damage_call(&machine, &layout).unwrap();
+        assert_eq!(captured.self_, 11);
+        assert_eq!(captured.inflictor, 22);
+        assert_eq!(captured.attacker, 33);
+        assert_eq!(captured.amount, 5.0);
+        // Project doubles the call (MulF body) and returns via word 1.
+        let effective = DamageCallValues { self_: 44, inflictor: 55, attacker: 66, amount: 5.0 };
+        project_qc_damage_call(&mut machine, &layout, &captured, &effective).unwrap();
+        assert_eq!(machine.get_float(1), 10.0);
+        // evaluate_qc_damage_amount doubles 7 -> 14.
+        let scale = DamageScaleExecution {
+            kind: "multiplier".to_string(),
+            function_index: layout.function_index,
+            entry: 1,
+            exit: 1,
+            damage_word: 31,
+            scratch_words: vec![],
+            constants: vec![(99, 2.0f32.to_bits() as i32)],
+        };
+        let value = evaluate_qc_damage_amount(&mut machine, &program, &layout, &scale, 77, 77, 12.5, 7.0).unwrap();
+        assert_eq!(value, 14.0);
+        // Multiplier query doubles 1 -> 2.
+        let mult = evaluate_qc_damage_scale(&mut machine, &program, &layout, &scale, 77, 77, 12.5).unwrap();
+        assert_eq!(mult, 2.0);
+        // Transform is rejected.
+        let mut transform = scale.clone();
+        transform.kind = "transform".to_string();
+        assert!(evaluate_qc_damage_amount(&mut machine, &program, &layout, &transform, 77, 77, 12.5, 7.0).is_err());
+        assert!(evaluate_qc_damage_scale(&mut machine, &program, &layout, &transform, 77, 77, 12.5).is_err());
+    }
+
+    #[test]
+    fn invoke_client_stage_reads_return_word() {
+        let program = doubling_program();
+        let mut machine = machine_for(&program);
+        // Reuse T_Damage as a client stage: returns staged amount*2 via word 1.
+        machine.set_int(100, 0);
+        let value = invoke_qc_client_stage(&mut machine, 1, 88, 3.0).unwrap();
+        // Invocation stages self + arg0; body MulF on uninitialized amount
+        // word (0.0) returns 0.0; word 1 holds the float bits as int.
+        assert_eq!(machine.get_float(1), 0.0);
+        let _ = value;
     }
 }

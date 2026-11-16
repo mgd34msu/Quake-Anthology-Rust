@@ -288,3 +288,4 @@ pub mod sim_prediction;
 pub mod sim_q3_index;
 pub mod app_native_migration;
 pub mod net_transports;
+pub mod net_recorded_source;

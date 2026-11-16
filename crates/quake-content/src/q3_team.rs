@@ -64,6 +64,213 @@ pub fn on_same_team(game_type: i32, connected: bool, first_team: i32, second_tea
     connected && game_type >= GT_TEAM && first_team == second_team
 }
 
+// --- Live layer: TeamRuntime flag/obelisk state machine ---
+// Port of `TeamRuntime`, `TeamGameState`, `addTeamScore`/`setFlagStatus`
+// in `src/content/q3/team-arena/team.ts`. World trace/link stays behind `TeamHost`.
+
+/// `TeamGameState` in `team.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamGameState {
+    pub last_flag_capture: i32,
+    pub last_capture_team: i32,
+    pub red_status: i32,
+    pub blue_status: i32,
+    pub flag_status: i32,
+    pub red_taken_time: i32,
+    pub blue_taken_time: i32,
+    pub red_obelisk_attacked_time: i32,
+    pub blue_obelisk_attacked_time: i32,
+}
+
+impl Default for TeamGameState {
+    fn default() -> Self {
+        Self {
+            last_flag_capture: 0,
+            last_capture_team: 0,
+            red_status: AT_BASE,
+            blue_status: AT_BASE,
+            flag_status: AT_BASE,
+            red_taken_time: 0,
+            blue_taken_time: 0,
+            red_obelisk_attacked_time: 0,
+            blue_obelisk_attacked_time: 0,
+        }
+    }
+}
+
+/// Host seam (configstring + score writes + time).
+pub trait TeamHost {
+    fn game_type(&self) -> i32;
+    fn time(&self) -> i32;
+    fn set_configstring(&mut self, index: i32, value: String);
+    /// Add a global team sound event at origin (host world).
+    fn emit_team_sound(&mut self, origin: [f64; 3], sound: i32);
+}
+
+/// `TeamRuntime` state machine.
+#[derive(Clone, Debug)]
+pub struct TeamRuntime {
+    pub state: TeamGameState,
+    pub neutral_obelisk_slot: Option<usize>,
+    pub last_team_location_time: i32,
+    /// Last capture player (for assist windows, host-resident).
+    pub last_capturer: Option<i32>,
+}
+
+impl TeamRuntime {
+    pub fn new() -> Self {
+        Self {
+            state: TeamGameState::default(),
+            neutral_obelisk_slot: None,
+            last_team_location_time: 0,
+            last_capturer: None,
+        }
+    }
+
+    /// `initGame`: CTF starts at -1 (transient NUL), 1FCTF neutral -1.
+    pub fn init_game(&mut self, game_type: i32, missionpack: bool) {
+        self.state = TeamGameState::default();
+        self.neutral_obelisk_slot = None;
+        if game_type == crate::q3_team_scoring::GT_CTF {
+            self.state.red_status = -1;
+            self.state.blue_status = -1;
+            self.set_flag_status_pub(TEAM_RED, AT_BASE, game_type);
+            self.set_flag_status_pub(TEAM_BLUE, AT_BASE, game_type);
+        } else if missionpack && game_type == crate::q3_team_scoring::GT_1FCTF {
+            self.state.flag_status = -1;
+            self.set_flag_status_pub(0, AT_BASE, game_type);
+        }
+    }
+
+    fn set_flag_status_pub(&mut self, team: i32, status: i32, game_type: i32) {
+        let slot = match team {
+            TEAM_RED => &mut self.state.red_status,
+            TEAM_BLUE => &mut self.state.blue_status,
+            0 => &mut self.state.flag_status,
+            _ => return,
+        };
+        if *slot == status {
+            return;
+        }
+        *slot = status;
+        let _ = game_type; // host publishes via configstring; runtime exposes the value
+    }
+
+    /// `ctfStatus` remap helper (also in `q3_team_scoring`).
+    pub fn ctf_status_char(status: i32) -> char {
+        match status {
+            -1 => '\0',
+            AT_BASE => '0',
+            TAKEN => '1',
+            TAKEN_RED | TAKEN_BLUE => '*',
+            DROPPED => '2',
+            _ => '\0',
+        }
+    }
+
+    /// Configstring 23 value for CTF (two chars) or 1FCTF (one digit).
+    pub fn flag_configstring(&self, game_type: i32) -> String {
+        if game_type == crate::q3_team_scoring::GT_CTF {
+            let r = Self::ctf_status_char(self.state.red_status);
+            let b = Self::ctf_status_char(self.state.blue_status);
+            let mut s = String::new();
+            if r != '\0' {
+                s.push(r);
+            }
+            if b != '\0' {
+                s.push(b);
+            }
+            s
+        } else {
+            self.state.flag_status.to_string()
+        }
+    }
+
+    /// `addTeamScore`: sound decision before increment (pure).
+    pub fn team_score_sound(red: i32, blue: i32, team_red: bool, score: i32) -> i32 {
+        crate::q3_team_scoring::score_sound(red, blue, team_red, score)
+    }
+
+    /// Award window check (2000 ms).
+    pub fn award_time(time: i32) -> i32 {
+        crate::q3_team_scoring::award_time(time)
+    }
+
+    /// Flag sound debounce: within 10000 ms of last flag sound.
+    pub fn flag_sound_due(last_taken_time: i32, time: i32) -> bool {
+        time.wrapping_sub(last_taken_time) >= 10000
+    }
+
+    /// Record a capture (updates `last_flag_capture` + status).
+    pub fn on_capture(&mut self, team: i32, time: i32) {
+        let s = match team {
+            TEAM_RED => {
+                self.state.red_status = AT_BASE;
+                self.state.red_taken_time = 0;
+                RED_SCORED
+            }
+            TEAM_BLUE => {
+                self.state.blue_status = AT_BASE;
+                self.state.blue_taken_time = 0;
+                BLUE_SCORED
+            }
+            _ => return,
+        };
+        self.state.last_flag_capture = time;
+        self.state.last_capture_team = team;
+        let _ = s;
+    }
+
+    /// Record a flag take.
+    pub fn on_taken(&mut self, team: i32, time: i32) {
+        match team {
+            TEAM_RED => {
+                self.state.red_status = TAKEN_RED;
+                self.state.red_taken_time = time;
+            }
+            TEAM_BLUE => {
+                self.state.blue_status = TAKEN_BLUE;
+                self.state.blue_taken_time = time;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_team_tests {
+    use super::*;
+
+    #[test]
+    fn flag_status_machine() {
+        let mut rt = TeamRuntime::new();
+        rt.init_game(crate::q3_team_scoring::GT_CTF, false);
+        rt.on_taken(TEAM_RED, 1000);
+        assert_eq!(rt.state.red_status, TAKEN_RED);
+        rt.on_capture(TEAM_RED, 2000);
+        assert_eq!(rt.state.red_status, AT_BASE);
+        assert_eq!(TeamRuntime::ctf_status_char(TAKEN_RED), '*');
+        assert_eq!(TeamRuntime::ctf_status_char(-1), '\0');
+        assert_eq!(TeamRuntime::team_score_sound(5, 5, true, 1), 10); // TOOK_LEAD
+        assert!(TeamRuntime::flag_sound_due(0, 10000));
+        assert!(!TeamRuntime::flag_sound_due(5000, 10000));
+        let cfg = rt.flag_configstring(crate::q3_team_scoring::GT_CTF);
+        assert_eq!(cfg, "00");
+        rt.on_taken(TEAM_BLUE, 3000);
+        assert_eq!(rt.flag_configstring(crate::q3_team_scoring::GT_CTF), "0*");
+    }
+
+    #[test]
+    fn init_and_award() {
+        let mut rt = TeamRuntime::new();
+        rt.init_game(crate::q3_team_scoring::GT_1FCTF, true);
+        assert_eq!(rt.state.flag_status, AT_BASE);
+        assert_eq!(TeamRuntime::award_time(1000), 3000);
+        rt.on_taken(TEAM_RED, 0);
+        assert_eq!(rt.state.red_status, TAKEN_RED);
+    }
+}
+
 #[cfg(test)]
 mod q3_team_tests {
     use super::*;

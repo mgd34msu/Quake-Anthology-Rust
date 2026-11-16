@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 server message envelope codec (`sv_net.c`/`cl_parse.c`
 //! server message operations).
-//! Port of `src/network/q3/server-message.ts`.
-//!
-//! Divergence: the `SourceParseEntities` client ring decode path
-//! is not ported — snapshots decode through regular records.
+//! Port of `src/network/q3/server-message.ts`, including the
+//! `SourceParseEntities` client ring decode path (snapshots decode
+//! through the ring when one is bound).
 
 use std::collections::HashMap;
 
@@ -177,14 +176,71 @@ fn read_packet_entities(
     previous: Option<&Snapshot>,
     baseline: &(dyn Fn(i32) -> Option<EntityState>),
     diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
+    parse_entities: &mut Option<&mut crate::q3_parse_entities::SourceParseEntities>,
 ) -> std::result::Result<Vec<EntityState>, String> {
     let mut output: Vec<EntityState> = Vec::new();
     let previous_entities: &[EntityState] = previous
         .map(|snapshot| snapshot.entities.as_slice())
         .unwrap_or(&[]);
+    // `oldState` (`server-message.ts`): with a ring, previous cells are
+    // read back by absolute index; otherwise the snapshot records are
+    // the source.
+    let old_state = |parse_entities: &Option<&mut crate::q3_parse_entities::SourceParseEntities>,
+                      index: usize|
+     -> Option<EntityState> {
+        if let Some(ring) = parse_entities.as_ref() {
+            if index >= previous_entities.len() {
+                return None;
+            }
+            let base = previous.map(|snapshot| snapshot.parse_entities_number).unwrap_or(0);
+            let cell = ring.at(base.wrapping_add(index as i32));
+            Some(cell.clone())
+        } else {
+            previous_entities.get(index).cloned()
+        }
+    };
     let mut old_index = 0usize;
-    let mut old = previous_entities.get(old_index);
-    let mut old_number = old.map(|entity| entity.number).unwrap_or(99999);
+    let mut old = old_state(parse_entities, old_index);
+    let mut old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
+    // `deltaEntity` (`server-message.ts`): decode into the ring cell at
+    // `parseEntities.number`, then advance; output is a copy of the cell.
+    let mut emit = |old: &EntityState,
+                    number: i32,
+                    unchanged: bool,
+                    reader: &mut MessageReader,
+                    diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
+                    parse_entities: &mut Option<
+                        &mut crate::q3_parse_entities::SourceParseEntities,
+                    >|
+     -> std::result::Result<(), String> {
+        match parse_entities.as_deref_mut() {
+            Some(ring) => {
+                let target_number = ring.number;
+                let cell = ring.at_mut(target_number);
+                if unchanged {
+                    cell.copy_from(old);
+                    cell.number = number;
+                } else {
+                    crate::q3_state_delta::read_delta_entity_into(
+                        reader, old, number, diagnostics, cell,
+                    )?;
+                }
+                if cell.number == ENTITY_SENTINEL {
+                    return Ok(());
+                }
+                let decoded = cell.clone();
+                ring.advance();
+                output.push(decoded);
+            }
+            None => {
+                let entity = delta_snapshot_entity(reader, number, old, unchanged, diagnostics)?;
+                if entity.number != ENTITY_SENTINEL {
+                    output.push(entity);
+                }
+            }
+        }
+        Ok(())
+    };
     loop {
         let number = reader.read_bits(10)? as i32;
         if number == ENTITY_SENTINEL {
@@ -195,42 +251,60 @@ fn read_packet_entities(
         }
         while old.is_some() && old_number < number {
             show_packet_entity(reader, "unchanged", old_number, diagnostics);
-            let entity =
-                delta_snapshot_entity(reader, old_number, old.unwrap(), true, diagnostics)?;
-            if entity.number != ENTITY_SENTINEL {
-                output.push(entity);
-            }
+            let old_ref = old.clone().unwrap();
+            emit(
+                &old_ref,
+                old_number,
+                true,
+                reader,
+                diagnostics,
+                parse_entities,
+            )?;
             old_index += 1;
-            old = previous_entities.get(old_index);
-            old_number = old.map(|entity| entity.number).unwrap_or(99999);
+            old = old_state(parse_entities, old_index);
+            old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
         }
         if old.is_some() && old_number == number {
             show_packet_entity(reader, "delta", number, diagnostics);
-            let entity = delta_snapshot_entity(reader, number, old.unwrap(), false, diagnostics)?;
-            if entity.number != ENTITY_SENTINEL {
-                output.push(entity);
-            }
+            let old_ref = old.clone().unwrap();
+            emit(
+                &old_ref,
+                number,
+                false,
+                reader,
+                diagnostics,
+                parse_entities,
+            )?;
             old_index += 1;
-            old = previous_entities.get(old_index);
-            old_number = old.map(|entity| entity.number).unwrap_or(99999);
+            old = old_state(parse_entities, old_index);
+            old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
         } else {
             show_packet_entity(reader, "baseline", number, diagnostics);
             let from = baseline(number).unwrap_or_else(|| EntityState::zero(0));
-            let entity = delta_snapshot_entity(reader, number, &from, false, diagnostics)?;
-            if entity.number != ENTITY_SENTINEL {
-                output.push(entity);
-            }
+            emit(
+                &from,
+                number,
+                false,
+                reader,
+                diagnostics,
+                parse_entities,
+            )?;
         }
     }
     while old.is_some() {
         show_packet_entity(reader, "unchanged", old_number, diagnostics);
-        let entity = delta_snapshot_entity(reader, old_number, old.unwrap(), true, diagnostics)?;
-        if entity.number != ENTITY_SENTINEL {
-            output.push(entity);
-        }
+        let old_ref = old.clone().unwrap();
+        emit(
+            &old_ref,
+            old_number,
+            true,
+            reader,
+            diagnostics,
+            parse_entities,
+        )?;
         old_index += 1;
-        old = previous_entities.get(old_index);
-        old_number = old.map(|entity| entity.number).unwrap_or(99999);
+        old = old_state(parse_entities, old_index);
+        old_number = old.as_ref().map(|entity| entity.number).unwrap_or(99999);
     }
     Ok(output)
 }
@@ -327,6 +401,7 @@ fn read_snapshot(
     header: &SnapshotHeader,
     context: &ServerMessageContext,
     diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
+    parse_entities: &mut Option<&mut crate::q3_parse_entities::SourceParseEntities>,
 ) -> std::result::Result<ServerOperation, String> {
     let slot = if header.delta_number <= 0 {
         None
@@ -381,6 +456,7 @@ fn read_snapshot(
         slot.as_ref().map(|entry| &entry.snapshot),
         context.baseline,
         diagnostics,
+        parse_entities,
     )?;
     Ok(ServerOperation::Snapshot {
         validity,
@@ -435,6 +511,7 @@ pub struct ServerMessageCursor<'a> {
     exhausted: bool,
     snapshot_header: Option<SnapshotHeader>,
     publish_download_size: Option<Box<dyn Fn(i32) -> i32 + 'a>>,
+    parse_entities: Option<&'a mut crate::q3_parse_entities::SourceParseEntities>,
 }
 
 impl<'a> ServerMessageCursor<'a> {
@@ -454,7 +531,20 @@ impl<'a> ServerMessageCursor<'a> {
             exhausted: false,
             snapshot_header: None,
             publish_download_size,
+            parse_entities: None,
         }
+    }
+
+    pub fn new_with_parse_entities(
+        bytes: &'a [u8],
+        diagnostics: Option<DeltaDiagnostics<'a>>,
+        read_offset: usize,
+        publish_download_size: Option<Box<dyn Fn(i32) -> i32 + 'a>>,
+        parse_entities: &'a mut crate::q3_parse_entities::SourceParseEntities,
+    ) -> Self {
+        let mut cursor = Self::new(bytes, diagnostics, read_offset, publish_download_size);
+        cursor.parse_entities = Some(parse_entities);
+        cursor
     }
 
     /// MSG_ReadLong returns -1 after exhaustion (scalar side effects kept).
@@ -482,7 +572,13 @@ impl<'a> ServerMessageCursor<'a> {
     ) -> std::result::Result<ServerMessageStep, String> {
         if let Some(header) = self.snapshot_header.take() {
             let mut diagnostics = self.diagnostics.as_mut();
-            let operation = read_snapshot(&mut self.reader, &header, context, &mut diagnostics)?;
+            let operation = read_snapshot(
+                &mut self.reader,
+                &header,
+                context,
+                &mut diagnostics,
+                &mut self.parse_entities,
+            )?;
             return Ok(ServerMessageStep::Operation(operation));
         }
         match self.phase {
@@ -1101,6 +1197,32 @@ mod tests {
         assert_eq!(snapshot.entities[0].number, 1);
         assert_eq!(snapshot.player_state.command_time, 555);
         assert_eq!(snapshot.area_mask, vec![255, 0, 128]);
+    }
+
+    #[test]
+    fn parse_entities_ring_decode() {
+        let context = oracle_context();
+        let bytes = encode_server_message(9, &oracle_operations(), &context).unwrap();
+        let mut ring = crate::q3_parse_entities::SourceParseEntities::new();
+        let mut cursor =
+            ServerMessageCursor::new_with_parse_entities(&bytes, None, 0, None, &mut ring);
+        let mut snapshot: Option<Snapshot> = None;
+        loop {
+            match cursor.next(&context).unwrap() {
+                ServerMessageStep::Operation(ServerOperation::Snapshot { snapshot: snap, .. }) => {
+                    snapshot = Some(snap);
+                }
+                ServerMessageStep::End(_) => break,
+                _ => {}
+            }
+        }
+        let snapshot = snapshot.expect("snapshot op");
+        assert_eq!(snapshot.entities.len(), 1);
+        // Decoded entities landed in the ring cells.
+        let ring_ref = cursor.parse_entities.as_deref_mut().unwrap();
+        assert_eq!(ring_ref.number, 1);
+        assert_eq!(ring_ref.at(0), &snapshot.entities[0]);
+        assert_eq!(ring_ref.at(2048), &snapshot.entities[0]);
     }
 
     #[test]

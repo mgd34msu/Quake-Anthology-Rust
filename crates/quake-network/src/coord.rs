@@ -139,6 +139,18 @@ impl<'a> MessageReader<'a> {
         &self.data[start..end]
     }
 
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Bulk read (`MSG_ReadData`); sets `badread` on truncation.
+    pub fn read_data(&mut self, length: usize) -> Vec<u8> {
+        match self.take(length) {
+            Some(at) => self.data[at..at + length].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
     fn take(&mut self, length: usize) -> Option<usize> {
         if self.offset + length > self.data.len() {
             self.badread = true;

@@ -129,3 +129,104 @@ pub struct SourcePickupQuantity {
     pub amount: f64,
     pub accepted: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AcceptAll;
+
+    impl PickupAdmission for AcceptAll {
+        fn maps(&self, _kind: &str, _item: &ItemId) -> bool {
+            true
+        }
+        fn preview(&self, _actor: &ActorId, offer: &PickupSupplyOffer) -> PickupSupplyPreview {
+            PickupSupplyPreview {
+                accepted: true,
+                ammo: match offer {
+                    PickupSupplyOffer::Ammo { offer } => {
+                        vec![PickupAmmoReceipt {
+                            item: offer.item.clone(),
+                            before: 0.0,
+                            given: offer.amount,
+                        }]
+                    }
+                    _ => Vec::new(),
+                },
+                weapons: Vec::new(),
+            }
+        }
+        fn owns(&self, _actor: &ActorId, _source_weapon: &ItemId) -> bool {
+            true
+        }
+        fn ammo(&self, _actor: &OwnedActor, _offer: &PickupAmmoGrant, _auto: bool) -> bool {
+            true
+        }
+        fn ammo_weapon(
+            &self,
+            _actor: &OwnedActor,
+            _offer: &PickupAmmoWeaponGrant,
+            _sel: AmmoWeaponSelection,
+        ) -> bool {
+            true
+        }
+        fn weapon(
+            &self,
+            _actor: &OwnedActor,
+            _offer: &PickupWeaponGrant,
+            _sel: PickupSelection,
+        ) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn supply_availability_marks_respawning() {
+        // `PickupSupplyAvailability` in `contracts/pickups.ts` reports
+        // the respawn time for a respawning supply.
+        let availability = PickupSupplyAvailability::Respawning { at_seconds: 30.0 };
+        assert!(matches!(
+            availability,
+            PickupSupplyAvailability::Respawning { at_seconds } if at_seconds == 30.0
+        ));
+    }
+
+    #[test]
+    fn preview_reports_accepted_ammo_receipt() {
+        // `PickupAdmission::preview` returns supply acceptance only; the
+        // ammo receipt records the signed counter change.
+        let admission = AcceptAll;
+        let offer = PickupSupplyOffer::Ammo {
+            offer: PickupAmmoGrant {
+                item: "shells".to_string(),
+                amount: 20.0,
+            },
+        };
+        let owner = crate::identity::create_identity_owner("test");
+        let preview = admission.preview(&owner.actor(1, 1), &offer);
+        assert!(preview.accepted);
+        assert_eq!(preview.ammo.len(), 1);
+        assert_eq!(preview.ammo[0].given, 20.0);
+    }
+
+    #[test]
+    fn quantity_carries_signed_change_and_acceptance() {
+        // `SourcePickupQuantity` in `contracts/pickups.ts`: the original
+        // pickup function owns both the change and acceptance.
+        let quantity = SourcePickupQuantity {
+            amount: -5.0,
+            accepted: false,
+        };
+        assert_eq!(quantity.amount, -5.0);
+        assert!(!quantity.accepted);
+    }
+
+    #[test]
+    fn selection_modes_cover_never_always_better() {
+        // `PickupSelection` in `contracts/pickups.ts`.
+        assert_ne!(PickupSelection::Never, PickupSelection::Always);
+        assert_ne!(PickupSelection::Better, PickupSelection::Never);
+        let when_empty = AmmoWhen::EmptyAmmo;
+        assert_ne!(when_empty, AmmoWhen::Always);
+    }
+}

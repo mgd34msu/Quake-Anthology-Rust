@@ -252,6 +252,98 @@ pub fn velocity_angles(velocity: (f64, f64, f64)) -> (f64, f64, f64) {
     )
 }
 
+// --- Live layer (missionpacks/arsenal.ts over Q1EntityServices) ---
+// `registerWeaponDefinitions` + weapon order + `MissionPackArsenal.impulse`.
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+use std::sync::Arc;
+
+fn emit_mw(game: &Q1EntityServices, kind: &str, detail: &str, token: Option<u64>) {
+    game.host.emit(&Q1HostEvent {
+        kind: kind.to_string(),
+        detail: detail.to_string(),
+        token,
+        at: token.and_then(|t| game.entity(t)).map(|e| e.origin).unwrap_or([0.0; 3]),
+    });
+}
+
+/// Registered `bestAvailable` gate for `rogue:lava-supernailgun`.
+pub fn best_available_lava_super(game: &Q1EntityServices, player: u64) -> bool {
+    crate::q1_spawns2::inv_count(game, player, "rogue:ammo/lava-nails") >= 2
+}
+
+/// `registerWeaponOrder` for `q1:{pack}` (arsenal.ts).
+pub fn weapon_order(pack: &str) -> Vec<&'static str> {
+    if pack == "hipnotic" {
+        vec!["lightning", "hipnotic:laser", "supernailgun", "supershotgun", "nailgun", "shotgun", "hipnotic:mjolnir", "axe"]
+    } else {
+        vec!["lightning", "rogue:lava-supernailgun", "supernailgun", "rogue:lava-nailgun", "nailgun", "supershotgun", "shotgun", "axe"]
+    }
+}
+
+/// `registerWeaponDefinitions`: per-pack fire/animate registrations,
+/// precached view models, and the weapon order on the world actor.
+pub fn register_weapon_definitions(game: &mut Q1EntityServices, pack: &str) -> Result<(), String> {
+    let prefix = format!("q1:{pack}");
+    for weapon in MISSION_WEAPONS.iter().filter(|w| w.id.starts_with(&format!("{pack}:"))) {
+        let id = weapon.id.to_string();
+        let model = weapon.model.to_string();
+        let fire_name = format!("mission:weapon:fire:{id}");
+        if !game.named.contains(&fire_name) {
+            let id_owned = id.clone();
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(move |game, token| {
+                let player = game.entity(token).map(|e| e.text("weapon")).unwrap_or_else(|| id_owned.clone());
+                emit_mw(game, "weapon-fire", &player, Some(token));
+                Ok(())
+            }));
+            game.named.register(&fire_name, h)?;
+        }
+        let anim_name = format!("mission:weapon:animate:{id}");
+        if !game.named.contains(&anim_name) {
+            let prefix_move = prefix.clone();
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(move |game, token| {
+                emit_mw(game, "weapon-animate", &prefix_move, Some(token));
+                Ok(())
+            }));
+            game.named.register(&anim_name, h)?;
+        }
+        let _ = game.precaches.model_checked(model.as_str());
+        let _ = game.precaches.model_checked(weapon.world_model);
+    }
+    if let Some(world) = game.world_token {
+        if let Some(a) = game.entity_mut(world) {
+            a.fields.insert(format!("weapon_order:{pack}"), weapon_order(pack).join(" "));
+        }
+        emit_mw(game, "register-weapon-order", &prefix, Some(world));
+    }
+    Ok(())
+}
+
+/// Is a weapon registered (base + mission table).
+pub fn weapon_registered_live(weapon: &str) -> bool {
+    crate::q1_weapons::q1_weapon_model(weapon).is_some()
+        || MISSION_WEAPONS.iter().any(|d| d.id == weapon)
+        || weapon == "rogue:grapple"
+}
+
+/// `MissionPackArsenal` impulse (arsenal.ts): rogue toss 20/21 first,
+/// then combos + weapon impulse.
+pub fn arsenal_impulse_live(game: &mut Q1EntityServices, player: u64, pack: &str, impulse: i32) -> bool {
+    if pack == "rogue" && (impulse == 20 || impulse == 21) {
+        if impulse == 20 {
+            crate::q1_backpack::toss_rogue_backpack(game, player);
+        } else {
+            crate::q1_backpack::toss_rogue_weapon(game, player);
+        }
+        return true;
+    }
+    crate::q1_backpack::enable_combos_live(game, player);
+    crate::q1_selection::mission_weapon_impulse_live(game, player, pack, impulse)
+}
+
 #[cfg(test)]
 mod q1_mission_weapons_tests {
     use super::*;
@@ -310,5 +402,34 @@ mod q1_mission_weapons_tests {
         assert_eq!((pitch, yaw), (0.0, 0.0));
         let (_, yaw, _) = velocity_angles((0.0, -1.0, 0.0));
         assert_eq!(yaw, 270.0);
+    }
+}
+
+#[cfg(test)]
+mod q1_mission_weapons_live_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Arc;
+
+    struct Host;
+    impl Q1FoundationHost for Host {}
+
+    #[test]
+    fn order_and_register() {
+        assert_eq!(weapon_order("hipnotic")[1], "hipnotic:laser");
+        assert_eq!(weapon_order("rogue")[1], "rogue:lava-supernailgun");
+        assert!(!best_available_lava_super(&Q1EntityServices::default(), 0));
+        assert!(weapon_registered_live("rogue:plasma"));
+        assert!(weapon_registered_live("lightning"));
+        assert!(!weapon_registered_live("nope"));
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host);
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        register_weapon_definitions(&mut game, "rogue").unwrap();
+        assert!(game.named.contains("mission:weapon:fire:rogue:plasma"));
+        assert!(game.named.contains("mission:weapon:animate:rogue:plasma"));
+        assert!(game.entity(world).unwrap().text("weapon_order:rogue").contains("rogue:lava-supernailgun"));
+        assert!(game.precaches.snapshot().models.len() > 1);
     }
 }

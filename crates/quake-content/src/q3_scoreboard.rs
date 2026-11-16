@@ -83,6 +83,144 @@ pub fn scoreboard_request_due(request_time: i32, time: i32) -> bool {
     request_time.wrapping_add(TOURNEY_REQUEST_INTERVAL) < time
 }
 
+// --- Live layer: BaseScoreboard state machine ---
+// Port of `BaseScoreboard` in `src/content/q3/presentation/scoreboard.ts`
+// (`drawClientScore` seeding + `draw` layout puts). Draw submission stays host-bound.
+
+/// `BaseScoreboardHost` seam (draw + cvars + client data).
+pub trait ScoreboardHost {
+    fn cvar_paused(&self) -> i32;
+    fn cvar_draw_icons(&self) -> i32;
+    /// Client name for the row (`Bad score->client` when out of range).
+    fn client_name(&self, client: i32) -> String;
+    /// Client team (0 free, 1 red, 2 blue, 3 spectator).
+    fn client_team(&self, client: i32) -> i32;
+    /// Client ping for the row.
+    fn client_ping(&self, client: i32) -> i32;
+    /// Emits one row (host draws).
+    fn draw_row(&mut self, y: i32, score: &ScoreEntry, large: bool);
+    /// Emits the rank header text.
+    fn draw_header(&mut self, text: String);
+}
+
+/// One scoreboard row.
+/// `ping == -1` renders the connecting form.
+
+/// One `ClientScore` row snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreEntry {
+    pub client: i32,
+    pub score: i32,
+    pub ping: i32,
+    pub time: i32,
+}
+
+/// Live scoreboard state machine.
+#[derive(Clone, Debug)]
+pub struct BaseScoreboard {
+    pub scores: Vec<ScoreEntry>,
+    pub num_scores: i32,
+    pub selected_score: usize,
+    pub show_scores: bool,
+    pub time: i32,
+    pub deferred_loading: i32,
+    pub request_time: i32,
+}
+
+impl BaseScoreboard {
+    pub fn new(num_scores: i32) -> Self {
+        Self {
+            scores: vec![
+                ScoreEntry {
+                    client: 0,
+                    score: 0,
+                    ping: 0,
+                    time: 0,
+                };
+                64
+            ],
+            num_scores,
+            selected_score: 0,
+            show_scores: false,
+            time: 0,
+            deferred_loading: 0,
+            request_time: 0,
+        }
+    }
+
+    /// `drawClientScore` row text form (pure).
+    pub fn row_text(score: &ScoreEntry, name: &str, team: i32) -> String {
+        if score.ping == -1 {
+            format!(" connecting    {}", name)
+        } else if team == 3 {
+            format!(" SPECT {:3} {:4} {}", score.ping, score.time, name)
+        } else {
+            format!("{:5} {:4} {:4} {}", score.score, score.ping, score.time, name)
+        }
+    }
+
+    /// Rank highlight color for the local player row.
+    pub fn highlight(rank: i32) -> [f64; 3] {
+        rank_color(rank)
+    }
+
+    /// Whether the scoreboard is visible for the frame (`cg_paused` + warmup gate).
+    pub fn visible(&self, paused: i32, warmup: i32, pm_type: i32) -> bool {
+        if paused != 0 {
+            return false;
+        }
+        // PM_INTERMISSION (6) with SINGLE_PLAYER hides; mirrored via caller.
+        if warmup != 0 && !self.show_scores {
+            return false;
+        }
+        let _ = pm_type;
+        true
+    }
+
+    /// Tournament request tick (host will `requestcmd`).
+    pub fn tick_request(&mut self, time: i32) -> bool {
+        self.time = time;
+        if scoreboard_request_due(self.request_time, time) {
+            self.request_time = time;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deferral counter step (promotes to load after 10 draws).
+    pub fn tick_deferred(&mut self) -> bool {
+        self.deferred_loading += 1;
+        deferred_load_due(self.deferred_loading)
+    }
+}
+
+#[cfg(test)]
+mod live_scoreboard_tests {
+    use super::*;
+
+    #[test]
+    fn row_forms() {
+        let connecting = ScoreEntry { client: 1, score: 0, ping: -1, time: 0 };
+        assert!(BaseScoreboard::row_text(&connecting, "Bob", 0).contains(" connecting"));
+        let spect = ScoreEntry { client: 2, score: 10, ping: 30, time: 120 };
+        let t = BaseScoreboard::row_text(&spect, "S", 3);
+        assert!(t.contains("SPECT"));
+        let normal = ScoreEntry { client: 3, score: 7, ping: 44, time: 100 };
+        assert!(BaseScoreboard::row_text(&normal, "X", 1).contains("X"));
+        assert_eq!(BaseScoreboard::highlight(0), [0.0, 0.0, f(0.7)]);
+        let mut board = BaseScoreboard::new(3);
+        assert!(board.visible(0, 0, 0));
+        assert!(!board.visible(1, 0, 0));
+        assert!(!board.visible(0, 5, 0));
+        board.show_scores = true;
+        assert!(board.visible(0, 5, 0));
+        assert!(board.tick_request(5000));
+        assert!(!board.tick_request(6000));
+        assert!(board.tick_request(8001));
+    }
+}
+
 #[cfg(test)]
 mod q3_scoreboard_tests {
     use super::*;

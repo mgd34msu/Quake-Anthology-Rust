@@ -43,6 +43,38 @@ pub fn qvm_damage_role_name(role: QvmDamageRole) -> &'static str {
     }
 }
 
+/// `QvmArmorRole` in `src/contracts/qvm-combat.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmArmorRole {
+    Target,
+    Amount,
+    Flags,
+}
+
+pub fn qvm_armor_role_name(role: QvmArmorRole) -> &'static str {
+    match role {
+        QvmArmorRole::Target => "target",
+        QvmArmorRole::Amount => "amount",
+        QvmArmorRole::Flags => "flags",
+    }
+}
+
+pub fn qvm_armor_role(role: &str) -> Option<QvmArmorRole> {
+    match role {
+        "target" => Some(QvmArmorRole::Target),
+        "amount" => Some(QvmArmorRole::Amount),
+        "flags" => Some(QvmArmorRole::Flags),
+        _ => None,
+    }
+}
+
+/// `QvmCombatCall` narrowed to the armor roles in `qvm-combat.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmArmorCall {
+    pub roles: Vec<(QvmArmorRole, f64)>,
+    pub extras: Vec<QvmCombatExtra>,
+}
+
 /// `QvmCombatCall` in `src/contracts/qvm-combat.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmCombatCall {
@@ -690,5 +722,21 @@ mod tests {
             extras: vec![],
         };
         assert_eq!(call.roles.len(), 1);
+    }
+
+    #[test]
+    fn armor_roles_match_ts() {
+        // `QvmArmorRole` in `contracts/qvm-combat.ts`: target, amount,
+        // flags — a narrower role set than `QvmDamageRole`.
+        assert_eq!(qvm_armor_role_name(QvmArmorRole::Target), "target");
+        assert_eq!(qvm_armor_role_name(QvmArmorRole::Amount), "amount");
+        assert_eq!(qvm_armor_role_name(QvmArmorRole::Flags), "flags");
+        assert_eq!(qvm_armor_role("amount"), Some(QvmArmorRole::Amount));
+        assert_eq!(qvm_armor_role("attacker"), None);
+        let call = QvmArmorCall {
+            roles: vec![(QvmArmorRole::Target, 0.0), (QvmArmorRole::Amount, 25.0)],
+            extras: vec![],
+        };
+        assert_eq!(call.roles.len(), 2);
     }
 }

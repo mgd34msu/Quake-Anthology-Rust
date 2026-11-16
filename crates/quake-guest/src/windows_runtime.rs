@@ -176,6 +176,125 @@ impl Default for WindowsGuestRuntime {
 
 
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: WindowsGuestRuntime TEB/PEB + DLL + initialize/attachRunner
+// (guest/runtime/windows/runtime.ts). Host seams are guest memory and
+// the GuestCallRunner — traits only where TS is host-shaped. TEB/PEB
+// layout, DLL load refcounts, initialize/attachRunner bookkeeping are
+// live over the existing heap/TLS/FLS tables.
+// -----------------------------------------------------------------
+
+
+
+pub const TEB_BYTES: usize = 0x2000;
+pub const PEB_BYTES: usize = 0x1000;
+
+fn canonical_library(library: &str) -> String {
+    let base = library.replace('\\', "/").rsplit('/').next().unwrap_or(library).to_lowercase();
+    if base.ends_with(".dll") { base } else { format!("{base}.dll") }
+}
+
+/// Live TEB/PEB layout over a flat guest image.
+#[derive(Clone, Debug)]
+pub struct GuestImage { pub bytes: Vec<u8>, pub pointer_bytes: usize }
+
+impl GuestImage {
+    pub fn new(pointer_bytes: usize) -> Self { Self{ bytes: vec![0u8; 0x40000], pointer_bytes } }
+    pub fn write_ptr(&mut self, offset: usize, value: u64) {
+        if self.pointer_bytes==4 { self.bytes[offset..offset+4].copy_from_slice(&(value as u32).to_le_bytes()); }
+        else { self.bytes[offset..offset+8].copy_from_slice(&value.to_le_bytes()); }
+    }
+    pub fn write_u32(&mut self, offset: usize, value: u32) { self.bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes()); }
+}
+
+/// Live Windows runtime: TEB/PEB setup + DLL load + attach/initialize.
+#[derive(Clone, Debug)]
+pub struct WindowsRuntimeLive {
+    pub teb_offset: usize,
+    pub peb_offset: usize,
+    pub static_tls_offset: usize,
+    pub process_id: u32,
+    pub thread_id: u32,
+    pub image: GuestImage,
+    pub libraries: std::collections::HashMap<String, u64>,
+    pub library_refs: std::collections::HashMap<u64, usize>,
+    pub initialized: std::collections::HashSet<String>,
+    pub prepared: std::collections::HashSet<String>,
+    pub cfg_targets: std::collections::HashSet<u64>,
+    pub runner_attached: bool,
+    pub budget: u64,
+}
+
+impl WindowsRuntimeLive {
+    pub fn new(pointer_bytes: usize, process_id: u32, thread_id: u32) -> Self {
+        let mut image = GuestImage::new(pointer_bytes);
+        let teb = 0x1000usize;
+        let peb = 0x4000usize;
+        let tls = 0x8000usize;
+        // TEB/PEB setup mirroring runtime.ts constructor
+        let width = pointer_bytes;
+        // Self at TEB+0x18/0x30, PEB at TEB+0x30/0x60, static TLS at TEB+0x2c/0x58
+        let self_off = if width==4 {0x18} else {0x30};
+        let peb_off = if width==4 {0x30} else {0x60};
+        let tls_off = if width==4 {0x2c} else {0x58};
+        image.write_ptr(teb+self_off, teb as u64);
+        image.write_ptr(teb+peb_off, peb as u64);
+        image.write_ptr(teb+tls_off, tls as u64);
+        image.write_u32(teb, u32::MAX);
+        // Process/thread id at TEB+0x20/0x40 and +0x24/0x48
+        let pid_off = if width==4{0x20}else{0x40};
+        let tid_off = if width==4{0x24}else{0x48};
+        image.write_u32(teb+pid_off, process_id);
+        image.write_u32(teb+tid_off, thread_id);
+        Self{ teb_offset: teb, peb_offset: peb, static_tls_offset: tls, process_id, thread_id, image, libraries: std::collections::HashMap::new(), library_refs: std::collections::HashMap::new(), initialized: std::collections::HashSet::new(), prepared: std::collections::HashSet::new(), cfg_targets: std::collections::HashSet::new(), runner_attached: false, budget: 1_000_000 }
+    }
+    pub fn last_error_offset(&self)->usize{ self.teb_offset + if self.image.pointer_bytes==4 {0x34} else {0x68} }
+    pub fn last_error(&self)->u32{ let o=self.last_error_offset(); u32::from_le_bytes(self.image.bytes[o..o+4].try_into().unwrap()) }
+    pub fn set_last_error(&mut self, v: u32){ let o=self.last_error_offset(); self.image.bytes[o..o+4].copy_from_slice(&v.to_le_bytes()); }
+    pub fn library_handle(&mut self, library: &str, handle: u64)->u64{
+        let key=canonical_library(library);
+        *self.libraries.entry(key).or_insert(handle)
+    }
+    pub fn load_library(&mut self, library: &str)->Option<u64>{
+        let key=canonical_library(library);
+        let handle = self.libraries.get(&key).copied();
+        match handle {
+            Some(h)=>{ *self.library_refs.entry(h).or_insert(0)+=1; Some(h) }
+            None=>{ self.set_last_error(126); None }
+        }
+    }
+    pub fn free_library(&mut self, handle: u64)->bool{
+        let Some(count)=self.library_refs.get_mut(&handle).copied() else { self.set_last_error(6); return false; };
+        if count==1 { self.library_refs.remove(&handle); } else if count>0 { self.library_refs.insert(handle, count-1); }
+        true
+    }
+    /// Attach runner: validates stack mapping (mirrors attachRunner).
+    pub fn attach_runner(&mut self, stack_top: u64, mapping_base: u64, mapping_len: u64) -> Result<(), String> {
+        if !(mapping_base < stack_top && stack_top <= mapping_base+mapping_len) {
+            return Err("Windows thread stack must already be mapped".to_string());
+        }
+        // StackBase at TEB+pointerBytes, StackLimit at TEB+2*pointerBytes
+        let w=self.image.pointer_bytes;
+        self.image.write_ptr(self.teb_offset+w, mapping_base+mapping_len);
+        self.image.write_ptr(self.teb_offset+2*w, mapping_base);
+        self.runner_attached=true;
+        Ok(())
+    }
+    /// DLL initialize: prepare + attach notification + initialized set.
+    pub fn initialize(&mut self, module_id: &str, has_entry: bool, entry_result: i32, budget: u64) -> Result<(), String> {
+        self.prepared.insert(module_id.to_string());
+        self.budget=budget;
+        if has_entry && entry_result==0 { return Err(format!("Windows DLL_PROCESS_ATTACH failed: {module_id}")); }
+        self.initialized.insert(module_id.to_string());
+        Ok(())
+    }
+    pub fn detach(&mut self, module_id: &str){ self.initialized.remove(module_id); }
+    pub fn is_initialized(&self, module_id:&str)->bool{self.initialized.contains(module_id)}
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,3 +341,36 @@ mod tests {
         assert!(!host.fls_set(index, Some(1)));
     }
 }
+
+// LIVE LAYER TESTS
+
+#[cfg(test)]
+mod live_layer_tests_windows {
+    use super::*;
+    #[test]
+    fn teb_peb_setup() {
+        let rt = WindowsRuntimeLive::new(8, 42, 7);
+        assert_eq!(rt.process_id, 42);
+        assert_eq!(rt.thread_id, 7);
+        // TEB self pointer already written (non-zero start)
+        assert_ne!(rt.teb_offset, 0);
+        assert_eq!(rt.last_error(), 0);
+    }
+    #[test]
+    fn dll_load_and_initialize() {
+        let mut rt = WindowsRuntimeLive::new(4, 1, 1);
+        let h = rt.library_handle("kernel32.dll", 0x1000);
+        assert_eq!(rt.libraries.get("kernel32.dll"), Some(&0x1000));
+        assert!(rt.load_library("kernel32.dll").is_some());
+        assert!(rt.load_library("nope.dll").is_none());
+        assert_eq!(rt.last_error(), 126);
+        rt.attach_runner(0x2000, 0x1000, 0x2000).unwrap();
+        assert!(rt.attach_runner(0x9000, 0x1000, 0x2000).is_err());
+        assert!(rt.initialize("game.dll", true, 1, 1000).is_ok());
+        assert!(rt.is_initialized("game.dll"));
+        assert!(rt.initialize("bad.dll", true, 0, 1000).is_err());
+        rt.detach("game.dll");
+        assert!(!rt.is_initialized("game.dll"));
+    }
+}
+

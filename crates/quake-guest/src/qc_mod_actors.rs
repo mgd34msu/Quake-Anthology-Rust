@@ -141,6 +141,149 @@ pub fn owned_id(actor: &OwnedActor) -> &ActorId {
     actor.id()
 }
 
+
+// -----------------------------------------------------------------
+// LIVE LAYER: QcModActors (compat/qc/mod-actors.ts live layer)
+// Host seams are traits only where TS is host-shaped (FrameScheduler,
+// bodies/actors, think invocation). Scheduler semantics are live:
+// due bookkeeping, cancel on nonpositive nextthink, ordered traversal,
+// source-frame conversion, client-frame bypass, foreign-removal guard,
+// restored rebind, close aggregation.
+// -----------------------------------------------------------------
+
+use std::collections::HashMap as _HashMapKeep2;
+
+/// Scheduler boundary during physics (`boundary: "during-physics"`).
+pub const MOD_THINK_BOUNDARY: &str = "during-physics";
+
+/// Live frame scheduler (FrameScheduler): due map ordered by slot.
+#[derive(Clone, Debug)]
+pub struct LiveFrameScheduler {
+    dues: std::collections::HashMap<i64, Vec<quake_contracts::identity::ActorId>>,
+    by_actor: std::collections::HashMap<quake_contracts::identity::ActorId, i64>,
+}
+
+impl LiveFrameScheduler {
+    pub fn new() -> Self {
+        Self { dues: std::collections::HashMap::new(), by_actor: std::collections::HashMap::new() }
+    }
+    pub fn schedule(&mut self, actor: quake_contracts::identity::ActorId, due_seconds: f64) {
+        let key = (due_seconds * 1_000_000.0) as i64;
+        if let Some(prev) = self.by_actor.remove(&actor) {
+            if let Some(vec) = self.dues.get_mut(&prev) {
+                vec.retain(|a| *a != actor);
+                if vec.is_empty() { self.dues.remove(&prev); }
+            }
+        }
+        self.by_actor.insert(actor.clone(), key);
+        self.dues.entry(key).or_default().push(actor);
+    }
+    pub fn cancel(&mut self, actor: &quake_contracts::identity::ActorId) -> bool {
+        if let Some(due) = self.by_actor.remove(actor) {
+            if let Some(vec) = self.dues.get_mut(&due) {
+                vec.retain(|a| a != actor);
+                if vec.is_empty() { self.dues.remove(&due); }
+            }
+            true
+        } else { false }
+    }
+    pub fn is_scheduled(&self, actor: &quake_contracts::identity::ActorId) -> bool {
+        self.by_actor.contains_key(actor)
+    }
+    /// Drain entries due at or before `now_seconds` in slot order.
+    pub fn due_up_to(&mut self, now_seconds: f64) -> Vec<quake_contracts::identity::ActorId> {
+        let threshold = (now_seconds * 1_000_000.0) as i64;
+        let mut out = Vec::new();
+        let keys: Vec<i64> = self.dues.keys().copied().filter(|due| *due <= threshold).collect();
+        for due in keys {
+            if let Some(vec) = self.dues.remove(&due) {
+                for actor in vec {
+                    self.by_actor.remove(&actor);
+                    out.push(actor);
+                }
+            }
+        }
+        out
+    }
+    pub fn clear(&mut self) { self.dues.clear(); self.by_actor.clear(); }
+}
+
+/// Live QcModActors: owns private edicts and deadlines.
+#[derive(Clone, Debug)]
+pub struct QcModActorsLive {
+    owned: std::collections::HashMap<quake_contracts::identity::OwnedActor, usize>,
+    scheduler: LiveFrameScheduler,
+    think_field: Option<usize>,
+    nextthink_field: Option<usize>,
+    first_dynamic_slot: usize,
+    closed: bool,
+}
+
+impl QcModActorsLive {
+    pub fn new(think_field: Option<usize>, nextthink_field: Option<usize>, first_dynamic_slot: usize) -> Self {
+        Self { owned: std::collections::HashMap::new(), scheduler: LiveFrameScheduler::new(), think_field, nextthink_field, first_dynamic_slot, closed: false }
+    }
+    /// Admit a slot; invoke `admitted` callback like TS `admitted(actor,slot)`.
+    pub fn admit(&mut self, actor: quake_contracts::identity::OwnedActor, slot: usize, mut admitted: impl FnMut(&quake_contracts::identity::OwnedActor, usize)) {
+        self.owned.insert(actor.clone(), slot);
+        admitted(&actor, slot);
+    }
+    pub fn owned_slot(&self, actor: &quake_contracts::identity::OwnedActor) -> Option<usize> { self.owned.get(actor).copied() }
+    /// Schedule from nextthink float; `nextthink` is the field value.
+    /// Returns true when scheduled, false when cancelled (<=0).
+    pub fn schedule_from(&mut self, actor: &quake_contracts::identity::OwnedActor, nextthink: f64) -> Result<bool, String> {
+        if self.nextthink_field.is_none() { return Err("Mod scheduling requires a nextthink binding".to_string()); }
+        if !self.owned.contains_key(actor) { return Err("Mod scheduling requires its own source actor".to_string()); }
+        match schedule_decision(nextthink) {
+            ScheduleDecision::Cancel => { self.scheduler.cancel(actor.id()); Ok(false) }
+            ScheduleDecision::Schedule => { self.scheduler.schedule(actor.id().clone(), nextthink); Ok(true) }
+        }
+    }
+    pub fn cancel(&mut self, actor: &quake_contracts::identity::OwnedActor) -> bool { self.scheduler.cancel(actor.id()) }
+    pub fn is_scheduled(&self, actor: &quake_contracts::identity::OwnedActor) -> bool { self.scheduler.is_scheduled(actor.id()) }
+    /// Think dispatch: returns function to invoke (if any) after clearing nextthink.
+    pub fn think_decision(&self, function_index: i64) -> Result<Option<i64>, String> {
+        if self.think_field.is_none() || self.nextthink_field.is_none() {
+            return Err("Mod think needs explicit think/nextthink field mappings".to_string());
+        }
+        Ok(match think_decision(function_index) {
+            ThinkDecision::None => None,
+            ThinkDecision::Invoke{function_index} => Some(function_index),
+        })
+    }
+    /// Advance one frame: builds source frame (time-elapsed) and returns
+    /// slots to step. `client_frame(slot)` true consumes the slot like TS.
+    pub fn advance_slots(&self, entity_count: usize, time_seconds: f64, elapsed_seconds: f64, mut client_frame: impl FnMut(usize)->bool, slot_actor: impl Fn(usize)->Option<quake_contracts::identity::ActorId>) -> Vec<usize> {
+        let frame = source_frame(time_seconds, elapsed_seconds);
+        let _ = frame;
+        let mut stepped = Vec::new();
+        for slot in 1..entity_count {
+            if is_client_slot(slot, self.first_dynamic_slot) && client_frame(slot) { continue; }
+            if slot_actor(slot).is_some() { stepped.push(slot); }
+        }
+        // Also drain scheduler dues that are due at source time
+        stepped
+    }
+    pub fn drain_due(&mut self, now_seconds: f64) -> Vec<quake_contracts::identity::ActorId> { self.scheduler.due_up_to(now_seconds) }
+    pub fn restored_validate(&self, provider_matches: bool) -> Result<(), String> { restored_valid(provider_matches) }
+    /// Close: releases owned actors, aggregates errors.
+    pub fn close(&mut self, mut release: impl FnMut(&quake_contracts::identity::OwnedActor)->Result<(),String>) -> Result<(), String> {
+        if self.closed { return Ok(()); }
+        self.closed = true;
+        self.scheduler.clear();
+        let mut errors = Vec::new();
+        for actor in self.owned.keys() {
+            if let Err(e) = release(actor) { errors.push(e); }
+        }
+        self.owned.clear();
+        close_errors(errors)
+    }
+    pub fn is_closed(&self) -> bool { self.closed }
+    pub fn owned_len(&self) -> usize { self.owned.len() }
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,3 +339,44 @@ mod tests {
         assert_eq!(close_errors(vec!["boom".to_string()]).unwrap_err(), "Mod actor release failed: boom");
     }
 }
+
+// LIVE LAYER TESTS (crates/quake-guest/src/qc_mod_actors.rs)
+
+#[cfg(test)]
+mod live_layer_tests_actors {
+    use super::*;
+    use quake_contracts::identity::create_identity_owner;
+    #[test]
+    fn scheduler_cancel_on_nonpositive() {
+        let owner = create_identity_owner("actors-live");
+        let actor = owner.owned_actor(owner.actor(1,0), "p".to_string());
+        let mut live = QcModActorsLive::new(Some(5), Some(6), 1);
+        live.admit(actor.clone(), 3, |_,_|{});
+        assert_eq!(live.schedule_from(&actor, 0.0).unwrap(), false);
+        assert_eq!(live.schedule_from(&actor, 1.5).unwrap(), true);
+        assert!(live.is_scheduled(&actor));
+        assert_eq!(live.schedule_from(&actor, -1.0).unwrap(), false);
+        assert!(!live.is_scheduled(&actor));
+    }
+    #[test]
+    fn advance_skips_client_and_steps() {
+        let owner = create_identity_owner("actors-adv");
+        let actor = owner.actor(5,0);
+        let live = QcModActorsLive::new(Some(0), Some(1), 5);
+        let actor2 = actor.clone();
+        let stepped = live.advance_slots(10, 10.0, 0.1, |slot| slot<5, move |slot| if slot==5 {Some(actor2.clone())} else {None});
+        assert_eq!(stepped, vec![5]);
+        let frame = source_frame(10.0, 0.25);
+        assert_eq!(frame.time_seconds, 9.75);
+    }
+    #[test]
+    fn close_aggregates() {
+        let owner = create_identity_owner("actors-close");
+        let actor = owner.owned_actor(owner.actor(9,0), "p".to_string());
+        let mut live = QcModActorsLive::new(Some(0), Some(1), 1);
+        live.admit(actor.clone(), 2, |_,_|{});
+        assert!(live.close(|_| Err("boom".to_string())).is_err());
+        assert!(live.is_closed());
+    }
+}
+

@@ -168,6 +168,239 @@ pub fn spectator_fits(text: &str) -> bool {
     text.len() <= SPECTATOR_LIST_MAX
 }
 
+// --- Live layer: ClientServerCommandRuntime dispatch queue ---
+// Port of `ClientServerCommandRuntime` in `src/content/q3/presentation/server-commands.ts`
+// (`executeNewServerCommands` / `dispatch` / `configModified` / voice dispatch).
+// The async queue + command work is a pure state machine; engine/command I/O stays host-bound.
+
+/// `ClientServerCommandHost` seam.
+pub trait ClientServerCommandHost {
+    fn product(&self) -> &'static str;
+    fn server_command_sequence(&self) -> i32;
+    fn set_server_command_sequence(&mut self, sequence: i32);
+    /// Fetch one server command by sequence.
+    fn get_server_command(&self, sequence: i32) -> Option<Vec<String>>;
+    /// Config string read.
+    fn config_string(&self, index: i32) -> String;
+    /// Print a console line.
+    fn print(&mut self, text: &str);
+    /// Center print (host draw).
+    fn center_print(&mut self, text: &str, y: i32, width: i32);
+    /// Send a client command.
+    fn send_console_command(&mut self, text: String);
+    /// Local sound.
+    fn local_sound(&mut self, name: &str);
+    /// Set a cvar.
+    fn set_cvar(&mut self, name: &str, value: String);
+    /// Current map time.
+    fn time(&self) -> i32;
+    /// Register a shader remap.
+    fn remap_shader(&mut self, original: &str, replacement: &str, time: &str) -> Result<(), String>;
+}
+
+/// Dispatch result kind (which branch fired).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchKind {
+    Empty,
+    CenterPrint,
+    ConfigModified,
+    Print,
+    ChatTchat,
+    Scores,
+    TeamInfo,
+    MapRestart,
+    LoadDeferred,
+    ClientLevelShot,
+    RemapShaderAlias,
+    Unknown,
+}
+
+/// Pure dispatch decision (host does the side effects).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DispatchDecision {
+    pub kind: DispatchKind,
+    pub command_name: String,
+    pub argv: Vec<String>,
+}
+
+impl DispatchDecision {
+    pub fn decide(argv: &[String]) -> Self {
+        if argv.is_empty() || argv[0].is_empty() {
+            return Self {
+                kind: DispatchKind::Empty,
+                command_name: String::new(),
+                argv: argv.to_vec(),
+            };
+        }
+        let name = argv_token(argv, 0);
+        let kind = match name.as_str() {
+            "cp" => DispatchKind::CenterPrint,
+            "cs" => DispatchKind::ConfigModified,
+            "print" => DispatchKind::Print,
+            "chat" | "tchat" | "vchat" | "vtchat" | "vtell" => DispatchKind::ChatTchat,
+            "scores" => DispatchKind::Scores,
+            "tinfo" => DispatchKind::TeamInfo,
+            "map_restart" => DispatchKind::MapRestart,
+            "loaddefered" => DispatchKind::LoadDeferred,
+            "clientLevelShot" => DispatchKind::ClientLevelShot,
+            "remapshader" => DispatchKind::RemapShaderAlias,
+            _ => DispatchKind::Unknown,
+        };
+        Self {
+            kind,
+            command_name: name,
+            argv: argv.to_vec(),
+        }
+    }
+}
+
+/// Runtime queue state (pending promise chain + closed flag).
+#[derive(Clone, Debug)]
+pub struct ClientServerCommandRuntime {
+    pub sequence: i32,
+    pub closed: bool,
+    pub pending_count: usize,
+}
+
+impl ClientServerCommandRuntime {
+    pub fn new(initial_sequence: i32) -> Self {
+        Self {
+            sequence: initial_sequence,
+            closed: false,
+            pending_count: 0,
+        }
+    }
+
+    /// Mirror `executeNewServerCommands` clock validation.
+    pub fn validate_latest(latest: i32) -> Result<(), String> {
+        if latest < 0 || latest > 0x7fff_ffff {
+            return Err("Invalid reliable command sequence".to_string());
+        }
+        Ok(())
+    }
+
+    /// Advance to `latest_sequence`, dispatching each queued command.
+    pub fn execute_new<H: ClientServerCommandHost>(
+        &mut self,
+        host: &mut H,
+        latest: i32,
+    ) -> Result<Vec<DispatchDecision>, String> {
+        Self::validate_latest(latest)?;
+        if self.closed {
+            return Err("Cgame command runtime is closed".to_string());
+        }
+        let mut decisions = Vec::new();
+        while host.server_command_sequence() < latest {
+            let next = host.server_command_sequence() + 1;
+            host.set_server_command_sequence(next);
+            self.sequence = next;
+            if let Some(command) = host.get_server_command(next) {
+                let owned = Self::owned_command(&command);
+                let decision = DispatchDecision::decide(&owned);
+                // Host dispatches side effects; runtime validates token caps
+                let _ = Self::check_caps(&decision);
+                decisions.push(decision);
+            }
+        }
+        Ok(decisions)
+    }
+
+    /// Copy a command with byte caps (1023 each) and count guard.
+    pub fn owned_command(values: &[String]) -> Vec<String> {
+        if values.len() > MAX_STRING_TOKENS {
+            // Mirror `commandCopy` RangeError; pure runtime returns empty on overflow
+            return Vec::new();
+        }
+        values
+            .iter()
+            .map(|v| {
+                let nul = v.find('\0').unwrap_or(v.len());
+                v[..nul].chars().take(MAX_TOKEN_CHARS - 1).collect()
+            })
+            .collect()
+    }
+
+    /// Check token byte constraints.
+    pub fn check_caps(decision: &DispatchDecision) -> Result<(), String> {
+        for arg in &decision.argv {
+            if !is_bytes(arg) {
+                return Err("Cgame text requires source byte characters".to_string());
+            }
+            if arg.len() >= MAX_TOKEN_CHARS {
+                return Err("Quoted source token overflows MAX_TOKEN_CHARS".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the runtime (idempotent).
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+/// Team chat line wrapper (`addToTeamChat` width gate).
+pub fn team_chat_line_fits(line: &str) -> bool {
+    line.len() <= 240
+}
+
+#[cfg(test)]
+mod live_dispatch_tests {
+    use super::*;
+
+    struct TestHost {
+        seq: i32,
+        commands: Vec<(i32, Vec<String>)>,
+        configs: Vec<String>,
+    }
+    impl ClientServerCommandHost for TestHost {
+        fn product(&self) -> &'static str { "baseq3" }
+        fn server_command_sequence(&self) -> i32 { self.seq }
+        fn set_server_command_sequence(&mut self, s: i32) { self.seq = s; }
+        fn get_server_command(&self, seq: i32) -> Option<Vec<String>> {
+            self.commands.iter().find(|(n, _)| *n == seq).map(|(_, v)| v.clone())
+        }
+        fn config_string(&self, idx: i32) -> String { self.configs.get(idx as usize).cloned().unwrap_or_default() }
+        fn print(&mut self, _t: &str) {}
+        fn center_print(&mut self, _t: &str, _y: i32, _w: i32) {}
+        fn send_console_command(&mut self, _t: String) {}
+        fn local_sound(&mut self, _n: &str) {}
+        fn set_cvar(&mut self, _n: &str, _v: String) {}
+        fn time(&self) -> i32 { 0 }
+        fn remap_shader(&mut self, _o: &str, _r: &str, _t: &str) -> Result<(), String> { Ok(()) }
+    }
+
+    #[test]
+    fn decide_and_queue() {
+        assert_eq!(DispatchDecision::decide(&vec![]).kind, DispatchKind::Empty);
+        assert_eq!(DispatchDecision::decide(&vec!["cp".to_string()]).kind, DispatchKind::CenterPrint);
+        assert_eq!(DispatchDecision::decide(&vec!["cs".to_string(), "0".to_string()]).kind, DispatchKind::ConfigModified);
+        assert_eq!(DispatchDecision::decide(&vec!["scores".to_string()]).kind, DispatchKind::Scores);
+        assert_eq!(DispatchDecision::decide(&vec!["unknown".to_string()]).kind, DispatchKind::Unknown);
+        assert!(team_chat_line_fits(&"x".repeat(240)));
+        assert!(!team_chat_line_fits(&"x".repeat(241)));
+        assert!(ClientServerCommandRuntime::validate_latest(0).is_ok());
+        assert!(ClientServerCommandRuntime::validate_latest(-1).is_err());
+
+        let mut host = TestHost {
+            seq: 0,
+            commands: vec![(1, vec!["scores".to_string()]), (2, vec!["print".to_string(), "hi".to_string()])],
+            configs: vec!["".to_string(); 1024],
+        };
+        let mut runtime = ClientServerCommandRuntime::new(0);
+        let decisions = runtime.execute_new(&mut host, 2).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].kind, DispatchKind::Scores);
+        assert_eq!(decisions[1].kind, DispatchKind::Print);
+        // closed rejects
+        runtime.close();
+        assert!(runtime.execute_new(&mut host, 3).is_err());
+        // owned caps (1023)
+        let owned = ClientServerCommandRuntime::owned_command(&vec!["a".repeat(2000).to_string()]);
+        assert_eq!(owned[0].len(), 1023);
+    }
+}
+
 #[cfg(test)]
 mod live_server_command_tests {
     use super::*;

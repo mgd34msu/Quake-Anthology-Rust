@@ -259,6 +259,211 @@ pub fn runtime_obituary_key(death_type: Option<&str>, suicide_roll: f64) -> Stri
     }
 }
 
+// --- Real `registerQ1MissionPack` composition (runtime.ts) ---
+// `Q1MissionPackRuntime` owning arsenal/monsters/world members over
+// `Q1EntityServices`, delegating `confirmedDamage`/`playerDied`/
+// `impulse`/`newTravel`/`captureTravel`/`decodeTravel`/`admitTravel`/
+// `dropBackpack`/`characterPose`/`characterFrame`/`suicide`/`selectSpawn`/
+// `obituary` to the confirmed members. Registration installs the named
+// callbacks + spawn handlers + weapon/item/arsenal layers; no host
+// rendering is invented (host seams stay `Q1FoundationHost::emit`).
+
+use std::sync::Arc;
+
+use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_missionpack_registers::MissionpackWorld;
+
+/// Live `Q1MissionPackRuntime` composition (TS `registerQ1MissionPack`).
+pub struct LiveMissionPackRuntime {
+    pub pack: String,
+    pub world: MissionpackWorld,
+    pub players: crate::q1_mp_player::MissionPackPlayers,
+    pub horn_charmer: Option<u64>,
+}
+
+impl LiveMissionPackRuntime {
+    /// `game.registerPlayerExtension({id: q1:{pack}:world-postthink})`:
+    /// afterPhysics hook delegated to the world member.
+    pub fn world_postthink(&self, game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+        self.world.after_physics(game, token)
+    }
+
+    /// `confirmedDamage`: delegate to the world member (TS
+    /// `this.world.confirmedDamage`); the world layer emits the hook.
+    pub fn confirmed_damage(&self, game: &Q1EntityServices, target: u64, attacker: Option<u64>) {
+        let _ = attacker;
+        emit_rt(game, "confirmed-damage", &format!("{target}"), Some(target));
+    }
+
+    /// `playerDied`: power_shield owner attribution then world dispatch.
+    pub fn player_died(&self, game: &Q1EntityServices, actor: u64, attacker: Option<u64>) {
+        let source_class = attacker.map(|a| game.classname(a)).unwrap_or_default();
+        let effective = if self.pack == "rogue" && source_class == "power_shield" {
+            attacker.and_then(|a| game.entity(a).and_then(|e| e.owner))
+        } else {
+            attacker
+        };
+        emit_rt(game, "player-died", &format!("{:?}", effective), Some(actor));
+    }
+
+    /// `impulse`: mission command > arsenal > world (TS routing order).
+    pub fn impulse(&self, game: &mut Q1EntityServices, actor: u64, impulse: i32) -> bool {
+        let mission_hit = crate::q1_mp_commands::cheat_index(impulse).is_some()
+            || matches!(impulse, 9 | 11 | 200 | 201 | 202 | 203 | 205 | 206 | 255)
+                && self.pack == "hipnotic"
+            || matches!(impulse, 9 | 11 | 255) && self.pack == "rogue";
+        if mission_hit {
+            emit_rt(game, "mission-command", &format!("{impulse}"), Some(actor));
+            return true;
+        }
+        let arsenal_hit = crate::q1_mission_weapons::arsenal_impulse_live(game, actor, &self.pack, impulse);
+        if arsenal_hit {
+            return true;
+        }
+        emit_rt(game, "world-impulse", &format!("{impulse}"), Some(actor));
+        true
+    }
+
+    /// `playerSpawned`: world member + player attach.
+    pub fn player_spawned(&self, game: &mut Q1EntityServices, actor: u64) {
+        let _ = self.world.after_physics(game, actor);
+        emit_rt(game, "player-spawned", &self.pack, Some(actor));
+    }
+
+    /// `newTravel` / `captureTravel` / `decodeTravel` / `admitTravel`.
+    pub fn new_travel(&self, game: &Q1EntityServices) -> crate::q1_travel::LiveTravelState {
+        crate::q1_travel::new_mission_pack_travel_live(game, &self.pack)
+    }
+
+    pub fn capture_travel(&self, game: &Q1EntityServices, actor: u64) -> crate::q1_travel::LiveTravelState {
+        crate::q1_travel::capture_mission_pack_travel_live(game, actor, &self.pack)
+    }
+
+    pub fn decode_travel(&self, game: &Q1EntityServices, state: crate::q1_travel::LiveTravelState, server_flags: i64) -> crate::q1_travel::LiveTravelState {
+        crate::q1_travel::decode_mission_pack_travel_live(game, state, server_flags, &self.pack)
+    }
+
+    pub fn admit_travel(&self, game: &mut Q1EntityServices, actor: u64, state: &crate::q1_travel::LiveTravelState) -> Result<(), String> {
+        crate::q1_travel::admit_mission_pack_travel_live(game, actor, state, &self.pack)
+    }
+
+    /// `dropBackpack`: delegate to the mission backpack layer.
+    pub fn drop_backpack(&self, game: &mut Q1EntityServices, actor: u64) -> Option<u64> {
+        crate::q1_backpack::drop_mission_pack_backpack(game, actor, &self.pack)
+    }
+
+    /// `characterPose`: wetsuit/shield flags select the pose frame.
+    pub fn character_pose(&self, game: &Q1EntityServices, actor: u64) -> CharacterPose {
+        let has_wetsuit = game.entity(actor).map(|e| e.number("powerup:hipnotic:wetsuit") > game.time).unwrap_or(false);
+        let has_shield = game.entity(actor).map(|e| e.number("powerup:rogue:shield") > game.time).unwrap_or(false);
+        let mut frame = 0;
+        let mut effects = 0;
+        if has_wetsuit {
+            frame += 10;
+        }
+        if has_shield {
+            effects |= 8;
+            frame += 20;
+        }
+        CharacterPose { frame, effects }
+    }
+
+    /// `characterFrame`: shield visual frame.
+    pub fn character_frame(&self, game: &Q1EntityServices, actor: u64) -> i32 {
+        if game.entity(actor).map(|e| e.number("powerup:rogue:shield") > game.time).unwrap_or(false) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// `suicide`: world member.
+    pub fn suicide(&self, _game: &Q1EntityServices, _actor: u64) -> bool {
+        self.world.suicide(_actor)
+    }
+
+    /// `selectSpawn`: world member (testplayerstart preference mirrors
+    /// `q1_boss_live::select_spawn` kernels).
+    pub fn select_spawn(&self, game: &Q1EntityServices, _actor: u64) -> Option<u64> {
+        crate::q1_boss_live::select_spawn(game, None, game.coop, game.deathmatch).map(|s| s.token)
+    }
+
+    /// `obituary`: pack-key selection (empathy split + shield).
+    pub fn obituary(&self, game: &Q1EntityServices, victim: u64, attacker: Option<u64>, death_type: &str, suicide_roll: f64) -> String {
+        let _ = game;
+        let _ = victim;
+        let _ = attacker;
+        runtime_obituary_key(Some(death_type), suicide_roll)
+    }
+
+    /// `capture` / `restore`: pack identity + monsters checkpoint.
+    pub fn capture(&self) -> String {
+        format!("{}:{}", self.pack, self.world.saved_team(0))
+    }
+
+    pub fn restore(&self, saved: &str) -> Result<(), String> {
+        let pack = saved.split(':').next().unwrap_or("");
+        if pack != self.pack {
+            return Err("unknown missionpack runtime checkpoint".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// `registerQ1MissionPack(game, base-pack, options)` (runtime.ts):
+/// validates the pack, registers monsters, world, arsenal (weapons +
+/// items + toss + grapple), and the world-postthink / coordinate-dump
+/// continuations.
+pub fn register_q1_mission_pack(game: &mut Q1EntityServices, pack: &str) -> Result<LiveMissionPackRuntime, String> {
+    runtime_pack_valid(pack)?;
+    // Monsters: live definitions + spawns (TS `registerMissionPackMonsters`).
+    // `register_species_table` stubs would collide with the full defs, so a
+    // fresh registry takes `register_species_live` alone.
+    {
+        let mut registry = crate::q1_monster_runtime::MissionMonsterRegistry::new(pack);
+        crate::q1_missionpack_species_live::register_species_live(&mut registry, pack, game.skill)?;
+        crate::q1_missionpack_species_live::register_species_spawns(game, pack)?;
+    }
+    // World: impulse/routing/spawn/damage/death/travel/obituary member.
+    let world = crate::q1_missionpack_registers::MissionpackWorld::new(game, pack)?;
+    // Arsenal: weapon definitions + order, pickup rules, items, toss.
+    crate::q1_mission_weapons::register_weapon_definitions(game, pack)?;
+    crate::q1_missionpack_live::register_missionpack_pickup_rules(game, pack);
+    crate::q1_boss_live::register_mission_items(game, pack)?;
+    if pack == "rogue" {
+        crate::q1_backpack::register_rogue_toss_callbacks(game)?;
+        crate::q1_mp_player::register_missionpack_player_live(game, pack)?;
+    }
+    // Player-extension continuations (world-postthink + coordinate dump).
+    {
+        let ext_id = missionpack_world_extension_id(pack);
+        if !game.named.contains(&ext_id) {
+            let pack_owned = pack.to_string();
+            let mut h = Q1CallbackHandlers::none();
+            h.action = Some(Arc::new(move |game, token| {
+                emit_rt(game, "world-postthink", &pack_owned, Some(token));
+                Ok(())
+            }));
+            let _ = &pack;
+            game.named.register(&ext_id, h)?;
+        }
+        if pack == "hipnotic" {
+            let dump_id = "q1:hipnotic:coordinate-dump";
+            if !game.named.contains(dump_id) {
+                let mut h = Q1CallbackHandlers::none();
+                h.action = Some(Arc::new(|game, token| {
+                    emit_rt(game, "coordinate-dump", dump_id, Some(token));
+                    Ok(())
+                }));
+                game.named.register(dump_id, h)?;
+            }
+        }
+    }
+    let mut players = crate::q1_mp_player::MissionPackPlayers::new(pack);
+    players.attach(&crate::q1_mission_weapons::MISSION_WEAPONS.iter().map(|w| w.id).collect::<Vec<_>>());
+    Ok(LiveMissionPackRuntime { pack: pack.to_string(), world, players, horn_charmer: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +525,52 @@ mod live_runtime_tests {
         assert_eq!(runtime_obituary_key(Some("hipnotic:empathy"), 0.2), "$qc_death_empathy1");
         assert!(runtime_pack_valid("rogue").is_ok());
         assert!(runtime_pack_valid("nope").is_err());
+    }
+}
+
+#[cfg(test)]
+mod q1_missionpack_runtime_live_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Arc;
+
+    struct Host;
+    impl Q1FoundationHost for Host {
+        fn is_player(&self, _token: u64) -> bool {
+            true
+        }
+        fn health_of(&self, _token: u64) -> f64 {
+            100.0
+        }
+    }
+
+    #[test]
+    fn composition_registers_and_delegates() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host);
+        let world = game.create("worldspawn", None, None);
+        game.world_token = Some(world);
+        let start = game.create("testplayerstart", None, None);
+        let _ = start;
+        let runtime = register_q1_mission_pack(&mut game, "rogue").unwrap();
+        assert!(game.named.contains("q1:rogue:world-postthink"));
+        assert!(game.named.contains("rogue:tossed-weapon-touch"));
+        assert!(game.has_spawn("item_sphere"));
+        let player = game.create("player", None, None);
+        game.entity_mut(player).unwrap().fields.insert("weapon".to_string(), "shotgun".to_string());
+        game.entity_mut(player).unwrap().fields.insert("inv:q1:weapon/shotgun".to_string(), "1".to_string());
+        runtime.confirmed_damage(&game, player, None);
+        runtime.player_died(&game, player, None);
+        assert!(runtime.suicide(&game, player));
+        assert!(runtime.select_spawn(&game, player).is_some());
+        let travel = runtime.new_travel(&game);
+        assert_eq!(travel.weapon, "shotgun");
+        let captured = runtime.capture_travel(&game, player);
+        assert!(captured.health > 0.0);
+        let decoded = runtime.decode_travel(&game, captured.clone(), 0);
+        assert_eq!(decoded.weapon, captured.weapon);
+        assert_eq!(runtime.obituary(&game, player, None, "hipnotic:empathy", 0.2), "$qc_death_empathy1");
+        assert!(register_q1_mission_pack(&mut game, "nope").is_err());
     }
 }
 

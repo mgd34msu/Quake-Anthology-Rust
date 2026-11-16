@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 state field tables + delta codecs (`msg.c` state tables).
-//! Port of `src/network/q3/state-delta.ts`.
-//!
-//! Divergence: SourceMessageState old-size accounting is not
-//! ported (not wire-visible).
+//! Port of `src/network/q3/state-delta.ts`, including the
+//! `SourceMessageState` old-size accounting sites (via
+//! `MessageWriter::add_oldsize`; not wire-visible).
 
 use quake_contracts::math::Vec3;
 
@@ -1017,6 +1016,9 @@ fn write_field_entity(
     if entity {
         writer.write_bits(if value == 0 { 0 } else { 1 }, 1)?;
         if value == 0 {
+            if spec.bits == 0 {
+                writer.add_oldsize(FLOAT_INT_BITS as i64);
+            }
             return Ok(());
         }
     }
@@ -1172,6 +1174,7 @@ pub fn write_delta_entity(
             return Ok(());
         }
         writer.write_byte(last as i32)?;
+        writer.add_oldsize(ENTITY_FIELDS.len() as i64);
         for spec in &ENTITY_FIELDS[..last] {
             write_field_entity(writer, spec, baseline, to, true)?;
         }
@@ -1192,10 +1195,24 @@ pub fn read_delta_entity(
     number: i32,
     diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
 ) -> std::result::Result<EntityState, String> {
+    let mut destination = EntityState::zero(from.pos.temp_type);
+    read_delta_entity_into(reader, from, number, diagnostics, &mut destination)?;
+    Ok(destination)
+}
+
+/// `readDeltaEntity` with a caller-owned destination
+/// (`parse-entities.ts` ring cell).
+pub fn read_delta_entity_into(
+    reader: &mut MessageReader,
+    from: &EntityState,
+    number: i32,
+    diagnostics: &mut Option<&mut DeltaDiagnostics<'_>>,
+    destination: &mut EntityState,
+) -> std::result::Result<(), String> {
     check_entity_number(number)?;
     let offset = diagnostics.as_ref().map(|d| d.offset).unwrap_or(0);
     let start_bit = diagnostic_bit_position(reader, offset);
-    let mut destination = EntityState::zero(from.pos.temp_type);
+    *destination = EntityState::zero(from.pos.temp_type);
     if reader.read_bits(1)? != 0 {
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             if diagnostics.active_entity() {
@@ -1204,12 +1221,12 @@ pub fn read_delta_entity(
             }
         }
         destination.number = ENTITYNUM_NONE;
-        return Ok(destination);
+        return Ok(());
     }
     if reader.read_bits(1)? == 0 {
-        destination = from.clone();
+        *destination = from.clone();
         destination.number = number;
-        return Ok(destination);
+        return Ok(());
     }
     let last = reader.read_byte()?;
     let printing_active = diagnostics
@@ -1228,10 +1245,10 @@ pub fn read_delta_entity(
     }
     let last = last as usize;
     for spec in &ENTITY_FIELDS[..last] {
-        read_field_entity(reader, spec, from, &mut destination, true, diagnostics)?;
+        read_field_entity(reader, spec, from, destination, true, diagnostics)?;
     }
     for spec in &ENTITY_FIELDS[last..] {
-        copy_entity_field(spec.field, &mut destination, from);
+        copy_entity_field(spec.field, destination, from);
     }
     if printing_active {
         let bit_count = diagnostic_bit_position(reader, offset) - start_bit;
@@ -1239,7 +1256,7 @@ pub fn read_delta_entity(
             (diagnostics.print)(format!(" ({bit_count} bits)\n"));
         }
     }
-    Ok(destination)
+    Ok(())
 }
 
 struct SlotSpec {
@@ -1309,6 +1326,7 @@ pub fn write_delta_player_state(
     let baseline = from.unwrap_or(&zero);
     let last = player_last_changed(baseline, to);
     writer.write_byte(last as i32)?;
+    writer.add_oldsize((PLAYER_FIELDS.len() - last) as i64);
     for spec in &PLAYER_FIELDS[..last] {
         write_field_player(writer, spec, baseline, to)?;
     }
@@ -1317,6 +1335,7 @@ pub fn write_delta_player_state(
         .any(|spec| slot_mask(slot_ref(baseline, spec.key), slot_ref(to, spec.key)) != 0);
     writer.write_bits(if changed { 1 } else { 0 }, 1)?;
     if !changed {
+        writer.add_oldsize(4);
         return Ok(());
     }
     for spec in SLOT_FIELDS {
@@ -1589,5 +1608,47 @@ mod tests {
                 " (131 bits)\n".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn read_into_matches_allocating() {
+        let fresh = EntityState::zero(0);
+        let to = oracle_entity();
+        let bytes = unhex(
+            "ebe5936c5df826beabf35d3fa21b9fab8d781de18527dfe3594c339f7ea1ae94a0d79906ce7f9324e919383eaca58e7e2b00fe05",
+        );
+        let mut reader = MessageReader::new(&bytes);
+        assert_eq!(reader.read_bits(10).unwrap(), 3);
+        // Stale cell contents must be fully overwritten.
+        let mut cell = oracle_player_entity_stale();
+        read_delta_entity_into(&mut reader, &fresh, 3, &mut None, &mut cell).unwrap();
+        assert_eq!(cell, to);
+    }
+
+    #[test]
+    fn oldsize_accounting_sites() {
+        // Entity delta adds ENTITY_FIELDS.len() after the last-field byte.
+        let to = oracle_entity();
+        let mut writer = MessageWriter::new(1024)
+            .with_source_state(crate::q3_message::SourceMessageState::new(Box::new(|_| {})));
+        write_delta_entity(&mut writer, Some(&EntityState::zero(0)), Some(&to), false).unwrap();
+        let oldsize = writer.source_state().unwrap().oldsize.unwrap();
+        assert!(oldsize >= ENTITY_FIELDS.len() as i32);
+
+        // Player delta adds PLAYER_FIELDS.len() - last; unchanged slots add 4.
+        let fresh = PlayerState::zero(Product::Baseq3, 0, 0, 0);
+        let mut writer = MessageWriter::new(1024)
+            .with_source_state(crate::q3_message::SourceMessageState::new(Box::new(|_| {})));
+        write_delta_player_state(&mut writer, Some(&fresh), &fresh).unwrap();
+        let state = writer.source_state().unwrap();
+        // PLAYER_FIELDS.len() + writeByte(8) + changed-bit(1) + addOldsize(4).
+        assert_eq!(state.oldsize, Some(PLAYER_FIELDS.len() as i32 + 8 + 1 + 4));
+    }
+
+    fn oracle_player_entity_stale() -> EntityState {
+        let mut stale = oracle_entity();
+        stale.number = 999;
+        stale.e_type = 99;
+        stale
     }
 }

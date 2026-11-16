@@ -87,6 +87,141 @@ pub fn force_respawn_due(elapsed: i32, seconds: i32) -> bool {
     seconds > 0 && elapsed > seconds * 1000
 }
 
+// --- Live layer: ClientThinkRuntime state machine ---
+// Port of `ClientThinkRuntime` in `src/content/q3/team-arena/client-think.ts`
+// (`CheckClientThink` masks + command clamps + intermission gates).
+// Movement integration and world trace stay behind the host trait.
+
+/// `ClientThinkHost` seam (world trace + pmove dispatch).
+pub trait ClientThinkHost {
+    /// Trace the player (host BSP).
+    fn trace(&self, start: [f64; 3], end: [f64; 3], mask: i32) -> ([f64; 3], [f64; 3], i32);
+    /// Advance the player via pmove host step.
+    fn pmove(&mut self, client: i32, msec: i32);
+}
+
+/// Think snapshot for one client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThinkState {
+    pub client: i32,
+    pub dead: bool,
+    pub bot: bool,
+    pub pm_type: i32,
+    pub time: i32,
+    pub intermission_elapsed: i32,
+    pub force_respawn_seconds: i32,
+    pub in_intermission: bool,
+    pub should_zero: bool,
+    pub should_center: bool,
+}
+
+/// Live think runtime (pure gates over the kernels).
+#[derive(Clone, Debug)]
+pub struct ClientThinkRuntime {
+    pub time: i32,
+    pub intermission_time: i32,
+    pub pmove_msec: i32,
+}
+
+impl ClientThinkRuntime {
+    pub fn new(time: i32, intermission_time: i32) -> Self {
+        Self {
+            time,
+            intermission_time,
+            pmove_msec: 16,
+        }
+    }
+
+    /// Clamped command time for the frame.
+    pub fn command_time(&self, server_time: i32) -> i32 {
+        clamp_command_time(server_time, self.time)
+    }
+
+    /// Pmove msec for the next step.
+    pub fn pmove_msec(&self, server_time: i32, command_time: i32) -> i32 {
+        clamp_pmove(command_msec(server_time, command_time))
+    }
+
+    /// Fixed-step command time.
+    pub fn fixed_time(&self, server_time: i32) -> i32 {
+        fixed_command_time(server_time, self.pmove_msec)
+    }
+
+    /// Trace mask for a think tick.
+    pub fn mask(&self, dead: bool, bot: bool) -> i32 {
+        trace_mask(dead, bot)
+    }
+
+    /// Evaluate one think tick's gates (dead/spectator/intermission).
+    pub fn evaluate(&self, state: &ThinkState) -> ThinkDecision {
+        let zero = sp_zeroes(state.intermission_elapsed);
+        let center = sp_centerview(state.intermission_elapsed);
+        let respawn = force_respawn_due(state.intermission_elapsed, state.force_respawn_seconds);
+        ThinkDecision {
+            should_zero: zero,
+            should_center: center,
+            should_respawn: respawn,
+            mask: self.mask(state.dead, state.bot),
+            pm_type: if state.in_intermission {
+                PM_SPINTERMISSION
+            } else if state.dead {
+                PM_DEAD
+            } else {
+                PM_NORMAL
+            },
+        }
+    }
+
+    /// Intermission elapsed for a state.
+    pub fn elapsed(&self, time: i32) -> i32 {
+        time.wrapping_sub(self.intermission_time)
+    }
+}
+
+/// Think decision for one tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThinkDecision {
+    pub should_zero: bool,
+    pub should_center: bool,
+    pub should_respawn: bool,
+    pub mask: i32,
+    pub pm_type: i32,
+}
+
+#[cfg(test)]
+mod live_think_tests {
+    use super::*;
+
+    #[test]
+    fn think_gates() {
+        let rt = ClientThinkRuntime::new(1000, 0);
+        assert_eq!(rt.command_time(5000), 1200);
+        assert_eq!(rt.pmove_msec(500, 100), 200.min(33));
+        // msec capped at 200 then pmove-clamped 33
+        assert_eq!(clamp_pmove(200), 33);
+        assert_eq!(rt.fixed_time(100), 112);
+        assert_eq!(rt.mask(true, false), MASK_PLAYERSOLID & !CONTENTS_BODY);
+        let state = ThinkState {
+            client: 0,
+            dead: false,
+            bot: false,
+            pm_type: 0,
+            time: 1000,
+            intermission_elapsed: 1500,
+            force_respawn_seconds: 1,
+            in_intermission: true,
+            should_zero: false,
+            should_center: false,
+        };
+        let d = rt.evaluate(&state);
+        assert!(d.should_zero);
+        assert!(!d.should_center);
+        assert!(d.should_respawn);
+        assert_eq!(d.pm_type, PM_SPINTERMISSION);
+        assert_eq!(rt.elapsed(2000), 2000);
+    }
+}
+
 #[cfg(test)]
 mod q3_client_think_tests {
     use super::*;

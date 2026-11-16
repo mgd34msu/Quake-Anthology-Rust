@@ -119,6 +119,49 @@ impl PainLightningHost for NullPainHost {
     }
 }
 
+// --- Live layer (bosses/effects.ts over Q1EntityServices) ---
+
+use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
+
+pub struct LivePainHost<'a> {
+    pub game: &'a mut Q1EntityServices,
+    pub trace_hit: Option<[f64; 3]>,
+}
+
+impl<'a> PainLightningHost for LivePainHost<'a> {
+    fn random(&self) -> f64 {
+        self.game.host.random()
+    }
+    fn body_origin(&self, entity: u64) -> [f64; 3] {
+        self.game.entity(entity).map(|e| e.origin).unwrap_or([0.0; 3])
+    }
+    fn trace(&self, _start: [f64; 3], end: [f64; 3], _ignore: u64) -> [f64; 3] {
+        self.trace_hit.unwrap_or(end)
+    }
+    fn sound(&mut self, entity: u64, name: &str, channel: &str) {
+        self.game.host.emit(&Q1HostEvent {
+            kind: "sound".to_string(),
+            detail: format!("{name}:{channel}"),
+            token: Some(entity),
+            at: self.game.entity(entity).map(|e| e.origin).unwrap_or([0.0; 3]),
+        });
+    }
+    fn emit_lightning(&mut self, actor: u64, style: i32, start: [f64; 3], end: [f64; 3]) {
+        self.game.host.emit(&Q1HostEvent {
+            kind: "lightning".to_string(),
+            detail: format!("{style}:{:?}:{:?}", start, end),
+            token: Some(actor),
+            at: start,
+        });
+    }
+}
+
+/// Live `painLightning` over actors.
+pub fn pain_lightning_live(game: &mut Q1EntityServices, entity: u64, offset: [f64; 3]) {
+    let mut host = LivePainHost { game, trace_hit: None };
+    pain_lightning(&mut host, entity, offset);
+}
+
 #[cfg(test)]
 mod q1_boss_effects_tests {
     use super::*;
@@ -165,5 +208,35 @@ mod q1_boss_effects_tests {
         assert_eq!(host.bolts[0].1, 3);
         // Origin is body + offset.
         assert_eq!(host.bolts[0].2, [11.0, 22.0, 33.0]);
+    }
+}
+
+#[cfg(test)]
+mod q1_boss_effects_live_tests {
+    use super::*;
+    use crate::q1_entity_services::{Q1EntityServices, Q1FoundationHost};
+    use std::sync::Arc;
+
+    struct Host {
+        rand: std::sync::Mutex<Vec<f64>>,
+    }
+    impl Q1FoundationHost for Host {
+        fn random(&self) -> f64 {
+            self.rand.lock().unwrap().pop().unwrap_or(0.0)
+        }
+        fn damage(&self, _t: u64, _i: u64, _a: Option<u64>, _amt: f64, _d: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn live_pain_lightning_over_actors() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host { rand: std::sync::Mutex::new(vec![0.0, 0.0]) });
+        let boss = game.create("monster_boss", None, None);
+        if let Some(a) = game.entity_mut(boss) {
+            a.origin = [10.0, 20.0, 30.0];
+        }
+        pain_lightning_live(&mut game, boss, [1.0, 2.0, 3.0]);
     }
 }

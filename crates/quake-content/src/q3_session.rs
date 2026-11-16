@@ -116,6 +116,431 @@ pub fn gametype_changed(previous: i32, current: i32) -> bool {
     previous != current
 }
 
+// --- Live layer: GameSessionManager state machine ---
+// Port of `GameSessionManager` in `src/content/q3/team-arena/session.ts`
+// (`teamCount`/`pickTeam` + `SessionWorldState`/`SessionServices` wiring).
+// The TS `SessionDataError` byte-buffer + integer-scan semantics are
+// mirrored here; cvar access stays behind the host trait.
+
+use std::collections::HashMap;
+
+/// Session service seam (cvar store + prints).
+pub trait SessionServices {
+    fn get_session(&self, name: &str) -> String;
+    fn set_session(&mut self, name: String, value: String);
+    fn print(&mut self, msg: &str);
+    fn broadcast_team_change(&mut self, client_num: i32, old_team: i32);
+}
+
+/// Per-client session snapshot (the seven ints of `sess`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientSession {
+    pub team: i32,
+    pub spectator_time: i32,
+    pub spectator_state: i32,
+    pub spectator_client: i32,
+    pub wins: i32,
+    pub losses: i32,
+    pub team_leader: i32,
+}
+
+impl ClientSession {
+    pub fn empty() -> Self {
+        Self {
+            team: TEAM_FREE,
+            spectator_time: 0,
+            spectator_state: 0,
+            spectator_client: -1,
+            wins: 0,
+            losses: 0,
+            team_leader: 0,
+        }
+    }
+}
+
+/// World snapshot the manager mutates (mirror of `SessionWorldState`).
+#[derive(Clone, Debug)]
+pub struct SessionWorld {
+    pub sessions: Vec<ClientSession>,
+    pub connected: Vec<bool>,
+    pub max_clients: usize,
+    pub team_scores: [i32; 4],
+    pub game_type: i32,
+    pub team_auto_join: bool,
+    pub max_game_clients: i32,
+    pub time: i32,
+    pub num_non_spectators: i32,
+    pub new_session: bool,
+}
+
+impl SessionWorld {
+    pub fn new(max_clients: usize) -> Self {
+        Self {
+            sessions: vec![ClientSession::empty(); max_clients],
+            connected: vec![false; max_clients],
+            max_clients,
+            team_scores: [0, 0, 0, 0],
+            game_type: GT_FFA,
+            team_auto_join: false,
+            max_game_clients: 0,
+            time: 0,
+            num_non_spectators: 0,
+            new_session: false,
+        }
+    }
+
+    pub fn team_count(&self, ignore: i32, team: i32) -> i32 {
+        let mut count = 0;
+        for (idx, sess) in self.sessions.iter().enumerate() {
+            if idx as i32 == ignore {
+                continue;
+            }
+            if idx >= self.connected.len() || !self.connected[idx] {
+                continue;
+            }
+            if sess.team == team {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn pick_team(&self, ignore: i32) -> i32 {
+        let blue = self.team_count(ignore, TEAM_BLUE);
+        let red = self.team_count(ignore, TEAM_RED);
+        if blue > red {
+            TEAM_RED
+        } else if red > blue {
+            TEAM_BLUE
+        } else if self.team_scores[TEAM_BLUE as usize] > self.team_scores[TEAM_RED as usize] {
+            TEAM_RED
+        } else {
+            TEAM_BLUE
+        }
+    }
+
+    pub fn client_at(&self, client_num: i32) -> Result<usize, String> {
+        if client_num < 0 || client_num as usize >= self.max_clients {
+            return Err(format!("session client {} outside configured clients", client_num));
+        }
+        Ok(client_num as usize)
+    }
+}
+
+/// `SessionDataError` equivalent.
+#[derive(Debug)]
+pub struct SessionDataError(pub String);
+
+/// Session cvar buffer with byte guard (throws when >255 char).
+pub fn cvar_buffer_checked(value: &str) -> Result<String, SessionDataError> {
+    let nul = value.find('\0').unwrap_or(value.len());
+    let visible = &value[..nul];
+    let bounded: String = visible.chars().take(MAX_STRING_CHARS - 1).collect();
+    for ch in bounded.chars() {
+        if (ch as u32) > 255 {
+            return Err(SessionDataError(
+                "session cvar must contain byte characters".to_string(),
+            ));
+        }
+    }
+    Ok(bounded)
+}
+
+/// Signed byte at offset (already checked).
+pub fn signed_byte_str(buffer: &str, offset: usize) -> Result<i32, SessionDataError> {
+    if offset >= buffer.len() {
+        return Err(SessionDataError(
+            "truncated session data scans beyond its terminating NUL".to_string(),
+        ));
+    }
+    let byte = buffer.as_bytes()[offset] as i32;
+    if byte < 128 {
+        Ok(byte)
+    } else {
+        Ok(byte - 256)
+    }
+}
+
+/// `scanInteger` port (gameAtoi via `valueForKey` semantics, skipping `signedByte <= 32`).
+/// Returns the parsed value and the next offset.
+pub fn scan_integer(buffer: &str, offset: usize) -> Result<(i32, usize), SessionDataError> {
+    if offset > buffer.len() {
+        return Err(SessionDataError(
+            "truncated session data scans beyond its terminating NUL".to_string(),
+        ));
+    }
+    // gameAtoi: reads leading whitespace, sign, digits.
+    let slice = &buffer[offset..];
+    let mut cursor = offset;
+    // skip whitespace as signedByte <=32
+    while cursor < buffer.len() {
+        let b = signed_byte_str(buffer, cursor)?;
+        if b <= 32 {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    if cursor == buffer.len() {
+        return Ok((0, cursor));
+    }
+    // parse int
+    let mut p = cursor;
+    let mut sign = 1i32;
+    if p < buffer.len() {
+        let c = buffer.as_bytes()[p] as char;
+        if c == '+' {
+            p += 1;
+        } else if c == '-' {
+            sign = -1;
+            p += 1;
+        }
+    }
+    let mut value: i32 = 0;
+    let mut has_digit = false;
+    let mut q = p;
+    while q < buffer.len() {
+        let ch = buffer.as_bytes()[q] as char;
+        if !ch.is_ascii_digit() {
+            break;
+        }
+        has_digit = true;
+        value = value.wrapping_mul(10).wrapping_add((ch as u32 - '0' as u32) as i32);
+        q += 1;
+    }
+    let parsed = if has_digit { value.wrapping_mul(sign) } else { 0 };
+    // advance to end of number + optional delimiter (mirrors TS cursor logic)
+    let mut next = q;
+    if has_digit {
+        // skip one non-digit char if present (space)
+        if next < buffer.len() {
+            next += 1;
+        }
+    } else {
+        // no digits: skip the single char the TS loop consumes
+        if next < buffer.len() {
+            next += 1;
+        }
+    }
+    // TS returns scalar nextOffset; on error path above we already handled.
+    let _ = slice;
+    Ok((parsed, next))
+}
+
+/// `GameSessionManager` live manager.
+pub struct GameSessionManager<S: SessionServices> {
+    pub world: SessionWorld,
+    pub services: S,
+}
+
+impl<S: SessionServices> GameSessionManager<S> {
+    pub fn new(mut world: SessionWorld, services: S) -> Result<Self, String> {
+        if world.max_clients > world.sessions.len() {
+            return Err("session maxClients exceeds its client storage".to_string());
+        }
+        if world.team_scores.len() != 4 {
+            return Err("session team scores require TEAM_NUM_TEAMS slots".to_string())
+        }
+        // validate all client indices are within
+        for i in 0..world.max_clients as i32 {
+            let _ = world.client_at(i)?;
+        }
+        // retain mut for future extension
+        let _ = &mut world;
+        Ok(Self { world, services })
+    }
+
+    /// `writeClient`: formats the seven ints and stores as `session<N>`.
+    pub fn write_client(&mut self, client_num: i32) -> Result<(), String> {
+        let idx = self.world.client_at(client_num)?;
+        let s = &self.world.sessions[idx];
+        let value = session_value(
+            s.team,
+            s.spectator_time,
+            s.spectator_state,
+            s.spectator_client,
+            s.wins,
+            s.losses,
+            s.team_leader,
+        );
+        let name = format!("session{}", client_num);
+        self.services.set_session(name, value);
+        Ok(())
+    }
+
+    /// `readClient`: parses the seven ints from `session<N>`.
+    pub fn read_client(&mut self, client_num: i32) -> Result<(), SessionDataError> {
+        let idx = self
+            .world
+            .client_at(client_num)
+            .map_err(|e| SessionDataError(e))?;
+        let name = format!("session{}", client_num);
+        let raw = self.services.get_session(&name);
+        let buffer = cvar_buffer_checked(&raw)?;
+        let (team, off1) = scan_integer(&buffer, 0)?;
+        let (spectator_time, off2) = scan_integer(&buffer, off1)?;
+        let (spectator_state, off3) = scan_integer(&buffer, off2)?;
+        let (spectator_client, off4) = scan_integer(&buffer, off3)?;
+        let (wins, off5) = scan_integer(&buffer, off4)?;
+        let (losses, off6) = scan_integer(&buffer, off5)?;
+        let (team_leader, _) = scan_integer(&buffer, off6)?;
+        let sess = &mut self.world.sessions[idx];
+        sess.team = team;
+        sess.spectator_time = spectator_time;
+        sess.spectator_state = spectator_state;
+        sess.spectator_client = spectator_client;
+        sess.wins = wins;
+        sess.losses = losses;
+        sess.team_leader = team_leader;
+        Ok(())
+    }
+
+    /// `initializeClient`: picks team / spectator handling then writes.
+    pub fn initialize_client(&mut self, client_num: i32, userinfo_team: &str) -> Result<(), String> {
+        let idx = self.world.client_at(client_num)?;
+        let game_type = self.world.game_type;
+        let auto_join = self.world.team_auto_join;
+        let n = self.world.num_non_spectators;
+        let max_game = self.world.max_game_clients;
+        let time = self.world.time;
+        let chosen: i32 = if game_type >= GT_TEAM {
+            if auto_join {
+                let t = self.world.pick_team(-1);
+                self.services.broadcast_team_change(client_num, -1);
+                t
+            } else {
+                TEAM_SPECTATOR
+            }
+        } else if userinfo_is_spectator(userinfo_team) {
+            TEAM_SPECTATOR
+        } else {
+            match game_type {
+                GT_TOURNAMENT => tournament_team(n),
+                _ => ffa_team(n, max_game),
+            }
+        };
+        let sess = &mut self.world.sessions[idx];
+        sess.team = chosen;
+        sess.spectator_state = 0; // SpectatorState::FREE
+        sess.spectator_time = time;
+        self.write_client(client_num)
+    }
+
+    /// `initializeWorld`: gametype change clears session data.
+    pub fn initialize_world(&mut self) -> Result<(), SessionDataError> {
+        let prev_raw = self.services.get_session("session");
+        let prev_buf = cvar_buffer_checked(&prev_raw)?;
+        let prev = if prev_buf.is_empty() {
+            0
+        } else {
+            // gameAtoi on the whole buffer
+            scan_integer(&prev_buf, 0)?.0
+        };
+        if self.world.game_type != prev {
+            self.world.new_session = true;
+            self.services.print("Gametype changed, clearing session data.\n");
+        }
+        Ok(())
+    }
+
+    /// `writeWorld`: persists gametype + all connected clients.
+    pub fn write_world(&mut self) {
+        self.services
+            .set_session("session".to_string(), self.world.game_type.to_string());
+        for idx in 0..self.world.max_clients as i32 {
+            let connected = self.world.connected[idx as usize];
+            if connected {
+                let _ = self.write_client(idx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_session_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct MemServices {
+        store: HashMap<String, String>,
+        printed: Vec<String>,
+        broadcasts: Vec<(i32, i32)>,
+    }
+    impl SessionServices for MemServices {
+        fn get_session(&self, name: &str) -> String {
+            self.store.get(name).cloned().unwrap_or_default()
+        }
+        fn set_session(&mut self, name: String, value: String) {
+            self.store.insert(name, value);
+        }
+        fn print(&mut self, msg: &str) {
+            self.printed.push(msg.to_string());
+        }
+        fn broadcast_team_change(&mut self, n: i32, old: i32) {
+            self.broadcasts.push((n, old));
+        }
+    }
+
+    #[test]
+    fn manager_roundtrip() {
+        let mut world = SessionWorld::new(4);
+        world.connected = vec![true, true, false, false];
+        world.sessions[0].team = TEAM_RED;
+        world.sessions[0].spectator_time = 100;
+        world.sessions[0].spectator_client = -1;
+        world.sessions[0].wins = 2;
+        world.sessions[0].losses = 1;
+        let mut mgr = GameSessionManager::new(world, MemServices::default()).unwrap();
+        mgr.write_client(0).unwrap();
+        let stored = mgr.services.get_session("session0");
+        assert_eq!(stored, "1 100 0 -1 2 1 0");
+        let mut world2 = SessionWorld::new(4);
+        world2.connected = vec![true, false, false, false];
+        let mut mgr2 = GameSessionManager::new(world2, MemServices::default()).unwrap();
+        mgr2.services.set_session("session1".to_string(), "2 200 1 3 4 5 6".to_string());
+        mgr2.read_client(1).unwrap();
+        assert_eq!(mgr2.world.sessions[1].team, 2);
+        assert_eq!(mgr2.world.sessions[1].wins, 4);
+        // byte-guard rejects non-byte cvar
+        mgr2.services.set_session("session2".to_string(), "Ā".to_string());
+        assert!(mgr2.read_client(2).is_err());
+    }
+
+    #[test]
+    fn init_and_world() {
+        let mut world = SessionWorld::new(3);
+        world.game_type = GT_TEAM;
+        world.team_auto_join = true;
+        world.num_non_spectators = 0;
+        world.team_scores = [0, 0, 0, 0];
+        world.connected = vec![false, false, false];
+        let mut mgr = GameSessionManager::new(world, MemServices::default()).unwrap();
+        // auto-join picks smaller team (blue when tie)
+        mgr.initialize_client(0, "r").unwrap();
+        assert_eq!(mgr.world.sessions[0].team, TEAM_BLUE);
+        assert_eq!(mgr.services.broadcasts.len(), 1);
+        assert_eq!(mgr.world.sessions[0].spectator_state, 0);
+        mgr.initialize_world().unwrap();
+        // gametype 3 vs empty prev (0) triggers new session
+        assert!(mgr.world.new_session);
+        mgr.write_world();
+        assert_eq!(mgr.services.get_session("session"), "3");
+    }
+
+    #[test]
+    fn pick_team_counts() {
+        let mut world = SessionWorld::new(4);
+        world.connected = vec![true, true, true, false];
+        world.sessions[0].team = TEAM_RED;
+        world.sessions[1].team = TEAM_RED;
+        world.sessions[2].team = TEAM_BLUE;
+        // ignore 0 -> red 1, blue 1, tie -> blue when scores equal
+        assert_eq!(world.pick_team(0), TEAM_BLUE);
+        world.team_scores[TEAM_BLUE as usize] = 10;
+        assert_eq!(world.pick_team(0), TEAM_RED);
+    }
+}
+
 #[cfg(test)]
 mod q3_session_tests {
     use super::*;

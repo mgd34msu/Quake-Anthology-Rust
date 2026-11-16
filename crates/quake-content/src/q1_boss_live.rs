@@ -610,7 +610,7 @@ pub fn rogue_backpack_allowed(shells: i32, nails: i32, rockets: i32, cells: i32,
 pub fn mission_item_kind(classname: &str) -> Option<&'static str> {
     if classname.starts_with("weapon_") || classname == "item_weapon" {
         Some("weapon")
-    } else if classname == "item_artifact_wetsuit" || classname == "item_artifact_empathy_shields" {
+    } else if classname == "item_artifact_wetsuit" || classname == "item_artifact_empathy_shields" || classname == "item_powerup_shield" || classname == "item_powerup_belt" || classname == "item_random_powerup" {
         Some("powerup")
     } else if classname == "item_hornofconjuring" {
         Some("horn")
@@ -623,21 +623,173 @@ pub fn mission_item_kind(classname: &str) -> Option<&'static str> {
     }
 }
 
-/// Mission pickup tick: grant powerup seconds and emit pickup.
+/// Mission-pack item definition (`items.ts definition`): powerup grants,
+/// ammo amounts, models, sounds and bounds per classname.
+pub fn mission_item_powerup(classname: &str, random_type: &str) -> Option<(&'static str, f64)> {
+    match classname {
+        "item_artifact_wetsuit" => Some(("hipnotic:wetsuit", 30.0)),
+        "item_artifact_empathy_shields" => Some(("hipnotic:empathy", 30.0)),
+        "item_powerup_shield" => Some(("rogue:shield", 30.0)),
+        "item_powerup_belt" => Some(("rogue:antigrav", 45.0)),
+        "item_random_powerup" => match random_type {
+            "item_artifact_invulnerability" => Some(("invulnerability", 30.0)),
+            "item_artifact_invisibility" => Some(("invisibility", 30.0)),
+            _ => Some(("quad", 30.0)),
+        },
+        _ => None,
+    }
+}
+
+pub fn mission_item_ammo(classname: &str, big: bool) -> Option<(&'static str, i32, &'static str)> {
+    match classname {
+        "item_lava_spikes" => Some(("rogue:ammo/lava-nails", 25 * if big { 2 } else { 1 }, "maps/b_lnail0.bsp")),
+        "item_multi_rockets" => Some(("rogue:ammo/multi-rockets", 5 * if big { 2 } else { 1 }, "maps/b_mrock0.bsp")),
+        "item_plasma" => Some(("rogue:ammo/plasma", 6 * if big { 2 } else { 1 }, "maps/b_plas0.bsp")),
+        _ => None,
+    }
+}
+
+pub fn mission_item_appearance(classname: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    // (model, sound, name-message)
+    match classname {
+        "item_artifact_wetsuit" => Some(("progs/wetsuit.mdl", "misc/weton.wav", "$qc_wetsuit")),
+        "item_artifact_empathy_shields" => Some(("progs/empathy.mdl", "hipitems/empathy.wav", "$qc_empathy_shields")),
+        "item_hornofconjuring" => Some(("progs/horn.mdl", "hipitems/horn.wav", "$qc_horn_of_conjuring")),
+        "item_powerup_shield" => Some(("progs/shield.mdl", "shield/pickup.wav", "$qc_power_shield")),
+        "item_powerup_belt" => Some(("progs/beltup.mdl", "belt/pickup.wav", "$qc_anti_grav_belt")),
+        "item_sphere" => Some(("progs/sphere.mdl", "sphere/sphere.wav", "$qc_vengeance_sphere")),
+        _ => None,
+    }
+}
+
+/// Mission pickup tick (`items.ts pickup`): real powerup grants
+/// (wetsuit/empathy/shield/antigrav), weapon/ammo gives, sphere/horn
+/// services, messages, sounds, respawn, use-targets.
 pub fn mission_item_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
-    let kind = game.classname(token);
-    let display = mission_item_kind(&kind).unwrap_or("");
-    emit(game, "message", &format!("$qc_got_item:{display}"), Some(other), origin(game, token));
-    emit(game, "sound", "weapons/pkup.wav", Some(other), origin(game, token));
-    emit(game, "pickup", "", Some(other), origin(game, token));
+    let classname = game.classname(token);
+    if game.entity(token).map(|e| e.solid.as_str()) != Some("trigger") {
+        return Ok(());
+    }
+    if miss_kind_is_horn(&classname) {
+    } else if game.host.health_of(other) <= 0.0 {
+        return Ok(());
+    }
+    // Random powerup type roll happens at spawn (register_mission_items).
+    let random_type = game.entity(token).map(|e| e.text("rogue:random-type")).unwrap_or_default();
+    let at = origin(game, token);
+    let kind = mission_item_kind(&classname).unwrap_or("");
+    let mut players = crate::q1_mp_player::MissionPackPlayers::new(if game.entity(other).map(|e| e.text("pack")).filter(|s| !s.is_empty()).unwrap_or_else(|| "rogue".to_string()) == "hipnotic" { "hipnotic" } else { "rogue" });
+    players.attach(&[]);
+    let mut granted = true;
+    let mut powerup_id = String::new();
+    match kind {
+        "weapon" => {
+            if let Some(def) = crate::q1_mission_weapons::MISSION_WEAPONS.iter().find(|w| w.pickup == Some(classname.as_str())) {
+                let item = crate::q1_backpack::weapon_item_bp(def.id);
+                crate::q1_spawns2::inv_give(game, other, &item, 1);
+                let ammo = def.ammo.unwrap_or("q1:ammo/cells");
+                crate::q1_spawns2::inv_give(game, other, ammo, def.pickup_ammo as i32);
+                crate::q1_backpack::enable_combos_live(game, other);
+                if game.deathmatch == 0 || (def.rank as usize) < crate::q1_missionpack_live::missionpack_weapon_rank(if crate::q1_mission_weapons::MISSION_WEAPONS.iter().any(|w| w.id == def.id && w.id.starts_with("rogue")) { "rogue" } else { "hipnotic" }, &game.entity(other).map(|e| e.text("weapon")).unwrap_or_else(|| "shotgun".to_string())) {
+                    crate::q1_selection::select_weapon_live(game, other, def.id);
+                }
+            } else {
+                granted = false;
+            }
+        }
+        "ammo" => {
+            let big = game.entity(token).map(|e| (e.spawnflags as i32 & 1) != 0).unwrap_or(false);
+            if let Some((item, amount, _model)) = mission_item_ammo(&classname, big) {
+                crate::q1_spawns2::inv_give(game, other, item, amount);
+                crate::q1_backpack::enable_combos_live(game, other);
+                // Best-weapon reselect on classic / always autoswitch.
+                if !game.edition_rerelease {
+                    let best = crate::q1_selection::choose_best_live(game, other);
+                    crate::q1_selection::select_weapon_live(game, other, &best);
+                }
+            } else {
+                granted = false;
+            }
+        }
+        "powerup" => {
+            if let Some((powerup, seconds)) = mission_item_powerup(&classname, &random_type) {
+                powerup_id = powerup.to_string();
+                crate::q1_mp_player::missionpack_powerup_live(game, &mut players, other, powerup, seconds);
+            } else {
+                granted = false;
+            }
+        }
+        "sphere" => {
+            crate::q1_spawns2::inv_give(game, other, "rogue:artifact/vengeance", 1);
+            if !crate::q1_mp_player::missionpack_sphere_live(game, &mut players, other, token) {
+                crate::q1_spawns2::inv_give(game, other, "rogue:artifact/vengeance", -1);
+                return Ok(());
+            }
+        }
+        "horn" => {
+            if let Some(a) = game.entity_mut(token) {
+                a.fields.insert("horn:charmer".to_string(), format!("{other}"));
+            }
+            emit(game, "horn-charmer", &format!("{other}"), Some(other), at);
+        }
+        _ => {
+            granted = false;
+        }
+    }
+    if !granted {
+        return Ok(());
+    }
+    let (sound, name) = mission_item_appearance(&classname).map(|(_, s, n)| (s, n)).unwrap_or_else(|| ("weapons/pkup.wav", ""));
+    if kind == "horn" {
+        emit(game, "message", "$qc_got_horn", Some(other), at);
+    } else if !name.is_empty() {
+        emit(game, "message", name, Some(other), at);
+    }
+    emit(game, "sound", sound, Some(other), at);
+    emit(game, "pickup", "", Some(other), at);
+    let _ = &powerup_id;
     if let Some(actor) = game.entity_mut(token) {
         actor.activator = Some(other);
+        actor.solid = "none".to_string();
+        actor.model = String::new();
     }
-    game.use_targets(token, Some(other))?;
-    if game.is_live(token) {
+    let respawn = if kind == "sphere" {
+        180.0
+    } else if kind == "ammo" && game.edition_rerelease && [3, 5].contains(&game.deathmatch) {
+        15.0
+    } else if kind == "weapon" || kind == "ammo" || (classname == "item_random_powerup" && kind == "powerup" && powerup_id != "rogue:shield" && powerup_id != "rogue:antigrav") {
+        30.0
+    } else {
+        60.0
+    };
+    let returns = if kind == "weapon" || kind == "ammo" {
+        if !game.edition_rerelease {
+            game.deathmatch == 1
+        } else {
+            game.deathmatch != 0 && game.deathmatch != 2
+        }
+    } else {
+        game.deathmatch != 0
+    };
+    if kind == "horn" {
+        game.use_targets(token, Some(other))?;
+    } else {
+        game.use_targets(token, Some(other))?;
+    }
+    if returns && game.is_live(token) {
+        let action = if classname == "item_random_powerup" { "missionpack:random-regen" } else { "SUB_regen" };
+        game.schedule(token, respawn, action);
+    } else if game.is_live(token) {
         game.remove(token)?;
     }
+    if kind == "horn" {
+        emit(game, "horn-use", "", Some(other), at);
+    }
     Ok(())
+}
+
+pub fn miss_kind_is_horn(classname: &str) -> bool {
+    classname == "item_hornofconjuring"
 }
 
 pub fn register_mission_items(game: &mut Q1EntityServices, pack: &str) -> Result<(), String> {
@@ -646,12 +798,93 @@ pub fn register_mission_items(game: &mut Q1EntityServices, pack: &str) -> Result
         h.touch = Some(Arc::new(|game, token, other, _n| mission_item_touch(game, token, other)));
         h
     })?;
-    let _ = pack;
-    for classname in ["item_artifact_wetsuit", "item_artifact_empathy_shields", "item_lava_spikes", "item_multi_rockets", "item_plasma"] {
-        set_spawn(game, classname, Arc::new(|game, token| {
+    register_named(game, "missionpack:item-touch", {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| mission_item_touch(game, token, other)));
+        h
+    })?;
+    register_named(game, "PlaceItem", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
             if let Some(actor) = game.entity_mut(token) {
-                actor.touch = Some("mission:item_touch".to_string());
+                actor.solid = "trigger".to_string();
             }
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "SUB_regen", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.solid = "trigger".to_string();
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    register_named(game, "missionpack:random-regen", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let roll = game.host.random();
+            let typed = crate::q1_missionpack_helpers::random_powerup_type(roll);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.fields.insert("rogue:random-type".to_string(), typed.to_string());
+                actor.solid = "trigger".to_string();
+            }
+            emit(game, "sound", "items/itembk2.wav", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    // Per-pack classnames (`items.ts registerMissionPackItems`).
+    let classnames: &[&str] = if pack == "hipnotic" {
+        &["weapon_laser_gun", "weapon_mjolnir", "weapon_proximity_gun", "item_artifact_wetsuit", "item_artifact_empathy_shields", "item_hornofconjuring"]
+    } else {
+        &["item_lava_spikes", "item_multi_rockets", "item_plasma", "item_powerup_shield", "item_powerup_belt", "item_sphere", "item_random_powerup"]
+    };
+    for classname in classnames {
+        set_spawn(game, classname, Arc::new(|game, token| {
+            if game.deathmatch == 0 && (*classname == "item_sphere" || *classname == "item_random_powerup") {
+                return game.remove(token);
+            }
+            if *classname == "item_random_powerup" {
+                let roll = game.host.random();
+                let typed = crate::q1_missionpack_helpers::random_powerup_type(roll);
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.fields.insert("rogue:random-type".to_string(), typed.to_string());
+                }
+            }
+            if let Some((model, _sound, _name)) = mission_item_appearance(classname) {
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.model = model.to_string();
+                    actor.original_model = model.to_string();
+                }
+            }
+            if let Some((item, _amount, model)) = mission_item_ammo(classname, false) {
+                if let Some(actor) = game.entity_mut(token) {
+                    let big = (actor.spawnflags as i32 & 1) != 0;
+                    actor.model = if big {
+                        match item {
+                            "rogue:ammo/lava-nails" => "maps/b_lnail1.bsp".to_string(),
+                            "rogue:ammo/multi-rockets" => "maps/b_mrock1.bsp".to_string(),
+                            _ => "maps/b_plas1.bsp".to_string(),
+                        }
+                    } else {
+                        model.to_string()
+                    };
+                    actor.original_model = actor.model.clone();
+                }
+            }
+            if let Some(actor) = game.entity_mut(token) {
+                actor.solid = "none".to_string();
+                actor.movement = "none".to_string();
+                if *classname == "item_sphere" {
+                    actor.angular_velocity = [40.0, 40.0, 40.0];
+                }
+                actor.touch = Some("missionpack:item-touch".to_string());
+            }
+            game.schedule(token, 0.2, "PlaceItem");
             Ok(())
         }))?;
     }
@@ -770,5 +1003,68 @@ mod q1_boss_live_tests {
         assert_eq!(BOSS_SHOT_DAMAGE, 18);
         assert_eq!(boss_target(&game, old), [0.0; 3]);
         assert_eq!(text(&game, fin, "frags"), "0");
+    }
+}
+
+#[cfg(test)]
+mod q1_boss_live_item_touch_tests {
+    use super::*;
+    use crate::q1_entity_services::Q1FoundationHost;
+    use std::sync::Arc;
+
+    struct Host;
+    impl Q1FoundationHost for Host {
+        fn health_of(&self, _token: u64) -> f64 {
+            100.0
+        }
+        fn damage(&self, _t: u64, _i: u64, _a: Option<u64>, _amt: f64, _d: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn trigger_item(game: &mut Q1EntityServices, classname: &str) -> u64 {
+        let token = game.create(classname, None, None);
+        if let Some(a) = game.entity_mut(token) {
+            a.solid = "trigger".to_string();
+        }
+        token
+    }
+
+    #[test]
+    fn powerup_grants_wetsuit_empathy_shield_sphere_horn() {
+        let mut game = Q1EntityServices::default();
+        game.host = Arc::new(Host);
+        game.deathmatch = 1;
+        let player = game.create("player", None, None);
+        game.entity_mut(player).unwrap().fields.insert("weapon".to_string(), "shotgun".to_string());
+        // Wetsuit
+        let suit = trigger_item(&mut game, "item_artifact_wetsuit");
+        mission_item_touch(&mut game, suit, player).unwrap();
+        assert!(game.entity(player).unwrap().number("powerup:hipnotic:wetsuit") > 0.0);
+        // Empathy
+        let emp = trigger_item(&mut game, "item_artifact_empathy_shields");
+        mission_item_touch(&mut game, emp, player).unwrap();
+        assert!(game.entity(player).unwrap().number("powerup:hipnotic:empathy") > 0.0);
+        // Shield
+        let shield = trigger_item(&mut game, "item_powerup_shield");
+        mission_item_touch(&mut game, shield, player).unwrap();
+        assert!(game.entity(player).unwrap().number("powerup:rogue:shield") > 0.0);
+        // Belt
+        let belt = trigger_item(&mut game, "item_powerup_belt");
+        mission_item_touch(&mut game, belt, player).unwrap();
+        assert!(game.entity(player).unwrap().number("powerup:rogue:antigrav") > 0.0);
+        // Sphere grants then consumes the vengeance artifact (net held 1).
+        game.entity_mut(player).unwrap().fields.insert("inv:rogue:artifact/vengeance".to_string(), "1".to_string());
+        let sphere = trigger_item(&mut game, "item_sphere");
+        mission_item_touch(&mut game, sphere, player).unwrap();
+        assert_eq!(crate::q1_spawns2::inv_count(&game, player, "rogue:artifact/vengeance"), 1);
+        // Horn records the charmer.
+        let horn = trigger_item(&mut game, "item_hornofconjuring");
+        mission_item_touch(&mut game, horn, player).unwrap();
+        assert_eq!(text(&game, horn, "horn:charmer"), format!("{player}"));
+        // Lava ammo grants.
+        let lava = trigger_item(&mut game, "item_lava_spikes");
+        mission_item_touch(&mut game, lava, player).unwrap();
+        assert_eq!(crate::q1_spawns2::inv_count(&game, player, "rogue:ammo/lava-nails"), 25);
     }
 }
