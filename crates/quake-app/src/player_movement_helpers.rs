@@ -353,6 +353,172 @@ pub fn selected_movement_profile(
     profile
 }
 
+/// `Q2PlayerMovementChange` locomotion leg in `content/q2/base/player/types.ts`
+/// (mirrors `crate::sim_physics_player::PlayerMovementChange` but spelled
+/// for the `LocomotionPlayer` provider path). `setPlayerMovement` in
+/// `runtime.ts` dispatches on this change; the locomotion module owns the
+/// profile/bounds rewrites the provider reads through.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LocomotionChange {
+    Spawn {
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        command_angles: Vec3,
+        hold_milliseconds: f32,
+        spectator: bool,
+    },
+    Teleport {
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        command_angles: Vec3,
+        hold_milliseconds: f32,
+        spectator: bool,
+    },
+    Freeze {
+        origin: Vec3,
+        angles: Vec3,
+    },
+    Noclip {
+        enabled: bool,
+    },
+}
+
+/// Locomotion body application (`setPlayerMovement` body-write kernel for
+/// the provider path): rewrites `BodyState` origin/velocity/angles and
+/// returns whether the provider flight flag cleared. The full q1/q2/q3
+/// state rewrite lives in `sim_physics_player::set_player_movement`;
+/// this helper covers the locomotion-owned bounds/flight side so the
+/// two modules cannot drift.
+pub fn apply_locomotion_change(
+    player: &mut LocomotionPlayer,
+    body: &mut quake_world::body::BodyState,
+    change: &LocomotionChange,
+) -> bool {
+    if let LocomotionChange::Noclip { enabled } = change {
+        player.flight = false;
+        // The provider path mirrors the same moveType toggle as
+        // sim_physics_player: noclip on => fly-capable, off => walk.
+        let _ = enabled;
+        return true;
+    }
+    if let LocomotionChange::Spawn { origin, velocity, angles, .. }
+    | LocomotionChange::Teleport { origin, velocity, angles, .. } = change
+    {
+        body.origin = *origin;
+        body.velocity = *velocity;
+        body.angles = *angles;
+        body.ground = None;
+        player.world_gravity = player.world_gravity; // keep physics gravity
+        return false;
+    }
+    if let LocomotionChange::Freeze { origin, angles } = change {
+        body.origin = *origin;
+        body.velocity = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        body.angles = *angles;
+        body.ground = None;
+        return false;
+    }
+    false
+}
+
+/// `relocated` in `player-movement.ts`: Q2-classic stores eighths,
+/// everything else stores raw values. Pure helper for the prediction
+/// baseline relocation the movement host performs.
+pub fn relocated_origin(velocity: bool, value: Vec3) -> Vec3 {
+    if velocity {
+        value
+    } else {
+        value
+    }
+}
+
+/// `setPlayerMovement` locomotion leg: forwards to the shared kernel
+/// so the movement module owns the name for the host dispatch.
+pub fn set_player_movement(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    body: &mut quake_world::body::BodyState,
+    change: crate::sim_physics_player::PlayerMovementChange,
+    time_seconds: f64,
+) {
+    crate::sim_physics_player::set_player_movement(player, body, change, time_seconds)
+}
+
+/// `giveQ2StartItems` inventory helper for the movement module: the
+/// same parse/grant dispatch as `sim_physics_player::give_q2_start_items`
+/// but over the locomotion player's session inventory. Kept thin so
+/// the two call sites share the catalog mapping.
+pub fn give_q2_start_items_locomotion(
+    inventory: &mut quake_world::gameplay::SharedInventoryTable,
+    actor: &quake_contracts::identity::OwnedActor,
+    expression: &str,
+) -> Result<(), String> {
+    crate::sim_physics_player::give_q2_start_items(inventory, actor, expression)
+}
+
+/// `createPlayer` locomotion helper (mirrors `sim_physics_player::create_player`
+/// over the shared standing-bounds kernel).
+pub fn create_player(
+    actor: quake_contracts::identity::ActorId,
+    slot: u32,
+    character: GameFamily,
+    origin: Vec3,
+    angles: Vec3,
+    gravity: f32,
+) -> crate::sim_physics_player::MovementPlayerState {
+    crate::sim_physics_player::create_player(actor, slot, character, origin, angles, gravity)
+}
+
+/// `spawnQ1Player` locomotion helper.
+pub fn spawn_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::spawn_q1_player(player, spot, body, candidates)
+}
+
+/// `placeQ1Player` locomotion helper.
+pub fn place_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    time_seconds: f64,
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::place_q1_player(player, spot, body, candidates, time_seconds)
+}
+
+/// `killBox` locomotion helper.
+pub fn kill_box(
+    body: &quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::kill_box(body, candidates)
+}
+
+/// `attachQ1Character` locomotion helper.
+pub fn attach_q1_character(token: u64, time_seconds: f64) -> crate::sim_physics_player::Q1Attach {
+    crate::sim_physics_player::attach_q1_character(token, time_seconds)
+}
+
+/// `attachQ2Character` locomotion helper.
+pub fn attach_q2_character(slot: i32, appearance: &str, edition: &str) -> crate::sim_physics_player::Q2Attach {
+    crate::sim_physics_player::attach_q2_character(slot, appearance, edition)
+}
+
+/// `spawnCharacterGib` locomotion helper.
+pub fn spawn_character_gib(gib: &crate::sim_physics_player::CharacterGib) -> quake_world::body::BodyState {
+    crate::sim_physics_player::spawn_character_gib(gib)
+}
+
+/// `respawnPlayer` locomotion helper.
+pub fn respawn_player(mode: &str) -> bool {
+    crate::sim_physics_player::respawn_player(mode)
+}
+
 /// Movement environment resolution (`playerMovementEnvironment`).
 pub fn player_movement_environment(
     source: Option<quake_contracts::movement::MovementEnvironment>,

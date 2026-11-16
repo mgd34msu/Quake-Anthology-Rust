@@ -59,6 +59,91 @@ pub fn hurt_damage(damage: i32) -> i32 {
     }
 }
 
+/// Live `multiTrigger` gate over the pool: team filtering and wait
+/// scheduling (`triggers.ts` `multiTrigger`). Returns whether targets
+/// dispatch and the scheduled `nextthink`.
+pub fn multi_trigger_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    activator_slot: Option<usize>,
+    time: i32,
+    crandom: f64,
+) -> Result<(bool, i32), String> {
+    let entity = pool
+        .get(slot as i32)
+        .ok_or_else(|| "Trigger entity does not belong to this pool".to_string())?;
+    if !entity.inuse {
+        return Err("Trigger entity does not belong to this pool".to_string());
+    }
+    if entity.nextthink != 0 {
+        return Ok((false, entity.nextthink));
+    }
+    let activator = activator_slot.ok_or_else(|| "trigger_multiple requires an activator".to_string())?;
+    if activator >= pool.entities.len() || !(activator as i32) < pool.max_clients() {
+        return Err("trigger_multiple requires a client activator".to_string());
+    }
+    let activator_team = pool.clients[activator].sess.session_team;
+    let spawnflags = entity.spawnflags;
+    if (spawnflags & 1) != 0 && activator_team != 1 {
+        return Ok((false, 0));
+    }
+    if (spawnflags & 2) != 0 && activator_team != 2 {
+        return Ok((false, 0));
+    }
+    let dispatched = true;
+    let nextthink = if entity.wait > 0 {
+        source_schedule(time, entity.wait as f64, entity.random as f64, crandom)
+    } else {
+        time.wrapping_add(FRAMETIME)
+    };
+    pool.entities[slot].activator = Some(activator);
+    pool.entities[slot].nextthink = nextthink;
+    Ok((dispatched, nextthink))
+}
+
+/// Live `timerThink` over the pool: dispatches and reschedules with
+/// the source float schedule.
+pub fn timer_think_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    time: i32,
+    crandom: f64,
+) -> Result<i32, String> {
+    let entity = pool
+        .get(slot as i32)
+        .ok_or_else(|| "Trigger entity does not belong to this pool".to_string())?;
+    if !entity.inuse {
+        return Err("Trigger entity does not belong to this pool".to_string());
+    }
+    let nextthink = source_schedule(time, entity.wait as f64, entity.random as f64, crandom);
+    pool.entities[slot].nextthink = nextthink;
+    Ok(nextthink)
+}
+
+/// Live `trigger_hurt` touch gate over the pool: damageable + timestamp
+/// throttling. Returns the damage amount when triggered.
+pub fn trigger_hurt_touch_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    trigger_slot: usize,
+    target_slot: usize,
+    time: i32,
+) -> Result<Option<i32>, String> {
+    let trigger = pool
+        .get(trigger_slot as i32)
+        .ok_or_else(|| "Trigger entity does not belong to this pool".to_string())?
+        .clone();
+    let target = pool
+        .get(target_slot as i32)
+        .ok_or_else(|| "Trigger target does not belong to this pool".to_string())?
+        .clone();
+    if !target.takedamage || trigger.timestamp > time {
+        return Ok(None);
+    }
+    let interval = if (trigger.spawnflags & 16) != 0 { 1000 } else { FRAMETIME };
+    pool.entities[trigger_slot].timestamp = time.wrapping_add(interval);
+    Ok(Some(hurt_damage(trigger.damage)))
+}
+
 #[cfg(test)]
 mod q3_triggers_tests {
     use super::*;

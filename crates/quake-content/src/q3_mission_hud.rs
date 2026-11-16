@@ -687,3 +687,383 @@ mod mission_hud_tests {
         assert_eq!(MissionScoreFeeder::Scoreboard as i32, 11);
     }
 }
+
+// --- Live layer: MissionHud (presentation/mission-hud.ts) ---
+// Port of the stateful `MissionHud` in
+// `src/content/q3/presentation/mission-hud.ts` over the orders,
+// feeders, source-string caps and menu-buffer kernels above. Menu,
+// font, picture and sound registration stay host-bound via
+// `MissionHudHost`; chat routing, order-pending fanout, player
+// selection, score feeders and scoreboard visibility are real.
+
+/// `MissionHudHost` seam (config strings, commands, cvars, prints).
+pub trait MissionHudHost {
+    fn config_string(&self, index: i32) -> String;
+    fn print(&mut self, text: &str);
+    fn milliseconds(&self) -> i32;
+    fn append_command(&mut self, text: &str);
+    fn set_cvar(&mut self, name: &str, value: &str);
+    fn read_vm_cvar(&self, name: &str) -> f64;
+}
+
+/// Team ordinals (`definitions.ts` `Team`).
+pub const HUD_TEAM_RED: i32 = 1;
+pub const HUD_TEAM_BLUE: i32 = 2;
+pub const HUD_TEAM_SPECTATOR: i32 = 3;
+
+/// Chat print cap (`setPrintString` calls `sourceText(value, 256)`).
+pub const PRINT_STRING_MAX: usize = 256;
+
+/// `MissionHud` — one cgDC/menu lifetime over canonical cgame state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionHud {
+    system_chat: String,
+    team_chat_1: String,
+    team_chat_2: String,
+    selected: i32,
+    num_sorted_team_players: i32,
+    sorted_team_players: Vec<i32>,
+    selected_player_name: String,
+    current_order: i32,
+    order_pending: bool,
+    num_scores: i32,
+    score_teams: Vec<i32>,
+    score_clients: Vec<i32>,
+    selected_score: i32,
+    scoreboard_open: bool,
+    scoreboard_first_time: bool,
+    client_names: Vec<String>,
+    client_valid: Vec<bool>,
+    generation: i64,
+    closed: bool,
+}
+
+impl MissionHud {
+    pub fn new() -> Self {
+        Self {
+            system_chat: String::new(),
+            team_chat_1: String::new(),
+            team_chat_2: String::new(),
+            selected: 0,
+            num_sorted_team_players: 0,
+            sorted_team_players: Vec::new(),
+            selected_player_name: "Everyone".to_string(),
+            current_order: 0,
+            order_pending: false,
+            num_scores: 0,
+            score_teams: Vec::new(),
+            score_clients: Vec::new(),
+            selected_score: 0,
+            scoreboard_open: false,
+            scoreboard_first_time: true,
+            client_names: Vec::new(),
+            client_valid: Vec::new(),
+            generation: 0,
+            closed: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `dispose` — releases the one menu lifetime.
+    pub fn dispose(&mut self) {
+        self.closed = true;
+    }
+
+    fn open(&self) -> Result<(), String> {
+        if self.closed {
+            return Err("Mission HUD is disposed".to_string());
+        }
+        Ok(())
+    }
+
+    /// `resetStrings` — retires the previous registration generation.
+    pub fn reset_strings(&mut self) {
+        self.generation += 1;
+    }
+
+    /// `resetMenus` — same generation retirement as `resetStrings`.
+    pub fn reset_menus(&mut self) {
+        self.generation += 1;
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    /// `initTeamChat` — clears all three chat lines.
+    pub fn init_team_chat(&mut self) {
+        self.system_chat.clear();
+        self.team_chat_1.clear();
+        self.team_chat_2.clear();
+    }
+
+    /// `setPrintString(type, value)` — system chat or team chat pair.
+    pub fn set_print_string(&mut self, chat_type: i32, value: &str) -> Result<(), String> {
+        self.open()?;
+        let text = source_text(value, PRINT_STRING_MAX)?;
+        if chat_type == 0 {
+            self.system_chat = text;
+        } else {
+            self.team_chat_2 = std::mem::take(&mut self.team_chat_1);
+            self.team_chat_1 = text;
+        }
+        Ok(())
+    }
+
+    /// `chat()` — snapshot of all three lines.
+    pub fn chat(&self) -> (String, String, String) {
+        (
+            self.system_chat.clone(),
+            self.team_chat_1.clone(),
+            self.team_chat_2.clone(),
+        )
+    }
+
+    /// `checkOrderPending` — fans the pending order out to commands.
+    /// Returns the appended command strings in source order.
+    pub fn check_order_pending(&mut self, game_type: i32, client_num: i32) -> Vec<String> {
+        let mut appended = Vec::new();
+        if game_type < GT_CTF || !self.order_pending {
+            return appended;
+        }
+        let order_index = self.current_order - 1;
+        let order = TEAM_ORDERS.get(order_index as usize);
+        let selected = self.selected;
+        if selected == self.num_sorted_team_players {
+            if let Some(order) = order {
+                appended.push(format!("cmd vsay_team {}\n", order.team));
+            }
+        } else if selected >= 0 && selected < self.num_sorted_team_players {
+            let client = self.sorted_team_players[selected as usize];
+            if client == client_num {
+                if order.is_some() {
+                    appended.push(format!("teamtask {}\n", self.current_order));
+                    appended.push(format!(
+                        "cmd vsay_team {}\n",
+                        order.map(|o| o.personal).unwrap_or("")
+                    ));
+                }
+            } else if order.is_some() {
+                appended.push(format!("cmd vtell {client} {}\n", order.unwrap().team));
+            }
+        }
+        if let Some(order) = order {
+            if let Some(button) = order.button {
+                appended.push(button.to_string());
+            }
+        }
+        self.order_pending = false;
+        appended
+    }
+
+    /// Ordered team-task order (1..=7) for `check_order_pending`.
+    pub fn set_order_task(&mut self, task: i32) {
+        self.current_order = task;
+        self.order_pending = true;
+    }
+
+    /// `getSelectedPlayer` — clamps the selection into range.
+    pub fn get_selected_player(&mut self) -> i32 {
+        if self.selected < 0 || self.selected >= self.num_sorted_team_players {
+            self.selected = 0;
+        }
+        self.selected
+    }
+
+    fn set_selected(&mut self, index: i32) {
+        self.selected = index;
+    }
+
+    /// `selectNextPlayer` — advances, wrapping to the everyone slot.
+    pub fn select_next_player(&mut self, game_type: i32, client_num: i32) -> (i32, Vec<String>) {
+        let pending = self.check_order_pending(game_type, client_num);
+        let index = self.selected;
+        let next = if index >= 0 && index < self.num_sorted_team_players {
+            index + 1
+        } else {
+            0
+        };
+        self.set_selected(next);
+        self.update_selected_player_name();
+        (self.selected, pending)
+    }
+
+    /// `selectPreviousPlayer` — steps back, wrapping to everyone.
+    pub fn select_previous_player(&mut self, game_type: i32, client_num: i32) -> (i32, Vec<String>) {
+        let pending = self.check_order_pending(game_type, client_num);
+        let index = self.selected;
+        let previous = if index > 0 && index < self.num_sorted_team_players {
+            index - 1
+        } else {
+            self.num_sorted_team_players
+        };
+        self.set_selected(previous);
+        self.update_selected_player_name();
+        (self.selected, pending)
+    }
+
+    fn update_selected_player_name(&mut self) {
+        // `setSelectedPlayerName`: an in-range slot names the selected
+        // client; the everyone slot names "Everyone".
+        let index = self.selected;
+        if index >= 0 && index < self.num_sorted_team_players {
+            let client = self.sorted_team_players[index as usize];
+            if let Some(name) = self.client_names.get(client.max(0) as usize) {
+                self.selected_player_name = name.clone();
+            } else {
+                self.selected_player_name = "Everyone".to_string();
+            }
+        } else {
+            self.selected_player_name = "Everyone".to_string();
+        }
+    }
+
+    /// `setSelectedPlayerName` value (`cg_selectedPlayerName`).
+    pub fn selected_player_name(&self) -> &str {
+        &self.selected_player_name
+    }
+
+    /// Feed the sorted team-player list (from `tinfo` parses).
+    pub fn set_sorted_team_players(&mut self, players: Vec<i32>) {
+        self.sorted_team_players = players;
+        self.num_sorted_team_players = self.sorted_team_players.len() as i32;
+    }
+
+    /// Feed the score rows (team + client of each score slot).
+    pub fn set_scores(&mut self, teams: Vec<i32>, clients: Vec<i32>) {
+        self.score_teams = teams;
+        self.score_clients = clients;
+        self.num_scores = self.score_teams.len() as i32;
+    }
+
+    /// Feed client-info names/validity (from the info store).
+    pub fn set_client_info(&mut self, names: Vec<String>, valid: Vec<bool>) {
+        self.client_names = names;
+        self.client_valid = valid;
+    }
+
+    /// `feederCount(feeder)` — scoreboard or per-team row count.
+    pub fn feeder_count(&self, feeder: MissionScoreFeeder) -> i32 {
+        if feeder == MissionScoreFeeder::Scoreboard {
+            return self.num_scores;
+        }
+        let team = if feeder == MissionScoreFeeder::Red {
+            HUD_TEAM_RED
+        } else {
+            HUD_TEAM_BLUE
+        };
+        self.score_teams
+            .iter()
+            .take(self.num_scores.max(0) as usize)
+            .filter(|t| **t == team)
+            .count() as i32
+    }
+
+    /// `feederSelection(feeder, index)` — maps the per-team index onto
+    /// the shared score table.
+    pub fn feeder_selection(&mut self, game_type: i32, feeder: MissionScoreFeeder, index: i32) {
+        if game_type < GT_TEAM {
+            self.selected_score = index;
+            return;
+        }
+        let team = if feeder == MissionScoreFeeder::Red {
+            HUD_TEAM_RED
+        } else {
+            HUD_TEAM_BLUE
+        };
+        let mut count = 0i32;
+        for (slot, row_team) in self.score_teams.iter().enumerate() {
+            if *row_team != team {
+                continue;
+            }
+            if index == count {
+                self.selected_score = slot as i32;
+            }
+            count += 1;
+        }
+    }
+
+    /// `setScoreSelection` — snaps selection to the local player's row.
+    pub fn set_score_selection(&mut self, client_num: i32) {
+        let mut red = 0i32;
+        let mut blue = 0i32;
+        for (slot, team) in self.score_teams.iter().enumerate() {
+            if *team == HUD_TEAM_RED {
+                red += 1;
+            } else if *team == HUD_TEAM_BLUE {
+                blue += 1;
+            }
+            if self.score_clients.get(slot).copied() == Some(client_num) {
+                self.selected_score = slot as i32;
+            }
+        }
+        let _ = (red, blue);
+    }
+
+    pub fn selected_score(&self) -> i32 {
+        self.selected_score
+    }
+
+    /// `clearScoreboard` — drops the captured menu handle.
+    pub fn clear_scoreboard(&mut self) {
+        self.scoreboard_open = false;
+        self.scoreboard_first_time = true;
+    }
+
+    /// `menuScoreboard` — whether a scoreboard menu is captured.
+    pub fn menu_scoreboard(&self) -> bool {
+        self.scoreboard_open
+    }
+
+    /// `drawScoreboard` visibility decision: returns
+    /// `(visible, reset_deferred_loading, clear_killer_name)`.
+    pub fn scoreboard_decision(
+        &self,
+        paused: bool,
+        single_player_intermission: bool,
+        warmup: i32,
+        show_scores: bool,
+        predicted_pm_type: i32,
+        fade_visible: bool,
+    ) -> (bool, bool, bool) {
+        // `MoveType::PM_DEAD = 2`, `MoveType::PM_INTERMISSION = 3`.
+        if paused || single_player_intermission {
+            return (false, true, false);
+        }
+        if warmup != 0 && !show_scores {
+            return (false, false, false);
+        }
+        if !show_scores
+            && predicted_pm_type != 2
+            && predicted_pm_type != 3
+            && !fade_visible
+        {
+            return (false, true, true);
+        }
+        (true, false, false)
+    }
+
+    /// `clientNumFromName` — case-folded name lookup over info rows.
+    pub fn client_num_from_name(&self, name: &str, max_clients: usize) -> i32 {
+        let folded = source_text(name, name.len() + 1)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let limit = max_clients.min(self.client_names.len());
+        for index in 0..limit {
+            if self.client_valid.get(index).copied().unwrap_or(false)
+                && self.client_names[index].to_ascii_lowercase() == folded
+            {
+                return index as i32;
+            }
+        }
+        -1
+    }
+
+    /// `eventHandling(type)` — stores the type; 0 hides team menus.
+    pub fn event_handling(&mut self, event_type: i32) -> bool {
+        event_type == 0
+    }
+}

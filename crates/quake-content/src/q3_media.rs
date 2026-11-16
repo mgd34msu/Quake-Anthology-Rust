@@ -121,6 +121,426 @@ pub trait ClientMediaHost {
     fn register_model(&mut self, name: &str) -> Result<(), String>;
 }
 
+/// `registerClientLoadingGraphics` mip-mapped prefix (`media.ts`).
+pub const LOADING_SHADERS: [&str; 2] = ["gfx/2d/bigchars", "white"];
+/// `registerClientLoadingGraphics` no-mip prefix (`media.ts`).
+pub const LOADING_SHADERS_NO_MIP: [&str; 3] = [
+    "menu/art/font1_prop.tga",
+    "menu/art/font1_prop_glo.tga",
+    "menu/art/font2_prop.tga",
+];
+
+/// Ordered sound registration plan (`registerClientSounds` in
+/// `media.ts`): `(path, compressed)`. Item sounds (`registerItemSounds`
+/// over the product item list) and `gameSounds` (configstrings
+/// 288..544) are registered by the recorder's `advance`, not here.
+pub fn sound_registration_plan(
+    game_type: i32,
+    missionpack: bool,
+    build_script: bool,
+) -> Vec<(String, bool)> {
+    use crate::q3_presentation_media::{
+        GIB_SOUND, JUMPPAD_SOUND, LAND_SOUND, RESPAWN_SOUND, SELECT_SOUND, TELE_IN_SOUND,
+        TELE_OUT_SOUND, WATR_IN_SOUND, WATR_OUT_SOUND, WATR_UN_SOUND,
+    };
+    let mut plan: Vec<(String, bool)> = Vec::new();
+    let mut push = |name: &str, compressed: bool| plan.push((name.to_string(), compressed));
+    // Feedback/countdown block.
+    push("sound/feedback/1_minute.wav", true);
+    push("sound/feedback/5_minute.wav", true);
+    push("sound/feedback/sudden_death.wav", true);
+    push("sound/feedback/1_frag.wav", true);
+    push("sound/feedback/2_frags.wav", true);
+    push("sound/feedback/3_frags.wav", true);
+    push("sound/feedback/three.wav", true);
+    push("sound/feedback/two.wav", true);
+    push("sound/feedback/one.wav", true);
+    push("sound/feedback/fight.wav", true);
+    push("sound/feedback/prepare.wav", true);
+    if missionpack {
+        push("sound/feedback/prepare_team.wav", true);
+    }
+    // Team block (`gameType >= GT_TEAM || buildScript`).
+    if game_type >= 3 || build_script {
+        push("sound/teamplay/flagcapture_yourteam.wav", true);
+        push("sound/feedback/redleads.wav", true);
+        push("sound/feedback/blueleads.wav", true);
+        push("sound/feedback/teamstied.wav", true);
+        push("sound/feedback/hit_teammate.wav", true);
+        push("sound/teamplay/voc_red_scores.wav", true);
+        push("sound/teamplay/voc_blue_scores.wav", true);
+        push("sound/teamplay/flagcapture_yourteam.wav", true);
+        push("sound/teamplay/flagcapture_opponent.wav", true);
+        push("sound/teamplay/flagreturn_yourteam.wav", true);
+        push("sound/teamplay/flagreturn_opponent.wav", true);
+        push("sound/teamplay/flagtaken_yourteam.wav", true);
+        push("sound/teamplay/flagtaken_opponent.wav", true);
+        if game_type == 4 || build_script {
+            push("sound/teamplay/voc_red_returned.wav", true);
+            push("sound/teamplay/voc_blue_returned.wav", true);
+            push("sound/teamplay/voc_enemy_flag.wav", true);
+            push("sound/teamplay/voc_team_flag.wav", true);
+        }
+        if missionpack {
+            if game_type == 5 || build_script {
+                push("sound/teamplay/flagreturn_opponent.wav", true);
+                push("sound/teamplay/voc_team_1flag.wav", true);
+                push("sound/teamplay/voc_enemy_1flag.wav", true);
+            }
+            if game_type == 5 || game_type == 4 || build_script {
+                push("sound/teamplay/voc_you_flag.wav", true);
+                push("sound/feedback/voc_holyshit.wav", true);
+            }
+            if game_type == 6 || build_script {
+                push("sound/teamplay/voc_base_attack.wav", true);
+            }
+        } else {
+            push("sound/teamplay/voc_you_flag.wav", true);
+            push("sound/feedback/voc_holyshit.wav", true);
+            push("sound/teamplay/flagreturn_opponent.wav", true);
+            push("sound/teamplay/voc_team_1flag.wav", true);
+            push("sound/teamplay/voc_enemy_1flag.wav", true);
+        }
+    }
+    // Item/use block.
+    push("sound/weapons/machinegun/buletby1.wav", false);
+    push(SELECT_SOUND, false);
+    push("sound/items/wearoff.wav", false);
+    push("sound/items/use_nothing.wav", false);
+    push(GIB_SOUND, false);
+    push("sound/player/gibimp1.wav", false);
+    push("sound/player/gibimp2.wav", false);
+    push("sound/player/gibimp3.wav", false);
+    if missionpack {
+        push("sound/items/invul_activate.wav", false);
+        push("sound/items/invul_impact_01.wav", false);
+        push("sound/items/invul_impact_02.wav", false);
+        push("sound/items/invul_impact_03.wav", false);
+        push("sound/items/invul_juiced.wav", false);
+        push("sound/items/obelisk_hit_01.wav", false);
+        push("sound/items/obelisk_hit_02.wav", false);
+        push("sound/items/obelisk_hit_03.wav", false);
+        push("sound/items/obelisk_respawn.wav", false);
+        push("sound/items/cl_ammoregen.wav", false);
+        push("sound/items/cl_doubler.wav", false);
+        push("sound/items/cl_guard.wav", false);
+        push("sound/items/cl_scout.wav", false);
+    }
+    push(TELE_IN_SOUND, false);
+    push(TELE_OUT_SOUND, false);
+    push(RESPAWN_SOUND, false);
+    push("sound/weapons/noammo.wav", false);
+    push("sound/player/talk.wav", false);
+    push(LAND_SOUND, false);
+    push("sound/feedback/hit.wav", false);
+    if missionpack {
+        push("sound/feedback/hithi.wav", false);
+        push("sound/feedback/hitlo.wav", false);
+    }
+    push("sound/feedback/impressive.wav", true);
+    push("sound/feedback/excellent.wav", true);
+    push("sound/feedback/denied.wav", true);
+    push("sound/feedback/humiliation.wav", true);
+    push("sound/feedback/assist.wav", true);
+    push("sound/feedback/defense.wav", true);
+    if missionpack {
+        push("sound/feedback/first_impressive.wav", true);
+        push("sound/feedback/first_excellent.wav", true);
+        push("sound/feedback/first_gauntlet.wav", true);
+    }
+    push("sound/feedback/takenlead.wav", true);
+    push("sound/feedback/tiedlead.wav", true);
+    push("sound/feedback/lostlead.wav", true);
+    if missionpack {
+        push("sound/feedback/vote_now.wav", true);
+        push("sound/feedback/vote_passed.wav", true);
+        push("sound/feedback/vote_failed.wav", true);
+    }
+    push(WATR_IN_SOUND, false);
+    push(WATR_OUT_SOUND, false);
+    push(WATR_UN_SOUND, false);
+    push(JUMPPAD_SOUND, false);
+    // Footsteps: seven kinds × four variants.
+    for (_, name) in crate::q3_presentation_media::FOOTSTEP_PATHS {
+        for variant in 1..=4 {
+            push(&format!("sound/player/footsteps/{name}{variant}.wav"), false);
+        }
+    }
+    push("sound/items/flight.wav", false);
+    push("sound/items/use_medkit.wav", false);
+    push("sound/items/damage3.wav", false);
+    push("sound/weapons/machinegun/ric1.wav", false);
+    push("sound/weapons/machinegun/ric2.wav", false);
+    push("sound/weapons/machinegun/ric3.wav", false);
+    push("sound/weapons/railgun/railgf1a.wav", false);
+    push("sound/weapons/rocket/rocklx1a.wav", false);
+    push("sound/weapons/plasma/plasmx1a.wav", false);
+    if missionpack {
+        push("sound/weapons/proxmine/wstbexpl.wav", false);
+        push("sound/weapons/nailgun/wnalimpd.wav", false);
+        push("sound/weapons/nailgun/wnalimpl.wav", false);
+        push("sound/weapons/nailgun/wnalimpm.wav", false);
+        push("sound/weapons/vulcan/wvulimpd.wav", false);
+        push("sound/weapons/vulcan/wvulimpl.wav", false);
+        push("sound/weapons/vulcan/wvulimpm.wav", false);
+        push("sound/weapons/weapon_hover.wav", false);
+        push("sound/items/kam_explode.wav", false);
+        push("sound/items/kam_implode.wav", false);
+        push("sound/items/kam_explode_far.wav", false);
+        push("sound/feedback/voc_youwin.wav", false);
+        push("sound/feedback/voc_youlose.wav", false);
+        push("sound/misc/yousuck.wav", false);
+        push("sound/weapons/proxmine/wstbimpl.wav", false);
+        push("sound/weapons/proxmine/wstbimpm.wav", false);
+        push("sound/weapons/proxmine/wstbimpd.wav", false);
+        push("sound/weapons/proxmine/wstbactv.wav", false);
+    }
+    push("sound/items/regen.wav", false);
+    push("sound/items/protect3.wav", false);
+    push("sound/items/n_health.wav", false);
+    push("sound/weapons/grenade/hgrenb1a.wav", false);
+    push("sound/weapons/grenade/hgrenb2a.wav", false);
+    if missionpack {
+        for voice in ["james", "janet"] {
+            for name in [
+                "death1.wav",
+                "death2.wav",
+                "death3.wav",
+                "jump1.wav",
+                "pain25_1.wav",
+                "pain75_1.wav",
+                "pain100_1.wav",
+                "falling1.wav",
+                "gasp.wav",
+                "drown.wav",
+                "fall1.wav",
+                "taunt.wav",
+            ] {
+                push(&format!("sound/player/{voice}/{name}"), false);
+            }
+        }
+    }
+    plan
+}
+
+/// Shader registration plan (`registerClientGraphics` in `media.ts`):
+/// `(mip-mapped, no-mip)` names in source order.
+pub fn shader_registration_plan(
+    game_type: i32,
+    missionpack: bool,
+    build_script: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut mip: Vec<String> = Vec::new();
+    let mut no_mip: Vec<String> = Vec::new();
+    let mut mip_push = |name: &str| mip.push(name.to_string());
+    let mut no_push = |name: &str| no_mip.push(name.to_string());
+    // Number + skill shaders.
+    for name in ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "minus"] {
+        mip_push(&format!("gfx/2d/numbers/{name}_32b"));
+    }
+    for skill in 1..=5 {
+        mip_push(&format!("menu/art/skill{skill}.tga"));
+    }
+    mip_push("viewBloodBlend");
+    no_push("gfx/2d/defer.tga");
+    no_push("menu/tab/name.tga");
+    no_push("menu/tab/ping.tga");
+    no_push("menu/tab/score.tga");
+    no_push("menu/tab/time.tga");
+    mip_push("smokePuff");
+    mip_push("smokePuffRagePro");
+    mip_push("shotgunSmokePuff");
+    if missionpack {
+        mip_push("nailtrail");
+    }
+    mip_push("sprites/plasma1");
+    mip_push("bloodTrail");
+    mip_push("lagometer");
+    mip_push("disconnected");
+    mip_push("waterBubble");
+    mip_push("gfx/misc/tracer");
+    mip_push("gfx/2d/select");
+    for i in 0..10u8 {
+        mip_push(&format!("gfx/2d/crosshair{}", (b'a' + i) as char));
+    }
+    mip_push("gfx/2d/backtile");
+    mip_push("icons/noammo");
+    mip_push("powerups/quad");
+    mip_push("powerups/quadWeapon");
+    mip_push("powerups/battleSuit");
+    mip_push("powerups/battleWeapon");
+    mip_push("powerups/invisibility");
+    mip_push("powerups/regen");
+    mip_push("hasteSmokePuff");
+    if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
+        no_push("icons/skull_red");
+        no_push("icons/skull_blue");
+    }
+    if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
+        for name in [
+            "icons/iconf_red1",
+            "icons/iconf_red2",
+            "icons/iconf_red3",
+            "icons/iconf_blu1",
+            "icons/iconf_blu2",
+            "icons/iconf_blu3",
+        ] {
+            no_push(name);
+        }
+    }
+    if missionpack {
+        if game_type == 5 || build_script {
+            no_push("icons/iconf_neutral1");
+            no_push("icons/iconf_red2");
+            no_push("icons/iconf_blu2");
+            no_push("icons/iconf_neutral3");
+        }
+    }
+    if missionpack {
+        mip_push("models/weaphits/kamikred");
+    }
+    if game_type >= 3 || build_script {
+        mip_push("sprites/foe");
+        mip_push("powerups/blueflag");
+        no_push("gfx/2d/colorbar.tga");
+        if missionpack {
+            mip_push("models/weaphits/kamikblu");
+        }
+    }
+    no_push("icons/iconr_yellow");
+    mip_push("sprites/balloon3");
+    mip_push("bloodExplosion");
+    if !missionpack {
+        mip_push("teleportEffect");
+    }
+    if missionpack {
+        no_push("ui/assets/statusbar/selectedhealth.tga");
+    }
+    for name in [
+        "medal_impressive",
+        "medal_excellent",
+        "medal_gauntlet",
+        "medal_defend",
+        "medal_assist",
+        "medal_capture",
+    ] {
+        no_push(name);
+    }
+    mip_push("gfx/damage/bullet_mrk");
+    mip_push("gfx/damage/burn_med_mrk");
+    mip_push("gfx/damage/hole_lg_mrk");
+    mip_push("gfx/damage/plasma_mrk");
+    mip_push("markShadow");
+    mip_push("wake");
+    mip_push("bloodMark");
+    if missionpack {
+        for name in [
+            "ui/assets/statusbar/patrol.tga",
+            "ui/assets/statusbar/assault.tga",
+            "ui/assets/statusbar/camp.tga",
+            "ui/assets/statusbar/follow.tga",
+            "ui/assets/statusbar/defend.tga",
+            "ui/assets/statusbar/team_leader.tga",
+            "ui/assets/statusbar/retrieve.tga",
+            "ui/assets/statusbar/escort.tga",
+            "menu/art/3_cursor2",
+            "ui/assets/sizecursor.tga",
+            "ui/assets/selectcursor.tga",
+            "ui/assets/statusbar/flag_in_base.tga",
+            "ui/assets/statusbar/flag_capture.tga",
+            "ui/assets/statusbar/flag_missing.tga",
+        ] {
+            no_push(name);
+        }
+    }
+    (mip, no_mip)
+}
+
+/// Model registration plan (`registerClientGraphics` in `media.ts`):
+/// fixed world models in source order.
+pub fn model_registration_plan(
+    game_type: i32,
+    missionpack: bool,
+    build_script: bool,
+) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    let mut push = |name: &str| models.push(name.to_string());
+    if missionpack {
+        push("models/weaphits/proxmineb.md3");
+    }
+    if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
+        push("models/powerups/orb/r_orb.md3");
+        push("models/powerups/orb/b_orb.md3");
+    }
+    if game_type == 4 || (missionpack && (game_type == 5 || game_type == 7)) || build_script {
+        push("models/flags/r_flag.md3");
+        push("models/flags/b_flag.md3");
+        if missionpack {
+            push("models/flag2/flagpole.md3");
+            push("models/flag2/flagflap3.md3");
+            push("models/mapobjects/flagbase/red_base.md3");
+            push("models/mapobjects/flagbase/blue_base.md3");
+            push("models/mapobjects/flagbase/ntrl_base.md3");
+        }
+    }
+    if missionpack {
+        if game_type == 5 || build_script {
+            push("models/flags/n_flag.md3");
+        }
+        if game_type == 6 || build_script {
+            push("models/powerups/overload_base.md3");
+            push("models/powerups/overload_target.md3");
+            push("models/powerups/overload_lights.md3");
+            push("models/powerups/overload_energy.md3");
+        }
+        if game_type == 7 || build_script {
+            push("models/powerups/harvester/harvester.md3");
+            push("models/powerups/obelisk/obelisk.md3");
+        }
+    }
+    push("models/powerups/armor/armor_yel.md3");
+    push("models/weapons2/shells/m_shell.md3");
+    push("models/weapons2/shells/s_shell.md3");
+    push("models/gibs/abdomen.md3");
+    push("models/gibs/arm.md3");
+    push("models/gibs/chest.md3");
+    push("models/gibs/fist.md3");
+    push("models/gibs/foot.md3");
+    push("models/gibs/forearm.md3");
+    push("models/gibs/intestine.md3");
+    push("models/gibs/leg.md3");
+    push("models/gibs/skull.md3");
+    push("models/gibs/brain.md3");
+    push("models/weapons2/shells/s_shell.md3");
+    push("models/weaphits/bullet.md3");
+    push("models/weaphits/ring02.md3");
+    push("models/weaphits/boom01.md3");
+    if missionpack {
+        push("models/powerups/pop.md3");
+        push("models/weaphits/kamboom2.md3");
+        push("models/weaphits/kamwave.md3");
+        push("models/powerups/kamikazi.md3");
+        push("models/powerups/trailtest.md3");
+        push("models/powerups/guard_player.md3");
+        push("models/powerups/scout_player.md3");
+        push("models/powerups/doubler_player.md3");
+        push("models/powerups/ammo_player.md3");
+        push("models/powerups/shield/impact.md3");
+        push("models/powerups/shield/juicer.md3");
+        push("models/powerups/regen.md3");
+        push("models/players/james/lower.md3");
+        push("models/players/james/upper.md3");
+        push("models/players/heads/james/james.md3");
+        push("models/players/janet/lower.md3");
+        push("models/players/janet/upper.md3");
+        push("models/players/heads/janet/janet.md3");
+    } else {
+        push("models/misc/telep.md3");
+    }
+    push("models/powerups/shield/shield.md3");
+    models
+}
+
 /// Registration stage (mirrors `createQ3Presentation` order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaStage {
@@ -147,7 +567,7 @@ impl MediaStage {
 }
 
 /// Live `ClientMedia` lifecycle recorder (pure; host does the I/O).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientMediaRecorder {
     pub product: String,
     pub static_product: String,
@@ -211,6 +631,11 @@ impl ClientMediaRecorder {
         kind_index * 4 + variant
     }
 
+    /// Mission flag from the product name.
+    pub fn missionpack(&self) -> bool {
+        self.product == "missionpack"
+    }
+
     /// Drive a single host-driven registration step; returns the next stage.
     pub fn advance<H: ClientMediaHost>(&mut self, host: &mut H) -> Result<MediaStage, String> {
         check_media_product(&self.product, &self.static_product, &self.state_product)?;
@@ -225,36 +650,63 @@ impl ClientMediaRecorder {
             MediaStage::Sounds => {
                 // Ordered sound registration parity with `registerClientSounds`.
                 // Host performs the actual bank insert; we record the ordered names.
-                let team = Self::wants_team_sounds(self.game_type, self.build_script);
-                let mut names: Vec<&'static str> = vec![
-                    "sound/feedback/1_minute.wav",
-                    "sound/feedback/5_minute.wav",
-                    "sound/feedback/sudden_death.wav",
-                    "sound/weapons/change.wav",
-                ];
-                if team {
-                    names.push("sound/feedback/redleads.wav");
-                    names.push("sound/feedback/blueleads.wav");
-                    names.push("sound/feedback/teamstied.wav");
+                let plan = sound_registration_plan(self.game_type, self.missionpack(), self.build_script);
+                for (name, compressed) in plan {
+                    host.register_sound(&name, compressed)?;
+                    self.sounds_registered.push(name);
                 }
-                for n in names {
-                    host.register_sound(n, true)?;
-                    self.sounds_registered.push(n.to_string());
-                }
-                for kind in 0..7 {
-                    for variant in 0..4 {
-                        let idx = Self::footstep_index(kind, variant);
-                        self.footstep_slots[idx] = false; // host will fill handle
+                // `gameSounds` from configstrings 288..544 (custom `*`
+                // entries are skipped, same as the source loop).
+                for i in 1..256 {
+                    let name = host.config_string(288 + i as i32);
+                    if name.is_empty() {
+                        break;
+                    }
+                    if !name.starts_with('*') {
+                        host.register_sound(&name, false)?;
+                        self.sounds_registered.push(name);
                     }
                 }
                 self.stage = MediaStage::Graphics;
             }
             MediaStage::Graphics => {
-                // Charset + number shaders are the loading-time prefix.
-                host.register_shader("gfx/2d/bigchars")?;
-                self.shaders_registered.push("gfx/2d/bigchars".to_string());
-                host.register_shader_no_mip("menu/art/font1_prop.tga")?;
-                self.shaders_registered.push("menu/art/font1_prop.tga".to_string());
+                // `registerClientLoadingGraphics` prefix: charset/white
+                // textures plus the font property textures.
+                for name in LOADING_SHADERS {
+                    host.register_shader(name)?;
+                    self.shaders_registered.push(name.to_string());
+                }
+                for name in LOADING_SHADERS_NO_MIP {
+                    host.register_shader_no_mip(name)?;
+                    self.shaders_registered.push(name.to_string());
+                }
+                // `registerClientGraphics` shader/model tables in order.
+                let (mip, no_mip) = shader_registration_plan(
+                    self.game_type,
+                    self.missionpack(),
+                    self.build_script,
+                );
+                for name in mip {
+                    host.register_shader(&name)?;
+                    self.shaders_registered.push(name);
+                }
+                for name in no_mip {
+                    host.register_shader_no_mip(&name)?;
+                    self.shaders_registered.push(name);
+                }
+                for name in model_registration_plan(self.game_type, self.missionpack(), self.build_script) {
+                    host.register_model(&name)?;
+                    self.models_registered.push(name);
+                }
+                // `gameModels` from configstrings 32..288.
+                for i in 1..256 {
+                    let name = host.config_string(32 + i as i32);
+                    if name.is_empty() {
+                        break;
+                    }
+                    host.register_model(&name)?;
+                    self.models_registered.push(name);
+                }
                 self.stage = MediaStage::Clients;
             }
             MediaStage::Clients => {

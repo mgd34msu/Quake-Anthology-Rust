@@ -157,3 +157,4 @@ pub mod session_mods;
 pub mod mods_host;
 pub mod movement_providers;
 pub mod q3_server_world;
+pub mod gameplay_authority;

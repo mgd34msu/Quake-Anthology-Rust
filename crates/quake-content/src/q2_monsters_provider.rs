@@ -735,3 +735,91 @@ mod provider_tests {
         assert!(register_monster(&[], "monster_x", true, false).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2Monsters pain/noise/frame orchestration completion
+// (`foundation/monsters/index.ts` `Q2Monsters`).
+// ---------------------------------------------------------------------------
+
+/// `queuePain` accumulation (`index.ts`): pending damage/kick accumulate
+/// across hits and keep the original reaction point/attacker.
+pub fn queue_pain_damage(previous: f64, current: f64) -> f64 {
+    previous + current
+}
+
+/// `queuePain` kick accumulation.
+pub fn queue_pain_kick(previous: f64, current: f64) -> f64 {
+    previous + current
+}
+
+/// `processPain` gate: zero damage is a no-op; dead outcomes die.
+pub fn process_pain_dies(pending_damage: f64, health: f64) -> bool {
+    pending_damage != 0.0 && health <= 0.0
+}
+
+/// `endFrame` gate (`index.ts`): rerelease drains pending damage sorted by
+/// source slot; classic has no end-frame drain.
+pub fn end_frame_drains(rerelease: bool, pending_nonempty: bool) -> bool {
+    rerelease && pending_nonempty
+}
+
+/// `endFrame` sort key: source slot with the actor slot as fallback.
+pub fn end_frame_sort_key(source_slot: Option<i32>, actor_slot: i32) -> i32 {
+    source_slot.unwrap_or(actor_slot)
+}
+
+/// `reportNoise` primary freshness: secondary noises never displace a fresh
+/// primary within 5 s (`perception.ts`).
+pub fn report_noise_accepts_primary(now: f64, primary_time: Option<f64>, secondary: bool) -> bool {
+    if secondary {
+        return true;
+    }
+    match primary_time {
+        Some(time) => now - time > 5.0,
+        None => true,
+    }
+}
+
+/// `spawnSummoned` carrier flag (`index.ts`): summoned monsters never count.
+pub fn spawn_summoned_do_not_count() -> bool {
+    true
+}
+
+/// `respawn` revival admission: prior slotting carries over, count excluded.
+pub fn respawn_counts(rerelease: bool, spawnflags: i32) -> bool {
+    !rerelease || (spawnflags & SPAWNFLAG_DO_NOT_COUNT) == 0
+}
+
+/// `resumeMonster` schedule delay: classic 0.1 s, rerelease one frame.
+pub fn resume_delay(rerelease: bool, frame_seconds: f64) -> f64 {
+    if rerelease {
+        frame_seconds
+    } else {
+        CLASSIC_THINK
+    }
+}
+
+/// `spawnInfantryDriver` turret alias gate.
+pub fn spawn_driver_plan() -> (&'static str, f64, f64) {
+    (TURRET_DRIVER, TURRET_GIB, TURRET_VIEW_HEIGHT)
+}
+
+/// `triggerSpawn` ninja-bit lane: spawnflags &2 clears on trigger.
+pub fn trigger_clears_bit(spawnflags: i32) -> i32 {
+    spawnflags & !SPAWNFLAG_TRIGGER
+}
+
+/// `notePowerArmor` stamp: 0.2 s headroom.
+pub fn note_power_armor_until(now: f64) -> f64 {
+    power_armor_deadline(now)
+}
+
+/// `setRoute` pause: a null goal or a future pause keeps the stand.
+pub fn route_keeps_stand(goal_none: bool, pause_until: f64, now: f64) -> bool {
+    goal_none || pause_until > now
+}
+
+/// `touchPathCorner` wait pause.
+pub fn touch_path_pause(wait: f64, now: f64, next_exists: bool) -> f64 {
+    path_wait_pause(wait, now, next_exists)
+}

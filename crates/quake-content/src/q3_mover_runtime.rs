@@ -541,6 +541,63 @@ pub fn step_mover(
     }
 }
 
+/// `runTeam` live loop over the pool: steps each team member via
+/// [`step_mover`] with the same translation, returning `Blocked` on
+/// the first failure (the `BlockedDoor` callback itself is host-bound).
+/// `run`'s team-slave and stationary gates are honored via
+/// [`MoverRuntime::run_skips_teamslave`] / [`MoverRuntime::run_is_stationary`].
+pub fn run_mover_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    leader_slot: usize,
+    mins: Vec3,
+    maxs: Vec3,
+    translation: Vec3,
+    host: &impl Q3SpatialHost,
+) -> Result<MoverStep, String> {
+    let leader = pool
+        .get(leader_slot as i32)
+        .ok_or_else(|| "Mover entity does not belong to this pool".to_string())?;
+    if (leader.flags & 0x400) != 0 {
+        // TEAMSLAVE gate: `run` skips these members.
+        return Ok(MoverStep::Moved);
+    }
+    let mut cursor = Some(leader_slot);
+    while let Some(slot) = cursor {
+        match step_mover(pool, slot, mins, maxs, translation, host) {
+            Ok(MoverStep::Moved) => {}
+            Ok(blocked @ MoverStep::Blocked) => return Ok(blocked),
+            Err(e) => return Err(e),
+        }
+        cursor = pool.entities[slot].teamchain;
+    }
+    Ok(MoverStep::Moved)
+}
+
+/// `run` live think: team-slave gate then team step or think-only.
+pub fn run_mover_think_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    mins: Vec3,
+    maxs: Vec3,
+    translation: Vec3,
+    pos_stationary: bool,
+    apos_stationary: bool,
+    host: &impl Q3SpatialHost,
+) -> Result<MoverStep, String> {
+    let flags = pool
+        .get(slot as i32)
+        .ok_or_else(|| "Mover entity does not belong to this pool".to_string())?
+        .flags;
+    if MoverRuntime::run_skips_teamslave(flags) {
+        return Ok(MoverStep::Moved);
+    }
+    if MoverRuntime::run_is_stationary(pos_stationary, apos_stationary) {
+        // Think-only: schedule is cleared by the pool think loop.
+        return Ok(MoverStep::Moved);
+    }
+    run_mover_over_pool(pool, slot, mins, maxs, translation, host)
+}
+
 #[cfg(test)]
 mod q3_mover_live_tests {
     use super::*;

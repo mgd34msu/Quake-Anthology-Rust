@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Seat console session, console commands, and LLM commands.
+//! Seat console session, console commands, LLM commands, and discovery.
 //! Ports of `src/console/session.ts` (`SeatConsole`), `src/console/commands.ts`
-//! (`registerConsoleCommands`), and `src/console/llm.ts`
-//! (`registerLlmCommands`) over the existing `CommandBuffer`, `CvarRegistry`,
-//! `ConsoleBuffer`, `ConsoleField`, and `ConsoleDiscoveryEntry` kernels.
+//! (`registerConsoleCommands`), `src/console/llm.ts`
+//! (`registerLlmCommands` incl. `validateLlmBatch`/`executeBatch`), and
+//! `src/console/discovery.ts` (`queryConsoleEntries`,
+//! `registerDiscoveryCommands` for `find`/`help`) over the existing
+//! `CommandBuffer`, `CvarRegistry`, `ConsoleBuffer`, `ConsoleField`, and
+//! `ConsoleDiscoveryEntry` kernels.
 //!
-//! Host seams: the TS `ConsoleCommandServices` object and the ``CommandBuffer``
-//! dispatch extensions (`exists`, `registerEngine`, `unregister`,
-//! `forwardToServer`, `executeBatch`, `registeredNames`) do not exist in the
-//! Rust registry subset, and `CommandInvocation` carries no `source`/`direct`
-//! context (see `command_buffer.rs`). [`ConsoleCommandServices`] and
-//! [`SeatConsoleHost`] are therefore traits: the host resolves the invoking
-//! seat, dumps config, captures frames, and drains work, while this module
-//! owns every exact string and dispatch rule from the TS sources. Prompt
-//! catalogs reuse `llm_batch::{ranked_catalog, catalog_documentation}` over
-//! the discovery entries the host supplies (the TS `queryConsoleEntries`
-//! needs the full `CommandBuffer` host and stays staged out).
+//! The `CommandBuffer` dispatch extensions (`exists`, `registerEngine`,
+//! `unregister`, `forwardToServer`, `executeBatch`, `registeredNames`)
+//! back the registrations and `queryConsoleEntries` here. Host seams:
+//! [`ConsoleCommandServices`] and [`SeatConsoleHost`] are traits (the
+//! host resolves the invoking seat, dumps config, captures frames, and
+//! drains work); `CommandInvocation` carries no `source`/`direct`
+//! context (see `command_buffer.rs`), so direct/local gating lives with
+//! the host (`llm_origin_allowed`/`llm_pending_key` helpers) and LLM
+//! exec runs through [`validate_llm_batch`] + [`execute_llm_batch`]
+//! (the TS `validateLlmBatch` + `executeBatch` pair). Cvar entries
+//! need the cvar registry, which the buffer subset does not link;
+//! `queryConsoleEntries` therefore covers command + alias entries and
+//! the host supplies cvar rows when it owns the registry.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +31,7 @@ use quake_contracts::identity::SeatId;
 use quake_contracts::ui::{SeatInputEvent, SeatInputEventKind, SeatInputFocus};
 
 use crate::command_buffer::{CommandBuffer, CommandInvocation};
-use crate::command_text::{tokenize_command, CommandTextMode};
+use crate::command_text::{ascii_fold, tokenize_command, CommandTextMode};
 use crate::console_buffer::ConsoleBuffer;
 use crate::console_discovery::ConsoleDiscoveryEntry;
 use crate::console_field::{ConsoleField, ConsoleHistory};
@@ -57,6 +62,11 @@ pub trait ConsoleCommandServices: Send + Sync {
     fn print(&self, text: &str);
     /// Drains work after renderer completion.
     fn queue(&self, path: &str, contents: &str);
+    /// `forwardToServer` host hook (`levelshot` on Q3). Returns the
+    /// forwarded command name when the host handled it.
+    fn forward_to_server(&self, _invocation: &CommandInvocation) -> Option<String> {
+        None
+    }
 }
 
 /// A shared handle to one seat's console (the TS `SeatConsole` surface the
@@ -128,10 +138,9 @@ impl ConsoleCommandsRegistration {
 
     /// Unregisters everything this registration added.
     pub fn unregister(self, commands: &mut CommandBuffer) {
-        // The Rust registry subset has no unregister entry point; host
-        // owners drop the whole buffer to retire a registration.
-        let _ = commands;
-        let _ = self.names;
+        for name in &self.names {
+            commands.unregister(name);
+        }
     }
 }
 
@@ -148,16 +157,14 @@ pub fn register_console_commands(
     let mut add = |commands: &mut CommandBuffer,
                    name: &str,
                    handler: crate::command_buffer::CommandHandler| {
-        // Registration skips existing names (TS `exists` guard).
-        let services = Arc::clone(&services);
-        commands.register(
-            name,
-            Box::new(move |invocation| {
-                let services = Arc::clone(&services);
-                handler(invocation)
-            }),
-        );
-        names.push(name.to_string());
+        // TS `add`: skip when the buffer already owns the name
+        // (`exists` guard + `registerEngine`).
+        if commands.exists(name) {
+            return;
+        }
+        if commands.register_engine(name, handler) {
+            names.push(name.to_string());
+        }
     };
 
     let toggle_services = Arc::clone(&services);
@@ -265,16 +272,27 @@ pub fn register_console_commands(
             commands,
             command_name,
             Box::new(move |invocation| {
+                let argument = invocation.argv.get(1).map(|s| s.as_str());
+                // `screenshot levelshot` is a levelshot (TS `capture.levelshot`).
+                let capture_format = if argument == Some("levelshot") {
+                    "levelshot"
+                } else {
+                    format
+                };
+                let capture_name = if argument == Some("levelshot") {
+                    None
+                } else {
+                    argument
+                };
                 let id = shot_services.seat_for(invocation);
                 let capture = id.as_ref().and_then(|id| {
-                    shot_services.capture(id, format, invocation.argv.get(1).map(|s| s.as_str()))
+                    shot_services.capture(id, capture_format, capture_name)
                 });
                 if capture.is_none() {
                     shot_services.print("Screenshot requires an active seat renderer\n");
                     return Ok(());
                 }
                 let path = capture.unwrap();
-                let argument = invocation.argv.get(1).map(|s| s.as_str());
                 if argument != Some("silent") {
                     shot_services.print(&format!("Wrote {path}\n"));
                 }
@@ -289,8 +307,11 @@ pub fn register_console_commands(
         "levelshot",
         Box::new(move |invocation| {
             if invocation.dialect == "q3" {
-                // TS forwards to the server on Q3; the Rust dispatch has no
-                // forward entry point, so the host seam reports it instead.
+                // TS `forwardToServer` on Q3 (host hook); fall back to
+                // the report when no hook handles it.
+                if levelshot_services.forward_to_server(invocation).is_some() {
+                    return Ok(());
+                }
                 levelshot_services.print("levelshot is forwarded to the server on Quake III\n");
                 return Ok(());
             }
@@ -306,6 +327,318 @@ pub fn register_console_commands(
     );
 
     ConsoleCommandsRegistration { names }
+}
+
+// ---------------------------------------------------------------------------
+// discovery.ts: queryConsoleEntries + find/help.
+// ---------------------------------------------------------------------------
+
+/// `queryConsoleEntries` in `console/discovery.ts`: command + alias
+/// entries from the buffer (`registeredNames`/`aliasNames`/
+/// `commandDocumentation`/`aliasValue`), sorted by name. Cvar rows
+/// need the cvar registry (the buffer subset does not link it) and
+/// stay host-supplied.
+pub fn query_console_entries(commands: &CommandBuffer) -> Vec<ConsoleDiscoveryEntry> {
+    let mut by_fold: std::collections::HashMap<String, ConsoleDiscoveryEntry> =
+        std::collections::HashMap::new();
+    for name in commands.registered_names() {
+        let folded = ascii_fold(&name);
+        if by_fold.contains_key(&folded) {
+            continue;
+        }
+        let documentation = commands.command_documentation(&name);
+        by_fold.insert(
+            folded,
+            ConsoleDiscoveryEntry {
+                name: name.clone(),
+                kind: "command".to_string(),
+                summary: documentation.as_ref().map(|doc| doc.summary.clone()),
+                usage: documentation.as_ref().map(|doc| doc.usage.clone()),
+                examples: documentation
+                    .as_ref()
+                    .map(|doc| doc.examples.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
+    for name in commands.alias_names() {
+        let folded = ascii_fold(&name);
+        if by_fold.contains_key(&folded) {
+            continue;
+        }
+        by_fold.insert(
+            folded,
+            ConsoleDiscoveryEntry {
+                name: name.clone(),
+                kind: "alias".to_string(),
+                usage: Some(name.clone()),
+                value: commands.alias_value(&name).unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
+    let mut entries: Vec<ConsoleDiscoveryEntry> = by_fold.into_values().collect();
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    entries
+}
+
+/// `registerDiscoveryCommands` in `console/discovery.ts`: the
+/// `find`/`help` engine commands over a snapshot of
+/// [`query_console_entries`] (updated with `find`/`help` themselves).
+pub struct DiscoveryCommandsRegistration {
+    names: Vec<String>,
+}
+
+impl DiscoveryCommandsRegistration {
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+    pub fn unregister(self, commands: &mut CommandBuffer) {
+        for name in &self.names {
+            commands.unregister(name);
+        }
+    }
+}
+
+/// Registers `find` and `help` (`registerDiscoveryCommands`).
+pub fn register_discovery_commands(
+    commands: &mut CommandBuffer,
+    print: Arc<dyn Fn(&str)>,
+) -> DiscoveryCommandsRegistration {
+    let entries = Arc::new(std::sync::Mutex::new(query_console_entries(commands)));
+    let mut names: Vec<String> = Vec::new();
+
+    let find_print = Arc::clone(&print);
+    let find_entries = Arc::clone(&entries);
+    if !commands.exists("find")
+        && commands.register_engine(
+            "find",
+            Box::new(move |invocation| {
+                let query = invocation.argv.get(1);
+                let page_text = invocation.argv.get(2).map(|s| s.as_str()).unwrap_or("1");
+                let valid_page = !page_text.is_empty()
+                    && page_text.chars().all(|c| c.is_ascii_digit())
+                    && page_text.chars().next().is_some_and(|c| c != '0')
+                    && page_text.parse::<usize>().map(|page| page > 0).unwrap_or(false);
+                if query.is_none() || invocation.argv.len() > 3 || !valid_page {
+                    find_print("Usage: find <text> [page]\nExample: find mouse\n");
+                    return Ok(());
+                }
+                let query = query.unwrap().clone();
+                let page: usize = page_text.parse().unwrap_or(1);
+                let snapshot = find_entries.lock().unwrap().clone();
+                let matches =
+                    crate::console_discovery::find_console_entries(&snapshot, &query);
+                let pages = (matches.len() + 29) / 30;
+                let pages = pages.max(1);
+                if page > pages {
+                    find_print(&format!("Page {page} is out of range; {pages} page(s).\n"));
+                    return Ok(());
+                }
+                let start = (page - 1) * 30;
+                let end = (start + 30).min(matches.len());
+                for entry in &matches[start..end] {
+                    let summary = entry
+                        .summary
+                        .as_deref()
+                        .map(|summary| format!(" - {summary}"))
+                        .unwrap_or_default();
+                    find_print(&format!("{} ({}){}\n", entry.name, entry.kind, summary));
+                }
+                find_print(&format!(
+                    "{} match(es), page {page}/{pages}. Use help <name> for details.\n",
+                    matches.len()
+                ));
+                if page < pages {
+                    find_print(&format!("Next page: find {} {next}\n", serde_json::to_string(&query).unwrap_or(format!("\"{query}\"")), next = page + 1));
+                }
+                Ok(())
+            }),
+        )
+    {
+        names.push("find".to_string());
+    }
+
+    let help_print = Arc::clone(&print);
+    let help_entries = Arc::clone(&entries);
+    if !commands.exists("help")
+        && commands.register_engine(
+            "help",
+            Box::new(move |invocation| {
+                let Some(name) = invocation.argv.get(1) else {
+                    help_print("Usage: help <name>\nUse find <text> to search commands and settings.\n");
+                    return Ok(());
+                };
+                if invocation.argv.len() != 2 {
+                    help_print("Usage: help <name>\nUse find <text> to search commands and settings.\n");
+                    return Ok(());
+                }
+                let snapshot = help_entries.lock().unwrap().clone();
+                let entry = snapshot
+                    .iter()
+                    .find(|candidate| candidate.name == *name)
+                    .or_else(|| {
+                        let folded = ascii_fold(name);
+                        snapshot
+                            .iter()
+                            .find(|candidate| ascii_fold(&candidate.name) == folded)
+                    });
+                match entry {
+                    Some(entry) => {
+                        for line in crate::console_discovery::console_entry_help(entry) {
+                            help_print(&format!("{line}\n"));
+                        }
+                    }
+                    None => {
+                        help_print(&format!(
+                            "No command, setting, or alias named {}. Use find <text>.\n",
+                            serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
+                        ));
+                    }
+                }
+                Ok(())
+            }),
+        )
+    {
+        names.push("help".to_string());
+    }
+
+    // The handlers query a live snapshot: add the new commands.
+    {
+        let mut snapshot = entries.lock().unwrap();
+        for (name, summary, usage) in [
+            ("find", "Search command and setting names and descriptions.", "find <text> [page]"),
+            ("help", "Show usage and available documentation for a command, setting, or alias.", "help <name>"),
+        ] {
+            if !snapshot.iter().any(|entry| entry.name == name) {
+                snapshot.push(ConsoleDiscoveryEntry {
+                    name: name.to_string(),
+                    kind: "command".to_string(),
+                    summary: Some(summary.to_string()),
+                    usage: Some(usage.to_string()),
+                    examples: match name {
+                        "find" => vec!["find r_".to_string(), "find mouse".to_string()],
+                        _ => vec!["help echo".to_string()],
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+        snapshot.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+
+    DiscoveryCommandsRegistration { names }
+}
+
+// ---------------------------------------------------------------------------
+// llm.ts: validateLlmBatch + executeBatch.
+// ---------------------------------------------------------------------------
+
+/// Validates one `llm_exec` response (`validateLlmBatch` in
+/// `console/llm-batch.ts`): splits the response, resolves aliases
+/// (8-level cap), rejects indirect/scripting commands and unknown
+/// names. Cvar existence needs the cvar registry (host-owned), so
+/// unknown non-alias names are rejected as unknown commands.
+pub fn validate_llm_batch(text: &str, commands: &CommandBuffer) -> Result<Vec<String>, String> {
+    let q2 = matches!(
+        commands.dialect,
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+    );
+    let lines = crate::llm_batch::llm_lines(text, q2, commands.max_command_length)?;
+    let names: std::collections::HashSet<String> = commands
+        .registered_names()
+        .iter()
+        .map(|name| ascii_fold(name))
+        .collect();
+    let indirect: std::collections::HashSet<String> = crate::llm_batch::llm_indirect_commands()
+        .iter()
+        .map(|name| ascii_fold(name))
+        .collect();
+    let mut result: Vec<String> = Vec::new();
+    let mut bytes: usize = 0;
+    fn visit(
+        input: &str,
+        commands: &CommandBuffer,
+        names: &std::collections::HashSet<String>,
+        indirect: &std::collections::HashSet<String>,
+        ancestry: &[String],
+        result: &mut Vec<String>,
+        bytes: &mut usize,
+    ) -> Result<(), String> {
+        if ancestry.len() > 8 {
+            return Err("Alias expansion exceeds eight levels.".to_string());
+        }
+        let q2 = matches!(
+            commands.dialect,
+            CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+        );
+        for line in crate::llm_batch::llm_lines(input, q2, commands.max_command_length)? {
+            if q2 && line.chars().any(|c| c.is_whitespace()) {
+                // `[^\\s"]{128}` token cap (Q2 only).
+                for token in line.split(|c: char| c.is_whitespace() || c == '"') {
+                    if token.len() > 128 {
+                        return Err("A command token exceeds the engine limit.".to_string());
+                    }
+                }
+            }
+            let tokens = tokenize_command(&line, commands.dialect, CommandTextMode::Source);
+            let first = tokens.argv.first().cloned().unwrap_or_default();
+            let name = ascii_fold(&first);
+            if commands.dialect != CommandDialect::Q3 && tokens.argv.len() >= 80 {
+                return Err("A command has too many arguments.".to_string());
+            }
+            if name.is_empty() {
+                return Err("Return commands only, without comments or Markdown.".to_string());
+            }
+            if indirect.contains(&name) {
+                return Err(format!(
+                    "{name} cannot be generated by llm_exec. Ask for literal console commands without scripts, bindings, delays, or LLM calls."
+                ));
+            }
+            if !names.contains(&name) {
+                let alias = commands.alias_value(&first).or_else(|| commands.alias_value(&name));
+                if let Some(alias) = alias {
+                    if ancestry.iter().any(|entry: &String| entry == &name) {
+                        return Err(format!("Recursive alias {name} rejected."));
+                    }
+                    let mut next = ancestry.to_vec();
+                    next.push(name);
+                    visit(&alias, commands, names, indirect, &next, result, bytes)?;
+                    continue;
+                }
+                return Err(format!(
+                    "Unknown command or setting {}. Use find or help, then retry.",
+                    serde_json::to_string(&first).unwrap_or(format!("\"{first}\""))
+                ));
+            }
+            result.push(line.clone());
+            *bytes += line.len() + 1;
+            if result.len() > 32 || *bytes > 4096 || *bytes >= commands.max_buffer_length {
+                return Err(
+                    "Expanded response exceeds 32 commands or the engine buffer limit (at most 4096 characters)."
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+    visit(&text.lines().collect::<Vec<_>>().join("\n"), commands, &names, &indirect, &[], &mut result, &mut bytes)?;
+    if result.is_empty() {
+        return Err("The model returned no commands. Try a more specific request.".to_string());
+    }
+    let _ = lines;
+    Ok(result)
+}
+
+/// Executes a validated `llm_exec` batch (`executeBatch` in
+/// `console/llm.ts`): joins with newlines and dispatches through
+/// the buffer.
+pub fn execute_llm_batch(
+    commands: &CommandBuffer,
+    batch: &[String],
+) -> Result<usize, String> {
+    commands.execute_batch(&format!("{}\n", batch.join("\n")))
 }
 
 // ---------------------------------------------------------------------------

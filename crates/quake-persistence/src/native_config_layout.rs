@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Native config file layout + cvar/bind line parsers.
+//! Native config file layout + cvar/bind line parsers + file IO.
 //! Port of `src/settings/native-config.ts`: `nativeConfigLayout`,
 //! `screenshotNaming`, `cvarLine`, `bindLine`, plus the
 //! `absorbSession` / `NativeConfig` live layer (snapshot, read
-//! script, layered merge, archive filtering). File IO
-//! (`readNative`, `writeAtomic`, `recordWritten`) and the layer
-//! store stay caller-provided (host remainder); the functions here
-//! operate on already-read file texts and the injected
-//! `GameLayers` / `EffectiveSet`.
+//! script, layered merge, archive filtering) and the synchronous
+//! file IO (`readNative`/`readFrom`, `writeAtomic` via
+//! `quake_core::settings_store::write_atomic_file`, and
+//! `recordWritten` via `GameLayers::record_written`). The pure
+//! kernels operate on already-read file texts; the IO section
+//! below reads/writes them from disk.
 
 use quake_core::setting_declarations::LayerFormat;
 use quake_core::setting_layers::{same_value, EffectiveSet, LayerBind};
@@ -758,6 +759,85 @@ impl NativeConfig {
     pub fn written_bind(&self, key: &str, command: &str) -> String {
         written_bind(&self.layout.format, key, command)
     }
+    /// Reads every layout file from disk (`readNative` per file).
+    pub fn read_texts(&self) -> Result<Vec<Option<String>>, std::io::Error> {
+        read_native_texts(&self.layout)
+    }
+    /// Records the current file snapshot into the layers
+    /// (`recordWritten` in `settings/layers.ts`).
+    pub fn record_written_from(&mut self, file_texts: &[Option<String>]) -> Result<(), String> {
+        match self.layers.as_mut() {
+            Some(layers) => record_written(layers, &self.layout, file_texts),
+            None => Ok(()),
+        }
+    }
+    /// Records a fresh on-disk snapshot (`snapshot` + `recordWritten`).
+    pub fn record_written(&mut self) -> Result<(), String> {
+        let texts = self
+            .read_texts()
+            .map_err(|error| format!("Native config read failed: {error}"))?;
+        self.record_written_from(&texts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File IO (`readNative`, `writeAtomic`, `recordWritten`).
+// ---------------------------------------------------------------------------
+
+/// `readFrom` in `settings/native-config.ts`: bytes as latin1 text;
+/// missing files (`ENOENT`/`ENOTDIR`) read as absent.
+pub fn read_from(path: &str) -> Result<Option<String>, std::io::Error> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes.iter().map(|byte| *byte as char).collect())),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(20) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// `readNative` in `settings/native-config.ts`: a redirected file
+/// is read from its redirect first (when reads prefer it), so what
+/// a run wrote is what it reads back.
+pub fn read_native_file(file: &NativeConfigFile) -> Result<Option<String>, std::io::Error> {
+    if let Some(redirected) = &file.redirected {
+        if file.reads_redirect {
+            if let Some(text) = read_from(redirected)? {
+                return Ok(Some(text));
+            }
+        }
+    }
+    read_from(&file.path)
+}
+
+/// Reads every layout file from disk (`readNative` per file).
+pub fn read_native_texts(
+    layout: &NativeConfigLayout,
+) -> Result<Vec<Option<String>>, std::io::Error> {
+    layout.files.iter().map(read_native_file).collect()
+}
+
+/// `writeAtomic` in `core/files/atomic.ts` (via
+/// `quake_core::settings_store::write_atomic_file`).
+pub fn write_atomic_text(path: &str, contents: &str) -> std::io::Result<()> {
+    quake_core::settings_store::write_atomic_file(
+        std::path::Path::new(path),
+        contents.as_bytes(),
+    )
+}
+
+/// `recordWritten` in `settings/layers.ts`: snapshots the files
+/// and persists the snapshot into the layers.
+pub fn record_written(
+    layers: &mut GameLayers,
+    layout: &NativeConfigLayout,
+    file_texts: &[Option<String>],
+) -> Result<(), String> {
+    let snapshot = native_snapshot(layout, file_texts);
+    layers.record_written(&snapshot)
 }
 
 /// `filterArchive()` in `settings/native-config.ts`: classic games

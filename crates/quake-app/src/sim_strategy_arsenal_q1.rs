@@ -13,7 +13,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_content::q1_entity_services::ammo_item;
+use quake_content::q1_pickups::{better_weapon, weapon_rank};
 use quake_content::q1_travel::WEAPONS;
+use quake_content::q1_types::{is_base_weapon, weapon_bit, weapon_item as foundation_weapon_item};
+use quake_content::q1_weapons::q1_weapon_model;
+use quake_world::gameplay::SelectedPickupWeapon;
+
+use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
 /// Travel image (`Q1SelectedArsenalTravel` kernel).
 #[derive(Clone, Debug, PartialEq)]
@@ -350,11 +357,201 @@ impl Q1SelectedArsenal {
             .unwrap_or_default()
     }
 
+    /// `handoff`: the immediate primary handoff (`Q1SelectedArsenal.handoff`)
+    /// over the owned set and the active weapon.
+    pub fn handoff(&self, actor: u32) -> Result<PrimaryWeaponHandoff, String> {
+        let player = self.require(actor)?;
+        let owned = self.owned_weapons(actor);
+        let active = q1_weapon_item(&player.weapon);
+        Ok(PrimaryWeaponHandoff::new(
+            self.provider.clone(),
+            owned,
+            Some(active),
+            true,
+        ))
+    }
+
+    /// `catalog()`: the selected catalog projected from `q1_selected_catalog`.
+    pub fn catalog(&self) -> Vec<SelectedPickupWeapon> {
+        q1_selected_catalog()
+    }
+
+    /// `view()`: the view model for the active weapon.
+    pub fn view(&self, actor: u32) -> Result<Option<(String, i32)>, String> {
+        let player = self.require(actor)?;
+        Ok(q1_selected_view(&player.weapon, player.weapon_frame))
+    }
+
+    /// `pickupAmmo` (`q1AmmoPickupSelection` leg): the ammo grants are
+    /// already applied; this picks the best owned weapon that the
+    /// grants cover when `auto_switch` is on and the effective switch
+    /// is not "never". Returns the newly selected weapon, if any.
+    pub fn pickup_ammo(
+        &mut self,
+        actor: u32,
+        grants: &[(String, f64)],
+        auto_switch: bool,
+        native_auto_switch: Option<&str>,
+    ) -> Option<String> {
+        let effective = native_auto_switch
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.players
+                    .get(&actor)
+                    .map(|player| player.auto_switch.clone())
+                    .unwrap_or_else(|| "never".to_string())
+            });
+        if !auto_switch || effective == "never" {
+            return None;
+        }
+        let before: HashMap<String, f64> = grants.iter().cloned().collect();
+        // chooseBest: first weapon in WEAPONS order whose ammo was granted
+        // or is already owned with positive count.
+        let best = q1_weapons().into_iter().find(|weapon| {
+            let item = q1_weapon_item(weapon);
+            let granted = before.contains_key(&item);
+            let ammo = ammo_item(weapon);
+            let ammo_granted = ammo.map_or(false, |a| before.contains_key(a));
+            let ammo_has = ammo.map_or(true, |a| {
+                self.inventories
+                    .get(&actor)
+                    .and_then(|inv| inv.get(a))
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.0
+            });
+            granted || (ammo_granted && ammo_has)
+        });
+        let best = best?;
+        let current = self.players.get(&actor)?.weapon.clone();
+        if better_weapon(best, &current) {
+            self.select(actor, &q1_weapon_item(best));
+            Some(q1_weapon_item(best))
+        } else {
+            None
+        }
+    }
+
+    /// `pickupWeapons` (`q1WeaponPickupSelection` leg): each granted
+    /// weapon is considered in order; the effective selection is
+    /// "never" when the player never switches, else the requested
+    /// selection. Returns the last selected weapon, if any.
+    pub fn pickup_weapons(
+        &mut self,
+        actor: u32,
+        weapons: &[String],
+        selection: &str,
+    ) -> Option<String> {
+        let effective = if self
+            .players
+            .get(&actor)
+            .map(|player| player.auto_switch.as_str())
+            == Some("never")
+        {
+            "never"
+        } else {
+            selection
+        };
+        let mut last: Option<String> = None;
+        for item in weapons {
+            let weapon = item.strip_prefix("q1:weapon/").unwrap_or(item.as_str());
+            if !q1_weapons().contains(&weapon) {
+                continue;
+            }
+            if !self.is_owned(actor, weapon) {
+                continue;
+            }
+            let current = match self.players.get(&actor) {
+                Some(player) => player.weapon.clone(),
+                None => continue,
+            };
+            if q1_pickup_should_select(weapon, &current, effective) {
+                self.select(actor, &q1_weapon_item(weapon));
+                last = Some(q1_weapon_item(weapon));
+            }
+        }
+        last
+    }
+
+    /// `weaponStep` kernel leg for Q1: impulse routing already handled
+    /// by `impulse`; this is the per-frame fire-through step. Thin
+    /// wrapper over `step` so callers read one name.
+    pub fn weapon_step(&mut self, actor: u32, time: f64, attack_pressed: bool) -> bool {
+        self.step(actor, time, attack_pressed)
+    }
+
     fn require(&self, actor: u32) -> Result<&Q1PlayerContinuation, String> {
         self.players
             .get(&actor)
             .ok_or_else(|| "Actor has no selected Q1 arsenal".to_string())
     }
+}
+
+/// `q1Pickups` selection gate over `better_weapon`: whether the
+/// candidate should take the slot under `selection` ("better" / "always" / "never").
+/// `never` never selects; `always` always selects; `better` uses the rank order.
+pub fn q1_pickup_should_select(candidate: &str, current: &str, selection: &str) -> bool {
+    match selection {
+        "never" => false,
+        "always" => true,
+        _ => better_weapon(candidate, current),
+    }
+}
+
+/// Rank for diagnostics (`weapon_rank` re-export over the content kernel).
+pub fn q1_weapon_rank(weapon: &str) -> usize {
+    weapon_rank(weapon)
+}
+
+/// Foundation `weapon_bit` re-export (None → 0, matching `q1_weapon_bit`).
+pub fn q1_foundation_weapon_bit(weapon: &str) -> i32 {
+    weapon_bit(weapon).unwrap_or(0)
+}
+
+/// Whether a weapon is a base weapon (`isQ1BaseWeapon`).
+pub fn q1_is_base_weapon(weapon: &str) -> bool {
+    is_base_weapon(weapon)
+}
+
+/// Weapon item via the foundation kernel (`q1WeaponItem`).
+pub fn q1_foundation_weapon_item(weapon: &str) -> String {
+    foundation_weapon_item(weapon)
+}
+
+/// `createSelectedQ1Arsenal` product gate (`runtime.ts`): only the
+/// id1/hipnotic/rogue/dopa/mg1/mg3 source programs build a Q1 arsenal.
+pub fn create_selected_q1_arsenal(
+    provider: String,
+    product: &str,
+) -> Result<Q1SelectedArsenal, String> {
+    match product {
+        "id1" | "hipnotic" | "rogue" | "dopa" | "mg1" | "mg3" => {
+            Ok(Q1SelectedArsenal::new(provider))
+        }
+        _ => Err(format!("Selected Q1 arsenal has an unsupported source program: {product}")),
+    }
+}
+
+/// `catalog()` over the content kernels: `WEAPONS` plus the
+/// `ammo_item` mapping; grapples drop as "none", everything else "supply".
+pub fn q1_selected_catalog() -> Vec<SelectedPickupWeapon> {
+    q1_weapons()
+        .into_iter()
+        .map(|weapon| SelectedPickupWeapon {
+            item: q1_weapon_item(weapon),
+            ammo: ammo_item(weapon).map(str::to_string),
+            drop: if weapon == "rogue:grapple" || weapon == "ctf:grapple" {
+                "none".to_string()
+            } else {
+                "supply".to_string()
+            },
+        })
+        .collect()
+}
+
+/// `view()` over `q1_weapon_model`: the view model path for the active weapon.
+pub fn q1_selected_view(weapon: &str, frame: i32) -> Option<(String, i32)> {
+    q1_weapon_model(weapon).map(|path| (path.to_string(), frame))
 }
 
 fn ammo_name_for(weapon: &str) -> &str {

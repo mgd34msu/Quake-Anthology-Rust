@@ -40,6 +40,23 @@
 //! every admitted client record through the `quake-movement` player step
 //! (`swept_step` with the family `PhysicsPreset`), so `view_origin` tracks
 //! real gravity/friction instead of a static admission offset.
+//!
+//! Travel/checkpoint group (`runtime.ts` depth): [`SharedSimulation::capture_travel`],
+//! [`SharedSimulation::admit_travel`], [`SharedSimulation::restore_campaign_travel`]
+//! (shared-carry landing over [`SimulationTravel`]), the shared-carry
+//! helpers (`sharedCarryOf` / `applySharedTravelCarry` /
+//! `applySharedTravelOnce` / `applyGuestTravelCarries`), the checkpoint
+//! methods (`checkpoint` / `assert_checkpoint_ready` /
+//! `checkpoint_from_source` / `checkpoint_loading` / `restore` over
+//! `quake-persistence::save_image::SaveImage`), the original-save
+//! methods (`capture_original_save` / `restore_original_save` over
+//! `quake-persistence::q1_save::Q1SaveData`), and the transition drains
+//! (`take_transitions` / `take_level_change` / `pending_match_map`)
+//! plus the `close` / `assert_open` gates. The shell covers the shared
+//! tables, client records and clocks that exist here; grapple,
+//! hand-grenade, weapon-slot, selected-arsenal, mod-behavior and
+//! Q2-entity legs have no subsystem to land on and are named remainders
+//! on each method.
 
 use std::collections::{HashMap, HashSet};
 
@@ -67,9 +84,16 @@ use quake_guest::qvm_memory::QvmMemory;
 use quake_guest::qvm_module::{QvmGame, QvmModule};
 use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
+use quake_contracts::gameplay::TransitionIntent;
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::pickups::{PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile};
+use quake_persistence::q1_save::{Q1SaveData, Q1SaveFormat, QcTextPair};
+use quake_persistence::save_image::{
+    ActorLifetime, ActorSlotCheckpoint, BodyCheckpoint, CombatCheckpoint, InventoryCheckpoint,
+    ProviderCheckpoint, SaveImage, SavedActorId, SCHEMA_VERSION,
+};
+use quake_persistence::save_value::{decode_checkpoint_value, encode_checkpoint_value};
 use quake_world::gameplay::{
     preview_pickup_grants, InventoryEntry, PickupGrantPlan, PickupSharedWeapons,
     PickupSupplyPreview,
@@ -582,6 +606,19 @@ pub struct SharedSimulation {
     // (`selectedQ3Time` in `runtime.ts`), stamped on `q3`
     // boundaries and carried into `previousQ3Time`.
     selected_q3_time: f64,
+    // Travel/checkpoint group (`captureTravel`, `checkpoint`,
+    // `restore`, `close`/`assertOpen` in `runtime.ts`): the closed
+    // gate, the transition backlog (`transitions` EventRing), the
+    // staged level change, the once-only shared-carry landing set
+    // (`sharedTravelApplied`), the installed travel image
+    // (`options.travel`), and the staged original-save candidate
+    // (`options.originalSaveCandidate`).
+    closed: bool,
+    pending_transitions: Vec<TransitionIntent>,
+    level_change: Option<LevelChange>,
+    shared_travel_applied: HashSet<ActorId>,
+    travel: Option<SimulationTravel>,
+    original_save_candidate: bool,
 }
 
 fn spawn_synthetic_q1(
@@ -805,6 +842,12 @@ impl SharedSimulation {
             selected_q2_interval_ms: 100.0,
             selected_q2_map_ms: None,
             selected_q3_time: 0.0,
+            closed: false,
+            pending_transitions: Vec::new(),
+            level_change: None,
+            shared_travel_applied: HashSet::new(),
+            travel: None,
+            original_save_candidate: false,
         })
     }
 
@@ -2976,6 +3019,87 @@ impl CarriedPlayerState {
     }
 }
 
+/// `Q2LandmarkCarry` from `content/q2/foundation/host.ts`: the Q2
+/// travel landmark a level change carries (player-relative pose).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2LandmarkCarry {
+    pub player: ActorId,
+    pub name: String,
+    pub relative_origin: Vec3,
+    pub relative_velocity: Vec3,
+    pub relative_view_angles: Vec3,
+}
+
+/// `SharedSimulation.levelChange` from `runtime.ts`: a staged world
+/// travel the checkpoint must wait for (`takeLevelChange` drains it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelChange {
+    pub map: String,
+    pub server_flags: i32,
+    pub landmark: Option<Q2LandmarkCarry>,
+}
+
+/// One travel player row (`SimulationTravel.players[number]` in
+/// `types.ts`): the admitted client slot/generation and its carried
+/// state. The handles are the slot/generation projection (like the
+/// saved-actor rows in checkpoints) because `ClientId` handles are
+/// only mintable by the identity owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationTravelPlayer {
+    pub slot: u32,
+    pub generation: u32,
+    pub state: CarriedPlayerState,
+}
+
+/// `SimulationTravel` from `types.ts`: a campaign level-change
+/// capture (`spawnPoint` plus the source carry and per-player
+/// state). The source half (`serverFlags`/landmark) is
+/// [`TravelContext`]; the player rows carry
+/// [`CarriedPlayerState`]. Shell subset: TS additionally carries
+/// per-row `weaponSlot`, `handGrenades` and `selectedArsenal`
+/// selections, which need the weapon-slot, equipment and
+/// selected-arsenal subsystems (none installed in this shell).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationTravel {
+    pub spawn_point: String,
+    pub source: TravelContext,
+    pub players: Vec<SimulationTravelPlayer>,
+}
+
+impl SimulationTravel {
+    pub fn empty(spawn_point: &str) -> Self {
+        Self {
+            spawn_point: spawn_point.to_string(),
+            source: TravelContext::empty(),
+            players: Vec::new(),
+        }
+    }
+}
+
+/// `SaveCaptureOptions` from `types.ts`: how a checkpoint is taken.
+/// An `autosave` is the snapshot the original writes on entering a
+/// level, not a player's save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveCaptureOptions {
+    pub autosave: bool,
+}
+
+impl SaveCaptureOptions {
+    pub fn new(autosave: bool) -> Self {
+        Self { autosave }
+    }
+}
+
+/// Shared snapshot derived from any native travel carry
+/// (`sharedCarryOf` in `runtime.ts`): health plus representable
+/// inventory counts. The shell carry drops armor (no armor table
+/// in this shell), which lands as the destination's own armor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedCarry {
+    pub health: f64,
+    pub inventory: Vec<(String, f64)>,
+}
+
 /// `SharedPhysics` family dispatch (`physics.ts`): the `PhysicsFamily`
 /// tag carried by a solid, and which preset the step uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5054,6 +5178,685 @@ impl SharedSimulation {
     /// installed `(next, interval)` or `None` before install.
     pub fn selected_weapon_clock(&self) -> Option<(f64, f64)> {
         self.selected_q2_next_ms.map(|next| (next, self.selected_q2_interval_ms))
+    }
+}
+
+/// Travel/checkpoint method group (`captureTravel`, `admitTravel`,
+/// `restoreCampaignTravel`, `sharedCarryOf`/`applySharedTravelCarry`/
+/// `applySharedTravelOnce`/`applyGuestTravelCarries`, `checkpoint`/
+/// `assertCheckpointReady`/`checkpointFromSource`/`checkpointLoading`/
+/// `restore`/`close`/`assertOpen`, `captureOriginalSave`/
+/// `restoreOriginalSave`, `takeTransitions`/`takeLevelChange`/
+/// `pendingMatchMap` in `runtime.ts`): shell subset over the state
+/// this crate owns (client records, shared inventory table, clocks,
+/// foreign-match gates, step guards). Subsystem legs with no shell
+/// owner (grapple release, hand-grenade/weapon-slot/selected-arsenal
+/// carries, mod/behavior checkpoints, Q2 entity restore, QuakeC save
+/// export) are omitted and named per method; the owned-event sequence
+/// restore is also a remainder (`OwnedEvents` has no sequence writer).
+impl SharedSimulation {
+    /// `assertOpen` in `runtime.ts`.
+    pub fn assert_open(&self) -> Result<(), String> {
+        if self.closed {
+            return Err("Simulation is closed".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether the simulation has been closed (`close`).
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// `close` in `runtime.ts`: fail while a checkpoint leg is active,
+    /// no-op when already closed, otherwise mark closed. The shell
+    /// owns no mod/behavior/guest subsystems to shut down; their
+    /// `close` legs (mod owner, grapple, weapon behavior, native
+    /// inventory, scheduler) are remainders.
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.checkpoint_active {
+            return Err("Await checkpoint completion before closing the simulation".to_string());
+        }
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Host feed for the transition backlog (`transitions.admit` in
+    /// `runtime.ts`, the host-side `EventRing`). `take_transitions`
+    /// drains what hosts stage here.
+    pub fn admit_transition(&mut self, intent: TransitionIntent) {
+        self.pending_transitions.push(intent);
+    }
+
+    /// Stage a level change (`levelChange` in `runtime.ts`, set from
+    /// the Q2 host `prepareLevelChange` leg).
+    pub fn set_level_change(&mut self, change: Option<LevelChange>) {
+        self.level_change = change;
+    }
+
+    /// The staged level change, if any.
+    pub fn level_change(&self) -> Option<&LevelChange> {
+        self.level_change.as_ref()
+    }
+
+    /// Install the travel image (`options.travel` in `types.ts`).
+    /// Staging a new image clears the once-only landing set so later
+    /// respawns keep the destination's own loadout after the first
+    /// carry lands.
+    pub fn set_travel(&mut self, travel: SimulationTravel) {
+        self.travel = Some(travel);
+        self.shared_travel_applied.clear();
+    }
+
+    /// The installed travel image, if any.
+    pub fn travel(&self) -> Option<&SimulationTravel> {
+        self.travel.as_ref()
+    }
+
+    /// Stage the original-save candidate gate
+    /// (`options.originalSaveCandidate` in `types.ts`).
+    pub fn set_original_save_candidate(&mut self, candidate: bool) {
+        self.original_save_candidate = candidate;
+    }
+
+    /// `sharedCarryOf` in `runtime.ts`: derive the shared snapshot
+    /// from any native travel carry. `Quakec` carries no shared
+    /// snapshot; `Q3` (shell `CarriedPlayerState`) carries health
+    /// with an empty inventory; `Q1`/`Q2` carry health plus
+    /// inventory. Armor is dropped: the shell has no armor table.
+    pub fn shared_carry_of(state: &CarriedPlayerState) -> Option<SharedCarry> {
+        match state {
+            CarriedPlayerState::Shared { health, inventory } => Some(SharedCarry {
+                health: *health,
+                inventory: inventory.clone(),
+            }),
+            CarriedPlayerState::Quakec => None,
+            CarriedPlayerState::Q1 { inventory, health, .. } => Some(SharedCarry {
+                health: *health,
+                inventory: inventory.clone(),
+            }),
+            CarriedPlayerState::Q2 { inventory, health, .. } => Some(SharedCarry {
+                health: *health,
+                inventory: inventory.clone(),
+            }),
+            CarriedPlayerState::Q3 { health, .. } => Some(SharedCarry {
+                health: *health,
+                inventory: Vec::new(),
+            }),
+        }
+    }
+
+    /// `applySharedTravelCarry` in `runtime.ts`: land a cross-program
+    /// carry through the shared tables. The destination keeps its
+    /// own spawn; health is restored over the record and inventory
+    /// counts are restored (missing tables are created, present
+    /// tables are reconfigured with `min(saved, capacity)` or zero).
+    pub fn apply_shared_travel_carry(
+        &mut self,
+        actor: &ActorId,
+        state: &CarriedPlayerState,
+    ) -> Result<(), String> {
+        let Some(shared) = Self::shared_carry_of(state) else {
+            return Ok(());
+        };
+        let healthy = (shared.health.trunc()).max(1.0);
+        let Some(owned) = self.registry.resolve_owned(actor) else {
+            return Err("Travel actor is not a shared actor".to_string());
+        };
+        if !self.inventory.has(actor) {
+            let entries: Vec<InventoryEntry> = shared
+                .inventory
+                .iter()
+                .map(|(item, count)| {
+                    let count = if count.is_finite() && *count > 0.0 {
+                        *count
+                    } else {
+                        0.0
+                    };
+                    InventoryEntry::stack(item.clone(), count, count.max(1.0))
+                })
+                .collect();
+            self.inventory.create(&owned, entries).map_err(|err| err.to_string())?;
+        } else {
+            let saved: HashMap<String, f64> = shared.inventory.into_iter().collect();
+            for current in self.inventory.entries(actor) {
+                let next = match saved.get(&current.item) {
+                    Some(target) => (*target).min(current.capacity),
+                    None => 0.0,
+                };
+                let next = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+                let mut rewritten = current.clone();
+                rewritten.count = next;
+                self.inventory.configure(&owned, rewritten).map_err(|err| err.to_string())?;
+            }
+        }
+        if let Some(index) = self.record_index_for_actor(actor) {
+            self.client_records[index].health = healthy;
+        }
+        Ok(())
+    }
+
+    /// `applySharedTravelOnce` in `runtime.ts`: land the installed
+    /// travel carry for one admitted client exactly once. The TS
+    /// `netquake`/`quakeworld` same-program exclusion has no shell
+    /// counterpart (`TravelContext` carries no source kind, and
+    /// [`Self::travel_source`] only emits shared/Q1/Q2 descriptors),
+    /// so it is omitted; synthetic travel images match by
+    /// slot+generation, the shell `ClientId` projection.
+    pub fn apply_shared_travel_once(
+        &mut self,
+        actor: &ActorId,
+        slot: u32,
+        generation: u32,
+    ) -> Result<(), String> {
+        if self.shared_travel_applied.contains(actor) {
+            return Ok(());
+        }
+        let Some(travel) = &self.travel else {
+            return Ok(());
+        };
+        let Some(carried) = travel
+            .players
+            .iter()
+            .find(|entry| entry.slot == slot && entry.generation == generation)
+        else {
+            return Ok(());
+        };
+        if Self::shared_carry_of(&carried.state).is_none() {
+            return Ok(());
+        }
+        let state = carried.state.clone();
+        self.shared_travel_applied.insert(actor.clone());
+        self.apply_shared_travel_carry(actor, &state)
+    }
+
+    /// `applyGuestTravelCarries` in `runtime.ts`: land pending guest
+    /// carries on the first frame where each guest client is in the
+    /// world (positive health), after the guest's own spawn reset.
+    pub fn apply_guest_travel_carries(&mut self) -> Result<(), String> {
+        if self.travel.is_none() {
+            return Ok(());
+        }
+        let rows = self.guest_travel_players();
+        for (slot, alive) in rows {
+            if !alive {
+                continue;
+            }
+            let Some(index) = self.record_index_for_slot(slot) else {
+                continue;
+            };
+            let actor = self.client_records[index].actor.clone();
+            if self.shared_travel_applied.contains(&actor) {
+                continue;
+            }
+            let generation = actor.generation();
+            self.apply_shared_travel_once(&actor, slot, generation)?;
+        }
+        Ok(())
+    }
+
+    /// `captureTravel` in `runtime.ts`: the campaign level-change
+    /// image (spawn point, source record, per-player carries).
+    /// Shell subset: grapple release, hand-grenade and weapon-slot
+    /// equipment legs and the selected-arsenal carry have no shell
+    /// subsystem and are omitted (travel rows carry state only).
+    pub fn capture_travel(&self, spawn_point: &str) -> Result<SimulationTravel, String> {
+        self.assert_open()?;
+        let (server_flags, landmark) = match &self.level_change {
+            Some(change) => (Some(change.server_flags), change.landmark.as_ref().map(|mark| mark.name.clone())),
+            None => (None, None),
+        };
+        let source = TravelContext { server_flags, landmark };
+        let mut players = Vec::new();
+        for record in &self.client_records {
+            if let Some(state) = self.travel_player_state(record.slot) {
+                players.push(SimulationTravelPlayer {
+                    slot: record.slot,
+                    generation: record.actor.generation(),
+                    state,
+                });
+            }
+        }
+        Ok(SimulationTravel {
+            spawn_point: spawn_point.to_string(),
+            source,
+            players,
+        })
+    }
+
+    /// `admitTravel` in `runtime.ts`: admit a client against an
+    /// explicit travel image (`admitPlayer(client, travel)`). The
+    /// image is installed via [`Self::set_travel`] semantics, the
+    /// client is admitted, and the shared carry lands once over the
+    /// fresh spawn.
+    pub fn admit_travel(
+        &mut self,
+        client: &ClientId,
+        travel: SimulationTravel,
+        userinfo: Option<&str>,
+    ) -> Result<PlayerAdmission, String> {
+        self.assert_open()?;
+        let slot = client.slot();
+        let generation = client.generation();
+        self.set_travel(travel);
+        let admission = self.admit_player(client, userinfo)?;
+        let actor = admission.actor.clone();
+        self.apply_shared_travel_once(&actor, slot, generation)?;
+        Ok(admission)
+    }
+
+    /// `restoreCampaignTravel` in `runtime.ts` (non-Q2 leg): other
+    /// programs have no revisit carry of their own; the shared
+    /// travel snapshot lands over every admitted player. The Q2
+    /// leg (`serverFlags`, rerelease `restoreCampaign`, entity
+    /// `restoreCarry`/`putInServer`, `restoreSelectedTravel`,
+    /// hand-grenade admission, weapon-slot handoff) needs the Q2
+    /// player/entity tables and the rerelease campaign state; the
+    /// Q2 foundation exposes none of them mutably, so it is a
+    /// remainder and every kind lands the shared snapshot here.
+    pub fn restore_campaign_travel(&mut self, travel: SimulationTravel) -> Result<(), String> {
+        self.assert_open()?;
+        self.set_travel(travel);
+        let rows: Vec<(ActorId, u32, u32)> = self
+            .client_records
+            .iter()
+            .map(|record| (record.actor.clone(), record.slot, record.actor.generation()))
+            .collect();
+        for (actor, slot, generation) in rows {
+            self.apply_shared_travel_once(&actor, slot, generation)?;
+        }
+        Ok(())
+    }
+
+    /// `assertCheckpointReady` in `runtime.ts`: the checkpoint gate.
+    /// Shell legs: open, no stepping/checkpoint leg active, no
+    /// pending transitions or level change, source loaded (not
+    /// `Loading`), foreign-match gate, owned output consumed, and
+    /// no active/failed round settlement. Omitted TS legs:
+    /// `pendingSharedRestore` completion, combat/pickup idle,
+    /// `assertBotRestoreReady`, source-command queues, and
+    /// `strategy.assertSaveReady` (no shell owner).
+    pub fn assert_checkpoint_ready(&self) -> Result<(), String> {
+        self.assert_open()?;
+        match self.settlement {
+            RoundSettlement::Active { .. } | RoundSettlement::Failed => {
+                return Err("Save requires completed source round settlement".to_string());
+            }
+            _ => {}
+        }
+        if self.stepping
+            || self.checkpoint_active
+            || !self.pending_transitions.is_empty()
+            || self.level_change.is_some()
+        {
+            return Err("Save requires a completed frame without pending world travel".to_string());
+        }
+        if self.runtime.kind == SourceRuntimeKind::Loading {
+            return Err("The selected source world does not yet expose a complete saved-game checkpoint".to_string());
+        }
+        if self.foreign_blocks_checkpoint() {
+            return Err("Saved games do not yet carry the runtime Tag, LMCTF or DeathBall match state".to_string());
+        }
+        self.owned.assert_output_consumed()?;
+        Ok(())
+    }
+
+    /// `checkpoint` in `runtime.ts`.
+    pub fn checkpoint(&self, options: &SaveCaptureOptions) -> Result<SaveImage, String> {
+        self.checkpoint_from_source(options.autosave)
+    }
+
+    /// `checkpointLoading` in `runtime.ts` (synchronous shell form):
+    /// assert readiness, hold the checkpoint leg across the capture,
+    /// mirroring the TS `checkpointInProgress` window (asserted
+    /// before the leg is set, cleared before the source capture
+    /// asserts it away). The async mod/behavior/guest legs
+    /// (`checkpointModsForTravel`, weapon-behavior capture,
+    /// guest-save capture) have no shell owner;
+    /// `checkpointModsForTravel` is not ported.
+    pub fn checkpoint_loading(&mut self, autosave: bool) -> Result<SaveImage, String> {
+        self.assert_checkpoint_ready()?;
+        self.checkpoint_active = true;
+        let image = self.capture_save_image(autosave);
+        self.checkpoint_active = false;
+        image
+    }
+
+    /// `checkpointFromSource` in `runtime.ts`: assemble the shared
+    /// save image. Shell subset: the `world:simulation` provider
+    /// carries settings, clocks, frame and per-client health +
+    /// inventory rows; actor/body/combat/inventory index rows mirror
+    /// the admitted client records. The TS provider set (source
+    /// slots, primary protection, source items, bots, strategy
+    /// providers/guests, weapon behaviors, selected weapon source,
+    /// selected-monster/foreign-world/grapple/equipment/character
+    /// checkpoints, view models, portals) has no shell owner.
+    pub fn checkpoint_from_source(&self, autosave: bool) -> Result<SaveImage, String> {
+        self.assert_checkpoint_ready()?;
+        if self.runtime.kind == SourceRuntimeKind::Loading {
+            return Err("The selected source world has not completed loading".to_string());
+        }
+        self.capture_save_image(autosave)
+    }
+
+    /// Shared image assembly behind [`Self::checkpoint_from_source`]
+    /// and [`Self::checkpoint_loading`] (callers own the readiness
+    /// asserts; this only builds the `world:simulation` provider
+    /// and the actor/body/combat/inventory index rows).
+    fn capture_save_image(&self, autosave: bool) -> Result<SaveImage, String> {
+        let actors: Vec<ActorSlotCheckpoint> = self
+            .client_records
+            .iter()
+            .map(|record| ActorSlotCheckpoint {
+                actor: SavedActorId {
+                    slot: record.slot as i64,
+                    generation: record.actor.generation() as i64,
+                },
+                lifetime: ActorLifetime::Active {
+                    owner: format!("client:{}", record.slot),
+                    definition: self.options.recipe.clone(),
+                },
+            })
+            .collect();
+        let bodies: Vec<BodyCheckpoint> = self
+            .client_records
+            .iter()
+            .map(|record| BodyCheckpoint {
+                actor: SavedActorId {
+                    slot: record.slot as i64,
+                    generation: record.actor.generation() as i64,
+                },
+                link_count: 1,
+            })
+            .collect();
+        let combat: Vec<CombatCheckpoint> = self
+            .client_records
+            .iter()
+            .map(|record| CombatCheckpoint {
+                actor: SavedActorId {
+                    slot: record.slot as i64,
+                    generation: record.actor.generation() as i64,
+                },
+            })
+            .collect();
+        let inventories: Vec<InventoryCheckpoint> = self
+            .client_records
+            .iter()
+            .map(|record| InventoryCheckpoint {
+                actor: SavedActorId {
+                    slot: record.slot as i64,
+                    generation: record.actor.generation() as i64,
+                },
+                entry_count: self.inventory.entries(&record.actor).len(),
+            })
+            .collect();
+        let players: Vec<serde_json::Value> = self
+            .client_records
+            .iter()
+            .map(|record| {
+                let inventory: Vec<serde_json::Value> = self
+                    .inventory
+                    .entries(&record.actor)
+                    .iter()
+                    .map(|entry| serde_json::json!({"item": entry.item, "count": entry.count}))
+                    .collect();
+                serde_json::json!({
+                    "slot": record.slot,
+                    "generation": record.actor.generation(),
+                    "health": record.health,
+                    "inventory": inventory,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "settings": {
+                "skill": self.options.skill,
+                "mode": self.options.mode,
+                "maxClients": self.options.max_clients,
+                "seed": self.options.seed,
+            },
+            "autosave": autosave,
+            "frame": self.frame,
+            "hostMilliseconds": self.host_ms,
+            "sourceSchedulingMilliseconds": self.source_scheduling_ms,
+            "q1Paused": self.paused,
+            "players": players,
+        });
+        let bytes = encode_checkpoint_value(&payload).map_err(|err| err.message.clone())?;
+        let providers = vec![ProviderCheckpoint {
+            provider: "world:simulation".to_string(),
+            schema: "world:simulation".to_string(),
+            version: 11,
+            bytes,
+        }];
+        Ok(SaveImage {
+            schema_version: SCHEMA_VERSION,
+            legacy_armor_layout: false,
+            next_event_sequence: self.owned.sequence(),
+            actors,
+            providers,
+            bodies,
+            combat,
+            inventories,
+            thinks: Vec::new(),
+            raw: serde_json::Value::Null,
+        })
+    }
+
+    /// `restore` in `runtime.ts`: restore a shared save into the
+    /// live shell. Shell subset: schema gate, `world:simulation`
+    /// clocks/pause state, per-slot health and inventory counts,
+    /// and the level-change clear. The TS restore is much wider
+    /// (shared world state, movement players, selected weapon
+    /// source, strategy foundations/continues, foreign/grapple/
+    /// equipment/character/view/model restores, thinks, queue
+    /// sequence) — none of those tables exists here; the owned-event
+    /// sequence is not restored either (`OwnedEvents` has no
+    /// sequence writer).
+    pub fn restore(&mut self, save: &SaveImage) -> Result<(), String> {
+        self.assert_open()?;
+        if self.runtime.kind == SourceRuntimeKind::Loading {
+            return Err("The selected source world does not expose a complete saved-game restore".to_string());
+        }
+        if save.schema_version != SCHEMA_VERSION {
+            return Err("Save schema version is not supported by this simulation".to_string());
+        }
+        let record = save
+            .providers
+            .iter()
+            .find(|entry| entry.schema == "world:simulation")
+            .ok_or_else(|| "Save has no simulation checkpoint".to_string())?;
+        let value = decode_checkpoint_value(&record.bytes).map_err(|err| err.message.clone())?;
+        let frame = value.get("frame").and_then(|item| item.as_u64()).unwrap_or(0);
+        self.frame = frame;
+        if let Some(host_ms) = value.get("hostMilliseconds").and_then(|item| item.as_f64()) {
+            self.host_ms = host_ms;
+        }
+        if let Some(scheduling) = value
+            .get("sourceSchedulingMilliseconds")
+            .and_then(|item| item.as_f64())
+        {
+            self.source_scheduling_ms = scheduling;
+        }
+        if let Some(paused) = value.get("q1Paused").and_then(|item| item.as_bool()) {
+            self.paused = paused;
+        }
+        if let Some(rows) = value.get("players").and_then(|item| item.as_array()) {
+            for row in rows {
+                let slot = row.get("slot").and_then(|item| item.as_u64()).ok_or_else(|| "Save player has no slot".to_string())? as u32;
+                let health = row.get("health").and_then(|item| item.as_f64()).unwrap_or(100.0);
+                let index = self
+                    .record_index_for_slot(slot)
+                    .ok_or_else(|| "Saved player has no admitted record".to_string())?;
+                let actor = self.client_records[index].actor.clone();
+                self.client_records[index].health = if health.is_finite() && health > 0.0 { health } else { 1.0 };
+                let Some(items) = row.get("inventory").and_then(|item| item.as_array()) else {
+                    continue;
+                };
+                let wanted: Vec<(String, f64)> = items
+                    .iter()
+                    .filter_map(|item| {
+                        let name = item.get("item")?.as_str()?.to_string();
+                        let count = item.get("count").and_then(|count| count.as_f64()).unwrap_or(0.0);
+                        Some((name, count))
+                    })
+                    .collect();
+                let Some(owned) = self.registry.resolve_owned(&actor) else {
+                    continue;
+                };
+                if !self.inventory.has(&actor) {
+                    let entries: Vec<InventoryEntry> = wanted
+                        .into_iter()
+                        .map(|(item, count)| {
+                            let count = if count.is_finite() && count > 0.0 { count } else { 0.0 };
+                            InventoryEntry::stack(item, count, count.max(1.0))
+                        })
+                        .collect();
+                    self.inventory.create(&owned, entries).map_err(|err| err.to_string())?;
+                } else {
+                    let saved: HashMap<String, f64> = wanted.into_iter().collect();
+                    for current in self.inventory.entries(&actor) {
+                        let next = match saved.get(&current.item) {
+                            Some(target) => (*target).min(current.capacity),
+                            None => 0.0,
+                        };
+                        let next = if next.is_finite() && next > 0.0 { next } else { 0.0 };
+                        let mut rewritten = current.clone();
+                        rewritten.count = next;
+                        self.inventory.configure(&owned, rewritten).map_err(|err| err.to_string())?;
+                    }
+                }
+            }
+        }
+        self.level_change = None;
+        Ok(())
+    }
+
+    /// Shell source time in seconds (the `timeSeconds` leg of
+    /// `runtime.ts` for the original-save gate).
+    fn sim_time_seconds(&self) -> f64 {
+        (self.sim_ms + self.clock.frame().time.value()) / 1000.0
+    }
+
+    /// `captureOriginalSave` in `runtime.ts`: export the current
+    /// world in the original Quake format. Shell subset: checkpoint
+    /// gate, QuakeC-kind source, single-player composition, and the
+    /// `Q1SaveData` assembly (16 spawn parameters, 64 light styles,
+    /// globals and entity pairs from the live Q1 foundation). The
+    /// TS recipe-purity proof (provider/content ownership across
+    /// movement, character, weapons, combat, inventory, behavior,
+    /// enemies, equipment) cannot run here: `SimulationOptions`
+    /// carries a recipe string, not an `ExecutableRecipe`, so it is
+    /// omitted; the Q1 game `captureOriginalSave` export itself is
+    /// a remainder (no save export behind the shell).
+    pub fn capture_original_save(
+        &self,
+        format: Q1SaveFormat,
+        comment: &str,
+    ) -> Result<Q1SaveData, String> {
+        self.assert_checkpoint_ready()?;
+        if self.runtime.kind != SourceRuntimeKind::Quakec {
+            return Err("Original Quake export requires an idle NetQuake source".to_string());
+        }
+        if self.client_records.len() != 1 {
+            return Err("Original Quake export requires a single player".to_string());
+        }
+        let record = &self.client_records[0];
+        let mut spawn_parameters = vec![0.0f64; 16];
+        spawn_parameters[0] = record.view_origin.x as f64;
+        spawn_parameters[1] = record.view_origin.y as f64;
+        spawn_parameters[2] = record.view_origin.z as f64;
+        let globals = vec![
+            QcTextPair { key: "total_secrets".to_string(), value: format!("{}", self.q1.as_ref().map(|q1| q1.game.total_secrets).unwrap_or(0)) },
+            QcTextPair { key: "found_secrets".to_string(), value: format!("{}", self.q1.as_ref().map(|q1| q1.game.found_secrets).unwrap_or(0)) },
+        ];
+        let entities: Vec<Vec<QcTextPair>> = match &self.q1 {
+            Some(q1) => q1
+                .game
+                .entities
+                .iter()
+                .map(|entity| {
+                    let mut pairs = vec![QcTextPair {
+                        key: "classname".to_string(),
+                        value: entity.classname.clone(),
+                    }];
+                    let mut fields: Vec<&String> = entity.fields.keys().collect();
+                    fields.sort();
+                    for key in fields {
+                        pairs.push(QcTextPair {
+                            key: key.clone(),
+                            value: entity.fields[key].clone(),
+                        });
+                    }
+                    pairs.push(QcTextPair {
+                        key: "origin".to_string(),
+                        value: format!("{} {} {}", entity.origin[0], entity.origin[1], entity.origin[2]),
+                    });
+                    pairs.push(QcTextPair {
+                        key: "angles".to_string(),
+                        value: format!("{} {} {}", entity.angles[0], entity.angles[1], entity.angles[2]),
+                    });
+                    pairs
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(Q1SaveData {
+            format,
+            comment: comment.to_string(),
+            spawn_parameters,
+            skill: self.options.skill as i64,
+            map: self.options.map.clone(),
+            time: self.sim_time_seconds(),
+            light_styles: self.light_styles.clone(),
+            globals,
+            entities,
+            extension_text: String::new(),
+        })
+    }
+
+    /// `restoreOriginalSave` in `runtime.ts`: restore an original
+    /// Quake save into the staged world. The guard legs are ported
+    /// (open, original-save candidate, QuakeC-kind source, no
+    /// stepping, saved source time). The restore itself needs the
+    /// QuakeC game save export (`quakec.game.restoreOriginalSave`
+    /// plus per-player arsenal/animation/state sync), which has no
+    /// shell owner — the QuakeC guest execution explicitly has no
+    /// save export — so it fails closed as the named remainder.
+    pub fn restore_original_save(&mut self, save: &Q1SaveData) -> Result<(), String> {
+        self.assert_open()?;
+        if !self.original_save_candidate
+            || self.runtime.kind != SourceRuntimeKind::Quakec
+            || self.stepping
+            || (self.sim_time_seconds() - save.time).abs() > 1e-9
+        {
+            return Err("Original save restoration requires a staged QuakeC world at the saved source time".to_string());
+        }
+        Err("Original Quake game restore requires a mounted QuakeC save export".to_string())
+    }
+
+    /// `takeTransitions` in `runtime.ts`: drain the transition
+    /// backlog. The TS gates augmentation (`sourceMatch.gates()`)
+    /// has no shell owner, so campaign intents are returned with
+    /// their staged gates unchanged.
+    pub fn take_transitions(&mut self) -> Vec<TransitionIntent> {
+        std::mem::take(&mut self.pending_transitions)
+    }
+
+    /// `takeLevelChange` in `runtime.ts`: drain the staged level
+    /// change.
+    pub fn take_level_change(&mut self) -> Option<LevelChange> {
+        self.level_change.take()
+    }
+
+    /// `pendingMatchMap` in `runtime.ts`: the LMCTF pending map.
+    /// The shell foreign-match state carries no pending map, so
+    /// this is always `None`.
+    pub fn pending_match_map(&self) -> Option<String> {
+        None
     }
 }
 

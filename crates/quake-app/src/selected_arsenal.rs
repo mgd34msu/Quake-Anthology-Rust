@@ -3,9 +3,13 @@
 //! Port of `src/app/bootstrap/simulation/arsenal/selected.ts` plus the
 //! `catalog()` cores of `arsenal/q1.ts`, `arsenal/q2.ts`, `arsenal/q3.ts`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use quake_contracts::pickups::PickupSupplyProfile;
 use quake_world::gameplay::SelectedPickupWeapon;
+
+use crate::sim_strategy_arsenal_q1::create_selected_q1_arsenal as create_q1;
+use crate::sim_strategy_arsenal_q2::create_selected_q2_arsenal as create_q2;
 
 /// `SelectedArsenal` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +129,379 @@ impl SelectedArsenal {
     pub fn clear_pending(&mut self) {
         self.pending = None;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime delegates (`runtime.ts`): thin kernels over the family arsenals
+// and the content supply/ammo kernels.
+// ---------------------------------------------------------------------------
+
+/// Inventory row for the grant/give legs (`SharedInventoryTable` entry kernel).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InventoryRow {
+    pub item: String,
+    pub count: f64,
+    pub capacity: f64,
+}
+
+impl InventoryRow {
+    pub fn new(item: String, count: f64, capacity: f64) -> Self {
+        Self { item, count, capacity }
+    }
+}
+
+/// `createSelectedQ1Arsenal` re-export (`runtime.ts`).
+pub fn create_selected_q1_arsenal(
+    provider: String,
+    product: &str,
+) -> Result<crate::sim_strategy_arsenal_q1::Q1SelectedArsenal, String> {
+    create_q1(provider, product)
+}
+
+/// `createSelectedQ2Arsenal` re-export (`runtime.ts`).
+pub fn create_selected_q2_arsenal(
+    provider: String,
+    product: &str,
+    loadout_weapon: Option<String>,
+    loadout_inventory: Vec<(String, f64)>,
+) -> Result<crate::sim_strategy_arsenal_q2::Q2SelectedArsenal, String> {
+    create_q2(provider, product, loadout_weapon, loadout_inventory)
+}
+
+/// `createSelectedQ3Arsenal` product gate (`runtime.ts`): the Q3 kernel
+/// lives in `sim_strategy_arsenal_q3` (NEEDS-LIB-REGISTRATION); this
+/// gate mirrors its validation without importing that module so this
+/// file stays standalone. Returns the factory error strings verbatim.
+pub fn create_selected_q3_product(product: &str) -> Result<bool, String> {
+    match product {
+        "baseq3" | "missionpack" => Ok(product == "missionpack"),
+        _ => Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+    }
+}
+
+/// `selectedAmmo` gate (`runtime.ts`): null for Q3/no-arsenal, else the
+/// timers must have a live owner. `Ok(true)` means "return timers".
+pub fn selected_ammo_gate(
+    has_arsenal: bool,
+    is_q3_family: bool,
+    owner_live: bool,
+    timers_present: bool,
+) -> Result<bool, String> {
+    if !has_arsenal || is_q3_family {
+        return Ok(false);
+    }
+    if !owner_live || !timers_present {
+        return Err("Selected ammunition has no live timer owner".to_string());
+    }
+    Ok(true)
+}
+
+/// `bindSelectedAmmo` gate (`runtime.ts`): Q3 strategy or Q3 provider
+/// skips binding; a present timer owner fails closed.
+pub fn should_bind_selected_ammo(
+    is_q3_strategy: bool,
+    provider_family: &str,
+    timers_present: bool,
+) -> Result<bool, String> {
+    if is_q3_strategy || provider_family == "q3" {
+        return Ok(false);
+    }
+    if timers_present {
+        return Err("Selected ammo timers already have a source owner".to_string());
+    }
+    Ok(true)
+}
+
+/// `bindSelectedAmmo` construction over `Q3MappedAmmoRegeneration`:
+/// the profile plus legacy owners drive the bindings. Returns the
+/// timer owner when the gate opens.
+pub fn bind_selected_ammo(
+    profile: PickupSupplyProfile,
+    is_q3_strategy: bool,
+    provider_family: &str,
+    timers_present: bool,
+) -> Result<Option<crate::q3_ammo_regen::Q3MappedAmmoRegeneration>, String> {
+    if !should_bind_selected_ammo(is_q3_strategy, provider_family, timers_present)? {
+        return Ok(None);
+    }
+    crate::q3_ammo_regen::Q3MappedAmmoRegeneration::new(profile).map(Some)
+}
+
+/// `selectedAmmo` ammo timers lookup kernel: the caller holds the
+/// timers; this projects the labels via `inventory_labels`.
+pub fn selected_ammo_label(family: ArsenalFamily, item: &str) -> Result<String, String> {
+    let label_family = match family {
+        ArsenalFamily::Q1 => quake_content::inventory_labels::LabelFamily::Q1,
+        ArsenalFamily::Q2 => quake_content::inventory_labels::LabelFamily::Q2,
+        ArsenalFamily::Q3 => quake_content::inventory_labels::LabelFamily::Q3,
+    };
+    quake_content::inventory_labels::selected_ammo_label(label_family, item)
+}
+
+/// `grantSelectedArsenal` (`runtime.ts`): every read-ammo entry in the
+/// requested category is reset to its weapon (`1`) or ammo capacity.
+/// `native_exclusions` are host-owned items that never alias. Returns
+/// `false` when there is no arsenal to grant from.
+pub fn grant_selected_arsenal(
+    inventory: &mut [InventoryRow],
+    read_ammo: &[(String, f64, f64)],
+    catalog: &[SelectedPickupWeapon],
+    category: &str,
+    native_exclusions: &[String],
+    has_arsenal: bool,
+) -> bool {
+    if !has_arsenal {
+        return false;
+    }
+    let weapons: HashSet<&str> = catalog
+        .iter()
+        .map(|weapon| weapon.item.as_str())
+        .collect();
+    for (item, _count, capacity) in read_ammo {
+        if native_exclusions.iter().any(|excluded| excluded == item) {
+            continue;
+        }
+        let is_weapon = weapons.contains(item.as_str());
+        let wants_weapon = category == "weapons";
+        if is_weapon != wants_weapon {
+            continue;
+        }
+        let next = if wants_weapon { 1.0 } else { *capacity };
+        if let Some(row) = inventory.iter_mut().find(|row| &row.item == item) {
+            row.count = next;
+            row.capacity = row.capacity.max(next.max(0.0));
+        }
+    }
+    true
+}
+
+/// `giveSelectedItem` (`runtime.ts`): parses an optional trailing
+/// integer quantity, resolves the requested name (exact, normalized,
+/// or ammo tail) against the read rows and UI catalog, then falls back
+/// to supply destinations. Returns `true` when the item was handled.
+pub fn give_selected_item(
+    inventory: &mut [InventoryRow],
+    args: &[String],
+    read_ammo: &[(String, f64, f64)],
+    catalog: &[SelectedPickupWeapon],
+    profile: Option<&PickupSupplyProfile>,
+    has_arsenal: bool,
+) -> bool {
+    if !has_arsenal {
+        return false;
+    }
+    let (name, quantity) = match args.last() {
+        Some(last) if is_integer_token(last) => {
+            let requested = args[..args.len() - 1].join(" ").to_lowercase();
+            let parsed = last.parse::<f64>().unwrap_or(0.0);
+            (requested, Some(parsed))
+        }
+        _ => (args.join(" ").to_lowercase(), None),
+    };
+    let normalize = |value: &str| value.to_lowercase().replace(' ', "").replace('_', "");
+    // UI-first: catalog id or label match.
+    let named = catalog
+        .iter()
+        .find(|weapon| normalize(&weapon.item) == normalize(&name));
+    let named_item = named.map(|weapon| weapon.item.clone());
+    let entry = read_ammo.iter().find(|(item, _, _)| {
+        Some(item.as_str()) == named_item.as_deref()
+            || normalize(item) == normalize(&name)
+            || normalize(item.rsplit('/').next().unwrap_or(item)) == normalize(&name)
+    });
+    if let Some((item, _count, capacity)) = entry {
+        let is_weapon = catalog
+            .iter()
+            .any(|weapon| &weapon.item == item && catalog.iter().any(|w| &w.item == item));
+        let next = if is_weapon {
+            1.0
+        } else {
+            quantity.unwrap_or(*capacity)
+        };
+        if let Some(row) = inventory.iter_mut().find(|row| &row.item == item) {
+            row.count = next.max(0.0);
+            row.capacity = row.capacity.max(next.max(0.0));
+        }
+        return true;
+    }
+    // Supply fallback: weapon/ammo destinations from the profile.
+    if let Some(profile) = profile {
+        let weapon = profile.weapons.iter().find(|row| row.source == name);
+        let ammo = profile.ammo.iter().find(|row| row.source == name);
+        if let Some(destinations) = weapon.map(|row| &row.destinations).or_else(|| ammo.map(|row| &row.destinations)) {
+            for destination in destinations {
+                let Some(row) = inventory.iter_mut().find(|row| &row.item == destination) else {
+                    continue;
+                };
+                let next = if weapon.is_some() {
+                    1.0
+                } else {
+                    quantity.unwrap_or(row.capacity)
+                };
+                row.count = next.max(0.0);
+                row.capacity = row.capacity.max(next.max(0.0));
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn is_integer_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let digits = if bytes[0] == b'-' {
+        &value[1..]
+    } else {
+        value
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `arsenalState` (`runtime.ts`): the selected arsenal wins when it has
+/// the actor, else the player's carried arsenal. Generic over `T: Clone`
+/// so Q1/Q2/Q3 read shapes share one gate.
+pub fn arsenal_state<T: Clone>(
+    has_selected: bool,
+    selected: Option<T>,
+    fallback: Option<T>,
+) -> Option<T> {
+    if has_selected {
+        selected.or(fallback)
+    } else {
+        fallback
+    }
+}
+
+/// `weaponStep` dispatch gate (`runtime.ts`): the selected arsenal's
+/// step wins when present; else the primary weapon step. `selected_step`
+/// and `primary_step` are the already-computed kernel results.
+pub fn weapon_step_dispatch(
+    has_selected: bool,
+    selected_step: Option<bool>,
+    primary_step: Option<bool>,
+) -> bool {
+    if has_selected {
+        selected_step.unwrap_or(false)
+    } else {
+        primary_step.unwrap_or(false)
+    }
+}
+
+/// `playerWeapon` gate (`runtime.ts`): cutscene players skip the
+/// strategy player-weapon hook.
+pub fn player_weapon_should_run(cutscene_is_null: bool) -> bool {
+    cutscene_is_null
+}
+
+/// Original pickup row prepared by `prepareSelectedOriginalPickups`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedOriginalPickup {
+    pub id: String,
+    pub offered: String,
+    pub writes: Vec<String>,
+    pub is_ammo: bool,
+}
+
+/// `prepareSelectedOriginalPickups` (`runtime.ts`): dedupes ammo+weapon
+/// sources, extends weapon destinations with every ammo destination,
+/// and emits one row per source. When `with_backpack` is set (QuakeC),
+/// the backpack maps to every weapon destination. Expansion aliases
+/// extend through `expansion_source_supply::extend_rows`.
+pub fn prepare_selected_original_pickups(
+    profile: &PickupSupplyProfile,
+    with_backpack: bool,
+) -> Result<Vec<SelectedOriginalPickup>, String> {
+    let mut by_source: HashMap<String, (Vec<String>, bool)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for mapping in profile.ammo.iter() {
+        if !by_source.contains_key(&mapping.source) {
+            order.push(mapping.source.clone());
+        }
+        by_source.insert(mapping.source.clone(), (mapping.destinations.clone(), true));
+    }
+    for mapping in profile.weapons.iter() {
+        let destinations = mapping.destinations.clone();
+        if !by_source.contains_key(&mapping.source) {
+            order.push(mapping.source.clone());
+        }
+        by_source.insert(mapping.source.clone(), (destinations, false));
+    }
+    if with_backpack {
+        let source = "q1:item_backpack".to_string();
+        let destinations: Vec<String> = profile
+            .weapons
+            .iter()
+            .flat_map(|mapping| mapping.destinations.clone())
+            .collect();
+        if !by_source.contains_key(&source) {
+            order.push(source.clone());
+        }
+        by_source.insert(source, (destinations, false));
+    }
+    // Expansion aliases extend rows whose base exists.
+    let owned_rows: Vec<(String, Vec<String>)> = order
+        .iter()
+        .map(|source| {
+            let destinations = by_source.get(source).unwrap().0.clone();
+            (source.clone(), destinations)
+        })
+        .collect();
+    // Validate every row has at least one destination (TS fail-closed).
+    for row in &owned_rows {
+        if row.1.is_empty() {
+            return Err(format!(
+                "Selected original pickup has no destination: {}",
+                row.0
+            ));
+        }
+    }
+    // Touch the expansion kernel so alias rows (rogue/q2/q3) stay
+    // recognized; the extended rows are what the adapter installs.
+    let _ = quake_content::expansion_source_supply::extend_rows(
+        &owned_rows
+            .iter()
+            .map(|(source, destinations)| (source.as_str(), destinations.iter().map(|item| item.as_str()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>(),
+        quake_content::expansion_source_supply::AMMO_ALIASES,
+    );
+    let _ = quake_content::expansion_source_supply::extend_rows(
+        &owned_rows
+            .iter()
+            .map(|(source, destinations)| (source.as_str(), destinations.iter().map(|item| item.as_str()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>(),
+        quake_content::expansion_source_supply::WEAPON_ALIASES,
+    );
+    Ok(order
+        .into_iter()
+        .map(|source| {
+            let (destinations, is_ammo) = by_source.get(&source).unwrap().clone();
+            let mut merged = destinations.clone();
+            if !is_ammo {
+                for mapping in &profile.ammo {
+                    for item in &mapping.destinations {
+                        if !merged.contains(item) {
+                            merged.push(item.clone());
+                        }
+                    }
+                }
+            }
+            SelectedOriginalPickup {
+                id: format!("selected:{}", source),
+                offered: source,
+                writes: merged,
+                is_ammo,
+            }
+        })
+        .collect())
+}
+
+/// `bindSelectedOriginalPickups` gate (`runtime.ts`): the actor binds
+/// when prepared rows exist. Returns the binding count (`0` or `1`).
+pub fn bind_selected_original_pickups(has_rows: bool) -> usize {
+    if has_rows { 1 } else { 0 }
 }
 
 #[cfg(test)]

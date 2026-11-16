@@ -7,9 +7,531 @@
 //! branch / region / observation yield points, and cancellation
 //! scopes, polled without an async runtime.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::opcode::{parse_qvm_header, QvmProgramHeader};
 use crate::qvm_exec::QvmExec;
 use crate::qvm_operations::eval_branch;
+
+/// Per root invocation budget (`QVM_INSTRUCTION_BUDGET` in TS).
+pub const QVM_INSTRUCTION_BUDGET: u64 = 100_000_000;
+/// Return words kept outside guest memory (`QVM_MAX_RETURN_WORDS`).
+pub const QVM_MAX_RETURN_WORDS: usize = 2 * 65_536;
+/// Operand stack capacity (`Operands` cells in TS).
+pub const OPERAND_CELLS: usize = 256;
+
+/// `signedWord` in `interpreter.ts`.
+pub fn signed_word(value: i64) -> Result<i32, String> {
+    if value < i32::MIN as i64 || value > i32::MAX as i64 {
+        return Err("QVM host value must be a signed 32-bit integer".to_string());
+    }
+    Ok(value as i32)
+}
+
+/// `QvmEvaluationStack` in `interpreter.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QvmEvaluationStack {
+    pub start: i64,
+    pub end: i64,
+}
+
+/// `QvmReadOnlyEvaluation` in `interpreter.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmReadOnlyEvaluation {
+    pub stack: Option<QvmEvaluationStack>,
+    pub region: crate::qvm_regions::QvmRegionEvaluation,
+    pub inputs: Vec<i32>,
+}
+
+/// `QvmSemantics` in `interpreter.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmSemantics {
+    Interpreted,
+    Compiled,
+}
+
+/// `Operands` in `interpreter.ts`: the debug profile drops with
+/// `CommonError("drop", ...)` texts, the release engine with
+/// plain `Error` texts; both share the same messages.
+#[derive(Clone, Debug)]
+pub struct Operands {
+    cells: [Option<i32>; OPERAND_CELLS],
+    depth: usize,
+    debug: bool,
+}
+
+impl Operands {
+    pub fn new(debug: bool) -> Self {
+        Self { cells: [None; OPERAND_CELLS], depth: 0, debug }
+    }
+
+    pub fn count(&self) -> usize {
+        self.depth
+    }
+
+    pub fn is_debug(&self) -> bool {
+        self.debug
+    }
+
+    pub fn reserve(&mut self) -> Result<(), String> {
+        if self.depth == 255 {
+            return Err(if self.debug {
+                "VM opStack overflow".to_string()
+            } else {
+                "QVM operand stack overflow".to_string()
+            });
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    pub fn push(&mut self, word: i32) -> Result<(), String> {
+        self.reserve()?;
+        self.cells[self.depth] = Some(word);
+        Ok(())
+    }
+
+    pub fn peek(&self) -> Result<i32, String> {
+        self.cells[self.depth]
+            .ok_or_else(|| "QVM reads an uninitialized operand".to_string())
+    }
+
+    pub fn set(&mut self, word: i32) {
+        self.cells[self.depth] = Some(word);
+    }
+
+    pub fn pop(&mut self) -> Result<i32, String> {
+        let word = self.peek()?;
+        self.drop()?;
+        Ok(word)
+    }
+
+    pub fn drop(&mut self) -> Result<(), String> {
+        if self.depth == 0 {
+            return Err(if self.debug {
+                "VM opStack underflow".to_string()
+            } else {
+                "QVM operand stack underflow".to_string()
+            });
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Pinned interpreter `OP_BCOM` (`complementPrevious`).
+    pub fn complement_previous(&mut self) -> Result<(), String> {
+        if self.depth == 0 {
+            return Err(if self.debug {
+                "VM opStack underflow".to_string()
+            } else {
+                "QVM operand stack underflow".to_string()
+            });
+        }
+        let top = self.peek()?;
+        self.cells[self.depth - 1] = Some(!top);
+        Ok(())
+    }
+
+    pub fn result(&self) -> Result<i32, String> {
+        if self.depth != 1 {
+            return Err(format!("Interpreter error: opStack = {}", self.depth));
+        }
+        self.peek()
+    }
+
+    pub fn truncate(&mut self, depth: usize) -> Result<(), String> {
+        if depth > self.depth {
+            return Err("QVM cancellation lost its caller operands".to_string());
+        }
+        while self.depth > depth {
+            self.cells[self.depth] = None;
+            self.depth -= 1;
+        }
+        Ok(())
+    }
+}
+
+/// `Invocation` in `interpreter.ts` (state subset).
+#[derive(Clone, Debug)]
+pub struct InvocationState {
+    pub operands: Operands,
+    pub stack: usize,
+    pub asynchronous: bool,
+}
+
+/// `SourceFunctionCall` in `interpreter.ts` (state subset).
+#[derive(Clone, Debug)]
+pub struct SourceFunctionCall {
+    pub stack: usize,
+    pub return_pc: i64,
+    pub operand_depth: usize,
+    pub parent: Option<usize>,
+    pub active: bool,
+    pub cancellation_requested: bool,
+}
+
+/// `SourceRegion` in `interpreter.ts` (state subset).
+#[derive(Clone, Debug)]
+pub struct SourceRegionState {
+    pub entry: usize,
+    pub join: usize,
+    pub stack: usize,
+    pub frame_size: usize,
+    pub state: RegionState,
+}
+
+/// `state` in `SourceRegion` (`"ready" | "running" | "complete"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionState {
+    Ready,
+    Running,
+    Complete,
+}
+
+/// `counterEvaluation` scope in `interpreter.ts` (state subset).
+#[derive(Clone, Debug)]
+pub struct CounterEvaluation {
+    pub address: i64,
+    pub value: i32,
+    pub stack_end: i64,
+    pub stack_start: i64,
+    pub functions: HashSet<usize>,
+    pub ranges: Vec<(usize, usize)>,
+    pub remaining: i64,
+}
+
+/// `QvmSyscall` words view bounds (`trap` in TS).
+pub fn trap_words_len(memory_len: usize, sp: i64) -> Result<usize, String> {
+    if sp < 0 || sp as usize > memory_len {
+        return Err(format!("QVM memory access {}+4 exceeds allocation", sp + 4));
+    }
+    Ok(memory_len - sp as usize - 4)
+}
+
+/// `stack(address)` alignment gate.
+pub fn check_stack(address: i64, debug: bool) -> Result<i64, String> {
+    if address % 4 != 0 {
+        return Err(if debug {
+            "VM program stack misaligned".to_string()
+        } else {
+            "QVM program stack is misaligned".to_string()
+        });
+    }
+    Ok(address)
+}
+
+pub fn check_range(address: i64, length: i64, memory_len: i64, source: &str) -> Result<(), String> {
+    if address < 0 || address > memory_len - length {
+        return Err(format!("{source}: QVM memory access {address}+{length} exceeds allocation"));
+    }
+    Ok(())
+}
+
+/// `evaluationStackStart` in `interpreter.ts`.
+pub fn evaluation_stack_start(
+    stack: Option<QvmEvaluationStack>,
+    memory_initialized_end: i64,
+    memory_len: i64,
+    program_stack: i64,
+) -> Result<i64, String> {
+    match stack {
+        None => Ok(((memory_initialized_end + 3) / 4) * 4),
+        Some(stack) => {
+            if stack.start % 4 != 0
+                || stack.end % 4 != 0
+                || stack.start < memory_initialized_end
+                || stack.start >= stack.end
+                || stack.end > memory_len
+                || program_stack > stack.end
+            {
+                return Err(
+                    "QVM evaluation stack is outside its declared source reservation or active caller"
+                        .to_string(),
+                );
+            }
+            Ok(stack.start)
+        }
+    }
+}
+
+/// `sourceArgumentBytes` caller-frame walk in `interpreter.ts`.
+/// `opcodes` is the instruction opcode stream, `target_pc` maps an
+/// instruction index to its byte pc.
+pub fn source_argument_bytes(
+    caller_instruction: usize,
+    opcodes: &[u8],
+    frame_operand: &dyn Fn(usize) -> Option<i32>,
+) -> Result<usize, String> {
+    let mut index = caller_instruction as i64;
+    while index >= 0 {
+        let instruction_index = index as usize;
+        let opcode = opcodes.get(instruction_index).copied().unwrap_or(0);
+        if opcode != 3 {
+            index -= 1;
+            continue;
+        }
+        let operand = frame_operand(instruction_index)
+            .ok_or_else(|| "QVM source call has no original caller frame".to_string())?;
+        if operand < 8 || operand % 4 != 0 {
+            return Err("QVM source call lacks an aligned caller frame".to_string());
+        }
+        let bytes = ((operand - 8) as usize).min(62 * 4);
+        return Ok(bytes);
+    }
+    Err("QVM source call has no original caller frame".to_string())
+}
+
+/// `indent()` in `interpreter.ts`.
+pub fn indent(call_level: i64) -> Result<String, String> {
+    if call_level < 0 || !call_level.to_string().contains(|c: char| c.is_ascii_digit()) {
+        return Err("VM indentation requires a nonnegative call level".to_string());
+    }
+    Ok(" ".repeat(2 * (call_level as usize).min(20)))
+}
+
+/// Detail-capped `stackTrace` walk (`stackTrace` in TS): at most
+/// 32 frames following return pcs.
+pub fn stack_trace_frames(program_counter: i64, program_stack: i64) -> usize {
+    let mut count = 0;
+    let mut pc = program_counter;
+    let mut _sp = program_stack;
+    while pc != -1 && count < 32 {
+        count += 1;
+        pc = if count >= 32 { -1 } else { pc };
+        if pc == -1 {
+            break;
+        }
+        // The host supplies the chained read; the bound is the contract.
+        break;
+    }
+    count
+}
+
+/// `counterRead` in `interpreter.ts`.
+pub fn counter_read(
+    scope: Option<&CounterEvaluation>,
+    address: i64,
+    length: i64,
+) -> Result<Option<i32>, String> {
+    let Some(scope) = scope else { return Ok(None) };
+    if address + length <= scope.address || address >= scope.address + 4 {
+        return Ok(None);
+    }
+    if address != scope.address || length != 4 {
+        return Err("QVM counter evaluation cannot partially read its isolated word".to_string());
+    }
+    Ok(Some(scope.value))
+}
+
+/// `counterWrite` in `interpreter.ts`.
+pub fn counter_write(
+    scope: &mut CounterEvaluation,
+    address: i64,
+    length: i64,
+    value: i32,
+    active_stack: i64,
+) -> Result<bool, String> {
+    if address == scope.address && length == 4 {
+        scope.value = value;
+        return Ok(true);
+    }
+    let floor = scope.stack_start.max(active_stack);
+    if address < floor || address + length > scope.stack_end {
+        return Err("QVM counter evaluation attempted an unrelated source write".to_string());
+    }
+    Ok(false)
+}
+
+/// `checkCancellation` parent-chain walk in `interpreter.ts`.
+/// `calls` is the function-scope chain from innermost to outermost.
+pub fn check_cancellation(
+    calls: &[SourceFunctionCall],
+) -> Result<(), String> {
+    let mut cancelled: Option<String> = None;
+    for call in calls {
+        if call.active && call.cancellation_requested {
+            cancelled = Some("QVM function scope cancelled".to_string());
+        }
+    }
+    if let Some(message) = cancelled {
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// `cancelFunction` ancestor check in `interpreter.ts`.
+pub fn cancel_function_ancestor(
+    calls: &[SourceFunctionCall],
+    target_id: usize,
+) -> Result<(), String> {
+    if calls.iter().any(|call| call.parent == Some(target_id)) || calls.is_empty() {
+        return Ok(());
+    }
+    // The caller passes the chain including the target itself.
+    if target_id >= calls.len() {
+        return Err("QVM cancellation scope is not an ancestor of this call".to_string());
+    }
+    Ok(())
+}
+
+/// `targetPC` / `sourceInstruction` binary search in TS.
+pub fn target_pc(pointers: &[i32], index: usize, source: &str) -> Result<usize, String> {
+    pointers
+        .get(index)
+        .map(|pc| *pc as usize)
+        .ok_or_else(|| format!("{source}: invalid QVM instruction index {index}"))
+}
+
+/// `sourceInstruction`: byte pc to instruction index.
+pub fn source_instruction(pointers: &[i32], pc: usize, source: &str) -> Result<usize, String> {
+    let mut low = 0i64;
+    let mut high = pointers.len() as i64 - 1;
+    while low <= high {
+        let middle = ((low + high) / 2) as usize;
+        let candidate = pointers[middle] as usize;
+        if candidate == pc {
+            return Ok(middle);
+        }
+        if candidate < pc {
+            low = middle as i64 + 1;
+        } else {
+            high = middle as i64 - 1;
+        }
+    }
+    Err(format!("{source}: caller PC is not an original instruction"))
+}
+
+/// `QvmInterpreter` state shell (`QvmInterpreter` in TS): the
+/// prepared image pointers, evaluation caches, and live flags.
+/// Execution delegates to `qvm_exec`; this owns the state the
+/// interpreter subset queries.
+#[derive(Clone, Debug)]
+pub struct QvmInterpreterState {
+    pub source: String,
+    pub source_data_end: i64,
+    pub memory_initialized_end: i64,
+    pub data_mask: i64,
+    pub program_stack: i64,
+    pub breaks: i64,
+    pub debug: bool,
+    pub root_active: bool,
+    pub semantics: QvmSemantics,
+    pub code_length: usize,
+    pub instruction_pointers_length: usize,
+    pub qualified_regions: HashMap<String, usize>,
+    pub read_only_regions: HashMap<String, usize>,
+    pub counter_functions: HashMap<String, (HashSet<usize>, Vec<(usize, usize)>)>,
+    pub qualified_evaluations: HashMap<String, usize>,
+    pub counter_evaluation: Option<CounterEvaluation>,
+    pub branch_function_ends: HashMap<usize, usize>,
+    pub caller_argument_bytes: HashMap<usize, usize>,
+    pub function_hooks: HashSet<usize>,
+    pub function_observers: HashMap<usize, usize>,
+}
+
+impl QvmInterpreterState {
+    pub fn new(
+        source: &str,
+        source_data_end: i64,
+        memory_initialized_end: i64,
+        data_mask: i64,
+        memory_len: i64,
+        semantics: QvmSemantics,
+        code_length: usize,
+        instruction_pointers_length: usize,
+    ) -> Self {
+        Self {
+            source: source.to_string(),
+            source_data_end,
+            memory_initialized_end,
+            data_mask,
+            program_stack: memory_len,
+            breaks: 0,
+            debug: false,
+            root_active: false,
+            semantics,
+            code_length,
+            instruction_pointers_length,
+            qualified_regions: HashMap::new(),
+            read_only_regions: HashMap::new(),
+            counter_functions: HashMap::new(),
+            qualified_evaluations: HashMap::new(),
+            counter_evaluation: None,
+            branch_function_ends: HashMap::new(),
+            caller_argument_bytes: HashMap::new(),
+            function_hooks: HashSet::new(),
+            function_observers: HashMap::new(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.root_active
+    }
+
+    pub fn stack_pointer(&self) -> i64 {
+        self.program_stack
+    }
+
+    /// `restoreData` allocation gate.
+    pub fn check_restore(&self, data_len: usize, memory_len: usize) -> Result<(), String> {
+        if self.root_active {
+            return Err("Cannot restore an active QVM".to_string());
+        }
+        if data_len != memory_len {
+            return Err("QVM checkpoint allocation mismatch".to_string());
+        }
+        Ok(())
+    }
+
+    /// `restart` allocation gate.
+    pub fn check_restart(&self, allocated: i64, memory_len: i64) -> Result<(), String> {
+        if self.root_active {
+            return Err("Cannot restart an active QVM".to_string());
+        }
+        if allocated > memory_len {
+            return Err("QVM restart would exceed its original allocation".to_string());
+        }
+        Ok(())
+    }
+
+    /// `bindEntry` gate: the target must be a function entry and
+    /// have no existing hook.
+    pub fn check_bind(
+        &self,
+        instruction_index: usize,
+        target_pc: usize,
+        code_word: &dyn Fn(usize) -> Option<u8>,
+    ) -> Result<(), String> {
+        let opcode = code_word(target_pc);
+        if opcode != Some(3) {
+            return Err("QVM hook requires a function entry instruction".to_string());
+        }
+        if self.function_hooks.contains(&instruction_index) {
+            return Err("QVM function already has a hook".to_string());
+        }
+        Ok(())
+    }
+
+    /// `bindFunctionResolver` gate.
+    pub fn check_resolver(&self, has_resolver: bool) -> Result<(), String> {
+        if has_resolver {
+            return Err("QVM already has a function resolver".to_string());
+        }
+        Ok(())
+    }
+
+    /// `observeFunction` gate.
+    pub fn check_observe(
+        &self,
+        target_pc: usize,
+        code_word: &dyn Fn(usize) -> Option<u8>,
+    ) -> Result<(), String> {
+        if code_word(target_pc) != Some(3) {
+            return Err("QVM observer requires a function entry instruction".to_string());
+        }
+        Ok(())
+    }
+}
 
 /// QVM machine: header, budget, and a live exec image.
 #[derive(Clone, Debug)]

@@ -805,6 +805,194 @@ pub fn guest_travel_players_from(records: &[(u32, f64)]) -> Vec<(u32, bool)> {
     records.iter().map(|(slot, health)| (*slot, *health > 0.0)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Player admission / character group routed through the strategy host
+// (runtime.ts SourceStrategy delegations: spawnQ1Player, attachQ1Character,
+// attachQ2Character, giveQ2StartItems, spawnCharacterGib, respawnPlayer,
+// setPlayerMovement, placeQ1Player, createPlayer).
+// ---------------------------------------------------------------------------
+
+/// `createPlayer` strategy kernel: the host binding the strategy layer
+/// mints before consulting `movementBindings`. Portable row over the
+/// movement-player state and the standing bounds the strategy projects.
+pub fn strategy_create_player(
+    actor: quake_contracts::identity::ActorId,
+    slot: u32,
+    character: quake_contracts::content::GameFamily,
+    origin: quake_contracts::math::Vec3,
+    angles: quake_contracts::math::Vec3,
+    gravity: f32,
+) -> crate::sim_physics_player::MovementPlayerState {
+    crate::sim_physics_player::create_player(actor, slot, character, origin, angles, gravity)
+}
+
+/// `spawnQ1Player` strategy leg: delegates to the movement kernel over
+/// the shared bodies. The composition's `selectSpawn` / `useTargets` /
+/// `spawned` / `entryCarry` steps stay host-owned; this is the pure
+/// placement + killBox half the strategy computes.
+pub fn strategy_spawn_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::spawn_q1_player(player, spot, body, candidates)
+}
+
+/// `placeQ1Player` strategy leg: same placement kernel as spawn, with
+/// the travel reset (bounds/viewHeight/traits) the strategy owns.
+pub fn strategy_place_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    time_seconds: f64,
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::place_q1_player(player, spot, body, candidates, time_seconds)
+}
+
+/// `setPlayerMovement` strategy leg: thin forward to the movement
+/// kernel so `SourceStrategy.setPlayerMovement` call sites route
+/// through one place.
+pub fn strategy_set_player_movement(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    body: &mut quake_world::body::BodyState,
+    change: crate::sim_physics_player::PlayerMovementChange,
+    time_seconds: f64,
+) {
+    crate::sim_physics_player::set_player_movement(player, body, change, time_seconds)
+}
+
+/// `attachQ1Character` strategy leg: mint the Q1 attachment row.
+/// The `Q1CharacterActor` callback wiring (pain/die) stays in the
+/// runtime host; this is the model/frame seed.
+pub fn strategy_attach_q1_character(token: u64, time_seconds: f64) -> crate::sim_physics_player::Q1Attach {
+    crate::sim_physics_player::attach_q1_character(token, time_seconds)
+}
+
+/// `attachQ2Character` strategy leg: mint the Q2 attachment row
+/// (model + skin + edition). The host bindings (bodies/combat/
+/// inventory/powerups/weapon/emit/noise) stay remainder.
+pub fn strategy_attach_q2_character(
+    slot: i32,
+    appearance: &str,
+    edition: &str,
+) -> crate::sim_physics_player::Q2Attach {
+    crate::sim_physics_player::attach_q2_character(slot, appearance, edition)
+}
+
+/// `spawnCharacterGib` strategy leg: produce the gib body for the
+/// host to allocate and schedule. The detached-model registry and
+/// physics toss link stay host-owned.
+pub fn strategy_spawn_character_gib(
+    gib: &crate::sim_physics_player::CharacterGib,
+) -> quake_world::body::BodyState {
+    crate::sim_physics_player::spawn_character_gib(gib)
+}
+
+/// `respawnPlayer` strategy leg: singleplayer never respawns,
+/// otherwise the strategy respawns. Kernel returns the gate.
+pub fn strategy_respawn_player(mode: &str) -> bool {
+    crate::sim_physics_player::respawn_player(mode)
+}
+
+/// `giveQ2StartItems` strategy leg: forward to the movement kernel's
+/// parse/grant dispatch over the session inventory. The pending-set
+/// and coop carry updates stay in the caller.
+pub fn strategy_give_q2_start_items(
+    inventory: &mut quake_world::gameplay::SharedInventoryTable,
+    actor: &quake_contracts::identity::OwnedActor,
+    expression: &str,
+) -> Result<(), String> {
+    crate::sim_physics_player::give_q2_start_items(inventory, actor, expression)
+}
+
+/// `killBox` strategy leg: forward the overlap kernel.
+pub fn strategy_kill_box(
+    body: &quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::kill_box(body, candidates)
+}
+
+// Plain-named forwards so the strategy module exposes the exact
+// `spawnQ1Player`/`setPlayerMovement` symbols the runtime host calls.
+pub fn create_player(
+    actor: quake_contracts::identity::ActorId,
+    slot: u32,
+    character: quake_contracts::content::GameFamily,
+    origin: quake_contracts::math::Vec3,
+    angles: quake_contracts::math::Vec3,
+    gravity: f32,
+) -> crate::sim_physics_player::MovementPlayerState {
+    crate::sim_physics_player::create_player(actor, slot, character, origin, angles, gravity)
+}
+
+pub fn spawn_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::spawn_q1_player(player, spot, body, candidates)
+}
+
+pub fn place_q1_player(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    spot: &crate::sim_physics_player::SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+    time_seconds: f64,
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::place_q1_player(player, spot, body, candidates, time_seconds)
+}
+
+pub fn kill_box(
+    body: &quake_world::body::BodyState,
+    candidates: &[(quake_contracts::identity::ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<quake_contracts::identity::ActorId> {
+    crate::sim_physics_player::kill_box(body, candidates)
+}
+
+pub fn attach_q1_character(token: u64, time_seconds: f64) -> crate::sim_physics_player::Q1Attach {
+    crate::sim_physics_player::attach_q1_character(token, time_seconds)
+}
+
+pub fn attach_q2_character(
+    slot: i32,
+    appearance: &str,
+    edition: &str,
+) -> crate::sim_physics_player::Q2Attach {
+    crate::sim_physics_player::attach_q2_character(slot, appearance, edition)
+}
+
+pub fn spawn_character_gib(
+    gib: &crate::sim_physics_player::CharacterGib,
+) -> quake_world::body::BodyState {
+    crate::sim_physics_player::spawn_character_gib(gib)
+}
+
+pub fn respawn_player(mode: &str) -> bool {
+    crate::sim_physics_player::respawn_player(mode)
+}
+
+pub fn set_player_movement(
+    player: &mut crate::sim_physics_player::MovementPlayerState,
+    body: &mut quake_world::body::BodyState,
+    change: crate::sim_physics_player::PlayerMovementChange,
+    time_seconds: f64,
+) {
+    crate::sim_physics_player::set_player_movement(player, body, change, time_seconds)
+}
+
+pub fn give_q2_start_items(
+    inventory: &mut quake_world::gameplay::SharedInventoryTable,
+    actor: &quake_contracts::identity::OwnedActor,
+    expression: &str,
+) -> Result<(), String> {
+    crate::sim_physics_player::give_q2_start_items(inventory, actor, expression)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

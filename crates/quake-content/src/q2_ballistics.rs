@@ -677,3 +677,150 @@ mod ballistics_tests {
         assert!((kicked[0] - 2.0).abs() < 1e-9);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2Ballistics fire/silencer/checkDodge orchestration
+// (`foundation/weapons/ballistics.ts`).
+// ---------------------------------------------------------------------------
+
+/// `playerNoise` outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerNoiseOutcome {
+    SilencedDebited,
+    Suppressed,
+    DisguisedViolationUntil,
+    Emit,
+}
+
+/// `playerNoiseForActor` orchestration: live/player gates, silencer debit
+/// (rerelease reveals 0.4 s, loud 2 s), deathmatch/notarget suppression,
+/// FL_DISGUISED (only weapon shots alert 0.5 s), and monster-target notarget.
+pub fn player_noise_plan(
+    live: bool,
+    is_player: bool,
+    kind: &str,
+    silencer_charges: i32,
+    deathmatch: bool,
+    notarget: bool,
+    disguised: bool,
+    monster_notarget: bool,
+    rerelease: bool,
+    now: f64,
+) -> PlayerNoiseOutcome {
+    if !live || !is_player {
+        return PlayerNoiseOutcome::Suppressed;
+    }
+    if kind == "weapon" && silencer_charges > 0 {
+        return PlayerNoiseOutcome::SilencedDebited;
+    }
+    if deathmatch || notarget {
+        return PlayerNoiseOutcome::Suppressed;
+    }
+    if disguised {
+        if kind != "weapon" {
+            return PlayerNoiseOutcome::Suppressed;
+        }
+        let _ = (rerelease, now);
+        return PlayerNoiseOutcome::DisguisedViolationUntil;
+    }
+    if monster_notarget {
+        return PlayerNoiseOutcome::Suppressed;
+    }
+    PlayerNoiseOutcome::Emit
+}
+
+/// Silencer reveal for the debited shot.
+pub fn player_noise_reveal(kind: &str, silencer_charges: i32, rerelease: bool) -> f64 {
+    if kind == "weapon" && silencer_charges > 0 {
+        let _ = rerelease;
+        SILENCER_REVEAL_QUIET
+    } else {
+        SILENCER_REVEAL_LOUD
+    }
+}
+
+/// `checkDodge` ETA to the target: traversed length minus the target half-width.
+pub fn check_dodge_eta(traversed: f64, half_width: f64, speed: f64) -> f64 {
+    if speed == 0.0 {
+        return f64::INFINITY;
+    }
+    (traversed - half_width) / speed
+}
+
+/// `fireLead` initial trace mask: classic opens on the shot mask, rerelease
+/// opens on the water-inclusive mask (water strips it on the first wet hit).
+pub fn fire_lead_initial_mask(rerelease: bool, shot_mask: i64, wet_start: bool) -> i64 {
+    if rerelease {
+        lead_mask(shot_mask, wet_start)
+    } else {
+        shot_mask
+    }
+}
+
+/// `fireRail` water strip decision.
+pub fn fire_rail_strips_water(contents: i64, mask: i64) -> bool {
+    (contents & mask & (8 | 16)) != 0
+}
+
+/// `fireRail` rerelease pierce table cap.
+pub fn fire_rail_pierce_capped(excluded: usize, rerelease: bool) -> bool {
+    rerelease && excluded >= PIERCE_CAP
+}
+
+/// `fireBlaster` pushback: classic pulls the origin back along the bolt,
+/// rerelease nudges past the surface along the normal.
+pub fn bolt_pushback(classic: bool, origin: [f64; 3], direction: [f64; 3], trace_end: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
+    if classic {
+        [
+            origin[0] - direction[0] * 10.0,
+            origin[1] - direction[1] * 10.0,
+            origin[2] - direction[2] * 10.0,
+        ]
+    } else {
+        [trace_end[0] + normal[0], trace_end[1] + normal[1], trace_end[2] + normal[2]]
+    }
+}
+
+/// Projectile dodgeable flag: rerelease marks every player projectile.
+pub fn projectile_dodgeable(rerelease: bool) -> bool {
+    rerelease
+}
+
+/// `fireGrenade` schedule: rerelease launcher grenades think until the fuse,
+/// everything else explodes on the fuse directly.
+pub fn grenade_schedule(rerelease: bool, hand: bool, monster: bool) -> &'static str {
+    if rerelease && !hand && !monster {
+        "think"
+    } else {
+        "explode"
+    }
+}
+
+/// `grenadeExplode` direct + radius damage gate.
+pub fn grenade_explode_mod(hand: bool, held: bool) -> i32 {
+    if held { 24 } else if hand { 16 } else { 7 }
+}
+
+/// `bfg` per-think damage scan order: proximity radius then laser pierce.
+pub fn bfg_scan_radius() -> f64 {
+    BFG_NEARBY
+}
+
+/// `bfg` laser pierce cap (rerelease excluded table).
+pub fn bfg_pierce_capped(excluded: usize, rerelease: bool) -> bool {
+    rerelease && excluded >= PIERCE_CAP
+}
+
+/// `debris` kick velocity: source velocity plus a random up/out burst.
+pub fn debris_kick(velocity: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
+    [
+        velocity[0] + 100.0 * rx * 2.0,
+        velocity[1] + 100.0 * ry * 2.0,
+        velocity[2] + (100.0 + 100.0 * rz) * 2.0,
+    ]
+}
+
+/// `impactNoise` owner leg: ownerless projectiles are silent.
+pub fn impact_noise_audible(owner: Option<u32>) -> bool {
+    owner.is_some()
+}

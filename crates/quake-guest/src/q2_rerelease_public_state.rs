@@ -77,8 +77,9 @@ impl Member {
             MemberKind::Scalar(storage) => {
                 let size = match storage {
                     Scalar::Uint8 | Scalar::Int8 => 1,
+                    Scalar::Int16 | Scalar::Uint16 => 2,
                     Scalar::Uint32 | Scalar::Int32 | Scalar::Float32 => 4,
-                    Scalar::Uint64 | Scalar::Int64 | Scalar::Pointer => 8,
+                    Scalar::Uint64 | Scalar::Int64 | Scalar::Float64 | Scalar::Pointer => 8,
                 };
                 (size, size)
             }

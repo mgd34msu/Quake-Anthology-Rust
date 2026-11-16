@@ -675,6 +675,28 @@ impl SoftwareRenderer {
         self.images.depth_image(image)
     }
 
+    /// Uploaded base-level dimensions by ordinal (for the
+    /// `drawShowImage` proportional scale; the GL backend reads
+    /// the same record through `record_for_ordinal`).
+    pub fn image_dimensions(&self, ordinal: u32) -> Option<(usize, usize)> {
+        self.images.level_dimensions(ordinal)
+    }
+
+    /// `setOverdrawMeasurement` in `render/cpu/rasterizer.ts`.
+    pub fn set_overdraw_measurement(&mut self, enabled: bool) -> Result<(), String> {
+        self.assert_open()?;
+        if enabled && self.framebuffer.stencil.is_none() {
+            return Err("CPU overdraw measurement requires stencil storage".to_string());
+        }
+        self.stencil_enabled = enabled;
+        self.stencil_function = StencilFunction::Always;
+        self.stencil_compare_mask = u32::MAX;
+        self.stencil_write_mask = u32::MAX;
+        self.stencil_depth_fail = StencilOperation::Increment;
+        self.stencil_depth_pass = StencilOperation::Increment;
+        Ok(())
+    }
+
     /// `drawImmediate` in `render/cpu/rasterizer.ts` (minus the
     /// source-state arms, which ride the source path slice).
     pub fn draw_immediate(&mut self, operation: &RenderOperation) -> Result<(), String> {

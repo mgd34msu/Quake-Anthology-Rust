@@ -267,6 +267,32 @@ pub fn read_legacy_q3_source_from_map(
     })
 }
 
+/// `expansionSourceSupply` id kernel (`expansion_source_supply.rs`):
+/// the expansion-sources profile for a base supply id.
+pub fn legacy_expansion_supply_id(base_id: &str) -> String {
+    quake_content::expansion_source_supply::expansion_profile_id(base_id)
+}
+
+/// `Q1_Q3` / `Q2_Q3` cross supply loadout kernels: the Q3 spawn loadout
+/// over the composition tables. Delegates to `q3_q1_supply` /
+/// `q1_q3_supply` loadout helpers so quantities stay authored.
+pub fn legacy_q1_q3_supply_loadout(
+    provider: String,
+    missionpack: bool,
+) -> quake_contracts::movement::ArsenalState {
+    quake_content::q1_q3_supply::q1_q3_supply_loadout(provider, missionpack)
+}
+
+/// Q2→Q3 cross supply profile over `supply_profiles::q2_q3_supply_profile`.
+pub fn legacy_q2_q3_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
+    quake_content::supply_profiles::q2_q3_supply_profile()
+}
+
+/// Q3→Q1 cross supply profile over `q3_q1_supply::q3_q1_supply_profile`.
+pub fn legacy_q3_q1_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
+    quake_content::q3_q1_supply::q3_q1_supply_profile()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

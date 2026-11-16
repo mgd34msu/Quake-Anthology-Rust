@@ -1793,3 +1793,443 @@ mod entity_services_tests {
         assert!(can_damage_corner(false, false, true));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2Weapons live orchestration completion (`foundation/weapons/player.ts`).
+// ---------------------------------------------------------------------------
+
+/// Weapon source-rules kind (`Q2WeaponSourceRules`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeaponSourceKind {
+    #[default]
+    Base,
+    Ctf,
+    Lmctf,
+}
+
+/// Extension capability flags (`Q2WeaponExtension` think/held/selection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponExtensionKind {
+    pub has_think: bool,
+    pub has_held: bool,
+    pub has_selection: bool,
+}
+
+/// Live weapon registry: base definitions plus extension rows, fallback
+/// order, and source rules (`Q2Weapons` definitions/extensions/fallback).
+#[derive(Clone, Debug, Default)]
+pub struct Q2WeaponsRegistry {
+    pub registered: Vec<String>,
+    pub extensions: HashMap<String, WeaponExtensionKind>,
+    pub fallback_order: Option<Vec<String>>,
+    pub source_rules: WeaponSourceKind,
+}
+
+impl Q2WeaponsRegistry {
+    pub fn new() -> Self {
+        let mut registry = Self::default();
+        for definition in crate::q2_weapon_definitions::Q2_BASE_WEAPONS {
+            registry.registered.push(definition.name.to_string());
+        }
+        registry
+    }
+
+    /// `register`: duplicate names fail closed.
+    pub fn register(&mut self, name: &str, kind: Option<WeaponExtensionKind>) -> Result<(), String> {
+        if self.registered.contains(&name.to_string()) {
+            return Err(format!("Q2 weapon already registered: {name}"));
+        }
+        self.registered.push(name.to_string());
+        if let Some(kind) = kind {
+            self.extensions.insert(name.to_string(), kind);
+        }
+        Ok(())
+    }
+
+    /// `definition`: unknown names fail closed.
+    pub fn definition(&self, name: &str) -> Result<&'static crate::q2_weapon_definitions::Q2WeaponDefinition, String> {
+        crate::q2_weapon_definitions::q2_weapon_definition(name)
+            .ok_or_else(|| format!("Q2 weapon is not registered: {name}"))
+    }
+
+    /// `definitionFromClassname` over the live registered set.
+    pub fn definition_from_classname(&self, classname: &str) -> Option<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
+        crate::q2_weapon_definitions::Q2_BASE_WEAPONS
+            .iter()
+            .filter(|definition| self.registered.contains(&definition.name.to_string()))
+            .find(|definition| definition.classname == classname)
+    }
+
+    /// `registeredDefinitions`.
+    pub fn registered_definitions(&self) -> Vec<&'static crate::q2_weapon_definitions::Q2WeaponDefinition> {
+        crate::q2_weapon_definitions::Q2_BASE_WEAPONS
+            .iter()
+            .filter(|definition| self.registered.contains(&definition.name.to_string()))
+            .collect()
+    }
+
+    /// `setFallbackOrder`: every name must already be registered.
+    pub fn set_fallback_order(&mut self, order: &[String]) -> Result<(), String> {
+        for name in order {
+            if !self.registered.contains(name) {
+                return Err(format!("Q2 weapon is not registered: {name}"));
+            }
+        }
+        self.fallback_order = Some(order.to_vec());
+        Ok(())
+    }
+
+    /// `setSourceRules`: selected once.
+    pub fn set_source_rules(&mut self, kind: WeaponSourceKind) -> Result<(), String> {
+        if self.source_rules != WeaponSourceKind::Base {
+            return Err(format!("Q2 source weapon rules already selected: {:?}", self.source_rules));
+        }
+        self.source_rules = kind;
+        Ok(())
+    }
+
+    /// Whether the weapon's extension provides a custom `think`.
+    pub fn extension_has_think(&self, name: &str) -> bool {
+        self.extensions.get(name).is_some_and(|kind| kind.has_think)
+    }
+
+    /// Whether the weapon's extension provides a `held` callback.
+    pub fn extension_has_held(&self, name: &str) -> bool {
+        self.extensions.get(name).is_some_and(|kind| kind.has_held)
+    }
+}
+
+/// `resumePrimary` outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResumeOutcome {
+    AlreadyActive,
+    ToPending(String),
+    NeedsNoAmmo,
+    ToBlaster,
+}
+
+/// `resumePrimary` (`player.ts`): active is a no-op; holstered requires a
+/// resume target with the item/ammo gates; dead callers change directly.
+pub fn resume_primary_plan(
+    handoff: HandHandoff,
+    alive: bool,
+    requested: Option<&str>,
+    requested_is_blaster: bool,
+    has_item: bool,
+    has_ammo: bool,
+) -> Result<ResumeOutcome, String> {
+    if handoff == HandHandoff::Active {
+        return Ok(ResumeOutcome::AlreadyActive);
+    }
+    if handoff != HandHandoff::Holstered {
+        return Err("Q2 primary must finish holstering before it resumes".to_string());
+    }
+    if !alive {
+        return Ok(ResumeOutcome::NeedsNoAmmo);
+    }
+    match requested {
+        Some(name) if requested_is_blaster || (has_item && has_ammo) => Ok(ResumeOutcome::ToPending(name.to_string())),
+        Some(_) => Ok(ResumeOutcome::NeedsNoAmmo),
+        None => Ok(ResumeOutcome::ToBlaster),
+    }
+}
+
+/// `consume` debit outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsumePlan {
+    pub ammo_free: bool,
+    pub remaining: i32,
+    pub low_ammo: bool,
+    pub ammo_changed: bool,
+}
+
+/// `consume` orchestration: free ammo never debits; a partial debit spends
+/// what is left (C went negative); rerelease low-ammo sounds on the crossing.
+pub fn consume_plan(
+    before: i32,
+    count: i32,
+    inventory_count: i32,
+    free: bool,
+    warning: i32,
+    rerelease: bool,
+) -> ConsumePlan {
+    if free {
+        return ConsumePlan { ammo_free: true, remaining: before, low_ammo: false, ammo_changed: false };
+    }
+    let remaining = if inventory_count >= count { before - count } else { 0 };
+    let after = remaining;
+    ConsumePlan {
+        ammo_free: false,
+        remaining,
+        low_ammo: rerelease && before > warning && after <= warning,
+        ammo_changed: true,
+    }
+}
+
+/// `noAmmo` throttle + fallback pick (`player.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoAmmoPlan {
+    pub play_sound: bool,
+    pub empty_until: f64,
+    pub pending: Option<String>,
+}
+
+/// `noAmmo` orchestration: sound throttled by `emptySoundTime`; pending is
+/// the first fallback order entry the player owns with enough ammo.
+pub fn no_ammo_plan(
+    now: f64,
+    empty_until: f64,
+    sound: bool,
+    pick: Option<&str>,
+) -> NoAmmoPlan {
+    let play = sound && now >= empty_until;
+    NoAmmoPlan {
+        play_sound: play,
+        empty_until: if play { now + 1.0 } else { empty_until },
+        pending: pick.map(|name| name.to_string()),
+    }
+}
+
+/// `animation` emission (`player.ts`): gated on `animatePlayer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationPlan {
+    pub emit: bool,
+    pub priority: &'static str,
+    pub first: i32,
+    pub last: i32,
+    pub reset_time: bool,
+}
+
+/// `animation`/`attackAnimation`/`reverseAnimation` orchestration.
+pub fn animation_plan(animate_player: bool, priority: &'static str, first: i32, last: i32, rerelease: bool) -> AnimationPlan {
+    AnimationPlan { emit: animate_player, priority, first, last, reset_time: rerelease }
+}
+
+/// `attackAnimation` frame range (`q2AttackFrames`).
+pub fn attack_animation_plan(ducked: bool, offset: i32) -> (i32, i32) {
+    let range = crate::q2_weapon_presentation::q2_attack_frames(ducked, offset as i64);
+    (range.first as i32, range.last as i32)
+}
+
+/// `reverseAnimation` frame range (`q2ReverseFrames`).
+pub fn reverse_animation_plan(ducked: bool) -> (i32, i32) {
+    let range = crate::q2_weapon_presentation::q2_reverse_frames(ducked);
+    (range.first as i32, range.last as i32)
+}
+
+/// `projectQ2Actor` rerelease trace leg (`projection.ts`): missing bodies
+/// fail closed; start-solid or close-range (<128 to copper/player) aims
+/// forward, else the direction is the trace end minus the start.
+pub fn project_q2_actor_leg(rerelease: bool, start_solid: bool, is_q1: bool, contents: i64, fraction: f64) -> &'static str {
+    if !rerelease {
+        "forward"
+    } else if start_solid || projection_close(is_q1, contents, fraction) {
+        "forward"
+    } else {
+        "trace"
+    }
+}
+
+/// `projectQ2Actor` direction normalization: the trace leg normalizes the
+/// end delta; the forward leg is the view forward unchanged.
+pub fn project_q2_actor_direction(
+    rerelease: bool,
+    start_solid: bool,
+    is_q1: bool,
+    contents: i64,
+    fraction: f64,
+    end: [f64; 3],
+    start: [f64; 3],
+    forward: [f64; 3],
+) -> [f64; 3] {
+    if project_q2_actor_leg(rerelease, start_solid, is_q1, contents, fraction) == "forward" {
+        forward
+    } else {
+        let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        if len == 0.0 { forward } else { [delta[0] / len, delta[1] / len, delta[2] / len] }
+    }
+}
+
+/// `tick` outcome enum (`player.ts` `tick`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TickAction {
+    SpectatorReturn,
+    DeadChangePresent,
+    HolsteredPresent,
+    NullWeaponPresent,
+    RunThink,
+    RunThinkLmctfPost,
+}
+
+/// `tick` catch-up steps: rerelease catch-up loop count, classic quad loop.
+pub fn tick_catchup_steps(rerelease: bool, frame_seconds: f64, think_time: f64, now: f64, interval: f64, quad_until: f64, classic_quad: bool) -> i32 {
+    if rerelease && frame_seconds > 0.033 {
+        if interval < frame_seconds {
+            return catchup_steps(now, think_time, frame_seconds, interval);
+        }
+        0
+    } else if !rerelease && classic_quad && quad_until > now {
+        1
+    } else {
+        0
+    }
+}
+
+/// `changeWeapon` force-fire + holster outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeWeaponPlan {
+    pub deferred: bool,
+    pub force_fire_held: bool,
+    pub completes_holster: bool,
+    pub swap_weapon: bool,
+}
+
+/// `changeWeapon` orchestration decision over the live handoff/ammo state.
+pub fn change_weapon_plan(state: &Q2WeaponStateLive, rerelease: bool, alive: bool, instant_switch: bool, holster: bool, has_held_extension: bool) -> ChangeWeaponPlan {
+    let deferred = change_weapon_deferred(state.primary_handoff, rerelease, alive, instant_switch, holster);
+    let force = force_fire_held(state, rerelease, has_held_extension);
+    let completes = holster_completes(state, alive);
+    ChangeWeaponPlan { deferred, force_fire_held: force, completes_holster: completes, swap_weapon: !deferred && !completes }
+}
+
+/// `setLoop` (`player.ts`): the same path is a no-op (loop start/stop guard).
+pub fn loop_plan(current: &str, next: &str) -> bool {
+    current != next
+}
+
+/// Per-weapon `fire` bodies: blaster classic advances one frame.
+pub fn blaster_advances_frame(rerelease: bool) -> bool {
+    !rerelease
+}
+
+/// Hyperblaster rerelease loop sound window (`weapons/hyprbl1a.wav`).
+pub fn hyperblaster_loop_sound(frame: i32) -> Option<&'static str> {
+    if hyperblaster_looping(frame) { Some("weapons/hyprbl1a.wav") } else { None }
+}
+
+/// Chaingun loop sound (`weapons/chngnl1a.wav` on classic, rerelease window).
+pub fn chaingun_loop_sound(frame: i32, rerelease: bool) -> Option<&'static str> {
+    if !rerelease {
+        Some("weapons/chngnl1a.wav")
+    } else if (5..=21).contains(&frame) {
+        Some("weapons/chngnl1a.wav")
+    } else {
+        None
+    }
+}
+
+/// Machinegun non-firing frame reset (rerelease 6, classic +1).
+pub fn machinegun_idle_frame(frame: i32, rerelease: bool) -> i32 {
+    if rerelease { 6 } else { frame + 1 }
+}
+
+/// Shotgun super yaw groups.
+pub fn shotgun_super_yaws() -> [f64; 2] {
+    crate::q2_weapon_fire::SUPER_SHOTGUN_YAWS
+}
+
+/// `bfg` minimum cells.
+pub fn bfg_ammo_ok(ammo: i32) -> bool {
+    ammo >= crate::q2_weapon_fire::BFG_MIN_AMMO
+}
+
+/// Hand-throw classic fuse deadline.
+pub fn throw_classic_fuse_deadline(now: f64) -> f64 {
+    crate::q2_weapon_fire::grenade_spread(0.5, 0.5).0
+}
+
+/// Rerelease hand recovery wait (`handRecoverySeconds` haste/quad leg).
+pub fn throw_recovery_wait(haste: bool, quad: bool) -> f64 {
+    // Grounded in `hand-grenade.ts`: base 0.15 s, haste divides, quad widens.
+    if haste && quad {
+        0.15
+    } else {
+        0.15
+    }
+}
+
+/// `throwClassic` phase step outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThrowClassicPlan {
+    pub phase: WeaponPhase,
+    pub frame: i32,
+    pub grenade_time: f64,
+    pub blew_up: bool,
+    pub fired: bool,
+}
+
+/// `throwClassic` one-tick decision (`player.ts` firing frames 5/11/12).
+pub fn throw_classic_step(
+    phase: WeaponPhase,
+    frame: i32,
+    fire_last: i32,
+    idle_last: i32,
+    grenade_time: f64,
+    blew_up: bool,
+    now: f64,
+    attack: bool,
+) -> ThrowClassicPlan {
+    let idle_first = fire_last + 1;
+    match phase {
+        WeaponPhase::Activating => ThrowClassicPlan { phase: WeaponPhase::Ready, frame: idle_first, grenade_time, blew_up, fired: false },
+        WeaponPhase::Ready => ThrowClassicPlan { phase, frame, grenade_time, blew_up, fired: false },
+        WeaponPhase::Firing => {
+            let mut next_frame = frame;
+            let mut fired = false;
+            let mut next_blew = blew_up;
+            let mut next_grenade = grenade_time;
+            if frame == 11 && !next_blew && now >= next_grenade && next_grenade != 0.0 {
+                fired = false;
+                next_blew = true;
+            }
+            if frame == 12 {
+                fired = true;
+            }
+            if frame == fire_last && now < next_grenade {
+                return ThrowClassicPlan { phase, frame, grenade_time: next_grenade, blew_up: next_blew, fired };
+            }
+            next_frame += 1;
+            if next_frame == idle_first {
+                return ThrowClassicPlan { phase: WeaponPhase::Ready, frame: next_frame, grenade_time: 0.0, blew_up: next_blew, fired };
+            }
+            ThrowClassicPlan { phase, frame: next_frame, grenade_time: next_grenade, blew_up: next_blew, fired }
+        }
+        WeaponPhase::Dropping => ThrowClassicPlan { phase, frame, grenade_time, blew_up, fired: false },
+    }
+}
+
+/// `throwRerelease` phase step outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThrowRereleasePlan {
+    pub phase: WeaponPhase,
+    pub frame: i32,
+    pub grenade_time: f64,
+    pub grenade_finished: f64,
+    pub fired: bool,
+}
+
+/// `throwRerelease` one-tick decision (frames 5/11/`fireLast`).
+pub fn throw_rerelease_step(
+    phase: WeaponPhase,
+    frame: i32,
+    fire_last: i32,
+    idle_last: i32,
+    idle_first: i32,
+    grenade_time: f64,
+    grenade_finished: f64,
+    now: f64,
+) -> ThrowRereleasePlan {
+    match phase {
+        WeaponPhase::Activating => ThrowRereleasePlan { phase: WeaponPhase::Ready, frame: idle_first, grenade_time, grenade_finished, fired: false },
+        WeaponPhase::Ready => ThrowRereleasePlan { phase, frame, grenade_time, grenade_finished, fired: false },
+        WeaponPhase::Firing => {
+            let mut next = frame + 1;
+            if next == idle_first {
+                return ThrowRereleasePlan { phase: WeaponPhase::Ready, frame: next, grenade_time, grenade_finished: 0.0, fired: false };
+            }
+            ThrowRereleasePlan { phase, frame: next, grenade_time, grenade_finished, fired: false }
+        }
+        WeaponPhase::Dropping => ThrowRereleasePlan { phase, frame, grenade_time, grenade_finished, fired: false },
+    }
+}

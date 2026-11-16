@@ -109,7 +109,7 @@ mod q3_players_tests {
 // Renderer/output hooks stay host-bound.
 
 /// `ClientInfoStore` canonical slots (`players.ts`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientInfoStore {
     pub slots: Vec<String>,
     pub valid: Vec<bool>,
@@ -341,6 +341,50 @@ impl PlayerPresenter {
         // animationNumber & ~128 equals LEGS_RUN(24) or LEGS_BACK(25) in source; test via raw values.
         let animation = animation_number & !128;
         animation == 24 || animation == 25
+    }
+}
+
+// --- Player presenter frame orchestration ---
+// Port of the `PlayerPresenter` per-frame decisions in
+// `src/content/q3/presentation/players.ts` (`addRefEntityWithPowerups`,
+// `player`, `lightVerts` gating) over the kernels above. Renderer
+// hooks stay host-bound; the bundle below is real.
+
+/// Custom sound slot for a `*`-prefixed name (`customSound`).
+pub fn custom_sound_index(name: &str) -> Option<usize> {
+    CUSTOM_SOUND_NAMES.iter().position(|n| *n == name)
+}
+
+/// Per-frame player presentation outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerFrameDecision {
+    pub powerup_pass: Option<PowerupPass>,
+    pub shadow_plane: Option<f64>,
+    pub splash: bool,
+    pub haste_trail: bool,
+    pub sphere_phase: i32,
+    pub custom_sound: Option<usize>,
+}
+
+/// `player` frame bundle: powerup pass, shadow plane, splash, haste
+/// trail, breath/sphere phase and custom sound slot.
+pub fn player_frame_decision(
+    powerups: i32,
+    time: i32,
+    shadow_fraction: f64,
+    shadow_solid_clear: bool,
+    contents_below: i32,
+    contents_above: i32,
+    animation_number: i32,
+    custom_sounds: &[String],
+) -> PlayerFrameDecision {
+    PlayerFrameDecision {
+        powerup_pass: powerup_pass(powerups, time),
+        shadow_plane: PlayerPresenter::shadow_plane(shadow_fraction, shadow_solid_clear),
+        splash: PlayerPresenter::splash_visible(contents_below, contents_above),
+        haste_trail: PlayerPresenter::haste_trail_wanted(animation_number),
+        sphere_phase: PlayerPresenterExtended::breath_phase(time),
+        custom_sound: custom_sounds.iter().find_map(|name| custom_sound_index(name)),
     }
 }
 

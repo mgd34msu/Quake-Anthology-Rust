@@ -97,7 +97,7 @@ mod q3_weapons_tests {
 // over the pure kernels above. Renderer/effect output stays host-bound.
 
 /// `ClientWeaponMediaRegistry`: product-checked weapon media table.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientWeaponMediaRegistry {
     pub product: String,
     pub weapon_count: i32,
@@ -148,7 +148,7 @@ impl ClientWeaponMediaRegistry {
 }
 
 /// `ClientWeaponSelection` state (`weapons.ts`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientWeaponSelection {
     pub time: i32,
     pub weapon_select: i32,
@@ -497,6 +497,87 @@ pub fn rail_trail_length(start: [f64; 3], end: [f64; 3]) -> f64 {
 /// `emitPlasmaTrail` gate: needs a non-zero weapon id.
 pub fn plasma_trail_wanted(weapon: i32) -> bool {
     weapon != 0
+}
+
+// --- ClientWeaponRuntime frame orchestration ---
+// Port of the `ClientWeaponRuntime` fire/impact/view weapon bodies in
+// `src/content/q3/presentation/weapons.ts` (`fireWeapon`, `missileTrail`,
+// `missileHitWall`, `addViewWeapon`, `drawWeaponSelect`) over the
+// kernels above. Renderer/effect output stays host-bound; the
+// per-frame decision bundle below is real.
+
+/// One-frame weapon fire outcome (`fireWeapon` decision bundle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeaponFireFrame {
+    pub decision: FireDecision,
+    pub trail: MissileTrailDecision,
+    pub has_eject: bool,
+    pub quad_sound: bool,
+    pub muzzle_time: i32,
+}
+
+/// `fireWeapon` bundle: none/lightning/quad/flash plus trail kind,
+/// eject kind and whether the muzzle timestamp advances.
+pub fn fire_weapon_frame(
+    weapon: i32,
+    registry: &ClientWeaponMediaRegistry,
+    powerups: i32,
+    lightning_firing: i32,
+    flash_available: usize,
+    no_projectile_trail: bool,
+    time: i32,
+) -> Result<WeaponFireFrame, String> {
+    let decision = fire_weapon_decision(weapon, registry, powerups, lightning_firing, flash_available)?;
+    let muzzle_time = if weapon == 0 { 0 } else { time };
+    Ok(WeaponFireFrame {
+        decision,
+        trail: missile_trail_decision(weapon, no_projectile_trail),
+        has_eject: registry.eject_kind(weapon) != 0,
+        quad_sound: decision == FireDecision::QuadSound,
+        muzzle_time,
+    })
+}
+
+/// `missileHitWall` outcome: wall impact (with surface sound) or skip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WallImpact {
+    None,
+    Wall { sound: i32 },
+}
+
+/// `missileHitWall` decision over the surface flags.
+pub fn wall_impact_decision(surface_flags: i32) -> WallImpact {
+    if no_impact(surface_flags) {
+        WallImpact::None
+    } else {
+        WallImpact::Wall {
+            sound: impact_sound(surface_flags),
+        }
+    }
+}
+
+/// `addViewWeapon` frame decision: hidden skips; otherwise the view
+/// weapon carries the recoil-back origin and yaw/pitch follow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewWeaponFrame {
+    pub visible: bool,
+    pub origin_offset: [f64; 3],
+}
+
+/// `addViewWeapon` + `drawWeaponSelect` gate over the runtime state:
+/// hidden skips; otherwise the view weapon carries the recoil-back
+/// origin with the current yaw/pitch follow.
+pub fn view_weapon_frame(runtime: &ClientWeaponRuntime, hidden: bool) -> ViewWeaponFrame {
+    if hidden {
+        return ViewWeaponFrame {
+            visible: false,
+            origin_offset: [0.0, 0.0, 0.0],
+        };
+    }
+    ViewWeaponFrame {
+        visible: true,
+        origin_offset: runtime.origin_offset(),
+    }
 }
 
 // --- ClientWeaponRuntime view-model state ---

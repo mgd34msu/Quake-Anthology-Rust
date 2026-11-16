@@ -1188,6 +1188,96 @@ pub fn scene_scope_rejects_primary(scene_only: bool) -> Result<(), String> {
 // UI or movement). Renderer/world dispatch stays host-bound.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Presentation live layers (client.ts `createQ3Presentation` registration)
+// Port of the shared registration core in
+// `src/content/q3/presentation/client.ts`: canonical cgame state plus
+// every live layer the frame runtime drives — Media, Weapons, Players,
+// ServerCommands and MissionHud. Renderer/world dispatch stays
+// host-bound; every product gate and ordering decision is real.
+// ---------------------------------------------------------------------------
+
+/// Assembled live layers for one primary cgame presentation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3PresentationLiveLayers {
+    pub product: String,
+    pub media: crate::q3_media::ClientMediaRecorder,
+    pub weapons_registry: crate::q3_weapons::ClientWeaponMediaRegistry,
+    pub weapon_selection: crate::q3_weapons::ClientWeaponSelection,
+    pub client_info: crate::q3_players::ClientInfoStore,
+    pub server_commands: crate::q3_presentation_server_commands::ClientServerCommandRuntime,
+    /// Team Arena `MissionHud`; `None` outside `missionpack`.
+    pub mission_hud: Option<crate::q3_mission_hud::MissionHud>,
+}
+
+/// First canonical client-info configstring (`CS_CLIENTINFO` region).
+pub const CLIENT_INFO_CONFIG_BASE: usize = 544;
+/// Number of canonical client-info slots.
+pub const CLIENT_INFO_SLOTS: usize = 64;
+
+/// `createQ3Presentation` live-layer registration: validates every
+/// product gate, then builds Media, Weapons, Players, ServerCommands
+/// and (missionpack only) MissionHud over the canonical state.
+pub fn register_presentation_layers(
+    product: &str,
+    static_product: &str,
+    state_product: &str,
+    config_strings: &[String],
+    initial_server_command_sequence: i32,
+    initial_weapon: i32,
+) -> Result<Q3PresentationLiveLayers, String> {
+    crate::q3_media::check_media_product(product, static_product, state_product)?;
+    crate::q3_presentation_server_commands::ClientServerCommandRuntime::validate_latest(
+        initial_server_command_sequence,
+    )?;
+    if config_strings.len() < CLIENT_INFO_CONFIG_BASE + CLIENT_INFO_SLOTS {
+        return Err(
+            "ClientInfoStore must use canonical cgs slots".to_string(),
+        );
+    }
+    let canonical: Vec<String> = config_strings
+        [CLIENT_INFO_CONFIG_BASE..CLIENT_INFO_CONFIG_BASE + CLIENT_INFO_SLOTS]
+        .to_vec();
+    // `ClientServerCommandRuntime` ctor parity: the store must alias
+    // the canonical `cgs` client-info slots.
+    if canonical.is_empty() {
+        return Err("ClientInfoStore must use canonical cgs slots".to_string());
+    }
+    let media = crate::q3_media::ClientMediaRecorder::new(product, static_product, state_product)?;
+    let weapons_registry =
+        crate::q3_weapons::ClientWeaponMediaRegistry::new(product, state_product)?;
+    let weapon_selection = crate::q3_weapons::ClientWeaponSelection::new(initial_weapon);
+    let client_info = crate::q3_players::ClientInfoStore::new(&canonical)?;
+    let server_commands =
+        crate::q3_presentation_server_commands::ClientServerCommandRuntime::new(
+            initial_server_command_sequence,
+        );
+    let mission_hud = if product == "missionpack" {
+        crate::q3_mission_hud::check_mission_product(state_product, static_product, product)?;
+        Some(crate::q3_mission_hud::MissionHud::new())
+    } else {
+        None
+    };
+    Ok(Q3PresentationLiveLayers {
+        product: product.to_string(),
+        media,
+        weapons_registry,
+        weapon_selection,
+        client_info,
+        server_commands,
+        mission_hud,
+    })
+}
+
+/// Live-layer registration phases in `createQ3Presentation` order.
+pub const LIVE_LAYER_PHASES: [&str; 5] = [
+    "media",
+    "weapons",
+    "players",
+    "server commands",
+    "mission hud",
+];
+
 /// `Q3ClientPresentation` in `src/content/q3/presentation/client.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q3ClientPresentation {
@@ -1198,6 +1288,9 @@ pub struct Q3ClientPresentation {
     pub registration_phases: Vec<&'static str>,
     /// Cgame console commands registered on the session.
     pub registered_commands: Vec<String>,
+    /// Assembled live layers (Media/Weapons/Players/ServerCommands/
+    /// MissionHud) driven by the frame runtime.
+    pub live: Q3PresentationLiveLayers,
     closed: bool,
 }
 
@@ -1266,6 +1359,17 @@ pub fn create_q3_client_presentation(
 ) -> Result<Q3ClientPresentation, String> {
     scene_scope_rejects_primary(false)?;
     let (state, static_state, config_strings) = create_q3_presentation(session)?;
+    // Live-layer registration (Media/Weapons/Players/ServerCommands/
+    // MissionHud) over the canonical cgame state, in source order.
+    let product = state.product.clone();
+    let live = register_presentation_layers(
+        &product,
+        &product,
+        &product,
+        &config_strings,
+        static_state.server_command_sequence,
+        state.weapon_select,
+    )?;
     let mut registered_commands = Vec::new();
     for name in crate::q3_console::client_command_names(&state.product) {
         session.register_cgame_command(name);
@@ -1277,6 +1381,7 @@ pub fn create_q3_client_presentation(
         config_strings,
         registration_phases: crate::q3_presentation_live::REGISTRATION_PHASES.to_vec(),
         registered_commands,
+        live,
         closed: false,
     })
 }

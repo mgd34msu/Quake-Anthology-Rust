@@ -240,7 +240,11 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
         match record.schema.as_str() {
             "world:source-slots" | "world:source-items" | "world:primary-protection"
             | "world:source-cvars" | "world:simulation" | "world:bots"
-            | "session:campaign-unit" | "app:component-clients" => {
+            | "session:campaign-unit" | "app:component-clients"
+            | "world:q3-runtime" | "q1:foundation" | "q2:foundation" | "q2:items"
+            | "q2:movers" | "q2:monsters" | "q2:weapons" | "q2:players"
+            | "q2:base-entities" | "q2:classic-native-original"
+            | "q2:rerelease-native-original" => {
                 crate::source_bytes::validate_save_provider_owner(record, "source:host").map_err(
                     |error| match error {
                         crate::source_bytes::ProviderError::UnsupportedSession => {
@@ -302,24 +306,17 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
                 })?;
             }
             "app:component-clients" => {
-                // `readComponentClients`: bytes must decode to a value
-                // whose SaveReader traversal succeeds; validated structurally
-                // above, with a per-schema owner check already performed.
-                // Surface component-client specific errors here.
-                if value.is_null() {
-                    return Err(SaveFormatError {
-                        path: record.schema.clone(),
-                        message: "component clients checkpoint must not be null".to_string(),
-                    });
-                }
+                // `readComponentClients` in `component-client-save.ts`:
+                // the checkpoint is an object with `version` literal `1`.
+                let reader = SaveReader::with_path(&value, &record.schema);
+                reader.field("version")?.literal_i64(1)?;
             }
             "world:simulation" => {
-                // `world:simulation` settings: must be a JSON object.
-                if !value.is_object() {
-                    return Err(SaveFormatError {
-                        path: record.schema.clone(),
-                        message: "expected an object".to_string(),
-                    });
+                // `savedSimulationSettings` in `save.ts`: settings core
+                // (skill/mode/maxClients/seed), host time, player slots.
+                crate::simulation_save::read_saved_simulation_settings(&value)?;
+                if value.get("nativeClients").is_some() {
+                    crate::simulation_save::read_native_q2_saved_clients(&value)?;
                 }
             }
             "world:source-cvars" => {
@@ -343,25 +340,65 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
                 }
             }
             "world:bots" => {
-                // `decodeApplicationBotsCheckpoint`: the bytes must
-                // decode to the bots checkpoint object before the
-                // transport-connection cross-checks run upstream.
-                if !value.is_object() {
-                    return Err(SaveFormatError {
-                        path: record.schema.clone(),
-                        message: "expected an object".to_string(),
-                    });
-                }
+                // `decodeApplicationBotsCheckpoint` in `bots.ts`: full
+                // transport/connections/observations structure.
+                crate::bots_checkpoint::decode_application_bots_checkpoint(&value)?;
             }
             "session:campaign-unit" => {
-                // Campaign-unit checkpoint: an object carrying the
-                // mission progress payload.
-                if !value.is_object() {
-                    return Err(SaveFormatError {
-                        path: record.schema.clone(),
-                        message: "expected an object".to_string(),
-                    });
-                }
+                // `CampaignUnit.restore` in `campaign-unit.ts`: nullable
+                // `current` ({content, path}) plus `worlds` ({map, bytes}
+                // nested saves).
+                let reader = SaveReader::with_path(&value, &record.schema);
+                let _ = reader.field("current")?.nullable(|entry| {
+                    let content = entry.field("content")?.string()?;
+                    if !quake_contracts::content::is_content_id(&content) {
+                        return entry.fail("Invalid campaign content identity");
+                    }
+                    let _ = entry.field("path")?.string()?;
+                    Ok(())
+                })?;
+                let _ = reader.field("worlds")?.list(|entry| {
+                    let _ = entry.field("map")?.string()?;
+                    let bytes = entry.field("bytes")?.bytes()?;
+                    decode_save_image(&bytes).map(|_| ())
+                })?;
+            }
+            "world:q3-runtime" => {
+                // `nativeQ3RuntimeReader` in `save.ts`.
+                crate::simulation_save::read_q3_runtime_checkpoint(&value)?;
+            }
+            "q1:foundation" => {
+                crate::q1_foundation::decode_q1_foundation_checkpoint(&record.bytes)?;
+            }
+            "q2:foundation" => {
+                crate::q2_foundation::decode_q2_foundation_checkpoint(&record.bytes)?;
+            }
+            "q2:items" => {
+                crate::q2_items::decode_q2_items_checkpoint(&record.bytes)?;
+            }
+            "q2:movers" => {
+                crate::q2_movers::decode_q2_movers_checkpoint(&record.bytes)?;
+            }
+            "q2:monsters" => {
+                crate::q2_monsters::decode_q2_monsters_checkpoint(&record.bytes)?;
+            }
+            "q2:weapons" => {
+                crate::q2_weapons::decode_q2_weapons_checkpoint(&record.bytes)?;
+            }
+            "q2:players" => {
+                crate::q2_players::decode_q2_players_checkpoint(&record.bytes)?;
+            }
+            "q2:base-entities" => {
+                crate::q2_base_entities::decode_q2_base_entities_checkpoint(&record.bytes)?;
+            }
+            "q2:classic-native-original" | "q2:rerelease-native-original" => {
+                // Native originals: object with module/map/server/game;
+                // identity is cross-checked against the recipe upstream.
+                let reader = SaveReader::with_path(&value, &record.schema);
+                let _ = reader.field("module")?;
+                let _ = reader.field("map")?.string()?;
+                let _ = reader.field("server")?;
+                let _ = reader.field("game")?.bytes()?;
             }
             _ => {
                 // Unknown / guest codecs: structural decode already proved
@@ -671,6 +708,24 @@ pub fn parse_save_image(value: &Value) -> Result<SaveImage, SaveFormatError> {
                 sequence,
             });
         }
+    }
+    // `parseSaveImage` mods gate (`save-image.ts`): selected gameplay
+    // mods require their saved checkpoint; a present one must parse.
+    let recipe_mods = value
+        .get("recipe")
+        .and_then(|recipe| recipe.get("mods"))
+        .and_then(|mods| mods.as_array())
+        .map(|mods| mods.len())
+        .unwrap_or(0);
+    let mods_value = value.get("mods");
+    if recipe_mods != 0 && mods_value.is_none() {
+        return Err(SaveFormatError {
+            path: "save.mods".to_string(),
+            message: "selected gameplay mods require their saved checkpoint".to_string(),
+        });
+    }
+    if let Some(mods) = mods_value {
+        crate::mods::read_mod_session(&crate::save_value::SaveReader::with_path(mods, "save.mods"))?;
     }
     Ok(SaveImage {
         schema_version: SCHEMA_VERSION,

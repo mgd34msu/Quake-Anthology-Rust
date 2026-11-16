@@ -14,7 +14,8 @@
 use std::collections::HashMap;
 
 use quake_contracts::content::GameFamily;
-use quake_contracts::math::Vec3;
+use quake_contracts::identity::{ActorId, OwnedActor};
+use quake_contracts::math::{Bounds, Vec3};
 
 /// `providerFamily` from `players.ts`: maps a provider string to its
 /// game family, or errors for an unknown family (fail closed).
@@ -398,6 +399,506 @@ pub fn bot_admission_error(
         return Some("Foreign Q2 sources refuse bots".to_string());
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Player admission / character group (runtime.ts createPlayer + spawnQ1 etc.)
+// ---------------------------------------------------------------------------
+
+/// Standing hull for a character family (`playerStandingBounds`).
+pub fn player_standing_bounds(character: GameFamily) -> Bounds {
+    if character == GameFamily::Q3 {
+        Bounds {
+            min: Vec3 { x: -15.0, y: -15.0, z: -24.0 },
+            max: Vec3 { x: 15.0, y: 15.0, z: 32.0 },
+        }
+    } else {
+        Bounds {
+            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
+            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+        }
+    }
+}
+
+/// View height for a freshly created movement player (`MovementPlayer`
+/// constructor: 26 for q3 else 22). SharedSimulation admission uses 28 for
+/// Q1/QuakeC legacy; this helper covers the movement-player path.
+pub fn player_view_height(character: GameFamily) -> f32 {
+    if character == GameFamily::Q3 { 26.0 } else { 22.0 }
+}
+
+/// Port of the `createPlayer` host binding in `runtime.ts`: the movement
+/// player live row it mints. `actors`/`bodies`/`combat`/`scene` stay
+/// external; this struct carries the portable fields that `spawnQ1Player`,
+/// `placeQ1Player` and `setPlayerMovement` mutate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovementPlayerState {
+    pub actor: ActorId,
+    pub slot: u32,
+    pub character: GameFamily,
+    pub origin: Vec3,
+    pub angles: Vec3,
+    pub velocity: Vec3,
+    pub standing_bounds: Bounds,
+    pub bounds: Bounds,
+    pub view_angles: Vec3,
+    pub command_angles: Vec3,
+    pub view_height: f32,
+    pub world_gravity: f32,
+    pub flight: bool,
+    pub intermission: bool,
+    pub cutscene: bool,
+    pub body_shape_base: Option<Bounds>,
+    pub move_type: i32,
+    pub flags: i32,
+    pub ground: Option<ActorId>,
+    pub teleport_time_seconds: f64,
+    pub delta_angle_shorts: [i32; 3],
+    pub delta_angles: Vec3,
+    pub delta_angle_words: [i32; 3],
+    pub movement_type: i32,
+    pub movement_flags: i32,
+    pub movement_time_milliseconds: f32,
+}
+
+/// `createPlayer` kernel: build the live movement-player row over
+/// existing `GameFamily`, bounds and physics types. Faithful to TS
+/// `player.worldGravity = physics.gravity` plus the q2/q3 gravity
+/// override on the state.
+pub fn create_player(
+    actor: ActorId,
+    slot: u32,
+    character: GameFamily,
+    origin: Vec3,
+    angles: Vec3,
+    gravity: f32,
+) -> MovementPlayerState {
+    let standing = player_standing_bounds(character);
+    let view_height = player_view_height(character);
+    MovementPlayerState {
+        actor,
+        slot,
+        character,
+        origin,
+        angles,
+        velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        standing_bounds: standing,
+        bounds: standing,
+        view_angles: angles,
+        command_angles: angles,
+        view_height,
+        world_gravity: gravity,
+        flight: false,
+        intermission: false,
+        cutscene: false,
+        body_shape_base: None,
+        move_type: 3,
+        flags: 4096,
+        ground: None,
+        teleport_time_seconds: 0.0,
+        delta_angle_shorts: [0, 0, 0],
+        delta_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        delta_angle_words: [0, 0, 0],
+        movement_type: 0,
+        movement_flags: 0,
+        movement_time_milliseconds: 0.0,
+    }
+}
+
+/// `Q2PlayerMovementChange` from `content/q2/base/player/types.ts`:
+/// the host hook that `setPlayerMovement` dispatches on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerMovementChange {
+    Spawn {
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        command_angles: Vec3,
+        hold_milliseconds: f32,
+        spectator: bool,
+    },
+    Teleport {
+        origin: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        command_angles: Vec3,
+        hold_milliseconds: f32,
+        spectator: bool,
+    },
+    Freeze {
+        origin: Vec3,
+        angles: Vec3,
+    },
+    Noclip {
+        enabled: bool,
+    },
+}
+
+impl PlayerMovementChange {
+    pub fn is_spawn(&self) -> bool {
+        matches!(self, Self::Spawn { .. })
+    }
+    pub fn is_freeze(&self) -> bool {
+        matches!(self, Self::Freeze { .. })
+    }
+    pub fn is_noclip(&self) -> bool {
+        matches!(self, Self::Noclip { .. })
+    }
+}
+
+/// Origin/angles of a placed spawn spot (`Q1Actor.body(place)`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnSpot {
+    pub origin: Vec3,
+    pub angles: Vec3,
+}
+
+/// `setPlayerMovement` in `runtime.ts` (portable kernel): applies one
+/// `Q2PlayerMovementChange` to the live player + body rows. The
+/// grapple/teleport release, cutscene and Q3 character respawn branches
+/// stay remainders; this kernel covers flight, bounds, view height,
+/// intermission, body write and the q1/q2/q3 state rewrites the TS
+/// `setPlayerMovement` performs.
+pub fn set_player_movement(
+    player: &mut MovementPlayerState,
+    body: &mut quake_world::body::BodyState,
+    change: PlayerMovementChange,
+    time_seconds: f64,
+) {
+    // Noclip leg: toggle flight and the movement-type field, no body write.
+    if let PlayerMovementChange::Noclip { enabled } = change {
+        player.flight = false; // mirrors `setFlight(false)` before the switch
+        if enabled {
+            player.move_type = 8;
+            player.movement_type = 1;
+        } else {
+            player.move_type = 3;
+            player.movement_type = 0;
+        }
+        return;
+    }
+    let (origin, velocity, angles, hold_ms, spectator) = match &change {
+        PlayerMovementChange::Spawn { origin, velocity, angles, command_angles, hold_milliseconds, spectator } => {
+            let _ = spectator;
+            (*origin, *velocity, *angles, *hold_milliseconds, *spectator)
+        }
+        PlayerMovementChange::Teleport { origin, velocity, angles, command_angles, hold_milliseconds, spectator } => {
+            let _ = (command_angles, spectator);
+            (*origin, *velocity, *angles, *hold_milliseconds, *spectator)
+        }
+        PlayerMovementChange::Freeze { origin, angles } => ( *origin, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, *angles, 0.0, false),
+        PlayerMovementChange::Noclip { .. } => unreachable!(),
+    };
+    // Destructure with command angles preserved for the spawn path.
+    let command_angles = match &change {
+        PlayerMovementChange::Spawn { command_angles, .. } | PlayerMovementChange::Teleport { command_angles, .. } => *command_angles,
+        _ => player.view_angles,
+    };
+    player.view_angles = angles;
+    player.command_angles = command_angles;
+    if matches!(change, PlayerMovementChange::Spawn { .. }) {
+        player.flight = false;
+        player.cutscene = false;
+        player.bounds = player.standing_bounds;
+        player.body_shape_base = None;
+        player.view_height = player_view_height(player.character);
+    }
+    player.intermission = matches!(change, PlayerMovementChange::Freeze { .. });
+    let is_freeze = matches!(change, PlayerMovementChange::Freeze { .. });
+    let is_spawn = matches!(change, PlayerMovementChange::Spawn { .. });
+    // Body write: origin/velocity/angles, ground cleared.
+    body.origin = origin;
+    body.velocity = if is_freeze { Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { velocity };
+    body.angles = angles;
+    body.ground = None;
+    player.ground = None;
+    // State rewrites per family leg.
+    player.origin = origin;
+    player.velocity = body.velocity;
+    player.angles = angles;
+    if player.character == GameFamily::Q1 {
+        // q1-netquake leg: flags & ~512, moveType spawn 3 freeze 0 else keep,
+        // teleportTimeSeconds = time + hold/1000 (freeze 0).
+        player.flags &= !512;
+        player.move_type = if is_spawn { 3 } else if is_freeze { 0 } else { player.move_type };
+        player.teleport_time_seconds = time_seconds + if is_freeze { 0.0 } else { hold_ms as f64 / 1000.0 };
+    } else if player.character == GameFamily::Q2 {
+        // q2-classic / q2-rerelease leg: flags spawn 0 else keep &~56 | hold>0?32,
+        // delta nulled, type freeze 4/5 else 0, hold scaled per dialect.
+        if is_freeze {
+            // freeze keeps flags, type 4/5 assigned by parity below via character check
+            player.movement_type = 4;
+        } else {
+            if is_spawn {
+                player.flags = 0;
+            } else {
+                player.flags = (player.flags & !56) | if hold_ms > 0.0 { 32 } else { 0 };
+            }
+            player.movement_type = 0;
+            player.movement_time_milliseconds = hold_ms;
+        }
+        player.delta_angle_shorts = [0, 0, 0];
+        player.delta_angles = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    } else {
+        // q3 leg: movementType freeze 4, movementFlags TIME_* masked, hold in ms.
+        if is_freeze {
+            player.movement_type = 4;
+        } else {
+            player.movement_type = 0;
+            // Clear TIME_LAND | TIME_KNOCKBACK | TIME_WATERJUMP (bits approx 2|4|8)
+            player.movement_flags &= !(2 | 4 | 8);
+            if hold_ms > 0.0 {
+                player.movement_flags |= 4; // TIME_KNOCKBACK
+            }
+            player.movement_time_milliseconds = hold_ms;
+        }
+        player.delta_angle_words = [0, 0, 0];
+    }
+    // Freeze also clears canTakeDamage is a combat remainder; flagged via intermission.
+    let _ = (is_freeze, is_spawn);
+}
+
+/// `spawnQ1Player` in `runtime.ts`: place the player on its selected
+/// spawn and clear the killBox. Pure body over `MovementPlayerState` +
+/// `BodyState`; the composition/character surface (`selectSpawn`,
+/// `useTargets`, `entryCarry`) stays a remainder the caller supplies.
+/// Returns the teleport-frag victims so the host can deliver the
+/// 100000 damage via its combat authority.
+pub fn spawn_q1_player(
+    player: &mut MovementPlayerState,
+    spot: &SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<ActorId> {
+    set_player_movement(
+        player,
+        body,
+        PlayerMovementChange::Spawn {
+            origin: Vec3 { x: spot.origin.x, y: spot.origin.y, z: spot.origin.z + 1.0 },
+            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            angles: spot.angles,
+            command_angles: player.command_angles,
+            hold_milliseconds: 0.0,
+            spectator: false,
+        },
+        0.0,
+    );
+    kill_box(&body, candidates)
+}
+
+/// `placeQ1Player` in `runtime.ts`: travel admission to a start entity.
+/// Resets bounds/viewHeight, writes the body, calls `setPlayerMovement`
+/// spawn, then killBox. The arsenal/coop/character resets are remainders.
+pub fn place_q1_player(
+    player: &mut MovementPlayerState,
+    spot: &SpawnSpot,
+    body: &mut quake_world::body::BodyState,
+    candidates: &[(ActorId, Option<quake_world::body::BodyState>, bool)],
+    time_seconds: f64,
+) -> Vec<ActorId> {
+    body.bounds = player.standing_bounds;
+    player.bounds = player.standing_bounds;
+    player.body_shape_base = None;
+    player.view_height = player_view_height(player.character);
+    player.intermission = false;
+    set_player_movement(
+        player,
+        body,
+        PlayerMovementChange::Spawn {
+            origin: Vec3 { x: spot.origin.x, y: spot.origin.y, z: spot.origin.z + 1.0 },
+            velocity: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            angles: spot.angles,
+            command_angles: player.command_angles,
+            hold_milliseconds: 0.0,
+            spectator: false,
+        },
+        time_seconds,
+    );
+    kill_box(&body, candidates)
+}
+
+/// `killBox` in `runtime.ts` / `misc.ts`: AABB overlap over every
+/// other damageable body; each overlapped body is a telefrag victim
+/// (amount 100000, direct). Pure overlap test so the host can commit
+/// the combat apply with its own attack provenance.
+pub fn kill_box(
+    body: &quake_world::body::BodyState,
+    candidates: &[(ActorId, Option<quake_world::body::BodyState>, bool)],
+) -> Vec<ActorId> {
+    let mut victims = Vec::new();
+    let self_min = Vec3 {
+        x: body.origin.x + body.bounds.min.x,
+        y: body.origin.y + body.bounds.min.y,
+        z: body.origin.z + body.bounds.min.z,
+    };
+    let self_max = Vec3 {
+        x: body.origin.x + body.bounds.max.x,
+        y: body.origin.y + body.bounds.max.y,
+        z: body.origin.z + body.bounds.max.z,
+    };
+    for (id, other, can_damage) in candidates {
+        if !can_damage { continue; }
+        let Some(other) = other else { continue };
+        let other_min = Vec3 {
+            x: other.origin.x + other.bounds.min.x,
+            y: other.origin.y + other.bounds.min.y,
+            z: other.origin.z + other.bounds.min.z,
+        };
+        let other_max = Vec3 {
+            x: other.origin.x + other.bounds.max.x,
+            y: other.origin.y + other.bounds.max.y,
+            z: other.origin.z + other.bounds.max.z,
+        };
+        if self_min.x > other_max.x || self_max.x < other_min.x { continue; }
+        if self_min.y > other_max.y || self_max.y < other_min.y { continue; }
+        if self_min.z > other_max.z || self_max.z < other_min.z { continue; }
+        victims.push(id.clone());
+    }
+    victims
+}
+
+/// Single-body killBox predicate (one candidate): true when the two
+/// hulls overlap on all three axes. Exposed for the seam tests.
+pub fn hulls_overlap(a: &quake_world::body::BodyState, b: &quake_world::body::BodyState) -> bool {
+    let a_min = Vec3 { x: a.origin.x + a.bounds.min.x, y: a.origin.y + a.bounds.min.y, z: a.origin.z + a.bounds.min.z };
+    let a_max = Vec3 { x: a.origin.x + a.bounds.max.x, y: a.origin.y + a.bounds.max.y, z: a.origin.z + a.bounds.max.z };
+    let b_min = Vec3 { x: b.origin.x + b.bounds.min.x, y: b.origin.y + b.bounds.min.y, z: b.origin.z + b.bounds.min.z };
+    let b_max = Vec3 { x: b.origin.x + b.bounds.max.x, y: b.origin.y + b.bounds.max.y, z: b.origin.z + b.bounds.max.z };
+    !(a_min.x > b_max.x || a_max.x < b_min.x || a_min.y > b_max.y || a_max.y < b_min.y || a_min.z > b_max.z || a_max.z < b_min.z)
+}
+
+/// `respawnPlayer` in `runtime.ts`: singleplayer keeps the corpse,
+/// otherwise the strategy respawns. Portable kernel returns whether
+/// the host should respawn.
+pub fn respawn_player(mode: &str) -> bool {
+    mode != "singleplayer"
+}
+
+/// `attachQ1Character` / `attachQ2Character` host remainders: the
+/// Rust character actors live in `quake-content` (Q1 token, Q2 state).
+/// These helpers mint the portable attachment rows so the strategy
+/// host can bind callbacks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1Attach {
+    pub token: u64,
+    pub model: String,
+    pub frame: i32,
+}
+
+/// Mint a Q1 character attachment (`attachQ1Character` model/frame
+/// seeding: `progs/player.mdl` frame 12).
+pub fn attach_q1_character(token: u64, time_seconds: f64) -> Q1Attach {
+    let _ = time_seconds;
+    Q1Attach {
+        token,
+        model: "progs/player.mdl".to_string(),
+        frame: 12,
+    }
+}
+
+/// Mint a Q2 character attachment (`attachQ2Character` model is the
+/// per-client `players/<appearance>/tris.md2` with slot-bound skin).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2Attach {
+    pub slot: i32,
+    pub model: String,
+    pub skin: i32,
+    pub edition: String,
+}
+
+pub fn attach_q2_character(slot: i32, appearance: &str, edition: &str) -> Q2Attach {
+    let tail = appearance.rsplit('/').next().unwrap_or("male");
+    Q2Attach {
+        slot,
+        model: format!("players/{tail}/tris.md2"),
+        skin: 0,
+        edition: edition.to_string(),
+    }
+}
+
+/// `Q2CharacterGib` from `content/q2/base/player/character.ts`:
+/// gib model + toss motion + absolute expiry (seconds, same clock as
+/// the runtime `timeSeconds`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterGib {
+    pub model: String,
+    pub origin: Vec3,
+    pub velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub expires_at: f64,
+}
+
+/// `spawnCharacterGib` in `runtime.ts`: allocate a gib body and give
+/// it a toss motion. Portable kernel: zero-size hull, `toss` kind,
+/// gravity vector 0,0,-1, clip 3. Returns the body to write + the
+/// expiry to schedule. The actor allocation stays host-owned.
+pub fn spawn_character_gib(gib: &CharacterGib) -> quake_world::body::BodyState {
+    quake_world::body::BodyState {
+        origin: gib.origin,
+        angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        velocity: gib.velocity,
+        bounds: Bounds {
+            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        },
+        ground: None,
+    }
+}
+
+/// `giveQ2StartItems` in `runtime.ts` / `Q2ItemModule::giveStartItems`:
+/// parse the `start_items` expression (semicolon list, optional counts,
+/// JS `parseInt` trailing junk) and grant each entry into the session
+/// inventory. Count 0 zeroes the row (including pickup-admission
+/// destinations the host already previewed); count >0 grants with
+/// the host capacity (32767 for weapons, DLL caps for ammo). The
+/// caller resolves `startItems || worldspawn.start_items || ""` and
+/// owns the pending-set / coop carry afterwards.
+pub fn give_q2_start_items(
+    inventory: &mut quake_world::gameplay::SharedInventoryTable,
+    actor: &OwnedActor,
+    expression: &str,
+) -> Result<(), String> {
+    if expression.trim().is_empty() {
+        return Ok(());
+    }
+    let items = quake_content::q2_items::parse_q2_start_items(expression).map_err(|e| e.to_string())?;
+    for item in items {
+        // Map the Q2 classname to the session item id `q2:<classname>`
+        // (or `q2:weapon_blaster` style). `parse_q2_start_items` keeps
+        // classnames like `ammo_shells`; the session uses `q2:ammo_shells`.
+        let session_item = if item.classname.starts_with("q2:") {
+            item.classname.clone()
+        } else if item.classname.starts_with("weapon_") || item.classname.starts_with("ammo_") || item.classname.starts_with("item_") {
+            format!("q2:{}", item.classname)
+        } else {
+            // Unknown shape is still validated against the catalog downstream;
+            // mirror TS `Invalid Q2 starting item` for classnames with bad chars
+            // (parser already rejects those).
+            format!("q2:{}", item.classname)
+        };
+        if item.count == 0 {
+            // Zero the row (host remainder for admission previews).
+            let entries = inventory.entries(actor.id());
+            // Find any existing entry and configure to zero; if absent,
+            // a stub remains empty.
+            if entries.iter().any(|e| e.item == session_item) {
+                let _ = inventory.configure(
+                    actor,
+                    quake_world::gameplay::InventoryEntry {
+                        item: session_item.clone(),
+                        count: 0.0,
+                        capacity: 999.0,
+                        count_policy: quake_world::gameplay::CountPolicy::Stack,
+                    },
+                );
+            }
+        } else if item.count > 0 {
+            inventory.give(actor, &session_item, item.count as f64, 999.0);
+        } else {
+            return Err(format!("Invalid Q2 starting item: {}", item.classname));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

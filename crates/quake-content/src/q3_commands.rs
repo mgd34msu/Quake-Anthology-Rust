@@ -280,3 +280,1347 @@ mod live_command_tests {
         assert!(!team_balance_rejects(true, 3, 2));
     }
 }
+
+// --- Live layer: GameCommandRuntime (team-arena `g_cmds.c`) ---
+// Port of `src/content/q3/team-arena/commands.ts` (`GameCommandRuntime`,
+// `GameCommandHost`, `CommandSettings`, `SayMode`) over the sanitizer
+// and scoreboard kernels above. Entity-pool reads are exposed through
+// the host as value snapshots; entity-pool writes (health, flags,
+// spawn/death/team application) are host callbacks. Vote counters,
+// team scores, per-slot vote flags and switch-team cooldowns are real
+// runtime state. All decision/state logic below mirrors the TS bodies.
+
+/// Team ordinals (`definitions.ts` `Team`).
+pub const TEAM_FREE: i32 = 0;
+pub const TEAM_RED: i32 = 1;
+pub const TEAM_BLUE: i32 = 2;
+pub const TEAM_SPECTATOR: i32 = 3;
+
+/// Gametype ordinals (`definitions.ts` `GameType`).
+pub const GT_FFA: i32 = 0;
+pub const GT_TOURNAMENT: i32 = 1;
+pub const GT_SINGLE_PLAYER: i32 = 2;
+pub const GT_TEAM: i32 = 3;
+pub const GT_MAX_GAME_TYPE: i32 = 8;
+
+/// `SpectatorState` ordinals.
+pub const SPEC_NOT: i32 = 0;
+pub const SPEC_FREE: i32 = 1;
+pub const SPEC_FOLLOW: i32 = 2;
+pub const SPEC_SCOREBOARD: i32 = 3;
+/// `ConnectionState::CONNECTED`.
+pub const CONNECTED: i32 = 2;
+/// `GameFlags` (`state.ts`).
+pub const FLAG_GODMODE: i32 = 0x10;
+pub const FLAG_NOTARGET: i32 = 0x20;
+/// `ServerEntityFlags::BOT`.
+pub const SV_BOT: i32 = 8;
+/// `MoveFlags::FOLLOW`.
+pub const PM_FOLLOW: i32 = 4096;
+
+/// Max accepted vote commands (`commands.ts` allow-list).
+pub const VOTE_COMMANDS: [&str; 10] = [
+    "map_restart",
+    "nextmap",
+    "map",
+    "g_gametype",
+    "kick",
+    "clientkick",
+    "g_dowarmup",
+    "timelimit",
+    "fraglimit",
+    "nextgame",
+];
+
+/// `CommandSettings` in `commands.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GameCommandSettings {
+    pub game_type: i32,
+    pub cheats: bool,
+    pub team_force_balance: bool,
+    pub max_game_clients: i32,
+    pub dedicated: bool,
+    pub allow_vote: bool,
+}
+
+/// `SayMode` in `commands.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SayMode {
+    All,
+    Team,
+    Tell,
+}
+
+/// Snapshot of one client row as the runtime reads it
+/// (`GameEntity` + `GameClient` + `sess`/`pers` shared fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientSnapshot {
+    pub slot: usize,
+    pub inuse: bool,
+    pub has_client: bool,
+    pub connected: i32,
+    pub netname: String,
+    pub team: i32,
+    pub spectator_state: i32,
+    pub spectator_client: i32,
+    pub health: i32,
+    pub vote_count: i32,
+    pub team_vote_count: i32,
+    pub eflags: i32,
+    pub switch_team_time: i32,
+    pub last_killed_client: i32,
+    pub last_hurt_mod: i32,
+    pub reward_time: i32,
+    pub bot: bool,
+    pub losses: i32,
+}
+
+/// `GameCommandHost` seam: pool snapshots on demand, engine imports
+/// and game-module delegates as callbacks.
+pub trait GameCommandHost {
+    fn settings(&self) -> GameCommandSettings;
+    fn max_clients(&self) -> usize;
+    fn client(&self, slot: usize) -> ClientSnapshot;
+    fn time(&self) -> i32;
+    fn send_server_command(&mut self, client: i32, text: &str);
+    fn set_configstring(&mut self, index: i32, text: &str);
+    fn append_console_command(&mut self, text: &str);
+    fn get_cvar(&self, name: &str) -> String;
+    fn get_userinfo(&self, slot: usize) -> String;
+    fn set_userinfo(&mut self, slot: usize, text: &str);
+    fn log(&mut self, text: &str);
+    fn print_to(&mut self, slot: usize, text: &str);
+    fn location_message(&self, slot: usize) -> Option<String>;
+    fn team_counts(&self, exclude_slot: usize) -> (i32, i32);
+    fn num_non_spectator(&self) -> (i32, i32, i32);
+    fn player_die(&mut self, victim: usize, killer: usize, mod_: i32);
+    fn copy_to_body_queue(&mut self, slot: usize);
+    fn set_leader(&mut self, team: i32, slot: usize);
+    fn check_team_leader(&mut self, team: i32);
+    fn begin_intermission(&mut self);
+    fn apply_team(&mut self, slot: usize, team: i32, spectator_state: i32, spectator_client: i32);
+    fn kill_entity(&mut self, slot: usize);
+    fn set_health(&mut self, slot: usize, health: i32);
+    fn set_godmode(&mut self, slot: usize, on: bool);
+    fn set_notarget(&mut self, slot: usize, on: bool);
+    fn set_noclip(&mut self, slot: usize, on: bool);
+    fn clear_follow(&mut self, slot: usize);
+    fn set_vote(&mut self, slot: usize, voted: bool, team_voted: bool);
+    fn set_losses(&mut self, slot: usize, losses: i32);
+    fn set_switch_team_time(&mut self, slot: usize, time: i32);
+    fn set_spectator_time(&mut self, slot: usize, time: i32);
+    fn read_vtos(&self, slot: usize) -> String;
+    fn teleport(&mut self, slot: usize, origin: (f64, f64, f64), angles: (f64, f64, f64));
+}
+
+/// `VoteState` (` MatchState.vote`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoteState {
+    pub time: i32,
+    pub yes: i32,
+    pub no: i32,
+    pub string: String,
+    pub display_string: String,
+    pub execute_time: i32,
+    pub vote_count: i32,
+}
+
+/// `TeamVoteState` slot (`MatchState.teamVotes[2]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TeamVoteState {
+    pub time: i32,
+    pub yes: i32,
+    pub no: i32,
+    pub string: String,
+}
+
+/// `GameCommandRuntime` — stateful `g_cmds.c` command surface.
+pub struct GameCommandRuntime {
+    pub team_scores: Vec<i32>,
+    pub vote: VoteState,
+    pub team_votes: [TeamVoteState; 2],
+}
+
+impl GameCommandRuntime {
+    /// Requires the shared four-slot team score table (`TEAM_FREE..3`).
+    pub fn new(team_scores: Vec<i32>) -> Result<Self, String> {
+        if team_scores.len() != 4 {
+            return Err("Commands require the shared four-slot team score table".to_string());
+        }
+        Ok(Self {
+            team_scores,
+            vote: VoteState::default(),
+            team_votes: [TeamVoteState::default(), TeamVoteState::default()],
+        })
+    }
+
+    pub fn print<H: GameCommandHost>(&self, host: &mut H, slot: usize, text: &str) {
+        host.print_to(slot, text);
+    }
+
+    /// Public `scoreboard` over host-supplied rows.
+    pub fn scoreboard<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        rows: &[ScoreboardRow],
+    ) -> String {
+        let mut text = String::new();
+        let count = rows.len().min(64) as i32;
+        for row in rows.iter().take(count as usize) {
+            let entry = scoreboard_entry(
+                row.slot,
+                row.score,
+                row.ping,
+                row.minutes,
+                row.powerups,
+                row.accuracy,
+                row.impressive,
+                row.excellent,
+                row.gauntlet,
+                row.defend,
+                row.assist,
+                row.perfect,
+                row.captures,
+            );
+            if text.len() + entry.len() > 1024 {
+                break;
+            }
+            text.push_str(&entry);
+        }
+        let red = *self.team_scores.get(TEAM_RED as usize).unwrap_or(&0);
+        let blue = *self.team_scores.get(TEAM_BLUE as usize).unwrap_or(&0);
+        let payload = scores_payload(count, red, blue, &text);
+        host.send_server_command(slot as i32, &payload);
+        payload
+    }
+
+    /// `cheatsOk` — gates cheats and liveness, printing the reason.
+    pub fn cheats_ok<H: GameCommandHost>(&self, host: &mut H, slot: usize) -> bool {
+        let settings = host.settings();
+        if !settings.cheats {
+            self.print(host, slot, "Cheats are not enabled on this server.\n");
+            return false;
+        }
+        if host.client(slot).health <= 0 {
+            self.print(host, slot, "You must be alive to use this command.\n");
+            return false;
+        }
+        true
+    }
+
+    /// `clientNumberFromString` — numeric slot, else sanitized name.
+    pub fn client_number_from_string<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        text: &str,
+    ) -> Option<usize> {
+        let input = bounded(text, MAX_STRING_CHARS);
+        if input.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let found = crate::q3_config::game_atoi(&input);
+            if found < 0 || found >= host.max_clients() as i32 {
+                self.print(host, slot, &format!("Bad client slot: {found}\n"));
+                return None;
+            }
+            if host.client(found as usize).connected != CONNECTED {
+                self.print(host, slot, &format!("Client {found} is not active\n"));
+                return None;
+            }
+            return Some(found as usize);
+        }
+        let name = sanitize(&input);
+        for candidate in 0..host.max_clients() {
+            let client = host.client(candidate);
+            if client.connected == CONNECTED && sanitize(&client.netname) == name {
+                return Some(candidate);
+            }
+        }
+        self.print(host, slot, &format!("User {input} is not on the server\n"));
+        None
+    }
+
+    /// `give` medal awards (`excellent` / `impressive` /
+    /// `gauntletaward` / `defend` / `assist`).
+    pub fn give_award_key_for(key: &str) -> Option<GiveAward> {
+        give_award_key(key)
+    }
+
+    /// `toggle` (`god` / `notarget` / `noclip`) — returns the label.
+    pub fn toggle<H: GameCommandHost>(&self, host: &mut H, slot: usize, command: &str) -> Option<String> {
+        if !self.cheats_ok(host, slot) {
+            return None;
+        }
+        let enabled = match command {
+            "noclip" => {
+                let on = !host.client(slot).bot;
+                host.set_noclip(slot, on);
+                on
+            }
+            "god" => {
+                let on = !host.client(slot).bot;
+                host.set_godmode(slot, on);
+                on
+            }
+            _ => {
+                let on = !host.client(slot).bot;
+                host.set_notarget(slot, on);
+                on
+            }
+        };
+        let label = if command == "god" { "godmode" } else { command };
+        let line = format!("{label} {}\n", if enabled { "ON" } else { "OFF" });
+        self.print(host, slot, &line);
+        Some(line)
+    }
+
+    /// `kill` — spectator/dead gate, then host kills the entity.
+    pub fn kill<H: GameCommandHost>(&self, host: &mut H, slot: usize) -> bool {
+        let client = host.client(slot);
+        if client.team == TEAM_SPECTATOR || client.health <= 0 {
+            return false;
+        }
+        host.player_die(slot, slot, MOD_SUICIDE);
+        host.kill_entity(slot);
+        true
+    }
+
+    /// `levelshot` gate — FFA only, then intermission + server command.
+    pub fn levelshot<H: GameCommandHost>(&mut self, host: &mut H, slot: usize) -> bool {
+        if !self.cheats_ok(host, slot) {
+            return false;
+        }
+        if host.settings().game_type != GT_FFA {
+            self.print(host, slot, "Must be in g_gametype 0 for levelshot\n");
+            return false;
+        }
+        host.begin_intermission();
+        host.send_server_command(slot as i32, "clientLevelShot");
+        true
+    }
+
+    /// `teamTask` — encodes `teamtask=<order>` into userinfo.
+    pub fn team_task<H: GameCommandHost>(&self, host: &mut H, slot: usize, argv: &[String]) -> bool {
+        if argv.len() != 2 {
+            return false;
+        }
+        let userinfo = bounded(&host.get_userinfo(slot), MAX_STRING_CHARS);
+        let encoded = set_info_value(&userinfo, "teamtask", &format!("{}", crate::q3_config::game_atoi(argv[1].as_str())));
+        host.set_userinfo(slot, &encoded);
+        true
+    }
+
+    /// `broadcastTeamChange` — returns the `cp` line, if any.
+    pub fn broadcast_team_change<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        client_num: usize,
+        old_team: i32,
+    ) -> Option<String> {
+        let client = host.client(client_num);
+        let announcement = match client.team {
+            TEAM_RED => "joined the red team.",
+            TEAM_BLUE => "joined the blue team.",
+            TEAM_SPECTATOR if old_team != TEAM_SPECTATOR => "joined the spectators.",
+            TEAM_FREE => "joined the battle.",
+            _ => return None,
+        };
+        let line = format!("cp \"{}^7 {}\n\"", client.netname, announcement);
+        host.send_server_command(-1, &line);
+        Some(line)
+    }
+
+    /// `setTeam` request parsing: key -> (team, spectator state, client).
+    /// Returns the resolved triple or `None` when the balance gate
+    /// rejects (host must send the cp message first).
+    pub fn resolve_team<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        request: &str,
+    ) -> Option<(i32, i32, i32)> {
+        let key = bounded(request, MAX_STRING_CHARS).to_ascii_lowercase();
+        let settings = host.settings();
+        let (team, spectator_state, spectator_client) =
+            if key == "scoreboard" || key == "score" {
+                (TEAM_SPECTATOR, SPEC_SCOREBOARD, 0)
+            } else if key == "follow1" || key == "follow2" {
+                (TEAM_SPECTATOR, SPEC_FOLLOW, if key == "follow1" { -1 } else { -2 })
+            } else if key == "spectator" || key == "s" {
+                (TEAM_SPECTATOR, SPEC_FREE, 0)
+            } else if settings.game_type >= GT_TEAM {
+                let team = if key == "red" || key == "r" {
+                    TEAM_RED
+                } else if key == "blue" || key == "b" {
+                    TEAM_BLUE
+                } else {
+                    pick_team_key(host, slot)
+                };
+                if settings.team_force_balance {
+                    let (red, blue) = host.team_counts(slot);
+                    if team_balance_rejects(team == TEAM_RED, red, blue) {
+                        let msg = if team == TEAM_RED {
+                            "cp \"Red team has too many players.\n\""
+                        } else {
+                            "cp \"Blue team has too many players.\n\""
+                        };
+                        host.send_server_command(slot as i32, msg);
+                        return None;
+                    }
+                }
+                (team, SPEC_NOT, 0)
+            } else {
+                (TEAM_FREE, SPEC_NOT, 0)
+            };
+        let (num_non_spec, _, _) = host.num_non_spectator();
+        let mut team = team;
+        if settings.game_type == GT_TOURNAMENT && num_non_spec >= 2 {
+            team = TEAM_SPECTATOR;
+        } else if settings.max_game_clients > 0 && num_non_spec >= settings.max_game_clients {
+            team = TEAM_SPECTATOR;
+        }
+        Some((team, spectator_state, spectator_client))
+    }
+
+    /// `teamCommand` (`team [request]`) — prints the current team or
+    /// applies the 5-second switch cooldown, then `setTeam`.
+    pub fn team_command<H: GameCommandHost>(
+        &mut self,
+        host: &mut H,
+        slot: usize,
+        argv: &[String],
+    ) -> Option<String> {
+        let client = host.client(slot);
+        if argv.len() != 2 {
+            let label = match client.team {
+                TEAM_RED => "Red",
+                TEAM_BLUE => "Blue",
+                TEAM_FREE => "Free",
+                _ => "Spectator",
+            };
+            let line = format!("{label} team\n");
+            self.print(host, slot, &line);
+            return None;
+        }
+        if client.switch_team_time > host.time() {
+            self.print(host, slot, "May not switch teams more than once per 5 seconds.\n");
+            return None;
+        }
+        if host.settings().game_type == GT_TOURNAMENT && client.team == TEAM_FREE {
+            host.set_losses(slot, client.losses + 1);
+        }
+        if let Some((team, spec_state, spec_client)) =
+            self.resolve_team(host, slot, &argv[1].clone())
+        {
+            let old_team = client.team;
+            if !(team == old_team && team != TEAM_SPECTATOR) {
+                if client.health <= 0 {
+                    host.copy_to_body_queue(slot);
+                }
+                if old_team != TEAM_SPECTATOR {
+                    host.player_die(slot, slot, MOD_SUICIDE);
+                    host.set_health(slot, 0);
+                }
+                if team == TEAM_SPECTATOR {
+                    host.set_spectator_time(slot, host.time());
+                }
+                host.apply_team(slot, team, spec_state, spec_client);
+                self.broadcast_team_change(host, slot, old_team);
+            }
+        }
+        let until = host.time().wrapping_add(SWITCH_TEAM_COOLDOWN);
+        host.set_switch_team_time(slot, until);
+        None
+    }
+
+    /// `followCycle` target scan — returns the slot to follow.
+    pub fn follow_cycle_target<H: GameCommandHost>(
+        &self,
+        host: &H,
+        original: i32,
+        direction: i32,
+    ) -> Option<i32> {
+        let max = host.max_clients() as i32;
+        let mut slot = original;
+        for _ in 0..max {
+            slot += direction;
+            if slot >= max {
+                slot = 0;
+            }
+            if slot < 0 {
+                slot = max - 1;
+            }
+            let target = host.client(slot as usize);
+            if target.connected == CONNECTED && target.team != TEAM_SPECTATOR {
+                return Some(slot);
+            }
+            if slot == original {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// `sayTo` target filter — whether the line reaches the target.
+    pub fn say_to_allowed<H: GameCommandHost>(
+        &self,
+        host: &H,
+        from: usize,
+        target: usize,
+        mode: SayMode,
+    ) -> bool {
+        let target_client = host.client(target);
+        if !target_client.inuse || !target_client.has_client || target_client.connected != CONNECTED {
+            return false;
+        }
+        if mode == SayMode::Team {
+            let from_client = host.client(from);
+            if !same_team(host, from_client.team, target_client.team) {
+                return false;
+            }
+        }
+        if host.settings().game_type == GT_TOURNAMENT {
+            let from_client = host.client(from);
+            if target_client.team == TEAM_FREE && from_client.team != TEAM_FREE {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `say` — resolves mode, builds the display name and text, then
+    /// fans out via the host. Returns whether a say happened.
+    pub fn say<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        target: Option<usize>,
+        mode: SayMode,
+        chat_text: &str,
+    ) -> bool {
+        let mut mode = mode;
+        let settings = host.settings();
+        if settings.game_type < GT_TEAM && mode == SayMode::Team {
+            mode = SayMode::All;
+        }
+        let client = host.client(slot);
+        let name = match mode {
+            SayMode::All => {
+                host.log(&format!("say: {}: {chat_text}\n", client.netname));
+                format!("{}^7\x19: ", truncate(&client.netname, 64))
+            }
+            SayMode::Team => {
+                host.log(&format!("sayteam: {}: {chat_text}\n", client.netname));
+                match host.location_message(slot) {
+                    None => format!("\x19({}^7\x19)\x19: ", truncate(&client.netname, 64)),
+                    Some(loc) => format!("\x19({}^7\x19) ({loc})\x19: ", truncate(&client.netname, 64)),
+                }
+            }
+            SayMode::Tell => {
+                let loc = target.and_then(|t| {
+                    let tc = host.client(t);
+                    if settings.game_type >= GT_TEAM && tc.team == client.team {
+                        host.location_message(slot)
+                    } else {
+                        None
+                    }
+                });
+                match loc {
+                    None => format!("\x19[{}^7\x19]\x19: ", truncate(&client.netname, 64)),
+                    Some(loc) => format!("\x19[{}^7\x19] ({loc})\x19: ", truncate(&client.netname, 64)),
+                }
+            }
+        };
+        let color = match mode {
+            SayMode::All => 50,
+            SayMode::Team => 53,
+            SayMode::Tell => 54,
+        };
+        let text = bounded(chat_text, MAX_SAY_TEXT);
+        let Some(target_slot) = target else {
+            if settings.dedicated {
+                host.print_to(slot, &format!("{name}{text}\n"));
+            }
+            for candidate in 0..host.max_clients() {
+                let line = format!(
+                    "{} \"{}{}{}{}\"",
+                    match mode {
+                        SayMode::Team => "tchat",
+                        _ => "chat",
+                    },
+                    name,
+                    94 as char,
+                    char::from(color as u8),
+                    text
+                );
+                if self.say_to_allowed(host, slot, candidate, mode) {
+                    host.send_server_command(candidate as i32, &line);
+                }
+            }
+            return true;
+        };
+        let line = format!(
+            "{} \"{}{}{}{}\"",
+            match mode {
+                SayMode::Team => "tchat",
+                _ => "chat",
+            },
+            name,
+            94 as char,
+            char::from(color as u8),
+            text
+        );
+        if self.say_to_allowed(host, slot, target_slot, mode) {
+            host.send_server_command(target_slot as i32, &line);
+        }
+        true
+    }
+
+    /// `say` command gate (`say` / `say_team`).
+    pub fn say_command<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        argv: &[String],
+        mode: SayMode,
+        arg0: bool,
+    ) -> bool {
+        if argv.len() < 2 && !arg0 {
+            return false;
+        }
+        self.say(host, slot, None, mode, &concat_args(argv, if arg0 { 0 } else { 1 }))
+    }
+
+    /// `tell <slot> <text>` — target must be a live client.
+    pub fn tell<H: GameCommandHost>(&self, host: &mut H, slot: usize, argv: &[String]) -> bool {
+        if argv.len() < 2 {
+            return false;
+        }
+        let target = crate::q3_config::game_atoi(&argv[1]);
+        if target < 0 || target >= host.max_clients() as i32 {
+            return false;
+        }
+        let target_client = host.client(target as usize);
+        if !target_client.inuse || !target_client.has_client {
+            return false;
+        }
+        let text = concat_args(argv, 2);
+        host.log(&format!(
+            "tell: {} to {}: {text}\n",
+            host.client(slot).netname, target_client.netname
+        ));
+        self.say(host, slot, Some(target as usize), SayMode::Tell, &text);
+        if (target as usize) != slot && !host.client(slot).bot {
+            self.say(host, slot, Some(slot), SayMode::Tell, &text);
+        }
+        true
+    }
+
+    /// `voice` routing decision (`vchat` / `vtchat` / `vtell`).
+    pub fn voice<H: GameCommandHost>(
+        &self,
+        host: &mut H,
+        slot: usize,
+        target: Option<usize>,
+        mode: SayMode,
+        id: &str,
+        voice_only: bool,
+    ) -> bool {
+        let mut mode = mode;
+        if host.settings().game_type < GT_TEAM && mode == SayMode::Team {
+            mode = SayMode::All;
+        }
+        let command = match mode {
+            SayMode::Team => "vtchat",
+            SayMode::Tell => "vtell",
+            SayMode::All => "vchat",
+        };
+        let color = match mode {
+            SayMode::Team => 53,
+            SayMode::Tell => 54,
+            SayMode::All => 50,
+        };
+        let line = format!(
+            "{command} {} {slot} {color} {id}",
+            if voice_only { 1 } else { 0 }
+        );
+        let Some(target_slot) = target else {
+            if host.settings().dedicated {
+                host.print_to(slot, &format!("voice: {} {id}\n", host.client(slot).netname));
+            }
+            for candidate in 0..host.max_clients() {
+                if self.voice_to_allowed(host, slot, candidate, mode) {
+                    host.send_server_command(candidate as i32, &line);
+                }
+            }
+            return true;
+        };
+        if self.voice_to_allowed(host, slot, target_slot, mode) {
+            host.send_server_command(target_slot as i32, &line);
+        }
+        true
+    }
+
+    /// `voiceTo` target filter (tournament mutes voice).
+    pub fn voice_to_allowed<H: GameCommandHost>(
+        &self,
+        host: &H,
+        from: usize,
+        target: usize,
+        mode: SayMode,
+    ) -> bool {
+        let target_client = host.client(target);
+        if !target_client.inuse || !target_client.has_client {
+            return false;
+        }
+        if mode == SayMode::Team && !same_team(host, host.client(from).team, target_client.team) {
+            return false;
+        }
+        if host.settings().game_type == GT_TOURNAMENT {
+            return false;
+        }
+        true
+    }
+
+    /// `vtaunt` id decision — returns the voice id to play.
+    pub fn voice_taunt_id<H: GameCommandHost>(&self, host: &H, slot: usize) -> String {
+        let client = host.client(slot);
+        if client.last_killed_client >= 0 && client.last_killed_client != slot as i32 {
+            let target = host.client(client.last_killed_client as usize);
+            if target.has_client {
+                return if target.last_hurt_mod == MOD_GAUNTLET {
+                    "kill_gauntlet".to_string()
+                } else {
+                    "kill_insult".to_string()
+                };
+            }
+        }
+        if host.settings().game_type >= GT_TEAM {
+            for candidate in 0..host.max_clients() {
+                if candidate == slot {
+                    continue;
+                }
+                let target = host.client(candidate);
+                if target.has_client
+                    && target.team == client.team
+                    && target.reward_time > host.time()
+                {
+                    return "praise".to_string();
+                }
+            }
+        }
+        "taunt".to_string()
+    }
+
+    /// `gc <slot> <order>` — bot order tell.
+    pub fn game_command<H: GameCommandHost>(&self, host: &mut H, slot: usize, argv: &[String]) {
+        let target = crate::q3_config::game_atoi(argv.get(1).map(String::as_str).unwrap_or(""));
+        let order = crate::q3_config::game_atoi(argv.get(2).map(String::as_str).unwrap_or(""));
+        if target < 0 || target >= 64 || order < 0 || order >= ORDERS.len() as i32 {
+            return;
+        }
+        let text = ORDERS[order as usize];
+        self.say(host, slot, Some(target as usize), SayMode::Tell, text);
+        self.say(host, slot, Some(slot), SayMode::Tell, text);
+    }
+
+    /// `callvote` — opens (or replaces) the shared vote.
+    pub fn call_vote<H: GameCommandHost>(&mut self, host: &mut H, slot: usize, argv: &[String]) {
+        let settings = host.settings();
+        if !settings.allow_vote {
+            self.print(host, slot, "Voting not allowed here.\n");
+            return;
+        }
+        if self.vote.time != 0 {
+            self.print(host, slot, "A vote is already in progress.\n");
+            return;
+        }
+        let client = host.client(slot);
+        if client.vote_count >= MAX_VOTE_COUNT {
+            self.print(host, slot, "You have called the maximum number of votes.\n");
+            return;
+        }
+        if client.team == TEAM_SPECTATOR {
+            self.print(host, slot, "Not allowed to call a vote as spectator.\n");
+            return;
+        }
+        let command = argv.get(1).cloned().unwrap_or_default();
+        let parameter = argv.get(2).cloned().unwrap_or_default();
+        let key = command.to_ascii_lowercase();
+        if command.contains([';', '\r', '\n', '"']) || parameter.contains([';', '\r', '\n', '"']) {
+            self.print(host, slot, "Invalid vote string.\n");
+            return;
+        }
+        if !VOTE_COMMANDS.contains(&key.as_str()) {
+            self.print(host, slot, "Invalid vote string.\n");
+            self.print(
+                host,
+                slot,
+                "Vote commands are: map_restart, nextmap, map <mapname>, g_gametype <n>, kick <player>, clientkick <clientnum>, g_doWarmup, timelimit <time>, fraglimit <frags>.\n",
+            );
+            return;
+        }
+        if self.vote.execute_time != 0 {
+            let queued = std::mem::take(&mut self.vote.string);
+            self.vote.execute_time = 0;
+            host.append_console_command(&format!("{queued}\n"));
+        }
+        if key == "g_gametype" {
+            let vote_type = crate::q3_config::game_atoi(&parameter);
+            if vote_type == GT_SINGLE_PLAYER || vote_type < GT_FFA || vote_type >= GT_MAX_GAME_TYPE {
+                self.print(host, slot, "Invalid gametype.\n");
+                return;
+            }
+            let name = GAME_NAMES.get(vote_type as usize).copied().unwrap_or("");
+            self.vote.string = format!("{command} {vote_type}");
+            self.vote.display_string = format!("{command} {name}");
+        } else if key == "map" {
+            let nextmap = bounded(&host.get_cvar("nextmap"), MAX_STRING_CHARS);
+            if !nextmap.is_empty() {
+                self.vote.string = format!("{command} {parameter}; set nextmap \"{nextmap}\"");
+            } else {
+                self.vote.string = format!("{command} {parameter}");
+            }
+            self.vote.display_string = self.vote.string.clone();
+        } else if key == "nextmap" {
+            if bounded(&host.get_cvar("nextmap"), MAX_STRING_CHARS).is_empty() {
+                self.print(host, slot, "nextmap not set.\n");
+                return;
+            }
+            self.vote.string = "vstr nextmap".to_string();
+            self.vote.display_string = self.vote.string.clone();
+        } else {
+            self.vote.string = format!("{command} \"{parameter}\"");
+            self.vote.display_string = self.vote.string.clone();
+        }
+        host.send_server_command(
+            -1,
+            &format!("print \"{} called a vote.\n\"", client.netname),
+        );
+        self.vote.time = host.time();
+        self.vote.yes = 1;
+        self.vote.no = 0;
+        for candidate in 0..host.max_clients() {
+            let c = host.client(candidate);
+            host.set_vote(candidate, false, c.eflags & EF_TEAMVOTED != 0);
+        }
+        host.set_vote(slot, true, client.eflags & EF_TEAMVOTED != 0);
+        host.set_configstring(8, &format!("{}", self.vote.time));
+        host.set_configstring(9, &self.vote.display_string);
+        host.set_configstring(10, &format!("{}", self.vote.yes));
+        host.set_configstring(11, &format!("{}", self.vote.no));
+    }
+
+    /// `vote` — casts one shared vote.
+    pub fn vote<H: GameCommandHost>(&mut self, host: &mut H, slot: usize, argv: &[String]) {
+        if self.vote.time == 0 {
+            self.print(host, slot, "No vote in progress.\n");
+            return;
+        }
+        let client = host.client(slot);
+        if client.eflags & EF_VOTED != 0 {
+            self.print(host, slot, "Vote already cast.\n");
+            return;
+        }
+        if client.team == TEAM_SPECTATOR {
+            self.print(host, slot, "Not allowed to vote as spectator.\n");
+            return;
+        }
+        self.print(host, slot, "Vote cast.\n");
+        host.set_vote(slot, true, client.eflags & EF_TEAMVOTED != 0);
+        let text = argv.get(1).cloned().unwrap_or_default();
+        let first = text.chars().next().unwrap_or(' ');
+        let second = text.chars().nth(1).unwrap_or('\0');
+        if first == 'y' || second == 'Y' || second == '1' {
+            self.vote.yes = self.vote.yes.wrapping_add(1);
+            host.set_configstring(10, &format!("{}", self.vote.yes));
+        } else {
+            self.vote.no = self.vote.no.wrapping_add(1);
+            host.set_configstring(11, &format!("{}", self.vote.no));
+        }
+    }
+
+    /// `callteamvote` — opens a per-team `leader` vote.
+    pub fn call_team_vote<H: GameCommandHost>(
+        &mut self,
+        host: &mut H,
+        slot: usize,
+        argv: &[String],
+    ) -> Result<(), String> {
+        let client = host.client(slot);
+        let team = client.team;
+        let offset = if team == TEAM_RED {
+            0
+        } else if team == TEAM_BLUE {
+            1
+        } else {
+            return Ok(());
+        };
+        if !host.settings().allow_vote {
+            self.print(host, slot, "Voting not allowed here.\n");
+            return Ok(());
+        }
+        if self.team_votes[offset].time != 0 {
+            self.print(host, slot, "A team vote is already in progress.\n");
+            return Ok(());
+        }
+        if client.team_vote_count >= MAX_VOTE_COUNT {
+            self.print(host, slot, "You have called the maximum number of team votes.\n");
+            return Ok(());
+        }
+        let command = argv.get(1).cloned().unwrap_or_default();
+        let mut parameter = String::new();
+        for (index, arg) in argv.iter().enumerate().skip(2) {
+            if index > 2 {
+                parameter.push(' ');
+            }
+            if parameter.len() >= MAX_STRING_CHARS {
+                return Err("Team vote arguments overflow the source string buffer".to_string());
+            }
+            parameter.push_str(&bounded(arg, MAX_STRING_CHARS - parameter.len()));
+        }
+        if command.contains(';') || parameter.contains(';') {
+            self.print(host, slot, "Invalid vote string.\n");
+            return Ok(());
+        }
+        if command.to_ascii_lowercase() != "leader" {
+            self.print(host, slot, "Invalid vote string.\n");
+            self.print(host, slot, "Team vote commands are: leader <player>.\n");
+            return Ok(());
+        }
+        let mut target = slot as i32;
+        if !parameter.is_empty() {
+            let mut digits = 0usize;
+            for ch in parameter.chars() {
+                if digits < 3 && ch.is_ascii_digit() {
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits >= 3 || parameter.chars().nth(digits).is_none() {
+                target = crate::q3_config::game_atoi(&parameter);
+                if target < 0 || target >= host.max_clients() as i32 {
+                    self.print(host, slot, &format!("Bad client slot: {target}\n"));
+                    return Ok(());
+                }
+                if !host.client(target as usize).inuse {
+                    self.print(host, slot, &format!("Client {target} is not active\n"));
+                    return Ok(());
+                }
+            } else {
+                let name = clean_name(&parameter);
+                let mut found = -1i32;
+                for candidate in 0..host.max_clients() {
+                    let c = host.client(candidate);
+                    if c.connected != 0 && c.team == team && clean_name(&c.netname) == name {
+                        found = candidate as i32;
+                        break;
+                    }
+                }
+                if found < 0 {
+                    self.print(host, slot, &format!("{parameter} is not a valid player on your team.\n"));
+                    return Ok(());
+                }
+                target = found;
+            }
+        }
+        self.team_votes[offset].string = format!("{command} {target}");
+        for candidate in 0..host.max_clients() {
+            let c = host.client(candidate);
+            if c.connected != 0 && c.team == team {
+                host.send_server_command(
+                    candidate as i32,
+                    &format!("print \"{} called a team vote.\n\"", client.netname),
+                );
+            }
+        }
+        self.team_votes[offset].time = host.time();
+        self.team_votes[offset].yes = 1;
+        self.team_votes[offset].no = 0;
+        for candidate in 0..host.max_clients() {
+            let c = host.client(candidate);
+            if c.team == team {
+                host.set_vote(candidate, c.eflags & EF_VOTED != 0, false);
+            }
+        }
+        host.set_vote(slot, client.eflags & EF_VOTED != 0, true);
+        host.set_configstring(12 + offset as i32, &format!("{}", self.team_votes[offset].time));
+        host.set_configstring(14 + offset as i32, &self.team_votes[offset].string.clone());
+        host.set_configstring(16 + offset as i32, &format!("{}", self.team_votes[offset].yes));
+        host.set_configstring(18 + offset as i32, &format!("{}", self.team_votes[offset].no));
+        Ok(())
+    }
+
+    /// `teamvote` — casts one team vote.
+    pub fn team_vote<H: GameCommandHost>(&mut self, host: &mut H, slot: usize, argv: &[String]) {
+        let client = host.client(slot);
+        let team = client.team;
+        let offset = if team == TEAM_RED {
+            0
+        } else if team == TEAM_BLUE {
+            1
+        } else {
+            return;
+        };
+        if self.team_votes[offset].time == 0 {
+            self.print(host, slot, "No team vote in progress.\n");
+            return;
+        }
+        if client.eflags & EF_TEAMVOTED != 0 {
+            self.print(host, slot, "Team vote already cast.\n");
+            return;
+        }
+        self.print(host, slot, "Team vote cast.\n");
+        host.set_vote(slot, client.eflags & EF_VOTED != 0, true);
+        let text = argv.get(1).cloned().unwrap_or_default();
+        let first = text.chars().next().unwrap_or(' ');
+        let second = text.chars().nth(1).unwrap_or('\0');
+        if first == 'y' || second == 'Y' || second == '1' {
+            self.team_votes[offset].yes = self.team_votes[offset].yes.wrapping_add(1);
+            host.set_configstring(16 + offset as i32, &format!("{}", self.team_votes[offset].yes));
+        } else {
+            self.team_votes[offset].no = self.team_votes[offset].no.wrapping_add(1);
+            host.set_configstring(18 + offset as i32, &format!("{}", self.team_votes[offset].no));
+        }
+    }
+
+    /// `setviewpos` — cheats gate, arity gate, host teleport.
+    pub fn set_view_position<H: GameCommandHost>(&self, host: &mut H, slot: usize, argv: &[String]) {
+        if !host.settings().cheats {
+            self.print(host, slot, "Cheats are not enabled on this server.\n");
+            return;
+        }
+        if argv.len() != 5 {
+            self.print(host, slot, "usage: setviewpos x y z yaw\n");
+            return;
+        }
+        let num = |s: &str| -> f64 {
+            s.parse::<f64>().unwrap_or(0.0)
+        };
+        host.teleport(
+            slot,
+            (num(&argv[1]), num(&argv[2]), num(&argv[3])),
+            (0.0, num(&argv[4]), 0.0),
+        );
+    }
+
+    /// `follow <slot>` — resolves and validates the follow target.
+    pub fn follow<H: GameCommandHost>(&mut self, host: &mut H, slot: usize, argv: &[String]) -> bool {
+        let client = host.client(slot);
+        if argv.len() != 2 {
+            if client.spectator_state == SPEC_FOLLOW {
+                host.clear_follow(slot);
+            }
+            return false;
+        }
+        let Some(target) = self.client_number_from_string(host, slot, &argv[1]) else {
+            return false;
+        };
+        if target == slot || host.client(target).team == TEAM_SPECTATOR {
+            return false;
+        }
+        if host.settings().game_type == GT_TOURNAMENT && client.team == TEAM_FREE {
+            host.set_losses(slot, client.losses + 1);
+        }
+        if client.team != TEAM_SPECTATOR {
+            host.apply_team(slot, TEAM_SPECTATOR, SPEC_FREE, 0);
+        }
+        host.apply_team(slot, TEAM_SPECTATOR, SPEC_FOLLOW, target as i32);
+        true
+    }
+
+    /// Top-level `dispatch` routing (`dispatchCommand` switch).
+    /// Returns the routed command name for host fallthrough.
+    pub fn dispatch<H: GameCommandHost>(
+        &mut self,
+        host: &mut H,
+        slot: usize,
+        argv: &[String],
+    ) -> Option<GameCommandRoute> {
+        if !(0..host.max_clients()).contains(&slot) || !host.client(slot).has_client {
+            return None;
+        }
+        let command = argv.get(0).cloned().unwrap_or_default();
+        let key = command.to_ascii_lowercase();
+        match key.as_str() {
+            "say" => {
+                self.say_command(host, slot, argv, SayMode::All, false);
+                return Some(GameCommandRoute::Say);
+            }
+            "say_team" => {
+                self.say_command(host, slot, argv, SayMode::Team, false);
+                return Some(GameCommandRoute::SayTeam);
+            }
+            "tell" => {
+                self.tell(host, slot, argv);
+                return Some(GameCommandRoute::Tell);
+            }
+            "vsay" => {
+                if argv.len() >= 2 {
+                    self.voice(host, slot, None, SayMode::All, &concat_args(argv, 1), false);
+                }
+                return Some(GameCommandRoute::VoiceSay);
+            }
+            "vsay_team" => {
+                if argv.len() >= 2 {
+                    self.voice(host, slot, None, SayMode::Team, &concat_args(argv, 1), false);
+                }
+                return Some(GameCommandRoute::VoiceSayTeam);
+            }
+            "vtell" => {
+                self.voice_tell(host, slot, argv, false);
+                return Some(GameCommandRoute::VoiceTell);
+            }
+            "vosay" => {
+                if argv.len() >= 2 {
+                    self.voice(host, slot, None, SayMode::All, &concat_args(argv, 1), true);
+                }
+                return Some(GameCommandRoute::VoiceOnlySay);
+            }
+            "vosay_team" => {
+                if argv.len() >= 2 {
+                    self.voice(host, slot, None, SayMode::Team, &concat_args(argv, 1), true);
+                }
+                return Some(GameCommandRoute::VoiceOnlySayTeam);
+            }
+            "votell" => {
+                self.voice_tell(host, slot, argv, true);
+                return Some(GameCommandRoute::VoiceOnlyTell);
+            }
+            "vtaunt" => {
+                let id = self.voice_taunt_id(host, slot);
+                self.voice(host, slot, None, SayMode::All, &id, false);
+                return Some(GameCommandRoute::VoiceTaunt);
+            }
+            "score" => {
+                return Some(GameCommandRoute::Score);
+            }
+            _ => {}
+        }
+        if host_intermission(host) {
+            self.say_command(host, slot, argv, SayMode::All, true);
+            return Some(GameCommandRoute::Say);
+        }
+        match key.as_str() {
+            "give" => Some(GameCommandRoute::Give),
+            "god" => {
+                self.toggle(host, slot, "god");
+                Some(GameCommandRoute::Toggle)
+            }
+            "notarget" => {
+                self.toggle(host, slot, "notarget");
+                Some(GameCommandRoute::Toggle)
+            }
+            "noclip" => {
+                self.toggle(host, slot, "noclip");
+                Some(GameCommandRoute::Toggle)
+            }
+            "kill" => {
+                self.kill(host, slot);
+                Some(GameCommandRoute::Kill)
+            }
+            "teamtask" => {
+                self.team_task(host, slot, argv);
+                Some(GameCommandRoute::TeamTask)
+            }
+            "levelshot" => {
+                self.levelshot(host, slot);
+                Some(GameCommandRoute::Levelshot)
+            }
+            "follow" => {
+                self.follow(host, slot, argv);
+                Some(GameCommandRoute::Follow)
+            }
+            "follownext" => Some(GameCommandRoute::FollowCycle(1)),
+            "followprev" => Some(GameCommandRoute::FollowCycle(-1)),
+            "team" => {
+                self.team_command(host, slot, argv);
+                Some(GameCommandRoute::Team)
+            }
+            "where" => {
+                let line = host.read_vtos(slot);
+                self.print(host, slot, &format!("{line}\n"));
+                Some(GameCommandRoute::Where)
+            }
+            "callvote" => {
+                self.call_vote(host, slot, argv);
+                Some(GameCommandRoute::CallVote)
+            }
+            "vote" => {
+                self.vote(host, slot, argv);
+                Some(GameCommandRoute::Vote)
+            }
+            "callteamvote" => {
+                let _ = self.call_team_vote(host, slot, argv);
+                Some(GameCommandRoute::CallTeamVote)
+            }
+            "teamvote" => {
+                self.team_vote(host, slot, argv);
+                Some(GameCommandRoute::TeamVote)
+            }
+            "gc" => {
+                self.game_command(host, slot, argv);
+                Some(GameCommandRoute::GameCommand)
+            }
+            "setviewpos" => {
+                self.set_view_position(host, slot, argv);
+                Some(GameCommandRoute::SetViewPosition)
+            }
+            "stats" => Some(GameCommandRoute::Stats),
+            _ => {
+                self.print(host, slot, &format!("unknown cmd {command}\n"));
+                Some(GameCommandRoute::Unknown)
+            }
+        }
+    }
+
+    /// `voiceTell <slot> <id>` (`vtell` / `votell`).
+    pub fn voice_tell<H: GameCommandHost>(&self, host: &mut H, slot: usize, argv: &[String], voice_only: bool) -> bool {
+        if argv.len() < 2 {
+            return false;
+        }
+        let target = crate::q3_config::game_atoi(&argv[1]);
+        if target < 0 || target >= host.max_clients() as i32 {
+            return false;
+        }
+        let target_client = host.client(target as usize);
+        if !target_client.inuse || !target_client.has_client {
+            return false;
+        }
+        let id = concat_args(argv, 2);
+        host.log(&format!(
+            "vtell: {} to {}: {id}\n",
+            host.client(slot).netname, target_client.netname
+        ));
+        self.voice(host, slot, Some(target as usize), SayMode::Tell, &id, voice_only);
+        if (target as usize) != slot && !host.client(slot).bot {
+            self.voice(host, slot, Some(slot), SayMode::Tell, &id, voice_only);
+        }
+        true
+    }
+}
+
+/// `dispatch` routing result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameCommandRoute {
+    Say,
+    SayTeam,
+    Tell,
+    VoiceSay,
+    VoiceSayTeam,
+    VoiceTell,
+    VoiceOnlySay,
+    VoiceOnlySayTeam,
+    VoiceOnlyTell,
+    VoiceTaunt,
+    Score,
+    Give,
+    Toggle,
+    Kill,
+    TeamTask,
+    Levelshot,
+    Follow,
+    FollowCycle(i32),
+    Team,
+    Where,
+    CallVote,
+    Vote,
+    CallTeamVote,
+    TeamVote,
+    GameCommand,
+    SetViewPosition,
+    Stats,
+    Unknown,
+}
+
+/// Scoreboard row (`g_cmds.c` `Cmd_Score_f` entry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreboardRow {
+    pub slot: i32,
+    pub score: i32,
+    pub ping: i32,
+    pub minutes: i32,
+    pub powerups: i32,
+    pub accuracy: i32,
+    pub impressive: i32,
+    pub excellent: i32,
+    pub gauntlet: i32,
+    pub defend: i32,
+    pub assist: i32,
+    pub perfect: i32,
+    pub captures: i32,
+}
+
+/// `set_info_value` for `teamtask` (`core/cvars/info.ts` minimal
+/// support): replaces or appends `key\value`, capped at 1023 chars.
+pub fn set_info_value(userinfo: &str, key: &str, value: &str) -> String {
+    let pair = format!("{key}\\{value}");
+    let (mut out, found) = rewrite_info_pair(userinfo, key, value);
+    if !found {
+        out.push_str(&pair);
+    }
+    out.chars().take(1023).collect()
+}
+
+fn rewrite_info_pair(userinfo: &str, key: &str, value: &str) -> (String, bool) {
+    let tokens: Vec<&str> = userinfo.split('\\').collect();
+    let mut out = String::new();
+    let mut found = false;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if index + 1 < tokens.len() && tokens[index] == key {
+            out.push_str(key);
+            out.push('\\');
+            out.push_str(value);
+            out.push('\\');
+            found = true;
+            index += 2;
+        } else {
+            if index > 0 {
+                out.push('\\');
+            }
+            out.push_str(tokens[index]);
+            index += 1;
+        }
+    }
+    let trimmed = out.trim_start_matches('\\').to_string();
+    (trimmed, found)
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn same_team<H: GameCommandHost>(host: &H, first: i32, second: i32) -> bool {
+    if host.settings().game_type < GT_TEAM {
+        return true;
+    }
+    first == second && first != TEAM_FREE && first != TEAM_SPECTATOR
+}
+
+fn pick_team_key<H: GameCommandHost>(host: &H, slot: usize) -> i32 {
+    let mut red = 0i32;
+    let mut blue = 0i32;
+    for candidate in 0..host.max_clients() {
+        if candidate == slot {
+            continue;
+        }
+        match host.client(candidate).team {
+            TEAM_RED => red += 1,
+            TEAM_BLUE => blue += 1,
+            _ => {}
+        }
+    }
+    if red <= blue {
+        TEAM_RED
+    } else {
+        TEAM_BLUE
+    }
+}
+
+/// Intermission gate placeholder: host intermission time is exposed
+/// via `num_non_spectator`'s third component (0 == playing).
+fn host_intermission<H: GameCommandHost>(host: &H) -> bool {
+    host.num_non_spectator().2 != 0
+}

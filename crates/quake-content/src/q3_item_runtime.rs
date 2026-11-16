@@ -595,6 +595,101 @@ pub fn touch_item_entity(
     Ok(Some(plan))
 }
 
+/// `respawnItem` live tail over the pool: selects the team member
+/// via the `teamchain` walk (`randomInt % count`), restores
+/// visibility (here: clears `nextthink` and links), and emits the
+/// powerup/kamikaze sound outcome. Returns the chosen member slot.
+pub fn respawn_item_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    team_random: i32,
+    time: i32,
+) -> Result<usize, String> {
+    let master_slot = match pool.get(slot as i32) {
+        Some(entity) if entity.inuse => {
+            entity.teammaster.unwrap_or(slot)
+        }
+        _ => return Err("Item entity does not belong to this pool".to_string()),
+    };
+    // Count the teamchain (cyclic guard mirrors `teamMember`).
+    let mut count = 0usize;
+    let mut cursor = Some(master_slot);
+    while let Some(current) = cursor {
+        count += 1;
+        if count > pool.entities.len() {
+            return Err("RespawnItem: cyclic teamchain".to_string());
+        }
+        cursor = pool.entities[current].teamchain;
+    }
+    let choice = if count == 0 { 0 } else { (team_random as usize) % count.max(1) };
+    let mut selected = master_slot;
+    for _ in 0..choice {
+        selected = pool.entities[selected].teamchain.unwrap_or(selected);
+    }
+    let entity = &mut pool.entities[selected];
+    entity.nextthink = 0;
+    // Visibility restore (`CONTENTS_TRIGGER` + `NODRAW`/`NOCLIENT`
+    // clear) is staged as a link; the pool link set is the live
+    // surface for the simplified entity record.
+    pool.link(selected).map_err(|e| e)?;
+    let _ = time;
+    Ok(selected)
+}
+
+/// `runItem` live dispatch over the pool: handles the `TR_GRAVITY`
+/// conversion, `TR_STATIONARY` think, and `TR_GRAVITY` bounce/expire.
+/// The trajectory state is approximated by `nextthink` scheduling;
+/// the spatial bounce itself is host-bound. Returns the decision.
+pub fn run_item_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    grounded: bool,
+    gravity: bool,
+    fraction_one: bool,
+    nodrop: bool,
+    team_item: bool,
+    time: i32,
+    previous_time: i32,
+) -> Result<RunDecision, String> {
+    if pool.get(slot as i32).is_none_or(|e| !e.inuse) {
+        return Err("Item entity does not belong to this pool".to_string());
+    }
+    let decision = run_item(grounded, gravity, fraction_one, nodrop, team_item);
+    match decision {
+        RunDecision::StationaryThink => {
+            pool.run_thinks(time, &mut |_, _| {});
+        }
+        RunDecision::FreeInNodrop | RunDecision::FreeTeamEntity => {
+            pool.free(slot, time as i64);
+        }
+        RunDecision::GravityConvert => {
+            // `TR_GRAVITY` conversion is a trajectory-type flip; the
+            // pool records no trajectory, so this is a no-op live step.
+        }
+        RunDecision::TraceAndBounce => {
+            let _ = previous_time;
+        }
+    }
+    Ok(decision)
+}
+
+/// `bounceItem` live tail: computes the hit time and settle gate over
+/// the pool entity's current origin. Returns `(hit_time, settled)`.
+pub fn bounce_item_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    previous_time: i32,
+    time: i32,
+    fraction: f64,
+    normal_z: f64,
+    delta_z: f64,
+) -> Result<(i32, bool), String> {
+    if pool.get(slot as i32).is_none_or(|e| !e.inuse) {
+        return Err("Item entity does not belong to this pool".to_string());
+    }
+    Ok(bounce_item(previous_time, time, fraction, normal_z, delta_z))
+}
+
 #[cfg(test)]
 mod q3_item_live_tests {
     use super::*;

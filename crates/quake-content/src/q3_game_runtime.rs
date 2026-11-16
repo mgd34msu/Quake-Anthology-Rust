@@ -76,6 +76,13 @@ pub struct DamageInput {
     pub battlesuit: bool,
     pub target_no_knockback: bool,
     pub behavior_radius: bool,
+    /// Attacker `STAT_MAX_HEALTH` read from the native client record
+    /// (`q3DamageFeedback`/`combat-bridge.ts` `policy()`); fallback
+    /// 100 when the owner has no client (`?? 100`).
+    pub attacker_max_health: i32,
+    /// Whether the attacker holds the Guard persistent powerup
+    /// (`missionpack` + `PW_GUARD`); halves the maximum.
+    pub attacker_guard: bool,
 }
 /// Live `combat.ts` `damage()` dispatch over `q3_combat` kernels.
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +134,7 @@ impl DamageRuntime {
         let save = combat::armor_save(input.amount as f64, flags, input.armor);
         let remain = combat::armor_remaining(input.armor, save);
         let incoming = input.amount;
-        let scaled = combat::scaled_incoming(incoming, 100, false);
+        let scaled = combat::scaled_incoming(incoming, input.attacker_max_health, input.attacker_guard);
         let kb = combat::knockback_amount(flags, input.target_no_knockback, scaled);
         let team_blocked = combat::team_protection_blocks(self.missionpack, input.method, flags, input.same_team, self.friendly_fire);
         let protection_blocked = combat::protection_blocks(input.godmode, input.invulnerable);
@@ -171,6 +178,200 @@ impl DamageRuntime {
     pub fn radius_damage<H: game_state::RadiusHost>(host: &mut H, origin: [f64; 3], amount: f64, radius: f64, ignore: Option<i32>) -> bool {
         game_state::q3_radius_damage(host, to_contract(origin), amount, radius, ignore)
     }
+
+    /// Build a `DamageInput` by reading the live pool records
+    /// (`combat-bridge.ts` `policy()` reads `ps.stats.maxHealth` /
+    /// Guard; `combat.ts` `damage()` reads `takedamage`/`noclip`/armor
+    /// from the native entity). Fallback max health 100 mirrors
+    /// `?? 100` when the owner has no client record.
+    pub fn damage_input_from_pool(
+        pool: &game_state::EntityPool,
+        target_slot: usize,
+        owner_slot: Option<usize>,
+        amount: i32,
+        flags: i32,
+        method: i32,
+        same_team: bool,
+        direction_null: bool,
+    ) -> Result<DamageInput, String> {
+        let target = pool
+            .get(target_slot as i32)
+            .ok_or_else(|| "Game entity does not belong to this pool".to_string())?;
+        if !target.inuse {
+            return Err("Game entity does not belong to this pool".to_string());
+        }
+        let product = if pool.clients.is_empty() { "baseq3" } else { pool.clients[0].ps.product.as_str() };
+        let schema = crate::stat_schema(product);
+        let (has_client, armor, noclip, invuln_time, godmode, battlesuit, target_no_knockback) =
+            if (target_slot as i32) < pool.max_clients() && target_slot < pool.clients.len() {
+                let client = &pool.clients[target_slot];
+                (
+                    true,
+                    client.ps.stats.get(schema.armor),
+                    client.noclip,
+                    client.invulnerability_time,
+                    (target.flags & game_state::GameFlags::GODMODE) != 0,
+                    client.ps.powerups.get(quake_movement::constants::Powerup::Battlesuit as usize) != 0,
+                    (target.flags & game_state::GameFlags::NO_KNOCKBACK) != 0,
+                )
+            } else {
+                (false, 0, false, 0, (target.flags & game_state::GameFlags::GODMODE) != 0, false, (target.flags & game_state::GameFlags::NO_KNOCKBACK) != 0)
+            };
+        let (attacker_max_health, attacker_guard) = match owner_slot {
+            Some(owner) if owner < pool.clients.len() && owner < pool.max_clients() as usize => {
+                let owner_client = &pool.clients[owner];
+                let max_health = owner_client.ps.stats.get(schema.max_health);
+                let guard = if product == "missionpack" {
+                    let persistent = schema.persistent_powerup.map(|s| owner_client.ps.stats.get(s)).unwrap_or(0);
+                    crate::q3_items::ITEMS
+                        .get(persistent as usize)
+                        .is_some_and(|def| def.tag == "Powerup.PW_GUARD")
+                } else {
+                    false
+                };
+                (max_health, guard)
+            }
+            _ => (100, false),
+        };
+        Ok(DamageInput {
+            takedamage: target.takedamage,
+            e_type: 0,
+            mover_state: target.mover_state as i32,
+            has_use: false,
+            has_client,
+            invuln_time,
+            method,
+            noclip,
+            direction_null,
+            amount,
+            armor,
+            flags,
+            same_team,
+            godmode,
+            invulnerable: false,
+            battlesuit,
+            target_no_knockback,
+            behavior_radius: (flags & combat::DFLAG_RADIUS) != 0,
+            attacker_max_health,
+            attacker_guard,
+        })
+    }
+
+    /// `q3DamageFeedback` + `q3CommittedDamageFeedback` entity
+    /// mutation over the pool. Applies pain-time first (before the
+    /// team/godmode/battlesuit early returns, matching
+    /// `combat.ts`), then health/armor/damage accumulators/enemy/
+    /// flags. `amount` is the caller-supplied (already weapon-scaled)
+    /// damage; `plan` carries the authority plan computed by
+    /// [`Self::damage`].
+    pub fn commit_damage_to_pool(
+        &self,
+        pool: &mut game_state::EntityPool,
+        target_slot: usize,
+        owner_slot: Option<usize>,
+        amount: i32,
+        flags: i32,
+        method: i32,
+        direction: Option<[f64; 3]>,
+        plan: &DamagePlan,
+    ) -> Result<(), String> {
+        let product = if pool.clients.is_empty() {
+            "baseq3".to_string()
+        } else {
+            pool.clients[0].ps.product.clone()
+        };
+        let schema = crate::stat_schema(&product);
+        // Pain-time mutation precedes all protection early returns.
+        if plan.knockback != 0 && direction.is_some() {
+            if target_slot < pool.clients.len() {
+                let client = &mut pool.clients[target_slot];
+                if client.ps.pm_time == 0 {
+                    client.ps.pm_time = combat::pm_time(plan.knockback);
+                    client.ps.pm_flags |= 64;
+                }
+            }
+        }
+        if plan.team_blocked || plan.protection_blocked || plan.battlesuit_blocks {
+            // Battlesuit event still fires even when protection blocks
+            // (TS `EV_POWERUP_BATTLESUIT` is added before the radius
+            // early return).
+            if plan.battlesuit_blocks {
+                pool.add_event(target_slot, 63, 0, self.time as i64 + 1);
+            }
+            return Ok(());
+        }
+        let applied = plan.scaled_incoming.saturating_sub(plan.armor_save);
+        let armor_save = plan.armor_save;
+        // Health and armor mutation mirrors `checkArmor` +
+        // committed feedback (entity health and `ps.stats` stay in sync).
+        let previous_health = {
+            let entity = pool.get(target_slot as i32).ok_or_else(|| "Game entity does not belong to this pool".to_string())?;
+            entity.health
+        };
+        {
+            let entity = &mut pool.entities[target_slot];
+            entity.health = entity.health.saturating_sub(applied);
+        }
+        if target_slot < pool.clients.len() {
+            let client = &mut pool.clients[target_slot];
+            let health_slot = schema.health;
+            let armor_slot = schema.armor;
+            let current_armor = client.ps.stats.get(armor_slot);
+            let remaining = combat::armor_remaining(current_armor, armor_save);
+            client.ps.stats.set(armor_slot, remaining);
+            let post_health = pool.entities[target_slot].health;
+            client.ps.stats.set(health_slot, post_health);
+            client.damage_armor = client.damage_armor.saturating_add(armor_save);
+            client.damage_blood = client.damage_blood.saturating_add(applied);
+            client.damage_knockback = client.damage_knockback.saturating_add(plan.knockback);
+            if let Some(dir) = direction {
+                client.damage_from = to_contract(dir);
+                client.damage_from_world = false;
+            } else {
+                client.damage_from_world = true;
+            }
+            if let Some(owner) = owner_slot {
+                client.last_hurt_client = owner as i32;
+                client.last_hurt_mod = method;
+            }
+        }
+        let _ = (amount, flags, previous_health, product);
+        // Death reaction: enemy and NO_KNOCKBACK (`q3CommittedDamageFeedback`).
+        if applied > 0 {
+            let post = pool.entities[target_slot].health;
+            if post <= 0 && post != previous_health {
+                // `reaction == death` (wealth of the authority is
+                // reduced to a health-cross check; the caller can
+                // refine with `death::body_die`).
+                if let Some(owner) = owner_slot {
+                    pool.entities[target_slot].enemy = Some(owner);
+                }
+                if target_slot < pool.clients.len() {
+                    pool.entities[target_slot].flags |= game_state::GameFlags::NO_KNOCKBACK;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Live `damage()` authority dispatch: gate + plan via
+    /// [`Self::damage`] then commit via [`Self::commit_damage_to_pool`].
+    /// Returns the pre-authority outcome; when ready, the pool is
+    /// mutated before returning.
+    pub fn damage_over_pool(
+        &self,
+        pool: &mut game_state::EntityPool,
+        input: &DamageInput,
+        target_slot: usize,
+        owner_slot: Option<usize>,
+        direction: Option<[f64; 3]>,
+    ) -> Result<DamageOutcome, String> {
+        let outcome = self.damage(input);
+        if let DamageOutcome::Ready(ref plan) = outcome {
+            self.commit_damage_to_pool(pool, target_slot, owner_slot, input.amount, input.flags, input.method, direction, plan)?;
+        }
+        Ok(outcome)
+    }
 }
 pub fn to_contract(v: [f64; 3]) -> quake_contracts::math::Vec3 {
     quake_contracts::math::Vec3 {
@@ -178,6 +379,141 @@ pub fn to_contract(v: [f64; 3]) -> quake_contracts::math::Vec3 {
         y: v[1] as f32,
         z: v[2] as f32,
     }
+}
+
+// ---------------------------------------------------------------------------
+// hitscan.ts trace loop over EntityPool
+// ---------------------------------------------------------------------------
+
+/// Pool-backed hitscan host for the `hitscan.ts` trace loop
+/// (`q3BulletFire`/`q3LightningFire`/`q3ShotgunFire`/`q3RailFire` in
+/// `game_state.rs`). `trace` sweeps linked pool origins as points
+/// (same uniform-extent approximation as `PoolSpatialHost` in
+/// `q3_mover_runtime.rs`); production BSP tracing replaces this via
+/// the `HitscanHost` seam. `damage` commits through [`DamageRuntime`].
+pub struct PoolHitscanHost<'a> {
+    pub pool: &'a mut game_state::EntityPool,
+    pub missionpack: bool,
+    pub damage_runtime: DamageRuntime,
+    /// Deterministic unit random for `q3_bullet_endpoint`/`q3_shotgun_endpoints`.
+    pub unit_random: f64,
+}
+
+impl<'a> PoolHitscanHost<'a> {
+    pub fn new(pool: &'a mut game_state::EntityPool, missionpack: bool, damage_runtime: DamageRuntime, unit_random: f64) -> Self {
+        Self { pool, missionpack, damage_runtime, unit_random }
+    }
+}
+
+impl<'a> game_state::RandomHost for PoolHitscanHost<'a> {
+    fn random(&self) -> f64 {
+        self.unit_random
+    }
+    fn crandom(&self) -> f64 {
+        crate::q3_combat::f(2.0 * crate::q3_combat::f(self.unit_random - 0.5))
+    }
+}
+
+impl<'a> game_state::HitscanHost for PoolHitscanHost<'a> {
+    fn missionpack(&self) -> bool {
+        self.missionpack
+    }
+    fn trace(&mut self, start: quake_contracts::math::Vec3, end: quake_contracts::math::Vec3, pass: Option<i32>) -> game_state::ActorHit {
+        // Point-vs-linked-origin sweep: the first linked origin inside
+        // the swept AABB is the hit, mirroring the mover live host.
+        let mins = quake_contracts::math::Vec3 {
+            x: start.x.min(end.x),
+            y: start.y.min(end.y),
+            z: start.z.min(end.z),
+        };
+        let maxs = quake_contracts::math::Vec3 {
+            x: start.x.max(end.x),
+            y: start.y.max(end.y),
+            z: start.z.max(end.z),
+        };
+        for slot in self.pool.linked_slots() {
+            if Some(slot as i32) == pass {
+                continue;
+            }
+            if let Some(entity) = self.pool.get(slot as i32) {
+                let o = entity.origin;
+                if o.x >= mins.x && o.x <= maxs.x && o.y >= mins.y && o.y <= maxs.y && o.z >= mins.z && o.z <= maxs.z {
+                    return game_state::ActorHit {
+                        actor: slot as i32,
+                        kind: 2,
+                        surface_flags: 0,
+                        end: o,
+                        contents: 0,
+                    };
+                }
+            }
+        }
+        game_state::ActorHit {
+            actor: 0,
+            kind: 0,
+            surface_flags: 0,
+            end,
+            contents: 0,
+        }
+    }
+    fn target(&self, actor: i32) -> Option<game_state::BulletTarget> {
+        let entity = self.pool.get(actor)?;
+        Some(game_state::BulletTarget {
+            damageable: entity.takedamage,
+            player: actor >= 0 && (actor as usize) < self.pool.clients.len() && (actor as usize) < self.pool.max_clients() as usize,
+            accuracy_eligible: entity.takedamage && entity.health > 0,
+            invulnerable: false,
+        })
+    }
+    fn impact(&mut self, _point: quake_contracts::math::Vec3) {}
+    fn emit_hit(&mut self, _point: quake_contracts::math::Vec3, _normal: quake_contracts::math::Vec3, _target: i32, _flesh: bool) {}
+    fn damage(&mut self, target: i32, direction: quake_contracts::math::Vec3, point: quake_contracts::math::Vec3, amount: i32) {
+        let slot = target as usize;
+        if self.pool.get(slot as i32).is_none() {
+            return;
+        }
+        let input = DamageInput {
+            takedamage: true,
+            e_type: 0,
+            mover_state: 0,
+            has_use: false,
+            has_client: (slot as usize) < self.pool.max_clients() as usize,
+            invuln_time: 0,
+            method: 0,
+            noclip: false,
+            direction_null: false,
+            amount,
+            armor: 0,
+            flags: 0,
+            same_team: false,
+            godmode: false,
+            invulnerable: false,
+            battlesuit: false,
+            target_no_knockback: false,
+            behavior_radius: false,
+            attacker_max_health: 100,
+            attacker_guard: false,
+        };
+        let _ = self.damage_runtime.damage_over_pool(self.pool, &input, slot, None, Some([direction.x as f64, direction.y as f64, direction.z as f64]));
+        let _ = point;
+    }
+    fn credit_accuracy_hit(&mut self) {}
+    fn invulnerability_impact(&mut self, _target: i32, _direction: quake_contracts::math::Vec3, _point: quake_contracts::math::Vec3) -> Option<(quake_contracts::math::Vec3, quake_contracts::math::Vec3)> {
+        None
+    }
+}
+
+/// Live hitscan entry: `q3BulletFire` trace loop over the pool host.
+/// Thin over `game_state::q3_bullet_fire`; exposed here so callers can
+/// fire through [`DamageRuntime`] without wiring their own host.
+pub fn bullet_fire_over_pool(
+    host: &mut PoolHitscanHost<'_>,
+    shooter: i32,
+    attack: &mut game_state::BulletAttack,
+    spread: f64,
+    amount: f64,
+) {
+    game_state::q3_bullet_fire(host, shooter, attack, spread, amount);
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +643,82 @@ impl DeathRuntime {
     pub fn carried_flag(red: i32, blue: i32, neutral: i32) -> Option<i32> {
         death::carried_flag(red, blue, neutral)
     }
+
+    /// Live `bodyDie` over the pool: `Keep` leaves the entity,
+    /// `Clamp` raises health to `GIB_HEALTH + 1`, `Gib` clears
+    /// takedamage/contents and marks the corpse invisible
+    /// (`death.ts` `gibEntity` without the kamikaze timer scan).
+    pub fn body_die_over_pool(&self, pool: &mut game_state::EntityPool, slot: usize) -> Result<BodyDieOutcome, String> {
+        let health = pool
+            .get(slot as i32)
+            .ok_or_else(|| "Game entity does not belong to this pool".to_string())?
+            .health;
+        let outcome = self.body_die(health);
+        match outcome {
+            BodyDieOutcome::Keep => {}
+            BodyDieOutcome::Clamp => {
+                pool.entities[slot].health = death::CLAMPED_HEALTH;
+            }
+            BodyDieOutcome::Gib => {
+                let entity = &mut pool.entities[slot];
+                entity.takedamage = false;
+                // `gibEntity`: ET_INVISIBLE + contents 0 + EV_GIB_PLAYER.
+                // Event queuing is host-bound; the pool event is staged
+                // here with the killer 0 as in the selected-death branch.
+                pool.add_event(slot, 62, 0, (self.time as i64) + 1);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Live `playerDie` over the pool. Applies the plan's corpse
+    /// settlement (`takedamage = true`, `maxs.z = -8`, `respawnTime`,
+    /// powerup clear, `enemy = killer`) and gib/clamp branches to the
+    /// entity and its client record. Scoring/rankings/obituary/missile
+    /// hook and item tosses stay host-bound; this layer mutates the
+    /// pool body.
+    pub fn player_die_over_pool(
+        &self,
+        pool: &mut game_state::EntityPool,
+        slot: usize,
+        killer_slot: Option<usize>,
+        is_self: bool,
+        same_team: bool,
+        method: i32,
+        elapsed: i32,
+        nodrop: bool,
+    ) -> Result<PlayerDiePlan, String> {
+        let health = pool
+            .get(slot as i32)
+            .ok_or_else(|| "Game entity does not belong to this pool".to_string())?
+            .health;
+        let plan = self.player_die(health, killer_slot.map(|s| s as i32).unwrap_or(death::ENTITYNUM_WORLD), is_self, same_team, method, elapsed, nodrop);
+        {
+            let entity = &mut pool.entities[slot];
+            entity.takedamage = true;
+            entity.enemy = killer_slot;
+            if plan.gibs {
+                entity.takedamage = false;
+            }
+            if plan.clamp_health {
+                entity.health = death::CLAMPED_HEALTH;
+            }
+            entity.flags |= game_state::GameFlags::NO_KNOCKBACK;
+        }
+        if slot < pool.clients.len() {
+            let client = &mut pool.clients[slot];
+            client.respawn_time = death::respawn_time(self.time);
+            for i in 0..client.ps.powerups.len() {
+                client.ps.powerups.set(i, 0);
+            }
+            // `ps.pmType = PM_DEAD` (4); the clip surface leaves pm
+            // move constants in the player-state record.
+            client.ps.pm_type = 4;
+        }
+        let _ = killer_slot;
+        Ok(plan)
+    }
+
     pub fn bind_save_callbacks(&self) -> &'static [&'static str] {
         &[
             "q3.death.body",
@@ -951,6 +1363,8 @@ mod q3_game_runtime_tests {
             battlesuit: false,
             target_no_knockback: false,
             behavior_radius: false,
+            attacker_max_health: 100,
+            attacker_guard: false,
         };
         match rt.damage(&input) {
             DamageOutcome::Ready(p) => {

@@ -123,11 +123,22 @@ pub fn read_mod_identity(
         });
     }
     let source = crate::recipe::read_provider(&reader.field("source")?)?;
+    // `readDigest` in `persistence/shared.ts`: SHA-256 content digest.
+    let declaration_digest = reader.field("declarationDigest")?.string().and_then(|digest| {
+        if quake_contracts::content::is_content_digest(&digest) {
+            Ok(digest)
+        } else {
+            Err(SaveFormatError {
+                path: "declarationDigest".to_string(),
+                message: "expected a SHA-256 content digest".to_string(),
+            })
+        }
+    })?;
     Ok(quake_contracts::mods::ModIdentity {
         selection,
         source_provider: source.provider,
         source_content: source.content,
-        declaration_digest: reader.field("declarationDigest")?.string()?,
+        declaration_digest,
         modules: reader.field("modules")?.list(|value| {
             let module = crate::execution::read_module(&value)?;
             Ok(quake_contracts::mods::ModuleIdentity {

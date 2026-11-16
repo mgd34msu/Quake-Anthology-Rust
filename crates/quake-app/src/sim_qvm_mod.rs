@@ -420,6 +420,58 @@ pub fn same_declaration_identity(left: &ModIdentity, right: &ModIdentity) -> boo
     same_mod_identity(left, right)
 }
 
+// ---------------------------------------------------------------------------
+// Selected Q3 source creation (`runtime.ts` `createSelectedQ3Arsenal`
+// source leg): product validation over the cache kernel.
+// ---------------------------------------------------------------------------
+
+/// `createSelectedQ3Arsenal` source-leg product gate: only
+/// baseq3/missionpack build a Q3 source. Returns the missionpack flag.
+pub fn create_selected_q3_product(product: &str) -> Result<bool, String> {
+    match product {
+        "baseq3" => Ok(false),
+        "missionpack" => Ok(true),
+        _ => Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+    }
+}
+
+/// `createSelectedQ3Arsenal` source cache: the presented-client cache
+/// with `max_clients` slots. Product validates first so an unsupported
+/// source program fails closed before any state is allocated.
+pub fn create_selected_q3_source(
+    product: &str,
+    max_clients: usize,
+) -> Result<Q3SelectedClientCache, String> {
+    create_selected_q3_product(product)?;
+    Ok(Q3SelectedClientCache::new(max_clients))
+}
+
+/// `ownsEquipment`: the source owns equipment iff its kind is "source"
+/// (primary equipment keeps its own).
+pub fn q3_source_owns_equipment(kind: &str) -> bool {
+    kind == "source"
+}
+
+/// `Q3SelectedSourceHost.equipment` kind resolution.
+pub fn q3_source_equipment_kind(primary_equipment: bool) -> &'static str {
+    if primary_equipment { "primary" } else { "source" }
+}
+
+/// `equipment()` read for restore validation: the saved holdable must
+/// be a holdable whose tag matches (mirrors `restoreEquipment`).
+pub fn q3_source_restored_equipment_ok(
+    saved: &Q3SelectedEquipmentState,
+    holdable_is_holdable: bool,
+    holdable_tag: i64,
+) -> Result<(), String> {
+    q3_validate_restored_equipment(saved, holdable_is_holdable, holdable_tag)
+}
+
+/// `consume` gate: the held item must equal the consumed item.
+pub fn q3_source_consume_ok(held_item: i64, item: i64, is_holdable: bool) -> Result<(), String> {
+    q3_validate_consume(held_item, item, is_holdable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

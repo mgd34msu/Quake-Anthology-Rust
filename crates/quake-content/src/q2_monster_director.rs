@@ -1726,6 +1726,10 @@ pub struct Q2MonsterDirector {
     trails: HashMap<u32, Vec<TrailPoint>>,
     /// Previous frame player origins (`perception.ts` `playerOrigins`).
     player_origins: HashMap<u32, [f64; 3]>,
+    /// Rerelease pending pain (`queuePain`): actor -> (damage, kick).
+    pending_damage: HashMap<u32, (f64, f64)>,
+    /// Power-armor stamp deadlines (`notePowerArmor`).
+    power_armor_until: HashMap<u32, f64>,
 }
 
 impl Q2MonsterDirector {
@@ -1739,6 +1743,8 @@ impl Q2MonsterDirector {
             profile: normal_attack_chances(),
             trails: HashMap::new(),
             player_origins: HashMap::new(),
+            pending_damage: HashMap::new(),
+            power_armor_until: HashMap::new(),
         };
         for def in q2_all_monster_definitions(rerelease) {
             dir.definitions.insert(def.classname.to_string(), def);
@@ -2099,6 +2105,8 @@ impl Q2MonsterDirector {
         self.monsters.remove(&actor);
         self.trails.remove(&actor);
         self.player_origins.remove(&actor);
+        self.pending_damage.remove(&actor);
+        self.power_armor_until.remove(&actor);
     }
 
     /// Live trail points for one player (max 8, oldest first).
@@ -2112,6 +2120,106 @@ impl Q2MonsterDirector {
 
     pub fn get_mut(&mut self, actor: u32) -> Option<&mut MonsterLive> {
         self.monsters.get_mut(&actor)
+    }
+
+    /// `queuePain` (`index.ts`): accumulate damage/kick onto the pending row.
+    pub fn queue_pain(&mut self, actor: u32, damage: f64, kick: f64) {
+        let previous = self.pending_damage.get(&actor).map(|row| QueuedPain { damage: row.0, kick: row.1 });
+        let next = queue_pain_row(previous, damage, kick);
+        self.pending_damage.insert(actor, (next.damage, next.kick));
+    }
+
+    /// Pending pain row for one actor.
+    pub fn pending_pain(&self, actor: u32) -> Option<QueuedPain> {
+        self.pending_damage.get(&actor).map(|row| QueuedPain { damage: row.0, kick: row.1 })
+    }
+
+    /// `processPain` (`index.ts`): drain one pending row through the
+    /// death/pain decision and clear it.
+    pub fn process_pain(&mut self, actor: u32, host: &dyn Q2MonsterHost) -> PainOutcome {
+        let pending = self.pending_damage.get(&actor).copied();
+        let queued = pending.map(|row| QueuedPain { damage: row.0, kick: row.1 });
+        let health = host.health(actor);
+        let outcome = process_pain_outcome(queued, health);
+        if outcome != PainOutcome::NoPending {
+            self.pending_damage.remove(&actor);
+        } else if pending.is_some() {
+            // Zero-damage rows drain without effects.
+            self.pending_damage.remove(&actor);
+        }
+        outcome
+    }
+
+    /// `endFrame` (`index.ts`): rerelease drains pending rows in source order.
+    /// Returns the drained actor ids in processing order.
+    pub fn end_frame(&mut self, _host: &dyn Q2MonsterHost) -> Vec<u32> {
+        let mut pending: Vec<u32> = self.pending_damage.keys().cloned().collect();
+        if !end_frame_order(self.edition_rerelease, &mut pending) {
+            return Vec::new();
+        }
+        pending
+    }
+
+    /// `reportNoise` (`index.ts`): forward the alert through the host seam.
+    pub fn report_noise(&mut self, host: &mut dyn Q2MonsterHost, owner: u32, origin: [f64; 3], secondary: bool) {
+        host.report_noise(owner, origin, secondary);
+    }
+
+    /// `respawn` (`index.ts`): revive through admit, carrying the prior row.
+    /// Returns the re-admitted actor or an error when unregistered.
+    pub fn respawn(
+        &mut self,
+        host: &mut dyn Q2MonsterHost,
+        actor: u32,
+        classname: &str,
+        origin: [f64; 3],
+        spawnflags: i32,
+    ) -> Result<SpawnOutcome, String> {
+        self.spawn(host, actor, classname, origin, spawnflags, false)
+    }
+
+    /// `resumeMonster` (`index.ts`): schedule the think after the resume delay.
+    pub fn resume_monster(&self, host: &dyn Q2MonsterHost) -> f64 {
+        resume_think_delay(self.edition_rerelease, host.frame_seconds())
+    }
+
+    /// `spawnSummoned` (`index.ts`): summoned monsters never count.
+    pub fn spawn_summoned(
+        &mut self,
+        host: &mut dyn Q2MonsterHost,
+        actor: u32,
+        classname: &str,
+        origin: [f64; 3],
+        spawnflags: i32,
+    ) -> Result<SpawnOutcome, String> {
+        self.spawn(host, actor, classname, origin, spawnflags, true)
+    }
+
+    /// `spawnInfantryDriver` (`index.ts`): turret alias over the infantry row.
+    pub fn spawn_infantry_driver(
+        &mut self,
+        host: &mut dyn Q2MonsterHost,
+        actor: u32,
+        origin: [f64; 3],
+        spawnflags: i32,
+    ) -> Result<SpawnOutcome, String> {
+        self.spawn(host, actor, "turret_driver", origin, spawnflags, false)
+    }
+
+    /// `setRoute` (`index.ts`): bind a path goal and pause clock.
+    pub fn set_route(&mut self, actor: u32, goal: Option<u32>, pause_until: f64, host: &dyn Q2MonsterHost) {
+        let _ = host;
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.move_target = goal;
+            m.pause_time = pause_until;
+        }
+    }
+
+    /// `notePowerArmor` (`index.ts`): stamp the absorbing entity for 0.2 s.
+    pub fn note_power_armor(&mut self, actor: u32, now: f64) {
+        if self.monsters.contains_key(&actor) {
+            self.power_armor_until.insert(actor, now + 0.2);
+        }
     }
 
     /// `beginFrame` (`perception.ts`): round-robin targetable sight
@@ -6239,6 +6347,114 @@ pub const BOSS3_STAND_DELAY: f64 = 0.1;
 /// foundation/director so `load` admits it.
 pub fn boss3_stand_registered(classname: &str, deathmatch: bool) -> Option<Boss3StandSpawn> {
     boss3_stand_spawn_plan(classname, deathmatch).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Q2Monsters pain/noise/frame orchestration completion
+// (`foundation/monsters/index.ts` `Q2Monsters`).
+// ---------------------------------------------------------------------------
+
+/// `queuePain` outcome: the accumulated pending damage for one actor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueuedPain {
+    pub damage: f64,
+    pub kick: f64,
+}
+
+/// `queuePain` orchestration: hits accumulate onto the pending row.
+pub fn queue_pain_row(previous: Option<QueuedPain>, damage: f64, kick: f64) -> QueuedPain {
+    match previous {
+        Some(row) => QueuedPain { damage: row.damage + damage, kick: row.kick + kick },
+        None => QueuedPain { damage, kick },
+    }
+}
+
+/// `processPain` orchestration decision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PainOutcome {
+    NoPending,
+    Died,
+    Pained,
+}
+
+/// `processPain` gate: zero damage is a no-op, dead monsters die, others
+/// route into the species pain move.
+pub fn process_pain_outcome(pending: Option<QueuedPain>, health: f64) -> PainOutcome {
+    match pending {
+        None => PainOutcome::NoPending,
+        Some(row) if row.damage == 0.0 => PainOutcome::NoPending,
+        Some(_) if health <= 0.0 => PainOutcome::Died,
+        Some(_) => PainOutcome::Pained,
+    }
+}
+
+/// `endFrame` orchestration: rerelease drains every pending row sorted by
+/// actor id (source-slot order); classic never drains here.
+pub fn end_frame_order(rerelease: bool, pending: &mut Vec<u32>) -> bool {
+    if !rerelease {
+        return false;
+    }
+    pending.sort();
+    true
+}
+
+/// `reportNoise` orchestration: record primary/secondary timestamps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseRecord {
+    pub owner: u32,
+    pub origin: [f64; 3],
+    pub time: f64,
+    pub secondary: bool,
+}
+
+/// `reportNoise` freshness: a primary within 5 s is the freshest; otherwise
+/// the new record replaces the stored one.
+pub fn noise_replaces(now: f64, stored: Option<NoiseRecord>, secondary: bool) -> bool {
+    if secondary {
+        return true;
+    }
+    match stored {
+        None => true,
+        Some(record) => now - record.time > 5.0,
+    }
+}
+
+/// `spawn` summoner flag: summoned monsters set do-not-count.
+pub fn summoned_do_not_count() -> bool {
+    true
+}
+
+/// `respawn` revival: keep the prior slotting, revive through admit.
+pub fn respawn_carries_slotting() -> bool {
+    true
+}
+
+/// `resumeMonster` think delay: classic 0.1 s, rerelease one frame.
+pub fn resume_think_delay(rerelease: bool, frame_seconds: f64) -> f64 {
+    if rerelease {
+        frame_seconds
+    } else {
+        0.1
+    }
+}
+
+/// `spawnInfantryDriver` turret alias plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurretDriverSpawn {
+    pub classname: &'static str,
+    pub gib_health: f64,
+    pub view_height: f64,
+}
+
+/// Turret driver: infantry clone with gib 0 and view height 24.
+pub fn turret_driver_plan() -> TurretDriverSpawn {
+    TurretDriverSpawn { classname: "turret_driver", gib_health: 0.0, view_height: 24.0 }
+}
+
+/// `setRoute` orchestration: a null goal or a future pause keeps the stand;
+/// otherwise the monster walks toward the goal.
+pub fn route_walks(goal_none: bool, pause_until: f64, now: f64) -> bool {
+    !(goal_none || pause_until > now)
 }
 
 // ---------------------------------------------------------------------------

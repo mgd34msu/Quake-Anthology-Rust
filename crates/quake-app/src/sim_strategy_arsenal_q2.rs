@@ -12,6 +12,9 @@
 use std::collections::HashMap;
 
 use quake_content::q2_weapon_definitions::{Q2WeaponDefinition, Q2_BASE_WEAPONS};
+use quake_world::gameplay::SelectedPickupWeapon;
+
+use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
 /// Weapon turn phase (`Q2WeaponState` phase).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,6 +389,132 @@ impl Q2SelectedArsenal {
         self.inventories.remove(&actor);
         present
     }
+
+    /// `catalog()`: base definitions as pickup rows (all "supply").
+    pub fn catalog(&self) -> Vec<SelectedPickupWeapon> {
+        q2_selected_catalog()
+    }
+
+    /// `handoff`: the immediate primary handoff (`Q2SelectedArsenal.handoff`)
+    /// over the owned weapon set and the active weapon.
+    pub fn handoff(&self, actor: u32) -> Result<PrimaryWeaponHandoff, String> {
+        let state = self
+            .players
+            .get(&actor)
+            .ok_or_else(|| "Actor has no selected Q2 arsenal".to_string())?;
+        let owned: Vec<String> = q2_weapons()
+            .iter()
+            .filter(|definition| {
+                self.inventories
+                    .get(&actor)
+                    .and_then(|inv| inv.get(definition.item))
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.0
+            })
+            .map(|definition| definition.item.to_string())
+            .collect();
+        let active = state
+            .weapon
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| definition.item.to_string());
+        Ok(PrimaryWeaponHandoff::new(
+            self.provider.clone(),
+            owned,
+            active,
+            true,
+        ))
+    }
+
+    /// `view()`: the view model for the active weapon, or `None` when
+    /// none is active.
+    pub fn view(&self, actor: u32) -> Result<Option<(String, i32)>, String> {
+        let state = self
+            .players
+            .get(&actor)
+            .ok_or_else(|| "Actor has no selected Q2 arsenal".to_string())?;
+        Ok(state
+            .weapon
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| (definition.view_model.to_string(), state.frame)))
+    }
+
+    /// `pickupAmmo`: the grenade wing — a fresh grenade grant
+    /// (`before == 0`) selects the grenades as a "better" pickup when
+    /// `auto_switch` is on. Returns the selected item, if any.
+    pub fn pickup_ammo(
+        &mut self,
+        actor: u32,
+        grants: &[(String, f64)],
+        auto_switch: bool,
+    ) -> Option<String> {
+        if !auto_switch {
+            return None;
+        }
+        if grants
+            .iter()
+            .any(|(item, before)| item == "q2:ammo_grenades" && *before == 0.0)
+        {
+            self.pickup_weapons(
+                actor,
+                &["q2:ammo_grenades".to_string()],
+                "better",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// `weaponStep` kernel leg for Q2: thin wrapper over `step` so
+    /// callers read one name.
+    pub fn weapon_step(&mut self, actor: u32, buttons: i64, attack: bool) -> bool {
+        self.step(actor, buttons, attack)
+    }
+
+    /// `frame` kernel leg is `frame`; this alias names the interval
+    /// catch-up explicitly for runtime dispatch.
+    pub fn weapon_frame(&mut self, actor: u32, elapsed: f32) {
+        self.frame(actor, elapsed);
+    }
+}
+
+/// `catalog()` over `Q2_BASE_WEAPONS`: item/ammo pairs, all "supply".
+pub fn q2_selected_catalog() -> Vec<SelectedPickupWeapon> {
+    Q2_BASE_WEAPONS
+        .iter()
+        .map(|definition| SelectedPickupWeapon {
+            item: definition.item.to_string(),
+            ammo: definition.ammo.map(str::to_string),
+            drop: "supply".to_string(),
+        })
+        .collect()
+}
+
+/// `createSelectedQ2Arsenal` product gate (`runtime.ts`): only
+/// baseq2/xatrix/rogue/mg2 source programs build a Q2 arsenal.
+pub fn create_selected_q2_arsenal(
+    provider: String,
+    product: &str,
+    loadout_weapon: Option<String>,
+    loadout_inventory: Vec<(String, f64)>,
+) -> Result<Q2SelectedArsenal, String> {
+    match product {
+        "baseq2" | "xatrix" | "rogue" | "mg2" => {
+            let mut arsenal = Q2SelectedArsenal::new(provider);
+            if let Some(weapon) = loadout_weapon {
+                arsenal = arsenal.with_loadout(weapon, loadout_inventory);
+            }
+            Ok(arsenal)
+        }
+        _ => Err(format!("Selected Q2 arsenal has an unsupported source program: {product}")),
+    }
+}
+
+/// `view` helper over the definition table (for callers without an arsenal).
+pub fn q2_selected_view(weapon: &str, frame: i32) -> Option<(String, i32)> {
+    q2_weapon_by_name(weapon).map(|definition| (definition.view_model.to_string(), frame))
 }
 
 #[cfg(test)]

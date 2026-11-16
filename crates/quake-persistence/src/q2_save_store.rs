@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Quake II save store filename rules.
-//! Port of the pure half of `src/persistence/q2-save-store.ts`
-//! (`Q2_CURRENT_SAVE`, the `WIPED`/`COPIED` name classes, and the
-//! `MAX_SAVE_FILE_BYTES` bound). The async folder workflow
-//! (`Q2SaveStore`) is host IO and lands with the app shell.
+//! Quake II save store filename rules + synchronous folder workflow.
+//! Port of `src/persistence/q2-save-store.ts` (`Q2_CURRENT_SAVE`,
+//! the `WIPED`/`COPIED` name classes, the `MAX_SAVE_FILE_BYTES`
+//! bound, and the `Q2SaveStore` folder workflow). The TS workflow
+//! is async (`read`/`wipe`/`write`/`copy`/`save`/`load`); the Rust
+//! port is synchronous `std::fs` over the same layout, with
+//! [`Q2SaveFiles`] standing in for the TS `Map<string, Uint8Array>`
+//! (`Q2SaveFiles` in `q2-save-folder.ts`) and contained writes via
+//! [`crate::save_policy::write_contained_native_file`].
 
 /// The working folder the game module writes level files into.
 pub const Q2_CURRENT_SAVE: &str = "current";
@@ -57,6 +61,113 @@ pub fn copied_subset(names: &[String]) -> Vec<String> {
 /// A save file is implausibly large when it exceeds the bound.
 pub fn is_implausibly_large(bytes: usize) -> bool {
     bytes > MAX_SAVE_FILE_BYTES
+}
+
+/// A save folder's files by exact name (`Q2SaveFiles` in
+/// `persistence/q2-save-folder.ts`).
+pub type Q2SaveFiles = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// Synchronous `Q2SaveStore` (`q2-save-store.ts`): `root` is the
+/// game directory's `save` folder.
+#[derive(Clone, Debug)]
+pub struct Q2SaveStore {
+    pub root: String,
+}
+
+impl Q2SaveStore {
+    pub fn new(root: String) -> Self {
+        Self { root }
+    }
+
+    /// `folder(name)`: the slot folder below the store root.
+    pub fn folder(&self, name: &str) -> String {
+        slot_folder(&self.root, name)
+    }
+
+    /// Every regular file of a slot, by name. A missing slot has no
+    /// files; an implausibly large file is refused.
+    pub fn read(&self, name: &str) -> std::io::Result<Q2SaveFiles> {
+        let folder = self.folder(name);
+        let mut files = Q2SaveFiles::new();
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if !metadata.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_implausibly_large(metadata.len() as usize) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Save file {name} is implausibly large"),
+                ));
+            }
+            files.insert(name.clone(), std::fs::read(entry.path())?);
+        }
+        Ok(files)
+    }
+
+    /// `SV_WipeSavegame`.
+    pub fn wipe(&self, name: &str) -> std::io::Result<()> {
+        let folder = self.folder(name);
+        let files = self.read(name)?;
+        for file in files.keys() {
+            if is_wiped_save_file(file) {
+                let path = format!("{folder}/{file}");
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a slot's files (contained native files).
+    pub fn write(&self, name: &str, files: &Q2SaveFiles) -> std::io::Result<()> {
+        let folder = self.folder(name);
+        for (file, bytes) in files {
+            crate::save_policy::write_contained_native_file(
+                &self.root,
+                &format!("{folder}/{file}"),
+                bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `SV_CopySaveGame`: the destination is wiped, then receives
+    /// the source's save files.
+    pub fn copy(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let source = self.read(from)?;
+        self.wipe(to)?;
+        let carried: Q2SaveFiles = source
+            .into_iter()
+            .filter(|(file, _)| is_copied_save_file(file))
+            .collect();
+        self.write(to, &carried)
+    }
+
+    /// `save NAME`: the level and server files go to `current/`,
+    /// which is then copied to the slot.
+    pub fn save(&self, name: &str, files: &Q2SaveFiles) -> std::io::Result<()> {
+        self.wipe(Q2_CURRENT_SAVE)?;
+        self.write(Q2_CURRENT_SAVE, files)?;
+        self.copy(Q2_CURRENT_SAVE, name)
+    }
+
+    /// `load NAME`: the slot is copied to `current/` and the files
+    /// are read from there.
+    pub fn load(&self, name: &str) -> std::io::Result<Q2SaveFiles> {
+        self.copy(name, Q2_CURRENT_SAVE)?;
+        self.read(Q2_CURRENT_SAVE)
+    }
 }
 
 #[cfg(test)]

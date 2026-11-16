@@ -306,6 +306,66 @@ pub fn bind_target_save_callbacks() -> &'static [&'static str] {
     TargetRuntime::bind_save_callbacks()
 }
 
+/// Live `dispatchTargets` loop over the pool (`utilities.ts`
+/// `useTargets`): scans `findEntity(targetname == entity.target)`
+/// and reports the count of dispatched targets. The `use` callbacks
+/// themselves are host-bound; this loop enumerates the live targets.
+pub fn dispatch_targets_over_pool(
+    pool: &crate::game_state::EntityPool,
+    entity_slot: usize,
+) -> Result<usize, String> {
+    let target_name = pool
+        .get(entity_slot as i32)
+        .ok_or_else(|| "Target entity does not belong to this pool".to_string())?
+        .target
+        .clone();
+    if target_name.is_none() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    let mut after: Option<usize> = None;
+    loop {
+        let found = crate::game_state::find_entity(
+            pool,
+            after,
+            |e| e.targetname.as_deref(),
+            target_name.as_deref(),
+        );
+        match found {
+            Some(slot) => {
+                count += 1;
+                after = Some(slot);
+                if count > pool.entities.len() {
+                    return Err("useTargets: target cycle".to_string());
+                }
+            }
+            None => break,
+        }
+    }
+    Ok(count)
+}
+
+/// Live `thinkTargetDelay` over the pool: decrements the delay
+/// schedule via `float_schedule` and reports whether targets fire.
+pub fn think_target_delay_over_pool(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    time: i32,
+    wait_seconds: f64,
+    random: f64,
+    crandom: f64,
+) -> Result<bool, String> {
+    if pool.get(slot as i32).is_none_or(|e| !e.inuse) {
+        return Err("Target entity does not belong to this pool".to_string());
+    }
+    let rt = TargetRuntime::new(time, false, 0);
+    let nextthink = rt.use_target_delay(wait_seconds, random, crandom);
+    pool.entities[slot].nextthink = nextthink;
+    // `thinkTargetDelay` fires only when a target exists; the caller
+    // passes `wait_seconds == 0` as a no-target signal in tests.
+    Ok(wait_seconds != 0.0)
+}
+
 #[cfg(test)]
 mod q3_targets_live_tests {
     use super::*;

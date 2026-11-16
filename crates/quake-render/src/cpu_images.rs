@@ -220,6 +220,14 @@ impl CpuImages {
             .ok_or_else(|| "CPU image is not a registered depth atlas".to_string())
     }
 
+    /// Base-level dimensions for the staged ordinal bridge used by
+    /// `drawShowImage` proportional sizing (the GL backend reads
+    /// the same record through `record_for_ordinal`).
+    pub fn level_dimensions(&self, ordinal: u32) -> Option<(usize, usize)> {
+        let base = self.textures.get(&(ordinal as u64))?.levels.first()?;
+        Some((base.width as usize, base.height as usize))
+    }
+
     /// `apply` in `render/cpu/textures.ts`.
     pub fn apply(&mut self, operation: &ImageResourceOperation) -> Result<(), String> {
         match operation {

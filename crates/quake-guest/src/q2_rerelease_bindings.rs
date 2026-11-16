@@ -1055,6 +1055,333 @@ pub fn projectile_matches(record_owner: Option<u64>, record_touch: Option<u64>, 
     record_owner == Some(shooter) && record_touch == Some(expected_touch)
 }
 
+// ---------------------------------------------------------------------
+// Native entry signatures (`native-entries.ts` + `source-state.ts`).
+// ---------------------------------------------------------------------
+
+/// Callback kinds whose `call` signature `source-state.ts` builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceCallback {
+    Prethink,
+    Postthink,
+    Think,
+    Touch,
+    Use,
+    Pain,
+    Die,
+}
+
+/// Static signature literal for a native entry call
+/// (`native-weapon-declaration.ts`: `entity-void` / `void-pointer`).
+pub fn native_entry_signature_literal(kind: &str) -> Result<&'static str, String> {
+    match kind {
+        "entity-void" => Ok("entity-void"),
+        "void-pointer" => Ok("void-pointer"),
+        _ => Err("expected a native entry signature".to_string()),
+    }
+}
+
+/// `call` parameter count for a source callback (`source-state.ts`):
+/// pain/die go through the combat signature; touch is `(self, other,
+/// trace, bool)`, use is `(self, other, activator)`, think is `(self)`.
+pub fn source_callback_parameters(kind: SourceCallback) -> usize {
+    match kind {
+        SourceCallback::Prethink | SourceCallback::Postthink | SourceCallback::Think => 1,
+        SourceCallback::Use => 3,
+        SourceCallback::Touch => 4,
+        SourceCallback::Pain | SourceCallback::Die => 5,
+    }
+}
+
+/// Whether the callback resolves through the native combat signature
+/// (`pain` / `die` in `source-state.ts` `call`).
+pub fn is_combat_callback(kind: SourceCallback) -> bool {
+    matches!(kind, SourceCallback::Pain | SourceCallback::Die)
+}
+
+/// `present` guard for a `save_data_t` callback word.
+pub fn source_callback_present(callback_ptr: Option<u64>) -> bool {
+    callback_ptr.is_some()
+}
+
+/// Rerelease callback name for a `SourceCallback`.
+pub fn source_callback_name(kind: SourceCallback) -> &'static str {
+    match kind {
+        SourceCallback::Prethink => "prethink",
+        SourceCallback::Postthink => "postthink",
+        SourceCallback::Think => "think",
+        SourceCallback::Touch => "touch",
+        SourceCallback::Use => "use",
+        SourceCallback::Pain => "pain",
+        SourceCallback::Die => "die",
+    }
+}
+
+// ---------------------------------------------------------------------
+// Source state structs (`source-state.ts`).
+// ---------------------------------------------------------------------
+
+/// `RereleaseSourceClient` byte-image model: layout-checked access
+/// to the private client prefix. `bytes` is the guest client image;
+/// `layout` is the selected source/client layout.
+#[derive(Clone, Debug)]
+pub struct SourceClientImage {
+    pub bytes: Vec<u8>,
+    pub layout: crate::q2_rerelease_layout::GuestLayout,
+    pub inventory_count: usize,
+    pub ammo_count: usize,
+}
+
+impl SourceClientImage {
+    pub fn new(
+        bytes: Vec<u8>,
+        layout: crate::q2_rerelease_layout::GuestLayout,
+        inventory_count: usize,
+        ammo_count: usize,
+    ) -> Result<Self, String> {
+        if bytes.len() < layout.byte_length {
+            return Err(format!(
+                "Rerelease private client requires {} bytes, found {}",
+                layout.byte_length,
+                bytes.len()
+            ));
+        }
+        Ok(Self { bytes, layout, inventory_count, ammo_count })
+    }
+
+    /// `at(name)` in TS: the field offset inside the client image.
+    pub fn at(&self, name: &str) -> Result<usize, String> {
+        crate::q2_rerelease_layout::field_offset(&self.layout, name)
+    }
+
+    fn read_i32(&self, offset: usize) -> Result<i32, String> {
+        self.bytes
+            .get(offset..offset + 4)
+            .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .ok_or_else(|| "Rerelease source client read is out of range".to_string())
+    }
+
+    fn read_i16(&self, offset: usize) -> Result<i16, String> {
+        self.bytes
+            .get(offset..offset + 2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .ok_or_else(|| "Rerelease source client read is out of range".to_string())
+    }
+
+    fn write_i32(&mut self, offset: usize, value: i32) -> Result<(), String> {
+        let slot = self
+            .bytes
+            .get_mut(offset..offset + 4)
+            .ok_or_else(|| "Rerelease source client write is out of range".to_string())?;
+        slot.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_i16(&mut self, offset: usize, value: i16) -> Result<(), String> {
+        let slot = self
+            .bytes
+            .get_mut(offset..offset + 2)
+            .ok_or_else(|| "Rerelease source client write is out of range".to_string())?;
+        slot.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn read_i64(&self, offset: usize) -> Result<i64, String> {
+        self.bytes
+            .get(offset..offset + 8)
+            .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+            .ok_or_else(|| "Rerelease source client read is out of range".to_string())
+    }
+
+    fn item_offset(&self, index: usize, field: &str) -> Result<usize, String> {
+        if index >= self.inventory_count {
+            return Err("Rerelease inventory index is outside the selected IT_TOTAL".to_string());
+        }
+        Ok(self.at(field)? + index * 4)
+    }
+
+    fn ammo_offset(&self, index: usize, field: &str) -> Result<usize, String> {
+        if index >= self.ammo_count {
+            return Err("Rerelease capacity index is outside the selected AMMO_MAX".to_string());
+        }
+        Ok(self.at(field)? + index * 2)
+    }
+
+    /// `invincibleUntilMilliseconds` in TS.
+    pub fn invincible_until_ms(&self) -> Result<i64, String> {
+        self.read_i64(self.at("invincible_time")?)
+    }
+
+    /// `inventory` read for one source index.
+    pub fn read_inventory(&self, index: usize) -> Result<i32, String> {
+        self.read_i32(self.item_offset(index, "pers.inventory")?)
+    }
+
+    /// `inventory` write for one source index with int32 gate.
+    pub fn write_inventory(&mut self, index: usize, count: i32) -> Result<(), String> {
+        if count < i32::MIN || count > i32::MAX {
+            return Err("Native inventory count exceeds int32".to_string());
+        }
+        let offset = self.item_offset(index, "pers.inventory")?;
+        self.write_i32(offset, count)
+    }
+
+    /// `powerArmorCells` read/write for the cells index.
+    pub fn read_power_armor(&self, cells_index: usize) -> Result<i32, String> {
+        self.read_inventory(cells_index)
+    }
+
+    pub fn write_power_armor(&mut self, cells_index: usize, count: i32) -> Result<(), String> {
+        self.write_inventory(cells_index, count)
+    }
+
+    pub fn read_ammo_capacity(&self, index: usize) -> Result<i16, String> {
+        self.read_i16(self.ammo_offset(index, "pers.max_ammo")?)
+    }
+
+    pub fn write_ammo_capacity(&mut self, index: usize, capacity: i16) -> Result<(), String> {
+        if capacity < 0 {
+            return Err("Native ammo capacity exceeds int16".to_string());
+        }
+        let offset = self.ammo_offset(index, "pers.max_ammo")?;
+        self.write_i16(offset, capacity)
+    }
+}
+
+/// `RereleaseSourceEdict` byte-image model: the selected
+/// source-private edict prefix plus the public `edict_shared_t`.
+#[derive(Clone, Debug)]
+pub struct SourceEdictImage {
+    pub bytes: Vec<u8>,
+    pub edict: crate::q2_rerelease_layout::GuestLayout,
+    pub prefix: crate::q2_rerelease_layout::GuestLayout,
+}
+
+impl SourceEdictImage {
+    pub fn new(
+        bytes: Vec<u8>,
+        edict: crate::q2_rerelease_layout::GuestLayout,
+        prefix: crate::q2_rerelease_layout::GuestLayout,
+    ) -> Result<Self, String> {
+        if bytes.len() < prefix.byte_length {
+            return Err("Rerelease edict does not contain the selected source-private prefix".to_string());
+        }
+        Ok(Self { bytes, edict, prefix })
+    }
+
+    /// `at(name)` in TS: offset inside the edict image.
+    pub fn at(&self, name: &str) -> Result<usize, String> {
+        if let Ok(offset) = crate::q2_rerelease_layout::field_offset(&self.prefix, name) {
+            return Ok(offset);
+        }
+        crate::q2_rerelease_layout::field_offset(&self.edict, name)
+    }
+
+    fn read_i32(&self, offset: usize) -> Result<i32, String> {
+        self.bytes
+            .get(offset..offset + 4)
+            .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .ok_or_else(|| "Rerelease source edict read is out of range".to_string())
+    }
+
+    fn write_i32(&mut self, offset: usize, value: i32) -> Result<(), String> {
+        let slot = self
+            .bytes
+            .get_mut(offset..offset + 4)
+            .ok_or_else(|| "Rerelease source edict write is out of range".to_string())?;
+        slot.copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn read_u8(&self, offset: usize) -> Result<u8, String> {
+        self.bytes
+            .get(offset)
+            .copied()
+            .ok_or_else(|| "Rerelease source edict read is out of range".to_string())
+    }
+
+    fn read_pointer(&self, offset: usize) -> Result<Option<u64>, String> {
+        let value = self
+            .bytes
+            .get(offset..offset + 8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+            .ok_or_else(|| "Rerelease source edict read is out of range".to_string())?;
+        Ok(if value == 0 { None } else { Some(value) })
+    }
+
+    /// `generation()` in TS.
+    pub fn generation(&self) -> Result<i32, String> {
+        self.read_i32(self.at("spawn_count")?)
+    }
+
+    /// `health` getter in TS.
+    pub fn health(&self) -> Result<i32, String> {
+        self.read_i32(self.at("health")?)
+    }
+
+    /// `health` setter in TS.
+    pub fn set_health(&mut self, value: i32) -> Result<(), String> {
+        let offset = self.at("health")?;
+        self.write_i32(offset, value)
+    }
+
+    /// `damageable` in TS (`takedamage != 0`).
+    pub fn damageable(&self) -> Result<bool, String> {
+        Ok(self.read_u8(self.at("takedamage")?)? != 0)
+    }
+
+    /// `client` in TS (`shared.client`).
+    pub fn client(&self) -> Result<Option<u64>, String> {
+        self.read_pointer(self.at("shared.client")?)
+    }
+
+    fn read_vec3(&self, offset: usize) -> Result<[f32; 3], String> {
+        let read = |at: usize| -> Result<f32, String> {
+            self.bytes
+                .get(at..at + 4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .ok_or_else(|| "Rerelease source edict read is out of range".to_string())
+        };
+        Ok([read(offset)?, read(offset + 4)?, read(offset + 8)?])
+    }
+
+    fn write_vec3(&mut self, offset: usize, value: [f32; 3]) -> Result<(), String> {
+        for (index, component) in value.iter().enumerate() {
+            let slot = self
+                .bytes
+                .get_mut(offset + index * 4..offset + index * 4 + 4)
+                .ok_or_else(|| "Rerelease source edict write is out of range".to_string())?;
+            slot.copy_from_slice(&component.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// `vector(name)` in TS.
+    pub fn vector(&self, name: &str) -> Result<[f32; 3], String> {
+        self.read_vec3(self.at(name)?)
+    }
+
+    /// `writeVector(name, value)` in TS.
+    pub fn write_vector(&mut self, name: &str, value: [f32; 3]) -> Result<(), String> {
+        let offset = self.at(name)?;
+        self.write_vec3(offset, value)
+    }
+
+    /// `body` read: origin/angles/velocity/bounds/ground.
+    pub fn body(
+        &self,
+        resolve_ground: &dyn Fn(Option<u64>) -> Option<i64>,
+    ) -> Result<crate::q2_rerelease_bindings::Trajectory, String> {
+        let ground = self.read_pointer(self.at("groundentity")?)?;
+        let _ = resolve_ground(ground);
+        Ok(Trajectory {
+            origin: self.vector("shared.s.origin")?,
+            angles: self.vector("shared.s.angles")?,
+            velocity: self.vector("velocity")?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
