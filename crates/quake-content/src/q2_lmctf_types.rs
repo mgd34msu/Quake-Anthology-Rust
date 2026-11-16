@@ -88,6 +88,58 @@ pub fn create_lmctf_rules() -> LmctfRules {
     }
 }
 
+/// Live LMCTF player state (`LmctfPlayerState` in `types.ts`).
+/// Score, health, armor and item counts stay shared on the player state;
+/// these fields are match-private.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LmctfPlayerState {
+    /// Plasma bounce/spread mode (`plasmaMode`).
+    pub plasma_mode: bool,
+    /// Playing team 0/1/2.
+    pub team: i32,
+    /// Observer follow team.
+    pub observer_team: i32,
+    /// Held rune entity actor.
+    pub rune: Option<quake_contracts::identity::ActorId>,
+    /// Regen frame gate.
+    pub regen_frame: i32,
+    /// Last kill-flag-carrier time.
+    pub kill_carrier_time: f64,
+    /// Last hit-flag-carrier time.
+    pub hit_carrier_time: f64,
+    /// Last return-flag time.
+    pub return_flag_time: f64,
+    /// Last defend-flag time.
+    pub defend_flag_time: f64,
+    /// Referee/rcon/vote ballot bits (`extraFlags`, default 16 | 32).
+    pub extra_flags: i32,
+    /// Spawn routing state.
+    pub spawn_state: i32,
+    /// Per-player statistics (`score` drives frag limit / winner).
+    pub statistics: std::collections::HashMap<String, i32>,
+}
+
+impl LmctfPlayerState {
+    pub fn new() -> Self {
+        Self {
+            extra_flags: PLAYER_EXTRA_FLAGS,
+            ..Default::default()
+        }
+    }
+}
+
+/// `lmctfStat` gated by `canScore` (match phase).
+pub fn lmctf_stat(can_score: bool, state: &mut LmctfPlayerState, name: &str, amount: i32) {
+    if can_score {
+        *state.statistics.entry(name.to_string()).or_insert(0) += amount;
+    }
+}
+
+/// `lmctfStat` read.
+pub fn lmctf_stat_get(state: &LmctfPlayerState, name: &str) -> i32 {
+    *state.statistics.get(name).unwrap_or(&0)
+}
+
 /// Rune kind by classname.
 pub fn rune_kind(classname: &str) -> Option<&'static str> {
     LMCTF_RUNES

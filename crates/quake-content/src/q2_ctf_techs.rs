@@ -311,6 +311,292 @@ pub fn tech_setup_veto(dmflags: i32) -> bool {
     (dmflags & TECH_SETUP_VETO) != 0
 }
 
+// ---------------------------------------------------------------------------
+// Live layer (`Q2CtfTechs` in `techs.ts`): tech entity/inventory/print
+// orchestration over the pickup/regen/scatter kernels above, driven through
+// the shared [`Q2MpHost`] seam. Callbacks are host-registered names; the
+// `TechThink`/`SpawnTechs` thinks reschedule through the host seam.
+// ---------------------------------------------------------------------------
+
+use crate::q2_ctf::{MatchPhase, Q2CtfMatchState, Q2CtfPlayerState};
+use crate::q2_mp_ctf::{vadd, vscale, Q2MpHost};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
+
+/// Full tech model path (`register`: `models/ctf/{model}/tris.md2`).
+pub fn tech_model(classname: &str) -> Option<&'static str> {
+    TECHS.iter().find(|(tech, _, _, _)| *tech == classname).map(
+        |(_, model, _, _)| match *model {
+            "resistance" => "models/ctf/resistance/tris.md2",
+            "strength" => "models/ctf/strength/tris.md2",
+            "haste" => "models/ctf/haste/tris.md2",
+            _ => "models/ctf/regeneration/tris.md2",
+        },
+    )
+}
+
+/// Tech display name (`register` name).
+pub fn tech_display_name(classname: &str) -> Option<&'static str> {
+    tech_name(classname)
+}
+
+/// `Q2CtfTechs` live class (`techs.ts`). Stateless; session state travels in
+/// `states` passed by the `Q2Ctf` orchestrator.
+pub struct Q2CtfTechs;
+
+impl Q2CtfTechs {
+    /// Registered tech classnames.
+    pub fn registered_classnames() -> [&'static str; 4] {
+        ["item_tech1", "item_tech2", "item_tech3", "item_tech4"]
+    }
+
+    /// Callback names (`callbacks`: tech think family).
+    pub fn think_callbacks() -> [&'static str; 2] {
+        ["TechThink", "SpawnTechs"]
+    }
+
+    /// `spawn`: tech classnames route to the item module.
+    pub fn spawn(host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        match host.entity(actor) {
+            Some(snapshot) => TECHS.iter().any(|(tech, _, _, _)| *tech == snapshot.classname),
+            None => false,
+        }
+    }
+
+    fn has(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, ordinal: i32) -> bool {
+        states.contains_key(actor)
+            && host.inventory_count(actor, &format!("q2:item_tech{ordinal}")) > 0
+    }
+
+    /// `pickup`: setup/pregame blocks; one-tech-at-a-time with a 2s throttle.
+    pub fn pickup(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        match_state: &Q2CtfMatchState,
+        tech: &ActorId,
+        player: &ActorId,
+    ) -> bool {
+        let setup = match_state.phase == MatchPhase::Setup || match_state.phase == MatchPhase::Pregame;
+        let held = TECHS.iter().any(|(classname, _, _, _)| {
+            host.inventory_count(player, &format!("q2:{classname}")) > 0
+        });
+        let now = host.now();
+        let last_message = states.get(player).map(|s| s.last_tech_message).unwrap_or(0.0);
+        match tech_pickup(setup, held, last_message, now) {
+            TechPickup::Accepted => {}
+            TechPickup::BlockedPhase | TechPickup::Throttled => return false,
+            TechPickup::AlreadyHeld => {
+                if let Some(state) = states.get_mut(player) {
+                    state.last_tech_message = now;
+                }
+                host.centerprint(player, "You already have a TECH powerup.");
+                return false;
+            }
+        }
+        let classname = host.entity(tech).map(|s| s.classname).unwrap_or_default();
+        host.inventory_give(player, &format!("q2:{classname}"), 1);
+        if let Some(state) = states.get_mut(player) {
+            state.regen_time = now;
+        }
+        true
+    }
+
+    /// `findSpawn`: walk through deathmatch spots by the source RNG.
+    fn find_spawn(host: &mut impl Q2MpHost) -> Option<ActorId> {
+        let spots = host.find_classname("info_player_deathmatch");
+        if spots.is_empty() {
+            return None;
+        }
+        let random = host.random();
+        let index = tech_spawn_spot(random, spots.len())?;
+        spots.get(index).cloned()
+    }
+
+    /// `create`: toss a fresh tech from a deathmatch spot.
+    fn create(host: &mut impl Q2MpHost, classname: &str, spot: &ActorId) {
+        let entity = host.create(classname);
+        host.set_spawnflags(&entity, TECH_SPAWNFLAGS);
+        host.set_effects(&entity, TECH_EFFECT);
+        host.set_render_flags(&entity, TECH_RENDER);
+        host.set_owner(&entity, Some(&entity.clone()));
+        host.set_touch(&entity, Some("Touch_Item"));
+        let yaw = (host.random() * 360.0).min(359.0).floor();
+        let forward = crate::q2_entities::movedir([0.0, yaw, 0.0]);
+        let velocity = vscale(forward, TECH_THROW_SPEED);
+        let spot_origin = host.entity(spot).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let origin = vadd(spot_origin, [0.0, 0.0, TECH_SPAWN_Z]);
+        host.move_entity(&entity, origin, [velocity[0], velocity[1], 300.0], [-15.0, -15.0, -15.0], [15.0, 15.0, 15.0]);
+        host.set_solid(&entity, "trigger");
+        host.set_motion(&entity, "toss");
+        host.schedule(&entity, TECH_TIMEOUT, "TechThink");
+        host.show(&entity);
+    }
+
+    /// `TechThink`: respawn the tech from the think entity's classname.
+    pub fn think(host: &mut impl Q2MpHost, actor: &ActorId) {
+        let classname = host.entity(actor).map(|s| s.classname).unwrap_or_default();
+        match Self::find_spawn(host) {
+            Some(spot) => {
+                Self::create(host, &classname, &spot);
+                host.remove(actor);
+            }
+            None => host.schedule(actor, TECH_TIMEOUT, "TechThink"),
+        }
+    }
+
+    /// `SpawnTechs`: one fresh tech per definition.
+    pub fn spawn_techs(host: &mut impl Q2MpHost, actor: &ActorId) {
+        Self::spawn_all(host);
+        host.remove(actor);
+    }
+
+    fn spawn_all(host: &mut impl Q2MpHost) {
+        for (classname, _, _, _) in TECHS {
+            if let Some(spot) = Self::find_spawn(host) {
+                Self::create(host, classname, &spot);
+            }
+        }
+    }
+
+    /// `setup`: schedule the wave unless the veto flag is set.
+    pub fn setup(host: &mut impl Q2MpHost) {
+        if tech_setup_veto(host.deathmatch_flags()) {
+            return;
+        }
+        let wave = host.create("ctf_tech_spawn");
+        host.schedule(&wave, TECH_SETUP_DELAY, "SpawnTechs");
+    }
+
+    /// `reset`: remove all tech bodies and respawn the wave.
+    pub fn reset(host: &mut impl Q2MpHost) {
+        for (classname, _, _, _) in TECHS {
+            for id in host.find_classname(classname) {
+                host.remove(&id);
+            }
+        }
+        Self::spawn_all(host);
+    }
+
+    /// `respawn`: recreate from a fresh spot (removes the old actor either way).
+    pub fn respawn(host: &mut impl Q2MpHost, actor: &ActorId) {
+        let classname = host.entity(actor).map(|s| s.classname).unwrap_or_default();
+        if let Some(spot) = Self::find_spawn(host) {
+            Self::create(host, &classname, &spot);
+        }
+        host.remove(actor);
+    }
+
+    /// `drop`: drop every held tech (death scatters the velocity).
+    pub fn drop(host: &mut impl Q2MpHost, player: &ActorId, dead: bool) {
+        for (classname, _, _, _) in TECHS {
+            let item = format!("q2:{classname}");
+            let count = host.inventory_count(player, &item);
+            if count == 0 {
+                continue;
+            }
+            let Some(dropped) = host.drop_item(player, &item, false) else { continue; };
+            if dead {
+                host.set_owner(&dropped, None);
+                let z = host.entity(&dropped).map(|s| s.velocity[2]).unwrap_or(0.0);
+                let velocity = tech_scatter(host.random(), host.random(), z);
+                host.set_velocity(&dropped, velocity);
+            }
+            host.schedule(&dropped, TECH_TIMEOUT, "TechThink");
+            host.inventory_consume(player, &item, count);
+        }
+    }
+
+    fn sound(host: &mut impl Q2MpHost, actor: &ActorId, name: &str) {
+        let volume = sound_volume(host.silencer_shots(actor));
+        let origin = host.entity(actor).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        host.sound_at(actor, origin, &format!("ctf/{name}.wav"), TECH_SOUND_CHANNEL, volume, 1, false);
+    }
+
+    /// `strength`: doubled outgoing damage.
+    pub fn strength(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, damage: i32) -> i32 {
+        strength_damage(damage, Self::has(host, states, actor, 2))
+    }
+
+    /// `resistance`: halved incoming damage with the tech1 hum.
+    pub fn resistance(host: &mut impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, take: i32) -> i32 {
+        if take != 0 && Self::has(host, states, actor, 1) {
+            Self::sound(host, actor, "tech1");
+        }
+        resistance_damage(take, Self::has(host, states, actor, 1))
+    }
+
+    /// `haste`: time-accel ownership.
+    pub fn haste(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+        Self::has(host, states, actor, 3)
+    }
+
+    /// `strengthSound`: throttled tech2 hum (tech2x under quad).
+    pub fn strength_sound(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+        if !Self::has(host, states, actor, 2) {
+            return false;
+        }
+        let now = host.now();
+        let timer = states.get(actor).map(|s| s.tech_sound_time).unwrap_or(0.0);
+        if tech_sound_cadence(timer, now).is_none() {
+            return true;
+        }
+        if let Some(state) = states.get_mut(actor) {
+            state.tech_sound_time = now + TECH_SOUND_THROTTLE;
+        }
+        let name = if host.quad_until(actor) > now { "tech2x" } else { "tech2" };
+        Self::sound(host, actor, name);
+        true
+    }
+
+    /// `hasteSound`: throttled tech3 hum.
+    pub fn haste_sound(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) {
+        if !Self::haste(host, states, actor) {
+            return;
+        }
+        let now = host.now();
+        let timer = states.get(actor).map(|s| s.tech_sound_time).unwrap_or(0.0);
+        if tech_sound_cadence(timer, now).is_none() {
+            return;
+        }
+        if let Some(state) = states.get_mut(actor) {
+            state.tech_sound_time = now + TECH_SOUND_THROTTLE;
+        }
+        Self::sound(host, actor, "tech3");
+    }
+
+    /// `hasRegeneration` ownership.
+    pub fn has_regeneration(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) -> bool {
+        Self::has(host, states, actor, 4)
+    }
+
+    /// `regenerate`: +5 health/armor to 150 with the tech4 hum.
+    pub fn regenerate(host: &mut impl Q2MpHost, states: &mut HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId) {
+        if !Self::has_regeneration(host, states, actor) {
+            return;
+        }
+        let now = host.now();
+        let (regen_time, sound_time) = match states.get(actor) {
+            Some(state) => (state.regen_time, state.tech_sound_time),
+            None => return,
+        };
+        let health = host.health(actor);
+        let (armor_kind, armor_points) = host.armor(actor);
+        let armor = if armor_kind == "none" { 0 } else { armor_points };
+        let Some(outcome) = tech_regen(true, regen_time, now, health, armor, sound_time) else { return; };
+        host.set_health(actor, outcome.health);
+        if outcome.armor != armor {
+            host.set_armor_points(actor, outcome.armor);
+        }
+        if let Some(state) = states.get_mut(actor) {
+            state.regen_time = outcome.regen_time;
+            state.tech_sound_time = outcome.tech_sound_time;
+        }
+        if outcome.plays_sound {
+            Self::sound(host, actor, "tech4");
+        }
+    }
+}
+
 #[cfg(test)]
 mod q2_ctf_techs_tests {
     use super::*;

@@ -143,6 +143,29 @@ pub fn default_aas_movement_settings() -> AasMovementSettings {
     })
 }
 
+/// `AasLibVarValue` (`aas-reachability-types.ts`): the cvar
+/// lookup `initAasMovementSettings` reads once, in source order.
+pub type AasLibVarValue<'a> = dyn FnMut(&str, &str) -> f64 + 'a;
+
+/// `AasClientMove` (`aas-reachability-types.ts`): one client
+/// movement prediction result with its stop event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AasClientMove {
+    pub end: Vec3,
+    pub velocity: Vec3,
+    pub end_area: i32,
+    pub frames: i32,
+    pub stop_event: i32,
+    pub time: f64,
+}
+
+/// `AasReachabilityWorld` (`aas-reachability-types.ts`): an
+/// `AasWorld` with mutable area settings and point queries.
+pub trait AasReachabilityWorld {
+    fn point_area(&self, point: Vec3) -> i32;
+    fn setting(&self, area: i32) -> Option<super::aas::AasAreaSettings>;
+}
+
 /// `AasStopEvent` bit flags.
 #[allow(non_upper_case_globals)]
 pub mod aas_stop_event {

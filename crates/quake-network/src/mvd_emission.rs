@@ -177,3 +177,197 @@ mod tests {
         assert_eq!(blend_byte(0.5), 127);
     }
 }
+
+// ---------------------------------------------------------------------------
+// `MvdEmission`, `MvdCapture`, `MvdEncoder` (`mvd-encoding.ts`).
+// ---------------------------------------------------------------------------
+
+/// One routed emission (`MvdEmission`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MvdEmission {
+    pub recipient: MvdRecipient,
+    pub reliable: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// One authoritative snapshot (`MvdCapture`). The source maps ride
+/// as ordered pairs to keep the TS Map insertion order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MvdCapture {
+    pub revision: i64,
+    pub flags: i64,
+    pub servercount: i32,
+    pub gamedir: String,
+    pub dummy: i64,
+    pub config_strings: Vec<(i64, String)>,
+    pub portal_bits: Vec<u8>,
+    pub players: Vec<(i64, crate::mvd::PlayerState)>,
+    pub entities: Vec<crate::q2_vanilla::Q2EntityState>,
+    pub messages: Vec<MvdEmission>,
+}
+
+/// `MvdEncoder` (`mvd-encoding.ts`): fresh authoritative
+/// snapshots encode against the previous capture, or one full
+/// gamestate when the world changed. Classic (non-extended)
+/// profiles only; extended/rerelease captures report an error.
+#[derive(Clone, Debug, Default)]
+pub struct MvdEncoder {
+    previous: Option<MvdCapture>,
+}
+
+impl MvdEncoder {
+    /// New encoder with no previous capture.
+    pub fn new() -> Self {
+        MvdEncoder { previous: None }
+    }
+
+    /// `reset`.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
+    /// `capture`.
+    pub fn capture(&mut self, capture: &MvdCapture) -> Result<Vec<Vec<u8>>, String> {
+        use crate::coord::SizeBuf;
+        use crate::mvd::{
+            mvd_profile, write_delta_mvd_playerstate, write_mvd_cmd, MVD_CONFIGSTRING,
+            MVD_FRAME, MVD_SERVERDATA, PROTOCOL_MVD, PROTOCOL_MVD_EXTENDED_LIMITS_2,
+        };
+        use crate::q2_vanilla::{
+            write_delta_entity, write_entity_remove, write_packet_entities_end, Q2EntityState,
+        };
+        let profile = mvd_profile(capture.revision, capture.flags)?;
+        if profile.extended {
+            return Err("MVD extended-profile capture not ported".to_string());
+        }
+        let old = &self.previous;
+        let changed_world = old.as_ref().map_or(true, |old| {
+            old.servercount != capture.servercount
+                || old.revision != capture.revision
+                || old.flags != capture.flags
+        });
+        let mut message = SizeBuf::new(crate::mvd::MVD_MAX_MESSAGE);
+        if changed_world {
+            write_mvd_cmd(
+                &mut message,
+                MVD_SERVERDATA,
+                if profile.revision < PROTOCOL_MVD_EXTENDED_LIMITS_2 || profile.rerelease {
+                    capture.flags
+                } else {
+                    0
+                },
+            );
+            message.write_long(PROTOCOL_MVD as i32);
+            message.write_short(capture.revision as i16);
+            if profile.revision >= PROTOCOL_MVD_EXTENDED_LIMITS_2 && !profile.rerelease {
+                message.write_short(capture.flags as i16);
+            }
+            message.write_long(capture.servercount);
+            message.write_string(Some(&capture.gamedir));
+            message.write_short(capture.dummy as i16);
+            for (index, value) in &capture.config_strings {
+                if *index < 0 || *index >= profile.max_config_strings {
+                    return Err("Invalid MVD configstring".to_string());
+                }
+                message.write_short(*index as i16);
+                message.write_string(Some(value));
+            }
+            message.write_short(profile.max_config_strings as i16);
+        } else {
+            let old = old.as_ref().unwrap();
+            for (index, value) in &capture.config_strings {
+                if old
+                    .config_strings
+                    .iter()
+                    .find(|(key, _)| key == index)
+                    .map(|(_, previous)| previous != value)
+                    .unwrap_or(true)
+                {
+                    message.write_byte(MVD_CONFIGSTRING as u8);
+                    message.write_short(*index as i16);
+                    message.write_string(Some(value));
+                }
+            }
+            for (index, _) in &old.config_strings {
+                if !capture.config_strings.iter().any(|(key, _)| key == index) {
+                    message.write_byte(MVD_CONFIGSTRING as u8);
+                    message.write_short(*index as i16);
+                    message.write_string(Some(""));
+                }
+            }
+            message.write_byte(MVD_FRAME as u8);
+        }
+        if capture.portal_bits.len() > 255 {
+            return Err("MVD portal state too large".to_string());
+        }
+        message.write_byte(capture.portal_bits.len() as u8);
+        for byte in &capture.portal_bits {
+            message.write_byte(*byte);
+        }
+        let previous_players: &[(i64, crate::mvd::PlayerState)] = if changed_world {
+            &[]
+        } else {
+            &old.as_ref().unwrap().players
+        };
+        for (number, player) in &capture.players {
+            let from = previous_players
+                .iter()
+                .find(|(key, _)| key == number)
+                .map(|(_, state)| state);
+            write_delta_mvd_playerstate(
+                &mut message,
+                from,
+                Some(player),
+                *number,
+                from.is_none(),
+            )?;
+        }
+        for (number, state) in previous_players {
+            if !capture.players.iter().any(|(key, _)| key == number) {
+                write_delta_mvd_playerstate(&mut message, Some(state), None, *number, false)?;
+            }
+        }
+        message.write_byte(crate::mvd::CLIENTNUM_NONE as u8);
+        let old_entities: Vec<Q2EntityState> = if changed_world {
+            Vec::new()
+        } else {
+            old.as_ref().unwrap().entities.clone()
+        };
+        let mut current = Vec::<usize>::new();
+        for entity in &capture.entities {
+            let number = entity.number;
+            if number < 1
+                || number as i64 >= profile.max_entities
+                || current.contains(&number)
+            {
+                return Err("Invalid MVD entity identity".to_string());
+            }
+            current.push(number);
+            let previous = old_entities.iter().find(|state| state.number == number);
+            write_delta_entity(
+                previous.unwrap_or(&Q2EntityState::default()),
+                entity,
+                &mut message,
+                previous.is_none(),
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        for state in &old_entities {
+            if !current.contains(&state.number) {
+                write_entity_remove(state.number, &mut message);
+            }
+        }
+        write_packet_entities_end(&mut message);
+        let mut result = vec![message.bytes().to_vec()];
+        for emission in &capture.messages {
+            result.push(encode_mvd_emission(
+                &emission.recipient,
+                emission.reliable,
+                &emission.bytes,
+            )?);
+        }
+        self.previous = Some(capture.clone());
+        Ok(result)
+    }
+}

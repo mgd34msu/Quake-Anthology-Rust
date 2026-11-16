@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! QVM mod presentation declarations.
+//! QVM mod presentation declarations and executor.
 //! Port of `src/compat/qvm/mod-presentation.ts`
-//! (`validateQvmModPresentation`, body-mesh aggregation): artifact
-//! identity, the `gameState_t` / centity / snapshot storage ranges,
-//! the mesh shader field, and call qualification for the
-//! initialize/refresh/frame lists. The snapshot writes themselves
-//! go through [`GameDataView`] copies during session frames; the
-//! media execution loop lives outside this file's scope.
+//! (`validateQvmModPresentation`, body-mesh aggregation, and the
+//! `QvmModPresentation` refresh/frame/weapon-presented
+//! orchestration): artifact identity, the `gameState_t` / centity
+//! / snapshot storage ranges, the mesh shader field, call
+//! qualification for the initialize/refresh/frame lists, plus the
+//! synchronous `refresh` / `advance` (frame) / `weapons`
+//! (`weapon-presented`) executor legs over an injected module
+//! invoke. The snapshot writes themselves go through
+//! [`GameDataView`] copies during session frames.
 
 use crate::qvm_game_data_view::GameDataView;
 use crate::qvm_game_state::{write_source_qvm_game_state, QvmGameState, QVM_GAME_STATE_BYTES};
@@ -51,6 +54,10 @@ pub enum PresentationArgument {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentationCall {
     pub entry: usize,
+    /// `when` in `contracts/qvm-mod-presentation.ts`: only
+    /// `"weapon-presented"` is declared; `None` is an unconditional
+    /// call.
+    pub when: Option<String>,
     pub arguments: Vec<PresentationArgument>,
 }
 
@@ -194,6 +201,326 @@ pub fn project_player_snapshot(
     write_source_qvm_game_state(data.memory_mut().memory_mut(), game_state_word, game_state)
 }
 
+// -----------------------------------------------------------------
+// LIVE EXECUTOR: `QvmModPresentation` refresh / frame (advance) /
+// weapon-presented legs (`mod-presentation.ts`). The async TS
+// class drives `QvmModule::callAsync` with `current()` phase
+// checks, `view()` storage writes, and `word()` argument
+// resolution. Rust has no future executor, so the legs are
+// synchronous over an injected invoke wrapping
+// `QvmModule::call(&mut self, words, entry)`; the caller owns the
+// module and its memory. Only the event-independent refresh/frame
+// legs are ported here; player-event `consume` / scene snapshot
+// / body-scope legs stay with the session layer.
+// -----------------------------------------------------------------
+
+/// Per-frame presentation context (`QvmPresentationContext` in
+/// `mod-presentation.ts`, event-independent subset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationContext {
+    pub game_state_revision: i64,
+    pub frame_time_ms: i32,
+    pub time_ms: i32,
+    pub client_number: i32,
+    pub server_command_sequence: i32,
+    pub view_origin: [f32; 3],
+    pub view_axis: Option<[[f32; 3]; 3]>,
+    /// `weaponPresented` in TS: `None` when the source has no
+    /// current owner, which `weapon-presented` calls reject.
+    pub weapon_presented: Option<bool>,
+}
+
+/// Lifecycle phase (`phase` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationPhase {
+    Created,
+    Initialized,
+    Failed,
+    Closed,
+}
+
+/// Synchronous refresh/frame executor over an injected invoke.
+///
+/// `invoke` wraps `QvmModule::call(words, entry)`; `view_memory`
+/// is the module's guest bytes backing the declared storage
+/// (`module.memory.bytes_mut` equivalent supplied by the
+/// caller). `scene_runtime` selects the `qvm-scene` error legs
+/// for event projection arguments.
+pub struct ModPresentationExecutor {
+    pub phase: PresentationPhase,
+    pub sequence: i64,
+    pub revision: i64,
+    pub frame: i64,
+    pub hud_frame: i64,
+    pub snapshot_number: i64,
+}
+
+impl ModPresentationExecutor {
+    pub fn new() -> Self {
+        Self {
+            phase: PresentationPhase::Created,
+            sequence: -1,
+            revision: -1,
+            frame: -1,
+            hud_frame: -1,
+            snapshot_number: 0,
+        }
+    }
+
+    /// Test/host seam for `phase = "initialized"`.
+    pub fn mark_initialized(&mut self) {
+        self.phase = PresentationPhase::Initialized;
+    }
+
+    fn current(&self) -> Result<(), String> {
+        match self.phase {
+            PresentationPhase::Created => Ok(()),
+            PresentationPhase::Initialized => Ok(()),
+            PresentationPhase::Closed => Err("Source presentation is closed".to_string()),
+            PresentationPhase::Failed => Err("Source presentation is failed".to_string()),
+        }
+    }
+
+    fn fail<T>(&mut self, error: String) -> Result<T, String> {
+        if self.phase != PresentationPhase::Closed {
+            self.phase = PresentationPhase::Failed;
+        }
+        Err(error)
+    }
+
+    /// `context()` frame-context validation in
+    /// `mod-presentation.ts`: revision monotonicity plus frame
+    /// time / view origin finiteness.
+    fn check_context(&self, ctx: &PresentationContext) -> Result<(), String> {
+        if ctx.game_state_revision < 0 || ctx.game_state_revision < self.revision {
+            return Err("Source gameState revision is invalid or stale".to_string());
+        }
+        if ctx.frame_time_ms < 0
+            || !ctx.view_origin.iter().all(|value| value.is_finite())
+        {
+            return Err("Source presentation frame context is invalid".to_string());
+        }
+        Ok(())
+    }
+
+    /// `view()` storage writes: time/frameTime words, view
+    /// origins, and the viewing camera axis when declared.
+    pub fn write_view(
+        memory: &mut [u8],
+        storage: &PresentationStorage,
+        ctx: &PresentationContext,
+    ) -> Result<(), String> {
+        let write_i32 = |memory: &mut [u8], address: usize, value: i32| -> Result<(), String> {
+            let end = address.checked_add(4);
+            if end.is_none_or(|end| end > memory.len()) {
+                return Err(
+                    "Source presentation storage exceeds the original data image".to_string(),
+                );
+            }
+            memory[address..address + 4].copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        };
+        let write_vector = |memory: &mut [u8], address: usize, value: [f32; 3]| -> Result<(), String> {
+            for (index, component) in value.iter().enumerate() {
+                let offset = address + index * 4;
+                let end = offset.checked_add(4);
+                if end.is_none_or(|end| end > memory.len()) {
+                    return Err(
+                        "Source presentation storage exceeds the original data image".to_string(),
+                    );
+                }
+                memory[offset..offset + 4].copy_from_slice(&component.to_le_bytes());
+            }
+            Ok(())
+        };
+        for &address in storage.time_words.iter() {
+            write_i32(memory, address, ctx.time_ms)?;
+        }
+        for &address in storage.frame_time_words.iter() {
+            write_i32(memory, address, ctx.frame_time_ms)?;
+        }
+        for &address in storage.view_origin.iter() {
+            write_vector(memory, address, ctx.view_origin)?;
+        }
+        if !storage.view_axis.is_empty() {
+            let Some(axis) = ctx.view_axis else {
+                return Err(
+                    "Declared original view storage requires the actual viewing camera axis"
+                        .to_string(),
+                );
+            };
+            for &address in storage.view_axis.iter() {
+                for (index, vector) in axis.iter().enumerate() {
+                    write_vector(memory, address + index * 12, *vector)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `word()` argument resolution in `mod-presentation.ts`
+    /// (event-independent sources; player-event sources require
+    /// a source player event and are rejected here).
+    pub fn word(
+        &self,
+        argument: &PresentationArgument,
+        ctx: &PresentationContext,
+        storage: &PresentationStorage,
+        scene_runtime: bool,
+    ) -> Result<i32, String> {
+        match argument {
+            PresentationArgument::Int32 { value } => Ok(*value),
+            PresentationArgument::Float32 { value } => Ok(value.to_bits() as i32),
+            PresentationArgument::Address { value } => Ok(*value as i32),
+            PresentationArgument::Source { value } => match value.as_str() {
+                "snapshot-number" => Ok((self.snapshot_number - 1).max(0) as i32),
+                "server-command-sequence" => Ok(ctx.server_command_sequence),
+                "client-number" => Ok(ctx.client_number),
+                "time" => Ok(ctx.time_ms),
+                "player-state" => {
+                    if scene_runtime {
+                        return Err(
+                            "Scene calls cannot borrow event projection state".to_string(),
+                        );
+                    }
+                    Ok(storage.player_state as i32)
+                }
+                "snapshot" => {
+                    if scene_runtime {
+                        return Err(
+                            "Scene snapshots are supplied by original engine traps".to_string(),
+                        );
+                    }
+                    Ok(storage.snapshot as i32)
+                }
+                _ => Err("Original call requires a source player event".to_string()),
+            },
+        }
+    }
+
+    /// `call()` in `mod-presentation.ts` with the
+    /// `weapon-presented` gate. Returns `Ok(true)` when the call
+    /// executed and `Ok(false)` when skipped.
+    pub fn call(
+        &mut self,
+        call: &PresentationCall,
+        ctx: &PresentationContext,
+        storage: &PresentationStorage,
+        view_memory: Option<&mut [u8]>,
+        scene_runtime: bool,
+        invoke: &mut dyn FnMut(&[i32], usize) -> Result<i32, String>,
+    ) -> Result<bool, String> {
+        self.current()?;
+        if call.when.as_deref() == Some("weapon-presented") {
+            let Some(selected) = ctx.weapon_presented else {
+                return Err(
+                    "Original weapon presentation requires a current source owner".to_string(),
+                );
+            };
+            if !selected {
+                return Ok(false);
+            }
+        }
+        let mut view_memory = view_memory;
+        if let Some(memory) = view_memory.as_deref_mut() {
+            Self::write_view(memory, storage, ctx)
+                .map_err(|error| error)?;
+        }
+        let mut words = Vec::with_capacity(call.arguments.len());
+        for argument in &call.arguments {
+            words.push(self.word(argument, ctx, storage, scene_runtime)?);
+        }
+        invoke(&words, call.entry)?;
+        Ok(true)
+    }
+
+    /// `refresh()` in `mod-presentation.ts`: no-op when the
+    /// source gameState revision is unchanged.
+    pub fn refresh(
+        &mut self,
+        calls: &[PresentationCall],
+        ctx: &PresentationContext,
+        storage: &PresentationStorage,
+        view_memory: Option<&mut [u8]>,
+        scene_runtime: bool,
+        invoke: &mut dyn FnMut(&[i32], usize) -> Result<i32, String>,
+    ) -> Result<bool, String> {
+        if ctx.game_state_revision == self.revision {
+            return Ok(false);
+        }
+        self.check_context(ctx)?;
+        let mut view_memory = view_memory;
+        for call in calls {
+            let executed = self.call(
+                call,
+                ctx,
+                storage,
+                view_memory.as_deref_mut(),
+                scene_runtime,
+                invoke,
+            )?;
+            let _ = executed;
+        }
+        self.revision = ctx.game_state_revision;
+        Ok(true)
+    }
+
+    /// `advance()` in `mod-presentation.ts`: one caller frame —
+    /// refresh, then every declared frame call. Returns `Ok(true)`
+    /// when a new frame sequence ran.
+    pub fn advance(
+        &mut self,
+        frame_sequence: i64,
+        frame_calls: &[PresentationCall],
+        refresh_calls: &[PresentationCall],
+        ctx: &PresentationContext,
+        storage: &PresentationStorage,
+        view_memory: Option<&mut [u8]>,
+        scene_runtime: bool,
+        invoke: &mut dyn FnMut(&[i32], usize) -> Result<i32, String>,
+    ) -> Result<bool, String> {
+        if self.phase != PresentationPhase::Initialized {
+            return Err(
+                "Source presentation frame requires an idle initialized owner".to_string(),
+            );
+        }
+        if frame_sequence < 0 {
+            return Err("Invalid source presentation frame sequence".to_string());
+        }
+        if frame_sequence <= self.frame {
+            return Ok(false);
+        }
+        self.frame = frame_sequence;
+        self.check_context(ctx)?;
+        let mut view_memory = view_memory;
+        match self.refresh(
+            refresh_calls,
+            ctx,
+            storage,
+            view_memory.as_deref_mut(),
+            scene_runtime,
+            invoke,
+        ) {
+            Ok(_) => {}
+            Err(error) => return self.fail(error),
+        }
+        for call in frame_calls {
+            match self.call(
+                call,
+                ctx,
+                storage,
+                view_memory.as_deref_mut(),
+                scene_runtime,
+                invoke,
+            ) {
+                Ok(_) => {}
+                Err(error) => return self.fail(error),
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,11 +577,13 @@ mod tests {
         let image = image();
         let call = PresentationCall {
             entry: 0,
+            when: None,
             arguments: vec![PresentationArgument::Int32 { value: 7 }, PresentationArgument::Float32 { value: 1.5 }],
         };
         assert!(validate_presentation_call(&image, &call, true).is_ok());
         let bad = PresentationCall {
             entry: 0,
+            when: None,
             arguments: vec![PresentationArgument::Source { value: "event".to_string() }],
         };
         assert!(validate_presentation_call(&image, &bad, true).is_err());

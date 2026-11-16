@@ -468,3 +468,283 @@ mod q2_lmctf_weapons_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer (`LmctfWeapons` in `weapons.ts`): plasma fire/launch/impact
+// orchestration over the cost/vent kernels above, driven through the
+// shared [`Q2MpHost`] seam.
+// ---------------------------------------------------------------------------
+
+use crate::q2_lmctf_types::LmctfPlayerState;
+use crate::q2_mp_ctf::{vscale, Q2MpHost};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
+
+/// Plasma definition constants (`plasma` in `weapons.ts`).
+pub const PLASMA_NAME: &str = "lmctf:plasma";
+pub const PLASMA_ITEM: &str = "q2:weapon_plasma";
+pub const PLASMA_CLASSNAME: &str = "weapon_plasma";
+pub const PLASMA_AMMO: &str = "q2:ammo_cells";
+pub const PLASMA_FIRE_LAST: i32 = 11;
+pub const PLASMA_ACTIVATE_LAST: i32 = 3;
+pub const PLASMA_IDLE_LAST: i32 = 46;
+pub const PLASMA_DEACTIVATE_LAST: i32 = 51;
+/// Goop speed / lifetime.
+pub const GOOP_SPEED: f64 = 1200.0;
+pub const GOOP_REFLECT_LIFETIME: f64 = 1.5;
+pub const GOOP_SPREAD_LIFETIME: f64 = 3.0;
+/// Goop damage.
+pub const GOOP_REFLECT_DAMAGE: f64 = 39.0;
+pub const GOOP_SPREAD_DAMAGE: f64 = 1.0;
+pub const GOOP_IMPACT_DAMAGE: f64 = 28.0;
+pub const GOOP_MEANS: i32 = 34;
+pub const GOOP_ITEM: &str = "q2:weapon_plasma";
+
+/// Direction → yaw/pitch angles (inverse of `movedir`).
+pub fn direction_angles(direction: [f64; 3]) -> [f64; 3] {
+    let length = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+    if length == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let z = (direction[2] / length).clamp(-1.0, 1.0);
+    let pitch = (-z.asin()).to_degrees();
+    let yaw = direction[1].atan2(direction[0]).to_degrees();
+    [pitch, yaw, 0.0]
+}
+
+/// Outcome of one plasma `fire` step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlasmaFireOutcome {
+    /// Dry fire: host runs `noAmmo`.
+    pub empty: bool,
+    /// Frame after the step.
+    pub frame_next: i32,
+    /// Empty-sound cadence after the step.
+    pub empty_sound_time: f64,
+    /// Whether the frame-4 shot launched goop.
+    pub launched: bool,
+}
+
+/// `LmctfWeapons` live class (`weapons.ts`).
+#[derive(Clone, Debug, Default)]
+pub struct LmctfWeapons {
+    /// Quad damage gate (`context.plasmaQuad`).
+    pub plasma_quad: bool,
+}
+
+impl LmctfWeapons {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn think_callbacks() -> [&'static str; 1] {
+        ["lmctf:plasma_free"]
+    }
+    pub fn touch_callbacks() -> [&'static str; 2] {
+        ["lmctf:plasma_reflect_touch", "lmctf:plasma_spread_touch"]
+    }
+
+    /// Plasma mode toggle+print (`mode`).
+    pub fn toggle_mode(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, LmctfPlayerState>,
+        actor: &ActorId,
+    ) -> bool {
+        let bounce = match states.get_mut(actor) {
+            Some(state) => {
+                state.plasma_mode = !state.plasma_mode;
+                state.plasma_mode
+            }
+            None => return false,
+        };
+        host.print(if bounce { "bounce plasma\n" } else { "spread plasma\n" }, Some(actor), "high");
+        bounce
+    }
+
+    /// `think`: quad latch + vent sound + activation mode print.
+    /// Returns `true` when the activation print fired.
+    pub fn think(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        states: &HashMap<ActorId, LmctfPlayerState>,
+        actor: &ActorId,
+        phase: &str,
+        frame: i32,
+        attack: bool,
+        latched: bool,
+        has_pending: bool,
+        activating: bool,
+    ) -> bool {
+        self.plasma_quad = host.quad_until(actor) > host.now();
+        if vent_due(phase, frame, attack, latched, has_pending) {
+            host.entity_sound(actor, "weapons/plasma/vent.wav", 1, 1.0, 1);
+        }
+        if activating && phase == "ready" {
+            let bounce = states.get(actor).map(|s| s.plasma_mode).unwrap_or(false);
+            host.print(if bounce { "bounce plasma\n" } else { "spread plasma\n" }, Some(actor), "high");
+            return true;
+        }
+        false
+    }
+
+    /// `fire`: cost, kick, sound, goop launch and ammo bookkeeping.
+    /// `start`/`direction` are the host projection (`weapons.project`).
+    pub fn fire(
+        host: &mut impl Q2MpHost,
+        states: &HashMap<ActorId, LmctfPlayerState>,
+        actor: &ActorId,
+        ammo: i32,
+        frame: i32,
+        empty_sound_time: f64,
+        start: [f64; 3],
+        direction: [f64; 3],
+        kick_velocity: [f64; 3],
+        kick_pitch: f64,
+    ) -> PlasmaFireOutcome {
+        let now = host.now();
+        if !can_fire(ammo) {
+            let mut next_empty = empty_sound_time;
+            if now >= empty_sound_time {
+                host.entity_sound(actor, "weapons/plasma/empty.wav", 2, 1.0, 1);
+                next_empty = now + EMPTY_CADENCE;
+            }
+            return PlasmaFireOutcome {
+                empty: true,
+                frame_next: frame + 1,
+                empty_sound_time: next_empty,
+                launched: false,
+            };
+        }
+        let mut launched = false;
+        if frame == 4 {
+            let reflect = states.get(actor).map(|s| s.plasma_mode).unwrap_or(false);
+            host.weapon_kick(actor, vscale(kick_velocity, -1.0), kick_pitch);
+            host.entity_sound(actor, if reflect { "weapons/plasma/fire1.wav" } else { "weapons/plasma/fire2.wav" }, 1, 1.0, 1);
+            Self::launch(host, actor, start, direction, reflect);
+            launched = true;
+            host.adjust_source_counter(actor, PLASMA_AMMO, -PLASMA_COST);
+            if host.deathmatch_flags() & DOUBLE_COST_FLAG == 0 {
+                host.adjust_source_counter(actor, PLASMA_AMMO, -1);
+            }
+            host.ammo_changed(actor, PLASMA_AMMO);
+            let roll = host.random();
+            host.set_damage_pitch(actor, -2.0);
+            host.set_damage_roll(actor, (roll * 2.0 - 1.0) * 2.0);
+            host.set_damage_time(actor, now + 0.5);
+            host.player_noise(actor, start, "weapon");
+        }
+        PlasmaFireOutcome {
+            empty: false,
+            frame_next: frame + 1,
+            empty_sound_time,
+            launched,
+        }
+    }
+
+    /// `launch`: bounce / spread goop entities.
+    pub fn launch(
+        host: &mut impl Q2MpHost,
+        owner: &ActorId,
+        start: [f64; 3],
+        direction: [f64; 3],
+        reflect: bool,
+    ) {
+        let angles = direction_angles(direction);
+        let yaws: [f64; 3] = if reflect { [0.0, 0.0, 0.0] } else { [0.0, 10.0, -10.0] };
+        let counts = if reflect { 1 } else { 3 };
+        for yaw in &yaws[..counts] {
+            let goop = host.create("goop");
+            let dir = if *yaw == 0.0 {
+                direction
+            } else {
+                crate::q2_entities::movedir([angles[0], angles[1] + yaw, 0.0])
+            };
+            let velocity = vscale(dir, GOOP_SPEED);
+            host.set_owner(&goop, Some(owner));
+            host.set_clip_mask(&goop, 0x6000003);
+            host.set_server_flags(&goop, 2);
+            host.set_damage(&goop, if reflect { GOOP_REFLECT_DAMAGE } else { GOOP_SPREAD_DAMAGE });
+            host.set_effects(&goop, 0x100000 | 0x2000);
+            host.set_render_flags(&goop, 32);
+            host.set_model(&goop, "sprites/s_plasma1.sp2");
+            host.set_sound(&goop, "weapons/plasma/flyby.wav");
+            host.set_touch(&goop, Some(if reflect { "lmctf:plasma_reflect_touch" } else { "lmctf:plasma_spread_touch" }));
+            if reflect {
+                host.move_entity(&goop, start, velocity, [-12.0, -12.0, -12.0], [12.0, 12.0, 12.0]);
+            } else {
+                host.move_entity(&goop, start, velocity, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+            }
+            host.set_solid(&goop, "box");
+            host.set_motion(&goop, if reflect { "wall-bounce" } else { "fly-missile" });
+            host.show(&goop);
+            host.schedule(&goop, if reflect { GOOP_REFLECT_LIFETIME } else { GOOP_SPREAD_LIFETIME }, "lmctf:plasma_free");
+        }
+    }
+
+    /// `free`: remove the goop.
+    pub fn free(host: &mut impl Q2MpHost, goop: &ActorId) {
+        host.remove(goop);
+    }
+
+    /// `reflect` / `spread` impact step.
+    pub fn impact(
+        &self,
+        host: &mut impl Q2MpHost,
+        goop: &ActorId,
+        contact_other: Option<&ActorId>,
+        surface_flags: i32,
+        normal: [f64; 3],
+        reflect: bool,
+    ) {
+        if (surface_flags & 4) != 0 {
+            host.remove(goop);
+            return;
+        }
+        if !reflect {
+            if let Some(other) = contact_other {
+                if host.entity(other).map(|s| s.classname == "goop").unwrap_or(false) {
+                    return;
+                }
+            }
+        }
+        let body = host.entity(goop).unwrap_or_default();
+        let owner = body.owner.clone();
+        let damage = (if reflect { GOOP_REFLECT_DAMAGE } else { GOOP_IMPACT_DAMAGE }) * if self.plasma_quad { 4.0 } else { 1.0 };
+        let hurt = contact_other.map(|other| host.can_take_damage(other)).unwrap_or(false);
+        if let Some(owner_id) = owner.as_ref() {
+            if host.is_player(owner_id) {
+                host.player_noise(owner_id, body.origin, "impact");
+            }
+        }
+        if hurt {
+            if let (Some(target), Some(owner_id)) = (contact_other, owner.as_ref()) {
+                host.damage(target, Some(goop), Some(owner_id), damage, GOOP_MEANS, 4);
+            }
+        } else {
+            host.emit_effect("q2:laser_sparks", body.origin, normal, 32, 176);
+            host.radius_damage(owner.as_ref(), damage, GOOP_MEANS, GOOP_ITEM);
+        }
+        if reflect && !hurt {
+            host.entity_sound(goop, "weapons/plasma/bounce.wav", 4, 1.0, 3);
+        }
+        host.entity_sound(goop, "weapons/plasma/hit.wav", 4, 1.0, 2);
+        host.set_solid(goop, "none");
+        host.set_touch(goop, None);
+        host.set_model(goop, "sprites/s_plasma2.sp2");
+        host.set_frame(goop, 0);
+        host.set_sound(goop, "");
+        host.set_origin(goop, back_pos(body.origin, body.velocity));
+        host.set_velocity(goop, [0.0, 0.0, 0.0]);
+        host.show(goop);
+        host.schedule(goop, 0.1, "lmctf:plasma_free");
+    }
+}
+
+/// Back-step origin (`add(body.origin, scale(body.velocity, -0.1))`).
+fn back_pos(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
+    [
+        origin[0] + velocity[0] * -0.1,
+        origin[1] + velocity[1] * -0.1,
+        origin[2] + velocity[2] * -0.1,
+    ]
+}

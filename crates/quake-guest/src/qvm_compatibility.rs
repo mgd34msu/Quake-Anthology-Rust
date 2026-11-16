@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! QVM compatibility declarations.
-//! Port of the parse half of `src/compat/qvm/compatibility.ts`
-//! (`parseQvmCompatibilityDeclaration`,
+//! Port of `src/compat/qvm/compatibility.ts`
+//! (`readQvmCompatibilityDeclaration`, `readQvmCompatibility`,
+//! `parseQvmCompatibilityDeclaration`,
 //! `parseQvmCompatibility`): every interface in a declaration
-//! belongs to these exact module bytes. The mount loading path
-//! is host IO and is not ported.
+//! belongs to these exact module bytes. The mount `open` is a
+//! host seam over caller-supplied bytes.
 
 use serde_json::Value;
 
@@ -146,6 +147,60 @@ pub fn parse_qvm_compatibility(
     role: QvmRole,
 ) -> Result<QvmAbiProfile, String> {
     Ok(parse_qvm_compatibility_declaration(value, module, role)?.profile)
+}
+
+/// Compatibility mount seam (`Pick<MountedContent, "open">` in
+/// `compatibility.ts`). The host supplies the opened file bytes
+/// and its resolved resource reference.
+///
+/// `open` returns `None` when `qvm-compatibility.json` is not
+/// mounted, matching TS `open` returning `null`.
+pub trait QvmCompatibilityMounts {
+    fn open(&mut self, path: &str) -> Option<(Vec<u8>, String)>;
+}
+
+/// `readQvmCompatibilityDeclaration` in `compatibility.ts`:
+/// the loaded declaration plus the mount's resource reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QvmCompatibilityLoaded {
+    pub declaration: QvmCompatibilityDeclaration,
+    pub resource: Option<String>,
+}
+
+/// Mount loader: open `qvm-compatibility.json`, parse it, and
+/// select the entry for `module`/`role`. A missing file selects
+/// the default `q3-modern` profile with no resource.
+pub fn read_qvm_compatibility_declaration(
+    mounts: &mut impl QvmCompatibilityMounts,
+    module: &QvmModuleIdentity,
+    role: QvmRole,
+) -> Result<QvmCompatibilityLoaded, String> {
+    let Some((bytes, resource)) = mounts.open("qvm-compatibility.json") else {
+        return Ok(QvmCompatibilityLoaded {
+            declaration: QvmCompatibilityDeclaration {
+                profile: QvmAbiProfile::Modern,
+                has_primary: false,
+                has_equipment_presentation: false,
+            },
+            resource: None,
+        });
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("qvm-compatibility.json: {error}"))?;
+    Ok(QvmCompatibilityLoaded {
+        declaration: parse_qvm_compatibility_declaration(&value, module, role)?,
+        resource: Some(resource),
+    })
+}
+
+/// Mount loader selecting only the ABI profile
+/// (`readQvmCompatibility` in `compatibility.ts`).
+pub fn read_qvm_compatibility(
+    mounts: &mut impl QvmCompatibilityMounts,
+    module: &QvmModuleIdentity,
+    role: QvmRole,
+) -> Result<QvmAbiProfile, String> {
+    Ok(read_qvm_compatibility_declaration(mounts, module, role)?.declaration.profile)
 }
 
 #[cfg(test)]

@@ -147,10 +147,26 @@ pub fn symbol_file_path(name: &str, mut print: impl FnMut(&str)) -> String {
     requested.chars().take(63).collect()
 }
 
-/// Tokenize like COM_Parse: whitespace-delimited, quotes preserve spaces.
+/// Tokenize like `COM_Parse` (`core/common-parse.ts`): whitespace
+/// (bytes <= 32) delimits, `"` quotes preserve spaces, and
+/// `//` / `/* */` comments are skipped before each token.
 fn next_token<'a>(text: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let bytes = text.as_bytes();
-    while *cursor < bytes.len() && matches!(bytes[*cursor], b' '|b'\t'|b'\n'|b'\r') { *cursor+=1; }
+    loop {
+        while *cursor < bytes.len() && bytes[*cursor] <= 32 { *cursor+=1; }
+        if *cursor + 1 < bytes.len() && bytes[*cursor]==b'/' && bytes[*cursor+1]==b'/' {
+            *cursor+=2;
+            while *cursor < bytes.len() && bytes[*cursor]!=b'\n' { *cursor+=1; }
+            continue;
+        }
+        if *cursor + 1 < bytes.len() && bytes[*cursor]==b'/' && bytes[*cursor+1]==b'*' {
+            *cursor+=2;
+            while *cursor + 1 < bytes.len() && !(bytes[*cursor]==b'*' && bytes[*cursor+1]==b'/') { *cursor+=1; }
+            if *cursor + 1 < bytes.len() { *cursor+=2; } else { *cursor = bytes.len(); }
+            continue;
+        }
+        break;
+    }
     if *cursor >= bytes.len() { return None; }
     let start = *cursor;
     if bytes[start]==b'"' {
@@ -161,7 +177,7 @@ fn next_token<'a>(text: &'a str, cursor: &mut usize) -> Option<&'a str> {
         if *cursor < bytes.len() { *cursor+=1; }
         return Some(&text[qstart..end]);
     }
-    while *cursor < bytes.len() && !matches!(bytes[*cursor], b' '|b'\t'|b'\n'|b'\r') { *cursor+=1; }
+    while *cursor < bytes.len() && bytes[*cursor] > 32 { *cursor+=1; }
     Some(&text[start..*cursor])
 }
 

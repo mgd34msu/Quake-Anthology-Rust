@@ -321,3 +321,348 @@ mod perception_live_tests {
         assert_eq!(HOSTILE_WINDOW, 1.0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer appended (W13-q2a-live2): runner + perception decisions from
+// `foundation/monsters/index.ts` and `perception.ts`.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// `MonsterPerception` class + `defaultCheckAttack` tick
+// (`foundation/monsters/perception.ts`). Host trace/entity writes stay
+// behind explicit inputs; all decisions here are pure over actor ids.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Species-specific `M_CheckAttack` slot (`Q2AttackChanceProfile`).
+///
+/// `normalAttackChances` in the source is the default instance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2AttackChanceProfile {
+    pub stand_ground: f64,
+    pub melee: f64,
+    pub near: f64,
+    pub mid: f64,
+    pub far: f64,
+    pub strafe_scalar: f64,
+}
+
+pub fn normal_attack_chances() -> Q2AttackChanceProfile {
+    Q2AttackChanceProfile {
+        stand_ground: NORMAL_STAND,
+        melee: NORMAL_MELEE,
+        near: NORMAL_NEAR,
+        mid: NORMAL_MID,
+        far: NORMAL_FAR,
+        strafe_scalar: NORMAL_STRAFE,
+    }
+}
+
+/// `defaultCheckAttack` inputs that remain host-bound in the source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckAttackInput {
+    /// Enemy eye target; `None` means no eye (cloaked/no enemy).
+    pub has_eye: bool,
+    pub cloaked: bool,
+    /// Enemy health > 0.
+    pub enemy_alive: bool,
+    /// LOS trace hit the enemy (or, rerelease, any player).
+    pub los_hits_enemy: bool,
+    /// Rogue/rerelease non-solid bypass + blind-fire path taken.
+    pub blind_fires: bool,
+    /// Non-solid enemy with rogue flag (forces missile roll).
+    pub rogue_non_solid: bool,
+    /// Rerelease non-player non-solid enemy (forces missile roll).
+    pub rerelease_non_solid_non_player: bool,
+    pub distance: f64,
+    pub has_melee: bool,
+    pub has_ranged: bool,
+    pub stand_ground: bool,
+    pub now: f64,
+    pub attack_finished: f64,
+    pub melee_time: f64,
+    pub strafe_time: f64,
+    pub locomotion_fly: bool,
+    /// Tesla check zeroes rerelease strafe.
+    pub tesla_target: bool,
+    pub classname_daedalus: bool,
+    pub random: f64,
+    pub second_random: f64,
+    pub skill: i32,
+    pub combat_point: bool,
+    pub pathing: bool,
+    pub sound_target_fresh: bool,
+}
+
+impl Default for CheckAttackInput {
+    fn default() -> Self {
+        Self {
+            has_eye: true,
+            cloaked: false,
+            enemy_alive: true,
+            los_hits_enemy: true,
+            blind_fires: false,
+            rogue_non_solid: false,
+            rerelease_non_solid_non_player: false,
+            distance: 200.0,
+            has_melee: true,
+            has_ranged: true,
+            stand_ground: false,
+            now: 0.0,
+            attack_finished: 0.0,
+            melee_time: 0.0,
+            strafe_time: 0.0,
+            locomotion_fly: false,
+            tesla_target: false,
+            classname_daedalus: false,
+            random: 0.99,
+            second_random: 0.99,
+            skill: 1,
+            combat_point: false,
+            pathing: false,
+            sound_target_fresh: false,
+        }
+    }
+}
+
+/// Resulting `attackState` (`"straight"` on refusal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackState {
+    Straight,
+    Melee,
+    Missile,
+    Blind,
+    Sliding,
+}
+
+/// `defaultCheckAttack` tick over explicit inputs.
+///
+/// Pure mirror of `perception.ts`: eye/cloak gate, LOS gate with the
+/// rerelease/rogue blind-fire fallback, melee reach, ranged chance with
+/// skill scaling and non-solid forcing, fly strafe (`0.3` classic,
+/// `0.6`/`0.8` daedalus otherwise, `* strafeScalar` rerelease, Tesla 0),
+/// and the pathing strike. Returns `(attacked, state, attack_finished)`.
+pub fn default_check_attack(
+    input: &CheckAttackInput,
+    rerelease: bool,
+    rogue: bool,
+    profile: Q2AttackChanceProfile,
+) -> (bool, AttackState, f64) {
+    if !input.has_eye || input.cloaked {
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    if input.enemy_alive && !input.los_hits_enemy {
+        if input.blind_fires {
+            return (true, AttackState::Blind, input.attack_finished);
+        }
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    let reach = melee_reach(rerelease);
+    let in_reach = if rerelease {
+        input.distance <= reach
+    } else {
+        input.distance < reach
+    };
+    if in_reach {
+        if !rerelease && input.skill == 0 && (input.random * 4.0).floor() != 0.0 {
+            return (false, AttackState::Straight, input.attack_finished);
+        }
+        let state = if input.has_melee && (!rerelease || input.melee_time <= input.now) {
+            AttackState::Melee
+        } else {
+            AttackState::Missile
+        };
+        return (true, state, input.attack_finished);
+    }
+    if rerelease && !input.has_ranged {
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    if !input.has_ranged {
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    if input.now < input.attack_finished || (!rerelease && input.distance >= CLASSIC_RANGE_GATE) {
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    let chance = if rerelease {
+        ranged_profile_chance(&profile, input.stand_ground, input.distance)
+    } else {
+        classic_chance(input.stand_ground, input.distance) * skill_scale(input.skill)
+    };
+    let force_missile = if rerelease {
+        input.rerelease_non_solid_non_player || input.random < chance
+    } else {
+        input.random < chance || (rogue && input.rogue_non_solid)
+    };
+    if force_missile {
+        let cooldown = if rerelease {
+            0.0
+        } else {
+            input.now + 2.0 * input.second_random
+        };
+        return (true, AttackState::Missile, cooldown);
+    }
+    if input.locomotion_fly && (!rerelease || input.strafe_time <= input.now) {
+        let mut strafe = if rerelease || rogue {
+            if input.classname_daedalus {
+                0.8
+            } else {
+                0.6
+            }
+        } else {
+            0.3
+        };
+        if input.tesla_target {
+            strafe = 0.0;
+        } else if rerelease {
+            strafe *= profile.strafe_scalar;
+        }
+        if rerelease && strafe == 0.0 {
+            return (false, AttackState::Straight, input.attack_finished);
+        }
+        let next = if input.second_random < strafe {
+            AttackState::Sliding
+        } else {
+            AttackState::Straight
+        };
+        return (false, next, input.attack_finished);
+    }
+    if rerelease && !input.locomotion_fly && !input.pathing {
+        return (false, AttackState::Straight, input.attack_finished);
+    }
+    if rogue && !rerelease {
+        return (
+            false,
+            if input.second_random < 0.4 {
+                AttackState::Sliding
+            } else {
+                AttackState::Straight
+            },
+            input.attack_finished,
+        );
+    }
+    (false, AttackState::Straight, input.attack_finished)
+}
+
+/// Rerelease profile-banded chance (`profile.standGround` else melee
+/// `<=20`, near `<=440`, mid `<=940`, far).
+fn ranged_profile_chance(profile: &Q2AttackChanceProfile, stand_ground: bool, distance: f64) -> f64 {
+    if stand_ground {
+        profile.stand_ground
+    } else if distance <= 20.0 {
+        profile.melee
+    } else if distance <= 440.0 {
+        profile.near
+    } else if distance <= 940.0 {
+        profile.mid
+    } else {
+        profile.far
+    }
+}
+
+/// `MonsterPerception` state (`perception.ts`). Actor keys are opaque ids;
+/// host resolution stays with the caller.
+#[derive(Clone, Debug, Default)]
+pub struct MonsterPerception {
+    pub sight_client: Option<i64>,
+    pub sight_actor: Option<i64>,
+    pub sight_time: f64,
+    pub primary_time: Option<f64>,
+    pub secondary_time: Option<f64>,
+    pub alerted: HashMap<i64, f64>,
+    pub trails: HashMap<i64, Vec<[f64; 3]>>,
+    pub trail_times: HashMap<i64, Vec<f64>>,
+    pub player_origins: HashMap<i64, [f64; 3]>,
+    pub hostile: HashMap<i64, f64>,
+    pub last_frame: f64,
+    pub reported_primary_actor: Option<i64>,
+    pub reported_secondary_actor: Option<i64>,
+}
+
+impl MonsterPerception {
+    pub fn new() -> Self {
+        Self {
+            last_frame: f64::NEG_INFINITY,
+            ..Self::default()
+        }
+    }
+
+    /// `beginFrame` guard: same-frame re-entry is a no-op.
+    pub fn begin_frame_guard(last_frame: f64, now: f64) -> bool {
+        last_frame == now
+    }
+
+    /// `targetable`: live, alive, observed, visible or violating.
+    pub fn targetable(live: bool, health: f64, notarget: bool, violating: bool) -> bool {
+        targetable(live, health, notarget, violating)
+    }
+
+    /// Trail cap enforcement (`> 8` shifts oldest).
+    pub fn push_trail(trail: &mut Vec<[f64; 3]>, point: [f64; 3]) {
+        trail.push(point);
+        while trail.len() > TRAIL_CAP {
+            trail.remove(0);
+        }
+    }
+
+    /// `nearestNoise` selection: nearest fresh primary (or secondary for
+    /// non-spawnflag-1 enemies) record.
+    pub fn nearest_noise(
+        origin: [f64; 3],
+        records: &[(i64, [f64; 3], bool, bool)],
+    ) -> Option<i64> {
+        let mut best: Option<(i64, f64)> = None;
+        for (actor, record_origin, fresh, is_secondary) in records {
+            if !fresh {
+                continue;
+            }
+            let _ = is_secondary;
+            let dx = record_origin[0] - origin[0];
+            let dy = record_origin[1] - origin[1];
+            let dz = record_origin[2] - origin[2];
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+            let replace = match best {
+                None => true,
+                Some((_, best_distance)) => distance < best_distance,
+            };
+            if replace {
+                best = Some((*actor, distance));
+            }
+        }
+        best.map(|(actor, _)| actor)
+    }
+
+    /// Classic `visualCandidate` gate over explicit inputs.
+    pub fn visual_candidate(
+        rerelease: bool,
+        distance: f64,
+        light_level: Option<f64>,
+        visible: bool,
+        hostile_until: f64,
+        now: f64,
+        in_front: bool,
+        good_guy: bool,
+        spawnflags_suicide: bool,
+    ) -> bool {
+        if rerelease {
+            visual_candidate_rerelease(distance, hostile_until, now, spawnflags_suicide, visible, in_front)
+        } else {
+            visual_candidate_classic(distance, light_level, visible, hostile_until, now, in_front, good_guy)
+        }
+    }
+
+    /// `findTarget` combat-point early-out (`checkAttack` in `perception.ts`).
+    pub fn combat_point_blocks(combat_point: bool, rerelease: bool, target_distance: f64, has_enemy: bool) -> bool {
+        combat_point_blocks(combat_point, rerelease, target_distance, has_enemy)
+    }
+
+    /// `checkAttack` sound-target freshness gate (<5 s refuses).
+    pub fn sound_target_fresh(now: f64, sound_time: f64) -> bool {
+        sound_target_fresh(now, sound_time)
+    }
+
+    /// Hostile stamp after a visual sighting (`now + 1`).
+    pub fn stamp_hostile(&mut self, actor: i64, now: f64) {
+        self.hostile.insert(actor, hostile_deadline(now));
+    }
+}

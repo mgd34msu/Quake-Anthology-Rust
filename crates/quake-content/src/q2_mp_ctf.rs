@@ -350,6 +350,588 @@ pub fn register_rune(existing: &[&str], classname: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Live host seam (`Q2GameServices` + `Q2CtfHooks`/`LmctfHooks` substitute).
+// The live classes below (`Q2CtfFlags`/`Q2CtfTechs`/`Q2Ctf`,
+// `LmctfFlags`/`LmctfRunes`/`LmctfVote`/`LmctfWeapons`/`Q2Lmctf`) drive this
+// trait; the orchestrator implements it over the shared registries, body
+// tables, combat authority and movement providers. `Q2Foundation` already
+// covers create/remove/schedule/cancel/targets; inventory, combat,
+// print/emit, damage and end-level are the remaining host-owned effects.
+// ---------------------------------------------------------------------------
+
+/// Small vector kernels (`fields.ts` add/subtract/scale/dot/length).
+pub fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub fn vdot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn vlen(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+pub fn vnorm(a: [f64; 3]) -> [f64; 3] {
+    let len = vlen(a);
+    if len == 0.0 { [0.0, 0.0, 0.0] } else { vscale(a, 1.0 / len) }
+}
+pub fn vmid(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    vscale(vadd(a, b), 0.5)
+}
+
+/// Entity snapshot read through the host seam (`Q2Entity` fields the CTF /
+/// LMCTF live layer reads; writes go through the `set_*` methods).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q2MpEntity {
+    pub classname: String,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub velocity: [f64; 3],
+    pub pos1: [f64; 3],
+    pub pos2: [f64; 3],
+    pub solid: String,
+    pub motion: String,
+    pub visible: bool,
+    pub frame: i32,
+    pub model: String,
+    pub model3: String,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub server_flags: i32,
+    pub spawnflags: i32,
+    pub owner: Option<quake_contracts::identity::ActorId>,
+    pub timestamp: f64,
+    pub count: i32,
+    pub target: String,
+    pub targetname: String,
+    pub damage: f64,
+    pub clip_mask: i32,
+    pub sound: String,
+    pub max_health: f64,
+    pub view_height: f64,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub enemy: Option<quake_contracts::identity::ActorId>,
+}
+
+/// Trace result (`Q2GameServices::host.trace`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q2MpTrace {
+    pub end: [f64; 3],
+    pub fraction: f64,
+    pub start_solid: bool,
+    pub all_solid: bool,
+    pub hit_actor: Option<quake_contracts::identity::ActorId>,
+    pub hit_player: bool,
+}
+
+/// Scoreboard row (`Q2CtfScoreRow` / `LmctfScoreRow` shared shape).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MpScoreRow {
+    pub slot: i32,
+    pub name: String,
+    pub score: i32,
+    pub ping: i32,
+    pub carried: Option<i32>,
+}
+
+/// CTF HUD view (`Q2CtfEvent` hud).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtfHudView {
+    pub team: i32,
+    pub captures: [i32; 2],
+    pub flag_states: [String; 2],
+    pub carried: Option<i32>,
+    pub tech: Option<String>,
+    pub id_target: Option<quake_contracts::identity::ActorId>,
+    pub blink_team: Option<i32>,
+    pub status: String,
+}
+
+/// CTF scoreboard view (`Q2CtfEvent` scoreboard).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtfScoreboardView {
+    pub red: Vec<MpScoreRow>,
+    pub blue: Vec<MpScoreRow>,
+    pub spectators: Vec<MpScoreRow>,
+    pub captures: [i32; 2],
+    pub totals: [i32; 2],
+    pub layout: String,
+}
+
+/// Admin settings (`Q2CtfAdminSettings`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CtfAdminSettings {
+    pub match_minutes: i32,
+    pub setup_minutes: i32,
+    pub start_seconds: i32,
+    pub weapons_stay: bool,
+    pub instant_items: bool,
+    pub quad_drop: bool,
+    pub instant_weapons: bool,
+    pub match_lock: bool,
+}
+
+/// Live host seam for the Q2 multiplayer CTF/LMCTF layers. The orchestrator
+/// implements this over `Q2Foundation` (`Q2Host` clock/schedule/registry),
+/// the item/inventory authority, the combat authority and the presentation
+/// emit path. Methods mirror the TS `Q2GameServices` / `Q2CtfHooks` /
+/// `LmctfHooks` surface the live classes call.
+pub trait Q2MpHost {
+    /// Frame clock.
+    fn now(&self) -> f64;
+    /// Deterministic random draw (`host.random()`).
+    fn random(&mut self) -> f64;
+    /// Frame step (`host.frameSeconds()`).
+    fn frame_seconds(&self) -> f64 {
+        crate::q2_foundation::Q2_FRAME_SECONDS
+    }
+    /// Gravity (`hooks.gravity()`).
+    fn gravity(&self) -> f64 {
+        crate::q2_foundation::Q2_GRAVITY
+    }
+    /// Max clients.
+    fn max_clients(&self) -> usize {
+        16
+    }
+    /// Deathmatch flag word.
+    fn deathmatch_flags(&self) -> i32;
+    /// Deathmatch flag write (`setDeathmatchFlags`).
+    fn set_deathmatch_flags(&mut self, flags: i32);
+    /// Deathmatch mode.
+    fn deathmatch_mode(&self) -> bool;
+    /// Live players.
+    fn players(&self) -> Vec<quake_contracts::identity::ActorId>;
+    /// Actor authority is live.
+    fn is_live(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Actor is a player.
+    fn is_player(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Entity snapshot (`game.entity(actor)`).
+    fn entity(&self, actor: &quake_contracts::identity::ActorId) -> Option<Q2MpEntity>;
+    /// Create a runtime entity (`game.create(classname)`).
+    fn create(&mut self, classname: &str) -> quake_contracts::identity::ActorId;
+    /// Remove an entity (`game.remove(entity)`).
+    fn remove(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Reschedule visibility (`game.show(entity)`).
+    fn show(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Schedule a think (`game.schedule(entity, delay, think)`).
+    fn schedule(&mut self, actor: &quake_contracts::identity::ActorId, delay: f64, think: &str);
+    /// Cancel a think (`game.cancel(entity)`).
+    fn cancel(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// All live entities with a classname.
+    fn find_classname(&self, classname: &str) -> Vec<quake_contracts::identity::ActorId>;
+    /// All live entities sharing a targetname.
+    fn find_targetname(&self, name: &str) -> Vec<quake_contracts::identity::ActorId>;
+    /// Solid write (`game.solid(entity, solid)`).
+    fn set_solid(&mut self, actor: &quake_contracts::identity::ActorId, solid: &str);
+    /// Motion write (`game.motion(entity, motion)`).
+    fn set_motion(&mut self, actor: &quake_contracts::identity::ActorId, motion: &str);
+    /// Visibility write.
+    fn set_visible(&mut self, actor: &quake_contracts::identity::ActorId, visible: bool);
+    /// Origin write (`game.move(entity, { origin })`).
+    fn set_origin(&mut self, actor: &quake_contracts::identity::ActorId, origin: [f64; 3]);
+    /// Full move write (origin/velocity/bounds) (`game.move`).
+    fn move_entity(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        velocity: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+    );
+    /// Velocity write.
+    fn set_velocity(&mut self, actor: &quake_contracts::identity::ActorId, velocity: [f64; 3]);
+    /// Frame write.
+    fn set_frame(&mut self, actor: &quake_contracts::identity::ActorId, frame: i32);
+    /// Model write.
+    fn set_model(&mut self, actor: &quake_contracts::identity::ActorId, model: &str);
+    /// Third model write (carried flag).
+    fn set_model3(&mut self, actor: &quake_contracts::identity::ActorId, model: &str);
+    /// Effects write.
+    fn set_effects(&mut self, actor: &quake_contracts::identity::ActorId, effects: i32);
+    /// Render-flag write.
+    fn set_render_flags(&mut self, actor: &quake_contracts::identity::ActorId, flags: i32);
+    /// Server-flag write.
+    fn set_server_flags(&mut self, actor: &quake_contracts::identity::ActorId, flags: i32);
+    /// Spawnflags write.
+    fn set_spawnflags(&mut self, actor: &quake_contracts::identity::ActorId, flags: i32);
+    /// Owner write.
+    fn set_owner(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        owner: Option<&quake_contracts::identity::ActorId>,
+    );
+    /// Timestamp write (drop/return clocks).
+    fn set_timestamp(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Count write (`entity.count`).
+    fn set_count(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Home position write (`entity.pos1`).
+    fn set_pos1(&mut self, actor: &quake_contracts::identity::ActorId, value: [f64; 3]);
+    /// Home angles write (`entity.pos2`).
+    fn set_pos2(&mut self, actor: &quake_contracts::identity::ActorId, value: [f64; 3]);
+    /// Target-name write (teleporter targets).
+    fn set_targetname(&mut self, actor: &quake_contracts::identity::ActorId, value: &str);
+    /// Target write.
+    fn set_target(&mut self, actor: &quake_contracts::identity::ActorId, value: &str);
+    /// Damage write (plasma goop).
+    fn set_damage(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Clip-mask write (plasma goop).
+    fn set_clip_mask(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Loop-sound write (plasma goop).
+    fn set_sound(&mut self, actor: &quake_contracts::identity::ActorId, value: &str);
+    /// Touch-callback write (`entity.touch`).
+    fn set_touch(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        touch: Option<&str>,
+    );
+    /// Classname write (LMCTF flag-spot rename).
+    fn set_classname(&mut self, actor: &quake_contracts::identity::ActorId, classname: &str);
+    /// Enemy write (teleporter sound slot).
+    fn set_enemy(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        enemy: Option<&quake_contracts::identity::ActorId>,
+    );
+    /// Angles write (teleporter touch move).
+    fn set_angles(&mut self, actor: &quake_contracts::identity::ActorId, value: [f64; 3]);
+    /// Entity skin write (banner `entity.skin`).
+    fn set_entity_skin(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Use-targets firing (`game.useTargets(entity, user)`).
+    fn use_targets(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        user: &quake_contracts::identity::ActorId,
+    );
+    /// Trace (`host.trace`).
+    fn trace(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        ignore: Option<&quake_contracts::identity::ActorId>,
+        mask: i32,
+    ) -> Q2MpTrace;
+    /// Point contents (`host.pointContents`).
+    fn point_contents(&self, point: [f64; 3]) -> i32;
+    /// Inline-model bounds (`host.inlineModelBounds`).
+    fn inline_model_bounds(&self, model: i32) -> Option<([f64; 3], [f64; 3])>;
+    /// Player view angles (`host.playerViewState`).
+    fn player_view_angles(&self, actor: &quake_contracts::identity::ActorId) -> [f64; 3];
+    // --- Shared player reads/writes (`hooks.player(actor)`) ---
+
+    /// Display name (`ctfName` / `lmctfName`).
+    fn player_name(&self, actor: &quake_contracts::identity::ActorId) -> String;
+    /// Slot index.
+    fn player_slot(&self, actor: &quake_contracts::identity::ActorId) -> i32;
+    /// Shared score.
+    fn player_score(&self, actor: &quake_contracts::identity::ActorId) -> i32;
+    /// Score add (`ctfScore` / `lmctfScore`).
+    fn add_score(&mut self, actor: &quake_contracts::identity::ActorId, amount: i32);
+    /// Score write (match start / team switch resets).
+    fn set_score(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Connected flag.
+    fn player_connected(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Spectator flag.
+    fn player_spectator(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Requested-spectator flag.
+    fn player_requested_spectator(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Dead flag.
+    fn player_dead(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Noclip flag.
+    fn player_noclip(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// God flag.
+    fn player_god(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Ping.
+    fn player_ping(&self, actor: &quake_contracts::identity::ActorId) -> i32;
+    /// Entered-at clock (playerlist minutes).
+    fn player_entered_at(&self, actor: &quake_contracts::identity::ActorId) -> f64;
+    /// Skin (`userinfo skin` base for `assignSkin`).
+    fn player_skin(&self, actor: &quake_contracts::identity::ActorId) -> String;
+    /// Userinfo string.
+    fn player_userinfo(&self, actor: &quake_contracts::identity::ActorId) -> String;
+    /// Native Q2 weapons flag (grapple regive).
+    fn player_use_q2_weapons(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Spectator write.
+    fn set_spectator(&mut self, actor: &quake_contracts::identity::ActorId, value: bool);
+    /// Noclip write.
+    fn set_noclip(&mut self, actor: &quake_contracts::identity::ActorId, value: bool);
+    /// God write.
+    fn set_god(&mut self, actor: &quake_contracts::identity::ActorId, value: bool);
+    /// Dead write (match start parks players dead).
+    fn set_dead(&mut self, actor: &quake_contracts::identity::ActorId, value: bool);
+    /// Respawn clock.
+    fn player_respawn_time(&self, actor: &quake_contracts::identity::ActorId) -> f64;
+    /// Respawn-clock write.
+    fn set_respawn_time(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Scoreboard toggle (`score`/`help` commands).
+    fn player_show_scores(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Scoreboard toggle write.
+    fn set_show_scores(&mut self, actor: &quake_contracts::identity::ActorId, value: bool);
+    /// Skin write (`setSkin`).
+    fn set_skin(&mut self, actor: &quake_contracts::identity::ActorId, skin: &str);
+    /// Player spawn (`spawnPlayer` hook).
+    fn spawn_player(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Observer body (`observer` hook).
+    fn observer(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Teleport hook.
+    fn teleport(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        velocity: [f64; 3],
+    );
+    /// Chase-camera hook.
+    fn chase(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Kill-box (`q2KillBox`).
+    fn kill_box(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Body link (`game.link`).
+    fn link(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Body unlink (`host.bodies.unlink`).
+    fn unlink(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Combat traits (`combat.setTraits`): team name, damage guard and
+    /// invulnerability. `team: None` clears the team.
+    fn set_combat_traits(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        team: Option<&str>,
+        can_take_damage: bool,
+        invulnerable: bool,
+    );
+    /// Health read (`combat.read`).
+    fn health(&self, actor: &quake_contracts::identity::ActorId) -> i32;
+    /// Health write.
+    fn set_health(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Regular armor `(kind, points)` (`combat.read.armor.regular`).
+    fn armor(&self, actor: &quake_contracts::identity::ActorId) -> (String, i32);
+    /// Powered armor `(kind, cells)` (`combat.read.armor.powered`); None
+    /// means no power armor.
+    fn powered_armor(&self, actor: &quake_contracts::identity::ActorId) -> Option<(String, i32)>;
+    /// Armor-points write.
+    fn set_armor_points(&mut self, actor: &quake_contracts::identity::ActorId, value: i32);
+    /// Jacket-armor write (`setRegularArmor`).
+    fn set_armor_jacket(&mut self, actor: &quake_contracts::identity::ActorId, points: i32);
+    // --- Inventory (`host.inventory`) ---
+
+    /// Inventory count (`inventory.count`).
+    fn inventory_count(&self, actor: &quake_contracts::identity::ActorId, item: &str) -> i32;
+    /// Inventory give (`inventory.give`).
+    fn inventory_give(&mut self, actor: &quake_contracts::identity::ActorId, item: &str, count: i32);
+    /// Inventory consume (`inventory.consume`).
+    fn inventory_consume(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        item: &str,
+        count: i32,
+    );
+    /// Inventory configure (`inventory.configure`).
+    fn inventory_configure(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        item: &str,
+        count: i32,
+        capacity: i32,
+    );
+    /// Source-counter adjust (plasma cells).
+    fn adjust_source_counter(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        item: &str,
+        amount: i32,
+    );
+    /// Ammo change hook.
+    fn ammo_changed(&mut self, actor: &quake_contracts::identity::ActorId, item: &str);
+    /// Item display name (`items.itemName`).
+    fn item_name(&self, classname: &str) -> Option<String>;
+    /// Silencer shots (`weapons.silencerShots`).
+    fn silencer_shots(&self, _actor: &quake_contracts::identity::ActorId) -> i32 {
+        0
+    }
+    /// Quad-until clock (powerups).
+    fn quad_until(&self, _actor: &quake_contracts::identity::ActorId) -> f64 {
+        0.0
+    }
+    /// Selected weapon name (team chat `%w`).
+    fn selected_weapon(&self, actor: &quake_contracts::identity::ActorId) -> Option<String> {
+        let _ = actor;
+        None
+    }
+    // --- Emits, damage, level (`host.emit` / `game.damage` / `endLevel`) ---
+
+    /// `print` emit (`ctfPrint` / `lmctfPrint`). `level` is high/medium/chat.
+    fn print(
+        &mut self,
+        text: &str,
+        target: Option<&quake_contracts::identity::ActorId>,
+        level: &str,
+    );
+    /// `centerprint` emit.
+    fn centerprint(&mut self, actor: &quake_contracts::identity::ActorId, text: &str);
+    /// Entity sound (`game.sound(entity, path, channel, volume, attenuation)`).
+    fn entity_sound(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        path: &str,
+        channel: i32,
+        volume: f64,
+        attenuation: i32,
+    );
+    /// Positional sound emit (`host.emit` sound).
+    fn sound_at(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        path: &str,
+        channel: i32,
+        volume: f64,
+        attenuation: i32,
+        reliable: bool,
+    );
+    /// Entity-event emit (`host.emit` entity-event / event 6 teleporter).
+    fn entity_event(&mut self, actor: &quake_contracts::identity::ActorId, event: i32);
+    /// Pickup emit.
+    fn pickup_emit(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        item: &str,
+        name: &str,
+        icon: &str,
+    );
+    /// Match-status emit.
+    fn emit_match_status(&mut self, text: &str);
+    /// CTF menu emit.
+    fn emit_menu_ctf(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        title: &str,
+        entries: &[(String, Option<String>)],
+    );
+    /// LMCTF menu emit.
+    fn emit_menu_lmctf(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        title: &str,
+        entries: &[(String, Option<String>)],
+    );
+    /// CTF HUD emit.
+    fn emit_hud_ctf(&mut self, actor: &quake_contracts::identity::ActorId, view: &CtfHudView);
+    /// CTF scoreboard emit.
+    fn emit_scoreboard_ctf(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        view: &CtfScoreboardView,
+    );
+    /// LMCTF scoreboard emit.
+    fn emit_scoreboard_lmctf(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        rows: &[MpScoreRow],
+        layout: &str,
+    );
+    /// Admin-settings emit.
+    fn emit_admin_settings(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        settings: &CtfAdminSettings,
+    );
+    /// Score-log emit (`lmctfScore`).
+    fn emit_score_log(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        victim: Option<&quake_contracts::identity::ActorId>,
+        name: &str,
+        amount: i32,
+        seconds: f64,
+    );
+    /// Generic effect emit (capture explosion / plasma sparks).
+    fn emit_effect(
+        &mut self,
+        effect: &str,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        count: i32,
+        color: i32,
+    );
+    /// Grapple-cable emit is grapple-owned; the orchestrator never calls this
+    /// from the flag/match/tech paths. `grapple_cable` is a documented no-op
+    /// default so shared hosts compile without the grapple layer.
+    fn grapple_cable(
+        &mut self,
+        _actor: &quake_contracts::identity::ActorId,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        _offset: [f64; 3],
+    ) {
+    }
+    /// Damage (`game.damage`).
+    fn damage(
+        &mut self,
+        target: &quake_contracts::identity::ActorId,
+        attacker: Option<&quake_contracts::identity::ActorId>,
+        inflictor: Option<&quake_contracts::identity::ActorId>,
+        amount: f64,
+        means: i32,
+        flags: i32,
+    );
+    /// Radius damage (plasma impact).
+    fn radius_damage(
+        &mut self,
+        owner: Option<&quake_contracts::identity::ActorId>,
+        amount: f64,
+        means: i32,
+        item: &str,
+    );
+    /// Player noise (`weapons.playerNoise`).
+    fn player_noise(
+        &mut self,
+        owner: &quake_contracts::identity::ActorId,
+        origin: [f64; 3],
+        kind: &str,
+    );
+    /// End level (`hooks.endLevel`).
+    fn end_level(&mut self, map: Option<String>);
+    /// Kick (`hooks.kick`).
+    fn kick(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Team-chat gate (`hooks.chatAllowed`).
+    fn chat_allowed(&self, actor: &quake_contracts::identity::ActorId) -> bool {
+        let _ = actor;
+        true
+    }
+    /// Diagnostic line (`host.diagnostic`).
+    fn diagnostic(&mut self, message: String);
+    /// Inventory drop (`items.drop`): drops one count of `item` from the
+    /// player as a world entity; `player_death` selects the death path.
+    fn drop_item(
+        &mut self,
+        player: &quake_contracts::identity::ActorId,
+        item: &str,
+        player_death: bool,
+    ) -> Option<quake_contracts::identity::ActorId>;
+    /// Item respawn (`q2_items_respawn` callback): respawns one timed-out
+    /// item entity now.
+    fn respawn_item(&mut self, actor: &quake_contracts::identity::ActorId);
+    /// Can-take-damage read (`combat.read`).
+    fn can_take_damage(&self, actor: &quake_contracts::identity::ActorId) -> bool;
+    /// Damage-pitch write (plasma recoil).
+    fn set_damage_pitch(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Damage-roll write (plasma recoil).
+    fn set_damage_roll(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Damage-time write (plasma recoil).
+    fn set_damage_time(&mut self, actor: &quake_contracts::identity::ActorId, value: f64);
+    /// Weapon kick (`weapons.kick`): velocity + pitch recoil.
+    fn weapon_kick(
+        &mut self,
+        actor: &quake_contracts::identity::ActorId,
+        velocity: [f64; 3],
+        pitch: f64,
+    );
+}
+
 #[cfg(test)]
 mod q2_mp_ctf_live_tests {
     use super::*;

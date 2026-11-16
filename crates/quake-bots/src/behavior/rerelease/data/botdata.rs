@@ -4,7 +4,68 @@
 //! weapons, items, monsters, interactables, game rules, teams, dangers,
 //! chats, bot settings).
 
-use super::blockparse::{field_flag_list, field_number, field_string, parse_blocks, BlockField};
+use super::blockparse::{field_flag_list, field_number, field_string, parse_blocks, Block, BlockField};
+
+/// `BotDataFormat` (`data/botdata.ts`): which rerelease's
+/// bots/*.txt dialect a file uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotDataFormat {
+    Q1,
+    Q2,
+}
+
+impl BotDataFormat {
+    /// Source tag (`"q1"` / `"q2"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BotDataFormat::Q1 => "q1",
+            BotDataFormat::Q2 => "q2",
+        }
+    }
+
+    /// `parseWeapons`' `format` argument.
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "q1" => Some(BotDataFormat::Q1),
+            "q2" => Some(BotDataFormat::Q2),
+            _ => None,
+        }
+    }
+}
+
+/// `BotSourceEntry` (`data/botdata.ts`): every record's base –
+/// its source block plus the ordered unknown fields.
+pub struct BotSourceEntry {
+    pub source: Block,
+    pub unknown: Vec<BlockField>,
+}
+
+impl Default for BotSourceEntry {
+    fn default() -> Self {
+        BotSourceEntry {
+            source: Block {
+                header: Vec::new(),
+                fields: Vec::new(),
+                line: 0,
+            },
+            unknown: Vec::new(),
+        }
+    }
+}
+
+/// `BotInteractableBounds` (`data/botdata.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BotInteractableBounds {
+    pub mins: [f64; 3],
+    pub maxs: [f64; 3],
+}
+
+/// `BotRuleCondition` (`data/botdata.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotRuleCondition {
+    pub cvar: String,
+    pub value: f64,
+}
 
 pub struct CharacterEntry {
     pub fun_name: String,

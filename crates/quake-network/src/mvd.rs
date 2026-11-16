@@ -225,6 +225,51 @@ pub fn write_mvd_cmd(buf: &mut SizeBuf, op: i64, extrabits: i64) {
     buf.write_byte((op | (extrabits << SVCMD_BITS)) as u8);
 }
 
+/// `MvdCmdT` (`codecs/mvd.ts`): one MVD command header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MvdCmd {
+    pub op: i64,
+    pub extrabits: i64,
+}
+
+/// `MSG_ReadMvdCmd` as an `MvdCmd` value.
+pub fn read_mvd_cmd_t(reader: &mut MessageReader<'_>) -> MvdCmd {
+    let (op, extrabits) = read_mvd_cmd(reader);
+    MvdCmd { op, extrabits }
+}
+
+/// `MSG_WriteMvdCmd` as an `MvdCmd` value.
+pub fn write_mvd_cmd_t(buf: &mut SizeBuf, cmd: MvdCmd) {
+    write_mvd_cmd(buf, cmd.op, cmd.extrabits);
+}
+
+/// `GtvServerOpT` (`codecs/mvd.ts`): GTV server-to-client ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum GtvServerOp {
+    GtsHello = 0,
+    GtsPong = 1,
+    GtsStreamStart = 2,
+    GtsStreamStop = 3,
+    GtsStreamData = 4,
+    GtsError = 5,
+    GtsBadrequest = 6,
+    GtsNoaccess = 7,
+    GtsDisconnect = 8,
+    GtsReconnect = 9,
+}
+
+/// `GtvClientOpT` (`codecs/mvd.ts`): GTV client-to-server ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum GtvClientOp {
+    GtcHello = 0,
+    GtcPing = 1,
+    GtcStreamStart = 2,
+    GtcStreamStop = 3,
+    GtcStringcmd = 4,
+}
+
 /// `MSG_ReadMvdCmd`: (op, extrabits).
 pub fn read_mvd_cmd(reader: &mut MessageReader<'_>) -> (i64, i64) {
     let byte = reader.byte() as i64;
@@ -542,6 +587,24 @@ pub fn read_delta_mvd_playerstate(
     let number = reader.byte() as i64;
     let (removed, ps) = read_delta_mvd_playerstate_body(reader, from, number);
     (number, removed, ps)
+}
+
+/// `MvdPlayerReadResultT` (`codecs/mvd.ts`): number, removal flag,
+/// and the decoded player state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MvdPlayerReadResult {
+    pub number: i64,
+    pub removed: bool,
+    pub ps: PlayerState,
+}
+
+/// `MSG_ReadDeltaMvdPlayerstate` as an `MvdPlayerReadResult`.
+pub fn read_delta_mvd_playerstate_t(
+    reader: &mut MessageReader<'_>,
+    from: Option<&PlayerState>,
+) -> MvdPlayerReadResult {
+    let (number, removed, ps) = read_delta_mvd_playerstate(reader, from);
+    MvdPlayerReadResult { number, removed, ps }
 }
 
 /// Rerelease delta helpers.

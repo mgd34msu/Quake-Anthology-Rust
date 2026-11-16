@@ -14,6 +14,9 @@ use crate::q2_ctf_checkpoint::{
     CtfMatchCheckpoint, CtfPlayerCheckpoint, CtfRulesCheckpoint, ElectionCheckpoint,
     GhostCheckpoint, SavedActor, CTF_CHECKPOINT_VERSION,
 };
+use crate::q2_mp_ctf::{vadd, vlen, vscale, vsub, Q2MpHost};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
 
 /// `Q2CtfRules` defaults in `src/content/q2/multiplayer/ctf/types.ts`.
 #[derive(Clone, Debug, PartialEq)]
@@ -749,6 +752,586 @@ pub fn restore_ctf_state(
         ));
     }
     Ok((match_state, players, grapple))
+}
+
+// ---------------------------------------------------------------------------
+// Live layer (`Q2CtfFlags` in `flags.ts`): entity + inventory + print
+// orchestration over the pickup/frag/drop kernels above, driven through
+// the shared [`Q2MpHost`] seam.
+// ---------------------------------------------------------------------------
+
+/// Flag item id (`CTF_FLAGS[team].item`).
+pub fn ctf_flag_item(team: i32) -> &'static str {
+    if team == 1 {
+        "q2:item_flag_team1"
+    } else {
+        "q2:item_flag_team2"
+    }
+}
+
+/// Flag model (`CTF_FLAGS[team].model`).
+pub fn ctf_flag_model(team: i32) -> &'static str {
+    if team == 1 {
+        "players/male/flag1.md2"
+    } else {
+        "players/male/flag2.md2"
+    }
+}
+
+/// Flag icon (`CTF_FLAGS[team].icon`).
+pub fn ctf_flag_icon(team: i32) -> &'static str {
+    if team == 1 { "i_ctf1" } else { "i_ctf2" }
+}
+
+/// Carried flag for an actor (`ctfCarriedFlag`: team1 item wins).
+pub fn carried_ctf_flag(host: &impl Q2MpHost, actor: &ActorId) -> Option<i32> {
+    if host.inventory_count(actor, "q2:item_flag_team1") > 0 {
+        Some(1)
+    } else if host.inventory_count(actor, "q2:item_flag_team2") > 0 {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Visibility check (`ctfCanSee`): push surfaces never see; any of the 8
+/// body corners tracing with fraction 1 from the viewer eye succeeds.
+pub fn ctf_can_see(host: &impl Q2MpHost, target: &ActorId, viewer: &ActorId) -> bool {
+    let Some(target_body) = host.entity(target) else {
+        return false;
+    };
+    if target_body.motion == "push" {
+        return false;
+    }
+    let Some(viewer_body) = host.entity(viewer) else {
+        return false;
+    };
+    let eye = vadd(viewer_body.origin, [0.0, 0.0, viewer_body.view_height]);
+    for x in [target_body.bounds_min[0], target_body.bounds_max[0]] {
+        for y in [target_body.bounds_min[1], target_body.bounds_max[1]] {
+            for z in [target_body.bounds_min[2], target_body.bounds_max[2]] {
+                let end = vadd(target_body.origin, [x, y, z]);
+                if host.trace(eye, end, Some(viewer), 3).fraction == 1.0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `Q2CtfFlags` live class (`flags.ts`). Stateless; session state travels in
+/// `states` / `match_state` passed by the `Q2Ctf` orchestrator.
+pub struct Q2CtfFlags;
+
+impl Q2CtfFlags {
+    /// Item registration rows (`register`: flag pickup + sound).
+    pub fn registered_classnames() -> [&'static str; 2] {
+        ["item_flag_team1", "item_flag_team2"]
+    }
+
+    /// Callback names (`callbacks`: flag think/touch families).
+    pub fn think_callbacks() -> [&'static str; 3] {
+        ["CTFFlagThink", "CTFFlagSetup", "CTFDropFlagThink"]
+    }
+    pub fn touch_callbacks() -> [&'static str; 2] {
+        ["CTFDropFlagTouch", "CTF_FlagTouch"]
+    }
+
+    /// `spawn`: team model/effect/render/frame, then the setup trace.
+    pub fn spawn(host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        let Some(snapshot) = host.entity(actor) else {
+            return false;
+        };
+        let Some(team) = flag_team(&snapshot.classname) else {
+            return false;
+        };
+        if snapshot.model.is_empty() {
+            host.set_model(actor, ctf_flag_model(team));
+        }
+        host.set_effects(actor, snapshot.effects | flag_effect(team));
+        host.set_render_flags(actor, snapshot.render_flags | 512);
+        host.set_frame(actor, FLAG_FRAME_BASE);
+        host.schedule(actor, host.frame_seconds() * 2.0, "CTFFlagSetup");
+        true
+    }
+
+    /// `CTFFlagSetup`: settle the base flag onto the ground.
+    pub fn setup_think(host: &mut impl Q2MpHost, actor: &ActorId) {
+        let Some(snapshot) = host.entity(actor) else {
+            return;
+        };
+        let origin = snapshot.origin;
+        let bounds_min = [-15.0, -15.0, -15.0];
+        let bounds_max = [15.0, 15.0, 15.0];
+        let trace = host.trace(origin, vadd(origin, [0.0, 0.0, -SETUP_DROP]), Some(actor), 3);
+        let _ = bounds_min;
+        let _ = bounds_max;
+        if trace.start_solid {
+            host.diagnostic(format!("CTFFlagSetup: {} starts solid", snapshot.classname));
+            host.remove(actor);
+            return;
+        }
+        host.set_origin(actor, trace.end);
+        host.set_touch(actor, Some("CTF_FlagTouch"));
+        host.set_solid(actor, "trigger");
+        host.set_motion(actor, "toss");
+        host.show(actor);
+        host.schedule(actor, 0.1, "CTFFlagThink");
+    }
+
+    /// `CTFFlagThink`: 16-frame wave while the flag is solid.
+    pub fn animate_think(host: &mut impl Q2MpHost, actor: &ActorId) {
+        if let Some(snapshot) = host.entity(actor) {
+            if snapshot.solid != "none" {
+                host.set_frame(actor, flag_frame(snapshot.frame));
+            }
+        }
+        host.show(actor);
+        host.schedule(actor, 0.1, "CTFFlagThink");
+    }
+
+    /// `CTF_FlagTouch` / `CTFDropFlagTouch` dispatch.
+    pub fn touch(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        match_state: &mut Q2CtfMatchState,
+        flag: &ActorId,
+        picker: &ActorId,
+        dropped_touch: bool,
+    ) {
+        if dropped_touch {
+            if let Some(snapshot) = host.entity(flag) {
+                if snapshot.owner.as_ref() == Some(picker) && host.now() < snapshot.timestamp + DROP_GRACE
+                {
+                    return;
+                }
+            }
+        }
+        Self::pickup(host, states, match_state, flag, picker);
+    }
+
+    /// `CTFDropFlagThink`: the dropped flag returns after 30s.
+    pub fn dropped_think(host: &mut impl Q2MpHost, actor: &ActorId) {
+        if let Some(snapshot) = host.entity(actor) {
+            if let Some(team) = flag_team(&snapshot.classname) {
+                Self::reset_flag(host, team);
+                host.print(
+                    &format!("The {} flag has returned!\n", ctf_team_name(team)),
+                    None,
+                    "high",
+                );
+            }
+        }
+    }
+
+    /// Base flag entity (spawnflags without the 0x30000 drop bits).
+    pub fn base(host: &impl Q2MpHost, team: i32) -> Option<ActorId> {
+        let classname = if team == 1 {
+            "item_flag_team1"
+        } else {
+            "item_flag_team2"
+        };
+        host.find_classname(classname).into_iter().find(|id| {
+            host.entity(&id)
+                .map(|snapshot| (snapshot.spawnflags & DROPPED_MASK) == 0)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Flag location state (`state`): dropped bodies win over the base check.
+    pub fn flag_state(host: &impl Q2MpHost, team: i32) -> &'static str {
+        let classname = if team == 1 {
+            "item_flag_team1"
+        } else {
+            "item_flag_team2"
+        };
+        let dropped = host.find_classname(classname).into_iter().any(|id| {
+            host.entity(&id)
+                .map(|snapshot| (snapshot.spawnflags & DROPPED_MASK) != 0)
+                .unwrap_or(false)
+        });
+        if dropped {
+            return "dropped";
+        }
+        let base = Self::base(host, team);
+        match base.and_then(|id| host.entity(&id)) {
+            Some(snapshot) if snapshot.solid == "trigger" => "base",
+            _ => "taken",
+        }
+    }
+
+    /// `reset`: return one team's flag to its stand.
+    pub fn reset_flag(host: &mut impl Q2MpHost, team: i32) {
+        let classname = if team == 1 {
+            "item_flag_team1"
+        } else {
+            "item_flag_team2"
+        };
+        for id in host.find_classname(classname) {
+            let Some(snapshot) = host.entity(&id) else {
+                continue;
+            };
+            if (snapshot.spawnflags & DROPPED_MASK) != 0 {
+                host.remove(&id);
+            } else {
+                host.set_visible(&id, true);
+                host.set_server_flags(&id, snapshot.server_flags & !1);
+                host.set_solid(&id, "trigger");
+                host.show(&id);
+                host.entity_event(&id, 1);
+            }
+        }
+    }
+
+    /// `resetAll`: return both flags.
+    pub fn reset_all(host: &mut impl Q2MpHost) {
+        Self::reset_flag(host, 1);
+        Self::reset_flag(host, 2);
+    }
+
+    /// `targets`: fire the map use-targets once per flag.
+    fn targets(host: &mut impl Q2MpHost, flag: &ActorId, actor: &ActorId) {
+        if let Some(snapshot) = host.entity(flag) {
+            if (snapshot.spawnflags & TARGETS_FLAG) == 0 {
+                host.set_spawnflags(flag, snapshot.spawnflags | TARGETS_FLAG);
+                host.use_targets(flag, actor);
+            }
+        }
+    }
+
+    fn flag_sound(host: &mut impl Q2MpHost, flag: &ActorId, path: &str) {
+        let origin = host.entity(flag).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        host.sound_at(flag, origin, path, 2, 1.0, 0, true);
+    }
+
+    /// `pickup`: return / capture / take a flag against the shared states.
+    pub fn pickup(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        match_state: &mut Q2CtfMatchState,
+        flag: &ActorId,
+        picker: &ActorId,
+    ) {
+        if match_state.phase == MatchPhase::Setup || match_state.phase == MatchPhase::Pregame {
+            return;
+        }
+        let Some(snapshot) = host.entity(flag) else {
+            return;
+        };
+        let Some(team) = flag_team(&snapshot.classname) else {
+            return;
+        };
+        let Some(state) = states.get(picker) else {
+            return;
+        };
+        let picker_team = state.team;
+        if picker_team == 0 || host.entity(picker).is_none() || host.player_spectator(picker) || host.health(picker) <= 0
+        {
+            return;
+        }
+        if snapshot.solid != "trigger" {
+            return;
+        }
+        let now = host.now();
+        let enemy = other_ctf_team(team);
+        let dropped = (snapshot.spawnflags & DROPPED_MASK) != 0;
+        let picker_name = host.player_name(picker);
+        if picker_team == team {
+            if dropped {
+                host.add_score(picker, SCORE_RETURN);
+                if let Some(state) = states.get_mut(picker) {
+                    state.last_returned_flag = Some(now);
+                }
+                host.print(
+                    &format!("{} returned the {} flag!\n", picker_name, ctf_team_name(team)),
+                    None,
+                    "high",
+                );
+                Self::flag_sound(host, flag, "ctf/flagret.wav");
+                Self::reset_flag(host, team);
+                return;
+            }
+            if host.inventory_count(picker, ctf_flag_item(enemy)) == 0 {
+                Self::targets(host, flag, picker);
+                return;
+            }
+            host.inventory_consume(picker, ctf_flag_item(enemy), 1);
+            if team == 1 { match_state.team1 += 1; } else { match_state.team2 += 1; }
+            match_state.last_flag_capture = Some(now);
+            match_state.last_capture_team = Some(team);
+            host.add_score(picker, SCORE_CAPTURE);
+            let ghost_code = states.get(picker).and_then(|s| s.ghost_code);
+            if let Some(code) = ghost_code {
+                if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                    ghost.captures += 1;
+                }
+            }
+            host.print(
+                &format!("{} captured the {} flag!\n", picker_name, ctf_team_name(enemy)),
+                None,
+                "high",
+            );
+            Self::flag_sound(host, flag, "ctf/flagcap.wav");
+            let teammates: Vec<ActorId> = host.players();
+            for mate in teammates {
+                let Some(member) = states.get(&mate) else { continue; };
+                if member.team != team {
+                    if let Some(member) = states.get_mut(&mate) {
+                        member.last_hurt_carrier = None;
+                    }
+                    continue;
+                }
+                if mate != *picker {
+                    host.add_score(&mate, 10);
+                }
+                let (returned, fragged) = {
+                    let member = states.get(&mate).unwrap();
+                    (member.last_returned_flag, member.last_fragged_carrier)
+                };
+                let mate_name = host.player_name(&mate);
+                if returned.map_or(false, |at| at + ASSIST_WINDOW > now) {
+                    host.add_score(&mate, SCORE_ASSIST_RETURN);
+                    host.print(
+                        &format!("{} gets an assist for returning the flag!\n", mate_name),
+                        None,
+                        "high",
+                    );
+                }
+                if fragged.map_or(false, |at| at + ASSIST_WINDOW > now) {
+                    host.add_score(&mate, SCORE_ASSIST_FRAG);
+                    host.print(
+                        &format!("{} gets an assist for fragging the flag carrier!\n", mate_name),
+                        None,
+                        "high",
+                    );
+                }
+            }
+            Self::reset_all(host);
+            Self::targets(host, flag, picker);
+            return;
+        }
+        if host.inventory_count(picker, ctf_flag_item(team)) != 0 {
+            return;
+        }
+        host.inventory_configure(picker, ctf_flag_item(team), 0, 1);
+        host.inventory_give(picker, ctf_flag_item(team), 1);
+        if let Some(state) = states.get_mut(picker) {
+            state.flag_since = now;
+        }
+        host.print(
+            &format!("{} got the {} flag!\n", picker_name, ctf_team_name(team)),
+            None,
+            "high",
+        );
+        host.pickup_emit(picker, ctf_flag_item(team), &format!("{} Flag", if team == 1 { "Red" } else { "Blue" }), ctf_flag_icon(team));
+        host.entity_sound(picker, "ctf/flagtk.wav", 3, 1.0, 1);
+        Self::targets(host, flag, picker);
+        if !host.is_live(flag) {
+            return;
+        }
+        if dropped {
+            host.remove(flag);
+        } else {
+            host.set_visible(flag, false);
+            let flags = host.entity(flag).map(|s| s.server_flags).unwrap_or(0);
+            host.set_server_flags(flag, flags | 1);
+            host.set_solid(flag, "none");
+            host.show(flag);
+        }
+    }
+
+    /// `drop`: toss the carried flag ahead of the player.
+    pub fn drop(host: &mut impl Q2MpHost, player: &ActorId) -> Option<ActorId> {
+        let team = carried_ctf_flag(host, player)?;
+        let classname = if team == 1 { "item_flag_team1" } else { "item_flag_team2" };
+        let dropped = host.create(classname);
+        host.set_model(&dropped, ctf_flag_model(team));
+        host.set_effects(&dropped, flag_effect(team));
+        host.set_render_flags(&dropped, 512);
+        host.set_spawnflags(&dropped, DROPPED_SPAWNFLAGS);
+        host.set_owner(&dropped, Some(player));
+        host.set_timestamp(&dropped, host.now());
+        host.set_touch(&dropped, Some("CTFDropFlagTouch"));
+        let body = host.entity(player)?;
+        let forward = crate::q2_entities::movedir(host.player_view_angles(player));
+        let start = body.origin;
+        let end = vsub(vadd(start, vscale(forward, DROP_FORWARD)), [0.0, 0.0, DROP_DOWN]);
+        let origin = host.trace(start, end, Some(player), 3).end;
+        let velocity = drop_velocity(forward);
+        host.move_entity(&dropped, origin, velocity, [-15.0, -15.0, -15.0], [15.0, 15.0, 15.0]);
+        host.set_solid(&dropped, "trigger");
+        host.set_motion(&dropped, "toss");
+        host.show(&dropped);
+        host.schedule(&dropped, RETURN_DELAY, "CTFDropFlagThink");
+        host.inventory_consume(player, ctf_flag_item(team), 1);
+        let name = host.player_name(player);
+        host.print(&format!("{} lost the {} flag!\n", name, ctf_team_name(team)), None, "high");
+        Some(dropped)
+    }
+
+    /// `hurtCarrier`: remember the last enemy who hurt the carrier.
+    pub fn hurt_carrier(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        target: &ActorId,
+        attacker: Option<&ActorId>,
+    ) {
+        let (Some(attacker), Some(victim_team)) = (attacker, states.get(target).map(|s| s.team)) else {
+            return;
+        };
+        let aggressor_team = match states.get(attacker) {
+            Some(state) => state.team,
+            None => return,
+        };
+        if victim_team == 0 || aggressor_team == 0 || victim_team == aggressor_team {
+            return;
+        }
+        if carried_ctf_flag(host, target) != Some(other_ctf_team(victim_team)) {
+            return;
+        }
+        let now = host.now();
+        if let Some(state) = states.get_mut(attacker) {
+            state.last_hurt_carrier = Some(now);
+        }
+    }
+
+    /// `frag`: carrier/defense bonus scoring over the shared states.
+    pub fn frag(
+        host: &mut impl Q2MpHost,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        match_state: &mut Q2CtfMatchState,
+        victim: &ActorId,
+        attacker: Option<&ActorId>,
+    ) {
+        let now = host.now();
+        let victim_ghost = states.get(victim).and_then(|s| s.ghost_code);
+        if let Some(code) = victim_ghost {
+            if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                ghost.deaths += 1;
+            }
+        }
+        let Some(attacker_id) = attacker else { return; };
+        if attacker_id == victim {
+            return;
+        }
+        let (target_team, source_team, source_ghost, target_hurt) = {
+            let target = match states.get(victim) {
+                Some(state) => state,
+                None => return,
+            };
+            let source = match states.get(attacker_id) {
+                Some(state) => state,
+                None => return,
+            };
+            (target.team, source.team, source.ghost_code, target.last_hurt_carrier)
+        };
+        if source_team != 0 {
+            if let Some(code) = source_ghost {
+                if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                    ghost.kills += 1;
+                }
+            }
+        }
+        if target_team == 0 || source_team == 0 || target_team == source_team {
+            return;
+        }
+        let attacker_name = host.player_name(attacker_id);
+        if carried_ctf_flag(host, victim) == Some(source_team) {
+            if let Some(state) = states.get_mut(attacker_id) {
+                state.last_fragged_carrier = Some(now);
+            }
+            host.add_score(attacker_id, SCORE_CARRIER_FRAG);
+            for member in states.values_mut() {
+                if member.team == source_team {
+                    member.last_hurt_carrier = None;
+                }
+            }
+            host.print(
+                "BONUS: 2 points for fragging enemy flag carrier.\n",
+                Some(attacker_id),
+                "medium",
+            );
+            return;
+        }
+        if target_hurt.map_or(false, |at| now - at < DEFENSE_HURT_WINDOW)
+            && carried_ctf_flag(host, attacker_id).is_none()
+        {
+            host.add_score(attacker_id, SCORE_CARRIER_FRAG);
+            if let Some(code) = source_ghost {
+                if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                    ghost.carrier_defense += 1;
+                }
+            }
+            host.print(
+                &format!(
+                    "{} defends {}'s flag carrier against an aggressive enemy\n",
+                    attacker_name,
+                    ctf_team_name(source_team)
+                ),
+                None,
+                "medium",
+            );
+            return;
+        }
+        let Some(flag) = Self::base(host, source_team) else { return; };
+        let near = |object: &ActorId| -> bool {
+            let Some(victim_body) = host.entity(victim) else { return false; };
+            let Some(attacker_body) = host.entity(attacker_id) else { return false; };
+            let Some(object_body) = host.entity(object) else { return false; };
+            vlen(vsub(victim_body.origin, object_body.origin)) < DEFENSE_DISTANCE
+                || vlen(vsub(attacker_body.origin, object_body.origin)) < DEFENSE_DISTANCE
+                || ctf_can_see(host, object, victim)
+                || ctf_can_see(host, object, attacker_id)
+        };
+        if near(&flag) {
+            host.add_score(attacker_id, SCORE_DEFENSE);
+            if let Some(code) = source_ghost {
+                if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                    ghost.base_defense += 1;
+                }
+            }
+            let kind = host.entity(&flag).filter(|s| s.solid == "none").map(|_| "base").unwrap_or("flag");
+            host.print(
+                &format!("{} defends the {} {}.\n", attacker_name, ctf_team_name(source_team), kind),
+                None,
+                "medium",
+            );
+            return;
+        }
+        let carrier = host
+            .players()
+            .into_iter()
+            .find(|id| states.get(id).map(|s| s.team) == Some(source_team) && carried_ctf_flag(host, id) == Some(target_team));
+        if let Some(carrier) = carrier {
+            if carrier != *attacker_id && near(&carrier) {
+                host.add_score(attacker_id, SCORE_DEFENSE);
+                if let Some(code) = source_ghost {
+                    if let Some(ghost) = match_state.ghosts.iter_mut().find(|g| g.code == code) {
+                        ghost.carrier_defense += 1;
+                    }
+                }
+                host.print(
+                    &format!("{} defends {}'s flag carrier.\n", attacker_name, ctf_team_name(source_team)),
+                    None,
+                    "medium",
+                );
+            }
+        }
+    }
+
+    /// `effects`: carried-flag glow on the player entity.
+    pub fn effects(host: &mut impl Q2MpHost, player: &ActorId) {
+        let team = carried_ctf_flag(host, player);
+        let Some(snapshot) = host.entity(player) else { return; };
+        let (effects, model) = flag_effects(snapshot.effects, team, host.health(player));
+        host.set_effects(player, effects);
+        match model {
+            Some(carried) => host.set_model3(player, ctf_flag_model(carried)),
+            None => host.set_model3(player, ""),
+        }
+        host.show(player);
+    }
 }
 
 #[cfg(test)]

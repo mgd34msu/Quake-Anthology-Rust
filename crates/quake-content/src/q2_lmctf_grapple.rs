@@ -307,3 +307,164 @@ mod lmctf_tests {
         assert!(equipment.command_fires(actor));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live adapter (`LmctfGrapple` in `src/content/q2/multiplayer/lmctf/grapple.ts`).
+// Gates the equipment on the shared `q2-lmctf` slot binding, attach/damage
+// rules, ctfFlags command routing and weapon/item registration plans.
+// ---------------------------------------------------------------------------
+
+/// Shared grapple selection (`SharedGrappleControl.selection`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LmctfSharedSelection {
+    pub enabled: bool,
+    pub binding: String,
+    pub mechanic: String,
+    pub native_slot: bool,
+    pub rerelease: bool,
+}
+
+/// Register row for the hook item (`constructor` in `grapple.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LmctfHookItemRow {
+    pub classname: String,
+    pub icon: String,
+    pub name: String,
+    pub sound: String,
+    pub is_weapon: bool,
+    pub droppable: bool,
+}
+
+/// `LmctfGrapple` adapter over `LmctfGrappleEquipment` states. When the
+/// shared slot binding owns `q2-lmctf` the equipment is `None`.
+#[derive(Clone, Debug, Default)]
+pub struct LmctfGrapple {
+    pub equipment: Option<LmctfGrappleEquipment>,
+    pub inactive_states: HashMap<ActorId, LmctfGrappleState>,
+    /// `context.rules.ctfFlags`.
+    pub ctf_flags: i64,
+}
+
+impl LmctfGrapple {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Constructor gate: `shared !== null && !(enabled slot q2-lmctf nativeSlot)`.
+    pub fn from_shared(shared: Option<&LmctfSharedSelection>, ctf_flags: i64) -> Self {
+        let disables = match shared {
+            Some(sel) => sel.enabled && sel.binding == "slot" && sel.mechanic == "q2-lmctf" && sel.native_slot,
+            None => false,
+        };
+        let mut adapter = Self {
+            ctf_flags,
+            ..Self::new()
+        };
+        if !disables {
+            adapter.equipment = Some(LmctfGrappleEquipment::new());
+        }
+        adapter
+    }
+
+    pub fn native_enabled(&self) -> bool {
+        self.equipment.is_some()
+    }
+
+    /// `canAttach` classname gate: players, bodyque, worldspawn, func*,
+    /// info_flag* and the world actor attach; everything else refuses.
+    pub fn can_attach_classname(classname: &str, is_player: bool, is_world_actor: bool) -> bool {
+        if is_player || is_world_actor {
+            return true;
+        }
+        classname == "bodyque"
+            || classname == "worldspawn"
+            || classname.starts_with("func")
+            || classname.starts_with("info_flag")
+    }
+
+    /// `canAttach` team gate (`team undefined/0 || target team != team`).
+    pub fn team_can_attach(owner_team: Option<i32>, target_team: Option<i32>) -> bool {
+        match (owner_team, target_team) {
+            (None, _) => true,
+            (Some(0), _) => true,
+            (Some(team), Some(target)) => target != team,
+            (Some(_), None) => true,
+        }
+    }
+
+    /// `canDamage`: `(ctfFlags & 64) === 0 || player(target) === null`.
+    pub fn can_damage(ctf_flags: i64, target_is_player: bool) -> bool {
+        (ctf_flags & 64) == 0 || !target_is_player
+    }
+
+    /// `command` route when native is off: shared offhand input only.
+    pub fn command_uses_shared(native_enabled: bool, binding: &str, enabled: bool) -> bool {
+        !native_enabled && enabled && binding == "offhand"
+    }
+
+    /// `command` hook-held path (`(ctfFlags & 16) !== 0`): true when the
+    /// weapon slot holds `lmctf:hook`.
+    pub fn hook_held_path(ctf_flags: i64, holds_hook_weapon: bool) -> bool {
+        (ctf_flags & 16) != 0 && holds_hook_weapon
+    }
+
+    /// `command` needs the hook inventory (`count === 0` prints no-hook).
+    pub fn needs_hook_inventory(count: i64) -> bool {
+        count == 0
+    }
+
+    /// Register row: native makes a weapon item; inactive a custom item.
+    pub fn item_row(native_enabled: bool) -> LmctfHookItemRow {
+        if native_enabled {
+            LmctfHookItemRow {
+                classname: "weapon_hook".to_string(),
+                icon: "w_blaster".to_string(),
+                name: "Grappling Hook".to_string(),
+                sound: "misc/w_pkup.wav".to_string(),
+                is_weapon: true,
+                droppable: false,
+            }
+        } else {
+            LmctfHookItemRow {
+                classname: "weapon_hook".to_string(),
+                icon: "w_blaster".to_string(),
+                name: "Grappling Hook".to_string(),
+                sound: "misc/w_pkup.wav".to_string(),
+                is_weapon: false,
+                droppable: false,
+            }
+        }
+    }
+
+    /// `state(actor)` over equipment or fallback.
+    pub fn state(&mut self, actor: ActorId) -> LmctfGrappleState {
+        if let Some(equipment) = &mut self.equipment {
+            equipment.state(actor).clone()
+        } else {
+            self.inactive_states.entry(actor).or_insert_with(LmctfGrappleState::default).clone()
+        }
+    }
+
+    /// `gravityScale(actor)`.
+    pub fn gravity_scale(&self, actor: ActorId) -> i32 {
+        match &self.equipment {
+            Some(equipment) => equipment.gravity_scale(actor),
+            None => 1,
+        }
+    }
+
+    /// `abort` delegation: without equipment the shared control releases.
+    pub fn abort_calls_shared(&self) -> bool {
+        self.equipment.is_none()
+    }
+
+    /// `fire` delegation: without equipment no hook fires.
+    pub fn fire_delegates(&self) -> bool {
+        self.equipment.is_some()
+    }
+
+    /// Weapon registration guard (`lmctf:hook` must not already hold).
+    pub fn holds_hook_weapon(weapon: &str) -> bool {
+        weapon == "lmctf:hook"
+    }
+}

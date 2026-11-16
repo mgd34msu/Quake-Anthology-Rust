@@ -2768,4 +2768,24 @@ impl SdlJoystickDevice {
     }
 }
 
+// `SdlWindow`/`SdlJoystick` in `src/platform/sdl.ts`: the canonical
+// names for the state-machine devices over [`SdlVideoHost`]. The
+// recording `SdlStub` is a legacy compatibility shim; prefer these.
+pub type SdlWindow = SdlWindowDevice;
+pub type SdlJoystick = SdlJoystickDevice;
+
+/// Presentation snapshot (`SdlWindowPresentation` in `sdl.ts`).
+#[derive(Clone, Debug)]
+pub struct SdlWindowPresentation {
+    pub size: (i64, i64),
+    pub position: (i64, i64),
+    pub display_index: i64,
+    pub display_mode: (u32, i64, i64, i64),
+    pub fullscreen: SdlFullscreenMode,
+    pub visible: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub focused: bool,
+}
+
 

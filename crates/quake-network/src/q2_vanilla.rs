@@ -998,6 +998,218 @@ pub fn read_packet_entities_begin(reader: &mut MessageReader<'_>) -> Result<(), 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// `createVanillaContext` (`codecs/vanilla.ts`): the vanilla
+// `ProtocolCodec` bundled as one context object.
+// ---------------------------------------------------------------------------
+
+/// Vanilla codec name (`VANILLA_CODEC.name`).
+pub const VANILLA_CODEC_NAME: &str = "vanilla";
+/// `VANILLA_CODEC.clcMoveHasChecksum`.
+pub const VANILLA_CLC_MOVE_HAS_CHECKSUM: bool = true;
+/// `svc_serverdata` (`constants.ts`, `SvcOpsT`).
+pub const Q2_SVC_SERVERDATA: u8 = 12;
+
+/// `ServerDataParamsT` subset written by vanilla `writeServerData`.
+#[derive(Clone, Debug)]
+pub struct Q2ServerDataParams {
+    pub servercount: i32,
+    pub attractloop: bool,
+    pub gamedir: String,
+    pub clientnum: i16,
+    pub levelname: String,
+}
+
+/// `ServerDataReadResultT` subset from vanilla `readServerData`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2ServerDataRead {
+    pub servercount: i32,
+    pub attractloop: bool,
+    pub gamedir: String,
+    pub clientnum: i16,
+    pub levelname: String,
+    pub server_state: i32,
+}
+
+/// Vanilla `writeServerData`.
+pub fn write_server_data(params: &Q2ServerDataParams, writer: &mut SizeBuf) {
+    writer.write_byte(Q2_SVC_SERVERDATA);
+    writer.write_long(crate::q2_constants::PROTOCOL_VERSION);
+    writer.write_long(params.servercount);
+    writer.write_byte(if params.attractloop { 1 } else { 0 });
+    writer.write_string(Some(&params.gamedir));
+    writer.write_short(params.clientnum);
+    writer.write_string(Some(&params.levelname));
+}
+
+/// Vanilla `readServerData`.
+pub fn read_server_data(reader: &mut MessageReader<'_>) -> Q2ServerDataRead {
+    let servercount = reader.long();
+    let attractloop = reader.byte() != 0;
+    let gamedir = reader.string(256);
+    let clientnum = reader.short();
+    let levelname = reader.string(256);
+    Q2ServerDataRead {
+        servercount,
+        attractloop,
+        gamedir,
+        clientnum,
+        levelname,
+        server_state: 0,
+    }
+}
+
+/// `createVanillaContext` return (`codecs/vanilla.ts`): the vanilla
+/// `ProtocolCodec` (`VANILLA_CODEC`) as one stateful context. The
+/// entity-bit reader's `bitcounts` table is the only state.
+#[derive(Debug)]
+pub struct VanillaContext {
+    bitcounts: [i32; 32],
+}
+
+impl VanillaContext {
+    /// `createVanillaContext(net_message)`.
+    pub fn new() -> Self {
+        VanillaContext { bitcounts: [0; 32] }
+    }
+
+    /// `VANILLA_CODEC.name`.
+    pub fn name(&self) -> &'static str {
+        VANILLA_CODEC_NAME
+    }
+
+    /// `VANILLA_CODEC.clcMoveHasChecksum`.
+    pub fn clc_move_has_checksum(&self) -> bool {
+        VANILLA_CLC_MOVE_HAS_CHECKSUM
+    }
+
+    /// `writeServerData`.
+    pub fn write_server_data(&self, params: &Q2ServerDataParams, writer: &mut SizeBuf) {
+        write_server_data(params, writer);
+    }
+
+    /// `writeDeltaEntity`.
+    pub fn write_delta_entity(
+        &self,
+        from: &Q2EntityState,
+        to: &Q2EntityState,
+        force: bool,
+        new_entity: bool,
+        writer: &mut SizeBuf,
+    ) -> Result<usize, Q2VanillaError> {
+        write_delta_entity(from, to, writer, force, new_entity)
+    }
+
+    /// `writeEntityRemove`.
+    pub fn write_entity_remove(&self, oldnum: usize, writer: &mut SizeBuf) {
+        write_entity_remove(oldnum, writer);
+    }
+
+    /// `writePacketEntitiesEnd`.
+    pub fn write_packet_entities_end(&self, writer: &mut SizeBuf) {
+        write_packet_entities_end(writer);
+    }
+
+    /// `writeSpawnBaseline`.
+    pub fn write_spawn_baseline(
+        &self,
+        base: &Q2EntityState,
+        writer: &mut SizeBuf,
+    ) -> Result<usize, Q2VanillaError> {
+        write_spawn_baseline(base, writer)
+    }
+
+    /// `writePlayerStateDelta`.
+    pub fn write_player_state_delta(
+        &self,
+        from: &Q2PlayerState,
+        to: &Q2PlayerState,
+        writer: &mut SizeBuf,
+    ) -> usize {
+        write_player_state_delta(from, to, writer)
+    }
+
+    /// `writePacketEntitiesBegin`.
+    pub fn write_packet_entities_begin(&self, writer: &mut SizeBuf) {
+        write_packet_entities_begin(writer);
+    }
+
+    /// `writeFrame` (entity bytes supplied by `write_entities`).
+    pub fn write_frame(
+        &self,
+        params: &Q2FrameWriteParams<'_>,
+        write_entities: &mut dyn FnMut(&mut SizeBuf),
+        writer: &mut SizeBuf,
+    ) -> usize {
+        write_frame(params, write_entities, writer)
+    }
+
+    /// `readServerData`.
+    pub fn read_server_data(&self, reader: &mut MessageReader<'_>) -> Q2ServerDataRead {
+        read_server_data(reader)
+    }
+
+    /// `readEntityBits` (the context's `bitcounts` accumulate).
+    pub fn read_entity_bits(&mut self, reader: &mut MessageReader<'_>) -> (u16, u32) {
+        read_entity_bits(reader, &mut self.bitcounts)
+    }
+
+    /// `readDeltaEntity`.
+    pub fn read_delta_entity(
+        &self,
+        from: &Q2EntityState,
+        to: &mut Q2EntityState,
+        number: u16,
+        bits: u32,
+        reader: &mut MessageReader<'_>,
+    ) {
+        read_delta_entity(from, to, number, bits, reader)
+    }
+
+    /// `readPlayerStateDelta`.
+    pub fn read_player_state_delta(
+        &self,
+        from: &Q2PlayerState,
+        to: &mut Q2PlayerState,
+        reader: &mut MessageReader<'_>,
+    ) -> usize {
+        read_player_state_delta(from, to, reader)
+    }
+
+    /// `readFrameHeader`.
+    pub fn read_frame_header(
+        &self,
+        areabits: &mut [u8],
+        read_suppress_byte: bool,
+        reader: &mut MessageReader<'_>,
+    ) -> Q2FrameHeader {
+        read_frame_header(areabits, read_suppress_byte, reader)
+    }
+
+    /// `readFramePlayerstate`.
+    pub fn read_frame_playerstate(
+        &self,
+        from: &Q2PlayerState,
+        to: &mut Q2PlayerState,
+        reader: &mut MessageReader<'_>,
+    ) -> Result<usize, Q2FrameError> {
+        read_frame_playerstate(from, to, reader)
+    }
+
+    /// `readPacketEntitiesBegin`.
+    pub fn read_packet_entities_begin(
+        &self,
+        reader: &mut MessageReader<'_>,
+    ) -> Result<(), Q2FrameError> {
+        read_packet_entities_begin(reader)
+    }
+}
+
+/// `createVanillaContext` (`codecs/vanilla.ts`).
+pub fn create_vanilla_context() -> VanillaContext {
+    VanillaContext::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

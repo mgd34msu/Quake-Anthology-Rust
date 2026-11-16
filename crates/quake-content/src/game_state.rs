@@ -6003,6 +6003,35 @@ impl Default for GameLevel {
     }
 }
 
+impl GameLevel {
+    /// `GameLevel.clear` in `src/content/q3/base/game/level.ts`. Resets the
+    /// level to a fresh level, preserving the identity of the shared
+    /// tables (teamScores, numTeamVotingClients, sortedClients, vote,
+    /// teamVotes) while zeroing them.
+    pub fn clear(&mut self) {
+        let len = self.sorted_clients.len();
+        // Zero preserved tables in place (fill(0) in TS).
+        for i in 0..self.team_scores.len() {
+            self.team_scores.set(i, 0);
+        }
+        self.num_team_voting_clients.fill(0);
+        for slot in self.sorted_clients.iter_mut() {
+            *slot = 0;
+        }
+        let fresh = GameLevel::default();
+        self.vote = fresh.vote.clone();
+        self.team_votes[0] = fresh.team_votes[0].clone();
+        self.team_votes[1] = fresh.team_votes[1].clone();
+        // Preserve lengths of the retained tables; overwrite everything
+        // else from the fresh level. sorted_clients keeps its current
+        // length (TS Object.assign preserves the array reference).
+        self.values = fresh.values;
+        // num_team_voting_clients, team_scores, vote, team_votes already
+        // zeroed/defaulted above; they are the preserved references.
+        debug_assert_eq!(self.sorted_clients.len(), len);
+    }
+}
+
 /// Captured level save record (`captureQ3Level`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q3LevelRecord {

@@ -591,3 +591,180 @@ mod item_tests {
         assert!(!shadow_visible(1, 0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2ItemModule pickup/use/drop/sound orchestration (live layer over
+// `q2_base_items` seams; inventory/combat writes stay with the host).
+// ---------------------------------------------------------------------------
+
+/// Pickup/use sound event (`touch` complete / `use` emit).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemSound {
+    pub path: &'static str,
+    pub channel: i32,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub loop_mode: &'static str,
+}
+
+/// `touch` completion decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchCompletion {
+    pub fire_targets: bool,
+    pub remove: bool,
+    pub emit_pickup: bool,
+    pub emit_sound: bool,
+}
+
+/// Drop gate (`drop` in `items.ts`): instagib refuses weapons,
+/// rerelease infinite-ammo refuses ammo, undroppable refuses, and
+/// non-instanced coop refuses staying items.
+pub fn drop_allows(
+    kind: Option<&str>,
+    droppable: bool,
+    stay_coop: bool,
+    coop: bool,
+    instanced_coop: bool,
+    instagib: bool,
+    rerelease_infinite_refuse: bool,
+) -> bool {
+    if instagib && kind == Some("weapon") {
+        return false;
+    }
+    if rerelease_infinite_refuse && kind == Some("ammo") {
+        return false;
+    }
+    if kind.is_none() || !droppable {
+        return false;
+    }
+    if coop && !instanced_coop && stay_coop {
+        return false;
+    }
+    true
+}
+
+/// Pickup sound path (`touch` complete emit: `channel 3`, once).
+pub fn pickup_sound(sound: &'static str) -> ItemSound {
+    ItemSound {
+        path: sound,
+        channel: 3,
+        volume: 1.0,
+        attenuation: 1.0,
+        loop_mode: "once",
+    }
+}
+
+/// Use sound selection (`use` in `items.ts`).
+pub fn use_sound(classname: &str, active_armor: bool) -> Option<ItemSound> {
+    match classname {
+        "item_quad" => Some(ItemSound {
+            path: "items/damage.wav",
+            channel: 3,
+            volume: 1.0,
+            attenuation: 1.0,
+            loop_mode: "once",
+        }),
+        "item_invulnerability" => Some(ItemSound {
+            path: "items/protect.wav",
+            channel: 3,
+            volume: 1.0,
+            attenuation: 1.0,
+            loop_mode: "once",
+        }),
+        "item_power_screen" | "item_power_shield" => Some(ItemSound {
+            path: if active_armor {
+                "misc/power2.wav"
+            } else {
+                "misc/power1.wav"
+            },
+            channel: 0,
+            volume: 1.0,
+            attenuation: 1.0,
+            loop_mode: "once",
+        }),
+        _ => None,
+    }
+}
+
+/// Powerup per-player quantity cap (`grant` case `"power"`).
+pub fn powerup_capped(
+    rerelease: bool,
+    skill: i32,
+    held: i64,
+    coop: bool,
+    instanced_coop: bool,
+    coop_stay: bool,
+) -> bool {
+    if rerelease && skill == 0 && held >= 3 {
+        return true;
+    }
+    if skill == 1 && held >= 2 {
+        return true;
+    }
+    if skill >= 2 && held >= 1 {
+        return true;
+    }
+    if coop && !instanced_coop && coop_stay && held > 0 {
+        return true;
+    }
+    false
+}
+
+/// Ammo-pack capacity raise (`grant` case `"ammo-pack"`).
+pub fn ammo_pack_capacity(classname: &str, full: bool) -> Option<i32> {
+    match classname {
+        "ammo_bullets" | "ammo_cells" => Some(if full { 300 } else { 250 }),
+        "ammo_shells" => Some(if full { 200 } else { 150 }),
+        "ammo_slugs" => Some(if full { 100 } else { 75 }),
+        "ammo_rockets" | "ammo_grenades" => Some(if full { 100 } else { 50 }),
+        _ => None,
+    }
+}
+
+/// `finishGrant` respawn decision: keys keep, coop staying weapons keep
+/// (with rerelease deathmatch schedule), timed megahealth goes to the
+/// 5 s megahealth think, deathmatch respawns the definition row.
+pub fn finish_grant_respawn(
+    kind: &str,
+    classname: &str,
+    deathmatch: bool,
+    coop: bool,
+    dropped: bool,
+) -> &'static str {
+    if kind == "key" {
+        return "keep";
+    }
+    if kind == "weapon" && !dropped && (coop || deathmatch) {
+        return "keep-weapon";
+    }
+    if kind == "health" && classname == "item_health_mega" {
+        return "megahealth";
+    }
+    if !dropped && deathmatch {
+        return if kind == "weapon" {
+            "respawn-weapon"
+        } else {
+            "respawn"
+        };
+    }
+    "remove"
+}
+
+/// `touch` complete orchestration after a taken grant: pickup emit,
+/// `pickedUp` hook, sound, targets on first attempt, then removal
+/// when the pickup does not stay.
+pub fn touch_completion(
+    taken: bool,
+    targets_used: bool,
+    stays: bool,
+    dropped: bool,
+    retained: bool,
+    keep_policy: bool,
+) -> TouchCompletion {
+    TouchCompletion {
+        fire_targets: !targets_used,
+        remove: taken && (!stays || dropped) && !retained && !keep_policy,
+        emit_pickup: taken,
+        emit_sound: taken,
+    }
+}

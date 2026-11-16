@@ -496,6 +496,30 @@ impl BotKnowledge {
 // lives in the `knowledge_q1` submodule and is re-exported at the top of
 // this file so `knowledge::load_quake1_knowledge` keeps its path.
 
+/// `BotKnowledgeOptions` (`data/knowledge.ts`): Q2 classname to
+/// inventory-bit adapter, with the source format. `weapon_number`
+/// resolves a weapons.txt `identity_classname` to its `items`
+/// mask bit.
+pub struct BotKnowledgeOptions {
+    pub format: Option<String>,
+    pub weapon_number: Option<Box<dyn Fn(&str) -> Option<f64>>>,
+}
+
+impl BotKnowledge {
+    /// `BotKnowledge` constructor with a `BotKnowledgeOptions`
+    /// (`format` defaults to `"q1"`, like the TS constructor).
+    pub fn from_options(files: &BotDataFiles, options: BotKnowledgeOptions) -> Self {
+        let format = options.format.unwrap_or_else(|| "q1".to_string());
+        let weapon_number = |classname: &str| {
+            options
+                .weapon_number
+                .as_ref()
+                .and_then(|binding| binding(classname))
+        };
+        BotKnowledge::new(files, &format, &weapon_number)
+    }
+}
+
 pub struct BotWeaponContext {
     pub items: i64,
     pub ammo: HashMap<String, f64>,
@@ -550,6 +574,26 @@ pub fn choose_weapon(weapons: &[CompiledWeapon], ctx: &BotWeaponContext) -> Opti
         }
     }
     best
+}
+
+/// `BotWeaponPickT` (`data/knowledge.ts`): the chosen weapon plus
+/// the inventory number the binding selects it by.
+#[derive(Clone, Copy)]
+pub struct BotWeaponPick<'a> {
+    pub weapon: &'a CompiledWeapon,
+    pub number: f64,
+}
+
+/// `chooseWeapon` as a `BotWeaponPick` (weapons.txt's five-step
+/// rule; `None` keeps whatever is in hand).
+pub fn choose_weapon_pick<'a>(
+    weapons: &'a [CompiledWeapon],
+    ctx: &BotWeaponContext,
+) -> Option<BotWeaponPick<'a>> {
+    choose_weapon(weapons, ctx).map(|index| BotWeaponPick {
+        weapon: &weapons[index],
+        number: weapons[index].entry.number,
+    })
 }
 
 pub fn weapon_for_item(weapons: &[CompiledWeapon], item_name: &str) -> Option<usize> {

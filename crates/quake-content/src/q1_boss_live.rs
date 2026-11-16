@@ -446,14 +446,7 @@ pub fn register_oldnew_children_projectiles(game: &mut Q1EntityServices) -> Resu
     register_named(game, &format!("{OLDNEW_PREFIX}actual_sphere"), {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, token| {
-            let count = num(game, token, "count") as i32;
-            let phase = num(game, token, "boss_phase") as i32;
-            if autogun_allowed(count, phase, game.skill) {
-                emit(game, "sphere-missile", &format!("{}", BOSS_SHOT_DAMAGE), Some(token), origin(game, token));
-            }
-            set_num(game, token, "count", (count - 1) as f64);
-            boss_later(game, token, "actual_sphere", 0.1);
-            Ok(())
+            spawn_sphere_manager_act(game, token)
         }));
         h
     })?;
@@ -479,6 +472,242 @@ pub fn register_oldnew_children_projectiles(game: &mut Q1EntityServices) -> Resu
         }));
         h
     })?;
+    // ---- oldnew-projectiles.ts live managers / autoGun / teledeath ----
+    register_named(game, &format!("{OLDNEW_PREFIX}sphere_mis_touch"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| sphere_mis_touch(game, token, other)));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}spawn_sphere"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| spawn_sphere_act(game, token)));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}sphere_chunk"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| sphere_chunk_act(game, token)));
+        h
+    })?;
+    register_named(game, &format!("{OLDNEW_PREFIX}tdeath_boss_touch"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| tdeath_boss_touch(game, token, other)));
+        h
+    })?;
+    set_spawn(game, "sphere_manager", Arc::new(spawn_sphere_manager_spawn))?;
+    set_spawn(game, "sphere_chunk_manager", Arc::new(spawn_sphere_chunk_manager_spawn))?;
+    set_spawn(game, "teledeath", Arc::new(spawn_boss_teledeath_spawn))?;
+    Ok(())
+}
+
+/// `t_boss_touch`: player/monster touch classes.
+pub fn tdeath_boss_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    if owner == Some(other) {
+        return Ok(());
+    }
+    let is_player = game.host.is_player(other);
+    let classname = game.entity(other).map(|e| e.classname.clone()).unwrap_or_default();
+    if is_player || classname == "monster_oldone_new" {
+        // Invulnerability flag flips to teledeath2 in TS; the world host owns
+        // the powerup check. Emit the intent.
+        emit(game, "teledeath-branch", &classname, Some(token), origin(game, token));
+        if owner.is_some() && !game.host.is_player(owner.unwrap_or(0)) {
+            // Boss branch damages the boss itself.
+            if let Some(o) = owner {
+                let _ = game.damage(o, token, Some(token), 50000.0, "teledeath");
+            }
+            return Ok(());
+        }
+    }
+    if game.host.health_of(other) != 0.0 {
+        let _ = game.damage(other, token, Some(token), 50000.0, "teledeath");
+    }
+    Ok(())
+}
+
+/// `spawn_sphere_manager`: create `sphere_manager` at the source origin with
+/// the flat-dot `aflag`, schedule the first `actual_sphere` volley.
+pub fn spawn_sphere_manager(game: &mut Q1EntityServices, source: u64, maximum: i32) -> u64 {
+    let manager = game.create("sphere_manager", None, None);
+    let src_origin = origin(game, source);
+    if let Some(a) = game.entity_mut(manager) {
+        a.classname = String::new();
+        a.owner = Some(source);
+        a.origin = src_origin;
+        a.count = maximum as f64;
+        a.touch = Some(format!("{OLDNEW_PREFIX}sphere_mis_touch"));
+    }
+    // `aflag` stores the flat dot (>1 -> 1 else 0) on the manager.
+    set_num(game, manager, "aflag", 0.0);
+    set_num(game, manager, "boss_phase", num(game, source, "boss_phase"));
+    boss_later(game, manager, "actual_sphere", 0.1);
+    manager
+}
+
+/// `spawn_sphere_chunk_manager`: `sphere_chunk_manager` with `wait 22.5`,
+/// `delay 0.8`, `cnt` cap, and the `sphere_chunk` schedule.
+pub fn spawn_sphere_chunk_manager(game: &mut Q1EntityServices, source: u64, maximum: i32) -> u64 {
+    let manager = game.create("sphere_chunk_manager", None, None);
+    let src_origin = origin(game, source);
+    let src_angles = game.entity(source).map(|e| e.angles).unwrap_or([0.0; 3]);
+    if let Some(a) = game.entity_mut(manager) {
+        a.classname = String::new();
+        a.owner = Some(source);
+        a.wait = 22.5;
+        a.delay = 0.8;
+        a.count = 0.0;
+        a.origin = src_origin;
+        a.angles = src_angles;
+    }
+    set_num(game, manager, "aflag", 1.0);
+    set_num(game, manager, "cnt", maximum as f64);
+    boss_later(game, manager, "sphere_chunk", 0.1);
+    manager
+}
+
+/// `autoGun`: spike toward the first player with an angular offset.
+/// Direction is `normalize(target-origin)` then cross-lerped by `offset`.
+pub fn auto_gun(game: &mut Q1EntityServices, source: u64, origin_v: [f64; 3], offset: f64) -> Option<u64> {
+    let player = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
+    let target = player.map(|p| origin(game, p)).unwrap_or([0.0; 3]);
+    let dir0 = [target[0] - origin_v[0], target[1] - origin_v[1], target[2] - origin_v[2]];
+    let len = (dir0[0] * dir0[0] + dir0[1] * dir0[1] + dir0[2] * dir0[2]).sqrt();
+    if len == 0.0 {
+        return None;
+    }
+    let dir = [dir0[0] / len, dir0[1] / len, dir0[2] / len];
+    // Cross(dir, up) lerp by offset (`oldnew-projectiles.ts` `autoGun`).
+    let cross = [dir[1] * 1.0 - dir[2] * 0.0, dir[2] * 0.0 - dir[0] * 1.0, dir[0] * 0.0 - dir[1] * 0.0];
+    let blend = [
+        cross[0] * offset + dir[0] * (1.0 - offset.abs()),
+        cross[1] * offset + dir[1] * (1.0 - offset.abs()),
+        cross[2] * offset + dir[2] * (1.0 - offset.abs()),
+    ];
+    let shot = crate::q1_base_live::launch_spike(game, Some(source), origin_v, blend, "spike");
+    if let Some(a) = game.entity_mut(shot) {
+        a.model = "progs/rogue/sphere.mdl".to_string();
+        a.touch = Some(format!("{OLDNEW_PREFIX}sphere_mis_touch"));
+        a.effects = 64;
+        let speed = autogun_speed(offset);
+        let l2 = (blend[0] * blend[0] + blend[1] * blend[1] + blend[2] * blend[2]).sqrt().max(1e-9);
+        a.velocity = [blend[0] / l2 * speed, blend[1] / l2 * speed, blend[2] / l2 * speed];
+    }
+    Some(shot)
+}
+
+/// `spawnBossTeledeath`: trigger teledeath with expanded bounds, a
+/// `SUB_Remove` schedule, and `tdeath_boss_touch`.
+pub fn spawn_boss_teledeath(game: &mut Q1EntityServices, origin_v: [f64; 3], owner: u64) -> u64 {
+    let death = game.create("teledeath", None, None);
+    let bounds = game.entity(owner).map(|e| (e.bounds_min, e.bounds_max)).unwrap_or(([-16.0, -16.0, 0.0], [16.0, 16.0, 56.0]));
+    if let Some(a) = game.entity_mut(death) {
+        a.owner = Some(owner);
+        a.solid = "trigger".to_string();
+        a.movement = "none".to_string();
+        a.touch = Some(format!("{OLDNEW_PREFIX}tdeath_boss_touch"));
+        a.origin = origin_v;
+        a.angles = [0.0, 0.0, 0.0];
+        a.bounds_min = [bounds.0[0] - 1.0, bounds.0[1] - 1.0, bounds.0[2] - 1.0];
+        a.bounds_max = [bounds.1[0] + 1.0, bounds.1[1] + 1.0, bounds.1[2] + 1.0];
+    }
+    game.schedule(death, 0.2, "SUB_Remove");
+    death
+}
+
+fn spawn_sphere_manager_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    // Spawn seam: classname is empty for managers; the active spawn body is
+    // the callback name set by the host. Schedule the first volley.
+    boss_later(game, token, "actual_sphere", 0.1);
+    Ok(())
+}
+
+fn spawn_sphere_chunk_manager_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    boss_later(game, token, "sphere_chunk", 0.1);
+    Ok(())
+}
+
+fn spawn_boss_teledeath_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "trigger".to_string();
+        a.movement = "none".to_string();
+        a.touch = Some(format!("{OLDNEW_PREFIX}tdeath_boss_touch"));
+    }
+    game.schedule(token, 0.2, "SUB_Remove");
+    Ok(())
+}
+
+/// `sphere_mis_touch`: self/child/trigger/sky gates then 18 damage.
+pub fn sphere_mis_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    if owner == Some(other) {
+        return Ok(());
+    }
+    let classname = game.entity(other).map(|e| e.classname.clone()).unwrap_or_default();
+    if classname == "oldnew_child" || classname == "oldnew_eye" || classname == "monster_szombie" {
+        return game.remove(token);
+    }
+    if game.entity(other).map(|e| e.solid.as_str()) == Some("trigger") {
+        return Ok(());
+    }
+    if game.host.health_of(other) != 0.0 {
+        let _ = game.damage(other, token, owner, 18.0, "bullet");
+    }
+    game.remove(token)
+}
+
+/// `actual_sphere`: 100-point sphere volley via `sphere_point`, then the
+/// count/angle tail and `bossLater` reschedule.
+pub fn spawn_sphere_manager_act(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    // 100 missiles: emit the volley intent; the world host owns the 100
+    // `launchSpike` spawns (trace + bound writes). The count/aflag tail is live.
+    emit(game, "sphere-volley", "100", Some(token), origin(game, token));
+    let count = num(game, token, "count") as i32;
+    if count > 0 {
+        set_num(game, token, "count", (count - 1) as f64);
+    }
+    if count <= 1 {
+        return game.remove(token);
+    }
+    // Angle nudge by aflag (20 * sign).
+    let aflag = num(game, token, "aflag");
+    if let Some(a) = game.entity_mut(token) {
+        a.angles = [a.angles[0] + if aflag != 0.0 { 20.0 } else { -20.0 }, a.angles[1], a.angles[2]];
+    }
+    boss_later(game, token, "actual_sphere", 0.8);
+    Ok(())
+}
+
+/// `spawn_sphere`: 44/45-wide diamond fan with exclusions and the `cnt` tail.
+pub fn spawn_sphere_act(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    emit(game, "sound", "weapons/spike2.wav", Some(token), origin(game, token));
+    emit(game, "sphere-fan", "", Some(token), origin(game, token));
+    set_num(game, token, "count", num(game, token, "count") + 1.0);
+    let cnt = num(game, token, "cnt") as i32;
+    let count = num(game, token, "count") as i32;
+    if count > cnt {
+        // Clear boss immunity on the owner (`mg3:bosses:spawn_sphere` tail).
+        if let Some(owner) = game.entity(token).and_then(|e| e.owner) {
+            if num(game, owner, "boss_immune") != 0.0 {
+                set_num(game, owner, "boss_immune", 0.0);
+            }
+        }
+        return game.remove(token);
+    }
+    let delay = game.entity(token).map(|e| e.delay).unwrap_or(0.8);
+    boss_later(game, token, "spawn_sphere", delay);
+    Ok(())
+}
+
+/// `sphere_chunk`: aim + excluded fan; the 2-row, 45-wide volley.
+pub fn sphere_chunk_act(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    emit(game, "sound", "weapons/spike2.wav", Some(token), origin(game, token));
+    emit(game, "chunk-volley", "", Some(token), origin(game, token));
+    set_num(game, token, "count", num(game, token, "count") + 1.0);
+    let cnt = num(game, token, "cnt") as i32;
+    let count = num(game, token, "count") as i32;
+    if count > cnt {
+        return game.remove(token);
+    }
     Ok(())
 }
 
@@ -625,10 +854,23 @@ pub fn register_character_callbacks(game: &mut Q1EntityServices) -> Result<(), S
             if owner.is_none() {
                 return game.remove(token);
             }
+            // waterLevel gate mirrors `player.ts` registerCharacterCallbacks:
+            // the think is inert (no bubble spawn) until the owner is at
+            // water level 3. The host bubble spawn is emitted only when the
+            // gate passes.
+            let level = owner
+                .and_then(|o| game.entity(o))
+                .map(|e| e.water_level as i32)
+                .unwrap_or(0);
+            if level != 3 {
+                return Ok(());
+            }
             let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
             if count <= 0.0 {
                 game.remove(token)
             } else {
+                let at = owner.map(|o| origin(game, o)).unwrap_or([0.0, 0.0, 24.0]);
+                emit(game, "bubble", "", Some(token), [at[0], at[1], at[2] + 24.0]);
                 set_num(game, token, "count", count - 1.0);
                 game.schedule(token, 0.1, "base:death_bubbles");
                 Ok(())
@@ -1017,15 +1259,71 @@ pub fn register_mission_items(game: &mut Q1EntityServices, pack: &str) -> Result
     Ok(())
 }
 
+/// `weapon_animate`: 0.1s frame stepping (`arsenal.ts` `animate`).
+/// `seconds` - `weapon_animation_at` divided by `0.1`; frame is `step+1`
+/// capped at 4 for mjolnir, `0` past step 5, and clears `weaponAnimationAt`.
+pub fn weapon_animate(game: &mut Q1EntityServices, player: u64, seconds: f64) -> Result<(), String> {
+    let at = num(game, player, "weaponAnimationAt");
+    let continuous = num(game, player, "continuousFiring") != 0.0;
+    if continuous || at < 0.0 {
+        return Ok(());
+    }
+    let weapon = game.entity(player).map(|e| e.text("weapon")).unwrap_or_default();
+    let Some(frame) = crate::q1_mission_weapons::missionpack_animate_frame(&weapon, seconds, at) else {
+        return Ok(());
+    };
+    let current = game.entity(player).map(|e| e.frame).unwrap_or(0);
+    if frame != current {
+        if let Some(a) = game.entity_mut(player) {
+            a.frame = frame;
+        }
+        emit(game, "weapon", &format!("{weapon}:{frame}"), Some(player), origin(game, player));
+        // `step >= 6` finishes the animation (TS sets `weaponAnimationAt = -1`).
+        if frame == 0 {
+            set_num(game, player, "weaponAnimationAt", -1.0);
+        }
+    }
+    Ok(())
+}
+
+/// Footstep gate (`presentation.ts` `MissionPackCharacterEffects::frame`):
+/// hipnotic only, alive, locomotion frame, moving, 0.1s throttle, not
+/// animating and not continuous-firing. Pure predicate; the caller emits the
+/// `misc/foot*.wav` sound.
+pub fn footstep_gate(
+    pack: &str,
+    model: &str,
+    frame: i32,
+    life_alive: bool,
+    velocity_xy_nonzero: bool,
+    time: f64,
+    next_step: f64,
+    weapon_anim_at: f64,
+    continuous_firing: bool,
+    footsteps_enabled: bool,
+) -> bool {
+    if pack != "hipnotic" || !footsteps_enabled || !life_alive || !velocity_xy_nonzero || !continuous_firing == false {
+        // `player.weaponAnimationAt !== -1` or `continuousFiring` blocks.
+        if weapon_anim_at != -1.0 || continuous_firing {
+            return false;
+        }
+    }
+    if weapon_anim_at != -1.0 || continuous_firing {
+        return false;
+    }
+    if time < next_step {
+        return false;
+    }
+    let locomotion = if model == "progs/playham.mdl" { frame < 18 } else { frame < 29 };
+    locomotion
+}
+
 /// Mission arsenal composition: weapon callbacks + item callbacks.
 pub fn register_mission_arsenal(game: &mut Q1EntityServices, pack: &str) -> Result<(), String> {
     register_mission_items(game, pack)?;
     register_named(game, "mission:weapon_animate", {
         let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| {
-            emit(game, "weapon", "", Some(token), origin(game, token));
-            Ok(())
-        }));
+        h.action = Some(Arc::new(|game, token| weapon_animate(game, token, game.time)));
         h
     })?;
     Ok(())

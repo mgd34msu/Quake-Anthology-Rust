@@ -78,6 +78,14 @@ pub struct AasSetting {
     pub first_reach: i32,
 }
 
+/// `AasWorld` (`aas-reachability-types.ts`): the parsed AAS asset
+/// as a reachability world payload.
+pub type AasWorld = AasAsset;
+
+/// `AasAreaSettings` (`aas-reachability-types.ts`): the mutable
+/// area-settings record (TS `-readonly [K in keyof ...]`).
+pub type AasAreaSettings = AasSetting;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AasReach {
     pub area: i32,

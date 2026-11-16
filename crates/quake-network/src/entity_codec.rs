@@ -285,6 +285,25 @@ pub fn write_sound(
     true
 }
 
+/// `SoundMessageT` (`codecs/codec.ts`): one `svc_sound` payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundMessage {
+    pub ent: i32,
+    pub channel: i32,
+    pub sound_num: i32,
+    pub volume: i32,
+    pub attenuation: f64,
+    pub origin: [f64; 3],
+}
+
+/// `SoundHeaderT` (`codecs/codec.ts`): entity/channel/sound only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundHeader {
+    pub ent: i32,
+    pub channel: i32,
+    pub sound_num: i32,
+}
+
 /// `readSoundHeader`: unpacks the channel word and sound number.
 pub fn read_sound_header(reader: &mut MessageReader) -> (u32, u8, u8) {
     let word = reader.short() as u16 as u32;

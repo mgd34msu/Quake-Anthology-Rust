@@ -420,6 +420,1421 @@ pub fn team_name(team: i32) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live layer (`Q2Ctf` in `index.ts`): the source-module orchestrator over
+// `Q2CtfFlags` / `Q2CtfMatch` / `Q2CtfTechs` plus the presentation class,
+// driven through the shared [`Q2MpHost`] seam. Grapple state is owned by
+// the grapple layer; the grapple touches below (equipment bind, reset,
+// regive) are documented no-ops pending that worker's wiring.
+// ---------------------------------------------------------------------------
+
+use crate::q2_ctf::{carried_ctf_flag, ctf_can_see, MatchPhase, Q2CtfFlags, Q2CtfPlayerState};
+use crate::q2_ctf_match::Q2CtfMatch;
+use crate::q2_ctf_techs::{
+    capped_ping, layout_fits, row_cmp, tech_name, Q2CtfTechs, LOCATION_PRIORITIES,
+};
+use crate::q2_ctf_presentation::{blink_bit, blink_team, id_beats, location_in_range};
+use crate::q2_mp_ctf::{vadd, vlen, vscale, vsub, CtfAdminSettings, CtfHudView, CtfScoreboardView, MpScoreRow, Q2MpHost};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
+
+/// `Q2Ctf` source-module orchestrator (`index.ts`). Rules live on the
+/// owned `Q2CtfMatch` (single source; see `rules()`).
+pub struct Q2Ctf {
+    pub states: HashMap<ActorId, Q2CtfPlayerState>,
+    pub match_: Q2CtfMatch,
+    /// Native grapple enabled (regive gates); the grapple layer owns the
+    /// equation state, this only drives the inventory slot.
+    pub native_grapple: bool,
+}
+
+impl Q2Ctf {
+    pub fn new(rules: Q2CtfRules) -> Self {
+        Self {
+            states: HashMap::new(),
+            match_: Q2CtfMatch::new(rules),
+            native_grapple: false,
+        }
+    }
+
+    /// Owned rules (single source on the match).
+    pub fn rules(&self) -> &Q2CtfRules {
+        &self.match_.rules
+    }
+
+    pub fn think_callbacks() -> [&'static str; 6] {
+        [
+            "CTFFlagThink", "CTFFlagSetup", "CTFDropFlagThink", "TechThink", "SpawnTechs",
+            "misc_ctf_banner_think",
+        ]
+    }
+    pub fn touch_callbacks() -> [&'static str; 3] {
+        ["CTFDropFlagTouch", "CTF_FlagTouch", "old_teleporter_touch"]
+    }
+
+    /// `spawn`: flag/tech routing, banners, teleporter destinations.
+    pub fn spawn(&self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        if Q2CtfFlags::spawn(host, actor) || Q2CtfTechs::spawn(host, actor) {
+            return true;
+        }
+        let Some(snapshot) = host.entity(actor) else {
+            return false;
+        };
+        match snapshot.classname.as_str() {
+            "info_player_team1" | "info_player_team2" => true,
+            "misc_ctf_banner" | "misc_ctf_small_banner" => {
+                let model = banner_model(&snapshot.classname).unwrap_or("");
+                let random_frame = host.random();
+                host.set_model(actor, model);
+                host.set_entity_skin(actor, banner_skin(snapshot.spawnflags));
+                host.set_frame(actor, (random_frame * 16.0).floor() as i32);
+                host.set_solid(actor, "none");
+                host.set_motion(actor, "stationary");
+                host.show(actor);
+                host.schedule(actor, BANNER_INTERVAL, "misc_ctf_banner_think");
+                true
+            }
+            "info_teleport_destination" => {
+                host.set_origin(actor, teleport_origin(snapshot.origin));
+                true
+            }
+            "trigger_teleport" => {
+                if snapshot.target.is_empty() {
+                    host.diagnostic("teleporter without a target".to_string());
+                    host.remove(actor);
+                    return true;
+                }
+                host.set_visible(actor, false);
+                host.set_server_flags(actor, snapshot.server_flags | TELEPORT_SERVER_FLAG);
+                host.set_touch(actor, Some("old_teleporter_touch"));
+                if snapshot.model.starts_with('*') {
+                    if let Some(bounds) = snapshot.model[1..].parse::<i32>().ok().and_then(|model| host.inline_model_bounds(model)) {
+                        host.set_origin(actor, bounds.0);
+                    }
+                }
+                host.set_solid(actor, "trigger");
+                host.show(actor);
+                let sound = host.create("ctf_teleport_sound");
+                host.set_enemy(actor, Some(&sound));
+                let origin = vscale(vadd(snapshot.bounds_min, snapshot.bounds_max), 0.5);
+                host.set_origin(&sound, origin);
+                host.entity_sound(&sound, TELEPORT_SOUND, 0, 1.0, 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `misc_ctf_banner_think`: 16-frame banner cycle.
+    pub fn banner_think(host: &mut impl Q2MpHost, actor: &ActorId) {
+        if let Some(snapshot) = host.entity(actor) {
+            host.set_frame(actor, banner_frame(snapshot.frame as i64) as i32);
+        }
+        host.show(actor);
+        host.schedule(actor, BANNER_INTERVAL, "misc_ctf_banner_think");
+    }
+
+    /// `old_teleporter_touch`: fling the toucher to its destination.
+    pub fn teleport_touch(&self, host: &mut impl Q2MpHost, actor: &ActorId, other: &ActorId) {
+        if host.entity(other).is_none() || !host.is_player(other) {
+            return;
+        }
+        let target = host.entity(actor).map(|s| s.target).unwrap_or_default();
+        let Some(destination) = host.find_targetname(&target).into_iter().next() else {
+            host.diagnostic("Couldn't find CTF teleporter destination".to_string());
+            return;
+        };
+        let body = host.entity(&destination).unwrap_or_default();
+        let velocity = vscale(crate::q2_entities::movedir(body.angles), 200.0);
+        host.unlink(other);
+        host.set_origin(other, body.origin);
+        host.set_velocity(other, velocity);
+        host.set_angles(other, [0.0, body.angles[1], 0.0]);
+        host.teleport(other, body.origin, body.angles, velocity);
+        if let Some(snapshot) = host.entity(actor) {
+            if let Some(enemy) = snapshot_teleport_enemy(&snapshot) {
+                host.entity_event(&enemy, 6);
+            }
+        }
+        host.entity_event(other, 6);
+        host.kill_box(other);
+        host.link(other);
+    }
+
+    /// `afterSpawn`: match phase + tech wave.
+    pub fn after_spawn(&mut self, host: &mut impl Q2MpHost) {
+        self.match_.after_spawn(host.now());
+        Q2CtfTechs::setup(host);
+    }
+
+    /// `admitted`: fast-join or observer + join menu.
+    pub fn admitted(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        if self.states.contains_key(actor) {
+            return;
+        }
+        self.states.insert(actor.clone(), Q2CtfPlayerState::default());
+        let phase = self.match_.state.phase.as_str();
+        if fast_join(host.deathmatch_flags(), phase, host.player_requested_spectator(actor)) {
+            let (mut one, mut two) = (0, 0);
+            for member in self.states.values() {
+                if member.team == 1 {
+                    one += 1;
+                } else if member.team == 2 {
+                    two += 1;
+                }
+            }
+            let team = admitted_team(one, two, host.random());
+            if let Some(state) = self.states.get_mut(actor) {
+                state.team = team;
+            }
+            self.assign_skin(host, actor);
+            self.spawn_player(host, actor);
+            return;
+        }
+        self.set_observer(host, actor);
+        self.join_menu(host, actor);
+    }
+
+    /// `assignSkin`: `male/ctf_r|ctf_b` (team 0 keeps the original).
+    pub fn assign_skin(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        let original = userinfo_get(&host.player_userinfo(actor), "skin")
+            .unwrap_or_else(|| host.player_skin(actor));
+        let skin = ctf_skin(&original, team);
+        host.set_skin(actor, &skin);
+    }
+
+    /// `spawnPlayer`: live body for a teamed player.
+    pub fn spawn_player(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        host.set_spectator(actor, false);
+        host.set_noclip(actor, false);
+        host.set_dead(actor, false);
+        host.set_god(actor, false);
+        if let Some(snapshot) = host.entity(actor) {
+            host.set_server_flags(actor, snapshot.server_flags & !TELEPORT_SERVER_FLAG);
+            host.set_visible(actor, true);
+        }
+        host.spawn_player(actor);
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        host.set_combat_traits(actor, Some(team_name(team)), true, false);
+        if self.native_grapple && host.player_use_q2_weapons(actor) {
+            host.inventory_configure(actor, "q2:weapon_grapple", 1, 1);
+        }
+        self.assign_skin(host, actor);
+    }
+
+    /// `join`: team assignment with the match-lock/force gates.
+    pub fn join(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, team: i32, ghost: bool) -> bool {
+        let phase = self.match_.state.phase;
+        let phase_str = phase.as_str();
+        let allowed = join_allowed(self.match_.rules.match_lock, phase_str, &self.match_.rules.force_join.clone(), team, ghost);
+        if !allowed {
+            return false;
+        }
+        self.drop_inventory(host, actor);
+        let name = host.player_name(actor);
+        match self.states.get_mut(actor) {
+            Some(state) => {
+                state.team = team;
+                state.spawn_state = 0;
+                state.ready = false;
+            }
+            None => return false,
+        }
+        if phase == MatchPhase::Game && !ghost {
+            let code = self.states.get(actor).and_then(|s| s.ghost_code);
+            let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
+            if let Some(message) = self.match_.assign_ghost(
+                team,
+                &name,
+                (slot, generation),
+                host.random(),
+                host.max_clients(),
+                code,
+            ) {
+                // The source prints the code (chat) then the rejoin hint (high);
+                // the kernel keeps them as one string, so print it high.
+                host.print(&message, Some(actor), "high");
+            }
+        }
+        self.spawn_player(host, actor);
+        host.entity_event(actor, 6);
+        host.print(&format!("{} joined the {} team.\n", name, team_name(team)), None, "high");
+        if phase == MatchPhase::Setup {
+            host.centerprint(actor, "Type \"ready\" in console to ready up.");
+        }
+        true
+    }
+
+    /// `teamCommand`: red/blue selection with the kill-on-switch path.
+    pub fn team_command(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, word: &str) {
+        let state_team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        if word.is_empty() {
+            host.print(&format!("You are on the {} team.\n", team_name(state_team)), Some(actor), "high");
+            return;
+        }
+        let phase = self.match_.state.phase.as_str();
+        if phase != "none" && phase != "setup" {
+            host.print("Can't change teams in a match.\n", Some(actor), "high");
+            return;
+        }
+        let Some(team) = parse_team(word) else {
+            host.print(&format!("Unknown team {}.\n", word), Some(actor), "high");
+            return;
+        };
+        if state_team == team {
+            host.print(&format!("You are already on the {} team.\n", team_name(team)), Some(actor), "high");
+            return;
+        }
+        let previous = state_team;
+        self.drop_inventory(host, actor);
+        if previous != 0 {
+            host.set_god(actor, false);
+            host.set_combat_traits(actor, Some(team_name(previous)), true, false);
+            host.damage(actor, Some(actor), Some(actor), TEAM_SWITCH_DAMAGE, TEAM_SWITCH_MOD, TEAM_SWITCH_FLAGS);
+            host.set_score(actor, 0);
+        }
+        self.join(host, actor, team, false);
+    }
+
+    fn set_observer(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        host.set_spectator(actor, true);
+        host.set_noclip(actor, true);
+        host.set_god(actor, false);
+        host.set_combat_traits(actor, None, false, false);
+        if let Some(snapshot) = host.entity(actor) {
+            host.set_visible(actor, false);
+            host.set_server_flags(actor, snapshot.server_flags | OBSERVER_SERVER_FLAG);
+        }
+        host.set_solid(actor, "none");
+        host.show(actor);
+        host.observer(actor);
+    }
+
+    /// `observer`: leave the team, park as observer, re-open the menu.
+    pub fn observer(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        self.drop_inventory(host, actor);
+        if let Some(state) = self.states.get_mut(actor) {
+            state.team = 0;
+            state.ready = false;
+            state.match_respawn_at = None;
+        }
+        host.set_score(actor, 0);
+        self.set_observer(host, actor);
+        self.assign_skin(host, actor);
+        self.join_menu(host, actor);
+    }
+
+    /// Farthest/nearest spawn scan glue for `select_spawn` (q2PlayersRange
+    /// equivalent: minimum distance to any live player).
+    fn player_range(host: &impl Q2MpHost, spot_origin: [f64; 3]) -> f64 {
+        let mut best = f64::MAX;
+        for player in host.players() {
+            if let Some(body) = host.entity(&player) {
+                best = best.min(vlen(vsub(body.origin, spot_origin)));
+            }
+        }
+        if best == f64::MAX { 0.0 } else { best }
+    }
+
+    /// `selectSpawn`: team spawns first, deathmatch fallback.
+    pub fn select_spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        let team = self.states.get(actor)?.team;
+        if team == 0 {
+            return None;
+        }
+        let mut spot: Option<ActorId> = None;
+        if self.states.get(actor).map(|s| s.spawn_state) == Some(0) {
+            if let Some(state) = self.states.get_mut(actor) {
+                state.spawn_state += 1;
+            }
+            let starts = host.find_classname(&format!("info_player_team{}", team));
+            if !starts.is_empty() {
+                let mut ranked: Vec<(ActorId, f64)> = starts
+                    .iter()
+                    .map(|id| (id.clone(), host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0)))
+                    .collect();
+                ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let mut candidates = starts.clone();
+                if starts.len() > 2 && ranked.len() >= 2 {
+                    candidates.retain(|id| *id != ranked[0].0 && *id != ranked[1].0);
+                }
+                let index = (host.random() * candidates.len() as f64).floor() as usize;
+                spot = candidates.get(index).cloned();
+            }
+        }
+        if spot.is_none() {
+            let deaths = host.find_classname("info_player_deathmatch");
+            if !deaths.is_empty() {
+                let mut ranked: Vec<(ActorId, f64)> = deaths
+                    .iter()
+                    .map(|id| (id.clone(), host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0)))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                spot = ranked.into_iter().next().map(|(id, _)| id);
+            }
+        }
+        spot.and_then(|id| host.entity(&id)).map(|body| (body.origin, body.angles))
+    }
+
+    /// `score`: shared score add + flag frag bonuses.
+    pub fn score(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        victim: &ActorId,
+        attacker: Option<&ActorId>,
+        change: i32,
+        recipient: &ActorId,
+    ) {
+        host.add_score(recipient, change);
+        Q2CtfFlags::frag(host, &mut self.states, &mut self.match_.state, victim, attacker);
+    }
+
+    /// `sameTeam`: both sides nonzero and equal.
+    pub fn same_team(&self, one: Option<&ActorId>, two: &ActorId) -> bool {
+        same_team(one.and_then(|id| self.states.get(id).map(|s| s.team)), self.states.get(two).map(|s| s.team).unwrap_or(0))
+    }
+
+    /// `dropInventory`: flag + tech drops (grapple reset is grapple-owned).
+    pub fn drop_inventory(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        Q2CtfFlags::drop(host, actor);
+        Q2CtfTechs::drop(host, actor, true);
+    }
+
+    /// `death`: grapple reset only (grapple-owned); kept for the call site.
+    pub fn death(&self, _host: &mut impl Q2MpHost, _actor: &ActorId) {}
+
+    /// `disconnect`: ghost sync, drops, election/ghost cleanup.
+    pub fn disconnect(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let ghost_code = self.states.get(actor).and_then(|s| s.ghost_code);
+        let (score, name) = (host.player_score(actor), host.player_name(actor));
+        self.match_.sync_ghost(ghost_code, score, &name);
+        self.drop_inventory(host, actor);
+        if let Some(code) = ghost_code {
+            if let Some(ghost) = self.match_.state.ghosts.iter_mut().find(|g| g.code == code) {
+                ghost.actor = None;
+            }
+        }
+        if self.match_.state.election.as_ref().map(|e| e.target == (actor.slot() as i32, actor.generation() as i32)).unwrap_or(false) {
+            self.match_.state.election = None;
+        }
+        self.states.remove(actor);
+    }
+
+    /// `beforePlayer`: match respawns.
+    pub fn before_player(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let Some(state) = self.states.get(actor).cloned() else { return; };
+        if let Some(at) = state.match_respawn_at {
+            if at <= host.now() {
+                if let Some(state) = self.states.get_mut(actor) {
+                    state.match_respawn_at = None;
+                }
+                self.spawn_player(host, actor);
+            }
+            return;
+        }
+        let phase = self.match_.state.phase;
+        let dead = host.player_dead(actor);
+        let respawn = host.player_respawn_time(actor);
+        if state.team != 0 && phase == MatchPhase::Game && dead && respawn < host.now() {
+            self.spawn_player(host, actor);
+        }
+    }
+
+    /// `weaponInput`: tech haste + instant-weapons merge.
+    pub fn weapon_input(&self, host: &impl Q2MpHost, actor: &ActorId, haste: bool, instant: bool) -> (bool, bool) {
+        let tech_haste = Q2CtfTechs::haste(host, &self.states, actor);
+        weapon_input(haste, tech_haste, instant, self.match_.rules.instant_weapons)
+    }
+
+    /// `afterPlayer`: grapple regive + tech regen + flag effects + HUD.
+    pub fn after_player(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        if self.states.get(actor).is_none() {
+            return;
+        }
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        if grapple_regive(self.native_grapple, team, host.player_use_q2_weapons(actor), host.player_dead(actor), host.inventory_count(actor, "q2:weapon_grapple")) {
+            host.inventory_configure(actor, "q2:weapon_grapple", 1, 1);
+        }
+        Q2CtfTechs::regenerate(host, &mut self.states, actor);
+        Q2CtfFlags::effects(host, actor);
+        let (score, name) = (host.player_score(actor), host.player_name(actor));
+        let code = self.states.get(actor).and_then(|s| s.ghost_code);
+        self.match_.sync_ghost(code, score, &name);
+        self.hud(host, actor);
+    }
+
+    /// `afterPlayerFrames`: ghost cross-sync.
+    pub fn after_player_frames(&mut self, host: &mut impl Q2MpHost) {
+        for actor in host.players() {
+            let (score, name) = (host.player_score(&actor), host.player_name(&actor));
+            let code = self.states.get(&actor).and_then(|s| s.ghost_code);
+            self.match_.sync_ghost(code, score, &name);
+        }
+    }
+
+    /// `checkRules`: phase clocks → start/end/end-level + status emit.
+    pub fn check_rules(&mut self, host: &mut impl Q2MpHost) -> bool {
+        let waiting = host
+            .players()
+            .iter()
+            .filter(|actor| self.states.get(*actor).map(|s| s.team != 0 && !s.ready).unwrap_or(false))
+            .count();
+        let outcome = self.match_.check_rules(host.now(), waiting);
+        if outcome.capture_limit {
+            host.print("Capturelimit hit.\n", None, "high");
+            return true;
+        }
+        if outcome.reset_players {
+            self.reset_players(host);
+        }
+        if outcome.started {
+            self.start(host);
+        }
+        if outcome.ended {
+            self.end(host);
+        }
+        if let Some(status) = outcome.status {
+            host.emit_match_status(&status);
+        }
+        false
+    }
+
+    /// `matchSetup` / `pickupsAllowed` gates.
+    pub fn match_setup(&self) -> bool {
+        match_setup(self.match_.state.phase.as_str())
+    }
+    pub fn pickups_allowed(&self) -> bool {
+        pickups_allowed(self.match_.state.phase.as_str())
+    }
+
+    /// `resetPlayers`: park everyone as observer, reset techs/flags.
+    /// (Timed-out item respawns are host-owned `q2_items_respawn` thinks.)
+    pub fn reset_players(&mut self, host: &mut impl Q2MpHost) {
+        for actor in host.players() {
+            if self.states.contains_key(&actor) {
+                self.observer(host, &actor);
+            }
+        }
+        Q2CtfTechs::reset(host);
+        Q2CtfFlags::reset_all(host);
+    }
+
+    /// `start`: open the game phase with staggered respawns.
+    pub fn start(&mut self, host: &mut impl Q2MpHost) {
+        let players: Vec<(ActorId, i32)> = host
+            .players()
+            .into_iter()
+            .filter_map(|actor| self.states.get(&actor).map(|s| (actor, s.team)))
+            .collect();
+        let teams: Vec<(i32, bool)> = players.iter().map(|(_, team)| (*team, true)).collect();
+        let randoms: Vec<f64> = players.iter().map(|_| host.random()).collect();
+        let now = host.now();
+        let respawns = self.match_.start(&teams, &randoms, now);
+        for ((actor, _), at) in players.into_iter().zip(respawns) {
+            host.set_score(&actor, 0);
+            if let Some(state) = self.states.get_mut(&actor) {
+                state.spawn_state = 0;
+                state.ghost_code = None;
+                state.last_returned_flag = None;
+                state.last_fragged_carrier = None;
+                state.last_hurt_carrier = None;
+            }
+            host.centerprint(&actor, "******************\n\nMATCH HAS STARTED!\n\n******************");
+            if self.states.get(&actor).map(|s| s.team) == Some(0) {
+                continue;
+            }
+            let name = host.player_name(&actor);
+            let team = self.states.get(&actor).map(|s| s.team).unwrap_or(0);
+            let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
+            if let Some(message) = self.match_.assign_ghost(team, &name, (slot, generation), host.random(), host.max_clients(), None) {
+                host.print(&message, Some(&actor), "high");
+            }
+            host.observer(&actor);
+            host.set_dead(&actor, true);
+            host.set_god(&actor, false);
+            if host.entity(&actor).is_some() {
+                host.set_visible(&actor, false);
+            }
+            host.show(&actor);
+            if let Some(state) = self.states.get_mut(&actor) {
+                state.match_respawn_at = Some(at);
+            }
+            host.set_respawn_time(&actor, at);
+        }
+    }
+
+    /// `end`: winner lines + end level.
+    pub fn end(&mut self, host: &mut impl Q2MpHost) {
+        let totals = {
+            let pairs: Vec<(i32, i32)> = host
+                .players()
+                .into_iter()
+                .filter_map(|actor| {
+                    let team = self.states.get(&actor).map(|s| s.team)?;
+                    Some((team, host.player_score(&actor)))
+                })
+                .collect();
+            Q2CtfMatch::totals(&pairs)
+        };
+        let (team1, team2, total1, total2) = (self.match_.state.team1, self.match_.state.team2, totals.0, totals.1);
+        let (_captures, _points, winner) = self.match_.end(totals);
+        host.print(
+            &format!(
+                "MATCH COMPLETED!\nRED TEAM: {} captures, {} points\nBLUE TEAM: {} captures, {} points\n",
+                team1, total1, team2, total2
+            ),
+            None,
+            "chat",
+        );
+        host.print(&winner, None, "chat");
+        host.end_level(None);
+    }
+
+    /// `menuAction` / `command` command dispatcher.
+    pub fn command(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, command: &str, args: &[&str]) -> bool {
+        if matches!(command, "hook" | "+hook" | "unhook" | "-hook") {
+            // Grapple command is grapple-owned; handled upstream.
+            return true;
+        }
+        if !self.states.contains_key(actor) {
+            return false;
+        }
+        let state_team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        let words = args.join(" ");
+        match command.to_lowercase().as_str() {
+            "ctf-menu" => {
+                if args.len() != 1 {
+                    return false;
+                }
+                let action = args[0];
+                if matches!(action, "join-red" | "join-blue" | "chase" | "match") && state_team != 0 {
+                    return false;
+                }
+                if action == "match" && !match_menu_allowed(self.match_.rules.competition, self.match_.state.phase.as_str()) {
+                    return false;
+                }
+                match action {
+                    "join-red" | "join-blue" | "observer" | "chase" | "credits" | "match" | "ready"
+                    | "notready" | "admin-settings" | "admin-start" | "admin-cancel" | "close" => {
+                        self.menu_action(host, actor, action);
+                    }
+                    _ => return false,
+                }
+            }
+            "ctf-settings" => {
+                if args.len() != 2 || !self.states.get(actor).map(|s| s.admin).unwrap_or(false) {
+                    return false;
+                }
+                let key = args[0];
+                let value = args[1];
+                let dmflags = host.deathmatch_flags();
+                let mut settings = CtfAdminSettings {
+                    match_minutes: self.match_.rules.match_minutes,
+                    setup_minutes: self.match_.rules.setup_minutes,
+                    start_seconds: self.match_.rules.start_seconds,
+                    weapons_stay: (dmflags & DM_WEAPONS_STAY) != 0,
+                    instant_items: (dmflags & DM_INSTANT_ITEMS) != 0,
+                    quad_drop: (dmflags & DM_QUAD_DROP) != 0,
+                    instant_weapons: self.match_.rules.instant_weapons,
+                    match_lock: self.match_.rules.match_lock,
+                };
+                match key {
+                    "matchMinutes" => settings.match_minutes = settings_number(value).map(|n| n as i32).unwrap_or(-1),
+                    "setupMinutes" => settings.setup_minutes = settings_number(value).map(|n| n as i32).unwrap_or(-1),
+                    "startSeconds" => settings.start_seconds = settings_number(value).map(|n| n as i32).unwrap_or(-1),
+                    "weaponsStay" => match settings_bool(value) { Some(v) => settings.weapons_stay = v, None => return false },
+                    "instantItems" => match settings_bool(value) { Some(v) => settings.instant_items = v, None => return false },
+                    "quadDrop" => match settings_bool(value) { Some(v) => settings.quad_drop = v, None => return false },
+                    "instantWeapons" => match settings_bool(value) { Some(v) => settings.instant_weapons = v, None => return false },
+                    "matchLock" => match settings_bool(value) { Some(v) => settings.match_lock = v, None => return false },
+                    _ => return false,
+                }
+                if (key == "matchMinutes" && settings.match_minutes <= 0)
+                    || (key == "setupMinutes" && settings.setup_minutes <= 0)
+                    || (key == "startSeconds" && settings.start_seconds <= 0)
+                {
+                    return false;
+                }
+                match self.match_.configure(
+                    settings.match_minutes as f64,
+                    settings.setup_minutes as f64,
+                    settings.start_seconds as f64,
+                    dmflags,
+                    settings.weapons_stay,
+                    settings.instant_items,
+                    settings.quad_drop,
+                    settings.instant_weapons,
+                    settings.match_lock,
+                ) {
+                    Ok((_, flags)) => host.set_deathmatch_flags(flags),
+                    Err(_) => return false,
+                }
+                let name = host.player_name(actor);
+                host.print(&format!("{} changed match settings.\n", name), None, "high");
+                self.settings_menu(host, actor);
+            }
+            "team" => self.team_command(host, actor, &words),
+            "observer" => self.observer(host, actor),
+            "id" => {
+                if let Some(state) = self.states.get_mut(actor) {
+                    state.id_view = !state.id_view;
+                    let off = !state.id_view;
+                    host.print(&format!("Disabling player identification {}.\n", if off { "off" } else { "on" }), Some(actor), "high");
+                }
+            }
+            "say_team" => self.say_team(host, actor, &words),
+            "score" | "help" => {
+                let show = !host.player_show_scores(actor);
+                host.set_show_scores(actor, show);
+                if show {
+                    self.scoreboard(host, actor);
+                }
+            }
+            "inven" => {
+                if state_team != 0 {
+                    return false;
+                }
+                self.join_menu(host, actor);
+            }
+            "ready" => {
+                self.ready(host, actor, true);
+            }
+            "notready" => {
+                self.ready(host, actor, false);
+            }
+            "yes" => {
+                self.vote(host, actor, true);
+            }
+            "no" => {
+                self.vote(host, actor, false);
+            }
+            "ghost" => {
+                if words.chars().all(|c| c.is_ascii_digit()) && !words.is_empty() {
+                    self.restore_ghost(host, actor, words.parse::<i32>().unwrap_or(0));
+                }
+            }
+            "admin" => {
+                self.admin(host, actor, &words);
+            }
+            "stats" => self.stats(host, actor),
+            "warp" => self.warp(host, actor, &words),
+            "boot" => self.boot(host, actor, &words),
+            "playerlist" => {
+                let mut text = String::new();
+                for player in host.players() {
+                    let Some(member) = self.states.get(&player) else { continue; };
+                    let now = host.now();
+                    let entered = host.player_entered_at(&player);
+                    let minutes = ((now - entered) / 60.0).floor() as i32;
+                    let seconds = (now - entered) as i32 % 60;
+                    let mut line = format!(
+                        "{} {}:{:02} {} {} {}{}",
+                        host.player_slot(&player) + 1,
+                        minutes,
+                        seconds,
+                        host.player_ping(&player),
+                        host.player_score(&player),
+                        host.player_name(&player),
+                        if member.team == 0 { " (spectator)" } else { "" }
+                    );
+                    if member.admin {
+                        line += " (admin)";
+                    }
+                    line += "\n";
+                    text.push_str(&line);
+                }
+                let text = text.chars().take(PLAYERLIST_CAP).collect::<String>();
+                host.print(&text, Some(actor), "high");
+            }
+            "drop" => {
+                if words.to_lowercase() != "tech" {
+                    return false;
+                }
+                if self.ctf_tech_held(host, actor).is_some() {
+                    Q2CtfTechs::drop(host, actor, false);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `menuAction`.
+    pub fn menu_action(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, action: &str) {
+        match action {
+            "join-red" => {
+                self.join(host, actor, 1, false);
+            }
+            "join-blue" => {
+                self.join(host, actor, 2, false);
+            }
+            "observer" => self.observer(host, actor),
+            "chase" => host.chase(actor),
+            "match" => {
+                self.begin_election(host, actor, "match", "");
+            }
+            "ready" => {
+                self.ready(host, actor, true);
+            }
+            "notready" => {
+                self.ready(host, actor, false);
+            }
+            "admin-start" => {
+                if self.states.get(actor).map(|s| s.admin).unwrap_or(false) {
+                    if self.match_.state.phase == MatchPhase::Setup {
+                        self.match_.state.phase = MatchPhase::Pregame;
+                        self.match_.state.match_time = host.now() + self.match_.rules.start_seconds as f64;
+                    } else {
+                        let now = host.now();
+                        self.match_.setup(now);
+                        self.reset_players(host);
+                    }
+                }
+            }
+            "admin-cancel" => {
+                if self.states.get(actor).map(|s| s.admin).unwrap_or(false) {
+                    self.match_.state.phase = MatchPhase::None;
+                    self.reset_players(host);
+                }
+            }
+            "admin-settings" => self.settings_menu(host, actor),
+            "credits" => host.emit_menu_ctf(
+                actor,
+                "ThreeWave CTF credits",
+                &[
+                    ("Design and code: David 'Zoid' Kirsch".to_string(), None),
+                    ("id Software Quake II".to_string(), None),
+                    ("Close".to_string(), Some("close".to_string())),
+                ],
+            ),
+            "close" => host.emit_menu_ctf(actor, "", &[]),
+            _ => {}
+        }
+    }
+
+    fn begin_election(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, kind: &str, map: &str) {
+        let count = host.players().iter().filter(|id| self.states.contains_key(*id)).count();
+        let name = host.player_name(actor);
+        let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
+        if let Some(message) = self.match_.begin_election(kind, (slot, generation), &name, map, count, host.now()) {
+            host.print(&message, None, "chat");
+        }
+    }
+
+    /// `ready`: readiness flips, pregame halts and openings.
+    pub fn ready(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, ready: bool) -> bool {
+        let current = self.states.get(actor).map(|s| s.ready).unwrap_or(false);
+        if let Some(state) = self.states.get_mut(actor) {
+            state.ready = ready;
+        }
+        let participants: Vec<(i32, bool)> = host
+            .players()
+            .into_iter()
+            .filter_map(|id| {
+                let state = self.states.get(&id)?;
+                (state.team != 0).then_some((state.team, state.ready))
+            })
+            .collect();
+        let (accepted, halted, started) = self.match_.ready(ready, current, &participants, host.now());
+        if !accepted {
+            return false;
+        }
+        let name = host.player_name(actor);
+        host.print(&format!("{} is {}.\n", name, if ready { "ready" } else { "no longer ready" }), None, "high");
+        if halted {
+            host.print("Match halted.\n", None, "chat");
+        }
+        if started {
+            host.print("All players are ready. Match starting.\n", None, "chat");
+        }
+        true
+    }
+
+    /// `vote`: one ballot; passes resolve into setup/warp/admin.
+    pub fn vote(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, yes: bool) -> bool {
+        let (slot, generation) = (actor.slot() as i32, actor.generation() as i32);
+        let voted = self.states.get(actor).map(|s| s.voted).unwrap_or(true);
+        let is_self = self
+            .match_.state.election
+            .as_ref()
+            .map(|e| e.target == (slot, generation))
+            .unwrap_or(false);
+        // Snapshot the election before the kernel clears it on a pass.
+        let snapshot = self
+            .match_.state.election
+            .as_ref()
+            .map(|e| (e.kind.clone(), e.map.clone(), e.target));
+        let Some((passed, action)) = self.match_.vote(yes, is_self, voted, host.now()) else {
+            return false;
+        };
+        if let Some(state) = self.states.get_mut(actor) {
+            state.voted = true;
+        }
+        if !passed {
+            let (votes, needed, expires) = self
+                .match_.state.election
+                .as_ref()
+                .map(|e| (e.votes, e.needed, e.expires))
+                .unwrap_or((0, 0, host.now()));
+            let left = (expires - host.now()).max(0.0) as i64;
+            host.print(&format!("Votes: {} Needed: {} Time left: {}s\n", votes, needed, left), None, "high");
+            return true;
+        }
+        match action {
+            crate::q2_ctf_match::VoteAction::RunSetup => {
+                let now = host.now();
+                self.match_.setup(now);
+                self.reset_players(host);
+            }
+            crate::q2_ctf_match::VoteAction::Warp => {
+                if let Some((_, map, _)) = snapshot {
+                    host.end_level(Some(map));
+                }
+            }
+            crate::q2_ctf_match::VoteAction::Continue => {}
+            crate::q2_ctf_match::VoteAction::GrantAdmin => {
+                if let Some((_, _, target)) = snapshot {
+                    if let Some(target_actor) = resolve_actor(host, target) {
+                        if let Some(state) = self.states.get_mut(&target_actor) {
+                            state.admin = true;
+                            let name = host.player_name(&target_actor);
+                            host.print(&format!("{} has become an admin.\n", name), None, "high");
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// `restoreGhost`: rejoin with a ghost code.
+    pub fn restore_ghost(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, code: i32) -> bool {
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(1);
+        let exists = self.match_.state.ghosts.iter().any(|g| g.code == code);
+        if !self.match_.restore_ghost_gate(team, exists, true) {
+            return false;
+        }
+        let ghost = match self.match_.state.ghosts.iter().find(|g| g.code == code) {
+            Some(ghost) => ghost.clone(),
+            None => return false,
+        };
+        if let Some(old) = ghost.actor {
+            if let Some(old_actor) = resolve_actor(host, old) {
+                if let Some(state) = self.states.get_mut(&old_actor) {
+                    state.ghost_code = None;
+                }
+            }
+        }
+        if let Some(state) = self.states.get_mut(actor) {
+            state.ghost_code = Some(code);
+        }
+        if let Some(ghost) = self.match_.state.ghosts.iter_mut().find(|g| g.code == code) {
+            ghost.actor = Some((actor.slot() as i32, actor.generation() as i32));
+        }
+        if let Some(state) = self.states.get_mut(actor) {
+            state.spawn_state = 0;
+        }
+        self.join(host, actor, ghost.team, true);
+        host.set_score(actor, ghost.score);
+        let name = host.player_name(actor);
+        host.print(&format!("{} has been reinstated to {} team.\n", name, team_name(ghost.team)), None, "high");
+        true
+    }
+
+    /// `admin`: password grant, else an admin election; admins get the menu.
+    pub fn admin(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, password: &str) {
+        let is_admin = self.states.get(actor).map(|s| s.admin).unwrap_or(false);
+        if !is_admin
+            && !password.is_empty()
+            && !self.match_.rules.admin_password.is_empty()
+            && password == self.match_.rules.admin_password
+        {
+            if let Some(state) = self.states.get_mut(actor) {
+                state.admin = true;
+            }
+            let name = host.player_name(actor);
+            host.print(&format!("{} has become an admin.\n", name), None, "high");
+        }
+        let is_admin = self.states.get(actor).map(|s| s.admin).unwrap_or(false);
+        if !is_admin {
+            self.begin_election(host, actor, "admin", "");
+            return;
+        }
+        let label = if self.match_.state.phase == MatchPhase::Setup {
+            "Force start match"
+        } else {
+            "Switch to match setup"
+        };
+        host.emit_menu_ctf(
+            actor,
+            "Administration Menu",
+            &[
+                ("Settings".to_string(), Some("admin-settings".to_string())),
+                (label.to_string(), Some("admin-start".to_string())),
+                ("Cancel".to_string(), Some("close".to_string())),
+            ],
+        );
+    }
+
+    /// `settingsMenu` read-back emit.
+    pub fn settings_menu(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        if !self.states.get(actor).map(|s| s.admin).unwrap_or(false) {
+            return;
+        }
+        let dmflags = host.deathmatch_flags();
+        let (mm, sm, ss, ws, ii, qd, iw, ml) = self.match_.settings_menu(dmflags);
+        host.emit_admin_settings(
+            actor,
+            &CtfAdminSettings {
+                match_minutes: mm,
+                setup_minutes: sm,
+                start_seconds: ss,
+                weapons_stay: ws,
+                instant_items: ii,
+                quad_drop: qd,
+                instant_weapons: iw,
+                match_lock: ml,
+            },
+        );
+    }
+
+    /// `warp`: admin warps, others elect.
+    pub fn warp(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, requested: &str) {
+        let is_admin = self.states.get(actor).map(|s| s.admin).unwrap_or(false);
+        match self.match_.warp(requested, is_admin) {
+            Some((true, map)) => host.end_level(Some(map)),
+            Some((false, map)) => self.begin_election(host, actor, "map", &map),
+            None => {
+                host.print(&format!("Available levels: {}\n", self.match_.rules.warp_list.join(" ")), Some(actor), "high");
+            }
+        }
+    }
+
+    /// `boot`: admin kicks by slot.
+    pub fn boot(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, number: &str) {
+        let is_admin = self.states.get(actor).map(|s| s.admin).unwrap_or(false);
+        let Some(slot) = self.match_.boot(is_admin, number) else { return; };
+        if let Some(target) = host.players().into_iter().find(|id| host.player_slot(id) == slot) {
+            host.kick(&target);
+        }
+    }
+
+    /// `stats`: ghost score table.
+    pub fn stats(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let mut text = "Name             Frags Deaths Caps Base Carrier\n".to_string();
+        for ghost in &self.match_.state.ghosts {
+            text.push_str(&format!(
+                "{:<16} {} {} {} {} {}\n",
+                ghost.name.chars().take(16).collect::<String>(),
+                ghost.kills, ghost.deaths, ghost.captures, ghost.base_defense, ghost.carrier_defense
+            ));
+        }
+        let text = text.chars().take(PLAYERLIST_CAP).collect::<String>();
+        host.print(&text, Some(actor), "high");
+    }
+
+    /// Held tech classname (`ctfTech` in `presentation.ts`).
+    pub fn ctf_tech_held(&self, host: &impl Q2MpHost, actor: &ActorId) -> Option<String> {
+        for (classname, _, _, _) in crate::q2_ctf_techs::TECHS {
+            if host.inventory_count(actor, &format!("q2:{classname}")) != 0 {
+                return Some(classname.to_string());
+            }
+        }
+        None
+    }
+
+    /// `scoreboard`: team rows, totals and the compact layout.
+    pub fn scoreboard(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let rows_for = |team: i32| -> Vec<MpScoreRow> {
+            let mut rows: Vec<MpScoreRow> = host
+                .players()
+                .into_iter()
+                .filter_map(|id| {
+                    let state = self.states.get(&id)?;
+                    if state.team != team {
+                        return None;
+                    }
+                    Some(MpScoreRow {
+                        slot: host.player_slot(&id),
+                        name: host.player_name(&id),
+                        score: host.player_score(&id),
+                        ping: capped_ping(host.player_ping(&id)),
+                        carried: carried_ctf_flag(host, &id),
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| row_cmp((a.score, a.slot), (b.score, b.slot)));
+            rows
+        };
+        let red = rows_for(1);
+        let blue = rows_for(2);
+        let spectators = rows_for(0);
+        let totals = [
+            red.iter().map(|r| r.score).sum::<i32>(),
+            blue.iter().map(|r| r.score).sum::<i32>(),
+        ];
+        let mut layout = format!(
+            "if 24 xv 8 yv 8 pic 24 endif xv 40 yv 28 string \"{:>4}/{:<3}\" xv 98 yv 12 num 2 18 if 25 xv 168 yv 8 pic 25 endif xv 200 yv 28 string \"{:>4}/{:<3}\" xv 256 yv 12 num 2 20 ",
+            totals[0], red.len(), totals[1], blue.len()
+        );
+        let mut red_shown = 0usize;
+        let mut blue_shown = 0usize;
+        for index in 0..16 {
+            for (rows, x, enemy, shown) in [
+                (red.clone(), 0, 2, &mut red_shown),
+                (blue.clone(), 160, 1, &mut blue_shown),
+            ] {
+                if index >= rows.len() {
+                    continue;
+                }
+                let row = &rows[index];
+                let y = 42 + index * 8;
+                let mut text = format!("ctf {} {} {} {} {} ", x, y, row.slot, row.score, row.ping);
+                if row.carried == Some(enemy) {
+                    text.push_str(&format!("xv {} yv {} picn sbfctf{} ", x + 56, y, enemy));
+                }
+                if layout_fits(layout.len(), text.len()) {
+                    layout.push_str(&text);
+                    *shown += 1;
+                }
+            }
+        }
+        let mut y = (red_shown.max(blue_shown) + 1) * 8 + 42;
+        if !spectators.is_empty() {
+            let header = format!("xv 0 yv {} string2 \"Spectators\" ", y);
+            if layout_fits(layout.len(), header.len()) {
+                layout.push_str(&header);
+                y += 8;
+                for (index, row) in spectators.iter().enumerate() {
+                    let text = format!("ctf {} {} {} {} {} ", (index % 2) * 160, y + (index / 2) * 8, row.slot, row.score, row.ping);
+                    if layout_fits(layout.len(), text.len()) {
+                        layout.push_str(&text);
+                    }
+                }
+            }
+        }
+        for (total, shown, x) in [(red.len(), red_shown, 8), (blue.len(), blue_shown, 168)] {
+            if total > shown {
+                let text = format!("xv {} yv {} string \"..and {} more\" ", x, 42 + shown * 8, total - shown);
+                if layout_fits(layout.len(), text.len()) {
+                    layout.push_str(&text);
+                }
+            }
+        }
+        let view = CtfScoreboardView {
+            red,
+            blue,
+            spectators,
+            captures: [self.match_.state.team1, self.match_.state.team2],
+            totals,
+            layout,
+        };
+        host.emit_scoreboard_ctf(actor, &view);
+    }
+
+    /// `identify`: trace + alignment cone.
+    pub fn identify(&self, host: &impl Q2MpHost, actor: &ActorId) -> Option<ActorId> {
+        let origin = host.entity(actor)?.origin;
+        let forward = crate::q2_entities::movedir(host.player_view_angles(actor));
+        let trace = host.trace(origin, vadd(origin, vscale(forward, 1024.0)), Some(actor), 3);
+        if trace.hit_player {
+            if let Some(hit) = trace.hit_actor {
+                return Some(hit);
+            }
+        }
+        let mut best: Option<ActorId> = None;
+        let mut alignment = 0.9f64;
+        for candidate in host.players() {
+            if candidate == *actor {
+                continue;
+            }
+            let Some(other) = host.entity(&candidate) else { continue; };
+            if other.solid == "none" {
+                continue;
+            }
+            let dir = vsub(other.origin, origin);
+            let len = vlen(dir);
+            if len == 0.0 {
+                continue;
+            }
+            let dot = crate::q2_mp_ctf::vdot(forward, vscale(dir, 1.0 / len));
+            if id_beats(dot, alignment, true) && ctf_can_see(host, &candidate, actor) {
+                best = Some(candidate);
+                alignment = dot;
+            }
+        }
+        best
+    }
+
+    /// `hud`: flag/tech/id/blink/status view.
+    pub fn hud(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let state = match self.states.get(actor) {
+            Some(state) => state.clone(),
+            None => return,
+        };
+        let waiting = host
+            .players()
+            .iter()
+            .filter(|id| self.states.get(*id).map(|s| s.team != 0 && !s.ready).unwrap_or(false))
+            .count();
+        let status = self.match_.status(host.now(), waiting);
+        let blink = blink_bit(host.now());
+        let blink_team = blink_team(
+            self.match_.state.last_flag_capture,
+            host.now(),
+            blink,
+            self.match_.state.last_capture_team.unwrap_or(0),
+        );
+        let view = CtfHudView {
+            team: state.team,
+            captures: [self.match_.state.team1, self.match_.state.team2],
+            flag_states: [
+                Q2CtfFlags::flag_state(host, 1).to_string(),
+                Q2CtfFlags::flag_state(host, 2).to_string(),
+            ],
+            carried: carried_ctf_flag(host, actor),
+            tech: self.ctf_tech_held(host, actor),
+            id_target: if state.id_view { self.identify(host, actor) } else { None },
+            blink_team,
+            status,
+        };
+        host.emit_hud_ctf(actor, &view);
+    }
+
+    /// `joinMenu`: team counts + lock/force gates.
+    pub fn join_menu(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let phase = self.match_.state.phase;
+        let locked = self.match_.rules.match_lock && (phase == MatchPhase::Pregame || phase == MatchPhase::Game);
+        let mut counts = [0i32, 0i32];
+        for player in self.states.values() {
+            if player.team == 1 {
+                counts[0] += 1;
+            } else if player.team == 2 {
+                counts[1] += 1;
+            }
+        }
+        host.emit_menu_ctf(
+            actor,
+            "ThreeWave Capture the Flag",
+            &[
+                (
+                    format!("Join Red Team ({})", counts[0]),
+                    if locked || self.match_.rules.force_join == "blue" {
+                        None
+                    } else {
+                        Some("join-red".to_string())
+                    },
+                ),
+                (
+                    format!("Join Blue Team ({})", counts[1]),
+                    if locked || self.match_.rules.force_join == "red" {
+                        None
+                    } else {
+                        Some("join-blue".to_string())
+                    },
+                ),
+                ("Chase Camera".to_string(), Some("chase".to_string())),
+                ("Credits".to_string(), Some("credits".to_string())),
+                (
+                    "Request match".to_string(),
+                    if match_menu_allowed(self.match_.rules.competition, phase.as_str()) {
+                        Some("match".to_string())
+                    } else {
+                        None
+                    },
+                ),
+                ("Close".to_string(), Some("close".to_string())),
+            ],
+        );
+    }
+
+    /// `location`: nearest visible flagged thing.
+    pub fn location(&self, host: &impl Q2MpHost, actor: &ActorId) -> String {
+        let origin = host.entity(actor).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let mut candidates: Vec<(ActorId, i32, f64, bool)> = Vec::new();
+        for (classname, priority) in LOCATION_PRIORITIES {
+            if classname == "unused" {
+                continue;
+            }
+            for id in host.find_classname(classname) {
+                let Some(body) = host.entity(&id) else { continue; };
+                let distance = vlen(vsub(body.origin, origin));
+                if !location_in_range(distance) {
+                    continue;
+                }
+                let visible = ctf_can_see(host, &id, actor);
+                candidates.push((id, priority, distance, visible));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then(if a.3 { a.1.cmp(&b.1) } else { std::cmp::Ordering::Equal })
+                .then(a.2.total_cmp(&b.2))
+        });
+        let Some((hot, _, _, _)) = candidates.into_iter().next() else {
+            return "nowhere".to_string();
+        };
+        let hot_classname = host.entity(&hot).map(|s| s.classname).unwrap_or_default();
+        let hot_origin = host.entity(&hot).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0]);
+        let mut team = String::new();
+        let duplicate = host.find_classname(&hot_classname).iter().any(|id| *id != hot);
+        if duplicate {
+            let red = Q2CtfFlags::base(host, 1);
+            let blue = Q2CtfFlags::base(host, 2);
+            if let (Some(red_id), Some(blue_id)) = (red, blue) {
+                let one = vlen(vsub(hot_origin, host.entity(&red_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0])));
+                let two = vlen(vsub(hot_origin, host.entity(&blue_id).map(|s| s.origin).unwrap_or([0.0, 0.0, 0.0])));
+                team = if one < two {
+                    "red ".to_string()
+                } else if one > two {
+                    "blue ".to_string()
+                } else {
+                    String::new()
+                };
+            }
+        }
+        let delta = vsub(origin, hot_origin);
+        let where_ = if delta[2].abs() > delta[0].abs() && delta[2].abs() > delta[1].abs() {
+            if delta[2] > 0.0 { "above" } else { "below" }
+        } else {
+            "near"
+        };
+        let bounds_min_z = host.entity(actor).map(|s| s.bounds_min[2]).unwrap_or(-15.0);
+        let water = if host.point_contents(vadd(origin, [0.0, 0.0, bounds_min_z + 1.0])) & 56 != 0 {
+            "in the water "
+        } else {
+            ""
+        };
+        let name = host.item_name(&hot_classname).unwrap_or(hot_classname.clone());
+        format!("{}{} the {}{}", water, where_, team, name)
+    }
+
+    /// `sayTeam`: `%`-expansions to the team channel.
+    pub fn say_team(&self, host: &mut impl Q2MpHost, actor: &ActorId, words: &str) {
+        if !host.chat_allowed(actor) {
+            return;
+        }
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        let health = host.health(actor);
+        fn expanded(orchestrator: &Q2Ctf, host: &impl Q2MpHost, actor: &ActorId, health: i32, key: char) -> String {
+            match key.to_ascii_lowercase() {
+                'l' => orchestrator.location(host, actor),
+                'a' => {
+                    let (kind, points) = host.armor(actor);
+                    let power = match host.powered_armor(actor) {
+                        Some((kind, cells)) if kind != "none" && cells > 0 => format!(
+                            "Power {} with {} cells",
+                            if kind == "screen" { "Screen" } else { "Shield" },
+                            cells
+                        ),
+                        _ => String::new(),
+                    };
+                    let conventional = if kind == "none" || points <= 0 {
+                        String::new()
+                    } else if kind == "q2" {
+                        format!(
+                            "{} units of {}",
+                            points,
+                            host.item_name("q2:item_armor_jacket").unwrap_or_else(|| "armor".to_string())
+                        )
+                    } else {
+                        format!("{} armor", points)
+                    };
+                    let combined = [power, conventional].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" and ");
+                    if combined.is_empty() { "no armor".to_string() } else { combined }
+                }
+                'h' => {
+                    if health <= 0 { "dead".to_string() } else { format!("{} health", health) }
+                }
+                't' => match orchestrator.ctf_tech_held(host, actor).as_deref().and_then(tech_name) {
+                    Some(name) => format!("the {}", name),
+                    None => "no powerup".to_string(),
+                },
+                'w' => match host.selected_weapon(actor) {
+                    Some(weapon) => host.item_name(&weapon).unwrap_or(weapon.clone()),
+                    None => "none".to_string(),
+                },
+                'n' => {
+                    let names: Vec<String> = host
+                        .players()
+                        .into_iter()
+                        .filter(|id| *id != *actor)
+                        .filter(|id| ctf_can_see(host, id, actor))
+                        .map(|id| host.player_name(&id))
+                        .collect();
+                    match names.len() {
+                        0 => "no one".to_string(),
+                        1 => names[0].clone(),
+                        _ => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+                    }
+                }
+                _ => key.to_string(),
+            }
+        }
+        let words = {
+            let mut w = words.to_string();
+            if w.starts_with('"') {
+                w = w[1..].to_string();
+                if w.ends_with('"') {
+                    w = w[..w.len() - 1].to_string();
+                }
+            }
+            w
+        };
+        let mut text = String::new();
+        let mut expansions: HashMap<char, String> = HashMap::new();
+        let chars: Vec<char> = words.chars().collect();
+        let mut index = 0usize;
+        while index < chars.len() && text.len() < 1023 {
+            let ch = chars[index];
+            let next = chars.get(index + 1).copied();
+            if ch != '%' || next.is_none() || next == Some('\n') {
+                text.push(ch);
+                index += 1;
+                continue;
+            }
+            let key = next.unwrap();
+            let value = expansions
+                .entry(key)
+                .or_insert_with(|| expanded(self, host, actor, health, key))
+                .clone();
+            text.push_str(&value);
+            index += 2;
+        }
+        let text: String = text.chars().take(1023).collect();
+        let name = host.player_name(actor);
+        for player in host.players() {
+            if self.states.get(&player).map(|s| s.team) == Some(team) {
+                host.print(&format!("({}): {}\n", name, text), Some(&player), "chat");
+            }
+        }
+    }
+}
+
+/// Teleporter `enemy` sound slot (`trigger_teleport` creates the buddy).
+fn snapshot_teleport_enemy(snapshot: &crate::q2_mp_ctf::Q2MpEntity) -> Option<ActorId> {
+    snapshot.enemy.clone()
+}
+
+/// `userinfo` value lookup (`q2Userinfo` token pairs).
+pub fn userinfo_get(userinfo: &str, key: &str) -> Option<String> {
+    let tokens: Vec<&str> = userinfo.split('\\').filter(|token| !token.is_empty()).collect();
+    let mut index = 0usize;
+    while index + 1 < tokens.len() {
+        if tokens[index].eq_ignore_ascii_case(key) {
+            return Some(tokens[index + 1].to_string());
+        }
+        index += 2;
+    }
+    None
+}
+
+/// Resolve a saved `(slot, generation)` pair to the live actor via the host.
+pub fn resolve_actor(host: &impl Q2MpHost, pair: (i32, i32)) -> Option<ActorId> {
+    host.players().into_iter().find(|id| id.slot() as i32 == pair.0 && id.generation() as i32 == pair.1)
+}
+
 #[cfg(test)]
 mod ctf_runtime_tests {
     use super::*;

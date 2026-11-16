@@ -48,6 +48,10 @@ use quake_contracts::session::{
 };
 use quake_contracts::time::{FramePhase, SourceTime};
 use quake_world::clocks::SourceClock;
+use quake_world::collision::{
+    hull_point_contents, trace_hull, trace_point, Q1Hull, TraceResult,
+};
+use quake_world::collision2::{bsp_point_contents, BspGeometry};
 use quake_world::gameplay::SharedInventoryTable;
 use quake_world::registry::SessionActorRegistry;
 
@@ -554,6 +558,30 @@ pub struct SharedSimulation {
     // W10-sim-wire foreign composition selected at load by game kind
     // (`loadSimulation` depth): the live `ForeignMatchRules` state.
     foreign: ForeignMatchState,
+    // BSPTree-backed physics queries (`contents` / `collision` /
+    // `q1VisibilityEye` in `runtime.ts`): real `quake-world` hulls
+    // built from the installed map BSP in `install_map_bsp`. `None`
+    // before a BSP install (notably text-entity installs); queries
+    // fail closed rather than returning synthetic contents.
+    map_hull: Option<Q1Hull>,
+    map_bsp_geometry: Option<BspGeometry>,
+    // W15-app-sim-presentation: last captured per-actor pose
+    // (`presentationSnapshot`), the tick period (`presentationTickMilliseconds`),
+    // and the interpolation lead flag (`presentationAhead`).
+    presentation_snapshot: HashMap<u32, PresentationPose>,
+    presentation_tick_ms: Option<f64>,
+    presentation_ahead: bool,
+    // W15-app-sim-boundary: selected-Q2 weapon clock
+    // (`selectedWeaponSource`): the `q2` leg of `planStep` and the
+    // per-boundary `beginStepBoundary` frame alignment. `None` until
+    // `set_selected_weapon_clock` installs a clock.
+    selected_q2_next_ms: Option<f64>,
+    selected_q2_interval_ms: f64,
+    selected_q2_map_ms: Option<f64>,
+    // W15-app-sim-boundary: selected Q3 server time
+    // (`selectedQ3Time` in `runtime.ts`), stamped on `q3`
+    // boundaries and carried into `previousQ3Time`.
+    selected_q3_time: f64,
 }
 
 fn spawn_synthetic_q1(
@@ -768,6 +796,15 @@ impl SharedSimulation {
             teleport_observations: Vec::new(),
             equipment_inputs: HashMap::new(),
             foreign,
+            map_hull: None,
+            map_bsp_geometry: None,
+            presentation_snapshot: HashMap::new(),
+            presentation_tick_ms: None,
+            presentation_ahead: true,
+            selected_q2_next_ms: None,
+            selected_q2_interval_ms: 100.0,
+            selected_q2_map_ms: None,
+            selected_q3_time: 0.0,
         })
     }
 
@@ -1405,6 +1442,12 @@ impl SharedSimulation {
         match kind {
             quake_formats::BspKind::Q1 => {
                 let map = quake_formats::q1_bsp::read_q1_bsp(bsp_bytes, source)?;
+                // BSPTree-backed physics: build the real `quake-world`
+                // `Q1Hull` (world-model player clip hull, headnode 1,
+                // falling back to headnode 2) from the decoded
+                // planes + clipnodes so `contents`/`trace_*` query the
+                // authored BSP instead of failing closed-guessing.
+                self.map_hull = q1_hull_from_bsp(&map);
                 let text = String::from_utf8_lossy(&map.entities).into_owned();
                 let bounds = map
                     .models
@@ -1428,6 +1471,10 @@ impl SharedSimulation {
             }
             quake_formats::BspKind::Q2 => {
                 let map = quake_formats::q2_map::read_q2_bsp(bsp_bytes, source)?;
+                // BSPTree-backed physics for Q2 contents queries:
+                // the classic node tree over planes/leaves converted to
+                // the `quake-world` `BspGeometry` (`bsp_point_contents`).
+                self.map_bsp_geometry = q2_geometry_from_bsp(&map);
                 self.install_map_entities_with_bounds(&map.entities, &[], source)
             }
             quake_formats::BspKind::Q3 => {
@@ -3941,6 +3988,26 @@ pub struct StepBoundary {
     pub milliseconds: f64,
 }
 
+/// Boundary flow from `admitBoundaryInputs` (`"go" | "next" | "break"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundaryFlow {
+    Go,
+    Next,
+    Break,
+}
+
+/// Per-boundary state (`StepBoundaryState` in `runtime.ts`): the
+/// boundary, whether it runs the map, whether commands turn here,
+/// and the preceding Q3 clocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepBoundaryState {
+    pub boundary: StepBoundary,
+    pub run: bool,
+    pub command_turn: bool,
+    pub previous_q3_time: f64,
+    pub previous_selected_ms: f64,
+}
+
 /// Step plan (`planStep` output): pause state, map-run decision,
 /// elapsed seconds, and the sorted boundary list.
 #[derive(Clone, Debug, PartialEq)]
@@ -3957,6 +4024,42 @@ pub const Q2_CATCHUP_CAP_MS: f64 = 200.0;
 /// Plan step deadlines (`planStep` in `runtime.ts`): pure kernel so
 /// orchestration can be tested without a live sim. `settlement_active`
 /// models a running source-round settlement frame.
+/// Plan step deadlines including the selected-Q2 weapon leg: the
+/// `weaponDeadlines` set of `planStep` (`runtime.ts`). `selected_q2`
+/// is the installed `(next, interval)` weapon clock
+/// (`selectedWeaponSource`), and `selected_q2_map_ms` its map clock
+/// (`mapStartMilliseconds`). The monster/foreign deadline legs need
+/// their family clocks, which this shell does not carry
+/// (unresolved); when `selected_q2` is `None` this reduces to
+/// [`plan_step`].
+pub fn plan_step_with_weapon(
+    elapsed_ms: f64,
+    paused: bool,
+    settlement_active: bool,
+    profile: StepClockProfile,
+    now_ms: f64,
+    source_scheduling_ms: f64,
+    selected_ms: f64,
+    selected_q3_next: f64,
+    selected_q2: Option<(f64, f64)>,
+    selected_q2_map_ms: Option<f64>,
+    selected_q3_server_frame_ms: Option<f64>,
+) -> Result<StepPlan, String> {
+    plan_step_inner(
+        elapsed_ms,
+        paused,
+        settlement_active,
+        profile,
+        now_ms,
+        source_scheduling_ms,
+        selected_ms,
+        selected_q3_next,
+        selected_q2,
+        selected_q2_map_ms,
+        selected_q3_server_frame_ms,
+    )
+}
+
 pub fn plan_step(
     elapsed_ms: f64,
     paused: bool,
@@ -3968,6 +4071,34 @@ pub fn plan_step(
     selected_q3_next: f64,
     selected_q3_server_frame_ms: Option<f64>,
 ) -> Result<StepPlan, String> {
+    plan_step_inner(
+        elapsed_ms,
+        paused,
+        settlement_active,
+        profile,
+        now_ms,
+        source_scheduling_ms,
+        selected_ms,
+        selected_q3_next,
+        None,
+        None,
+        selected_q3_server_frame_ms,
+    )
+}
+
+fn plan_step_inner(
+    elapsed_ms: f64,
+    paused: bool,
+    settlement_active: bool,
+    profile: StepClockProfile,
+    now_ms: f64,
+    source_scheduling_ms: f64,
+    selected_ms: f64,
+    selected_q3_next: f64,
+    selected_q2: Option<(f64, f64)>,
+    selected_q2_map_ms: Option<f64>,
+    selected_q3_server_frame_ms: Option<f64>,
+) -> Result<StepPlan, String> {
     if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
         return Err("Host elapsed time must be finite and nonnegative".to_string());
     }
@@ -3977,7 +4108,9 @@ pub fn plan_step(
     } else {
         0.0
     };
-    let map_start = now_ms;
+    // `mapStartMilliseconds`: the selected-Q2 map clock when
+    // installed, else the source now (`nowMilliseconds`).
+    let map_start = selected_q2_map_ms.unwrap_or(now_ms);
     let map_run = settlement_active
         || (!paused
             && elapsed_ms > 0.0
@@ -4046,15 +4179,33 @@ pub fn plan_step(
             }
         }
     }
-    // Weapon/monster/foreign deadlines ride family sources owned by
-    // their modules (`selectedWeaponSource`, `monsterSources`,
-    // `foreignWorld`); the sim shell binds map/q3 here and leaves
-    // the q2 leg false (remainder: selected-weapon frame sources).
+    // Weapon deadlines (`weaponDeadlines` set in `planStep`): the
+    // selected-Q2 weapon clock contributes every `interval` from
+    // `next` through `map_end`; those boundaries carry the `q2`
+    // leg. Monster/foreign deadline legs ride family clocks this
+    // shell does not carry (unresolved); they stay absent.
+    let mut q2_deadlines: Vec<f64> = Vec::new();
+    if map_run {
+        if let Some((next, interval)) = selected_q2 {
+            if interval > 0.0 {
+                let mut due = next;
+                while due <= map_end {
+                    if !deadlines.contains(&due) {
+                        deadlines.push(due);
+                    }
+                    if !q2_deadlines.contains(&due) {
+                        q2_deadlines.push(due);
+                    }
+                    due += interval;
+                }
+            }
+        }
+    }
     let mut boundaries: Vec<StepBoundary> = deadlines
         .into_iter()
         .map(|ms| StepBoundary {
             map: map_deadlines.contains(&ms),
-            q2: false,
+            q2: q2_deadlines.contains(&ms),
             q3: q3_deadlines.contains(&ms),
             milliseconds: ms,
         })
@@ -4169,7 +4320,7 @@ impl SharedSimulation {
         let settlement_active = matches!(self.settlement, RoundSettlement::Active { .. });
         let profile = step_profile_for(self.runtime.kind, 16.0);
         let now_ms = (self.sim_ms / 1000.0 * 1000.0).round();
-        plan_step(
+        plan_step_with_weapon(
             elapsed_ms,
             paused,
             settlement_active,
@@ -4178,6 +4329,8 @@ impl SharedSimulation {
             self.source_scheduling_ms,
             self.selected_ms,
             self.selected_q3_next,
+            self.selected_weapon_clock(),
+            self.selected_q2_map_ms,
             None,
         )
     }
@@ -4255,41 +4408,18 @@ impl SharedSimulation {
         let mut map_runs = 0u32;
         let mut commands_pending = true;
         for boundary in &plan.boundaries {
-            // begin: Q3 clock + presentation snapshot pre-tick.
-            if boundary.q3 {
-                self.selected_q3_next = boundary.milliseconds + 16.0;
+            let state = self.begin_step_boundary(&plan, boundary, &mut commands_pending);
+            match self.admit_boundary_inputs(input, &plan, &state, &mut commands, bot_hook)? {
+                BoundaryFlow::Break => break,
+                BoundaryFlow::Next => continue,
+                BoundaryFlow::Go => {}
             }
-            let _ = self.capture_live_presentation();
-            // admit: bot hook runs on every boundary (TS legs).
-            let mut bot_commands: Vec<StepCommand> = Vec::new();
-            if let Some(hook) = bot_hook.as_deref_mut() {
-                let time_ms = self.sim_ms + self.host_ms;
-                bot_commands = hook(time_ms, plan.elapsed_seconds * 1000.0);
-            }
-            let mut batch: Vec<StepCommand> = Vec::new();
-            // TS `beginStepBoundary` command turn: commands apply on
-            // the boundary that runs the map, or on any boundary when
-            // the map does not run (`commandTurn`).
-            if commands_pending && (boundary.map || !plan.map_run) {
-                batch.extend(commands.iter().cloned());
-                commands_pending = false;
-            }
-            batch.extend(bot_commands.iter().cloned());
-            if !batch.is_empty() {
-                let pending: Vec<PendingCommand> = batch
-                    .iter()
-                    .map(|command| self.step_command_to_pending(command))
-                    .collect();
-                self.drain_pending_commands(pending);
-            }
-            // advance: one foundation frame for map boundaries.
-            if boundary.map && plan.map_run {
-                self.tick(1)?;
+            if self.advance_boundary_actors(&plan, &state)? {
                 map_runs += 1;
             }
-            // conclude: snapshot capture (presentation ahead).
-            let snapshot = self.capture_live_presentation();
-            self.last_snapshot = Some(snapshot);
+            if self.close_step_boundary(&state) {
+                break;
+            }
         }
         Ok(StepOutput {
             frame: self.frame,
@@ -4297,6 +4427,131 @@ impl SharedSimulation {
             map_runs,
             boundaries: plan.boundaries.len(),
         })
+    }
+
+    /// `beginStepBoundary` in `runtime.ts`: align the selected
+    /// clocks with one boundary and decide whether it runs the map
+    /// (`run`) and takes commands (`command_turn`). Captures the
+    /// presentation snapshot pre-tick when the map runs, stamps the
+    /// Q3 clock (`selectedQ3Time`/`selectedQ3Next`) on `q3`
+    /// boundaries, and rolls the selected-Q2 map clock. A `q2`
+    /// boundary also advances the selected weapon clock, matching
+    /// the `boundary.q2` leg in TS.
+    fn begin_step_boundary(
+        &mut self,
+        plan: &StepPlan,
+        boundary: &StepBoundary,
+        commands_pending: &mut bool,
+    ) -> StepBoundaryState {
+        if plan.map_run {
+            self.capture_presentation_snapshot();
+        }
+        let previous_q3_time = self.selected_q3_time();
+        if boundary.q3 {
+            self.set_selected_q3_time(boundary.milliseconds);
+            self.selected_q3_next = boundary.milliseconds + 16.0;
+        }
+        let run = boundary.map;
+        let command_turn = *commands_pending && (run || !plan.map_run);
+        if command_turn {
+            *commands_pending = false;
+        }
+        if run {
+            self.selected_q2_map_ms = Some(boundary.milliseconds);
+        }
+        if boundary.q2 && self.selected_q2_next_ms.is_some() {
+            // `selectedWeaponSource` frame alignment: the weapon
+            // clock is due now, so the next deadline rolls one
+            // interval ahead. `frameSelectedQ2Weapon` execution
+            // belongs to the arsenal layer (unresolved).
+            self.selected_q2_next_ms =
+                Some(boundary.milliseconds + self.selected_q2_interval_ms);
+        }
+        StepBoundaryState {
+            boundary: *boundary,
+            run,
+            command_turn,
+            previous_q3_time,
+            previous_selected_ms: self.selected_ms,
+        }
+    }
+
+    /// Previous Q3 source time (`previousQ3Time`) for the Q3 legs.
+    fn selected_q3_time(&self) -> f64 {
+        self.selected_q3_time
+    }
+
+    /// Stamp the selected Q3 server time (`selectedQ3Time`).
+    fn set_selected_q3_time(&mut self, ms: f64) {
+        self.selected_q3_time = ms;
+    }
+
+    /// `admitBoundaryInputs` in `runtime.ts` (shell subset): run
+    /// the bot hook on every boundary, apply the command turn
+    /// (input + bot commands) through `drain_pending_commands`,
+    /// and report the TS flow (`go` → advance, `next` → skip,
+    /// `break` → end the step, the intermission/transition legs
+    /// this shell does not carry).
+    fn admit_boundary_inputs(
+        &mut self,
+        input: &StepInput,
+        plan: &StepPlan,
+        state: &StepBoundaryState,
+        commands: &mut Vec<StepCommand>,
+        bot_hook: &mut Option<&mut dyn FnMut(f64, f64) -> Vec<StepCommand>>,
+    ) -> Result<BoundaryFlow, String> {
+        // Bot commands are queued on every boundary (`botServices.frame`).
+        let mut bot_commands: Vec<StepCommand> = Vec::new();
+        if let Some(hook) = bot_hook.as_deref_mut() {
+            let time_ms = self.sim_ms + self.host_ms;
+            bot_commands = hook(time_ms, plan.elapsed_seconds * 1000.0);
+        }
+        let mut batch: Vec<StepCommand> = Vec::new();
+        if state.command_turn {
+            batch.extend(commands.iter().cloned());
+            commands.clear();
+        }
+        batch.extend(bot_commands.iter().cloned());
+        if !batch.is_empty() {
+            let pending: Vec<PendingCommand> = batch
+                .iter()
+                .map(|command| self.step_command_to_pending(command))
+                .collect();
+            self.drain_pending_commands(pending);
+        }
+        let _ = input;
+        Ok(BoundaryFlow::Go)
+    }
+
+    /// `advanceBoundaryActors` in `runtime.ts` (shell subset):
+    /// a `run` boundary with a map run ticks the foundations once
+    /// (the ordered actor-turn loop over `actorExecutions` /
+    /// per-family executions is the arsenal/grapple/monster layer,
+    /// unresolved here). Returns whether a map frame ran.
+    fn advance_boundary_actors(
+        &mut self,
+        plan: &StepPlan,
+        state: &StepBoundaryState,
+    ) -> Result<bool, String> {
+        if state.run && plan.map_run {
+            self.tick(1)?;
+            self.step_client_physics(0.016);
+            self.step_foreign_frame();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// `closeStepBoundary` in `runtime.ts` (shell subset): stamp
+    /// the snapshot published at a boundary conclude
+    /// (`last_snapshot`, presentation-ahead leg) and report the
+    /// level-change break (transition-watching is the strategy
+    /// layer, unresolved; always `false` here).
+    fn close_step_boundary(&mut self, _state: &StepBoundaryState) -> bool {
+        let snapshot = self.capture_live_presentation();
+        self.last_snapshot = Some(snapshot);
+        false
     }
 
     /// Native-route step (`stepNativeQ2`): validate the native mod
@@ -4430,6 +4685,375 @@ impl SharedSimulation {
             map_runs: frames as u32,
             boundaries: frames as usize,
         })
+    }
+}
+
+// --- W15-app-sim-boundary depth: BSPTree-backed physics queries ---
+//
+// TS `contents`/`collision`/`q1VisibilityEye`/`sourcePosition`/
+// `sourceOrder` in `runtime.ts` backed by the *installed* map BSP.
+// The `Q1Hull`/`BspGeometry` below are the real `quake-world`
+// clipnode/hull traversals (no stubbed traces): they are built in
+// `install_map_bsp` from the decoded Q1/Q2 BSP lumps; creation
+// failure (BSP2-era lumps without clipnodes / headnodes) leaves the
+// slot `None` and the queries below fail closed with `None` rather
+// than returning synthetic contents.
+
+/// Q1 world-spawn player hull from the decoded BSP (`Q1Map`):
+/// planes + clipnodes + world-model bounds, rooted at the world
+/// model's clip headnode (hull 1, falling back to hull 2).
+fn q1_hull_from_bsp(map: &quake_formats::q1_bsp::Q1Map) -> Option<Q1Hull> {
+    let world = map.models.first()?;
+    let first = if world.headnodes[1] >= 0 {
+        world.headnodes[1]
+    } else if world.headnodes[2] >= 0 {
+        world.headnodes[2]
+    } else {
+        return None;
+    };
+    let clipnodes = map
+        .clipnodes
+        .iter()
+        .map(|node| {
+            let children: Vec<quake_world::collision::Q1ClipChild> = node
+                .children
+                .iter()
+                .map(|child| match *child {
+                    quake_formats::q1_bsp_records::Q1ClipChild::ClipNode { index } => {
+                        quake_world::collision::Q1ClipChild::ClipNode { index }
+                    }
+                    quake_formats::q1_bsp_records::Q1ClipChild::Contents { value } => {
+                        quake_world::collision::Q1ClipChild::Contents { value }
+                    }
+                })
+                .collect();
+            quake_world::collision::Q1ClipNode {
+                plane: node.plane,
+                children: [children[0], children[1]],
+            }
+        })
+        .collect();
+    let planes = map
+        .planes
+        .iter()
+        .map(|plane| quake_contracts::math::Plane {
+            normal: quake_contracts::math::Vec3 {
+                x: plane.plane.normal.x,
+                y: plane.plane.normal.y,
+                z: plane.plane.normal.z,
+            },
+            distance: plane.plane.distance,
+        })
+        .collect();
+    let clip_bounds = quake_contracts::math::Bounds {
+        min: quake_contracts::math::Vec3 {
+            x: world.bounds.min.x,
+            y: world.bounds.min.y,
+            z: world.bounds.min.z,
+        },
+        max: quake_contracts::math::Vec3 {
+            x: world.bounds.max.x,
+            y: world.bounds.max.y,
+            z: world.bounds.max.z,
+        },
+    };
+    let last = if map.clipnodes.is_empty() {
+        0
+    } else {
+        map.clipnodes.len() as i32 - 1
+    };
+    Some(Q1Hull {
+        planes,
+        clipnodes,
+        first_clipnode: first,
+        last_clipnode: last,
+        clip_bounds,
+    })
+}
+
+/// Q2 node-tree geometry from the decoded BSP (`Q2Bsp`): planes,
+/// node children (leaf/node → signed child), leaf contents.
+fn q2_geometry_from_bsp(map: &quake_formats::q2_map::Q2Bsp) -> Option<BspGeometry> {
+    if map.nodes.is_empty() {
+        return None;
+    }
+    let planes = map
+        .planes
+        .iter()
+        .map(|plane| quake_contracts::math::Plane {
+            normal: quake_contracts::math::Vec3 {
+                x: plane.normal[0],
+                y: plane.normal[1],
+                z: plane.normal[2],
+            },
+            distance: plane.distance,
+        })
+        .collect();
+    let nodes = map
+        .nodes
+        .iter()
+        .map(|node| {
+            let children: Vec<i32> = node
+                .children
+                .iter()
+                .map(|child| match *child {
+                    quake_formats::q2_map::BspChild::Leaf { index } => -1 - index as i32,
+                    quake_formats::q2_map::BspChild::Node { index } => index as i32,
+                })
+                .collect();
+            quake_world::collision2::BspNode {
+                plane: node.plane,
+                children: [children[0], children[1]],
+            }
+        })
+        .collect();
+    let leaves = map.leaves.iter().map(|leaf| leaf.contents).collect();
+    Some(BspGeometry {
+        planes,
+        nodes,
+        leaves,
+    })
+}
+
+/// Per-actor pose captured at a presentation boundary
+/// (`presentationSnapshot` row: path/frame/origin/angles).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationPose {
+    pub path: String,
+    pub frame: i32,
+    pub origin: Vec3,
+    pub angles: Vec3,
+}
+
+/// `interpolatedPose` in `runtime.ts`: blend an actor pose from the
+/// last captured snapshot toward the live pose by `fraction`.
+/// A jump larger than 512 units (or a missing snapshot) snaps
+/// instead of interpolating. Angles wrap on the shortest arc.
+pub fn interpolated_pose(
+    previous: Option<&PresentationPose>,
+    origin: Vec3,
+    angles: Vec3,
+    fraction: f64,
+) -> (Vec3, Vec3, Vec3, f64) {
+    let prev = match previous {
+        Some(pose) if fraction < 1.0 => pose,
+        _ => return (origin, angles, origin, 0.0),
+    };
+    let delta = Vec3 {
+        x: origin.x - prev.origin.x,
+        y: origin.y - prev.origin.y,
+        z: origin.z - prev.origin.z,
+    };
+    let dist2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+    if dist2 > 512.0 * 512.0 {
+        return (origin, angles, origin, 0.0);
+    }
+    let f32_fraction = fraction as f32;
+    let angle = |from: f32, to: f32| -> f32 {
+        let mut d = (to - from) % 360.0;
+        if d > 180.0 {
+            d -= 360.0;
+        } else if d < -180.0 {
+            d += 360.0;
+        }
+        from + d * f32_fraction
+    };
+    (
+        Vec3 {
+            x: prev.origin.x + delta.x * f32_fraction,
+            y: prev.origin.y + delta.y * f32_fraction,
+            z: prev.origin.z + delta.z * f32_fraction,
+        },
+        Vec3 {
+            x: angle(prev.angles.x, angles.x),
+            y: angle(prev.angles.y, angles.y),
+            z: angle(prev.angles.z, angles.z),
+        },
+        prev.origin,
+        1.0 - fraction,
+    )
+}
+
+impl SharedSimulation {
+    /// BSPTree contents at a point (`contents` in `runtime.ts`):
+    /// Q1 queries the installed clip hull (`hull_point_contents`),
+    /// Q2 queries the installed node-tree geometry
+    /// (`bsp_point_contents`). `None` when no matching BSP geometry
+    /// is installed — callers fail closed rather than reading a
+    /// synthetic leaf.
+    pub fn contents(&self, point: Vec3, family: &str) -> Option<i32> {
+        match family {
+            "q1" => self.map_hull.as_ref().map(|hull| hull_point_contents(hull, point)),
+            "q2" => self
+                .map_bsp_geometry
+                .as_ref()
+                .map(|geometry| bsp_point_contents(geometry, point)),
+            _ => None,
+        }
+    }
+
+    /// Point trace against the installed Q1 clip hull
+    /// (`trace_point` in `quake-world`). `None` without a hull.
+    pub fn trace_point(&self, start: Vec3, end: Vec3) -> Option<TraceResult> {
+        self.map_hull.as_ref().map(|hull| trace_point(hull, start, end))
+    }
+
+    /// Swept-hull trace against the installed Q1 clip hull (8-corner
+    /// offsets, min fraction). `None` without a hull.
+    pub fn trace_hull(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        hull_bounds: &quake_contracts::math::Bounds,
+    ) -> Option<TraceResult> {
+        self.map_hull
+            .as_ref()
+            .map(|hull| trace_hull(hull, start, end, hull_bounds))
+    }
+
+    /// `sourcePosition` in `runtime.ts`: `[provider_rank, slot]`
+    /// for the actor turn order. Provider rank is 0 for the runtime
+    /// family's own provider ("q1"/"q2"/"q3") and 1 otherwise
+    /// (the `recipe.ordering` single-provider leg; mixed-provider
+    /// ordering needs the provider table, see unresolved).
+    pub fn source_position(&self, actor: &ActorId) -> (u32, u32) {
+        // Single-provider leg of `recipe.ordering`: admitted actors
+        // belong to this runtime's family, so the rank is always 0;
+        // the slot (from the client record, else the actor slot)
+        // supplies the tiebreak. The `mixed` ordering leg needs
+        // the cross-provider table (unresolved).
+        self.client_records
+            .iter()
+            .find(|record| record.actor.equals(actor))
+            .map(|record| (0, record.slot))
+            .unwrap_or((0, actor.slot()))
+    }
+
+    /// `sourceOrder` in `runtime.ts`: component-wise compare of
+    /// `source_position`.
+    pub fn source_order(&self, a: &ActorId, b: &ActorId) -> std::cmp::Ordering {
+        let left = self.source_position(a);
+        let right = self.source_position(b);
+        left.cmp(&right)
+    }
+
+    /// `q1VisibilityEye` in `runtime.ts`: with no body table in this
+    /// shell, the client record's `view_origin` is the body origin
+    /// and the eye is the view origin plus the admission view
+    /// height (`(view_height, view_height, view_height)` offset row
+    /// collapses to `(0, 0, view_height)` here since origin is
+    /// already the view origin). Pets (non-player actors) return
+    /// `None` — their eye comes from monster data the shell lacks.
+    pub fn q1_visibility_eye(&self, actor: &ActorId) -> Option<(Vec3, Vec3)> {
+        let record = self
+            .client_records
+            .iter()
+            .find(|record| record.actor.equals(actor))?;
+        Some((
+            record.view_origin,
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: self.admission_view_height() as f32,
+            },
+        ))
+    }
+
+    /// `presentationFraction` in `runtime.ts`: fraction of the tick
+    /// period elapsed since the last snapshot capture. Ahead
+    /// presentations (fraction 1) when no tick is installed.
+    pub fn presentation_fraction(&self) -> f64 {
+        match self.presentation_tick_ms {
+            Some(tick) if tick > 0.0 && self.presentation_ahead => 1.0,
+            Some(tick) if tick > 0.0 => (self.sim_ms % tick) / tick,
+            _ => 1.0,
+        }
+    }
+
+    /// `beginPresentationFrame` in `runtime.ts`: (re)stamp the tick
+    /// period at a frame boundary; snapshot capture then runs.
+    pub fn begin_presentation_frame(&mut self, tick_ms: Option<f64>) {
+        self.presentation_tick_ms = tick_ms;
+        self.presentation_ahead = true;
+        self.capture_presentation_snapshot();
+    }
+
+    /// `capturePresentationSnapshot` in `runtime.ts`: record the
+    /// per-actor pose (client `view_origin`/`view_angles` plus the
+    /// active weapon path/frame) for interpolation.
+    pub fn capture_presentation_snapshot(&mut self) {
+        self.presentation_snapshot = self
+            .client_records
+            .iter()
+            .map(|record| {
+                (
+                    record.actor.slot(),
+                    PresentationPose {
+                        path: record.active_weapon.clone(),
+                        frame: 0,
+                        origin: record.view_origin,
+                        angles: record.view_angles,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// Interpolated client pose for one actor slot (returns
+    /// `(origin, angles, previous_origin, back_lerp)`).
+    pub fn interpolated_pose(
+        &self,
+        slot: u32,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> (Vec3, Vec3, Vec3, f64) {
+        interpolated_pose(
+            self.presentation_snapshot.get(&slot),
+            origin,
+            angles,
+            self.presentation_fraction(),
+        )
+    }
+
+    /// `q1VisualFields` in `runtime.ts`: zero alpha/scale collapse
+    /// to opaque/unit (mirrors the `(alpha, scale)` clamp).
+    pub fn q1_visual_fields(alpha: f64, scale: f64) -> (f64, f64) {
+        (
+            if alpha == 0.0 { 1.0 } else { alpha.clamp(0.0, 1.0) },
+            if scale == 0.0 { 1.0 } else { scale },
+        )
+    }
+
+    /// `drainPresentationEvents` in `runtime.ts`: the shell owns no
+    /// separate presentation event queue (owned events ride
+    /// `OwnedEvents`), so this drains nothing and keeps the
+    /// call-site contract.
+    pub fn drain_presentation_events(&self) {}
+
+    /// `currentOutput` in `runtime.ts`: snapshot plus no events.
+    pub fn current_output(&self) -> (LiveSnapshot, Vec<String>) {
+        (self.capture_live_presentation(), Vec::new())
+    }
+
+    /// `snapshot` in `runtime.ts`: the live `WorldSnapshot`-toward
+    /// capture. Alias of `capture_live_presentation` so the TS
+    /// name stays on the surface.
+    pub fn snapshot(&self) -> LiveSnapshot {
+        self.capture_live_presentation()
+    }
+
+    /// `setSelectedWeaponClock` helper used by boundary tests and
+    /// the selected-Q2 weapon leg: installs the weapon interval /
+    /// next-deadline (`selectedWeaponSource` clock).
+    pub fn set_selected_weapon_clock(&mut self, interval_ms: f64, next_ms: f64) {
+        self.selected_q2_interval_ms = interval_ms;
+        self.selected_q2_next_ms = Some(next_ms);
+    }
+
+    /// `selectedWeaponSource` clock state for the planner: the
+    /// installed `(next, interval)` or `None` before install.
+    pub fn selected_weapon_clock(&self) -> Option<(f64, f64)> {
+        self.selected_q2_next_ms.map(|next| (next, self.selected_q2_interval_ms))
     }
 }
 

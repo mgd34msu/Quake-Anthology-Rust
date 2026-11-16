@@ -194,6 +194,133 @@ impl LmctfVote {
         }
         percentage >= 75
     }
+
+    // -----------------------------------------------------------------
+    // Live host wiring (`LmctfVote` print + end-level orchestration).
+    // Ballots live in `LmctfPlayerState::extraFlags`; the host seam
+    // carries prints, sounds, menus and the winning `endLevel`.
+    // -----------------------------------------------------------------
+
+    /// Connected `player`-classname actors (`players()` in `vote.ts`).
+    pub fn vote_players(
+        host: &impl crate::q2_mp_ctf::Q2MpHost,
+        states: &std::collections::HashMap<quake_contracts::identity::ActorId, crate::q2_lmctf_types::LmctfPlayerState>,
+    ) -> Vec<quake_contracts::identity::ActorId> {
+        states
+            .keys()
+            .filter(|actor| {
+                host.player_connected(actor)
+                    && host.entity(actor).map(|s| s.classname == "player").unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn menu_entries(&self, ballot: i32) -> Vec<(String, Option<String>)> {
+        self.menu(ballot)
+            .into_iter()
+            .map(|entry| (entry.label, entry.command))
+            .collect()
+    }
+
+    pub fn menu_host(
+        &self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &std::collections::HashMap<quake_contracts::identity::ActorId, crate::q2_lmctf_types::LmctfPlayerState>,
+        actor: &quake_contracts::identity::ActorId,
+    ) {
+        let ballot = states.get(actor).map(|s| s.extra_flags).unwrap_or(0);
+        host.emit_menu_lmctf(actor, "LMCTF Vote Menu", &self.menu_entries(ballot));
+    }
+
+    /// `start` with prints + sound + menu.
+    pub fn start_host(
+        &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &mut std::collections::HashMap<quake_contracts::identity::ActorId, crate::q2_lmctf_types::LmctfPlayerState>,
+        actor: &quake_contracts::identity::ActorId,
+    ) {
+        let players = Self::vote_players(host, states);
+        if self.started_at.is_none() {
+            for player in &players {
+                if let Some(state) = states.get_mut(player) {
+                    state.extra_flags &= !BALLOT_MASK;
+                }
+            }
+        }
+        if players.len() < 4 {
+            host.print("You need at least four players on the server to initiate a vote\n", Some(actor), "high");
+        } else if self.started_at.is_some() {
+            host.print("Vote has already been started\n", Some(actor), "high");
+        } else {
+            self.started_at = Some(host.now());
+            if let Some(state) = states.get_mut(actor) {
+                state.extra_flags |= BALLOT_YES;
+            }
+            let name = host.player_name(actor);
+            host.print(&format!("{} started vote to skip level.\n", name), None, "high");
+            if host.entity(actor).is_some() {
+                host.entity_sound(actor, "misc/secret.wav", 3, 1.0, 0);
+            }
+        }
+        self.menu_host(host, states, actor);
+    }
+
+    /// `ballot` with prints + menu.
+    pub fn ballot_host(
+        &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &mut std::collections::HashMap<quake_contracts::identity::ActorId, crate::q2_lmctf_types::LmctfPlayerState>,
+        actor: &quake_contracts::identity::ActorId,
+        yes: bool,
+    ) {
+        if self.started_at.is_none() {
+            host.print("A vote has not been initiated.\n", Some(actor), "high");
+            self.menu_host(host, states, actor);
+            return;
+        }
+        if let Some(state) = states.get_mut(actor) {
+            state.extra_flags = (state.extra_flags & !BALLOT_MASK) | if yes { BALLOT_YES } else { BALLOT_NO };
+        }
+        host.print(&format!("You have voted {}\n", if yes { "YES" } else { "NO" }), Some(actor), "high");
+        self.menu_host(host, states, actor);
+    }
+
+    /// `frame` with prints; a passed vote ends the level.
+    pub fn frame_host(
+        &mut self,
+        host: &mut impl crate::q2_mp_ctf::Q2MpHost,
+        states: &std::collections::HashMap<quake_contracts::identity::ActorId, crate::q2_lmctf_types::LmctfPlayerState>,
+    ) {
+        let Some(started) = self.started_at else { return; };
+        if host.now() <= started + SESSION_SECONDS {
+            return;
+        }
+        self.started_at = None;
+        host.print("Vote session has ended\n", None, "high");
+        let ballots: Vec<i32> = Self::vote_players(host, states)
+            .iter()
+            .map(|actor| states.get(actor).map(|s| s.extra_flags).unwrap_or(0))
+            .collect();
+        let (yes, no) = Self::tally(&ballots);
+        let abstained = ballots.len().saturating_sub(yes + no);
+        host.print(&format!("VOTE RESULT: YES:{}  NO:{}  Abstained:{}\n", yes, no, abstained), None, "high");
+        let total = yes + no;
+        if total < 2 {
+            host.print("Vote Fails: you need at least 2 ballots cast!\n", None, "high");
+            return;
+        }
+        let mut percentage = (yes * 100) / total;
+        if (yes * 100) % total > total >> 1 {
+            percentage += 1;
+        }
+        if percentage < 75 {
+            host.print(&format!("Vote Fails with {} percent majority\n", 100 - percentage), None, "high");
+        } else {
+            host.print(&format!("Vote to skip level Passes with {} percent majority\n", percentage), None, "high");
+            host.end_level(None);
+        }
+    }
 }
 
 #[cfg(test)]

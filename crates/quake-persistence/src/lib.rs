@@ -141,3 +141,4 @@ pub use suite::{
 pub mod qc_keys;
 pub mod mod_selection;
 pub mod world_state;
+pub mod q3_save_reader;

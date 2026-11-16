@@ -302,3 +302,5 @@ pub mod sim_equipment_runtime;
 pub mod sim_grapple_arsenal;
 pub mod app_original_save;
 pub mod app_application_tools;
+pub mod app_gyro_settings;
+pub mod app_settings_registration;

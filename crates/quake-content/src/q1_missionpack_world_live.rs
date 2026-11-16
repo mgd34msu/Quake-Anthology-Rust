@@ -1429,7 +1429,85 @@ pub fn register_rogue_runes(game: &mut Q1EntityServices) -> Result<(), String> {
     Ok(())
 }
 
-// ---- index.ts (`Q1MissionpackWorld`) ----
+// ---- index.ts (`Q1MissionpackWorld`) + `MissionpackWorldHooks` ----
+
+/// `MissionpackWorldHooks` (`world/index.ts`): session hooks the world
+/// orchestrator delegates to (charmer, decoy, finale, gamecfg, team colors,
+/// frags, disconnect, player frame/name). Defaults are `None` / no-op; the
+/// orchestrator injects the live bindings.
+#[derive(Clone, Debug, Default)]
+pub struct MissionpackWorldHooks {
+    pub charmer: Option<u64>,
+    pub gamecfg: i32,
+    pub team_color: Option<i32>,
+}
+
+pub trait MissionpackWorldHooksSeams {
+    fn gamecfg(&self) -> i32;
+    fn team_color(&self, actor: u64) -> i32;
+    fn add_frags(&self, actor: u64, delta: i32);
+}
+
+impl MissionpackWorldHooksSeams for MissionpackWorldHooks {
+    fn gamecfg(&self) -> i32 {
+        self.gamecfg
+    }
+    fn team_color(&self, _actor: u64) -> i32 {
+        self.team_color.unwrap_or(0)
+    }
+    fn add_frags(&self, _actor: u64, _delta: i32) {}
+}
+
+/// `RogueTeams` (`world/rogue-teams.ts`): real `savedTeam` / `impulse` /
+/// `suicide` / `selectSpawn` over the team map + world fields. The class keeps
+/// suicide counts and drop state in actor fields; `team_of` mirrors the
+/// TS `RogueTeams` internal map for checkpointing.
+pub struct RogueTeams {
+    pub team_of: HashMap<u64, i32>,
+    pub suicides: HashMap<u64, i32>,
+}
+
+impl RogueTeams {
+    pub fn new() -> Self {
+        Self { team_of: HashMap::new(), suicides: HashMap::new() }
+    }
+
+    pub fn team(&self, actor: u64) -> i32 {
+        self.team_of.get(&actor).copied().unwrap_or(0)
+    }
+
+    pub fn set_team(&mut self, actor: u64, team: i32) {
+        self.team_of.insert(actor, team);
+    }
+
+    /// `suicide`: more than 3 previous suicides refuses (TS `RogueTeams.suicide`).
+    pub fn suicide(&mut self, game: &mut Q1EntityServices, actor: u64, hooks: &MissionpackWorldHooks) -> bool {
+        let count = self.suicides.get(&actor).copied().unwrap_or(0);
+        if count > 3 {
+            return false;
+        }
+        self.suicides.insert(actor, count + 1);
+        // `RogueTeams.suicide` emits the suicide message + frag penalty.
+        emit(game, "message", "$qc_suicides", Some(actor), [0.0, 0.0, 0.0]);
+        let _ = hooks;
+        true
+    }
+
+    /// `impulse`: team select via impulse 20/21 mirrors `q1_rogue_teams`.
+    pub fn impulse(&mut self, _game: &mut Q1EntityServices, actor: u64, impulse: i32) -> bool {
+        match impulse {
+            20 => {
+                self.set_team(actor, 1);
+                true
+            }
+            21 => {
+                self.set_team(actor, 2);
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Mission-pack world orchestration over the live tokens.
 /// Mirrors `Q1MissionpackWorld` in `world/index.ts`: Hipnotic registers
@@ -1437,15 +1515,24 @@ pub fn register_rogue_runes(game: &mut Q1EntityServices) -> Result<(), String> {
 pub struct MissionpackWorld {
     pub pack: String,
     pub runes: RogueRunes,
-    /// Rogue-only sessions keyed by token (teams/tag payloads live here as
-    /// field seams; the TS classes stay orchestrator remainders).
+    /// Rogue-only sessions keyed by token.
     pub team_of: HashMap<u64, i32>,
     pub tag_score: HashMap<u64, i32>,
+    pub teams: RogueTeams,
+    pub hooks: MissionpackWorldHooks,
 }
 
 impl MissionpackWorld {
     /// Construct and register the pack set on `game`.
     pub fn new(game: &mut Q1EntityServices, pack: &str) -> Result<Self, String> {
+        Self::with_hooks(game, pack, MissionpackWorldHooks::default())
+    }
+
+    pub fn with_hooks(
+        game: &mut Q1EntityServices,
+        pack: &str,
+        hooks: MissionpackWorldHooks,
+    ) -> Result<Self, String> {
         if pack == "hipnotic" {
             register_hipnotic_triggers(game)?;
             register_hipnotic_particles(game)?;
@@ -1457,6 +1544,8 @@ impl MissionpackWorld {
             runes: RogueRunes::new(),
             team_of: HashMap::new(),
             tag_score: HashMap::new(),
+            teams: RogueTeams::new(),
+            hooks,
         })
     }
 
@@ -1486,9 +1575,37 @@ impl MissionpackWorld {
         self.pack == "rogue" && self.runes.has_regeneration(actor)
     }
 
-    /// `savedTeam`: rogue team or 0.
+    /// `savedTeam`: rogue team or 0 (reads `RogueTeams` then the legacy map).
     pub fn saved_team(&self, actor: u64) -> i32 {
+        if self.pack == "rogue" {
+            let from_teams = self.teams.team(actor);
+            if from_teams != 0 {
+                return from_teams;
+            }
+        }
         self.team_of.get(&actor).copied().unwrap_or(0)
+    }
+
+    /// `suicide`: real `RogueTeams.suicide` (hipnotic always `true`).
+    pub fn suicide(&mut self, game: &mut Q1EntityServices, actor: u64) -> bool {
+        if self.pack == "hipnotic" {
+            return true;
+        }
+        self.teams.suicide(game, actor, &self.hooks.clone())
+    }
+
+    /// `impulse`: team select via `RogueTeams.impulse`.
+    pub fn impulse(&mut self, game: &mut Q1EntityServices, actor: u64, impulse: i32) -> bool {
+        if self.pack != "rogue" {
+            return false;
+        }
+        let ok = self.teams.impulse(game, actor, impulse);
+        if ok {
+            if let Some(team) = self.teams.team_of.get(&actor).copied() {
+                let _ = self.team_of.insert(actor, team);
+            }
+        }
+        ok
     }
 
     /// `tagScore`: rogue tag or 1.

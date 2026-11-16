@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Native mod combat dispatch tables.
-//! Port of the pure legs of `NativeModCombat` in
+//! Native mod combat dispatch tables and bind/ensure legs.
+//! Port of `NativeModCombat` in
 //! `src/compat/q2/native-mod-combat.ts`: callback parameter layouts
 //! by edition (classic vs rerelease), actor `slot` decoding from a
 //! pointer delta, signature construction, cause decoding
 //! (classic integer MOD vs rerelease `mod_t` aggregate),
 //! damage-request field indices, and the `eligible` /
-//! `allowsPain` / `allowsDie` / `allowsTouch` gates. The live
-//! `bind` / `ensure` / `source` / `apply` paths drive
-//! `host.memory.observeWrites` and `services.combat` and stay on
-//! the host side; only the dispatch tables and validators are
-//! ported here. `native_combat_call.rs` covers
+//! `allowsPain` / `allowsDie` / `allowsTouch` gates, plus the live
+//! `bind` / `ensure` / `watch` legs over
+//! [`crate::native_mod_entries::bind_native_mod_entry`] and the
+//! `GuestCallbackTable` seam. The `source` / `apply` bodies drive
+//! `services.combat` and `services.callbacks` and stay on the
+//! host side; `native_combat_call.rs` covers
 //! `native-combat-call.ts` argument projection and is separate.
 //!
 //! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_combat;` to `lib.rs`.
 
-use quake_contracts::execution::{GuestCallValue, GuestLayout, GuestStorage, GuestValueLayout};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use quake_contracts::execution::{GuestCallResult, GuestCallValue, GuestLayout, GuestStorage, GuestValueLayout};
 
 use crate::abi_plan::{CallAbiKind, GuestCallSignature};
+use crate::guest_runner::GuestCallbackTable;
+use crate::native_mod_entries::{bind_native_mod_entry, NativeModEntryBinding};
 
 fn pointer() -> GuestValueLayout {
     GuestValueLayout::Scalar { storage: GuestStorage::Pointer }
@@ -244,6 +250,204 @@ pub fn validate_deferred(fields: &DeferredFields, stride: i64, pointer_bytes: i6
         }
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------
+// LIVE BIND/ENSURE LEGS: `NativeModCombat` constructor damage /
+// deferred-process binds plus `ensure` / `watch` / `changed` /
+// `call` over `bind_native_mod_entry` (`native-mod-combat.ts`).
+// The `execute` body (which dispatches to `source` / `apply` /
+// `transfer`) and the `suspended` gate are injected by the host,
+// mirroring TS closures that capture `this`.
+// -----------------------------------------------------------------
+
+/// Callback field offsets on a source actor (`fields.use` and
+/// `callbacks[kind]` in TS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CombatKindOffsets {
+    pub use_offset: Option<i64>,
+    pub touch_offset: Option<i64>,
+    pub pain_offset: Option<i64>,
+    pub die_offset: Option<i64>,
+}
+
+impl CombatKindOffsets {
+    pub fn offset(&self, kind: CallbackKind) -> Option<i64> {
+        match kind {
+            CallbackKind::Use => self.use_offset,
+            CallbackKind::Touch => self.touch_offset,
+            CallbackKind::Pain => self.pain_offset,
+            CallbackKind::Die => self.die_offset,
+        }
+    }
+
+    pub fn kinds() -> [CallbackKind; 4] {
+        [CallbackKind::Use, CallbackKind::Touch, CallbackKind::Pain, CallbackKind::Die]
+    }
+}
+
+/// Memory seam for the live legs (`host.memory` / `host.entity`):
+/// entity row addresses and pointer loads/stores.
+pub trait CombatMemoryRef {
+    fn entity_address(&self, slot: usize) -> u64;
+    fn read_pointer(&self, address: u64) -> Option<u64>;
+}
+
+/// `at(slot, offset)` in `native-mod-combat.ts`.
+pub fn combat_at(memory: &impl CombatMemoryRef, slot: usize, offset: i64) -> u64 {
+    memory.entity_address(slot) + offset as u64
+}
+
+/// Callback signature (`signature(parameters(kind))` in TS).
+pub fn combat_signature(abi: CallAbiKind, kind: CallbackKind, rerelease: bool) -> GuestCallSignature {
+    GuestCallSignature {
+        abi,
+        parameters: callback_parameters(kind, rerelease),
+        result: None,
+        variadic: false,
+    }
+}
+
+/// Damage-entry signature (`signature([...10 args])` in TS).
+pub fn combat_damage_signature(abi: CallAbiKind, classic: bool) -> GuestCallSignature {
+    damage_signature(abi, classic)
+}
+
+/// `watch` field list (`watch` in TS): one pointer field per
+/// bound callback kind plus the deferred watched fields.
+pub fn combat_watch_fields(
+    offsets: &CombatKindOffsets,
+    pointer_bytes: i64,
+    deferred_fields: &[(i64, usize)],
+) -> Vec<(i64, usize)> {
+    let mut fields = Vec::new();
+    for kind in CombatKindOffsets::kinds() {
+        if let Some(offset) = offsets.offset(kind) {
+            fields.push((offset, pointer_bytes as usize));
+        }
+    }
+    fields.extend(deferred_fields.iter().copied());
+    fields
+}
+
+/// `changed` overlap test (`changed` in TS): does the written
+/// range `[byte_offset, byte_offset + byte_length)` overlap any
+/// callback pointer field?
+pub fn combat_changed_kinds(
+    byte_offset: i64,
+    byte_length: usize,
+    offsets: &CombatKindOffsets,
+    pointer_bytes: i64,
+) -> Vec<CallbackKind> {
+    let mut hit = Vec::new();
+    for kind in CombatKindOffsets::kinds() {
+        let Some(offset) = offsets.offset(kind) else {
+            continue;
+        };
+        if byte_offset < offset + pointer_bytes && offset < byte_offset + byte_length as i64 {
+            hit.push(kind);
+        }
+    }
+    hit
+}
+
+/// Live entry registry (`entries` + `watched` in TS): dedups
+/// function addresses so a shared no-op keeps its first kind.
+pub struct CombatRegistry {
+    entries: HashMap<u64, CallbackKind>,
+    watched: std::collections::HashSet<usize>,
+}
+
+impl CombatRegistry {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            watched: std::collections::HashSet::new(),
+        }
+    }
+
+    pub fn entry_kind(&self, address: u64) -> Option<CallbackKind> {
+        self.entries.get(&address).copied()
+    }
+
+    pub fn is_watched(&self, slot: usize) -> bool {
+        self.watched.contains(&slot)
+    }
+
+    pub fn mark_watched(&mut self, slot: usize) {
+        self.watched.insert(slot);
+    }
+
+    pub fn unwatch(&mut self) {
+        self.watched.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Outcome of `ensure(kind, slot)` in `native-mod-combat.ts`.
+pub enum EnsureOutcome {
+    /// No field or no callback pointer: nothing to bind.
+    Unbound,
+    /// A new entry was bound.
+    Bound(NativeModEntryBinding),
+    /// The function address was already bound: the first
+    /// kind's binding is kept (TS `return prior.binding`).
+    AlreadyBound(CallbackKind),
+}
+
+/// `ensure(kind, slot)` in `native-mod-combat.ts`: resolve the
+/// callback pointer, dedup by function address, and bind the
+/// entry.
+pub fn ensure_combat_entry(
+    table: &mut GuestCallbackTable,
+    registry: &mut CombatRegistry,
+    kind: CallbackKind,
+    slot: usize,
+    offsets: &CombatKindOffsets,
+    memory: &impl CombatMemoryRef,
+    instance: &str,
+    abi: CallAbiKind,
+    rerelease: bool,
+    invoke: Rc<dyn Fn(u64, &GuestCallSignature, &[GuestCallValue]) -> Result<GuestCallResult, String>>,
+    stack: Rc<dyn Fn() -> u64>,
+    execute: Rc<
+        dyn Fn(
+            &[GuestCallValue],
+            &dyn Fn(&[GuestCallValue]) -> Result<GuestCallResult, String>,
+        ) -> Result<GuestCallResult, String>,
+    >,
+    accepts: Rc<dyn Fn() -> bool>,
+) -> Result<EnsureOutcome, String> {
+    let Some(offset) = offsets.offset(kind) else {
+        return Ok(EnsureOutcome::Unbound);
+    };
+    let address = memory.read_pointer(combat_at(memory, slot, offset));
+    let Some(address) = address else {
+        return Ok(EnsureOutcome::Unbound);
+    };
+    if let Some(prior) = registry.entry_kind(address) {
+        return Ok(EnsureOutcome::AlreadyBound(prior));
+    }
+    let signature = combat_signature(abi, kind, rerelease);
+    let binding = bind_native_mod_entry(
+        table,
+        address,
+        format!("{instance}:actor-{}-{address}", kind.name()),
+        signature,
+        invoke,
+        stack,
+        execute,
+        accepts,
+    )?;
+    registry.entries.insert(address, kind);
+    Ok(EnsureOutcome::Bound(binding))
 }
 
 #[cfg(test)]

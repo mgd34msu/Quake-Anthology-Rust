@@ -17,6 +17,102 @@ pub const CLIENT_OPCODE_EOF: i32 = 5;
 
 pub const MAX_PACKET_USER_COMMANDS: usize = 32;
 
+/// `ClientOpcode` (`client-message.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ClientOpcode {
+    Nop = 1,
+    Move = 2,
+    MoveNoDelta = 3,
+    Command = 4,
+    Eof = 5,
+}
+
+impl ClientOpcode {
+    /// Opcode value from the wire.
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Nop),
+            2 => Some(Self::Move),
+            3 => Some(Self::MoveNoDelta),
+            4 => Some(Self::Command),
+            5 => Some(Self::Eof),
+            _ => None,
+        }
+    }
+}
+
+/// `InvalidClientOpcodeError` (`client-message.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidClientOpcodeError {
+    pub source: String,
+    pub offset: usize,
+    pub opcode: i32,
+}
+
+impl std::fmt::Display for InvalidClientOpcodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid client opcode {}", self.opcode)
+    }
+}
+
+impl std::error::Error for InvalidClientOpcodeError {}
+
+/// `InvalidClientCommandCountError` (`client-message.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidClientCommandCountError {
+    pub source: String,
+    pub offset: usize,
+    pub count: i32,
+}
+
+impl std::fmt::Display for InvalidClientCommandCountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid user command count {}", self.count)
+    }
+}
+
+impl std::error::Error for InvalidClientCommandCountError {}
+
+/// `ClientKeyContext` (`client-message.ts`): the checksum feed
+/// and the server's reliable-command lookup by acknowledgement.
+#[derive(Clone, Debug)]
+pub struct ClientKeyContext {
+    pub checksum_feed: i32,
+    pub server_command: String,
+}
+
+/// `ClientDecodeContext` (`client-message.ts`): the key context
+/// plus the decoder's sequence and time state.
+#[derive(Clone, Debug)]
+pub struct ClientDecodeContext {
+    pub checksum_feed: i32,
+    pub server_command: String,
+    pub reliable_sequence: i32,
+    pub last_client_command: i32,
+    pub last_user_command_time: i32,
+}
+
+impl ClientDecodeContext {
+    /// The `ClientKeyContext` view (`checksum_feed`,
+    /// `serverCommand`).
+    pub fn key_context(&self) -> ClientKeyContext {
+        ClientKeyContext {
+            checksum_feed: self.checksum_feed,
+            server_command: self.server_command.clone(),
+        }
+    }
+}
+
+/// `ClientMessage` (`client-message.ts`): a full client packet
+/// (header + reliable commands + optional movement).
+#[derive(Clone, Debug)]
+pub struct ClientMessage {
+    pub header: ClientHeader,
+    pub commands: Vec<ReliableCommand>,
+    pub movement: Option<ClientMovement>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientHeader {
     pub server_id: i32,

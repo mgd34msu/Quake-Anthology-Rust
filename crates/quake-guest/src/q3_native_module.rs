@@ -18,7 +18,9 @@
 //!
 //! NEEDS-LIB-REGISTRATION: add `pub mod q3_native_module;` to `lib.rs`.
 
-use quake_contracts::execution::{GuestCallResult, GuestCallValue, GuestStorage, GuestValueLayout};
+use quake_contracts::execution::{
+    GuestAddress, GuestCallResult, GuestCallValue, GuestStorage, GuestValueLayout,
+};
 
 use crate::abi_plan::{CallAbiKind, GuestCallSignature, I386Call};
 use crate::exports::{ExportSymbol, ExportTarget, PeExport};
@@ -261,6 +263,298 @@ pub fn check_slot(slot: usize, slot_address: Option<u64>) -> Result<u64, String>
 /// QL export table extent (`memory.check(table, 11 * pointerBytes)`).
 pub fn ql_table_bytes(pointer_bytes: i64) -> usize {
     QL_EXPORT_COUNT * pointer_bytes as usize
+}
+
+// -----------------------------------------------------------------
+// LIVE CLASSES: `QuakeLiveGameModule` / `Quake3VmModule`
+// (`module.ts`) over the existing `NativeQ3Invoke` runner seam
+// (implemented over `GuestCallRunner::invoke`) and a mapped
+// memory seam. The constructor invokes `dllEntry`, gates the
+// API version, and retains the export table; methods dispatch
+// through the table / `vmMain` exactly as in TS.
+// -----------------------------------------------------------------
+
+/// Mapped guest memory seam for the live classes
+/// (`MappedGuestMemory` in `module.ts`): `allocate` / `offset` /
+/// `readInt32` / `readPointer` / `check` / `unmap`.
+pub trait QlGuestMemory {
+    fn address_space(&self) -> &str;
+    fn pointer_bytes(&self) -> i64;
+    fn allocate(&mut self, byte_length: usize, alignment: u64, label: &str) -> u64;
+    fn offset(&self, base: u64, delta: u64) -> u64;
+    fn read_int32(&self, address: u64) -> i32;
+    fn read_pointer(&self, address: u64) -> Option<u64>;
+    fn check(&self, address: u64, byte_length: usize, access: &str) -> Result<(), String>;
+    fn unmap(&mut self, address: u64, byte_length: usize);
+}
+
+fn guest_pointer(space: &str, offset: u64) -> GuestCallValue {
+    GuestCallValue::Pointer(Some(GuestAddress {
+        address_space: space.to_string(),
+        byte_offset: offset as i64,
+    }))
+}
+
+fn int32_value(value: i32) -> GuestCallValue {
+    GuestCallValue::Int32(value)
+}
+
+/// Quake Live game module: eleven-pointer `dllEntry` table,
+/// API 10 (`QuakeLiveGameModule` in `module.ts`).
+pub struct QuakeLiveGameModule<I: NativeQ3Invoke, M: QlGuestMemory> {
+    invoker: I,
+    memory: M,
+    abi: CallAbiKind,
+    exports: u64,
+    pub api_version: i32,
+    pointer_bytes: i64,
+    space: String,
+}
+
+impl<I: NativeQ3Invoke, M: QlGuestMemory> QuakeLiveGameModule<I, M> {
+    /// Constructor: process/interface gates, `dllEntry` entry
+    /// with `(output, imports, version)`, version gate before the
+    /// null-table gate, table extent check, then unmap output.
+    pub fn new(
+        mut invoker: I,
+        mut memory: M,
+        exports: &[PeExport],
+        imports: u64,
+        imports_space: &str,
+        abi: CallAbiKind,
+    ) -> Result<Self, String> {
+        if memory.address_space() != imports_space {
+            return Err("Native game imports belong to another guest process".to_string());
+        }
+        check_ql_interface(
+            native_q3_export(exports, "vmMain").is_some(),
+            native_q3_export(exports, "GetGameAPI").is_some(),
+        )?;
+        let entry = require_dll_entry(native_q3_export(exports, "dllEntry"))?;
+        let pointer_bytes = memory.pointer_bytes();
+        let space = memory.address_space().to_string();
+        let output = memory.allocate((pointer_bytes + 4) as usize, 8, "QL dllEntry output");
+        let version = memory.offset(output, pointer_bytes as u64);
+        let signature = native_q3_signature(
+            abi,
+            &[GuestStorage::Pointer, GuestStorage::Pointer, GuestStorage::Pointer],
+            None,
+            false,
+        );
+        invoker.invoke(
+            entry,
+            &signature,
+            &[
+                guest_pointer(&space, output),
+                guest_pointer(&space, imports),
+                guest_pointer(&space, version),
+            ],
+        )?;
+        let api_version = memory.read_int32(version);
+        ApiGate::QuakeLiveGame.check(api_version)?;
+        let table = memory.read_pointer(output);
+        let exports_table = ApiGate::QuakeLiveGame.check_pointer(table)?;
+        memory.check(exports_table, ql_table_bytes(pointer_bytes), "read")?;
+        memory.unmap(output, (pointer_bytes + 4) as usize);
+        Ok(Self {
+            invoker,
+            memory,
+            abi,
+            exports: exports_table,
+            api_version,
+            pointer_bytes,
+            space,
+        })
+    }
+
+    /// Guest address space this module's pointers use.
+    pub fn address_space(&self) -> &str {
+        &self.space
+    }
+
+    fn invoke(
+        &mut self,
+        target: u64,
+        parameters: &[GuestStorage],
+        result: Option<GuestStorage>,
+        arguments: &[GuestCallValue],
+    ) -> Result<GuestCallResult, String> {
+        let signature = native_q3_signature(self.abi, parameters, result, false);
+        self.invoker.invoke(target, &signature, arguments)
+    }
+
+    /// Export-table slot dispatch (`call(slot, ...)` in TS).
+    fn call_slot(
+        &mut self,
+        slot: usize,
+        parameters: &[GuestStorage],
+        result: Option<GuestStorage>,
+        arguments: &[GuestCallValue],
+    ) -> Result<GuestCallResult, String> {
+        let slot_address = self.memory.offset(
+            self.exports,
+            (slot as i64 * self.pointer_bytes) as u64,
+        );
+        let target = check_slot(slot, self.memory.read_pointer(slot_address))?;
+        self.memory.check(target, 1, "execute")?;
+        self.invoke(target, parameters, result, arguments)
+    }
+
+    pub fn register_cvars(&mut self) -> Result<(), String> {
+        self.call_slot(QL_SLOT_REGISTER_CVARS, &[], None, &[])?;
+        Ok(())
+    }
+
+    pub fn initialize(&mut self, level_time: i32, random_seed: i32, restart: bool) -> Result<(), String> {
+        self.call_slot(
+            QL_SLOT_INIT_GAME,
+            &[GuestStorage::Int32, GuestStorage::Int32, GuestStorage::Int32],
+            None,
+            &[int32_value(level_time), int32_value(random_seed), int32_value(i32::from(restart))],
+        )?;
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self, restart: bool) -> Result<(), String> {
+        self.call_slot(
+            QL_SLOT_SHUTDOWN,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(i32::from(restart))],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_frame(&mut self, time: i32) -> Result<(), String> {
+        self.call_slot(QL_SLOT_RUN_FRAME, &[GuestStorage::Int32], None, &[int32_value(time)])?;
+        Ok(())
+    }
+
+    pub fn console_command(&mut self) -> Result<bool, String> {
+        let result = self.call_slot(QL_SLOT_CONSOLE_COMMAND, &[], Some(GuestStorage::Int32), &[])?;
+        console_command_result(&result)
+    }
+
+    pub fn client_begin(&mut self, client: i32) -> Result<(), String> {
+        self.call_slot(QL_SLOT_CLIENT_BEGIN, &[GuestStorage::Int32], None, &[int32_value(client)])?;
+        Ok(())
+    }
+
+    pub fn client_command(&mut self, client: i32) -> Result<(), String> {
+        self.call_slot(
+            QL_SLOT_CLIENT_COMMAND,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(client)],
+        )?;
+        Ok(())
+    }
+
+    pub fn client_think(&mut self, client: i32) -> Result<(), String> {
+        self.call_slot(QL_SLOT_CLIENT_THINK, &[GuestStorage::Int32], None, &[int32_value(client)])?;
+        Ok(())
+    }
+
+    pub fn client_userinfo_changed(&mut self, client: i32) -> Result<(), String> {
+        self.call_slot(
+            QL_SLOT_USERINFO_CHANGED,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(client)],
+        )?;
+        Ok(())
+    }
+
+    pub fn client_disconnect(&mut self, client: i32) -> Result<(), String> {
+        self.call_slot(
+            QL_SLOT_CLIENT_DISCONNECT,
+            &[GuestStorage::Int32],
+            None,
+            &[int32_value(client)],
+        )?;
+        Ok(())
+    }
+
+    pub fn client_connect(
+        &mut self,
+        client: i32,
+        first_time: bool,
+        is_bot: bool,
+    ) -> Result<Option<u64>, String> {
+        let result = self.call_slot(
+            QL_SLOT_CLIENT_CONNECT,
+            &[GuestStorage::Int32, GuestStorage::Int32, GuestStorage::Int32],
+            Some(GuestStorage::Pointer),
+            &[
+                int32_value(client),
+                int32_value(i32::from(first_time)),
+                int32_value(i32::from(is_bot)),
+            ],
+        )?;
+        client_connect_result(&result)
+    }
+}
+
+/// Official Q3 1.32 native module: `dllEntry(syscall)` /
+/// `vmMain(command, ...)` (`Quake3VmModule` in `module.ts`).
+pub struct Quake3VmModule<I: NativeQ3Invoke> {
+    invoker: I,
+    abi: CallAbiKind,
+    pub vm_main: u64,
+    space: String,
+}
+
+impl<I: NativeQ3Invoke> Quake3VmModule<I> {
+    /// Constructor: i386 plus `dllEntry` / `vmMain` gates, then
+    /// the `dllEntry(syscall)` entry call. The syscall address
+    /// uses the source variadic C ABI (`space`).
+    pub fn new(
+        mut invoker: I,
+        exports: &[PeExport],
+        syscall: u64,
+        abi: CallAbiKind,
+        pointer_bytes: i64,
+        space: &str,
+    ) -> Result<Self, String> {
+        let (entry, main) = require_q3_vm_entries(
+            pointer_bytes,
+            native_q3_export(exports, "dllEntry"),
+            native_q3_export(exports, "vmMain"),
+        )?;
+        let signature = native_q3_signature(abi, &[GuestStorage::Pointer], None, false);
+        invoker.invoke(
+            entry,
+            &signature,
+            &[GuestCallValue::Pointer(Some(GuestAddress {
+                address_space: space.to_string(),
+                byte_offset: syscall as i64,
+            }))],
+        )?;
+        Ok(Self {
+            invoker,
+            abi,
+            vm_main: main,
+            space: space.to_string(),
+        })
+    }
+
+    /// `vmMain` synchronous call: command plus up to twelve
+    /// int32 arguments padded to thirteen, int32 result.
+    pub fn call(&mut self, command: i32, arguments: &[i32]) -> Result<i32, String> {
+        vm_main_call(&mut self.invoker, self.abi, self.vm_main, command, arguments)
+    }
+
+    /// Async entry point. The sync runner seam completes
+    /// host traps inline, so this shares `call`; a future-
+    /// callback executor remains the named remainder.
+    pub fn call_async(&mut self, command: i32, arguments: &[i32]) -> Result<i32, String> {
+        self.call(command, arguments)
+    }
+
+    /// Guest address space this module's pointers use.
+    pub fn address_space(&self) -> &str {
+        &self.space
+    }
 }
 
 #[cfg(test)]

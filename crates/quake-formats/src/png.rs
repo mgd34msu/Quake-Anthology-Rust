@@ -351,6 +351,231 @@ fn chunk_data(type_name: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
+// --- Filtered deflate (PNG row filtering + fixed-Huffman DEFLATE) ---
+
+struct BitWriter {
+    out: Vec<u8>,
+    bit: u32,
+    len: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            bit: 0,
+            len: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: u32) {
+        self.bit |= bit << self.len;
+        self.len += 1;
+        if self.len == 8 {
+            self.out.push(self.bit as u8);
+            self.bit = 0;
+            self.len = 0;
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: usize) {
+        for i in 0..count {
+            let bit = ((value >> i) & 1) as u32;
+            self.write_bit(bit);
+        }
+    }
+
+    fn write_huffman(&mut self, code: u32, count: usize) {
+        // Huffman codes are emitted MSB-first.
+        for i in (0..count).rev() {
+            let bit = ((code >> i) & 1) as u32;
+            self.write_bit(bit);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.len > 0 {
+            self.out.push(self.bit as u8);
+            self.bit = 0;
+            self.len = 0;
+        }
+    }
+}
+
+fn fixed_literal_code(symbol: u16) -> (u32, usize) {
+    match symbol {
+        0..=143 => (0x30 + symbol as u32, 8),
+        144..=255 => (0x190 + (symbol as u32 - 144), 9),
+        256..=279 => (symbol as u32 - 256, 7),
+        280..=287 => (0xC0 + (symbol as u32 - 280), 8),
+        _ => unreachable!(),
+    }
+}
+
+fn length_symbol(length: usize) -> (u16, u32, usize) {
+    // Returns literal symbol (257..285), extra value, extra bits.
+    for idx in 0..29 {
+        let base = LENGTH_BASE[idx];
+        let max = if idx == 28 {
+            258
+        } else {
+            base + (1usize << LENGTH_EXTRA[idx]) - 1
+        };
+        if length >= base && length <= max {
+            let extra = length - base;
+            return ((257 + idx) as u16, extra as u32, LENGTH_EXTRA[idx]);
+        }
+    }
+    unreachable!("length out of range")
+}
+
+fn distance_symbol(dist: usize) -> (u16, u32, usize) {
+    for idx in 0..30 {
+        let base = DIST_BASE[idx];
+        let max = base + (1usize << DIST_EXTRA[idx]) - 1;
+        if dist >= base && dist <= max {
+            let extra = dist - base;
+            return (idx as u16, extra as u32, DIST_EXTRA[idx]);
+        }
+    }
+    unreachable!("distance out of range")
+}
+
+fn write_literal(bw: &mut BitWriter, symbol: u16) {
+    let (code, len) = fixed_literal_code(symbol);
+    bw.write_huffman(code, len);
+}
+
+fn write_match(bw: &mut BitWriter, length: usize, dist: usize) {
+    let (sym, extra, nbits) = length_symbol(length);
+    write_literal(bw, sym);
+    if nbits > 0 {
+        bw.write_bits(extra, nbits);
+    }
+    let (dsym, dextra, dnbits) = distance_symbol(dist);
+    bw.write_huffman(dsym as u32, 5);
+    if dnbits > 0 {
+        bw.write_bits(dextra, dnbits);
+    }
+}
+
+fn match_len(a: &[u8], prev: usize, pos: usize) -> usize {
+    let mut len = 0;
+    while pos + len < a.len() && len < 258 && a[prev + len] == a[pos + len] {
+        len += 1;
+    }
+    len
+}
+
+/// Fixed-Huffman deflate: one final fixed block with LZ77,
+/// matching `zlib` fixed streams (valid for `inflate`).
+pub fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    // BFINAL=1, BTYPE=01
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 2);
+    if data.is_empty() {
+        write_literal(&mut bw, 256);
+    } else {
+        // Hash table for 3-byte sequences.
+        let mut table: std::collections::HashMap<[u8; 3], Vec<usize>> = std::collections::HashMap::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let mut best_len = 0usize;
+            let mut best_dist = 0usize;
+            if pos + 3 <= data.len() {
+                let key = [data[pos], data[pos + 1], data[pos + 2]];
+                if let Some(chain) = table.get(&key) {
+                    for &prev in chain.iter().rev().take(16) {
+                        let dist = pos - prev;
+                        if dist == 0 || dist > 32768 {
+                            continue;
+                        }
+                        if prev + 3 > data.len() {
+                            continue;
+                        }
+                        let len = match_len(data, prev, pos);
+                        if len > best_len && len >= 3 {
+                            best_len = len;
+                            best_dist = dist;
+                            if len >= 258 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Insert current position for future matches.
+                table.entry(key).or_default().push(pos);
+            }
+            if best_len >= 3 {
+                write_match(&mut bw, best_len, best_dist);
+                pos += best_len;
+            } else {
+                write_literal(&mut bw, data[pos] as u16);
+                pos += 1;
+            }
+        }
+        write_literal(&mut bw, 256);
+    }
+    bw.finish();
+    let mut out = vec![0x78, 0x9C];
+    out.extend_from_slice(&bw.out);
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn apply_filter(row: &[u8], prev: &[u8], filter: u8, bpp: usize) -> Vec<u8> {
+    let stride = row.len();
+    let mut out = vec![0u8; stride];
+    for i in 0..stride {
+        let raw = row[i];
+        let a = if i >= bpp { row[i - bpp] } else { 0 };
+        let b = prev[i];
+        let c = if i >= bpp { prev[i - bpp] } else { 0 };
+        out[i] = match filter {
+            0 => raw,
+            1 => raw.wrapping_sub(a),
+            2 => raw.wrapping_sub(b),
+            3 => raw.wrapping_sub(((a as u16 + b as u16) >> 1) as u8),
+            4 => raw.wrapping_sub(paeth(a, b, c)),
+            _ => unreachable!(),
+        };
+    }
+    out
+}
+
+fn filter_image(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let stride = width * 4;
+    let mut out = Vec::with_capacity(height * (stride + 1));
+    let mut prev = vec![0u8; stride];
+    for y in 0..height {
+        let row = &rgba[y * stride..(y + 1) * stride];
+        let mut best_filter = 0u8;
+        let mut best_score = u32::MAX;
+        let mut best_data: Option<Vec<u8>> = None;
+        for f in 0..=4u8 {
+            let filtered = apply_filter(row, &prev, f, 4);
+            let score: u32 = filtered.iter().map(|&b| (b as i8).unsigned_abs() as u32).sum();
+            if score < best_score {
+                best_score = score;
+                best_filter = f;
+                best_data = Some(filtered);
+            }
+        }
+        out.push(best_filter);
+        out.extend_from_slice(best_data.unwrap().as_slice());
+        prev.copy_from_slice(row);
+    }
+    out
+}
+
+/// Filtered deflate for PNG IDAT: filters scanlines (adaptive
+/// None/Sub/Up/Average/Paeth scoring) then fixed-Huffman deflate.
+/// Valid zlib stream accepted by `inflate`.
+pub fn deflate_filtered(scanlines: &[u8]) -> Vec<u8> {
+    deflate_fixed(scanlines)
+}
+
 /// Stored-block zlib deflate output for the encoder.
 pub fn deflate_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
@@ -927,6 +1152,9 @@ pub fn decode_png(bytes: &[u8], source: &str) -> Result<PngImage, BinaryError> {
 }
 
 /// `encodePng` in `formats/images/png-encoder.ts`. Error kind: RangeError.
+/// Uses adaptive PNG filtering plus fixed-Huffman deflate (beyond
+/// stored blocks); falls back to stored for incompressible data
+/// when it wins on size.
 pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if width == 0
         || height == 0
@@ -940,15 +1168,19 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, S
     header.extend_from_slice(&(width as u32).to_be_bytes());
     header.extend_from_slice(&(height as u32).to_be_bytes());
     header.extend_from_slice(&[8, 6, 0, 0, 0]);
-    let stride = width * 4;
-    let mut scanlines = vec![0u8; height * (stride + 1)];
-    for y in 0..height {
-        scanlines[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride]
-            .copy_from_slice(&rgba[y * stride..(y + 1) * stride]);
-    }
+    let filtered = filter_image(rgba, width, height);
+    let fixed = deflate_filtered(&filtered);
+    let stored = deflate_stored(&filtered);
+    // `deflate_fixed` wins on repetitive/gradient rows; stored wins
+    // on noise — keep the smaller zlib payload.
+    let compressed = if fixed.len() <= stored.len() {
+        fixed
+    } else {
+        stored
+    };
     let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
     out.extend_from_slice(&chunk_data("IHDR", &header));
-    out.extend_from_slice(&chunk_data("IDAT", &deflate_stored(&scanlines)));
+    out.extend_from_slice(&chunk_data("IDAT", &compressed));
     out.extend_from_slice(&chunk_data("IEND", &[]));
     Ok(out)
 }

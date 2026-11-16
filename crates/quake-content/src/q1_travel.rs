@@ -743,3 +743,133 @@ mod q1_travel_live_tests {
         assert_eq!(decoded.weapon, fresh.weapon);
     }
 }
+
+// ---- Addon travel (`addons/travel.ts`: captureQ1AddonTravel / decode / admit) ----
+//
+// Ports `newQ1AddonTravel` / `captureQ1AddonTravel` / `decodeQ1AddonTravel` /
+// `admitQ1AddonTravel` including the Bloody Nightmare unlock (campaign flag
+// writes on `boss2` + skill 3 for mg3). Pure transforms reuse
+// `new_q1_addon_travel` / `decode_q1_addon_reset`; the live wrappers read the
+// deathmatch/worldType/horde cvar from `Q1EntityServices` and persist
+// `campaign_flags` on the worldspawn actor.
+
+use crate::q1_addon_commands::{BLOODY_ACTIVE, BLOODY_DISCOVERED};
+
+fn addon_campaign_flags(game: &Q1EntityServices) -> i32 {
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("campaign_flags") as i32)
+        .unwrap_or(0)
+}
+
+fn addon_set_campaign_flags(game: &mut Q1EntityServices, flags: i32) {
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("campaign_flags".to_string(), format!("{}", flags as f64));
+        }
+    }
+}
+
+fn addon_world_type(game: &Q1EntityServices) -> i64 {
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("worldtype") as i64)
+        .unwrap_or(0)
+}
+
+fn addon_horde_cvar(game: &Q1EntityServices) -> i64 {
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("horde") as i64)
+        .unwrap_or(0)
+}
+
+/// `newQ1AddonTravel` live (pure mg3 discount + caps).
+pub fn new_q1_addon_travel_live(game: &Q1EntityServices) -> LiveTravelState {
+    let base = new_q1_travel(if game.edition_rerelease { "rerelease" } else { "classic" }, game.skill as i64, game.deathmatch as i64);
+    if game.deathmatch != 0 {
+        return LiveTravelState {
+            health: base.health,
+            max_health: base.max_health,
+            armor: ArmorState::none(),
+            inventory: base.inventory,
+            weapon: base.weapon.to_string(),
+            extensions: Vec::new(),
+        };
+    }
+    // mg3 discount: health 50 + reduced caps (pure helper).
+    let discounted = new_q1_addon_travel(crate::q1_travel::TravelState {
+        health: base.health,
+        max_health: base.max_health,
+        inventory: base.inventory,
+        weapon: "shotgun",
+    });
+    LiveTravelState {
+        health: discounted.health,
+        max_health: discounted.max_health,
+        armor: ArmorState::none(),
+        inventory: discounted.inventory,
+        weapon: discounted.weapon.to_string(),
+        extensions: Vec::new(),
+    }
+}
+
+/// `captureQ1AddonTravel` live (`addons/travel.ts`).
+pub fn capture_q1_addon_travel_live(
+    game: &Q1EntityServices,
+    actor: u64,
+    program: &str,
+) -> LiveTravelState {
+    let mut state = capture_q1_travel_live(game, actor, None, None, true);
+    let final_travel = game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number("mg3.finalNewGameTravel") as i32)
+        .unwrap_or(0);
+    if program == "mg3" && final_travel == 1 {
+        state.health = 50.0;
+        state.max_health = 50.0;
+        return state;
+    }
+    let dead = game.host.health_of(actor) <= 0.0;
+    let world_type = addon_world_type(game);
+    if dead || game.deathmatch != 0 || world_type == 3 {
+        let mut fresh = new_q1_addon_travel_live(game);
+        fresh.extensions = state.extensions;
+        return fresh;
+    }
+    state
+}
+
+/// `decodeQ1AddonTravel` live: Bloody Nightmare unlock on `boss2` + skill 3,
+///
+/// then the reset gate.
+pub fn decode_q1_addon_travel_live(
+    game: &mut Q1EntityServices,
+    program: &str,
+    state: LiveTravelState,
+) -> LiveTravelState {
+    if program == "mg3" && game.map_name == "boss2" && game.skill == 3 {
+        let prev = addon_campaign_flags(game);
+        addon_set_campaign_flags(game, prev | BLOODY_ACTIVE | BLOODY_DISCOVERED);
+    }
+    let world_type = addon_world_type(game);
+    let horde = addon_horde_cvar(game);
+    if decode_q1_addon_reset(&game.map_name, world_type, program, horde) {
+        let mut fresh = new_q1_addon_travel_live(game);
+        fresh.extensions = state.extensions;
+        return fresh;
+    }
+    state
+}
+
+/// `admitQ1AddonTravel` live: decode then admit through the shared inventory
+/// path (TS `admitQ1Travel(game, actor, decode(...))`).
+pub fn admit_q1_addon_travel_live(
+    game: &mut Q1EntityServices,
+    actor: u64,
+    program: &str,
+    state: LiveTravelState,
+) -> Result<(), String> {
+    let decoded = decode_q1_addon_travel_live(game, program, state);
+    admit_q1_travel_live(game, actor, &decoded)
+}

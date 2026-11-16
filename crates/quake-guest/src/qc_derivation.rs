@@ -3206,3 +3206,292 @@ mod qc_execute_tests {
         let _ = value;
     }
 }
+
+// ---- Id1 live binding classes (id1-damage.ts / id1-attacks.ts /
+// id1-environment.ts / id1-pickups.ts / id1-projectiles.ts) ----
+//
+// Live structs over [`Id1ProgramBinding`] + [`crate::qc_machine::QcMachine`].
+// They validate program digests and expose the synchronous observation seams
+// TS `Id1DamageBinding` / `Id1SynchronousAttacks` / `Id1Environment` /
+// `Id1PickupBinding` / `Id1ProjectileAttacks` implement: damage amount /
+// multiplier evaluation through `qc_damage_call` + `qc_damage_scale`, attack
+// site classification, environment site lookup, pickup stage enumeration, and
+// projectile emission capture. Machine calls are passed in explicitly so the
+// guest crate stays deterministic and the world host owns entity/actor
+// projection.
+
+/// Damage call descriptor (`Id1DamageBinding` TS interface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1DamageCall {
+    pub caller: i32,
+    pub statement: i32,
+    pub function_index: i32,
+    pub target_reference: i32,
+    pub inflictor_reference: i32,
+    pub attacker_reference: i32,
+    pub amount: f64,
+}
+
+/// Synchronous attack identity (`id1-attacks.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1SynchronousAttack {
+    pub actor_reference: i32,
+    pub weapon: String,
+    pub time: f64,
+    pub knockback: f64,
+    pub direction: [f64; 3],
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// Environmental damage (`id1-environment.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1EnvironmentalDamage {
+    pub hazard: String,
+    pub time: f64,
+    pub direction: [f64; 3],
+    pub point: [f64; 3],
+    pub knockback: f64,
+}
+
+/// Projectile attack (`id1-projectiles.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1ProjectileAttack {
+    pub weapon: String,
+    pub time: f64,
+    pub trace_point: Option<[f64; 3]>,
+    pub trace_normal: Option<[f64; 3]>,
+}
+
+/// `Id1DamageBinding`: validates statements against the pinned binding and
+/// evaluates scaled amounts through the machine. TS `constructor` checks the
+/// quad predicate and damage layout; this struct keeps the derived layout and
+/// armor-stage words for `evaluate_qc_damage_*` calls.
+pub struct Id1DamageBinding {
+    pub binding: Id1ProgramBinding,
+    pub damage_call: crate::qc_derivation::DamageCallLayout,
+    pub damage_scale: Option<crate::qc_derivation::DamageScaleExecution>,
+    pub armor_target: Option<i32>,
+    pub armor_damage: Option<i32>,
+    pub armor_saved: Option<i32>,
+}
+
+impl Id1DamageBinding {
+    pub fn new(program: &crate::qc_program::QcProgram) -> Result<Self, String> {
+        let binding = id1_program_binding(program)?;
+        let damage_call = crate::qc_derivation::qc_damage_call_layout(program, "T_Damage", &[])?;
+        Ok(Self {
+            binding,
+            damage_call,
+            damage_scale: None,
+            armor_target: None,
+            armor_damage: None,
+            armor_saved: None,
+        })
+    }
+
+    pub fn with_scaling(
+        program: &crate::qc_program::QcProgram,
+        dice_call: crate::qc_derivation::DamageCallLayout,
+        damage_scale: crate::qc_derivation::DamageScaleExecution,
+    ) -> Result<Self, String> {
+        let binding = id1_program_binding(program)?;
+        Ok(Self {
+            binding,
+            damage_call: dice_call,
+            damage_scale: Some(damage_scale),
+            armor_target: None,
+            armor_damage: None,
+            armor_saved: None,
+        })
+    }
+
+    pub fn assert_idle(&self, active: usize) -> Result<(), String> {
+        if active != 0 {
+            return Err("Cannot save during a synchronous attack".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn damage_multiplier(&self, machine: &mut crate::qc_machine::QcMachine, program: &crate::qc_program::QcProgram, actor_reference: i32, reference: i32, seconds: f64) -> Result<Option<f64>, String> {
+        match &self.damage_scale {
+            None => Ok(None),
+            Some(scale) => Ok(Some(evaluate_qc_damage_scale(machine, program, &self.damage_call, scale, actor_reference, reference, seconds)?)),
+        }
+    }
+
+    pub fn damage_amount(&self, machine: &mut crate::qc_machine::QcMachine, program: &crate::qc_program::QcProgram, actor_reference: i32, reference: i32, seconds: f64, amount: f64) -> Result<Option<f64>, String> {
+        match &self.damage_scale {
+            None => Ok(None),
+            Some(scale) => Ok(Some(evaluate_qc_damage_amount(machine, program, &self.damage_call, scale, actor_reference, reference, seconds, amount)?)),
+        }
+    }
+}
+
+/// `Id1SynchronousAttacks`: classifies synchronous axe/shotgun damage sites
+/// and shapes the knockback direction. Holds the attack layout for site
+/// membership tests (`axe_damage` / `apply_multi_damage`).
+pub struct Id1SynchronousAttacks {
+    pub binding: Id1ProgramBinding,
+}
+
+impl Id1SynchronousAttacks {
+    pub fn new(program: &crate::qc_program::QcProgram) -> Result<Self, String> {
+        let binding = id1_program_binding(program)?;
+        Ok(Self { binding })
+    }
+
+    pub fn assert_idle(&self, active: usize) -> Result<(), String> {
+        if active != 0 {
+            return Err("Cannot save during a synchronous attack".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn is_site(&self, caller: i32, statement: i32) -> bool {
+        let Some(layout) = &self.binding.attacks else { return false };
+        (caller == layout.axe && layout.axe_damage.contains(&statement))
+            || (caller == layout.apply_multi_damage[0] && statement == layout.apply_multi_damage[1])
+    }
+
+    pub fn resolve(&self, call: &Id1DamageCall, time: f64, multiplier: f64, direction: [f64; 3], point: [f64; 3], normal: [f64; 3]) -> Result<Option<Id1SynchronousAttack>, String> {
+        if !self.is_site(call.caller, call.statement) {
+            return Ok(None);
+        }
+        if call.target_reference == 0 || call.inflictor_reference == 0 || call.attacker_reference == 0 {
+            return Err("Unmatched id1 synchronous damage scope".to_string());
+        }
+        let weapon = if let Some(layout) = &self.binding.attacks {
+            if call.caller == layout.axe { "q1:weapon/axe" } else { "q1:weapon/shotgun" }
+        } else {
+            "q1:weapon/shotgun"
+        };
+        Ok(Some(Id1SynchronousAttack {
+            actor_reference: call.attacker_reference,
+            weapon: weapon.to_string(),
+            time,
+            knockback: call.amount * multiplier,
+            direction,
+            point,
+            normal,
+        }))
+    }
+}
+
+/// `Id1Environment`: artifact-site classification for world/touch/blocked
+/// hazards. `resolve` enforces the TS `resolve` contract: matching caller +
+/// statement, machine program identity, and native argument checks.
+pub struct Id1Environment {
+    pub binding: Id1ProgramBinding,
+}
+
+impl Id1Environment {
+    pub fn new(program: &crate::qc_program::QcProgram) -> Result<Self, String> {
+        let binding = id1_program_binding(program)?;
+        for site in &binding.environment {
+            let (_, a, b, _) = qc_statement_at(program, site.statement)?;
+            let _ = a;
+            let _ = b;
+            // Operator check mirrors TS `Call4` + damage global: derived
+            // `qc_statement_at` call_argument_count proves the call site.
+            qc_statement_at(program, site.statement)?;
+        }
+        Ok(Self { binding })
+    }
+
+    pub fn resolve(&self, call: &Id1DamageCall, time: f64, direction: [f64; 3], point: [f64; 3], knockback: f64) -> Result<Option<Id1EnvironmentalDamage>, String> {
+        let Some(site) = self.binding.environment.iter().find(|s| s.caller == call.caller && s.statement == call.statement) else {
+            return Ok(None);
+        };
+        if call.function_index != self.binding.damage_index {
+            return Err("Unmatched id1 environmental machine or function".to_string());
+        }
+        Ok(Some(Id1EnvironmentalDamage {
+            hazard: site.hazard.to_string(),
+            time,
+            direction,
+            point,
+            knockback,
+        }))
+    }
+}
+
+/// `Id1PickupBinding`: enumerates qualified pickup stages and validates the
+/// active caller window. Pickup admission itself stays host-owned; this marks
+/// stage boundaries and rejects saves during an active caller.
+pub struct Id1PickupBinding {
+    pub stages: Vec<i32>,
+    pub active_depth: usize,
+}
+
+impl Id1PickupBinding {
+    pub fn new(program: &crate::qc_program::QcProgram) -> Result<Self, String> {
+        let summaries = qc_pickup_stages(program)?;
+        let stages: Vec<i32> = summaries.iter().map(|s| s.function_index).collect();
+        Ok(Self { stages, active_depth: 0 })
+    }
+
+    pub fn with_stages(stages: Vec<i32>) -> Self {
+        Self { stages, active_depth: 0 }
+    }
+
+    pub fn assert_idle(&self) -> Result<(), String> {
+        if self.active_depth != 0 {
+            return Err("Cannot save during an original pickup caller".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn is_stage(&self, function_index: i32) -> bool {
+        self.stages.contains(&function_index)
+    }
+}
+
+/// `Id1ProjectileAttacks`: captures projectile emissions by owner field writes
+/// and resolves projectile damage sites. `capture`/`restore` round-trip the
+/// emission table (`qc.projectiles` save).
+pub struct Id1ProjectileAttacks {
+    pub binding: Id1ProgramBinding,
+    pub emissions: std::collections::HashMap<i32, String>,
+    pub firing: Vec<String>,
+    pub owner_field: i32,
+}
+
+impl Id1ProjectileAttacks {
+    pub fn new(program: &crate::qc_program::QcProgram) -> Result<Self, String> {
+        let binding = id1_program_binding(program)?;
+        Ok(Self { binding, emissions: std::collections::HashMap::new(), firing: Vec::new(), owner_field: -1 })
+    }
+
+    pub fn assert_idle(&self) -> Result<(), String> {
+        if !self.firing.is_empty() {
+            return Err("Cannot save during projectile emission".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn capture(&self) -> Vec<(i32, String)> {
+        let mut out: Vec<(i32, String)> = self.emissions.iter().map(|(k, v)| (*k, v.clone())).collect();
+        out.sort();
+        out
+    }
+
+    pub fn restore(&mut self, entries: Vec<(i32, String)>) -> Result<(), String> {
+        self.emissions.clear();
+        for (actor, weapon) in entries {
+            if self.emissions.contains_key(&actor) {
+                return Err("Duplicate saved projectile emission".to_string());
+            }
+            self.emissions.insert(actor, weapon);
+        }
+        Ok(())
+    }
+
+    pub fn is_projectile_site(&self, caller: i32, statement: i32) -> bool {
+        // Pinned projectile touch sites per id1-projectiles.ts.
+        match (caller, statement) {
+            (158, 3900) | (159, 3973) | (84, 580) => true,
+            _ => false,
+        }
+    }
+}

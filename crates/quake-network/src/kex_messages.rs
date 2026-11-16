@@ -101,6 +101,89 @@ pub fn read_muzzleflash3_kex(reader: &mut MessageReader<'_>) -> (i32, i32) {
     (reader.short() as i32, reader.short() as u32 as i32 & 0xffff)
 }
 
+/// `KexMuzzleflash3T` (`codecs/kexdemo.ts`): entity + weapon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KexMuzzleflash3 {
+    pub entity: i32,
+    pub weapon: i32,
+}
+
+/// `readMuzzleflash3Kex` as a `KexMuzzleflash3`.
+pub fn read_muzzleflash3_t(reader: &mut MessageReader<'_>) -> KexMuzzleflash3 {
+    let (entity, weapon) = read_muzzleflash3_kex(reader);
+    KexMuzzleflash3 { entity, weapon }
+}
+
+/// `PROTOCOL_KEX_DEMOS` (`codecs/kexdemo.ts`).
+pub const PROTOCOL_KEX_DEMOS: i32 = 2022;
+/// `PROTOCOL_KEX` (`codecs/kexdemo.ts`).
+pub const PROTOCOL_KEX: i32 = 2023;
+
+/// `createKexContext` (`codecs/kexdemo.ts`): the KEX
+/// demo-message reader context, with the live server protocol
+/// (demos use 2022, the game 2023) and the message readers.
+pub struct KexDemoContext<'a> {
+    pub reader: MessageReader<'a>,
+    /// `kexServerProtocol`: 2023 live, 2022 for demos.
+    pub protocol: i32,
+}
+
+impl<'a> KexDemoContext<'a> {
+    /// `createKexContext(net_message)`.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        KexDemoContext {
+            reader: MessageReader::new(bytes),
+            protocol: PROTOCOL_KEX,
+        }
+    }
+
+    /// `setKexProtocol`.
+    pub fn set_protocol(&mut self, protocol: i32) {
+        self.protocol = protocol;
+    }
+
+    /// Demo-stream predicate: the 2022 head-precision branch.
+    pub fn is_demo_protocol(&self) -> bool {
+        self.protocol == PROTOCOL_KEX_DEMOS
+    }
+
+    /// `readDamageKex`.
+    pub fn read_damage(&mut self) -> Vec<DamageIndicator> {
+        read_damage_kex(&mut self.reader)
+    }
+
+    /// `readPoiKex`.
+    pub fn read_poi(&mut self) -> Poi {
+        read_poi_kex(&mut self.reader)
+    }
+
+    /// `readHelpPathKex`.
+    pub fn read_help_path(&mut self) -> HelpPath {
+        read_help_path_kex(&mut self.reader)
+    }
+
+    /// `readMuzzleflash3Kex`.
+    pub fn read_muzzleflash3(&mut self) -> KexMuzzleflash3 {
+        read_muzzleflash3_t(&mut self.reader)
+    }
+
+    /// `readLocprintKex`.
+    pub fn read_locprint(&mut self) -> Result<Locprint, String> {
+        read_locprint_kex(&mut self.reader)
+    }
+
+    /// `readConfigblastKex`.
+    pub fn read_configblast(&mut self) -> Result<Vec<ConfigStringRecord>, String> {
+        read_configblast_kex(&mut self.reader)
+    }
+
+    /// `readSoundKex`.
+    pub fn read_sound(&mut self) -> KexSound {
+        let demo_protocol = self.is_demo_protocol();
+        read_sound_kex(&mut self.reader, demo_protocol)
+    }
+}
+
 /// `readAchievementKex`.
 pub fn read_achievement_kex(reader: &mut MessageReader<'_>) -> String {
     reader.string(2047)

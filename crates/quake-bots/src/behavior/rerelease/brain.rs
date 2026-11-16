@@ -123,6 +123,174 @@ impl BotBrainMemory {
     }
 }
 
+/// `BotBrainCheckpointMemory` (`brain.ts`): `BotBrainMemory`
+/// minus the four maps (`awareness`, `unreachableUntil`,
+/// `objectiveHome`, `saidThisLevel`), which ride as ordered
+/// pairs for checkpoint serialization.
+pub struct BotBrainCheckpointMemory {
+    pub trigger_weapon: i32,
+    pub trigger_held_since: f64,
+    pub trigger_ready_at: f64,
+    pub aim: BotAimState,
+    pub path_state: BotPathState,
+    pub awareness: Vec<(i32, BotAwareness)>,
+    pub target_id: i32,
+    pub goal_point: Option<(f64, f64, f64)>,
+    pub goal_entity_id: i32,
+    pub unreachable_until: Vec<(i32, f64)>,
+    pub stuck_trips: i32,
+    pub goal_is_live: bool,
+    pub unstick_until: f64,
+    pub press_until: f64,
+    pub unstick_side: i32,
+    pub explicit_goal_done: bool,
+    pub explicit_goal_failed: bool,
+    pub wedge_origin: Option<(f64, f64, f64)>,
+    pub wedge_since: f64,
+    pub last_safe_origin: Option<(f64, f64, f64)>,
+    pub rest_point: Option<(f64, f64, f64)>,
+    pub rest_until: f64,
+    pub guard_refusals: i32,
+    pub last_guard_refused: bool,
+    pub gap_jumps: i32,
+    pub hazard_frames: i32,
+    pub objective_home: Vec<(i32, (f64, f64, f64))>,
+    pub own_objective_home: Option<(f64, f64, f64)>,
+    pub enemy_objective_home: Option<(f64, f64, f64)>,
+    pub objective_role: String,
+    pub touch_goal: bool,
+    pub hold_position: bool,
+    pub gate_shoot_at: Option<(f64, f64, f64)>,
+    pub gate_fired_at: f64,
+    pub coop_regrouping: bool,
+    pub coop_regroup_at: f64,
+    pub coop_regroup_until: f64,
+    pub said_this_level: Vec<String>,
+    pub level_started: bool,
+    pub check_six_until: f64,
+    pub check_six_yaw: f64,
+    pub check_six_next_at: f64,
+    pub roam_point: Option<(f64, f64, f64)>,
+    pub roam_until: f64,
+    pub last_cmd: BotUsercmd,
+    pub spawned_once: bool,
+    pub last_weapon_number: i32,
+    pub dead_since: f64,
+    pub respawn_wait: f64,
+    pub respawn_press: bool,
+}
+
+impl BotBrainCheckpointMemory {
+    /// Snapshot a live `BotBrainMemory` (`Omit` + map forms).
+    pub fn from_memory(memory: &BotBrainMemory) -> Self {
+        fn clone_awareness(entry: &BotAwareness) -> BotAwareness {
+            BotAwareness {
+                id: entry.id,
+                sight: entry.sight,
+                weapon: entry.weapon,
+                last_contact: entry.last_contact,
+                last_seen: entry.last_seen,
+                last_heard: entry.last_heard,
+                last_known_origin: entry.last_known_origin,
+            }
+        }
+        let mut awareness: Vec<(i32, BotAwareness)> = memory
+            .awareness
+            .iter()
+            .map(|(id, entry)| (*id, clone_awareness(entry)))
+            .collect();
+        awareness.sort_by_key(|(id, _)| *id);
+        let mut unreachable_until: Vec<(i32, f64)> =
+            memory.unreachable_until.iter().map(|(id, t)| (*id, *t)).collect();
+        unreachable_until.sort_by_key(|(id, _)| *id);
+        let mut objective_home: Vec<(i32, (f64, f64, f64))> = memory
+            .objective_home
+            .iter()
+            .map(|(id, origin)| (*id, *origin))
+            .collect();
+        objective_home.sort_by_key(|(id, _)| *id);
+        let mut said_this_level: Vec<String> =
+            memory.said_this_level.iter().map(|item| item.clone()).collect();
+        said_this_level.sort();
+        BotBrainCheckpointMemory {
+            trigger_weapon: memory.trigger_weapon,
+            trigger_held_since: memory.trigger_held_since,
+            trigger_ready_at: memory.trigger_ready_at,
+            aim: BotAimState {
+                pitch: memory.aim.pitch,
+                yaw: memory.aim.yaw,
+                pitch_velocity: memory.aim.pitch_velocity,
+                yaw_velocity: memory.aim.yaw_velocity,
+                modifier_until: memory.aim.modifier_until,
+            },
+            path_state: BotPathState {
+                path: memory.path_state.path.clone(),
+                index: memory.path_state.index,
+                stuck_origin: memory.path_state.stuck_origin,
+                stuck_since: memory.path_state.stuck_since,
+                stuck_count: memory.path_state.stuck_count,
+                lift_wait_since: memory.path_state.lift_wait_since,
+                lift_wait_z: memory.path_state.lift_wait_z,
+                jump_ready_at: memory.path_state.jump_ready_at,
+                planned_at: memory.path_state.planned_at,
+            },
+            awareness,
+            target_id: memory.target_id,
+            goal_point: memory.goal_point,
+            goal_entity_id: memory.goal_entity_id,
+            unreachable_until,
+            stuck_trips: memory.stuck_trips,
+            goal_is_live: memory.goal_is_live,
+            unstick_until: memory.unstick_until,
+            press_until: memory.press_until,
+            unstick_side: memory.unstick_side,
+            explicit_goal_done: memory.explicit_goal_done,
+            explicit_goal_failed: memory.explicit_goal_failed,
+            wedge_origin: memory.wedge_origin,
+            wedge_since: memory.wedge_since,
+            last_safe_origin: memory.last_safe_origin,
+            rest_point: memory.rest_point,
+            rest_until: memory.rest_until,
+            guard_refusals: memory.guard_refusals,
+            last_guard_refused: memory.last_guard_refused,
+            gap_jumps: memory.gap_jumps,
+            hazard_frames: memory.hazard_frames,
+            objective_home,
+            own_objective_home: memory.own_objective_home,
+            enemy_objective_home: memory.enemy_objective_home,
+            objective_role: memory.objective_role.clone(),
+            touch_goal: memory.touch_goal,
+            hold_position: memory.hold_position,
+            gate_shoot_at: memory.gate_shoot_at,
+            gate_fired_at: memory.gate_fired_at,
+            coop_regrouping: memory.coop_regrouping,
+            coop_regroup_at: memory.coop_regroup_at,
+            coop_regroup_until: memory.coop_regroup_until,
+            said_this_level,
+            level_started: memory.level_started,
+            check_six_until: memory.check_six_until,
+            check_six_yaw: memory.check_six_yaw,
+            check_six_next_at: memory.check_six_next_at,
+            roam_point: memory.roam_point,
+            roam_until: memory.roam_until,
+            last_cmd: memory.last_cmd.clone(),
+            spawned_once: memory.spawned_once,
+            last_weapon_number: memory.last_weapon_number,
+            dead_since: memory.dead_since,
+            respawn_wait: memory.respawn_wait,
+            respawn_press: memory.respawn_press,
+        }
+    }
+}
+
+/// `BotBrainCheckpoint` (`brain.ts`).
+pub struct BotBrainCheckpoint {
+    pub version: i32,
+    pub skill: String,
+    pub game_mode: BotGameMode,
+    pub memory: BotBrainCheckpointMemory,
+}
+
 pub const STUCK_SECONDS: f64 = 0.6;
 pub const REPLAN_SECONDS: f64 = 2.0;
 pub const STUCK_GIVE_UP: i32 = 3;

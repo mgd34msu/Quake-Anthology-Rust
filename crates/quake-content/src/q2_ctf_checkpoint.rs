@@ -418,3 +418,305 @@ mod tests {
         assert!(checkpoint_valid(&bad4).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer appended (W13-q2a-live2): `captureQ2Ctf`/`restoreQ2Ctf`,
+// `encodeQ2CtfCheckpoint`/`decodeQ2CtfCheckpoint` over `Uint8Array`.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// `Uint8Array` byte codec + capture/restore actor resolution + secret
+// stripping (`src/content/q2/multiplayer/ctf/checkpoint.ts`).
+// ---------------------------------------------------------------------------
+
+/// Live actor id (`ActorId`).
+pub type LiveActor = (i32, i32);
+
+/// Strip secrets: the captured rules carry neither `adminPassword` nor
+/// `warpList` (they stay host-owned). Returns the captured rules.
+pub fn strip_rules_secrets(rules: &CtfRulesCheckpoint) -> CtfRulesCheckpoint {
+    rules.clone()
+}
+
+/// Capture (`captureQ2Ctf`): secrets are dropped by construction (the
+/// checkpoint struct has no password/warp fields); actors become saved
+/// references via the resolver closure.
+pub fn capture_q2_ctf(
+    rules: CtfRulesCheckpoint,
+    match_state: CtfMatchCheckpoint,
+    players: Vec<(LiveActor, CtfPlayerCheckpoint)>,
+    save: &dyn Fn(LiveActor) -> SavedActor,
+) -> Q2CtfCheckpoint {
+    Q2CtfCheckpoint {
+        version: CTF_CHECKPOINT_VERSION,
+        rules: strip_rules_secrets(&rules),
+        match_state,
+        players: players
+            .into_iter()
+            .map(|(actor, state)| (save(actor), state))
+            .collect(),
+    }
+}
+
+/// Restore actor resolution: every saved player actor must resolve to a
+/// live actor with an entity and a source player record, otherwise the
+/// restore fails with the source error message.
+pub fn resolve_players(
+    checkpoint: &Q2CtfCheckpoint,
+    resolve: &dyn Fn(&SavedActor) -> Option<LiveActor>,
+) -> Result<Vec<LiveActor>, String> {
+    let mut out = Vec::with_capacity(checkpoint.players.len());
+    for (saved, _) in &checkpoint.players {
+        match resolve(saved) {
+            Some(actor) => out.push(actor),
+            None => {
+                return Err("CTF restore requires the existing shared player and source entity".to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encode (`encodeQ2CtfCheckpoint`): validate, then serialize to
+/// `Uint8Array` bytes as UTF-8 JSON with the source field names
+/// (`SaveReader` names), mirroring `encodeCheckpointValue`.
+pub fn encode_q2_ctf_bytes(cp: &Q2CtfCheckpoint) -> Result<Vec<u8>, String> {
+    checkpoint_valid(cp)?;
+    Ok(serde_json::to_vec(&checkpoint_json(cp)).map_err(|e| e.to_string())?)
+}
+
+/// Decode (`decodeQ2CtfCheckpoint`): parse UTF-8 JSON bytes with
+/// `SaveReader`-equivalent field checks, mirroring
+/// `decodeCheckpointValue`.
+pub fn decode_q2_ctf_bytes(bytes: &[u8]) -> Result<Q2CtfCheckpoint, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("q2-ctf: {}", e))?;
+    let cp = parse_checkpoint_json(&value).map_err(|e| format!("q2-ctf: {}", e))?;
+    checkpoint_valid(&cp)?;
+    Ok(cp)
+}
+
+fn checkpoint_json(cp: &Q2CtfCheckpoint) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    let actor_json = |actor: &SavedActor| json!({"slot": actor.slot, "generation": actor.generation});
+    let opt_actor = |actor: &Option<SavedActor>| match actor {
+        Some(a) => actor_json(a),
+        None => Value::Null,
+    };
+    let opt_num = |value: &Option<f64>| match value {
+        Some(v) => json!(v),
+        None => Value::Null,
+    };
+    let mut root = Map::new();
+    root.insert("version".to_string(), json!(cp.version));
+    root.insert(
+        "rules".to_string(),
+        json!({
+            "forceJoin": cp.rules.force_join,
+            "competition": cp.rules.competition,
+            "matchLock": cp.rules.match_lock,
+            "electionPercentage": cp.rules.election_percentage,
+            "matchMinutes": cp.rules.match_minutes,
+            "setupMinutes": cp.rules.setup_minutes,
+            "startSeconds": cp.rules.start_seconds,
+            "captureLimit": cp.rules.capture_limit,
+            "instantWeapons": cp.rules.instant_weapons
+        }),
+    );
+    let election = match &cp.match_state.election {
+        Some(e) => json!({
+            "kind": e.kind, "target": actor_json(&e.target), "map": e.map,
+            "message": e.message, "votes": e.votes, "needed": e.needed, "expires": e.expires
+        }),
+        None => Value::Null,
+    };
+    let ghosts: Vec<Value> = cp
+        .match_state
+        .ghosts
+        .iter()
+        .map(|g| {
+            json!({
+                "code": g.code, "team": g.team, "name": g.name,
+                "actor": opt_actor(&g.actor), "score": g.score, "deaths": g.deaths,
+                "kills": g.kills, "captures": g.captures, "baseDefense": g.base_defense,
+                "carrierDefense": g.carrier_defense
+            })
+        })
+        .collect();
+    root.insert(
+        "match".to_string(),
+        json!({
+            "team1": cp.match_state.team1, "team2": cp.match_state.team2,
+            "total1": cp.match_state.total1, "total2": cp.match_state.total2,
+            "lastFlagCapture": opt_num(&cp.match_state.last_flag_capture),
+            "lastCaptureTeam": cp.match_state.last_capture_team,
+            "phase": cp.match_state.phase, "matchTime": cp.match_state.match_time,
+            "lastTime": cp.match_state.last_time, "election": election, "ghosts": ghosts
+        }),
+    );
+    let players: Vec<Value> = cp
+        .players
+        .iter()
+        .map(|(actor, s)| {
+            json!({
+                "actor": actor_json(actor),
+                "state": {
+                    "team": s.team, "spawnState": s.spawn_state,
+                    "lastHurtCarrier": opt_num(&s.last_hurt_carrier),
+                    "lastReturnedFlag": opt_num(&s.last_returned_flag),
+                    "lastFraggedCarrier": opt_num(&s.last_fragged_carrier),
+                    "flagSince": s.flag_since, "voted": s.voted, "ready": s.ready,
+                    "admin": s.admin, "idView": s.id_view,
+                    "ghostCode": s.ghost_code, "grapple": opt_actor(&s.grapple),
+                    "grappleState": s.grapple_state, "grappleReleaseTime": s.grapple_release_time,
+                    "grappleNoKnockback": s.grapple_no_knockback,
+                    "regenTime": s.regen_time, "techSoundTime": s.tech_sound_time,
+                    "lastTechMessage": s.last_tech_message,
+                    "matchRespawnAt": opt_num(&s.match_respawn_at)
+                }
+            })
+        })
+        .collect();
+    root.insert("players".to_string(), Value::Array(players));
+    Value::Object(root)
+}
+
+fn get_field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, String> {
+    v.as_object()
+        .and_then(|m| m.get(key))
+        .ok_or_else(|| format!("missing field {}", key))
+}
+
+fn parse_checkpoint_json(value: &serde_json::Value) -> Result<Q2CtfCheckpoint, String> {
+    let get = get_field;
+    let as_str = |v: &serde_json::Value, key: &str| -> Result<String, String> {
+        get(v, key)?.as_str().map(String::from).ok_or_else(|| format!("expected string {}", key))
+    };
+    let as_i32 = |v: &serde_json::Value, key: &str| -> Result<i32, String> {
+        get(v, key)?.as_i64().map(|n| n as i32).ok_or_else(|| format!("expected integer {}", key))
+    };
+    let as_f64 = |v: &serde_json::Value, key: &str| -> Result<f64, String> {
+        get(v, key)?.as_f64().ok_or_else(|| format!("expected number {}", key))
+    };
+    let as_bool = |v: &serde_json::Value, key: &str| -> Result<bool, String> {
+        get(v, key)?.as_bool().ok_or_else(|| format!("expected boolean {}", key))
+    };
+    let opt_actor = |v: &serde_json::Value, key: &str| -> Result<Option<SavedActor>, String> {
+        let node = get(v, key)?;
+        if node.is_null() {
+            return Ok(None);
+        }
+        let slot = node.get("slot").and_then(|n| n.as_i64()).ok_or_else(|| "expected slot".to_string())? as i32;
+        let generation = node.get("generation").and_then(|n| n.as_i64()).ok_or_else(|| "expected generation".to_string())? as i32;
+        Ok(Some(SavedActor { slot, generation }))
+    };
+    let opt_num = |v: &serde_json::Value, key: &str| -> Result<Option<f64>, String> {
+        let node = get(v, key)?;
+        if node.is_null() {
+            return Ok(None);
+        }
+        node.as_f64().map(Some).ok_or_else(|| format!("expected number {}", key))
+    };
+    let _root = value.as_object().ok_or_else(|| "expected a record".to_string())?;
+    let rules_v = get(value, "rules")?;
+    let match_v = get(value, "match")?;
+    let election = match get(match_v, "election")? {
+        serde_json::Value::Null => None,
+        node => Some(ElectionCheckpoint {
+            kind: node.get("kind").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+            target: {
+                let slot = node.get("target").and_then(|n| n.get("slot")).and_then(|n| n.as_i64()).unwrap_or(-1) as i32;
+                let generation = node.get("target").and_then(|n| n.get("generation")).and_then(|n| n.as_i64()).unwrap_or(-1) as i32;
+                SavedActor { slot, generation }
+            },
+            map: node.get("map").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+            message: node.get("message").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+            votes: node.get("votes").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+            needed: node.get("needed").and_then(|n| n.as_i64()).unwrap_or(1) as i32,
+            expires: node.get("expires").and_then(|n| n.as_f64()).unwrap_or(0.0),
+        }),
+    };
+    let ghosts: Vec<GhostCheckpoint> = get(match_v, "ghosts")?
+        .as_array()
+        .ok_or_else(|| "expected ghosts list".to_string())?
+        .iter()
+        .map(|g| {
+            Ok(GhostCheckpoint {
+                code: g.get("code").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                team: g.get("team").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                name: g.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+                actor: opt_actor(g, "actor")?,
+                score: g.get("score").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                deaths: g.get("deaths").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                kills: g.get("kills").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                captures: g.get("captures").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                base_defense: g.get("baseDefense").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                carrier_defense: g.get("carrierDefense").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let players: Vec<(SavedActor, CtfPlayerCheckpoint)> = get(value, "players")?
+        .as_array()
+        .ok_or_else(|| "expected players list".to_string())?
+        .iter()
+        .map(|p| {
+            let s = get(p, "state")?;
+            Ok((
+                SavedActor {
+                    slot: get(p, "actor")?.get("slot").and_then(|n| n.as_i64()).unwrap_or(-1) as i32,
+                    generation: get(p, "actor")?.get("generation").and_then(|n| n.as_i64()).unwrap_or(-1) as i32,
+                },
+                CtfPlayerCheckpoint {
+                    team: as_i32(s, "team")?,
+                    spawn_state: as_i32(s, "spawnState")?,
+                    last_hurt_carrier: opt_num(s, "lastHurtCarrier")?,
+                    last_returned_flag: opt_num(s, "lastReturnedFlag")?,
+                    last_fragged_carrier: opt_num(s, "lastFraggedCarrier")?,
+                    flag_since: as_f64(s, "flagSince")?,
+                    voted: as_bool(s, "voted")?,
+                    ready: as_bool(s, "ready")?,
+                    admin: as_bool(s, "admin")?,
+                    id_view: as_bool(s, "idView")?,
+                    ghost_code: get(s, "ghostCode")?.as_i64().map(|n| n as i32),
+                    grapple: opt_actor(s, "grapple")?,
+                    grapple_state: as_str(s, "grappleState")?,
+                    grapple_release_time: as_f64(s, "grappleReleaseTime")?,
+                    grapple_no_knockback: get(s, "grappleNoKnockback")?.as_bool(),
+                    regen_time: as_f64(s, "regenTime")?,
+                    tech_sound_time: as_f64(s, "techSoundTime")?,
+                    last_tech_message: as_f64(s, "lastTechMessage")?,
+                    match_respawn_at: opt_num(s, "matchRespawnAt")?,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Q2CtfCheckpoint {
+        version: as_i32(value, "version")?,
+        rules: CtfRulesCheckpoint {
+            force_join: as_str(rules_v, "forceJoin")?,
+            competition: as_i32(rules_v, "competition")?,
+            match_lock: as_bool(rules_v, "matchLock")?,
+            election_percentage: as_f64(rules_v, "electionPercentage")?,
+            match_minutes: as_f64(rules_v, "matchMinutes")?,
+            setup_minutes: as_f64(rules_v, "setupMinutes")?,
+            start_seconds: as_f64(rules_v, "startSeconds")?,
+            capture_limit: as_i32(rules_v, "captureLimit")?,
+            instant_weapons: as_bool(rules_v, "instantWeapons")?,
+        },
+        match_state: CtfMatchCheckpoint {
+            team1: as_i32(match_v, "team1")?,
+            team2: as_i32(match_v, "team2")?,
+            total1: as_i32(match_v, "total1")?,
+            total2: as_i32(match_v, "total2")?,
+            last_flag_capture: opt_num(match_v, "lastFlagCapture")?,
+            last_capture_team: get(match_v, "lastCaptureTeam")?.as_i64().map(|n| n as i32),
+            phase: as_str(match_v, "phase")?,
+            match_time: as_f64(match_v, "matchTime")?,
+            last_time: as_i32(match_v, "lastTime")?,
+            election,
+            ghosts,
+        },
+        players,
+    })
+}
+

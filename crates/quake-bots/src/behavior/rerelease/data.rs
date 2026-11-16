@@ -60,6 +60,13 @@ pub struct BotWeaponBinding {
     pub ammo_classname: &'static str,
 }
 
+/// `BotObjectiveBindingT` (`data/knowledge-q2.ts`): one
+/// team-owned objective pickup.
+pub struct BotObjectiveBinding {
+    pub classname: &'static str,
+    pub team: i32,
+}
+
 pub const BOT_WEAPON_BINDINGS: [BotWeaponBinding; 21] = [
     BotWeaponBinding {
         name: "blaster",

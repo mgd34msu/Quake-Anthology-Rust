@@ -95,6 +95,136 @@ pub const PLACE_DROP: f64 = 256.0;
 /// Item place height lift.
 pub const PLACE_LIFT: f64 = 6.0;
 
+// ---- Supply overview (`foundation/pickups.ts`: observeQ1Supply / previewQ1Supply) ----
+
+/// Supply availability (`PickupSupplyObservation.availability`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickupAvailability {
+    Ready { eligible: bool },
+    Respawning { at_seconds: f64 },
+    Inactive,
+}
+
+/// One supply offer (`supply` leg of `pickupDefinition`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupSupplyOffer {
+    pub kind: String,
+    pub item: String,
+    pub ammo_item: Option<String>,
+    pub ammo_amount: i64,
+}
+
+/// `PickupSupplyObservation` (`observeQ1Supply` return).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupSupplyObservation {
+    pub actor: u64,
+    pub offer: PickupSupplyOffer,
+    pub availability: PickupAvailability,
+}
+
+/// `PickupSupplyPreview` (`previewQ1Supply` return): eligibility + grant
+/// preview over inventory entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupSupplyPreview {
+    pub item: String,
+    pub amount: i64,
+    pub ammo_item: Option<String>,
+    pub ammo_amount: i64,
+}
+
+/// `observeQ1Supply(game, pickup, other)`: port of
+/// `src/content/q1/foundation/pickups.ts` `observeQ1Supply`.
+pub fn observe_q1_supply(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    pickup: u64,
+    other: u64,
+) -> Option<PickupSupplyObservation> {
+    let entity = game.entity(pickup)?;
+    // `touch.q1CallbackName !== "item_touch"` gates the observation.
+    if entity.touch.as_deref() != Some("item_touch") {
+        return None;
+    }
+    let def = crate::q1_live::pickup_definition(&entity.classname, entity.spawnflags as i32)?;
+    // Supply descriptor lives on the live definition; the pure helper carries
+    // the offer in its `respawn`/`model` fields. Reconstruct the offer here:
+    // weapon classnames yield a weapon offer, others an ammo offer.
+    let is_weapon = entity.classname.starts_with("weapon_") || entity.classname == "item_weapon";
+    if entity.solid == "trigger" {
+        let eligible = !game.host.is_player(other) || game.host.health_of(other) > 0.0;
+        return Some(PickupSupplyObservation {
+            actor: pickup,
+            offer: PickupSupplyOffer {
+                kind: if is_weapon { "weapon".to_string() } else { "ammo".to_string() },
+                item: if is_weapon {
+                    let suffix = entity.classname.strip_prefix("weapon_").unwrap_or(&entity.classname);
+                    format!("q1:weapon/{suffix}")
+                } else {
+                    def.model.clone()
+                },
+                ammo_item: None,
+                ammo_amount: def.respawn as i64,
+            },
+            availability: PickupAvailability::Ready { eligible },
+        });
+    }
+    // Non-trigger: regenerating under `SUB_regen` else inactive.
+    let regenerating = entity.think.as_deref() == Some("SUB_regen") && entity.next_think >= 0.0;
+    Some(PickupSupplyObservation {
+        actor: pickup,
+        offer: PickupSupplyOffer {
+            kind: if is_weapon { "weapon".to_string() } else { "ammo".to_string() },
+            item: if is_weapon {
+                let suffix = entity.classname.strip_prefix("weapon_").unwrap_or(&entity.classname);
+                format!("q1:weapon/{suffix}")
+            } else {
+                def.model.clone()
+            },
+            ammo_item: None,
+            ammo_amount: def.respawn as i64,
+        },
+        availability: if regenerating {
+            PickupAvailability::Respawning { at_seconds: entity.next_think }
+        } else {
+            PickupAvailability::Inactive
+        },
+    })
+}
+
+/// `previewQ1Supply(game, pickup, recipient)`: preview over the recipient
+/// inventory. `previewPickupGrants` stays a pure inventory check; this wrapper
+/// delegates to the observation and clamps ammo counts.
+pub fn preview_q1_supply(
+    game: &crate::q1_entity_services::Q1EntityServices,
+    pickup: u64,
+    recipient: u64,
+) -> Option<PickupSupplyPreview> {
+    let observation = observe_q1_supply(game, pickup, recipient)?;
+    let offer = &observation.offer;
+    // Recipient health gate for the ready leg (`pickupPlayer` null -> ineligible).
+    if let PickupAvailability::Ready { eligible } = observation.availability {
+        if !eligible {
+            return Some(PickupSupplyPreview {
+                item: offer.item.clone(),
+                amount: 0,
+                ammo_item: offer.ammo_item.clone(),
+                ammo_amount: 0,
+            });
+        }
+    }
+    // Pure inventory clamp: capacity caps from the definition.
+    let def = crate::q1_live::pickup_definition(
+        &game.entity(pickup)?.classname,
+        game.entity(pickup)?.spawnflags as i32,
+    )?;
+    let ammo_clamped = offer.ammo_amount.min(def.respawn as i64);
+    Some(PickupSupplyPreview {
+        item: offer.item.clone(),
+        amount: 1,
+        ammo_item: offer.ammo_item.clone(),
+        ammo_amount: ammo_clamped,
+    })
+}
+
 #[cfg(test)]
 mod pickup_tests {
     use super::*;

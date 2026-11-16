@@ -1591,3 +1591,113 @@ pub fn register_settings_pages_on_controller(
     ids.push(SETTINGS_ROOT_MENU.to_string());
     Ok(ids)
 }
+
+// ---------------------------------------------------------------------------
+// Gyro menu registration (`gyro.ts` `registerGyroSettingsMenu`).
+// ---------------------------------------------------------------------------
+
+/// Gyro menu title (TS default `title = "Gyro controls"`).
+pub const GYRO_MENU_TITLE: &str = "Gyro controls";
+
+/// Register the gyro settings menu on a live `NativeUiController`
+/// (`registerGyroSettingsMenu` in `gyro.ts`). The host supplies the live
+/// device/capability/busy/message/tuning/calibration via [`crate::settings_hosts::SettingsHost`].
+/// Returns the registered root id.
+pub fn register_gyro_settings_menu(
+    controller: &mut crate::ui_controller::NativeUiController,
+    host: &mut dyn crate::settings_hosts::SettingsHost,
+) -> Result<String, String> {
+    crate::settings_hosts::register_gyro_settings_menu(controller, host, GYRO_MENU_TITLE)
+}
+
+/// Register the gyro menu with a custom title (TS `registerGyroSettingsMenu(controller, settings, title)`).
+pub fn register_gyro_settings_menu_with_title(
+    controller: &mut crate::ui_controller::NativeUiController,
+    host: &mut dyn crate::settings_hosts::SettingsHost,
+    title: &str,
+) -> Result<String, String> {
+    crate::settings_hosts::register_gyro_settings_menu(controller, host, title)
+}
+
+/// Calibration status line (`gyro.ts` `status`):
+/// `Keep still: <percent>%` while calibrating, `Calibration complete.` when ready,
+/// otherwise the device/capability text.
+pub fn gyro_calibration_status(
+    device_present: bool,
+    capable: bool,
+    calibration: &crate::settings_hosts::GyroCalibration,
+) -> String {
+    if !device_present {
+        return "No controller connected.".to_string();
+    }
+    if !capable {
+        return "This controller has no gyroscope.".to_string();
+    }
+    match calibration {
+        crate::settings_hosts::GyroCalibration::Calibrating { progress, .. } => {
+            format!("Keep still: {}%", (progress * 100.0).round() as i64)
+        }
+        crate::settings_hosts::GyroCalibration::Ready => "Calibration complete.".to_string(),
+        crate::settings_hosts::GyroCalibration::Idle => "Place the controller on a steady surface.".to_string(),
+    }
+}
+
+/// Gyro sensitivity slider bounds (`gyro.ts` `yawSensitivity`/`pitchSensitivity` 0..10 step 0.1).
+pub const GYRO_SENSITIVITY_MIN: f64 = 0.0;
+pub const GYRO_SENSITIVITY_MAX: f64 = 10.0;
+pub const GYRO_SENSITIVITY_STEP: f64 = 0.1;
+
+/// Input-routing bindings (`input-routing.ts` `bindInputRoutingSettings`):
+/// keyboard/player, controller-player, and controller-device choices in the
+/// `Player assignment` group. Live routing/devices stay behind the host; this
+/// is the binding table the settings planner pages.
+pub fn input_routing_bindings() -> Vec<SettingBinding> {
+    vec![
+        SettingBinding::choice(
+            "ui:input:keyboard-player",
+            "Keyboard and mouse player",
+            SettingCategory::Input,
+            Some("Player assignment".to_string()),
+        ),
+        SettingBinding::choice(
+            "ui:input:controller-player",
+            "Assign controller to",
+            SettingCategory::Input,
+            Some("Player assignment".to_string()),
+        ),
+        SettingBinding::choice(
+            "ui:input:controller-device",
+            "Controller device",
+            SettingCategory::Input,
+            Some("Player assignment".to_string()),
+        ),
+    ]
+}
+
+/// Services binding ids (`services.ts`): effect/renderer/video tables are already
+/// split into helpers; this is the combined id list for the settings root hub.
+pub fn service_binding_ids() -> Vec<String> {
+    crate::settings_hosts::service_binding_ids()
+}
+
+/// Register every settings sub-menu behind [`crate::settings_hosts::SettingsHost`]
+/// on a live `NativeUiController` (`local-lobby`, `ranking-account`, `rotation`,
+/// `server`, `llm`). Returns the registered ids.
+pub fn register_all_settings_menus(
+    controller: &mut crate::ui_controller::NativeUiController,
+    host: &mut dyn crate::settings_hosts::SettingsHost,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    ids.push(crate::settings_hosts::register_local_lobby_menu(controller, host)?);
+    ids.push(crate::settings_hosts::register_ranking_account_menu(controller, host)?);
+    ids.extend(crate::settings_hosts::register_server_settings_menus(controller, host)?);
+    ids.extend(crate::settings_hosts::register_llm_settings_menus(controller, host)?);
+    // Gyro is registered separately in TS (`ui.ts`/`startup-menu.ts`); include it here
+    // so the host slice can register everything in one call.
+    ids.push(crate::settings_hosts::register_gyro_settings_menu(
+        controller,
+        host,
+        GYRO_MENU_TITLE,
+    )?);
+    Ok(ids)
+}

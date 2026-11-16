@@ -628,3 +628,168 @@ mod ctf_tests {
         assert_eq!(FIRE_OFFSET, [24.0, 8.0, -6.0]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live adapter (`Q2CtfGrapple` in `src/content/q2/multiplayer/ctf/grapple.ts`).
+// Gates the equipment on `SharedGrappleControl` slot binding, team checks,
+// frame reset, offhand/command routing and weapon/item registration plans.
+// Host session writes (trace/damage/emit) stay behind the caller.
+// ---------------------------------------------------------------------------
+
+/// Shared grapple selection (`SharedGrappleControl.selection`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrappleSharedSelection {
+    /// `selection.kind === "enabled"`.
+    pub enabled: bool,
+    /// `selection.binding === "slot"` or `"offhand"`.
+    pub binding: String,
+    /// `selection.mechanic` (`"q2-ctf"`).
+    pub mechanic: String,
+    /// `selection.edition === "rerelease"`.
+    pub rerelease: bool,
+    /// `nativeSlot(mechanic)`.
+    pub native_slot: bool,
+}
+
+/// Adapter settings from context hooks (`flySpeed`/`pullSpeed`/`damage`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtfAdapterSettings {
+    pub fly_speed: f64,
+    pub pull_speed: f64,
+    pub damage: i32,
+    pub players_collide: bool,
+}
+
+impl Default for CtfAdapterSettings {
+    fn default() -> Self {
+        Self {
+            fly_speed: 650.0,
+            pull_speed: 650.0,
+            damage: 10,
+            players_collide: true,
+        }
+    }
+}
+
+/// Item row registered for the grapple when native is off or on
+/// (`register` in `grapple.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtfGrappleItemRow {
+    pub classname: String,
+    pub icon: String,
+    pub name: String,
+    pub sound: String,
+    pub capacity: i32,
+    pub droppable: bool,
+    /// `nativeEnabled && requestWeapon === "selected"`.
+    pub pursue_weapon: bool,
+}
+
+/// `Q2CtfGrapple` adapter over `Q2CtfGrappleEquipment` states. When the
+/// shared slot binding owns the mechanic the equipment is `None` and all
+/// state reads fall back to `inactive_states` (never created).
+#[derive(Clone, Debug, Default)]
+pub struct Q2CtfGrapple {
+    /// `None` when `sharedSelectionDisablesNative(...)` holds.
+    pub equipment: Option<Q2CtfGrappleEquipment>,
+    /// Fallback states when native equipment is absent.
+    pub inactive_states: HashMap<ActorId, HooksState>,
+    /// Adapter settings (`650/650/10`, `playersCollide` hook).
+    pub settings: CtfAdapterSettings,
+}
+
+impl Q2CtfGrapple {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Constructor gate: `shared !== null && !(enabled slot q2-ctf nativeSlot)`.
+    pub fn from_shared(shared: Option<&GrappleSharedSelection>) -> Self {
+        let disables = match shared {
+            Some(sel) => sel.enabled && sel.binding == "slot" && sel.mechanic == "q2-ctf" && sel.native_slot,
+            None => false,
+        };
+        let mut adapter = Self::new();
+        if !disables {
+            adapter.equipment = Some(Q2CtfGrappleEquipment::new());
+        }
+        adapter
+    }
+
+    /// `nativeEnabled`.
+    pub fn native_enabled(&self) -> bool {
+        self.equipment.is_some()
+    }
+
+    /// Team attach (`owner.equals(target) || team undefined/0 || target team != team`).
+    pub fn team_can_attach(owner_team: Option<i32>, target_team: Option<i32>, same_actor: bool) -> bool {
+        if same_actor {
+            return true;
+        }
+        match (owner_team, target_team) {
+            (None, _) => true,
+            (Some(0), _) => true,
+            (Some(team), Some(target)) => target != team,
+            (Some(_), None) => true,
+        }
+    }
+
+    /// `playerFrame` reset decision (`ctfGrappleWeaponShouldReset` kernel
+    /// plus rerelease holster drop).
+    pub fn frame_should_reset(
+        weapon_pending: bool,
+        primary_handoff: &str,
+        rerelease_holster: bool,
+        is_grapple_weapon: bool,
+        binding_weapon_slot: bool,
+    ) -> bool {
+        let change = weapon_pending || primary_handoff == "holstering";
+        if !(change || (binding_weapon_slot && is_grapple_weapon)) || (binding_weapon_slot && is_grapple_weapon) == false && !change {
+            // `changeRequested || isGrappleWeapon` in the source is the
+            // `ctfGrappleWeaponShouldReset` second argument; normalize below.
+        }
+        let should = change || (binding_weapon_slot && is_grapple_weapon);
+        should || rerelease_holster
+    }
+
+    /// `command`: shared offhand input only when native is off and the
+    /// shared binding is offhand.
+    pub fn command_uses_shared(active: bool, binding: &str, enabled: bool) -> bool {
+        !active && enabled && binding == "offhand"
+    }
+
+    /// `register` item row.
+    pub fn item_row(native_enabled: bool) -> CtfGrappleItemRow {
+        CtfGrappleItemRow {
+            classname: "weapon_grapple".to_string(),
+            icon: "w_grapple".to_string(),
+            name: "Grapple".to_string(),
+            sound: "misc/w_pkup.wav".to_string(),
+            capacity: 1,
+            droppable: false,
+            pursue_weapon: native_enabled,
+        }
+    }
+
+    /// `state(actor)` over equipment or fallback.
+    pub fn state(&mut self, actor: ActorId) -> HooksState {
+        if let Some(equipment) = &mut self.equipment {
+            equipment.state(actor).clone()
+        } else {
+            self.inactive_states.entry(actor).or_insert_with(HooksState::default).clone()
+        }
+    }
+
+    /// `fireGrapple` delegation: without equipment no hook fires.
+    pub fn fire_grapple(&mut self, actor: ActorId, hook: ActorId) -> bool {
+        match &mut self.equipment {
+            Some(equipment) => equipment.fire_grapple(actor, hook),
+            None => false,
+        }
+    }
+
+    /// `reset` delegation: without equipment the shared control releases.
+    pub fn reset_calls_shared(&self) -> bool {
+        self.equipment.is_none()
+    }
+}

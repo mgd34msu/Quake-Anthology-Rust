@@ -102,6 +102,29 @@ pub fn bot_load_knowledge(
     Ok(BotKnowledge::new(&files, "q2", &|classname: &str| bot_weapon_number(classname).map(|bit| bit as f64)))
 }
 
+/// `Bot_BuildKnowledge` (`data/knowledge-q2.ts`): Q2 knowledge
+/// with the inventory-bit adapter.
+pub fn bot_build_knowledge(files: &super::knowledge::BotDataFiles) -> super::knowledge::BotKnowledge {
+    super::knowledge::BotKnowledge::new(files, "q2", &|classname: &str| {
+        bot_weapon_number(classname).map(|bit| bit as f64)
+    })
+}
+
+/// `Bot_GameMode` (`data/knowledge-q2.ts`): mode + weapon stay
+/// from the supplied game rules.
+pub fn bot_game_mode(
+    knowledge: &super::knowledge::BotKnowledge,
+    cvar_value: &impl Fn(&str) -> f64,
+) -> crate::behavior::rerelease::brain::BotGameMode {
+    let (game_type, weapon_stay, has_teams, team_damage) = knowledge.game_mode(cvar_value);
+    crate::behavior::rerelease::brain::BotGameMode {
+        game_type,
+        weapon_stay,
+        has_teams,
+        team_damage,
+    }
+}
+
 #[cfg(test)]
 mod knowledge_q2_tests {
     use super::*;

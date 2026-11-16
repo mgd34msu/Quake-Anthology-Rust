@@ -627,6 +627,164 @@ pub fn etf_think_rerelease(frame: i32, continues: bool) -> Option<i32> {
     etf_rerelease_frame(frame, continues)
 }
 
+// ---------------------------------------------------------------------------
+// Live hook seams (`missionpacks/types.ts` + `monsters/types.ts`).
+// The host owns world trace, `game.create`/`game.schedule`, combat damage
+// and `Q2MissionPackProjectileHooks` lookups; these traits are shaped
+// exactly as in TS so the generated projectile/weapon providers plug in.
+// ---------------------------------------------------------------------------
+
+use crate::q2_missionpack_state::{ActorId, Q2Entity, Q2GameServices, Vec3};
+
+/// `Q2MissionPackPlayerEffect` (`missionpacks/types.ts`): tracker-pain,
+/// nuke-blind, ir, and sphere-camera effects. Content-local mirror of
+/// `quake_contracts::session::Q2MissionPackPlayerEffect` over the content
+/// actor/vector aliases (see `MissionPackEntityEvent` precedent in
+/// `q2_missionpack_state`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q2MissionPackPlayerEffect {
+    TrackerPain { actor: ActorId, until: f64 },
+    NukeBlind { actor: ActorId, until: f64 },
+    Ir { actor: ActorId, until: f64 },
+    SphereCamera {
+        actor: ActorId,
+        sphere: Option<ActorId>,
+        origin: Vec3,
+        angles: Vec3,
+    },
+}
+
+impl Q2MissionPackPlayerEffect {
+    /// Source `kind` string.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Q2MissionPackPlayerEffect::TrackerPain { .. } => "tracker-pain",
+            Q2MissionPackPlayerEffect::NukeBlind { .. } => "nuke-blind",
+            Q2MissionPackPlayerEffect::Ir { .. } => "ir",
+            Q2MissionPackPlayerEffect::SphereCamera { .. } => "sphere-camera",
+        }
+    }
+
+    /// Effect actor.
+    pub fn actor(&self) -> ActorId {
+        match self {
+            Q2MissionPackPlayerEffect::TrackerPain { actor, .. }
+            | Q2MissionPackPlayerEffect::NukeBlind { actor, .. }
+            | Q2MissionPackPlayerEffect::Ir { actor, .. }
+            | Q2MissionPackPlayerEffect::SphereCamera { actor, .. } => *actor,
+        }
+    }
+}
+
+/// `Q2MissionPackProjectileHooks` (`missionpacks/types.ts`): projectile
+/// provider seam. `base` is the shared `Q2Ballistics` seam (see
+/// `MissionPackBallistics` in `q2_missionpack_state`); `strongMines`
+/// and `gravity` are optional knobs; `monster` resolves a monster
+/// context for tracker-gib checks; `playerEffect` forwards player effects.
+pub trait Q2MissionPackProjectileHooks {
+    fn base(&self) -> &dyn crate::q2_missionpack_state::MissionPackBallistics;
+    fn strong_mines(&self) -> bool;
+    fn gravity(&self) -> Option<f64> {
+        None
+    }
+    fn monster(&self, actor: ActorId) -> Option<Q2Entity>;
+    fn player_effect(&mut self, effect: Q2MissionPackPlayerEffect);
+}
+
+/// `Q2MissionPackMonsterWeapons` (`monsters/types.ts`): the eight
+/// monster `fire*` projectile entry points. `self_actor` mirrors TS
+/// `self: Pick<Q2Entity, "actor">`; `turn_fraction` is the optional
+/// heat-rocket turn factor (default 0.075). Implementations live in
+/// the generated projectile providers (`bolts.ts` `Q2MissionPackBolts`).
+pub trait Q2MissionPackMonsterWeapons {
+    fn fire_ion_ripper(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> Q2Entity;
+    fn fire_blue_blaster(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> Q2Entity;
+    fn fire_heat_rocket(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        radius: f64,
+        radius_damage: f64,
+        turn_fraction: f64,
+    ) -> Q2Entity;
+    fn fire_plasma(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        radius: f64,
+        radius_damage: f64,
+    ) -> Q2Entity;
+    fn fire_blaster2(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        effects: i32,
+    ) -> Q2Entity;
+    fn fire_tracker(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        enemy: Option<ActorId>,
+    ) -> Q2Entity;
+    fn fire_flechette(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        damage: f64,
+        speed: f64,
+        kick: f64,
+    ) -> Q2Entity;
+    fn fire_heat_beam(
+        &mut self,
+        self_actor: ActorId,
+        game: &Q2GameServices,
+        start: Vec3,
+        direction: Vec3,
+        offset: Vec3,
+        damage: f64,
+        kick: f64,
+    );
+}
+
+/// Heat-rocket turn default (`turnFraction = 0.075`).
+pub const HEAT_ROCKET_TURN: f64 = 0.075;
+
 #[cfg(test)]
 mod weapon_def_tests {
     use super::*;

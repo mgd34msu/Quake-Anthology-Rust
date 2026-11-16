@@ -357,6 +357,556 @@ pub fn team_report(team: i32) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Live layer (`Q2Lmctf` in `runtime.ts`): the source-module orchestrator
+// over `LmctfFlags` / `LmctfMatch` / `LmctfVote` / `LmctfRunes` /
+// `LmctfWeapons`, driven through the shared [`Q2MpHost`] seam. Grapple
+// state is owned by the grapple layer; grapple touches (abort, hook item,
+// gravity) are documented no-ops pending that worker's wiring. Capture /
+// restore is checkpoint-owned.
+// ---------------------------------------------------------------------------
+
+use crate::q2_lmctf_flags::{lmctf_name, lmctf_print, lmctf_score, LmctfFlags};
+use crate::q2_lmctf_match::{LmctfMatch, MatchPhase as LmctfPhase};
+use crate::q2_lmctf_presentation::{lmctf_menu, scoreboard_layout, LmctfScoreRow};
+use crate::q2_lmctf_runes::LmctfRunes;
+use crate::q2_lmctf_spawns::{better_spot, farthest_index, spawn_origin as lmctf_z_lift};
+use crate::q2_lmctf_types::{lmctf_stat, lmctf_stat_get, LmctfPlayerState, LmctfRules};
+use crate::q2_lmctf_vote::LmctfVote;
+use crate::q2_lmctf_weapons::{lmctf_admin_command, LmctfWeapons};
+use crate::q2_mp_ctf::{vlen, vsub, Q2MpHost};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
+
+/// Carried player row (`LmctfTravel.players`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LmctfCarriedPlayer {
+    pub slot: i32,
+    pub team: i32,
+    pub observer_team: i32,
+    pub extra_flags: i32,
+}
+
+/// `Q2Lmctf` source-module orchestrator (`runtime.ts`).
+pub struct Q2Lmctf {
+    pub states: HashMap<ActorId, LmctfPlayerState>,
+    pub rules: LmctfRules,
+    pub match_: LmctfMatch,
+    pub vote: LmctfVote,
+    pub flags: LmctfFlags,
+    pub runes: LmctfRunes,
+    pub weapons: LmctfWeapons,
+    /// Travel-carried players (world change) keyed by player slot.
+    pub travel_players: Vec<LmctfCarriedPlayer>,
+    pub travel_countdown: bool,
+    /// Native grapple enabled (hook-item regive).
+    pub native_grapple: bool,
+    /// Shared grapple selection disabled (hook-item suppression).
+    pub grapple_disabled: bool,
+}
+
+impl Q2Lmctf {
+    pub fn new(rules: LmctfRules) -> Self {
+        Self {
+            states: HashMap::new(),
+            rules,
+            match_: LmctfMatch::new(),
+            vote: LmctfVote::new(),
+            flags: LmctfFlags::new(),
+            runes: LmctfRunes::new(),
+            weapons: LmctfWeapons::new(),
+            travel_players: Vec::new(),
+            travel_countdown: false,
+            native_grapple: false,
+            grapple_disabled: false,
+        }
+    }
+
+    pub fn think_callbacks() -> Vec<&'static str> {
+        let mut out = LmctfFlags::think_callbacks().to_vec();
+        out.extend(LmctfRunes::think_callbacks());
+        out.extend(LmctfWeapons::think_callbacks());
+        out
+    }
+    pub fn touch_callbacks() -> Vec<&'static str> {
+        let mut out = LmctfFlags::touch_callbacks().to_vec();
+        out.extend(LmctfRunes::touch_callbacks());
+        out.extend(LmctfWeapons::touch_callbacks());
+        out
+    }
+
+    fn can_score(&self) -> bool {
+        self.match_.can_score()
+    }
+    /// Flags are touchable outside the countdown (`flagsTouchable`).
+    pub fn flags_touchable(&self) -> bool {
+        self.match_.phase != LmctfPhase::Countdown
+    }
+
+    /// `spawn`: classname renormalization + flag/rune routing.
+    pub fn spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        let classname = host.entity(actor).map(|s| s.classname).unwrap_or_default();
+        let renamed = renormalized(&classname).to_string();
+        if renamed != classname {
+            host.set_classname(actor, &renamed);
+        }
+        match renamed.as_str() {
+            "info_player_red" | "info_player_blue" | "info_position" => {
+                host.set_solid(actor, "none");
+                return true;
+            }
+            _ => {}
+        }
+        if self.flags.spawn(host, actor) || LmctfRunes::spawn(host, actor) {
+            return true;
+        }
+        if renamed == "item_invulnerability"
+            && (self.rules.ctf_flags & 2) == 0
+            && host.deathmatch_mode()
+        {
+            host.remove(actor);
+            return true;
+        }
+        false
+    }
+
+    /// `postSpawn`: flags, runes and the travel countdown.
+    pub fn post_spawn(&mut self, host: &mut impl Q2MpHost) {
+        let rules = self.rules.clone();
+        self.flags.post_spawn(host, &rules);
+        let red_flag = self.flags.flag(host, 1);
+        LmctfRunes::post_spawn(host, &rules, red_flag.as_ref());
+        if self.travel_countdown {
+            let countdown = rules.countdown_seconds as f64;
+            let auto_lock = rules.auto_lock;
+            let now = host.now();
+            self.match_.start(countdown, now, auto_lock);
+        }
+    }
+
+    /// `teamTotals`: per-team score sums over admitted states.
+    pub fn team_totals(&self, host: &impl Q2MpHost) -> [i32; 2] {
+        let pairs: Vec<(i32, i32)> = self
+            .states
+            .iter()
+            .map(|(actor, state)| (state.team, host.player_score(actor)))
+            .collect();
+        let teams: Vec<i32> = pairs.iter().map(|(team, _)| *team).collect();
+        let scores: Vec<i32> = pairs.iter().map(|(_, score)| *score).collect();
+        team_totals(&teams, &scores)
+    }
+
+    /// `admitted`: travel restore, observer, or balanced join.
+    pub fn admitted(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        if self.states.contains_key(actor) {
+            return;
+        }
+        self.states.insert(actor.clone(), LmctfPlayerState::new());
+        let slot = host.player_slot(actor);
+        if let Some(carried) = self.travel_players.iter().find(|row| row.slot == slot).cloned() {
+            if let Some(state) = self.states.get_mut(actor) {
+                state.extra_flags = carried.extra_flags;
+            }
+            if carried.team == 0 {
+                let team = carried.observer_team;
+                self.observer(host, actor, team);
+            } else {
+                let team = carried.team;
+                self.set_team(host, actor, team);
+            }
+            return;
+        }
+        if host.player_spectator(actor) || host.player_requested_spectator(actor) {
+            self.observer(host, actor, 0);
+            return;
+        }
+        let (red, blue) = {
+            let mut red = 0;
+            let mut blue = 0;
+            for (id, member) in self.states.iter() {
+                let _ = id;
+                if member.team == 1 {
+                    red += 1;
+                } else if member.team == 2 {
+                    blue += 1;
+                }
+            }
+            (red, blue)
+        };
+        let [red_score, blue_score] = self.team_totals(host);
+        let team = balanced_team(red, blue, red_score, blue_score);
+        self.set_team(host, actor, team);
+    }
+
+    /// `playerSpawned`: hook item + combat team.
+    pub fn player_spawned(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        // Grapple abort/hook-held is grapple-owned; hook item tracks it.
+        host.inventory_configure(actor, "q2:weapon_hook", 0, 1);
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        if self.native_grapple && team != 0 {
+            host.inventory_give(actor, "q2:weapon_hook", 1);
+        }
+        if self.grapple_disabled {
+            host.inventory_configure(actor, "q2:weapon_hook", 0, 1);
+        }
+        let visible_team = if team == 0 || (self.rules.ctf_flags & 128) != 0 {
+            None
+        } else {
+            Some(team_combat_name(team))
+        };
+        host.set_combat_traits(actor, visible_team, true, false);
+    }
+
+    /// `setTeam`: private team assignment + print (used by join/admitted).
+    pub fn set_team(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, team: i32) {
+        if let Some(state) = self.states.get_mut(actor) {
+            state.team = team;
+            state.observer_team = 0;
+        }
+        host.set_spectator(actor, false);
+        host.set_noclip(actor, false);
+        let visible_team = if (self.rules.ctf_flags & 128) != 0 {
+            None
+        } else {
+            Some(team_combat_name(team))
+        };
+        host.set_combat_traits(actor, visible_team, true, false);
+        let name = lmctf_name(host, actor);
+        lmctf_print(host, &format!("{} is now on the {} team.\n", name, if team == 1 { "red" } else { "blue" }), None);
+    }
+
+    /// `join`: team switch with lock/flag gates and the death penalty.
+    pub fn join(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, team: i32) {
+        let current = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        if current == team || host.entity(actor).is_none() {
+            return;
+        }
+        if self.match_.teams_locked {
+            lmctf_print(host, "Teams are locked.\n", Some(actor));
+            return;
+        }
+        if (self.rules.ctf_flags & NO_TEAM_SWITCH) != 0 {
+            host.centerprint(actor, "Sorry.  Team switching has been turned\n off on this server.\n");
+            return;
+        }
+        let spectator = host.player_spectator(actor);
+        if !spectator {
+            host.damage(actor, Some(actor), Some(actor), TEAM_CHANGE_DAMAGE as f64, TEAM_CHANGE_MEANS, TEAM_CHANGE_FLAGS);
+            let can_score = self.can_score();
+            lmctf_score(host, &mut self.states, can_score, actor, TEAM_CHANGE_SCORE, "Team Change", None);
+            if let Some(state) = self.states.get_mut(actor) {
+                lmctf_stat(can_score, state, "deaths", TEAM_CHANGE_DEATHS);
+            }
+        }
+        self.drop_inventory(host, actor);
+        self.set_team(host, actor, team);
+        if let Some(state) = self.states.get_mut(actor) {
+            state.spawn_state = 0;
+        }
+        host.spawn_player(actor);
+        self.player_spawned(host, actor);
+    }
+
+    /// `observer`: park as observer (follow team retained).
+    pub fn observer(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, team: i32) {
+        self.drop_inventory(host, actor);
+        if let Some(state) = self.states.get_mut(actor) {
+            state.team = 0;
+            state.observer_team = team;
+        }
+        host.set_spectator(actor, true);
+        host.set_noclip(actor, true);
+        host.set_combat_traits(actor, None, false, false);
+        host.observer(actor);
+    }
+
+    fn player_range(host: &impl Q2MpHost, spot_origin: [f64; 3]) -> f64 {
+        let mut best = f64::MAX;
+        for player in host.players() {
+            if let Some(body) = host.entity(&player) {
+                best = best.min(vlen(vsub(body.origin, spot_origin)));
+            }
+        }
+        if best == f64::MAX { 0.0 } else { best }
+    }
+
+    /// `lmctfTeamSpawn`: farthest team spot from any player.
+    fn team_spawn(&self, host: &impl Q2MpHost, actor: &ActorId) -> Option<ActorId> {
+        let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+        let classname = if team == 1 { "info_player_red" } else { "info_player_blue" };
+        let spots = host.find_classname(classname);
+        if spots.is_empty() {
+            return None;
+        }
+        let ranges: Vec<f64> = spots
+            .iter()
+            .map(|id| host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0))
+            .collect();
+        // `farthest_index` uses > 0 distance; a spot colocated with a player
+        // holds distance 0 and never seeds the first maximum.
+        let index = farthest_index(&ranges).unwrap_or(0);
+        spots.get(index).cloned()
+    }
+
+    fn deathmatch_spawn(host: &impl Q2MpHost) -> Option<ActorId> {
+        let spots = host.find_classname("info_player_deathmatch");
+        if spots.is_empty() {
+            return None;
+        }
+        let mut ranked: Vec<(ActorId, f64)> = spots
+            .iter()
+            .map(|id| (id.clone(), host.entity(id).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.into_iter().next().map(|(id, _)| id)
+    }
+
+    /// `selectSpawn`: team-first, deathmatch-vs-team, flag fallback.
+    pub fn select_spawn(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        let first = self.states.get(actor).map(|s| s.spawn_state) == Some(0);
+        if let Some(state) = self.states.get_mut(actor) {
+            state.spawn_state = 1;
+        }
+        let mut spot = if first { self.team_spawn(host, actor) } else { None };
+        if spot.is_none() && !host.find_classname("info_player_deathmatch").is_empty() {
+            let deathmatch = Self::deathmatch_spawn(host);
+            let team = self.team_spawn(host, actor);
+            spot = match (deathmatch, team) {
+                (Some(death), Some(team_spot)) => {
+                    let death_range = host.entity(&death).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0);
+                    let team_range = host.entity(&team_spot).map(|s| Self::player_range(host, s.origin)).unwrap_or(0.0);
+                    if better_spot(death_range, team_range) { Some(death) } else { Some(team_spot) }
+                }
+                (Some(death), None) => Some(death),
+                (None, Some(team_spot)) => Some(team_spot),
+                (None, None) => None,
+            };
+        }
+        if spot.is_none() {
+            spot = host.find_classname("info_flag_red").into_iter().next()
+                .or_else(|| host.find_classname("info_flag_blue").into_iter().next());
+        }
+        if spot.is_none() {
+            spot = Self::deathmatch_spawn(host);
+        }
+        spot.and_then(|id| host.entity(&id)).map(|body| (lmctf_z_lift(body.origin), body.angles))
+    }
+
+    /// `score`: shared score add + flag frag bonuses.
+    pub fn score(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        victim: &ActorId,
+        attacker: Option<&ActorId>,
+        change: i32,
+        recipient: &ActorId,
+    ) {
+        let can_score = self.can_score();
+        let name = if change > 0 { "Kill" } else { "Suicide" };
+        lmctf_score(host, &mut self.states, can_score, recipient, change, name, Some(victim));
+        if let Some(attacker) = attacker {
+            self.flags.frag(host, &mut self.states, can_score, victim, attacker);
+        }
+    }
+
+    /// `dropInventory`: flag + rune drops (grapple abort is grapple-owned).
+    pub fn drop_inventory(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let can_score = self.can_score();
+        self.flags.drop(host, &mut self.states, can_score, actor);
+        LmctfRunes::drop(host, &mut self.states, actor);
+    }
+
+    /// `playerDeath`: death stat + drops.
+    pub fn player_death(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let can_score = self.can_score();
+        if let Some(state) = self.states.get_mut(actor) {
+            lmctf_stat(can_score, state, "deaths", 1);
+        }
+        self.drop_inventory(host, actor);
+    }
+
+    /// `disconnect`: drops + state removal.
+    pub fn disconnect(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        self.drop_inventory(host, actor);
+        self.states.remove(actor);
+    }
+
+    /// `canMove` (pause gate) / `gravityScale` (grapple-owned: neutral here).
+    pub fn can_move(&self, actor: &ActorId) -> bool {
+        !self.match_.paused || ((self.states.get(actor).map(|s| s.extra_flags).unwrap_or(0) & 2) != 0)
+    }
+    pub fn gravity_scale(&self) -> i32 {
+        1
+    }
+
+    /// `playerFrame`: match/vote clocks + rune regen (grapple fire is
+    /// grapple-owned and skipped here).
+    pub fn player_frame(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let (red, blue, max_score) = {
+            let mut red = 0i64;
+            let mut blue = 0i64;
+            let mut best = 0i64;
+            for state in self.states.values() {
+                let score = lmctf_stat_get(state, "score") as i64;
+                if state.team == 1 {
+                    red += score;
+                } else if state.team == 2 {
+                    blue += score;
+                }
+                best = best.max(score);
+            }
+            (red, blue, best)
+        };
+        let outcome = self.match_.frame(
+            host.now(),
+            red,
+            blue,
+            max_score,
+            self.rules.frag_limit as i64,
+            self.rules.time_limit_minutes as f64,
+        );
+        for line in &outcome.messages {
+            lmctf_print(host, line, None);
+        }
+        if outcome.reset_players {
+            for player in host.players() {
+                if host.player_spectator(&player) || host.entity(&player).is_none() {
+                    continue;
+                }
+                let victim = player.clone();
+                host.damage(&victim, Some(&victim), Some(&victim), TEAM_CHANGE_DAMAGE as f64, TEAM_CHANGE_MEANS, TEAM_CHANGE_FLAGS);
+                if let Some(state) = self.states.get_mut(&player) {
+                    state.statistics.clear();
+                    state.spawn_state = 0;
+                }
+                host.set_score(&player, 0);
+            }
+        }
+        self.vote.frame_host(host, &self.states);
+        LmctfRunes::player_frame(host, &mut self.states, actor);
+    }
+
+    /// `scoreboard`: connected rows + compact layout.
+    pub fn scoreboard(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let mut rows: Vec<LmctfScoreRow> = self
+            .states
+            .iter()
+            .filter_map(|(id, state)| {
+                if !host.player_connected(id) {
+                    return None;
+                }
+                Some(LmctfScoreRow {
+                    slot: host.player_slot(id),
+                    name: host.player_name(id),
+                    team: state.team,
+                    score: lmctf_stat_get(state, "score"),
+                    ping: (host.player_ping(id)).min(999),
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| b.score.cmp(&a.score));
+        let layout = scoreboard_layout(&rows);
+        let mapped: Vec<crate::q2_mp_ctf::MpScoreRow> = rows
+            .into_iter()
+            .map(|row| crate::q2_mp_ctf::MpScoreRow {
+                slot: row.slot,
+                name: row.name,
+                score: row.score,
+                ping: row.ping,
+                carried: None,
+            })
+            .collect();
+        host.emit_scoreboard_lmctf(actor, &mapped, &layout);
+    }
+
+    /// `menu` (`lmctfMenu` presentation).
+    pub fn menu(&self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        let entries: Vec<(String, Option<String>)> = lmctf_menu(self.rules.ctf_flags)
+            .into_iter()
+            .map(|entry| (entry.label, entry.command))
+            .collect();
+        host.emit_menu_lmctf(actor, "LMCTF Menu", &entries);
+    }
+
+    /// `send` command dispatcher (`command` in `runtime.ts`).
+    pub fn command(&mut self, host: &mut impl Q2MpHost, actor: &ActorId, name: &str, args: &[&str]) -> bool {
+        let name = name.to_lowercase();
+        let issuer = host.player_name(actor);
+        let mut extra = self.states.get(actor).map(|s| s.extra_flags).unwrap_or(0);
+        let outcome = lmctf_admin_command(
+            &self.rules,
+            &mut self.match_,
+            &mut extra,
+            &name,
+            args,
+            host.now(),
+            &issuer,
+        );
+        if let Some(state) = self.states.get_mut(actor) {
+            state.extra_flags = extra;
+        }
+        if outcome.handled {
+            if let Some(text) = outcome.actor_print.as_deref() {
+                lmctf_print(host, text, Some(actor));
+            }
+            if let Some(text) = outcome.broadcast_print.as_deref() {
+                lmctf_print(host, text, None);
+            }
+            return true;
+        }
+        let paused = self.match_.paused;
+        let extra_flags = self.states.get(actor).map(|s| s.extra_flags).unwrap_or(0);
+        if pause_blocks(paused, extra_flags, &name) {
+            return true;
+        }
+        match name.as_str() {
+            "ctfmenu" => self.menu(host, actor),
+            "voteyes" => self.vote.ballot_host(host, &mut self.states, actor, true),
+            "voteno" => self.vote.ballot_host(host, &mut self.states, actor, false),
+            "lmctf-vote" => {
+                if args.first() == Some(&"skip") {
+                    self.vote.start_host(host, &mut self.states, actor);
+                } else {
+                    self.vote.menu_host(host, &self.states, actor);
+                }
+            }
+            "score" => self.scoreboard(host, actor),
+            "hook" | "+hook" | "unhook" | "-hook" => {
+                // Grapple command is grapple-owned; handled upstream.
+            }
+            "team" => {
+                let choice = args.first().map(|s| s.to_lowercase()).unwrap_or_default();
+                if choice == "red" || choice == "blue" {
+                    let team = if choice == "red" { 1 } else { 2 };
+                    self.join(host, actor, team);
+                } else {
+                    let team = self.states.get(actor).map(|s| s.team).unwrap_or(0);
+                    lmctf_print(host, &team_report(team), Some(actor));
+                }
+            }
+            "observe" | "observe_red" | "observe_blue" => {
+                let team = observe_team(&name).unwrap_or(0);
+                self.observer(host, actor, team);
+            }
+            "drop" | "use" => {
+                let requested = args.join(" ").to_lowercase();
+                match drop_item(&requested) {
+                    DropItem::Flag => {
+                        let can_score = self.can_score();
+                        self.flags.drop(host, &mut self.states, can_score, actor);
+                    }
+                    DropItem::Rune => {
+                        LmctfRunes::drop(host, &mut self.states, actor);
+                    }
+                    DropItem::Unknown => return false,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod q2_lmctf_live_tests {
     use super::*;

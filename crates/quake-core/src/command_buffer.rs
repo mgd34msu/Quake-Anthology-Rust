@@ -172,6 +172,7 @@ pub struct CommandBuffer {
     documents: HashMap<String, CommandDocumentation>,
     program_revision: std::cell::Cell<u64>,
     alias_count: std::cell::Cell<u32>,
+    local_form: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(&LocalForm)>>>,
 }
 
 impl CommandBuffer {
@@ -196,6 +197,7 @@ impl CommandBuffer {
             documents: HashMap::new(),
             program_revision: std::cell::Cell::new(0),
             alias_count: std::cell::Cell::new(0),
+            local_form: std::cell::RefCell::new(None),
         }
     }
     pub fn with_limits(
@@ -223,6 +225,7 @@ impl CommandBuffer {
             documents: HashMap::new(),
             program_revision: std::cell::Cell::new(0),
             alias_count: std::cell::Cell::new(0),
+            local_form: std::cell::RefCell::new(None),
         }
     }
     pub fn register(&mut self, name: &str, handler: CommandHandler) {
@@ -264,6 +267,14 @@ impl CommandBuffer {
     /// Installs the `forwardToServer` host hook (`CommandBufferOptions.forwardToServer`).
     pub fn set_forward_to_server(&mut self, handler: Option<CommandHandler>) {
         self.forward_to_server = handler;
+    }
+    /// Installs the `localForm` hook (`CommandBufferOptions.localForm`): told of
+    /// `bind -local`, `unbind -local` and `set -local` after the flag is removed.
+    pub fn set_local_form_handler(
+        &self,
+        handler: Option<std::rc::Rc<dyn Fn(&LocalForm)>>,
+    ) {
+        *self.local_form.borrow_mut() = handler;
     }
     /// `forwardToServer` in `src/core/commands/index.ts`: runs the
     /// installed server-forward hook for one invocation, or reports
@@ -428,6 +439,169 @@ impl CommandBuffer {
     /// Resolve `name` via alias chain (single step like TS dispatch).
     pub fn resolve_alias(&self, name: &str) -> Option<String> {
         self.aliases.borrow().get(name).cloned()
+    }
+
+    /// `fallback` in `src/core/commands/index.ts`: unknown names fall
+    /// through to cvar lookup (print/set), then Q3/Q2 forwarding,
+    /// then Q1 unknown printing (gated by `cl_warncmd`/`developer`
+    /// for QuakeWorld). The plain [`CommandBuffer::dispatch`] keeps
+    /// its error contract for host-driven routing; call
+    /// [`CommandBuffer::dispatch_with_fallback`] for TS semantics.
+    pub fn fallback(&self, argv: &[String]) -> Result<Option<String>, String> {
+        if argv.is_empty() {
+            return Ok(None);
+        }
+        let name = &argv[0];
+        if let Some(cvars) = self.builtin_cvars() {
+            let variable_opt = cvars.borrow().find(name);
+            if let Some(variable) = variable_opt {
+                let value = argv.get(1);
+                if value.is_none() {
+                    if self.dialect == CommandDialect::Q3 {
+                        self.print_line(&format!(
+                            "\"{}\" is:\"{}\" default:\"{}\" \n",
+                            variable.name, variable.value, variable.reset_value
+                        ));
+                        if let Some(latched) = &variable.latched_value {
+                            self.print_line(&format!("latched: \"{}\"\n", latched));
+                        }
+                    } else {
+                        self.print_line(&format!("\"{}\" is \"{}\"\n", variable.name, variable.value));
+                    }
+                    return Ok(Some(name.clone()));
+                } else {
+                    let target = variable.name.clone();
+                    let new_value = value.unwrap().clone();
+                    cvars.borrow_mut().set(&target, &new_value);
+                    return Ok(Some(name.clone()));
+                }
+            }
+        }
+        // Q3/Q2 forward unknown commands to the server host.
+        if matches!(
+            self.dialect,
+            CommandDialect::Q3 | CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+        ) {
+            let invocation = CommandInvocation {
+                dialect: dialect_name(self.dialect).to_string(),
+                argv: argv.to_vec(),
+                args_text: argv[1..].join(" "),
+                raw: argv.join(" "),
+            };
+            self.forward_to_server(&invocation)?;
+            return Ok(Some(name.clone()));
+        }
+        // Q1 unknown handling (QuakeWorld gated by cl_warncmd/developer).
+        let should_print = match self.dialect {
+            CommandDialect::Q1Quakeworld => {
+                if let Some(cvars) = self.builtin_cvars() {
+                    let borrowed = cvars.borrow();
+                    let warn = borrowed
+                        .find("cl_warncmd")
+                        .map(|variable| variable.numeric_value != 0.0)
+                        .unwrap_or(false);
+                    let dev = borrowed
+                        .find("developer")
+                        .map(|variable| variable.numeric_value != 0.0)
+                        .unwrap_or(false);
+                    warn || dev
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if should_print {
+            self.print_line(&format!("Unknown command \"{}\"\n", name));
+        }
+        Ok(Some(name.clone()))
+    }
+
+    /// TS `dispatch` fallback wrapper: tries [`CommandBuffer::dispatch`]
+    /// and, on unknown, runs [`CommandBuffer::fallback`].
+    pub fn dispatch_with_fallback(
+        &self,
+        argv: &[String],
+    ) -> Result<Option<String>, String> {
+        match self.dispatch(argv) {
+            Ok(result) => Ok(result),
+            Err(_) => self.fallback(argv),
+        }
+    }
+
+    /// Expands Q2 macros for one raw line (`expandCommandMacros` with
+    /// Private filtering): Private cvars expand to empty.
+    pub fn expand_q2_macros(&self, raw: &str) -> Option<String> {
+        if !matches!(
+            self.dialect,
+            CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+        ) {
+            return Some(raw.to_string());
+        }
+        let cvars = self.builtin_cvars();
+        let mut printed: Vec<String> = Vec::new();
+        let expanded = crate::command_text::expand_command_macros(
+            raw,
+            |name: &str| {
+                if let Some(cvars) = &cvars {
+                    let borrowed = cvars.borrow();
+                    if let Some(variable) = borrowed.find(name) {
+                        if (variable.flags & (crate::cvars::Q2CvarFlag::Private as u32)) != 0 {
+                            return String::new();
+                        }
+                        return variable.value.clone();
+                    }
+                }
+                String::new()
+            },
+            &mut |line: String| printed.push(line),
+            crate::command_text::CommandTextMode::Source,
+        );
+        for line in printed {
+            self.print_line(&line);
+        }
+        expanded
+    }
+
+    /// Raw-line dispatch (`dispatch(raw, ...)` in TS): Q2 macro
+    /// expansion, tokenization, `-local` stripping with the
+    /// `localForm` hook, then [`CommandBuffer::dispatch_with_fallback`].
+    /// Returns `None` for an empty command.
+    pub fn dispatch_line(&self, raw: &str) -> Result<Option<String>, String> {
+        let expanded_owned;
+        let raw_expanded: &str = if matches!(
+            self.dialect,
+            CommandDialect::Q2Classic | CommandDialect::Q2Rerelease
+        ) {
+            expanded_owned = self
+                .expand_q2_macros(raw)
+                .unwrap_or_else(|| raw.to_string());
+            &expanded_owned
+        } else {
+            raw
+        };
+        let source = split_at_nul(raw_expanded);
+        let tokens = crate::command_text::tokenize_command(
+            source,
+            self.dialect,
+            crate::command_text::CommandTextMode::Source,
+        );
+        if tokens.argv.is_empty() {
+            return Ok(None);
+        }
+        let mut argv = tokens.argv.clone();
+        if is_local_command(&argv) {
+            if let Some(form) = parse_local_form(&argv) {
+                if let Some(handler) = self.local_form.borrow().clone() {
+                    handler(&form);
+                }
+                argv = strip_local_flag(&tokens.argv);
+            }
+        }
+        if argv.is_empty() {
+            return Ok(None);
+        }
+        self.dispatch_with_fallback(&argv)
     }
     /// `executeBatch` in `src/core/commands/index.ts`: executes one
     /// bounded batch (`;` / newline separated, quote-aware) without

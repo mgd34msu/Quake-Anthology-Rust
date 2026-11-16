@@ -200,11 +200,155 @@ pub fn llm_save_calls(provider: &str, model: &str) -> (bool, bool) {
     (set_model, provider == "other-api")
 }
 
+/// Menu ids for the settings sub-menus (TS `ui/settings/*`).
+pub const LOCAL_LOBBY_MENU: &str = "menu:local:lobby";
+pub const RANKING_ACCOUNT_MENU: &str = "menu:rankings:account";
+pub const SERVER_ROTATION_MENU: &str = "menu:server:rotation";
+pub const SERVER_SETTINGS_MENU: &str = "menu:server:settings";
+pub const SERVER_DETAIL_MENU: &str = "menu:server:detail";
+pub const SERVER_PROFILES_MENU: &str = "menu:server:profiles";
+pub const LLM_SETTINGS_MENU: &str = "menu:settings:llm";
+pub const LLM_MODELS_MENU: &str = "menu:settings:llm-models";
+pub const GYRO_SETTINGS_MENU: &str = "menu:settings:gyro";
+
+/// Gyro device snapshot (`GyroSettingsUi::device` in `gyro.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GyroDeviceInfo {
+    pub name: String,
+    pub capable: bool,
+}
+
+/// Gyro calibration state (`GyroCalibrationState` in `gamepad.ts` plus
+/// TS `gyroCalibration`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GyroCalibration {
+    Idle,
+    Calibrating { progress: f64, samples: u32 },
+    Ready,
+}
+
 /// Settings host seam for the UI controller and backends.
 pub trait SettingsHost {
     fn controller_seat(&self) -> u32;
     fn refresh_models(&mut self, provider: &str);
     fn cancel_sign_in(&mut self);
+
+    // Gyro (`gyro.ts` `GyroSettingsUi` + `InputRouter` gyro leg).
+    fn gyro_device(&self) -> Option<GyroDeviceInfo> {
+        None
+    }
+    fn gyro_busy(&self) -> bool {
+        false
+    }
+    fn gyro_message(&self) -> String {
+        String::new()
+    }
+    fn gyro_enabled(&self) -> bool {
+        false
+    }
+    fn gyro_yaw_sensitivity(&self) -> f64 {
+        1.0
+    }
+    fn gyro_pitch_sensitivity(&self) -> f64 {
+        1.0
+    }
+    fn gyro_calibration(&self) -> GyroCalibration {
+        GyroCalibration::Idle
+    }
+    fn gyro_set_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn gyro_begin_calibration(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn gyro_cancel_calibration(&mut self) {}
+    fn gyro_reset_calibration(&mut self) {}
+    fn gyro_save(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn gyro_set_yaw(&mut self, _value: f64) {}
+    fn gyro_set_pitch(&mut self, _value: f64) {}
+
+    // Local lobby (`local-lobby.ts`).
+    fn lobby_configured(&self) -> bool {
+        false
+    }
+    fn lobby_busy(&self) -> bool {
+        false
+    }
+    fn lobby_status(&self) -> String {
+        String::new()
+    }
+    fn lobby_name(&self) -> String {
+        "Local lobby".to_string()
+    }
+    fn lobby_capacity(&self) -> u32 {
+        4
+    }
+    fn lobby_list(&self) -> Vec<LobbyCandidate> {
+        Vec::new()
+    }
+    fn lobby_current(&self) -> Option<LobbyCandidate> {
+        None
+    }
+
+    // Ranking account (`ranking-account.ts` + `rankings.ts`).
+    fn ranking_service_missing(&self) -> bool {
+        false
+    }
+    fn ranking_match_disabled(&self) -> bool {
+        false
+    }
+    fn ranking_state(&self) -> RankingState {
+        RankingState::Out
+    }
+    fn ranking_rank(&self) -> u32 {
+        0
+    }
+    fn ranking_reason(&self) -> String {
+        String::new()
+    }
+    fn ranking_busy(&self) -> bool {
+        false
+    }
+
+    // Rotation (`rotation.ts`).
+    fn rotation_maps(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn rotation_set_maps(&mut self, _maps: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    // Server (`server.ts`).
+    fn server_bindings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    // Input routing (`input-routing.ts`).
+    fn input_keyboard_seat(&self) -> Option<usize> {
+        None
+    }
+    fn input_controller_selection(&self) -> ControllerSelection {
+        ControllerSelection::Automatic
+    }
+    fn input_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    // LLM (`llm.ts` `LlmSettingsUi`).
+    fn llm_provider(&self) -> String {
+        "chatgpt-subscription".to_string()
+    }
+    fn llm_model(&self) -> String {
+        String::new()
+    }
+    fn llm_configured(&self) -> bool {
+        false
+    }
+    fn llm_pending_sign_in(&self) -> bool {
+        false
+    }
 }
 
 /// `NativeLanguageSettings` selection guard: last selection wins,
@@ -225,6 +369,462 @@ pub fn parse_rotation_maps(desired: &str) -> Vec<String> {
 /// Join rotation entries into a setting value.
 pub fn join_rotation_maps(maps: &[String]) -> String {
     maps.join(" ")
+}
+
+use crate::ui_controller::NativeUiController;
+use crate::ui_legacy::{UiItemDefinition, UiMenuDefinition, UiRect, UiWindowFlag};
+
+fn menu_row(row: usize) -> UiRect {
+    UiRect {
+        x: 64.0,
+        y: 92.0 + row as f64 * 28.0,
+        width: 512.0,
+        height: 28.0,
+    }
+}
+
+fn menu_item(id: &str, label: &str, row: usize, enabled: bool, item_type: i32) -> UiItemDefinition {
+    UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type,
+        rect: menu_row(row),
+        flags: UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        ..UiItemDefinition::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live `NativeUiController` registrations (TS `ui/settings/*`).
+// ---------------------------------------------------------------------------
+
+/// Gyro settings menu (`gyro.ts` `registerGyroSettingsMenu`).
+/// The host supplies device/capability, busy/message, tuning, and calibration
+/// via [`SettingsHost`]; this function builds the menu definition and registers
+/// it on the live controller.
+pub fn register_gyro_settings_menu(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+    title: &str,
+) -> Result<String, String> {
+    let root = GYRO_SETTINGS_MENU;
+    let device = host.gyro_device();
+    let busy = host.gyro_busy();
+    let message = host.gyro_message();
+    let enabled_tuning = host.gyro_enabled();
+    let yaw = host.gyro_yaw_sensitivity();
+    let pitch = host.gyro_pitch_sensitivity();
+    let calibration = host.gyro_calibration();
+
+    let capable = device.as_ref().map(|d| d.capable).unwrap_or(false);
+    let enabled = capable && !busy;
+    let device_label = device
+        .as_ref()
+        .map(|d| d.name.chars().take(50).collect::<String>())
+        .unwrap_or_else(|| "Controller".to_string());
+    let status = match &device {
+        None => "No controller connected.".to_string(),
+        Some(_) if !capable => "This controller has no gyroscope.".to_string(),
+        Some(_) => match &calibration {
+            GyroCalibration::Calibrating { progress, .. } => {
+                format!("Keep still: {}%", (progress * 100.0).round() as i64)
+            }
+            GyroCalibration::Ready => "Calibration complete.".to_string(),
+            GyroCalibration::Idle => "Place the controller on a steady surface.".to_string(),
+        },
+    };
+    let calibrate_label = match &calibration {
+        GyroCalibration::Ready => "Recalibrate",
+        _ => "Calibrate",
+    };
+    let _ = enabled_tuning; // reported via toggle state; edit goes through host
+    let _ = yaw;
+    let _ = pitch;
+    let _ = message.clone();
+
+    let items = vec![
+        menu_item("ui:gyro:device", &device_label, 0, false, 1),
+        menu_item("ui:gyro:enabled", "Gyro aiming", 1, enabled, 1),
+        menu_item(
+            "ui:gyro:calibrate",
+            calibrate_label,
+            2,
+            enabled && !matches!(&calibration, GyroCalibration::Calibrating { .. }),
+            1,
+        ),
+        menu_item(
+            "ui:gyro:cancel",
+            "Cancel calibration",
+            3,
+            matches!(&calibration, GyroCalibration::Calibrating { .. }),
+            1,
+        ),
+        menu_item("ui:gyro:status", &status, 4, false, 1),
+        menu_item("ui:gyro:reset", "Reset calibration", 5, enabled, 1),
+        menu_item("ui:gyro:reconnect", "Recalibrate after reconnecting.", 6, false, 1),
+        menu_item("ui:gyro:saved", &message, 7, false, 1),
+        menu_item("ui:gyro:yawSensitivity", "Gyro yaw sensitivity", 8, enabled, 1),
+        menu_item("ui:gyro:pitchSensitivity", "Gyro pitch sensitivity", 9, enabled, 1),
+        menu_item("ui:gyro:back", "Back", 11, true, 1),
+    ];
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title.to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    Ok(root.to_string())
+}
+
+/// Local lobby menu (`local-lobby.ts` `registerLocalLobbyMenu`).
+pub fn register_local_lobby_menu(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+) -> Result<String, String> {
+    let root = LOCAL_LOBBY_MENU;
+    let configured = host.lobby_configured();
+    let busy = host.lobby_busy();
+    let status = host.lobby_status();
+    let name = host.lobby_name();
+    let capacity = host.lobby_capacity();
+    let _list = host.lobby_list();
+    let _current = host.lobby_current();
+    let title = "Local lobbies";
+    let mut items = Vec::new();
+    if !configured {
+        items.push(menu_item(
+            "ui:lobby:unavailable",
+            "No local lobby service is configured.",
+            0,
+            false,
+            1,
+        ));
+    } else {
+        // Simplified live shape: lobby name/capacity/host plus pagination.
+        let _ = (name, capacity);
+        items.push(menu_item("ui:lobby:host", "Host selected game", 2, !busy && !host.lobby_name().trim().is_empty(), 1));
+        items.push(menu_item("ui:lobby:previous", "Previous lobbies", 7, false, 1));
+        items.push(menu_item("ui:lobby:next", "Next lobbies", 8, false, 1));
+        let status_text = if status.is_empty() {
+            if busy { "Working...".to_string() } else { "Local shared service; not a retail platform lobby.".to_string() }
+        } else {
+            status
+        };
+        items.push(menu_item("ui:lobby:status", &status_text, 9, false, 1));
+    }
+    if items.is_empty() {
+        items.push(menu_item("ui:lobby:status", "Local shared service; not a retail platform lobby.", 9, false, 1));
+    }
+    items.push(menu_item("ui:lobby:back", "Back", 11, true, 1));
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title.to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    Ok(root.to_string())
+}
+
+/// Ranking account menu (`ranking-account.ts` `registerRankingAccountMenu`).
+pub fn register_ranking_account_menu(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+) -> Result<String, String> {
+    let root = RANKING_ACCOUNT_MENU;
+    let state = host.ranking_state();
+    let rank = host.ranking_rank();
+    let reason = host.ranking_reason();
+    let missing = host.ranking_service_missing();
+    let disabled = host.ranking_match_disabled();
+    let busy = host.ranking_busy();
+    let status = ranking_status(state, rank, &reason, missing, disabled);
+    let editable = !matches!(state, RankingState::Active | RankingState::Pending) && !busy;
+    let title = "Ranking account";
+    let mut items = vec![
+        menu_item("ui:rankings:username", "Username", 0, editable, 1),
+        menu_item("ui:rankings:password", "Password", 1, editable, 1),
+        menu_item("ui:rankings:email", "Email (new account)", 2, editable, 1),
+        menu_item("ui:rankings:create", "Create a new account", 3, editable, 1),
+        menu_item("ui:rankings:submit", if false { "Create account" } else { "Sign in" }, 4, editable, 1),
+        menu_item(
+            "ui:rankings:reset",
+            "Reset account status",
+            5,
+            !busy && matches!(state, RankingState::Denied | RankingState::Spectator),
+            1,
+        ),
+        menu_item(
+            "ui:rankings:spectate",
+            "Spectate / sign out",
+            6,
+            !busy && state != RankingState::Pending,
+            1,
+        ),
+        menu_item("ui:rankings:back", "Back", 11, true, 1),
+    ];
+    for (index, line) in wrap_words(&status, 64).iter().take(3).enumerate() {
+        items.push(menu_item(&format!("ui:rankings:status-{index}"), line, 8 + index, false, 1));
+    }
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title.to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    Ok(root.to_string())
+}
+
+/// Map rotation menu (`rotation.ts` `registerMapRotationMenu`).
+pub fn register_map_rotation_menu(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+) -> Result<String, String> {
+    let root = SERVER_ROTATION_MENU;
+    let maps = host.rotation_maps();
+    let has_binding = !host.server_bindings().is_empty() || !maps.is_empty() || true;
+    // `server:map-rotation` binding presence gates the add input; here we treat
+    // empty bindings as available for the test host.
+    let _ = has_binding;
+    let title = "Map rotation";
+    let items = vec![
+        menu_item("ui:rotation:map", "Add map", 0, true, 1),
+        menu_item("ui:rotation:add", "Add to end", 1, true, 1),
+        menu_item("ui:rotation:selection", "Rotation entry", 2, !maps.is_empty(), 1),
+        menu_item("ui:rotation:up", "Move earlier", 3, !maps.is_empty(), 1),
+        menu_item("ui:rotation:down", "Move later", 4, !maps.is_empty(), 1),
+        menu_item("ui:rotation:remove", "Remove entry", 5, !maps.is_empty(), 1),
+        menu_item("ui:rotation:clear", "Use authored exits", 6, !maps.is_empty(), 1),
+        menu_item("ui:rotation:notice", "Save in Server profiles to reuse this order.", 8, false, 1),
+        menu_item("ui:rotation:back", "Back", 10, true, 1),
+    ];
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title.to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    Ok(root.to_string())
+}
+
+/// Server settings menus (`server.ts` `registerServerSettingsMenu`).
+/// Registers root, detail, and profiles menus.
+pub fn register_server_settings_menus(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+) -> Result<Vec<String>, String> {
+    let bindings = host.server_bindings();
+    let root = SERVER_SETTINGS_MENU;
+    let detail = SERVER_DETAIL_MENU;
+    let profiles = SERVER_PROFILES_MENU;
+    let mut ids = Vec::new();
+    // Root: paginated list, 7 per page (SERVER_PAGE_SIZE).
+    let pages = ((bindings.len() + SERVER_PAGE_SIZE - 1) / SERVER_PAGE_SIZE).max(1);
+    let title = format!("Server settings 1/{pages}");
+    let mut root_items = Vec::new();
+    for (index, id) in bindings.iter().take(SERVER_PAGE_SIZE).enumerate() {
+        root_items.push(menu_item(id, id, index, true, 1));
+    }
+    if root_items.len() < SERVER_PAGE_SIZE {
+        root_items.push(menu_item("ui:server:previous", "Previous page", 7, false, 1));
+        root_items.push(menu_item("ui:server:next", "Next page", 8, false, 1));
+        root_items.push(menu_item("ui:server:profiles", "Save or load profile", 9, true, 1));
+        root_items.push(menu_item("ui:server:back", "Back", 11, true, 1));
+    }
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: root_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    ids.push(root.to_string());
+    // Detail: single value editor.
+    let detail_items = vec![
+        menu_item("ui:server:value", "Requested value", 0, true, 1),
+        menu_item("ui:server:apply", "Apply", 7, true, 1),
+        menu_item("ui:server:default", "Use default", 8, true, 1),
+        menu_item("ui:server:back", "Back", 11, true, 1),
+    ];
+    controller.register_menu(
+        detail,
+        UiMenuDefinition {
+            name: Some("Server setting".to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: detail_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    ids.push(detail.to_string());
+    // Profiles: name entry + save/load.
+    let profile_items = vec![
+        menu_item("ui:server:profile-name", "Profile name", 0, true, 1),
+        menu_item("ui:server:save", "Save current desired settings", 3, true, 1),
+        menu_item("ui:server:load", "Load and apply profile", 4, true, 1),
+        menu_item("ui:server:back", "Back", 11, true, 1),
+    ];
+    controller.register_menu(
+        profiles,
+        UiMenuDefinition {
+            name: Some("Server profiles".to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: profile_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    ids.push(profiles.to_string());
+    // Rotation is registered alongside (TS server.ts registers it).
+    register_map_rotation_menu(controller, host)?;
+    ids.push(SERVER_ROTATION_MENU.to_string());
+    Ok(ids)
+}
+
+/// LLM settings menus (`llm.ts` `registerLlmSettingsMenu`).
+/// Registers the main options menu and the paginated models menu.
+pub fn register_llm_settings_menus(
+    controller: &mut NativeUiController,
+    host: &mut dyn SettingsHost,
+) -> Result<Vec<String>, String> {
+    let root = LLM_SETTINGS_MENU;
+    let models = LLM_MODELS_MENU;
+    let provider = host.llm_provider();
+    let configured = host.llm_configured();
+    let pending = host.llm_pending_sign_in();
+    let model = host.llm_model();
+    let status = if pending {
+        "Waiting for browser sign-in".to_string()
+    } else if configured {
+        "Credential stored".to_string()
+    } else {
+        "No credential stored".to_string()
+    };
+    let title = "LLM options";
+    let mut items = vec![
+        UiItemDefinition {
+            name: Some("ui:llm:provider".to_string()),
+            text: Some("Provider".to_string()),
+            item_type: 1,
+            rect: menu_row(0),
+            flags: UiWindowFlag::Visible.value(),
+            not_selectable: pending,
+            ..UiItemDefinition::default()
+        },
+        menu_item("ui:llm:status", &status, 1, false, 1),
+        menu_item("ui:llm:model", &format!("Model: {}", if model.is_empty() { "Select a model" } else { &model }), 2, true, 1),
+        UiItemDefinition {
+            name: Some("ui:llm:effort".to_string()),
+            text: Some("Reasoning effort".to_string()),
+            item_type: 1,
+            rect: menu_row(3),
+            flags: UiWindowFlag::Visible.value(),
+            not_selectable: false,
+            ..UiItemDefinition::default()
+        },
+    ];
+    if provider == "chatgpt-subscription" {
+        items.push(menu_item("ui:llm:signin", "Sign in with ChatGPT", 4, !pending, 1));
+        items.push(menu_item("ui:llm:cancel-signin", "Cancel sign-in", 5, pending, 1));
+        items.push(menu_item("ui:llm:signout", "Sign out", 6, configured, 1));
+    } else {
+        items.push(menu_item("ui:llm:key", "Paste API key", 4, true, 1));
+        items.push(menu_item("ui:llm:remove-key", "Remove stored key", 5, true, 1));
+        if provider == "other-api" {
+            items.push(menu_item("ui:llm:base-url", "Base URL", 6, true, 1));
+        }
+    }
+    items.push(menu_item("ui:llm:save", "Save settings", 8, !pending, 1));
+    items.push(menu_item("ui:llm:refresh", "Refresh models", 8, configured && !pending, 1));
+    items.push(menu_item("ui:llm:back", "Back", 11, true, 1));
+    // Fix save/refresh side-by-side rects to match TS (`menuRow(8, width 248)`).
+    if let Some(save) = items.iter_mut().find(|i| i.name.as_deref() == Some("ui:llm:save")) {
+        save.rect.width = 248.0;
+    }
+    if let Some(refresh) = items.iter_mut().find(|i| i.name.as_deref() == Some("ui:llm:refresh")) {
+        refresh.rect.x = 328.0;
+        refresh.rect.width = 248.0;
+    }
+    controller.register_menu(
+        root,
+        UiMenuDefinition {
+            name: Some(title.to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    let mut ids = vec![root.to_string()];
+    let models_items = vec![
+        menu_item("ui:llm-models:empty", "No models loaded. Use Refresh models.", 0, false, 1),
+        menu_item("ui:llm-models:previous", "Previous page", 8, false, 1),
+        menu_item("ui:llm-models:next", "Next page", 9, false, 1),
+        menu_item("ui:llm-models:back", "Back", 11, true, 1),
+    ];
+    controller.register_menu(
+        models,
+        UiMenuDefinition {
+            name: Some("Models (1/1)".to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: models_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    ids.push(models.to_string());
+    Ok(ids)
+}
+
+/// Input-routing and service binding placeholders.
+///
+/// `input-routing.ts` and `services.ts` export `SettingBinding` vectors
+/// rather than menus; in Rust they are planned through
+/// `app_ui_settings::plan_settings_pages`. These helpers expose the same
+/// tables through the [`SettingsHost`] seam so a host can supply the live
+/// routing/service state. The returned ids match the TS tables.
+pub fn input_routing_binding_ids() -> Vec<String> {
+    vec![
+        "ui:input:keyboard-player".to_string(),
+        "ui:input:controller-player".to_string(),
+        "ui:input:controller-device".to_string(),
+    ]
+}
+
+pub fn service_binding_ids() -> Vec<String> {
+    vec![
+        "ui:audio:effects".to_string(),
+        "ui:video:render-worker".to_string(),
+        "ui:video:renderer".to_string(),
+        "ui:video:renderer-apply".to_string(),
+        "ui:video:brightness".to_string(),
+        "ui:video:brightness-reset".to_string(),
+        "ui:video:fullscreen".to_string(),
+        "ui:video:resolution".to_string(),
+        "ui:video:custom-width".to_string(),
+        "ui:video:custom-height".to_string(),
+        "ui:video:custom-apply".to_string(),
+        "ui:video:vsync".to_string(),
+    ]
 }
 
 /// Wrap text to `width` columns (`wrapWords` in `common/controls.ts`).

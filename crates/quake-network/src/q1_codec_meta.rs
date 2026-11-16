@@ -65,6 +65,121 @@ pub fn read_protocol_flags(reader: &mut MessageReader<'_>, is_rmq: bool) -> i32 
     }
 }
 
+// ---------------------------------------------------------------------------
+// `ProtocolCodec` identities and factories (`nq15.ts`, `qw28.ts`,
+// `qw29.ts`, `wide.ts` in `src/network/q1/codecs/`).
+// ---------------------------------------------------------------------------
+
+/// `NQ15_MAX_MSGLEN` (`nq15.ts`).
+pub const NQ15_MAX_MSGLEN: usize = 8000;
+/// `NQ15_MAX_DATAGRAM` (`nq15.ts`).
+pub const NQ15_MAX_DATAGRAM: usize = 1024;
+/// `NQ15_MAX_PRECACHE` (`nq15.ts`).
+pub const NQ15_MAX_PRECACHE: usize = 256;
+/// `WIDE_MAX_MSGLEN` (`wide.ts`).
+pub const WIDE_MAX_MSGLEN: usize = 64000;
+/// `WIDE_MAX_DATAGRAM` (`wide.ts`).
+pub const WIDE_MAX_DATAGRAM: usize = 64000;
+/// `WIDE_MAX_PRECACHE` (`wide.ts`).
+pub const WIDE_MAX_PRECACHE: usize = 65536;
+/// `MAX_MSGLEN` (`wire-types.ts`, QuakeWorld datagram cap).
+pub const QW28_MAX_MSGLEN: usize = 1450;
+/// `MAX_DATAGRAM` (`wire-types.ts`, QuakeWorld datagram cap).
+pub const QW28_MAX_DATAGRAM: usize = 1450;
+/// `QW28_MAX_ENTITY_NUMBER` (`qw28.ts`).
+pub const QW28_MAX_ENTITY_NUMBER: usize = 512;
+/// `QW28_MAX_PRECACHE` (`qw28.ts`).
+pub const QW28_MAX_PRECACHE: usize = 256;
+/// `MAX_PACKET_ENTITIES` (`qw-constants.ts`).
+pub const QW_MAX_PACKET_ENTITIES: usize = 64;
+/// `PROTOCOL_QW_WIDE` (`qw29.ts`).
+pub const PROTOCOL_QW_WIDE: i32 = 29;
+/// `QW29_DEFAULT_FLAGS` (`qw29.ts`): `PRFL_INT32COORD | PRFL_SHORTANGLE`.
+pub const QW29_DEFAULT_FLAGS: i32 = (1 << 7) | (1 << 1);
+/// `QW29_MAX_ENTITY_NUMBER` (`qw29.ts`).
+pub const QW29_MAX_ENTITY_NUMBER: usize = 65536;
+/// `MAX_MODELS` (`wire-types.ts`, QW29 precache cap).
+pub const QW29_MAX_PRECACHE: usize = 8192;
+
+/// One `ProtocolCodec`'s profile fields (`codec.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1Codec {
+    pub protocol: i32,
+    pub name: &'static str,
+    pub max_msglen: usize,
+    pub max_datagram: usize,
+    pub max_precache: usize,
+    pub default_flags: i32,
+}
+
+/// One `QwProtocolCodec` (`codec.ts`): a `ProtocolCodec` profile
+/// plus the QuakeWorld-only entity/packet limits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwCodec {
+    pub base: Q1Codec,
+    pub max_entity_number: usize,
+    pub max_packet_entities: usize,
+}
+
+/// `createNq15Codec` profile (`nq15.ts`).
+pub fn create_nq15_codec() -> Q1Codec {
+    Q1Codec {
+        protocol: 15,
+        name: "NetQuake",
+        max_msglen: NQ15_MAX_MSGLEN,
+        max_datagram: NQ15_MAX_DATAGRAM,
+        max_precache: NQ15_MAX_PRECACHE,
+        default_flags: 0,
+    }
+}
+
+/// `createQw28Codec` profile (`qw28.ts`).
+pub fn create_qw28_codec() -> QwCodec {
+    QwCodec {
+        base: Q1Codec {
+            protocol: 28,
+            name: "QuakeWorld",
+            max_msglen: QW28_MAX_MSGLEN,
+            max_datagram: QW28_MAX_DATAGRAM,
+            max_precache: QW28_MAX_PRECACHE,
+            default_flags: 0,
+        },
+        max_entity_number: QW28_MAX_ENTITY_NUMBER,
+        max_packet_entities: QW_MAX_PACKET_ENTITIES,
+    }
+}
+
+/// `createQw29Codec` profile (`qw29.ts`): QW28 plus the wide
+/// precache cap, 16-bit entity numbers, and the short-angle /
+/// 32-bit-coordinate default flags.
+pub fn create_qw29_codec() -> QwCodec {
+    QwCodec {
+        base: Q1Codec {
+            protocol: PROTOCOL_QW_WIDE,
+            name: "QuakeWorld wide",
+            max_msglen: QW28_MAX_MSGLEN,
+            max_datagram: QW28_MAX_DATAGRAM,
+            max_precache: QW29_MAX_PRECACHE,
+            default_flags: QW29_DEFAULT_FLAGS,
+        },
+        max_entity_number: QW29_MAX_ENTITY_NUMBER,
+        max_packet_entities: QW_MAX_PACKET_ENTITIES,
+    }
+}
+
+/// `makeWideCodec` profile (`wide.ts`): FitzQuake/RMQ-style wide
+/// codec with caller-supplied protocol, name, and default flags.
+pub fn make_wide_codec(protocol: i32, name: &'static str, default_flags: i32) -> Q1Codec {
+    Q1Codec {
+        protocol,
+        name,
+        max_msglen: WIDE_MAX_MSGLEN,
+        max_datagram: WIDE_MAX_DATAGRAM,
+        max_precache: WIDE_MAX_PRECACHE,
+        default_flags,
+    }
+}
+
 #[cfg(test)]
 mod q1_codec_meta_tests {
     use super::*;

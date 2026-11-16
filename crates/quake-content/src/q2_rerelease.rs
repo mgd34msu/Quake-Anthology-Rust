@@ -196,6 +196,75 @@ pub fn rerelease_debug_lifetime(seconds: f64) -> u32 {
     (scaled.trunc() as i64) as u64 as u32
 }
 
+// ---------------------------------------------------------------------------
+// Live hook seam (`rerelease/types.ts` `Q2RereleaseHooks` +
+// `Q2RereleaseEvent`). The event union is owned by
+// `quake_contracts::session` (see `SimulationPresentation` unions);
+// it is re-exported here so rerelease hosts import it from the
+// content seam. Seat identity, BSP clipping and navigation stay
+// host-owned behind the trait below.
+// ---------------------------------------------------------------------------
+
+pub use quake_contracts::session::Q2RereleaseEvent;
+
+use crate::q2_missionpack_state::{ActorId, Q2Entity, Q2GameServices, Vec3};
+
+/// Navigation outcome (`navigation` in `Q2RereleaseHooks`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RereleaseNavigation {
+    Path {
+        distance_squared: f64,
+        points: Vec<Vec3>,
+    },
+    NoNavigation,
+    Unreachable,
+}
+
+/// Seat identity (`playerIdentity` result).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleasePlayerIdentity {
+    pub seat: i32,
+    pub social_id: String,
+}
+
+/// Expansion powerups (`expansionPowerups` result).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RereleaseExpansionPowerups {
+    pub double_until: f64,
+    pub quad_fire_until: f64,
+    pub ir_until: f64,
+}
+
+/// `Q2RereleaseHooks` seam (`rerelease/types.ts`). Optional (`?`)
+/// members get `false` / `None` / no-op defaults; the host overrides
+/// them when the expansion is installed.
+pub trait Q2RereleaseHooks {
+    fn emit(&mut self, event: Q2RereleaseEvent);
+    fn light_style(&self, style: i32) -> String;
+    fn player_identity(&self, actor: ActorId) -> RereleasePlayerIdentity;
+    fn clip_trigger(&mut self, trigger: &Q2Entity, player: ActorId, game: &Q2GameServices) -> bool;
+    fn navigation(&self, start: Vec3, goal: Vec3, actor: Option<ActorId>) -> RereleaseNavigation;
+    fn monsters_searching(&self, player: Option<ActorId>) -> bool;
+    fn monster_holds_health_bar(&self, monster: ActorId) -> bool {
+        let _ = monster;
+        false
+    }
+    fn expansion_powerups(&self, player: ActorId) -> Option<RereleaseExpansionPowerups> {
+        let _ = player;
+        None
+    }
+    fn clear_expansion_powerups(&mut self, player: ActorId) {
+        let _ = player;
+    }
+    fn player_collision(&mut self, player: ActorId, collide: bool) {
+        let _ = (player, collide);
+    }
+    fn grounded_on_world(&self, player: ActorId) -> bool;
+    fn push_player(&mut self, player: ActorId, velocity: Vec3);
+    fn set_actor_gravity(&mut self, actor: ActorId, gravity: f64);
+    fn set_world_gravity(&mut self, gravity: f64);
+}
+
 #[cfg(test)]
 mod rerelease_tests {
     use super::*;
