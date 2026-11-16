@@ -30,6 +30,14 @@ pub fn checkpoint_error(saved: &SavedActor) -> String {
         saved.slot, saved.generation
     )
 }
+/// Decode a saved actor (`restoreQ2Actor`): the host resolves the saved
+/// id through `actors.resolveSaved`; a missing actor is an error.
+pub fn restore_actor(
+    saved: &SavedActor,
+    resolve_saved: &impl Fn(&SavedActor) -> Option<(i32, i32)>,
+) -> Result<(i32, i32), String> {
+    resolve_saved(saved).ok_or_else(|| checkpoint_error(saved))
+}
 /// Counter presence rule (pure count of checkpoint counters).
 pub fn counters_len(counters: usize) -> usize {
     counters
@@ -251,6 +259,162 @@ pub fn save_intermission(inter: &IntermissionCheckpoint) -> IntermissionCheckpoi
     inter.clone()
 }
 
+/// Live landmark carry (`Q2LandmarkCarry`); the checkpoint swaps the
+/// `player` actor for a saved reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveLandmarkCarry {
+    pub player: (i32, i32),
+    pub name: String,
+    pub relative_origin: [f64; 3],
+    pub relative_velocity: [f64; 3],
+    pub relative_view_angles: [f64; 3],
+}
+
+/// Live intermission (`Q2Intermission`): playing vs. intermission.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveIntermission {
+    Playing,
+    Intermission {
+        map: String,
+        started: f64,
+        exit: bool,
+        landmark: Option<LiveLandmarkCarry>,
+    },
+}
+
+/// Encode: capture a live intermission as a checkpoint (the landmark
+/// player is saved as a slot/generation pair).
+pub fn save_live_intermission(inter: &LiveIntermission) -> IntermissionCheckpoint {
+    match inter {
+        LiveIntermission::Playing => IntermissionCheckpoint::Playing,
+        LiveIntermission::Intermission {
+            map,
+            started,
+            exit,
+            landmark,
+        } => IntermissionCheckpoint::Intermission {
+            map: map.clone(),
+            started: *started,
+            exit: *exit,
+            landmark: landmark.as_ref().map(|carry| SavedLandmarkCarry {
+                player: SavedActor {
+                    slot: carry.player.0,
+                    generation: carry.player.1,
+                },
+                name: carry.name.clone(),
+                relative_origin: carry.relative_origin,
+                relative_velocity: carry.relative_velocity,
+                relative_view_angles: carry.relative_view_angles,
+            }),
+        },
+    }
+}
+
+/// Decode: restore a checkpoint intermission into a live one. The
+/// landmark player resolves through `restoreQ2Actor`, so a missing
+/// actor is an error.
+pub fn restore_live_intermission(
+    cp: &IntermissionCheckpoint,
+    resolve_saved: &impl Fn(&SavedActor) -> Option<(i32, i32)>,
+) -> Result<LiveIntermission, String> {
+    Ok(match cp {
+        IntermissionCheckpoint::Playing => LiveIntermission::Playing,
+        IntermissionCheckpoint::Intermission {
+            map,
+            started,
+            exit,
+            landmark,
+        } => LiveIntermission::Intermission {
+            map: map.clone(),
+            started: *started,
+            exit: *exit,
+            landmark: match landmark {
+                None => None,
+                Some(carry) => Some(LiveLandmarkCarry {
+                    player: restore_actor(&carry.player, resolve_saved)?,
+                    name: carry.name.clone(),
+                    relative_origin: carry.relative_origin,
+                    relative_velocity: carry.relative_velocity,
+                    relative_view_angles: carry.relative_view_angles,
+                }),
+            },
+        },
+    })
+}
+
+/// Restored players module state (`Q2Players.restore` result).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredPlayers {
+    pub corpse_index: i32,
+    pub death_animation: i32,
+    pub pain_animation: i32,
+    pub rules: Q2PlayerRules,
+    pub intermission: LiveIntermission,
+    pub players: Vec<((i32, i32), Q2PlayerState)>,
+}
+
+/// Encode: capture the live players module (`Q2Players.capture`).
+/// Each live `(actor, state)` row saves its actor and chase target.
+pub fn capture_players_checkpoint(
+    corpse_index: i32,
+    death_animation: i32,
+    pain_animation: i32,
+    rules: &Q2PlayerRules,
+    intermission: &LiveIntermission,
+    players: &[((i32, i32), Q2PlayerState)],
+) -> Q2PlayersCheckpoint {
+    Q2PlayersCheckpoint {
+        version: PLAYER_CHECKPOINT_VERSION,
+        corpse_index,
+        death_animation,
+        pain_animation,
+        rules: rules.clone(),
+        intermission: save_live_intermission(intermission),
+        players: players
+            .iter()
+            .map(|(actor, state)| SavedPlayer {
+                actor: SavedActor {
+                    slot: actor.0,
+                    generation: actor.1,
+                },
+                state: save_player_state(state),
+            })
+            .collect(),
+    }
+}
+
+/// Decode: restore a players checkpoint (`Q2Players.restore`). The
+/// landmark player and each player actor resolve through
+/// `restoreQ2Actor`; a player whose actor has no live source entity
+/// (`game.entity(owner.id) === null`) is an error. Chase targets are
+/// plain saved references (`actors.referenceSaved`).
+pub fn restore_players_checkpoint(
+    cp: &Q2PlayersCheckpoint,
+    resolve_saved: &impl Fn(&SavedActor) -> Option<(i32, i32)>,
+    reference_saved: &impl Fn(&SavedActor) -> (i32, i32),
+    has_source_wrapper: &impl Fn(&(i32, i32)) -> bool,
+) -> Result<RestoredPlayers, String> {
+    let intermission = restore_live_intermission(&cp.intermission, resolve_saved)?;
+    let mut players: Vec<((i32, i32), Q2PlayerState)> = Vec::new();
+    for entry in &cp.players {
+        let owner = restore_actor(&entry.actor, resolve_saved)?;
+        if !has_source_wrapper(&owner) {
+            return Err(
+                "Q2 player checkpoint references missing source wrapper".to_string(),
+            );
+        }
+        players.push((owner, restore_player_state(&entry.state, reference_saved)));
+    }
+    Ok(RestoredPlayers {
+        corpse_index: cp.corpse_index,
+        death_animation: cp.death_animation,
+        pain_animation: cp.pain_animation,
+        rules: cp.rules.clone(),
+        intermission,
+        players,
+    })
+}
+
 /// Character entity pick (`Q2Entity` subset in `Q2CharacterCheckpoint`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedCharacterEntity {
@@ -369,6 +533,59 @@ pub struct Q2CharacterCheckpoint {
 /// Character checkpoint version valid: only 1.
 pub fn character_version_valid(version: i32) -> bool {
     version == PLAYER_CHECKPOINT_VERSION
+}
+
+/// Restored character actor state (`Q2CharacterActor.restore` result).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredCharacter {
+    pub pain_index: i32,
+    pub death_index: i32,
+    pub state: Q2PlayerState,
+    pub rules: Q2PlayerRules,
+    pub entity: SavedCharacterEntity,
+    pub last_attack: Option<LiveAttack>,
+}
+
+/// Encode: capture a live character (`Q2CharacterActor.capture`). The
+/// entity pick, player state, rules, and last attack are cloned; the
+/// chase target and attack actors are saved as actor references.
+pub fn capture_character_checkpoint(
+    pain_index: i32,
+    death_index: i32,
+    state: &Q2PlayerState,
+    rules: &Q2PlayerRules,
+    entity: &SavedCharacterEntity,
+    last_attack: Option<&LiveAttack>,
+) -> Q2CharacterCheckpoint {
+    Q2CharacterCheckpoint {
+        version: PLAYER_CHECKPOINT_VERSION,
+        pain_index,
+        death_index,
+        state: save_player_state(state),
+        rules: rules.clone(),
+        entity: entity.clone(),
+        last_attack: last_attack.map(save_attack),
+    }
+}
+
+/// Decode: restore a character checkpoint (`Q2CharacterActor.restore`).
+/// The caller-supplied actor resolver restores the chase target and
+/// the last-attack actors; all other values are cloned as saved.
+pub fn restore_character_checkpoint(
+    cp: &Q2CharacterCheckpoint,
+    resolve: &impl Fn(&SavedActor) -> (i32, i32),
+) -> RestoredCharacter {
+    RestoredCharacter {
+        pain_index: cp.pain_index,
+        death_index: cp.death_index,
+        state: restore_player_state(&cp.state, resolve),
+        rules: cp.rules.clone(),
+        entity: cp.entity.clone(),
+        last_attack: cp
+            .last_attack
+            .as_ref()
+            .map(|attack| restore_attack(attack, resolve)),
+    }
 }
 
 // ---------------------------------------------------------------------------
