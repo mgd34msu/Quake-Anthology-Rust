@@ -1378,9 +1378,28 @@ fn right_vector(view_angles: [f64; 3]) -> [f64; 3] {
 impl Q2CharacterActor {
     /// `endFrame`: view height, world effects, body roll, bob, falling
     /// damage, damage feedback, build view, footstep event, client effects
-    /// and client animation — in source order.
+    /// and client animation — in source order. Thin wrapper over
+    /// `end_frame_application` with the deterministic random picks
+    /// (`EndFrameRandoms::default()`); only the bag outcome is returned.
     pub fn end_frame(&mut self, inputs: &CharacterEndFrameInputs) -> CharacterEndFrameOutcome {
-        use crate::q2_environment::{q2_falling_damage, q2_world_effects, EnvEvent, FallingInputs, WorldEffectsInputs, WorldEffectsState};
+        self.end_frame_application(inputs, EndFrameRandoms::default())
+            .outcome
+    }
+
+    /// Full `endFrame`: the `end_frame` outcome plus the ordered
+    /// application trace (world-effect sounds/damages/noises, body-angles
+    /// write, falling damage, pain sound, powerup warning beep, view
+    /// emit, entity-event/effect emit, loop sounds, show) in source emit
+    /// order. `randoms` carries the frame's `host.random()` draws (world
+    /// gurp/burn coins, pain-sound variant). On intermission the trace is
+    /// the power beep (when due) and the view emit only — the source
+    /// returns after `host.view` with no body write or show.
+    pub fn end_frame_application(
+        &mut self,
+        inputs: &CharacterEndFrameInputs,
+        randoms: EndFrameRandoms,
+    ) -> EndFrameApplicationPlan {
+        use crate::q2_environment::{q2_falling_damage, q2_world_effects_coined, EnvEvent, FallingInputs, WorldEffectsInputs, WorldEffectsState};
         use crate::q2_view::{q2_build_view, q2_client_loop, q2_damage_feedback, q2_effects, q2_loop_sound, Q2EffectsInput, Q2AnimState, DamageFeedbackState};
         let now = inputs.now;
         if inputs.intermission {
@@ -1388,22 +1407,36 @@ impl Q2CharacterActor {
             let build_inputs = self.build_view_inputs(inputs, 0);
             let view = q2_build_view(&mut build_state, &build_inputs, inputs.rules);
             self.apply_build_view(&build_state, &view);
-            return CharacterEndFrameOutcome {
-                view,
-                body_angles: [0.0, 0.0, 0.0],
-                entity_event: None,
-                effect_event: None,
-                sounds: Vec::new(),
-                damages: Vec::new(),
-                wet_flag: None,
-                pain_sound_severity: None,
-                loop_stop: None,
-                loop_start: None,
-                view_height: self.view_height,
-                noises: Vec::new(),
-                effect_emit: None,
-                loop_emits: Vec::new(),
-                show: None,
+            // The power beep fires inside `q2BuildView` even on
+            // intermission, before `host.view` receives the view.
+            let mut steps = Vec::new();
+            if let Some(path) = view.power_sound {
+                steps.push(EndFrameStep::Sound(sound_emit(
+                    path,
+                    crate::q2_view::POWER_SOUND_CHANNEL,
+                    inputs.body_origin,
+                )));
+            }
+            steps.push(EndFrameStep::View(view.clone()));
+            return EndFrameApplicationPlan {
+                outcome: CharacterEndFrameOutcome {
+                    view,
+                    body_angles: [0.0, 0.0, 0.0],
+                    entity_event: None,
+                    effect_event: None,
+                    sounds: Vec::new(),
+                    damages: Vec::new(),
+                    wet_flag: None,
+                    pain_sound_severity: None,
+                    loop_stop: None,
+                    loop_start: None,
+                    view_height: self.view_height,
+                    noises: Vec::new(),
+                    effect_emit: None,
+                    loop_emits: Vec::new(),
+                    show: None,
+                },
+                steps,
             };
         }
         self.view_height = eye_height(self.state.gibbed, self.state.dead, inputs.ducked);
@@ -1411,6 +1444,7 @@ impl Q2CharacterActor {
         let mut damages: Vec<(i32, i32, i32)> = Vec::new();
         let mut noises: Vec<NoiseEmit> = Vec::new();
         let mut wet_flag: Option<bool> = None;
+        let mut steps: Vec<EndFrameStep> = Vec::new();
         if self.environment {
             let mut water_state = WorldEffectsState {
                 old_water_level: self.state.old_water_level,
@@ -1422,7 +1456,7 @@ impl Q2CharacterActor {
                 noclip: self.state.noclip,
                 spectator: self.state.spectator,
             };
-            let events = q2_world_effects(
+            let events = q2_world_effects_coined(
                 &mut water_state,
                 &WorldEffectsInputs {
                     water_level: inputs.water_level,
@@ -1433,17 +1467,38 @@ impl Q2CharacterActor {
                     enviro_until: inputs.enviro_until,
                     invulnerability_until: inputs.invulnerability_until,
                 },
+                randoms.gurp < 0.5,
+                randoms.burn < 0.5,
             );
             // Noises execute through the context noise gate at the body
             // origin; generic events are never produced by world effects.
+            // The trace keeps the source order across event kinds.
             for env_event in &events {
                 match env_event {
-                    EnvEvent::Sound { path, channel } => sounds.push((*path, *channel)),
-                    EnvEvent::Damage { amount, means, flags } => damages.push((*amount, *means, *flags)),
-                    EnvEvent::FlagWet(wet) => wet_flag = Some(*wet),
+                    EnvEvent::Sound { path, channel } => {
+                        sounds.push((*path, *channel));
+                        steps.push(EndFrameStep::Sound(sound_emit(
+                            path,
+                            i32::from(*channel),
+                            inputs.body_origin,
+                        )));
+                    }
+                    EnvEvent::Damage { amount, means, flags } => {
+                        damages.push((*amount, *means, *flags));
+                        steps.push(EndFrameStep::EnvironmentDamage {
+                            amount: *amount,
+                            means: *means,
+                            flags: *flags,
+                        });
+                    }
+                    EnvEvent::FlagWet(wet) => {
+                        wet_flag = Some(*wet);
+                        steps.push(EndFrameStep::SetWetFlag(*wet));
+                    }
                     EnvEvent::Noise => {
                         if let Some(noise) = self.noise_emit(inputs.entity_flags, inputs.body_origin, now) {
                             noises.push(noise);
+                            steps.push(EndFrameStep::Noise(noise));
                         }
                     }
                     EnvEvent::Event(_) => {}
@@ -1469,6 +1524,7 @@ impl Q2CharacterActor {
                 roll * 4.0,
             ]
         };
+        steps.push(EndFrameStep::WriteBodyAngles(body_angles));
         let speed = (inputs.body_velocity[0].powi(2) + inputs.body_velocity[1].powi(2)).sqrt();
         if speed < 5.0 {
             self.state.bob_move = 0.0;
@@ -1503,6 +1559,11 @@ impl Q2CharacterActor {
             }
             if let Some((amount, means)) = outcome.damage {
                 damages.push((amount, means, 0));
+                steps.push(EndFrameStep::EnvironmentDamage {
+                    amount,
+                    means,
+                    flags: 0,
+                });
             }
             self.state.landmark_free_fall = outcome.landmark_free_fall;
             if let Some(noise_time) = outcome.landmark_noise_time {
@@ -1535,7 +1596,7 @@ impl Q2CharacterActor {
             inputs.body_origin,
             inputs.view_angles,
             now,
-            0.0,
+            randoms.pain,
         );
         self.pain_index = feedback.pain_index;
         self.state.damage_alpha = feedback_state.damage_alpha;
@@ -1553,10 +1614,25 @@ impl Q2CharacterActor {
         if let Some((first, _)) = feedback.pain_frame {
             self.frame = first;
         }
+        if let Some(path) = &feedback.pain_sound {
+            steps.push(EndFrameStep::Sound(sound_emit(
+                path,
+                crate::q2_view::PAIN_SOUND_CHANNEL,
+                inputs.body_origin,
+            )));
+        }
         let mut build_state = self.build_view_state();
         let build_inputs = self.build_view_inputs(inputs, feedback.flashes);
         let view = q2_build_view(&mut build_state, &build_inputs, inputs.rules);
         self.apply_build_view(&build_state, &view);
+        if let Some(path) = view.power_sound {
+            steps.push(EndFrameStep::Sound(sound_emit(
+                path,
+                crate::q2_view::POWER_SOUND_CHANNEL,
+                inputs.body_origin,
+            )));
+        }
+        steps.push(EndFrameStep::View(view.clone()));
         let cycle = crate::q2_view::bob_cycle(crate::q2_view::bob_time(inputs.ducked, self.state.bob_time));
         if self.state.event.is_empty()
             && inputs.grounded
@@ -1570,9 +1646,13 @@ impl Q2CharacterActor {
         } else {
             let pending = std::mem::take(&mut self.state.event);
             match event_code(&pending) {
-                Some(code) => (Some(code), None, None),
+                Some(code) => {
+                    steps.push(EndFrameStep::EntityEvent(code));
+                    (Some(code), None, None)
+                }
                 None => {
                     let emit = effect_emit(&pending, inputs.body_origin);
+                    steps.push(EndFrameStep::Effect(emit.clone()));
                     (None, Some(pending), Some(emit))
                 }
             }
@@ -1600,6 +1680,9 @@ impl Q2CharacterActor {
         let loop_change = q2_client_loop(&self.state.loop_sound.clone(), desired_loop);
         self.state.loop_sound = loop_change.loop_sound.clone();
         let loop_emits = loop_sound_emits(&loop_change.stop, &loop_change.start, inputs.body_origin);
+        for emit in &loop_emits {
+            steps.push(EndFrameStep::Sound(emit.clone()));
+        }
         if inputs.animate_q2 && !self.state.gibbed {
             let mut anim = Q2AnimState {
                 priority: self.state.animation_priority,
@@ -1620,22 +1703,27 @@ impl Q2CharacterActor {
             self.state.animation_end = anim.end;
         }
         self.state.old_velocity = inputs.body_velocity;
-        CharacterEndFrameOutcome {
-            view,
-            body_angles,
-            entity_event,
-            effect_event,
-            sounds,
-            damages,
-            wet_flag,
-            pain_sound_severity: feedback.pain_sound_severity,
-            loop_stop: loop_change.stop,
-            loop_start: loop_change.start,
-            view_height: self.view_height,
-            noises,
-            effect_emit: pending_effect,
-            loop_emits,
-            show: Some(self.show_emit_default()),
+        let show = self.show_emit_default();
+        steps.push(EndFrameStep::Show(show.clone()));
+        EndFrameApplicationPlan {
+            outcome: CharacterEndFrameOutcome {
+                view,
+                body_angles,
+                entity_event,
+                effect_event,
+                sounds,
+                damages,
+                wet_flag,
+                pain_sound_severity: feedback.pain_sound_severity,
+                loop_stop: loop_change.stop,
+                loop_start: loop_change.start,
+                view_height: self.view_height,
+                noises,
+                effect_emit: pending_effect,
+                loop_emits,
+                show: Some(show),
+            },
+            steps,
         }
     }
 
@@ -1696,6 +1784,70 @@ impl Q2CharacterActor {
         self.state.damage_roll = state.damage_roll;
         self.state.old_view_angles = view.angles;
     }
+}
+
+// ---------------------------------------------------------------------------
+// End-frame application trace (`character.ts` `endFrame` as one ordered
+// plan, mirroring `DieStep`): world-effect sounds/damages/noises and the
+// wet-flag write, the body-angles write, falling damage, the pain sound,
+// the powerup warning beep, the view emit, the entity-event/effect emit,
+// loop stop/start sounds, and the closing show — in source emit order.
+// `end_frame` returns only the bag outcome; `end_frame_application`
+// returns both, so a live host replays the frame without re-deriving the
+// interleaving (the bag outcome cannot: it drops the executed pain and
+// power sound paths and loses cross-kind world-effect order).
+// ---------------------------------------------------------------------------
+
+/// Host random draws consumed by one `endFrame`, in source call order:
+/// the world-effects gurp coin (`random() < 0.5` picks `*gurp2.wav`, else
+/// `*gurp1.wav`), the lava burn coin (`player/burn2.wav` / `burn1.wav`),
+/// and the damage-feedback pain variant (`floor(random * 2) + 1`). The
+/// all-zero default reproduces the deterministic picks `end_frame` used
+/// before this trace (gurp2, burn2, pain variant 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EndFrameRandoms {
+    pub gurp: f64,
+    pub burn: f64,
+    pub pain: f64,
+}
+
+/// One ordered step of the `endFrame` body/presentation application.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EndFrameStep {
+    /// Sound emission at the body origin (`game.sound` world/pain/power
+    /// sounds and the client-effects loop stop/start records, channel 0).
+    Sound(SoundEmit),
+    /// `host.environmentDamage(actor, amount, means, flags)`.
+    EnvironmentDamage { amount: i32, means: i32, flags: i32 },
+    /// Player noise that passed the context noise gate (`host.noise`).
+    Noise(NoiseEmit),
+    /// Wet-flag write: `entity.flags |= 8` on water entry (true),
+    /// `entity.flags &= ~8` on exit (false).
+    SetWetFlag(bool),
+    /// Body-angles write (`host.bodies.write(actor, { ...body, angles })`;
+    /// the source does not link after this write).
+    WriteBodyAngles([f64; 3]),
+    /// `host.view(actor.id, view)` with the built player view.
+    View(crate::q2_view::BuildViewOutput),
+    /// `host.emit({ kind: "entity-event", event })`.
+    EntityEvent(i32),
+    /// `host.emit({ kind: "effect", ... })` for state events without an
+    /// entity-event code.
+    Effect(EffectEmit),
+    /// `show()` model emission (absent on intermission).
+    Show(ModelEmit),
+}
+
+/// `endFrame` outcome plus its ordered body/presentation application
+/// trace. The outcome bags (`sounds`, `damages`, `noises`, `loop_emits`,
+/// `show`) duplicate the corresponding steps for bag-style hosts, exactly
+/// as `DieApplicationPlan` duplicates its gibs; `steps` is the only
+/// source-ordered record and the only carrier of the pain and power
+/// sound emissions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndFrameApplicationPlan {
+    pub outcome: CharacterEndFrameOutcome,
+    pub steps: Vec<EndFrameStep>,
 }
 
 #[cfg(test)]
