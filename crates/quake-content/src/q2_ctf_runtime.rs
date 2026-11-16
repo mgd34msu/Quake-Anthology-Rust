@@ -423,13 +423,20 @@ pub fn team_name(team: i32) -> &'static str {
 // ---------------------------------------------------------------------------
 // Live layer (`Q2Ctf` in `index.ts`): the source-module orchestrator over
 // `Q2CtfFlags` / `Q2CtfMatch` / `Q2CtfTechs` plus the presentation class,
-// driven through the shared [`Q2MpHost`] seam. Grapple state is owned by
-// the grapple layer; the grapple touches below (equipment bind, reset,
-// regive) are documented no-ops pending that worker's wiring.
+// driven through the shared [`Q2MpHost`] seam, including think/touch
+// dispatch, the damage/source-rules forwarders and checkpoint
+// capture/restore. Grapple state is owned by the grapple layer; the
+// grapple touches below (equipment bind, reset, regive) are documented
+// no-ops pending that worker's wiring.
 // ---------------------------------------------------------------------------
 
-use crate::q2_ctf::{carried_ctf_flag, ctf_can_see, MatchPhase, Q2CtfFlags, Q2CtfPlayerState};
+use crate::q2_ctf::{
+    capture_ctf_state, carried_ctf_flag, ctf_can_see, restore_ctf_state, MatchPhase, Q2CtfFlags,
+    Q2CtfPlayerState,
+};
+use crate::q2_ctf_checkpoint::{Q2CtfCheckpoint, SavedActor, RESTORE_ERROR};
 use crate::q2_ctf_match::Q2CtfMatch;
+use crate::q2_grapple_hooks::{restore_ctf_grapple, CtfGrappleState, SavedCtfGrapple};
 use crate::q2_ctf_techs::{
     capped_ping, layout_fits, row_cmp, tech_name, Q2CtfTechs, LOCATION_PRIORITIES,
 };
@@ -462,6 +469,14 @@ impl Q2Ctf {
         &self.match_.rules
     }
 
+    /// Weapon source-rules kind (`setSourceRules({ kind: "ctf", ... })`).
+    pub const SOURCE_KIND: &'static str = "ctf";
+
+    /// `itemName`: shared item-module display name.
+    pub fn item_name(&self, host: &impl Q2MpHost, classname: &str) -> Option<String> {
+        host.item_name(classname)
+    }
+
     pub fn think_callbacks() -> [&'static str; 6] {
         [
             "CTFFlagThink", "CTFFlagSetup", "CTFDropFlagThink", "TechThink", "SpawnTechs",
@@ -470,6 +485,11 @@ impl Q2Ctf {
     }
     pub fn touch_callbacks() -> [&'static str; 3] {
         ["CTFDropFlagTouch", "CTF_FlagTouch", "old_teleporter_touch"]
+    }
+    /// Die names (`callbacks.die`): the grapple crush reset, executed by
+    /// the grapple layer (`use`/`pain`/`blocked` stay empty).
+    pub fn die_callbacks() -> [&'static str; 1] {
+        ["grapple_die"]
     }
 
     /// `spawn`: flag/tech routing, banners, teleporter destinations.
@@ -559,6 +579,43 @@ impl Q2Ctf {
         host.entity_event(other, 6);
         host.kill_box(other);
         host.link(other);
+    }
+
+    /// Think dispatch (`callbacks.think`): flag/tech/banner thinks by name.
+    /// Unknown names return `false`.
+    pub fn think(&mut self, host: &mut impl Q2MpHost, name: &str, actor: &ActorId) -> bool {
+        match name {
+            "CTFFlagThink" => Q2CtfFlags::animate_think(host, actor),
+            "CTFFlagSetup" => Q2CtfFlags::setup_think(host, actor),
+            "CTFDropFlagThink" => Q2CtfFlags::dropped_think(host, actor),
+            "TechThink" => Q2CtfTechs::think(host, actor),
+            "SpawnTechs" => Q2CtfTechs::spawn_techs(host, actor),
+            "misc_ctf_banner_think" => Self::banner_think(host, actor),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Touch dispatch (`callbacks.touch`): flag touches + teleporter.
+    /// `CTFGrappleTouch` is grapple-owned and returns `false` here.
+    pub fn touch(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        name: &str,
+        actor: &ActorId,
+        other: &ActorId,
+    ) -> bool {
+        match name {
+            "CTF_FlagTouch" => {
+                Q2CtfFlags::touch(host, &mut self.states, &mut self.match_.state, actor, other, false)
+            }
+            "CTFDropFlagTouch" => {
+                Q2CtfFlags::touch(host, &mut self.states, &mut self.match_.state, actor, other, true)
+            }
+            "old_teleporter_touch" => self.teleport_touch(host, actor, other),
+            _ => return false,
+        }
+        true
     }
 
     /// `afterSpawn`: match phase + tech wave.
@@ -790,6 +847,16 @@ impl Q2Ctf {
         Q2CtfFlags::frag(host, &mut self.states, &mut self.match_.state, victim, attacker);
     }
 
+    /// `hurtCarrier` (damage `afterHealth`): stamp the carrier's attacker.
+    pub fn hurt_carrier(
+        &mut self,
+        host: &mut impl Q2MpHost,
+        target: &ActorId,
+        attacker: Option<&ActorId>,
+    ) {
+        Q2CtfFlags::hurt_carrier(host, &mut self.states, target, attacker);
+    }
+
     /// `sameTeam`: both sides nonzero and equal.
     pub fn same_team(&self, one: Option<&ActorId>, two: &ActorId) -> bool {
         same_team(one.and_then(|id| self.states.get(id).map(|s| s.team)), self.states.get(two).map(|s| s.team).unwrap_or(0))
@@ -845,6 +912,44 @@ impl Q2Ctf {
     pub fn weapon_input(&self, host: &impl Q2MpHost, actor: &ActorId, haste: bool, instant: bool) -> (bool, bool) {
         let tech_haste = Q2CtfTechs::haste(host, &self.states, actor);
         weapon_input(haste, tech_haste, instant, self.match_.rules.instant_weapons)
+    }
+
+    /// `strength` (damage `beforeMomentum`): doubled outgoing damage.
+    pub fn strength(&self, host: &impl Q2MpHost, actor: Option<&ActorId>, damage: i32) -> i32 {
+        match actor {
+            Some(actor) => Q2CtfTechs::strength(host, &self.states, actor, damage),
+            None => damage,
+        }
+    }
+
+    /// `resistance` (damage `afterArmor`): halved incoming damage + hum.
+    pub fn resistance(&self, host: &mut impl Q2MpHost, actor: &ActorId, take: i32) -> i32 {
+        Q2CtfTechs::resistance(host, &self.states, actor, take)
+    }
+
+    /// Source-rules `haste` query (Time Accel ownership).
+    pub fn haste(&self, host: &impl Q2MpHost, actor: &ActorId) -> bool {
+        Q2CtfTechs::haste(host, &self.states, actor)
+    }
+
+    /// Source-rules `strengthSound`: throttled Power Amplifier hum.
+    pub fn strength_sound(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
+        Q2CtfTechs::strength_sound(host, &mut self.states, actor)
+    }
+
+    /// Source-rules `hasteSound`: throttled Time Accel hum.
+    pub fn haste_sound(&mut self, host: &mut impl Q2MpHost, actor: &ActorId) {
+        Q2CtfTechs::haste_sound(host, &mut self.states, actor);
+    }
+
+    /// `hasRegeneration` ownership (AutoDoc).
+    pub fn has_regeneration(&self, host: &impl Q2MpHost, actor: &ActorId) -> bool {
+        Q2CtfTechs::has_regeneration(host, &self.states, actor)
+    }
+
+    /// Tech item `pickup`: phase gate + one-tech rule (item-module closure).
+    pub fn tech_pickup(&mut self, host: &mut impl Q2MpHost, tech: &ActorId, player: &ActorId) -> bool {
+        Q2CtfTechs::pickup(host, &mut self.states, &self.match_.state, tech, player)
     }
 
     /// `afterPlayer`: grapple regive + tech regen + flag effects + HUD.
@@ -1810,6 +1915,76 @@ impl Q2Ctf {
             }
         }
     }
+
+    /// `capture` (`captureQ2Ctf`): checkpoint over states + match; grapple
+    /// equipment states (grapple-owned) merge in by saved actor, missing
+    /// entries capture as the default fly state. Secret rules
+    /// (`adminPassword`/`warpList`) never enter the checkpoint.
+    pub fn capture(&self, grapple: &[(SavedActor, SavedCtfGrapple)]) -> Q2CtfCheckpoint {
+        let mut players: Vec<(SavedActor, Q2CtfPlayerState)> = self
+            .states
+            .iter()
+            .map(|(actor, state)| {
+                (
+                    SavedActor {
+                        slot: actor.slot() as i32,
+                        generation: actor.generation() as i32,
+                    },
+                    state.clone(),
+                )
+            })
+            .collect();
+        players.sort_by_key(|(saved, _)| (saved.slot, saved.generation));
+        capture_ctf_state(&self.match_.rules, &self.match_.state, &players, grapple)
+    }
+
+    /// `restore` (`restoreQ2Ctf`): every saved player must resolve to a
+    /// live shared player + entity first; only then are states, rules
+    /// (secrets preserved) and match replaced. Returns the restored
+    /// grapple equipment states for the grapple owner (classic grapple
+    /// prediction is applied there).
+    pub fn restore(
+        &mut self,
+        host: &impl Q2MpHost,
+        checkpoint: &Q2CtfCheckpoint,
+    ) -> Result<Vec<(ActorId, CtfGrappleState)>, String> {
+        let (match_state, players, grapple) = restore_ctf_state(checkpoint)?;
+        let mut resolved: Vec<(ActorId, Q2CtfPlayerState)> = Vec::with_capacity(players.len());
+        for (saved, state) in players {
+            let actor = resolve_actor(host, (saved.slot, saved.generation))
+                .filter(|actor| host.entity(actor).is_some())
+                .ok_or_else(|| RESTORE_ERROR.to_string())?;
+            resolved.push((actor, state));
+        }
+        let mut restored_grapple: Vec<(ActorId, CtfGrappleState)> =
+            Vec::with_capacity(grapple.len());
+        for (actor, _) in &resolved {
+            let saved = SavedActor {
+                slot: actor.slot() as i32,
+                generation: actor.generation() as i32,
+            };
+            if let Some((_, saved_grapple)) = grapple.iter().find(|(entry, _)| *entry == saved) {
+                let state = restore_ctf_grapple(saved_grapple, &|hook| {
+                    resolve_grapple_hook(host, hook)
+                })?;
+                restored_grapple.push((actor.clone(), state));
+            }
+        }
+        let rules = &checkpoint.rules;
+        self.match_.rules.force_join = rules.force_join.clone();
+        self.match_.rules.competition = rules.competition;
+        self.match_.rules.match_lock = rules.match_lock;
+        self.match_.rules.election_percentage = rules.election_percentage as i32;
+        self.match_.rules.match_minutes = rules.match_minutes as i32;
+        self.match_.rules.setup_minutes = rules.setup_minutes as i32;
+        self.match_.rules.start_seconds = rules.start_seconds as i32;
+        self.match_.rules.capture_limit = rules.capture_limit;
+        self.match_.rules.instant_weapons = rules.instant_weapons;
+        self.match_.state = match_state;
+        self.states.clear();
+        self.states.extend(resolved);
+        Ok(restored_grapple)
+    }
 }
 
 /// Teleporter `enemy` sound slot (`trigger_teleport` creates the buddy).
@@ -1833,6 +2008,18 @@ pub fn userinfo_get(userinfo: &str, key: &str) -> Option<String> {
 /// Resolve a saved `(slot, generation)` pair to the live actor via the host.
 pub fn resolve_actor(host: &impl Q2MpHost, pair: (i32, i32)) -> Option<ActorId> {
     host.players().into_iter().find(|id| id.slot() as i32 == pair.0 && id.generation() as i32 == pair.1)
+}
+
+/// Resolve a saved grapple hook (`grapple` classname) to its live
+/// `(slot, generation)` pair (`restoreCtfGrapple` resolution).
+pub fn resolve_grapple_hook(
+    host: &impl Q2MpHost,
+    saved: &crate::q2_checkpoint::SavedActor,
+) -> Option<(i32, i32)> {
+    host.find_classname("grapple")
+        .into_iter()
+        .find(|id| id.slot() as i32 == saved.slot && id.generation() as i32 == saved.generation)
+        .map(|_| (saved.slot, saved.generation))
 }
 
 #[cfg(test)]
