@@ -9,7 +9,9 @@
 //! Related pure kernels live in `q2_movers` (plat/door),
 //! `q2_motion_kernels` (linear/angular motion),
 //! `q2_base_scenery` (clock text), `q2_ballistics` (fire kernels)
-//! and `q2_runtime` (foundation entity table).
+//! and `q2_runtime` (foundation entity table). The live hook call
+//! sites from `base/entities/*.ts` are ported at the end of this
+//! file (`hooks_*` steps plus their gate decisions).
 
 /// Live actor id: `(slot, generation)` (`ActorId`).
 pub type ActorId = (i32, i32);
@@ -256,6 +258,403 @@ pub fn register_base_entity(existing: &[&str], classname: &str) -> Result<BaseEn
     }
     base_entity_group(classname)
         .ok_or_else(|| format!("Q2 base entity is not registered: {}", classname))
+}
+
+// ---------------------------------------------------------------------------
+// Live hook call sites (`Q2BaseEntityHooks` consumers in
+// `src/content/q2/base/entities/{movers,scenery,targets,triggers,turrets}.ts`).
+// Gates, argument assembly, diagnostics and hook ordering are exact; body,
+// combat and emit writes stay host-owned. Pure math is reused from
+// `q2_triggers` / `q2_targets_live` / `q2_turrets` / `q2_base_scenery`.
+
+use crate::q2_base_scenery::{clock_display, q2_clock_text};
+use crate::q2_targets_live::{blaster_effects, BLASTER_MEANS};
+use crate::q2_triggers::{push_velocity, wind_cooldown};
+use crate::q2_turrets::fire_params;
+
+/// Wind sound path (`pushTouch` emit in `triggers.ts`).
+pub const WIND_FLY_SOUND: &str = "misc/windfly.wav";
+/// Turret rocket launch sound path (`fire` emit in `turrets.ts`).
+pub const ROCKET_LAUNCH_SOUND: &str = "weapons/rocklf1a.wav";
+/// Player teleport effect name (`teleporterTouch` emits in `scenery.ts`).
+pub const TELEPORT_EFFECT: &str = "q2:player-teleport";
+/// Teleporter body lift above the destination origin.
+pub const TELEPORT_LIFT: f64 = 10.0;
+/// Telefrag damage and means (`teleporterTouch` fallback kill loop).
+pub const TELEFRAG_DAMAGE: f64 = 100000.0;
+pub const TELEFRAG_MEANS: i32 = 21;
+/// Viper-bomb effects flag set on use (`bombUse`: `effects |= 16`).
+pub const BOMB_EFFECTS_FLAG: i32 = 16;
+/// Turret rocket splash radius (`fireRocket` radius argument).
+pub const TURRET_ROCKET_RADIUS: f64 = 150.0;
+
+/// `trigger_push` touch gate (`pushTouch`): grenades always push,
+/// anything else needs positive health (missing combat reads as 0).
+pub fn push_touch_applies(classname: Option<&str>, health: Option<f64>) -> bool {
+    classname == Some("grenade") || health.unwrap_or(0.0) > 0.0
+}
+
+/// `trigger_push` removes itself after touch under spawnflag 1.
+pub fn push_remove_self(spawnflags: i32) -> bool {
+    (spawnflags & 1) != 0
+}
+
+/// Outcome of one `pushTouch` beyond the host velocity write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PushTouchOutcome {
+    pub push: Vec3,
+    /// Rearmed wind-sound deadline (`windTimes`), None when throttled.
+    pub wind_rearm: Option<f64>,
+    /// Wind sound emits only when rearmed and the body exists.
+    pub wind_sound: bool,
+}
+
+/// Live `pushTouch` hook step: players also go through `playerPush`
+/// and the 1.5s wind-sound throttle; the deadline rearms even when
+/// the body read fails, only the emit is body-gated.
+pub fn hooks_push_touch<H: BaseEntityHooks>(
+    hooks: &mut H,
+    other: ActorId,
+    movedir: Vec3,
+    speed: f64,
+    is_player: bool,
+    has_body: bool,
+    wind_until: Option<f64>,
+    now: f64,
+) -> PushTouchOutcome {
+    let push = push_velocity(movedir, speed);
+    let mut outcome = PushTouchOutcome {
+        push,
+        wind_rearm: None,
+        wind_sound: false,
+    };
+    if is_player {
+        hooks.player_push(other, push);
+        if wind_until.unwrap_or(0.0) < now {
+            outcome.wind_rearm = Some(wind_cooldown(now));
+            outcome.wind_sound = has_body;
+        }
+    }
+    outcome
+}
+
+/// Live `gravityTouch` hook step: unconditional gravity hand-off
+/// (the entity gravity mirror stays host-owned).
+pub fn hooks_gravity_touch<H: BaseEntityHooks>(hooks: &mut H, other: ActorId, gravity: f64) {
+    hooks.set_actor_gravity(other, gravity);
+}
+
+/// `trigger_elevator` use decision (`elevatorUse` in `movers.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElevatorUse {
+    /// Train missing or already thinking: silent no-op.
+    Idle,
+    /// No corner for the pathtarget: host diagnostic, exact text.
+    InvalidCorner(String),
+    /// Hand off to `movers.resumeTrainAt`.
+    Resume,
+}
+
+/// Elevator-use gate chain: thinking trains stay idle before the
+/// pathtarget corner is even consulted.
+pub fn elevator_use_decision(
+    train_present: bool,
+    train_thinking: bool,
+    pathtarget: &str,
+    corner_present: bool,
+) -> ElevatorUse {
+    if !train_present || train_thinking {
+        return ElevatorUse::Idle;
+    }
+    if !corner_present {
+        return ElevatorUse::InvalidCorner(format!(
+            "trigger_elevator used with invalid pathtarget {}",
+            pathtarget
+        ));
+    }
+    ElevatorUse::Resume
+}
+
+/// Live `elevatorUse` hook step (`movers.resumeTrainAt` passthrough).
+pub fn hooks_elevator_use<H: BaseEntityHooks>(
+    hooks: &H,
+    train: &Q2Entity,
+    game: &Q2GameServices,
+    corner: &Q2Entity,
+) -> bool {
+    hooks.movers().resume_train_at(train, game, corner)
+}
+
+/// `func_clock` display mode (`clockTick` in `scenery.ts`): spawnflag 1
+/// counts up, 2 counts down, otherwise the local wall clock shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockMode {
+    CountUp,
+    CountDown,
+    LocalTime,
+}
+
+/// Clock mode from spawnflags (count-up wins over count-down).
+pub fn clock_mode(spawnflags: i32) -> ClockMode {
+    if (spawnflags & 1) != 0 {
+        ClockMode::CountUp
+    } else if (spawnflags & 2) != 0 {
+        ClockMode::CountDown
+    } else {
+        ClockMode::LocalTime
+    }
+}
+
+/// Wall-clock clock text: hour space-padded to 2, minute/second
+/// zero-padded (`padStart(2, " ")` / `padStart(2, "0")`).
+pub fn local_time_text(time: LocalTime) -> String {
+    format!("{:>2}:{:02}:{:02}", time.hour, time.minute, time.second)
+}
+
+/// One `clockTick` message: counters format then step, wall clock
+/// reads `localTime()`; every message is capped at 15 chars.
+pub fn hooks_clock_message<H: BaseEntityHooks>(
+    hooks: &H,
+    spawnflags: i32,
+    counter_value: i64,
+    style: i32,
+) -> (String, i64) {
+    let (text, next) = match clock_mode(spawnflags) {
+        ClockMode::CountUp => (q2_clock_text(counter_value, style), counter_value + 1),
+        ClockMode::CountDown => (q2_clock_text(counter_value, style), counter_value - 1),
+        ClockMode::LocalTime => (local_time_text(hooks.local_time()), counter_value),
+    };
+    (clock_display(text), next)
+}
+
+/// `misc_teleporter` touch decision (`teleporterTouch` in
+/// `scenery.ts`); gate order matches TS: player, destination, body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TeleporterTouch {
+    NotPlayer,
+    /// Host diagnostic, exact text.
+    MissingDestination(String),
+    NoBody,
+    Teleport,
+}
+
+/// Teleporter gate chain: a missing destination reports before the
+/// owned/body null bail, exactly as in TS.
+pub fn teleporter_touch_decision(
+    is_player: bool,
+    destination_present: bool,
+    target: &str,
+    owned_present: bool,
+    body_present: bool,
+) -> TeleporterTouch {
+    if !is_player {
+        return TeleporterTouch::NotPlayer;
+    }
+    if !destination_present {
+        return TeleporterTouch::MissingDestination(format!(
+            "Teleporter destination missing: {}",
+            target
+        ));
+    }
+    if !owned_present || !body_present {
+        return TeleporterTouch::NoBody;
+    }
+    TeleporterTouch::Teleport
+}
+
+/// Live `teleporterTouch` hook step: the hook receives the raw
+/// destination origin/angles; the returned body origin is lifted
+/// by [`TELEPORT_LIFT`] for the host body write.
+pub fn hooks_teleporter_touch<H: BaseEntityHooks>(
+    hooks: &mut H,
+    player: ActorId,
+    destination_origin: Vec3,
+    destination_angles: Vec3,
+) -> Vec3 {
+    hooks.teleport_player(player, destination_origin, destination_angles);
+    [
+        destination_origin[0],
+        destination_origin[1],
+        destination_origin[2] + TELEPORT_LIFT,
+    ]
+}
+
+/// Live `bombUse` hook step (`scenery.ts`): without a `misc_viper`
+/// the exact diagnostic is returned; otherwise the train direction
+/// becomes both movedir and the speed-scaled toss velocity.
+pub fn hooks_bomb_use<H: BaseEntityHooks>(
+    hooks: &H,
+    viper: Option<&Q2Entity>,
+    game: &Q2GameServices,
+    viper_speed: f64,
+) -> Result<(Vec3, Vec3), String> {
+    let viper = viper.ok_or_else(|| "misc_viper_bomb has no misc_viper".to_string())?;
+    let direction = hooks.movers().get_train_direction(viper, game);
+    Ok((
+        direction,
+        [
+            direction[0] * viper_speed,
+            direction[1] * viper_speed,
+            direction[2] * viper_speed,
+        ],
+    ))
+}
+
+/// Live `blasterUse` hook step (`targets.ts`): edition/flag effects,
+/// never hyper, means 33; the `weapons/laser2.wav` sound stays host.
+#[allow(clippy::too_many_arguments)]
+pub fn hooks_blaster_use<H: BaseEntityHooks>(
+    hooks: &H,
+    self_actor: ActorId,
+    game: &Q2GameServices,
+    origin: Vec3,
+    movedir: Vec3,
+    damage: f64,
+    speed: f64,
+    spawnflags: i32,
+) -> Q2Entity {
+    let effects = blaster_effects(game.edition == Edition::Classic, spawnflags);
+    hooks.weapons().fire_blaster(
+        self_actor,
+        game,
+        origin,
+        movedir,
+        damage,
+        speed,
+        effects,
+        false,
+        BLASTER_MEANS,
+    )
+}
+
+/// Turret muzzle start: origin offset along each axis by the
+/// matching muzzle component (`fire` in `turrets.ts`).
+pub fn turret_muzzle_start(
+    origin: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    muzzle: Vec3,
+) -> Vec3 {
+    [
+        origin[0] + forward[0] * muzzle[0] + right[0] * muzzle[1] + up[0] * muzzle[2],
+        origin[1] + forward[1] * muzzle[0] + right[1] * muzzle[1] + up[1] * muzzle[2],
+        origin[2] + forward[2] * muzzle[0] + right[2] * muzzle[1] + up[2] * muzzle[2],
+    ]
+}
+
+/// Live turret `fire` hook step: rocket from the driver with
+/// radius damage equal to direct damage; launch sound stays host.
+#[allow(clippy::too_many_arguments)]
+pub fn hooks_turret_fire<H: BaseEntityHooks>(
+    hooks: &H,
+    driver: ActorId,
+    game: &Q2GameServices,
+    origin: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    muzzle: Vec3,
+    random: f64,
+    skill: i32,
+) -> Q2Entity {
+    let start = turret_muzzle_start(origin, forward, right, up, muzzle);
+    let (damage, speed) = fire_params(random, skill);
+    hooks.weapons().fire_rocket(
+        driver,
+        game,
+        start,
+        forward,
+        damage as f64,
+        speed,
+        TURRET_ROCKET_RADIUS,
+        damage as f64,
+    )
+}
+
+/// Post-admission driver state (`turret_driver` spawn in
+/// `turrets.ts`): monster flags plus entity flag/view setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurretDriverAdmission {
+    pub gib_health: i32,
+    pub stand_ground: bool,
+    pub ducked: bool,
+    pub flags_or: i32,
+    pub server_flags_or: i32,
+    pub render_flags_or: i32,
+    pub view_height: i32,
+    pub frame: i32,
+}
+
+/// The exact admission values applied after `turretDriver`.
+pub const TURRET_DRIVER_ADMISSION: TurretDriverAdmission = TurretDriverAdmission {
+    gib_health: 0,
+    stand_ground: true,
+    ducked: true,
+    flags_or: 2048,
+    server_flags_or: 4,
+    render_flags_or: 64,
+    view_height: 24,
+    frame: 0,
+};
+
+/// Admission failure texts (`turrets.ts` throw sites).
+pub const DRIVER_DIE_UNBOUND: &str = "Turret driver admission did not bind infantry death";
+pub const DRIVER_RESTORE_ORDER: &str = "Restore Q2 turret drivers after their monster state";
+pub const MISSING_TURRET_ENTITY: &str = "Missing saved Q2 turret entity";
+
+/// Live `turret_driver` spawn hook step: deathmatch removes the
+/// entity without admission (`Ok(None)`); otherwise the driver is
+/// admitted and a missing infantry die binding fails closed.
+/// `die_bound` is the post-admission `entity.die !== null` read.
+pub fn hooks_turret_driver_spawn<H: BaseEntityHooks>(
+    hooks: &H,
+    entity: &Q2Entity,
+    game: &Q2GameServices,
+    mode: GameMode,
+    die_bound: bool,
+) -> Result<Option<MonsterContext>, String> {
+    if mode == GameMode::Deathmatch {
+        return Ok(None);
+    }
+    let context = hooks.turret_driver(entity, game);
+    if !die_bound {
+        return Err(DRIVER_DIE_UNBOUND.to_string());
+    }
+    Ok(Some(context))
+}
+
+/// Live turret-driver restore gate (`restore` in `turrets.ts`):
+/// the monster must already be restored and the saved die must
+/// resolve; `monsterContext` must not admit or spawn.
+pub fn hooks_turret_driver_restore<H: BaseEntityHooks>(
+    hooks: &H,
+    actor: ActorId,
+    die_resolved: bool,
+) -> Result<MonsterContext, String> {
+    match hooks.monster_context(actor) {
+        Some(context) if die_resolved => Ok(context),
+        _ => Err(DRIVER_RESTORE_ORDER.to_string()),
+    }
+}
+
+/// `driverDie` resume gate: only ungibbed, still-live drivers
+/// return to the monster runner.
+pub fn driver_die_resumes(gibbed: bool, is_live: bool) -> bool {
+    !gibbed && is_live
+}
+
+/// Live `driverDie` tail hook step (`resumeMonster` when gated in).
+pub fn hooks_driver_die<H: BaseEntityHooks>(
+    hooks: &mut H,
+    entity: &Q2Entity,
+    game: &Q2GameServices,
+    gibbed: bool,
+    is_live: bool,
+) {
+    if driver_die_resumes(gibbed, is_live) {
+        hooks.resume_monster(entity, game);
+    }
 }
 
 #[cfg(test)]
