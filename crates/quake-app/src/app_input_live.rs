@@ -18,33 +18,46 @@
 //! scaling, `quake_core::haptics::SeatHaptics` for rumble, and
 //! [`crate::app_input_host::ApplicationInputHost`] for the
 //! candidate / publication / scope lifecycle.
+//!
+//! This slice ports the seat-UI and command-building path:
+//! [`SeatUi`] (`ApplicationInputUi`), `build` / `buildForSeat`
+//! producing `quake_contracts::session::ActorCommand` (UI sample
+//! transform, pitch drift, Q3 selection, arsenal intent,
+//! per-command sequence), `resumeCommands`, `executeUiCommand`,
+//! and `rebindPlayers` over a stored player-view source
+//! (`simulation.playerView`, reduced to [`LivePlayerView`]).
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
-use quake_contracts::identity::{ActorId, IdentityOwner, SeatId};
-use quake_contracts::protocol::UserCommand;
-use quake_contracts::ui::InputBinding;
+use quake_contracts::gameplay::{ArsenalIntent, ItemId};
+use quake_contracts::identity::{ActorId, ClientId, IdentityOwner, ProviderId, SeatId};
+use quake_contracts::session::{ActorCommand, CommandSource};
+use quake_contracts::ui::{InputAction, InputBinding};
 
 use quake_core::haptics::{SeatHaptics, SeatHapticsOptions};
 use quake_core::mouse::{MouseInput, MouseTuning};
+use quake_core::pitch_drift::PitchDriftState;
 use quake_core::router::{
     ControllerEvent, ControllerOperationResult, ControllerSelection, PlatformEvent,
 };
 use quake_core::seat::{SeatInput, SeatInputEvent, SeatInputFocus};
 use quake_core::user_command::{
-    InputCommandBuilder, SeatInputSample, UserCommandFrame, UserCommandFrameFull,
+    InputCommandBuilder, SeatInputSample, SourceAction, UserCommandFrame, UserCommandFrameFull,
 };
 
 use crate::app_input_host::{ApplicationInputHost, CandidateProgram};
 use crate::input_profile;
 
 /// `LocalPlayer` (`input.ts`): a local seat plus its
-/// simulation actor.
+/// simulation actor. The TS `seat` is a `SessionSeat` carrying
+/// its client; here the client rides beside the seat id so
+/// `buildForSeat` can stamp the `CommandSource`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalPlayer {
     pub seat: SeatId,
+    pub client: ClientId,
     pub actor: ActorId,
 }
 
@@ -78,6 +91,65 @@ pub trait InputActions {
     fn print(&mut self, text: &str);
     fn client_captures_input(&self, seat: &SeatId) -> bool;
     fn client_input(&mut self, event: &SeatInputEvent) -> bool;
+    /// `arsenalImpulseProvider` (`input.ts`): the impulse
+    /// provider for a seat, consulted by `buildForSeat` only
+    /// for the Q3 and Q2-rerelease dialects. Absent in TS when
+    /// the host omits it; the default mirrors that absence.
+    fn arsenal_impulse_provider(&self, _seat: &SeatId) -> Option<ProviderId> {
+        None
+    }
+}
+
+/// One seat's attached UI (`ApplicationInputUi` in `input.ts`).
+/// The optional TS members (`clearPrompt`, `cycleWeapon`,
+/// `switchWeapon`) default to the absent behavior: no-op /
+/// not handled.
+pub trait SeatUi {
+    fn input(&mut self, _event: &SeatInputEvent, _focus: SeatInputFocus) -> bool {
+        false
+    }
+    fn close_menus(&mut self) {}
+    fn clear_prompt(&mut self) {}
+    fn sample(&mut self, sample: SeatInputSample) -> SeatInputSample {
+        sample
+    }
+    fn wheel(&mut self, _mode: &str, _down: bool) {}
+    fn cycle_weapon(&mut self, _direction: i32) -> bool {
+        false
+    }
+    fn switch_weapon(&mut self, _first: i64, _second: i64) -> bool {
+        false
+    }
+}
+
+/// Stored arsenal selection (`Pick<ArsenalIntent, "provider" |
+/// "weapon">` in `input.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArsenalSelection {
+    pub provider: ProviderId,
+    /// `None` retains the current selection (TS `null`).
+    pub weapon: Option<ItemId>,
+}
+
+/// Player-view values the input layer reads
+/// (`simulation.playerView(actor)` in `input.ts`, reduced to
+/// the angles and pitch drift `ApplicationInput` consumes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LivePlayerView {
+    pub angles: [f64; 3],
+    pub pitch_drift: Option<PitchDriftState>,
+}
+
+/// Stored player-view source (`Pick<SimulationPresentationAccess,
+/// "playerView">` in `input.ts`).
+pub type PlayerViewSource = Rc<dyn Fn(&ActorId) -> LivePlayerView>;
+
+/// `rebindPlayers` travel mode (`"world" | "source-round"` in
+/// `input.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebindMode {
+    World,
+    SourceRound,
 }
 
 /// Q3 command selection (`Q3CommandSelection` in `input.ts`).
@@ -98,10 +170,9 @@ pub struct LiveSeat {
     pub console_focus: bool,
     pub client_captures: bool,
     pub q3_selection: Option<Q3CommandSelection>,
-    pub arsenal_provider: Option<String>,
-    pub arsenal_weapon: Option<i64>,
+    pub arsenal: Option<ArsenalSelection>,
     pub offhand: HashMap<String, OffhandButton>,
-    pub ui_attached: bool,
+    pub ui: Option<Box<dyn SeatUi>>,
 }
 
 /// Offhand grapple/grenade edge button (`InputButton` in
@@ -178,6 +249,7 @@ pub struct ApplicationInputLive<W: PlatformWindow, C: PlatformControllers, A: In
     commands_active: bool,
     owns_controllers: bool,
     haptic_load: Rc<dyn Fn(&quake_contracts::content::ResourceRequest) -> Option<Vec<u8>>>,
+    player_view: Option<PlayerViewSource>,
     closed: bool,
 }
 
@@ -222,6 +294,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             commands_active: false,
             owns_controllers: true,
             haptic_load: Rc::new(|_| None),
+            player_view: None,
             closed: false,
         })
     }
@@ -229,6 +302,13 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
     /// Command dialect.
     pub fn dialect(&self) -> CommandDialect {
         self.dialect
+    }
+
+    /// Store the player-view source (`simulation` in TS,
+    /// replaced by `rebindPlayers`). Seats registered later
+    /// seed their builder view angles from it.
+    pub fn bind_player_view(&mut self, source: Option<PlayerViewSource>) {
+        self.player_view = source;
     }
 
     /// Register one local seat with its baseline bindings
@@ -259,7 +339,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             session: self.owner.session().clone(),
             origin: CommandOrigin::LocalSeat {
                 seat: seat_id.clone(),
-                client,
+                client: client.clone(),
             },
             producer: None,
         };
@@ -268,7 +348,15 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         for binding in &baseline {
             input.bind(binding.clone());
         }
-        let builder = InputCommandBuilder::new(self.dialect);
+        let mut builder = InputCommandBuilder::new(self.dialect);
+        // `createJoinedLocal` / constructor: `builder.setViewAngles(
+        // simulation.playerView(actor).angles)` when a view source
+        // is bound; unbound builders keep the kernel zero angles.
+        if let Some(view) = &self.player_view {
+            builder
+                .set_view_angles(view(&actor).angles)
+                .map_err(|_| "View angles must be finite".to_string())?;
+        }
         let controller_devices = Rc::new(std::cell::RefCell::new(self.controllers.device_names()));
         let _ = controller_devices;
         let load = self.haptic_load.clone();
@@ -303,6 +391,7 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         self.seats.push(LiveSeat {
             player: LocalPlayer {
                 seat: seat_id,
+                client,
                 actor,
             },
             seat_index,
@@ -313,10 +402,9 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             console_focus: false,
             client_captures: false,
             q3_selection: None,
-            arsenal_provider: None,
-            arsenal_weapon: None,
+            arsenal: None,
             offhand: HashMap::new(),
-            ui_attached: false,
+            ui: None,
         });
         self.seats.sort_by_key(|seat| seat.seat_index);
         self.controller_selections
@@ -432,39 +520,95 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         self.host.release_into_candidate(world_changed);
     }
 
-    /// Fold a wheel event (`ApplicationInputUi.wheel` in
-    /// `input.ts`, via the host kernel).
+    /// Fold a wheel event (`seatUi.get(seat)?.wheel(mode, down)`
+    /// via `registerWheelCommands` in `input.ts`): validated by
+    /// the host kernel, then delegated to the seat UI when one
+    /// is attached.
     pub fn wheel(&mut self, seat_index: usize, mode: &str, down: bool) -> Result<String, String> {
-        self.host.wheel(seat_index, mode, down)
+        let folded = self.host.wheel(seat_index, mode, down)?;
+        if let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) {
+            if let Some(ui) = seat.ui.as_deref_mut() {
+                ui.wheel(mode, down);
+            }
+        }
+        Ok(folded)
     }
 
-    /// Cycle a weapon selection (`cycleWeapon` in TS).
+    /// Cycle a weapon selection (`ApplicationInputUi.cycleWeapon`
+    /// in TS): `false` when no UI handles it.
     pub fn cycle_weapon(&mut self, seat_index: usize, direction: i32) -> Result<bool, String> {
-        self.host.cycle_weapon(seat_index, direction)
+        self.host.cycle_weapon(seat_index, direction)?;
+        let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) else {
+            return Ok(false);
+        };
+        Ok(match seat.ui.as_deref_mut() {
+            Some(ui) => ui.cycle_weapon(direction),
+            None => false,
+        })
     }
 
-    /// Switch between two weapons (`switchWeapon` in TS).
+    /// Switch between two weapons (`ApplicationInputUi.switchWeapon`
+    /// in TS): `false` when no UI handles it.
     pub fn switch_weapon(
         &mut self,
         seat_index: usize,
         first: usize,
         second: usize,
     ) -> Result<bool, String> {
-        self.host.switch_weapon(seat_index, first, second)
+        self.host.switch_weapon(seat_index, first, second)?;
+        let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == seat_index) else {
+            return Ok(false);
+        };
+        Ok(match seat.ui.as_deref_mut() {
+            Some(ui) => ui.switch_weapon(first as i64, second as i64),
+            None => false,
+        })
+    }
+
+    /// `executeUiCommand` (`input.ts`): `weapnext`/`weapprev` and
+    /// a two-integer `switchweapon` are offered to the seat UI
+    /// first; anything it handles is swallowed, everything else
+    /// falls through to `InputActions::execute`.
+    pub fn execute_ui_command(&mut self, name: &str, args: &[String], seat_index: Option<usize>) {
+        let mut handled = false;
+        let mut seat_id: Option<SeatId> = seat_index.map(|index| self.owner.seat(index as u32));
+        if let Some(index) = seat_index {
+            if let Some(seat) = self.seats.iter_mut().find(|seat| seat.seat_index == index) {
+                seat_id = Some(seat.player.seat.clone());
+                if let Some(ui) = seat.ui.as_deref_mut() {
+                    if name == "weapnext" || name == "weapprev" {
+                        handled = ui.cycle_weapon(if name == "weapnext" { 1 } else { -1 });
+                    } else if name == "switchweapon" && args.len() == 2 {
+                        let first = js_number(&args[0]);
+                        let second = js_number(&args[1]);
+                        if first.fract() == 0.0
+                            && second.fract() == 0.0
+                            && first.is_finite()
+                            && second.is_finite()
+                        {
+                            handled = ui.switch_weapon(first as i64, second as i64);
+                        }
+                    }
+                }
+            }
+        }
+        if !handled {
+            self.actions.execute(name, args, seat_id.as_ref());
+        }
     }
 
     /// `attachUi` (`ApplicationInputUi` in TS): one seat owns at
-    /// most one UI; detach releases it.
-    pub fn attach_ui(&mut self, seat_index: usize) -> Result<bool, String> {
+    /// most one UI; `detach_ui` is the returned detach closure.
+    pub fn attach_ui(&mut self, seat_index: usize, ui: Box<dyn SeatUi>) -> Result<bool, String> {
         let seat = self
             .seats
             .iter_mut()
             .find(|seat| seat.seat_index == seat_index)
             .ok_or_else(|| "UI seat has no local input".to_string())?;
-        if seat.ui_attached {
+        if seat.ui.is_some() {
             return Err("Seat UI is already attached".to_string());
         }
-        seat.ui_attached = true;
+        seat.ui = Some(ui);
         Ok(true)
     }
 
@@ -476,10 +620,10 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             .iter_mut()
             .find(|seat| seat.seat_index == seat_index)
             .ok_or_else(|| "UI seat has no local input".to_string())?;
-        if !seat.ui_attached {
+        if seat.ui.is_none() {
             return Err("Seat UI is not attached".to_string());
         }
-        seat.ui_attached = false;
+        seat.ui = None;
         Ok(true)
     }
 
@@ -498,38 +642,53 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         Ok(())
     }
 
-    /// `setArsenalSelection` / `bindArsenalProvider` in TS.
+    /// `setArsenalSelection` in TS: `None` (TS `null`) deletes
+    /// the stored selection.
     pub fn set_arsenal_selection(
         &mut self,
         seat_index: usize,
-        provider: Option<String>,
-        weapon: Option<i64>,
+        selection: Option<ArsenalSelection>,
     ) -> Result<(), String> {
         let seat = self
             .seats
             .iter_mut()
             .find(|seat| seat.seat_index == seat_index)
             .ok_or_else(|| "Arsenal selection has no local seat".to_string())?;
-        seat.arsenal_provider = provider;
-        seat.arsenal_weapon = weapon;
+        seat.arsenal = selection;
         Ok(())
     }
 
+    /// Stored arsenal selection for a seat
+    /// (`arsenalSelections.get` in TS).
+    pub fn arsenal_selection(&self, seat_index: usize) -> Option<&ArsenalSelection> {
+        self.seats
+            .iter()
+            .find(|seat| seat.seat_index == seat_index)
+            .and_then(|seat| seat.arsenal.as_ref())
+    }
+
     /// Bind an arsenal provider when it differs
-    /// (`bindArsenalProvider` in TS).
+    /// (`bindArsenalProvider` in TS): the same provider is a
+    /// no-op, an unknown seat falls through to
+    /// `set_arsenal_selection` and fails there.
     pub fn bind_arsenal_provider(
         &mut self,
         seat_index: usize,
-        provider: String,
-    ) -> Result<bool, String> {
-        let Some(seat) = self.seats.iter().find(|seat| seat.seat_index == seat_index) else {
-            return Err("Command selection has no local seat".to_string());
-        };
-        if seat.arsenal_provider.as_deref() == Some(provider.as_str()) {
-            return Ok(false);
+        provider: ProviderId,
+    ) -> Result<(), String> {
+        if self
+            .arsenal_selection(seat_index)
+            .is_some_and(|selection| selection.provider == provider)
+        {
+            return Ok(());
         }
-        self.set_arsenal_selection(seat_index, Some(provider), None)?;
-        Ok(true)
+        self.set_arsenal_selection(
+            seat_index,
+            Some(ArsenalSelection {
+                provider,
+                weapon: None,
+            }),
+        )
     }
 
     /// `enqueueClientCommand` (`input.ts`): staged while
@@ -824,13 +983,9 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
             .iter()
             .position(|seat| seat.seat_index == seat_index)
             .expect("seat resolved above");
+        let actions = &mut self.actions;
         let seat = &mut self.seats[position];
-        let mut ui_event = |event: &SeatInputEvent, focus: SeatInputFocus| -> bool {
-            let _ = (event, focus);
-            let _ = &self.actions;
-            false
-        };
-        let _ = seat.input.input(&seat_event, &mut ui_event);
+        let _ = dispatch_seat_input(actions, seat, &seat_event);
     }
 
     fn handle_controller_event(&mut self, event: &ControllerEvent) {
@@ -875,44 +1030,64 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         else {
             return false;
         };
+        let actions = &mut self.actions;
         let seat = &mut self.seats[position];
-        let mut ui_event = |item: &SeatInputEvent, _focus: SeatInputFocus| -> bool {
-            self.actions.client_input(item)
-        };
-        seat.input.input(event, &mut ui_event).unwrap_or(false)
+        dispatch_seat_input(actions, seat, event)
     }
 
-    /// `build` (`input.ts`): one `ActorCommand` per local seat.
+    /// `build` (`input.ts`): one `ActorCommand` per local seat,
+    /// in seat order. A failing seat aborts the map like the TS
+    /// throw; sequences already stamped stay consumed.
     pub fn build(
         &mut self,
+        now_ms: f64,
         elapsed_ms: f64,
         server_ms: f64,
         server_frame: i64,
-    ) -> Vec<UserCommand> {
+        wall_elapsed_ms: f64,
+    ) -> Result<Vec<ActorCommand>, String> {
         let seats: Vec<usize> = self.seats.iter().map(|seat| seat.seat_index).collect();
-        let mut commands = Vec::new();
+        let mut commands = Vec::with_capacity(seats.len());
         for seat_index in seats {
-            if let Ok(command) = self.build_for_seat(seat_index, elapsed_ms, server_ms, server_frame) {
-                commands.push(command);
-            }
+            commands.push(self.build_for_seat(
+                seat_index,
+                now_ms,
+                elapsed_ms,
+                server_ms,
+                server_frame,
+                wall_elapsed_ms,
+            )?);
         }
-        commands
+        Ok(commands)
     }
 
-    /// `buildForSeat` (`input.ts`): sample, apply the Q3
-    /// selection override, encode through the builder.
+    /// `buildForSeat` (`input.ts`): sample at the wall elapsed
+    /// time, let the seat UI transform the sample, fold in the
+    /// player-view pitch drift and the Q3 selection, encode at
+    /// the simulation elapsed time, and stamp the next sequence
+    /// plus any arsenal intent.
     pub fn build_for_seat(
         &mut self,
         seat_index: usize,
+        now_ms: f64,
         elapsed_ms: f64,
         server_ms: f64,
         server_frame: i64,
-    ) -> Result<UserCommand, String> {
+        wall_elapsed_ms: f64,
+    ) -> Result<ActorCommand, String> {
         let position = self
             .seats
             .iter()
             .position(|seat| seat.seat_index == seat_index)
             .ok_or_else(|| "Command input seat is not active".to_string())?;
+        let (seat_id, client, actor) = {
+            let player = &self.seats[position].player;
+            (
+                player.seat.clone(),
+                player.client.clone(),
+                player.actor.clone(),
+            )
+        };
         let frame = match self.dialect {
             CommandDialect::Q1Netquake => UserCommandFrame::Q1Netquake {
                 acknowledged_server_time_seconds: server_ms / 1000.0,
@@ -934,54 +1109,156 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
                 sensitivity: 1.0,
             },
         };
+        let pitch_drift = self
+            .player_view
+            .as_ref()
+            .and_then(|view| view(&actor).pitch_drift);
+        let impulse_provider = if matches!(
+            self.dialect,
+            CommandDialect::Q3 | CommandDialect::Q2Rerelease
+        ) {
+            self.actions.arsenal_impulse_provider(&seat_id)
+        } else {
+            None
+        };
+        let sequence_slot = &mut self.sequence;
         let seat = &mut self.seats[position];
         let sample = seat
             .input
-            .sample(0.0, elapsed_ms)
+            .sample(now_ms, wall_elapsed_ms)
             .map_err(|_| "Seat input sample failed".to_string())?;
-        let frame = if matches!(frame, UserCommandFrame::Q3 { .. }) {
-            if let Some(selection) = &seat.q3_selection {
-                UserCommandFrameFull {
-                    frame: UserCommandFrame::Q3 {
-                        server_time_milliseconds: server_ms.trunc(),
-                        weapon: selection.weapon as f64,
-                        sensitivity: selection.sensitivity,
-                    },
-                    pitch_drift: None,
-                }
-            } else {
-                UserCommandFrameFull {
-                    frame,
-                    pitch_drift: None,
-                }
+        let selected = match seat.ui.as_deref_mut() {
+            Some(ui) => ui.sample(sample),
+            None => sample,
+        };
+        let selected_frame = if matches!(frame, UserCommandFrame::Q3 { .. }) {
+            match &seat.q3_selection {
+                Some(selection) => UserCommandFrame::Q3 {
+                    server_time_milliseconds: server_ms.trunc(),
+                    weapon: selection.weapon as f64,
+                    sensitivity: selection.sensitivity,
+                },
+                None => frame,
             }
         } else {
-            UserCommandFrameFull {
-                frame,
-                pitch_drift: None,
-            }
+            frame
         };
+        let frame = UserCommandFrameFull {
+            frame: selected_frame,
+            pitch_drift,
+        };
+        let arsenal = match &impulse_provider {
+            Some(provider) => Some(ArsenalSelection {
+                provider: provider.clone(),
+                weapon: None,
+            }),
+            None => seat.arsenal.clone(),
+        }
+        .map(|selection| ArsenalIntent {
+            provider: selection.provider,
+            weapon: selection.weapon,
+            use_holdable: selected.focus_game
+                && selected.buttons.iter().any(|button| {
+                    (button.action == SourceAction::Input(InputAction::Use)
+                        || button.action == SourceAction::Button(2))
+                        && (button.active || button.pressed)
+                }),
+            impulse: if impulse_provider.is_some() && selected.impulse != 0.0 {
+                Some(selected.impulse)
+            } else {
+                None
+            },
+        });
+        // TS stamps `sequence: this.sequence++` before the
+        // builder runs, so a failed build still consumes it.
+        let sequence = *sequence_slot;
+        *sequence_slot += 1;
         let command = seat
             .builder
-            .build(&sample, &frame, Some(elapsed_ms))
+            .build(&selected, &frame, Some(elapsed_ms))
             .map_err(|_| "Input command build failed".to_string())?;
-        Ok(command)
+        Ok(ActorCommand {
+            actor,
+            source: CommandSource::LocalSeat {
+                seat: seat_id,
+                client,
+            },
+            sequence: sequence as f64,
+            angle_space: None,
+            command,
+            arsenal,
+        })
     }
 
     /// Next input command sequence (`nextCommandSequence` in
-    /// TS, advanced by `build` in the simulation).
+    /// TS).
     pub fn next_sequence(&self) -> u64 {
         self.sequence
     }
 
-    /// Resume the command sequence (`resumeCommands` in TS).
-    pub fn resume_sequence(&mut self, sequence: u64) {
-        self.sequence = self.sequence.max(sequence);
+    /// Resume the command sequence (`resumeCommands` in TS):
+    /// the value must be a nonnegative safe integer and the
+    /// sequence never moves backwards.
+    pub fn resume_sequence(&mut self, sequence: f64) -> Result<(), String> {
+        if !sequence.is_finite()
+            || sequence.fract() != 0.0
+            || sequence < 0.0
+            || sequence > 9_007_199_254_740_991.0
+        {
+            return Err("Input command sequence must be a nonnegative safe integer".to_string());
+        }
+        self.sequence = self.sequence.max(sequence as u64);
+        Ok(())
     }
 
-    /// Advance the command sequence (one per `build` round).
-    pub fn advance_sequence(&mut self) {
-        self.sequence += 1;
+    /// `rebindPlayers` (`input.ts`): store the new player-view
+    /// source, and on world travel release every seat before
+    /// swapping its actor and reseeding view angles; a
+    /// source-round keeps held input and reseeds angles only
+    /// outside Q3. Q3 and arsenal selections clear either way.
+    /// Input release uses `now_ms` (TS `this.now()`).
+    pub fn rebind_players(
+        &mut self,
+        players: &[LocalPlayer],
+        player_view: PlayerViewSource,
+        mode: RebindMode,
+        now_ms: f64,
+    ) -> Result<(), String> {
+        self.player_view = Some(player_view.clone());
+        if mode == RebindMode::World {
+            self.release_offhand(true);
+        }
+        if players.len() != self.seats.len() {
+            return Err("World travel changed the local seat count".to_string());
+        }
+        for seat in &mut self.seats {
+            let Some(player) = players
+                .iter()
+                .find(|player| player.seat.equals(&seat.player.seat))
+            else {
+                return Err("World travel has no player for a local seat".to_string());
+            };
+            if let Some(ui) = seat.ui.as_deref_mut() {
+                ui.clear_prompt();
+            }
+            seat.haptics.invalidate_assets();
+            if mode == RebindMode::World {
+                seat.input.release(now_ms);
+            }
+            seat.player.actor = player.actor.clone();
+            // Every builder is minted from the live dialect, so
+            // TS `builder.dialect !== "q3"` reads the live one.
+            if mode == RebindMode::World || self.dialect != CommandDialect::Q3 {
+                seat.builder
+                    .set_view_angles(player_view(&player.actor).angles)
+                    .map_err(|_| "View angles must be finite".to_string())?;
+            }
+        }
+        for seat in &mut self.seats {
+            seat.q3_selection = None;
+            seat.arsenal = None;
+        }
+        Ok(())
     }
 
     /// `profileChanged` (`input.ts`).
@@ -1041,6 +1318,11 @@ impl<W: PlatformWindow, C: PlatformControllers, A: InputActions> ApplicationInpu
         for seat in &mut self.seats {
             seat.input.release(0.0);
             let _ = seat.haptics.close();
+            // TS `close` clears `seatUi`, `q3Selections`, and
+            // `arsenalSelections`.
+            seat.ui = None;
+            seat.q3_selection = None;
+            seat.arsenal = None;
         }
         self.staged.clear();
         self.pending_window.clear();
@@ -1105,6 +1387,51 @@ pub const DEFAULT_Q3_SENSITIVITY: f64 = 1.0;
 
 /// `Q3CommandSelection` default weapon (`input.ts`).
 pub const DEFAULT_Q3_WEAPON: i64 = 2;
+
+/// Route one event into a seat through its UI callback
+/// (`bindSeatUiInput` in `input.ts`): the console keys close
+/// menus on key-down and are always consumed; other events go
+/// to the client first, then the seat UI. The seat-console leg
+/// and the key-repeat flag have no seam here yet, so the
+/// console toggle stays host-bound.
+fn dispatch_seat_input<A: InputActions>(
+    actions: &mut A,
+    seat: &mut LiveSeat,
+    event: &SeatInputEvent,
+) -> bool {
+    let LiveSeat { input, ui, .. } = seat;
+    let mut ui_event = |event: &SeatInputEvent, focus: SeatInputFocus| -> bool {
+        if let SeatInputEvent::Key { code, down, .. } = event {
+            if *code == 96 || *code == 126 {
+                if *down {
+                    if let Some(ui) = ui.as_deref_mut() {
+                        ui.close_menus();
+                    }
+                }
+                return true;
+            }
+        }
+        if actions.client_input(event) {
+            return true;
+        }
+        match ui.as_deref_mut() {
+            Some(ui) => ui.input(event, focus),
+            None => false,
+        }
+    };
+    input.input(event, &mut ui_event).unwrap_or(false)
+}
+
+/// `Number(text)` for command arguments (`executeUiCommand` in
+/// `input.ts`): blank text is zero, unparseable text is NaN.
+fn js_number(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        0.0
+    } else {
+        trimmed.parse::<f64>().unwrap_or(f64::NAN)
+    }
+}
 
 /// Offhand capability gate (`+grapple`/`+grenade` in
 /// `input.ts`): only when the binding capabilities expose
