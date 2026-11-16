@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 character actor. Port of the pure core of
-//! `src/content/q2/base/player/character.ts`. Body/combat host wiring stays out;
-//! the per-frame math and reset transitions are exact.
+//! Q2 character actor. Port of `src/content/q2/base/player/character.ts`:
+//! per-frame math and reset transitions are exact, and the body/combat
+//! application (weapon turns, trail/noise gates, death-ownership hooks,
+//! ordered die/end-frame body traces) is returned as executing plans the
+//! host applies against shared bodies/combat.
 
 /// Gib threshold: health below -40 gibs.
 pub const GIB_HEALTH: f64 = -40.0;
@@ -180,8 +182,9 @@ impl Q2CharacterActor {
         }
     }
 
-    /// `recordDamage` accumulation (host owns the last-attack write).
-    /// `feedback` is the parsed Q2 feedback split, if any.
+    /// `recordDamage` accumulation. The source stores
+    /// `entity.lastAttack` unconditionally first (see
+    /// `record_damage_gate`); `feedback` is the parsed Q2 feedback split.
     #[allow(clippy::too_many_arguments)]
     pub fn record_damage(
         &mut self,
@@ -209,10 +212,12 @@ impl Q2CharacterActor {
         }
     }
 
-    /// `afterClientThink` button latching.
+    /// `pain` is a source no-op (pain feedback runs in `end_frame`).
+    pub fn pain(&self) {}
+
+    /// `afterClientThink` button latching (`latchQ2WeaponButtons`).
     pub fn after_client_think(&mut self, buttons: i32) {
-        self.state.latched_buttons |= buttons & !self.state.buttons;
-        self.state.buttons = buttons;
+        latch_weapon_buttons(&mut self.state, buttons);
     }
 
     /// `beginFrame` respawn gate. Returns true when a respawn is requested
@@ -231,7 +236,8 @@ impl Q2CharacterActor {
         false
     }
 
-    /// `respawned` reset transitions (host respawns first, then calls this).
+    /// `respawned` reset transitions (host respawns first, then calls
+    /// this, then emits `show_emit` — the source returns `show()`).
     pub fn respawned(&mut self, now: f64) {
         let s = &mut self.state;
         s.dead = false;
@@ -267,8 +273,9 @@ impl Q2CharacterActor {
         self.state.animation_end = last;
     }
 
-    /// `die` bookkeeping. Body writes, gib entities, motion and the death
-    /// ownership hook stay host seams; `randoms` carries the 44 source rolls
+    /// `die` bookkeeping. `die_application` sequences these results with
+    /// the body writes, motion, gib spawns and death-ownership hook into
+    /// one executing trace; `randoms` carries the 44 source rolls
     /// in order (4 gibs x 10, head pick, head impulse). `killer` is the
     /// attacker origin when a killer exists.
     #[allow(clippy::too_many_arguments)]
@@ -546,7 +553,7 @@ pub fn body_die_plan(health: f64) -> Option<BodyDiePlan> {
     if health < GIB_HEALTH {
         Some(BodyDiePlan {
             drop_z: -48.0,
-            gib_sound: "misc/udeath.wav",
+            gib_sound: GIB_SOUND,
             gib_count: GIB_COUNT,
             gib_model: GIB_MEAT_MODEL,
         })
@@ -701,6 +708,592 @@ pub struct CharacterCheckpoint {
 }
 
 // ---------------------------------------------------------------------------
+// Frame application legs (`foundation/weapons/turn.ts` over the actor
+// state, `index.ts` `beginFrame` trail, `character.ts` context noise
+// gate). The director owns intermission/spectator routing around these
+// legs; the math, gates and ordering are the source's.
+// ---------------------------------------------------------------------------
+
+/// `latchQ2WeaponButtons` over `Q2PlayerState` (also `afterClientThink`).
+pub fn latch_weapon_buttons(state: &mut Q2PlayerState, buttons: i32) {
+    state.latched_buttons |= buttons & !state.buttons;
+    state.buttons = buttons;
+}
+
+/// One weapon think invocation (`weapons.tick` with `latchedAttack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponTick {
+    pub latched_attack: bool,
+}
+
+/// `earlyQ2WeaponTurn`: when attack is latched and the weapon has not
+/// thunk this frame, mark thunk and tick with `latchedAttack = true`.
+pub fn early_weapon_turn(state: &mut Q2PlayerState) -> Option<WeaponTick> {
+    if state.latched_buttons & 1 != 0 && !state.weapon_thunk {
+        state.weapon_thunk = true;
+        return Some(WeaponTick {
+            latched_attack: true,
+        });
+    }
+    None
+}
+
+/// `beginQ2WeaponTurn`: tick when allowed and not yet thunk (exactly
+/// once per frame across the early/begin pair); every other path clears
+/// the thunk (source `else` arm), including allowed-but-already-thunk.
+pub fn begin_weapon_turn(state: &mut Q2PlayerState, allowed: bool) -> Option<WeaponTick> {
+    if allowed && !state.weapon_thunk {
+        Some(WeaponTick {
+            latched_attack: state.latched_buttons & 1 != 0,
+        })
+    } else {
+        state.weapon_thunk = false;
+        None
+    }
+}
+
+/// Player trail emission (`Q2PlayerEvent` kind `trail` payload).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrailEmit {
+    pub origin: [f64; 3],
+    pub time: f64,
+}
+
+/// `Q2Players::beginFrame` trail leg: alive players outside deathmatch
+/// emit a trail at the body origin (before the latch clear). Intermission
+/// and dead frames return earlier in the source and emit nothing.
+pub fn trail_emit(
+    mode: &str,
+    intermission: bool,
+    dead: bool,
+    body_origin: [f64; 3],
+    now: f64,
+) -> Option<TrailEmit> {
+    if intermission || dead || mode == "deathmatch" {
+        return None;
+    }
+    Some(TrailEmit {
+        origin: body_origin,
+        time: now,
+    })
+}
+
+/// Entity flag that suppresses player noise (`flags & 0x8000`).
+pub const NOISE_SUPPRESS_FLAG: i32 = 0x8000;
+
+/// Context noise gate (`character.ts` `context().hooks.noise`): PlayerNoise
+/// ignores self noises during a landmark free fall, for 0.1s after it
+/// (`landmarkNoiseTime >= now`), and while flag `0x8000` is set.
+pub fn noise_suppressed(
+    landmark_free_fall: bool,
+    landmark_noise_time: f64,
+    now: f64,
+    entity_flags: i32,
+) -> bool {
+    landmark_free_fall || landmark_noise_time >= now || entity_flags & NOISE_SUPPRESS_FLAG != 0
+}
+
+/// Player noise emission (`hooks.noise(actor, body.origin)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseEmit {
+    pub origin: [f64; 3],
+}
+
+// ---------------------------------------------------------------------------
+// Death-ownership legs (`character.ts` `die` killer resolution and the
+// `host.died` hook the selected campaign/inventory owns: obituary print,
+// scoring, death drops and respawn travel — `index.ts` `obituary` /
+// `applyScore`). Drops and travel stay with that owner; the obituary
+// text and score routing execute here.
+// ---------------------------------------------------------------------------
+
+/// `die` killer pick: a non-self attacker wins; otherwise a non-self
+/// inflictor; otherwise no killer (yaw falls back to the body yaw).
+pub fn resolve_killer_actor(attacker: Option<i64>, inflictor: Option<i64>, victim: i64) -> Option<i64> {
+    match attacker {
+        Some(actor) if actor != victim => Some(actor),
+        _ => match inflictor {
+            Some(actor) if actor != victim => Some(actor),
+            _ => None,
+        },
+    }
+}
+
+/// `recordDamage` gate: the last attack is stored unconditionally
+/// (even for the death reaction); damage accumulation runs only for
+/// non-death reactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordDamageGate {
+    pub store_attack: bool,
+    pub accumulate: bool,
+}
+
+/// `recordDamage` entry gate over the reaction kind.
+pub fn record_damage_gate(is_death: bool) -> RecordDamageGate {
+    RecordDamageGate {
+        store_attack: true,
+        accumulate: !is_death,
+    }
+}
+
+/// Obituary attacker identity (`states.get(reaction.attacker)` plus the
+/// live-actor facts `obituary`/`applyScore` read).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObituaryAttacker {
+    pub actor: i64,
+    pub slot: u32,
+    pub name: String,
+    pub gender: String,
+    /// Attacker is a tracked player (`states.has(attacker)`).
+    pub is_player: bool,
+}
+
+/// Score callback recipient (`q2Obituary` `score(recipient, change)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreRecipient {
+    Victim,
+    Attacker,
+}
+
+/// One score application. Without a score hook the host adds `change`
+/// directly (`apply_score_direct`); with one, `scorer` is the resolved
+/// recipient entity — `None` mirrors the source throw when the attacker
+/// recipient has no live actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreApplication {
+    pub recipient: ScoreRecipient,
+    pub change: i32,
+    pub means: i32,
+    pub via_hook: bool,
+    pub scorer: Option<ScoreRecipient>,
+}
+
+/// `obituary` execution: broadcast print text, the victim's `enemy`
+/// pick, and the ordered score applications `q2Obituary` performs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObituaryHookPlan {
+    pub print_text: String,
+    pub print_level: &'static str,
+    pub enemy: Option<i64>,
+    pub scores: Vec<ScoreApplication>,
+}
+
+/// `obituary` + `applyScore` over resolved identities. `means_q2` is the
+/// last attack's means of death when its cause kind is `q2` (else the
+/// source uses 0); `attacker_live` is `game.entity(attacker) !== null`.
+#[allow(clippy::too_many_arguments)]
+pub fn obituary_hook_plan(
+    victim_actor: i64,
+    victim: crate::q2_obituary::Q2ObituaryPlayer<'_>,
+    attacker: Option<&ObituaryAttacker>,
+    means_q2: Option<i32>,
+    mode: &str,
+    score_hook: bool,
+    attacker_live: bool,
+) -> ObituaryHookPlan {
+    let means = means_q2.unwrap_or(0);
+    let attacker_player = attacker.map(|a| crate::q2_obituary::Q2ObituaryPlayer {
+        name: &a.name,
+        gender: &a.gender,
+        slot: a.slot,
+    });
+    let (print_text, deltas) = crate::q2_obituary::q2_obituary(
+        victim,
+        attacker_player,
+        means,
+        mode == "deathmatch",
+        mode == "coop",
+    );
+    let enemy = attacker
+        .filter(|a| a.actor != victim_actor && a.is_player)
+        .map(|a| a.actor);
+    let mut scores = Vec::new();
+    if deltas.victim_score != 0 {
+        scores.push(ScoreApplication {
+            recipient: ScoreRecipient::Victim,
+            change: deltas.victim_score,
+            means,
+            via_hook: score_hook,
+            scorer: if score_hook {
+                Some(ScoreRecipient::Victim)
+            } else {
+                None
+            },
+        });
+    }
+    if deltas.attacker_score != 0 {
+        scores.push(ScoreApplication {
+            recipient: ScoreRecipient::Attacker,
+            change: deltas.attacker_score,
+            means,
+            via_hook: score_hook,
+            scorer: if score_hook && attacker_live {
+                Some(ScoreRecipient::Attacker)
+            } else {
+                None
+            },
+        });
+    }
+    ObituaryHookPlan {
+        print_text,
+        print_level: "medium",
+        enemy,
+        scores,
+    }
+}
+
+/// Default score application (`recipient.score += change`) used when no
+/// score hook is installed.
+pub fn apply_score_direct(state: &mut Q2PlayerState, change: i32) {
+    state.score += change;
+}
+
+// ---------------------------------------------------------------------------
+// Emit descriptors (`character.ts` private `sound` / `show`, the
+// `endFrame` effect fallback, and `q2ClientEffects` loop transitions).
+// ---------------------------------------------------------------------------
+
+/// Gib sound path (`misc/udeath.wav`, channel 4).
+pub const GIB_SOUND: &str = "misc/udeath.wav";
+
+/// Death sound path: `*deathN.wav` with N in 1..4 (channel 2).
+pub fn death_sound_path(random: f64) -> String {
+    format!("*death{}.wav", death_sound_index(random))
+}
+
+/// Sound presentation emission (`Q2PresentationEvent` kind `sound`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundEmit {
+    pub path: String,
+    pub channel: i32,
+    pub origin: [f64; 3],
+    pub volume: f64,
+    pub attenuation: f64,
+    pub reliable: bool,
+    /// `"once"` / `"start"` / `"stop"`.
+    pub loop_kind: &'static str,
+}
+
+/// One-shot sound at the body origin (`sound(path, channel)` defaults:
+/// volume 1, attenuation 1, unreliable, loop once).
+pub fn sound_emit(path: &str, channel: i32, origin: [f64; 3]) -> SoundEmit {
+    SoundEmit {
+        path: path.to_string(),
+        channel,
+        origin,
+        volume: 1.0,
+        attenuation: 1.0,
+        reliable: false,
+        loop_kind: "once",
+    }
+}
+
+/// Loop transition emissions (channel 0): stop the old loop, then start
+/// the new one, in source order.
+pub fn loop_sound_emits(stop: &Option<String>, start: &Option<String>, origin: [f64; 3]) -> Vec<SoundEmit> {
+    let mut emits = Vec::new();
+    if let Some(path) = stop {
+        emits.push(SoundEmit {
+            loop_kind: "stop",
+            ..sound_emit(path, 0, origin)
+        });
+    }
+    if let Some(path) = start {
+        emits.push(SoundEmit {
+            loop_kind: "start",
+            ..sound_emit(path, 0, origin)
+        });
+    }
+    emits
+}
+
+/// Model presentation emission (`show()`; kind `model`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelEmit {
+    pub model: String,
+    pub attached_models: [String; 3],
+    pub frame: i32,
+    pub old_frame: i32,
+    pub scale: f64,
+    pub alpha: f64,
+    pub skin: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+}
+
+/// Effect presentation emission (the `endFrame` fallback for state events
+/// without an entity-event code: zero direction, count 1, color 0).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectEmit {
+    pub effect: String,
+    pub origin: [f64; 3],
+    pub direction: [f64; 3],
+    pub count: i32,
+    pub color: i32,
+}
+
+/// Effect emit for a pending state event at the body origin.
+pub fn effect_emit(event: &str, body_origin: [f64; 3]) -> EffectEmit {
+    EffectEmit {
+        effect: event.to_string(),
+        origin: body_origin,
+        direction: [0.0, 0.0, 0.0],
+        count: 1,
+        color: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Die application trace (`character.ts` `die` as one ordered plan: body
+// pose write, motion, death-ownership hook, gib storm / death sound,
+// combat traits, link, show).
+// ---------------------------------------------------------------------------
+
+/// Partial combat-trait write (`combat.setTraits` patch semantics:
+/// `None` leaves the trait untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombatTraitsPatch {
+    pub can_take_damage: Option<bool>,
+    pub invulnerable: Option<bool>,
+}
+
+/// Gib trait patch: `setTraits({ canTakeDamage: false })`.
+pub const GIB_TRAITS_PATCH: CombatTraitsPatch = CombatTraitsPatch {
+    can_take_damage: Some(false),
+    invulnerable: None,
+};
+
+/// One ordered step of the `die` body/combat application.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DieStep {
+    /// Write the death pose into the shared body.
+    WritePose(DieBodyPose),
+    /// `host.motion(actor, kind, solid)`.
+    Motion { kind: &'static str, solid: &'static str },
+    /// First-death ownership hook (`host.died`): the campaign/inventory
+    /// owner runs the obituary/score plan, drops and respawn travel.
+    DiedHook,
+    /// Sound emission at the body origin.
+    Sound(SoundEmit),
+    /// `host.spawnGib(gib)`.
+    SpawnGib(GibSpawn),
+    /// Write the thrown-head body.
+    WriteHead(GibHeadBody),
+    /// `combat.setTraits` patch.
+    SetTraits(CombatTraitsPatch),
+    /// `bodies.link(actor)`.
+    Link,
+    /// `show()` model emission.
+    Show(ModelEmit),
+}
+
+/// `die` bookkeeping plus its ordered body/combat application trace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DieApplicationPlan {
+    pub bookkeeping: DeathBookkeeping,
+    pub steps: Vec<DieStep>,
+}
+
+/// Assemble the `die` trace from bookkeeping in source order. The pose
+/// write and toss motion always run (even on repeat deaths); the gib
+/// storm runs whenever the bookkeeping gibbed (also on repeat deaths);
+/// the ownership hook and death sound are first-death only; link and
+/// show close every path.
+pub fn die_application_plan(
+    bookkeeping: &DeathBookkeeping,
+    pose: DieBodyPose,
+    body_origin: [f64; 3],
+    body_velocity: [f64; 3],
+    show: ModelEmit,
+) -> DieApplicationPlan {
+    let mut steps = vec![
+        DieStep::WritePose(pose),
+        DieStep::Motion {
+            kind: "toss",
+            solid: "box",
+        },
+    ];
+    if bookkeeping.first {
+        steps.push(DieStep::DiedHook);
+    }
+    if bookkeeping.gib_storm {
+        steps.push(DieStep::Sound(sound_emit(GIB_SOUND, 4, body_origin)));
+        for gib in &bookkeeping.gibs {
+            steps.push(DieStep::SpawnGib(gib.clone()));
+        }
+        if let Some(impulse) = bookkeeping.head_impulse {
+            steps.push(DieStep::WriteHead(gib_head_body(
+                body_origin,
+                body_velocity,
+                impulse,
+            )));
+        }
+        steps.push(DieStep::Motion {
+            kind: "bounce",
+            solid: "none",
+        });
+        steps.push(DieStep::SetTraits(GIB_TRAITS_PATCH));
+    } else if let Some(index) = bookkeeping.death_sound {
+        steps.push(DieStep::Sound(sound_emit(
+            &format!("*death{index}.wav"),
+            2,
+            body_origin,
+        )));
+    }
+    steps.push(DieStep::Link);
+    steps.push(DieStep::Show(show));
+    DieApplicationPlan {
+        bookkeeping: bookkeeping.clone(),
+        steps,
+    }
+}
+
+impl Q2CharacterActor {
+    /// Early weapon turn (`afterClientThink` non-spectator leg): the
+    /// director skips it during intermission; spectators chase instead.
+    pub fn early_weapon_tick(&mut self) -> Option<WeaponTick> {
+        if self.state.spectator || !self.state.use_q2_weapons {
+            return None;
+        }
+        early_weapon_turn(&mut self.state)
+    }
+
+    /// Begin-frame weapon turn: allowed when Q2 weapons are in use and
+    /// the actor is not spectating; runs before the dead-frame routing.
+    pub fn begin_weapon_tick(&mut self) -> Option<WeaponTick> {
+        let allowed = self.state.use_q2_weapons && !self.state.spectator;
+        begin_weapon_turn(&mut self.state, allowed)
+    }
+
+    /// Begin-frame trail leg over this actor's mode/death state.
+    pub fn trail_emit(&self, intermission: bool, body_origin: [f64; 3], now: f64) -> Option<TrailEmit> {
+        trail_emit(&self.mode, intermission, self.state.dead, body_origin, now)
+    }
+
+    /// Noise emission through the context gate (None when suppressed).
+    pub fn noise_emit(&self, entity_flags: i32, body_origin: [f64; 3], now: f64) -> Option<NoiseEmit> {
+        if noise_suppressed(
+            self.state.landmark_free_fall,
+            self.state.landmark_noise_time,
+            now,
+            entity_flags,
+        ) {
+            None
+        } else {
+            Some(NoiseEmit {
+                origin: body_origin,
+            })
+        }
+    }
+
+    /// Death-ownership hook plan (`host.died` content: obituary print +
+    /// score routing). First deaths only — the source calls `died`
+    /// inside the `first` block, before the gib/death-sound legs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn died_hook_plan(
+        &self,
+        first: bool,
+        victim_actor: i64,
+        attacker: Option<&ObituaryAttacker>,
+        means_q2: Option<i32>,
+        score_hook: bool,
+        attacker_live: bool,
+    ) -> Option<ObituaryHookPlan> {
+        if !first {
+            return None;
+        }
+        Some(obituary_hook_plan(
+            victim_actor,
+            crate::q2_obituary::Q2ObituaryPlayer {
+                name: &self.state.name,
+                gender: &self.state.gender,
+                slot: self.state.slot as u32,
+            },
+            attacker,
+            means_q2,
+            &self.mode,
+            score_hook,
+            attacker_live,
+        ))
+    }
+
+    /// One-shot sound emit at the body origin (`sound(path, channel)`).
+    pub fn sound_emit(&self, path: &str, channel: i32, body_origin: [f64; 3]) -> SoundEmit {
+        sound_emit(path, channel, body_origin)
+    }
+
+    /// `show()` model emit over the actor's mirrored entity fields.
+    pub fn show_emit(
+        &self,
+        attached_models: [String; 3],
+        old_frame: i32,
+        scale: f64,
+        alpha: f64,
+    ) -> ModelEmit {
+        ModelEmit {
+            model: self.model.clone(),
+            attached_models,
+            frame: self.frame,
+            old_frame,
+            scale,
+            alpha,
+            skin: self.skin,
+            effects: self.effects,
+            render_flags: self.render_flags,
+        }
+    }
+
+    /// `show()` with `Q2Entity` defaults (no attached models, old frame
+    /// -1, scale/alpha 1) for hosts that track no attached models.
+    pub fn show_emit_default(&self) -> ModelEmit {
+        self.show_emit([String::new(), String::new(), String::new()], -1, 1.0, 1.0)
+    }
+
+    /// Full `die`: bookkeeping plus the ordered application trace. The
+    /// pose and gib math read the same pre-death body snapshot; the show
+    /// emit reads the final (possibly head-swapped) entity mirror.
+    #[allow(clippy::too_many_arguments)]
+    pub fn die_application(
+        &mut self,
+        now: f64,
+        health: f64,
+        killer: Option<[f64; 3]>,
+        victim_origin: [f64; 3],
+        fallback_yaw: f64,
+        damage: f64,
+        ducked: bool,
+        body_origin: [f64; 3],
+        body_angles: [f64; 3],
+        body_bounds_min: [f64; 3],
+        body_bounds_max: [f64; 3],
+        body_velocity: [f64; 3],
+        randoms: &[f64; 44],
+        attached_models: [String; 3],
+        old_frame: i32,
+        scale: f64,
+        alpha: f64,
+    ) -> DieApplicationPlan {
+        let pose = die_body_pose(body_angles, body_bounds_min, body_bounds_max);
+        let bookkeeping = self.die(
+            now,
+            health,
+            killer,
+            victim_origin,
+            fallback_yaw,
+            damage,
+            ducked,
+            body_origin,
+            body_bounds_min,
+            body_bounds_max,
+            body_velocity,
+            randoms,
+        );
+        let show = self.show_emit(attached_models, old_frame, scale, alpha);
+        die_application_plan(&bookkeeping, pose, body_origin, body_velocity, show)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // End-frame orchestration (`character.ts` `endFrame`).
 // ---------------------------------------------------------------------------
 
@@ -735,6 +1328,8 @@ pub struct CharacterEndFrameInputs {
     pub rules: crate::q2_view::ViewRules,
     pub in_deathmatch_noflag: bool,
     pub deathmatch: bool,
+    /// Entity flags for the context noise gate (`flags & 0x8000`).
+    pub entity_flags: i32,
 }
 
 /// End-frame emissions (view + sounds + damage + entity events).
@@ -752,6 +1347,16 @@ pub struct CharacterEndFrameOutcome {
     pub loop_stop: Option<String>,
     pub loop_start: Option<String>,
     pub view_height: f64,
+    /// Player noises that passed the context noise gate, in order.
+    pub noises: Vec<NoiseEmit>,
+    /// Full effect emission for `effect_event` (body origin, zero
+    /// direction, count 1, color 0).
+    pub effect_emit: Option<EffectEmit>,
+    /// Loop stop/start sound emissions (channel 0), in order.
+    pub loop_emits: Vec<SoundEmit>,
+    /// Closing `show()` model emission (absent on intermission, whose
+    /// source path returns after the view emit only).
+    pub show: Option<ModelEmit>,
 }
 
 fn right_vector(view_angles: [f64; 3]) -> [f64; 3] {
@@ -795,11 +1400,16 @@ impl Q2CharacterActor {
                 loop_stop: None,
                 loop_start: None,
                 view_height: self.view_height,
+                noises: Vec::new(),
+                effect_emit: None,
+                loop_emits: Vec::new(),
+                show: None,
             };
         }
         self.view_height = eye_height(self.state.gibbed, self.state.dead, inputs.ducked);
         let mut sounds: Vec<(&'static str, u8)> = Vec::new();
         let mut damages: Vec<(i32, i32, i32)> = Vec::new();
+        let mut noises: Vec<NoiseEmit> = Vec::new();
         let mut wet_flag: Option<bool> = None;
         if self.environment {
             let mut water_state = WorldEffectsState {
@@ -824,14 +1434,19 @@ impl Q2CharacterActor {
                     invulnerability_until: inputs.invulnerability_until,
                 },
             );
-            // Noise and generic-event emissions are host listener seams
-            // (PlayerNoise); sounds, damage and the wet flag stay here.
+            // Noises execute through the context noise gate at the body
+            // origin; generic events are never produced by world effects.
             for env_event in &events {
                 match env_event {
                     EnvEvent::Sound { path, channel } => sounds.push((*path, *channel)),
                     EnvEvent::Damage { amount, means, flags } => damages.push((*amount, *means, *flags)),
                     EnvEvent::FlagWet(wet) => wet_flag = Some(*wet),
-                    EnvEvent::Noise | EnvEvent::Event(_) => {}
+                    EnvEvent::Noise => {
+                        if let Some(noise) = self.noise_emit(inputs.entity_flags, inputs.body_origin, now) {
+                            noises.push(noise);
+                        }
+                    }
+                    EnvEvent::Event(_) => {}
                 }
             }
             self.state.old_water_level = water_state.old_water_level;
@@ -950,13 +1565,16 @@ impl Q2CharacterActor {
         {
             self.state.event = "q2:footstep".to_string();
         }
-        let (entity_event, effect_event) = if self.state.event.is_empty() {
-            (None, None)
+        let (entity_event, effect_event, pending_effect) = if self.state.event.is_empty() {
+            (None, None, None)
         } else {
             let pending = std::mem::take(&mut self.state.event);
             match event_code(&pending) {
-                Some(code) => (Some(code), None),
-                None => (None, Some(pending)),
+                Some(code) => (Some(code), None, None),
+                None => {
+                    let emit = effect_emit(&pending, inputs.body_origin);
+                    (None, Some(pending), Some(emit))
+                }
             }
         };
         let (effects, render) = q2_effects(
@@ -981,6 +1599,7 @@ impl Q2CharacterActor {
         );
         let loop_change = q2_client_loop(&self.state.loop_sound.clone(), desired_loop);
         self.state.loop_sound = loop_change.loop_sound.clone();
+        let loop_emits = loop_sound_emits(&loop_change.stop, &loop_change.start, inputs.body_origin);
         if inputs.animate_q2 && !self.state.gibbed {
             let mut anim = Q2AnimState {
                 priority: self.state.animation_priority,
@@ -1013,6 +1632,10 @@ impl Q2CharacterActor {
             loop_stop: loop_change.stop,
             loop_start: loop_change.start,
             view_height: self.view_height,
+            noises,
+            effect_emit: pending_effect,
+            loop_emits,
+            show: Some(self.show_emit_default()),
         }
     }
 
