@@ -627,6 +627,7 @@ enum GuestRunner {
     },
     Qvm {
         game: QvmGame<SimulationHost>,
+        frames: u64,
     },
     Budget {
         kind: String,
@@ -647,7 +648,7 @@ impl GuestRunner {
             GuestRunner::Quakec { machine, .. } => {
                 machine.profiling().iter().map(|c| *c as u64).sum()
             }
-            GuestRunner::Qvm { .. } => 1000,
+            GuestRunner::Qvm { frames, .. } => frames.wrapping_mul(1000),
             GuestRunner::Budget { instructions, .. } => *instructions,
         }
     }
@@ -2222,7 +2223,7 @@ impl SharedSimulation {
             | SourceRuntimeKind::Q2NativeClassic
             | SourceRuntimeKind::Q2NativeRerelease
             | SourceRuntimeKind::Quakec => {
-                self.guest = Some(GuestRunner::Qvm { game });
+                self.guest = Some(GuestRunner::Qvm { game, frames: 0 });
             }
             _ => return Err("QVM install requires Q3 or Q3Qvm runtime".to_string()),
         }
@@ -2891,9 +2892,12 @@ impl SharedSimulation {
         self.guest.is_some()
     }
 
-    /// Whether a real QVM module is installed for `Q3` ticks.
+    /// Whether a real QVM module is installed for `Q3` ticks: the
+    /// standalone `qvm_game` slot, the `GuestRunner::Qvm` slot, or
+    /// the `QvmExecution` guest world (which wraps a loaded
+    /// `QvmGame` behind `GuestExecutionSeam::run_frame`).
     pub fn has_qvm_module(&self) -> bool {
-        if self.qvm_game.is_some() {
+        if self.qvm_game.is_some() || self.qvm_world.is_some() {
             return true;
         }
         matches!(self.guest, Some(GuestRunner::Qvm { .. }))
@@ -2917,16 +2921,29 @@ impl SharedSimulation {
     }
 
     /// Guest profiling / instruction evidence. For QuakeC this is the
-    /// `QcMachine` profiling sum; for QVM the tick count derived from
-    /// `QvmGame` frames; for budget runners the counter.
+    /// `QcMachine` profiling sum; for QVM 1000 per successful
+    /// `run_frame` (the interpreter exposes no instruction counter);
+    /// for budget runners the counter. Real `guest_worlds` backends
+    /// add their own counters (`RealGuestExecution::
+    /// instructions_executed`, `QuakeCExecution::instructions`,
+    /// `QvmExecution::frames`) so world-only installs report live
+    /// evidence instead of zero.
     pub fn guest_instructions(&self) -> u64 {
-        if let Some(game) = &self.qvm_game {
-            // QVM frames are tracked via memory evidence; expose 1000 per
-            // successful run_frame (mirrors the budget step).
-            let _ = game;
-            return 1000;
+        let mut total: u64 = if self.qvm_game.is_some() {
+            1000
+        } else {
+            self.guest.as_ref().map(|g| g.instructions()).unwrap_or(0)
+        };
+        if let Some(world) = &self.classic_world {
+            total = total.wrapping_add(world.execution().instructions_executed());
         }
-        self.guest.as_ref().map(|g| g.instructions()).unwrap_or(0)
+        if let Some(world) = &self.quakec_world {
+            total = total.wrapping_add(world.execution().instructions());
+        }
+        if let Some(world) = &self.qvm_world {
+            total = total.wrapping_add(world.execution().frames().wrapping_mul(1000));
+        }
+        total
     }
 
     /// Live entity count from the content runtime, for presentation
@@ -3579,11 +3596,12 @@ impl SharedSimulation {
                         .map_err(|e| format!("QuakeC execute failed: {}", e.message))?;
                 }
             }
-            Some(GuestRunner::Qvm { game }) => {
+            Some(GuestRunner::Qvm { game, frames }) => {
                 let time = self.sim_ms as i32;
                 let _ = game.bot_frame(time);
                 game.run_frame(time)
                     .map_err(|e| format!("QVM GAME_RUN_FRAME failed: {e}"))?;
+                *frames = frames.wrapping_add(1);
             }
             Some(GuestRunner::Budget { instructions, .. }) => {
                 *instructions = instructions.wrapping_add(1000);
@@ -7072,17 +7090,37 @@ impl SharedSimulation {
         false
     }
 
-    /// Native-route step (`stepNativeQ2`): validate the native mod
-    /// shell, then drive it per frame through `native_mod_tick`.
+    /// Native-route step (`stepNativeQ2` / `nativeQ2Frames`): drain
+    /// the input commands once (the TS per-command `source.game.
+    /// think` leg; the shell routes them through
+    /// `drain_pending_commands` because neither `PreparedMod` nor
+    /// `GuestWorld` exposes a movement-think export), then drive
+    /// every installed native backend per frame — the `PreparedMod`
+    /// shell (`native_mod_tick`), the real `guest_worlds` backend
+    /// (`GuestExecutionSeam::run_frame` via `step_guest_worlds`),
+    /// and the legacy guest runner — mirroring the `tick` guest
+    /// branch gate. Fails closed only when none is installed.
+    /// Per frame also runs the TS legs the shell owns:
+    /// `runGuestMonsters` and per-player `stepHandGrenade`.
+    /// `tickNativeCharacters` / `runQvmSelectedActors` have no
+    /// shell owner on this route and remain remainders.
     pub fn step_native_q2(&mut self, input: &StepInput) -> Result<StepOutput, String> {
         self.assert_step_ready()?;
         if !input.elapsed_ms.is_finite() || input.elapsed_ms < 0.0 {
             return Err("Host elapsed time must be finite and nonnegative".to_string());
         }
-        if self.native_mod.is_none() {
+        if self.native_mod.is_none() && self.guest.is_none() && !self.has_guest_world() {
             return Err("Native mod is not installed".to_string());
         }
         self.stepping = true;
+        if !input.commands.is_empty() {
+            let pending: Vec<PendingCommand> = input
+                .commands
+                .iter()
+                .map(|command| self.step_command_to_pending(command))
+                .collect();
+            self.drain_pending_commands(pending);
+        }
         let frames = if input.elapsed_ms <= 0.0 {
             0u64
         } else {
@@ -7093,14 +7131,46 @@ impl SharedSimulation {
             self.clock
                 .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
             self.sim_ms += 16.0;
+            if self.guest.is_some() {
+                if let Err(e) = self.advance_guest_frame() {
+                    error = Some(e);
+                    break;
+                }
+            }
+            if self.has_guest_world() {
+                if let Err(e) = self.step_guest_worlds(16) {
+                    error = Some(e);
+                    break;
+                }
+            }
             if let Some(mod_shell) = &mut self.native_mod {
                 if let Err(e) = native_mod_tick(mod_shell) {
                     error = Some(e);
                     break;
                 }
             }
+            self.drain_q2_admitted().ok();
+            self.run_guest_monsters();
+            // TS: `for (const actor of this.players())
+            // this.stepHandGrenade(actor, alive ? "alive" : "dead")`.
+            let grenade_slots: Vec<(u32, bool)> = self
+                .client_records
+                .iter()
+                .map(|record| (record.slot, record.health > 0.0))
+                .collect();
+            for (slot, alive) in grenade_slots {
+                let lifecycle = if alive {
+                    crate::sim_grapple_arsenal::EquipmentLifecycle::Alive
+                } else {
+                    crate::sim_grapple_arsenal::EquipmentLifecycle::Dead
+                };
+                let _ = self.step_hand_grenade(slot, lifecycle);
+            }
+            self.begin_foreign_world_frame(self.sim_ms, true);
+            self.begin_foreign_q1_world_frame(true);
             self.step_client_physics(0.016);
             self.step_foreign_frame();
+            self.execute_due_thinks();
             self.emit_owned_print("native q2 frame");
         }
         self.stepping = false;
@@ -7119,8 +7189,16 @@ impl SharedSimulation {
     }
 
     /// Awaited Q3-QVM route (`stepAsync` QVM leg): validates local
-    /// seat ownership, runs `client_think` per input, then frames
-    /// the guest until the server-frame deadline.
+    /// seat ownership, runs `client_think` per input through the
+    /// loaded `QvmGame` (the `GuestRunner::Qvm` or standalone
+    /// `qvm_game` slot; the `QvmExecution` world exposes no think
+    /// export behind `GuestExecutionSeam`, so world-only installs
+    /// skip the think leg), then frames the guest until the
+    /// server-frame deadline. Each frame mirrors the TS loop:
+    /// `admitGuestMonsters`, `guest.runFrame` (runner, standalone
+    /// game, and/or `step_guest_worlds`), `applyGuestTravelCarries`,
+    /// `runGuestMonsters`. `runQvmSelectedActors` has no shell
+    /// owner on this route and remains a remainder.
     pub fn step_async_qvm(
         &mut self,
         input: &StepInput,
@@ -7153,9 +7231,11 @@ impl SharedSimulation {
         self.selected_ms += input.elapsed_ms;
         self.source_scheduling_ms += input.elapsed_ms;
         let mut error: Option<String> = None;
-        // Think each local input through the loaded QvmGame.
+        // Think each local input through the loaded QvmGame. The
+        // `QvmExecution` world has no think export, so world-only
+        // installs frame without it (see method docs).
         for local in local_inputs {
-            if let Some(GuestRunner::Qvm { game }) = &mut self.guest {
+            if let Some(GuestRunner::Qvm { game, .. }) = &mut self.guest {
                 if let Err(e) = game.client_think(local.client) {
                     error = Some(format!("QVM CLIENT_THINK failed: {e}"));
                     break;
@@ -7165,6 +7245,8 @@ impl SharedSimulation {
                     error = Some(format!("QVM CLIENT_THINK failed: {e}"));
                     break;
                 }
+            } else if self.qvm_world.is_some() {
+                // No think export behind the seam; frames still run.
             } else {
                 error = Some("QVM module is not installed".to_string());
                 break;
@@ -7182,12 +7264,55 @@ impl SharedSimulation {
                 self.clock
                     .advance(SourceTime::milliseconds(16.0), FramePhase::FrameEntry);
                 self.sim_ms += 16.0;
-                if let Err(e) = self.advance_guest_frame() {
+                // TS: `admitGuestMonsters` before `guest.runFrame`.
+                if let Err(e) = self.admit_guest_monsters() {
                     error = Some(e);
                     break;
                 }
+                let mut framed = false;
+                if self.guest.is_some() {
+                    if let Err(e) = self.advance_guest_frame() {
+                        error = Some(e);
+                        break;
+                    }
+                    framed = true;
+                }
+                if self.has_guest_world() {
+                    if let Err(e) = self.step_guest_worlds(16) {
+                        error = Some(e);
+                        break;
+                    }
+                    framed = true;
+                }
+                if !framed {
+                    // Standalone `qvm_game` only: frame it the way
+                    // the `tick` Q3 branch does.
+                    match &mut self.qvm_game {
+                        Some(game) => {
+                            let time = self.sim_ms as i32;
+                            let _ = game.bot_frame(time);
+                            if let Err(e) = game.run_frame(time) {
+                                error = Some(format!("QVM GAME_RUN_FRAME failed: {e}"));
+                                break;
+                            }
+                        }
+                        None => {
+                            error = Some("QVM module is not installed".to_string());
+                            break;
+                        }
+                    }
+                }
+                // TS: `applyGuestTravelCarries` + `runGuestMonsters`.
+                if let Err(e) = self.apply_guest_travel_carries() {
+                    error = Some(e);
+                    break;
+                }
+                self.run_guest_monsters();
+                self.begin_foreign_world_frame(self.sim_ms, true);
+                self.begin_foreign_q1_world_frame(true);
                 self.step_client_physics(0.016);
                 self.step_foreign_frame();
+                self.execute_due_thinks();
                 self.emit_owned_print("guest frame");
             }
         }
