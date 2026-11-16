@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 player environment effects + falling damage + landmark rotation.
-//! Port of `src/content/q2/base/player/environment.ts` and `landmarks.ts`
-//! (host callbacks parameterized; checkpoint.rs is types-only there).
+//! Port of `src/content/q2/base/player/environment.ts`, `landmarks.ts`
+//! (host callbacks parameterized; checkpoint.rs is types-only there), and
+//! the rerelease live execution in `src/content/q2/rerelease/environment.ts`.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaterEvent {
@@ -877,5 +878,199 @@ pub fn q2_falling_damage_exec(
         }
     } else {
         state.event = "q2:fall-short".to_string();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rerelease live execution (`q2RereleaseWorldEffects` /
+// `q2RereleaseFallingDamage` in
+// `src/content/q2/rerelease/environment.ts`). The rerelease kernels and
+// event sequencing live in `q2_rerelease_environment`; this layer drives
+// the same host seams as the base execution above, preserving every
+// rerelease delta: the health-gated gasp, the millisecond breather
+// cycle, `*drown1.wav`, the wade warning, the `slimeDebounce` throttle,
+// impact-consumed falling with the grapple/ladder gates, and the
+// post-fall noise.
+// ---------------------------------------------------------------------------
+
+/// Rerelease extra-state subset the environment execution reads and
+/// writes (`Q2RereleasePlayerState` fields).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q2RereleaseEnvironmentExtra {
+    pub slime_debounce: f64,
+    pub impact_delta: f64,
+    pub on_ladder: bool,
+    pub grapple_released_until: f64,
+    pub grapple_attached: bool,
+}
+
+/// JS `Math.round` (half toward +inf), unlike `f64::round` (half away
+/// from zero); the difference is observable on the suit-only breather
+/// cycle, where the remaining time is negative.
+fn js_round(value: f64) -> i64 {
+    (value + 0.5).floor() as i64
+}
+
+/// `q2RereleaseWorldEffects` execution: water transitions, drowning
+/// (with the wade warning), lava/slime damage throttled by
+/// `extra.slime_debounce`, in source order.
+pub fn q2_rerelease_world_effects_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    entity: &mut EnvironmentEntity,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    powerups: &Q2PowerupsLive,
+    extra: &mut Q2RereleaseEnvironmentExtra,
+) {
+    let now = host.now();
+    if state.noclip || state.spectator {
+        state.air_finished = now + 12.0;
+        return;
+    }
+    let water = movement.water_level;
+    let old = state.old_water_level;
+    let breather = powerups.breather_until > now;
+    let suit = powerups.enviro_until > now;
+    state.old_water_level = water;
+    let actor = entity.actor.clone();
+    if old == 0 && water != 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(
+            &actor,
+            if movement.water_type & 8 != 0 { "player/lava_in.wav" } else { "player/watr_in.wav" },
+            4,
+        );
+        entity.flags |= FL_INWATER;
+    }
+    if old != 0 && water == 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(&actor, "player/watr_out.wav", 4);
+        entity.flags &= !FL_INWATER;
+    }
+    if old != 3 && water == 3 {
+        host.sound(&actor, "player/watr_un.wav", 4);
+    }
+    if old == 3 && water != 3 && host.combat_health(&actor).unwrap_or(0.0) > 0.0 {
+        if state.air_finished < now {
+            host.sound(&actor, "player/gasp1.wav", 2);
+            let origin = host.body_origin(&actor);
+            host.noise(&actor, origin);
+        } else if state.air_finished < now + 11.0 {
+            host.sound(&actor, "player/gasp2.wav", 2);
+        }
+    }
+    if water == 3 {
+        if breather || suit {
+            state.air_finished = now + 10.0;
+            if js_round((powerups.breather_until - now) * 1000.0) % 2500 == 0 {
+                host.sound(
+                    &actor,
+                    if state.breather_sound == 0 { "player/u_breath1.wav" } else { "player/u_breath2.wav" },
+                    0,
+                );
+                state.breather_sound ^= 1;
+                let origin = host.body_origin(&actor);
+                host.noise(&actor, origin);
+            }
+        }
+        let health = host.combat_health(&actor).unwrap_or(0.0);
+        if let Some(new_damage) = drown_tick(state.air_finished, state.next_drown_time, now, health, state.drown_damage) {
+            state.next_drown_time = now + 1.0;
+            state.drown_damage = new_damage;
+            let path = if health <= state.drown_damage as f64 {
+                "*drown1.wav"
+            } else if host.random() < 0.5 {
+                "*gurp2.wav"
+            } else {
+                "*gurp1.wav"
+            };
+            host.sound(&actor, path, 2);
+            state.pain_debounce = now;
+            q2_environment_damage(host, &actor, state.drown_damage as f64, 17, 2);
+        } else if state.air_finished <= now + 3.0 && state.next_drown_time < now {
+            host.sound(&actor, &crate::q2_rerelease_environment::wade_sound(now), 2);
+            state.next_drown_time = now + 1.0;
+        }
+    } else {
+        state.air_finished = now + 12.0;
+        state.drown_damage = 2;
+    }
+    if water != 0 && (movement.water_type & 24) != 0 && extra.slime_debounce <= now {
+        if (movement.water_type & 8) != 0 {
+            let health = host.combat_health(&actor).unwrap_or(0.0);
+            if health > 0.0 && state.pain_debounce <= now && powerups.invuln_until < now {
+                let path = if host.random() < 0.5 { "player/burn2.wav" } else { "player/burn1.wav" };
+                host.sound(&actor, path, 2);
+                state.pain_debounce = now + 1.0;
+            }
+            q2_environment_damage(host, &actor, ((if suit { 1 } else { 3 }) * water) as f64, 19, 0);
+        }
+        if (movement.water_type & 16) != 0 && !suit {
+            q2_environment_damage(host, &actor, water as f64, 18, 0);
+        }
+        extra.slime_debounce = now + 0.1;
+    }
+}
+
+/// `q2RereleaseFallingDamage` execution: consumes `extra.impact_delta`
+/// before the dead/grapple/water gates, resets the bob, applies the
+/// landmark cap and crater damage (means 22), and noises after any
+/// non-footstep fall while the player still has health.
+pub fn q2_rerelease_falling_damage_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    actor: &ActorId,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    extra: &mut Q2RereleaseEnvironmentExtra,
+    deathmatch: bool,
+    deathmatch_no_fall_damage: bool,
+    frame_seconds: f64,
+) {
+    let now = host.now();
+    let impact = extra.impact_delta;
+    extra.impact_delta = 0.0;
+    if state.dead
+        || state.noclip
+        || state.spectator
+        || host.combat_health(actor).unwrap_or(0.0) <= 0.0
+        || movement.water_level == 3
+        || extra.grapple_released_until >= now
+        || extra.grapple_attached
+    {
+        return;
+    }
+    let mut delta = crate::q2_rerelease_environment::fall_delta(impact, movement.water_level);
+    if delta < 1.0 {
+        return;
+    }
+    state.bob_time = 0.0;
+    if state.landmark_free_fall {
+        delta = landmark_fall_cap(delta);
+        state.landmark_free_fall = false;
+        state.landmark_noise_time = now + 0.1;
+    }
+    if delta < 15.0 {
+        if !extra.on_ladder {
+            state.event = "q2:footstep".to_string();
+        }
+        return;
+    }
+    state.fall_value = (delta * 0.5).min(40.0);
+    state.fall_time = now + 0.3 + (0.1 - frame_seconds);
+    if delta > 30.0 {
+        state.event = if delta >= 55.0 { "q2:fall-far" } else { "q2:fall" }.to_string();
+        state.pain_debounce = now + frame_seconds;
+        if !deathmatch || !deathmatch_no_fall_damage {
+            let amount = (((delta - 30.0) / 2.0).trunc() as i32).max(1);
+            q2_environment_damage(host, actor, amount as f64, 22, 0);
+        }
+    } else {
+        state.event = "q2:fall-short".to_string();
+    }
+    if host.combat_health(actor).unwrap_or(0.0) != 0.0 {
+        let origin = host.body_origin(actor);
+        host.noise(actor, origin);
     }
 }
