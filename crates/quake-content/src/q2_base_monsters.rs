@@ -2517,6 +2517,496 @@ pub fn die_plan(classname: &str, kind: &str, health: f64, gib_health: f64, damag
     }
 }
 
+// ---------------------------------------------------------------------------
+// Remaining Definition handler plans (W16-base-remainder): faithful pure
+// ports of the `search`/`idle`/`dodge`/`checkAttack`/`initialize`
+// closures (plus insane `afterSpawn`) in
+// `content/q2/base/monsters/*.ts` and `bossCheckAttack` in
+// `boss-common.ts`. Host effects (sounds, patient acquire, trace,
+// inventory/screen, loop sounds) are returned as plans. The per-frame
+// `callbacks` weapon/duck/fidget bodies stay host-bound.
+// ---------------------------------------------------------------------------
+
+/// One `search` tick plan (`Definition.search`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchPlan {
+    pub sound: Option<&'static str>,
+    /// Sound channel (`sound()` default 2).
+    pub channel: i32,
+    /// Sound attenuation (`sound()` default 1; boss2 0, medic 2).
+    pub attenuation: i32,
+    /// Medic patient acquire, `Some(preserve_enemy)` when attempted.
+    pub medic_acquire_preserve: Option<bool>,
+}
+/// `search` plan for one species tick. Species without a `search`
+/// closure (chick/flipper/floater/flyer/insane/makron/parasite/tank/
+/// actor) plan nothing; the medic sounds and, only when it kept no old
+/// enemy, acquires a patient preserving its enemy.
+pub fn search_plan(classname: &str, kind: &str, rand: f64, has_old_enemy: bool) -> SearchPlan {
+    let _ = classname;
+    let mut plan = SearchPlan {
+        sound: None,
+        channel: SOUND_CHANNEL_DEFAULT,
+        attenuation: SOUND_ATTENUATION_DEFAULT,
+        medic_acquire_preserve: None,
+    };
+    match kind {
+        "berserk" => plan.sound = Some("berserk/bersrch1.wav"),
+        "brain" => plan.sound = Some("brain/brnsrch1.wav"),
+        "boss2" => {
+            plan.attenuation = 0;
+            if rand < 0.5 {
+                plan.sound = Some("bosshovr/bhvunqv1.wav");
+            }
+        }
+        "gladiator" => plan.sound = Some("gladiator/gldsrch1.wav"),
+        "gunner" => plan.sound = Some("gunner/gunsrch1.wav"),
+        "hover" => {
+            plan.sound = Some(if rand < 0.5 {
+                "hover/hovsrch1.wav"
+            } else {
+                "hover/hovsrch2.wav"
+            });
+        }
+        "jorg" => {
+            plan.sound = Some(if rand <= 0.3 {
+                "boss3/bs3srch1.wav"
+            } else if rand <= 0.6 {
+                "boss3/bs3srch2.wav"
+            } else {
+                "boss3/bs3srch3.wav"
+            });
+        }
+        "medic" => {
+            plan.sound = Some("medic/medsrch1.wav");
+            plan.attenuation = 2;
+            if !has_old_enemy {
+                plan.medic_acquire_preserve = Some(true);
+            }
+        }
+        "mutant" => plan.sound = Some("mutant/mutsrch1.wav"),
+        "supertank" => {
+            plan.sound = Some(if rand < 0.5 {
+                "bosstank/btkunqv1.wav"
+            } else {
+                "bosstank/btkunqv2.wav"
+            });
+        }
+        _ => {}
+    }
+    plan
+}
+
+/// One `idle` tick plan (`Definition.idle`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdlePlan {
+    pub sound: Option<&'static str>,
+    /// Sound channel (brain idle uses 0, the rest 2).
+    pub channel: i32,
+    /// Sound attenuation (2 for every idle sound here).
+    pub attenuation: i32,
+    pub move_name: Option<&'static str>,
+    /// Medic patient acquire, `Some(preserve_enemy)` when attempted.
+    pub medic_acquire_preserve: Option<bool>,
+}
+/// `idle` plan for one species tick. Species without an `idle` closure
+/// plan nothing (gunner's `gunner_idlesound` is a frame callback, not
+/// `Definition.idle`); the medic always tries to acquire a patient
+/// without preserving its enemy.
+pub fn idle_plan(classname: &str, kind: &str) -> IdlePlan {
+    let _ = classname;
+    let mut plan = IdlePlan {
+        sound: None,
+        channel: SOUND_CHANNEL_DEFAULT,
+        attenuation: 2,
+        move_name: None,
+        medic_acquire_preserve: None,
+    };
+    match kind {
+        "brain" => {
+            plan.sound = Some("brain/brnlens1.wav");
+            plan.channel = 0;
+            plan.move_name = Some("brain_move_idle");
+        }
+        "floater" => plan.sound = Some("floater/fltidle1.wav"),
+        "flyer" => plan.sound = Some("flyer/flysrch1.wav"),
+        "gladiator" => plan.sound = Some("gladiator/gldidle1.wav"),
+        "medic" => {
+            plan.sound = Some("medic/idle.wav");
+            plan.medic_acquire_preserve = Some(false);
+        }
+        "mutant" => {
+            plan.move_name = Some("mutant_move_idle");
+            plan.sound = Some("mutant/mutidle1.wav");
+        }
+        "parasite" => plan.move_name = Some("parasite_move_start_fidget"),
+        "tank" => plan.sound = Some("tank/tnkidle1.wav"),
+        _ => plan.attenuation = SOUND_ATTENUATION_DEFAULT,
+    }
+    plan
+}
+
+/// One `dodge` tick plan (`Definition.dodge`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DodgePlan {
+    pub move_name: Option<&'static str>,
+    /// Brain duck hold deadline (`now + eta + 0.5`).
+    pub pause_time: Option<f64>,
+    /// Adopt the attacker as enemy when none is set (`enemy ??=`).
+    pub adopt_attacker: bool,
+}
+/// `dodge` plan for one species tick (brain/chick/gunner/medic only):
+/// `rand > 0.25` refuses; otherwise adopt the attacker if enemy-less
+/// and enter the species duck move. The brain also holds its duck
+/// until `now + eta + 0.5`.
+pub fn dodge_plan(classname: &str, kind: &str, rand: f64, now: f64, eta: f64) -> DodgePlan {
+    let _ = classname;
+    let mut plan = DodgePlan {
+        move_name: None,
+        pause_time: None,
+        adopt_attacker: false,
+    };
+    let move_name = match kind {
+        "brain" => "brain_move_duck",
+        "chick" => "chick_move_duck",
+        "gunner" => "gunner_move_duck",
+        "medic" => "medic_move_duck",
+        _ => return plan,
+    };
+    if !brain_dodge(rand) {
+        return plan;
+    }
+    plan.move_name = Some(move_name);
+    plan.adopt_attacker = true;
+    if kind == "brain" {
+        plan.pause_time = Some(now + eta + 0.5);
+    }
+    plan
+}
+
+/// One `checkAttack` tick plan (`Definition.checkAttack` /
+/// `bossCheckAttack`). `attack` is the TS boolean; `use_default`
+/// defers to the foundation default perception check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckAttackPlan {
+    pub attack: bool,
+    /// Attack-state stamp (`melee`/`missile`/`sliding`/`straight`).
+    pub attack_state: Option<&'static str>,
+    /// Ranged cooldown deadline stamp (`now + 2*rand` on a boss hit).
+    pub attack_finished: Option<f64>,
+    /// Move entered at once (medic cable-mode `attack()` call).
+    pub move_name: Option<&'static str>,
+    /// Defer to `defaultCheckAttack` (host perception).
+    pub use_default: bool,
+}
+/// `bossCheckAttack` (`boss-common.ts`) for boss2/jorg/makron. The
+/// host supplies the trace outcome (`trace_hits_enemy`/`fraction`
+/// against `BOSS_ATTACK_MASK`) and the three random draws in TS order
+/// (chance, missile delay, fly state); the `idealYaw` stamp on the
+/// non-blocked path stays host-side. Melee inside 80 wins before the
+/// ranged/cooldown/range gates.
+#[allow(clippy::too_many_arguments)]
+pub fn boss_check_attack_plan(
+    hover: bool,
+    allow_non_solid: bool,
+    has_enemy: bool,
+    enemy_alive: bool,
+    trace_hits_enemy: bool,
+    trace_fraction: f64,
+    enemy_non_solid: bool,
+    distance: f64,
+    has_melee: bool,
+    has_ranged: bool,
+    now: f64,
+    attack_finished: f64,
+    stand_ground: bool,
+    fly: bool,
+    rand_chance: f64,
+    rand_delay: f64,
+    rand_fly: f64,
+) -> CheckAttackPlan {
+    let mut plan = CheckAttackPlan {
+        attack: false,
+        attack_state: None,
+        attack_finished: None,
+        move_name: None,
+        use_default: false,
+    };
+    if !has_enemy {
+        return plan;
+    }
+    if enemy_alive
+        && !trace_hits_enemy
+        && (!allow_non_solid || !enemy_non_solid || trace_fraction < 1.0)
+    {
+        return plan;
+    }
+    if boss_melee_gate(distance) {
+        plan.attack = true;
+        plan.attack_state = Some(if has_melee { "melee" } else { "missile" });
+        return plan;
+    }
+    if !boss_ranged_gate(has_ranged, distance, now >= attack_finished) {
+        return plan;
+    }
+    if rand_chance < boss_chance(stand_ground, hover, distance)
+        || (allow_non_solid && enemy_non_solid)
+    {
+        plan.attack = true;
+        plan.attack_state = Some("missile");
+        plan.attack_finished = Some(boss_missile_delay(now, rand_delay));
+        return plan;
+    }
+    if fly {
+        plan.attack_state = Some(boss_fly_state(rand_fly));
+    }
+    plan
+}
+/// `checkAttack` plan for one species tick: boss2 (`hover = true`),
+/// jorg and makron run `boss_check_attack_plan`, the mutant its
+/// alive/melee/z-overlap/planar gate, and a cable-mode medic attacks
+/// at once. Every other species (and a blaster medic) defers to the
+/// default check. Mutant z inputs are world-space band edges
+/// (`origin.z + bounds.min/max.z`, enemy minimum and size).
+#[allow(clippy::too_many_arguments)]
+pub fn check_attack_plan(
+    classname: &str,
+    kind: &str,
+    medic: bool,
+    enemy_alive: bool,
+    has_enemy: bool,
+    trace_hits_enemy: bool,
+    trace_fraction: f64,
+    distance: f64,
+    has_melee: bool,
+    has_ranged: bool,
+    now: f64,
+    attack_finished: f64,
+    stand_ground: bool,
+    fly: bool,
+    rand: f64,
+    rand_delay: f64,
+    rand_fly: f64,
+    body_min_z: f64,
+    body_max_z: f64,
+    enemy_min_z: f64,
+    enemy_size_z: f64,
+    horizontal: f64,
+) -> CheckAttackPlan {
+    let _ = classname;
+    match kind {
+        "boss2" | "jorg" | "makron" => boss_check_attack_plan(
+            kind == "boss2",
+            false,
+            has_enemy,
+            enemy_alive,
+            trace_hits_enemy,
+            trace_fraction,
+            false,
+            distance,
+            has_melee,
+            has_ranged,
+            now,
+            attack_finished,
+            stand_ground,
+            fly,
+            rand,
+            rand_delay,
+            rand_fly,
+        ),
+        "medic" if medic => CheckAttackPlan {
+            attack: true,
+            attack_state: None,
+            attack_finished: None,
+            move_name: Some(medic_attack_move_name(true)),
+            use_default: false,
+        },
+        "mutant" => {
+            let mut plan = CheckAttackPlan {
+                attack: false,
+                attack_state: None,
+                attack_finished: None,
+                move_name: None,
+                use_default: false,
+            };
+            if !enemy_alive {
+                return plan;
+            }
+            match crate::q2_monster_ai::mutant_check_attack(
+                distance,
+                body_min_z,
+                body_max_z,
+                enemy_min_z,
+                enemy_size_z,
+                horizontal,
+                rand,
+            ) {
+                crate::q2_monster_ai::MutantAttack::Melee => {
+                    plan.attack = true;
+                    plan.attack_state = Some("melee");
+                }
+                crate::q2_monster_ai::MutantAttack::Missile => {
+                    plan.attack = true;
+                    plan.attack_state = Some("missile");
+                }
+                crate::q2_monster_ai::MutantAttack::None => {}
+            }
+            plan
+        }
+        _ => CheckAttackPlan {
+            attack: false,
+            attack_state: None,
+            attack_finished: None,
+            move_name: None,
+            use_default: true,
+        },
+    }
+}
+
+/// Brain power-screen cells and capacity (`brain.ts` `initialize`).
+pub const BRAIN_POWER_CELLS: i32 = 100;
+/// Medic patient search radius (`medic.ts` `patient`).
+pub const MEDIC_PATIENT_RADIUS: f64 = 1024.0;
+/// Insane cross bounds (`insane.ts` `initialize`, spawnflag 8).
+pub const INSANE_CROSS_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, 0.0, 0.0], [16.0, 8.0, 32.0]);
+/// Insane cross entity flags (`1 | 2048`, spawnflag 8).
+pub const INSANE_CROSS_FLAGS: i32 = 1 | 2048;
+/// Jorg secondary model (`jorg.ts` `initialize`).
+pub const JORG_MODEL2: &str = "models/monsters/boss3/jorg/tris.md2";
+
+/// One `initialize` tick plan (`Definition.initialize`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InitializePlan {
+    /// Remove the entity (actor without target/targetname).
+    pub remove: bool,
+    /// `goodGuy` stamp (actor, insane).
+    pub good_guy: bool,
+    /// Spawn-health override (actor `health` field or 100).
+    pub max_health: Option<f64>,
+    /// `use` callback to bind (actor `actor_use`).
+    pub use_callback: Option<&'static str>,
+    /// `laserImmune` stamp (boss2).
+    pub laser_immune: bool,
+    /// Engine loop sound to start (boss2/floater/flyer/hover).
+    pub loop_sound: Option<&'static str>,
+    /// Power cells to configure (brain, capacity `BRAIN_POWER_CELLS`).
+    pub power_cells: Option<i32>,
+    /// Power screen on/off (brain on; `restore` only rebinds cells).
+    pub screen: Option<bool>,
+    /// Stand move entered at once (floater calls its `stand`).
+    pub stand_move: Option<&'static str>,
+    /// Move `target` into `targetname` (flyer on jail5 at z -104).
+    pub swap_target_to_targetname: bool,
+    /// `standGround` stamp (insane spawnflag 16).
+    pub stand_ground: bool,
+    /// Fly locomotion stamp (insane spawnflag 8).
+    pub locomotion_fly: bool,
+    /// Entity flags to OR in (insane spawnflag 8).
+    pub flags_or: i32,
+    /// Bounds override (insane spawnflag 8 cross bounds).
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    /// Secondary model (jorg).
+    pub model2: Option<&'static str>,
+    /// Skin stamp (tank commander 2).
+    pub skin: Option<i32>,
+}
+/// `initialize` plan for one species spawn. `spawn_health` is the
+/// actor's `health` spawn field (0 = absent, falling back to 100);
+/// `rand` is the floater stand draw. Species without an `initialize`
+/// closure plan nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn initialize_plan(
+    classname: &str,
+    kind: &str,
+    spawnflags: i32,
+    rand: f64,
+    map_name: &str,
+    origin_z: f64,
+    has_target: bool,
+    has_targetname: bool,
+    spawn_health: f64,
+) -> InitializePlan {
+    let mut plan = InitializePlan {
+        remove: false,
+        good_guy: false,
+        max_health: None,
+        use_callback: None,
+        laser_immune: false,
+        loop_sound: None,
+        power_cells: None,
+        screen: None,
+        stand_move: None,
+        swap_target_to_targetname: false,
+        stand_ground: false,
+        locomotion_fly: false,
+        flags_or: 0,
+        bounds: None,
+        model2: None,
+        skin: None,
+    };
+    if classname == "monster_tank_commander" {
+        plan.skin = Some(2);
+        return plan;
+    }
+    match kind {
+        "actor" => {
+            if !has_targetname || !has_target {
+                plan.remove = true;
+                return plan;
+            }
+            plan.good_guy = true;
+            plan.max_health = Some(if spawn_health != 0.0 {
+                spawn_health
+            } else {
+                100.0
+            });
+            plan.use_callback = Some("actor_use");
+        }
+        "boss2" => {
+            plan.laser_immune = true;
+            plan.loop_sound = Some("bosshovr/bhvengn1.wav");
+        }
+        "brain" => {
+            plan.power_cells = Some(BRAIN_POWER_CELLS);
+            plan.screen = Some(true);
+        }
+        "floater" => {
+            plan.loop_sound = Some("floater/fltsrch1.wav");
+            plan.stand_move = Some(if floater_stand_first(rand) {
+                "floater_move_stand1"
+            } else {
+                "floater_move_stand2"
+            });
+        }
+        "flyer" => {
+            plan.swap_target_to_targetname =
+                map_name.eq_ignore_ascii_case("jail5") && origin_z == -104.0;
+            plan.loop_sound = Some("flyer/flyidle1.wav");
+        }
+        "hover" => plan.loop_sound = Some("hover/hovidle1.wav"),
+        "insane" => {
+            plan.good_guy = true;
+            plan.stand_ground = (spawnflags & 16) != 0;
+            if (spawnflags & 8) != 0 {
+                plan.locomotion_fly = true;
+                plan.flags_or = INSANE_CROSS_FLAGS;
+                plan.bounds = Some(INSANE_CROSS_BOUNDS);
+            }
+        }
+        "jorg" => plan.model2 = Some(JORG_MODEL2),
+        _ => {}
+    }
+    plan
+}
+/// Insane `afterSpawn` skin: `floor(rand*3)` unless crossed (flag 8).
+pub fn insane_after_spawn_skin(spawnflags: i32, rand: f64) -> Option<i32> {
+    if (spawnflags & 8) != 0 {
+        None
+    } else {
+        Some((rand * 3.0).floor() as i32)
+    }
+}
+
 
 
 
