@@ -315,3 +315,7 @@ pub mod q3_rankings;
 pub mod qvm_scalars;
 pub mod remote_seats;
 pub mod sound_captions;
+pub mod app_audio_music_host;
+pub mod app_effects_particles;
+pub mod app_qvm_display;
+pub mod q1_world_host;

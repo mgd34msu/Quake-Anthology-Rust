@@ -3069,3 +3069,5 @@ pub mod supply_q2q3_pickup;
 pub mod q2_base_monster_live;
 pub mod q2_followers;
 pub mod q2_rerelease_q64;
+pub mod q2_missionpack_entities_live;
+pub mod q2_rerelease_variant_defs;

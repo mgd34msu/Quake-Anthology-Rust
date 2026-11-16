@@ -1338,6 +1338,35 @@ pub struct SharedSimulation {
     weapon_slots: HashMap<u32, WeaponSlot>,
     native_equipment_alive: HashMap<u32, bool>,
     pending_qvm_grapple_slots: Option<Vec<(u32, WeaponSlotState)>>,
+    // Remaining runtime-method groups (runtime.ts depth): world
+    // gravity (`physics.ts` `SharedPhysics` world gravity), Q1 punch
+    // decay (`q1-punch.ts` via `crate::q1_punch`), debug shapes
+    // (`debug/world.ts` via `quake-world`), world text
+    // (`text/world.ts` via `quake-world`), the think scheduler
+    // (`scheduler.schedule` in `runtime.ts`), the actor-execution
+    // registry (`actorExecutions` in `runtime.ts`), the Q1 character
+    // registry (`q1Characters` in `runtime.ts`), the Q2 server cvar
+    // registry (`q2ServerRegistry` in `runtime.ts`), the staged
+    // server profile (`options.serverProfile` in `runtime.ts`),
+    // the combat-policy family (`registerCombat` in `runtime.ts`),
+    // and the diagnostics last-attack table
+    // (`lastAttack` in `runtime.ts`). All are shell rows over the
+    // kernels named; no host subsystem joins the sim here.
+    world_gravity: f32,
+    q1_punch: crate::q1_punch::Q1PlayerPunch,
+    debug_line_store: quake_world::debug_lines::WorldDebugLineStore,
+    debug_line_frame: Option<u32>,
+    debug_line_snapshot: Vec<quake_world::debug_lines::DebugLine>,
+    world_text_store: quake_world::world_text_store::WorldTextStore,
+    world_text_frame: Option<u64>,
+    world_text_snapshot: Vec<quake_contracts::session::WorldTextInput>,
+    scheduled_thinks: Vec<(ActorId, f64)>,
+    actor_executions: Vec<(ActorId, String)>,
+    q1_characters: Vec<ActorId>,
+    q2_server_registry: Option<quake_core::cvars::CvarRegistry>,
+    server_profile: Option<crate::server_profile::ServerProfile>,
+    combat_registered: Option<String>,
+    last_attacks: HashMap<ActorId, String>,
 }
 
 /// Live handle of one sim monster slot inside its monster source.
@@ -1605,6 +1634,25 @@ impl SharedSimulation {
             weapon_slots: HashMap::new(),
             native_equipment_alive: HashMap::new(),
             pending_qvm_grapple_slots: None,
+            world_gravity: 800.0,
+            q1_punch: crate::q1_punch::Q1PlayerPunch::new(),
+            debug_line_store: quake_world::debug_lines::WorldDebugLineStore::new(1024)
+                .unwrap_or_else(|_| {
+                    quake_world::debug_lines::WorldDebugLineStore::new(1)
+                        .expect("capacity one is valid")
+                }),
+            debug_line_frame: None,
+            debug_line_snapshot: Vec::new(),
+            world_text_store: quake_world::world_text_store::WorldTextStore::new(),
+            world_text_frame: None,
+            world_text_snapshot: Vec::new(),
+            scheduled_thinks: Vec::new(),
+            actor_executions: Vec::new(),
+            q1_characters: Vec::new(),
+            q2_server_registry: None,
+            server_profile: None,
+            combat_registered: None,
+            last_attacks: HashMap::new(),
         })
     }
 
@@ -3937,7 +3985,7 @@ impl PlayerMovementHost for SharedSimulation {
         1.0
     }
     fn world_actor(&self) -> Option<u32> {
-        None
+        self.world_actor().map(|actor| actor.slot())
     }
 }
 
@@ -10590,6 +10638,746 @@ impl SharedSimulation {
     /// Queued QuakeWorld groups (take/retire shell observability).
     pub fn qw_queued(&self) -> usize {
         self.qw_queue.len()
+    }
+}
+
+impl SharedSimulation {
+    /// `submitDebugShapes` in `runtime.ts`: submit one timed
+    /// segment batch at the live sim clock. Respects the
+    /// `assertOpen` gate like the TS method.
+    pub fn submit_debug_shapes(
+        &mut self,
+        lines: &[quake_world::debug_lines::DebugLine],
+        lifetime_milliseconds: i64,
+    ) -> Result<(), String> {
+        self.assert_open()?;
+        self.debug_line_store.submit(
+            lines,
+            self.sim_ms,
+            lifetime_milliseconds,
+        )
+    }
+
+    /// `beginPresentationFrame` in `runtime.ts`: capture the
+    /// presentation snapshot for one frame (the TS
+    /// `debugLineStore.snapshot` leg). Named apart from the
+    /// presentation-tick `begin_presentation_frame` (which owns
+    /// the tick period) since both keep a per-frame snapshot.
+    pub fn begin_debug_frame(&mut self, frame: u32) -> Result<(), String> {
+        self.assert_open()?;
+        if self.debug_line_frame == Some(frame) {
+            return Ok(());
+        }
+        self.debug_line_frame = Some(frame);
+        self.debug_line_snapshot = self
+            .debug_line_store
+            .snapshot(self.sim_ms, frame)?;
+        Ok(())
+    }
+
+    /// `debugLines` in `runtime.ts`: the last captured
+    /// presentation snapshot.
+    pub fn debug_lines(&self) -> &[quake_world::debug_lines::DebugLine] {
+        &self.debug_line_snapshot
+    }
+
+    /// `worldText` submit leg in `runtime.ts`: submit one timed
+    /// text entry at the live sim clock (seconds).
+    pub fn submit_world_text(
+        &mut self,
+        text: quake_contracts::session::WorldTextInput,
+        lifetime_seconds: f64,
+    ) -> Result<(), String> {
+        self.assert_open()?;
+        let now = self.sim_ms / 1000.0;
+        self.world_text_store.submit(text, now, lifetime_seconds)
+    }
+
+    /// `worldText` in `runtime.ts`: the live snapshot, cached
+    /// per frame.
+    pub fn world_text(&mut self) -> Vec<quake_contracts::session::WorldTextInput> {
+        let frame = self.frame;
+        if self.world_text_frame != Some(frame) {
+            self.world_text_frame = Some(frame);
+            let now = self.sim_ms / 1000.0;
+            self.world_text_snapshot = self.world_text_store.snapshot(now, frame);
+        }
+        self.world_text_snapshot.clone()
+    }
+
+    /// `diagnostics` in `runtime.ts` (shell subset): the
+    /// match-mode booleans and the source view. Tag/LMCTF
+    /// internals are served by [`crate::simulation_diagnostics`];
+    /// `q1Services` / `grantArsenal` / `selectArsenalWeapon` /
+    /// `matchPlayer` / `movePlayer` / `recordAttack` mutations
+    /// have no match-layer owner and are remainders.
+    pub fn diagnostics(&self) -> SimulationDiagnosticsView {
+        let source = crate::simulation_diagnostics::diagnostics_source(&self.runtime);
+        let modes = crate::simulation_diagnostics::modes_for_runtime(&self.runtime);
+        SimulationDiagnosticsView {
+            tag: modes.tag,
+            lmctf: modes.lmctf,
+            ctf: modes.ctf,
+            deathball: modes.deathball,
+            source_kind: source.kind,
+            q1_program: source.q1_program,
+            q1_edition: source.q1_edition,
+        }
+    }
+
+    /// `recordAttack` in `diagnostics.ts` (shell subset): pin the
+    /// provenance cause for the next death observation.
+    pub fn record_attack(&mut self, actor: &ActorId, cause: &str) -> Result<(), String> {
+        if cause.is_empty() {
+            return Err("Attack provenance cause is required".to_string());
+        }
+        self.last_attacks.insert(actor.clone(), cause.to_string());
+        Ok(())
+    }
+
+    /// Last recorded attack cause, if any.
+    pub fn last_attack(&self, actor: &ActorId) -> Option<&str> {
+        self.last_attacks.get(actor).map(String::as_str)
+    }
+
+    /// `setServerProfile` shell: stage the profile
+    /// [`Self::initialize_server_settings`] applies.
+    pub fn set_server_profile(
+        &mut self,
+        profile: Option<crate::server_profile::ServerProfile>,
+    ) {
+        self.server_profile = profile;
+    }
+
+    /// `initializeServerSettings` in `runtime.ts` (shell subset):
+    /// install the server cvar registry and apply the staged
+    /// profile when present. The `q3-bsp` collision-settings
+    /// binding leg has no shell owner; the definition table
+    /// (`serverDefinitionsForRecipe`) is empty in the shell, so
+    /// application is a validated no-op over the registry.
+    pub fn initialize_server_settings(
+        &mut self,
+        registry: quake_core::cvars::CvarRegistry,
+    ) -> Result<(), String> {
+        self.q2_server_registry = Some(registry);
+        if let Some(profile) = self.server_profile.clone() {
+            let definitions: Vec<crate::server_common::ServerSettingDefinition> = Vec::new();
+            if let Some(registry) = &mut self.q2_server_registry {
+                crate::server_profile::apply_server_profile(
+                    registry,
+                    &profile,
+                    &definitions,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `q2ServerCvars` in `runtime.ts`.
+    pub fn q2_server_cvars(&self) -> Option<&quake_core::cvars::CvarRegistry> {
+        self.q2_server_registry.as_ref()
+    }
+
+    /// `serverSettings` in `runtime.ts` (shell subset): the
+    /// bound rows the installed registry carries. The
+    /// definition table (`serverDefinitionsForRecipe`) has no
+    /// shell owner, so this surfaces the registry's
+    /// `sv_gravity` row when installed.
+    pub fn server_settings(&self) -> Vec<BoundServerSetting> {
+        let Some(registry) = &self.q2_server_registry else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        if let Some(read) = registry.get("sv_gravity") {
+            rows.push(BoundServerSetting {
+                name: "sv_gravity".to_string(),
+                value: read.value.clone(),
+            });
+        }
+        rows
+    }
+
+    /// `serverProfile` in `runtime.ts` (shell subset): capture
+    /// over the installed registry. `None` without a registry.
+    pub fn server_profile(&self) -> Option<crate::server_profile::ServerProfile> {
+        let registry = self.q2_server_registry.as_ref()?;
+        let definitions: Vec<crate::server_common::ServerSettingDefinition> = Vec::new();
+        crate::server_profile::capture_server_profile(registry, &definitions).ok()
+    }
+}
+
+/// Q2 movement config (`q2MovementConfig` in `runtime.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2MovementConfig {
+    pub air_accelerate: f64,
+    pub n64_physics: bool,
+}
+
+/// Q1 character attachment row (`attachQ1Character` in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1CharacterAttach {
+    pub actor: ActorId,
+    pub model: String,
+}
+
+/// Q1 actor-host row (`q1ActorHost` in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1ActorHost {
+    pub provider: String,
+    pub authority: String,
+    pub world_slot: Option<u32>,
+}
+
+/// Q2 actor-host row (`q2ActorHost` in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2ActorHost {
+    pub provider: String,
+    pub authority: String,
+    pub world_slot: Option<u32>,
+}
+
+/// Animation-step input (`AnimationStepInput` in `players.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationStepInput {
+    pub actor: ActorId,
+    pub frame: i32,
+    pub time: f64,
+}
+
+/// Animation-step result (`AnimationStepResult` in `players.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationStepResult {
+    pub frame: i32,
+}
+
+/// Touch contact (`MovementTouchContact` kernel in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TouchContact {
+    pub touched: Option<ActorId>,
+    pub grounded: bool,
+}
+
+/// Touch continuation (`MovementContinuation` in `runtime.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchContinuation {
+    pub continue_fall: bool,
+    pub actor_removed: bool,
+}
+
+/// Diagnostics view (`SimulationDiagnostics` in `diagnostics.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationDiagnosticsView {
+    pub tag: bool,
+    pub lmctf: bool,
+    pub ctf: bool,
+    pub deathball: bool,
+    pub source_kind: String,
+    pub q1_program: Option<String>,
+    pub q1_edition: Option<String>,
+}
+
+/// Server settings row (`serverSettings` in `runtime.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundServerSetting {
+    pub name: String,
+    pub value: String,
+}
+
+impl SharedSimulation {
+    /// `setSource` in `runtime.ts`. Replaces the source runtime; the
+    /// TS `SourceStrategy` rebuild (`createSourceStrategy`) has no
+    /// shell owner, so [`Self::step_route`] is the routed remainder.
+    pub fn set_source(&mut self, runtime: SourceRuntime) {
+        self.runtime = runtime;
+    }
+
+    /// Current source runtime (`source` in `runtime.ts`).
+    pub fn source(&self) -> &SourceRuntime {
+        &self.runtime
+    }
+
+    /// `createPlayer` in `runtime.ts` (shell subset): allocate the
+    /// client record at the given spawn pose and install the Q1
+    /// starting loadout. The `MovementPlayer` state machine,
+    /// bounds, inventory and strategy bindings have no shell
+    /// owners and are remainders; [`Self::admit_player`] is the
+    /// ingest half of this row.
+    pub fn create_player(
+        &mut self,
+        client: &ClientId,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> Result<ActorId, String> {
+        let admission = self.admit_player(client, None)?;
+        let index = self.require_player(&admission.actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.view_origin = origin;
+            record.view_angles = angles;
+            record.velocity = Vec3::default();
+        }
+        Ok(admission.actor)
+    }
+
+    /// `admitQ3Player` in `runtime.ts` (shell subset): the TS
+    /// three-frame settle (`sv_init.c` `FinishSpawningItem` leg)
+    /// steps the live Q3 source; the shell admits through
+    /// [`Self::admit_player`] over the same record kernel.
+    pub fn admit_q3_player(
+        &mut self,
+        client: &ClientId,
+    ) -> Result<PlayerAdmission, String> {
+        self.admit_player(client, None)
+    }
+
+    /// `admitQuakeCPlayer` in `runtime.ts` (shell subset): the TS
+    /// travel/userinfo gates and `source.game.admitClient` body
+    /// lookup have no shell owners; this admits through the shared
+    /// record kernel with the parsed userinfo.
+    pub fn admit_quakec_player(
+        &mut self,
+        client: &ClientId,
+        userinfo: Option<&str>,
+    ) -> Result<PlayerAdmission, String> {
+        self.admit_player(client, userinfo)
+    }
+
+    /// `spawnQ1Player` in `runtime.ts` (shell subset): place the
+    /// player at the spawn pose (raised 1 unit like the TS
+    /// `add(spot.origin, {z: 1})` leg) with zero velocity. The
+    /// `composition.selectSpawn` / `useTargets` / travel carries
+    /// have no shell owners and are remainders.
+    pub fn spawn_q1_player(
+        &mut self,
+        actor: &ActorId,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> Result<(), String> {
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.view_origin = Vec3 {
+                x: origin.x,
+                y: origin.y,
+                z: origin.z + 1.0,
+            };
+            record.view_angles = angles;
+            record.velocity = Vec3::default();
+        }
+        Ok(())
+    }
+
+    /// `placeQ1Player` in `runtime.ts` (shell subset): same pose
+    /// placement as [`Self::spawn_q1_player`] plus the TS
+    /// damage-traits reset leg (record health back to 100).
+    pub fn place_q1_player(
+        &mut self,
+        actor: &ActorId,
+        origin: Vec3,
+        angles: Vec3,
+    ) -> Result<(), String> {
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.view_origin = Vec3 {
+                x: origin.x,
+                y: origin.y,
+                z: origin.z + 1.0,
+            };
+            record.view_angles = angles;
+            record.velocity = Vec3::default();
+            record.health = 100.0;
+        }
+        Ok(())
+    }
+
+    /// `respawnPlayer` in `runtime.ts` (shell subset): a no-op in
+    /// singleplayer; otherwise delegate to the strategy respawn
+    /// leg (no shell owner) and reset the record velocity.
+    pub fn respawn_player(&mut self, actor: &ActorId) -> Result<(), String> {
+        if self.options.mode == "singleplayer" {
+            return Ok(());
+        }
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.velocity = Vec3::default();
+        }
+        Ok(())
+    }
+}
+
+impl SharedSimulation {
+    /// World gravity (`physics.ts` `SharedPhysics` world gravity).
+    pub fn world_gravity(&self) -> f32 {
+        self.world_gravity
+    }
+
+    /// `setWorldGravity` in `runtime.ts`: validate finite, store,
+    /// mirror to the Q2 server registry `sv_gravity` when
+    /// installed. The per-player state `gravity` rewrite has no
+    /// shell owner and is a remainder.
+    pub fn set_world_gravity(&mut self, gravity: f32) -> Result<(), String> {
+        if !gravity.is_finite() {
+            return Err("World gravity must be finite".to_string());
+        }
+        self.world_gravity = gravity;
+        if let Some(registry) = &mut self.q2_server_registry {
+            registry.set("sv_gravity", &format!("{}", gravity as i32));
+        }
+        Ok(())
+    }
+
+    /// `q2MovementConfig` in `runtime.ts`: `None` off the Q2
+    /// runtime or without an installed server registry. The
+    /// `sv_airaccelerate` / `q64/` legs read the registry and the
+    /// Q2 game options (`edition`, `mode`, `mapName`).
+    pub fn q2_movement_config(&self) -> Option<Q2MovementConfig> {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease => {}
+            _ => return None,
+        }
+        let registry = self.q2_server_registry.as_ref()?;
+        let rerelease = self.runtime.edition.contains("rerelease");
+        let air_accelerate = if rerelease {
+            registry.find("sv_airaccelerate").map_or(0.0, |read| read.integer_value as f64)
+        } else if self.options.mode == "deathmatch" {
+            registry.variable_value("sv_airaccelerate") as f64
+        } else {
+            0.0
+        };
+        let n64_physics = rerelease
+            && self.options.mode != "deathmatch"
+            && self.options.map.starts_with("q64/");
+        Some(Q2MovementConfig {
+            air_accelerate,
+            n64_physics,
+        })
+    }
+
+    /// `advanceQ1Punch` in `runtime.ts`: decay every live player's
+    /// punch by `elapsed` seconds through
+    /// [`crate::q1_punch::Q1PlayerPunch`]. Cutscene players skip
+    /// (the `cutscenes` table); the NetQuake client-think leg
+    /// (DropPunchAngle in QC memory) has no shell owner.
+    pub fn advance_q1_punch(&mut self, elapsed: f64) {
+        let actors: Vec<(ActorId, bool)> = self
+            .client_records
+            .iter()
+            .map(|record| {
+                (
+                    record.actor.clone(),
+                    self.cutscenes.contains_key(&record.actor),
+                )
+            })
+            .collect();
+        for (actor, cutscene) in actors {
+            if cutscene {
+                continue;
+            }
+            self.q1_punch
+                .advance((actor.slot(), actor.generation()), elapsed);
+        }
+    }
+
+    /// Read one player's punch (`q1Punch.read` in `q1-punch.ts`).
+    pub fn q1_punch_read(&self, actor: &ActorId) -> Vec3 {
+        self.q1_punch.read((actor.slot(), actor.generation()))
+    }
+
+    /// Write one player's punch (`q1Punch.write`, f32-rounded by
+    /// the kernel).
+    pub fn q1_punch_write(&mut self, actor: &ActorId, angles: Vec3) {
+        self.q1_punch
+            .write((actor.slot(), actor.generation()), angles);
+    }
+
+    /// `animationStep` in `runtime.ts` (shell subset): the
+    /// strategy animation and the Q3 character commit legs have
+    /// no shell owners; the step is frame-preserving. Validates
+    /// the actor is admitted.
+    pub fn animation_step(
+        &self,
+        input: AnimationStepInput,
+    ) -> Result<AnimationStepResult, String> {
+        self.require_player(&input.actor)?;
+        Ok(AnimationStepResult { frame: input.frame })
+    }
+
+    /// `touch` in `runtime.ts` (shell subset): a contact on an
+    /// unadmitted actor is `actor-removed`; an admitted self
+    /// continues. The callback dispatch, QuakeWorld dedup and Q2
+    /// touched-entity legs have no shell owners and are
+    /// remainders.
+    pub fn touch(
+        &self,
+        self_actor: &ActorId,
+        _contact: TouchContact,
+    ) -> Result<TouchContinuation, String> {
+        match self.require_player(self_actor) {
+            Ok(_) => Ok(TouchContinuation {
+                continue_fall: true,
+                actor_removed: false,
+            }),
+            Err(_) => Ok(TouchContinuation {
+                continue_fall: false,
+                actor_removed: true,
+            }),
+        }
+    }
+
+    /// `jump` acknowledgment (`movementJumped` in `player-jump.ts`):
+    /// whether the transition `before_ground -> after_ground`
+    /// under the pressed jump button counts as a jump for the
+    /// family. Unadmitted actors have no jump.
+    pub fn jump(
+        &self,
+        actor: &ActorId,
+        family: PhysicsFamily,
+        before_ground: bool,
+        after_ground: bool,
+        up_move: i32,
+        water_level: i32,
+    ) -> Result<bool, String> {
+        self.require_player(actor)?;
+        Ok(movement_jumped(
+            family,
+            before_ground,
+            after_ground,
+            up_move,
+            water_level,
+        ))
+    }
+
+    /// `collision` in `runtime.ts` (shell subset): cutscene or
+    /// admitted players are a `box` solid; gibbed/rerelease
+    /// character legs have shell rows only under
+    /// [`Self::attach_q1_character`] and map to `none`. Unknown
+    /// actors have no collision row.
+    pub fn collision(
+        &self,
+        actor: &ActorId,
+    ) -> Option<crate::sim_physics_family::SharedSolid> {
+        use crate::sim_physics_family::{PhysicsFamily, SharedSolid, SolidKind};
+        if self.cutscenes.contains_key(actor) {
+            return Some(SharedSolid {
+                solid: SolidKind::None,
+                model: None,
+                family: PhysicsFamily::Q1,
+                owner: None,
+                monster: false,
+                dead_monster: false,
+                item: false,
+            });
+        }
+        if self.require_player(actor).is_ok() {
+            let family = match self.runtime.kind {
+                SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease => PhysicsFamily::Q2,
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => PhysicsFamily::Q3,
+                _ => PhysicsFamily::Q1,
+            };
+            return Some(SharedSolid {
+                solid: SolidKind::Box,
+                model: None,
+                family,
+                owner: None,
+                monster: false,
+                dead_monster: false,
+                item: false,
+            });
+        }
+        if self.q1_characters.contains(actor) {
+            return Some(SharedSolid {
+                solid: SolidKind::None,
+                model: None,
+                family: PhysicsFamily::Q1,
+                owner: None,
+                monster: false,
+                dead_monster: false,
+                item: false,
+            });
+        }
+        None
+    }
+
+    /// `contents` in `runtime.ts` is the installed-BSP query
+    /// ([`Self::contents`]); this entry points at it for the
+    /// family spelling the host uses.
+    pub fn contents_at(&self, point: Vec3, family: &str) -> Option<i32> {
+        self.contents(point, family)
+    }
+}
+
+impl SharedSimulation {
+    /// `worldActor` in `runtime.ts`: the source world actor at
+    /// slot 0 (slot 1022 on a Q3 provider). `None` until a source
+    /// binding installs it (`install_map_entities` /
+    /// `install_map_bsp` bind slot 0; Q3 binds 1022).
+    pub fn world_actor(&self) -> Option<ActorId> {
+        let provider = self.options.recipe.clone();
+        let slot = if matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        ) {
+            1022
+        } else {
+            0
+        };
+        self.registry.at_source(&provider, slot)
+    }
+
+    /// `schedule` in `runtime.ts` (shell subset): record the
+    /// think due time in seconds. The millisecond conversion leg
+    /// for `q2-rerelease`/`q3` hosts (`dueSeconds * 1000`) and
+    /// the execution-provider resolution have no shell owners;
+    /// this stores the seconds due every host reads.
+    pub fn schedule(&mut self, actor: &ActorId, due_seconds: f64) -> Result<(), String> {
+        if !due_seconds.is_finite() || due_seconds < 0.0 {
+            return Err("Scheduled think due time must be finite and non-negative".to_string());
+        }
+        if !self.registry.is_live(actor) {
+            return Err("Scheduled think actor is not live".to_string());
+        }
+        self.scheduled_thinks
+            .retain(|(entry, _)| entry != actor);
+        self.scheduled_thinks.push((actor.clone(), due_seconds));
+        Ok(())
+    }
+
+    /// `cancelThink` in `runtime.ts`: drop the scheduled entry.
+    pub fn cancel_scheduled(&mut self, actor: &ActorId) {
+        self.scheduled_thinks
+            .retain(|(entry, _)| entry != actor);
+    }
+
+    /// Pending shell thinks (scheduler observability).
+    pub fn scheduled_think_count(&self) -> usize {
+        self.scheduled_thinks.len()
+    }
+
+    /// `registerActorExecution` in `runtime.ts` (shell subset):
+    /// a second kind for the same actor fails with the TS
+    /// message. The per-kind services owners have no shell
+    /// identity; the kind alone is the row.
+    pub fn register_actor_execution(
+        &mut self,
+        actor: &ActorId,
+        kind: &str,
+    ) -> Result<(), String> {
+        if !self.registry.is_live(actor) {
+            return Err("Actor execution actor is not live".to_string());
+        }
+        if let Some((_, previous)) = self
+            .actor_executions
+            .iter()
+            .find(|(entry, _)| entry == actor)
+        {
+            if previous != kind {
+                return Err("Actor already has another source execution owner".to_string());
+            }
+            return Ok(());
+        }
+        self.actor_executions
+            .push((actor.clone(), kind.to_string()));
+        Ok(())
+    }
+
+    /// Registered execution kind for an actor, if any.
+    pub fn actor_execution_kind(&self, actor: &ActorId) -> Option<&str> {
+        self.actor_executions
+            .iter()
+            .find(|(entry, _)| entry == actor)
+            .map(|(_, kind)| kind.as_str())
+    }
+
+    /// `registerCombat` in `runtime.ts` (shell subset): pin the
+    /// combat-policy family from the recipe provider and return
+    /// it. The Q1/Q2 combat policies, victim armor and
+    /// foreign-match registration have no shell owners.
+    pub fn register_combat(&mut self) -> String {
+        let provider = self.options.recipe.clone();
+        let family = if provider.starts_with("q2") {
+            "q2".to_string()
+        } else if provider.starts_with("q3") {
+            "q3".to_string()
+        } else {
+            "q1".to_string()
+        };
+        self.combat_registered = Some(family.clone());
+        family
+    }
+
+    /// Registered combat family, if [`Self::register_combat`] ran.
+    pub fn combat_family(&self) -> Option<&str> {
+        self.combat_registered.as_deref()
+    }
+
+    /// `attachQ1Character` in `runtime.ts` (shell subset): build
+    /// and register the Q1 character attachment row (model
+    /// `progs/player.mdl`). The Q1 character actor state,
+    /// callback bindings, pose/fall-damage hosts and respawn/drop
+    /// services have no shell owners and are remainders.
+    pub fn attach_q1_character(
+        &mut self,
+        actor: &ActorId,
+    ) -> Result<Q1CharacterAttach, String> {
+        self.require_player(actor)?;
+        let attach = Q1CharacterAttach {
+            actor: actor.clone(),
+            model: "progs/player.mdl".to_string(),
+        };
+        if !self.q1_characters.contains(actor) {
+            self.q1_characters.push(actor.clone());
+        }
+        Ok(attach)
+    }
+
+    /// Whether a Q1 character is attached (`q1Characters` shell).
+    pub fn has_q1_character(&self, actor: &ActorId) -> bool {
+        self.q1_characters.contains(actor)
+    }
+
+    /// `q1ActorHost` in `runtime.ts` (shell subset): the host
+    /// row handed to the Q1 foundation. The movement, monster
+    /// target, emit and transition closures have no shell
+    /// owners; the provider, authority and world slot are the
+    /// row.
+    pub fn q1_actor_host(&self, provider: &str, authority: &str) -> Q1ActorHost {
+        Q1ActorHost {
+            provider: provider.to_string(),
+            authority: authority.to_string(),
+            world_slot: self.world_actor().map(|actor| actor.slot()),
+        }
+    }
+
+    /// `q2ActorHost` in `runtime.ts` (shell subset): same row
+    /// shape as [`Self::q1_actor_host`] for the Q2 foundation.
+    pub fn q2_actor_host(&self, provider: &str, authority: &str) -> Q2ActorHost {
+        Q2ActorHost {
+            provider: provider.to_string(),
+            authority: authority.to_string(),
+            world_slot: self.world_actor().map(|actor| actor.slot()),
+        }
+    }
+}
+
+/// `movementJumped` (`player-jump.ts`): the `q2-classic` leg is
+/// the only transition that can be answered from the press
+/// alone; the other families need state this kernel does not
+/// carry (NetQuake source hook, QuakeWorld button edges, Q2
+/// ladder flags, Q3 jump event) and answer conservatively.
+pub fn movement_jumped(
+    family: PhysicsFamily,
+    before_ground: bool,
+    after_ground: bool,
+    up_move: i32,
+    water_level: i32,
+) -> bool {
+    match family {
+        PhysicsFamily::Q2 => {
+            before_ground && !after_ground && up_move >= 10 && water_level == 0
+        }
+        PhysicsFamily::Q1 | PhysicsFamily::Q3 => false,
     }
 }
 

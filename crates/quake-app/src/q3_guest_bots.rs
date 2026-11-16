@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q3 guest bot observations.
-//! Port of the observation lifecycle in
-//! `src/app/bootstrap/simulation/q3/guest-bots.ts`: AAS keeps an
-//! entity's last state when the game stops updating it; only `valid`
-//! clears. Valid entity iteration is sorted and rebuilt on change.
+//! Q3 guest bot observations and syscall services.
+//! Port of `Q3GuestBots` in
+//! `src/app/bootstrap/simulation/q3/guest-bots.ts`: the botlib
+//! lifecycle (`setup`/`shutdown`/`loadMap`/`startedFrame`), the
+//! observation lifecycle (AAS keeps an entity's last state when the
+//! game stops updating it; only `valid` clears; valid entity
+//! iteration is sorted and rebuilt on change), the mover-kind
+//! classname cache, and the `BotLibraryServices` syscall handlers
+//! over [`quake_guest::qvm_bot_syscalls`].
+//!
+//! Rust adaptations: the botlib memory/library/BSP/navigation
+//! backends stay behind the `Q3GuestBotServices` client seams (the
+//! host supplies them); `updateEntity` receives decoded bytes through
+//! the `entity_view` guest-memory lookup, mirroring
+//! `readQvmBotEntityState(call.guest.view(pointer, 112))`. The
+//! checkpoint carries observations + flags; asset provenance,
+//! the memory image, and the library/BSP/navigation save states
+//! compose in `sim_guest_services`.
 
 use std::collections::HashMap;
 
@@ -11,9 +24,24 @@ use quake_contracts::math::{vec3, Bounds, Vec3};
 
 pub const SOLID_BBOX: i32 = 2;
 pub const SOLID_BSP: i32 = 3;
+pub const BLERR_OK: i32 = 0;
 pub const BLERR_LIBRARY_NOT_SETUP: i32 = 1;
 pub const BLERR_INVALID_ENTITY_NUMBER: i32 = 2;
 pub const MAX_ENTITIES: i32 = 1024;
+
+/// Checkpoint version (`Q3GuestBots.checkpoint()` returns version 1).
+pub const GUEST_BOTS_CHECKPOINT_VERSION: i64 = 1;
+
+/// Mover kind from BSP classname (`modelInfo` in `guest-bots.ts`).
+pub fn mover_kind(classname: &str) -> &'static str {
+    match classname {
+        "func_plat" => "elevator",
+        "func_bobbing" => "bobbing",
+        "func_door" => "door",
+        "func_train" => "train",
+        _ => "static",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Q3GuestBotEntityState {
@@ -85,11 +113,35 @@ pub enum Q3GuestBotUpdateError {
     InvalidEntityNumber,
 }
 
+impl Q3GuestBotUpdateError {
+    /// `BLERR_*` return code for the syscall handler.
+    pub fn code(&self) -> i32 {
+        match self {
+            Q3GuestBotUpdateError::LibraryNotSetup => BLERR_LIBRARY_NOT_SETUP,
+            Q3GuestBotUpdateError::InvalidEntityNumber => BLERR_INVALID_ENTITY_NUMBER,
+        }
+    }
+}
+
+/// Observation checkpoint: version, lifecycle flags, and the sorted
+/// observation snapshot (`Q3GuestBots.checkpoint()` observations
+/// leg; sorted for a deterministic composition).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3GuestBotsCheckpoint {
+    pub version: i64,
+    pub initialized: bool,
+    pub loaded: bool,
+    pub observations: Vec<Q3GuestBotEntityInfo>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Q3GuestBotObservations {
     initialized: bool,
+    loaded: bool,
+    expected_map: String,
     observations: HashMap<i32, Q3GuestBotEntityInfo>,
     valid_order: Option<Vec<i32>>,
+    model_classnames: HashMap<i32, String>,
 }
 
 impl Q3GuestBotObservations {
@@ -97,9 +149,24 @@ impl Q3GuestBotObservations {
         Self::default()
     }
 
+    /// The active guest world map `loadMap` must match
+    /// (`Q3GuestBotOptions.mapName`).
+    pub fn set_expected_map(&mut self, map: impl Into<String>) {
+        self.expected_map = map.into();
+    }
+
+    pub fn expected_map(&self) -> &str {
+        &self.expected_map
+    }
+
     /// Whether the bot library is set up.
     pub fn library_setup(&self) -> bool {
         self.initialized
+    }
+
+    /// Whether a bot map is loaded.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     /// Q3 bot library is set up and map-loaded.
@@ -107,8 +174,39 @@ impl Q3GuestBotObservations {
         self.initialized && loaded
     }
 
-    /// Restore observations: duplicates are rejected and the
-    /// valid order is cleared.
+    /// Navigation syscall readiness (`initialized && loaded &&
+    /// navigation.ready`; `navigation_ready` is the navigation leg).
+    pub fn syscall_ready(&self, navigation_ready: bool) -> bool {
+        self.initialized && self.loaded && navigation_ready
+    }
+
+    /// `setup`: records the library setup result and reports it
+    /// (`initialized = result === 0`).
+    pub fn setup(&mut self, library_result: i32) -> i32 {
+        self.initialized = library_result == BLERR_OK;
+        library_result
+    }
+
+    /// `loadMap`: the requested map must match the active guest
+    /// world. Clears observations, the valid order, and the
+    /// classname cache, then records the load result
+    /// (`loaded = result === 0`).
+    pub fn load_map(&mut self, name: &str, result: i32) -> Result<i32, String> {
+        if name != self.expected_map {
+            return Err(format!(
+                "Bot map {name} does not match active guest world {}",
+                self.expected_map
+            ));
+        }
+        self.observations.clear();
+        self.valid_order = None;
+        self.model_classnames.clear();
+        self.loaded = result == BLERR_OK;
+        Ok(result)
+    }
+
+    /// Restore observations: duplicates are rejected, the valid
+    /// order is cleared, and the observations replace the live map.
     pub fn restore(&mut self, observations: &[Q3GuestBotEntityInfo]) -> Result<(), String> {
         let mut numbers = std::collections::HashSet::new();
         for info in observations {
@@ -117,14 +215,56 @@ impl Q3GuestBotObservations {
             }
         }
         self.valid_order = None;
+        self.observations.clear();
+        for info in observations {
+            self.observations.insert(info.number, *info);
+        }
+        self.model_classnames.clear();
         Ok(())
     }
 
-    /// Q3 bot shutdown clears initialization and order.
+    /// Restore lifecycle flags from the checkpoint.
+    pub fn restore_flags(&mut self, initialized: bool, loaded: bool) {
+        self.initialized = initialized;
+        self.loaded = loaded;
+    }
+
+    /// Full restore: observations plus lifecycle flags.
+    pub fn restore_full(
+        &mut self,
+        observations: &[Q3GuestBotEntityInfo],
+        initialized: bool,
+        loaded: bool,
+    ) -> Result<(), String> {
+        self.restore(observations)?;
+        self.restore_flags(initialized, loaded);
+        Ok(())
+    }
+
+    /// Sorted observation snapshot (by entity number).
+    pub fn observations_snapshot(&self) -> Vec<Q3GuestBotEntityInfo> {
+        let mut snapshot: Vec<Q3GuestBotEntityInfo> =
+            self.observations.values().copied().collect();
+        snapshot.sort_by(|a, b| a.number.cmp(&b.number));
+        snapshot
+    }
+
+    /// `checkpoint()` observations leg: version, flags, snapshot.
+    pub fn checkpoint(&self) -> Q3GuestBotsCheckpoint {
+        Q3GuestBotsCheckpoint {
+            version: GUEST_BOTS_CHECKPOINT_VERSION,
+            initialized: self.initialized,
+            loaded: self.loaded,
+            observations: self.observations_snapshot(),
+        }
+    }
+
+    /// Q3 bot shutdown clears initialization, load state, and order.
     pub fn shutdown(&mut self) {
         let valid_order = std::mem::take(&mut self.valid_order);
         let _ = valid_order;
         self.initialized = false;
+        self.loaded = false;
     }
 
     /// Whether an entity number is valid for observation updates.
@@ -239,6 +379,100 @@ impl Q3GuestBotObservations {
         Ok(())
     }
 
+    /// Number of retained observations (valid or not).
+    pub fn observation_count(&self) -> usize {
+        self.observations.len()
+    }
+
+    /// `updateEntity` as a syscall return code: `BLERR_OK` on
+    /// success, otherwise the `BLERR_*` for the failure.
+    pub fn update_entity_code(
+        &mut self,
+        number: i32,
+        state: Option<Q3GuestBotEntityState>,
+        model_bounds: &dyn Fn(i32) -> Bounds,
+        time: f32,
+    ) -> i32 {
+        self.update_entity(number, state, model_bounds, time)
+            .map(|_| BLERR_OK)
+            .unwrap_or_else(|error| error.code())
+    }
+
+    /// `updateEntity` from the raw 112-byte guest record
+    /// (`readQvmBotEntityState(call.guest.view(pointer, 112))`;
+    /// pointer zero is handled by the caller as `BLERR_OK`).
+    pub fn update_entity_bytes(
+        &mut self,
+        number: i32,
+        raw: &[u8],
+        model_bounds: &dyn Fn(i32) -> Bounds,
+        time: f32,
+    ) -> Result<(), String> {
+        let decoded =
+            quake_guest::qvm_bot_records::read_qvm_bot_entity_state(raw)
+                .map_err(|error| error)?;
+        let state = Q3GuestBotEntityState::from_bot_entity_state(decoded);
+        self.update_entity(number, Some(state), model_bounds, time)
+            .map_err(|error| error.code().to_string())
+    }
+
+    /// `modelClassname` cache: lookup resolves a BSP entity via
+    /// `find_model_classname` (empty when no brush entity matches).
+    pub fn model_classname(&mut self, model: i32, lookup: &dyn Fn(i32) -> String) -> String {
+        if let Some(cached) = self.model_classnames.get(&model) {
+            return cached.clone();
+        }
+        let found = lookup(model);
+        self.model_classnames.insert(model, found.clone());
+        found
+    }
+
+    /// `findModelClassname`: walk `next_entity(0)` until a BSP
+    /// entity whose `model` value is `*<model>`; return its
+    /// `classname` (empty when absent).
+    pub fn find_model_classname(
+        model: i32,
+        next_entity: &dyn Fn(i32) -> i32,
+        value: &dyn Fn(i32, &str) -> Option<String>,
+    ) -> String {
+        let mut entity = next_entity(0);
+        while entity != 0 {
+            if value(entity, "model").as_deref() == Some(&format!("*{model}")) {
+                return value(entity, "classname").unwrap_or_default();
+            }
+            entity = next_entity(entity);
+        }
+        String::new()
+    }
+
+    /// `modelInfo` entity leg: the first observation whose model
+    /// matches and whose record model is inline, as
+    /// `(entity, origin, bounds)`. Mover kind comes from
+    /// [`mover_kind`] over the BSP classname cache.
+    pub fn entity_for_model(
+        &self,
+        model: i32,
+        is_inline: &dyn Fn(i32) -> bool,
+    ) -> Option<(i32, Vec3, Bounds)> {
+        let mut numbers: Vec<i32> = self.observations.keys().copied().collect();
+        numbers.sort_unstable();
+        for number in numbers {
+            let info = &self.observations[&number];
+            if info.state.model_index != model || !is_inline(number) {
+                continue;
+            }
+            return Some((
+                number,
+                info.state.origin,
+                Bounds {
+                    min: info.state.mins,
+                    max: info.state.maxs,
+                },
+            ));
+        }
+        None
+    }
+
     fn source_bounds(
         state: Q3GuestBotEntityState,
         previous: Option<&Q3GuestBotEntityInfo>,
@@ -275,6 +509,172 @@ impl Q3GuestBotObservations {
             maxs: vec3(radius, radius, radius),
             ..state
         }
+    }
+}
+
+impl Q3GuestBotEntityState {
+    /// Decode a detached `bot_entitystate_t`
+    /// (`quake_guest::qvm_bot_records::BotEntityState`).
+    pub fn from_bot_entity_state(state: quake_guest::qvm_bot_records::BotEntityState) -> Self {
+        Self {
+            entity_type: state.entity_type,
+            flags: state.flags,
+            origin: vec3(state.origin.x, state.origin.y, state.origin.z),
+            angles: vec3(state.angles.x, state.angles.y, state.angles.z),
+            old_origin: vec3(state.old_origin.x, state.old_origin.y, state.old_origin.z),
+            mins: vec3(state.mins.x, state.mins.y, state.mins.z),
+            maxs: vec3(state.maxs.x, state.maxs.y, state.maxs.z),
+            ground_entity: state.ground_entity,
+            solid: state.solid,
+            model_index: state.model_index,
+            model_index2: state.model_index2,
+            frame: state.frame,
+            event: state.event,
+            event_parameter: state.event_parameter,
+            powerups: state.powerups,
+            weapon: state.weapon,
+            legs_animation: state.legs_animation,
+            torso_animation: state.torso_animation,
+        }
+    }
+
+    /// Encode back to the detached record codec.
+    pub fn to_bot_entity_state(&self) -> quake_guest::qvm_bot_records::BotEntityState {
+        fn v(p: Vec3) -> quake_guest::qvm_bot_records::Vec3 {
+            quake_guest::qvm_bot_records::Vec3 {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+            }
+        }
+        quake_guest::qvm_bot_records::BotEntityState {
+            entity_type: self.entity_type,
+            flags: self.flags,
+            origin: v(self.origin),
+            angles: v(self.angles),
+            old_origin: v(self.old_origin),
+            mins: v(self.mins),
+            maxs: v(self.maxs),
+            ground_entity: self.ground_entity,
+            solid: self.solid,
+            model_index: self.model_index,
+            model_index2: self.model_index2,
+            frame: self.frame,
+            event: self.event,
+            event_parameter: self.event_parameter,
+            powerups: self.powerups,
+            weapon: self.weapon,
+            legs_animation: self.legs_animation,
+            torso_animation: self.torso_animation,
+        }
+    }
+}
+
+/// Executable `Q3GuestBots` services: the observation lifecycle
+/// plus the `Q3GuestBotOptions.clients` seams, implementing
+/// `BotLibraryServices` so the bot library trap (`200..211`,
+/// `allocateClient`/`freeClient`) executes against live state.
+/// `entity_view` reads the 112-byte guest record at an update
+/// pointer (`call.guest.view(pointer, 112)`); `time` supplies the
+/// botlib clock; `model_bounds` resolves brush-model bounds.
+pub struct Q3GuestBotServices {
+    pub observations: Q3GuestBotObservations,
+    pub setup_result: i32,
+    pub load_result: i32,
+    pub allocate_client: Box<dyn FnMut() -> Result<i32, String>>,
+    pub free_client: Box<dyn FnMut(i32) -> Result<(), String>>,
+    pub snapshot_entity: Box<dyn FnMut(i32, i32) -> Result<i32, String>>,
+    pub console_message: Box<dyn FnMut(i32) -> Option<String>>,
+    pub user_command: Box<dyn FnMut(i32, &[u8]) -> Result<(), String>>,
+    pub entity_view: Box<dyn Fn(i32) -> Option<Vec<u8>>>,
+    pub time: Box<dyn Fn() -> f32>,
+    pub model_bounds: Box<dyn Fn(i32) -> Bounds>,
+}
+
+impl Q3GuestBotServices {
+    pub fn new(
+        map_name: impl Into<String>,
+        allocate_client: Box<dyn FnMut() -> Result<i32, String>>,
+        free_client: Box<dyn FnMut(i32) -> Result<(), String>>,
+        snapshot_entity: Box<dyn FnMut(i32, i32) -> Result<i32, String>>,
+        console_message: Box<dyn FnMut(i32) -> Option<String>>,
+        user_command: Box<dyn FnMut(i32, &[u8]) -> Result<(), String>>,
+        entity_view: Box<dyn Fn(i32) -> Option<Vec<u8>>>,
+        time: Box<dyn Fn() -> f32>,
+        model_bounds: Box<dyn Fn(i32) -> Bounds>,
+    ) -> Self {
+        let mut observations = Q3GuestBotObservations::new();
+        observations.set_expected_map(map_name);
+        Self {
+            observations,
+            setup_result: BLERR_OK,
+            load_result: BLERR_OK,
+            allocate_client,
+            free_client,
+            snapshot_entity,
+            console_message,
+            user_command,
+            entity_view,
+            time,
+            model_bounds,
+        }
+    }
+}
+
+impl quake_guest::qvm_bot_syscalls::BotLibraryServices for Q3GuestBotServices {
+    fn setup(&mut self) -> Result<i32, String> {
+        Ok(self.observations.setup(self.setup_result))
+    }
+
+    fn shutdown(&mut self) -> Result<i32, String> {
+        self.observations.shutdown();
+        Ok(BLERR_OK)
+    }
+
+    fn load_map(&mut self, name: &str) -> Result<i32, String> {
+        self.observations.load_map(name, self.load_result)
+    }
+
+    fn update_entity(&mut self, number: i32, pointer: i32) -> Result<i32, String> {
+        if pointer == 0 {
+            // Pointer zero: AAS keeps the last state, only `valid`
+            // clears (`updateEntity` pointer-zero leg).
+            let time = (self.time)();
+            let bounds = &*self.model_bounds;
+            return Ok(self.observations.update_entity_code(number, None, bounds, time));
+        }
+        let Some(raw) = (self.entity_view)(pointer) else {
+            return Err(format!("QVM bot entity record requires a nonnull pointer {pointer}"));
+        };
+        let time = (self.time)();
+        let decoded = quake_guest::qvm_bot_records::read_qvm_bot_entity_state(&raw)?;
+        let state = Q3GuestBotEntityState::from_bot_entity_state(decoded);
+        let bounds = &*self.model_bounds;
+        Ok(self.observations.update_entity_code(number, Some(state), bounds, time))
+    }
+
+    fn snapshot_entity(&mut self, client: i32, sequence: i32) -> Result<i32, String> {
+        (self.snapshot_entity)(client, sequence)
+    }
+
+    fn console_message(&mut self, client: i32) -> Option<String> {
+        (self.console_message)(client)
+    }
+
+    fn user_command(&mut self, client: i32, raw_bytes: &[u8]) -> Result<(), String> {
+        (self.user_command)(client, raw_bytes)
+    }
+
+    fn allocate_client(&mut self) -> Result<i32, String> {
+        (self.allocate_client)()
+    }
+
+    fn free_client(&mut self, client: i32) -> Result<(), String> {
+        (self.free_client)(client)
+    }
+
+    fn started_frame(&mut self) {
+        self.observations.started_frame();
     }
 }
 

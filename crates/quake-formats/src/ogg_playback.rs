@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! OGV playback drive loop.
 //! Port of `src/media/ogv-playback.ts`: Theora frame stepping from
-//! elapsed time, Vorbis audio queued 200 ms ahead, and the loop/hold
-//! state machines over an `OggMovie`. Pixel decode (libtheoradec FFI)
-//! and Vorbis decode stay behind the [`TheoraHost`] and
-//! [`OgvAudioHost`] traits, so a playback without hosts keeps
-//! timing-only status tracking while a host-primed playback decodes
-//! real frames and submits audio. Save checkpoints are deferred
-//! like the CIN and RoQ drivers.
+//! elapsed time, Vorbis audio queued 200 ms ahead, the loop/hold
+//! state machines over an `OggMovie`, and save checkpoint
+//! capture/restore by packet-prefix reconstruction. Pixel decode
+//! (libtheoradec FFI) and Vorbis decode stay behind the
+//! [`TheoraHost`] and [`OgvAudioHost`] traits, so a playback without
+//! hosts keeps timing-only status tracking while a host-primed
+//! playback decodes real frames and submits audio.
 
 use crate::ogg::OggMovie;
+use serde_json::{json, Value};
 
 /// Playback status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +99,160 @@ pub struct OgvTick {
     pub changed: bool,
 }
 
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.len();
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64[(v >> 18) as usize & 63] as char);
+        out.push(BASE64[(v >> 12) as usize & 63] as char);
+        if n > 1 {
+            out.push(BASE64[(v >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if n > 2 {
+            out.push(BASE64[v as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn canonical_base64(value: &str) -> bool {
+    if value.len() % 4 != 0 {
+        return false;
+    }
+    let padding = if value.ends_with("==") {
+        2
+    } else if value.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let end = value.len() - padding;
+    let mut last_digit = 0u8;
+    for code in value[..end].as_bytes() {
+        let digit = match code {
+            b'A'..=b'Z' => code - b'A',
+            b'a'..=b'z' => code - b'a' + 26,
+            b'0'..=b'9' => code - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        last_digit = digit;
+    }
+    match padding {
+        2 => (last_digit & 15) == 0,
+        1 => (last_digit & 3) == 0,
+        _ => true,
+    }
+}
+
+fn base64_decode(value: &str) -> Option<Vec<u8>> {
+    if !canonical_base64(value) {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(value.len() / 4 * 3);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let v = |b: u8| -> u32 {
+            match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let n = (v(chunk[0]) << 18) | (v(chunk[1]) << 12) | (v(chunk[2]) << 6) | v(chunk[3]);
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+fn bytes_value(bytes: &[u8]) -> Value {
+    Value::String(format!("bytes:{}", base64_encode(bytes)))
+}
+
+fn is_safe_integer(value: f64) -> bool {
+    value.is_finite() && value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0
+}
+
+fn err(path: &str, message: &str) -> String {
+    format!("{}: {}", path, message)
+}
+
+fn field<'a>(obj: &'a Value, parent: &str, name: &str) -> Result<Option<&'a Value>, String> {
+    match obj {
+        Value::Object(map) => Ok(map.get(name)),
+        _ => Err(err(parent, "expected a record")),
+    }
+}
+
+fn read_bool(value: Option<&Value>, path: &str) -> Result<bool, String> {
+    match value {
+        Some(Value::Bool(flag)) => Ok(*flag),
+        _ => Err(err(path, "expected a boolean")),
+    }
+}
+
+fn read_f64(value: Option<&Value>, path: &str) -> Result<f64, String> {
+    match value {
+        Some(Value::Number(number)) => Ok(number.as_f64().unwrap_or(0.0)),
+        _ => Err(err(path, "expected a number")),
+    }
+}
+
+fn read_finite(value: Option<&Value>, path: &str) -> Result<f64, String> {
+    let number = read_f64(value, path)?;
+    if !number.is_finite() {
+        return Err(err(path, "expected a finite number"));
+    }
+    Ok(number)
+}
+
+fn read_int(value: Option<&Value>, path: &str, minimum: i64) -> Result<i64, String> {
+    let number = read_f64(value, path)?;
+    if !is_safe_integer(number) || number < minimum as f64 {
+        return Err(err(path, "expected an integer in range"));
+    }
+    Ok(number as i64)
+}
+
+fn read_choice(value: Option<&Value>, path: &str, choices: &[&str]) -> Result<String, String> {
+    match value {
+        Some(Value::String(text)) if choices.contains(&text.as_str()) => Ok(text.clone()),
+        _ => Err(err(path, &format!("expected {}", choices.join(" or ")))),
+    }
+}
+
+fn read_bytes(value: Option<&Value>, path: &str) -> Result<Vec<u8>, String> {
+    match value {
+        Some(Value::String(text)) => match text.strip_prefix("bytes:") {
+            Some(encoded) => base64_decode(encoded).ok_or_else(|| err(path, "expected raw checkpoint bytes")),
+            None => Err(err(path, "expected raw checkpoint bytes")),
+        },
+        _ => Err(err(path, "expected raw checkpoint bytes")),
+    }
+}
+
 /// OGV playback drive loop.
 pub struct OgvPlayback {
     movie: OggMovie,
@@ -125,6 +280,15 @@ impl OgvPlayback {
             return Err("OGV clock must be finite and monotonic".to_string());
         }
         Ok(OgvPlayback { movie, epoch: now, pass: 0, next_index: 0, state: OgvStatus::Playing, closed: false, frame_milliseconds, width, height, theora: None, theora_factory: None, audio: None, picture: None, audio_events: Vec::new(), reset_audio: true, closed_audio_position: None })
+    }
+
+    /// New playback over a movie with a restored checkpoint.
+    pub fn new_with_checkpoint(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, now: f64, checkpoint: Option<&Value>) -> Result<Self, String> {
+        let mut playback = Self::new(movie, frame_milliseconds, width, height, now)?;
+        if let Some(checkpoint) = checkpoint {
+            playback.restore_checkpoint(checkpoint)?;
+        }
+        Ok(playback)
     }
 
     /// Attaches a Theora pixel host and the factory that recreates it
@@ -298,6 +462,179 @@ impl OgvPlayback {
         }
         Ok(())
     }
+
+    /// Captures the playback checkpoint (`OgvPlayback.captureCheckpoint`
+    /// in TS).
+    pub fn capture_checkpoint(&self) -> Value {
+        let state = match self.state {
+            OgvStatus::Playing | OgvStatus::Looped => "playing",
+            OgvStatus::Held => "held",
+            OgvStatus::Ended => "ended",
+        };
+        let audio_position = if self.closed {
+            self.closed_audio_position
+        } else {
+            self.audio.as_ref().map(|audio| audio.position_frames())
+        };
+        json!({
+            "epoch": self.epoch,
+            "pass": self.pass,
+            "nextIndex": self.next_index,
+            "picture": save_frame(self.picture.as_ref()),
+            "state": state,
+            "closed": self.closed,
+            "resetAudio": self.reset_audio,
+            "audioPosition": audio_position,
+        })
+    }
+
+    /// Restores a checkpoint by reconstructing the exact Theora packet
+    /// prefix and Vorbis prefix without emitting callbacks, then
+    /// verifying the rebuilt frame before installing the saved picture.
+    /// Theora hosts without a factory can only be restored from a
+    /// fresh (never-decoded) state.
+    pub fn restore_checkpoint(&mut self, value: &Value) -> Result<(), String> {
+        let root = "ogv-playback";
+        let epoch = read_finite(field(value, root, "epoch")?, &format!("{root}.epoch"))?;
+        let pass = read_int(field(value, root, "pass")?, &format!("{root}.pass"), 0)?;
+        let next_index = read_int(field(value, root, "nextIndex")?, &format!("{root}.nextIndex"), 0)?;
+        if (self.movie.video.len() as i64 - 3) < next_index {
+            return Err(err(&format!("{root}.nextIndex"), "video packet cursor exceeds movie"));
+        }
+        let picture = read_frame(field(value, root, "picture")?, &format!("{root}.picture"))?;
+        let state_text = read_choice(field(value, root, "state")?, &format!("{root}.state"), &["playing", "held", "ended"])?;
+        let state = match state_text.as_str() {
+            "playing" => OgvStatus::Playing,
+            "held" => OgvStatus::Held,
+            _ => OgvStatus::Ended,
+        };
+        let closed = read_bool(field(value, root, "closed")?, &format!("{root}.closed"))?;
+        let reset_audio = read_bool(field(value, root, "resetAudio")?, &format!("{root}.resetAudio"))?;
+        let audio_position = match field(value, root, "audioPosition")? {
+            None => return Err(err(&format!("{root}.audioPosition"), "expected a record")),
+            Some(Value::Null) => None,
+            Some(raw) => {
+                let raw_path = format!("{root}.audioPosition");
+                Some(read_int(Some(raw), &raw_path, 0)?)
+            }
+        };
+        if (audio_position.is_none()) != self.audio.is_none() {
+            return Err(err(&format!("{root}.audioPosition"), "Vorbis stream ownership differs"));
+        }
+        if let (Some(wanted), Some(audio)) = (audio_position, self.audio.as_ref()) {
+            if wanted > audio.frame_count() {
+                return Err(err(&format!("{root}.audioPosition"), "Vorbis sample cursor exceeds movie"));
+            }
+        }
+        self.epoch = epoch;
+        self.pass = pass;
+        if self.theora.is_some() {
+            let fresh = self.next_index == 0 && self.picture.is_none();
+            if !fresh {
+                let factory = self.theora_factory.as_ref().ok_or_else(|| "Theora host factory is required to restore".to_string())?;
+                let next = factory()?;
+                let mut old = self.theora.take().expect("theora presence checked above");
+                old.close();
+                self.width = next.width();
+                self.height = next.height();
+                self.frame_milliseconds = next.frame_milliseconds();
+                self.theora = Some(next);
+                self.next_index = 0;
+                self.picture = None;
+            } else {
+                self.next_index = 0;
+                self.picture = None;
+            }
+            while self.next_index < next_index {
+                self.decode_frame()?;
+            }
+            let actual = self.picture.clone();
+            let same = match (&picture, &actual) {
+                (None, None) => true,
+                (Some(saved), Some(now)) => {
+                    saved.index == now.index
+                        && saved.width == now.width
+                        && saved.height == now.height
+                        && saved.rgba.len() == now.rgba.len()
+                        && saved.rgba == now.rgba
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(err(root, "reconstructed Theora frame differs from checkpoint"));
+            }
+        } else {
+            if picture.is_some() {
+                return Err(err(root, "Theora host is required to restore the checkpoint picture"));
+            }
+            self.next_index = next_index;
+            self.picture = None;
+        }
+        if let (Some(wanted), Some(audio)) = (audio_position, self.audio.as_mut()) {
+            if audio.position_frames() > wanted {
+                audio.seek(0)?;
+            }
+            while audio.position_frames() < wanted {
+                let position = audio.position_frames();
+                if audio.read(4096.min(wanted - position))?.is_none() {
+                    return Err(err(&format!("{root}.audioPosition"), "Vorbis prefix ended early"));
+                }
+            }
+        }
+        self.picture = picture;
+        self.state = state;
+        self.reset_audio = reset_audio;
+        if closed {
+            self.close();
+        }
+        Ok(())
+    }
+}
+
+fn save_frame(frame: Option<&OgvFrame>) -> Value {
+    match frame {
+        None => Value::Null,
+        Some(frame) => json!({
+            "width": frame.width,
+            "height": frame.height,
+            "rgba": bytes_value(&frame.rgba),
+            "index": frame.index,
+            "loop": frame.loop_index,
+            "sourceTime": frame.source_time,
+            "time": frame.time,
+        }),
+    }
+}
+
+fn read_frame(value: Option<&Value>, path: &str) -> Result<Option<OgvFrame>, String> {
+    let Some(value) = value else {
+        return Err(err(path, "expected a record"));
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let width = read_int(field(value, path, "width")?, &format!("{path}.width"), 1)?;
+    let height = read_int(field(value, path, "height")?, &format!("{path}.height"), 1)?;
+    if width > 4294967295 || height > 4294967295 {
+        return Err(err(path, "frame dimensions differ from pixels"));
+    }
+    let rgba = read_bytes(field(value, path, "rgba")?, &format!("{path}.rgba"))?;
+    if (width as i128) * (height as i128) * 4 != rgba.len() as i128 {
+        return Err(err(path, "frame dimensions differ from pixels"));
+    }
+    let index = read_int(field(value, path, "index")?, &format!("{path}.index"), 0)?;
+    let loop_index = read_int(field(value, path, "loop")?, &format!("{path}.loop"), 0)?;
+    let source_time = read_finite(field(value, path, "sourceTime")?, &format!("{path}.sourceTime"))?;
+    let time = read_finite(field(value, path, "time")?, &format!("{path}.time"))?;
+    Ok(Some(OgvFrame {
+        rgba,
+        width: width as u32,
+        height: height as u32,
+        index,
+        loop_index,
+        source_time,
+        time,
+    }))
 }
 
 #[cfg(test)]

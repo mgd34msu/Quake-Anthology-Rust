@@ -223,6 +223,9 @@ pub fn guest_api_supported(
     }
 }
 
+/// Classic API-3 frame cadence (`classic-guest-world.ts` `frame`).
+pub const CLASSIC_FRAME_MILLISECONDS: u32 = 100;
+
 /// Userinfo fit (`fitClassicUserinfo`/`fitRereleaseText` truncation
 /// bound): truncate to `cap` bytes at a char boundary.
 pub fn fit_userinfo(value: &str, cap: usize) -> String {
@@ -454,6 +457,68 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
         })
     }
 
+    /// Classic `frame(milliseconds)`: requires the source 100 ms
+    /// cadence (`classic-guest-world.ts` `frame`).
+    pub fn frame_classic(&mut self, milliseconds: u32) -> Result<(), String> {
+        self.operation(|world| {
+            world.require_running()?;
+            if milliseconds != CLASSIC_FRAME_MILLISECONDS {
+                return Err("API 3 RunFrame requires the source 100ms cadence".to_string());
+            }
+            world.frame += 1;
+            world.execution.run_frame()?;
+            Ok(())
+        })
+    }
+
+    /// Live travel leg (`driveTravel` executor): runs one travel
+    /// stage through the execution seam. `Spawn` requires the
+    /// initialized destination shell and resets the frame counter;
+    /// `Frames` runs frames and settles the world to running;
+    /// `ReadLevel` restores the revisit `level` save while running.
+    pub fn execute_travel_step(&mut self, step: &TravelStep) -> Result<(), String> {
+        self.operation(|world| match step {
+            TravelStep::Spawn { map } => {
+                if world.phase != GuestPhase::Initialized {
+                    return Err(
+                        "Native SpawnEntities requires an initialized candidate".to_string()
+                            ,
+                    );
+                }
+                world
+                    .execution
+                    .spawn_entities(&map.map, &map.entities, &map.spawn_point)?;
+                world.frame = 0;
+                Ok(())
+            }
+            TravelStep::Frames { count } => {
+                if world.phase != GuestPhase::Initialized && world.phase != GuestPhase::Running
+                {
+                    return Err("Native world has not spawned".to_string());
+                }
+                for _ in 0..*count {
+                    world.frame += 1;
+                    world.execution.run_frame()?;
+                }
+                world.phase = GuestPhase::Running;
+                Ok(())
+            }
+            TravelStep::ReadLevel { path } => {
+                world.require_running()?;
+                world.execution.read_save("level", path)
+            }
+        })
+    }
+
+    /// Drive a full travel plan (`driveTravel`): spawn + frames +
+    /// optional revisit read-level + settle frames, in order.
+    pub fn execute_travel_plan(&mut self, steps: &[TravelStep]) -> Result<(), String> {
+        for step in steps {
+            self.execute_travel_step(step)?;
+        }
+        Ok(())
+    }
+
     /// `connect(slot, userinfo)`: reserve + `ClientConnect`.
     pub fn connect(&mut self, slot: i32, userinfo: &str) -> Result<(bool, String), String> {
         self.operation(|world| {
@@ -598,18 +663,33 @@ pub enum TravelStep {
     ReadLevel { path: String },
 }
 
-/// Full travel plan for a map change with optional revisit.
+/// Full travel plan for a map change with optional revisit
+/// (`classic-guest-world.ts` `travelStages`: spawn + two frames,
+/// then revisit read-level + 100 settle frames). Carried client
+/// slots must be positive and unique; the revisit level path is
+/// the revisit map name (the live-leg driver below reads it as
+/// the `level` save).
 pub fn travel_plan(
     map: &GuestMap,
     revisit: Option<&GuestMap>,
     clients: &[i32],
 ) -> Result<Vec<TravelStep>, String> {
-    let _ = revisit;
+    let mut seen = std::collections::HashSet::new();
+    for slot in clients {
+        if !seen.insert(*slot) || *slot < 1 {
+            return Err("Native client slot is unavailable".to_string());
+        }
+    }
     let mut steps = vec![
         TravelStep::Spawn { map: map.clone() },
         TravelStep::Frames { count: 2 },
     ];
-    let _ = clients;
+    if let Some(revisit) = revisit {
+        steps.push(TravelStep::ReadLevel {
+            path: revisit.map.clone(),
+        });
+        steps.push(TravelStep::Frames { count: 100 });
+    }
     Ok(steps)
 }
 

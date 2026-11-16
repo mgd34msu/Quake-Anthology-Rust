@@ -628,6 +628,204 @@ pub fn etf_think_rerelease(frame: i32, continues: bool) -> Option<i32> {
 }
 
 // ---------------------------------------------------------------------------
+// Live register / fire / think / throw (`weapons/player.ts`).
+// ---------------------------------------------------------------------------
+
+/// Rogue classic fallback order (`weapons.register`).
+pub const ROGUE_FALLBACK_ORDER: &[&str] = &[
+    "railgun", "heatbeam", "etf_rifle", "chaingun", "machinegun", "supershotgun", "shotgun", "blaster",
+];
+
+/// Rerelease fallback order (`registerQ2MissionPackArmory`).
+pub const RERELEASE_FALLBACK_ORDER: &[&str] = &[
+    "disintegrator",
+    "railgun",
+    "heatbeam",
+    "ionripper",
+    "hyperblaster",
+    "etf_rifle",
+    "chaingun",
+    "machinegun",
+    "supershotgun",
+    "shotgun",
+    "phalanx",
+    "rocketlauncher",
+    "grenadelauncher",
+    "proxlauncher",
+    "chainfist",
+    "blaster",
+];
+
+/// Classic Xatrix selection: ionripper requests hyperblaster, phalanx
+/// requests railgun (`weapons.register` `selection.choose`).
+pub fn selection_requested(weapon_name: &str) -> Option<&'static str> {
+    match weapon_name {
+        "ionripper" => Some("hyperblaster"),
+        "phalanx" => Some("railgun"),
+        _ => None,
+    }
+}
+
+/// Selection gate for ionripper (hyperblaster): needs the item and the
+/// current weapon to be the requested one.
+pub fn ionripper_selected(has_item: bool, current_weapon: &str) -> bool {
+    has_item && current_weapon == "hyperblaster"
+}
+
+/// Selection gate for phalanx (railgun): needs the item; with no slugs it
+/// falls back to magslug possession, otherwise the current weapon check.
+pub fn phalanx_selected(has_item: bool, has_slugs: bool, has_magslug: bool, current_weapon: &str) -> bool {
+    if !has_item {
+        return false;
+    }
+    if !has_slugs {
+        return has_magslug;
+    }
+    current_weapon == "railgun"
+}
+
+/// Throw definition (`weapons.register` held extension + `think`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThrowDefinition {
+    pub sound_frame: i32,
+    pub hold_frame: i32,
+    pub fire_frame: i32,
+    pub cock_sound: &'static str,
+    pub hold_sound: &'static str,
+    pub explode: bool,
+    pub wrap_before_pause: bool,
+    pub release_held: bool,
+}
+
+/// Throw definition for trap/tesla (`think` throw struct).
+pub fn throw_definition(name: &str, rerelease: bool) -> Option<ThrowDefinition> {
+    let trap = name == "trap";
+    let tesla = name == "tesla";
+    if !trap && !tesla {
+        return None;
+    }
+    let (sound_frame, hold_frame, fire_frame) = if trap { (5, 11, 12) } else { (99, 1, 2) };
+    Some(ThrowDefinition {
+        sound_frame,
+        hold_frame,
+        fire_frame,
+        cock_sound: "weapons/trapcock.wav",
+        hold_sound: if trap { "weapons/traploop.wav" } else { "" },
+        explode: trap && !rerelease,
+        wrap_before_pause: !trap,
+        release_held: !trap,
+    })
+}
+
+/// Tesla classic viewmodel (`think`: frames 2..8 show `v_tesla2`).
+pub fn tesla_classic_viewmodel(frame: i32, trap: bool, rerelease: bool) -> Option<&'static str> {
+    if trap || rerelease {
+        return None;
+    }
+    if frame > 1 && frame < 9 {
+        Some("models/weapons/v_tesla2/tris.md2")
+    } else {
+        None
+    }
+}
+
+/// Chainfist loop sound (`think` `setLoop` by phase).
+pub fn chainfist_loop(phase: &str) -> &'static str {
+    match phase {
+        "firing" => "weapons/sawhit.wav",
+        "dropping" => "",
+        _ => "weapons/sawidle.wav",
+    }
+}
+
+/// Throw pitch clamp for rerelease (`max(-62.5, angles.x)`).
+pub fn throw_pitch_clamp(angle_x: f64) -> f64 {
+    angle_x.max(-62.5)
+}
+
+/// ETF random kick component (`(random*2-1)*0.85`).
+pub fn etf_kick_component(random: f64) -> f64 {
+    (random * 2.0 - 1.0) * 0.85
+}
+
+/// Trap damage (`125 * multiplier`).
+pub fn trap_damage(multiplier: f64) -> f64 {
+    125.0 * multiplier
+}
+
+/// Tesla damage (`multiplier`).
+pub fn tesla_damage(multiplier: f64) -> f64 {
+    multiplier
+}
+
+/// Prox flash (rerelease 31 / classic 6).
+pub fn prox_flash(rerelease: bool) -> i32 {
+    if rerelease { 31 } else { 6 }
+}
+
+/// Ion flash.
+pub const ION_FLASH: i32 = 16;
+/// Phalanx first-shot flash.
+pub const PHALANX_FLASH_FIRST: i32 = 18;
+/// Phalanx second-shot flash (rerelease).
+pub const PHALANX_FLASH_SECOND: i32 = 20;
+/// ETF flash.
+pub const ETF_FLASH: i32 = 30;
+/// ETF rerelease frame-7 flash.
+pub const ETF_FLASH_RERELEASE_7: i32 = 32;
+
+/// Phalanx angle offset (`second ? -1.5 : 1.5`).
+pub fn phalanx_angle_offset(second: bool) -> f64 {
+    if second { -1.5 } else { 1.5 }
+}
+
+/// Phalanx second shot (`state.frame == 8`).
+pub fn phalanx_second(frame: i32) -> bool {
+    frame == 8
+}
+
+/// Ion aim spread (`random*2-1`).
+pub fn ion_aim_spread(random: f64) -> f64 {
+    random * 2.0 - 1.0
+}
+
+/// Chainfist smoke emission origin (`project {8,8,-4}`).
+pub const CHAINFIST_SMOKE_OFFSET: [f64; 3] = [8.0, 8.0, -4.0];
+/// Chainfist smoke effect id.
+pub const CHAINFIST_SMOKE_EFFECT: &str = "q2:chainfist_smoke";
+/// Chainfist rerelease smoke origin (`project {8,8,-4}` as well).
+pub const CHAINFIST_SMOKE_OFFSET_RERELEASE: [f64; 3] = [8.0, 8.0, -4.0];
+
+/// Whether the chainfist smoke gate fires for a think frame.
+/// `roll = floor(random*8)` must be non-zero.
+pub fn chainfist_smoke_gate(frame: i32, roll: i32, hand_center: bool, random: f64) -> bool {
+    chainfist_smoke(frame, roll, hand_center, random)
+}
+
+/// Heatbeam classic viewmodel offset (`v_beamer2` while firing).
+pub fn heatbeam_classic_viewmodel(firing: bool) -> Option<&'static str> {
+    if firing {
+        Some(HEAT_CLASSIC_MODEL)
+    } else {
+        None
+    }
+}
+
+/// Trap/tesla projectile kick (trap 0 for classic tesla side offset).
+pub fn throw_side_offset(hand: &str) -> f64 {
+    match hand {
+        "left" => 4.0,
+        "center" => 0.0,
+        _ => -4.0,
+    }
+}
+
+/// Throw no-ammo gate: trap with no ammo and not held.
+pub fn throw_needs_no_ammo(trap: bool, ammo: i32, held: bool) -> bool {
+    trap && ammo == 0 && !held
+}
+
+// ---------------------------------------------------------------------------
 // Live hook seams (`missionpacks/types.ts` + `monsters/types.ts`).
 // The host owns world trace, `game.create`/`game.schedule`, combat damage
 // and `Q2MissionPackProjectileHooks` lookups; these traits are shaped

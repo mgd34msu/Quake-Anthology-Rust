@@ -605,6 +605,283 @@ pub fn coop_respawn_deadline(now: f64) -> f64 {
     now + COOP_RESPAWN_DELAY
 }
 
+// ---------------------------------------------------------------------------
+// Live sequencing (`players.ts` `Q2RereleasePlayers` wiring over the
+// base seams, plus the `Q2RereleasePlayerExtension` callbacks consumed
+// by `goals.ts`). Kernels above are the pure decisions; this layer owns
+// the mutation order and the extension dispatch. Entity/inventory/hook
+// writes stay host-owned; values arrive as inputs.
+// ---------------------------------------------------------------------------
+
+/// Extension callback (`Q2RereleasePlayerExtension`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionCallback {
+    Admitted,
+    BeginPlayerFrame,
+    EndPlayerFrame,
+    Spawned,
+    BeforeLevelChange,
+    EndOfUnit,
+    LeaveUnit,
+    Help,
+}
+
+/// Callbacks fired by `attach` (`extension.admitted`).
+pub fn attach_extension_callbacks(has_extension: bool) -> Vec<ExtensionCallback> {
+    if has_extension { vec![ExtensionCallback::Admitted] } else { Vec::new() }
+}
+
+/// Callbacks fired by `endFrame` in order (`beginPlayerFrame`,
+/// super call, `endPlayerFrame`).
+pub fn end_frame_extension_callbacks(has_extension: bool) -> Vec<ExtensionCallback> {
+    if has_extension {
+        vec![ExtensionCallback::BeginPlayerFrame, ExtensionCallback::EndPlayerFrame]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Callbacks fired by `putInServer` and the dead-restore path
+/// (`extension.spawned`).
+pub fn spawned_extension_callbacks(has_extension: bool) -> Vec<ExtensionCallback> {
+    if has_extension { vec![ExtensionCallback::Spawned] } else { Vec::new() }
+}
+
+/// Intermission entry callbacks: `beforeLevelChange` always fires (when
+/// an extension exists); `endOfUnit` fires for a `*` map unless flag 16
+/// is set, or exits outright with flag 64 outside deathmatch (see
+/// [`intermission_exit`]).
+pub fn intermission_extension_callbacks(map_end_of_unit: bool, flags: i32, deathmatch: bool, has_extension: bool) -> (Vec<ExtensionCallback>, IntermissionExit) {
+    let mut callbacks = if has_extension { vec![ExtensionCallback::BeforeLevelChange] } else { Vec::new() };
+    if map_end_of_unit && (flags & INTERMISSION_SKIP_END) == 0 && has_extension {
+        callbacks.push(ExtensionCallback::EndOfUnit);
+    }
+    let exit = intermission_exit(map_end_of_unit, flags, deathmatch);
+    (callbacks, exit)
+}
+
+/// Callbacks fired by `beforeExitLevel`: `leaveUnit` on `*` maps.
+pub fn exit_level_extension_callbacks(map_end_of_unit: bool, has_extension: bool) -> Vec<ExtensionCallback> {
+    if map_end_of_unit && has_extension { vec![ExtensionCallback::LeaveUnit] } else { Vec::new() }
+}
+
+/// `clientCommand` help routing: non-deathmatch `help` with an
+/// extension installed (`help_command` gate) routes to the extension.
+pub fn help_extension_routed(command: &str, deathmatch: bool, has_extension: bool) -> bool {
+    help_command(command, deathmatch, has_extension)
+}
+
+/// End-frame inputs (`endFrame` after the super call).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndFrameInputs {
+    pub playing: bool,
+    pub health: f64,
+    pub invisibility_until: f64,
+    pub fade_until: f64,
+    pub last_firing: f64,
+    pub now: f64,
+    pub flashlight: bool,
+    pub clip_mask: i32,
+    pub can_take_damage: bool,
+    pub coop: bool,
+    pub collision_enabled: bool,
+    /// Host trace result: `!startSolid && !allSolid`.
+    pub trace_clear: bool,
+}
+
+/// End-frame outcome: fade write, alpha, flashlight gate, and the
+/// collision-claim bit the host applies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndFrameOutcome {
+    pub new_fade_until: Option<f64>,
+    pub alpha: f64,
+    pub flashlight_enabled: bool,
+    pub claim_collision: bool,
+}
+
+/// Port of the `endFrame` rerelease tail (extension begin/end ordering
+/// is [`end_frame_extension_callbacks`]).
+pub fn end_frame(inputs: &EndFrameInputs) -> EndFrameOutcome {
+    EndFrameOutcome {
+        new_fade_until: invis_fade_on_fire(inputs.last_firing, inputs.now),
+        alpha: frame_alpha(inputs.playing, inputs.health, inputs.invisibility_until, inputs.fade_until, inputs.now),
+        flashlight_enabled: flashlight_enabled(inputs.flashlight, inputs.playing, inputs.health),
+        claim_collision: inputs.playing
+            && coop_collision_claim(inputs.clip_mask, inputs.can_take_damage, inputs.coop, inputs.collision_enabled)
+            && inputs.trace_clear,
+    }
+}
+
+/// `putInServer` outcome: awaiting-spawn camera hold or proceeding to
+/// the base placement, with the selected-spawn z nudge and the clip
+/// mask the host applies.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PutInServerOutcome {
+    /// No spot: camera hold; the host sets the awaiting timeout
+    /// ([`awaiting_timeout`]) unless already awaiting.
+    WaitingSpawn { set_timeout: bool },
+    /// Proceed: the host applies `clip_mask`, the base placement, and
+    /// the nuke key when [`gives_nuke`] holds.
+    Proceed { clip_mask: i32, was_waiting: bool },
+}
+
+/// Port of the `putInServer` selection gate. `spot` reports whether
+/// `selectQ2RereleaseSpawn` returned a spot (the host already folds
+/// the awaiting-timeout `force` into that result), `awaiting` the
+/// prior awaiting flag.
+pub fn put_in_server(
+    spot: bool,
+    squad_spawn: bool,
+    singleplayer: bool,
+    awaiting: bool,
+    coop: bool,
+    collision_enabled: bool,
+) -> PutInServerOutcome {
+    if !squad_spawn && !spot && !singleplayer {
+        return PutInServerOutcome::WaitingSpawn { set_timeout: !awaiting };
+    }
+    PutInServerOutcome::Proceed {
+        clip_mask: clip_mask(coop, collision_enabled),
+        was_waiting: awaiting,
+    }
+}
+
+/// Selected-spawn placement (`putInServer`): origin z nudge
+/// ([`spawn_z_offset`]) with the pitch-third angles rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedSpawnPlacement {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// Port of the `selectedSpawns.set` placement shape.
+pub fn selected_spawn(origin: [f64; 3], angles: [f64; 3], deathmatch: bool) -> SelectedSpawnPlacement {
+    SelectedSpawnPlacement {
+        origin: [origin[0], origin[1], origin[2] + spawn_z_offset(deathmatch)],
+        angles: [angles[0] / 3.0, angles[1], angles[2]],
+    }
+}
+
+/// `respawn` outcome: singleplayer emits `load-menu`; otherwise the
+/// body-queue copy runs and `putInServer` proceeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RespawnOutcome {
+    LoadMenu,
+    PutInServer,
+}
+
+/// Port of the `respawn` gate ([`respawn_is_singleplayer`]).
+pub fn respawn_outcome(singleplayer: bool) -> RespawnOutcome {
+    if respawn_is_singleplayer(singleplayer) {
+        RespawnOutcome::LoadMenu
+    } else {
+        RespawnOutcome::PutInServer
+    }
+}
+
+/// `postRespawn` hold ([`POST_RESPAWN_HOLD_MS`], event
+/// [`POST_RESPAWN_EVENT`]): the host skips the teleport hold while the
+/// server flag 1 is set.
+pub fn post_respawn_hold(server_flag1: bool) -> bool {
+    !server_flag1
+}
+
+/// Coop respawn outcome (`coopRespawn`): respawn the player, or hold in
+/// `waiting` spectate (or `no-lives`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopRespawnOutcome {
+    Respawn,
+    SpectateWaiting,
+    NoLives,
+}
+
+/// `Q2CoopRespawnState` event label.
+pub fn coop_respawn_state_label(state: CoopRespawnState) -> &'static str {
+    match state {
+        CoopRespawnState::None => "none",
+        CoopRespawnState::InCombat => "in-combat",
+        CoopRespawnState::BadArea => "bad-area",
+        CoopRespawnState::Blocked => "blocked",
+        CoopRespawnState::Waiting => "waiting",
+        CoopRespawnState::NoLives => "no-lives",
+    }
+}
+
+/// Port of the `coopRespawn` gate over [`coop_respawn_gate`]: a
+/// `Spectate` verdict leaves the player in `waiting` (the squad-target
+/// state was already stored by the host scan via [`squad_candidate`]).
+pub fn coop_respawn_outcome(
+    coop_lives: bool,
+    lives: i32,
+    squad_respawn: bool,
+    any_alive: bool,
+    has_target: bool,
+) -> CoopRespawnOutcome {
+    match coop_respawn_gate(coop_lives, lives, squad_respawn, any_alive, has_target) {
+        CoopGate::Respawn => CoopRespawnOutcome::Respawn,
+        CoopGate::Spectate => CoopRespawnOutcome::SpectateWaiting,
+        CoopGate::NoLives => CoopRespawnOutcome::NoLives,
+    }
+}
+
+/// `recordDeath` outcome: the respawn/restart deadlines and the coop
+/// lives decrement (when coop-lives counts). Debug printing of the
+/// lives-out event is host-owned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordDeathOutcome {
+    pub lives: i32,
+    pub coop_lose_print: bool,
+    /// Set when a survivor exists after the decrement.
+    pub respawn_time: Option<f64>,
+    /// Set when every player is dead.
+    pub coop_restart_time: Option<f64>,
+}
+
+/// Port of the `recordDeath` coop/deathmatch routing. `healths`/
+/// `lives_slice` are the per-player slices in host player order; `dying`
+/// is the dying player's slot. The all-dead check reads the dying
+/// player's post-decrement lives, exactly as TS stores `extra.lives`
+/// before the host scan.
+pub fn record_death(
+    deathmatch: bool,
+    force_respawn_time: f64,
+    coop: bool,
+    coop_lives: bool,
+    lives: i32,
+    healths: &[f64],
+    lives_slice: &[i32],
+    dying: usize,
+    deadly_kill_box: bool,
+    now: f64,
+) -> RecordDeathOutcome {
+    let mut outcome = RecordDeathOutcome {
+        lives,
+        coop_lose_print: false,
+        respawn_time: None,
+        coop_restart_time: None,
+    };
+    if deathmatch && force_respawn_time != 0.0 {
+        outcome.respawn_time = Some(now + force_respawn_time);
+    }
+    if coop && coop_lives && outcome.lives != 0 {
+        outcome.lives -= 1;
+    }
+    if coop {
+        let mut patched: Vec<i32> = lives_slice.to_vec();
+        if let Some(slot) = patched.get_mut(dying) {
+            *slot = outcome.lives;
+        }
+        let all_dead = coop_all_dead(healths, &patched, deadly_kill_box, coop_lives);
+        if all_dead {
+            outcome.coop_restart_time = Some(coop_restart_time(now));
+            outcome.coop_lose_print = true;
+        } else {
+            outcome.respawn_time = Some(coop_respawn_deadline(now));
+        }
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod q2_rerelease_players_tests {
     use super::*;
