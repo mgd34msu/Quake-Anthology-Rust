@@ -4,16 +4,19 @@
 //! `QcModProtection`): private-storage checks, selection/mask
 //! representability, count representability, armor item/kind
 //! validation, masked selection writes, damage-flag lowering, and
-//! store-observe deltas. Combat reservations stay host-side.
+//! store-observe deltas. Live-client linkage on reserve/require
+//! and region invoke detail over `QcArmorStage` in `absorb` run
+//! in-crate through `ProtectionLiveClients` / `ProtectionInvoke`.
 
+use crate::qc_program::QcProgram;
 use quake_contracts::gameplay::{
     ArmorStageInput, ArmorStageResult, ProtectionObserver, ProtectionStore, PoweredProtectionState,
     RegularArmorState,
 };
-use quake_contracts::identity::ActorId;
+use quake_contracts::identity::{ActorId, ClientId, OwnedActor};
 use quake_contracts::mod_callbacks::{
-    ModArmorFlags, ModCallbackInput, ModCallbackValue, ModQcAbsorb, ModQcProtection,
-    ModQcProtectionChannel, ModQcProtectionFlags, ModRuntimeValue, ModSelection,
+    ModArmorFlags, ModCallbackInput, ModCallbackValue, ModQcAbsorb, ModQcArmorStage, ModQcProtection,
+    ModQcProtectionChannel, ModQcProtectionFlags, ModRuntimeValue, ModSelection, ModSourceCall,
 };
 
 /// Whether a count is representable in a QuakeC float word
@@ -174,6 +177,42 @@ pub fn validate_donor_inputs(target_ok: bool, damage_ok: bool, flags_ok: bool) -
     Ok(())
 }
 
+/// Donor input pinning over `QcProgram` (`qcProtectionRegions`
+/// region absorb): walk the callee parameter words, map each call
+/// argument slot, and check the stage's target / damage / flag
+/// words initialize `self` / `amount` / `damage-flags`. Function
+/// lookup failure propagates as a region qualification error.
+pub fn validate_donor_inputs_from_program(
+    program: &QcProgram,
+    stage: &ModQcArmorStage,
+    call: &ModSourceCall,
+) -> Result<(), String> {
+    let function = program
+        .function_named(&stage.function)
+        .map_err(|e| e.to_string())?;
+    let mut inputs: std::collections::HashMap<usize, &ModCallbackValue> =
+        std::collections::HashMap::new();
+    let mut word = function.parameter_start;
+    for (index, size) in function.parameter_sizes.iter().enumerate() {
+        if let Some(value) = call.arguments.get(index) {
+            inputs.insert(word, value);
+        }
+        word += size;
+    }
+    let is_input = |word: usize, name: ModCallbackInput| -> bool {
+        matches!(inputs.get(&word), Some(ModCallbackValue::Input { name: found }) if *found == name)
+    };
+    let target_ok = is_input(stage.target as usize, ModCallbackInput::SelfActor);
+    let damage_ok = is_input(stage.damage as usize, ModCallbackInput::Amount);
+    let flags_ok = match &stage.flags {
+        ModArmorFlags::None => true,
+        ModArmorFlags::Bits { word, .. } => {
+            is_input(*word as usize, ModCallbackInput::DamageFlags)
+        }
+    };
+    validate_donor_inputs(target_ok, damage_ok, flags_ok)
+}
+
 /// Store-observe delta (`observe`): compares before/after projections
 /// and reports which lanes changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,6 +297,15 @@ pub trait ProtectionReservations {
     fn reserve(&mut self, lane: &str, rule: &str) -> Result<LiveReservation, String>;
 }
 
+/// Live-client host seam (`services.actors` / `services.clients`
+/// in TS `reserve` / `require`).
+pub trait ProtectionLiveClients {
+    fn is_live(&self, actor: &ActorId) -> bool;
+    fn for_actor(&self, actor: &ActorId) -> Option<ClientId>;
+    fn actor_of_client(&self, client: &ClientId) -> Option<ActorId>;
+    fn resolve_owned(&self, actor: &ActorId) -> Option<OwnedActor>;
+}
+
 /// Entity-word seam (`QcWords.float` / `setFloat` in `count` /
 /// `selected` / `select`): float words by field name.
 pub trait ProtectionStorage {
@@ -266,12 +314,15 @@ pub trait ProtectionStorage {
 }
 
 /// Source-invocation seam (`operations.invoke` in `absorb`): run
-/// the declared absorb call and return its saved value.
+/// the declared absorb call and return its saved value. `region`
+/// is the qualified `QcArmorStage` for region absorbs (`None` for
+/// function absorbs or when the stage was not qualified).
 pub trait ProtectionInvoke {
     fn invoke_absorb(
         &mut self,
         definition: &ModQcProtection,
         inputs: &std::collections::HashMap<ModCallbackInput, ModRuntimeValue>,
+        region: Option<&ModQcArmorStage>,
     ) -> f64;
     fn time_seconds(&self) -> f64;
 }
@@ -289,16 +340,21 @@ pub struct ProtectionLaneBinding {
 }
 
 /// Live QcModProtection: per-actor reserved lanes + observe stages.
+/// `clients` mirrors TS `Entry.client` (live-canonical client per
+/// actor, set by `reserve_live`); `regions` holds the qualified
+/// `QcArmorStage` list (`qcProtectionRegions` output, host-side).
 #[derive(Clone, Debug)]
 pub struct QcModProtectionLive {
     entries: std::collections::HashMap<quake_contracts::identity::ActorId, Vec<LiveLane>>,
+    clients: std::collections::HashMap<quake_contracts::identity::ActorId, ClientId>,
     stages: Vec<LiveStage>,
     regions_ok: bool,
     definitions: std::collections::HashMap<String, ModQcProtection>,
+    regions: Vec<ModQcArmorStage>,
 }
 
 impl QcModProtectionLive {
-    pub fn new(regions_ok: bool) -> Self { Self { entries: std::collections::HashMap::new(), stages: Vec::new(), regions_ok, definitions: std::collections::HashMap::new() } }
+    pub fn new(regions_ok: bool) -> Self { Self { entries: std::collections::HashMap::new(), clients: std::collections::HashMap::new(), stages: Vec::new(), regions_ok, definitions: std::collections::HashMap::new(), regions: Vec::new() } }
     pub fn new_with_definitions(regions_ok: bool, definitions: Vec<ModQcProtection>) -> Self {
         let mut live = Self::new(regions_ok);
         for definition in definitions {
@@ -306,11 +362,40 @@ impl QcModProtectionLive {
         }
         live
     }
+    /// Construct with qualified `QcArmorStage` regions
+    /// (`qcProtectionRegions` output in TS constructor).
+    pub fn new_with_regions(regions_ok: bool, definitions: Vec<ModQcProtection>, regions: Vec<ModQcArmorStage>) -> Self {
+        let mut live = Self::new_with_definitions(regions_ok, definitions);
+        live.regions = regions;
+        live
+    }
     pub fn definition(&self, id: &str) -> Option<&ModQcProtection> {
         self.definitions.get(id)
     }
+    /// Replace the qualified region list (`QcModProtection`
+    /// constructor leg).
+    pub fn set_regions(&mut self, regions: Vec<ModQcArmorStage>) {
+        self.regions = regions;
+    }
+    /// Qualified region for a definition (`regions.find` by
+    /// `stage.entry` in TS `absorb`): `None` for function absorbs.
+    pub fn region_for(&self, definition: &ModQcProtection) -> Option<&ModQcArmorStage> {
+        match &definition.absorb {
+            ModQcAbsorb::Function { .. } => None,
+            ModQcAbsorb::Region { stage, .. } => {
+                self.regions.iter().find(|region| region.entry == stage.entry)
+            }
+        }
+    }
+    /// Canonical client recorded for the actor (`Entry.client`).
+    pub fn client_of(&self, actor: &ActorId) -> Option<ClientId> {
+        self.clients.get(actor).cloned()
+    }
     /// Reserve lanes for actor; on partial failure closes already-created reservations.
     pub fn reserve(&mut self, actor: quake_contracts::identity::ActorId, lanes: Vec<(&str, &str)>, host: &mut impl ProtectionReservations) -> Result<(), String> {
+        self.reserve_core(actor, lanes, host)
+    }
+    fn reserve_core(&mut self, actor: quake_contracts::identity::ActorId, lanes: Vec<(&str, &str)>, host: &mut impl ProtectionReservations) -> Result<(), String> {
         if self.entries.contains_key(&actor) {
             self.require(actor)?;
             return Ok(());
@@ -328,8 +413,57 @@ impl QcModProtectionLive {
         self.entries.insert(actor, created);
         Ok(())
     }
+    /// `reserve` with live-client linkage (`QC protection requires
+    /// a live canonical client` in TS `reserve`): the actor must
+    /// resolve to an owned actor and a canonical client whose
+    /// actor equals the reserved actor. The client is recorded as
+    /// `Entry.client` for `require_live`.
+    pub fn reserve_live(
+        &mut self,
+        actor: quake_contracts::identity::ActorId,
+        lanes: Vec<(&str, &str)>,
+        host: &mut impl ProtectionReservations,
+        clients: &dyn ProtectionLiveClients,
+    ) -> Result<(), String> {
+        if self.entries.contains_key(&actor) {
+            self.require_live(actor.clone(), clients)?;
+            return Ok(());
+        }
+        let owner = clients.resolve_owned(&actor);
+        let client = clients.for_actor(&actor);
+        match (&owner, &client) {
+            (Some(_), Some(client))
+                if clients.actor_of_client(client).as_ref() == Some(&actor) => {}
+            _ => return Err("QC protection requires a live canonical client".to_string()),
+        }
+        let client = client.unwrap();
+        self.reserve_core(actor.clone(), lanes, host)?;
+        self.clients.insert(actor, client);
+        Ok(())
+    }
     pub fn require(&self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
         if !self.entries.contains_key(&actor) { return Err("QC protection client is retired".to_string()); }
+        Ok(())
+    }
+    /// `require` with live-client linkage (`QC protection client
+    /// is retired` in TS `require`): the actor must be live and
+    /// its canonical client must equal the recorded `Entry.client`.
+    /// Entries without a recorded client (legacy `reserve` path)
+    /// fall back to entry presence.
+    pub fn require_live(
+        &self,
+        actor: quake_contracts::identity::ActorId,
+        clients: &dyn ProtectionLiveClients,
+    ) -> Result<(), String> {
+        let Some(client) = self.clients.get(&actor).cloned() else {
+            return self.require(actor);
+        };
+        if !clients.is_live(&actor)
+            || clients.for_actor(&actor).as_ref() != Some(&client)
+            || clients.actor_of_client(&client).as_ref() != Some(&actor)
+        {
+            return Err("QC protection client is retired".to_string());
+        }
         Ok(())
     }
     /// Activate: bind all lanes (idempotent per actor).
@@ -358,6 +492,7 @@ impl QcModProtectionLive {
     /// Release one actor; aggregates lane close errors like TS AggregateError.
     pub fn release(&mut self, actor: quake_contracts::identity::ActorId) -> Result<(), String> {
         let Some(mut lanes) = self.entries.remove(&actor) else { return Ok(()); };
+        self.clients.remove(&actor);
         let mut errors: Vec<String> = Vec::new();
         for lane in &mut lanes { lane.reservation.close(); }
         if errors.is_empty() { Ok(()) } else { Err(format!("QC protection release failed: {}", errors.join("; "))) }
@@ -671,7 +806,10 @@ impl QcModProtectionLive {
         );
         let before = self.projection(actor, storage)?;
         self.watch(actor.clone(), before.clone());
-        let saved = invoke.invoke_absorb(definition, &inputs);
+        let saved = {
+            let region = self.region_for(definition);
+            invoke.invoke_absorb(definition, &inputs, region)
+        };
         let after = if self.entries.contains_key(actor) {
             match self.require(actor.clone()) {
                 Ok(()) => self.projection(actor, storage).unwrap_or_else(|_| before.clone()),

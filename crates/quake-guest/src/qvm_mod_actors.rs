@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! QVM mod actor validation.
-//! Port of `src/compat/qvm/mod-actors.ts` (`validateQvmModActors`):
-//! source-actor record field bounds, damage-entry OP_ENTER admission,
-//! flag-mask single-bit rules, team mappings, and client armor checks.
+//! Port of `src/compat/qvm/mod-actors.ts` (`validateQvmModActors`,
+//! `QvmModActors` live layer): source-actor record field bounds,
+//! damage-entry OP_ENTER admission, flag-mask single-bit rules, team
+//! mappings, client armor checks, combat rebind / callback bind
+//! execution, touch trace scratch, and velocity/armor observer
+//! stored legs.
 
 use crate::qvm_combat_words::{
     qvm_canonical_damage_flags, qvm_combat_words, validate_qvm_combat_call, QvmCombatCall,
     QvmDamageFlags,
 };
 use crate::qvm_image::{QvmImage, QvmOpcode};
-use quake_contracts::identity::{ActorId, OwnedActor};
+use crate::qvm_trace_record::{QVM_TRACE_BYTES, QvmTraceRecord, SourceTracePlane};
+use quake_contracts::gameplay::{
+    ArmorState, DamageMutation, PoweredProtectionState, RegularArmorState,
+};
+use quake_contracts::identity::{ActorId, OwnedActor, ProviderId};
+use quake_contracts::math::Vec3;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One declared actor record.
@@ -202,8 +210,13 @@ pub fn validate_qvm_mod_actors(
 // Host seams are traits only where TS touches guest memory, module
 // hooks, and ModHostServices. The declaration is validated through
 // `validate_qvm_mod_actors` at construction; admit/frame/callback/
-// damage run over the validated actors. Combat revisions, body
-// velocities, and callback bindings stay host-side.
+// damage run over the validated actors. Combat rebind / callback
+// bind execution, the touch trace scratch, and the velocity/armor
+// observer stored legs (`flush` in TS) are executed in-crate through
+// `QvmCombatHost` / `QvmCallbacksHost` / `QvmBodies` /
+// `QvmDamageObserver`. Module resolver/hook binding, the guest-entry
+// `time` input, and declared `globals` on invokes stay host-side
+// inside the `invoke` closures.
 // -----------------------------------------------------------------
 
 /// Guest-memory seam (`module.memory.view` in TS `word`/`store`/
@@ -213,6 +226,33 @@ pub trait QvmActorMemory {
     fn set_word(&mut self, address: i32, value: i32);
     fn vector(&self, address: i32) -> [f32; 3];
     fn set_vector(&mut self, address: i32, value: [f32; 3]);
+}
+
+/// Body seam (`services.bodies.read` in TS `touch` / `flush`).
+pub trait QvmBodies {
+    /// Current velocity of the actor, if the body is present.
+    fn velocity(&self, actor: &ActorId) -> Option<Vec3>;
+    /// Current origin of the actor (touch trace `end`).
+    fn origin(&self, actor: &ActorId) -> Vec3;
+}
+
+/// Damage observer seam (`SourceDamageObserver` in TS `flush` /
+/// `sourceCallback`).
+pub trait QvmDamageObserver {
+    /// Committed armor/health/source-velocity mutation (`stored`).
+    fn stored(&mut self, mutation: &DamageMutation);
+    /// Reaction gate (`beforeReaction`).
+    fn before_reaction(&mut self, applied_damage: i32, reaction: &str);
+}
+
+/// Touch contact (`TouchContact` in TS `touch`): plane is the
+/// contact plane `(normal, distance)`, `None` when absent (TS
+/// `plane` null). `surface` is host-side (unused by QVM touch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmTouchContact {
+    pub self_actor: ActorId,
+    pub other: ActorId,
+    pub plane: Option<(Vec3, f32)>,
 }
 
 /// Live combat snapshot (`read` in TS): Q3 armor only, powered
@@ -229,6 +269,8 @@ pub struct QvmCombatState {
 }
 
 /// Decoded source damage request (`sourceRequest` in TS).
+/// `movement_provider` carries `request.attack.movementProvider`
+/// for the velocity observer leg (`flush` in TS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmSourceRequest {
     pub target: ActorId,
@@ -240,6 +282,7 @@ pub struct QvmSourceRequest {
     pub knockback: i32,
     pub direction: [f32; 3],
     pub point: [f32; 3],
+    pub movement_provider: ProviderId,
 }
 
 /// Damage outcome (`damage` / `flush` result in TS).
@@ -249,15 +292,133 @@ pub struct QvmDamageOutcome {
     pub reaction: String,
 }
 
-/// In-flight damage frame (`DamageFrame` in TS, velocity leg
-/// host-side: bodies answer through the host seam).
+/// In-flight damage frame (`DamageFrame` in TS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct QvmDamageFrame {
     pub target: ActorId,
     pub before: QvmCombatState,
+    pub velocity: Option<Vec3>,
+    pub movement_provider: ProviderId,
     pub finished: bool,
     pub applied: i32,
     pub reaction: String,
+}
+
+/// Combat rebind closure set (`services.combat.rebind` in TS
+/// `admit`): `read` / `sourceDamage` / `validateArmor` /
+/// `writeHealth` / `writeArmor` capturing the admitted actor. The
+/// host stores the binding; execution passes the guest-memory,
+/// bodies, and invoke seams back through (`time` input and declared
+/// `globals` stay host-side inside `invoke`).
+pub struct QvmCombatBinding {
+    pub read: Box<
+        dyn Fn(
+                &QvmModActorsLive,
+                &dyn QvmActorMemory,
+                &dyn Fn(&ActorId) -> Option<String>,
+            ) -> Result<QvmCombatState, String>,
+    >,
+    pub source_damage: Box<
+        dyn Fn(
+                &mut QvmModActorsLive,
+                &QvmSourceRequest,
+                &dyn QvmActorMemory,
+                &dyn QvmBodies,
+                &mut dyn QvmDamageObserver,
+                &dyn Fn(&ActorId) -> Option<String>,
+                &mut dyn FnMut(&QvmSourceRequest) -> i32,
+            ) -> Result<QvmDamageOutcome, String>,
+    >,
+    pub validate_armor: Box<dyn Fn(&ArmorState) -> Result<(), String>>,
+    pub write_health:
+        Box<dyn Fn(&mut QvmModActorsLive, i32, &mut dyn QvmActorMemory) -> Result<(), String>>,
+    pub write_armor:
+        Box<dyn Fn(&mut QvmModActorsLive, &ArmorState, &mut dyn QvmActorMemory) -> Result<(), String>>,
+}
+
+/// Callback bind closure set (`services.callbacks.bind` in TS
+/// `admit`): `think` is null in TS; `touch` / `use` / `pain` /
+/// `die` capture the admitted actor. Execution passes guest
+/// memory, bodies, and the invoke closure (see `QvmCombatBinding`).
+pub struct QvmCallbackBinding {
+    pub touch: Box<
+        dyn Fn(
+                &QvmModActorsLive,
+                &QvmTouchContact,
+                &dyn QvmActorMemory,
+                &dyn QvmBodies,
+                &mut dyn FnMut(usize) -> i32,
+                &mut dyn FnMut(i32, &QvmTraceRecord),
+                &mut dyn FnMut(i32, &[i32]) -> i32,
+            ) -> Result<(), String>,
+    >,
+    pub use_: Box<
+        dyn Fn(
+            &QvmModActorsLive,
+            Option<ActorId>,
+            Option<ActorId>,
+            &dyn QvmActorMemory,
+            &mut dyn FnMut(i32, &[i32]) -> i32,
+        ) -> Result<(), String>,
+    >,
+    pub pain: Box<
+        dyn Fn(
+            &QvmModActorsLive,
+            Option<ActorId>,
+            i32,
+            &dyn QvmActorMemory,
+            &mut dyn FnMut(i32, &[i32]) -> i32,
+        ) -> Result<(), String>,
+    >,
+    pub die: Box<
+        dyn Fn(
+            &QvmModActorsLive,
+            Option<ActorId>,
+            Option<ActorId>,
+            i32,
+            i32,
+            &dyn QvmActorMemory,
+            &mut dyn FnMut(i32, &[i32]) -> i32,
+        ) -> Result<(), String>,
+    >,
+}
+
+/// Combat rebind host (`services.combat.rebind` in TS `admit`).
+pub trait QvmCombatHost {
+    fn rebind(&mut self, actor: &ActorId, binding: QvmCombatBinding);
+}
+
+/// Callback bind host (`services.callbacks.bind` in TS `admit`).
+pub trait QvmCallbacksHost {
+    fn bind(&mut self, actor: &ActorId, binding: QvmCallbackBinding);
+}
+
+/// Map the live slot armor to the contract state (`armor` in TS
+/// `read`): Q3 only, powered is always `none`.
+fn qvm_armor_state(armor: &Option<(i32, f64)>) -> ArmorState {
+    ArmorState {
+        regular: match armor {
+            Some((points, protection)) => RegularArmorState::Q3 {
+                points: *points as f64,
+                protection: *protection,
+            },
+            None => RegularArmorState::None,
+        },
+        powered: PoweredProtectionState::None,
+    }
+}
+
+/// `validateArmor` in TS `admit`: Q3 actors accept Q3 values only.
+pub fn validate_qvm_armor(armor: &ArmorState) -> Result<(), String> {
+    if armor.powered != PoweredProtectionState::None
+        || !matches!(
+            armor.regular,
+            RegularArmorState::None | RegularArmorState::Q3 { .. }
+        )
+    {
+        return Err("Native Q3 armor requires Q3 armor values".to_string());
+    }
+    Ok(())
 }
 
 fn legacy_calls() -> [QvmCombatCall; 5] {
@@ -385,11 +546,129 @@ impl QvmModActorsLive {
     }
 
     /// `admit`: register the actor pointer maps. Combat rebinding
-    /// and callback binding stay host-side (`ModHostServices`).
+    /// and callback binding are executed by [`Self::admit_bound`]
+    /// when the host provides `QvmCombatHost` / `QvmCallbacksHost`.
     pub fn admit(&mut self, actor: OwnedActor, pointer: i32) {
         let id = actor.id().clone();
         self.pointers.insert(pointer, id.clone());
         self.actor_pointers.insert(id, pointer);
+    }
+
+    /// `admit` with combat rebind + callback bind execution
+    /// (`services.combat.rebind` / `services.callbacks.bind` in TS
+    /// `admit`): registers the pointer maps, then delivers the
+    /// `QvmCombatBinding` / `QvmCallbackBinding` closure sets
+    /// capturing the actor. `think` is null in TS (no slot here).
+    pub fn admit_bound(
+        &mut self,
+        actor: OwnedActor,
+        pointer: i32,
+        combat_host: &mut dyn QvmCombatHost,
+        callbacks_host: &mut dyn QvmCallbacksHost,
+    ) {
+        let id = actor.id().clone();
+        self.admit(actor, pointer);
+        let actor_read = id.clone();
+        let read: Box<
+            dyn Fn(
+                &QvmModActorsLive,
+                &dyn QvmActorMemory,
+                &dyn Fn(&ActorId) -> Option<String>,
+            ) -> Result<QvmCombatState, String>,
+        > = Box::new(move |live, memory, team_of| live.read(&actor_read, memory, team_of));
+        let source_damage: Box<
+            dyn Fn(
+                &mut QvmModActorsLive,
+                &QvmSourceRequest,
+                &dyn QvmActorMemory,
+                &dyn QvmBodies,
+                &mut dyn QvmDamageObserver,
+                &dyn Fn(&ActorId) -> Option<String>,
+                &mut dyn FnMut(&QvmSourceRequest) -> i32,
+            ) -> Result<QvmDamageOutcome, String>,
+        > = Box::new(move |live, request, memory, bodies, observer, team_of, invoke| {
+            live.damage_observed(request, memory, bodies, observer, team_of, invoke)
+        });
+        let validate_armor: Box<dyn Fn(&ArmorState) -> Result<(), String>> =
+            Box::new(validate_qvm_armor);
+        let actor_write_health = id.clone();
+        let write_health: Box<
+            dyn Fn(&mut QvmModActorsLive, i32, &mut dyn QvmActorMemory) -> Result<(), String>,
+        > = Box::new(move |live, health, memory| {
+            live.write_health(&actor_write_health, health, memory)
+        });
+        let actor_write_armor = id.clone();
+        let write_armor: Box<
+            dyn Fn(&mut QvmModActorsLive, &ArmorState, &mut dyn QvmActorMemory) -> Result<(), String>,
+        > = Box::new(move |live, armor, memory| {
+            live.write_armor_state(&actor_write_armor, armor, memory)
+        });
+        combat_host.rebind(
+            &id,
+            QvmCombatBinding {
+                read,
+                source_damage,
+                validate_armor,
+                write_health,
+                write_armor,
+            },
+        );
+        let touch: Box<
+            dyn Fn(
+                &QvmModActorsLive,
+                &QvmTouchContact,
+                &dyn QvmActorMemory,
+                &dyn QvmBodies,
+                &mut dyn FnMut(usize) -> i32,
+                &mut dyn FnMut(i32, &QvmTraceRecord),
+                &mut dyn FnMut(i32, &[i32]) -> i32,
+            ) -> Result<(), String>,
+        > = Box::new(move |live, contact, memory, bodies, allocate, write_trace, invoke| {
+            live.touch(contact, memory, bodies, allocate, write_trace, invoke);
+            Ok(())
+        });
+        let actor_use = id.clone();
+        let use_: Box<
+            dyn Fn(
+                &QvmModActorsLive,
+                Option<ActorId>,
+                Option<ActorId>,
+                &dyn QvmActorMemory,
+                &mut dyn FnMut(i32, &[i32]) -> i32,
+            ) -> Result<(), String>,
+        > = Box::new(move |live, other, activator, memory, invoke| {
+            live.call_use(&actor_use, other.as_ref(), activator.as_ref(), memory, invoke);
+            Ok(())
+        });
+        let actor_pain = id.clone();
+        let pain: Box<
+            dyn Fn(
+                &QvmModActorsLive,
+                Option<ActorId>,
+                i32,
+                &dyn QvmActorMemory,
+                &mut dyn FnMut(i32, &[i32]) -> i32,
+            ) -> Result<(), String>,
+        > = Box::new(move |live, attacker, amount, memory, invoke| {
+            live.call_pain(&actor_pain, attacker.as_ref(), amount as f64, memory, invoke);
+            Ok(())
+        });
+        let actor_die = id.clone();
+        let die: Box<
+            dyn Fn(
+                &QvmModActorsLive,
+                Option<ActorId>,
+                Option<ActorId>,
+                i32,
+                i32,
+                &dyn QvmActorMemory,
+                &mut dyn FnMut(i32, &[i32]) -> i32,
+            ) -> Result<(), String>,
+        > = Box::new(move |live, inflictor, attacker, amount, method, memory, invoke| {
+            live.call_die(&actor_die, inflictor.as_ref(), attacker.as_ref(), amount as f64, method, memory, invoke);
+            Ok(())
+        });
+        callbacks_host.bind(&id, QvmCallbackBinding { touch, use_, pain, die });
     }
 
     /// `clearActors`.
@@ -594,6 +873,203 @@ impl QvmModActorsLive {
         Ok(())
     }
 
+    /// `writeArmor` state form (`ArmorState` in TS `admit`):
+    /// validates Q3 values, then stores the points through the
+    /// client (Q3 `none` writes zero).
+    pub fn write_armor_state(
+        &mut self,
+        actor: &ActorId,
+        armor: &ArmorState,
+        memory: &mut dyn QvmActorMemory,
+    ) -> Result<(), String> {
+        validate_qvm_armor(armor)?;
+        let points = match &armor.regular {
+            RegularArmorState::Q3 { points, .. } => Some(*points as i32),
+            _ => None,
+        };
+        self.write_armor(actor, points, memory)
+    }
+
+    /// `entry`: read the actor callback word for the kind (`0`
+    /// when the kind is undeclared or the actor has no pointer).
+    pub fn entry(
+        &self,
+        actor: &ActorId,
+        kind: &str,
+        memory: &dyn QvmActorMemory,
+    ) -> i32 {
+        let callbacks = match self.declaration.source_actors.as_ref() {
+            Some(callbacks) => callbacks,
+            None => return 0,
+        };
+        let offset = match kind {
+            "touch" => callbacks.touch,
+            "use" => callbacks.use_,
+            "pain" => callbacks.pain,
+            "die" => callbacks.die,
+            _ => return 0,
+        };
+        let Some(offset) = offset else { return 0 };
+        let Some(pointer) = self.actor_pointers.get(actor).copied() else {
+            return 0;
+        };
+        memory.word(pointer + offset)
+    }
+
+    /// `callActor`: invoke the actor callback word when nonzero.
+    /// The `invoke` closure carries the TS `time` input and
+    /// declared `globals` (host-side).
+    pub fn call_actor(
+        &self,
+        actor: &ActorId,
+        kind: &str,
+        words: &[i32],
+        memory: &dyn QvmActorMemory,
+        invoke: &mut dyn FnMut(i32, &[i32]) -> i32,
+    ) {
+        let entry = self.entry(actor, kind, memory);
+        if entry != 0 {
+            let _ = invoke(entry, words);
+        }
+    }
+
+    /// `touch`: scratch a `QVM_TRACE_BYTES` trace record, write it
+    /// through `write_trace` (host-side `writeQvmTrace` byte view),
+    /// then call the `touch` callback. Plane type/signbits mirror
+    /// TS `touch` exactly.
+    pub fn touch(
+        &self,
+        contact: &QvmTouchContact,
+        memory: &dyn QvmActorMemory,
+        bodies: &dyn QvmBodies,
+        allocate: &mut dyn FnMut(usize) -> i32,
+        write_trace: &mut dyn FnMut(i32, &QvmTraceRecord),
+        invoke: &mut dyn FnMut(i32, &[i32]) -> i32,
+    ) {
+        let address = allocate(QVM_TRACE_BYTES);
+        let end = bodies.origin(&contact.self_actor);
+        let (normal, distance) = match &contact.plane {
+            Some((normal, distance)) => (*normal, *distance),
+            None => (Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.0),
+        };
+        let plane_type = if normal.x == 1.0 {
+            0
+        } else if normal.y == 1.0 {
+            1
+        } else if normal.z == 1.0 {
+            2
+        } else {
+            3
+        } as u8;
+        let signbits = ((normal.x < 0.0) as u8)
+            | (((normal.y < 0.0) as u8) << 1)
+            | (((normal.z < 0.0) as u8) << 2);
+        let record = QvmTraceRecord {
+            all_solid: false,
+            start_solid: false,
+            fraction: 0.0,
+            end: Vec3 { x: end.x, y: end.y, z: end.z },
+            plane: SourceTracePlane {
+                normal,
+                distance,
+                plane_type,
+                signbits,
+            },
+            surface_flags: 0,
+            contents: 0,
+            entity_num: 1023,
+        };
+        write_trace(address, &record);
+        let points = |live: &QvmModActorsLive, id: &ActorId| {
+            live.actor_pointers.get(id).copied().unwrap_or(0)
+        };
+        let words = qvm_combat_words(
+            self.call_for("touch").unwrap(),
+            &BTreeMap::from([
+                ("target".to_string(), points(self, &contact.self_actor)),
+                ("other".to_string(), points(self, &contact.other)),
+                ("trace".to_string(), address),
+            ]),
+        );
+        self.call_actor(&contact.self_actor, "touch", &words, memory, invoke);
+    }
+
+    /// Admitted pointer for an optional actor (`0` when absent,
+    /// mirroring `damageWords` actor words).
+    fn pointer_opt(&self, actor: Option<&ActorId>) -> i32 {
+        match actor {
+            Some(id) => self.actor_pointers.get(id).copied().unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// Callback bind execution for `use`: call the `use` words
+    /// with `other` / `activator` pointers (`None` lowers to `0`).
+    pub fn call_use(
+        &self,
+        self_actor: &ActorId,
+        other: Option<&ActorId>,
+        activator: Option<&ActorId>,
+        memory: &dyn QvmActorMemory,
+        invoke: &mut dyn FnMut(i32, &[i32]) -> i32,
+    ) {
+        let words = qvm_combat_words(
+            self.call_for("use").unwrap(),
+            &BTreeMap::from([
+                ("target".to_string(), self.pointer_opt(Some(self_actor))),
+                ("other".to_string(), self.pointer_opt(other)),
+                ("activator".to_string(), self.pointer_opt(activator)),
+            ]),
+        );
+        self.call_actor(self_actor, "use", &words, memory, invoke);
+    }
+
+    /// Callback bind execution for `pain`: `amount` is truncated
+    /// (`Math.trunc` in TS).
+    pub fn call_pain(
+        &self,
+        self_actor: &ActorId,
+        attacker: Option<&ActorId>,
+        amount: f64,
+        memory: &dyn QvmActorMemory,
+        invoke: &mut dyn FnMut(i32, &[i32]) -> i32,
+    ) {
+        let words = qvm_combat_words(
+            self.call_for("pain").unwrap(),
+            &BTreeMap::from([
+                ("target".to_string(), self.pointer_opt(Some(self_actor))),
+                ("attacker".to_string(), self.pointer_opt(attacker)),
+                ("amount".to_string(), amount.trunc() as i32),
+            ]),
+        );
+        self.call_actor(self_actor, "pain", &words, memory, invoke);
+    }
+
+    /// Callback bind execution for `die`: `method` is the Q3
+    /// means-of-death or `0`.
+    pub fn call_die(
+        &self,
+        self_actor: &ActorId,
+        inflictor: Option<&ActorId>,
+        attacker: Option<&ActorId>,
+        amount: f64,
+        method: i32,
+        memory: &dyn QvmActorMemory,
+        invoke: &mut dyn FnMut(i32, &[i32]) -> i32,
+    ) {
+        let words = qvm_combat_words(
+            self.call_for("die").unwrap(),
+            &BTreeMap::from([
+                ("target".to_string(), self.pointer_opt(Some(self_actor))),
+                ("inflictor".to_string(), self.pointer_opt(inflictor)),
+                ("attacker".to_string(), self.pointer_opt(attacker)),
+                ("amount".to_string(), amount.trunc() as i32),
+                ("method".to_string(), method),
+            ]),
+        );
+        self.call_actor(self_actor, "die", &words, memory, invoke);
+    }
+
     /// `callback`: resolve a guest reaction call to its owner and
     /// kind. `entry_of` reads the actor callback word for the kind.
     pub fn callback(
@@ -648,11 +1124,15 @@ impl QvmModActorsLive {
     }
 
     /// `sourceRequest`: decode a damage call into its request.
+    /// `movement_provider` is `request.attack.movementProvider`
+    /// (host provenance leg; the canonical `damageContext` lookup
+    /// stays host-side).
     pub fn source_request(
         &self,
         words: &[i32],
         actor_of: &dyn Fn(i32) -> Option<ActorId>,
         vector_of: &dyn Fn(i32) -> [f32; 3],
+        movement_provider: ProviderId,
     ) -> Result<QvmSourceRequest, String> {
         let call = &self.calls[0];
         let bytes = self
@@ -703,6 +1183,7 @@ impl QvmModActorsLive {
             } else {
                 vector_of(point_addr)
             },
+            movement_provider,
         })
     }
 
@@ -768,7 +1249,9 @@ impl QvmModActorsLive {
     }
 
     /// `damage`: run source damage with before/after bookkeeping
-    /// (`damage` + `flush`). `invoke` replays the request.
+    /// (`damage` + `flush`). `invoke` replays the request. This is
+    /// the health-only path; use [`Self::damage_observed`] for the
+    /// velocity/armor observer stored legs.
     pub fn damage(
         &mut self,
         request: &QvmSourceRequest,
@@ -780,6 +1263,8 @@ impl QvmModActorsLive {
         let frame = QvmDamageFrame {
             target: request.target.clone(),
             before: before.clone(),
+            velocity: None,
+            movement_provider: request.movement_provider.clone(),
             finished: false,
             applied: 0,
             reaction: "none".to_string(),
@@ -797,8 +1282,9 @@ impl QvmModActorsLive {
         })
     }
 
-    /// `flush`: fold finished frames' health deltas. Velocity and
-    /// armor observer legs stay host-side.
+    /// `flush`: fold finished frames' health deltas. Use
+    /// [`Self::flush_target_observed`] for the velocity/armor
+    /// observer stored legs.
     fn flush_target(
         &mut self,
         target: ActorId,
@@ -820,6 +1306,186 @@ impl QvmModActorsLive {
             }
         }
         Ok(())
+    }
+
+    /// `damage` with the velocity/armor observer legs
+    /// (`damage` + `flush` in TS): prior frames for the target
+    /// flush first, velocity is captured from `bodies`, and each
+    /// flush emits armor/health/source-velocity `stored` in TS
+    /// order. `invoke` replays the request (guest `invokeDamage`
+    /// leg host-side); `team_of` resolves the match-binding `read`
+    /// leg.
+    pub fn damage_observed(
+        &mut self,
+        request: &QvmSourceRequest,
+        memory: &dyn QvmActorMemory,
+        bodies: &dyn QvmBodies,
+        observer: &mut dyn QvmDamageObserver,
+        team_of: &dyn Fn(&ActorId) -> Option<String>,
+        invoke: &mut dyn FnMut(&QvmSourceRequest) -> i32,
+    ) -> Result<QvmDamageOutcome, String> {
+        let target = request.target.clone();
+        for index in (0..self.damage_frames.len()).rev() {
+            let unfinished = self.damage_frames.get(index).map(|frame| {
+                frame.target == target && !frame.finished
+            }).unwrap_or(false);
+            if unfinished {
+                self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
+            }
+        }
+        let before = self.read(&target, memory, team_of)?;
+        let velocity = bodies.velocity(&target);
+        let frame = QvmDamageFrame {
+            target: target.clone(),
+            before: before.clone(),
+            velocity,
+            movement_provider: request.movement_provider.clone(),
+            finished: false,
+            applied: 0,
+            reaction: "none".to_string(),
+        };
+        let index = self.damage_frames.len();
+        self.damage_frames.push(frame);
+        let _ = invoke(request);
+        self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
+        if let Some(frame) = self.damage_frames.get_mut(index) {
+            frame.finished = true;
+        }
+        let frame = self.damage_frames.get(index).unwrap();
+        Ok(QvmDamageOutcome {
+            applied: frame.applied,
+            reaction: frame.reaction.clone(),
+        })
+    }
+
+    /// `flush` over one frame (TS `flush(frame)`): emits armor
+    /// stored (Q3-only points delta), health stored, and
+    /// source-velocity stored (non-null velocity delta), then
+    /// rebases every frame for the target to the current readout.
+    fn flush_frame_observed(
+        &mut self,
+        index: usize,
+        memory: &dyn QvmActorMemory,
+        bodies: &dyn QvmBodies,
+        observer: &mut dyn QvmDamageObserver,
+        team_of: &dyn Fn(&ActorId) -> Option<String>,
+    ) -> Result<(), String> {
+        let frame = self.damage_frames.get(index).ok_or_else(|| {
+            "QVM damage frame is missing".to_string()
+        })?;
+        if frame.finished {
+            return Ok(());
+        }
+        let target = frame.target.clone();
+        let before = frame.before.clone();
+        let velocity = frame.velocity;
+        let movement_provider = frame.movement_provider.clone();
+        let after = self.read(&target, memory, team_of)?;
+        let current_velocity = bodies.velocity(&target);
+        for active in self.damage_frames.iter_mut() {
+            if active.target == target {
+                active.before = after.clone();
+                active.velocity = current_velocity;
+            }
+        }
+        let before_armor = qvm_armor_state(&before.armor);
+        let after_armor = qvm_armor_state(&after.armor);
+        if matches!(before.armor, Some(_))
+            && matches!(after.armor, Some(_))
+            && before_armor != after_armor
+        {
+            observer.stored(&DamageMutation::Armor {
+                before: before_armor,
+                after: after_armor,
+            });
+        }
+        if before.health != after.health {
+            observer.stored(&DamageMutation::Health {
+                before: before.health as f64,
+                after: after.health as f64,
+            });
+        }
+        if let (Some(before_v), Some(after_v)) = (velocity, current_velocity) {
+            if before_v.x != after_v.x || before_v.y != after_v.y || before_v.z != after_v.z {
+                observer.stored(&DamageMutation::SourceVelocity {
+                    before: before_v,
+                    after: after_v,
+                    movement_provider,
+                });
+            }
+        }
+        let frame = self.damage_frames.get_mut(index).unwrap();
+        frame.applied += before.health - after.health;
+        frame.reaction = "none".to_string();
+        Ok(())
+    }
+
+    /// `flush` for every unfinished frame of the target
+    /// (`flush` loop in TS `damage` / `beforeRelease`).
+    pub fn flush_target_observed(
+        &mut self,
+        target: &ActorId,
+        memory: &dyn QvmActorMemory,
+        bodies: &dyn QvmBodies,
+        observer: &mut dyn QvmDamageObserver,
+        team_of: &dyn Fn(&ActorId) -> Option<String>,
+    ) -> Result<(), String> {
+        for index in (0..self.damage_frames.len()).rev() {
+            let unfinished = self.damage_frames.get(index).map(|frame| {
+                &frame.target == target && !frame.finished
+            }).unwrap_or(false);
+            if unfinished {
+                self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `beforeRelease` with the observer legs (`flush` + finish
+    /// per TS `beforeRelease`).
+    pub fn before_release_observed(
+        &mut self,
+        actor: &ActorId,
+        memory: &dyn QvmActorMemory,
+        bodies: &dyn QvmBodies,
+        observer: &mut dyn QvmDamageObserver,
+        team_of: &dyn Fn(&ActorId) -> Option<String>,
+    ) -> Result<(), String> {
+        for index in (0..self.damage_frames.len()).rev() {
+            let unfinished = self.damage_frames.get(index).map(|frame| {
+                &frame.target == actor && !frame.finished
+            }).unwrap_or(false);
+            if unfinished {
+                self.flush_frame_observed(index, memory, bodies, observer, team_of)?;
+                if let Some(frame) = self.damage_frames.get_mut(index) {
+                    frame.finished = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reaction gate (`sourceCallback` frame leg): finish the
+    /// newest unfinished frame for the target, record the
+    /// reaction result, and call `beforeReaction`. The guest-hit
+    /// dispatch (`proceed` / `sourceUse` / `sourceTouch` /
+    /// `sourcePain` / `sourceDie`) stays host-side.
+    pub fn before_reaction(
+        &mut self,
+        target: &ActorId,
+        applied: i32,
+        reaction: &str,
+        observer: &mut dyn QvmDamageObserver,
+    ) {
+        for frame in self.damage_frames.iter_mut().rev() {
+            if &frame.target == target && !frame.finished {
+                frame.applied = applied;
+                frame.reaction = reaction.to_string();
+                frame.finished = true;
+                break;
+            }
+        }
+        observer.before_reaction(applied, reaction);
     }
 
     /// `QvmModActorFrame::run`: guard the original frame invocation.

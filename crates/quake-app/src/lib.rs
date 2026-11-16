@@ -335,3 +335,4 @@ pub mod app_q3client_status;
 pub mod app_q3client_view;
 pub mod app_weapon_hud_live;
 pub mod q3_combat_bridge_live;
+pub mod bot_world_host;

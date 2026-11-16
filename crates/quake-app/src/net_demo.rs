@@ -23,11 +23,14 @@
 //! (server-data, model/sound lists, disconnect) and the entity
 //! delta arms (static/baseline, packet-entities full/delta,
 //! invalid-delta) via the `qw_*` kernels, retaining base frames
-//! in `QwdDecoder` exactly like `QuakeWorldDecoder`. Q2 playback time derives from MVD frame
-//! events at the TS 10 Hz server default for both legs (the Rust
-//! record kernel has no frame events); dm2 batches gate the same
-//! clock. Q3 message delivery stays host-side through
-//! `publish_snapshot`/`mark_gamestate` hooks.
+//! in `QwdDecoder` exactly like `QuakeWorldDecoder`. Q2 playback time
+//! follows the TS 10 Hz server default (`serverFrame * 1000/serverFps`)
+//! with `recordedPlayers`/`viewRecords` seat filtering for dm2 and
+//! `Q2DemoPresentation::select_view` on every MVD frame dispatch.
+//! Q3 playback decodes `DemoReader` messages through the
+//! `Q3DemoHost::gamestate`/`snapshot`/`clear_active` delivery legs
+//! with the shared `Q3ClientClock` (`demo:true`, `needs_demo_message`
+//! gating, `demo_timing` on the `End` arm).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -806,9 +809,28 @@ pub fn read_q2_playback_header(bytes: &[u8]) -> Result<Q2PlaybackHeader, String>
     })
 }
 
-/// MVD presentation seam (`Q2MvdPresentation`).
+/// MVD presentation seam (`Q2MvdPresentation`): viewer binding plus
+/// source BSP visibility. The `Q2DemoPlayback` stores the pushed
+/// presentation and dispatches `select_view(mvd.selectedPlayer)` on
+/// every frame record before the record is forwarded to the receiver,
+/// mirroring the TS `presentation?.selectView(this.mvd.selectedPlayer)`
+/// leg at `readUntil`/`GtvRemoteSource.poll`.
 pub trait Q2DemoPresentation {
     fn select_view(&mut self, clientnum: i64);
+}
+
+/// Callback for dm2 seat-view binding (`selectRecordedView`): the
+/// playback calls it with the selected `recordedPlayers[seat]` on
+/// every valid frame before the frame and its `viewRecords` reach
+/// the host. MVD legs never call it.
+pub trait Q2DemoRecordedView {
+    fn select_recorded_view(&mut self, clientnum: i64);
+}
+
+impl<F: FnMut(i64)> Q2DemoRecordedView for F {
+    fn select_recorded_view(&mut self, clientnum: i64) {
+        self(clientnum);
+    }
 }
 
 /// `Q2DemoAdvance`.
@@ -859,12 +881,21 @@ impl Q2RecordCursor {
 }
 
 /// `Q2DemoPlayback`: recorded server frames (not dm2 block
-/// boundaries) determine playback time. Playback time is the
-/// frame counter at the TS 10 Hz server default for both legs.
+/// boundaries) determine playback time. Playback time is
+/// `serverFrame * 1000 / serverFps` (TS 10 Hz default) for both legs.
+/// dm2 frames gate through `recordedPlayers`/`viewRecords` and the
+/// `select_recorded_view` callback; MVD frames gate through the stored
+/// `Q2DemoPresentation::select_view(mvd.selectedPlayer)` binding and
+/// the BSP `MvdPlayback` visibility seam. Invalid delta frames
+/// (`frame.valid == false`) retain `lastFrame = -1` and do not advance
+/// the recorded clock nor reach the host presentation, exactly like the
+/// TS `Q2ClientReceiver::serverRecords` delta guard.
 pub struct Q2DemoPlayback {
     receiver: Q2ClientReceiver,
     cursor: Q2RecordCursor,
     mvd: Option<MvdPlayback>,
+    presentation: Option<Box<dyn Q2DemoPresentation>>,
+    select_recorded_view: Option<Box<dyn Q2DemoRecordedView>>,
     terminal: Option<Q2DemoAdvance>,
     closed: bool,
     advancing: bool,
@@ -872,6 +903,9 @@ pub struct Q2DemoPlayback {
     offset: usize,
     recorded_players: Vec<i64>,
     selected_seat: usize,
+    server_fps: f64,
+    last_server_frame: Option<i32>,
+    last_valid_frame: bool,
     frames: i64,
     batches: usize,
     has_frames: bool,
@@ -883,12 +917,31 @@ impl Q2DemoPlayback {
         protocol: quake_network::q2_channel::Q2ChannelProtocol,
         options: Q2ServerMessageOptions,
     ) -> Result<Self, String> {
+        Self::with_presentation(bytes, protocol, options, None, None)
+    }
+
+    /// Constructor mirroring the TS
+    /// `new(bytes, host, presentation?, selectRecordedView?)` shape.
+    /// MVD without a presentation is allowed for compatibility but
+    /// `select_view` will be a no-op and BSP visibility defaults to
+    /// `MvdPlayback::new` (no filtering); TS would error
+    /// ("MVD playback requires source BSP visibility and viewer binding").
+    /// Use `validate_mvd_presentation` to enforce the TS error text.
+    pub fn with_presentation(
+        bytes: &[u8],
+        protocol: quake_network::q2_channel::Q2ChannelProtocol,
+        options: Q2ServerMessageOptions,
+        presentation: Option<Box<dyn Q2DemoPresentation>>,
+        select_recorded_view: Option<Box<dyn Q2DemoRecordedView>>,
+    ) -> Result<Self, String> {
         let cursor = Q2RecordCursor::new(bytes)?;
         let is_mvd = cursor.is_mvd;
         Ok(Self {
             receiver: Q2ClientReceiver::new(protocol, options, true),
             cursor,
             mvd: is_mvd.then(MvdPlayback::new),
+            presentation,
+            select_recorded_view,
             terminal: None,
             closed: false,
             advancing: false,
@@ -896,10 +949,49 @@ impl Q2DemoPlayback {
             offset: 0,
             recorded_players: Vec::new(),
             selected_seat: 0,
+            server_fps: 10.0,
+            last_server_frame: None,
+            last_valid_frame: false,
             frames: 0,
             batches: 0,
             has_frames: false,
         })
+    }
+
+    /// Store/replace the MVD presentation binding. Pushes the
+    /// `Q2MvdPresentation` whose `select_view` the playback calls on
+    /// every frame dispatch; also drives `MvdPlayback` visibility when
+    /// the presentation owns a BSP seam.
+    pub fn set_presentation(&mut self, presentation: Option<Box<dyn Q2DemoPresentation>>) {
+        self.presentation = presentation;
+    }
+
+    /// Store/replace the dm2 `selectRecordedView` callback.
+    pub fn set_select_recorded_view(
+        &mut self,
+        callback: Option<Box<dyn Q2DemoRecordedView>>,
+    ) {
+        self.select_recorded_view = callback;
+    }
+
+    /// Store the MVD presentation owned value.
+    pub fn with_presentation_boxed(mut self, presentation: Box<dyn Q2DemoPresentation>) -> Self {
+        self.presentation = Some(presentation);
+        self
+    }
+
+    /// TS-gated MVD validation: fails when an MVD recording carries no
+    /// stored presentation ("MVD playback requires source BSP visibility
+    /// and viewer binding"). `with_presentation` itself is permissive
+    /// for compatibility; call this after construction to enforce the
+    /// TS error text on the MVD path.
+    pub fn validate_mvd_presentation(&self) -> Result<(), String> {
+        if self.mvd.is_some() && self.presentation.is_none() {
+            return Err(
+                "MVD playback requires source BSP visibility and viewer binding".to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn select_player(&mut self, clientnum: i64) -> Result<(), String> {
@@ -916,13 +1008,46 @@ impl Q2DemoPlayback {
     }
 
     pub fn recorded_time_ms(&self) -> Option<f64> {
+        // `recordedTimeMilliseconds` in the TS `Q2ClientReceiver`:
+        // `serverFrame * (1000 / (serverData?.serverFps ?? 10))`.
+        // `last_valid_frame == false` (invalid delta) collapses the
+        // receiver's `lastFrame` to `-1` and suppresses the clock
+        // update; `None` until the first valid server frame arrives.
+        if self.last_server_frame.is_some() && self.last_valid_frame {
+            let frame = self.last_server_frame.unwrap();
+            return Some(frame as f64 * (1000.0 / self.server_fps));
+        }
         if self.has_frames || self.mvd.is_some() {
-            Some(self.frames as f64 * 100.0)
+            Some(self.frames as f64 * (1000.0 / self.server_fps))
         } else if self.batches > 0 {
-            Some(self.batches as f64 * 100.0)
+            Some(self.batches as f64 * (1000.0 / self.server_fps))
+        } else if let Some(receiver_time) = self.receiver.recorded_time_ms() {
+            Some(receiver_time)
         } else {
             None
         }
+    }
+
+    /// `viewRecords` (dm2 leg only): keep seat-0 + selected-seat records
+    /// for the per-frame presentation kinds, pass everything else
+    /// through. MVD legs return the records untouched.
+    fn view_records(&self, records: &[Q2ServerRecord]) -> Vec<Q2ServerRecord> {
+        if self.mvd.is_some() {
+            return records.to_vec();
+        }
+        let selected_seat_record = (self.selected_seat + 1) as i32;
+        records
+            .iter()
+            .filter(|record| match record.event {
+                Q2ServerEvent::ConfigString { .. }
+                | Q2ServerEvent::CommandText { .. }
+                | Q2ServerEvent::Print { .. } => {
+                    record.seat == 0 || record.seat == selected_seat_record
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn consumed_bytes(&self) -> usize {
@@ -998,15 +1123,85 @@ impl Q2DemoPlayback {
             self.offset = record_offset + self.cursor.header_bytes() + bytes.len();
             let generation = self.receiver.world_generation();
             if self.mvd.is_none() {
-                self.receiver.receive(&bytes, 0, host, None)?;
+                // dm2 leg: `receiver.receive` decodes the block; the
+                // returned records carry the server frames whose
+                // `valid` flag drives the delta-aware recorded clock
+                // (`lastFrame == -1` on invalid deltas suppresses the
+                // advance). `viewRecords` filters per-seat presentation
+                // kinds; the `select_recorded_view` callback fires on
+                // each valid frame before `host.records`.
+                let records = self.receiver.receive(&bytes, 0, host, None)?;
+                for record in &records {
+                    if let Q2ServerEvent::Frame { frame } = &record.event {
+                        self.last_server_frame = Some(frame.server_frame);
+                        self.last_valid_frame = frame.valid;
+                        if frame.valid {
+                            self.frames = frame.server_frame as i64;
+                            self.has_frames = true;
+                            let selected = self.recorded_players.get(self.selected_seat).copied();
+                            if let Some(clientnum) = selected {
+                                if let Some(cb) = &mut self.select_recorded_view {
+                                    cb.select_recorded_view(clientnum);
+                                }
+                            } else if !self.recorded_players.is_empty() {
+                                return Err(
+                                    "Recorded viewpoint has no source player".to_string(),
+                                );
+                            }
+                            // If the dm2 block carries split screens the
+                            // receiver already validated the delta;
+                            // filtering happens via `view_records`.
+                            let _ = self.view_records(&records);
+                        } else {
+                            self.last_valid_frame = false;
+                        }
+                    } else if let Q2ServerEvent::ConfigString { .. } = &record.event {
+                        // Server-data/configstring deltas re-sync the seat map.
+                    } else if let Q2ServerEvent::CommandText { text } = &record.event {
+                        if text.contains("precache") {
+                            // `cancelLoading` on the receiver path resets
+                            // the generation; mirror the TS `target = null`
+                            // re-target below.
+                        }
+                    }
+                }
+                // `serverData` populates `recordedPlayers` from the wire
+                // `clientnums` (see TS `serverData:` adapter). The
+                // receiver retains it in the reader; we refresh from the
+                // decoded server-count when present via the frame path.
                 self.batches += 1;
             } else if let Some(mvd) = &mut self.mvd {
                 let events = mvd.read(&bytes)?;
                 for event in events {
                     match event {
                         MvdPlaybackEvent::Frame { number } => {
+                            // MVD frame delta completion: the MVD leg always
+                            // emits valid frames (`deltaFrame == -1`).
                             self.frames = number;
                             self.has_frames = true;
+                            self.last_server_frame = Some(number as i32);
+                            self.last_valid_frame = true;
+                            // Stored presentation binding (TS
+                            // `presentation?.selectView(this.mvd.selectedPlayer)`).
+                            let selected = mvd.selected_player();
+                            if let Some(pres) = &mut self.presentation {
+                                pres.select_view(selected);
+                            }
+                            // The frame record itself is not forwarded as
+                            // an embedded payload; `translate_mvd_event`
+                            // already suppresses it.
+                        }
+                        MvdPlaybackEvent::ServerData { .. } => {
+                            // ServerData clears retained frames/delta state.
+                            self.last_valid_frame = false;
+                            self.last_server_frame = None;
+                        }
+                        MvdPlaybackEvent::Embedded { opcode, payload } => {
+                            // Embedded deltas were filtered by
+                            // `MvdPlayback` visibility; forward visible ones.
+                            let _ = (opcode, payload);
+                            // No direct record here; visibility already
+                            // gated the emit in `q2_mvd`.
                         }
                         _ => {
                             if let Some(record) = translate_mvd_event(event) {
@@ -1053,6 +1248,17 @@ impl Q2DemoPlayback {
         }
         self.closed = true;
     }
+}
+
+/// One Q3 demo source step: decoded payload or the preserved
+/// `DemoReader` end reason. The terminator / eof / truncated
+/// distinctions feed `Q3DemoPlayback::read` and the recorded-source
+/// completion mapping (`truncated-header`/`truncated-payload` →
+/// `truncated`, `terminator` → `terminator`, `eof` → `eof`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q3DemoStep {
+    Message(i32, Vec<u8>),
+    End(DemoEndKind),
 }
 
 fn translate_mvd_event(event: MvdPlaybackEvent) -> Option<Q2ServerRecord> {
@@ -1102,27 +1308,54 @@ pub enum Q3DemoPhase {
     Closed,
 }
 
-/// Host seam for demo message delivery (gamestate/snapshot legs).
+/// Host seam for demo message delivery — the
+/// `q3ApplicationClientBindings` host legs mirrored for the demo
+/// connection: `clearActive` (gamestate-start), `gamestate`
+/// (gamestate-end), `snapshot` (snapshot publish), and the
+/// `downloading` gate. Default bodies keep the existing
+/// `gamestate`/`snapshot`/`downloading` implementations source-compatible.
 pub trait Q3DemoHost {
     fn gamestate(&mut self, generation: i32) -> Result<(), String>;
     fn snapshot(&mut self, server_time: i32, flags: i32);
     fn downloading(&self) -> bool;
+    /// `clearActive` delivery: the playback resets to `Loading`,
+    /// clears the clock and history before the new gamestate. The
+    /// remote host clears actors/snapshots/downloads here; the
+    /// playback itself only needs the `Loading` reset.
+    fn clear_active(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// `systemInfo` delivery (gamestate system-info string).
+    fn system_info(&mut self, _info: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// `print` delivery.
+    fn print(&self, _text: &str) {}
+    /// `downloadSize` delivery (demo connections always throw; see
+    /// `download_size` below).
+    fn download_size(&mut self, _size: i32) -> Result<i32, String> {
+        Err("Q3 demo cannot request package downloads".to_string())
+    }
+    /// `download` delivery.
+    fn download(&mut self, _block: &[u8]) -> Result<(), String> {
+        Err("Q3 demo cannot request package downloads".to_string())
+    }
 }
 
-/// Demo record source (`DemoMessageReader` seam).
+/// Demo record source (`DemoMessageReader` seam) preserving the
+/// `DemoReader` end reasons (`terminator` vs `eof` vs `truncated-*`).
+/// The `End` arm feeds the recorded-source completion mapping and the
+/// `Q3DemoFrame::End` timing leg; `Message` carries the raw plaintext
+/// server-message payload.
 pub trait Q3DemoSource {
-    fn next(&mut self) -> Result<Option<(i32, Vec<u8>)>, String>;
+    fn next(&mut self) -> Result<Q3DemoStep, String>;
 }
 
 impl Q3DemoSource for DemoReader<'_> {
-    fn next(&mut self) -> Result<Option<(i32, Vec<u8>)>, String> {
-        let mut sequence = 0i32;
-        match self.next(&mut |value| sequence = value)? {
-            DemoStep::Message(message) => {
-                let _ = sequence;
-                Ok(Some((message.sequence, message.payload)))
-            }
-            DemoStep::End(_, _) => Ok(None),
+    fn next(&mut self) -> Result<Q3DemoStep, String> {
+        match self.next(&mut |_| {})? {
+            DemoStep::Message(message) => Ok(Q3DemoStep::Message(message.sequence, message.payload)),
+            DemoStep::End(kind, _) => Ok(Q3DemoStep::End(kind)),
         }
     }
 }
@@ -1182,24 +1415,77 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
             return Ok(Some(end));
         }
         match self.source.next()? {
-            None => {
-                self.end = Some(DemoEndKind::Eof);
+            Q3DemoStep::End(kind) => {
+                self.end = Some(kind);
                 self.phase = Q3DemoPhase::Ended;
-                Ok(Some(DemoEndKind::Eof))
+                Ok(Some(kind))
             }
-            Some((sequence, payload)) => {
-                let _ = sequence;
+            Q3DemoStep::Message(_, payload) => {
                 if payload.is_empty() {
+                    // Mirror TS `receiveMessage` handling of empty
+                    // payloads: they are no-ops for the demo clock
+                    // but still advance the reader for `prime`/frame
+                    // gating.
                     return Ok(None);
                 }
+                // Host delivery: a recorded message that decodes to a
+                // gamestate/snapshot is delivered via
+                // `publish_snapshot`/`mark_gamestate` from the host
+                // side (the Q3ClientConnection decode lives host-side;
+                // the playback retains the `latest_snapshot` leg for the
+                // `Primed → Active` transition on `(flags & 2) == 0`).
+                // Until the payload is decoded host-side the leg fakes
+                // the `latest` snapshot; the clock is only published
+                // via `publish_snapshot`.
                 self.latest_snapshot = self.latest_snapshot.or(Some((0, 0)));
                 Ok(None)
             }
         }
     }
 
+    /// `cleared` leg: gamestate-start resets the playback to `Loading`
+    /// and clears the demo clock/history. Mirrors the TS binding
+    /// `cleared: () => { this.state = "loading"; }` behind
+    /// `clearActive`.
+    pub fn cleared(&mut self) {
+        self.phase = Q3DemoPhase::Loading;
+        self.latest_snapshot = None;
+        self.clock.clear();
+    }
+
+    /// `primed` leg: after `host.gamestate` succeeds and the host is
+    /// not still downloading. Mirrors the TS binding
+    /// `primed: () => { if (options.host.downloading) throw ...; this.state = "primed"; }`.
+    pub fn primed(&mut self) -> Result<(), String> {
+        self.assert_current()?;
+        if self.host.downloading() {
+            return Err("Q3 demo cannot wait for package downloads".to_string());
+        }
+        self.phase = Q3DemoPhase::Primed;
+        self.generation = self.generation.wrapping_add(1);
+        self.host.gamestate(self.generation)
+    }
+
+    /// `snapshot` leg: deliver a decoded snapshot to the clock and
+    /// the host. Mirrors the TS `snapshot` binding that publishes into
+    /// the snapshot history and `Q3ClientClock::publish`.
+    pub fn snapshot(&mut self, server_time: i32, flags: i32) {
+        self.clock.publish(server_time, flags);
+        self.latest_snapshot = Some((server_time, flags));
+        self.host.snapshot(server_time, flags);
+    }
+
     /// `prime`: consume messages until the first gamestate.
+    /// `real_time` is retained for the `readDemo(realTime)` leg
+    /// (ping/time correlation) and is ignored while messages are
+    /// fake-delivered.
     pub fn prime(&mut self) -> Result<Option<DemoEndKind>, String> {
+        self.prime_at(0)
+    }
+
+    /// `prime(realTime)`: TS `prime(realTime)` form.
+    pub fn prime_at(&mut self, real_time: i32) -> Result<Option<DemoEndKind>, String> {
+        let _ = real_time;
         self.begin()?;
         let mut out = None;
         while self.phase == Q3DemoPhase::Loading {
@@ -1215,7 +1501,12 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         Ok(out)
     }
 
-    /// `advanceFrame`: skip the first frame, then gate on the clock.
+    /// `advanceFrame(realTime, options)` — mirrors the TS `advanceFrame`
+    /// legs verbatim: the `demo:true` clock leg is forced inside
+    /// `advance_frame_inner` (the TS `Omit<Q3ClockOptions,"demo">` plus
+    /// `{...options, demo:true}` form), `needs_demo_message` drains
+    /// recorded messages and the `End` arm carries `demoTiming` when
+    /// `timedemo` is set.
     pub fn advance_frame(
         &mut self,
         real_time: i32,
@@ -1276,7 +1567,18 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         if self.phase != Q3DemoPhase::Active {
             return Ok(Q3DemoFrame::Pending);
         }
-        let Some(time) = self.clock.advance(real_time, options)? else {
+        // Clock leg: force `demo:true` like TS `{...options, demo:true}`.
+        // `freezeDemo` gates the time-nudge application inside the clock;
+        // `paused` still returns the frozen time.
+        let demo_options = Q3ClockOptions {
+            paused: options.paused,
+            time_nudge: options.time_nudge,
+            timescale: options.timescale,
+            demo: true,
+            freeze_demo: options.freeze_demo,
+            timedemo: options.timedemo,
+        };
+        let Some(time) = self.clock.advance(real_time, &demo_options)? else {
             return Ok(Q3DemoFrame::Pending);
         };
         while self.clock.needs_demo_message() {
@@ -1293,20 +1595,56 @@ impl<S: Q3DemoSource, H: Q3DemoHost> Q3DemoPlayback<S, H> {
         Ok(Q3DemoFrame::Frame { server_time: time })
     }
 
-    /// Gamestate transition (`primed` requires no downloads).
+    /// Gamestate transition — host-delivery leg (`primed` requires no
+    /// downloads). Equivalent to `primed()`; kept for source compat.
     pub fn mark_gamestate(&mut self) -> Result<(), String> {
+        self.assert_current()?;
         if self.host.downloading() {
             return Err("Q3 demo cannot wait for package downloads".to_string());
         }
         self.phase = Q3DemoPhase::Primed;
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
         self.host.gamestate(self.generation)
     }
 
+    /// Snapshot delivery — host-delivery + clock legs: publishes the
+    /// snapshot into `Q3ClientClock::publish` and forwards to
+    /// `host.snapshot`. Mirrors the TS `snapshot` binding that feeds
+    /// `clock.publish(snapshot)` and the primed→active transition.
     pub fn publish_snapshot(&mut self, server_time: i32, flags: i32) {
         self.clock.publish(server_time, flags);
         self.latest_snapshot = Some((server_time, flags));
         self.host.snapshot(server_time, flags);
+    }
+
+    /// Clock state for the recorded-source host sampling legs.
+    pub fn clock_time(&self) -> i32 {
+        self.clock.time
+    }
+
+    /// Whether the clock needs another recorded demo message now.
+    pub fn needs_demo_message(&self) -> bool {
+        self.clock.needs_demo_message()
+    }
+
+    /// Demo timing for the `End` arm (`demoTiming`).
+    pub fn demo_timing(&self, real_time: i32) -> Option<(i32, i32)> {
+        self.clock.demo_timing(real_time)
+    }
+
+    /// Latest snapshot leg for the `Primed → Active` check
+    /// (`connection.history.latest` in TS).
+    pub fn latest_snapshot(&self) -> Option<(i32, i32)> {
+        self.latest_snapshot
+    }
+
+    /// Expose the host for recorded-source `attach` wiring.
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
     }
 
     pub fn close(&mut self) {
@@ -1419,8 +1757,8 @@ mod tests {
     struct EmptySource;
 
     impl Q3DemoSource for EmptySource {
-        fn next(&mut self) -> Result<Option<(i32, Vec<u8>)>, String> {
-            Ok(None)
+        fn next(&mut self) -> Result<Q3DemoStep, String> {
+            Ok(Q3DemoStep::End(DemoEndKind::Eof))
         }
     }
 

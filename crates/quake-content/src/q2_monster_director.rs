@@ -495,6 +495,11 @@ pub struct MonsterLive {
     pub stand_ground: bool,
     pub pause_time: f64,
     pub attack_finished: f64,
+    /// Melee cooldown stamp (`MonsterState.meleeTime`): rerelease melee
+    /// attacks require `now >= melee_time` (arachnid/gladiator/guardian).
+    /// Stamped on melee miss by the host-side hit result; the director
+    /// only gates on it. Defaults to 0.0 (always ready).
+    pub melee_time: f64,
     pub attack_state: AttackState,
     pub blind_fire: bool,
     pub blind_target: [f64; 3],
@@ -996,11 +1001,19 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
             "monster_gunner" => "gunner",
             _ => "medic",
         };
-        let (bmin, bmax) = if kind == "tank" || kind == "boss5" || kind == "supertank" {
-            (TANK_BOUNDS_MIN, TANK_BOUNDS_MAX)
-        } else {
-            (NORMAL_BOUNDS_MIN, NORMAL_BOUNDS_MAX)
+        // TS-exact bounds (`rerelease/monsters/*.ts` `bounds`).
+        // Guardian/arachnid are the named gaps; gladiator/shambler are
+        // aligned the same way (rerelease gladiator z-max 42, not 32).
+        let (bmin, bmax) = match kind {
+            "tank" | "boss5" | "supertank" => (TANK_BOUNDS_MIN, TANK_BOUNDS_MAX),
+            "arachnid" => ([-48.0, -48.0, -20.0], [48.0, 48.0, 48.0]),
+            "guardian" => ([-96.0, -96.0, -66.0], [96.0, 96.0, 62.0]),
+            "gladiator" => ([-32.0, -32.0, -24.0], [32.0, 32.0, 42.0]),
+            "shambler" => ([-32.0, -32.0, -24.0], [32.0, 32.0, 64.0]),
+            _ => (NORMAL_BOUNDS_MIN, NORMAL_BOUNDS_MAX),
         };
+        // Rerelease gunner/guncmdr `scale: 1.15` (others 1.0).
+        let scale = if kind == "gunner" || kind == "guncmdr" { 1.15 } else { 1.0 };
         return Some(Q2MonsterDefinition {
             classname: leak_classname(classname),
             kind,
@@ -1010,7 +1023,7 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
             mass,
             bounds_min: bmin,
             bounds_max: bmax,
-            scale: 1.0,
+            scale,
             initial_move: leak_model(initial),
             has_melee: true,
             has_ranged: true,
@@ -1551,6 +1564,21 @@ pub struct AttackChoiceArgs {
     pub blind_ok: bool,
     pub blind_delay: f64,
     pub skill: i32,
+    /// Rerelease melee ready (`now >= state.meleeTime`, arachnid/gladiator/
+    /// guardian `attack` bands). Distinct from `ready` (`attackFinished`).
+    pub melee_ready: bool,
+    /// Arachnid height delta (`enemy.origin.z - body.origin.z` from live
+    /// origins); `> 150` selects `arachnid_attack_up1`.
+    pub height_delta: f64,
+    /// Shambler full health (`health == 600`); forces `shambler_attack_smash`.
+    pub full_health: bool,
+    /// Gladiator `clearShot` (muzzle 61); gates the railgun shot.
+    pub clear_shot: bool,
+    /// Gunner chain `clearShot` (muzzle 45).
+    pub clear_chain: bool,
+    /// Gunner `grenadeCheck` (muzzle 53 clear + distance >= 100; pitch
+    /// solve stays host-side, see `clear_shot` helper).
+    pub grenade_ready: bool,
 }
 
 impl Default for AttackChoiceArgs {
@@ -1579,6 +1607,12 @@ impl Default for AttackChoiceArgs {
             blind_ok: false,
             blind_delay: 0.0,
             skill: 1,
+            melee_ready: true,
+            height_delta: 0.0,
+            full_health: false,
+            clear_shot: false,
+            clear_chain: false,
+            grenade_ready: true,
         }
     }
 }
@@ -1707,42 +1741,42 @@ pub fn dispatch_attack_move_live(
             )),
             "monster_arachnid" => Some(rr_ai::arachnid_attack(
                 distance,
-                attack_state == AttackState::Melee || live.ready,
-                0.0,
+                live.melee_ready,
+                live.height_delta,
             )),
             "monster_gladiator" => rr_ai::gladiator_attack(
                 distance,
-                attack_state == AttackState::Melee || live.ready,
-                live.visible,
+                live.melee_ready,
+                live.clear_shot,
                 false,
             ),
             "monster_gladb" => rr_ai::gladiator_attack(
                 distance,
-                attack_state == AttackState::Melee || live.ready,
-                live.visible,
+                live.melee_ready,
+                live.clear_shot,
                 true,
             ),
             "monster_guardian" => Some(rr_ai::guardian_attack(
                 distance,
-                attack_state == AttackState::Melee || live.ready,
+                live.melee_ready,
             )),
             "monster_shambler" => {
                 if attack_state == AttackState::Melee {
-                    Some(rr_ai::shambler_melee(rand, false))
+                    Some(rr_ai::shambler_melee(rand, live.full_health))
                 } else {
                     Some(rr_ai::shambler_ranged_move())
                 }
             }
             "monster_gunner" => {
                 if attack_state == AttackState::Blind {
-                    rr_ai::gunner_blind_attack(live.blind_delay, rand, false, true, rand2 < 0.5)
+                    rr_ai::gunner_blind_attack(live.blind_delay, rand, !live.blind_ok, live.grenade_ready, rand2 < 0.5)
                 } else {
                     rr_ai::gunner_attack(
                         distance,
                         live.timestamp,
                         live.now,
-                        live.visible,
-                        true,
+                        live.clear_chain,
+                        live.grenade_ready,
                         rand,
                         rand2 < 0.5,
                     )
@@ -1835,6 +1869,65 @@ pub fn dispatch_pain_move(
     species_pain_move(classname, damage, rand)
 }
 
+/// Look up one named frame in a rerelease frame map.
+fn rerelease_frame(map: &[(&str, i32)], name: &str) -> i32 {
+    map.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).unwrap_or(i32::MIN)
+}
+
+/// Guardian pain frame block (`guardian.ts` `pain`): atk1 spin, atk2 fire,
+/// or kick-in windows.
+pub fn guardian_pain_blocked(frame: i32) -> bool {
+    use crate::q2_rerelease_frames::GUARDIAN_FRAME_MAP;
+    rr_ai::guardian_pain_frame_blocked(
+        frame,
+        rerelease_frame(GUARDIAN_FRAME_MAP, "atk1_spin1"),
+        rerelease_frame(GUARDIAN_FRAME_MAP, "atk1_spin15"),
+        rerelease_frame(GUARDIAN_FRAME_MAP, "atk2_fire1"),
+        rerelease_frame(GUARDIAN_FRAME_MAP, "atk2_fire4"),
+        rerelease_frame(GUARDIAN_FRAME_MAP, "kick_in1"),
+        rerelease_frame(GUARDIAN_FRAME_MAP, "kick_in13"),
+    )
+}
+
+/// Shambler pain frame block (`shambler.ts` `pain`): smash/swing windows,
+/// only on skill >= 2.
+pub fn shambler_pain_blocked(frame: i32, skill: i32) -> bool {
+    if skill < 2 {
+        return false;
+    }
+    use crate::q2_rerelease_frames::SHAMBLER_FRAME_MAP;
+    rr_ai::shambler_pain_frame_blocked(
+        frame,
+        rerelease_frame(SHAMBLER_FRAME_MAP, "smash01"),
+        rerelease_frame(SHAMBLER_FRAME_MAP, "smash12"),
+        rerelease_frame(SHAMBLER_FRAME_MAP, "swingl01"),
+        rerelease_frame(SHAMBLER_FRAME_MAP, "swingl09"),
+        rerelease_frame(SHAMBLER_FRAME_MAP, "swingr01"),
+        rerelease_frame(SHAMBLER_FRAME_MAP, "swingr09"),
+    )
+}
+
+/// Live-args pain move: guardian/shambler frame windows evaluated from the
+/// live frame and skill (chainfist stays false; the director seam has no
+/// last-attack cause). All other species delegate identically.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_pain_move_live(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+    rerelease: bool,
+    skill: i32,
+    frame: i32,
+) -> Option<&'static str> {
+    if rerelease && classname == "monster_guardian" {
+        return rr_ai::guardian_pain(false, damage, rand, guardian_pain_blocked(frame));
+    }
+    if rerelease && classname == "monster_shambler" {
+        return rr_ai::shambler_pain(false, damage, rand, shambler_pain_blocked(frame, skill));
+    }
+    dispatch_pain_move(classname, damage, rand, rerelease, skill)
+}
+
 /// Die move (`monster_die` -> species die). None when already dead /
 /// gibbed / exploding (host removes the body).
 pub fn dispatch_die_move(classname: &str, damage: f64, rand: f64, rerelease: bool) -> Option<&'static str> {
@@ -1881,6 +1974,28 @@ pub fn dispatch_sight_sound(classname: &str, kind: &str, rerelease: bool, rand: 
     if kind == "soldier" {
         use crate::q2_live_callbacks::soldier_sight_sound;
         return Some(soldier_sight_sound(rand).to_string());
+    }
+    // Rerelease new variants (`rerelease/monsters/*.ts` `sight`).
+    // Guardian has no sight sound in TS and falls through to None.
+    match kind {
+        "arachnid" => return Some("arachnid/sight.wav".to_string()),
+        "gladiator" | "gladb" => return Some("gladiator/sight.wav".to_string()),
+        "shambler" => return Some("shambler/ssight.wav".to_string()),
+        "guncmdr" => return Some("guncmdr/sight1.wav".to_string()),
+        "gunner" => return Some("gunner/sight1.wav".to_string()),
+        _ => {}
+    }
+    if classname == "monster_arachnid" {
+        return Some("arachnid/sight.wav".to_string());
+    }
+    if classname == "monster_gladb" {
+        return Some("gladiator/sight.wav".to_string());
+    }
+    if classname == "monster_shambler" {
+        return Some("shambler/ssight.wav".to_string());
+    }
+    if classname == "monster_guncmdr" {
+        return Some("guncmdr/sight1.wav".to_string());
     }
     if let Some(s) = species_sight(classname) {
         return Some(s.to_string());
@@ -2174,6 +2289,7 @@ impl Q2MonsterDirector {
             stand_ground: false,
             pause_time: host.now() + 100000000.0,
             attack_finished: 0.0,
+            melee_time: 0.0,
             attack_state: AttackState::Straight,
             blind_fire: def.blind_fire,
             blind_target: [0.0, 0.0, 0.0],
@@ -4690,6 +4806,25 @@ impl Q2MonsterDirector {
             })
             .unwrap_or(false);
         let blind_target = self.monsters.get(&actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
+        // Rerelease variant inputs (`arachnid/gladiator/guardian/gunner/
+        // shambler.ts` `attack`): meleeTime gating, arachnid height delta
+        // from live origins, gladiator/gunner `clearShot`, gunner
+        // grenade check, and shambler full health.
+        let melee_time = self.monsters.get(&actor).map(|m| m.melee_time).unwrap_or(0.0);
+        let melee_ready = now >= melee_time;
+        let height_delta = match enemy_e {
+            Some(e) => host.origin(e)[2] - host.origin(actor)[2],
+            None => 0.0,
+        };
+        let full_health = self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0) > 0.0
+            && host.health(actor) >= self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0);
+        let ideal_yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let manual_steering = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+        let lost_sight = self.monsters.get(&actor).map(|m| m.lost_sight).unwrap_or(false);
+        let clear61 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 61);
+        let clear45 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 45);
+        let clear53 = clear_shot(actor, host, ideal_yaw, enemy_e, blind_target, manual_steering, lost_sight, state, 53);
+        let grenade_ready = clear53 && distance >= 100.0;
         let live = AttackChoiceArgs {
             monster_slots: self.monsters.get(&actor).map(|m| m.monster_slots).unwrap_or(0),
             monster_used: self.monsters.get(&actor).map(|m| m.monster_used).unwrap_or(0),
@@ -4716,6 +4851,12 @@ impl Q2MonsterDirector {
             blind_ok: blind_target != [0.0, 0.0, 0.0],
             blind_delay: self.monsters.get(&actor).map(|m| m.blind_delay).unwrap_or(0.0),
             skill: host.skill(),
+            melee_ready,
+            height_delta,
+            full_health,
+            clear_shot: clear61,
+            clear_chain: clear45,
+            grenade_ready,
         };
         if let Some(name) = dispatch_attack_move_live(
             &classname,
@@ -5660,12 +5801,64 @@ impl Q2MonsterDirector {
                     // widow2.ts`). Rerelease-table species keep the
                     // rerelease leg below.
                     self.missionpack_pain(actor, damage, host);
+                } else if rerelease && classname == "monster_guardian" {
+                    // `guardian.ts` `pain`: damage gates, frame windows,
+                    // painTime +3, reactsToPain. Chainfist stays false
+                    // (no cause seam); spin loop stop has no host seam.
+                    let chainfist = false;
+                    if damage > 10.0 && now >= pain_time {
+                        let rand = host.random();
+                        if rr_ai::guardian_pain_gate(chainfist, damage, rand) && !guardian_pain_blocked(frame) {
+                            let (ducked, combat) = self
+                                .monsters
+                                .get(&actor)
+                                .map(|m| (m.ducked, m.combat_point))
+                                .unwrap_or((false, false));
+                            let reacts = !ducked && !combat && (host.skill() < 3 || chainfist);
+                            if let Some(m) = self.monsters.get_mut(&actor) {
+                                m.pain_time = now + 3.0;
+                            }
+                            if reacts {
+                                self.set_move(actor, "guardian_move_pain1");
+                            }
+                        }
+                    }
+                } else if rerelease && classname == "monster_shambler" {
+                    // `shambler.ts` `pain`: entity.timestamp throttle
+                    // (+0.001), shambler sound, damage gate, skill>=2
+                    // frame windows, reactsToPain, painTime +2.
+                    let chainfist = false;
+                    let timestamp = self.monsters.get(&actor).map(|m| m.timestamp).unwrap_or(0.0);
+                    if now >= timestamp {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.timestamp = now + 0.001;
+                        }
+                        host.emit_sound(actor, "shambler/shurt2.wav");
+                        let rand = host.random();
+                        let skill = host.skill();
+                        if rr_ai::shambler_pain_gate(chainfist, damage, rand)
+                            && !shambler_pain_blocked(frame, skill)
+                        {
+                            let (ducked, combat) = self
+                                .monsters
+                                .get(&actor)
+                                .map(|m| (m.ducked, m.combat_point))
+                                .unwrap_or((false, false));
+                            let reacts = !ducked && !combat && (skill < 3 || chainfist);
+                            if reacts && now >= pain_time {
+                                if let Some(m) = self.monsters.get_mut(&actor) {
+                                    m.pain_time = now + 2.0;
+                                }
+                                self.set_move(actor, "shambler_move_pain");
+                            }
+                        }
+                    }
                 } else if now >= pain_time {
                     if let Some(m) = self.monsters.get_mut(&actor) {
                         m.pain_time = now + 3.0;
                     }
                     let rand = host.random();
-                    if let Some(move_name) = dispatch_pain_move(&classname, damage, rand, rerelease, host.skill()) {
+                    if let Some(move_name) = dispatch_pain_move_live(&classname, damage, rand, rerelease, host.skill(), frame) {
                         self.set_move(actor, move_name);
                     }
                     if let Some(sound) = species_pain_sound(&classname) {
@@ -6161,6 +6354,7 @@ impl Q2MonsterDirector {
         let _ = host.trace_visible(from, eye_enemy, actor, monster_solid_mask(rerelease));
         // Range / state decisions use the exact chance tables.
         let reach = melee_reach(rerelease);
+        let melee_time = m.melee_time;
         if distance <= reach {
             // Classic skill-0 melee refusal (floor(random*4)!=0 refuses).
             if !rerelease && host.skill() == 0 {
@@ -6169,9 +6363,16 @@ impl Q2MonsterDirector {
                     return AttackState::Straight;
                 }
             }
-            let m = self.monsters.get_mut(&actor).unwrap();
-            m.attack_state = AttackState::Melee;
-            return AttackState::Melee;
+            // Rerelease melee requires `meleeTime <= now` (arachnid/
+            // gladiator/guardian `attack` bands read the same stamp);
+            // an unready melee falls through to the missile chance.
+            if rerelease && host.now() < melee_time {
+                // fall through to missile below
+            } else {
+                let m = self.monsters.get_mut(&actor).unwrap();
+                m.attack_state = AttackState::Melee;
+                return AttackState::Melee;
+            }
         }
         if rerelease && m.attack_state == AttackState::Melee && host.now() > 0.0 {
             // missile transition handled below
@@ -6319,6 +6520,51 @@ fn soldier_fire_start(actor: u32, host: &dyn Q2MonsterHost, rerelease: bool, fla
 fn enemy_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
     let o = host.origin(enemy);
     [o[0], o[1], o[2] + if host.is_player(enemy) { host.view_height(enemy) } else { 22.0 }]
+}
+
+/// `clearShot` (`ai.ts`) for rerelease variants: muzzle-projected trace
+/// to the enemy eye (blind target when blind/manual/lost-sight), with a
+/// fallback to the enemy origin when not blind. Rerelease mask
+/// `0x42000003 | 0x4000`; clear when the trace hits the enemy (or any
+/// player) or reaches `fraction > 0.8` (host seam has no `startSolid`,
+/// so that term is approximated by the fraction alone).
+fn clear_shot(
+    actor: u32,
+    host: &dyn Q2MonsterHost,
+    ideal_yaw: f64,
+    enemy: Option<u32>,
+    blind_target: [f64; 3],
+    manual_steering: bool,
+    lost_sight: bool,
+    attack_state: AttackState,
+    flash: usize,
+) -> bool {
+    let Some(e) = enemy else {
+        return false;
+    };
+    let eye = enemy_eye(host, e);
+    let offset = crate::q2_foundation_muzzle::muzzle_offset(true, flash)
+        .map(|m| [m.0, m.1, m.2])
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let start = project_flash(host.origin(actor), ideal_yaw, offset);
+    let blind = attack_state == AttackState::Blind || manual_steering || lost_sight;
+    let mask = 0x4200_4003i32;
+    let clear = |end: [f64; 3]| -> bool {
+        let tr = host.trace_visible(start, end, actor, mask);
+        if tr.hit_actor == Some(e) {
+            return true;
+        }
+        if let Some(hit) = tr.hit_actor {
+            if host.is_player(hit) {
+                return true;
+            }
+        }
+        tr.fraction > 0.8
+    };
+    if clear(if blind { blind_target } else { eye }) {
+        return true;
+    }
+    !blind && clear(host.origin(e))
 }
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

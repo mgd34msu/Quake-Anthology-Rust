@@ -419,7 +419,15 @@ impl RconService {
                     output_error = Some("Source rcon output requires byte characters".to_string());
                     return;
                 }
-                let candidate_len = buffered.len() + character.len_utf8();
+                // TS measures the candidate per profile: Q3 sizes in
+                // UTF-16 code units (`candidate.length`), unified in
+                // UTF-8 bytes (`TextEncoder`). ASCII is identical under
+                // both; non-ASCII flushes at the TS boundary here too.
+                let candidate_len = if profile == RconProfile::Q3 {
+                    buffered.chars().count() + 1
+                } else {
+                    buffered.len() + character.len_utf8()
+                };
                 if candidate_len > output_bytes - 1 {
                     if !buffered.is_empty() {
                         host.reply(from, &buffered);

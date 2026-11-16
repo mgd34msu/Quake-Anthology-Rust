@@ -474,6 +474,120 @@ impl BspMarkProjector {
     }
 }
 
+// --- World-to-mark mapping (`worldMarkProjector`) ---
+// Port of `worldMarkProjector` in
+// `src/content/q3/presentation/mark-projector.ts`: maps the selected
+// `WorldScene` surfaces to `MarkSurface` entries (grid vs face vs skip)
+// and reuses the decoded BSP nodes/planes/leaves/leafSurfaces. Pure
+// data-only; the host `WorldScene` preparation stays host-side.
+
+/// Shader flags for a Q3 BSP shader entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkShaderFlags {
+    pub surface_flags: i32,
+    pub content_flags: i32,
+}
+
+/// Legacy material discriminator for `worldMarkProjector`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacyMarkMaterial {
+    Q1 { surface: String },
+    Q2 { surface_flags: i32 },
+}
+
+/// One `WorldSurface` entry as seen by `worldMarkProjector`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldMarkSurface {
+    Q3 {
+        shader_index: usize,
+        is_planar: bool,
+        plane: Option<MarkPlane>,
+        vertices: Vec<MarkVertex>,
+        indices: Vec<usize>,
+        grid: Option<PatchMesh>,
+    },
+    Legacy {
+        plane: Option<MarkPlane>,
+        vertices: Vec<MarkVertex>,
+        indices: Vec<usize>,
+        material: LegacyMarkMaterial,
+    },
+}
+
+/// Pure input for `world_mark_projector`: the decoded BSP owner plus the
+/// prepared world surfaces in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldMarkInput {
+    pub is_q3_bsp: bool,
+    pub shaders: Vec<MarkShaderFlags>,
+    pub map: BspMap,
+    pub surfaces: Vec<WorldMarkSurface>,
+}
+
+/// `worldMarkProjector(world)`: reuse prepared faces/grids per game family.
+///
+/// Rejects a Q3 surface that has a foreign BSP owner or no source shader;
+/// non-planar or plane-less Q3 faces and failing legacy material checks
+/// become `Skip`; grids keep their shader flags.
+pub fn world_mark_projector(input: WorldMarkInput) -> Result<BspMarkProjector, String> {
+    let WorldMarkInput { is_q3_bsp, shaders, map, surfaces } = input;
+    let mut mapped: Vec<MarkSurface> = Vec::with_capacity(surfaces.len());
+    for surface in surfaces {
+        match surface {
+            WorldMarkSurface::Q3 { shader_index, is_planar, plane, vertices, indices, grid } => {
+                if !is_q3_bsp {
+                    return Err("Q3 material surface has a foreign BSP owner".to_string());
+                }
+                let shader = shaders.get(shader_index).ok_or_else(|| "Mark surface has no source shader".to_string())?;
+                let MarkShaderFlags { surface_flags, content_flags } = *shader;
+                if let Some(mesh) = grid {
+                    mapped.push(MarkSurface::Grid { surface_flags, content_flags, mesh });
+                } else if !is_planar || plane.is_none() {
+                    mapped.push(MarkSurface::Skip);
+                } else {
+                    mapped.push(MarkSurface::Face {
+                        surface_flags,
+                        content_flags,
+                        plane: plane.unwrap(),
+                        vertices,
+                        indices,
+                    });
+                }
+            }
+            WorldMarkSurface::Legacy { plane, vertices, indices, material } => {
+                if plane.is_none() {
+                    mapped.push(MarkSurface::Skip);
+                    continue;
+                }
+                let skip = match material {
+                    LegacyMarkMaterial::Q1 { surface } => surface != "ordinary" && surface != "fence",
+                    LegacyMarkMaterial::Q2 { surface_flags } => (surface_flags & (4 | 8 | 128)) != 0,
+                };
+                if skip {
+                    mapped.push(MarkSurface::Skip);
+                    continue;
+                }
+                mapped.push(MarkSurface::Face {
+                    surface_flags: 0,
+                    content_flags: 0,
+                    plane: plane.unwrap(),
+                    vertices,
+                    indices,
+                });
+            }
+        }
+    }
+    let surface_count = mapped.len();
+    let new_map = BspMap {
+        nodes: map.nodes,
+        planes: map.planes,
+        leaves: map.leaves,
+        leaf_surfaces: map.leaf_surfaces,
+        surface_count,
+    };
+    BspMarkProjector::new(MarkGeometry { map: new_map, surfaces: mapped })
+}
+
 #[cfg(test)]
 mod q3_mark_projector_tests {
     use super::*;

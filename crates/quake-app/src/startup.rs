@@ -1,12 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! StartupApplication front-end shell.
-//! Port of `src/app/bootstrap/startup.ts` (state subset):
-//! validation, `StartupAction` intents, and the headless `open` / `run`
-//! / `close` lifecycle against the [`crate::bootstrap::Application`].
-//! Window/graphics/menu/lobby/browser wiring lives above this layer
-//! (SDL platform + UI crates), not in this file.
+//! Port of `src/app/bootstrap/startup.ts`:
+//! validation, `StartupAction` intents, the headless `open` / `run`
+//! / `close` lifecycle against the [`crate::bootstrap::Application`],
+//! and the live legs executed over the existing hosts:
+//! window/graphics (`open_graphics` / `step_live` over
+//! [`crate::bootstrap::GraphicalApplication`] +
+//! [`crate::app_host_slice::WindowHost`]), menu event routing
+//! (`route_window_events` after TS `step` input dispatch),
+//! lobby (`stage_lobby_launch` / `lobby_join_options` /
+//! `poll_lobby` over [`crate::app_hosts_b::LocalLobbySession`]),
+//! browser (`browser_connect_options` / `poll_browser` over
+//! [`crate::app_server_browser_live::StartupServerBrowser`]),
+//! and startup-selection live load completion
+//! (`load_selection_live` over [`crate::app_startup_menu_live`]
+//! catalog tables + [`discover_selection_catalog`]).
 
-use crate::app_options::{parse_application_command, ApplicationCommand, ApplicationOptions};
+use quake_contracts::content::GameFamily;
+use quake_network::services_online::{Lobby, LobbyPhase};
+
+use crate::app_hosts_b::{LobbyTransitions, LocalLobbySession};
+use crate::app_options::{
+    parse_application_command, ApplicationCommand, ApplicationOptions, MatchRules, NetworkConfig,
+};
+use crate::app_server_browser_live::{BrowserConnection, BrowserProtocol, BrowserTransport, StartupServerBrowser};
 use crate::bootstrap::{Application, StartupPlan};
 use crate::simulation_runtime::SimulationOptions;
 
@@ -94,6 +111,7 @@ pub struct StartupApplication {
     closed: bool,
     pending: Option<StartupActionKind>,
     status: String,
+    lobby_transition: bool,
 }
 
 impl StartupApplication {
@@ -122,6 +140,7 @@ impl StartupApplication {
             closed: false,
             pending: None,
             status: String::new(),
+            lobby_transition: false,
         })
     }
 
@@ -162,6 +181,60 @@ impl StartupApplication {
         self.pending
     }
 
+    /// `stageLobbyLaunch` in `startup.ts`: stages one lobby-launch
+    /// action; a second transition while one is in flight fails
+    /// with `The client cannot start another lobby transition`,
+    /// as does staging after `close` / `requestQuit`.
+    pub fn stage_lobby_launch(&mut self, action: StartupActionKind) -> Result<(), String> {
+        if self.closed || self.stopping || self.lobby_transition {
+            return Err("The client cannot start another lobby transition".to_string());
+        }
+        self.lobby_transition = true;
+        self.pending = Some(action);
+        Ok(())
+    }
+
+    /// Whether a lobby transition is in flight
+    /// (`this.lobbyTransition !== null` in TS).
+    pub fn has_lobby_transition(&self) -> bool {
+        self.lobby_transition
+    }
+
+    /// Retires the lobby transition after its staged launch has
+    /// been dispatched by `run` / `run_graphical` / `step_live`
+    /// (`publishPendingSource` resolves the transition promise).
+    pub fn finish_lobby_transition(&mut self) {
+        self.lobby_transition = false;
+    }
+
+    /// Browser connect launch (`pending = { kind: "connect",
+    /// connection }` in TS `connect` binding): stages the
+    /// `Connect` intent for the selected server. The executable
+    /// options come from [`browser_connect_options`] over the
+    /// plan options (TS `connect` derivation).
+    pub fn stage_browser_connect(&mut self, _connection: &BrowserConnection) {
+        self.pending = Some(StartupActionKind::Connect);
+    }
+
+    /// Executable options for a browser connect (`connect` in
+    /// `startup.ts` over the retained plan options).
+    pub fn browser_connect_options(
+        &self,
+        connection: &BrowserConnection,
+    ) -> ApplicationOptions {
+        browser_connect_options(&self.plan.options, connection)
+    }
+
+    /// Executable options for a lobby join (`lobbyJoinOptions` in
+    /// `startup.ts` over the retained plan options).
+    pub fn lobby_join_options(
+        &self,
+        lobby: &Lobby,
+        account_id: &str,
+    ) -> Result<ApplicationOptions, String> {
+        lobby_join_options(&self.plan.options, lobby, account_id)
+    }
+
     /// Host `print` equivalent: records status for diagnostics.
     pub fn print(&mut self, text: String) {
         self.status.push_str(&text);
@@ -183,6 +256,9 @@ impl StartupApplication {
     pub fn close(&mut self) {
         self.closed = true;
         self.pending = None;
+        // TS `close` cancels an in-flight lobby transition
+        // (`this.lobbyTransition?.cancel(...)`).
+        self.lobby_transition = false;
     }
 
     /// Build simulation options from this launch plan.
@@ -216,6 +292,7 @@ impl StartupApplication {
         let ran = application.run()?;
         self.frames = ran;
         self.pending.take();
+        self.finish_lobby_transition();
         Ok(self.frames)
     }
 
@@ -343,7 +420,131 @@ impl StartupApplication {
         let ran = frames;
         self.frames = ran;
         self.pending.take();
+        self.finish_lobby_transition();
         graphical.close();
+        Ok(self.frames)
+    }
+
+    /// Window/graphics open leg (`openGraphics` in `startup.ts`):
+    /// opens the [`crate::bootstrap::GraphicalApplication`] seat
+    /// wiring over the plan options (seat count + display-override
+    /// renderer size), returning the retained graphical shell for
+    /// the `step_live` frame loop. The menu/lobby/browser hosts
+    /// are bound by the caller around the returned shell, mirroring
+    /// TS constructing `StartupMenu`, the local lobby, and the
+    /// server browser before `openGraphics` returns.
+    pub fn open_graphics<H: crate::app_host_slice::WindowHost>(
+        &mut self,
+        host: &mut H,
+    ) -> Result<crate::bootstrap::GraphicalApplication, String> {
+        if self.closed || self.stopping {
+            return Err("Startup application has retired".to_string());
+        }
+        let seat_count = self.plan.options.seats.max(1);
+        let (renderer_width, renderer_height) = match (
+            self.plan.options.display_overrides.width,
+            self.plan.options.display_overrides.height,
+        ) {
+            (Some(width), Some(height)) => (width as f64, height as f64),
+            _ => (960.0, 600.0),
+        };
+        crate::bootstrap::GraphicalApplication::open(
+            self.plan.options.clone(),
+            seat_count,
+            renderer_width,
+            renderer_height,
+            host,
+        )
+    }
+
+    /// Browser polling leg (`this.browser?.poll()` in TS `step`):
+    /// drains the server-browser transport once per frame. A missing
+    /// browser (denied UDP bind at open) polls nothing.
+    pub fn poll_browser<T: BrowserTransport>(
+        &mut self,
+        browser: &mut StartupServerBrowser<T>,
+    ) {
+        browser.poll();
+    }
+
+    /// Lobby polling leg (`this.lobby.poll()` in TS `step`, with
+    /// the TS catch): advances the local-lobby session once per
+    /// frame; a poll failure is reported on the status channel
+    /// (`Local lobby: ...`) without ending the application.
+    pub fn poll_lobby<T: LobbyTransitions>(
+        &mut self,
+        lobby: &mut LocalLobbySession<T>,
+    ) -> Result<(), String> {
+        if let Err(error) = lobby.poll() {
+            self.print(format!("Local lobby: {error}\n"));
+        }
+        Ok(())
+    }
+
+    /// Menu/window input routing (TS `step` input dispatch):
+    /// a `quit` event or an SDL window-close (`window` event
+    /// code 14, `event.event === 14` in TS) requests startup
+    /// quit. Returns `true` when the batch handled a quit.
+    pub fn route_window_events(
+        &mut self,
+        events: &[crate::app_host_slice::WindowEvent],
+    ) -> bool {
+        let quitting = events.iter().any(|event| {
+            event.kind == "quit" || (event.kind == "window" && event.code == 14)
+        });
+        if quitting {
+            self.request_quit();
+        }
+        quitting
+    }
+
+    /// One live startup frame (`StartupApplication.step` in
+    /// `startup.ts` over the existing hosts): polls the server
+    /// browser and the local lobby, then one graphical tick —
+    /// poll the window, route menu/window quit events, step the
+    /// live world when materialized, and present. The caller
+    /// loops `step_live` to the frame limit, mirroring TS
+    /// `run`. `browser` / `lobby` are `None` when those hosts
+    /// were not opened (menu-only shell).
+    pub fn step_live<H, BT, LT>(
+        &mut self,
+        graphical: &mut crate::bootstrap::GraphicalApplication,
+        application: Option<&mut Application>,
+        host: &mut H,
+        browser: Option<&mut StartupServerBrowser<BT>>,
+        lobby: Option<&mut LocalLobbySession<LT>>,
+    ) -> Result<u64, String>
+    where
+        H: crate::app_host_slice::WindowHost,
+        BT: BrowserTransport,
+        LT: LobbyTransitions,
+    {
+        if self.closed || self.stopping {
+            return Ok(self.frames);
+        }
+        if let Some(browser) = browser {
+            self.poll_browser(browser);
+        }
+        if let Some(lobby) = lobby {
+            self.poll_lobby(lobby)?;
+        }
+        const WINDOW_ID: u32 = 0;
+        let events = graphical.poll_window(host, WINDOW_ID)?;
+        if graphical.window_quit_requested() || self.route_window_events(&events) {
+            self.request_quit();
+            return Ok(self.frames);
+        }
+        if let Some(app) = application {
+            app.step()?;
+            self.frames = app.frames();
+        } else {
+            self.frames += 1;
+        }
+        let _ = graphical.present_frame(host)?;
+        if self.pending.is_some_and(|action| action.launches_world()) {
+            self.pending.take();
+            self.finish_lobby_transition();
+        }
         Ok(self.frames)
     }
 
@@ -361,8 +562,8 @@ impl StartupApplication {
             return Ok(self.frames);
         }
         const WINDOW_ID: u32 = 0;
-        let _events = graphical.poll_window(host, WINDOW_ID)?;
-        if graphical.window_quit_requested() {
+        let events = graphical.poll_window(host, WINDOW_ID)?;
+        if graphical.window_quit_requested() || self.route_window_events(&events) {
             self.request_quit();
             return Ok(self.frames);
         }
@@ -397,6 +598,192 @@ pub fn plan_from_args_with_dedicated(args: &[String]) -> Result<(StartupPlan, bo
             Err("Weapon behavior tool requires its own command".to_string())
         }
     }
+}
+
+/// Whether a staged initial launch is a remote client
+/// (`initial` network kinds in TS `launch`):
+/// `q1-client` / `qw-client` / `q2-client` / `q3-client` /
+/// `unified-client` route to `RemoteApplication` instead of the
+/// local `Application`.
+pub fn is_client_launch(network: &NetworkConfig) -> bool {
+    network.is_client()
+}
+
+/// Browser connect derivation (`connect` in `startup.ts`):
+/// builds the remote `ApplicationOptions` for one selected
+/// [`BrowserConnection`]. The family drives product/map/
+/// movement/character/model; `qw` maps to the QuakeWorld
+/// product; a Q2 KEX wire (`connection.q2_kex`) selects the
+/// rerelease base product. Protocol/movement-product/remote-
+/// content overrides are cleared, exactly as the TS
+/// destructure drops them before spreading `base`.
+pub fn browser_connect_options(
+    base: &ApplicationOptions,
+    connection: &BrowserConnection,
+) -> ApplicationOptions {
+    let family = match connection.protocol {
+        BrowserProtocol::Qw => GameFamily::Q1,
+        BrowserProtocol::Q1 => GameFamily::Q1,
+        BrowserProtocol::Q2 => GameFamily::Q2,
+        BrowserProtocol::Q3 => GameFamily::Q3,
+    };
+    let (product, map, character_model) = match family {
+        GameFamily::Q1 => {
+            let product = if connection.protocol == BrowserProtocol::Qw {
+                "q1-quakeworld"
+            } else {
+                "q1-classic-id1"
+            };
+            (product.to_string(), "maps/e1m1.bsp".to_string(), "player".to_string())
+        }
+        GameFamily::Q2 => {
+            let product = if connection.q2_kex {
+                "q2-rerelease-baseq2"
+            } else {
+                "q2-classic-baseq2"
+            };
+            (product.to_string(), "maps/base1.bsp".to_string(), "male".to_string())
+        }
+        GameFamily::Q3 => (
+            "q3-baseq3".to_string(),
+            "maps/q3dm1.bsp".to_string(),
+            "sarge".to_string(),
+        ),
+    };
+    let network = match connection.protocol {
+        BrowserProtocol::Qw => NetworkConfig::QwClient {
+            remote: connection.remote.clone(),
+        },
+        BrowserProtocol::Q1 => NetworkConfig::Q1Client {
+            remote: connection.remote.clone(),
+        },
+        BrowserProtocol::Q2 => NetworkConfig::Q2Client {
+            remote: connection.remote.clone(),
+        },
+        BrowserProtocol::Q3 => NetworkConfig::Q3Client {
+            remote: connection.remote.clone(),
+        },
+    };
+    ApplicationOptions {
+        product,
+        map,
+        movement: family,
+        movement_product: None,
+        character: family,
+        character_model,
+        dedicated: false,
+        rules: Some(MatchRules::Standard),
+        network,
+        q1_protocol: None,
+        q2_protocol: None,
+        remote_content: None,
+        ..base.clone()
+    }
+}
+
+/// Lobby join derivation (`lobbyJoinOptions` in
+/// `startup.ts`): builds the join `ApplicationOptions` for one
+/// playing [`Lobby`] from the local account's seat count and
+/// the lobby's bound endpoint/wire. A loopback endpoint
+/// requires an in-process transport and fails with the TS
+/// message; a non-member fails with
+/// `The local client is not a member of this lobby`; the
+/// replay-only QuakeWorld and recorded-only Q2 wires fail
+/// with their TS messages. The Rust lobby carries the wire as
+/// a `wire_kind` string (`unified` or a source protocol id)
+/// instead of the TS `WireSelection` object.
+pub fn lobby_join_options(
+    base: &ApplicationOptions,
+    lobby: &Lobby,
+    account_id: &str,
+) -> Result<ApplicationOptions, String> {
+    if lobby.phase != LobbyPhase::Playing {
+        return Err("Lobby is not playing".to_string());
+    }
+    let endpoint = lobby
+        .endpoint
+        .clone()
+        .ok_or_else(|| "Lobby has no published endpoint".to_string())?;
+    if endpoint.starts_with("loopback") {
+        return Err("This lobby endpoint requires an in-process transport".to_string());
+    }
+    let seats = lobby
+        .members
+        .iter()
+        .find(|member| member.account.id == account_id)
+        .map(|member| member.seats)
+        .ok_or_else(|| "The local client is not a member of this lobby".to_string())?;
+    if seats < 1 {
+        return Err("The local client is not a member of this lobby".to_string());
+    }
+    let wire = lobby
+        .wire_kind
+        .clone()
+        .ok_or_else(|| "Lobby has no published wire".to_string())?;
+    let network = match wire.as_str() {
+        "unified" => NetworkConfig::UnifiedClient { remote: endpoint },
+        "q1-netquake" | "q1-fitzquake" | "q1-rmq" => NetworkConfig::Q1Client { remote: endpoint },
+        "q1-quakeworld" => NetworkConfig::QwClient { remote: endpoint },
+        "q1-quakeworld-donor-wide" => {
+            return Err("This lobby uses a replay-only QuakeWorld wire format".to_string())
+        }
+        "q2-classic" | "q2-r1q2" | "q2-q2pro" | "q2-rerelease" | "q2-kex"
+        | "q2-private-classic" => NetworkConfig::Q2Client { remote: endpoint },
+        "q2-kex-demo" => {
+            return Err("This lobby advertises a recorded-only Quake II protocol".to_string())
+        }
+        "q3" => NetworkConfig::Q3Client { remote: endpoint },
+        other => return Err(format!("Unknown lobby wire: {other}")),
+    };
+    Ok(ApplicationOptions {
+        seats,
+        dedicated: false,
+        network,
+        ..base.clone()
+    })
+}
+
+/// Startup-selection live load completion (`createStartupSelection`
+/// in `startup-selection.ts` over the installed catalog): discovers
+/// the installed products under `corpus_root` (+ optional user root)
+/// and completes the per-product choice tables (maps/models/skins)
+/// every select row validates against. Fails with
+/// `No installed game content remains` when discovery finds no
+/// installed product, matching `refreshCatalog`.
+pub fn load_selection_live(
+    corpus_root: &str,
+    user_root: Option<&str>,
+) -> Result<
+    (
+        Vec<DiscoveredProduct>,
+        Vec<crate::app_startup_menu_live::CatalogTables>,
+    ),
+    String,
+> {
+    let discovered = discover_selection_catalog(corpus_root, user_root)?;
+    let expectations = quake_content::catalog_products::EXPECTED_PRODUCTS;
+    let mut products = Vec::new();
+    for entry in &discovered {
+        let Some(expectation) = expectations.iter().find(|e| e.id == entry.id) else {
+            continue;
+        };
+        products.push(crate::app_startup_menu_live::CatalogProduct {
+            id: entry.id.clone(),
+            family: expectation.family.to_string(),
+            edition: expectation.edition.to_string(),
+            campaign: expectation.campaign.to_string(),
+            title: expectation.title.to_string(),
+            installed: entry.installed,
+            unavailable: None,
+            map_witness: None,
+        });
+    }
+    let installed = products.iter().filter(|product| product.installed).count();
+    if let Some(error) = crate::app_startup_menu_live::CatalogProduct::no_installed_content_error(installed) {
+        return Err(error);
+    }
+    let tables = crate::app_startup_menu_live::load_catalog_tables(corpus_root, &products);
+    Ok((discovered, tables))
 }
 
 // ---------------------------------------------------------------------------

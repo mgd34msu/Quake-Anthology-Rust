@@ -41,8 +41,19 @@ pub enum Authorization {
 }
 
 /// `AuthorizationProvider` seam (retail providers stay host-side).
+/// Synchronous: the TS `authorize` resolves through a Promise; here it
+/// returns inline and takes `&mut self` because authorization mints a
+/// token into the store.
 pub trait AuthorizationProvider {
-    fn authorize(&self, name: &str, credential: &str) -> Authorization;
+    fn authorize(&mut self, name: &str, credential: &str) -> Authorization;
+}
+
+/// `LocalAuthorization` as its own provider (`implements
+/// AuthorizationProvider` in TS).
+impl AuthorizationProvider for LocalAuthorization {
+    fn authorize(&mut self, name: &str, credential: &str) -> Authorization {
+        LocalAuthorization::authorize(self, name, credential)
+    }
 }
 
 struct AccountRecord {
