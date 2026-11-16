@@ -76,6 +76,19 @@ pub const OBJECT_CLIP_MASK: i32 = 0x2020003;
 
 /// Killbox trace mask (`killQ2Box` in `foundation/scenery.ts`).
 pub const KILLBOX_TRACE_MASK: i32 = 0x2010003;
+/// Killbox damage amount / mod / flags (`game.damage(..., 100000, ..., 21, 32)`).
+pub const KILLBOX_DAMAGE: i32 = 100000;
+pub const KILLBOX_DAMAGE_TYPE: i32 = 21;
+pub const KILLBOX_DAMAGE_FLAGS: i32 = 32;
+
+/// Obstruction explosion effect (`crush` emits `q2:explosion1`).
+pub const CRUSH_EXPLOSION_EFFECT: &str = "q2:explosion1";
+/// Secret-touch talk sound (`door_secret_touch`).
+pub const SECRET_TALK_SOUND: &str = "misc/talk1.wav";
+/// Linear callback prefix (`new Q2LinearMotion("q2:base/linear")`); the five
+/// linear think names are `q2_motion::linear_think_names(LINEAR_CALLBACK_PREFIX)`
+/// and execute in the `q2_motion` engine, not in `MoverLiveState`.
+pub const LINEAR_CALLBACK_PREFIX: &str = "q2:base/linear";
 
 // ---------------------------------------------------------------------------
 // Platform geometry / state
@@ -895,6 +908,110 @@ pub trait MoverLiveHost {
     fn think_active(&self, _actor: SavedActorId) -> bool {
         false
     }
+    /// Body exists (`host.bodies.read(other) !== null` in `crush`).
+    fn has_body(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    /// Live entity exists (`game.entity(other) !== null`).
+    fn has_entity(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    /// Combat entry exists (`host.combat.read(victim) !== null` in `killQ2Box`).
+    fn has_combat(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    /// Solid type is `none` (`live.solid === "none"` in `killQ2Box`).
+    fn solid_is_none(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    /// Box trace (`host.trace` with the entity's origin/bounds, ignoring the
+    /// entity itself, mask `KILLBOX_TRACE_MASK`).
+    fn trace_box(&self, _actor: SavedActorId) -> MoverBoxTrace {
+        MoverBoxTrace::default()
+    }
+    /// Effect emission (`host.emit({ kind: "effect", ... })`).
+    fn emit_effect(&mut self, _effect: &str, _origin: [f64; 3]) {}
+    /// Centerprint (`host.emit({ kind: "centerprint", actor, text })`).
+    fn centerprint(&mut self, _actor: SavedActorId, _text: &str) {}
+    /// Spawn string field (`entity.spawn.values.get(key)`, e.g. `pathtarget`).
+    fn spawn_text(&self, _actor: SavedActorId, _key: &str) -> String {
+        String::new()
+    }
+    /// Spawn integer field (`integerField(entity.spawn, key)`, e.g. portal `style`).
+    fn spawn_int(&self, _actor: SavedActorId, _key: &str) -> i32 {
+        0
+    }
+    /// Enemy link (`entity.enemy`, the plat behind a `plat_trigger`).
+    fn enemy_of(&self, _actor: SavedActorId) -> Option<SavedActorId> {
+        None
+    }
+    /// Body angles (`game.body(entity).angles`).
+    fn body_angles(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Set angles (`game.move(entity, { angles })`).
+    fn set_angles(&mut self, _actor: SavedActorId, _angles: [f64; 3]) {}
+    /// Set bounds (`game.move(entity, { bounds })`).
+    fn set_bounds(&mut self, _actor: SavedActorId, _min: [f64; 3], _max: [f64; 3]) {}
+    /// Set die callback handle.
+    fn set_die(&mut self, _actor: SavedActorId, _die: Option<&str>) {}
+    /// Create combat (`host.combat.create` with `canTakeDamage: true`).
+    fn create_combat(&mut self, actor: SavedActorId, health: f64) {
+        self.set_health(actor, health);
+        self.set_can_take_damage(actor, true);
+    }
+}
+
+/// One `killQ2Box` box-trace result (`host.trace` over the entity box).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoverBoxTrace {
+    /// Actor hit (`trace.hit.kind === "actor"`), if any.
+    pub hit: Option<SavedActorId>,
+    pub start_solid: bool,
+    pub all_solid: bool,
+}
+
+/// Shared `portals()` helper: toggle every `func_areaportal` among
+/// `targets(target)` by its spawn `style`.
+fn mover_portals(host: &mut dyn MoverLiveHost, target: &str, open: bool) {
+    for portal in host.targets(target) {
+        if host.classname(portal).as_deref() == Some("func_areaportal") {
+            let style = portal_style(host.spawn_int(portal, "style"));
+            host.set_area_portal(style, open);
+        }
+    }
+}
+
+/// Shared `crush()` helper. Returns `false` after destroying a
+/// non-player/monster obstruction (blocked dispatch stops), `true` after
+/// damaging a player/monster victim for `entity_damage`.
+fn mover_crush(
+    actor: SavedActorId,
+    other: SavedActorId,
+    entity_damage: i32,
+    host: &mut dyn MoverLiveHost,
+) -> bool {
+    if !host.has_body(other) {
+        return false;
+    }
+    let origin = host.body_origin(other);
+    let outcome = crush_outcome(
+        host.is_player(other),
+        host.is_monster(other),
+        host.can_take_damage(other),
+    );
+    if crush_returns_false(outcome) {
+        if host.can_take_damage(other) {
+            host.damage(other, actor, actor, CRUSH_OBSTRUCTION_DAMAGE, CRUSH_DAMAGE_TYPE);
+        }
+        if host.has_entity(other) {
+            host.emit_effect(CRUSH_EXPLOSION_EFFECT, origin);
+            host.remove(other);
+        }
+        return false;
+    }
+    host.damage(other, actor, actor, entity_damage, CRUSH_DAMAGE_TYPE);
+    true
 }
 
 /// Live conveyor state (`func_conveyor` speed/count/spawnflags).
@@ -1021,17 +1138,18 @@ impl MoverLiveState {
         if plat.is_none() && !is_secret {
             return None;
         }
-        let dest = if has_destination {
-            Some([0.0, 0.0, 0.0])
-        } else {
-            None
-        };
+        // `linear.destination(entity)`: the live linear entry for this actor.
+        let dest = self
+            .linear
+            .iter()
+            .find(|entry| entry.actor.slot == actor.slot && entry.actor.generation == actor.generation)
+            .map(|entry| entry.destination);
         let locked = plat
             .map(|p| {
                 plat_traversal_locked(
                     p.state.phase,
                     p.has_targetname,
-                    has_destination,
+                    has_destination || dest.is_some(),
                     think_active,
                 )
             })
@@ -1102,17 +1220,57 @@ impl MoverLiveState {
             has_targetname,
             think_active: false,
         };
-        self.platforms.insert(mover_key(actor), live);
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
         host.set_solid(actor, "brush");
         host.set_motion(actor, "push");
-        host.show(actor);
+        self.platforms.insert(mover_key(actor), live);
+        host.set_use(actor, Some("plat_use"));
+        host.set_blocked(actor, Some("plat_blocked"));
+        if let Some(trigger) = host.create_trigger("plat_trigger") {
+            host.set_enemy(trigger, Some(actor));
+            host.set_visible(trigger, false);
+            host.set_bounds(trigger, plan.trigger_min, plan.trigger_max);
+            host.set_touch(trigger, Some("Touch_Plat_Center"));
+            host.set_solid(trigger, "trigger");
+        }
         if plan.needs_origin_move {
             host.set_origin(actor, plan.state.bottom);
         }
-        if let Some(trigger) = host.create_trigger("plat_trigger") {
-            host.set_visible(trigger, false);
-            host.set_solid(trigger, "trigger");
-            host.set_enemy(trigger, Some(actor));
+        host.show(actor);
+    }
+
+    /// `spawnSecret` plan (authored damage/wait default via `secret_damage` /
+    /// `secret_wait`; zero fields select the TS defaults 2 / 5).
+    pub fn spawn_secret_plan_full(
+        origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        forward: [f64; 3],
+        right: [f64; 3],
+        up: [f64; 3],
+        spawnflags: i32,
+        has_targetname: bool,
+        max_health: f64,
+        damage: i32,
+        wait: f64,
+    ) -> SecretSpawnPlan {
+        let state = secret_spawn_state(
+            origin,
+            bounds_min,
+            bounds_max,
+            forward,
+            right,
+            up,
+            spawnflags,
+            has_targetname,
+        );
+        let shootable = state.shootable;
+        SecretSpawnPlan {
+            state,
+            shootable,
+            damage: secret_damage(damage),
+            wait: secret_wait(wait),
+            combat_health: secret_combat(shootable, max_health),
         }
     }
 
@@ -1128,7 +1286,7 @@ impl MoverLiveState {
         has_targetname: bool,
         max_health: f64,
     ) -> SecretSpawnPlan {
-        let state = secret_spawn_state(
+        Self::spawn_secret_plan_full(
             origin,
             bounds_min,
             bounds_max,
@@ -1137,18 +1295,10 @@ impl MoverLiveState {
             up,
             spawnflags,
             has_targetname,
-        );
-        let shootable = state.shootable;
-        let dmg = secret_damage(0);
-        let wait = secret_wait(0.0);
-        let combat_health = secret_combat(shootable, max_health);
-        SecretSpawnPlan {
-            state,
-            shootable,
-            damage: dmg,
-            wait,
-            combat_health,
-        }
+            max_health,
+            0,
+            0.0,
+        )
     }
 
     /// Insert a spawned secret door.
@@ -1162,6 +1312,9 @@ impl MoverLiveState {
         host: &mut dyn MoverLiveHost,
     ) {
         let (sp, ac, dc) = secret_spawn_rates();
+        let combat_health = plan.combat_health;
+        let has_targetname = !targetname.is_empty();
+        let has_message = !message.is_empty();
         let live = SecretLive {
             state: plan.state,
             damage: plan.damage,
@@ -1173,9 +1326,20 @@ impl MoverLiveState {
             targetname,
             message,
         };
-        self.secrets.insert(mover_key(actor), live);
+        host.set_angles(actor, [0.0, 0.0, 0.0]);
         host.set_solid(actor, "brush");
         host.set_motion(actor, "push");
+        if let Some(health) = combat_health {
+            host.create_combat(actor, health);
+        }
+        self.secrets.insert(mover_key(actor), live);
+        host.set_use(actor, Some("door_secret_use"));
+        if combat_health.is_some() {
+            host.set_die(actor, Some("door_secret_die"));
+        } else if has_targetname && has_message {
+            host.set_touch(actor, Some("door_secret_touch"));
+        }
+        host.set_blocked(actor, Some("door_secret_blocked"));
         host.show(actor);
     }
 
@@ -1198,6 +1362,7 @@ impl MoverLiveState {
         );
         host.set_solid(actor, "brush");
         host.show(actor);
+        host.set_use(actor, Some("func_conveyor_use"));
     }
 
     /// `func_killbox` spawn.
@@ -1205,6 +1370,7 @@ impl MoverLiveState {
         self.killboxes.insert(mover_key(actor));
         host.set_visible(actor, false);
         host.set_solid(actor, "none");
+        host.set_use(actor, Some("func_killbox_use"));
     }
 
     /// `func_object` spawn.
@@ -1232,15 +1398,19 @@ impl MoverLiveState {
             bounds_min: shrunk_min,
             bounds_max: shrunk_max,
         };
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
         if release_immediately {
             host.schedule(actor, "func_object_release", object_release_delay(frame_seconds));
         } else {
             live.visible = false;
             live.solid_is_none = true;
+            host.set_visible(actor, false);
+            host.set_solid(actor, "none");
+            host.set_use(actor, Some("func_object_use"));
         }
         self.objects.insert(mover_key(actor), live);
-        host.set_solid(actor, "brush");
-        host.set_motion(actor, "push");
+        host.set_bounds(actor, shrunk_min, shrunk_max);
         host.show(actor);
         true
     }
@@ -1321,13 +1491,14 @@ impl MoverLiveState {
         host.move_to(actor, top, "plat_hit_top");
     }
 
-    /// `plat_use`.
+    /// `plat_use` (`self.think !== null ? undefined : down`).
     pub fn plat_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
         let think_active = self
             .platforms
             .get(&mover_key(actor))
             .map(|p| p.think_active)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || host.think_active(actor);
         if plat_use_action(think_active).is_some() {
             self.plat_go_down(actor, host);
         }
@@ -1341,11 +1512,12 @@ impl MoverLiveState {
         platform_actor: Option<SavedActorId>,
         host: &mut dyn MoverLiveHost,
     ) {
-        let _ = trigger_actor;
         if !host.is_player(other) || host.health(other) <= 0.0 {
             return;
         }
-        let Some(platform) = platform_actor else {
+        // `game.entity(self.enemy)`: caller-resolved platform wins, else the
+        // trigger's enemy link (set by `spawn_plat`).
+        let Some(platform) = platform_actor.or_else(|| host.enemy_of(trigger_actor)) else {
             return;
         };
         let phase = self.platforms.get(&mover_key(platform)).map(|p| p.state.phase);
@@ -1363,19 +1535,10 @@ impl MoverLiveState {
         other: SavedActorId,
         host: &mut dyn MoverLiveHost,
     ) {
-        let is_player = host.is_player(other);
-        let is_monster = host.is_monster(other);
-        let can = host.can_take_damage(other);
-        let outcome = crush_outcome(is_player, is_monster, can);
-        if crush_returns_false(outcome) {
-            // Non-person: 100k damage then remove (crush returns false).
-            host.damage(other, actor, actor, CRUSH_OBSTRUCTION_DAMAGE, CRUSH_DAMAGE_TYPE);
-            host.remove(other);
+        let dmg = self.platforms.get(&mover_key(actor)).map(|p| p.damage).unwrap_or(PLAT_DAMAGE_DEFAULT);
+        if !mover_crush(actor, other, dmg, host) {
             return;
         }
-        // Person victim takes entity damage.
-        let dmg = self.platforms.get(&mover_key(actor)).map(|p| p.damage).unwrap_or(PLAT_DAMAGE_DEFAULT);
-        host.damage(other, actor, actor, dmg, CRUSH_DAMAGE_TYPE);
         let phase = self.platforms.get(&mover_key(actor)).map(|p| p.state.phase);
         match phase.and_then(plat_blocked_action) {
             Some("down") => self.plat_go_down(actor, host),
@@ -1388,19 +1551,15 @@ impl MoverLiveState {
 
     /// `door_secret_done`.
     pub fn secret_done(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
-        if let Some(live) = self.secrets.get(&mover_key(actor)) {
-            if live.state.shootable {
-                host.set_health(actor, 0.0);
-                host.set_can_take_damage(actor, true);
-            }
+        let Some(live) = self.secrets.get(&mover_key(actor)) else {
+            return;
+        };
+        let (shootable, target) = (live.state.shootable, live.target.clone());
+        if shootable {
+            host.set_health(actor, 0.0);
+            host.set_can_take_damage(actor, true);
         }
-        // `portals(self, game, false)` — close every func_areaportal target.
-        for portal in host.targets("areaportal") {
-            if host.classname(portal).as_deref() == Some("func_areaportal") {
-                // style comes from portal spawn; host owns the value.
-                host.set_area_portal(0, false);
-            }
-        }
+        mover_portals(host, &target, false);
     }
 
     /// `door_secret_move6` (`secretHome`).
@@ -1445,22 +1604,19 @@ impl MoverLiveState {
     /// `door_secret_use`.
     pub fn secret_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
         let origin = host.body_origin(actor);
-        let (first, at_home) = match self.secrets.get(&mover_key(actor)) {
-            Some(live) => {
-                let at_home = origin == live.state.home;
-                (live.state.first, at_home)
-            }
+        let (first, at_home, target) = match self.secrets.get(&mover_key(actor)) {
+            Some(live) => (
+                live.state.first,
+                secret_at_home(origin, &live.state),
+                live.target.clone(),
+            ),
             None => return,
         };
         if !at_home {
             return;
         }
         host.move_to(actor, first, "door_secret_move1");
-        for portal in host.targets("areaportal") {
-            if host.classname(portal).as_deref() == Some("func_areaportal") {
-                host.set_area_portal(0, true);
-            }
-        }
+        mover_portals(host, &target, true);
     }
 
     /// `door_secret_die`.
@@ -1476,26 +1632,28 @@ impl MoverLiveState {
             return;
         }
         let now = host.now();
-        let throttled = self
-            .secrets
-            .get(&mover_key(actor))
-            .map(|s| secret_message_throttled(s.state.message_time, now))
-            .unwrap_or(true);
-        if throttled {
+        let Some(live) = self.secrets.get(&mover_key(actor)) else {
+            return;
+        };
+        if secret_message_throttled(live.state.message_time, now) {
             return;
         }
+        let message = live.message.clone();
         if let Some(live) = self.secrets.get_mut(&mover_key(actor)) {
             live.state.message_time = now + SECRET_MESSAGE_INTERVAL;
         }
-        host.sound(other, "misc/talk1.wav");
+        host.centerprint(other, &message);
+        // `game.sound(game.entity(contact.other) ?? self, ...)`.
+        let sound_actor = if host.has_entity(other) { other } else { actor };
+        host.sound(sound_actor, SECRET_TALK_SOUND);
     }
 
     /// `door_secret_blocked`.
     pub fn secret_blocked(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn MoverLiveHost) {
-        let is_person = host.is_player(other) || host.is_monster(other);
-        if !is_person {
-            host.damage(other, actor, actor, CRUSH_OBSTRUCTION_DAMAGE, CRUSH_DAMAGE_TYPE);
-            host.remove(other);
+        let dmg = self.secrets.get(&mover_key(actor)).map(|s| s.damage).unwrap_or(SECRET_DAMAGE_DEFAULT);
+        // Non-person obstructions crush immediately, without the throttle.
+        if !host.is_player(other) && !host.is_monster(other) {
+            mover_crush(actor, other, dmg, host);
             return;
         }
         let now = host.now();
@@ -1510,8 +1668,7 @@ impl MoverLiveState {
         if let Some(live) = self.secrets.get_mut(&mover_key(actor)) {
             live.state.blocked_time = now + SECRET_BLOCK_INTERVAL;
         }
-        let dmg = self.secrets.get(&mover_key(actor)).map(|s| s.damage).unwrap_or(SECRET_DAMAGE_DEFAULT);
-        host.damage(other, actor, actor, dmg, CRUSH_DAMAGE_TYPE);
+        mover_crush(actor, other, dmg, host);
     }
 
     // -- elevator / conveyor / killbox / object -----------------------------
@@ -1527,8 +1684,9 @@ impl MoverLiveState {
                     live.enemy = Some(t);
                     live.visible = false;
                 }
+                host.set_enemy(actor, Some(t));
                 host.set_visible(actor, false);
-                host.set_visible(t, false);
+                host.set_use(actor, Some("trigger_elevator_use"));
             }
             _ => {
                 host.diagnostic(elevator_train_diagnostic(&target));
@@ -1545,21 +1703,17 @@ impl MoverLiveState {
     ) {
         let train = self.elevators.get(&mover_key(actor)).and_then(|e| e.enemy);
         let Some(train) = train else { return };
-        // train think must be null.
-        // Host owns `nextThink`; we check via think_active surrogate.
-        // If think active, early return (TS checks `train.nextThink !== null`).
-        // The host seam exposes no direct nextThink; treat as always ready when
-        // the live table has no pending elevator think.
-        let _ = other;
-        let corner_name = "corner"; // host resolves pathtarget via `other` spawn
-        let corner = host.pick_target(corner_name);
-        // Fallback: try to find any corner the host knows; diagnostic if missing.
-        match corner {
-            Some(c) => {
-                host.resume_train_at(train, c);
+        // `train.nextThink !== null` keeps the elevator idle.
+        if host.think_active(train) {
+            return;
+        }
+        let path = host.spawn_text(other, "pathtarget");
+        match host.pick_target(&path) {
+            Some(corner) => {
+                host.resume_train_at(train, corner);
             }
             None => {
-                host.diagnostic(elevator_corner_diagnostic(""));
+                host.diagnostic(elevator_corner_diagnostic(&path));
             }
         }
     }
@@ -1574,17 +1728,53 @@ impl MoverLiveState {
         }
     }
 
-    /// `func_killbox_use` (`killQ2Box`).
+    /// `killQ2Box` (`foundation/scenery.ts`): damage every combat actor the
+    /// box trace holds until the box is clear. Returns whether it cleared.
+    pub fn kill_q2_box(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) -> bool {
+        loop {
+            let trace = host.trace_box(actor);
+            let Some(victim) = trace.hit else {
+                return !trace.start_solid && !trace.all_solid;
+            };
+            if !host.has_combat(victim) {
+                return false;
+            }
+            host.damage(victim, actor, actor, KILLBOX_DAMAGE, KILLBOX_DAMAGE_TYPE);
+            if !host.has_entity(victim) {
+                // Foreign actors retain solid state; requery instead of
+                // assuming death unlinked them.
+                let next = host.trace_box(actor);
+                return next.hit != Some(victim);
+            }
+            if !host.solid_is_none(victim) {
+                return false;
+            }
+        }
+    }
+
+    /// `func_killbox_use` (`killQ2Box(self, game)`; result discarded in TS).
     pub fn killbox_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
-        host.set_visible(actor, false);
-        host.set_solid(actor, "none");
-        host.remove(actor);
+        self.kill_q2_box(actor, host);
+    }
+
+    /// `func_object_touch` (plane-aware: `contact.plane === null` returns).
+    pub fn object_touch_plane(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        plane_normal_z: Option<f64>,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let Some(normal_z) = plane_normal_z else {
+            return;
+        };
+        self.object_touch(actor, other, normal_z, host);
     }
 
     /// `func_object_touch`.
     pub fn object_touch(
         &mut self,
-        _actor: SavedActorId,
+        actor: SavedActorId,
         other: SavedActorId,
         normal_z: f64,
         host: &mut dyn MoverLiveHost,
@@ -1592,13 +1782,18 @@ impl MoverLiveState {
         if !object_touch_crushes(normal_z, host.can_take_damage(other)) {
             return;
         }
-        let dmg = 100;
-        host.damage(other, _actor, _actor, dmg, CRUSH_DAMAGE_TYPE);
+        let dmg = self
+            .objects
+            .get(&mover_key(actor))
+            .map(|o| o.damage)
+            .unwrap_or(OBJECT_DAMAGE_DEFAULT);
+        host.damage(other, actor, actor, dmg, CRUSH_DAMAGE_TYPE);
     }
 
     /// `func_object_release`.
     pub fn object_release(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
         host.set_motion(actor, "toss");
+        host.set_touch(actor, Some("func_object_touch"));
     }
 
     /// `func_object_use`.
@@ -1608,9 +1803,105 @@ impl MoverLiveState {
             live.solid_is_none = false;
         }
         host.set_visible(actor, true);
+        host.set_use(actor, None);
         host.set_solid(actor, "brush");
+        let (bounds_min, bounds_max) = host.body_bounds(actor);
+        host.set_bounds(actor, bounds_min, bounds_max);
+        self.kill_q2_box(actor, host);
         host.show(actor);
         self.object_release(actor, host);
+    }
+
+    // -- name dispatch (`Q2BaseMoverEntities::callbacks`) -------------------
+    //
+    // Each dispatcher returns `true` when the name belongs to this module
+    // (the `BASE_MOVER_*` tables). The five linear think names spread from
+    // `linear.callbacks.think` in TS execute in the `q2_motion` engine under
+    // `LINEAR_CALLBACK_PREFIX`, so `dispatch_think` leaves them unhandled.
+
+    /// Dispatch a think callback by name (`callbacks.think` minus linear).
+    pub fn dispatch_think(&mut self, name: &str, actor: SavedActorId, host: &mut dyn MoverLiveHost) -> bool {
+        match name {
+            "plat_hit_bottom" => self.plat_hit_bottom(actor, host),
+            "plat_hit_top" => self.plat_hit_top(actor, host),
+            "plat_go_down" => self.plat_go_down(actor, host),
+            "plat_go_up" => self.plat_go_up(actor, host),
+            "door_secret_done" => self.secret_done(actor, host),
+            "door_secret_move6" => self.secret_home(actor, host),
+            "door_secret_move5" => self.secret_return_pause(actor, host),
+            "door_secret_move4" => self.secret_return(actor, host),
+            "door_secret_move3" => self.secret_opened(actor, host),
+            "door_secret_move2" => self.secret_second(actor, host),
+            "door_secret_move1" => self.secret_pause(actor, host),
+            "trigger_elevator_init" => self.elevator_init(actor, host),
+            "func_object_release" => self.object_release(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Dispatch a use callback by name (`callbacks.use`).
+    pub fn dispatch_use(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MoverLiveHost,
+    ) -> bool {
+        match name {
+            "plat_use" => self.plat_use(actor, host),
+            "door_secret_use" => self.secret_use(actor, host),
+            "trigger_elevator_use" => self.elevator_use(actor, other, host),
+            "func_conveyor_use" => self.conveyor_use(actor, host),
+            "func_killbox_use" => self.killbox_use(actor, host),
+            "func_object_use" => self.object_use(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Dispatch a touch callback by name (`callbacks.touch`).
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        platform_actor: Option<SavedActorId>,
+        plane_normal_z: Option<f64>,
+        host: &mut dyn MoverLiveHost,
+    ) -> bool {
+        match name {
+            "Touch_Plat_Center" => self.plat_touch(actor, other, platform_actor, host),
+            "door_secret_touch" => self.secret_touch(actor, other, host),
+            "func_object_touch" => self.object_touch_plane(actor, other, plane_normal_z, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Dispatch a die callback by name (`callbacks.die`).
+    pub fn dispatch_die(&mut self, name: &str, actor: SavedActorId, host: &mut dyn MoverLiveHost) -> bool {
+        match name {
+            "door_secret_die" => self.secret_die(actor, host),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Dispatch a blocked callback by name (`callbacks.blocked`).
+    pub fn dispatch_blocked(
+        &mut self,
+        name: &str,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MoverLiveHost,
+    ) -> bool {
+        match name {
+            "plat_blocked" => self.plat_blocked(actor, other, host),
+            "door_secret_blocked" => self.secret_blocked(actor, other, host),
+            _ => return false,
+        }
+        true
     }
 
     // -- checkpoint capture/restore ----------------------------------------
