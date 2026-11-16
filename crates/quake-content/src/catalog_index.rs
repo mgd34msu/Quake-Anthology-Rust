@@ -1187,6 +1187,31 @@ fn inspect_mod_dir(physical: &std::path::Path, _name: &str) -> Option<(Vec<Strin
             }
         }
     }
+    // `inspectModDirectory` also scans archive entries for program names
+    // (`vm/qagame.qvm`, `progs.dat`, native modules) so the mod sniff sees
+    // programs that only live inside pak/pk3 archives, not loose files.
+    for archive_path in &archives.clone() {
+        let base_name = basename(archive_path);
+        let format = archive_format(base_name);
+        if let Some(fmt) = format {
+            if let Ok(opened) = crate::archive_open::open_archive_file(archive_path, Some(fmt)) {
+                for entry in opened.entries().iter().filter(|entry| !entry.is_directory) {
+                    program_names.push(entry.path.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    // Q3 `vm/qagame.qvm` is discovered even when it only exists as a nested
+    // loose directory (`vm/` under the mod root).
+    if physical.join("vm").exists() {
+        let qvm = physical.join("vm").join("qagame.qvm");
+        if qvm.is_file() {
+            let entry = "vm/qagame.qvm".to_string();
+            if !program_names.contains(&entry) {
+                program_names.push(entry);
+            }
+        }
+    }
     if archives.is_empty() && !has_content {
         let lowers: Vec<String> = program_names
             .iter()
@@ -1205,6 +1230,133 @@ fn inspect_mod_dir(physical: &std::path::Path, _name: &str) -> Option<(Vec<Strin
     archives.sort();
     program_names.sort();
     Some((archives, program_names))
+}
+
+// ---------------------------------------------------------------------------
+// Native / QVM load-discovery sync FS legs (`discoverInstalledContent`
+// `hasProgram` / `looseHas` / `missingPrograms` + `q3NativeModules`).
+// ---------------------------------------------------------------------------
+
+/// `looseHas` in `catalog/index.ts`: case-insensitive nested walk for
+/// `vm/qagame.qvm` and similar paths.
+pub fn loose_has_sync(root: &str, program: &str) -> bool {
+    let parts: Vec<String> = program.to_ascii_lowercase().split('/').map(|s| s.to_string()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut dir = std::path::PathBuf::from(root);
+    for (idx, part) in parts.iter().enumerate() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        let mut found: Option<std::path::PathBuf> = None;
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_ascii_lowercase() == *part {
+                found = Some(entry.path());
+                break;
+            }
+        }
+        let path = match found {
+            Some(p) => p,
+            None => return false,
+        };
+        if idx == parts.len() - 1 {
+            return path.is_file();
+        }
+        dir = path;
+    }
+    false
+}
+
+/// Archives-side `hasProgram` leg: scan archive entries (lowercased) for
+/// the requested program, mirroring `archivePrograms` in TS.
+pub fn archive_has_program(archives: &[SyncCatalogArchive], program: &str) -> bool {
+    let needle = program.to_ascii_lowercase();
+    for archive in archives {
+        if let Ok(opened) = crate::archive_open::open_archive_file(&archive.path, Some(&archive.format)) {
+            if opened.entries().iter().any(|e| e.path.to_ascii_lowercase() == needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Full `hasProgram` for a product and program (archive entries plus
+/// loose roots, case-insensitive nested).
+pub fn has_program_sync(product: &SyncCatalogProduct, program: &str) -> bool {
+    if archive_has_program(&product.archives, program) {
+        return true;
+    }
+    for root in product.loose_root.iter().chain(product.user_root.iter()) {
+        if loose_has_sync(root, program) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `missingPrograms` in TS: walk the base chain and collect every
+/// `requiredPrograms` entry not found in either its own directory or its
+/// base chain's directories/archives.
+pub fn missing_programs_sync(catalog: &SyncInstalledCatalog, product_id: &str) -> Result<Vec<String>, String> {
+    let product = catalog.product(product_id)?;
+    let expectation_id = product.expectation_id.clone();
+    let mut chain: Vec<&SyncCatalogProduct> = Vec::new();
+    let mut current = Some(catalog.product(product_id)?);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(p) = current {
+        if !seen.insert(p.expectation_id.clone()) {
+            break;
+        }
+        chain.push(p);
+        current = p.base_product.as_deref().and_then(|id| catalog.products.iter().find(|prod| prod.expectation_id == id));
+    }
+    let expectation: Vec<String> = crate::catalog_products::EXPECTED_PRODUCTS
+        .iter()
+        .find(|exp| exp.id == expectation_id)
+        .map(|exp| exp.required_programs.iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    let mut missing = Vec::new();
+    for program in expectation {
+        let found = chain.iter().any(|prod| has_program_sync(prod, &program));
+        if !found {
+            missing.push(program.to_string());
+        }
+    }
+    Ok(missing)
+}
+
+/// Native `Sys_LoadDll` discovery: which of `qagamex86.dll` /
+/// `qagamei386.so` are present in the discovered program names
+/// (`q3NativeModules`).
+pub fn native_programs_for(program_names: &[String]) -> Vec<String> {
+    let lowers: Vec<String> = program_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    // `q3NativeModules` is case-sensitive on the program names collected
+    // from `inspectModDirectory` (which are lowercased). Match exactly.
+    Q3_NATIVE_MODULES
+        .iter()
+        .copied()
+        .filter(|name| lowers.iter().any(|low| low == *name))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// QVM presence check for `vm/qagame.qvm` (loose or archived).
+pub fn qvm_present_sync(product: &SyncCatalogProduct) -> bool {
+    has_program_sync(product, "vm/qagame.qvm")
+}
+
+/// QC trajectory inspect glue: discovers whether any discovered
+/// `QcTrajectoryBinding` exists for the product's artifact. This is the
+/// sync FS leg for `inspectQcTrajectoryBindings` (bytecode scan stays in
+/// the guest crate); the catalog layer only reports whether the
+/// artifact's discovery saw a `qwprogs.dat`/`progs.dat` program to
+/// inspect. Real binding extraction runs via
+/// `crate::catalog_weapon_resources` QC discovery.
+pub fn qc_trajectory_artifact_present(product: &SyncCatalogProduct) -> bool {
+    has_program_sync(product, "progs.dat") || has_program_sync(product, "qwprogs.dat")
 }
 
 #[cfg(test)]

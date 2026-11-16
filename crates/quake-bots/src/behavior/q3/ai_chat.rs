@@ -1340,6 +1340,245 @@ pub fn bot_chat_kill_probed<H: BotChatProbe>(
     true
 }
 
+/// Probed `botChatEnemySuicide` (adds valid-position + visible-enemy probes).
+pub fn bot_chat_enemy_suicide_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{easy_client_name, GT_TEAM, GT_TOURNAMENT};
+    if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_KILL as i32);
+    if context.game_type() >= GT_TEAM
+        || context.game_type() == GT_TOURNAMENT
+        || bot_chat_random_refused(context, chance)
+    {
+        return false;
+    }
+    if !bot_valid_chat_position(host, state) || bot_visible_enemies(host, context, state) {
+        return false;
+    }
+    let name = if state.enemy >= 0 {
+        easy_client_name(context, state.enemy, 32)
+    } else {
+        String::new()
+    };
+    bot_initial_chat(context, state, "enemy_suicide", &[Some(&name)]);
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
+/// Probed `botChatHitTalking` (adds `botValidChatPosition`).
+pub fn bot_chat_hit_talking_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{client_name, GT_TEAM, GT_TOURNAMENT};
+    if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
+        return false;
+    }
+    let attacker = state.last_hurt_client;
+    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_HITTALKING as i32);
+    if context.game_type() >= GT_TEAM
+        || context.game_type() == GT_TOURNAMENT
+        || bot_chat_random_refused(context, chance * 0.5)
+    {
+        return false;
+    }
+    if !bot_valid_chat_position(host, state) {
+        return false;
+    }
+    let attacker_name = client_name(context, attacker, 32);
+    let missionpack = state.product == "missionpack";
+    // Source passes lasthurt_client, not lasthurt_mod, here.
+    let weapon = bot_weapon_name_for_means_of_death(attacker, missionpack).to_string();
+    bot_initial_chat(
+        context,
+        state,
+        "hit_talking",
+        &[Some(&attacker_name), Some(&weapon)],
+    );
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
+/// Probed `botChatHitNoDeath` (adds valid-position + visible-enemy +
+/// enemy-shooting probes).
+pub fn bot_chat_hit_no_death_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{client_name, GT_TEAM, GT_TOURNAMENT};
+    let attacker = state.last_hurt_client;
+    if attacker == 0 || attacker == state.client || attacker < 0 || attacker >= MAX_CLIENTS {
+        return false;
+    }
+    if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_HITNODEATH as i32);
+    if context.game_type() >= GT_TEAM
+        || context.game_type() == GT_TOURNAMENT
+        || bot_chat_random_refused(context, chance * 0.5)
+    {
+        return false;
+    }
+    if !bot_valid_chat_position(host, state)
+        || bot_visible_enemies(host, context, state)
+        || crate::behavior::q3::ai_combat::entity_is_shooting(
+            &crate::behavior::q3::ai_combat::bot_entity_info(context, state.enemy),
+        )
+    {
+        return false;
+    }
+    let attacker_name = client_name(context, attacker, 32);
+    let missionpack = state.product == "missionpack";
+    let weapon = bot_weapon_name_for_means_of_death(state.last_hurt_mod, missionpack).to_string();
+    bot_initial_chat(
+        context,
+        state,
+        "hit_nodeath",
+        &[Some(&attacker_name), Some(&weapon)],
+    );
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
+/// Probed `botChatHitNoKill` (adds valid-position + visible-enemy +
+/// enemy-shooting probes).
+pub fn bot_chat_hit_no_kill_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{client_name, GT_TEAM, GT_TOURNAMENT};
+    if bot_chat_unavailable(context, state) || bot_num_active_players(context) <= 1 {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_HITNOKILL as i32);
+    if context.game_type() >= GT_TEAM
+        || context.game_type() == GT_TOURNAMENT
+        || bot_chat_random_refused(context, chance * 0.5)
+    {
+        return false;
+    }
+    if !bot_valid_chat_position(host, state)
+        || bot_visible_enemies(host, context, state)
+        || crate::behavior::q3::ai_combat::entity_is_shooting(
+            &crate::behavior::q3::ai_combat::bot_entity_info(context, state.enemy),
+        )
+    {
+        return false;
+    }
+    let enemy_mod = if state.enemy >= 0 {
+        context
+            .states
+            .get(state.enemy as usize)
+            .map(|s| s.last_hurt_mod)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let name = client_name(context, state.enemy, 32);
+    let missionpack = state.product == "missionpack";
+    let weapon = bot_weapon_name_for_means_of_death(enemy_mod, missionpack).to_string();
+    bot_initial_chat(context, state, "hit_nokill", &[Some(&name), Some(&weapon)]);
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
+/// Probed `botChatRandom` (adds valid-position + visible-enemy probes).
+pub fn bot_chat_random_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_definitions::BotLongTermGoal;
+    use crate::behavior::q3::ai_orders::{easy_client_name, GT_TEAM, GT_TOURNAMENT};
+    fn f(v: f64) -> f64 {
+        v as f32 as f64
+    }
+    if context
+        .cvars
+        .get("bot_nochat")
+        .map(|c| c.integer_value != 0)
+        .unwrap_or(false)
+        || crate::behavior::q3::ai_combat::bot_is_observer(context, state)
+        || state.last_chat_time > f(context.time - TIME_BETWEEN_CHATTING as f64)
+    {
+        return false;
+    }
+    if context.game_type() == GT_TOURNAMENT
+        || state.ltg_type == BotLongTermGoal::TEAMHELP as i32
+        || state.ltg_type == BotLongTermGoal::TEAMACCOMPANY as i32
+        || state.ltg_type == BotLongTermGoal::RUSHBASE as i32
+    {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_RANDOM as i32);
+    if context.random() > f(state.think_time * f(0.1)) {
+        return false;
+    }
+    let fastchat = context
+        .cvars
+        .get("bot_fastchat")
+        .map(|c| c.integer_value != 0)
+        .unwrap_or(false);
+    if !fastchat && (context.random() > chance || context.random() > 0.25) {
+        return false;
+    }
+    if bot_num_active_players(context) <= 1
+        || !bot_valid_chat_position(host, state)
+        || bot_visible_enemies(host, context, state)
+    {
+        return false;
+    }
+    let name = if state.last_killed_player == state.client {
+        bot_random_opponent_name(context, state)
+    } else {
+        easy_client_name(context, state.last_killed_player, 32)
+    };
+    if context.game_type() >= GT_TEAM {
+        context
+            .library
+            .actions
+            .command(state.client as usize, "vtaunt");
+        return false;
+    }
+    let type_ = if context.random()
+        < bot_characteristic(context, state, BotCharacteristic::CHAT_MISC as i32)
+    {
+        "random_misc"
+    } else {
+        "random_insult"
+    };
+    let opponent = bot_random_opponent_name(context, state);
+    let map_title = bot_map_title(context);
+    let weapon = bot_random_weapon_name(context);
+    bot_initial_chat(
+        context,
+        state,
+        type_,
+        &[
+            Some(&opponent),
+            Some(&name),
+            Some(INVALID_VARIABLE),
+            Some(INVALID_VARIABLE),
+            Some(&map_title),
+            Some(&weapon),
+        ],
+    );
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
 /// `botValidChatPosition` port.
 pub fn bot_valid_chat_position<
     H: crate::behavior::q3::ai_navigation::MovementHost + crate::behavior::q3::ai_combat::CombatHost,

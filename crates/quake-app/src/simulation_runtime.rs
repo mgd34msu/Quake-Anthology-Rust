@@ -63,7 +63,7 @@ use quake_guest::qvm_memory::QvmMemory;
 use quake_guest::qvm_module::{QvmGame, QvmModule};
 use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
-use quake_contracts::identity::ActorId;
+use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::pickups::{PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile};
 use quake_world::gameplay::{
@@ -79,6 +79,9 @@ use crate::native_mod_shell::{native_mod_tick, prepare_native_mod_with_bytes, Pr
 use crate::network_family_hosts::{q1_visual, Q1EntityState, Q1SimulationSeam};
 use crate::network_hosts::PendingCommand;
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
+use crate::sim_foreign_strategies::{
+    flag_mode, DeathballRules, FlagMatchRules, HordeRules, TagRules,
+};
 use crate::sim_network_families::{q1_armor_bits, q1_client_powerup_bits, q1_weapon_bit};
 use crate::simulation_events::OwnedEvents;
 
@@ -125,6 +128,174 @@ impl SourceRuntime {
                 | SourceRuntimeKind::Q2NativeRerelease
         )
     }
+}
+
+/// `PlayerAdmission` (`types.ts`): the admitted actor plus its standing
+/// view height. Returned by [`SharedSimulation::admit_player`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerAdmission {
+    pub actor: ActorId,
+    pub view_height: f64,
+}
+
+/// Foreign-match composition selected at load (`loadSimulation` depth).
+/// Mirrors `ForeignMatchRules` (`foreign-match-rules.ts`): one match
+/// provider selects at most one foreign strategy, but the live
+/// [`ForeignMatchState`] holds every strategy so `tick`, `release` and
+/// `blocks_checkpoint` always cover the active leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignComposition {
+    Deathmatch,
+    Deathball,
+    Tag,
+    Lmctf,
+    Ctf,
+    Horde,
+}
+
+impl ForeignComposition {
+    /// Provider string that selects this composition (`recipe.match.provider`).
+    pub fn provider(self) -> &'static str {
+        match self {
+            ForeignComposition::Deathmatch => "deathmatch",
+            ForeignComposition::Deathball => "q2:deathball",
+            ForeignComposition::Tag => "q2:tag",
+            ForeignComposition::Lmctf => "q2:lmctf",
+            ForeignComposition::Ctf => "q1:ctf",
+            ForeignComposition::Horde => "q3:horde",
+        }
+    }
+
+    /// TS spelling of the composition.
+    pub fn name(self) -> &'static str {
+        match self {
+            ForeignComposition::Deathmatch => "deathmatch",
+            ForeignComposition::Deathball => "deathball",
+            ForeignComposition::Tag => "tag",
+            ForeignComposition::Lmctf => "lmctf",
+            ForeignComposition::Ctf => "ctf",
+            ForeignComposition::Horde => "horde",
+        }
+    }
+}
+
+/// Live foreign-match state: the selected composition plus one rule
+/// instance per strategy. `Flags.mode` is set at load when the flag
+/// strategy is selected; Deathball/Tag/Horde are pure `active` gates
+/// over the selected provider, so their instances hold tick state only.
+#[derive(Clone, Debug)]
+pub struct ForeignMatchState {
+    pub composition: ForeignComposition,
+    pub deathball: DeathballRules,
+    pub tag: TagRules,
+    pub flags: FlagMatchRules,
+    pub horde: HordeRules,
+}
+
+impl Default for ForeignMatchState {
+    fn default() -> Self {
+        Self {
+            composition: ForeignComposition::Deathmatch,
+            deathball: DeathballRules::new(),
+            tag: TagRules::new(),
+            flags: FlagMatchRules::new(),
+            horde: HordeRules::new(),
+        }
+    }
+}
+
+/// Match provider inferred from the game kind (`options.recipe` +
+/// `runtime.product`, the Rust analogue of `recipe.match.provider`).
+/// The Rust `SimulationOptions` carries the product string only, so the
+/// provider is derived the way `runtime_for_product` derives the
+/// runtime kind: the first foreign token present wins, otherwise the
+/// family deathmatch provider (which activates no foreign strategy).
+pub fn foreign_match_provider(
+    options: &SimulationOptions,
+    runtime: &SourceRuntime,
+) -> &'static str {
+    let haystack = format!("{} {}", options.recipe, runtime.product).to_ascii_lowercase();
+    if haystack.contains("lmctf") {
+        "q2:lmctf"
+    } else if haystack.contains("deathball") {
+        "q2:deathball"
+    } else if haystack.contains("horde") {
+        "q3:horde"
+    } else if haystack.contains("ctf") {
+        "q1:ctf"
+    } else if haystack.contains("tag") {
+        "q2:tag"
+    } else {
+        match runtime.kind {
+            SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease => "q2:deathmatch",
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => "q3:deathmatch",
+            _ => "q1:deathmatch",
+        }
+    }
+}
+
+/// Foreign composition selected at load by game kind: the runtime
+/// family gates decide which strategies can be active, exactly like
+/// the TS `foreignMatchMode` checks (`mode == "deathmatch"` plus the
+/// family gate per strategy).
+pub fn foreign_composition_for(
+    options: &SimulationOptions,
+    runtime: &SourceRuntime,
+) -> ForeignComposition {
+    let provider = foreign_match_provider(options, runtime);
+    let mode_deathmatch = options.mode == "deathmatch";
+    let family_is_q2 = matches!(
+        runtime.kind,
+        SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease
+    );
+    let source_is_q1 = matches!(runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec);
+    let source_is_q3 = matches!(runtime.kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm);
+    if HordeRules::active(provider, source_is_q3) {
+        return ForeignComposition::Horde;
+    }
+    if TagRules::active(provider, mode_deathmatch, family_is_q2) {
+        return ForeignComposition::Tag;
+    }
+    match flag_mode(provider, mode_deathmatch, source_is_q1) {
+        Some(crate::sim_foreign_strategies::FlagMode::Lmctf) => {
+            return ForeignComposition::Lmctf
+        }
+        Some(crate::sim_foreign_strategies::FlagMode::Ctf) => {
+            return ForeignComposition::Ctf
+        }
+        None => {}
+    }
+    if DeathballRules::active(provider, mode_deathmatch, family_is_q2) {
+        return ForeignComposition::Deathball;
+    }
+    ForeignComposition::Deathmatch
+}
+
+/// `SharedSimulation::load` composition selection: build the foreign
+/// state for the selected game kind, arming the flag leg when selected.
+pub fn foreign_match_state_for(
+    options: &SimulationOptions,
+    runtime: &SourceRuntime,
+) -> ForeignMatchState {
+    let composition = foreign_composition_for(options, runtime);
+    let mut state = ForeignMatchState {
+        composition,
+        ..ForeignMatchState::default()
+    };
+    match composition {
+        ForeignComposition::Lmctf => {
+            state.flags.mode = Some(crate::sim_foreign_strategies::FlagMode::Lmctf)
+        }
+        ForeignComposition::Ctf => {
+            state.flags.mode = Some(crate::sim_foreign_strategies::FlagMode::Ctf)
+        }
+        _ => {}
+    }
+    state
 }
 
 /// `Q1` base weapons in `WEAPONS` order (`network-q1.ts`): axe carries
@@ -379,6 +550,9 @@ pub struct SharedSimulation {
     supply_applied_destinations: usize,
     teleport_observations: Vec<TeleportObservation>,
     equipment_inputs: HashMap<u32, EquipmentInput>,
+    // W10-sim-wire foreign composition selected at load by game kind
+    // (`loadSimulation` depth): the live `ForeignMatchRules` state.
+    foreign: ForeignMatchState,
 }
 
 fn spawn_synthetic_q1(
@@ -534,6 +708,7 @@ impl SharedSimulation {
             )?),
             _ => None,
         };
+        let foreign = foreign_match_state_for(&options, &runtime);
         let registry = SessionActorRegistry::new(capacity.max(1));
         let q3 = match runtime.kind {
             SourceRuntimeKind::Q3 => {
@@ -591,6 +766,7 @@ impl SharedSimulation {
             supply_applied_destinations: 0,
             teleport_observations: Vec::new(),
             equipment_inputs: HashMap::new(),
+            foreign,
         })
     }
 
@@ -624,6 +800,146 @@ impl SharedSimulation {
             self.clients.push(client);
         }
         Ok(())
+    }
+
+    /// Standing view height for a freshly admitted player, per runtime
+    /// family (`PlayerAdmission.viewHeight` in `types.ts`).
+    fn admission_view_height(&self) -> f64 {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => 26.0,
+            SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease => 22.0,
+            _ => 28.0,
+        }
+    }
+
+    /// `SharedSimulation::admitPlayer` (`runtime.ts`): admit a session
+    /// client slot into the shared player table. The slot comes from
+    /// the client identity (slot + 1 is the source slot, mirroring
+    /// `allocateAtSource`); the record, registry actor and starting
+    /// Q1 loadout are installed over the same kernels `add_client`
+    /// uses. `userinfo` (when supplied) is parsed with `q2Userinfo`
+    /// and seeds the record's userinfo table, like the TS
+    /// `strategy.configureAdmitted` leg.
+    pub fn admit_player(
+        &mut self,
+        client: &ClientId,
+        userinfo: Option<&str>,
+    ) -> Result<PlayerAdmission, String> {
+        let slot = client.slot();
+        if slot as usize >= self.options.max_clients {
+            return Err("Client does not belong to an available session slot".to_string());
+        }
+        if self.record_index_for_slot(slot).is_some() {
+            return Err("Client already has a player".to_string());
+        }
+        let (name, values) = match userinfo {
+            Some(text) => {
+                let values = quake_content::q2_player::q2_userinfo(text);
+                let name = values
+                    .iter()
+                    .find(|(key, _)| key == "name")
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| "unconnected".to_string());
+                (name, values)
+            }
+            None => {
+                let name = "unconnected".to_string();
+                (name.clone(), vec![("name".to_string(), name.clone())])
+            }
+        };
+        let definition = self.options.recipe.clone();
+        let owner = format!("client:{}", slot);
+        let actor =
+            self.registry
+                .allocate_at_source(&owner, slot + 1, &definition);
+        let view_origin = Vec3 {
+            x: slot as f32 * 32.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        self.inventory.give(&actor, "q1:weapon/axe", 1.0, 1.0);
+        self.inventory.give(&actor, "q1:weapon/shotgun", 1.0, 1.0);
+        self.inventory.give(&actor, "q1:ammo/shells", 24.0, 999.0);
+        let mut record = SimClientRecord::new(slot, actor.id().clone(), name.clone(), view_origin);
+        record.userinfo = values;
+        self.client_records.push(record);
+        self.clients.push(name);
+        let view_height = self.admission_view_height();
+        Ok(PlayerAdmission {
+            actor: actor.id().clone(),
+            view_height,
+        })
+    }
+
+    /// `SharedSimulation::disconnectPlayer` (`runtime.ts`): retire the
+    /// admitted player. Unknown actors are a no-op (the TS `player`
+    /// null leg returns `undefined`); admitted actors lose their
+    /// record, inventory and registry actor, and foreign-match state
+    /// is released for the slot.
+    pub fn disconnect_player(&mut self, actor: &ActorId) -> Result<(), String> {
+        let Some(index) = self.record_index_for_actor(actor) else {
+            return Ok(());
+        };
+        let slot = self.client_records[index].slot;
+        let name = self.client_records[index].name.clone();
+        let owned = self.registry.resolve_owned(actor);
+        self.client_records.remove(index);
+        if let Some(pos) = self.clients.iter().position(|entry| entry == &name) {
+            self.clients.remove(pos);
+        }
+        self.inventory.remove_actor(actor);
+        if let Some(owned) = owned {
+            self.registry.release(&owned);
+        }
+        self.foreign.deathball.release(slot);
+        self.foreign.tag.release(slot);
+        self.foreign.flags.release(slot);
+        self.foreign.horde.fragged.remove(&slot);
+        Ok(())
+    }
+
+    /// `SharedSimulation::playerCommand` (`runtime.ts`): dispatch one
+    /// client command to the admitted record. Aliases (`giveall`,
+    /// `suicide`) resolve like `apply_pending_command`; unknown
+    /// actors fail with the TS `requirePlayer` message.
+    pub fn player_command(
+        &mut self,
+        actor: &ActorId,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        let index = self
+            .record_index_for_actor(actor)
+            .ok_or_else(|| "Actor is not an admitted player".to_string())?;
+        self.apply_player_command_at(index, name, args);
+        Ok(())
+    }
+
+    /// Selected foreign composition (`loadSimulation` selection).
+    pub fn foreign_composition(&self) -> ForeignComposition {
+        self.foreign.composition
+    }
+
+    /// `ForeignMatchRules::blocksCheckpoint`: true while the selected
+    /// foreign strategy holds checkpoint-incompatible state (Tag,
+    /// LMCTF, DeathBall, or the flag leg in LMCTF mode).
+    pub fn foreign_blocks_checkpoint(&self) -> bool {
+        match self.foreign.composition {
+            ForeignComposition::Tag => TagRules::blocks_checkpoint(
+                self.foreign.composition.provider(),
+                true,
+                false,
+            ),
+            ForeignComposition::Deathball => DeathballRules::blocks_checkpoint(
+                self.foreign.composition.provider(),
+                true,
+                false,
+            ),
+            ForeignComposition::Lmctf => self.foreign.flags.blocks_checkpoint(),
+            _ => false,
+        }
     }
 
     pub fn clients(&self) -> &[String] {
@@ -1468,17 +1784,21 @@ impl SharedSimulation {
             ));
             return;
         };
-        match pending.name.as_str() {
+        self.apply_player_command_at(index, &pending.name, &pending.args);
+    }
+
+    /// `playerCommand` dispatch at an admitted record index: the single
+    /// implementation behind both the host-outbox drain
+    /// (`apply_pending_command`) and the direct seam
+    /// (`player_command`).
+    fn apply_player_command_at(&mut self, index: usize, name: &str, args: &[String]) {
+        match name {
             "pause" => {
                 let text = self.toggle_pause();
                 self.emit_owned_print(&text);
             }
             "name" => {
-                let next = pending
-                    .args
-                    .first()
-                    .map(|v| v.as_str())
-                    .unwrap_or("unconnected");
+                let next = args.first().map(|v| v.as_str()).unwrap_or("unconnected");
                 let truncated: String = next.chars().take(15).collect();
                 if let Some(record) = self.client_records.get_mut(index) {
                     record.name = truncated.clone();
@@ -1487,8 +1807,8 @@ impl SharedSimulation {
                 self.emit_owned_print("userinfo");
             }
             "color" => {
-                let first = pending.args.first().map(|v| v.as_str()).unwrap_or("0");
-                let second = pending.args.get(1).map(|v| v.as_str()).unwrap_or(first);
+                let first = args.first().map(|v| v.as_str()).unwrap_or("0");
+                let second = args.get(1).map(|v| v.as_str()).unwrap_or(first);
                 let shirt: i64 = first.parse().unwrap_or(0);
                 let pants: i64 = second.parse().unwrap_or(0);
                 if let Some(record) = self.client_records.get_mut(index) {
@@ -1502,7 +1822,7 @@ impl SharedSimulation {
             "userinfo" => {
                 // Full userinfo string in args[0] (`update` in
                 // `network-unified.ts`): parse with `q2Userinfo`.
-                if let Some(value) = pending.args.first() {
+                if let Some(value) = args.first() {
                     let values = quake_content::q2_player::q2_userinfo(value);
                     if let Some(record) = self.client_records.get_mut(index) {
                         record.userinfo = values;
@@ -1515,31 +1835,31 @@ impl SharedSimulation {
                 self.emit_owned_print("userinfo");
             }
             "setinfo" | "set" => {
-                if pending.args.len() >= 2 {
+                if args.len() >= 2 {
                     if let Some(record) = self.client_records.get_mut(index) {
-                        record.set_userinfo(&pending.args[0], pending.args[1].clone());
+                        record.set_userinfo(&args[0], args[1].clone());
                     }
                 }
                 self.emit_owned_print("userinfo");
             }
             "giveall" | "give" => {
-                let text = if pending.name == "giveall" {
+                let text = if name == "giveall" {
                     "all".to_string()
                 } else {
-                    pending.args.join(" ")
+                    args.join(" ")
                 };
                 self.apply_give(index, &text);
             }
             "god" | "notarget" | "noclip" | "fly" => {
                 if let Some(record) = self.client_records.get_mut(index) {
-                    match pending.name.as_str() {
+                    match name {
                         "god" => record.god = !record.god,
                         "notarget" => record.notarget = !record.notarget,
                         "noclip" => record.noclip = !record.noclip,
                         _ => record.fly = !record.fly,
                     }
                 }
-                self.emit_owned_print(&pending.name.to_string());
+                self.emit_owned_print(&name.to_string());
             }
             "kill" | "suicide" => {
                 if let Some(record) = self.client_records.get_mut(index) {
@@ -1548,12 +1868,12 @@ impl SharedSimulation {
                 self.emit_owned_print("killed");
             }
             "weapnext" | "weapprev" | "use" => {
-                self.apply_weapon_select(index, &pending.name, &pending.args.join(""));
+                self.apply_weapon_select(index, name, &args.join(""));
             }
             _ => {
                 self.emit_owned_print(&format!(
                     "Unsupported native Q1 client command: {}",
-                    pending.name
+                    name
                 ));
             }
         }
@@ -2092,6 +2412,24 @@ pub fn create_simulation(
     runtime: SourceRuntime,
 ) -> Result<SharedSimulation, String> {
     SharedSimulation::new(options, runtime)
+}
+
+/// `loadSimulation` (`runtime.ts` `SharedSimulation.load`): create the
+/// simulation and run the CTF/foreign composition selection. The TS
+/// load is async (`nextFrame` callback); Rust construction is
+/// synchronous, so this collapses to create plus the foreign-match
+/// selection that [`SharedSimulation::new`] already applies from the
+/// game kind, re-applied here so the load step is explicit.
+pub fn load_simulation(
+    options: SimulationOptions,
+    runtime: SourceRuntime,
+) -> Result<SharedSimulation, String> {
+    let mut simulation = create_simulation(options.clone(), runtime.clone())?;
+    simulation.foreign = foreign_match_state_for(&options, &runtime);
+    // The selection is also stored on the options-free composition
+    // surface so hosts can read it without depending on the match
+    // provider string.
+    Ok(simulation)
 }
 
 /// `SourceStrategy` kinds from `source-strategy.ts`.

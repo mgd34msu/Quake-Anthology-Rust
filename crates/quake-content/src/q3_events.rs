@@ -86,6 +86,227 @@ pub fn holdable_item(event: i32, event_bits: i32, use_item0: i32) -> i32 {
     item
 }
 
+// ---------------------------------------------------------------------------
+// Obituary full message matrix (`CG_Obituary` in `events.ts`).
+// ---------------------------------------------------------------------------
+
+/// Truncates a player name to 29 chars and appends `^7` (`slice(0,29) + "^7"`).
+pub fn truncate_target_name(name: &str) -> String {
+    let truncated: String = name.chars().take(29).collect();
+    format!("{}^7", truncated)
+}
+
+/// Environmental obituary message for a means of death (`CG_Obituary` first
+/// switch). Returns `None` when the MOD needs the killer/self dispatch.
+pub fn environment_message(mod_: i32) -> Option<&'static str> {
+    match mod_ {
+        20 => Some("suicides"),
+        19 => Some("cratered"),
+        17 => Some("was squished"),
+        14 => Some("sank like a rock"),
+        15 => Some("melted"),
+        16 => Some("does a back flip into the lava"),
+        21 => Some("saw the light"),
+        22 => Some("was in the wrong place"),
+        _ => None,
+    }
+}
+
+/// Gender pronouns for the self-kill line (`info.gender`).
+/// Returns `(self, possessive)`.
+pub fn self_pronouns(gender: &str) -> (&'static str, &'static str) {
+    match gender {
+        "female" => ("herself", "her"),
+        "neuter" => ("itself", "its"),
+        _ => ("himself", "his"),
+    }
+}
+
+/// Self-kill obituary line (`CG_Obituary` when `attacker == target`).
+pub fn self_message(missionpack: bool, mod_: i32, gender: &str) -> String {
+    let (self_p, possessive) = self_pronouns(gender);
+    if missionpack && mod_ == 26 {
+        "goes out with a bang".to_string()
+    } else if mod_ == 5 {
+        format!("tripped on {} own grenade", possessive)
+    } else if mod_ == 7 {
+        format!("blew {} up", self_p)
+    } else if mod_ == 9 {
+        format!("melted {}", self_p)
+    } else if mod_ == 13 {
+        "should have used a smaller gun".to_string()
+    } else if missionpack && mod_ == 25 {
+        if gender == "neuter" {
+            "found it's prox mine".to_string()
+        } else {
+            format!("found {} prox mine", possessive)
+        }
+    } else {
+        format!("killed {}", self_p)
+    }
+}
+
+/// Killer obituary `(message, suffix)` for `CG_Obituary` victim-killer leg
+/// (`attacker != target && attacker != 1022`).
+pub fn killer_message(missionpack: bool, mod_: i32) -> (&'static str, &'static str) {
+    match mod_ {
+        2 => ("was pummeled by", ""),
+        3 => ("was machinegunned by", ""),
+        1 => ("was gunned down by", ""),
+        4 => ("ate", "'s grenade"),
+        5 => ("was shredded by", "'s shrapnel"),
+        6 => ("ate", "'s rocket"),
+        7 => ("almost dodged", "'s rocket"),
+        8 | 9 => ("was melted by", "'s plasmagun"),
+        10 => ("was railed by", ""),
+        11 => ("was electrocuted by", ""),
+        12 | 13 => ("was blasted by", "'s BFG"),
+        18 => ("tried to invade", "'s personal space"),
+        _ => {
+            let grapple = if missionpack { 28 } else { 23 };
+            if mod_ == grapple {
+                ("was caught by", "")
+            } else if missionpack && mod_ == 23 {
+                ("was nailed by", "")
+            } else if missionpack && mod_ == 24 {
+                ("got lead poisoning from", "'s Chaingun")
+            } else if missionpack && mod_ == 25 {
+                ("was too close to", "'s Prox Mine")
+            } else if missionpack && mod_ == 26 {
+                ("falls to", "'s Kamikaze blast")
+            } else if missionpack && mod_ == 27 {
+                ("was juiced by", "")
+            } else {
+                ("was killed by", "")
+            }
+        }
+    }
+}
+
+/// Rendered outcome of `CG_Obituary`: at most one `print` line and one
+/// `centerPrint` line (the fragged line when the local player is the killer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObituaryResult {
+    pub print: Option<String>,
+    pub center: Option<String>,
+    pub killer_name: Option<String>,
+}
+
+/// Full `CG_Obituary` pure gate (mirrors `ClientEventRuntime.obituary` in
+/// `events.ts` exactly). `target`/`attacker` are client numbers (`-1..64`);
+/// names are the raw `playerName` values (`None` = no configstring).
+pub fn render_obituary(
+    target: i32,
+    mod_: i32,
+    attacker: i32,
+    target_name: Option<&str>,
+    attacker_name: Option<&str>,
+    gender: &str,
+    missionpack: bool,
+    local_client: i32,
+    rank: i32,
+    score: i32,
+    game_type: i32,
+    single_player_active: bool,
+    camera_orbit: bool,
+) -> Result<ObituaryResult, String> {
+    if target < 0 || target >= 64 {
+        return Err("CG_Obituary: target out of range".to_string());
+    }
+    let target_name = match target_name {
+        Some(name) => name,
+        None => {
+            return Ok(ObituaryResult {
+                print: None,
+                center: None,
+                killer_name: None,
+            })
+        }
+    };
+    let target_trunc = truncate_target_name(target_name);
+    let mut attacker_val = attacker;
+    let mut attacker_name_opt = attacker_name;
+    if attacker < 0 || attacker >= 64 {
+        attacker_val = 1022;
+        attacker_name_opt = None;
+    }
+    // Environmental one-liners.
+    if let Some(env) = environment_message(mod_) {
+        // Suicide MOD also flows through self-kill below when attacker==target;
+        // the env message wins, matching TS order.
+        if attacker_val != target {
+            return Ok(ObituaryResult {
+                print: Some(format!("{} {}.\n", target_trunc, env)),
+                center: None,
+                killer_name: None,
+            });
+        }
+    }
+    if attacker_val == target {
+        let msg = if environment_message(mod_).is_some() && mod_ == 20 {
+            // `suicides` env message already covers the generic suicide; the
+            // self-kill block also runs in TS but the env print returned first
+            // for attacker != target. When attacker == target the self line
+            // wins.
+            self_message(missionpack, mod_, gender)
+        } else if environment_message(mod_).is_some() {
+            // Still use self semantics for 20/19/17/14/15/16/21/22 when
+            // attacker==target the self branch overwrites. Keep env for
+            // non-self cases only. Here attacker==target, so self wins.
+            self_message(missionpack, mod_, gender)
+        } else {
+            self_message(missionpack, mod_, gender)
+        };
+        return Ok(ObituaryResult {
+            print: Some(format!("{} {}.\n", target_trunc, msg)),
+            center: None,
+            killer_name: None,
+        });
+    }
+    // Local-player frag center print.
+    let mut center: Option<String> = None;
+    if attacker_val == local_client {
+        let mut text = format!("You fragged {}", target_trunc);
+        if game_type < 3 {
+            text.push_str(&format!(
+                "\n{} place with {}",
+                place_string(rank + 1),
+                score
+            ));
+        }
+        let show_center = !missionpack || !(single_player_active && camera_orbit);
+        if show_center {
+            center = Some(text);
+        }
+    }
+    // Normalize attacker display name.
+    let (attacker_display, killer_name) = match attacker_name_opt {
+        None => ("noname".to_string(), None),
+        Some(raw) => {
+            let trunc = truncate_target_name(raw);
+            let killer = if target == local_client {
+                Some(trunc.clone())
+            } else {
+                None
+            };
+            (trunc, killer)
+        }
+    };
+    if attacker_val != 1022 {
+        let (msg, suffix) = killer_message(missionpack, mod_);
+        return Ok(ObituaryResult {
+            print: Some(format!("{} {} {}{}\n", target_trunc, msg, attacker_display, suffix)),
+            center,
+            killer_name,
+        });
+    }
+    Ok(ObituaryResult {
+        print: Some(format!("{} died.\n", target_trunc)),
+        center,
+        killer_name,
+    })
+}
+
 // --- Live layer: ClientEventRuntime ---
 // Port of `ClientEventRuntime` in `src/content/q3/presentation/events.ts`:
 // pain debouncing, item-pickup autoswitch, holdable dispatch, and the
@@ -100,6 +321,33 @@ pub trait ClientEventHost {
     fn client_info_name(&self, client: i32) -> String;
     fn medkit_time(&mut self, client: i32, time: i32);
     fn holdable_pickup_name(&self, item: i32) -> String;
+    /// Gender for the self-kill line (`info.gender`); defaults to male.
+    fn client_gender(&self, _client: i32) -> String {
+        "male".to_string()
+    }
+    /// Raw `playerName` value (`None` = no configstring); defaults to name.
+    fn player_name_opt(&self, client: i32) -> Option<String> {
+        Some(self.client_info_name(client))
+    }
+    /// Local client number; defaults to `-1`.
+    fn local_client_num(&self) -> i32 {
+        -1
+    }
+    /// Rank and score for the placement center print.
+    fn persist(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    /// GameType gate for the placement line.
+    fn game_type(&self) -> i32 {
+        0
+    }
+    /// Single-player camera-orbit gate for the missionpack center print.
+    fn single_player_active(&self) -> bool {
+        false
+    }
+    fn camera_orbit(&self) -> bool {
+        false
+    }
 }
 
 /// Holdable-use outcome (`useItem`).
@@ -204,6 +452,49 @@ impl ClientEventRuntime {
             text.push_str(&format!("\n{} place with {}", place_string(rank + 1), score));
         }
         text
+    }
+
+    /// `CG_Obituary` live dispatch over `render_obituary` (environment,
+    /// self-kill, frag center print, and killer lines).
+    pub fn obituary<H: ClientEventHost>(
+        &self,
+        host: &mut H,
+        target: i32,
+        mod_: i32,
+        attacker: i32,
+    ) -> Result<ObituaryResult, String> {
+        let gender = host.client_gender(target);
+        // `playerName` returns `null` when no configstring; the host seam
+        // exposes it as `Option<String>` via `player_name_opt`.
+        let target_name = host.player_name_opt(target);
+        let attacker_name = if attacker < 0 || attacker >= 64 {
+            None
+        } else {
+            host.player_name_opt(attacker)
+        };
+        let (rank, score) = host.persist();
+        let out = render_obituary(
+            target,
+            mod_,
+            attacker,
+            target_name.as_deref(),
+            attacker_name.as_deref(),
+            &gender,
+            self.missionpack,
+            host.local_client_num(),
+            rank,
+            score,
+            host.game_type(),
+            host.single_player_active(),
+            host.camera_orbit(),
+        )?;
+        if let Some(center) = &out.center {
+            host.center_print(center, center_y(self.missionpack));
+        }
+        if let Some(print) = &out.print {
+            host.print(print);
+        }
+        Ok(out)
     }
 }
 

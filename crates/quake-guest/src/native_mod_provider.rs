@@ -1139,11 +1139,13 @@ pub fn decode_checkpoint_snapshot(record: &ProviderCheckpoint) -> Result<Option<
 /// `map` carries the provider map for the restore map gate.
 /// Deferred release queueing (`pendingReleases` in TS) lives here
 /// as `pending_releases`; the per-actor drain runs the release
-/// call list through the dispatch leg and delegates the hosted
-/// teardown (presentation / projection / appearance / client
-/// forget) to a `cleanup` closure. Projections, presentations,
-/// and pickup ids stay host-side behind `ModHostServices` and are
-/// not represented here.
+/// call list through the dispatch leg, clears this struct's own
+/// projection / appearance / presentation-fog tables per actor,
+/// and delegates the hosted teardown (presentation release,
+/// client forget) to a `cleanup` closure. Projections,
+/// presentations, and pickup ids beyond the tables above stay
+/// host-side behind `ModHostServices` and are not represented
+/// here.
 pub struct ProviderLifecycle {
     provider: NativeModProvider,
     lists: ProviderCallLists,
@@ -1438,6 +1440,15 @@ impl ProviderLifecycle {
                 }
             }
             cleanup(actor);
+            // Per-actor teardown mirrors the TS `releasePending`
+            // loop: the hosted `presentation.release` / client
+            // forget runs through `cleanup`, while the locally
+            // held projection table, appearance set and
+            // presentation fog clear here so a drained actor
+            // never retains its source slot.
+            self.projections.retain(|(entry, _)| entry != actor);
+            self.appearance_actors.retain(|entry| entry != actor);
+            self.presentation_fog.retain(|(entry, _)| entry != actor);
             results.push(actor_results);
             self.pending_releases.retain(|queued| queued != actor);
         }

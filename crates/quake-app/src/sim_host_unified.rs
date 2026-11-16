@@ -10,6 +10,8 @@
 //! - `unified-components.ts` (component updates/frames codec)
 //! - `unified-prediction.ts` (movement prediction projection codec)
 //! - `unified-event-codec.ts` (simulation + presentation events)
+//! - `unified-content.ts` (composition create/read/encode/decode,
+//!   mount-plan resolve/open over `quake-content` mounts)
 //!
 //! `quake-persistence` already owns the field-level readers
 //! (`unified_frame_values`, `unified_components`), `quake-world`
@@ -23,7 +25,9 @@
 //! `encodeUnifiedFrame` / `readUnifiedFrame` envelope (schema
 //! `qts-unified-frame`, version 10, DEFLATE over checkpoint value)
 //! with scene/entity/light/particle/style, model, character,
-//! world-text and player legs.
+//! world-text and player legs, and the `unified-content.ts` layer:
+//! the unified composition create/read/encode/decode plus the
+//! mount-plan resolve/open over `quake-content` mounts.
 
 use serde_json::{json, Value};
 
@@ -41,7 +45,9 @@ use quake_contracts::scene_trace::TraceHit;
 use quake_contracts::time::{ClockProfile, SourceTime};
 
 use quake_persistence::save_image::SavedActorId;
-use quake_persistence::save_value::{SaveFormatError, SaveReader};
+use quake_persistence::save_value::{
+    decode_checkpoint_value, encode_checkpoint_value, SaveFormatError, SaveReader,
+};
 use quake_persistence::unified_components::{
     read_component_update, read_native_camera_view, read_native_frames, read_native_states,
     UnifiedComponentUpdate, UnifiedNativeFrame, UnifiedNativeState,
@@ -2289,6 +2295,1129 @@ pub fn decode_unified_frame_full(
         components,
         prediction_bytes,
     })
+}
+
+// ---------------------------------------------------------------------------
+// unified-content.ts
+// ---------------------------------------------------------------------------
+
+/// Snapshot schema baked into every unified composition
+/// (`snapshotSchema: "qts:snapshot-v10"` in `unified-content.ts`).
+pub const UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA: &str = "qts:snapshot-v10";
+
+/// One map sidecar (`UnifiedMapSidecar` in `unified-content.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedMapSidecar {
+    pub content: String,
+    pub path: String,
+    pub resource: Option<UnifiedResourceKey>,
+}
+
+/// Unified composition identity (`UnifiedCompositionIdentity` in
+/// `unified-content.ts`): the content digest plus the normalized
+/// recipe and sidecars. `recipe` is the machine-path-free recipe
+/// value (unified mounts); `canonical` is the canonical text the
+/// digest covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedCompositionIdentity {
+    pub digest: String,
+    pub canonical: String,
+    pub recipe: Value,
+    pub sidecars: Vec<UnifiedMapSidecar>,
+}
+
+/// `unifiedResourceId` (`unified-content.ts`) over the
+/// `quake-network` kernel: `resource:unified:` SHA-256 of the JSON
+/// `[content, path, digest, byteLength]` key.
+pub fn unified_resource_id_host(key: &UnifiedResourceKey) -> Result<String, String> {
+    quake_network::unified_resource::unified_resource_id(
+        &key.content,
+        &key.path,
+        &key.digest,
+        key.byte_length,
+    )
+}
+
+/// Unified paths must use forward slashes (`path` in
+/// `unified-content.ts`): the normalized form must equal the input.
+fn unified_path(value: &str) -> Result<String, String> {
+    if quake_content::paths::normalize_resource_path(value).map_err(|e| e.to_string())? != value
+    {
+        return Err("Unified paths must use forward slashes".to_string());
+    }
+    Ok(value.to_string())
+}
+
+/// JSON value → `quake-network` canonical value (mirrors the TS
+/// `canonical` walk in `session.ts`).
+fn value_to_canonical(value: &Value) -> Result<quake_network::session::CanonicalValue, String> {
+    use quake_network::session::CanonicalValue as Canon;
+    Ok(match value {
+        Value::Null => Canon::Null,
+        Value::Bool(flag) => Canon::Bool(*flag),
+        Value::Number(number) => {
+            let rounded = number.as_f64().ok_or_else(|| "non-finite number".to_string())?;
+            if !rounded.is_finite() {
+                return Err("Composition identity contains a non-finite number".to_string());
+            }
+            Canon::Number(rounded)
+        }
+        Value::String(text) => Canon::Text(text.clone()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(value_to_canonical(item)?);
+            }
+            Canon::Array(out)
+        }
+        Value::Object(fields) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (key, entry) in fields {
+                out.insert(key.clone(), value_to_canonical(entry)?);
+            }
+            Canon::Record(out)
+        }
+    })
+}
+
+/// Canonical digest over a composition value (`compositionIdentity`
+/// in `session.ts`).
+fn composition_digest(composition: &Value) -> Result<(String, String), String> {
+    let canonical_value = value_to_canonical(composition)?;
+    let identity = quake_network::session::composition_identity(&canonical_value)
+        .map_err(|e| e.to_string())?;
+    Ok((identity.digest, identity.canonical))
+}
+
+/// Sidecar rows (`readSidecars` in `unified-content.ts`).
+fn read_sidecars_value(value: &Value) -> Result<Vec<UnifiedMapSidecar>, String> {
+    let reader = SaveReader::with_path(value, "unified.sidecars");
+    reader
+        .list(|entry| {
+            let content = quake_persistence::recipe::read_content_id(&entry.field("content")?)?;
+            let path = entry.field("path")?.string()?;
+            unified_path(&path).map_err(|message| SaveFormatError {
+                path: "path".to_string(),
+                message: message.clone(),
+            })?;
+            let resource = entry.field("resource")?.nullable(|key| read_resource_key(&key))?;
+            Ok(UnifiedMapSidecar {
+                content,
+                path,
+                resource,
+            })
+        })
+        .map_err(|e: SaveFormatError| e.message.clone())
+}
+
+/// Sidecar writer (inverse of `read_sidecars_value`).
+fn write_sidecars_value(sidecars: &[UnifiedMapSidecar]) -> Value {
+    Value::Array(
+        sidecars
+            .iter()
+            .map(|sidecar| {
+                json!({
+                    "content": sidecar.content,
+                    "path": sidecar.path,
+                    "resource": sidecar.resource.as_ref().map(write_resource_key_value),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Unified mount view over a recipe mounts row, so rebinding works in
+/// the value domain without materializing the full typed recipe.
+struct UnifiedMountRow {
+    id: String,
+    content: String,
+    kind: String,
+    format: Option<String>,
+    archive_digest: Option<String>,
+}
+
+fn read_mount_row(value: &Value) -> Result<UnifiedMountRow, String> {
+    let reader = SaveReader::with_path(value, "unified.mount");
+    let identity = reader.field("identity").map_err(|e: SaveFormatError| e.message.clone())?;
+    let id = quake_persistence::recipe::read_mount_id(&identity.field("id").map_err(|e: SaveFormatError| e.message.clone())?)
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let content = quake_persistence::recipe::read_content_id(
+        &identity
+            .field("content")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
+    let kind = reader
+        .field("kind")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .choice(&["archive", "loose"])
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let (format, archive_digest) = if kind == "archive" {
+        let format = reader
+            .field("format")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .choice(&["pak", "pk3", "kpf", "zip"])
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let digest = reader
+            .field("archiveDigest")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        (Some(format), Some(digest))
+    } else {
+        (None, None)
+    };
+    Ok(UnifiedMountRow {
+        id,
+        content,
+        kind,
+        format,
+        archive_digest,
+    })
+}
+
+/// Parse a recipe mount identity row into a `MountIdentity`.
+fn mount_identity_of(mount: &Value) -> Result<quake_contracts::content::MountIdentity, String> {
+    let reader = SaveReader::with_path(mount, "unified.mount");
+    let identity = reader
+        .field("identity")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let id = quake_persistence::recipe::read_mount_id(
+        &identity
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
+    let content = quake_persistence::recipe::read_content_id(
+        &identity
+            .field("content")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
+    let generation = identity
+        .field("generation")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .integer(0)
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    Ok(quake_contracts::content::MountIdentity {
+        id,
+        content,
+        generation,
+    })
+}
+
+/// `resourceWithMount` (`unified-content.ts`): rebind one resource to
+/// its unified mount while keeping byte identity (member, digest,
+/// precedence) and recomputing the resource id.
+fn rebind_resource(
+    resource: &Value,
+    new_mount: &Value,
+    new_plan: &str,
+) -> Result<Value, String> {
+    use quake_contracts::content::{create_resource_id, ResourceProvenance, ResourceResolution};
+    let mut out = resource.clone();
+    let reader = SaveReader::with_path(resource, "unified.resource");
+    let requested_path = reader
+        .field("requestedPath")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .string()
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    quake_content::paths::normalize_resource_path(&requested_path)?;
+    let provenance = reader
+        .field("provenance")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let member_path = provenance
+        .field("memberPath")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .string()
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    quake_content::paths::normalize_resource_path(&member_path)?;
+    let provenance_kind = provenance
+        .field("kind")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .choice(&["archive", "loose"])
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let mount_kind = SaveReader::with_path(new_mount, "unified.mount")
+        .field("kind")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .choice(&["archive", "loose"])
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    if provenance_kind != mount_kind {
+        return Err("Unified resource mount kind differs".to_string());
+    }
+    let resolution = reader
+        .field("resolution")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let resolution_kind = resolution
+        .field("kind")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .choice(&["default-order", "prefix-order", "link"])
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    if resolution_kind == "link" {
+        let source_prefix = resolution
+            .field("sourcePrefix")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let trimmed = source_prefix.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            quake_content::paths::normalize_resource_path(trimmed)?;
+        }
+        let target_path = resolution
+            .field("targetPath")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        quake_content::paths::normalize_resource_path(&target_path)?;
+    }
+    let digest = reader
+        .field("digest")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .string()
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let byte_length = reader
+        .field("byteLength")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .integer(0)
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let identity = mount_identity_of(new_mount)?;
+    let new_mount_reader = SaveReader::with_path(new_mount, "unified.mount");
+    let provenance_built = if provenance_kind == "archive" {
+        let archive_path = new_mount_reader
+            .field("archivePath")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let archive_digest = new_mount_reader
+            .field("archiveDigest")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let member_index = provenance
+            .field("memberIndex")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .integer(0)
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        ResourceProvenance::Archive {
+            mount: identity,
+            archive_path,
+            archive_digest,
+            member_index,
+            member_path: member_path.clone(),
+        }
+    } else {
+        let root_path = new_mount_reader
+            .field("rootPath")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        ResourceProvenance::Loose {
+            mount: identity,
+            root_path,
+            member_path: member_path.clone(),
+        }
+    };
+    let resolution_built = match resolution_kind.as_str() {
+        "default-order" => ResourceResolution::DefaultOrder {
+            plan: new_plan.to_string(),
+            rank: resolution
+                .field("rank")
+                .map_err(|e: SaveFormatError| e.message.clone())?
+                .integer(0)
+                .map_err(|e: SaveFormatError| e.message.clone())?,
+        },
+        "prefix-order" => ResourceResolution::PrefixOrder {
+            plan: new_plan.to_string(),
+            rank: resolution
+                .field("rank")
+                .map_err(|e: SaveFormatError| e.message.clone())?
+                .integer(0)
+                .map_err(|e: SaveFormatError| e.message.clone())?,
+            prefix: resolution
+                .field("prefix")
+                .map_err(|e: SaveFormatError| e.message.clone())?
+                .string()
+                .map_err(|e: SaveFormatError| e.message.clone())?,
+        },
+        _ => ResourceResolution::Link {
+            plan: new_plan.to_string(),
+            source_prefix: resolution
+                .field("sourcePrefix")
+                .map_err(|e: SaveFormatError| e.message.clone())?
+                .string()
+                .map_err(|e: SaveFormatError| e.message.clone())?,
+            target_path: resolution
+                .field("targetPath")
+                .map_err(|e: SaveFormatError| e.message.clone())?
+                .string()
+                .map_err(|e: SaveFormatError| e.message.clone())?,
+        },
+    };
+    let id = create_resource_id(&requested_path, &provenance_built, &digest, byte_length, &resolution_built);
+    if let Some(object) = out.as_object_mut() {
+        if let Some(prov) = object.get_mut("provenance").and_then(|value| value.as_object_mut()) {
+            prov.insert("mount".to_string(), new_mount.clone());
+        }
+        if let Some(res) = object.get_mut("resolution").and_then(|value| value.as_object_mut()) {
+            res.insert("plan".to_string(), json!(new_plan));
+        }
+        object.insert("id".to_string(), json!(id));
+    }
+    Ok(out)
+}
+
+/// `createUnifiedComposition` (`unified-content.ts`): strip machine
+/// paths, mount generations and resource ids out of peer authority.
+/// Mount ids become `mount:unified:{index}`, plan ids
+/// `mount-plan:unified:{n}`, archive/root paths `unified/{index}*`;
+/// every resource is rebound and re-identified.
+pub fn create_unified_composition(
+    recipe: &Value,
+    sidecars: &[UnifiedMapSidecar],
+) -> Result<UnifiedCompositionIdentity, String> {
+    // Validate the source recipe shape (`readRecipe`).
+    quake_persistence::recipe::read_recipe(&SaveReader::with_path(recipe, "unified.recipe"))
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let recipe_reader = SaveReader::with_path(recipe, "unified.recipe");
+    let mounts_reader = recipe_reader
+        .field("mounts")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let mounts_value = mounts_reader
+        .raw()
+        .ok_or_else(|| "expected a unified recipe mounts record".to_string())?
+        .clone();
+    // Validate sidecars through `readSidecars` (duplicate content/path).
+    let sidecar_array = write_sidecars_value(sidecars);
+    let checked = read_sidecars_value(&sidecar_array)?;
+    let mut seen_sidecars = std::collections::HashSet::new();
+    for sidecar in &checked {
+        let key = format!("{}/{}", sidecar.content, sidecar.path);
+        if !seen_sidecars.insert(key) {
+            return Err("Repeated unified map sidecar".to_string());
+        }
+    }
+    let original_plan_id = quake_persistence::recipe::read_mount_plan_id(
+        &mounts_reader
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
+    let original_mounts = mounts_value
+        .get("mounts")
+        .and_then(|mounts| mounts.as_array())
+        .ok_or_else(|| "expected a unified recipe mounts list".to_string())?;
+    let mut new_mounts: Vec<Value> = Vec::with_capacity(original_mounts.len());
+    let mut old_to_new: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    let mut plan_ids: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let plan_for = |plan: &str, plans: &mut std::collections::HashMap<String, String>| {
+        if let Some(existing) = plans.get(plan) {
+            return existing.clone();
+        }
+        let logical = quake_contracts::content::create_mount_plan_id(
+            "unified",
+            &plans.len().to_string(),
+        );
+        plans.insert(plan.to_string(), logical.clone());
+        logical
+    };
+    let unified_plan_id = plan_for(&original_plan_id, &mut plan_ids);
+    for (index, mount) in original_mounts.iter().enumerate() {
+        let row = read_mount_row(mount)?;
+        if old_to_new.contains_key(&row.id) {
+            return Err("Repeated unified mount identity".to_string());
+        }
+        let new_id = quake_contracts::content::create_mount_id("unified", &index.to_string());
+        let new_identity = json!({
+            "id": new_id,
+            "content": row.content,
+            "generation": 0,
+        });
+        let new_mount = if row.kind == "archive" {
+            let format = row.format.clone().unwrap_or_default();
+            json!({
+                "identity": new_identity,
+                "kind": "archive",
+                "format": format,
+                "archivePath": format!("unified/{}.{}", index, format),
+                "archiveDigest": row.archive_digest.clone().unwrap_or_default(),
+            })
+        } else {
+            json!({
+                "identity": new_identity,
+                "kind": "loose",
+                "rootPath": format!("unified/{}", index),
+            })
+        };
+        old_to_new.insert(row.id, new_mount.clone());
+        new_mounts.push(new_mount);
+    }
+    let mount_for = |id: &str| -> Result<Value, String> {
+        old_to_new
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "Unified reference uses an undeclared mount".to_string())
+    };
+    let order = |values: &[Value]| -> Result<Vec<Value>, String> {
+        let mut ids = Vec::with_capacity(values.len());
+        for value in values {
+            let id = quake_persistence::recipe::read_mount_id(
+                &SaveReader::with_path(value, "unified.mount-id"),
+            )
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+            ids.push(id);
+        }
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        if unique.len() != ids.len() || ids.len() != old_to_new.len() {
+            return Err("Unified mount order must include every mount once".to_string());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            out.push(mount_for(id)?["identity"]["id"].clone());
+        }
+        Ok(out)
+    };
+    let mounts_obj = mounts_value
+        .as_object()
+        .ok_or_else(|| "expected a unified recipe mounts record".to_string())?;
+    let default_order = mounts_obj
+        .get("defaultOrder")
+        .and_then(|order| order.as_array())
+        .ok_or_else(|| "expected a unified default mount order".to_string())?;
+    let prefix_orders = mounts_obj
+        .get("prefixOrders")
+        .and_then(|orders| orders.as_array())
+        .ok_or_else(|| "expected a unified prefix mount order".to_string())?;
+    let mut new_prefix_orders: Vec<Value> = Vec::with_capacity(prefix_orders.len());
+    for entry in prefix_orders {
+        let prefix = entry
+            .get("prefix")
+            .and_then(|prefix| prefix.as_str())
+            .ok_or_else(|| "expected a unified prefix order prefix".to_string())?
+            .to_string();
+        let trimmed = prefix.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            quake_content::paths::normalize_resource_path(trimmed)?;
+        }
+        let mounts = entry
+            .get("mounts")
+            .and_then(|mounts| mounts.as_array())
+            .ok_or_else(|| "expected a unified prefix order mounts list".to_string())?;
+        new_prefix_orders.push(json!({
+            "prefix": prefix,
+            "mounts": order(mounts)?,
+        }));
+    }
+    let mut rebind = |resource: &Value| -> Result<Value, String> {
+        let provenance_mount_id = SaveReader::with_path(resource, "unified.resource")
+            .field("provenance")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("mount")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("identity")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let resolution_plan = SaveReader::with_path(resource, "unified.resource")
+            .field("resolution")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("plan")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let new_plan = plan_for(&resolution_plan, &mut plan_ids);
+        rebind_resource(resource, &mount_for(&provenance_mount_id)?, &new_plan)
+    };
+    let mut normalized = recipe.clone();
+    if let Some(object) = normalized.as_object_mut() {
+        if let Some(map) = object.get_mut("map").and_then(|map| map.as_object_mut()) {
+            if let Some(geometry) = map.get("geometry").cloned() {
+                map.insert("geometry".to_string(), rebind(&geometry)?);
+            }
+        }
+        if object.contains_key("resources") {
+            let resources = object.get("resources").cloned().unwrap_or(Value::Null);
+            let mut rebound = Vec::new();
+            if let Some(items) = resources.as_array() {
+                for resource in items {
+                    rebound.push(rebind(resource)?);
+                }
+            }
+            object.insert("resources".to_string(), Value::Array(rebound));
+        }
+        if let Some(execution) = object.get_mut("execution").and_then(|execution| execution.as_array_mut()) {
+            for module in execution.iter_mut() {
+                if module.get("kind").and_then(|kind| kind.as_str()) == Some("typescript") {
+                    continue;
+                }
+                if let Some(artifact) = module.get("artifact").cloned() {
+                    // Execution artifacts are resources when present;
+                    // `rebindRecipe` leaves typescript modules alone.
+                    if artifact.is_object() {
+                        let rebound = rebind(&artifact)?;
+                        if let Some(object) = module.as_object_mut() {
+                            object.insert("artifact".to_string(), rebound);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(mounts) = object.get_mut("mounts").and_then(|mounts| mounts.as_object_mut()) {
+            mounts.insert("id".to_string(), json!(unified_plan_id));
+            mounts.insert("mounts".to_string(), Value::Array(new_mounts));
+            mounts.insert("defaultOrder".to_string(), Value::Array(order(default_order)?));
+            mounts.insert("prefixOrders".to_string(), Value::Array(new_prefix_orders));
+        }
+    }
+    let composition = json!({
+        "schemaVersion": 1,
+        "recipe": normalized,
+        "snapshotSchema": UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA,
+        "actorConfigurations": [],
+        "sidecars": write_sidecars_value(&checked),
+    });
+    let (digest, canonical) = composition_digest(&composition)?;
+    Ok(UnifiedCompositionIdentity {
+        digest,
+        canonical,
+        recipe: composition["recipe"].clone(),
+        sidecars: checked,
+    })
+}
+
+/// `buildUnifiedComposition` (`unified-content.ts`): the creation
+/// leg over observed map sidecars.
+pub fn build_unified_composition(
+    recipe: &Value,
+    sidecars: &[UnifiedMapSidecar],
+) -> Result<UnifiedCompositionIdentity, String> {
+    create_unified_composition(recipe, sidecars)
+}
+
+/// `readUnifiedComposition` (`unified-content.ts`): validate the
+/// envelope (`schemaVersion`, snapshot schema, empty actor
+/// configurations), re-create from the embedded recipe + sidecars,
+/// and require the stored digest to match the re-created identity.
+pub fn read_unified_composition(value: &Value) -> Result<UnifiedCompositionIdentity, String> {
+    let reader = SaveReader::with_path(value, "unified.composition");
+    let composition = reader
+        .field("composition")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    composition
+        .field("schemaVersion")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .literal_i64(1)
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    composition
+        .field("snapshotSchema")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .literal_string(UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA)
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let actor_configs = composition
+        .field("actorConfigurations")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .raw()
+        .ok_or_else(|| "expected a unified actor configurations list".to_string())?
+        .clone();
+    if actor_configs.as_array().map(|entries| entries.len()).unwrap_or(usize::MAX) != 0 {
+        return Err("actor configurations are negotiated by frame".to_string());
+    }
+    let recipe_value = composition
+        .field("recipe")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .raw()
+        .ok_or_else(|| "expected a unified recipe".to_string())?
+        .clone();
+    quake_persistence::recipe::read_recipe(&SaveReader::with_path(&recipe_value, "unified.recipe"))
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let sidecars = read_sidecars_value(
+        composition
+            .field("sidecars")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .raw()
+            .ok_or_else(|| "expected a unified sidecars list".to_string())?,
+    )?;
+    let identity = create_unified_composition(&recipe_value, &sidecars)?;
+    // The parsed recipe must be canonical: re-creating from it must
+    // reproduce the offered identity byte-for-byte, and the stored
+    // digest must equal the re-created digest.
+    let composition_value = composition
+        .raw()
+        .ok_or_else(|| "expected a unified composition".to_string())?
+        .clone();
+    let (parsed_digest, _) = composition_digest(&composition_value)?;
+    if parsed_digest != identity.digest {
+        return Err("noncanonical or mismatched unified composition".to_string());
+    }
+    let stored = reader
+        .field("digest")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let stored_digest = match stored.raw() {
+        Some(Value::String(text)) => text.clone(),
+        _ => {
+            // Digest stored as a content digest string; read raw text.
+            stored
+                .string()
+                .map_err(|e: SaveFormatError| e.message.clone())?
+        }
+    };
+    if stored_digest != identity.digest {
+        return Err("noncanonical or mismatched unified composition".to_string());
+    }
+    Ok(identity)
+}
+
+/// Identity value writer (`{digest, composition}` over checkpoint value).
+fn write_identity_value(identity: &UnifiedCompositionIdentity) -> Value {
+    json!({
+        "digest": identity.digest,
+        "composition": {
+            "schemaVersion": 1,
+            "recipe": identity.recipe,
+            "snapshotSchema": UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA,
+            "actorConfigurations": [],
+            "sidecars": write_sidecars_value(&identity.sidecars),
+        }
+    })
+}
+
+/// `encodeUnifiedComposition` (`unified-content.ts`): checkpoint-value
+/// encoding of the canonical identity.
+pub fn encode_unified_composition(
+    identity: &UnifiedCompositionIdentity,
+) -> Result<Vec<u8>, String> {
+    // Round-trip through the reader so a malformed struct fails here
+    // rather than at the peer.
+    let value = write_identity_value(identity);
+    read_unified_composition(&value)?;
+    encode_checkpoint_value(&value).map_err(|e: SaveFormatError| e.message.clone())
+}
+
+/// `decodeUnifiedComposition` (`unified-content.ts`).
+pub fn decode_unified_composition(bytes: &[u8]) -> Result<UnifiedCompositionIdentity, String> {
+    let value = decode_checkpoint_value(bytes).map_err(|e: SaveFormatError| e.message.clone())?;
+    read_unified_composition(&value)
+}
+
+/// Installed catalog over `quake-content` mounts (`InstalledCatalog`
+/// in `unified-content.ts`): the only seam resolution needs is the
+/// mounts installed for one content id.
+pub trait UnifiedMountCatalog {
+    fn mounts_for(&self, content: &str) -> Result<Vec<quake_content::mount_gate::Mount>, String>;
+}
+
+impl UnifiedMountCatalog for quake_content::catalog_index::SyncInstalledCatalog {
+    fn mounts_for(&self, content: &str) -> Result<Vec<quake_content::mount_gate::Mount>, String> {
+        self.mounts_for(content)
+    }
+}
+
+/// Mounted unified content (`loadUnifiedContent` in
+/// `unified-content.ts`): the locally rebound recipe plus the opened
+/// file-backed reader over the local mount plan.
+pub struct LoadedUnifiedContent {
+    pub recipe: Value,
+    pub reader: quake_content::mount_gate::MountedFileReader,
+    pub sidecars: Vec<UnifiedMapSidecar>,
+}
+
+/// Recipe mount value for a local `mount_gate` mount (inverse of
+/// the offered-mount row read).
+fn mount_gate_to_recipe_value(
+    mount: &quake_content::mount_gate::Mount,
+) -> Result<Value, String> {
+    match &mount.kind {
+        quake_content::mount_gate::MountKind::Archive {
+            archive_path,
+            archive_digest,
+            format,
+        } => Ok(json!({
+            "identity": {
+                "id": mount.identity.id,
+                "content": mount.identity.content,
+                "generation": mount.identity.generation,
+            },
+            "kind": "archive",
+            "format": format,
+            "archivePath": archive_path,
+            "archiveDigest": archive_digest,
+        })),
+        quake_content::mount_gate::MountKind::Loose { root_path } => Ok(json!({
+            "identity": {
+                "id": mount.identity.id,
+                "content": mount.identity.content,
+                "generation": mount.identity.generation,
+            },
+            "kind": "loose",
+            "rootPath": root_path,
+        })),
+    }
+}
+
+/// `resolveUnifiedComposition` plan leg (`unified-content.ts`):
+/// reconstruct a local mount plan exclusively from installed catalog
+/// mounts, preserving the offered precedence (default + prefix
+/// orders). Returns the local recipe value (rebound to local mounts)
+/// and the gate plan.
+pub fn resolve_unified_plan(
+    offered: &Value,
+    catalog: &dyn UnifiedMountCatalog,
+) -> Result<(Value, quake_content::mount_gate::MountPlan), String> {
+    let identity = read_unified_composition(offered)?;
+    let recipe = &identity.recipe;
+    let mounts_reader = SaveReader::with_path(recipe, "unified.recipe")
+        .field("mounts")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let mounts_value = mounts_reader
+        .raw()
+        .ok_or_else(|| "expected a unified recipe mounts record".to_string())?
+        .clone();
+    let original_mounts = mounts_value
+        .get("mounts")
+        .and_then(|mounts| mounts.as_array())
+        .ok_or_else(|| "expected a unified recipe mounts list".to_string())?;
+    let mut available: std::collections::HashMap<String, Vec<quake_content::mount_gate::Mount>> =
+        std::collections::HashMap::new();
+    for mount in original_mounts {
+        let row = read_mount_row(mount)?;
+        if !available.contains_key(&row.content) {
+            available.insert(row.content.clone(), catalog.mounts_for(&row.content)?);
+        }
+    }
+    let mut local_mounts: Vec<quake_content::mount_gate::Mount> = Vec::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut by_old_id: std::collections::HashMap<String, quake_content::mount_gate::Mount> =
+        std::collections::HashMap::new();
+    for mount in original_mounts {
+        let row = read_mount_row(mount)?;
+        let candidates = available.get(&row.content).cloned().unwrap_or_default();
+        let local = candidates
+            .iter()
+            .find(|candidate| {
+                !used.contains(&candidate.identity.id)
+                    && candidate.identity.content == row.content
+                    && match (&candidate.kind, row.kind.as_str()) {
+                        (
+                            quake_content::mount_gate::MountKind::Archive { format, archive_digest, .. },
+                            "archive",
+                        ) => {
+                            format == &row.format.clone().unwrap_or_default()
+                                && archive_digest
+                                    == &row.archive_digest.clone().unwrap_or_default()
+                        }
+                        (quake_content::mount_gate::MountKind::Loose { .. }, "loose") => true,
+                        _ => false,
+                    }
+            })
+            .cloned();
+        let Some(local) = local else {
+            return Err(format!(
+                "Installed content lacks unified mount {}/{}",
+                row.content, row.id
+            ));
+        };
+        used.insert(local.identity.id.clone());
+        by_old_id.insert(row.id.clone(), local.clone());
+        local_mounts.push(local);
+    }
+    let mount_for = |id: &str| -> Result<quake_content::mount_gate::Mount, String> {
+        by_old_id
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "Unknown unified mount".to_string())
+    };
+    let plan_id = SaveReader::with_path(recipe, "unified.recipe")
+        .field("mounts")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .field("id")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .string()
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let mounts_obj = mounts_value
+        .as_object()
+        .ok_or_else(|| "expected a unified recipe mounts record".to_string())?;
+    let map_orders = |values: &[Value]| -> Result<Vec<String>, String> {
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            let id = quake_persistence::recipe::read_mount_id(
+                &SaveReader::with_path(value, "unified.mount-id"),
+            )
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+            out.push(mount_for(&id)?.identity.id);
+        }
+        Ok(out)
+    };
+    let default_order = mounts_obj
+        .get("defaultOrder")
+        .and_then(|order| order.as_array())
+        .ok_or_else(|| "expected a unified default mount order".to_string())?;
+    let prefix_orders = mounts_obj
+        .get("prefixOrders")
+        .and_then(|orders| orders.as_array())
+        .ok_or_else(|| "expected a unified prefix mount order".to_string())?;
+    let mut gate_prefix_orders: Vec<quake_content::mount_gate::PrefixOrder> = Vec::new();
+    for entry in prefix_orders {
+        let prefix = entry
+            .get("prefix")
+            .and_then(|prefix| prefix.as_str())
+            .ok_or_else(|| "expected a unified prefix order prefix".to_string())?
+            .to_string();
+        let mounts = entry
+            .get("mounts")
+            .and_then(|mounts| mounts.as_array())
+            .ok_or_else(|| "expected a unified prefix order mounts list".to_string())?;
+        gate_prefix_orders.push(quake_content::mount_gate::PrefixOrder {
+            prefix,
+            mounts: map_orders(mounts)?,
+        });
+    }
+    let gate_plan = quake_content::mount_gate::MountPlan {
+        id: plan_id.clone(),
+        mounts: local_mounts.clone(),
+        default_order: map_orders(default_order)?,
+        prefix_orders: gate_prefix_orders,
+    };
+    quake_content::mount_gate::resolve_mount_plan(
+        &gate_plan,
+        &quake_content::mount_gate::MountOptions::default(),
+    )?;
+    // Local recipe: same precedence, local mounts in place of the
+    // offered (unified) mounts.
+    let mut local_recipe = recipe.clone();
+    if let Some(object) = local_recipe.as_object_mut() {
+        if let Some(mounts) = object.get_mut("mounts").and_then(|mounts| mounts.as_object_mut()) {
+            let mut local_values: Vec<Value> = Vec::with_capacity(local_mounts.len());
+            for mount in &local_mounts {
+                local_values.push(mount_gate_to_recipe_value(mount)?);
+            }
+            mounts.insert("id".to_string(), json!(plan_id));
+            mounts.insert("mounts".to_string(), Value::Array(local_values));
+            mounts.insert("defaultOrder".to_string(), json!(map_orders(default_order)?));
+            let mut recipe_prefix: Vec<Value> = Vec::with_capacity(prefix_orders.len());
+            for entry in prefix_orders {
+                let prefix = entry
+                    .get("prefix")
+                    .and_then(|prefix| prefix.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mounts = entry
+                    .get("mounts")
+                    .and_then(|mounts| mounts.as_array())
+                    .ok_or_else(|| "expected a unified prefix order mounts list".to_string())?;
+                recipe_prefix.push(json!({
+                    "prefix": prefix,
+                    "mounts": map_orders(mounts)?,
+                }));
+            }
+            mounts.insert("prefixOrders".to_string(), Value::Array(recipe_prefix));
+        }
+    }
+    // Rebind every resource to its local mount (plan stays offered).
+    let rebind_local = |resource: &Value| -> Result<Value, String> {
+        let mount_id = SaveReader::with_path(resource, "unified.resource")
+            .field("provenance")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("mount")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("identity")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let local = mount_for(&mount_id)?;
+        rebind_resource(resource, &mount_gate_to_recipe_value(&local)?, &plan_id)
+    };
+    if let Some(object) = local_recipe.as_object_mut() {
+        if let Some(map) = object.get_mut("map").and_then(|map| map.as_object_mut()) {
+            if let Some(geometry) = map.get("geometry").cloned() {
+                map.insert("geometry".to_string(), rebind_local(&geometry)?);
+            }
+        }
+        if object.contains_key("resources") {
+            let resources = object.get("resources").cloned().unwrap_or(Value::Null);
+            let mut rebound = Vec::new();
+            if let Some(items) = resources.as_array() {
+                for resource in items {
+                    rebound.push(rebind_local(resource)?);
+                }
+            }
+            object.insert("resources".to_string(), Value::Array(rebound));
+        }
+        if let Some(execution) = object
+            .get_mut("execution")
+            .and_then(|execution| execution.as_array_mut())
+        {
+            for module in execution.iter_mut() {
+                if module.get("kind").and_then(|kind| kind.as_str()) == Some("typescript") {
+                    continue;
+                }
+                if let Some(artifact) = module.get("artifact").cloned() {
+                    if artifact.is_object() {
+                        let rebound = rebind_local(&artifact)?;
+                        if let Some(object) = module.as_object_mut() {
+                            object.insert("artifact".to_string(), rebound);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((local_recipe, gate_plan))
+}
+
+/// `resolveUnifiedComposition` (`unified-content.ts`): resolve the
+/// offered identity against locally installed mounts, verify every
+/// referenced resource through the opened mount plan (precedence
+/// preserved), and require the local recipe to re-create the offered
+/// digest.
+pub fn resolve_unified_composition(
+    offered: &Value,
+    catalog: &dyn UnifiedMountCatalog,
+    cache: &mut quake_content::mount_gate::DigestCache,
+) -> Result<Value, String> {
+    let (local_recipe, plan) = resolve_unified_plan(offered, catalog)?;
+    let mut reader = quake_content::mount_gate::MountedFileReader::open_plan(
+        plan.clone(),
+        quake_content::mount_gate::MountOptions::default(),
+        cache,
+    )?;
+    let offered_identity = read_unified_composition(offered)?;
+    let references: Vec<Value> = {
+        let mut out = Vec::new();
+        if let Some(geometry) = local_recipe.get("map").and_then(|map| map.get("geometry")) {
+            out.push(geometry.clone());
+        }
+        if let Some(resources) = local_recipe.get("resources").and_then(|resources| resources.as_array()) {
+            out.extend(resources.iter().cloned());
+        }
+        if let Some(execution) = local_recipe.get("execution").and_then(|execution| execution.as_array()) {
+            for module in execution {
+                if module.get("kind").and_then(|kind| kind.as_str()) == Some("typescript") {
+                    continue;
+                }
+                if let Some(artifact) = module.get("artifact") {
+                    out.push(artifact.clone());
+                }
+            }
+        }
+        out
+    };
+    let mut seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+    for resource in &references {
+        let requested_path = SaveReader::with_path(resource, "unified.resource")
+            .field("requestedPath")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        let id = SaveReader::with_path(resource, "unified.resource")
+            .field("id")
+            .map_err(|e: SaveFormatError| e.message.clone())?
+            .string()
+            .map_err(|e: SaveFormatError| e.message.clone())?;
+        if seen.contains_key(&id) {
+            continue;
+        }
+        seen.insert(id.clone(), ());
+        // Verify the bytes resolve through the local plane (`openMountPlan.read`).
+        let opened = reader.open(&requested_path)?;
+        let Some(opened) = opened else {
+            return Err(format!(
+                "Unified resource is absent or differs: {}",
+                requested_path
+            ));
+        };
+        let resolution = &opened.reference.resolution;
+        match resolution {
+            quake_contracts::content::ResourceResolution::DefaultOrder { plan: rplan, rank }
+            | quake_contracts::content::ResourceResolution::PrefixOrder { plan: rplan, rank, .. } => {
+                if *rplan == plan.id.as_str() {
+                    let resolved = reader.resolve(&requested_path)?;
+                    if resolved.as_ref().map(|value| value.id.as_str()) != Some(opened.reference.id.as_str()) {
+                        return Err(format!(
+                            "Unified resource precedence differs: {}",
+                            requested_path
+                        ));
+                    }
+                } else if (*rank as usize) >= plan.mounts.len() {
+                    return Err("Unified resource precedence is outside its mount plan".to_string());
+                }
+            }
+            quake_contracts::content::ResourceResolution::Link { .. } => {}
+        }
+        let _ = opened;
+    }
+    let _ = reader;
+    if create_unified_composition(&local_recipe, &offered_identity.sidecars)?.digest
+        != offered_identity.digest
+    {
+        return Err("Local unified recipe differs from admitted composition".to_string());
+    }
+    Ok(local_recipe)
+}
+
+
+
+/// `loadUnifiedContent` (`unified-content.ts`): resolve and open the
+/// unified content, then require the observed sidecars to reproduce
+/// the offered digest (the authoritative-world check).
+pub fn load_unified_content(
+    offered: &Value,
+    catalog: &dyn UnifiedMountCatalog,
+    cache: &mut quake_content::mount_gate::DigestCache,
+) -> Result<LoadedUnifiedContent, String> {
+    let local_recipe = resolve_unified_composition(offered, catalog, cache)?;
+    let offered_identity = read_unified_composition(offered)?;
+    let (_, plan) = resolve_unified_plan(offered, catalog)?;
+    let reader = quake_content::mount_gate::MountedFileReader::open_plan(
+        plan,
+        quake_content::mount_gate::MountOptions::default(),
+        cache,
+    )?;
+    if create_unified_composition(&local_recipe, &offered_identity.sidecars)?.digest
+        != offered_identity.digest
+    {
+        return Err("Unified map sidecars differ from the authoritative world".to_string());
+    }
+    Ok(LoadedUnifiedContent {
+        recipe: local_recipe,
+        reader,
+        sidecars: offered_identity.sidecars.clone(),
+    })
+}
+
+/// `resolveUnifiedResource` (`unified-content.ts`): resolve one wire
+/// resource key through locally opened content, verifying content,
+/// digest and byte length.
+pub fn resolve_unified_resource(
+    reader: &mut quake_content::mount_gate::MountedFileReader,
+    key: &UnifiedResourceKey,
+) -> Result<quake_content::mount_gate::OpenedResource, String> {
+    unified_path(&key.path)?;
+    let opened = reader.open(&key.path)?;
+    let Some(opened) = opened else {
+        return Err(format!(
+            "Unified resource is absent or differs: {}/{}",
+            key.content, key.path
+        ));
+    };
+    let provenance_content = match &opened.reference.provenance {
+        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+        quake_contracts::content::ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
+    };
+    if provenance_content != key.content
+        || opened.reference.digest != key.digest
+        || opened.reference.byte_length != key.byte_length
+    {
+        return Err(format!(
+            "Unified resource is absent or differs: {}/{}",
+            key.content, key.path
+        ));
+    }
+    Ok(opened)
 }
 
 #[cfg(test)]

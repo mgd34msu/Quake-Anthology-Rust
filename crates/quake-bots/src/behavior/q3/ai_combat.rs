@@ -545,6 +545,23 @@ pub trait CombatHost {
     ) -> crate::behavior::q3::game_host::ServerTraceResult {
         self.trace(start, end, pass_entity, mask)
     }
+    /// `navigation.predictClientMovement` (staged: no movement provider).
+    fn predict_client_movement(
+        &self,
+        _query: crate::behavior::q3::navigation::BotMovementPrediction,
+    ) -> Option<Vec3> {
+        None
+    }
+    /// `navigation.predictVisiblePosition` (staged: no navigation graph).
+    fn predict_visible_position(
+        &self,
+        _origin: Vec3,
+        _area: i32,
+        _goal: crate::behavior::library::goals::BotGoal,
+        _travel_flags: i32,
+    ) -> Option<Vec3> {
+        None
+    }
 }
 
 /// `botEntityVisible` port.
@@ -2050,8 +2067,8 @@ pub fn bot_intermission<H: EventHost>(
         || state.pm_type == PM_INTERMISSION
 }
 
-/// `botAimAtEnemy` port (client-movement prediction staged;
-/// core aim/shots walk matches TS).
+/// `botAimAtEnemy` port (navigation prediction via `CombatHost`
+/// probes, defaulting to origin aim; core aim/shots walk matches TS).
 pub fn bot_aim_at_enemy<H: CombatHost>(
     host: &H,
     context: &mut crate::behavior::q3::ai_context::GameAiContext,
@@ -2211,8 +2228,42 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
             let distance = length3(sub3(best_origin, state.origin)) as f64;
             if !(distance > 100.0 && (dot3(movement, movement) as f64) < 32.0 * 32.0) {
                 if aim_skill > f(0.8) && state.weapon_state == 0 {
-                    // TS predicts via navigation.predictClientMovement;
-                    // staged: keep origin aim.
+                    if let Some(end) = host.predict_client_movement(
+                        crate::behavior::q3::navigation::BotMovementPrediction {
+                            entity_num: state.enemy,
+                            origin: add3(
+                                info.origin,
+                                Vec3 {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 1.0,
+                                },
+                            ),
+                            presence: 4,
+                            on_ground: false,
+                            velocity,
+                            command_move: Vec3 {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                            },
+                            command_frames: 0,
+                            max_frames: qvm_float_to_int(
+                                f(
+                                    f((length3(sub3(info.origin, state.origin)) as f64)
+                                        * 10.0)
+                                        / weapon.speed,
+                                ),
+                            ),
+                            frame_time: f(0.1),
+                            stop_events: 0,
+                            stop_area: 0,
+                            hit_box: None,
+                            visualize: false,
+                        },
+                    ) {
+                        best_origin = end;
+                    }
                 } else if aim_skill > f(0.4) {
                     let displacement = sub3(info.origin, info.last_visible_origin);
                     let horizontal = Vec3 {
@@ -2300,7 +2351,38 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
             },
         );
         if aim_skill > 0.5 && tactics.predict_occluded_splash {
-            // TS: navigation.predictVisiblePosition; staged.
+            let mut goal = crate::behavior::library::goals::BotGoal::blank();
+            goal.entity = state.client;
+            goal.area = state.area_num;
+            goal.origin = state.eye;
+            goal.mins = Vec3 {
+                x: -8.0,
+                y: -8.0,
+                z: -8.0,
+            };
+            goal.maxs = Vec3 {
+                x: 8.0,
+                y: 8.0,
+                z: 8.0,
+            };
+            if let Some(target) = host.predict_visible_position(
+                state.last_enemy_origin,
+                state.last_enemy_area_num,
+                goal,
+                crate::behavior::q3::travel::travel_flags::DEFAULT,
+            ) {
+                let direction = sub3(target, state.eye);
+                if (dot3(direction, direction) as f64) > 80.0 * 80.0 {
+                    best_origin = add3(
+                        target,
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: -20.0,
+                        },
+                    );
+                }
+            }
             aim_accuracy = 1.0;
         }
     }

@@ -380,6 +380,95 @@ impl Q2ProductRuntime {
         }
         Ok(())
     }
+
+    /// `packs()` (index.ts): rerelease → both, baseq2+tag/deathball →
+    /// rogue, xatrix/rogue → single.
+    pub fn packs_list(&self) -> Vec<&'static str> {
+        packs_for(self.edition, self.program, self.match_selection.kind())
+    }
+
+    /// `originalSourceFallbacks` (monsters not in base): filter the
+    /// expansion fallback list, omitting `monster_gladb`/`monster_boss5`.
+    pub fn original_fallbacks<'a>(&self, fallbacks: &[&'a str]) -> Vec<&'a str> {
+        fallbacks
+            .iter()
+            .copied()
+            .filter(|name| *name != "monster_gladb" && *name != "monster_boss5")
+            .collect()
+    }
+
+    /// `registerCallbacks` leg: order is rerelease.entities, players,
+    /// match, rogue spawns, expansions, base entities, targets, movers,
+    /// scenery, armory items, items, rerelease monsters, expansion
+    /// monsters, base monsters, monsters. Pure order kernel.
+    pub fn module_order(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        if self.rerelease_present {
+            order.push("q2:rerelease-entities".to_string());
+        }
+        order.push("q2:players".to_string());
+        if self.match_selection.has_match() {
+            order.push("q2:match".to_string());
+        }
+        if self.rogue_spawns {
+            order.push("q2:rogue-spawns".to_string());
+        }
+        for pack in &self.packs {
+            order.push(format!("q2:{pack}-entities"));
+        }
+        order.push("q2:base-entities".to_string());
+        order.push("q2:targets".to_string());
+        order.push("q2:movers".to_string());
+        order.push("q2:scenery".to_string());
+        if self.has_armory {
+            order.push("q2:missionpack-items".to_string());
+        }
+        order.push("q2:items".to_string());
+        if self.rerelease_present {
+            order.push("q2:rerelease-monsters".to_string());
+        }
+        for pack in &self.packs {
+            order.push(format!("q2:{pack}-monsters"));
+        }
+        order.push("q2:base-monsters".to_string());
+        order.push("q2:monsters".to_string());
+        order
+    }
+
+    /// `afterPlayerFrames` hook: match effects then rerelease entities.
+    pub fn after_player_frames_order(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        if self.match_selection.has_match() {
+            order.push("match:effects".to_string());
+        }
+        if self.rerelease_present {
+            order.push("rerelease:afterPlayerFrames".to_string());
+        }
+        order
+    }
+
+    /// `checkRules` routing: DeathBall/CTF go to match, otherwise players.
+    pub fn check_rules_owner(&self) -> &'static str {
+        if matches!(
+            self.match_selection,
+            Q2MatchSelection::Deathball { .. } | Q2MatchSelection::Ctf
+        ) {
+            "match"
+        } else {
+            "players"
+        }
+    }
+
+    /// `weaponInput` haste gate: armory haste forces `haste` flag.
+    pub fn weapon_input_haste(&self, haste_until: i32, now: i32) -> bool {
+        haste_until > now
+    }
+}
+
+/// `createQ2ProductRuntime` (index.ts) factory: validates deathmatch gate
+/// and rerelease armory, then assembles the product.
+pub fn create_q2_product_runtime(options: Q2CompositionOptions) -> Result<Q2ProductRuntime, String> {
+    Q2ProductRuntime::new(options)
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +525,79 @@ impl Q2ProductMatch {
 
     pub fn kind(&self) -> &'static str {
         self.selection.kind()
+    }
+
+    /// `Q2ProductMatch` spawn leg: `dm_tag_token`/`dm_dball_*` filtering
+    /// (pure gate; the host removes the entities).
+    pub fn spawn_removes(&self, classname: &str) -> bool {
+        self.should_remove_on_spawn(classname)
+    }
+
+    /// `score` routing: CTF/LMCTF delegate to the source, Tag delegates
+    /// to Tag, everything else direct-adds. Returns whether the source
+    /// owns the score event.
+    pub fn owns_score(&self) -> bool {
+        self.score_routes_to_source()
+    }
+
+    /// `effects` (afterPlayerFrames) only for matches.
+    pub fn effects_applies(&self) -> bool {
+        self.selection.has_match()
+    }
+
+    /// Q2 arsenal live leg (`registerSelectedQ2MissionWeapons` pure
+    /// gate): rerelease always registers both packs, otherwise only the
+    /// selected missionpack contributes.
+    pub fn arsenal_packs(&self, edition_is_rerelease: bool, program: Q2Program) -> Vec<&'static str> {
+        let edition = if edition_is_rerelease { "rerelease" } else { "classic" };
+        let sel = match program {
+            Q2Program::BaseQ2 => crate::catalog_products::ProductExpectation {
+                id: "q2-baseq2",
+                family: "q2",
+                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                campaign: "baseq2",
+                title: "Q2",
+                content_directory: "q2/baseq2",
+                base_product: None,
+                required_programs: &[],
+                native_programs: &[],
+            },
+            Q2Program::Xatrix => crate::catalog_products::ProductExpectation {
+                id: "q2-xatrix",
+                family: "q2",
+                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                campaign: "xatrix",
+                title: "Q2",
+                content_directory: "q2/xatrix",
+                base_product: None,
+                required_programs: &[],
+                native_programs: &[],
+            },
+            Q2Program::Rogue => crate::catalog_products::ProductExpectation {
+                id: "q2-rogue",
+                family: "q2",
+                edition: if edition_is_rerelease { "rerelease" } else { "classic" },
+                campaign: "rogue",
+                title: "Q2",
+                content_directory: "q2/rogue",
+                base_product: None,
+                required_programs: &[],
+                native_programs: &[],
+            },
+        };
+        let _ = edition;
+        let _ = sel;
+        let _ = program;
+        // Pure packs rule (mirrors `q2_mission_packs`).
+        if edition_is_rerelease {
+            vec!["xatrix", "rogue"]
+        } else {
+            match program {
+                Q2Program::Xatrix => vec!["xatrix"],
+                Q2Program::Rogue => vec!["rogue"],
+                Q2Program::BaseQ2 => vec![],
+            }
+        }
     }
 
     /// `spawn` gate: removes unmatched tokens/entities.

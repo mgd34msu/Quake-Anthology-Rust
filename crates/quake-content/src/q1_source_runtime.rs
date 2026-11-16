@@ -798,6 +798,66 @@ impl Q1SourceComposition {
         Ok(())
     }
 
+    /// Full `runtime.ts#impulse` dispatch over the composition kind.
+    /// Order: CTF → packs (`hipnotic`/`rogue` mission impulse) → addon
+    /// dev/MG3 (`mg3`) → base weapons (`q1WeaponImpulse`) → base
+    /// (`baseQ1Impulse`). The pure gate consumes the impulse when the
+    /// program's arsenal is the owner; the host crate performs the
+    /// side effects through `Q1ImpulseHost`.
+    pub fn impulse_full(&mut self, slot: usize) -> Result<bool, String> {
+        let route = self.arsenal_route();
+        let has_ctf = self.has_ctf;
+        let has_packs = self.has_packs;
+        let has_addon = self.has_addon;
+        let client = self
+            .clients
+            .get_mut(slot)
+            .ok_or("Q1 source client is not admitted")?;
+        if client.impulse == 0 {
+            return Ok(false);
+        }
+        // CTF cycle 10/12 funnels through `q1CtfWeaponCycle`.
+        if has_ctf && (client.impulse == 10 || client.impulse == 12) {
+            let _dir = cycle_direction(client.impulse);
+            client.impulse = 0;
+            return Ok(true);
+        }
+        // Mission-pack impulse (hipnotic/rogue). The pure gate marks it
+        // consumed; the host delegates to `missionWeaponImpulse` /
+        // `arsenal.impulse`.
+        match route {
+            Q1ArsenalLifecycle::Hipnotic | Q1ArsenalLifecycle::Rogue => {
+                // `packs.impulse` is the owner when the pack exists.
+                if has_packs {
+                    client.impulse = 0;
+                    return Ok(true);
+                }
+            }
+            Q1ArsenalLifecycle::Mg3 => {
+                // `handleMg3ItemImpulse || q1WeaponImpulse`.
+                // Pure gate: both branches consume when the addon is present.
+                if has_addon {
+                    client.impulse = 0;
+                    return Ok(true);
+                }
+            }
+            Q1ArsenalLifecycle::Default => {}
+        }
+        // Base weapon impulse 1..8.
+        if impulse_weapon(client.impulse).is_some() {
+            client.impulse = 0;
+            return Ok(true);
+        }
+        // Base Q1 impulse 9 (ammo grant) and 11 (flag step) are base-consumed.
+        if client.impulse == 9 || client.impulse == 11 {
+            client.impulse = 0;
+            return Ok(true);
+        }
+        // Base fallback consumes any other impulse (TS `baseQ1Impulse`).
+        client.impulse = 0;
+        Ok(true)
+    }
+
     /// Impulse dispatch returning `true` when consumed.
     /// Covers `runtime.ts#impulse`: CTF, packs, addon dev/mg3, weapon, base.
     pub fn impulse(&mut self, slot: usize) -> Result<bool, String> {
@@ -936,6 +996,58 @@ impl Q1SourceComposition {
     pub fn ammo_ok(&self, count: usize, weapon: &str) -> bool {
         ammo_ok(count, weapon)
     }
+
+    /// Q1 arsenal live leg (`registerSelectedQ1MissionWeapons` dispatch).
+    /// Route is `hipnotic` → mission impulse, `rogue` → mission-pack
+    /// arsenal, `mg3` → addon + base fallback, otherwise base.
+    pub fn arsenal_route(&self) -> Q1ArsenalLifecycle {
+        match self.program {
+            Q1SourceProgram::Hipnotic => Q1ArsenalLifecycle::Hipnotic,
+            Q1SourceProgram::Rogue => Q1ArsenalLifecycle::Rogue,
+            Q1SourceProgram::Mg3 => Q1ArsenalLifecycle::Mg3,
+            _ => Q1ArsenalLifecycle::Default,
+        }
+    }
+
+    /// Whether the arsenal ticks a frame (`mg3` only).
+    pub fn arsenal_frames(&self) -> bool {
+        matches!(self.arsenal_route(), Q1ArsenalLifecycle::Mg3)
+    }
+
+    /// Whether the arsenal prepares pickup combos (`rogue` only).
+    pub fn arsenal_prepares_pickup(&self) -> bool {
+        matches!(self.arsenal_route(), Q1ArsenalLifecycle::Rogue)
+    }
+
+    /// Impulse dispatch over the arsenal route (pure gate; the host
+    /// `Q1ImpulseHost` wiring stays at the call site). Order mirrors
+    /// `runtime.ts#impulse`: ctf → packs → addon dev/mg3 → base weapons.
+    pub fn arsenal_impulse_dispatch(&self, impulse: i32) -> ArsenalDispatch {
+        use ArsenalDispatch::*;
+        match self.arsenal_route() {
+            Q1ArsenalLifecycle::Hipnotic => MissionImpulse,
+            Q1ArsenalLifecycle::Rogue => MissionImpulse,
+            Q1ArsenalLifecycle::Mg3 => Mg3OrBase,
+            Q1ArsenalLifecycle::Default => Base,
+        }
+    }
+}
+
+/// Q1 arsenal route (pure mirror of `expansion_arsenals::q1_arsenal_route`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1ArsenalLifecycle {
+    Hipnotic,
+    Rogue,
+    Mg3,
+    Default,
+}
+
+/// Which dispatcher owns the impulse for the selected program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArsenalDispatch {
+    MissionImpulse,
+    Mg3OrBase,
+    Base,
 }
 
 #[cfg(test)]

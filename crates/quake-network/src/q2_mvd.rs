@@ -474,6 +474,53 @@ pub struct KexLobbyPlayer {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Kind-253 op-1 roster delta (`KexLanTransport.join`): `byte(1)` +
+/// count + new ids, relayed reliable to every other admitted peer.
+pub fn roster_added_message(ids: &[u64]) -> Result<Vec<u8>, String> {
+    let mut writer = KexWriter::new();
+    writer.byte(1)?;
+    writer.integer(ids.len() as u64)?;
+    for id in ids {
+        writer.integer(*id)?;
+    }
+    Ok(writer.finish())
+}
+
+/// Kind-253 op-0 attribute relay (`KexLanTransport.playerMessage`):
+/// `byte(0)` + global roster index + attribute text.
+pub fn player_attribute_message(index: u64, attribute: &str) -> Result<Vec<u8>, String> {
+    let mut writer = KexWriter::new();
+    writer.byte(0)?;
+    writer.integer(index)?;
+    writer.string(attribute)?;
+    Ok(writer.finish())
+}
+
+/// Kind-253 op-2 roster removal (`KexLanTransport.remove`):
+/// `byte(2)` + global roster index at the splice.
+pub fn roster_removed_message(index: u64) -> Result<Vec<u8>, String> {
+    let mut writer = KexWriter::new();
+    writer.byte(2)?;
+    writer.integer(index)?;
+    Ok(writer.finish())
+}
+
+/// `KexLanTransport.playerAttribute`: `key\value` sets one lobby
+/// attribute; an empty value deletes it, except `name`.
+pub fn apply_player_attribute(player: &mut KexLobbyPlayer, text: &str) -> Result<(), String> {
+    let separator = text.find('\\').ok_or_else(|| "Invalid KEX player attribute".to_string())?;
+    if separator == 0 || kex_text(text).len() >= 128 {
+        return Err("Invalid KEX player attribute".to_string());
+    }
+    let (key, value) = (&text[..separator], &text[separator + 1..]);
+    if !value.is_empty() {
+        player.attributes.insert(key.to_string(), value.to_string());
+    } else if key != "name" {
+        player.attributes.remove(key);
+    }
+    Ok(())
+}
+
 /// KEX LAN host kernel (no mDNS; discovery stays host-side).
 pub struct KexLanHost {
     name: String,
@@ -541,6 +588,19 @@ impl KexLanHost {
 
     /// Handle a kind-128 CRANTIME join; allocates roster ids.
     pub fn join(&mut self, datagram: &[u8], peer_players: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.join_with_relay(datagram, peer_players)?.map(|(reply, _)| reply))
+    }
+
+    /// `KexLanTransport.join` (host leg): the join reply plus the
+    /// kind-253 roster delta the transport relays to every other
+    /// admitted peer on a first join. `Some(delta)` only when
+    /// `peer_players == 0` (TS `peer.players.length === 0`); the
+    /// caller sends it reliable to each admitted peer.
+    pub fn join_with_relay(
+        &mut self,
+        datagram: &[u8],
+        peer_players: usize,
+    ) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, String> {
         let packet = read_kex_packet(datagram).map_err(|e| e.to_string())?;
         if packet.kind != Some(128) {
             return Ok(None);
@@ -566,6 +626,11 @@ impl KexLanHost {
             }
             ids.push(id);
         }
+        let delta = if peer_players == 0 {
+            Some(roster_added_message(&ids)?)
+        } else {
+            None
+        };
         let first = self.players.iter().position(|player| Some(player.id) == ids.first().copied()).unwrap_or(0) as u64;
         let mut payload = KexWriter::new();
         payload.string("CRANTIME")?;
@@ -573,7 +638,43 @@ impl KexLanHost {
         for player in &self.players {
             payload.integer(player.id)?;
         }
-        Ok(Some(payload.finish()))
+        Ok(Some((payload.finish(), delta)))
+    }
+
+    /// `KexLanTransport.remove` (host leg): drop one peer's roster ids,
+    /// returning one kind-253 op-2 message per removed id for the caller
+    /// to relay to each surviving admitted peer. Indices are taken at
+    /// each splice, matching TS.
+    pub fn leave(&mut self, peer_player_ids: &[u64]) -> Result<Vec<Vec<u8>>, String> {
+        let mut messages = Vec::new();
+        for id in peer_player_ids {
+            let Some(index) = self.players.iter().position(|player| player.id == *id) else {
+                continue;
+            };
+            self.players.remove(index);
+            messages.push(roster_removed_message(index as u64)?);
+        }
+        Ok(messages)
+    }
+
+    /// `KexLanTransport.playerMessage` (host leg): apply one peer-local
+    /// attribute update (`operation` indexes `peer_player_ids`) and
+    /// return the kind-253 op-0 relay payload, or `None` when the
+    /// operation indexes nothing.
+    pub fn apply_player_attribute(
+        &mut self,
+        peer_player_ids: &[u64],
+        operation: u8,
+        attribute: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(id) = peer_player_ids.get(operation as usize).copied() else {
+            return Ok(None);
+        };
+        let Some(index) = self.players.iter().position(|player| player.id == id) else {
+            return Ok(None);
+        };
+        apply_player_attribute(&mut self.players[index], attribute)?;
+        Ok(Some(player_attribute_message(index as u64, attribute)?))
     }
 
     pub fn set_attribute(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -670,6 +771,50 @@ impl KexLanClient {
         } else {
             self.attributes.insert(key, value);
         }
+        Ok(true)
+    }
+
+    /// `KexLanTransport.playerMessage` (client leg): apply one kind-253
+    /// roster delta — op 0 attribute update, op 1 roster append,
+    /// op 2 roster splice.
+    pub fn accept_player_message(&mut self, datagram: &[u8]) -> Result<bool, String> {
+        let packet = read_kex_packet(datagram).map_err(|e| e.to_string())?;
+        if packet.kind != Some(253) {
+            return Ok(false);
+        }
+        let mut reader = KexReader::new(&packet.payload);
+        let operation = reader.byte()?;
+        let index = reader.integer()?;
+        if index > 255 {
+            return Err("Invalid KEX player index".to_string());
+        }
+        match operation {
+            0 => {
+                let text = reader.string()?;
+                let player = self
+                    .players
+                    .get_mut(index as usize)
+                    .ok_or_else(|| "Invalid KEX player attribute".to_string())?;
+                apply_player_attribute(player, &text)?;
+            }
+            1 => {
+                if self.players.len() + index as usize > 255 {
+                    return Err("KEX player roster exceeds capacity".to_string());
+                }
+                for _ in 0..index {
+                    let id = reader.integer()?;
+                    self.players.push(KexLobbyPlayer { id, attributes: BTreeMap::new() });
+                }
+            }
+            2 => {
+                let index = index as usize;
+                if index < self.players.len() {
+                    self.players.remove(index);
+                }
+            }
+            _ => return Err("Invalid KEX player operation".to_string()),
+        }
+        reader.end()?;
         Ok(true)
     }
 }

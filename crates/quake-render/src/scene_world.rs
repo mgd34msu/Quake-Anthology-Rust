@@ -70,7 +70,9 @@ use crate::view::{
 use quake_contracts::scene::{
     DecodedWorld, Q1WorldGeometryFull, Q2WorldGeometryFull, Q3WorldGeometryFull,
 };
-use crate::visibility::VisibleWorld;
+use crate::visibility::{
+    visible_world, visibility_world_from_decoded, VisibilityOptions, VisibilityWorld, VisibleWorld,
+};
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use crate::world::{
     admit_surface, create_world_surface_admission, frontend_light_mask, legacy_surface_order_rank,
@@ -357,8 +359,13 @@ pub struct PreparedWorldView {
 }
 
 /// `WorldScene` in `render/scene/world.ts` over prepared surfaces.
+/// `visibility` is the `WorldScene.map` traversal input, retained from
+/// `from_decoded` so portal children can recompute `visibleWorld` under
+/// their own camera; prepared-input scenes (`new`/`with_surfaces`) hold
+/// none and keep parent-set reuse.
 pub struct WorldScene {
     surfaces: Vec<WorldSurface>,
+    visibility: Option<VisibilityWorld>,
     bounds: Bounds,
     model_ranges: Vec<ModelFaceRange>,
     model_bounds: Vec<Bounds>,
@@ -405,6 +412,7 @@ impl WorldScene {
         let count = surfaces.len();
         WorldScene {
             surfaces,
+            visibility: None,
             bounds,
             model_ranges: vec![ModelFaceRange { first: 0, count }],
             model_bounds: Vec::new(),
@@ -439,6 +447,7 @@ impl WorldScene {
         let q3_world = surfaces.iter().any(|surface| surface.is_q3());
         WorldScene {
             surfaces,
+            visibility: None,
             bounds,
             model_ranges,
             model_bounds,
@@ -1759,8 +1768,10 @@ impl WorldScene {
 
     /// `WorldScene.prepareViews` in `render/scene/world.ts`: source Q3
     /// allows a single portal child. Every split seat starts its own search.
-    /// The child reuses the parent's visibility set (prepared-input
-    /// form); per-surface frustum culling still runs under the child camera.
+    /// The child runs `visibleWorld` under its own camera from the retained
+    /// map (`WorldScene.map` in TS, `self.visibility` here), with the
+    /// child's `pvsOrigin` and cleared visible areas; scenes without a
+    /// retained map (prepared-input form) reuse the parent set.
     pub fn prepare_views(
         &self,
         input: &WorldViewInput,
@@ -1781,8 +1792,27 @@ impl WorldScene {
                 let portal = self.portal_candidate(surface, input, portals)?;
                 let Some(child) = portal else { continue };
                 let mut child_input = input.clone();
-                child_input.camera = child.camera;
                 child_input.trailing_operations = Vec::new();
+                if let Some(visibility) = &self.visibility {
+                    let child_visibility = visible_world(
+                        visibility,
+                        &child.camera,
+                        &VisibilityOptions {
+                            pvs_origin: Some(child.pvs_origin),
+                            no_vis: false,
+                            no_cull: input.no_cull,
+                            visible_areas: None,
+                            secondary_cluster: None,
+                            q3_lights: input.q3_lights.clone(),
+                        },
+                    )?;
+                    child_input.visible_surfaces = child_visibility.surfaces;
+                    child_input.surface_masks = child_visibility
+                        .surface_dlight_masks
+                        .into_iter()
+                        .collect();
+                }
+                child_input.camera = child.camera;
                 let mut child_admission = if input.source_view.is_some() {
                     Some(create_world_surface_admission())
                 } else {
@@ -2215,13 +2245,17 @@ impl WorldScene {
     /// the `DecodedWorld` contract (Q1/Q2 fan-triangulated brush faces,
     /// Q3 shader surfaces with implicit compiled materials). Real geometry
     /// from the codec map; texture/shader loading remains caller-supplied
-    /// via `raw_remap_bindings` / `publish_raw_remap`.
+    /// via `raw_remap_bindings` / `publish_raw_remap`. The BSP traversal
+    /// input (`WorldScene.map`) is retained for portal-child visibility
+    /// recompute.
     pub fn from_decoded(world: &DecodedWorld) -> WorldScene {
-        match world {
+        let mut scene = match world {
             DecodedWorld::Q1(geometry) => Self::from_decoded_q1(geometry),
             DecodedWorld::Q2(geometry) => Self::from_decoded_q2(geometry),
             DecodedWorld::Q3(geometry) => Self::from_decoded_q3(geometry),
-        }
+        };
+        scene.visibility = Some(visibility_world_from_decoded(world));
+        scene
     }
 
     /// Q1 brush-face surfaces from `Q1WorldGeometryFull`.

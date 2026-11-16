@@ -104,6 +104,15 @@ pub trait PlayerStateHost {
     fn add_buffered_sound(&mut self, sound: &str);
     fn print(&mut self, text: &str);
     fn weapon_hud_warning(&self) -> Option<&'static str>;
+    /// `entityEvent` dispatch (entityEvent leg of `cg_playerstate.c`).
+    /// Defaults to no-op; hosts that present events override it.
+    fn entity_event(&mut self, _event: i32, _parm: i32) {}
+    /// Whether to warn on a changed predicted event.
+    fn show_miss(&self) -> bool {
+        false
+    }
+    /// `predictedPlayerState` queue refill gate (mirrors `showMiss` warning).
+    fn pain_event(&mut self, _health: i32) {}
 }
 
 /// Damage channel state (`damageFeedback`).
@@ -247,6 +256,139 @@ impl PlayerStateRuntime {
     pub fn record_event(&mut self, index: i32, event: i32) {
         self.predictable[(index & 15) as usize] = event;
         self.event_sequence = self.event_sequence.wrapping_add(1);
+    }
+
+    /// `checkPlayerstateEvents` (external event + predictable-event queue).
+    /// Mirrors `PlayerStateRuntime.checkPlayerstateEvents` in `player-state.ts`.
+    pub fn check_playerstate_events<H: PlayerStateHost>(
+        &mut self,
+        host: &mut H,
+        current: &PlayerStateEventSnapshot,
+        previous: &PlayerStateEventSnapshot,
+    ) {
+        if current.external_event != 0 && current.external_event != previous.external_event {
+            host.entity_event(current.external_event, current.external_event_parm);
+        }
+        let start = current.event_sequence.wrapping_sub(2);
+        let prev_start = previous.event_sequence.wrapping_sub(2);
+        let mut index = start;
+        while index != current.event_sequence {
+            let slot = (index & 1) as usize;
+            let is_new = index >= previous.event_sequence
+                || (index > prev_start && current.events[slot] != previous.events[slot]);
+            if is_new {
+                let event = current.events[slot];
+                let parm = current.event_parms[slot];
+                host.entity_event(event, parm);
+                self.predictable[(index & 15) as usize] = event;
+                self.event_sequence = self.event_sequence.wrapping_add(1);
+            }
+            index = index.wrapping_add(1);
+        }
+    }
+
+    /// `checkChangedPredictableEvents` (reconciliation after prediction).
+    /// Mirrors `PlayerStateRuntime.checkChangedPredictableEvents` in
+    /// `player-state.ts`.
+    pub fn check_changed_predictable_events<H: PlayerStateHost>(
+        &mut self,
+        host: &mut H,
+        ps: &PlayerStateEventSnapshot,
+    ) {
+        let start = ps.event_sequence.wrapping_sub(2);
+        let mut index = start;
+        while index != ps.event_sequence {
+            if index >= self.event_sequence {
+                index = index.wrapping_add(1);
+                continue;
+            }
+            let window_floor = self.event_sequence.wrapping_sub(EVENT_BACKTRACE);
+            if index > window_floor {
+                let slot = (index & 1) as usize;
+                if ps.events[slot] != self.predictable[(index & 15) as usize] {
+                    let event = ps.events[slot];
+                    let parm = ps.event_parms[slot];
+                    host.entity_event(event, parm);
+                    self.predictable[(index & 15) as usize] = event;
+                    if host.show_miss() {
+                        host.print("WARNING: changed predicted event\n");
+                    }
+                }
+            }
+            index = index.wrapping_add(1);
+        }
+    }
+
+    /// `transitionPlayerState` glue: damage feedback, respawn bookkeeping,
+    /// ammo check, and the entity-event dispatch. `current_viewheight` /
+    /// `previous_viewheight` cover the duck delta; the snapshot covers the
+    /// queue. Returns `true` when the viewheight changed (caller records
+    /// `duckChange`/`duckTime` like TS).
+    pub fn transition_player_state<H: PlayerStateHost>(
+        &mut self,
+        host: &mut H,
+        current: &PlayerStateEventSnapshot,
+        previous: &PlayerStateEventSnapshot,
+        current_damage_event: i32,
+        previous_damage_event: i32,
+        damage_yaw: i32,
+        damage_pitch: i32,
+        damage_count: i32,
+        health: i32,
+        server_time: i32,
+        spawn_changed: bool,
+        viewheight: i32,
+        previous_viewheight: i32,
+    ) -> bool {
+        if current_damage_event != previous_damage_event && damage_count != 0 {
+            self.damage_feedback(damage_yaw, damage_pitch, damage_count, health, server_time);
+        }
+        if spawn_changed {
+            self.respawn(health);
+        }
+        self.check_playerstate_events(host, current, previous);
+        viewheight != previous_viewheight
+    }
+}
+
+/// Snapshot view of a `SourcePlayerState` queue (`externalEvent`,
+/// `eventSequence`, `events[2]`, `eventParms[2]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerStateEventSnapshot {
+    pub external_event: i32,
+    pub external_event_parm: i32,
+    pub event_sequence: i32,
+    pub events: [i32; 2],
+    pub event_parms: [i32; 2],
+}
+
+impl PlayerStateEventSnapshot {
+    pub fn new(
+        external_event: i32,
+        external_event_parm: i32,
+        event_sequence: i32,
+        events: [i32; 2],
+        event_parms: [i32; 2],
+    ) -> Self {
+        Self {
+            external_event,
+            external_event_parm,
+            event_sequence,
+            events,
+            event_parms,
+        }
+    }
+}
+
+impl Default for PlayerStateEventSnapshot {
+    fn default() -> Self {
+        Self {
+            external_event: 0,
+            external_event_parm: 0,
+            event_sequence: 0,
+            events: [0, 0],
+            event_parms: [0, 0],
+        }
     }
 }
 

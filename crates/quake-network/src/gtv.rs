@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! GTV client requests.
-//! Pure core of `readGtvRequest` in `src/network/q2/gtv.ts`:
-//! hello/ping/stream/stringcmd parsing with the GTV protocol-version
-//! gate and trailing-byte rejection. Streams and compression
-//! stay host-side.
+//! GTV client requests and the zlib stream leg.
+//! Pure core of `readGtvRequest` + `GtvCompression` in
+//! `src/network/q2/gtv.ts`: hello/ping/stream/stringcmd parsing with
+//! the GTV protocol-version gate and trailing-byte rejection, plus the
+//! single-stream `GTF_DEFLATE` codec (flate2, matching node:zlib
+//! `createDeflate`/`createInflate` with `Z_SYNC_FLUSH` per push).
+//! Streams stay host-side.
 
 use crate::coord::MessageReader;
-use crate::mvd::GTV_PROTOCOL_VERSION;
+use crate::mvd::{GTV_PROTOCOL_VERSION, MVD_MAX_MESSAGE};
 
 /// GTV flags.
 pub const GTF_DEFLATE: i64 = 1;
@@ -82,6 +84,141 @@ pub fn read_gtv_request(bytes: &[u8]) -> Result<GtvRequest, String> {
 /// The negotiated flag set (deflate + stringcmds).
 pub fn gtv_flags() -> i32 {
     (GTF_DEFLATE | GTF_STRINGCMDS) as i32
+}
+
+/// A single zlib stream survives every GTV packet and sync flush
+/// (`GtvCompression` in `network/q2/gtv.ts`). One flate2
+/// `Compress`/`Decompress` per direction; `push` writes the input and
+/// sync-flushes (encode), so concatenated outputs decode back to the
+/// concatenated inputs in order. A decode push breaching
+/// `MVD_MAX_MESSAGE * 64` fails with the TS output-limit error and
+/// poisons the stream, as the TS `destroy` does.
+pub struct GtvCompression {
+    encode: bool,
+    compressor: Option<flate2::Compress>,
+    decompressor: Option<flate2::Decompress>,
+    pending: Vec<u8>,
+    failure: Option<String>,
+}
+
+impl GtvCompression {
+    /// Server encode direction (`new GtvCompression(true)`).
+    pub fn encoder() -> GtvCompression {
+        GtvCompression {
+            encode: true,
+            compressor: Some(flate2::Compress::new(flate2::Compression::default(), true)),
+            decompressor: None,
+            pending: Vec::new(),
+            failure: None,
+        }
+    }
+
+    /// Client decode direction (`new GtvCompression(false)`).
+    pub fn decoder() -> GtvCompression {
+        GtvCompression {
+            encode: false,
+            compressor: None,
+            decompressor: Some(flate2::Decompress::new(true)),
+            pending: Vec::new(),
+            failure: None,
+        }
+    }
+
+    /// True for the encode (`createDeflate`) direction.
+    pub fn is_encode(&self) -> bool {
+        self.encode
+    }
+
+    /// Feed bytes; returns this push's output (possibly empty).
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        if self.encode {
+            self.push_encode(bytes)
+        } else {
+            self.push_decode(bytes)
+        }
+    }
+
+    fn push_encode(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(compressor) = self.compressor.as_mut() else {
+            let error = "GTV compression direction mismatch".to_string();
+            self.failure = Some(error.clone());
+            return Err(error);
+        };
+        let mut output = Vec::new();
+        let mut offset = 0usize;
+        // A sync flush emits its boundary marker even for empty input,
+        // so encode terminates on "last input consumed with spare output
+        // room left" rather than on no-progress.
+        loop {
+            let before_in = compressor.total_in();
+            let before_out = output.len();
+            output.reserve(8192);
+            let status = compressor
+                .compress_vec(&bytes[offset..], &mut output, flate2::FlushCompress::Sync)
+                .map_err(|error| error.to_string())?;
+            offset += (compressor.total_in() - before_in) as usize;
+            if status == flate2::Status::StreamEnd {
+                let error = "GTV compression stream ended".to_string();
+                self.failure = Some(error.clone());
+                return Err(error);
+            }
+            if offset >= bytes.len() && output.capacity() - output.len() > 0 {
+                break;
+            }
+            if compressor.total_in() == before_in && output.len() == before_out {
+                let error = "GTV compression stalled".to_string();
+                self.failure = Some(error.clone());
+                return Err(error);
+            }
+        }
+        if offset < bytes.len() {
+            let error = "GTV compression stalled".to_string();
+            self.failure = Some(error.clone());
+            return Err(error);
+        }
+        Ok(output)
+    }
+
+    fn push_decode(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let Some(decompressor) = self.decompressor.as_mut() else {
+            let error = "GTV compression direction mismatch".to_string();
+            self.failure = Some(error.clone());
+            return Err(error);
+        };
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(bytes);
+        let mut output = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            output.reserve(8192);
+            let status = decompressor
+                .decompress_vec(&input[offset..], &mut output, flate2::FlushDecompress::Sync)
+                .map_err(|error| error.to_string())?;
+            let consumed = (decompressor.total_in() - before_in) as usize;
+            offset += consumed;
+            let produced = (decompressor.total_out() - before_out) as usize;
+            if output.len() > MVD_MAX_MESSAGE * 64 {
+                let error = "GTV decompression output limit exceeded".to_string();
+                self.failure = Some(error.clone());
+                return Err(error);
+            }
+            if status == flate2::Status::StreamEnd {
+                let error = "GTV compression stream ended".to_string();
+                self.failure = Some(error.clone());
+                return Err(error);
+            }
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+        self.pending = input[offset..].to_vec();
+        Ok(output)
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use quake_contracts::identity::ActorId;
+use quake_contracts::identity::{ActorId, OwnedActor};
+use quake_contracts::math::Vec3;
 
 /// Checkpoint format (`hostState.checkpoint`).
 pub const CHECKPOINT_FORMAT: &str = "quakec:mod-host-v3";
@@ -295,7 +296,11 @@ use crate::qc_executor::{
     capture_qc_checkpoint, restore_qc_checkpoint, QcExecutorHost, QcHostSavedState,
 };
 use crate::qc_machine::{QcFault, QcMachine};
+use crate::qc_movement_host::{QcMovementHost, QcPhysicsBinding};
 use crate::qc_program::QcProgram;
+use crate::qc_pusher_host::{
+    QcPhysicalServices, QcPusherHost, QuakeCPhysicsLegs, QuakeCPhysicsOutcome,
+};
 
 /// One `client-input` field (`QcModInputField` in TS).
 pub struct QcModInputField {
@@ -1296,6 +1301,112 @@ impl QcModProvider {
     /// `clientFrame` guard (`clientPresentation` in TS).
     pub fn client_frame_admissible(&self) -> Result<(), String> {
         presentation_idle(self.guard.depth())
+    }
+}
+
+// ---------------------------------------------------------------------
+// Think/step physics caller binding (mod-provider.ts `step` /
+// `runClientThink` over actor-execution.ts `executeQuakeCPhysics`).
+// ---------------------------------------------------------------------
+
+/// Think/step physics caller over [`QcPhysicsBinding`].
+///
+/// The `step` caller binds the `executeQuakeCPhysics` legs
+/// ([`QuakeCPhysicsLegs`]: `runThink` / `checkWaterTransition` /
+/// `physics.step` / `source.motion` / `moveQ1Noclip`) from
+/// `QcMovementHost` methods (`run_think`,
+/// `check_water_transition`, `move_q1_noclip`) and the frame
+/// clock (`frame_time` / `frame_elapsed`), then dispatches
+/// through `QcPusherHost::execute_quake_c_physics` end-to-end.
+/// The shared-step closure is `context.physics.step(actor,
+/// elapsed)`; the motion closure is `source.motion`; the splash
+/// sink is the `h2ohit1.wav` event leg of `checkWaterTransition`.
+/// The host rebinds the clock per frame (a few `Rc` clones).
+pub struct ProviderThinkStepPhysics {
+    binding: QcPhysicsBinding,
+    pusher: Rc<QcPusherHost>,
+    frame_time: f32,
+    frame_elapsed: f32,
+}
+
+impl ProviderThinkStepPhysics {
+    /// Build the caller over the movement host and the shared
+    /// machine cell with the frame clock bound at construction.
+    pub fn new(
+        movement: Rc<QcMovementHost>,
+        machine: Rc<RefCell<QcMachine>>,
+        pusher: Rc<QcPusherHost>,
+        frame_time: f32,
+        frame_elapsed: f32,
+        physics_step: Rc<dyn Fn(&OwnedActor, f32) -> Result<(), QcFault>>,
+        motion_angular: Rc<dyn Fn(&OwnedActor) -> Option<Vec3>>,
+        splash: Rc<dyn Fn(&ActorId)>,
+    ) -> Self {
+        Self {
+            binding: QcPhysicsBinding::new(
+                movement,
+                machine,
+                frame_time,
+                frame_elapsed,
+                physics_step,
+                motion_angular,
+                splash,
+            ),
+            pusher,
+            frame_time,
+            frame_elapsed,
+        }
+    }
+
+    /// Borrow the bound legs for
+    /// [`QcPusherHost::execute_quake_c_physics`].
+    pub fn legs(&self) -> QuakeCPhysicsLegs<'_> {
+        self.binding.legs()
+    }
+
+    /// Full `executeQuakeCPhysics` dispatch through the pusher
+    /// host with the bound legs (think/step/noclip wiring
+    /// end-to-end).
+    pub fn execute_physics(
+        &self,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        self.binding
+            .execute_physics(&self.pusher, physical, actor, elapsed_seconds)
+    }
+
+    /// `step` in `mod-provider.ts`: actors with no source binding
+    /// skip; movetype 0 runs the think only through the movement
+    /// host (no pusher services required, matching the TS
+    /// `move === 0` early leg); every other movetype dispatches
+    /// through `execute_quake_c_physics`.
+    pub fn step_actor(
+        &self,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        let host = self.binding.host().clone();
+        let cell = self.binding.machine().clone();
+        let movetype = {
+            let machine = cell.borrow();
+            let slot = (host.world.source_slot)(actor.id());
+            match slot {
+                None => return Ok(QuakeCPhysicsOutcome::None),
+                Some(slot) => {
+                    let reference = machine.entity_reference(slot)? as i64;
+                    machine.entity_float(reference, "movetype")?
+                }
+            }
+        };
+        if movetype == 0.0 {
+            let mut machine = cell.borrow_mut();
+            let _ = host.run_think(&mut machine, actor, self.frame_time, self.frame_elapsed)?;
+            return Ok(QuakeCPhysicsOutcome::ThinkOnly);
+        }
+        self.execute_physics(physical, actor, elapsed_seconds)
     }
 }
 

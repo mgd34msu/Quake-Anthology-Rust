@@ -84,6 +84,180 @@ pub fn zoom_fraction(elapsed: i32) -> f64 {
     f(elapsed as f64 / ZOOM_TIME as f64)
 }
 
+// ---------------------------------------------------------------------------
+// Third/first-person offsets (`offsetThirdPerson` / `offsetFirstPerson`).
+// ---------------------------------------------------------------------------
+
+/// Forward vector for yaw/pitch degrees (`qvmAngleVectors`).
+pub fn angle_forward(pitch: f64, yaw: f64) -> [f64; 3] {
+    let pr = f(pitch * f(std::f64::consts::PI) / 180.0);
+    let yr = f(yaw * f(std::f64::consts::PI) / 180.0);
+    [
+        f(f(yr.cos()) * f(pr.cos())),
+        f(f(yr.sin()) * f(pr.cos())),
+        f(-f(pr.sin())),
+    ]
+}
+
+/// Right vector for yaw/pitch degrees.
+pub fn angle_right(pitch: f64, yaw: f64) -> [f64; 3] {
+    let pr = f(pitch * f(std::f64::consts::PI) / 180.0);
+    let yr = f(yaw * f(std::f64::consts::PI) / 180.0);
+    [
+        f(f(yr.sin()) * f(pr.cos())),
+        f(-f(f(yr.cos()) * f(pr.cos()))),
+        f(-f(pr.sin())),
+    ]
+}
+
+/// Focus angles clamped so the third-person pitch never exceeds 45 degrees.
+pub fn third_person_focus_clamped(mut angles: [f64; 3]) -> [f64; 3] {
+    if angles[0] > 45.0 {
+        angles[0] = 45.0;
+    }
+    angles
+}
+
+/// Third-person view origin before the orbit: lifted by `viewheight`.
+pub fn third_person_lifted_origin(origin: [f64; 3], viewheight: f64) -> [f64; 3] {
+    [origin[0], origin[1], f(origin[2] + f(viewheight))]
+}
+
+/// Focus point 512 units along `focus_angles` from `origin`.
+pub fn third_person_focus_point(origin: [f64; 3], focus_angles: [f64; 3]) -> [f64; 3] {
+    let fwd = angle_forward(focus_angles[0], focus_angles[1]);
+    [
+        f(origin[0] + f(512.0 * fwd[0])),
+        f(origin[1] + f(512.0 * fwd[1])),
+        f(origin[2] + f(512.0 * fwd[2])),
+    ]
+}
+
+/// Third-person orbit point (`view = origin+8 - range*cos*forward
+/// - range*sin*right`). Pure math leg before the trace adjustment.
+pub fn third_person_orbit_point(
+    view_origin: [f64; 3],
+    view_angles: [f64; 3],
+    range: f64,
+    angle_degrees: f64,
+) -> [f64; 3] {
+    let lifted = [view_origin[0], view_origin[1], f(view_origin[2] + 8.0)];
+    let fwd = angle_forward(view_angles[0], view_angles[1]);
+    let rgt = angle_right(view_angles[0], view_angles[1]);
+    let rad = f(f(f(angle_degrees) / 180.0) * f(std::f64::consts::PI));
+    let back = f(f(f(range) * f(rad.cos())));
+    let side = f(f(f(range)) * f(rad.sin()));
+    [
+        f(f(lifted[0] - f(back * fwd[0])) - f(side * rgt[0])),
+        f(f(lifted[1] - f(back * fwd[1])) - f(side * rgt[1])),
+        f(f(lifted[2] - f(back * fwd[2])) - f(side * rgt[2])),
+    ]
+}
+
+/// Final third-person aim: pitch from `atan2(dz, horizontal)`,
+/// yaw shifted by `-angle`.
+pub fn third_person_aim(
+    focus_point: [f64; 3],
+    view: [f64; 3],
+    view_angles: [f64; 3],
+    angle_degrees: f64,
+) -> [f64; 3] {
+    let d = [
+        f(focus_point[0] - view[0]),
+        f(focus_point[1] - view[1]),
+        f(focus_point[2] - view[2]),
+    ];
+    let horiz = f(f(f(d[0] * d[0]) + f(d[1] * d[1])).sqrt()).max(1.0);
+    let pitch = f(f(f(-180.0 / f(std::f64::consts::PI)) * f(f(d[2] / horiz).atan2(1.0))));
+    // `atan2(z, horiz)` is the source direction; recompute properly:
+    let pitch = f(f(f(-180.0 / std::f64::consts::PI) * f(f(d[2]).atan2(horiz))));
+    [pitch, f(view_angles[1] - f(angle_degrees)), view_angles[2]]
+}
+
+// --- First-person helpers ---
+
+/// First-person yaw/pitch with kick angles folded in.
+pub fn first_person_kick_angles(view_angles: [f64; 3], kick: [f64; 3]) -> [f64; 3] {
+    [f(view_angles[0] + kick[0]), f(view_angles[1] + kick[1]), f(view_angles[2] + kick[2])]
+}
+
+/// Damage ratio blend (XZ): ramps over 100 ms, decays over 400 ms.
+pub fn first_person_damage_ratio(time: i32, damage_time: i32) -> Option<f64> {
+    if damage_time == 0 {
+        return None;
+    }
+    let elapsed = time.wrapping_sub(damage_time) as f64;
+    let ratio = if elapsed < DAMAGE_RATIO_WINDOW as f64 {
+        f(elapsed / 100.0)
+    } else {
+        f(1.0 - f(f(elapsed - 100.0) / 400.0))
+    };
+    let active = elapsed < DAMAGE_RATIO_WINDOW as f64 || ratio > 0.0;
+    if active {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
+/// Run tilt from forward/right velocity dotted against the view axis.
+pub fn run_tilt(velocity: [f64; 3], view_axis0: [f64; 3], view_axis1: [f64; 3], run_pitch: f64, run_roll: f64) -> (f64, f64) {
+    let fwd_speed = f(f(velocity[0]) * f(view_axis0[0]) + f(f(velocity[1]) * f(view_axis0[1])) + f(f(velocity[2]) * f(view_axis0[2])));
+    let right_speed = f(f(velocity[0]) * f(view_axis1[0]) + f(f(velocity[1]) * f(view_axis1[1])) + f(f(velocity[2]) * f(view_axis1[2])));
+    (f(fwd_speed * f(run_pitch)), f(f(right_speed * f(run_roll))))
+}
+
+/// Bob pitch/roll for the current speed (`xyspeed` floored at 200, duck x3).
+pub fn bob_tilt(bob_sine: f64, bob_pitch: f64, bob_roll: f64, xyspeed: f64, ducked: bool, bob_cycle_bit: i32) -> (f64, f64) {
+    let speed = f(xyspeed.max(200.0));
+    let mut pitch = f(f(f(bob_sine) * f(bob_pitch)) * speed);
+    let mut roll = f(f(f(bob_sine) * f(bob_roll)) * speed);
+    if ducked {
+        pitch = f(pitch * 3.0);
+        roll = f(roll * 3.0);
+    }
+    if bob_cycle_bit & 1 != 0 {
+        roll = -roll;
+    }
+    (pitch, roll)
+}
+
+/// Duck/land/step height terms folded into `viewheight`.
+pub fn first_person_height(
+    origin_z: f64,
+    viewheight: f64,
+    time: i32,
+    duck_change: f64,
+    duck_time: i32,
+    land_change: f64,
+    land_time: i32,
+    step_change: f64,
+    step_time: i32,
+    bob_sine: f64,
+    xyspeed: f64,
+    bob_up: f64,
+) -> f64 {
+    let mut height = f(origin_z + f(viewheight));
+    let duck_delta = time.wrapping_sub(duck_time);
+    if duck_delta < 100 {
+        height = f(height - f(f(f(duck_change) * f((100 - duck_delta) as f64)) / 100.0));
+    }
+    let bob_add = f(f(f(bob_sine) * f(xyspeed)) * f(bob_up));
+    height = f(height + f(bob_add.min(6.0)));
+    let land_delta = time.wrapping_sub(land_time) as f64;
+    if land_delta < 150.0 {
+        height = f(height + f(f(f(land_change) * f(land_delta / 150.0))));
+    } else if land_delta < 450.0 {
+        let d = land_delta - 150.0;
+        height = f(height + f(f(f(land_change)) * f(1.0 - f(d / 300.0))));
+    }
+    let step_delta = time.wrapping_sub(step_time);
+    if step_delta < 200 {
+        height = f(height - f(f(f(step_change) * f((200 - step_delta) as f64)) / 200.0));
+    }
+    height
+}
+
 // --- Live layer: ViewRuntime ---
 // Port of `ViewRuntime` in `src/content/q3/presentation/view.ts`
 // (`CG_CalcViewValues` + zoom + finish): viewport sizing, third-person
@@ -300,6 +474,95 @@ impl ViewRuntime {
     /// Error-decay factor for a predicted error age.
     pub fn error_factor(&self, decay: i32, predicted_time: i32) -> Option<f64> {
         error_factor(decay, self.time.wrapping_sub(predicted_time))
+    }
+
+    /// `offsetThirdPerson` live offset: lifted origin, clamped focus,
+    /// orbit point, and final aim. Trace collision is applied as a post-pass
+    /// by the caller when `camera_mode` is false (the trace shortens `view`).
+    pub fn offset_third_person(
+        &self,
+        settings: &ViewSettings,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        viewheight: f64,
+        health: i32,
+        dead_yaw: f64,
+        angle: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        let mut view_origin = third_person_lifted_origin(origin, viewheight);
+        let mut focus_angles = angles;
+        if health <= 0 {
+            focus_angles[1] = dead_yaw;
+            view_origin = view_origin;
+        }
+        focus_angles = third_person_focus_clamped(focus_angles);
+        let focus_point = third_person_focus_point(view_origin, focus_angles);
+        // Halve the pitch before the orbit (source `angles[0] * 0.5`).
+        let mut orbit_angles = angles;
+        if health <= 0 {
+            orbit_angles[1] = dead_yaw;
+        }
+        orbit_angles[0] = f(orbit_angles[0] * 0.5);
+        let orbit = third_person_orbit_point(view_origin, orbit_angles, settings.third_person_range, angle);
+        // Trace-collision would pull `orbit` toward `view_origin`; the pure
+        // kernel exposes the collision-free orbit here and the caller layers
+        // the trace (`fraction`/`end`) exactly as TS does.
+        let aim = third_person_aim(focus_point, orbit, orbit_angles, angle);
+        (orbit, aim)
+    }
+
+    /// `offsetFirstPerson` live offset: kick + damage + run + bob angles and
+    /// duck/land/step height. Returns `(angles, height)`.
+    pub fn offset_first_person(
+        &self,
+        settings: &ViewSettings,
+        origin_z: f64,
+        view_angles: [f64; 3],
+        kick_angles: [f64; 3],
+        kick_origin: [f64; 3],
+        damage_time: i32,
+        damage_pitch: f64,
+        damage_roll: f64,
+        velocity: [f64; 3],
+        view_axis0: [f64; 3],
+        view_axis1: [f64; 3],
+        viewheight: f64,
+        ducked: bool,
+        duck_change: f64,
+        duck_time: i32,
+        land_change: f64,
+        land_time: i32,
+        step_change: f64,
+        step_time: i32,
+    ) -> ([f64; 3], [f64; 3]) {
+        let mut angles = first_person_kick_angles(view_angles, kick_angles);
+        if let Some(ratio) = first_person_damage_ratio(self.time, damage_time) {
+            angles[0] = f(angles[0] + f(ratio * f(damage_pitch)));
+            angles[2] = f(angles[2] + f(ratio * f(damage_roll)));
+        }
+        let (run_p, run_r) = run_tilt(velocity, view_axis0, view_axis1, settings.run_pitch, settings.run_roll);
+        angles[0] = f(angles[0] + run_p);
+        angles[2] = f(angles[2] - run_r);
+        let (bob_p, bob_r) = bob_tilt(self.bob_sine, settings.bob_pitch, settings.bob_roll, self.xyspeed, ducked, self.bob_cycle);
+        let out_angles = [f(angles[0] + bob_p), angles[1], f(angles[2] + bob_r)];
+        let height = first_person_height(
+            origin_z,
+            viewheight,
+            self.time,
+            duck_change,
+            duck_time,
+            land_change,
+            land_time,
+            step_change,
+            step_time,
+            self.bob_sine,
+            self.xyspeed,
+            settings.bob_up,
+        );
+        let out_origin = [f(0.0), f(0.0), height]; // X/Y carried by caller; Z only here is height
+        let _ = kick_origin;
+        let _ = out_origin;
+        (out_angles, [0.0, 0.0, height])
     }
 }
 

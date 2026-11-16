@@ -6383,9 +6383,134 @@ pub enum StartupRunStep {
     LatePhase,
 }
 
+/// Cvar routing owner/visible table (TS `ApplicationConsoleRouting` in
+/// `src/app/bootstrap/console.ts` + `PreparedStartup.routing`).
+/// Registries are name sets: `owner` mirrors TS priority
+/// shared > server > input > seat/movement > fallback >
+/// server-console fallback > seat??fallback, with the seat/movement
+/// conflict error. `visible` mirrors TS order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StartupCvarRouting {
+    /// Fallback registry names.
+    pub fallback: std::collections::HashSet<String>,
+    /// Server/source registry names (present only when `has_server`).
+    pub source: std::collections::HashSet<String>,
+    /// Shared registry names.
+    pub shared: std::collections::HashSet<String>,
+    /// Seat registry names (present only when `has_seat`).
+    pub seat: std::collections::HashSet<String>,
+    /// Movement registry names.
+    pub movement: std::collections::HashSet<String>,
+    /// Input (mouse) registry names.
+    pub input: std::collections::HashSet<String>,
+    /// Whether a seat registry is present for the context.
+    pub has_seat: bool,
+    /// Whether a server registry is present.
+    pub has_server: bool,
+}
+
+impl StartupCvarRouting {
+    /// Build a routing table from name iterables.
+    pub fn new(
+        fallback: impl IntoIterator<Item = String>,
+        source: impl IntoIterator<Item = String>,
+        shared: impl IntoIterator<Item = String>,
+        seat: impl IntoIterator<Item = String>,
+        movement: impl IntoIterator<Item = String>,
+        input: impl IntoIterator<Item = String>,
+        has_seat: bool,
+        has_server: bool,
+    ) -> Self {
+        Self {
+            fallback: fallback.into_iter().collect(),
+            source: source.into_iter().collect(),
+            shared: shared.into_iter().collect(),
+            seat: seat.into_iter().collect(),
+            movement: movement.into_iter().collect(),
+            input: input.into_iter().collect(),
+            has_seat,
+            has_server,
+        }
+    }
+
+    /// TS `owner(name, context)` priority (see type doc).
+    pub fn owner(&self, name: &str, origin_is_server_console: bool) -> Result<String, String> {
+        if self.shared.contains(name) {
+            return Ok("shared".to_string());
+        }
+        if self.has_server && self.source.contains(name) {
+            return Ok("server".to_string());
+        }
+        if self.input.contains(name) {
+            return Ok("input".to_string());
+        }
+        let seat_has = self.has_seat && self.seat.contains(name);
+        let movement_has = self.movement.contains(name);
+        if seat_has && movement_has {
+            return Err(format!(
+                "Console cvar {name} has conflicting seat and movement declarations"
+            ));
+        }
+        if seat_has {
+            return Ok("seat".to_string());
+        }
+        if movement_has {
+            return Ok("movement".to_string());
+        }
+        if self.fallback.contains(name) {
+            return Ok("fallback".to_string());
+        }
+        if origin_is_server_console && self.has_server {
+            return Ok("server".to_string());
+        }
+        if self.has_seat {
+            return Ok("seat".to_string());
+        }
+        Ok("fallback".to_string())
+    }
+
+    /// Whether the routing owner is seat-owned
+    /// (TS `owner === seat.cvars || owner === seat.mouse.cvars`).
+    pub fn is_seat_owned(owner: &str) -> bool {
+        owner == "seat" || owner == "input"
+    }
+
+    /// TS `visible(context)`: shared, input, server, seat, movement,
+    /// fallback deduplicated in that order (only present registries).
+    pub fn visible(&self) -> Vec<String> {
+        let mut visible = Vec::new();
+        let mut add = |id: &str, present: bool| {
+            if present && !visible.contains(&id.to_string()) {
+                visible.push(id.to_string());
+            }
+        };
+        add("shared", !self.shared.is_empty());
+        add("input", !self.input.is_empty());
+        add("server", self.has_server);
+        add("seat", self.has_seat);
+        add("movement", !self.movement.is_empty());
+        add("fallback", !self.fallback.is_empty());
+        visible
+    }
+}
+
+/// Maximum command-buffer length for `dialect` (TS
+/// `dialect === "q3" ? 16384 : 8192` unless `maxBufferLength`).
+pub fn startup_buffer_limit(dialect: &str) -> usize {
+    if dialect == "q3" {
+        16384
+    } else {
+        8192
+    }
+}
+
 /// Prepared startup state machine (TS `PreparedStartup`). Command buffer,
 /// cvar registries and script readers are host-bound seams; this kernel owns
 /// seats, active ids, world-action, continuations and binding defaults.
+/// The pending-text queue mirrors `CommandBuffer.pendingText` /
+/// `deferredText` (`append`/`insert` overflow + Q2 `copyToDefer` /
+/// `insertFromDefer`); `routing` is the `ApplicationConsoleRouting`
+/// owner/visible table for this dialect.
 pub struct PreparedStartup {
     pub dialect: String,
     pub deferred_commands: Vec<String>,
@@ -6403,6 +6528,14 @@ pub struct PreparedStartup {
     run_steps: std::collections::VecDeque<StartupRunStep>,
     forward_count: usize,
     applied_variables: Vec<(String, String)>,
+    /// Queued pending command text (`CommandBuffer.chunks` text).
+    pub pending_text: String,
+    /// Deferred Q2 command text (`CommandBuffer.deferred` text).
+    pub deferred_text: String,
+    /// Maximum buffer length override (`maxBufferLength`).
+    pub max_buffer_length: Option<usize>,
+    /// Cvar routing table (`ApplicationConsoleRouting`).
+    pub routing: StartupCvarRouting,
 }
 
 impl PreparedStartup {
@@ -6433,6 +6566,10 @@ impl PreparedStartup {
             run_steps: std::collections::VecDeque::new(),
             forward_count: 0,
             applied_variables: Vec::new(),
+            pending_text: String::new(),
+            deferred_text: String::new(),
+            max_buffer_length: None,
+            routing: StartupCvarRouting::default(),
         }
     }
 
@@ -6444,6 +6581,108 @@ impl PreparedStartup {
     /// `configurationCanContinue` (TS).
     pub fn configuration_can_continue(&self) -> bool {
         !self.world_action
+    }
+
+    /// Maximum buffer length for this dialect (`maxBufferLength` override
+    /// else `startup_buffer_limit`).
+    pub fn buffer_limit(&self) -> usize {
+        self.max_buffer_length.unwrap_or_else(|| startup_buffer_limit(&self.dialect))
+    }
+
+    /// Queued pending command text (`CommandBuffer.pendingText`).
+    pub fn pending_text(&self) -> &str {
+        &self.pending_text
+    }
+
+    /// Deferred Q2 command text (`CommandBuffer.deferredText`).
+    pub fn deferred_text(&self) -> &str {
+        &self.deferred_text
+    }
+
+    /// `append` (TS `CommandBuffer.append`): queue text at the tail.
+    /// Returns `Some(print)` on overflow (`Cbuf_AddText: overflow`).
+    pub fn append_text(&mut self, text: &str) -> Option<String> {
+        let body = source_text(text);
+        if body.is_empty() {
+            return None;
+        }
+        let limit = self.buffer_limit();
+        if self.pending_text.len() + body.len() >= limit {
+            return Some("Cbuf_AddText: overflow\n".to_string());
+        }
+        self.pending_text.push_str(&body);
+        None
+    }
+
+    /// `insert` (TS `CommandBuffer.insert`): prepend command text.
+    /// Newline is appended for `q1-quakeworld` / `q3` (TS `insertFor`).
+    /// Returns `Some(print)` on overflow.
+    pub fn insert_text(&mut self, text: &str) -> Option<String> {
+        let raw = source_text(text);
+        let body = if self.dialect == "q1-quakeworld" || self.dialect == "q3" {
+            format!("{raw}\n")
+        } else {
+            raw
+        };
+        if body.is_empty() {
+            return None;
+        }
+        let limit = self.buffer_limit();
+        if self.dialect == "q3" {
+            if self.pending_text.len() + body.len() > limit {
+                return Some("Cbuf_InsertText overflowed\n".to_string());
+            }
+        } else {
+            if body.len() >= limit {
+                return Some("Cbuf_AddText: overflow\n".to_string());
+            }
+            if self.pending_text.len() + body.len() > limit {
+                return Some("Cbuf_InsertText overflowed\n".to_string());
+            }
+        }
+        self.pending_text = format!("{body}{}", self.pending_text);
+        None
+    }
+
+    /// `copyToDefer` (TS): Q2 only; moves the pending queue to deferred.
+    pub fn copy_to_defer(&mut self) -> Result<(), String> {
+        if !(self.dialect == "q2-classic" || self.dialect == "q2-rerelease") {
+            return Err("Deferred command buffers belong to Quake II".to_string());
+        }
+        self.deferred_text = std::mem::take(&mut self.pending_text);
+        Ok(())
+    }
+
+    /// `insertFromDefer` (TS): Q2 only; prepends deferred text back.
+    /// Returns `Some(print)` on overflow.
+    pub fn insert_from_defer(&mut self) -> Result<Option<String>, String> {
+        if !(self.dialect == "q2-classic" || self.dialect == "q2-rerelease") {
+            return Err("Deferred command buffers belong to Quake II".to_string());
+        }
+        let limit = self.buffer_limit();
+        if self.pending_text.len() + self.deferred_text.len() > limit {
+            return Ok(Some("Cbuf_InsertText overflowed\n".to_string()));
+        }
+        let deferred = std::mem::take(&mut self.deferred_text);
+        self.pending_text = format!("{deferred}{}", self.pending_text);
+        Ok(None)
+    }
+
+    /// `hasPendingCommands` (TS): any queued text or pending steps.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.pending_text.is_empty()
+            || !self.deferred_text.is_empty()
+            || self.pending()
+    }
+
+    /// Cvar routing owner for `name` (TS `routing.owner`).
+    pub fn cvar_owner(&self, name: &str, origin_is_server_console: bool) -> Result<String, String> {
+        self.routing.owner(name, origin_is_server_console)
+    }
+
+    /// Cvar routing visible registries (TS `routing.visible`).
+    pub fn cvar_visible(&self) -> Vec<String> {
+        self.routing.visible()
     }
 
     fn seat_position(&self, seat_index: usize) -> Option<usize> {
@@ -17372,6 +17611,8 @@ pub struct LiveServerBrowser {
     q3_master: Option<BrowserQ3Master>,
     master_epoch: u64,
     q3_list_generations: std::collections::HashMap<i32, u64>,
+    q3_list_resets: std::collections::HashMap<i32, u64>,
+    cached_q3_view: Option<quake_network::q3_browser_view::Q3BrowserCacheView>,
     kex_sent: std::collections::HashMap<String, i64>,
 }
 
@@ -17412,6 +17653,8 @@ impl LiveServerBrowser {
             q3_master: None,
             master_epoch: 0,
             q3_list_generations: std::collections::HashMap::new(),
+            q3_list_resets: std::collections::HashMap::new(),
+            cached_q3_view: None,
             kex_sent: std::collections::HashMap::new(),
         })
     }
@@ -17902,7 +18145,7 @@ impl LiveServerBrowser {
         Ok(())
     }
 
-    /// Clear one Q3 source list (TS `clearQ3`).
+    /// Clear one Q3 source list (TS `clearQ3`): bumps generation + reset.
     pub fn clear_q3(&mut self, source: i32) {
         let discovery_source = if source == 2 {
             quake_network::common_kernels::DiscoverySource::Master
@@ -17921,6 +18164,7 @@ impl LiveServerBrowser {
             }
         }
         *self.q3_list_generations.entry(source).or_insert(0) += 1;
+        *self.q3_list_resets.entry(source).or_insert(0) += 1;
     }
 
     /// LAN scan (TS `scan`): Q3 scans 4 broadcast ports, others broadcast
@@ -18206,6 +18450,325 @@ impl LiveServerBrowser {
 
     pub fn close(self) {
         self.transport.close();
+    }
+}
+
+/// Map Q3 browser source `0..=3` to the canonical discovery source
+/// (TS `q3Sources` in `server-browser.ts`).
+pub fn q3_discovery_source(source: i32) -> quake_network::common_kernels::DiscoverySource {
+    match source {
+        2 => quake_network::common_kernels::DiscoverySource::Master,
+        1 => quake_network::common_kernels::DiscoverySource::SecondaryMaster,
+        3 => quake_network::common_kernels::DiscoverySource::Favorite,
+        _ => quake_network::common_kernels::DiscoverySource::Lan,
+    }
+}
+
+/// Convert a canonical `ServerStatus` to the Q3 view status
+/// (`ServerStatusView`): rules `BTreeMap` -> `Vec`, players -> triples.
+pub fn q3_status_view_from_common(
+    status: &quake_network::common_kernels::ServerStatus,
+) -> quake_network::q3_discovery::ServerStatusView {
+    quake_network::q3_discovery::ServerStatusView {
+        challenge: String::new(),
+        name: status.name.clone(),
+        map: status.map.clone(),
+        players: status.players as i32,
+        max_players: status.max_players as i32,
+        rules: status.rules.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        player_details: status
+            .player_details
+            .iter()
+            .map(|p| (p.name.clone(), p.score as i32, p.ping as i32))
+            .collect(),
+        wire_protocol: 68,
+    }
+}
+
+/// Direct-server text validation (TS `directServerText`: length 1..=255,
+/// no whitespace or C0/DEL).
+pub fn q3_direct_server_text_valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && !value.chars().any(|c| c.is_whitespace() || (c >= '\u{0}' && c <= '\u{1f}') || c == '\u{7f}')
+}
+
+/// HTTP/UDP `udp://` prefix strip for master remotes (TS `replace(/^udp:\/\//)`).
+pub fn q3_master_remote_strip(remote: &str) -> &str {
+    remote.strip_prefix("udp://").unwrap_or(remote)
+}
+
+impl quake_network::q3_browser_view::Q3BrowserHost for LiveServerBrowser {
+    fn entry_status(&self, address: &quake_network::endpoint::NetworkAddress) -> Option<quake_network::q3_discovery::ServerStatusView> {
+        let browser = self.browsers.get("q3")?;
+        let entry = browser.entry(address)?;
+        let status = entry.status?;
+        Some(q3_status_view_from_common(&status))
+    }
+
+    fn request(&mut self, address: &quake_network::endpoint::NetworkAddress, now: i64, kind: &str) -> Option<u64> {
+        let parsed = quake_network::common_kernels::DiscoveryRequestKind::parse(kind)?;
+        let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        let browser = browsers.get_mut("q3")?;
+        browser.request(&wire, &sender, address.clone(), now, parsed, None).ok()?
+    }
+
+    fn request_result(&self, handle: u64) -> Option<quake_network::q3_browser_view::DiscoveryResult> {
+        let browser = self.browsers.get("q3")?;
+        let result = browser.request_result(handle)?;
+        match result {
+            quake_network::common_kernels::DiscoveryRequestResult::Pending { .. } => {
+                Some(quake_network::q3_browser_view::DiscoveryResult::Pending)
+            }
+            quake_network::common_kernels::DiscoveryRequestResult::Completed { status, ping_ms, .. } => {
+                Some(quake_network::q3_browser_view::DiscoveryResult::Completed {
+                    status: q3_status_view_from_common(&status),
+                    ping_milliseconds: ping_ms,
+                })
+            }
+            quake_network::common_kernels::DiscoveryRequestResult::Expired { .. } => {
+                Some(quake_network::q3_browser_view::DiscoveryResult::Expired)
+            }
+            quake_network::common_kernels::DiscoveryRequestResult::Cancelled { .. } => {
+                Some(quake_network::q3_browser_view::DiscoveryResult::Cancelled)
+            }
+        }
+    }
+
+    fn release_request(&mut self, handle: u64) {
+        if let Some(browser) = self.browsers.get_mut("q3") {
+            browser.release_request(handle);
+        }
+    }
+
+    fn q3_list(&self, source: i32) -> quake_network::q3_browser_view::Q3BrowserListState {
+        let discovery = q3_discovery_source(source);
+        let addresses = self
+            .browsers
+            .get("q3")
+            .map(|browser| {
+                browser
+                    .list()
+                    .into_iter()
+                    .filter(|entry| entry.sources.contains(&discovery))
+                    .map(|entry| entry.address)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let pending = self
+            .q3_master
+            .as_ref()
+            .is_some_and(|master| master.source == source && !master.received);
+        let generation = *self.q3_list_generations.get(&source).unwrap_or(&0) as i64;
+        let reset_generation = *self.q3_list_resets.get(&source).unwrap_or(&0) as i64;
+        quake_network::q3_browser_view::Q3BrowserListState {
+            addresses,
+            pending,
+            generation,
+            reset_generation,
+        }
+    }
+
+    fn resolve_q3(&mut self, text: &str) -> Option<quake_network::endpoint::NetworkAddress> {
+        if self.assert_open().is_err() {
+            return None;
+        }
+        if !q3_direct_server_text_valid(text) {
+            return None;
+        }
+        let address = quake_network::endpoint::resolve_address(text, 27960, 4).ok()?;
+        match address {
+            quake_network::endpoint::NetworkAddress::Ipv4 { host, port } if port != 0 && host != [255, 255, 255, 255] => {
+                Some(quake_network::endpoint::NetworkAddress::Ipv4 { host, port })
+            }
+            _ => None,
+        }
+    }
+
+    fn add_q3(&mut self, source: i32, address: &quake_network::endpoint::NetworkAddress) {
+        // TS panics on closed or bad endpoint; Rust panics on closed via
+        // assert, otherwise silently dedups/caps (capacity enforced).
+        assert!(self.assert_open().is_ok());
+        match address {
+            quake_network::endpoint::NetworkAddress::Ipv4 { port, .. } if *port != 0 => {}
+            _ => panic!("Q3 browser requires an IPv4 endpoint"),
+        }
+        let discovery = q3_discovery_source(source);
+        let capacity = if source == 2 { 8192usize } else { 128usize };
+        let now = 0i64;
+        let browser = self.browsers.get_mut("q3").expect("q3 browser");
+        let existing = browser
+            .list()
+            .into_iter()
+            .filter(|entry| entry.sources.contains(&discovery))
+            .count();
+        let key = quake_network::endpoint::address_key(address, true);
+        let duplicate = browser
+            .list()
+            .into_iter()
+            .filter(|entry| entry.sources.contains(&discovery))
+            .any(|entry| quake_network::endpoint::address_key(&entry.address, true) == key);
+        if duplicate {
+            return;
+        }
+        if existing >= capacity {
+            panic!("Q3 browser list is full");
+        }
+        let _ = now;
+        browser.add(address.clone(), discovery, now);
+        *self.q3_list_generations.entry(source).or_insert(0) += 1;
+    }
+
+    fn remove_q3(&mut self, source: i32, address: &quake_network::endpoint::NetworkAddress) {
+        assert!(self.assert_open().is_ok());
+        let discovery = q3_discovery_source(source);
+        if let Some(browser) = self.browsers.get_mut("q3") {
+            browser.remove_source(address, discovery);
+        }
+        *self.q3_list_generations.entry(source).or_insert(0) += 1;
+    }
+
+    fn scan_q3(&mut self) {
+        assert!(self.assert_open().is_ok());
+        self.clear_q3(0);
+        let mut targets = Vec::new();
+        for offset in 0..4u32 {
+            if let Ok(address) = quake_network::endpoint::ipv4_address(
+                [255, 255, 255, 255],
+                27960u32 + offset,
+                false,
+            ) {
+                targets.push(address);
+            }
+        }
+        let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        if let Some(browser) = browsers.get_mut("q3") {
+            let now = 0i64;
+            browser.broadcast(&wire, &sender, &targets, now);
+        }
+        self.status = "Searching local network...".to_string();
+    }
+
+    fn request_q3_master(
+        &mut self,
+        source: i32,
+        remote: &str,
+        protocol: i32,
+        keywords: &[String],
+    ) -> Result<(), String> {
+        self.assert_open()?;
+        if source != 1 && source != 2 {
+            return Err("Invalid Q3 browser master source".to_string());
+        }
+        let text = q3_master_remote_strip(remote.trim());
+        if !q3_direct_server_text_valid(text) {
+            return Err("Invalid direct server address".to_string());
+        }
+        let wire = quake_network::q3_discovery::q3_discovery_wire(
+            Some(keywords),
+            Some(protocol as i64),
+        )
+        .map_err(|error| error.to_string())?;
+        let generation = self.generation;
+        self.master_epoch += 1;
+        self.clear_q3(source);
+        self.q3_master = Some(BrowserQ3Master {
+            source,
+            address: None,
+            started_at: 0,
+            received: false,
+        });
+        let address = quake_network::endpoint::resolve_address(text, 27950, 4)
+            .map_err(|error| {
+                self.q3_master = None;
+                error.to_string()
+            })?;
+        self.assert_generation(generation, true).map_err(|e| {
+            self.q3_master = None;
+            e
+        })?;
+        self.q3_master = Some(BrowserQ3Master {
+            source,
+            address: Some(address.clone()),
+            started_at: 0,
+            received: false,
+        });
+        let bytes = wire.master_query().map_err(|error| error.to_string())?;
+        let Some(sock) = quake_network::transport::network_to_socket(&address) else {
+            self.q3_master = None;
+            return Err("Could not send Q3 master query".to_string());
+        };
+        if self.transport.send(sock, &bytes).is_err() {
+            self.q3_master = None;
+            return Err("Could not send Q3 master query".to_string());
+        }
+        self.status = "Querying master...".to_string();
+        Ok(())
+    }
+
+    fn load_q3_cache(&mut self) -> Result<Option<quake_network::q3_browser_view::Q3BrowserCacheView>, String> {
+        self.assert_open()?;
+        let view = self.cached_q3_view.clone();
+        if let Some(view) = &view {
+            // Restore entries for each row (TS restores with status/ping
+            // merge; here we ensure the address exists in the core).
+            let rows: Vec<quake_network::endpoint::NetworkAddress> = view
+                .lists
+                .iter()
+                .flat_map(|list| list.rows.iter().map(|row| row.address.clone()))
+                .collect();
+            if let Some(browser) = self.browsers.get_mut("q3") {
+                for address in rows {
+                    if browser.entry(&address).is_none() {
+                        let source = quake_network::common_kernels::DiscoverySource::Master;
+                        browser.add(address, source, 0);
+                    }
+                }
+            }
+            // Clear cached sources 1..=3 then re-add (TS `clearQ3` loop).
+            for source in [1i32, 2, 3] {
+                self.clear_q3(source);
+            }
+            for list in &view.lists {
+                let discovery = q3_discovery_source(list.source);
+                if let Some(browser) = self.browsers.get_mut("q3") {
+                    for row in &list.rows {
+                        browser.add(row.address.clone(), discovery, 0);
+                    }
+                }
+                *self.q3_list_generations.entry(list.source).or_insert(0) += 1;
+            }
+        }
+        Ok(view)
+    }
+
+    fn save_q3_cache(&mut self, view: &quake_network::q3_browser_view::Q3BrowserCacheView) -> Result<(), String> {
+        self.assert_open()?;
+        if view.lists.len() != 3 {
+            return Err("Browser cache requires three UI lists".to_string());
+        }
+        for list in &view.lists {
+            if !(1..=3).contains(&list.source) {
+                return Err("Invalid browser cache list source".to_string());
+            }
+            let capacity = if list.source == 2 { 4096usize } else { 128usize };
+            if list.rows.len() > capacity {
+                return Err("Too many browser cache UI rows".to_string());
+            }
+        }
+        self.cached_q3_view = Some(view.clone());
+        Ok(())
+    }
+
+    fn assert_open(&self) -> Result<(), String> {
+        if self.closing || self.closed {
+            return Err("Server browser is closed".to_string());
+        }
+        Ok(())
     }
 }
 

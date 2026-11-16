@@ -1205,6 +1205,39 @@ impl Application {
         self.capture.close()
     }
 
+    /// Ordered retirement of the outgoing world owners
+    /// (`retirePreviousWorld` in `application.ts`): ranking
+    /// retirement first, then capture retirement, then bot
+    /// retirement / bot disconnect. Returns carried bot clients.
+    pub fn retire_previous_world(
+        &mut self,
+        intermission_nonzero: bool,
+    ) -> Vec<crate::app_bots_service::BotClientId> {
+        let ranked = self.close_rankings(intermission_nonzero);
+        self.retire_step("ranking retirement", ranked);
+        let captured = self.capture_close();
+        self.retire_step("capture retirement", captured);
+        self.migrate_bots()
+    }
+
+    /// Stage the next capture owner (`stageCapture` in
+    /// `application.ts`): drains the current owner via
+    /// `beforeWorldChange` and builds the candidate for the
+    /// destination world. The candidate is armed on publish
+    /// (`nextCapture.activate` in `publishWorld`).
+    pub fn stage_capture(&mut self) -> CaptureOwner {
+        let _ = self.capture_before_world_change();
+        let root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        CaptureOwner::new(root)
+    }
+
+    /// Publish the committed world (`publishWorld` capture leg):
+    /// swap in and arm the staged capture for owned worlds.
+    pub fn publish_capture(&mut self, staged: CaptureOwner) {
+        self.capture = staged;
+        let _ = self.capture_activate();
+    }
+
     /// Whether a capture readback is in flight (`pendingReadback`).
     pub fn capture_pending_readback(&self) -> bool {
         self.capture.pending_readback()

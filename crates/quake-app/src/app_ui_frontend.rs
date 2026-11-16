@@ -18,7 +18,15 @@ use std::collections::HashMap;
 
 use quake_contracts::content::GameFamily;
 
-use crate::app_options::{ApplicationOptions, GameMode, MatchRules};
+use crate::app_options::{ApplicationOptions, ExplicitRules, GameMode, MatchRules};
+
+/// Resolved launch (`StartupLaunch` in `startup-selection.ts`):
+/// validated options + executable recipe projection.
+#[derive(Clone, Debug)]
+pub struct StartupLaunch {
+    pub options: ApplicationOptions,
+    pub recipe: quake_contracts::content::ExecutableRecipe,
+}
 
 // ---------------------------------------------------------------------------
 // Menu ids (startup-menu.ts)
@@ -628,6 +636,81 @@ impl FrontendDraft {
             options.display_overrides = crate::app_options::DisplayOverrides::default();
         }
         Ok(options)
+    }
+
+    /// `resolve` in `startup-selection.ts`: validate the draft rows,
+    /// project `ApplicationOptions`, then overlay the executable
+    /// recipe (`ExecutableRecipe` presentation `environment`/`doppler`
+    /// + QuakeWorld timing clocks + explicit rules). Hosting was
+    /// already resolved into `ApplicationOptions.network` via
+    /// [`Hosting`]; this projection is the launch authority.
+    pub fn resolve(
+        &self,
+        base_options: &ApplicationOptions,
+        base_recipe: quake_contracts::content::ExecutableRecipe,
+    ) -> Result<StartupLaunch, String> {
+        // Row validation (TS `for (row of rows())` leg).
+        if let Err(reason) = self.validate_launch_settings() {
+            return Err(reason);
+        }
+        let doppler = self.value(FrontendField::Doppler);
+        if doppler != "source" && doppler != "disabled" {
+            return Err("Invalid Doppler selection".to_string());
+        }
+        let mut options = self.build_options(base_options)?;
+        options.explicit_rules = crate::app_options::ExplicitRules {
+            skill: true,
+            mode: true,
+            capacity: true,
+        };
+        let mut recipe = base_recipe;
+        // Presentation projection (TS `environment` / `doppler` legs).
+        let environment_value = self.value(FrontendField::Environment);
+        recipe.presentation.environment = match environment_value {
+            "disabled" => quake_contracts::content::EnvironmentSelection::Disabled,
+            "audio-content" => quake_contracts::content::EnvironmentSelection::AudioContent,
+            other => quake_contracts::content::EnvironmentSelection::Selected {
+                resource: quake_contracts::content::ResourceRequest {
+                    content: other.to_string(),
+                    path: "sound/default.environments".to_string(),
+                },
+            },
+        };
+        recipe.presentation.doppler = match doppler {
+            "disabled" => quake_contracts::content::DopplerSelection::Disabled,
+            _ => quake_contracts::content::DopplerSelection::Source,
+        };
+        // QuakeWorld timing overrides (TS `timing` map legs):
+        // movement `q1-quakeworld` -> `maximumCommandMilliseconds: 255`,
+        // character `q1-quakeworld` -> `50`.
+        let movement_product = self.value(FrontendField::Movement);
+        let character_product = self.value(FrontendField::Character);
+        for timing in &mut recipe.timing {
+            if movement_product.contains("quakeworld")
+                && timing.provider == format!("{}:movement", self.character_family_as_str())
+            {
+                timing.clock = quake_contracts::time::ClockProfile::Q1Quakeworld {
+                    maximum_command_milliseconds: 255,
+                };
+            }
+            if character_product.contains("quakeworld")
+                && timing.provider == format!("{}:character", self.character_family_as_str())
+            {
+                timing.clock = quake_contracts::time::ClockProfile::Q1Quakeworld {
+                    maximum_command_milliseconds: 50,
+                };
+            }
+        }
+        Ok(StartupLaunch { options, recipe })
+    }
+
+    /// Family name for the character source (for timing provider keys).
+    fn character_family_as_str(&self) -> &'static str {
+        match self.character_family {
+            GameFamily::Q1 => "q1",
+            GameFamily::Q2 => "q2",
+            GameFamily::Q3 => "q3",
+        }
     }
 
     /// `summary` in `startup-selection.ts`: one line per row except the

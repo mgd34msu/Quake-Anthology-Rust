@@ -7,13 +7,15 @@
 //! over `UnifiedChannel`), and `src/app/bootstrap/network/unified-control.ts`
 //! (control/input/handshake wire validation).
 //!
-//! The authoritative simulation seam (`SharedSimulation::admitPlayer`,
-//! `disconnectPlayer`, source `userInfo`/`playerCommand` dispatch, the
-//! checkpoint-value control/frame codecs) is not yet wired in Rust; the
-//! host below keeps the player table, admission, input validation and
-//! frame projection real and routes everything the simulation must
-//! consume through `pending_commands` / `UnifiedServerNetwork::poll`
-//! return values.
+//! The authoritative simulation seam (`SharedSimulation::admit_player`,
+//! `disconnect_player`, `player_command` in `simulation_runtime.rs`) is
+//! wired through the `*_with_simulation` host methods below: admit,
+//! disconnect, userinfo, command and input delegate to the shared
+//! simulation's admitted client records. The simulation-free methods
+//! keep the player table, admission, input validation and frame
+//! projection real for embedded use and route everything the
+//! simulation must consume through `pending_commands` /
+//! `UnifiedServerNetwork::poll` return values.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +42,7 @@ use crate::network_unified::{
     assemble_frame, event_permitted, redact_presentation_events, resource_id, UnifiedPresentationFrame,
     UnifiedResourceKey,
 };
-use crate::simulation_runtime::{SourceRuntime, SourceRuntimeKind};
+use crate::simulation_runtime::{SharedSimulation, SourceRuntime, SourceRuntimeKind};
 
 /// `createQ3ApplicationServerHost` source gate.
 pub fn q3_host_supported(runtime: &SourceRuntime) -> Result<(), String> {
@@ -733,6 +735,174 @@ impl UnifiedApplicationServerHost {
             command,
             arsenal,
         })
+    }
+
+    /// Whether a `UserCommand` family matches the simulation runtime
+    /// family (`movementPlayer` kind parity with
+    /// `network-unified.ts` `input`).
+    fn command_matches_runtime(
+        simulation: &SharedSimulation,
+        command: &UserCommand,
+    ) -> bool {
+        match command.kind() {
+            "q1-netquake" | "q1-quakeworld" => {
+                matches!(simulation.runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec)
+            }
+            "q2-classic" => matches!(
+                simulation.runtime.kind,
+                SourceRuntimeKind::Q2
+                    | SourceRuntimeKind::Q2NativeClassic
+                    | SourceRuntimeKind::Q2NativeRerelease
+            ),
+            "q2-rerelease" => {
+                matches!(
+                    simulation.runtime.kind,
+                    SourceRuntimeKind::Q2NativeRerelease
+                ) || (simulation.runtime.kind == SourceRuntimeKind::Q2
+                    && simulation.runtime.edition == "rerelease")
+            }
+            "q3" => matches!(
+                simulation.runtime.kind,
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+            ),
+            _ => false,
+        }
+    }
+
+    /// `admit` bound to the authoritative simulation
+    /// (`network-unified.ts` `admit` via `simulation.admitPlayer`): the
+    /// first slot free in both the host table and the simulation
+    /// record table wins, the client is minted by the host owner, and
+    /// the actor comes from the simulation admission. Simulation
+    /// refusal is reported as a rejection; no slot is consumed.
+    pub fn admit_with_simulation(
+        &mut self,
+        simulation: &mut SharedSimulation,
+        address: &NetworkAddress,
+        userinfo: &str,
+    ) -> UnifiedAdmission {
+        let values = parse_userinfo_with_ip(userinfo, address);
+        let mut slot = 0usize;
+        while slot < self.max_clients
+            && (self.players.contains_key(&(slot as u32))
+                || simulation.client_record(slot as u32).is_some())
+        {
+            slot += 1;
+        }
+        if slot >= self.max_clients {
+            return UnifiedAdmission::Rejected {
+                reason: "Server is full".to_string(),
+            };
+        }
+        let slot_u32 = slot as u32;
+        let generation = self.generations.get(&slot_u32).copied().unwrap_or(0) + 1;
+        self.generations.insert(slot_u32, generation);
+        let client = self.owner.client(slot_u32, generation);
+        let text = userinfo_text(&values);
+        match simulation.admit_player(&client, Some(&text)) {
+            Ok(admission) => {
+                let player = UnifiedApplicationPlayer {
+                    client,
+                    actor: admission.actor,
+                    source_entity: slot_u32 + 1,
+                };
+                self.players.insert(slot_u32, player.clone());
+                self.userinfos.insert(slot_u32, values);
+                UnifiedAdmission::Accepted { player }
+            }
+            Err(reason) => UnifiedAdmission::Rejected { reason },
+        }
+    }
+
+    /// `disconnect` bound to the authoritative simulation
+    /// (`network-unified.ts` `disconnect` via
+    /// `simulation.disconnectPlayer`): the simulation retires the
+    /// actor and records; the host tables follow even when the
+    /// simulation reports an error.
+    pub fn disconnect_with_simulation(
+        &mut self,
+        simulation: &mut SharedSimulation,
+        player: &UnifiedApplicationPlayer,
+    ) -> Result<(), String> {
+        self.require_player(player)?;
+        let result = simulation.disconnect_player(&player.actor);
+        self.players.remove(&player.client.slot());
+        self.userinfos.remove(&player.client.slot());
+        result
+    }
+
+    /// `userinfo` bound to the authoritative simulation (`update` in
+    /// `network-unified.ts`): the host table keeps the admitted `ip`,
+    /// and the serialized table lands in the simulation record through
+    /// `playerCommand("userinfo")`.
+    pub fn userinfo_with_simulation(
+        &mut self,
+        simulation: &mut SharedSimulation,
+        player: &UnifiedApplicationPlayer,
+        value: &str,
+    ) -> Result<(), String> {
+        self.userinfo(player, value)?;
+        let values = self
+            .userinfos
+            .get(&player.client.slot())
+            .cloned()
+            .unwrap_or_default();
+        let text = userinfo_text(&values);
+        simulation.player_command(&player.actor, "userinfo", &[text])
+    }
+
+    /// `command` bound to the authoritative simulation
+    /// (`network-unified.ts` `command` via `simulation.playerCommand`):
+    /// `name`/`color` update both the host table and the simulation
+    /// record; everything else dispatches directly without the
+    /// `pending` outbox.
+    pub fn command_with_simulation(
+        &mut self,
+        simulation: &mut SharedSimulation,
+        player: &UnifiedApplicationPlayer,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.require_player(player)?;
+        if name.is_empty() || !valid_command_name(name) || !valid_command_args(args) {
+            return Err("invalid unified command".to_string());
+        }
+        if name == "name" || name == "color" {
+            // Host-table legs update the mirror; the simulation record
+            // is the authoritative copy.
+            let table_result = self.command(player, name, args);
+            // `command` for these names never outboxes, so the drain
+            // stays empty; force the record side regardless of the
+            // mirror result path.
+            let _ = self.take_pending_commands();
+            if table_result.is_err() {
+                return table_result;
+            }
+        }
+        simulation.player_command(&player.actor, name, args)
+    }
+
+    /// `input` bound to the authoritative simulation: the admitted
+    /// player must hold a live simulation record whose movement family
+    /// matches the submitted command (`Unified command does not match
+    /// selected movement`).
+    pub fn input_with_simulation(
+        &self,
+        simulation: &SharedSimulation,
+        player: &UnifiedApplicationPlayer,
+        sequence: f64,
+        command: UserCommand,
+        arsenal: Option<ArsenalIntent>,
+    ) -> Result<ActorCommand, String> {
+        self.require_player(player)?;
+        if !Self::command_matches_runtime(simulation, &command) {
+            return Err("Unified command does not match selected movement".to_string());
+        }
+        match simulation.client_record(player.client.slot()) {
+            Some(record) if record.actor.equals(&player.actor) => {}
+            _ => return Err("Unified command does not match selected movement".to_string()),
+        }
+        self.input(player, sequence, command, arsenal)
     }
 
     /// `resources` (`network-unified.ts`): resolve permitted sound
