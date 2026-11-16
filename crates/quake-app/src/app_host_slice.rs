@@ -33,7 +33,8 @@ use quake_contracts::ui::UiDrawContext;
 use quake_core::command_buffer::CommandBuffer;
 use quake_core::cvars::CvarRegistry;
 use quake_formats::capture::{
-    encode_screenshot, make_levelshot, screenshot_name, ScreenshotFormat, ScreenshotNaming,
+    encode_screenshot, make_levelshot, screenshot_name, CaptureResult, FrameCapture,
+    ScreenshotFormat, ScreenshotNaming,
 };
 
 use crate::app_audio_host::{
@@ -477,6 +478,10 @@ pub trait FrameSource {
     fn map_name(&self) -> String;
 }
 
+/// Default screenshot quality (`encodeScreenshot` default in
+/// `capture/index.ts`).
+pub const DEFAULT_SCREENSHOT_QUALITY: i32 = 90;
+
 /// Default screenshot naming (`defaultNaming` in `capture.ts`).
 pub fn default_screenshot_naming() -> ScreenshotNaming {
     ScreenshotNaming {
@@ -494,7 +499,10 @@ pub struct PendingCaptureWrite {
 
 /// File-backed capture state machine: queues writes and drains them
 /// atomically (temp file + rename), mirroring `FrameCapture` + the
-/// `capture.ts` drain ordering.
+/// `capture.ts` drain ordering. The `screenshot` / `levelshot` methods
+/// are the live readback leg over [`FrameCapture`] (the formats kernel
+/// leaves readbacks caller-provided): frames come from the
+/// [`FrameSource`] seam, file policy from the kernel.
 pub struct CaptureSlice<S: FrameSource> {
     root: String,
     naming: ScreenshotNaming,
@@ -505,6 +513,15 @@ pub struct CaptureSlice<S: FrameSource> {
     closed: bool,
     rejected: Vec<String>,
     levelshots: usize,
+    /// Lazily built kernel (`frameCapture` in `capture.ts`).
+    frame_capture: Option<FrameCapture>,
+    /// Root/naming identity generation: TS rebuilds on `root` change
+    /// or naming object identity (`!==`), so every `set_root` /
+    /// `set_naming` call bumps this even for an equal value.
+    capture_generation: u64,
+    /// Generation the built `frame_capture` was created for.
+    frame_capture_generation: u64,
+    frame_capture_builds: usize,
 }
 
 impl<S: FrameSource> CaptureSlice<S> {
@@ -519,6 +536,10 @@ impl<S: FrameSource> CaptureSlice<S> {
             closed: false,
             rejected: Vec::new(),
             levelshots: 0,
+            frame_capture: None,
+            capture_generation: 0,
+            frame_capture_generation: 0,
+            frame_capture_builds: 0,
         }
     }
 
@@ -534,8 +555,17 @@ impl<S: FrameSource> CaptureSlice<S> {
         self.map_name = map_name;
     }
 
+    /// Retargets the capture root (`services.root()` in `capture.ts`
+    /// is read per capture); the next `screenshot` / `levelshot`
+    /// rebuilds the kernel for the new root.
+    pub fn set_root(&mut self, root: String) {
+        self.root = root;
+        self.capture_generation += 1;
+    }
+
     pub fn set_naming(&mut self, naming: ScreenshotNaming) {
         self.naming = naming;
+        self.capture_generation += 1;
     }
 
     pub fn pending_writes(&self) -> usize {
@@ -584,6 +614,113 @@ impl<S: FrameSource> CaptureSlice<S> {
             height: shot.height,
             pixels: shot.pixels,
         })
+    }
+
+    /// `currentFrameCapture` in `capture.ts`: builds the kernel on
+    /// first use and rebuilds it when the root or naming identity
+    /// changed since the last build (a rebuild resets the per-format
+    /// scan cursors, as a fresh TS `FrameCapture` does).
+    fn current_frame_capture(&mut self) -> &mut FrameCapture {
+        if self.frame_capture.is_none()
+            || self.frame_capture_generation != self.capture_generation
+        {
+            self.frame_capture = Some(FrameCapture::new(
+                self.root.clone(),
+                self.naming.clone(),
+            ));
+            self.frame_capture_generation = self.capture_generation;
+            self.frame_capture_builds += 1;
+        }
+        self.frame_capture
+            .as_mut()
+            .expect("frame capture built above")
+    }
+
+    /// Kernel builds so far (`currentFrameCapture` constructions).
+    pub fn frame_capture_builds(&self) -> usize {
+        self.frame_capture_builds
+    }
+
+    /// Unnamed-shot limit for the current naming (`get limit` in
+    /// `capture/index.ts`: `10^digits`, or 1_000_000 below 4 digits).
+    pub fn screenshot_limit(&self) -> usize {
+        quake_formats::capture::screenshot_limit(self.naming.digits)
+    }
+
+    /// First unnamed index the kernel will try for `format`
+    /// (`nextShot.get(format) ?? 0`); 0 before the first build.
+    pub fn next_shot_index(&self, format: ScreenshotFormat) -> usize {
+        self.frame_capture
+            .as_ref()
+            .map(|capture| capture.next_index(format))
+            .unwrap_or(0)
+    }
+
+    fn readback_frame(&self) -> Result<(usize, usize, Vec<u8>), String> {
+        self.source
+            .as_ref()
+            .ok_or_else(|| "Capture requires a frame source".to_string())?
+            .next_frame()
+    }
+
+    fn reject_closed(&mut self) -> Result<(), String> {
+        if self.closed {
+            self.rejected
+                .push("Console output owner is closed\n".to_string());
+            return Err("Console output owner is closed".to_string());
+        }
+        Ok(())
+    }
+
+    /// `FrameCapture.screenshot` over the readback seam: reads the
+    /// next frame, encodes it, then writes the named path atomically
+    /// or scans for the first free unnamed slot (exclusive create,
+    /// per-format cursor, `screenshot_limit` cap with the TS
+    /// `No free screenshot filename after ...` error). Writes are
+    /// immediate like the TS write chain; the queued `capture_frame`
+    /// leg above keeps the drain-after-present ordering. A closed
+    /// owner fails before reading a frame (`queue` in `capture.ts`).
+    pub fn screenshot(
+        &mut self,
+        format: ScreenshotFormat,
+        name: Option<&str>,
+        quality: i32,
+    ) -> Result<CaptureResult, String> {
+        self.reject_closed()?;
+        let (width, height, pixels) = self.readback_frame()?;
+        self.current_frame_capture()
+            .screenshot(width, height, &pixels, format, name, quality)
+    }
+
+    /// `screenshot` with the TS defaults (`format ?? "png"`, encode
+    /// quality 90 in `capture/index.ts`).
+    pub fn screenshot_default(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<CaptureResult, String> {
+        self.screenshot(ScreenshotFormat::Png, name, DEFAULT_SCREENSHOT_QUALITY)
+    }
+
+    /// `FrameCapture.levelshot` over the readback seam: downsamples
+    /// the next frame to 128x128 and writes `levelshots/{map}.tga`
+    /// atomically (`maps/` and `.bsp` stripped from the map name).
+    /// Unlike `capture_levelshot` (in-memory only) this leg writes.
+    pub fn levelshot(
+        &mut self,
+        gamma: Option<&[u8]>,
+    ) -> Result<CaptureResult, String> {
+        self.reject_closed()?;
+        let (width, height, pixels) = self.readback_frame()?;
+        let map_name = self.map_name.clone();
+        let result = self.current_frame_capture().levelshot(
+            width,
+            height,
+            &pixels,
+            &map_name,
+            gamma,
+        )?;
+        self.levelshots += 1;
+        Ok(result)
     }
 
     fn next_shot_path(&self) -> String {
