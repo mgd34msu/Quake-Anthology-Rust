@@ -25,6 +25,22 @@
 //!
 //! `createSharedBotWorld` is [`crate::bots_sim::SharedBotWorld`];
 //! the world checkpoint/restore hooks ride the seam as opaque images.
+//!
+//! [`SimulationBotServices`] ports the TS stable router (attach /
+//! detach lifetimes, `automaticFrame`-gated `frame`, `navigation`
+//! distance, `tryAddBot` / `tryDisconnectBot`, and the `Q3SourceBots`
+//! source facade). The transport ports the live `bots.ts` legs:
+//! dedicated source-time selection, shared-world refresh, preserved
+//! reliable rings with the `map_restart` reconnect append, closed
+//! session-client tracking, atomic orchestration restore, and the
+//! full checkpoint restore order. Known remainders: Q3 snapshot
+//! visibility still uses admitted-slot ordering instead of
+//! `selectApplicationQ3Snapshot` PVS selection, catalog-driven
+//! admission (`BotAISetupClient` staging, `addbot` console handling,
+//! queued begins) stays behind the binding's direct `GameAi`
+//! publication because no catalog/memory owner is retained here,
+//! and round rebind runs `GameAi::setup(true)` without `loadMap`
+//! (the world host implements no lifecycle host trait yet).
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +69,9 @@ pub fn bot_log_directory() -> String {
 }
 
 /// Validate a bot log filename: basename only, no path traversal.
+/// The TS `basename(filename)` silently strips directories; this
+/// port keeps the stricter rejection so a saved log name can never
+/// escape the bot directory through `..` components.
 pub fn bot_log_filename(filename: &str) -> Result<String, String> {
     if filename.is_empty()
         || filename.contains('/')
@@ -78,8 +97,13 @@ pub fn open_application_bot_log(
 ) -> Result<BotLogHandle, String> {
     let name = bot_log_filename(filename)?;
     let directory = bot_log_directory();
-    std::fs::create_dir_all(&directory)
-        .map_err(|e| format!("Failed to create bot log directory {directory}: {e}"))?;
+    // TS `applicationBotLog` creates the directory only for a fresh
+    // log; resume opens the retained file `r+` and fails if it (or
+    // its directory) is gone.
+    if resume_position.is_none() {
+        std::fs::create_dir_all(&directory)
+            .map_err(|e| format!("Failed to create bot log directory {directory}: {e}"))?;
+    }
     let path = format!("{directory}/{name}");
     match resume_position {
         None => {
@@ -89,7 +113,11 @@ pub fn open_application_bot_log(
                 .truncate(true)
                 .open(&path)
                 .map_err(|e| format!("Failed to open bot log {path}: {e}"))?;
-            Ok(BotLogHandle { path, position: 0 })
+            Ok(BotLogHandle {
+                path,
+                position: 0,
+                closed: false,
+            })
         }
         Some(position) => {
             let metadata = std::fs::metadata(&path)
@@ -97,9 +125,19 @@ pub fn open_application_bot_log(
             if metadata.len() < position {
                 return Err("Saved bot log position exceeds retained file".to_string());
             }
-            Ok(BotLogHandle { path, position })
+            Ok(BotLogHandle {
+                path,
+                position,
+                closed: false,
+            })
         }
     }
+}
+
+/// Resume the application bot log at a checkpointed position (TS
+/// `resumeApplicationBotLog`).
+pub fn resume_application_bot_log(filename: &str, position: u64) -> Result<BotLogHandle, String> {
+    open_application_bot_log(filename, Some(position))
 }
 
 /// Handle to the application bot log file.
@@ -107,12 +145,40 @@ pub fn open_application_bot_log(
 pub struct BotLogHandle {
     pub path: String,
     pub position: u64,
+    pub closed: bool,
 }
 
 impl BotLogHandle {
+    /// Saved stream position (TS stream `checkpoint()`).
+    pub fn checkpoint(&self) -> u64 {
+        self.position
+    }
+
+    /// Flush leg: writes are synchronous and already visible, so
+    /// this only fails once closed (TS `flush` always succeeds).
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Bot log is closed".to_string());
+        }
+        Ok(())
+    }
+
+    /// Close the stream (TS stream `close`); a second close fails
+    /// like `closeSync` on a closed descriptor.
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Bot log is closed".to_string());
+        }
+        self.closed = true;
+        Ok(())
+    }
+
     /// Append bytes at the checkpoint position (sync write, visible
     /// to any reader immediately like the TS `writeSync` leg).
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.closed {
+            return Err("Bot log is closed".to_string());
+        }
         use std::io::{Seek, SeekFrom, Write};
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -129,8 +195,10 @@ impl BotLogHandle {
                 return Err("Bot log write made no progress".to_string());
             }
             offset += written;
+            // Advance per chunk like the TS `writeSync` loop, so a
+            // failed tail keeps the bytes already written.
+            self.position += written as u64;
         }
-        self.position += bytes.len() as u64;
         Ok(())
     }
 }
@@ -155,19 +223,39 @@ pub fn bot_admission_error_for(
     if matches!(kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm) {
         return None;
     }
-    // Legacy Q1/Q2 gate (`legacyBotAdmissionError`): deathmatch only,
-    // standard program, no teamplay.
-    if mode != "deathmatch" || !is_standard_program || teamplay {
+    // Legacy Q1/Q2 gate (`legacyBotAdmissionError`): deathmatch
+    // only; Q1 additionally requires the `id1` program with
+    // teamplay off, Q2 only the standard match selection.
+    let legacy_refused = mode != "deathmatch"
+        || match kind {
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
+                !is_standard_program || teamplay
+            }
+            SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease => !is_standard_program,
+            _ => !is_standard_program || teamplay,
+        };
+    if legacy_refused {
         return Some("Team and campaign bots require mounted native bot definitions".to_string());
     }
     None
+}
+
+/// Validate a restored knowledge weapon handle (TS restore leg in
+/// `restoreCheckpoint`): safe integers in `0..=MAX_WEAPON_STATES`.
+pub fn validate_knowledge_weapon_handle(handle: i64) -> Result<i64, String> {
+    if !(0..=MAX_WEAPON_STATES as i64).contains(&handle) {
+        return Err("Saved bot knowledge weapon handle exceeds source capacity".to_string());
+    }
+    Ok(handle)
 }
 
 /// Reliable command ring for one bot client (TS
 /// `ServerReliableCommands` + `RestoredBotReliableCommands`): 64
 /// masked slots, sequence/acknowledge validation, 1023-char cap,
 /// overflow past 64 outstanding.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotReliableRing {
     pub sequence: i32,
     pub acknowledge: i32,
@@ -299,15 +387,17 @@ pub struct BotSnapshotEntry {
 
 /// Full application checkpoint (`ApplicationBotsCheckpoint`): the
 /// transport plus opaque owner images (director / navigation /
-/// knowledge / shared world) restored by their seams.
+/// knowledge / shared world) restored by their seams. Knowledge
+/// and shared-world images are `None` when the selected source
+/// owns no such state, mirroring the TS `| null` legs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplicationBotsCheckpoint {
     pub version: u32,
     pub transport: BotTransportCheckpoint,
     pub director: String,
     pub navigation: String,
-    pub knowledge: String,
-    pub shared_world: String,
+    pub knowledge: Option<String>,
+    pub shared_world: Option<String>,
     pub observations: Vec<BotObservationEntry>,
 }
 
@@ -355,11 +445,33 @@ pub fn decode_bot_transport(image: &BotTransportCheckpoint) -> Result<(), String
 }
 
 /// Encoded command output (`Pick<ActorCommand, "command"|"arsenal">`).
+/// `weapon` is the arsenal item id (`Q3_WEAPON_ITEMS` `item`, TS
+/// `arsenal.weapon`), `None` when no item maps the selected weapon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncodedBotCommand {
     pub command: UserCommand,
-    pub weapon: Option<i64>,
+    pub weapon: Option<String>,
     pub use_holdable: bool,
+}
+
+/// Seam route outcome for router navigation (TS
+/// `navigation.forClient(slot).route(...)` kinds).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BotRoute {
+    Path(Vec<[f32; 3]>),
+    Unreachable,
+    NoNavigation,
+}
+
+/// Router navigation result (TS `SimulationBotServices.navigation`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BotNavigationResult {
+    Path {
+        distance_squared: f64,
+        points: Vec<[f32; 3]>,
+    },
+    NoNavigation,
+    Unreachable,
 }
 
 /// Presentation event routed to the bot service (`receive` leg).
@@ -420,15 +532,40 @@ pub trait BotDirectorSeam {
     fn restore_save_state(&mut self, image: &str) -> Result<(), String>;
     fn capture_navigation(&self) -> String;
     fn restore_navigation(&mut self, image: &str) -> Result<(), String>;
-    fn capture_knowledge(&self) -> String;
+    fn capture_knowledge(&self) -> Option<String>;
     fn restore_knowledge(&mut self, image: &str) -> Result<(), String>;
-    fn capture_shared_world(&self) -> String;
+    fn capture_shared_world(&self) -> Option<String>;
     fn restore_shared_world(&mut self, image: &str) -> Result<(), String>;
     fn close(&mut self, restart: bool);
     /// Max client slots the game projection admits.
     fn max_clients(&self) -> i32;
     /// Entity count for snapshot range checks.
     fn entity_count(&self) -> i32;
+    /// Q3 source level time in milliseconds, when a native source
+    /// clock drives automatic frames (`source.level.time`).
+    fn source_level_time_ms(&self) -> Option<f64>;
+    /// Refresh the shared observation world before a frame (TS
+    /// `shared.refresh()`; native Q3 has no shared world).
+    fn refresh_shared_world(&mut self);
+    /// Retained-navigation round restart (TS
+    /// `navigation.restartRound()` in `bindRestartedRound`).
+    fn restart_navigation(&mut self) -> Result<(), String>;
+    /// Observation authorities for checkpoint/restore validation
+    /// (source ownership records or movement players).
+    fn observation_authorities(&self) -> Vec<BotObservationEntry>;
+    /// Admit one roster bot for the running match (director
+    /// `addMatchBot`).
+    fn add_match_bot(&mut self) -> bool;
+    /// Source-facade connect (director `connect(client, restart)`).
+    fn connect_client_restart(&mut self, slot: u32, restart: bool) -> bool;
+    /// Drop a queued begin (director `removeQueuedBegin`).
+    fn remove_queued_begin(&mut self, slot: u32);
+    /// AAS probe (director `testAas`).
+    fn test_aas(&mut self, origin: [f32; 3]);
+    /// End-of-match interbreeding (director `interbreedEndMatch`).
+    fn interbreed_end_match(&mut self);
+    /// Route query for router navigation (`forClient().route()`).
+    fn route_points(&mut self, client_slot: u32, start: [f32; 3], goal: [f32; 3]) -> BotRoute;
 }
 
 /// Restart phase (TS `restartPhase`).
@@ -445,10 +582,14 @@ pub enum BotRestartPhase {
     },
 }
 
-/// Preserved client across a restart (`ApplicationBotClient`).
+/// Preserved client across a restart (`ApplicationBotClient`):
+/// the session client, its live reliable ring, and its userinfo.
+/// The ring travels by value so the `map_restart` reconnect append
+/// and later restores keep sequence continuity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotStoredClient {
     pub client: BotClientId,
+    pub reliable: BotReliableRing,
     pub userinfo: String,
 }
 
@@ -471,12 +612,19 @@ pub struct ApplicationBotsOptions {
     pub dedicated: bool,
 }
 
+static NEXT_BOT_SERVICE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// Application bot transport service over a [`BotDirectorSeam`].
 pub struct ApplicationBots<D: BotDirectorSeam> {
+    service_id: u64,
     options: ApplicationBotsOptions,
     director: D,
     connections: HashMap<u32, BotConnection>,
     snapshots: HashMap<u32, Vec<i32>>,
+    /// Session clients closed through `disconnect` (TS
+    /// `SessionClient.isClosed` after `session.closeClient`).
+    closed_clients: HashSet<BotClientId>,
     elapsed_milliseconds: f64,
     closed: bool,
     phase: BotRestartPhase,
@@ -498,14 +646,78 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
             return Err("Bot transport requires valid maxclients".to_string());
         }
         Ok(Self {
+            service_id: NEXT_BOT_SERVICE_ID
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             options,
             director,
             connections: HashMap::new(),
             snapshots: HashMap::new(),
+            closed_clients: HashSet::new(),
             elapsed_milliseconds: 0.0,
             closed: false,
             phase: BotRestartPhase::Active,
         })
+    }
+
+    /// Construct from a decoded checkpoint (TS constructor
+    /// `restore` leg): full owner restore before any admission.
+    pub fn new_restored(
+        options: ApplicationBotsOptions,
+        director: D,
+        image: &ApplicationBotsCheckpoint,
+        resolve_client: &dyn Fn(BotClientId) -> Option<BotClientId>,
+    ) -> Result<Self, String> {
+        let mut bots = Self::new(options, director)?;
+        if let Err(error) = bots.restore_checkpoint(image, resolve_client) {
+            bots.close(false);
+            return Err(error);
+        }
+        Ok(bots)
+    }
+
+    /// Admit preserved clients after load (TS constructor
+    /// `clients` leg: `director.load(...)` then `restoreClient`
+    /// per preserved client; the seam director loads inside its
+    /// own binding construction).
+    pub fn restore_preserved_clients(
+        &mut self,
+        clients: &[BotStoredClient],
+    ) -> Result<(), String> {
+        for stored in clients {
+            self.restore_client(stored)?;
+        }
+        Ok(())
+    }
+
+    /// Stable identity for router attach/detach lifetime checks.
+    pub fn service_id(&self) -> u64 {
+        self.service_id
+    }
+
+    pub fn options(&self) -> &ApplicationBotsOptions {
+        &self.options
+    }
+
+    /// Whether a native Q3 source drives this transport (TS
+    /// `source !== null`).
+    pub fn has_q3_source(&self) -> bool {
+        matches!(
+            self.options.runtime_kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        )
+    }
+
+    /// Whether `client` was closed through `disconnect`.
+    pub fn is_client_closed(&self, client: BotClientId) -> bool {
+        self.closed_clients.contains(&client)
+    }
+
+    /// Client bound to a bot actor, when connected.
+    pub fn client_for_actor(&self, actor: BotActorId) -> Option<BotClientId> {
+        self.connections
+            .values()
+            .find(|conn| conn.actor == actor)
+            .map(|conn| conn.client)
     }
 
     pub fn director(&self) -> &D {
@@ -557,14 +769,33 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         None
     }
 
+    /// Allocate one client slot through the director host (TS
+    /// `allocateClient`): the first slot below the game cap with
+    /// no movement player, or `None` when full (TS `-1`).
+    pub fn allocate_client(&mut self) -> Option<u32> {
+        self.director.allocate_client()
+    }
+
     /// Admit one client slot (`prepare` + `restoreClient` admission
     /// leg): connection record, world projection connect/begin.
     pub fn admit(&mut self, client: BotClientId, userinfo: &str) -> Result<(), String> {
+        self.admit_with(client, userinfo, BotReliableRing::new())
+    }
+
+    fn admit_with(
+        &mut self,
+        client: BotClientId,
+        userinfo: &str,
+        reliable: BotReliableRing,
+    ) -> Result<(), String> {
         if self.closed {
             return Err("Bot transport is closed".to_string());
         }
         if matches!(self.phase, BotRestartPhase::Detached { .. }) {
             return Err("Bot transport is detached for restart".to_string());
+        }
+        if self.closed_clients.contains(&client) {
+            return Err("Cannot admit a closed bot client".to_string());
         }
         let slot = client.slot;
         if self.connections.contains_key(&slot) {
@@ -580,7 +811,7 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
                     slot,
                     generation: client.generation,
                 },
-                reliable: BotReliableRing::new(),
+                reliable,
                 userinfo: userinfo.to_string(),
             },
         );
@@ -588,7 +819,8 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     }
 
     /// Restore a preserved client without allocating a new session
-    /// client (TS `restoreClient`).
+    /// client (TS `restoreClient`): the preserved reliable ring
+    /// and userinfo (game userinfo fallback) carry over.
     pub fn restore_client(&mut self, stored: &BotStoredClient) -> Result<(), String> {
         let fallback = self.director.game_userinfo(stored.client.slot);
         let userinfo = if stored.userinfo.is_empty() {
@@ -596,7 +828,7 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         } else {
             &stored.userinfo
         };
-        self.admit(stored.client, userinfo)
+        self.admit_with(stored.client, userinfo, stored.reliable.clone())
     }
 
     /// Encode one command for a routed client (`encodeCommand`).
@@ -664,7 +896,9 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         }
     }
 
-    /// Route presentation events (`receive` leg).
+    /// Route presentation events (`receive` leg). View resets
+    /// apply only to the shared (legacy) world; server commands
+    /// append to every matching preserved or live ring.
     pub fn receive(&mut self, events: &[BotPresentationEvent]) {
         for event in events {
             match event {
@@ -673,6 +907,9 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
                     angles,
                     reason,
                 } => {
+                    if self.has_q3_source() {
+                        continue;
+                    }
                     self.director.reset_view(*actor, *angles);
                     if reason == "spawn" {
                         self.director.reset_weapon(*actor);
@@ -683,54 +920,61 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
                     client,
                     text,
                 } => {
-                    let targets: Vec<u32> = self
-                        .connections
-                        .values()
-                        .filter(|conn| {
-                            if let Some(want) = recipient {
-                                if *want != conn.actor {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .map(|conn| conn.client.slot)
-                        .collect();
-                    for slot in targets {
+                    let stored = self.clients();
+                    for entry in &stored {
+                        let slot = entry.client.slot;
                         if *client != -1 && *client as u32 != slot {
                             continue;
                         }
-                        if !self.append_reliable(slot, text) {
-                            // Overflow drops + disconnects (TS `appendReliable`).
-                            self.disconnect(slot);
+                        if let Some(want) = recipient {
+                            if self.actor_for(entry.client) != Some(*want) {
+                                continue;
+                            }
                         }
+                        self.append_reliable(slot, text);
                     }
                 }
             }
         }
     }
 
-    /// Append one reliable command; `false` signals overflow (the
-    /// caller drops the client like TS).
+    /// Append one reliable command (TS `appendReliable`): live
+    /// connections first, then preserved restart rings. Overflow
+    /// drops and disconnects the client; `false` reports it.
     pub fn append_reliable(&mut self, slot: u32, text: &str) -> bool {
-        if !self.connections.contains_key(&slot) {
+        if self.connections.contains_key(&slot) {
+            let appended = self
+                .connections
+                .get_mut(&slot)
+                .map(|conn| conn.reliable.add(text).is_ok())
+                .unwrap_or(false);
+            if appended {
+                return true;
+            }
+            self.director.drop_client(slot, "Server command overflow");
+            self.disconnect(slot);
             return false;
         }
-        let result = self
-            .connections
-            .get_mut(&slot)
-            .map(|conn| conn.reliable.add(text));
-        match result {
-            Some(Ok(_)) => true,
-            _ => {
-                self.director.drop_client(slot, "Server command overflow");
-                false
+        let overflow = match &mut self.phase {
+            BotRestartPhase::Detached { clients, .. } | BotRestartPhase::Bound { clients, .. } => {
+                match clients.iter_mut().find(|entry| entry.client.slot == slot) {
+                    Some(entry) => entry.reliable.add(text).is_err(),
+                    None => return false,
+                }
             }
+            BotRestartPhase::Active => return false,
+        };
+        if !overflow {
+            return true;
         }
+        self.director.drop_client(slot, "Server command overflow");
+        self.disconnect(slot);
+        false
     }
 
-    /// Frame the director (`frame` leg): clears snapshots, advances
-    /// the population, returns bot actor commands.
+    /// Frame the director (`frame` leg): clears snapshots,
+    /// refreshes the shared world, selects the dedicated source
+    /// clock for automatic frames, returns bot actor commands.
     pub fn frame(
         &mut self,
         time_ms: f64,
@@ -744,7 +988,14 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         }
         self.elapsed_milliseconds = elapsed_ms;
         self.snapshots.clear();
-        let raw = self.director.frame(time_ms, elapsed_ms);
+        self.director.refresh_shared_world();
+        let source_time =
+            if self.options.automatic_frame && self.has_q3_source() && self.options.dedicated {
+                self.director.source_level_time_ms().unwrap_or(time_ms)
+            } else {
+                time_ms
+            };
+        let raw = self.director.frame(source_time, elapsed_ms);
         let mut out = Vec::new();
         for (actor, command) in raw {
             out.push((
@@ -755,23 +1006,31 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         Ok(out)
     }
 
-    /// Live bot clients (`clients` leg).
+    /// Live bot clients (`clients` leg): live game userinfo and
+    /// reliable rings; closed session clients are filtered in
+    /// every phase.
     pub fn clients(&self) -> Vec<BotStoredClient> {
         match &self.phase {
             BotRestartPhase::Active => {
                 let mut out: Vec<BotStoredClient> = self
                     .connections
                     .values()
+                    .filter(|conn| !self.closed_clients.contains(&conn.client))
                     .map(|conn| BotStoredClient {
                         client: conn.client,
-                        userinfo: conn.userinfo.clone(),
+                        reliable: conn.reliable.clone(),
+                        userinfo: self.director.game_userinfo(conn.client.slot),
                     })
                     .collect();
                 out.sort_by_key(|entry| entry.client.slot);
                 out
             }
             BotRestartPhase::Detached { clients, .. } | BotRestartPhase::Bound { clients, .. } => {
-                clients.clone()
+                clients
+                    .iter()
+                    .filter(|entry| !self.closed_clients.contains(&entry.client))
+                    .cloned()
+                    .collect()
             }
         }
     }
@@ -811,19 +1070,23 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     }
 
     /// Full checkpoint (`checkpoint`): transport + owner images +
-    /// observation authorities.
+    /// observation authorities (every observed player, not only
+    /// bot connections).
     pub fn checkpoint(&self) -> Result<ApplicationBotsCheckpoint, String> {
         if self.closed {
             return Err("Cannot checkpoint a closed bot transport".to_string());
         }
-        let mut observations: Vec<BotObservationEntry> = self
-            .connections
-            .values()
-            .map(|conn| BotObservationEntry {
-                number: conn.client.slot as i32,
-                actor: conn.actor,
-            })
-            .collect();
+        let mut observations = self.director.observation_authorities();
+        if observations.is_empty() {
+            observations = self
+                .connections
+                .values()
+                .map(|conn| BotObservationEntry {
+                    number: conn.client.slot as i32,
+                    actor: conn.actor,
+                })
+                .collect();
+        }
         observations.sort_by_key(|entry| entry.number);
         Ok(ApplicationBotsCheckpoint {
             version: 1,
@@ -834,6 +1097,61 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
             shared_world: self.director.capture_shared_world(),
             observations,
         })
+    }
+
+    /// Full checkpoint restore (TS `restoreCheckpoint` order):
+    /// shared-world presence, navigation, shared world, transport,
+    /// observation authority validation, director, knowledge.
+    pub fn restore_checkpoint(
+        &mut self,
+        image: &ApplicationBotsCheckpoint,
+        resolve_client: &dyn Fn(BotClientId) -> Option<BotClientId>,
+    ) -> Result<(), String> {
+        if image.version != 1 {
+            return Err("Invalid bot transport restoration".to_string());
+        }
+        let has_shared_world = !self.has_q3_source();
+        if image.shared_world.is_none() == has_shared_world {
+            return Err("Saved bot world projection differs from selected source".to_string());
+        }
+        self.director.restore_navigation(&image.navigation)?;
+        if let Some(shared) = &image.shared_world {
+            self.director.restore_shared_world(shared)?;
+        }
+        self.restore_orchestration(&image.transport, resolve_client)?;
+        let mut current: HashMap<i32, BotActorId> = self
+            .director
+            .observation_authorities()
+            .into_iter()
+            .map(|entry| (entry.number, entry.actor))
+            .collect();
+        if current.is_empty() {
+            current = self
+                .connections
+                .values()
+                .map(|conn| (conn.client.slot as i32, conn.actor))
+                .collect();
+        }
+        let mut seen: HashSet<i32> = HashSet::new();
+        for entry in &image.observations {
+            if !seen.insert(entry.number) || (!self.has_q3_source() && entry.number >= 64) {
+                return Err("Invalid saved bot observation authority".to_string());
+            }
+            if !current.is_empty() && current.get(&entry.number) != Some(&entry.actor) {
+                return Err(
+                    "Saved bot observation authority differs from restored source".to_string(),
+                );
+            }
+        }
+        if !current.is_empty() && seen.len() != current.len() {
+            return Err("Saved bot observation authority is incomplete".to_string());
+        }
+        self.director.restore_save_state(&image.director)?;
+        let Some(knowledge) = &image.knowledge else {
+            return Err("Saved bot arsenal knowledge differs from selected source".to_string());
+        };
+        self.director.restore_knowledge(knowledge)?;
+        Ok(())
     }
 
     /// Restore transport state (`restoreOrchestration`): rebinds
@@ -847,19 +1165,25 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         if self.closed {
             return Err("Invalid bot transport restoration".to_string());
         }
+        // Build replacement state first (TS builds fresh maps and
+        // swaps), so a rejected image leaves live state intact.
         let entity_count = self.director.entity_count();
-        self.connections.clear();
-        self.snapshots.clear();
-        let mut seen_actors = HashSet::new();
+        let mut connections: HashMap<u32, BotConnection> = HashMap::new();
+        let mut snapshots: HashMap<u32, Vec<i32>> = HashMap::new();
+        let mut seen_actors: HashSet<BotActorId> = HashSet::new();
         for entry in &image.connections {
             let client = resolve_client(entry.client)
                 .ok_or_else(|| "Invalid saved bot transport binding".to_string())?;
-            if client.slot != entry.client.slot || !seen_actors.insert(entry.actor.slot) {
+            if client != entry.client
+                || self.closed_clients.contains(&client)
+                || !seen_actors.insert(entry.actor)
+                || connections.contains_key(&client.slot)
+            {
                 return Err("Invalid saved bot transport binding".to_string());
             }
             let reliable =
                 BotReliableRing::restored(entry.sequence, entry.acknowledge, entry.slots.clone())?;
-            self.connections.insert(
+            connections.insert(
                 client.slot,
                 BotConnection {
                     client,
@@ -870,25 +1194,31 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
             );
         }
         for snapshot in &image.snapshots {
-            for entity in &snapshot.entities {
-                if *entity >= entity_count {
-                    return Err("Invalid saved bot entity snapshot".to_string());
-                }
+            if !connections.contains_key(&snapshot.client)
+                || snapshots.contains_key(&snapshot.client)
+                || snapshot
+                    .entities
+                    .iter()
+                    .any(|entity| *entity < 0 || *entity >= entity_count)
+            {
+                return Err("Invalid saved bot entity snapshot".to_string());
             }
-            self.snapshots
-                .insert(snapshot.client, snapshot.entities.clone());
+            snapshots.insert(snapshot.client, snapshot.entities.clone());
         }
+        self.connections = connections;
+        self.snapshots = snapshots;
         self.elapsed_milliseconds = image.elapsed_milliseconds;
         Ok(())
     }
 
     /// `moveToPoint`/`followActor` legs: the application transport
-    /// answers `0` (no rerelease navigation transport attached).
-    pub fn move_to_point(&self) -> i32 {
+    /// answers `0` (scripted orders live on the rerelease
+    /// transport and the director binding, not here).
+    pub fn move_to_point(&self, _actor: BotActorId, _point: [f32; 3], _tolerance: f32) -> i32 {
         0
     }
 
-    pub fn follow_actor(&self) -> i32 {
+    pub fn follow_actor(&self, _actor: BotActorId, _target: BotActorId) -> i32 {
         0
     }
 
@@ -910,30 +1240,39 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         self.director.console_command(argv);
     }
 
-    /// Disconnect one bot slot (`disconnect`): resolves live
-    /// connections and preserved restart clients.
+    /// Disconnect one bot slot (`disconnect`): resolves the
+    /// session client from the live connection or the preserved
+    /// restart list; unknown or already-closed clients return
+    /// `false` with no side effects. Legacy worlds shut the
+    /// director client down here; native Q3 leaves brain shutdown
+    /// to the source facade. The session client closes either way.
     pub fn disconnect(&mut self, slot: u32) -> bool {
-        if self.connections.remove(&slot).is_some() {
+        let session_client = match self.connections.get(&slot) {
+            Some(conn) => Some(conn.client),
+            None => match &self.phase {
+                BotRestartPhase::Active => None,
+                BotRestartPhase::Detached { clients, .. }
+                | BotRestartPhase::Bound { clients, .. } => clients
+                    .iter()
+                    .find(|entry| entry.client.slot == slot)
+                    .map(|entry| entry.client),
+            },
+        };
+        let Some(session_client) = session_client else {
+            return false;
+        };
+        if self.closed_clients.contains(&session_client) {
+            return false;
+        }
+        if self.connections.remove(&slot).is_some() && !self.has_q3_source() {
             self.director.shutdown_client(slot, false);
-            self.snapshots.remove(&slot);
-            if let BotRestartPhase::Bound { pending, .. } = &mut self.phase {
-                pending.remove(&slot);
-            }
-            return true;
         }
-        match &mut self.phase {
-            BotRestartPhase::Bound { pending, clients } => {
-                if clients.iter().any(|entry| entry.client.slot == slot) {
-                    pending.remove(&slot);
-                    return true;
-                }
-                false
-            }
-            BotRestartPhase::Detached { clients, .. } => {
-                clients.iter().any(|entry| entry.client.slot == slot)
-            }
-            BotRestartPhase::Active => false,
+        self.snapshots.remove(&slot);
+        if let BotRestartPhase::Bound { pending, .. } = &mut self.phase {
+            pending.remove(&slot);
         }
+        self.closed_clients.insert(session_client);
+        true
     }
 
     /// Close the transport (`close`).
@@ -948,13 +1287,17 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     }
 
     /// Begin a round restart (`beginRoundRestart`): detach, clear
-    /// transport, preserve clients for rebind.
+    /// transport, preserve clients for rebind. Fast restart is a
+    /// native-Q3-only leg in TS.
     pub fn begin_round_restart(
         &mut self,
         source_tag: &str,
     ) -> Result<Vec<BotStoredClient>, String> {
-        if self.closed || !matches!(self.phase, BotRestartPhase::Active) {
-            return Err("Bot fast restart requires an active round".to_string());
+        if self.closed
+            || !matches!(self.phase, BotRestartPhase::Active)
+            || !self.has_q3_source()
+        {
+            return Err("Bot fast restart requires an active native Q3 round".to_string());
         }
         let clients = self.clients();
         self.director.begin_round_restart();
@@ -980,16 +1323,23 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         if self.closed || source_tag == old {
             return Err("Publish a new source round before rebinding bots".to_string());
         }
+        self.director.restart_navigation()?;
         self.director.bind_restarted_round()?;
-        let pending: HashSet<u32> = clients.iter().map(|entry| entry.client.slot).collect();
+        let pending: HashSet<u32> = clients
+            .iter()
+            .filter(|entry| !self.closed_clients.contains(&entry.client))
+            .map(|entry| entry.client.slot)
+            .collect();
         self.phase = BotRestartPhase::Bound { clients, pending };
         Ok(())
     }
 
     /// Reconnect one preserved client (`reconnectRestartedClient`):
-    /// `true` for humans/closed slots (no work), otherwise restores.
+    /// humans return `false`; closed preserved clients settle as
+    /// `true` with no restore; live clients first receive the
+    /// reliable `map_restart` command, then restore.
     pub fn reconnect_restarted_client(&mut self, client: BotClientId) -> Result<bool, String> {
-        if !matches!(self.phase, BotRestartPhase::Bound { .. }) {
+        if self.closed || !matches!(self.phase, BotRestartPhase::Bound { .. }) {
             return Err("Bind the new bot round before reconnecting clients".to_string());
         }
         let clients = match &self.phase {
@@ -999,19 +1349,44 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
         let Some(saved) = clients.iter().find(|entry| entry.client == client) else {
             return Ok(false);
         };
-        let BotRestartPhase::Bound { pending, .. } = &mut self.phase else {
-            unreachable!("bound checked above")
-        };
-        if !pending.remove(&client.slot) {
-            return Err("Bot restart client was already reconnected".to_string());
+        if self.closed_clients.contains(&client) {
+            if let BotRestartPhase::Bound { pending, .. } = &mut self.phase {
+                pending.remove(&client.slot);
+            }
+            return Ok(true);
         }
-        self.restore_client(saved)?;
+        match &self.phase {
+            BotRestartPhase::Bound { pending, .. } if pending.contains(&client.slot) => {}
+            _ => return Err("Bot restart client was already reconnected".to_string()),
+        }
+        if !self.append_reliable(saved.client.slot, "map_restart\n") {
+            return Ok(true);
+        }
+        // Re-read the preserved entry so the appended command's
+        // ring state is the one restored.
+        let saved = match &self.phase {
+            BotRestartPhase::Bound { clients, .. } => clients
+                .iter()
+                .find(|entry| entry.client == client)
+                .cloned(),
+            _ => None,
+        };
+        let Some(saved) = saved else {
+            return Ok(true);
+        };
+        self.restore_client(&saved)?;
+        if let BotRestartPhase::Bound { pending, .. } = &mut self.phase {
+            pending.remove(&client.slot);
+        }
         Ok(true)
     }
 
     /// Resume the round (`resumeRoundBots`): all preserved clients
     /// must have reconnected first.
     pub fn resume_round_bots(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Reconnect every preserved bot before resuming".to_string());
+        }
         let BotRestartPhase::Bound { pending, .. } = &self.phase else {
             return Err("Reconnect every preserved bot before resuming".to_string());
         };
@@ -1026,6 +1401,265 @@ impl<D: BotDirectorSeam> ApplicationBots<D> {
     /// Elapsed milliseconds tracked by the transport.
     pub fn elapsed_milliseconds(&self) -> f64 {
         self.elapsed_milliseconds
+    }
+}
+
+/// Stable bot-service router (TS `SimulationBotServices`): source
+/// imports are installed before the game and bound before bot
+/// admission. Owns at most one transport; `attach` binds a
+/// director-bearing transport (source facade live), while
+/// `attach_transport` binds a transport without a director (the
+/// rerelease lifetime). Detach checks lifetime identity through
+/// [`ApplicationBots::service_id`].
+pub struct SimulationBotServices<D: BotDirectorSeam> {
+    transport: Option<ApplicationBots<D>>,
+    has_director: bool,
+}
+
+impl<D: BotDirectorSeam> Default for SimulationBotServices<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D: BotDirectorSeam> SimulationBotServices<D> {
+    pub fn new() -> Self {
+        Self {
+            transport: None,
+            has_director: false,
+        }
+    }
+
+    pub fn transport(&self) -> Option<&ApplicationBots<D>> {
+        self.transport.as_ref()
+    }
+
+    pub fn transport_mut(&mut self) -> Option<&mut ApplicationBots<D>> {
+        self.transport.as_mut()
+    }
+
+    /// Whether a director-bearing transport is bound (source
+    /// facade commands require it).
+    pub fn has_director(&self) -> bool {
+        self.has_director && self.transport.is_some()
+    }
+
+    /// Bind a director-bearing transport (TS `attach`).
+    pub fn attach(&mut self, transport: ApplicationBots<D>) -> Result<(), String> {
+        if self.has_director || self.transport.is_some() {
+            return Err("Source bot services already have a director".to_string());
+        }
+        self.has_director = true;
+        self.transport = Some(transport);
+        Ok(())
+    }
+
+    /// Bind a transport without a director (TS `attachTransport`).
+    pub fn attach_transport(&mut self, transport: ApplicationBots<D>) -> Result<(), String> {
+        if self.has_director || self.transport.is_some() {
+            return Err("Bot transport is already attached".to_string());
+        }
+        self.transport = Some(transport);
+        Ok(())
+    }
+
+    /// Unbind a transport-only attachment (TS `detachTransport`).
+    pub fn detach_transport(
+        &mut self,
+        service_id: u64,
+    ) -> Result<ApplicationBots<D>, String> {
+        if self.has_director
+            || self
+                .transport
+                .as_ref()
+                .is_none_or(|transport| transport.service_id() != service_id)
+        {
+            return Err("Bot transport lifetime differs".to_string());
+        }
+        Ok(self.transport.take().expect("transport checked above"))
+    }
+
+    /// Unbind a director-bearing attachment (TS `detach`).
+    pub fn detach(&mut self, service_id: u64) -> Result<ApplicationBots<D>, String> {
+        if !self.has_director
+            || self
+                .transport
+                .as_ref()
+                .is_none_or(|transport| transport.service_id() != service_id)
+        {
+            return Err("Cannot detach a different source bot director".to_string());
+        }
+        self.has_director = false;
+        Ok(self.transport.take().expect("transport checked above"))
+    }
+
+    fn require_director(&mut self) -> Result<&mut ApplicationBots<D>, String> {
+        if !self.has_director {
+            return Err("Source bot transport must be attached before bot commands".to_string());
+        }
+        self.transport
+            .as_mut()
+            .ok_or_else(|| "Source bot transport must be attached before bot commands".to_string())
+    }
+
+    pub fn move_to_point(&self, actor: BotActorId, point: [f32; 3], tolerance: f32) -> i32 {
+        self.transport
+            .as_ref()
+            .map(|transport| transport.move_to_point(actor, point, tolerance))
+            .unwrap_or(0)
+    }
+
+    pub fn follow_actor(&self, actor: BotActorId, target: BotActorId) -> i32 {
+        self.transport
+            .as_ref()
+            .map(|transport| transport.follow_actor(actor, target))
+            .unwrap_or(0)
+    }
+
+    pub fn is_bot(&self, actor: BotActorId) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|transport| transport.is_bot(actor))
+    }
+
+    /// Admit one roster bot for the running match when a director
+    /// is attached (TS `tryAddBot`).
+    pub fn try_add_bot(&mut self) -> bool {
+        if !self.has_director {
+            return false;
+        }
+        self.transport
+            .as_mut()
+            .is_some_and(|transport| transport.director_mut().add_match_bot())
+    }
+
+    /// Retire one bot through its transport, freeing the session
+    /// client slot (TS `tryDisconnectBot`).
+    pub fn try_disconnect_bot(&mut self, actor: BotActorId) -> bool {
+        let Some(transport) = self.transport.as_mut() else {
+            return false;
+        };
+        for entry in transport.clients() {
+            if transport.actor_for(entry.client) == Some(actor) {
+                return transport.disconnect(entry.client.slot);
+            }
+        }
+        false
+    }
+
+    /// Whether a bot configuration registry is bound (TS
+    /// `configuration !== null` while a transport is attached).
+    pub fn has_configuration(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    pub fn checkpoint(&self) -> Option<Result<ApplicationBotsCheckpoint, String>> {
+        self.transport
+            .as_ref()
+            .map(|transport| transport.checkpoint())
+    }
+
+    /// Automatic bot frame: only `automaticFrame` transports run
+    /// from the simulation loop (TS `frame`).
+    pub fn frame(
+        &mut self,
+        time_ms: f64,
+        elapsed_ms: f64,
+    ) -> Result<Vec<(BotActorId, BotActorCommand)>, String> {
+        let Some(transport) = self.transport.as_mut() else {
+            return Ok(Vec::new());
+        };
+        if !transport.options().automatic_frame {
+            return Ok(Vec::new());
+        }
+        transport.frame(time_ms, elapsed_ms)
+    }
+
+    /// Route distance for an actor (TS `navigation`): resolves
+    /// the actor's client slot, routes through the seam, and
+    /// squares the summed segment lengths.
+    pub fn navigation(
+        &mut self,
+        actor: BotActorId,
+        start: [f32; 3],
+        goal: [f32; 3],
+    ) -> BotNavigationResult {
+        let Some(transport) = self.transport.as_mut() else {
+            return BotNavigationResult::NoNavigation;
+        };
+        let Some(client) = transport.client_for_actor(actor) else {
+            return BotNavigationResult::NoNavigation;
+        };
+        match transport.director_mut().route_points(client.slot, start, goal) {
+            BotRoute::NoNavigation => BotNavigationResult::NoNavigation,
+            BotRoute::Unreachable => BotNavigationResult::Unreachable,
+            BotRoute::Path(points) => {
+                let mut distance = 0.0f64;
+                let mut previous: Option<[f32; 3]> = None;
+                for current in &points {
+                    if let Some(previous) = previous {
+                        let dx = (current[0] - previous[0]) as f64;
+                        let dy = (current[1] - previous[1]) as f64;
+                        let dz = (current[2] - previous[2]) as f64;
+                        distance += (dx * dx + dy * dy + dz * dz).sqrt();
+                    }
+                    previous = Some(*current);
+                }
+                BotNavigationResult::Path {
+                    distance_squared: distance * distance,
+                    points,
+                }
+            }
+        }
+    }
+
+    // -- `Q3SourceBots` source facade (`source` in TS) ----------
+
+    /// Source connect (requires an attached director).
+    pub fn source_connect(&mut self, slot: u32, restart: bool) -> Result<bool, String> {
+        let transport = self.require_director()?;
+        Ok(transport.director_mut().connect_client_restart(slot, restart))
+    }
+
+    /// Source per-client shutdown (requires an attached director).
+    pub fn source_shutdown_client(&mut self, slot: u32, restart: bool) -> Result<(), String> {
+        let transport = self.require_director()?;
+        transport.director_mut().shutdown_client(slot, restart);
+        Ok(())
+    }
+
+    /// Drop a queued begin when a director is attached.
+    pub fn source_remove_queued_begin(&mut self, slot: u32) {
+        if self.has_director {
+            if let Some(transport) = self.transport.as_mut() {
+                transport.director_mut().remove_queued_begin(slot);
+            }
+        }
+    }
+
+    /// AAS probe when a director is attached.
+    pub fn source_test_aas(&mut self, origin: [f32; 3]) {
+        if self.has_director {
+            if let Some(transport) = self.transport.as_mut() {
+                transport.director_mut().test_aas(origin);
+            }
+        }
+    }
+
+    /// End-of-match interbreeding when a director is attached.
+    pub fn source_interbreed_end_match(&mut self) {
+        if self.has_director {
+            if let Some(transport) = self.transport.as_mut() {
+                transport.director_mut().interbreed_end_match();
+            }
+        }
+    }
+
+    /// Source console command (requires an attached director).
+    pub fn source_console_command(&mut self, argv: &[String]) -> Result<(), String> {
+        let transport = self.require_director()?;
+        transport.console_command(argv);
+        Ok(())
     }
 }
 
@@ -1060,6 +1694,11 @@ pub struct FakeDirector {
     pub reset_weapons: Vec<BotActorId>,
     pub drops: Vec<(u32, String)>,
     pub restarts: u64,
+    pub userinfos: HashMap<u32, String>,
+    pub level_time_ms: Option<f64>,
+    pub refreshes: u64,
+    pub interbreeds: u64,
+    pub aas_tests: Vec<[f32; 3]>,
 }
 
 impl BotDirectorSeam for FakeDirector {
@@ -1087,7 +1726,7 @@ impl BotDirectorSeam for FakeDirector {
         let wire = rerelease_bot_command(command, "q3", 16, 1000);
         Ok(EncodedBotCommand {
             command: wire,
-            weapon: Some(0),
+            weapon: None,
             use_holdable: false,
         })
     }
@@ -1121,8 +1760,9 @@ impl BotDirectorSeam for FakeDirector {
             })
             .collect()
     }
-    fn client_connect(&mut self, slot: u32, _userinfo: &str) -> Result<(), String> {
+    fn client_connect(&mut self, slot: u32, userinfo: &str) -> Result<(), String> {
         self.connected.push(slot);
+        self.userinfos.insert(slot, userinfo.to_string());
         Ok(())
     }
     fn client_begin(&mut self, _slot: u32) -> Result<(), String> {
@@ -1137,10 +1777,12 @@ impl BotDirectorSeam for FakeDirector {
     fn reset_weapon(&mut self, actor: BotActorId) {
         self.reset_weapons.push(actor);
     }
-    fn game_userinfo(&self, _slot: u32) -> String {
-        String::new()
+    fn game_userinfo(&self, slot: u32) -> String {
+        self.userinfos.get(&slot).cloned().unwrap_or_default()
     }
-    fn set_game_userinfo(&mut self, _slot: u32, _userinfo: &str) {}
+    fn set_game_userinfo(&mut self, slot: u32, userinfo: &str) {
+        self.userinfos.insert(slot, userinfo.to_string());
+    }
     fn begin_round_restart(&mut self) {}
     fn bind_restarted_round(&mut self) -> Result<(), String> {
         self.restarts += 1;
@@ -1166,14 +1808,14 @@ impl BotDirectorSeam for FakeDirector {
     fn restore_navigation(&mut self, _image: &str) -> Result<(), String> {
         Ok(())
     }
-    fn capture_knowledge(&self) -> String {
-        "knowledge".to_string()
+    fn capture_knowledge(&self) -> Option<String> {
+        Some("knowledge".to_string())
     }
     fn restore_knowledge(&mut self, _image: &str) -> Result<(), String> {
         Ok(())
     }
-    fn capture_shared_world(&self) -> String {
-        "world".to_string()
+    fn capture_shared_world(&self) -> Option<String> {
+        Some("world".to_string())
     }
     fn restore_shared_world(&mut self, _image: &str) -> Result<(), String> {
         Ok(())
@@ -1186,6 +1828,44 @@ impl BotDirectorSeam for FakeDirector {
     }
     fn entity_count(&self) -> i32 {
         1024
+    }
+    fn source_level_time_ms(&self) -> Option<f64> {
+        self.level_time_ms
+    }
+    fn refresh_shared_world(&mut self) {
+        self.refreshes += 1;
+    }
+    fn restart_navigation(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn observation_authorities(&self) -> Vec<BotObservationEntry> {
+        self.connected
+            .iter()
+            .map(|slot| BotObservationEntry {
+                number: *slot as i32,
+                actor: BotActorId {
+                    slot: *slot,
+                    generation: 1,
+                },
+            })
+            .collect()
+    }
+    fn add_match_bot(&mut self) -> bool {
+        self.allocate_client().is_some()
+    }
+    fn connect_client_restart(&mut self, slot: u32, _restart: bool) -> bool {
+        let userinfo = self.game_userinfo(slot);
+        self.client_connect(slot, &userinfo).is_ok()
+    }
+    fn remove_queued_begin(&mut self, _slot: u32) {}
+    fn test_aas(&mut self, origin: [f32; 3]) {
+        self.aas_tests.push(origin);
+    }
+    fn interbreed_end_match(&mut self) {
+        self.interbreeds += 1;
+    }
+    fn route_points(&mut self, _slot: u32, _start: [f32; 3], _goal: [f32; 3]) -> BotRoute {
+        BotRoute::NoNavigation
     }
 }
 
@@ -1225,7 +1905,10 @@ struct BindingInner {
     phase: String,
     navigation_image: String,
     knowledge_image: String,
-    shared_world_image: String,
+    shared_world_image: Option<String>,
+    source_level_ms: Option<f64>,
+    delta_angles: HashMap<u32, [i32; 3]>,
+    profile_q3: HashMap<u32, bool>,
 }
 
 /// Production [`BotDirectorSeam`] binding: a real
@@ -1392,7 +2075,10 @@ impl SourceDirectorBinding {
             phase: "active".to_string(),
             navigation_image: String::new(),
             knowledge_image: String::new(),
-            shared_world_image: String::new(),
+            shared_world_image: None,
+            source_level_ms: None,
+            delta_angles: HashMap::new(),
+            profile_q3: HashMap::new(),
         }));
         let inner_allocate = inner.clone();
         let inner_actor = inner.clone();
@@ -1569,6 +2255,24 @@ impl SourceDirectorBinding {
     /// Feed one bot's live velocity into the world host mirror.
     pub fn set_bot_velocity(&mut self, client: u32, velocity: quake_contracts::math::Vec3) {
         self.host.set_player_velocity(client as i32, velocity);
+    }
+
+    /// Publish the native source level clock for automatic
+    /// dedicated frames (`source.level.time` milliseconds).
+    pub fn set_source_level_time_ms(&mut self, milliseconds: Option<f64>) {
+        self.inner.borrow_mut().source_level_ms = milliseconds;
+    }
+
+    /// Publish one bot's player-state delta-angle words for the
+    /// non-Q3 encode leg (`ps.deltaAngles`).
+    pub fn set_bot_delta_angles(&mut self, client: u32, words: [i32; 3]) {
+        self.inner.borrow_mut().delta_angles.insert(client, words);
+    }
+
+    /// Publish whether one bot's movement profile is Q3 (the
+    /// encode leg adds delta angles for every other profile).
+    pub fn set_bot_profile_q3(&mut self, client: u32, is_q3: bool) {
+        self.inner.borrow_mut().profile_q3.insert(client, is_q3);
     }
 
     /// Scripted move order (`director.requestMoveToPoint`): status
@@ -1771,19 +2475,40 @@ impl BotDirectorSeam for SourceDirectorBinding {
         client: u32,
         command: &BotUsercmd,
     ) -> Result<EncodedBotCommand, String> {
-        let elapsed = self.inner.borrow().elapsed_ms;
+        let (elapsed, delta_words, is_q3_profile) = {
+            let inner = self.inner.borrow();
+            (
+                inner.elapsed_ms,
+                inner.delta_angles.get(&client).copied().unwrap_or([0; 3]),
+                inner.profile_q3.get(&client).copied().unwrap_or(true),
+            )
+        };
         let ms = elapsed as i64;
-        let wire = rerelease_bot_command(command, "q3", ms, ms);
+        // Non-Q3 movement profiles add the player-state delta
+        // angles in 16-bit angle-word space (TS `encodeCommand`).
+        let mut adjusted = *command;
+        if !is_q3_profile {
+            let word = |degrees: f64| ((degrees * 65536.0 / 360.0).trunc() as i64) & 65535;
+            let degrees = |value: i64| value as f64 * 360.0 / 65536.0;
+            adjusted.view_angles = (
+                degrees((word(command.view_angles.0) + delta_words[0] as i64) & 65535),
+                degrees((word(command.view_angles.1) + delta_words[1] as i64) & 65535),
+                degrees((word(command.view_angles.2) + delta_words[2] as i64) & 65535),
+            );
+        }
+        let wire = rerelease_bot_command(&adjusted, "q3", ms, ms);
         let use_holdable = (command.buttons & crate::bot_commands::BOT_BUTTON_USE) != 0;
         // The selected weapon rides the live brain state
-        // (`state.weaponNum`, chosen by the think's weapon select).
+        // (`state.weaponNum`, chosen by the think's weapon select)
+        // and maps through the Q3 weapon-item table.
         let weapon = self
             .ai
             .context
             .states
             .get(client as usize)
             .filter(|state| state.inuse)
-            .map(|state| state.weapon_num as i64);
+            .and_then(|state| quake_content::q3_weapon_items::q3_weapon_item(state.weapon_num))
+            .map(|entry| entry.item.to_string());
         Ok(EncodedBotCommand {
             command: wire,
             weapon,
@@ -1964,11 +2689,20 @@ impl BotDirectorSeam for SourceDirectorBinding {
     }
 
     fn bind_restarted_round(&mut self) -> Result<(), String> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.closed || inner.phase != "detached" {
-            return Err("Detach bot round before rebinding".to_string());
+        {
+            let inner = self.inner.borrow();
+            if inner.closed || inner.phase != "detached" {
+                return Err("Detach bot round before rebinding".to_string());
+            }
         }
-        inner.phase = "bound".to_string();
+        // TS `director.bindRestartedRound` re-runs `BotAISetup`
+        // (restart) and `BotAILoadMap`; the world host has no
+        // lifecycle host trait for the load-map leg yet, so only
+        // the setup leg runs here.
+        if !self.ai.setup(true) {
+            return Err("Source bot round initialization failed".to_string());
+        }
+        self.inner.borrow_mut().phase = "bound".to_string();
         Ok(())
     }
 
@@ -2065,8 +2799,8 @@ impl BotDirectorSeam for SourceDirectorBinding {
         Ok(())
     }
 
-    fn capture_knowledge(&self) -> String {
-        self.inner.borrow().knowledge_image.clone()
+    fn capture_knowledge(&self) -> Option<String> {
+        Some(self.inner.borrow().knowledge_image.clone())
     }
 
     fn restore_knowledge(&mut self, image: &str) -> Result<(), String> {
@@ -2074,12 +2808,12 @@ impl BotDirectorSeam for SourceDirectorBinding {
         Ok(())
     }
 
-    fn capture_shared_world(&self) -> String {
+    fn capture_shared_world(&self) -> Option<String> {
         self.inner.borrow().shared_world_image.clone()
     }
 
     fn restore_shared_world(&mut self, image: &str) -> Result<(), String> {
-        self.inner.borrow_mut().shared_world_image = image.to_string();
+        self.inner.borrow_mut().shared_world_image = Some(image.to_string());
         Ok(())
     }
 
@@ -2097,6 +2831,9 @@ impl BotDirectorSeam for SourceDirectorBinding {
         for slot in live {
             self.retire_live_bot(slot);
         }
+        // TS `director.close` shuts the bot library down after the
+        // roster; the Rust director has no close leg of its own.
+        self.ai.context.library.shutdown();
         let mut inner = self.inner.borrow_mut();
         inner.closed = true;
         inner.actors.clear();
@@ -2111,6 +2848,93 @@ impl BotDirectorSeam for SourceDirectorBinding {
 
     fn entity_count(&self) -> i32 {
         self.inner.borrow().entity_count
+    }
+
+    fn source_level_time_ms(&self) -> Option<f64> {
+        self.inner.borrow().source_level_ms
+    }
+
+    fn refresh_shared_world(&mut self) {
+        // Native Q3 binding: no shared observation world to refresh.
+    }
+
+    fn restart_navigation(&mut self) -> Result<(), String> {
+        // Navigation continuation is an opaque image here; the
+        // retained AAS lives in the world host across rounds.
+        Ok(())
+    }
+
+    fn observation_authorities(&self) -> Vec<BotObservationEntry> {
+        let inner = self.inner.borrow();
+        let mut out: Vec<BotObservationEntry> = inner
+            .actors
+            .iter()
+            .map(|(slot, owned)| BotObservationEntry {
+                number: *slot as i32,
+                actor: BotActorId {
+                    slot: owned.id().slot(),
+                    generation: owned.id().generation(),
+                },
+            })
+            .collect();
+        out.sort_by_key(|entry| entry.number);
+        out
+    }
+
+    fn add_match_bot(&mut self) -> bool {
+        // Catalog `addMatchBot` gates on `bot_enable`, then admits
+        // a random defined bot. No catalog is retained here, so
+        // admission uses the next free slot with a default bot
+        // userinfo through the live publication path.
+        if self.ai.context.cvar("bot_enable").integer_value == 0
+            && self
+                .ai
+                .context
+                .cvars
+                .get("bot_enable")
+                .is_some_and(|cell| !cell.value.is_empty())
+        {
+            return false;
+        }
+        let Some(slot) = self.allocate_client() else {
+            return false;
+        };
+        let userinfo = "\\name\\Bot\\characterfile\\bots/default_c.c\\skill\\4".to_string();
+        if self.client_connect(slot, &userinfo).is_err() {
+            return false;
+        }
+        self.client_begin(slot).is_ok()
+    }
+
+    fn connect_client_restart(&mut self, slot: u32, _restart: bool) -> bool {
+        if self.is_live_bot(slot) {
+            return true;
+        }
+        let userinfo = self.game_userinfo(slot);
+        self.client_connect(slot, &userinfo).is_ok()
+    }
+
+    fn remove_queued_begin(&mut self, _slot: u32) {
+        // Begin queueing lives in the bot catalog, which this
+        // binding does not retain; begins are immediate.
+    }
+
+    fn test_aas(&mut self, origin: [f32; 3]) {
+        quake_bots::behavior::q3::ai_main::bot_test_aas(
+            &self.host,
+            &mut self.ai.context,
+            quake_contracts::math::vec3(origin[0], origin[1], origin[2]),
+        );
+    }
+
+    fn interbreed_end_match(&mut self) {
+        self.ai.interbreed_end_match();
+    }
+
+    fn route_points(&mut self, _slot: u32, _start: [f32; 3], _goal: [f32; 3]) -> BotRoute {
+        // Per-client AAS route queries have no binding surface
+        // yet (the host exposes traces, not route point lists).
+        BotRoute::NoNavigation
     }
 }
 
@@ -2146,9 +2970,13 @@ mod tests {
             bot_admission_error_for(SourceRuntimeKind::Q1, "singleplayer", 0, true, false)
                 .is_some()
         );
-        // Teamplay refuses legacy bots.
+        // Teamplay refuses legacy Q1 bots (Q2 gates only on the
+        // standard match selection in `legacyBotAdmissionError`).
         assert!(
-            bot_admission_error_for(SourceRuntimeKind::Q2, "deathmatch", 0, true, true).is_some()
+            bot_admission_error_for(SourceRuntimeKind::Q1, "deathmatch", 0, true, true).is_some()
+        );
+        assert!(
+            bot_admission_error_for(SourceRuntimeKind::Q2, "deathmatch", 0, true, true).is_none()
         );
         // Q3 gate delegates to the sim-shell `bot_admission_error`
         // kernel (`simulation_runtime.rs`). TS
@@ -2302,7 +3130,15 @@ mod tests {
 
     #[test]
     fn restart_phases() {
-        let mut bots = test_bots();
+        // Fast restart is a native-Q3 leg (`beginRoundRestart`).
+        let mut bots = ApplicationBots::new(
+            ApplicationBotsOptions {
+                runtime_kind: SourceRuntimeKind::Q3,
+                ..test_options()
+            },
+            FakeDirector::default(),
+        )
+        .unwrap();
         let client = BotClientId {
             slot: 0,
             generation: 1,
@@ -2453,8 +3289,8 @@ mod tests {
         binding.restore_knowledge("knowledge-image").unwrap();
         binding.restore_shared_world("world-image").unwrap();
         assert_eq!(binding.capture_navigation(), "nav-image");
-        assert_eq!(binding.capture_knowledge(), "knowledge-image");
-        assert_eq!(binding.capture_shared_world(), "world-image");
+        assert_eq!(binding.capture_knowledge(), Some("knowledge-image".to_string()));
+        assert_eq!(binding.capture_shared_world(), Some("world-image".to_string()));
         binding.close(false);
         assert!(binding.inner.borrow().closed);
     }
