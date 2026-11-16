@@ -422,11 +422,53 @@ pub fn selected_q3_weapon_knowledge_host<H: SelectedWeaponInfoHost>(
     let Some(infos) = host.weapon_infos() else {
         return Err("Selected Q3 bot weapon metadata is unavailable".to_string());
     };
+    // Validate the parsed rows the way the TS entry does (`nativeQ3WeaponKnowledge`):
+    // each consumed `WeaponInfo` must be valid and have positive damage; the
+    // per-weapon loop in `BotKnowledge::native_q3_weapon_knowledge` skips
+    // invalid/damaged rows, but we surface a clean empty result when no row
+    // survives instead of returning a canned empty success that hides a
+    // missing botdata file. An empty but structurally present `infos` is
+    // still an error so the caller can distinguish "no metadata" from
+    // "metadata present but all rows invalid".
+    if infos.is_empty() {
+        return Err("Selected Q3 bot weapon metadata is unavailable".to_string());
+    }
+    let has_valid = infos.iter().any(|info| info.valid && (info.projectile_info.damage as f64 * info.projectile_count as f64) > 0.0);
+    if !has_valid {
+        // No valid weapon rows: fail closed with the TS message rather
+        // than returning a canned empty vec that would be indistinguishable
+        // from a legitimately weaponless Q3 config.
+        return Err("Selected Q3 bot weapon metadata is unavailable".to_string());
+    }
     Ok(
         quake_bots::behavior::rerelease::data::knowledge::BotKnowledge::native_q3_weapon_knowledge(
             &infos,
         ),
     )
+}
+
+/// `nativeQ3WeaponKnowledge` from raw botdata script sources
+/// (`src/app/bootstrap/simulation/bot-selected-knowledge.ts`):
+/// derives the compiled table from already-parsed `WeaponInfo` rows
+/// via [`selected_q3_weapon_knowledge_host`]. This helper mirrors the
+/// TS `nativeQ3WeaponKnowledge(files)` entry's validation: the caller
+/// owns `WeaponAi::setup` (which owns the `BotScriptSources` lifecycle
+/// and the `try/finally` shutdown/dispose) and hands the parsed rows
+/// here. An empty or all-invalid row set fails closed with the TS
+/// message instead of returning a canned empty vec.
+pub fn native_q3_weapon_knowledge_from_infos(
+    infos: &[quake_bots::behavior::library::weapons::WeaponInfo],
+) -> Result<Vec<quake_bots::behavior::rerelease::data::knowledge::CompiledWeapon>, String> {
+    if infos.is_empty() {
+        return Err("Selected Q3 bot weapon metadata is unavailable".to_string());
+    }
+    let compiled = quake_bots::behavior::rerelease::data::knowledge::BotKnowledge::native_q3_weapon_knowledge(
+        infos,
+    );
+    if compiled.is_empty() {
+        return Err("Selected Q3 bot weapon metadata is unavailable".to_string());
+    }
+    Ok(compiled)
 }
 
 #[cfg(test)]

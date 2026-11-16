@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 foundation monster AI pure decisions.
-//! Port of `src/content/q2/foundation/monsters/ai.ts`.
+//! Port of `src/content/q2/foundation/monsters/ai.ts`, the infantry/soldier
+//! machine-gun fire legs (`infantry.ts` `machineGun`/`fire`, `soldier.ts`
+//! `fire`), and `placeTriggeredMonster` (`index.ts`).
 //! Trace, movement, entity, and think orchestration stay host-bound; this
 //! is the pure mask/distance/yaw/sweep decision core.
 
@@ -1005,6 +1007,686 @@ pub fn stalker_pain_move(damage: f64, grounded: bool, random: f64) -> Option<&'s
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Infantry `machineGun` aim/trace (`infantry.ts` `machineGun`). Pure kernels;
+// the traces, `projectFlash`, `angleVectors`, `fireBullet`, and the muzzle
+// emit stay host-bound (director host). Flash ids are the TS
+// `muzzleIds` values; note `infantry_machinegun_flash` above returns 22 for
+// the attak416 flash and predates the `INFANTRY_MACHINEGUN_22` (260) id used
+// here as the muzzle-offset index.
+// ---------------------------------------------------------------------------
+
+/// Rerelease infantry run window (`run201`/`run208`).
+pub const INFANTRY_RUN201: i32 = 232;
+/// Run window end.
+pub const INFANTRY_RUN208: i32 = 239;
+/// Classic infantry normal frame (`attak111`, shared with rerelease).
+pub const INFANTRY_CLASSIC_ATTAK111: i32 = 194;
+/// Infantry death first frame (`death211`, classic and rerelease).
+pub const INFANTRY_DEATH211: i32 = 155;
+/// Infantry machinegun normal flash (`INFANTRY_MACHINEGUN_1`).
+pub const INFANTRY_MG_FLASH_NORMAL: i32 = 26;
+/// attak416 flash (`INFANTRY_MACHINEGUN_22`, the muzzle-offset index).
+pub const INFANTRY_MG_FLASH_ALT: i32 = 260;
+/// First death flash (`INFANTRY_MACHINEGUN_2`); death flash = base + frame - death211.
+pub const INFANTRY_MG_FLASH_DEATH_BASE: i32 = 27;
+/// Rerelease eye/predicted trace mask (0x46004003).
+pub const INFANTRY_MG_BLIND_MASK: i32 = 0x46004003;
+/// Predicted-point trace mask (3).
+pub const INFANTRY_MG_PREDICT_MASK: i32 = 3;
+/// Predicted-point trace fraction floor (0.9).
+pub const INFANTRY_MG_TRACE_FLOOR: f64 = 0.9;
+/// Aim lead time (classic -0.2, rerelease +0.2).
+pub const INFANTRY_MG_LEAD: f64 = 0.2;
+/// Infantry `fireBullet` args (damage/spread/speed/range/kick).
+pub const INFANTRY_MG_DAMAGE: f64 = 3.0;
+pub const INFANTRY_MG_SPREAD: f64 = 4.0;
+pub const INFANTRY_MG_SPEED: f64 = 300.0;
+pub const INFANTRY_MG_RANGE: f64 = 500.0;
+pub const INFANTRY_MG_KICK: f64 = 0.0;
+
+/// `machineGun` running test: rerelease frames run201..=run208.
+pub fn infantry_mg_running(rerelease: bool, frame: i32) -> bool {
+    rerelease && frame >= INFANTRY_RUN201 && frame <= INFANTRY_RUN208
+}
+
+/// `machineGun` normal test: rerelease attak103/attak311/attak416 or running,
+/// classic attak111 only.
+pub fn infantry_mg_normal(rerelease: bool, frame: i32) -> bool {
+    if !rerelease {
+        return frame == INFANTRY_CLASSIC_ATTAK111;
+    }
+    frame == INFANTRY_ATTAK103
+        || frame == INFANTRY_ATTAK311
+        || frame == INFANTRY_ATTAK416
+        || infantry_mg_running(true, frame)
+}
+
+/// `machineGun` flash id: running uses the frame, attak416 uses 260, else
+/// 26; death frames use 27 + frame - death211.
+pub fn infantry_mg_flash(rerelease: bool, frame: i32) -> i32 {
+    if infantry_mg_normal(rerelease, frame) {
+        if infantry_mg_running(rerelease, frame) {
+            frame
+        } else if rerelease && frame == INFANTRY_ATTAK416 {
+            INFANTRY_MG_FLASH_ALT
+        } else {
+            INFANTRY_MG_FLASH_NORMAL
+        }
+    } else {
+        INFANTRY_MG_FLASH_DEATH_BASE + frame - INFANTRY_DEATH211
+    }
+}
+
+/// `machineGun` fire gate: rerelease without an enemy fires nothing.
+pub fn infantry_mg_fires(rerelease: bool, has_enemy: bool) -> bool {
+    !rerelease || has_enemy
+}
+
+/// `machineGun` observed-target gate: a live enemy without a target view
+/// (`monsterTarget` null) fires nothing.
+pub fn infantry_mg_missing_target_view(has_observed: bool) -> bool {
+    !has_observed
+}
+
+/// Classic aim end: origin led by -0.2 s, raised by the view height.
+pub fn infantry_mg_classic_aim_end(origin: [f64; 3], velocity: [f64; 3], view_height: f64) -> [f64; 3] {
+    [
+        origin[0] - velocity[0] * INFANTRY_MG_LEAD,
+        origin[1] - velocity[1] * INFANTRY_MG_LEAD,
+        origin[2] - velocity[2] * INFANTRY_MG_LEAD + view_height,
+    ]
+}
+
+/// Rerelease eye point: origin raised by the view height.
+pub fn infantry_mg_eye(origin: [f64; 3], view_height: f64) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + view_height]
+}
+
+/// Rerelease trace target: the eye when the eye trace reaches the enemy,
+/// else the bare origin.
+pub fn infantry_mg_target(use_eye: bool, eye: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
+    if use_eye { eye } else { origin }
+}
+
+/// Rerelease lead point: origin + velocity * 0.2 (before the fallback).
+pub fn infantry_mg_predicted(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
+    [
+        origin[0] + velocity[0] * INFANTRY_MG_LEAD,
+        origin[1] + velocity[1] * INFANTRY_MG_LEAD,
+        origin[2] + velocity[2] * INFANTRY_MG_LEAD,
+    ]
+}
+
+/// Lead fallback: a hostile target/predicted dot, or the predicted trace
+/// fraction below 0.9, drops the lead to the bare origin.
+pub fn infantry_mg_predicted_fallback(dot: f64, trace_fraction: f64) -> bool {
+    dot < 0.0 || trace_fraction < INFANTRY_MG_TRACE_FLOOR
+}
+
+/// Final aim point: predicted, raised by the view height on the eye path
+/// (host then normalizes `predicted - start`).
+pub fn infantry_mg_aim_end(predicted: [f64; 3], use_eye: bool, view_height: f64) -> [f64; 3] {
+    let mut point = predicted;
+    if use_eye {
+        point[2] += view_height;
+    }
+    point
+}
+
+/// Death-aim table index for a death flash (`flash - 27`); the yaw/pitch
+/// offsets live in `q2_foundation_infantry::DEATH_AIM` (host subtracts them
+/// from the body angles before `angleVectors`).
+pub fn infantry_mg_death_index(frame: i32) -> i32 {
+    frame - INFANTRY_DEATH211
+}
+
+/// Whether a death flash indexes the 12-entry death-aim table.
+pub fn infantry_mg_death_index_valid(flash: i32) -> bool {
+    (0..12).contains(&(flash - INFANTRY_MG_FLASH_DEATH_BASE))
+}
+
+// ---------------------------------------------------------------------------
+// Infantry `fire` gating (`infantry.ts` `fire` + `infantry_attack4_refire`,
+// `infantry_cock_gun`, `infantry_set_firetime`, `infantryAttack`). Pure
+// kernels; the host applies the move/frame/dodge stamps.
+// ---------------------------------------------------------------------------
+
+/// Rerelease infantry bands (`attak101`/`attak115`).
+pub const INFANTRY_ATTAK101: i32 = 184;
+/// Band end.
+pub const INFANTRY_ATTAK115: i32 = 198;
+/// Rerelease infantry band (`attak301`).
+pub const INFANTRY_ATTAK301: i32 = 217;
+/// Rerelease infantry band (`attak401`).
+pub const INFANTRY_ATTAK401: i32 = 240;
+/// Rerelease infantry band (`attak424`).
+pub const INFANTRY_ATTAK424: i32 = 263;
+/// Rerelease refire frames (`attak114`/`attak405`/`attak420`).
+pub const INFANTRY_ATTAK114: i32 = 197;
+/// Refire frame (attack5 entry).
+pub const INFANTRY_ATTAK405: i32 = 244;
+/// Refire frame (post-hold jump).
+pub const INFANTRY_ATTAK420: i32 = 259;
+/// `infantry_set_firetime` chase distance (>= 330).
+pub const INFANTRY_CHASE_DISTANCE: f64 = 330.0;
+
+/// Classic cock-gun pause (`infantry_cock_gun`): now + (floor(rand*16)+10)*0.1.
+pub fn infantry_cock_pause(now: f64, rand: f64) -> f64 {
+    now + ((rand * 16.0).floor() + 10.0) * 0.1
+}
+
+/// `infantry_set_firetime` deadline: now + 0.7 + rand*1.3.
+pub fn infantry_fire_wait(now: f64, rand: f64) -> f64 {
+    now + 0.7 + rand * 1.3
+}
+
+/// `infantry_set_firetime` chase: not standing ground, enemy present, at
+/// least 330 out, and able to run (then `attack4` is deferred).
+pub fn infantry_fire_chase(stand_ground: bool, has_enemy: bool, distance: f64, can_run: bool) -> bool {
+    !stand_ground && has_enemy && distance >= INFANTRY_CHASE_DISTANCE && can_run
+}
+
+/// Classic `fire` hold: held while `now < pauseTime`.
+pub fn infantry_fire_classic_hold(now: f64, pause_time: f64) -> bool {
+    now < pause_time
+}
+
+/// Rerelease `fire` hold: held while `now < fireWait`.
+pub fn infantry_fire_hold(now: f64, fire_wait: f64) -> bool {
+    now < fire_wait
+}
+
+/// One `fire`/`infantry_attack4_refire` tick plan (rerelease).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfantryFirePlan {
+    /// Deferred/immediate move (`attack1`), when the tick switches.
+    pub move_name: Option<&'static str>,
+    /// Next frame when the tick jumps.
+    pub next_frame: Option<i32>,
+    /// `attackState = "straight"` stamp.
+    pub straight: bool,
+}
+
+/// `fire` on `attack4` (rerelease): past `fireWait` refire via attak114,
+/// pinned (`!canRun`) goes straight via attak103, else hold the slide.
+pub fn infantry_fire_attack4(now: f64, fire_wait: f64, can_run: bool) -> InfantryFirePlan {
+    if now >= fire_wait {
+        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK114), straight: false }
+    } else if !can_run {
+        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK103), straight: true }
+    } else {
+        InfantryFirePlan { move_name: None, next_frame: None, straight: false }
+    }
+}
+
+/// `infantry_attack4_refire` (rerelease): past `fireWait` refire via
+/// attak114; pinned (stand-ground, close, or stuck) goes straight via
+/// attak103; otherwise resume the run at run201, then `fire`.
+pub fn infantry_attack4_refire(now: f64, fire_wait: f64, stand_ground: bool, has_enemy: bool, distance: f64, can_run: bool) -> InfantryFirePlan {
+    if now >= fire_wait {
+        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK114), straight: false }
+    } else if stand_ground || (has_enemy && (distance < INFANTRY_CHASE_DISTANCE || !can_run)) {
+        InfantryFirePlan { move_name: Some("infantry_move_attack1"), next_frame: Some(INFANTRY_ATTAK103), straight: true }
+    } else {
+        InfantryFirePlan { move_name: None, next_frame: Some(INFANTRY_RUN201), straight: false }
+    }
+}
+
+/// `fire` hold window (rerelease attack bands 101..=115, 301..=315,
+/// 401..=424).
+pub fn infantry_fire_in_window(frame: i32) -> bool {
+    (frame >= INFANTRY_ATTAK101 && frame <= INFANTRY_ATTAK115)
+        || (frame >= INFANTRY_ATTAK301 && frame <= INFANTRY_ATTAK315)
+        || (frame >= INFANTRY_ATTAK401 && frame <= INFANTRY_ATTAK424)
+}
+
+/// Post-hold jump: attak416 proceeds to attak420 once the wait lapses.
+pub fn infantry_fire_next_frame(frame: i32, hold: bool) -> Option<i32> {
+    if frame == INFANTRY_ATTAK416 && !hold {
+        Some(INFANTRY_ATTAK420)
+    } else {
+        None
+    }
+}
+
+/// Classic `infantryAttack` move: under 80 melees, else attack1.
+pub fn infantry_attack_classic(distance: f64) -> &'static str {
+    if distance < 80.0 {
+        "infantry_move_attack2"
+    } else {
+        "infantry_move_attack1"
+    }
+}
+
+/// One rerelease `infantryAttack` tick plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfantryAttackPlan {
+    pub move_name: Option<&'static str>,
+    pub next_frame: Option<i32>,
+}
+
+/// Rerelease `infantryAttack`: melee within 20 once the melee timer lapses;
+/// else a clear-shot attack1 (cocked) or attack3/attack5 (uncocked, 0.1)
+/// which jumps to attak405.
+pub fn infantry_attack_rerelease(distance: f64, melee_time: f64, now: f64, cocked: bool, clear_shot: bool, rand: f64) -> InfantryAttackPlan {
+    if distance <= 20.0 && melee_time <= now {
+        return InfantryAttackPlan { move_name: Some("infantry_move_attack2"), next_frame: None };
+    }
+    if !clear_shot {
+        return InfantryAttackPlan { move_name: None, next_frame: None };
+    }
+    if cocked {
+        InfantryAttackPlan { move_name: Some("infantry_move_attack1"), next_frame: None }
+    } else if rand <= 0.1 {
+        InfantryAttackPlan { move_name: Some("infantry_move_attack5"), next_frame: Some(INFANTRY_ATTAK405) }
+    } else {
+        InfantryAttackPlan { move_name: Some("infantry_move_attack3"), next_frame: Some(INFANTRY_ATTAK405) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Soldier `fire` gating (`soldier.ts` `fire` + `soldier_fire6`). Pure
+// kernels; the flash tables (`q2_foundation_infantry::soldier_flash`), the
+// enemy-eye/blind traces, `angleVectors`, and `fireBlaster`/`fireShotgun`/
+// `fireBullet` stay host-bound (director host). Reserved: slots 5/6 skip
+// the aim work; slots 5 and 8 are angle-limited (`dot < 0.5` holds).
+// ---------------------------------------------------------------------------
+
+/// Soldier spawn-dead gate (`spawnflags & 65536`).
+pub const SOLDIER_SPAWN_DEAD: i32 = 65536;
+/// Soldier fire aim scale (`forward * 8192`).
+pub const SOLDIER_FIRE_AIM_SCALE: f64 = 8192.0;
+/// Soldier fire spread uses `(rand*2-1) * 1000` on `right`.
+pub const SOLDIER_FIRE_SPREAD_RIGHT: f64 = 1000.0;
+/// Soldier fire spread uses `(rand*2-1) * 500` on `up`.
+pub const SOLDIER_FIRE_SPREAD_UP: f64 = 500.0;
+/// Angle-limited hold threshold (`dot < 0.5`).
+pub const SOLDIER_FIRE_ANGLE_LIMIT: f64 = 0.5;
+/// Soldier `fireBlaster` args (damage/speed/radius).
+pub const SOLDIER_BLASTER_DAMAGE: f64 = 5.0;
+pub const SOLDIER_BLASTER_SPEED: f64 = 600.0;
+pub const SOLDIER_BLASTER_RADIUS: f64 = 8.0;
+/// Soldier `fireShotgun` damage/pellets.
+pub const SOLDIER_SHOTGUN_DAMAGE: f64 = 2.0;
+pub const SOLDIER_SHOTGUN_PELLETS: i32 = 1;
+/// Soldier machinegun `fireBullet` args (damage/spread/speed/range/kick).
+pub const SOLDIER_MG_DAMAGE: f64 = 2.0;
+pub const SOLDIER_MG_SPREAD: f64 = 4.0;
+pub const SOLDIER_MG_SPEED: f64 = 300.0;
+pub const SOLDIER_MG_RANGE: f64 = 500.0;
+pub const SOLDIER_MG_KICK: f64 = 0.0;
+/// `soldier_fire6` rerelease re-cock frame (`death126`).
+pub const SOLDIER_DEATH126: i32 = 297;
+
+/// `fire` spawn-dead gate: rerelease spawn-dead soldiers fire nothing.
+pub fn soldier_fire_spawn_dead(rerelease: bool, spawnflags: i32) -> bool {
+    rerelease && (spawnflags & SOLDIER_SPAWN_DEAD) != 0
+}
+
+/// Serial slots 5/6 skip the aim/angle-limit work.
+pub fn soldier_fire_serial(slot: usize) -> bool {
+    slot == 5 || slot == 6
+}
+
+/// `fire` slot + angle-limited flag of one soldier fire callback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoldierFireSlot {
+    pub slot: usize,
+    pub limited: bool,
+}
+
+/// `soldier_fire*`/`soldierh_hyperripper*` callback mapping (`fire1`=0,
+/// `fire2`=1, `fire3`=2, `fire4`=3, `fire5`=8 limited, `fire6`=5,
+/// `fire7`=6, `fire8`=7 limited; hyperripper mirrors 0/1/2/8/7 with skin
+/// >= 6 and the slot-1 non-machinegun guard applied by the host).
+pub fn soldier_fire_slot(callback: &str) -> Option<SoldierFireSlot> {
+    let limited = matches!(callback, "soldier_fire5" | "soldier_fire8" | "soldierh_hyperripper5" | "soldierh_hyperripper8");
+    let slot = match callback {
+        "soldier_fire1" | "soldierh_hyperripper1" => 0,
+        "soldier_fire2" | "soldierh_hyperripper2" => 1,
+        "soldier_fire3" | "soldierh_hyperripper3" => 2,
+        "soldier_fire4" => 3,
+        "soldier_fire5" | "soldierh_hyperripper5" => 8,
+        "soldier_fire6" => 5,
+        "soldier_fire7" => 6,
+        "soldier_fire8" | "soldierh_hyperripper8" => 7,
+        _ => return None,
+    };
+    Some(SoldierFireSlot { slot, limited })
+}
+
+/// Angle-limited hold: the aim dot under 0.5 holds the frame.
+pub fn soldier_fire_angle_hold(dot: f64) -> bool {
+    dot < SOLDIER_FIRE_ANGLE_LIMIT
+}
+
+/// Spread offsets over the aim basis: `right * (rand*2-1)*1000` and
+/// `up * (rand*2-1)*500` (host composes `forward*8192 + right*r + up*u`
+/// and normalizes).
+pub fn soldier_fire_spread(rand_right: f64, rand_up: f64) -> (f64, f64) {
+    ((rand_right * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_RIGHT, (rand_up * 2.0 - 1.0) * SOLDIER_FIRE_SPREAD_UP)
+}
+
+/// Unnormalized aim vector: `forward*8192 + right*r + up*u` (host normalizes).
+pub fn soldier_fire_aim_dir(forward: [f64; 3], right: [f64; 3], up: [f64; 3], rand_right: f64, rand_up: f64) -> [f64; 3] {
+    let (r, u) = soldier_fire_spread(rand_right, rand_up);
+    [
+        forward[0] * SOLDIER_FIRE_AIM_SCALE + right[0] * r + up[0] * u,
+        forward[1] * SOLDIER_FIRE_AIM_SCALE + right[1] * r + up[1] * u,
+        forward[2] * SOLDIER_FIRE_AIM_SCALE + right[2] * r + up[2] * u,
+    ]
+}
+
+/// Aim end: blind-fire point raised by the view height, else the enemy eye.
+pub fn soldier_fire_end(blind: bool, blind_target: [f64; 3], view_height: f64, eye: [f64; 3]) -> [f64; 3] {
+    if blind {
+        [blind_target[0], blind_target[1], blind_target[2] + view_height]
+    } else {
+        eye
+    }
+}
+
+/// Rerelease MG re-arm deadline: now + 0.3 + rand*0.8.
+pub fn soldier_mg_fire_wait(now: f64, rand: f64) -> f64 {
+    now + 0.3 + rand * 0.8
+}
+
+/// Classic MG re-arm pause: now + (3 + floor(rand*8))*0.1.
+pub fn soldier_mg_pause_classic(now: f64, rand: f64) -> f64 {
+    now + (3.0 + (rand * 8.0).floor()) * 0.1
+}
+
+/// MG hold after firing (rerelease vs classic deadline).
+pub fn soldier_mg_hold(rerelease: bool, now: f64, fire_wait: f64, pause_time: f64) -> bool {
+    now < if rerelease { fire_wait } else { pause_time }
+}
+
+/// `soldier_fire6` rerelease re-cock frame (death126) when the shotgun needs cocking.
+pub fn soldier_fire6_next_frame(rerelease: bool, needs_cock: bool) -> Option<i32> {
+    if rerelease && needs_cock {
+        Some(SOLDIER_DEATH126)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `placeTriggeredMonster` trace-damage loop (`index.ts`). Pure kernels; the
+// body write, the trace, and the 100000-damage call stay host-bound
+// (director host; damage args also in `q2_monsters_provider`).
+// ---------------------------------------------------------------------------
+
+/// Placement origin lift (`origin + [0,0,1]`).
+pub const TRIGGERED_LIFT_Z: f64 = 1.0;
+/// Trace-damage loop budget (1024 iterations).
+pub const TRIGGERED_MAX_STEPS: i32 = 1024;
+/// Kill damage / means of death / flags (`damage(..., 100000, 0, ..., 21, 8)`).
+pub const TRIGGERED_DAMAGE: f64 = 100000.0;
+pub const TRIGGERED_MOD: i32 = 21;
+pub const TRIGGERED_FLAGS: i32 = 8;
+
+/// Placment trace outcome: damage the hit actor, or stop the loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggeredStep {
+    Damage,
+    BreakNoActor,
+    BreakNoCombat,
+}
+
+/// Lifted placement origin (`origin + [0,0,1]`).
+pub fn triggered_origin(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + TRIGGERED_LIFT_Z]
+}
+
+/// Loop step: a non-actor trace hit or a target without combat state stops
+/// the loop; otherwise the target takes the kill damage.
+pub fn triggered_step(hit_is_actor: bool, has_combat: bool) -> TriggeredStep {
+    if !hit_is_actor {
+        TriggeredStep::BreakNoActor
+    } else if !has_combat {
+        TriggeredStep::BreakNoCombat
+    } else {
+        TriggeredStep::Damage
+    }
+}
+
+/// Post-damage re-trace break: the same actor still hit stops the loop; a
+/// different actor feeds the next iteration.
+pub fn triggered_recheck_break(remaining_is_actor: bool, same_actor: bool) -> bool {
+    remaining_is_actor && same_actor
+}
+
+// ---------------------------------------------------------------------------
+// `runAi` movement orchestration (`ai.ts` `runAi`). Pure kernels; the
+// `walkMove`/`moveToGoal`/`findTarget`/`checkAttack`/move writes stay
+// host-bound (director host). Sub-kernels above (`charge_slide_side`,
+// `charge_sidestep_distance`, `slide_amount`, `change_yaw_target`,
+// `chase_yaw_candidates`, `step_backtracks`, `facing_ideal`,
+// `target_distance`) are reused: the composition below only orders them.
+// ---------------------------------------------------------------------------
+
+/// Idle reset shared by the stand/walk search timers (`now + 15 + rand*15`).
+pub fn run_ai_idle_reset(now: f64, rand: f64) -> f64 {
+    now + 15.0 + rand * 15.0
+}
+
+/// Idle prime shared by the stand/walk search timers (`now + rand*15`).
+pub fn run_ai_idle_prime(now: f64, rand: f64) -> f64 {
+    now + rand * 15.0
+}
+
+/// `runAi` branch dispatch: the early-return branches plus the default
+/// combat tail (combatPoint/run/charge-follow/chase).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunAiBranch {
+    None,
+    Turn,
+    Move,
+    SoldierMove,
+    Charge,
+    Stand,
+    Walk,
+    Combat,
+}
+
+/// Parse one `ai` string into its branch.
+pub fn run_ai_branch(ai: &str) -> RunAiBranch {
+    match ai {
+        "none" => RunAiBranch::None,
+        "turn" => RunAiBranch::Turn,
+        "move" => RunAiBranch::Move,
+        "soldier_move" => RunAiBranch::SoldierMove,
+        "charge" => RunAiBranch::Charge,
+        "stand" => RunAiBranch::Stand,
+        "walk" => RunAiBranch::Walk,
+        _ => RunAiBranch::Combat,
+    }
+}
+
+/// `turn` tick plan: step when moving, then turn unless a target was found
+/// (classic always turns; rerelease skips while `manualSteering`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunAiTurnPlan {
+    pub walk: bool,
+    pub change_yaw: bool,
+}
+
+/// `runAi("turn")` decision.
+pub fn run_ai_turn(distance: f64, alt_fly: bool, finds_target: bool, rerelease: bool, manual: bool) -> RunAiTurnPlan {
+    RunAiTurnPlan {
+        walk: distance != 0.0 || alt_fly,
+        change_yaw: !finds_target && (!rerelease || !manual),
+    }
+}
+
+/// `runAi("soldier_move")` prone dispatch: `soldier_stand_up` unless the
+/// prone shot still holds.
+pub fn run_ai_soldier_standup(is_soldier_move: bool, prone: bool) -> bool {
+    is_soldier_move && !prone
+}
+
+/// `runAi("charge")` blind lead (rerelease): origin led by -0.1 s (host
+/// stamps it when the enemy is visible).
+pub fn charge_blind_lead(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
+    [
+        origin[0] - velocity[0] * 0.1,
+        origin[1] - velocity[1] * 0.1,
+        origin[2] - velocity[2] * 0.1,
+    ]
+}
+
+/// `runAi("charge")` movement selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunAiChargeMove {
+    None,
+    Goal,
+    Sideways,
+    Forward,
+}
+
+/// `runAi("charge")` tick plan (after the extended-no-enemy early return).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunAiChargePlan {
+    pub face_enemy: bool,
+    pub change_yaw: bool,
+    pub mover: RunAiChargeMove,
+    /// Rerelease close-range yaw (`targetDistance <= 50`).
+    pub post_yaw: bool,
+}
+
+/// `runAi("charge")` decision: face the enemy (or yaw while manually
+/// steering); chase the goal while charging, slide sideways while
+/// sliding, else step forward.
+pub fn run_ai_charge(manual: bool, charging: bool, sliding: bool, distance: f64, alt_fly: bool, enemy_distance: f64, rerelease: bool) -> RunAiChargePlan {
+    let mover = if distance == 0.0 && !alt_fly {
+        RunAiChargeMove::None
+    } else if charging {
+        RunAiChargeMove::Goal
+    } else if sliding {
+        RunAiChargeMove::Sideways
+    } else {
+        RunAiChargeMove::Forward
+    };
+    RunAiChargePlan {
+        face_enemy: !manual,
+        change_yaw: manual,
+        mover,
+        post_yaw: rerelease && enemy_distance <= 50.0,
+    }
+}
+
+/// `runAi("charge")` early return: extended reach without an enemy.
+pub fn run_ai_charge_early(extended: bool, has_enemy: bool) -> bool {
+    extended && !has_enemy
+}
+
+// --- runAi stand/walk/combat-tail kernels (ai.ts `runAi` stand/walk/combatPoint/tail) ---
+
+/// `runAi("stand")` hold-combat handoff: standGround, rerelease, reached,
+/// a move target present, and no box overlap (then the host clears the
+/// hold state, marks combatPoint, and runs).
+pub fn run_ai_stand_hold_handoff(stand_ground: bool, rerelease: bool, reached: bool, has_move_target: bool, overlaps: bool) -> bool {
+    stand_ground && rerelease && reached && has_move_target && !overlaps
+}
+
+/// `runAi("stand")` temporary relink: the temp stand ground with the yaw
+/// off-target (rerelease uses `!facingIdeal`, classic the raw yaw).
+pub fn run_ai_stand_relink(rerelease: bool, facing_ideal: bool, yaw_off: bool, temporary: bool) -> bool {
+    temporary && if rerelease { !facing_ideal } else { yaw_off }
+}
+
+/// `runAi("stand")` tracked-enemy gate: enemy present and not a rerelease
+/// player noise.
+pub fn run_ai_stand_track(has_enemy: bool, rerelease: bool, is_player_noise: bool) -> bool {
+    has_enemy && !(rerelease && is_player_noise)
+}
+
+/// `runAi("stand")` enemy pursuit: rerelease enemy with no sound target.
+pub fn run_ai_stand_pursue(rerelease: bool, has_enemy: bool, sound_null: bool) -> bool {
+    rerelease && has_enemy && sound_null
+}
+
+/// `runAi("stand")` walk after the pause (`now > pauseTime`).
+pub fn run_ai_stand_walk(now: f64, pause_time: f64) -> bool {
+    now > pause_time
+}
+
+/// `runAi("stand")` idle: hasIdle, not spawnflag 1, past idleTime.
+pub fn run_ai_stand_idle(has_idle: bool, spawnflag1: bool, now: f64, idle_time: f64) -> bool {
+    has_idle && !spawnflag1 && now > idle_time
+}
+
+/// `runAi("stand")`/`runAi("walk")` search: hasSearch and past idleTime.
+pub fn run_ai_search(has_search: bool, now: f64, idle_time: f64) -> bool {
+    has_search && now > idle_time
+}
+
+/// `runAi("walk")` search vs prime: a nonzero timer fires the search, a
+/// zero timer primes it.
+pub fn run_ai_walk_search(has_search: bool, now: f64, idle_time: f64) -> bool {
+    run_ai_search(has_search, now, idle_time) && idle_time != 0.0
+}
+
+/// `runAi("walk")` idle prime (see `run_ai_walk_search`).
+pub fn run_ai_walk_prime(has_search: bool, now: f64, idle_time: f64) -> bool {
+    run_ai_search(has_search, now, idle_time) && idle_time == 0.0
+}
+
+/// `runAi` combatPoint `reachedHoldCombat` away check: no move point, past
+/// 160, or a blocked trace (fraction < 1).
+pub fn run_ai_combat_point_away(has_point: bool, distance: f64, trace_fraction: f64) -> bool {
+    !has_point || distance > 160.0 || trace_fraction < 1.0
+}
+
+/// `runAi` combat tail sound arrival (classic): `length < 64`.
+pub fn run_ai_sound_arrived_classic(length: f64) -> bool {
+    length < 64.0
+}
+
+/// `runAi` combat tail sound arrival (rerelease): noise present, facing
+/// ideal, and the noise box overlaps the padded self box on every axis
+/// (`min <= max + distance` and `max >= min - distance`).
+pub fn run_ai_sound_arrived_box(
+    self_min: [f64; 3],
+    self_max: [f64; 3],
+    noise_min: [f64; 3],
+    noise_max: [f64; 3],
+    distance: f64,
+    facing_ideal: bool,
+    has_noise: bool,
+) -> bool {
+    if !has_noise || !facing_ideal {
+        return false;
+    }
+    (0..3).all(|axis| noise_min[axis] <= self_max[axis] + distance && noise_max[axis] >= self_min[axis] - distance)
+}
+
+/// `runAi` tail attack pursuit: attacking, moving, not already moved,
+/// straight, and not standing ground.
+pub fn run_ai_tail_attack_move(attacking: bool, distance: f64, alt_fly: bool, already_moved: bool, straight: bool, stand_ground: bool) -> bool {
+    attacking && (distance != 0.0 || alt_fly) && !already_moved && straight && !stand_ground
+}
+
+/// `runAi` tail slide state (extended reach): losing sight reverts a
+/// sliding attack, dodging forces a slide.
+pub fn run_ai_tail_slide_state(extended: bool, visible: bool, dodging: bool, sliding: bool) -> &'static str {
+    if extended {
+        if !visible && sliding {
+            return "straight";
+        }
+        if dodging {
+            return "sliding";
+        }
+    }
+    if sliding { "sliding" } else { "straight" }
+}
+
+/// `runAi` tail search expiry: nonzero timer past `searchTime + 20`.
+pub fn run_ai_search_expired(now: f64, search_time: f64) -> bool {
+    search_time != 0.0 && now > search_time + 20.0
 }
 
 #[cfg(test)]

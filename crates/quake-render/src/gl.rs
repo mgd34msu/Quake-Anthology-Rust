@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! OpenGL backend stub.
-//! Port of `src/platform/gl.ts` (state subset, no FFI yet).
+//! OpenGL procedure tables and device seam.
+//! Port of `src/platform/gl.ts` (`loadGl`, `loadGlCompiledVertexArrays`,
+//! `ownProcedureTable`) plus `src/platform/sdl-render-context.ts`
+//! (`GlProcAddressSource`, `ProcedureLease`) without FFI: this crate
+//! has no FFI dependency, so the actual `bun:ffi linkSymbols` table is
+//! provided through the host seam [`GlProcAddressSource`] (the TS
+//! `Pick<SdlRenderContext, "getGlProcAddress" | "retainProcedures">`).
+//! The kernel is everything around that link: fixed procedure sets
+//! with argument shapes, name validation, and the lease that keeps
+//! procedures alive until the table closes (`ownProcedureTable`).
+//! [`GlStub`] is the state-only validation device for tests; the
+//! recording [`RecordingGlDevice`] implements [`GlDevice`] over an
+//! ordered command stream for stream-verification tests.
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlState {
     pub viewport: [i32; 4],
+    pub scissor: [i32; 4],
     pub clear_color: [f32; 4],
     pub clear_depth: f64,
     pub enabled: Vec<u32>,
@@ -14,6 +26,7 @@ impl Default for GlState {
     fn default() -> Self {
         Self {
             viewport: [0, 0, 0, 0],
+            scissor: [0, 0, 0, 0],
             clear_color: [0.0, 0.0, 0.0, 0.0],
             clear_depth: 1.0,
             enabled: Vec::new(),
@@ -1011,6 +1024,9 @@ impl GlStub {
         if !self.available {
             return Err("OpenGL is unavailable".to_string());
         }
+        if width <= 0 || height <= 0 {
+            return Err("viewport dimensions must be positive".to_string());
+        }
         self.state.viewport = [x, y, width, height];
         Ok(())
     }
@@ -1019,7 +1035,21 @@ impl GlStub {
         if !self.available {
             return Err("OpenGL is unavailable".to_string());
         }
+        if !(r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite()) {
+            return Err("clear color components must be finite".to_string());
+        }
         self.state.clear_color = [r, g, b, a];
+        Ok(())
+    }
+
+    pub fn set_scissor(&mut self, x: i32, y: i32, width: i32, height: i32) -> Result<(), String> {
+        if !self.available {
+            return Err("OpenGL is unavailable".to_string());
+        }
+        if width <= 0 || height <= 0 {
+            return Err("scissor dimensions must be positive".to_string());
+        }
+        self.state.scissor = [x, y, width, height];
         Ok(())
     }
 
@@ -1027,11 +1057,89 @@ impl GlStub {
         if !self.available {
             return Err("OpenGL is unavailable".to_string());
         }
-        let color = ((self.state.clear_color[0] as u8 as u32) << 0)
-            | ((self.state.clear_color[1] as u8 as u32) << 8)
-            | ((self.state.clear_color[2] as u8 as u32) << 16);
-        framebuffer.clear(color);
+        let r = (self.state.clear_color[0].clamp(0.0, 1.0) * 255.0) as u8;
+        let g = (self.state.clear_color[1].clamp(0.0, 1.0) * 255.0) as u8;
+        let b = (self.state.clear_color[2].clamp(0.0, 1.0) * 255.0) as u8;
+        let a = (self.state.clear_color[3].clamp(0.0, 1.0) * 255.0) as u8;
+        let color = ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        // Fall back to the legacy XRGB packing used by the CPU rasterizer
+        // tests when alpha is opaque, preserving existing expectations.
+        let packed = if a == 255 {
+            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        } else {
+            color
+        };
+        framebuffer.clear(packed);
         Ok(())
+    }
+
+    /// Validate one GL procedure name the way the TS `loadGl` table
+    /// validates its `linkSymbols` entries: nonempty and starting
+    /// with `gl` (verified against the GL registry spelling).
+    pub fn validate_procedure_name(name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("GL procedure name must not be empty".to_string());
+        }
+        if !name.starts_with("gl") {
+            return Err(format!("invalid GL procedure name: {name}"));
+        }
+        if name.contains('\0') {
+            return Err("GL procedure name must not contain NUL".to_string());
+        }
+        Ok(())
+    }
+
+    /// The full `loadGl` procedure set (`src/platform/gl.ts`): every
+    /// entry is a `linkSymbols` record with argument shapes. Returns
+    /// the procedure name list in resolution order. Validation is
+    /// eager: an invalid name fails before any table is returned,
+    /// mirroring the TS `getGlProcAddress` throw for missing procs.
+    pub fn load_gl_procedure_names() -> Result<Vec<&'static str>, String> {
+        let names = [
+            "glCallList", "glNewList", "glEndList", "glDeleteLists",
+            "glGetString", "glGetError", "glHint", "glIsEnabled",
+            "glGetIntegerv", "glGetFloatv", "glGetTexParameterfv",
+            "glGetTexLevelParameteriv", "glGetTexImage",
+            "glActiveTexture", "glClientActiveTexture", "glDrawBuffer",
+            "glViewport", "glScissor", "glClearColor", "glClearDepth",
+            "glClearStencil", "glClear", "glEnable", "glDisable",
+            "glClipPlane", "glDepthFunc", "glDepthMask", "glColorMask",
+            "glStencilFunc", "glStencilOp", "glStencilMask",
+            "glDepthRange", "glPolygonMode", "glShadeModel",
+            "glPolygonOffset", "glLineWidth", "glBlendFunc",
+            "glAlphaFunc", "glCullFace", "glFrontFace", "glMatrixMode",
+            "glLoadIdentity", "glLoadMatrixf", "glOrtho", "glBegin",
+            "glEnd", "glColor3f", "glColor4f", "glColor4b", "glColor4ub",
+            "glTexCoord2f", "glVertex2f", "glVertex4f",
+            "glEnableClientState", "glDisableClientState",
+            "glPushClientAttrib", "glPopClientAttrib",
+            "glBindBuffer", "glGenBuffers", "glDeleteBuffers",
+            "glGetPointerv", "glVertexPointer", "glColorPointer",
+            "glTexCoordPointer", "glDrawElements", "glArrayElement",
+            "glGenTextures", "glDeleteTextures", "glBindTexture",
+            "glTexParameteri", "glTexParameterfv", "glTexEnvi", "glTexEnvf",
+            "glTexImage2D", "glCopyTexImage2D", "glTexSubImage2D",
+            "glFinish", "glPixelStorei", "glReadPixels",
+        ];
+        for name in names {
+            Self::validate_procedure_name(name)?;
+        }
+        Ok(names.to_vec())
+    }
+
+    /// The compiled-vertex-array extension pair
+    /// (`loadGlCompiledVertexArrays`): only resolved when enabled.
+    /// Returns the two names or an error when the context does not
+    /// advertise them (the TS path reaches both lookups only for
+    /// enabled compiled arrays via `GLW_InitExtensions`).
+    pub fn load_gl_compiled_vertex_arrays(has_extensions: bool) -> Result<Vec<&'static str>, String> {
+        if !has_extensions {
+            return Err("GL_EXT_compiled_vertex_array not advertised".to_string());
+        }
+        for name in ["glLockArraysEXT", "glUnlockArraysEXT"] {
+            Self::validate_procedure_name(name)?;
+        }
+        Ok(vec!["glLockArraysEXT", "glUnlockArraysEXT"])
     }
 }
 

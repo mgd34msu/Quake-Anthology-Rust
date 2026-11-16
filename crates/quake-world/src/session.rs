@@ -10,18 +10,27 @@
 //! break on close. `step_async` runs the synchronous `step` because
 //! the `Simulation` contract has no `stepAsync`; a progress callback
 //! observes the single output frame.
+//!
+//! Mod execution legs ([`EngineSession::step_with_mods`] and friends)
+//! compose the simulation step with the [`SessionMods`](crate::session_mods::SessionMods)
+//! owner the way `runtime.ts` drives `modOwner` at frame-exit and at
+//! checkpoint boundaries: the snapshot frame advances the mods, and
+//! checkpoint/restore captures and replays `SaveImage.mods` through
+//! the mods owner, which the session does not retain.
 
 use quake_contracts::identity::{ClientId, IdentityOwner, SeatId, SessionId};
+use quake_contracts::mods::ModTravelCheckpoint;
 use quake_contracts::render::{RenderFrame, RendererBackend};
 use quake_contracts::session::{
-    InputBatch, SeatPresentation, Simulation, SimulationEvent, SimulationOutput, SimulationProgress,
-    WorldSnapshot,
+    InputBatch, SaveImage, SeatPresentation, Simulation, SimulationEvent, SimulationOutput,
+    SimulationProgress, WorldSnapshot,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::resources::{CloseError, ResourceScope, SessionResource};
+use crate::session_mods::{SessionMods, SessionModsOptions};
 
 /// `closeAll` in `src/world/session/session.ts`: close each resource in
 /// order, collecting every failure into one `AggregateError`-style
@@ -1294,6 +1303,154 @@ impl EngineSession {
             }
         }
         Ok(result)
+    }
+
+    /// `EngineSession.step` with the `SessionMods` frame-execution
+    /// loop (`src/world/session/session.ts` step, with `runtime.ts`
+    /// `modOwner?.advance(sourceFrame)` at frame-exit): the mods
+    /// advance over the completed output's snapshot frame after the
+    /// simulation step and before the output is published. A mods
+    /// advance failure drops the output without publishing, matching
+    /// the TS order where the advance runs inside the step.
+    pub fn step_with_mods(
+        &mut self,
+        input: &InputBatch,
+        mods: &mut SessionMods,
+    ) -> Result<SimulationOutput, String> {
+        let world = self.begin_step()?;
+        let output = world
+            .inner
+            .borrow_mut()
+            .simulation
+            .step(input);
+        let result = (|| -> Result<SimulationOutput, String> {
+            mods.advance(&output.snapshot.frame)?;
+            self.complete_step(&world, output)
+        })();
+        self.stepping = false;
+        result
+    }
+
+    /// `EngineSession.stepAsync` with the `SessionMods`
+    /// frame-execution loop: same order as [`EngineSession::step_with_mods`],
+    /// with the single observed progress frame of `step_async`.
+    pub fn step_async_with_mods(
+        &mut self,
+        input: &InputBatch,
+        mods: &mut SessionMods,
+        progress: Option<&mut dyn FnMut(SimulationProgress) -> Result<(), String>>,
+    ) -> Result<SimulationOutput, String> {
+        let world = self.begin_step()?;
+        let output = world
+            .inner
+            .borrow_mut()
+            .simulation
+            .step(input);
+        let result = (|| -> Result<SimulationOutput, String> {
+            mods.advance(&output.snapshot.frame)?;
+            self.complete_step(&world, output)
+        })();
+        self.stepping = false;
+        let result = result?;
+        if let Some(progress) = progress {
+            progress(SimulationProgress {
+                output: result.clone(),
+                elapsed_milliseconds: input.elapsed_milliseconds,
+                pending_milliseconds: 0.0,
+            })?;
+            if self.is_closed()
+                || self
+                    .current_world
+                    .as_ref()
+                    .is_none_or(|current| !Rc::ptr_eq(&current.inner, &world.inner))
+                || world.is_closed()
+            {
+                return Err("Simulation closed during its step".to_string());
+            }
+        }
+        Ok(result)
+    }
+
+    fn active_world(&self) -> Result<WorldLifetime, String> {
+        let world = self
+            .current_world
+            .clone()
+            .ok_or_else(|| "Session has no active simulation".to_string())?;
+        if world.is_closed() {
+            return Err("Session has no active simulation".to_string());
+        }
+        Ok(world)
+    }
+
+    /// Session checkpoint execution (`runtime.ts`
+    /// `checkpointLoading`'s `mods = await modOwner?.checkpoint()`
+    /// captured at a completed frame, `checkpointFromSource`'s
+    /// embedded `mods`): the simulation image plus the mods owner's
+    /// capture in `SaveImage.mods`. The session captures the mods;
+    /// the concrete simulation does not own them. Requires a
+    /// completed frame, like `checkpointModsForTravel`.
+    pub fn checkpoint_with_mods(&self, mods: &mut SessionMods) -> Result<SaveImage, String> {
+        self.resources.assert_open()?;
+        if self.stepping {
+            return Err("Mod checkpoint requires a completed frame".to_string());
+        }
+        let world = self.active_world()?;
+        let mut image = world.inner.borrow().simulation.checkpoint();
+        image.mods = Some(mods.checkpoint()?);
+        Ok(image)
+    }
+
+    /// Session travel-checkpoint execution (`runtime.ts`
+    /// `checkpointModsForTravel`): the mods owner's travel capture at
+    /// a completed frame, without the simulation image.
+    pub fn checkpoint_for_travel_with_mods(
+        &self,
+        mods: &mut SessionMods,
+    ) -> Result<ModTravelCheckpoint, String> {
+        self.resources.assert_open()?;
+        if self.stepping {
+            return Err("Mod checkpoint requires a completed frame".to_string());
+        }
+        mods.checkpoint_for_travel()
+    }
+
+    /// Session restore execution (`SessionMods.open` with the saved
+    /// checkpoint): reopen the mods owner from `SaveImage.mods`,
+    /// validating the image targets this session's attached
+    /// simulation (recipe id). The `Simulation` contract has no
+    /// restore; restoring world state stays with the concrete
+    /// simulation that produced the image. A `None` mods checkpoint
+    /// opens the mods fresh.
+    pub fn restore_mods<'a>(
+        &self,
+        options: SessionModsOptions<'a>,
+        image: &SaveImage,
+    ) -> Result<SessionMods<'a>, String> {
+        self.resources.assert_open()?;
+        if self.stepping {
+            return Err("Cannot restore mods during simulation.step".to_string());
+        }
+        let world = self.active_world()?;
+        if world.inner.borrow().simulation.recipe().id != image.recipe.id {
+            return Err("Save image belongs to another recipe".to_string());
+        }
+        SessionMods::open(options, image.mods.clone(), None)
+    }
+
+    /// Session travel-restore execution (`SessionMods.open` with the
+    /// travel checkpoint): reopen the mods owner retaining travel
+    /// state. Unlike [`EngineSession::restore_mods`] there is no
+    /// recipe gate; travel crosses worlds by design.
+    pub fn restore_travel_mods<'a>(
+        &self,
+        options: SessionModsOptions<'a>,
+        travel: ModTravelCheckpoint,
+    ) -> Result<SessionMods<'a>, String> {
+        self.resources.assert_open()?;
+        if self.stepping {
+            return Err("Cannot restore mods during simulation.step".to_string());
+        }
+        SessionMods::open(options, None, Some(travel))
     }
 
     fn begin_step(&mut self) -> Result<WorldLifetime, String> {

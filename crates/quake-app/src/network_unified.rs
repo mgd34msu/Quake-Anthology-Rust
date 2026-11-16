@@ -699,6 +699,293 @@ pub fn resolve_unified_resource(
     crate::sim_host_unified::resolve_unified_resource(reader, &composition_key)
 }
 
+// ---------------------------------------------------------------------------
+// Unified wire controls: `qts-control` Events/Components execution.
+// Port of the `events` / `components` legs of `encodeUnifiedControl` /
+// `decodeUnifiedControl` in `unified-control.ts`, executing through the
+// `sim_host_unified` kernels (`encodeUnifiedPresentationEvents`,
+// `writeComponentUpdate`, `readComponentUpdate`, `writeUnifiedSimulationEvent`).
+// ---------------------------------------------------------------------------
+
+/// Wire schema for unified controls (`encodeUnifiedControl`).
+pub const UNIFIED_CONTROL_SCHEMA: &str = "qts-control";
+/// Wire version for unified controls.
+pub const UNIFIED_CONTROL_VERSION: i64 = 1;
+/// Control byte limit (`reader(..., 4 * 1024 * 1024)`).
+pub const UNIFIED_CONTROL_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// One unified wire control on the `events` / `components` legs
+/// (`UnifiedControl` in `unified-control.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnifiedWireControl {
+    Events {
+        epoch: u32,
+        frame: i64,
+        payload: Vec<u8>,
+        simulation: Vec<u8>,
+    },
+    Components {
+        epoch: u32,
+        update: quake_persistence::unified_components::UnifiedComponentUpdate,
+    },
+}
+
+fn control_epoch(reader: &quake_persistence::save_value::SaveReader<'_>) -> Result<u32, String> {
+    let epoch = reader
+        .field("epoch")
+        .map_err(|e| e.message.clone())?
+        .integer(1)
+        .map_err(|e| e.message.clone())?;
+    if epoch > u32::MAX as i64 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    Ok(epoch as u32)
+}
+
+/// Encode a `qts-control` envelope value (schema/version checked on
+/// decode by `decode_wire_control`).
+fn encode_control_envelope(value: serde_json::Value) -> Result<Vec<u8>, String> {
+    quake_persistence::save_value::encode_checkpoint_value(&value).map_err(|e| e.message.clone())
+}
+
+/// `encodeUnifiedControl` events leg (`unified-server.ts` `publish`):
+/// presentation bytes through the event codec (non-finite drops are
+/// reported through `dropped`) plus simulation bytes as a checkpoint
+/// array of `writeUnifiedSimulationEvent` rows.
+pub fn encode_events_control(
+    epoch: u32,
+    frame: i64,
+    presentation_events: &[SimulationPresentation],
+    simulation_events: &[SimulationEvent],
+    dropped: &mut Option<usize>,
+) -> Result<Vec<u8>, String> {
+    if epoch == 0 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    let payload = crate::sim_host_unified::encode_unified_presentation_events_host(
+        presentation_events,
+        dropped,
+    )?;
+    let simulation_values: Vec<serde_json::Value> = simulation_events
+        .iter()
+        .map(crate::sim_host_unified::write_unified_simulation_event_host)
+        .collect();
+    let simulation = encode_control_envelope(serde_json::Value::Array(simulation_values))?;
+    let value = serde_json::json!({
+        "schema": UNIFIED_CONTROL_SCHEMA,
+        "version": UNIFIED_CONTROL_VERSION,
+        "value": {
+            "kind": "events",
+            "epoch": epoch,
+            "frame": frame,
+            "payload": quake_persistence::save_value::bytes_json(&payload),
+            "simulation": quake_persistence::save_value::bytes_json(&simulation),
+        },
+    });
+    encode_control_envelope(value)
+}
+
+/// `encodeUnifiedControl` components leg: the component update value
+/// is written by `writeComponentUpdate` (`sim_host_unified`).
+pub fn encode_components_control(
+    epoch: u32,
+    update: &quake_persistence::unified_components::UnifiedComponentUpdate,
+) -> Result<Vec<u8>, String> {
+    if epoch == 0 {
+        return Err("number exceeds protocol limit".to_string());
+    }
+    let value = serde_json::json!({
+        "schema": UNIFIED_CONTROL_SCHEMA,
+        "version": UNIFIED_CONTROL_VERSION,
+        "value": {
+            "kind": "components",
+            "epoch": epoch,
+            "update": crate::sim_host_unified::write_component_update_value(update),
+        },
+    });
+    encode_control_envelope(value)
+}
+
+/// Decode one `qts-control` events envelope and execute the embedded
+/// codecs: presentation bytes through
+/// `decodeUnifiedPresentationEvents`, simulation bytes as a checkpoint
+/// array of `readUnifiedSimulationEvent` rows.
+pub fn decode_events_control(
+    bytes: &[u8],
+    owner: &quake_contracts::identity::IdentityOwner,
+) -> Result<(u32, i64, Vec<SimulationPresentation>, Vec<SimulationEvent>), String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|e| e.message.clone())?;
+    let inner = reader.field("value").map_err(|e| e.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    if kind != "events" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = control_epoch(&inner)?;
+    let frame = inner
+        .field("frame")
+        .map_err(|e| e.message.clone())?
+        .integer(0)
+        .map_err(|e| e.message.clone())?;
+    let payload = inner
+        .field("payload")
+        .map_err(|e| e.message.clone())?
+        .bytes()
+        .map_err(|e| e.message.clone())?;
+    let simulation = inner
+        .field("simulation")
+        .map_err(|e| e.message.clone())?
+        .bytes()
+        .map_err(|e| e.message.clone())?;
+    let presentations =
+        crate::sim_host_unified::decode_unified_presentation_events_host(&payload, owner)?;
+    let simulation_value = quake_persistence::save_value::decode_checkpoint_value(&simulation)
+        .map_err(|e| e.message.clone())?;
+    let rows = simulation_value
+        .as_array()
+        .ok_or_else(|| "expected unified simulation events list".to_string())?;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        events.push(
+            crate::sim_host_unified::read_unified_simulation_event_host(row, owner)
+                .map_err(|e| e.message.clone())?,
+        );
+    }
+    Ok((epoch, frame, presentations, events))
+}
+
+/// Decode one `qts-control` components envelope and execute
+/// `readComponentUpdate` (`sim_host_unified` host leg over
+/// `quake-persistence`).
+pub fn decode_components_control(
+    bytes: &[u8],
+) -> Result<(u32, quake_persistence::unified_components::UnifiedComponentUpdate), String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let reader = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    reader
+        .field("schema")
+        .map_err(|e| e.message.clone())?
+        .literal_string(UNIFIED_CONTROL_SCHEMA)
+        .map_err(|e| e.message.clone())?;
+    reader
+        .field("version")
+        .map_err(|e| e.message.clone())?
+        .literal_i64(UNIFIED_CONTROL_VERSION)
+        .map_err(|e| e.message.clone())?;
+    let inner = reader.field("value").map_err(|e| e.message.clone())?;
+    let kind = inner
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    if kind != "components" {
+        return Err("unknown unified control".to_string());
+    }
+    let epoch = control_epoch(&inner)?;
+    let update_reader = inner.field("update").map_err(|e| e.message.clone())?;
+    let update = crate::sim_host_unified::read_component_update_host(&update_reader)
+        .map_err(|e| e.message.clone())?;
+    Ok((epoch, update))
+}
+
+/// `encodeUnifiedControl` for the Events/Components legs.
+pub fn encode_wire_control(control: &UnifiedWireControl) -> Result<Vec<u8>, String> {
+    match control {
+        UnifiedWireControl::Events {
+            epoch,
+            frame,
+            payload,
+            simulation,
+        } => {
+            if *epoch == 0 {
+                return Err("number exceeds protocol limit".to_string());
+            }
+            let value = serde_json::json!({
+                "schema": UNIFIED_CONTROL_SCHEMA,
+                "version": UNIFIED_CONTROL_VERSION,
+                "value": {
+                    "kind": "events",
+                    "epoch": epoch,
+                    "frame": frame,
+                    "payload": quake_persistence::save_value::bytes_json(payload),
+                    "simulation": quake_persistence::save_value::bytes_json(simulation),
+                },
+            });
+            encode_control_envelope(value)
+        }
+        UnifiedWireControl::Components { epoch, update } => encode_components_control(*epoch, update),
+    }
+}
+
+/// `decodeUnifiedControl` for the Events/Components legs.
+pub fn decode_wire_control(
+    bytes: &[u8],
+    owner: &quake_contracts::identity::IdentityOwner,
+) -> Result<UnifiedWireControl, String> {
+    if bytes.len() > UNIFIED_CONTROL_MAX_BYTES {
+        return Err("qts-control exceeds protocol limit".to_string());
+    }
+    let value = quake_persistence::save_value::decode_checkpoint_value(bytes)
+        .map_err(|e| e.message.clone())?;
+    let probe = quake_persistence::save_value::SaveReader::with_path(&value, "qts-control");
+    let kind = probe
+        .field("value")
+        .map_err(|e| e.message.clone())?
+        .field("kind")
+        .map_err(|e| e.message.clone())?
+        .string()
+        .map_err(|e| e.message.clone())?;
+    match kind.as_str() {
+        "events" => {
+            let (epoch, frame, presentations, events) = decode_events_control(bytes, owner)?;
+            let mut dropped: Option<usize> = None;
+            let payload = crate::sim_host_unified::encode_unified_presentation_events_host(
+                &presentations,
+                &mut dropped,
+            )?;
+            let simulation_values: Vec<serde_json::Value> = events
+                .iter()
+                .map(crate::sim_host_unified::write_unified_simulation_event_host)
+                .collect();
+            let simulation = encode_control_envelope(serde_json::Value::Array(simulation_values))?;
+            let _ = dropped;
+            Ok(UnifiedWireControl::Events {
+                epoch,
+                frame,
+                payload,
+                simulation,
+            })
+        }
+        "components" => {
+            let (epoch, update) = decode_components_control(bytes)?;
+            Ok(UnifiedWireControl::Components { epoch, update })
+        }
+        _ => Err("unknown unified control".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

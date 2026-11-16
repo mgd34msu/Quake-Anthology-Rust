@@ -3075,3 +3075,4 @@ pub mod q2_missionpack_hover;
 pub mod q2_port_absences;
 pub mod q1_frame_tables_extra;
 pub mod q1_combat;
+pub mod q3_radius_damage;

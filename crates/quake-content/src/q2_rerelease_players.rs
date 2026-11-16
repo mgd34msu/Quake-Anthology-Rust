@@ -924,3 +924,268 @@ mod q2_rerelease_players_tests {
         assert_eq!(coop_respawn_time(10.0), 13.0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live execution (`players.ts` `Q2RereleasePlayers` enter / update / pickup
+// over the base seams): per-player state machine mirroring
+// `Q2RereleasePlayerState` (`types.ts`). Every decision delegates to the
+// kernels above; the host owns entity mutation, traces and emission.
+// ---------------------------------------------------------------------------
+
+/// Per-player live state (`Q2RereleasePlayerState` field subset the
+/// execute kernels read and write).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerMachine {
+    /// `spawned`.
+    pub spawned: bool,
+    /// `invisibilityUntil`.
+    pub invisibility_until: f64,
+    /// `invisibilityFadeUntil`.
+    pub invisibility_fade_until: f64,
+    /// `lastDamageUntil`.
+    pub last_damage_until: f64,
+    /// `lastFiringUntil`.
+    pub last_firing_until: f64,
+    /// `lives`.
+    pub lives: i32,
+    /// `coopRespawnState`.
+    pub coop_respawn_state: CoopRespawnState,
+    /// `flashlight`.
+    pub flashlight: bool,
+    /// `bobSkip`.
+    pub bob_skip: bool,
+    /// `autoSwitch`.
+    pub auto_switch: i32,
+    /// `autoShield`.
+    pub auto_shield: i32,
+    /// `dogtag`.
+    pub dogtag: String,
+    /// `windSoundTime`.
+    pub wind_sound_time: f64,
+    /// `awaitingRespawn`.
+    pub awaiting_respawn: bool,
+    /// `respawnTimeout`.
+    pub respawn_timeout: f64,
+    /// `impactDelta`.
+    pub impact_delta: f64,
+    /// `onLadder`.
+    pub on_ladder: bool,
+    /// Queued pending weapon (`weaponPicked`).
+    pub pending_weapon: Option<String>,
+    /// Current weapon name (`"blaster"` default).
+    pub weapon: String,
+    /// Accumulated view bob (`bobTime` / `bobMove` output pair).
+    pub bob_move: f64,
+    pub bob_time: f64,
+    /// Host `respawnTime` / module `coopRestartTime` for `deadFrame`.
+    pub respawn_time: f64,
+    pub coop_restart_time: f64,
+}
+
+impl Default for PlayerMachine {
+    fn default() -> Self {
+        PlayerMachine {
+            spawned: false,
+            invisibility_until: 0.0,
+            invisibility_fade_until: 0.0,
+            last_damage_until: 0.0,
+            last_firing_until: 0.0,
+            lives: 0,
+            coop_respawn_state: CoopRespawnState::None,
+            flashlight: false,
+            bob_skip: false,
+            auto_switch: 0,
+            auto_shield: -1,
+            dogtag: String::new(),
+            wind_sound_time: 0.0,
+            awaiting_respawn: false,
+            respawn_timeout: 0.0,
+            impact_delta: 0.0,
+            on_ladder: false,
+            pending_weapon: None,
+            weapon: "blaster".to_string(),
+            bob_move: 0.0,
+            bob_time: 0.0,
+            respawn_time: 0.0,
+            coop_restart_time: 0.0,
+        }
+    }
+}
+
+/// Per-frame update outcome (`endFrame` tail + `updateBob`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameOutcome {
+    /// Alpha emitted for this frame.
+    pub alpha: f64,
+    /// Whether the host emits the flashlight event.
+    pub flashlight_enabled: bool,
+    /// Whether the coop collision claim is applied.
+    pub claim_collision: bool,
+}
+
+impl PlayerMachine {
+    /// `attach` enter leg: coop-lives initial lives (else 0).
+    pub fn enter(&mut self, coop: bool, coop_lives: bool, coop_num_lives: i32) {
+        if coop && coop_lives {
+            self.lives = initial_lives(coop_num_lives);
+        } else {
+            self.lives = 0;
+        }
+    }
+
+    /// `userinfoChanged` leg: bob-skip, autoswitch, autoshield, dogtag.
+    pub fn apply_userinfo(
+        &mut self,
+        bobskip_starts_1: bool,
+        autoswitch_raw: i32,
+        autoshield_present: bool,
+        autoshield: i32,
+        dogtag: &str,
+    ) {
+        self.bob_skip = bobskip_starts_1;
+        self.auto_switch = autoswitch(autoswitch_raw);
+        self.auto_shield = if autoshield_present { autoshield } else { -1 };
+        self.dogtag = dogtag.to_string();
+    }
+
+    /// `weaponPicked` leg: queue the pending weapon when the
+    /// autoswitch gate ([`should_pick_weapon`]) allows.
+    pub fn pick_weapon(
+        &mut self,
+        ammo_weapon: bool,
+        ammo_insufficient: bool,
+        already: bool,
+        first_pick: bool,
+        deathmatch: bool,
+        picked: &str,
+    ) -> bool {
+        let queue = should_pick_weapon(
+            self.auto_switch,
+            ammo_weapon,
+            ammo_insufficient,
+            already,
+            first_pick,
+            deathmatch,
+            self.weapon == "blaster",
+        );
+        if queue {
+            self.pending_weapon = Some(picked.to_string());
+        }
+        queue
+    }
+
+    /// `recordDamage` leg: q2 feedback without reaction death opens
+    /// the damage window.
+    pub fn record_damage(&mut self, now: f64, q2_feedback: bool, reaction_death: bool) {
+        if q2_feedback && !reaction_death {
+            self.last_damage_until = damage_feedback_until(now);
+        }
+    }
+
+    /// `recordWeaponFire` leg.
+    pub fn record_fire(&mut self, now: f64) {
+        self.last_firing_until = firing_until(now);
+    }
+
+    /// `revealInvisibility` leg.
+    pub fn reveal(&mut self, until: f64) {
+        self.invisibility_fade_until = reveal_fade(until);
+    }
+
+    /// `cloakAlpha` over the stored deadlines.
+    pub fn cloak_alpha(&self, now: f64) -> Option<f64> {
+        cloak_alpha(self.invisibility_until, self.invisibility_fade_until, now)
+    }
+
+    /// `movementImpact` leg.
+    pub fn movement_impact(&mut self, impact_delta: f64, on_ladder: bool) {
+        self.impact_delta = impact_delta;
+        self.on_ladder = on_ladder;
+    }
+
+    /// `updateBob`: below 5 u/s the bob resets; grounded advances
+    /// through [`bob_move`]; the frame always accumulates `bobTime`.
+    pub fn update_bob(&mut self, speed: f64, grounded: bool, frame_seconds: f64) {
+        if speed < BOB_MIN_SPEED {
+            self.bob_move = 0.0;
+            self.bob_time = 0.0;
+        } else if bob_advances(speed, grounded) {
+            self.bob_move =
+                frame_seconds
+                    / if speed > 210.0 {
+                        0.4
+                    } else if speed > 100.0 {
+                        0.8
+                    } else {
+                        1.6
+                    };
+        }
+        self.bob_time += self.bob_move;
+    }
+
+    /// `endFrame` tail over stored state: fade rewrite on confirmed
+    /// fire, alpha, flashlight gate, and the coop collision claim.
+    pub fn update_frame(
+        &mut self,
+        playing: bool,
+        health: f64,
+        flashlight: bool,
+        clip_mask: i32,
+        can_take_damage: bool,
+        coop: bool,
+        collision_enabled: bool,
+        trace_clear: bool,
+        now: f64,
+    ) -> FrameOutcome {
+        if let Some(fade) = invis_fade_on_fire(self.last_firing_until, now) {
+            self.invisibility_fade_until = fade;
+        }
+        FrameOutcome {
+            alpha: frame_alpha(playing, health, self.invisibility_until, self.invisibility_fade_until, now),
+            flashlight_enabled: flashlight_enabled(flashlight, playing, health),
+            claim_collision:
+                playing
+                    && coop_collision_claim(clip_mask, can_take_damage, coop, collision_enabled)
+                    && trace_clear,
+        }
+    }
+
+    /// `beginFrame` awaiting-respawn pump gate (500ms).
+    pub fn awaiting_pump(&self, now: f64) -> bool {
+        self.awaiting_respawn && awaiting_pump(now)
+    }
+
+    /// `deadFrame` decision over the stored respawn deadlines.
+    pub fn dead_frame(
+        &self,
+        now: f64,
+        latched: i32,
+        deathmatch: bool,
+        force_respawn: bool,
+        coop_gate: bool,
+    ) -> DeadFrame {
+        dead_frame(
+            now,
+            self.respawn_time,
+            self.coop_restart_time,
+            latched,
+            deathmatch,
+            force_respawn,
+            coop_gate,
+        )
+    }
+
+    /// `recordDeath` coop-lives decrement leg.
+    pub fn die(&mut self, coop: bool, coop_lives: bool) -> i32 {
+        if coop && coop_lives && self.lives != 0 {
+            self.lives -= 1;
+        }
+        self.lives
+    }
+
+    /// `death` tracker leg: tracker means rewrite to health -100
+    /// with bonus damage (host applies the writes).
+    pub fn tracker_death(&self, means: i32) -> bool {
+        death_tracker(means)
+    }
+}

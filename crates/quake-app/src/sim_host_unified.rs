@@ -3361,9 +3361,122 @@ pub fn resolve_unified_composition(
 
 
 
+/// Unified resource key from a resolved mount reference
+/// (`resourceKey` in `unified-content.ts`).
+fn resource_key_from_resolved(
+    reference: &quake_content::mount_gate::ResolvedResource,
+) -> UnifiedResourceKey {
+    let content = match &reference.provenance {
+        quake_contracts::content::ResourceProvenance::Archive { mount, .. } => mount.content.clone(),
+        quake_contracts::content::ResourceProvenance::Loose { mount, .. } => mount.content.clone(),
+    };
+    UnifiedResourceKey {
+        content,
+        path: reference.requested_path.clone(),
+        digest: reference.digest.clone(),
+        byte_length: reference.byte_length,
+    }
+}
+
+/// One map sidecar observed through opened mounts
+/// (`ApplicationMapSidecar` in `content.ts`): the resource is
+/// `None` when the sidecar file is absent from the mounts.
+fn observed_sidecar(
+    reader: &mut quake_content::mount_gate::MountedFileReader,
+    content: &str,
+    path: &str,
+) -> Result<UnifiedMapSidecar, String> {
+    let opened = reader.open(path)?;
+    let resource = opened.as_ref().map(|opened| resource_key_from_resolved(&opened.reference));
+    Ok(UnifiedMapSidecar {
+        content: content.to_string(),
+        path: path.to_string(),
+        resource,
+    })
+}
+
+/// `.bsp` suffix replace (`map.replace(/\.bsp$/, ...)` in `content.ts`):
+/// a non-suffix path is left unchanged.
+fn bsp_with_suffix(map: &str, suffix: &str) -> String {
+    match map.strip_suffix(".bsp") {
+        Some(stripped) => format!("{stripped}{suffix}"),
+        None => map.to_string(),
+    }
+}
+
+/// `observedSidecars` (`unified-content.ts`) over real mounts: read the
+/// map geometry bytes through the reader (whose mounts came from the
+/// installed catalog via `resolve_unified_plan`), classify the BSP,
+/// and open every map sidecar through the same mounts. Q1 maps carry
+/// `.ent`/`.lit` sidecars, Q2 maps carry one `textures/*.mat` per
+/// distinct texture name, Q3 maps carry none. Sidecars are sorted by
+/// path (`loadApplicationContent` in `content.ts`).
+pub fn observed_map_sidecars(
+    reader: &mut quake_content::mount_gate::MountedFileReader,
+    recipe: &Value,
+) -> Result<Vec<UnifiedMapSidecar>, String> {
+    let recipe_reader = SaveReader::with_path(recipe, "unified.recipe");
+    let map_reader = recipe_reader
+        .field("map")
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let geometry_content = quake_persistence::recipe::read_content_id(
+        &map_reader
+            .field("geometryContent")
+            .map_err(|e: SaveFormatError| e.message.clone())?,
+    )
+    .map_err(|e: SaveFormatError| e.message.clone())?;
+    let map = map_reader
+        .field("geometry")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .field("requestedPath")
+        .map_err(|e: SaveFormatError| e.message.clone())?
+        .string()
+        .map_err(|e: SaveFormatError| e.message.clone())?;
+    let bytes = reader.read_path(&map)?;
+    let kind = quake_formats::classify_bsp(&bytes)?;
+    let mut sidecars: Vec<UnifiedMapSidecar> = Vec::new();
+    match kind {
+        quake_formats::BspKind::Q1 => {
+            for suffix in [".ent", ".lit"] {
+                sidecars.push(observed_sidecar(reader, &geometry_content, &bsp_with_suffix(&map, suffix))?);
+            }
+        }
+        quake_formats::BspKind::Q2 => {
+            let decoded = quake_formats::q2_map::read_q2_bsp(&bytes, &map)?;
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut paths: Vec<String> = Vec::new();
+            for texture in &decoded.texture_info {
+                let path = format!("textures/{}.mat", texture.name);
+                if seen.insert(path.clone()) {
+                    paths.push(path);
+                }
+            }
+            for path in &paths {
+                sidecars.push(observed_sidecar(reader, &geometry_content, path)?);
+            }
+        }
+        quake_formats::BspKind::Q3 => {}
+    }
+    sidecars.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(sidecars)
+}
+
+/// `buildUnifiedComposition` (`unified-content.ts`) executing over
+/// opened mounts: observe the map sidecars with real catalog reads,
+/// then create the identity from the local recipe.
+pub fn build_unified_composition_from_mounts(
+    recipe: &Value,
+    reader: &mut quake_content::mount_gate::MountedFileReader,
+) -> Result<UnifiedCompositionIdentity, String> {
+    let sidecars = observed_map_sidecars(reader, recipe)?;
+    create_unified_composition(recipe, &sidecars)
+}
+
 /// `loadUnifiedContent` (`unified-content.ts`): resolve and open the
 /// unified content, then require the observed sidecars to reproduce
-/// the offered digest (the authoritative-world check).
+/// the offered digest (the authoritative-world check). The observed
+/// sidecars come from real catalog reads over the locally resolved
+/// mounts (`observed_map_sidecars`), not from the offered identity.
 pub fn load_unified_content(
     offered: &Value,
     catalog: &dyn UnifiedMountCatalog,
@@ -3372,20 +3485,19 @@ pub fn load_unified_content(
     let local_recipe = resolve_unified_composition(offered, catalog, cache)?;
     let offered_identity = read_unified_composition(offered)?;
     let (_, plan) = resolve_unified_plan(offered, catalog)?;
-    let reader = quake_content::mount_gate::MountedFileReader::open_plan(
+    let mut reader = quake_content::mount_gate::MountedFileReader::open_plan(
         plan,
         quake_content::mount_gate::MountOptions::default(),
         cache,
     )?;
-    if create_unified_composition(&local_recipe, &offered_identity.sidecars)?.digest
-        != offered_identity.digest
-    {
+    let sidecars = observed_map_sidecars(&mut reader, &local_recipe)?;
+    if create_unified_composition(&local_recipe, &sidecars)?.digest != offered_identity.digest {
         return Err("Unified map sidecars differ from the authoritative world".to_string());
     }
     Ok(LoadedUnifiedContent {
         recipe: local_recipe,
         reader,
-        sidecars: offered_identity.sidecars.clone(),
+        sidecars,
     })
 }
 

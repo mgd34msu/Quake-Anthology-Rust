@@ -803,3 +803,346 @@ mod q2_rerelease_entities_tests {
         assert_eq!(HEALTH_BAR_SLOTS, 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live execution (`entities.ts` `Q2RereleaseEntities` spawn / think / emit
+// over the base seams): world state machine mirroring the module fields
+// (`worldFog` handled host-side via [`fog_transition_ms`], `story`,
+// `sky`, `poi`, `poiStage`, `lastAutoSave`, `healthBars`,
+// `healthTargets`). Every decision delegates to the kernels above; the
+// host owns entity mutation, scheduling and emission.
+// ---------------------------------------------------------------------------
+
+/// Spawn disposition for [`EntitiesMachine::spawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    /// Host falls through (unknown classname or `worldspawn`).
+    FallThrough,
+    /// Host creates the entity.
+    Create,
+    /// Host removes the entity immediately.
+    Remove,
+}
+
+/// One health-bar slot (`HealthBar`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthBarSlot {
+    /// Controller actor slot.
+    pub controller: i32,
+    /// Target actor slot.
+    pub target: i32,
+    /// Linger deadline after target death.
+    pub dead_until: Option<f64>,
+}
+
+/// World state machine (`Q2RereleaseEntities` module fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntitiesMachine {
+    /// `story`.
+    pub story: String,
+    /// `sky.name`.
+    pub sky_name: String,
+    /// `sky.rotation`.
+    pub sky_rotation: f64,
+    /// `sky.autoRotate`.
+    pub sky_auto_rotate: bool,
+    /// `sky.axis`.
+    pub sky_axis: [f64; 3],
+    /// `poi` presence + origin/image/dynamic.
+    pub poi_actor: Option<i32>,
+    pub poi_origin: [f64; 3],
+    pub poi_image: String,
+    pub poi_dynamic: Option<i32>,
+    /// `poiStage`.
+    pub poi_stage: i32,
+    /// `lastAutoSave`.
+    pub last_auto_save: f64,
+    /// `healthBars` (two slots).
+    pub health_bars: [Option<HealthBarSlot>; HEALTH_BAR_SLOTS],
+    /// `healthTargets`: (controller slot, target slot).
+    pub health_targets: Vec<(i32, i32)>,
+    /// Flashlight state per actor slot (`toggleFlashlight`).
+    pub flashlights: Vec<(i32, bool)>,
+    /// Coop-relay timestamp (`entity.timestamp`).
+    pub relay_timestamp: f64,
+    /// Campaign crossunit flags.
+    pub crossunit_flags: i32,
+}
+
+impl Default for EntitiesMachine {
+    fn default() -> Self {
+        EntitiesMachine {
+            story: String::new(),
+            sky_name: DEFAULT_SKY.to_string(),
+            sky_rotation: 0.0,
+            sky_auto_rotate: true,
+            sky_axis: DEFAULT_SKY_AXIS,
+            poi_actor: None,
+            poi_origin: [0.0, 0.0, 0.0],
+            poi_image: String::new(),
+            poi_dynamic: None,
+            poi_stage: 0,
+            last_auto_save: 0.0,
+            health_bars: [None, None],
+            health_targets: Vec::new(),
+            flashlights: Vec::new(),
+            relay_timestamp: 0.0,
+            crossunit_flags: 0,
+        }
+    }
+}
+
+impl EntitiesMachine {
+    /// `spawn` dispatch: deathmatch removals and field gates decide
+    /// between create / remove / fall-through.
+    pub fn spawn(
+        &self,
+        classname: &str,
+        deathmatch: bool,
+        has_message: bool,
+        target: &str,
+        message: &str,
+    ) -> SpawnOutcome {
+        if !rerelease_entity_spawn(classname, deathmatch) {
+            return SpawnOutcome::FallThrough;
+        }
+        if rerelease_entity_removed(classname, deathmatch) {
+            return SpawnOutcome::Remove;
+        }
+        if classname == "info_world_text" && world_text_removed(has_message) {
+            return SpawnOutcome::Remove;
+        }
+        if classname == "target_healthbar" && healthbar_needs_fields(target, message) {
+            return SpawnOutcome::Remove;
+        }
+        SpawnOutcome::Create
+    }
+
+    /// `worldspawn` sky capture (host returns `false` from spawn).
+    pub fn capture_worldspawn(
+        &mut self,
+        sky: Option<&str>,
+        skyrotate: f64,
+        skyautorotate: Option<i32>,
+        skyaxis: [f64; 3],
+        has_skyaxis: bool,
+    ) {
+        self.sky_name = sky_name(sky);
+        self.sky_rotation = skyrotate;
+        self.sky_auto_rotate = sky_autorotate(skyautorotate);
+        if has_skyaxis {
+            self.sky_axis = skyaxis;
+        } else {
+            self.sky_axis = DEFAULT_SKY_AXIS;
+        }
+    }
+
+    /// `worldTextThink` emit leg: radius gates emission (`< 0`
+    /// reschedules).
+    pub fn world_text_emit(&self, radius: f64) -> bool {
+        world_text_should_emit(radius)
+    }
+
+    /// `worldTextUse` transition + one-shot / self-remove gates.
+    pub fn world_text_use(&self, activator_null: bool, spawnflags: i32) -> (WorldTextUse, bool, bool) {
+        (
+            world_text_use_action(activator_null),
+            world_text_use_one_shot(spawnflags),
+            world_text_use_removed(spawnflags),
+        )
+    }
+
+    /// `toggleFlashlight` over the stored per-actor state. Returns
+    /// `Some(sound)` when the state flips (host writes the flags and
+    /// emits the sound), `None` when already in the desired state.
+    pub fn toggle_flashlight(&mut self, actor: i32, enabled: bool) -> Option<&'static str> {
+        let current = self
+            .flashlights
+            .iter()
+            .find(|(a, _)| *a == actor)
+            .map(|(_, v)| *v)
+            .unwrap_or(false);
+        if toggle_flashlight_noop(current, enabled) {
+            return None;
+        }
+        if let Some(entry) = self.flashlights.iter_mut().find(|(a, _)| *a == actor) {
+            entry.1 = enabled;
+        } else {
+            self.flashlights.push((actor, enabled));
+        }
+        Some(flashlight_sound(enabled))
+    }
+
+    /// `flashlightTouch` gated decision.
+    pub fn flashlight_touch(
+        &self,
+        is_player: bool,
+        clip_ok: bool,
+        spawnflags: i32,
+        style: i32,
+        speed2: f64,
+        facing: f64,
+    ) -> FlashlightTouch {
+        flashlight_touch_gated(is_player, clip_ok, spawnflags, style, speed2, facing)
+    }
+
+    /// `fogTouch` gating: timestamp in the future blocks.
+    pub fn fog_touch_gated(&self, timestamp: f64, now: f64) -> bool {
+        fog_gated(timestamp, now)
+    }
+
+    /// `forceFog` emit leg: transition ms for the host event.
+    pub fn fog_transition(&self, transition: f64, instant: bool) -> i32 {
+        fog_transition_ms(fog_transition_for(transition, instant))
+    }
+
+    /// `coopRelayUse` fire leg: not coop, or nobody outside the bounds.
+    pub fn coop_relay_use(&self, is_coop: bool, outside_empty: bool) -> bool {
+        coop_relay_use_fires(is_coop, outside_empty)
+    }
+
+    /// `coopRelayThink` fire leg: everyone eligible is inside.
+    pub fn coop_relay_think(&self, inside: usize, active: usize) -> bool {
+        coop_relay_think_fires(inside, active)
+    }
+
+    /// `coopRelayThink` print leg + throttle deadline write.
+    pub fn coop_relay_print(&mut self, inside_nonempty: bool, now: f64) -> bool {
+        let prints = coop_relay_think_prints(inside_nonempty, self.relay_timestamp, now);
+        if prints {
+            self.relay_timestamp = coop_relay_deadline(now);
+        }
+        prints
+    }
+
+    /// `poiSetup` propagation leg.
+    pub fn poi_setup(&self, member_flags: i32, master_flags: i32) -> i32 {
+        poi_propagate_flags(member_flags, master_flags)
+    }
+
+    /// `poiUse` stage gate.
+    pub fn poi_blocked_stage(&self, count: i32) -> bool {
+        poi_blocked(self.poi_stage, count)
+    }
+
+    /// `poiUse` selected-member commit: image default + stage write.
+    pub fn poi_commit(&mut self, actor: i32, origin: [f64; 3], image: Option<&str>, count: i32, dynamic: Option<i32>) {
+        self.poi_actor = Some(actor);
+        self.poi_origin = origin;
+        self.poi_image = poi_image(image).to_string();
+        self.poi_dynamic = dynamic;
+        if count != 0 {
+            self.poi_stage = count;
+        }
+    }
+
+    /// `musicUse` track.
+    pub fn music_track<'a>(&self, sounds: Option<&'a str>) -> &'a str {
+        music_track(sounds)
+    }
+
+    /// `skyUse`: name/autorotate/axis fallback against the stored sky.
+    pub fn sky_use(&mut self, name: Option<&str>, rotation: Option<f64>, autorotate: Option<i32>, axis: Option<[f64; 3]>) {
+        self.sky_name = sky_name_or(name, &self.sky_name.clone());
+        if let Some(rotation) = rotation {
+            self.sky_rotation = rotation;
+        }
+        self.sky_auto_rotate = sky_autorotate_use(autorotate, self.sky_auto_rotate);
+        if let Some(axis) = axis {
+            self.sky_axis = sky_axis_use(true, axis, self.sky_axis);
+        }
+    }
+
+    /// `crossUnitThink` fire leg.
+    pub fn crossunit_fires(&self, spawnflags: i32) -> bool {
+        cross_unit_fires(spawnflags, self.crossunit_flags)
+    }
+
+    /// `crossUnitUse` accumulate leg.
+    pub fn crossunit_accumulate(&mut self, spawnflags: i32) {
+        self.crossunit_flags = crossunit_accumulate(self.crossunit_flags, spawnflags);
+    }
+
+    /// `autosaveUse`: fires when the minimum elapsed; writes the
+    /// deadline on fire.
+    pub fn autosave_use(&mut self, now: f64, minimum: f64) -> bool {
+        let fires = autosave_due(now, self.last_auto_save, minimum);
+        if fires {
+            self.last_auto_save = now;
+        }
+        fires
+    }
+
+    /// `achievementUse` id fallback.
+    pub fn achievement_use<'a>(&self, achievement: Option<&'a str>) -> &'a str {
+        achievement_id(achievement)
+    }
+
+    /// `storyUse`: stores the message as the story text.
+    pub fn story_use(&mut self, message: &str) {
+        self.story = message.to_string();
+    }
+
+    /// `healthbarCheck`: monster target required (else removed).
+    pub fn healthbar_check(&self, has_target: bool, is_monster: bool) -> bool {
+        healthbar_check_ok(has_target, is_monster)
+    }
+
+    /// `healthbarCheck` registration leg.
+    pub fn healthbar_register(&mut self, controller: i32, target: i32) {
+        if let Some(entry) = self.health_targets.iter_mut().find(|(c, _)| *c == controller) {
+            entry.1 = target;
+        } else {
+            self.health_targets.push((controller, target));
+        }
+    }
+
+    /// `healthbarUse`: allocate the first free slot.
+    pub fn healthbar_use(&mut self, controller: i32, target: i32) -> Option<usize> {
+        let slot = healthbar_free_slot(&[
+            self.health_bars[0].is_some(),
+            self.health_bars[1].is_some(),
+        ])?;
+        self.health_bars[slot] = Some(HealthBarSlot {
+            controller,
+            target,
+            dead_until: None,
+        });
+        Some(slot)
+    }
+
+    /// `endPlayerFrame` health-bar emit leg: empty state, visibility,
+    /// and the emitted fraction for one slot.
+    pub fn healthbar_emit(
+        &self,
+        slot: usize,
+        spawnflags: i32,
+        health: f64,
+        dead_until: Option<f64>,
+        has_target: bool,
+        max_health: f64,
+        in_pvs: bool,
+    ) -> (f64, bool) {
+        let _ = slot;
+        let empty = health_empty(health, dead_until);
+        (
+            healthbar_fraction(empty, has_target, health, max_health),
+            healthbar_visible(spawnflags, empty, in_pvs),
+        )
+    }
+
+    /// Health-bar linger deadline after target death.
+    pub fn healthbar_linger(&mut self, slot: usize, now: f64, delay: f64) {
+        if let Some(bar) = self.health_bars[slot].as_mut() {
+            if bar.dead_until.is_none() {
+                let deadline = healthbar_deadline(now, delay);
+                bar.dead_until = Some(deadline);
+            }
+        }
+    }
+
+    /// `flareUse` visibility toggle write.
+    pub fn flare_use(&self, server_flags: i32) -> i32 {
+        flare_toggle(server_flags)
+    }
+}

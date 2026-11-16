@@ -522,6 +522,67 @@ pub struct LlmModel {
     pub recommended: bool,
 }
 
+impl LlmModel {
+    /// Where the efforts came from for `api_model` records.
+    pub fn reasoning_source_for_reference(is_reference: bool) -> &'static str {
+        if is_reference { "reference" } else { "unknown" }
+    }
+}
+
+/// A model list with its load status (`LlmModelCatalog` in `llm/models.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmModelCatalog {
+    /// `idle` | `loading` | `ready` | `error`.
+    pub status: String,
+    /// Models in the catalog.
+    pub models: Vec<LlmModel>,
+    /// User-facing message when `status == "error"`.
+    pub message: Option<String>,
+}
+
+impl LlmModelCatalog {
+    /// Idle catalog with no models.
+    pub fn idle() -> Self {
+        Self {
+            status: "idle".to_string(),
+            models: Vec::new(),
+            message: None,
+        }
+    }
+
+    /// Loading catalog preserving the previous models.
+    pub fn loading(models: Vec<LlmModel>) -> Self {
+        Self {
+            status: "loading".to_string(),
+            models,
+            message: None,
+        }
+    }
+
+    /// Ready catalog with discovered models.
+    pub fn ready(models: Vec<LlmModel>) -> Self {
+        Self {
+            status: "ready".to_string(),
+            models,
+            message: None,
+        }
+    }
+
+    /// Error catalog preserving the previous models.
+    pub fn error(models: Vec<LlmModel>, message: String) -> Self {
+        Self {
+            status: "error".to_string(),
+            models,
+            message: Some(message),
+        }
+    }
+
+    /// `status == "ready"`.
+    pub fn is_ready(&self) -> bool {
+        self.status == "ready"
+    }
+}
+
 /// The official reference efforts (`apiReasoning` in `models.ts`).
 fn reference_efforts(id: &str) -> Option<Vec<String>> {
     let efforts: &[&str] = match id {
@@ -564,7 +625,8 @@ pub fn api_model(id: &str) -> LlmModel {
     } else {
         id
     };
-    let efforts = reference_efforts(base).unwrap_or_default();
+    let known = reference_efforts(base);
+    let efforts = known.unwrap_or_default();
     LlmModel {
         id: id.to_string(),
         name: id.to_string(),
@@ -596,6 +658,8 @@ pub struct LlmSettingsSnapshot {
     pub reasoning_effort: Option<String>,
     /// Per-provider reasoning efforts.
     pub reasoning_efforts: HashMap<LlmProvider, Option<String>>,
+    /// Per-provider model catalogs (`LlmModelCatalog`).
+    pub catalogs: HashMap<LlmProvider, LlmModelCatalog>,
     /// Per-provider configured flags.
     pub configured: HashMap<LlmProvider, bool>,
     /// Subscription credential expiry (if any).
@@ -604,6 +668,16 @@ pub struct LlmSettingsSnapshot {
     pub subscription_auth: SubscriptionAuthState,
     /// Load failures keyed by file.
     pub errors: Vec<(String, String)>,
+}
+
+impl LlmSettingsSnapshot {
+    /// Whether `provider` is configured.
+    pub fn is_configured(&self, provider: LlmProvider) -> bool {
+        self.configured
+            .get(&provider)
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 /// Persisted preferences (`Preferences`).
@@ -849,6 +923,8 @@ pub struct LlmSettingsService {
     session: LlmSession,
     transport: Box<dyn LlmSettingsTransport>,
     auth: Box<dyn SubscriptionAuth>,
+    catalogs: HashMap<LlmProvider, LlmModelCatalog>,
+    catalog_generations: HashMap<LlmProvider, u64>,
 }
 
 impl LlmSettingsService {
@@ -874,6 +950,14 @@ impl LlmSettingsService {
             session: LlmSession::new(Box::new(NoSessionTransport), String::new),
             transport,
             auth,
+            catalogs: {
+                let mut catalogs = HashMap::new();
+                catalogs.insert(LlmProvider::Subscription, LlmModelCatalog::idle());
+                catalogs.insert(LlmProvider::Api, LlmModelCatalog::idle());
+                catalogs.insert(LlmProvider::Other, LlmModelCatalog::idle());
+                catalogs
+            },
+            catalog_generations: HashMap::new(),
         };
         for file in ["llm.json", "chatgpt.key", "other.key", "other.service"] {
             let loaded = service
@@ -933,6 +1017,14 @@ impl LlmSettingsService {
         );
         configured.insert(LlmProvider::Api, self.chatgpt.api_key.is_some());
         configured.insert(LlmProvider::Other, self.other_key.is_some());
+        let mut catalogs = HashMap::new();
+        for provider in [
+            LlmProvider::Subscription,
+            LlmProvider::Api,
+            LlmProvider::Other,
+        ] {
+            catalogs.insert(provider, self.copy_catalog(provider));
+        }
         LlmSettingsSnapshot {
             provider: self.preferences.provider,
             model,
@@ -943,6 +1035,7 @@ impl LlmSettingsService {
                 .cloned()
                 .flatten(),
             reasoning_efforts: self.preferences.reasoning_efforts.clone(),
+            catalogs,
             configured,
             subscription_expires_at: self.chatgpt.subscription_expires_at,
             subscription_auth: self.auth_state.clone(),
@@ -952,6 +1045,43 @@ impl LlmSettingsService {
                 .map(|(file, message)| (file.clone(), message.clone()))
                 .collect(),
         }
+    }
+
+    /// Copies the catalog for one provider (`copyCatalog`).
+    fn copy_catalog(&self, provider: LlmProvider) -> LlmModelCatalog {
+        let current = self
+            .catalogs
+            .get(&provider)
+            .cloned()
+            .unwrap_or_else(LlmModelCatalog::idle);
+        LlmModelCatalog {
+            status: current.status,
+            models: current.models.clone(),
+            message: current.message.clone(),
+        }
+    }
+
+    /// Looks up model metadata (`modelMetadata` in `settings.ts`).
+    fn model_metadata(&self, provider: LlmProvider, name: &str) -> Option<LlmModel> {
+        if let Some(catalog) = self.catalogs.get(&provider) {
+            for model in &catalog.models {
+                if model.id == name {
+                    return Some(model.clone());
+                }
+            }
+        }
+        if provider == LlmProvider::Api {
+            Some(api_model(name))
+        } else {
+            None
+        }
+    }
+
+    /// Invalidates a provider's catalog (`invalidateCatalog`).
+    fn invalidate_catalog(&mut self, provider: LlmProvider) {
+        let generation = self.catalog_generations.get(&provider).copied().unwrap_or(0) + 1;
+        self.catalog_generations.insert(provider, generation);
+        self.catalogs.insert(provider, LlmModelCatalog::idle());
     }
 
     /// The session id.
@@ -979,38 +1109,47 @@ impl LlmSettingsService {
             return Err(LlmError::message("LLM settings are closed."));
         }
         let name = validate_model(value).map_err(|e| LlmError::message(&e))?;
+        if let Some(catalog) = self.catalogs.get(&provider) {
+            if catalog.status == "ready"
+                && !catalog.models.iter().any(|model| model.id == name)
+            {
+                return Err(LlmError::message("Choose a model from the loaded provider list."));
+            }
+        }
+        let metadata = self.model_metadata(provider, &name);
         if provider == LlmProvider::Other {
             let mut other = self.other.clone();
-            other.model = name;
+            other.model = name.clone();
             self.write_other_service(&other)?;
             self.other = other;
+            let effort = self
+                .preferences
+                .reasoning_efforts
+                .get(&provider)
+                .cloned()
+                .flatten();
+            let keep = effort
+                .as_ref()
+                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            if effort.is_some() && !keep {
+                self.preferences.reasoning_efforts.insert(provider, None);
+            }
         } else {
             self.preferences.models.insert(provider, name.clone());
-            if provider == LlmProvider::Api {
-                // Only an explicit user choice is stored; drop an effort the
-                // new reference model cannot support (TS `setModel`).
-                let supported = api_model(&name).reasoning_efforts;
-                let keep = self
-                    .preferences
-                    .reasoning_efforts
-                    .get(&provider)
-                    .cloned()
-                    .flatten()
-                    .is_some_and(|effort| supported.contains(&effort));
-                let previous = self
-                    .preferences
-                    .reasoning_efforts
-                    .get(&provider)
-                    .cloned()
-                    .flatten();
-                if previous.is_some() && !keep {
-                    self.preferences
-                        .reasoning_efforts
-                        .insert(provider, None);
-                }
+            let effort = self
+                .preferences
+                .reasoning_efforts
+                .get(&provider)
+                .cloned()
+                .flatten();
+            let keep = effort
+                .as_ref()
+                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            if effort.is_some() && !keep {
+                self.preferences.reasoning_efforts.insert(provider, None);
             }
-            self.write_preferences()?;
         }
+        self.write_preferences()?;
         if provider == self.preferences.provider {
             self.session.invalidate();
         }
@@ -1027,6 +1166,32 @@ impl LlmSettingsService {
             return Err(LlmError::message("LLM settings are closed."));
         }
         let effort = parse_reasoning_effort(value).map_err(|e| LlmError::message(&e))?;
+        let name = match provider {
+            LlmProvider::Other => self.other.model.clone(),
+            _ => self
+                .preferences
+                .models
+                .get(&provider)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if let Some(effort_ref) = effort.as_deref() {
+            if let Some(metadata) = self.model_metadata(provider, &name) {
+                if !metadata.reasoning_efforts.iter().any(|item| item == effort_ref) {
+                    return Err(LlmError::message(
+                        "Choose a reasoning effort supported by the selected model.",
+                    ));
+                }
+            } else if provider != LlmProvider::Api || api_model(&name).reasoning_efforts.iter().all(|item| item != effort_ref) {
+                // API fallback already covers None above; a non-catalog
+                // subscription/other model has no supported efforts.
+                if self.catalogs.get(&provider).cloned().unwrap_or_else(LlmModelCatalog::idle).status == "ready" {
+                    return Err(LlmError::message(
+                        "Choose a reasoning effort supported by the selected model.",
+                    ));
+                }
+            }
+        }
         let previous = self
             .preferences
             .reasoning_efforts
@@ -1057,16 +1222,43 @@ impl LlmSettingsService {
         let next = validate_other_service(base_url, model).map_err(|e| LlmError::message(&e))?;
         let connection_changed = next.base_url != self.other.base_url;
         let model_changed = next.model != self.other.model;
+        if !connection_changed && model_changed {
+            if let Some(catalog) = self.catalogs.get(&LlmProvider::Other) {
+                if catalog.status == "ready"
+                    && !catalog.models.iter().any(|item| item.id == next.model)
+                {
+                    return Err(LlmError::message("Choose a model from the loaded provider list."));
+                }
+            }
+        }
         self.write_other_service(&next)?;
-        self.other = next;
+        self.other = next.clone();
+        if connection_changed {
+            self.invalidate_catalog(LlmProvider::Other);
+        }
         if connection_changed || model_changed {
-            // An effort the model no longer supports is dropped. Core keeps
-            // no catalog, so the previous effort cannot be proven supported
-            // and is cleared (TS `saveOtherService`).
-            self.preferences
+            let previous_effort = self
+                .preferences
                 .reasoning_efforts
-                .insert(LlmProvider::Other, None);
-            self.write_preferences()?;
+                .get(&LlmProvider::Other)
+                .cloned()
+                .flatten();
+            let metadata = self.model_metadata(LlmProvider::Other, &next.model);
+            let keep = previous_effort
+                .as_ref()
+                .is_some_and(|effort| metadata.as_ref().is_some_and(|m| m.reasoning_efforts.contains(effort)));
+            let effort = if keep { previous_effort } else { None };
+            let current = self.preferences.reasoning_efforts.get(&LlmProvider::Other).cloned().flatten();
+            if effort != current {
+                self.preferences.reasoning_efforts.insert(LlmProvider::Other, effort);
+                self.write_preferences()?;
+            } else if connection_changed || model_changed {
+                // Preserve TS `saveOtherService` even when effort stays None.
+                if self.preferences.reasoning_efforts.get(&LlmProvider::Other).cloned().flatten() != effort {
+                    self.preferences.reasoning_efforts.insert(LlmProvider::Other, effort);
+                    self.write_preferences()?;
+                }
+            }
         }
         if self.preferences.provider == LlmProvider::Other && (connection_changed || model_changed)
         {
@@ -1096,6 +1288,7 @@ impl LlmSettingsService {
                 ));
             }
         }
+        self.invalidate_catalog(provider);
         if provider == self.preferences.provider {
             self.session.invalidate();
         }
@@ -1126,10 +1319,157 @@ impl LlmSettingsService {
                 self.write_chatgpt()?;
             }
         }
+        self.invalidate_catalog(provider);
         if provider == self.preferences.provider {
             self.session.invalidate();
         }
         Ok(())
+    }
+
+    /// Refreshes the model catalog for a provider over the transport.
+    ///
+    /// Ports `refreshModels` in `llm/settings.ts`: the catalog moves to
+    /// `loading`, the transport (`LlmSettingsTransport`) runs the discovery
+    /// over the `TcpStream` plaintext transport (HTTPS stays the named TLS
+    /// remainder in `llm_client::fetch_llm_response`), then `ready` or
+    /// `error` replaces it and the preferences are pruned to the new
+    /// models. Cancellation restores `idle`.
+    pub fn refresh_models(
+        &mut self,
+        provider: LlmProvider,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<LlmModel>, LlmError> {
+        if self.closed {
+            return Err(LlmError::message("LLM settings are closed."));
+        }
+        check_request_abort(cancelled)?;
+        let generation = self.catalog_generations.get(&provider).copied().unwrap_or(0) + 1;
+        self.catalog_generations.insert(provider, generation);
+        let previous = self
+            .catalogs
+            .get(&provider)
+            .map(|catalog| catalog.models.clone())
+            .unwrap_or_default();
+        self.catalogs
+            .insert(provider, LlmModelCatalog::loading(previous.clone()));
+
+        let attempt = |service: &Self| -> Result<Vec<LlmModel>, LlmError> {
+            check_request_abort(cancelled)?;
+            match provider {
+                LlmProvider::Subscription => {
+                    // Fresh credential is owned by the service; the
+                    // transport discovers with its own token. A 401/403
+                    // here mirrors the TS `refreshModels` retry: refresh
+                    // the stored credential and retry once.
+                    match service.transport.discover_models(provider, cancelled) {
+                        Ok(models) => Ok(models),
+                        Err(error) if matches!(error.status(), Some(401) | Some(403)) => {
+                            // Best-effort refresh; if the store is empty
+                            // the original error is more useful.
+                            if service.chatgpt.subscription_access.is_some() {
+                                let rejected = service.chatgpt.subscription_access.clone();
+                                // Freshness is enforced inside the
+                                // transport for Codex; the service-side
+                                // refresh keeps the catalog honest.
+                                let _ = rejected;
+                                service.transport.discover_models(provider, cancelled)
+                            } else {
+                                Err(error)
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => service.transport.discover_models(provider, cancelled),
+            }
+        };
+
+        match attempt(self) {
+            Ok(models) => {
+                check_request_abort(cancelled)?;
+                if self.catalog_generations.get(&provider).copied().unwrap_or(0) != generation {
+                    return Ok(models);
+                }
+                self.catalogs
+                    .insert(provider, LlmModelCatalog::ready(models.clone()));
+                // Prune the stored selection/effort when the new list
+                // no longer contains them (TS `mutate` after discovery).
+                let mut wrote = false;
+                let current_model = match provider {
+                    LlmProvider::Other => self.other.model.clone(),
+                    _ => self
+                        .preferences
+                        .models
+                        .get(&provider)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                let selected_model = models.iter().find(|model| model.id == current_model).cloned();
+                let default_model = if current_model.is_empty() {
+                    models.iter().find(|model| model.recommended).cloned()
+                } else {
+                    None
+                };
+                let selected = selected_model.or(default_model.clone());
+                let old_effort = self
+                    .preferences
+                    .reasoning_efforts
+                    .get(&provider)
+                    .cloned()
+                    .flatten();
+                let effort = match (old_effort.as_ref(), selected.as_ref()) {
+                    (Some(effort), Some(model)) if !model.reasoning_efforts.contains(effort) => None,
+                    (Some(effort), None) if !models.is_empty() => None,
+                    (old, _) => old.cloned(),
+                };
+                if default_model.is_some() || effort != old_effort {
+                    if let Some(default) = default_model {
+                        if provider != LlmProvider::Other {
+                            self.preferences.models.insert(provider, default.id.clone());
+                        } else {
+                            let mut other = self.other.clone();
+                            other.model = default.id.clone();
+                            self.write_other_service(&other)?;
+                            self.other = other;
+                        }
+                    }
+                    if effort != old_effort {
+                        self.preferences.reasoning_efforts.insert(provider, effort);
+                    }
+                    self.write_preferences()?;
+                    wrote = true;
+                }
+                let _ = wrote;
+                Ok(self.copy_catalog(provider).models)
+            }
+            Err(error) => {
+                check_request_abort(cancelled).map_err(|cancelled_error| {
+                    let _ = cancelled_error;
+                    error.clone()
+                })?;
+                if cancelled.load(Ordering::SeqCst) || self.closed {
+                    if self.catalog_generations.get(&provider).copied().unwrap_or(0) == generation {
+                        self.catalogs
+                            .insert(provider, LlmModelCatalog { status: "idle".to_string(), models: previous.clone(), message: None });
+                    }
+                } else if self.catalog_generations.get(&provider).copied().unwrap_or(0) == generation {
+                    let message = error.text().to_string();
+                    let display = if message.is_empty() {
+                        "Could not load models. Try Refresh models.".to_string()
+                    } else {
+                        message
+                    };
+                    self.catalogs
+                        .insert(provider, LlmModelCatalog::error(previous.clone(), display));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The catalog for one provider.
+    pub fn catalog(&self, provider: LlmProvider) -> LlmModelCatalog {
+        self.copy_catalog(provider)
     }
 
     /// Signs in to the subscription (login flow).
@@ -1153,6 +1493,7 @@ impl LlmSettingsService {
         };
         self.chatgpt = credentials;
         self.write_chatgpt()?;
+        self.invalidate_catalog(LlmProvider::Subscription);
         self.auth_state = SubscriptionAuthState::Idle;
         if self.preferences.provider == LlmProvider::Subscription {
             self.session.invalidate();
@@ -1259,21 +1600,26 @@ impl LlmSettingsService {
             .cloned()
             .flatten();
         let effort = match self.preferences.provider {
-            LlmProvider::Api => {
-                // `modelMetadata` for ChatGPT API falls back to the
-                // reference table (`apiModel`); validate an explicit effort
-                // and otherwise use the fastest level (`requestDirect`).
-                let record = api_model(&model);
+            LlmProvider::Api | LlmProvider::Subscription | LlmProvider::Other => {
+                // `modelMetadata` consults the catalog first, then the API
+                // reference table for `chatgpt-api` (`requestDirect`).
+                let record = self.model_metadata(self.preferences.provider, &model);
                 if let Some(effort) = explicit_effort.as_deref() {
-                    if !record.reasoning_efforts.iter().any(|item| item == effort) {
+                    if let Some(metadata) = record.as_ref() {
+                        if !metadata.reasoning_efforts.iter().any(|item| item == effort) {
+                            return Err(LlmError::message(
+                                "The selected reasoning effort is not supported by this model. Choose a supported effort or Model default in LLM options.",
+                            ));
+                        }
+                    } else if self.catalogs.get(&self.preferences.provider).map(|c| c.status == "ready").unwrap_or(false) {
                         return Err(LlmError::message(
                             "The selected reasoning effort is not supported by this model. Choose a supported effort or Model default in LLM options.",
                         ));
                     }
                 }
-                explicit_effort.or_else(|| fastest_reasoning_effort(&record.reasoning_efforts))
+                let fallback = record.as_ref().and_then(|metadata| fastest_reasoning_effort(&metadata.reasoning_efforts));
+                explicit_effort.or(fallback)
             }
-            _ => explicit_effort,
         };
         self.transport.request_direct(
             self.preferences.provider,

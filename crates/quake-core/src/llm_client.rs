@@ -764,6 +764,520 @@ pub fn request_openai_responses(
 }
 
 // ---------------------------------------------------------------------------
+// codex.ts + models.ts: Codex Responses and model discovery.
+// All run over the same `TcpStream` plaintext transport; production
+// `https://` endpoints report the named TLS remainder in plaintext
+// builds. Loopback tests pass an explicit `http://` endpoint.
+// ---------------------------------------------------------------------------
+
+/// Production Codex responses endpoint (`llm/codex.ts`).
+pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+/// Production Codex models endpoint (`llm/models.ts`, Codex 0.162.1 compat).
+pub const CODEX_MODELS_URL: &str =
+    "https://chatgpt.com/backend-api/codex/models?client_version=0.162.1";
+/// Production OpenAI models base (`llm/models.ts`).
+pub const OPENAI_MODELS_BASE: &str = "https://api.openai.com/v1";
+/// `modelJson` size cap (`llm/models.ts`).
+pub const MODEL_LIST_LIMIT: usize = 4_194_304;
+
+fn base64url_decode(segment: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    if segment.is_empty() || !segment.bytes().all(|b| value(b).is_some()) {
+        return Err(());
+    }
+    let mut out = Vec::new();
+    let bytes = segment.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = &bytes[index..usize::min(index + 4, bytes.len())];
+        if chunk.len() == 1 {
+            return Err(());
+        }
+        let mut accumulator: u32 = 0;
+        for byte in chunk {
+            accumulator = (accumulator << 6) | value(*byte).unwrap();
+        }
+        let bits = chunk.len() * 6;
+        let bytes_out = bits / 8;
+        for take in 0..bytes_out {
+            let shift = bits - 8 * (take + 1);
+            out.push((accumulator >> shift) as u8);
+        }
+        index += chunk.len();
+    }
+    Ok(out)
+}
+
+/// `subscriptionAccountId` (`llm/codex.ts`): JWT payload
+/// `https://api.openai.com/auth.chatgpt_account_id`.
+pub fn subscription_account_id(token: &str) -> Result<String, LlmError> {
+    let error = || settings_error("Subscription credential has no valid ChatGPT account ID. Sign in again.");
+    let payload = token.split('.').nth(1).ok_or_else(error)?;
+    if !payload
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || payload.is_empty()
+    {
+        return Err(error());
+    }
+    let bytes = base64url_decode(payload).map_err(|_| error())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| error())?;
+    let auth = value
+        .get("https://api.openai.com/auth")
+        .and_then(|item| item.as_object())
+        .ok_or_else(error)?;
+    let id = auth
+        .get("chatgpt_account_id")
+        .and_then(|item| item.as_str())
+        .ok_or_else(error)?;
+    if id.trim().is_empty() || id.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(error());
+    }
+    Ok(id.to_string())
+}
+
+fn codex_model_name(model: &str) -> String {
+    model
+        .strip_prefix("openai:")
+        .or_else(|| model.strip_prefix("openai/"))
+        .unwrap_or(model)
+        .to_string()
+}
+
+fn codex_user_agent() -> String {
+    let os = std::env::consts::OS;
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|text| text.trim().to_string())
+        .unwrap_or_else(|_| "0".to_string());
+    format!("pi ({os} {release}; {arch})")
+}
+
+static SESSION_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn generated_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        filled = file.read_exact(&mut bytes).is_ok();
+    }
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|span| span.as_nanos() as u64)
+            .unwrap_or(0);
+        let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ counter;
+        for index in 0..16 {
+            bytes[index] = ((seed >> ((index % 8) * 8))
+                ^ (index as u64).wrapping_mul(0x85eb_ca6b)
+                ^ counter) as u8;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn session_id_of(input: &TransportRequest) -> String {
+    input.session_id.clone().unwrap_or_else(generated_session_id)
+}
+
+/// `promptCacheKey` (`llm/codex.ts`): stable per-model cache key.
+pub fn prompt_cache_key(model: &str) -> String {
+    let stripped = model
+        .strip_prefix("openai:")
+        .or_else(|| model.strip_prefix("openai/"))
+        .unwrap_or(model);
+    // Local SHA-256 hex (avoids a new dependency for one call site).
+    fn sha256_hex(data: &[u8]) -> String {
+        let mut hash: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut message = data.to_vec();
+        message.push(0x80);
+        while message.len() % 64 != 56 {
+            message.push(0);
+        }
+        message.extend_from_slice(&bit_len.to_be_bytes());
+        for block in message.chunks_exact(64) {
+            let mut schedule = [0u32; 64];
+            for (index, word) in schedule.iter_mut().enumerate().take(16) {
+                *word = u32::from_be_bytes(block[index * 4..index * 4 + 4].try_into().unwrap());
+            }
+            for index in 16..64 {
+                let s0 = schedule[index - 15].rotate_right(7) ^ schedule[index - 15].rotate_right(18) ^ (schedule[index - 15] >> 3);
+                let s1 = schedule[index - 2].rotate_right(17) ^ schedule[index - 2].rotate_right(19) ^ (schedule[index - 2] >> 10);
+                schedule[index] = schedule[index - 16].wrapping_add(s0).wrapping_add(schedule[index - 7]).wrapping_add(s1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]);
+            for index in 0..64 {
+                let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let choose = (e & f) ^ ((!e) & g);
+                let temp1 = h.wrapping_add(sum1).wrapping_add(choose).wrapping_add(K[index]).wrapping_add(schedule[index]);
+                let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let majority = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = sum0.wrapping_add(majority);
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            hash[0] = hash[0].wrapping_add(a);
+            hash[1] = hash[1].wrapping_add(b);
+            hash[2] = hash[2].wrapping_add(c);
+            hash[3] = hash[3].wrapping_add(d);
+            hash[4] = hash[4].wrapping_add(e);
+            hash[5] = hash[5].wrapping_add(f);
+            hash[6] = hash[6].wrapping_add(g);
+            hash[7] = hash[7].wrapping_add(h);
+        }
+        let mut out = String::new();
+        for word in hash {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+    sha256_hex(format!("quake-typescript:{stripped}").as_bytes())
+}
+
+/// `requestCodex` (`llm/codex.ts`) at an explicit endpoint.
+pub fn request_codex_at(
+    input: &TransportRequest,
+    access_token: &str,
+    url: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    check_request_abort(cancelled)?;
+    let account_id = subscription_account_id(access_token)?;
+    let session = session_id_of(input);
+    let model = codex_model_name(&input.model);
+    let instructions = if input.instructions.trim().is_empty() {
+        "You are a helpful assistant.".to_string()
+    } else {
+        input.instructions.trim().to_string()
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_string(), Value::String(model.clone()));
+    body.insert("store".to_string(), Value::Bool(false));
+    body.insert("stream".to_string(), Value::Bool(true));
+    body.insert("instructions".to_string(), Value::String(instructions));
+    body.insert(
+        "input".to_string(),
+        serde_json::json!([{"role": "user", "content": [{"type": "input_text", "text": input.prompt}]}]),
+    );
+    if let Some(effort) = &input.reasoning_effort {
+        body.insert("reasoning".to_string(), serde_json::json!({"effort": effort}));
+    }
+    body.insert("text".to_string(), serde_json::json!({"verbosity": "low"}));
+    body.insert(
+        "prompt_cache_key".to_string(),
+        Value::String(prompt_cache_key(&model)),
+    );
+    let payload = serde_json::to_string(&Value::Object(body))
+        .map_err(|_| settings_error("Invalid LLM response."))?;
+    let headers = vec![
+        ("authorization".to_string(), format!("Bearer {access_token}")),
+        ("chatgpt-account-id".to_string(), account_id),
+        ("originator".to_string(), "pi".to_string()),
+        ("OpenAI-Beta".to_string(), "responses=experimental".to_string()),
+        ("accept".to_string(), "text/event-stream".to_string()),
+        ("content-type".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), codex_user_agent()),
+        ("session_id".to_string(), session),
+    ];
+    let response = fetch_llm_response(url, "POST", &headers, payload.as_bytes(), cancelled, Duration::from_secs(120))?;
+    if !response.ok() {
+        cancel_response_body(&response);
+        return Err(LlmError::http(response.status));
+    }
+    read_responses(
+        input,
+        &response.body,
+        response.status,
+        response.content_type().as_deref(),
+        "Subscription",
+        false,
+        cancelled,
+        on_text,
+    )
+}
+
+/// Production `requestCodex` (TLS remainder in plaintext builds).
+pub fn request_codex(
+    input: &TransportRequest,
+    access_token: &str,
+    cancelled: &AtomicBool,
+    on_text: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, LlmError> {
+    request_codex_at(input, access_token, CODEX_RESPONSES_URL, cancelled, on_text)
+}
+
+fn model_body(
+    response: &LlmHttpResponse,
+    cancelled: &AtomicBool,
+) -> Result<Value, LlmError> {
+    check_request_abort(cancelled)?;
+    if response.body.len() > MODEL_LIST_LIMIT {
+        return Err(settings_error("The service model list exceeded the size limit."));
+    }
+    if response.body.is_empty() {
+        return Err(settings_error("The service returned an empty model list response."));
+    }
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| settings_error("The service returned an invalid model list response."))?;
+    check_request_abort(cancelled)?;
+    Ok(value)
+}
+
+fn model_id(text: &Value) -> Result<String, LlmError> {
+    let text = text
+        .as_str()
+        .ok_or_else(|| settings_error("The service returned invalid model metadata."))?;
+    if text.trim().is_empty() || text.len() > 256 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(settings_error("The service returned invalid model metadata."));
+    }
+    Ok(text.trim().to_string())
+}
+
+fn json_reasoning_effort(value: Option<&Value>) -> Result<Option<String>, LlmError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(settings_error("The service returned invalid model metadata."));
+            }
+            if trimmed.len() > 64 {
+                return Err(settings_error("Invalid reasoning effort."));
+            }
+            if !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            {
+                return Err(settings_error("Invalid reasoning effort."));
+            }
+            let first = trimmed.as_bytes().first().copied().unwrap_or(b'!');
+            if !first.is_ascii_lowercase() {
+                return Err(settings_error("Invalid reasoning effort."));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(settings_error("Invalid reasoning effort.")),
+    }
+}
+
+/// `parseApiModels` over the raw `data` list.
+pub fn parse_api_models_value(value: &Value, openai: bool) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    use crate::llm_session::{api_model, LlmModel};
+    let data = value
+        .get("data")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| settings_error("The service returned an invalid model list."))?;
+    let mut models: Vec<LlmModel> = Vec::new();
+    for item in data {
+        let id = model_id(item.get("id").unwrap_or(&Value::Null))?;
+        if openai {
+            // NON_CHAT filter (`models.ts`).
+            let lower = id.to_ascii_lowercase();
+            let non_chat = [
+                "embedding", "whisper", "tts", "dall-e", "davinci", "babbage", "moderation",
+                "text-search", "similarity", "transcribe", "speech", "realtime", "image",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+                || lower.starts_with("ada");
+            if non_chat {
+                continue;
+            }
+            let model = api_model(&id);
+            if let Some(existing) = models.iter_mut().find(|existing| existing.id == model.id) {
+                *existing = model;
+            } else {
+                models.push(model);
+            }
+        } else {
+            let model = LlmModel {
+                id: id.clone(),
+                name: id.clone(),
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                recommended: false,
+            };
+            if let Some(existing) = models.iter_mut().find(|existing| existing.id == model.id) {
+                *existing = model;
+            } else {
+                models.push(model);
+            }
+        }
+    }
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(models)
+}
+
+/// `parseCodexModels` over the raw `models` list.
+pub fn parse_codex_models_value(value: &Value) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    use crate::llm_session::LlmModel;
+    let list = value
+        .get("models")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| settings_error("The subscription service returned an invalid model list."))?;
+    let mut prioritized: Vec<(f64, LlmModel)> = Vec::new();
+    for item in list {
+        let record = item
+            .as_object()
+            .ok_or_else(|| settings_error("The subscription service returned an invalid model list."))?;
+        if record.get("visibility").and_then(|item| item.as_str()) != Some("list") {
+            continue;
+        }
+        let slug = model_id(record.get("slug").unwrap_or(&Value::Null))?;
+        let levels = record
+            .get("supported_reasoning_levels")
+            .and_then(|item| item.as_array())
+            .ok_or_else(|| settings_error("The subscription service returned invalid reasoning choices."))?;
+        let mut efforts: Vec<String> = Vec::new();
+        for level in levels {
+            let effort = json_reasoning_effort(level.get("effort"))?
+                .ok_or_else(|| settings_error("The subscription service returned invalid reasoning choices."))?;
+            if !efforts.contains(&effort) {
+                efforts.push(effort);
+            }
+        }
+        let default_effort = json_reasoning_effort(record.get("default_reasoning_level"))?;
+        let priority = record
+            .get("priority")
+            .and_then(|item| item.as_f64())
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| settings_error("The subscription service returned invalid model priority metadata."))?;
+        let display = match record.get("display_name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(model_id(&Value::String(text.clone()))?),
+            Some(_) => return Err(settings_error("The subscription service returned an invalid model list.")),
+        };
+        let is_default = record.get("is_default").and_then(|item| item.as_bool()).unwrap_or(false);
+        let model = LlmModel {
+            id: slug.clone(),
+            name: display.clone().unwrap_or_else(|| slug.clone()),
+            reasoning_efforts: efforts.clone(),
+            default_reasoning_effort: default_effort
+                .clone()
+                .filter(|default| efforts.contains(default)),
+            recommended: is_default,
+        };
+        prioritized.push((priority, model));
+    }
+    prioritized.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ordered: Vec<LlmModel> = Vec::new();
+    for (_, model) in prioritized {
+        if let Some(existing) = ordered.iter_mut().find(|existing| existing.id == model.id) {
+            *existing = model;
+        } else {
+            ordered.push(model);
+        }
+    }
+    let first = ordered.first().map(|model| model.id.clone());
+    for model in &mut ordered {
+        model.recommended = first.as_ref() == Some(&model.id);
+    }
+    Ok(ordered)
+}
+
+/// `discoverApiModels` at an explicit base URL (TcpStream transport).
+pub fn discover_api_models_at(
+    base_url: &str,
+    api_key: &str,
+    openai: bool,
+    cancelled: &AtomicBool,
+) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    check_request_abort(cancelled)?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let headers = vec![
+        ("authorization".to_string(), format!("Bearer {api_key}")),
+        ("accept".to_string(), "application/json".to_string()),
+    ];
+    let response = fetch_llm_response(&url, "GET", &headers, &[], cancelled, Duration::from_secs(30))?;
+    if !response.ok() {
+        cancel_response_body(&response);
+        return Err(LlmError::http(response.status));
+    }
+    parse_api_models_value(&model_body(&response, cancelled)?, openai)
+}
+
+/// Production `discoverApiModels` (TLS remainder in plaintext builds).
+pub fn discover_api_models(
+    api_key: &str,
+    path: &str,
+    openai: bool,
+    cancelled: &AtomicBool,
+) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    let base = if path.is_empty() { OPENAI_MODELS_BASE } else { path };
+    discover_api_models_at(base, api_key, openai, cancelled)
+}
+
+/// `discoverCodexModels` at an explicit URL (TcpStream transport).
+pub fn discover_codex_models_at(
+    access_token: &str,
+    url: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    check_request_abort(cancelled)?;
+    let account_id = subscription_account_id(access_token)?;
+    let headers = vec![
+        ("authorization".to_string(), format!("Bearer {access_token}")),
+        ("chatgpt-account-id".to_string(), account_id),
+        ("originator".to_string(), "pi".to_string()),
+        ("accept".to_string(), "application/json".to_string()),
+    ];
+    let response = fetch_llm_response(url, "GET", &headers, &[], cancelled, Duration::from_secs(30))?;
+    if !response.ok() {
+        cancel_response_body(&response);
+        return Err(LlmError::http(response.status));
+    }
+    parse_codex_models_value(&model_body(&response, cancelled)?)
+}
+
+/// Production `discoverCodexModels` (TLS remainder in plaintext builds).
+pub fn discover_codex_models(
+    access_token: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<crate::llm_session::LlmModel>, LlmError> {
+    discover_codex_models_at(access_token, CODEX_MODELS_URL, cancelled)
+}
+
+// ---------------------------------------------------------------------------
 // auth.ts / auth-worker.ts: subscription loopback
 
 /// `CLIENT_ID` in `src/llm/auth.ts`.

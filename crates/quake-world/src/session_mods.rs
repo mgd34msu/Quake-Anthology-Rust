@@ -652,7 +652,11 @@ impl<'a> SessionMods<'a> {
         Ok(appearances)
     }
 
-    /// `advance(frame)`.
+    /// `advance(frame)`: the per-frame execution loop over the
+    /// active runtimes in selection order. The session driver
+    /// (`EngineSession::step_with_mods` in `crate::session`) calls
+    /// this at frame-exit over the completed snapshot frame,
+    /// mirroring `runtime.ts` `modOwner?.advance(sourceFrame)`.
     pub fn advance(&mut self, frame: &FrameContext) -> Result<(), String> {
         self.assert_open()?;
         if self.busy {
@@ -1023,7 +1027,6 @@ impl<'a> SessionMods<'a> {
         }
         let mut opened: Vec<ActiveMod> = Vec::new();
         let mut scopes: Vec<ResourceScope> = Vec::new();
-        let mut next: Vec<ActiveMod> = Vec::new();
         let outcome: Result<(), String> = (|| {
             for (index, key) in keys.iter().enumerate() {
                 let scope_name = format!("mod {key}");
@@ -1088,9 +1091,9 @@ impl<'a> SessionMods<'a> {
                     resources,
                     runtime,
                 };
-                next.push(active);
+                opened.push(active);
             }
-            for entry in &mut next {
+            for entry in &mut opened {
                 let registrations = ModRegistrations {
                     instance: mod_instance_provider(&entry.identity.selection)?,
                     order: self.next_order,
@@ -1099,7 +1102,6 @@ impl<'a> SessionMods<'a> {
                 entry.runtime.register(&registrations)?;
                 self.assert_open()?;
             }
-            opened.extend(next.into_iter().map(|entry| entry));
             Ok(())
         })();
         match outcome {
@@ -1108,12 +1110,30 @@ impl<'a> SessionMods<'a> {
                 Ok(())
             }
             Err(error) => {
-                let cleanup = close_scopes(&mut scopes);
-                match cleanup {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(format!(
-                        "Mod preparation and cleanup failed: {error}; {cleanup}"
-                    )),
+                // `closeScopes(scopes)` in `mods.ts`: every scope the
+                // attempt opened — the in-flight one plus the scopes
+                // of mods already initialized and restored — closes,
+                // with their runtimes, so a failed open/restore
+                // attempt leaks nothing.
+                let mut cleanup_errors: Vec<String> = Vec::new();
+                for entry in opened.iter_mut().rev() {
+                    if let Err(runtime_error) = entry.runtime.close() {
+                        cleanup_errors.push(runtime_error);
+                    }
+                }
+                let mut cleanup_scopes: Vec<ResourceScope> =
+                    opened.into_iter().map(|entry| entry.resources).collect();
+                cleanup_scopes.extend(scopes.into_iter());
+                if let Err(scope_error) = close_scopes(&mut cleanup_scopes) {
+                    cleanup_errors.push(scope_error);
+                }
+                if cleanup_errors.is_empty() {
+                    Err(error)
+                } else {
+                    Err(format!(
+                        "Mod preparation and cleanup failed: {error}; {}",
+                        cleanup_errors.join("; ")
+                    ))
                 }
             }
         }

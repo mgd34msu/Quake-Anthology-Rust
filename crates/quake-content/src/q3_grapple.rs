@@ -80,6 +80,81 @@ pub fn inside_radius(distance: f64, radius: f64) -> bool {
     f(distance) < radius
 }
 
+/// Radius bounds midpoint: `(mins + maxs) * 0.5` (`q3CanDamage` center).
+pub fn radius_midpoint(mins: [f64; 3], maxs: [f64; 3]) -> [f64; 3] {
+    [
+        0.5 * (mins[0] + maxs[0]),
+        0.5 * (mins[1] + maxs[1]),
+        0.5 * (mins[2] + maxs[2]),
+    ]
+}
+
+/// Radius visibility corners: four XY offsets at `±RADIUS_CORNER` around
+/// the midpoint (`q3CanDamage` corner traces, z unchanged).
+pub fn radius_corners(mins: [f64; 3], maxs: [f64; 3]) -> [[f64; 3]; 4] {
+    let m = radius_midpoint(mins, maxs);
+    [
+        [m[0] + RADIUS_CORNER, m[1] + RADIUS_CORNER, m[2]],
+        [m[0] + RADIUS_CORNER, m[1] - RADIUS_CORNER, m[2]],
+        [m[0] - RADIUS_CORNER, m[1] + RADIUS_CORNER, m[2]],
+        [m[0] - RADIUS_CORNER, m[1] - RADIUS_CORNER, m[2]],
+    ]
+}
+
+/// Radius distance: length of the per-axis outside-box vector.
+pub fn radius_distance(origin: [f64; 3], mins: [f64; 3], maxs: [f64; 3]) -> f64 {
+    let dx = axis_clearance(origin[0], mins[0], maxs[0]);
+    let dy = axis_clearance(origin[1], mins[1], maxs[1]);
+    let dz = axis_clearance(origin[2], mins[2], maxs[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Radius clamp: `max(1, fround(radius))` (`q3RadiusDamage`).
+pub fn radius_clamped(radius: f64) -> f64 {
+    f(RADIUS_MIN.max(f(radius)))
+}
+
+/// Radius amount: `fround(amount)` (`q3RadiusDamage`).
+pub fn radius_amount(amount: f64) -> f64 {
+    f(amount)
+}
+
+/// Radius damage direction: `target.origin - origin + [0, 0, 24]`.
+pub fn radius_direction(target_origin: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
+    [
+        target_origin[0] - origin[0],
+        target_origin[1] - origin[1],
+        target_origin[2] - origin[2] + RADIUS_UP_OFFSET,
+    ]
+}
+
+/// `q3CanDamage`: trace to the bounds center, then to each of the four
+/// XY corners. `trace(start, end)` returns `(fraction, hit_slot)` where
+/// `fraction == 1.0` means fully clear. The center also succeeds when
+/// the trace hits the actor itself.
+pub fn can_damage<F>(
+    origin: [f64; 3],
+    mins: [f64; 3],
+    maxs: [f64; 3],
+    actor: usize,
+    trace: &mut F,
+) -> bool
+where
+    F: FnMut([f64; 3], [f64; 3]) -> (f64, Option<usize>),
+{
+    let center = radius_midpoint(mins, maxs);
+    let (fraction, hit) = trace(origin, center);
+    if fraction == 1.0 || hit == Some(actor) {
+        return true;
+    }
+    for corner in radius_corners(mins, maxs) {
+        if trace(origin, corner).0 == 1.0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod q3_grapple_radius_tests {
     use super::*;

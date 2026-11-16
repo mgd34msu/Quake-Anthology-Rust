@@ -505,6 +505,404 @@ pub fn killbox_victim_gate(has_linked: bool, can_take_damage: bool, is_box_solid
     has_linked && can_take_damage && !is_box_solid
 }
 
+// ---------------------------------------------------------------------------
+// Live execution (`triggers.ts` `Q2RereleaseTriggers` touch / knock /
+// damage over the base seams, plus `killbox.ts`): trigger state machine
+// mirroring the module fields (`soundTimes`, `deadlyKillBox`) and the
+// per-entity touch/think legs. Every decision delegates to the kernels
+// above; the host owns entity mutation, scheduling, traces and emission.
+// ---------------------------------------------------------------------------
+
+/// Push think phase (`pushActive` / `pushInactive`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushPhase {
+    /// `pushActive` (sparks, touch bound).
+    Active,
+    /// `pushInactive` (touch cleared).
+    Inactive,
+}
+
+/// Push think outcome: phase after the step + the touch-binding write
+/// the host applies (`Some(true)` binds, `Some(false)` clears,
+/// `None` keeps) + spark origins to emit in the active phase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushThinkOutcome {
+    pub phase: PushPhase,
+    pub touch_bound: Option<bool>,
+    pub sparks: Vec<[f64; 3]>,
+}
+
+/// Push touch outcome: victim velocity, wind-sound flag, the host's
+/// next wind-debounce write, and self-remove.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushTouchOutcome {
+    pub victim_velocity: Option<[f64; 3]>,
+    pub wind_sound: bool,
+    pub wind_next: Option<f64>,
+    pub remove_after: bool,
+}
+
+/// Hurt touch outcome: damage numbers, the timestamp write, and the
+/// noise flag (host emits the sound event).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HurtTouchOutcome {
+    pub applied: bool,
+    pub damage: i32,
+    pub flags: i32,
+    pub means: i32,
+    pub noise: bool,
+    pub timestamp: f64,
+}
+
+/// Kill-box victim observation (host linked-bounds snapshot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillboxObservation {
+    /// Actor slot.
+    pub actor: i32,
+    /// Absolute minimum (`body.origin + bounds.min`).
+    pub omin: [f64; 3],
+    /// Absolute maximum (`body.origin + bounds.max`).
+    pub omax: [f64; 3],
+    /// Whether the host reports the actor as a player.
+    pub is_player: bool,
+    /// Whether the actor is currently linked.
+    pub has_linked: bool,
+    /// Whether combat can take damage.
+    pub can_take_damage: bool,
+    /// Whether the entity solid is `"box"`.
+    pub is_box_solid: bool,
+    /// Whether the spawn model is a `*` brush model.
+    pub is_brush_model: bool,
+    /// `clipTrigger` result for the exact-brush gate.
+    pub clip_ok: bool,
+}
+
+/// One kill-box damage record (host applies `game.damage`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillboxVictim {
+    pub actor: i32,
+    pub damage: i32,
+    pub means: i32,
+    pub flags: i32,
+}
+
+/// Trigger state machine (`Q2RereleaseTriggers` module fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TriggersMachine {
+    /// `soundTimes`: (trigger actor slot, next sound time).
+    pub sound_times: Vec<(i32, f64)>,
+    /// `deadlyKillBox` (players module flag, mirrored here).
+    pub deadly_kill_box: bool,
+    /// `entity.timestamp` (hurt touch debounce).
+    pub timestamp: f64,
+    /// `entity.delay` (push phase deadline).
+    pub delay: f64,
+    /// `entity.wait` (push phase wait).
+    pub wait: f64,
+    /// Current push phase.
+    pub push_phase: PushPhase,
+}
+
+impl Default for TriggersMachine {
+    fn default() -> Self {
+        TriggersMachine {
+            sound_times: Vec::new(),
+            deadly_kill_box: false,
+            timestamp: 0.0,
+            delay: 0.0,
+            wait: 0.0,
+            push_phase: PushPhase::Active,
+        }
+    }
+}
+
+impl TriggersMachine {
+    /// `spawn` dispatch over the trigger switch.
+    pub fn spawn(&self, classname: &str) -> bool {
+        trigger_spawn(classname)
+    }
+
+    /// `target_soundfx` spawn gate.
+    pub fn soundfx_spawn(&self, noise: i32) -> bool {
+        soundfx_spawn(noise)
+    }
+
+    /// `trigger_gravity` spawn gate.
+    pub fn gravity_spawn(&self, has_gravity: bool) -> bool {
+        gravity_spawn(has_gravity)
+    }
+
+    /// `trigger_push` spawn legs: speed/wait defaults and, with
+    /// spawnflag 2, the initial active phase + delay.
+    pub fn spawn_push(&mut self, speed: f64, wait: f64, spawnflags: i32, now: f64) -> PushThinkOutcome {
+        let _ = push_speed(speed);
+        let wait = push_wait(wait);
+        self.wait = wait;
+        self.push_phase = PushPhase::Active;
+        if (spawnflags & 2) != 0 {
+            self.delay = push_delay_next(now, wait);
+        } else {
+            self.delay = 0.0;
+        }
+        PushThinkOutcome {
+            phase: self.push_phase,
+            touch_bound: None,
+            sparks: Vec::new(),
+        }
+    }
+
+    /// `pushActive` / `pushInactive` think step. Before the deadline
+    /// the active phase emits tunnel sparks and reschedules; after it
+    /// the phase flips, the touch binding toggles, and the next
+    /// deadline is set to `now + 0.1 + wait`.
+    pub fn push_think(&mut self, origin: [f64; 3], speed: f64, now: f64) -> PushThinkOutcome {
+        if self.delay > now {
+            if self.push_phase == PushPhase::Active {
+                let mut sparks = Vec::with_capacity(10);
+                let mut at = origin;
+                for index in 0..SPARK_COUNT {
+                    // The host supplies the randoms; the kernel fixes
+                    // the origin step shape. Probe value mirrors the
+                    // deterministic leg with random 0.
+                    at = spark_origin(at, speed, index, 0.0);
+                    sparks.push(at);
+                }
+                return PushThinkOutcome {
+                    phase: PushPhase::Active,
+                    touch_bound: None,
+                    sparks,
+                };
+            }
+            return PushThinkOutcome {
+                phase: PushPhase::Inactive,
+                touch_bound: None,
+                sparks: Vec::new(),
+            };
+        }
+        match self.push_phase {
+            PushPhase::Active => {
+                self.push_phase = PushPhase::Inactive;
+                self.delay = push_delay_next(now, self.wait);
+                PushThinkOutcome {
+                    phase: PushPhase::Inactive,
+                    touch_bound: Some(false),
+                    sparks: Vec::new(),
+                }
+            }
+            PushPhase::Inactive => {
+                self.push_phase = PushPhase::Active;
+                self.delay = push_delay_next(now, self.wait);
+                PushThinkOutcome {
+                    phase: PushPhase::Active,
+                    touch_bound: Some(true),
+                    sparks: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// `pushTouch`: clip gate, victim gate, velocity, wind sound
+    /// (with the debounce write), and self-remove.
+    pub fn push_touch(
+        &mut self,
+        spawnflags: i32,
+        movedir: [f64; 3],
+        speed: f64,
+        clip_ok: bool,
+        has_owner: bool,
+        has_body: bool,
+        is_grenade: bool,
+        health: f64,
+        is_player: bool,
+        wind_time: f64,
+        now: f64,
+    ) -> PushTouchOutcome {
+        if push_clip_gated(spawnflags, clip_ok) {
+            return PushTouchOutcome {
+                victim_velocity: None,
+                wind_sound: false,
+                wind_next: None,
+                remove_after: false,
+            };
+        }
+        let victim_velocity = if push_touch_victim(has_owner, has_body, is_grenade, health) {
+            Some(push_velocity(movedir, speed))
+        } else {
+            None
+        };
+        let mut wind_sound = false;
+        let mut wind_next = None;
+        if victim_velocity.is_some() && is_player && push_wind_sound_ok(spawnflags, wind_time, now) {
+            wind_sound = true;
+            wind_next = Some(push_wind_next_time(now));
+        }
+        PushTouchOutcome {
+            victim_velocity,
+            wind_sound,
+            wind_next,
+            remove_after: push_remove_after(spawnflags),
+        }
+    }
+
+    /// `hurtTouch`: victim gate, timestamp gating, clip gate, damage
+    /// with the stored soundTimes debounce, and the timestamp write.
+    pub fn hurt_touch(
+        &mut self,
+        actor: i32,
+        spawnflags: i32,
+        has_body: bool,
+        can_take_damage: bool,
+        is_player: bool,
+        is_monster: bool,
+        damageable_target: bool,
+        is_explobox: bool,
+        damage: i32,
+        clip_ok: bool,
+        now: f64,
+    ) -> HurtTouchOutcome {
+        let gated = !hurt_touch_victim(has_body, can_take_damage, is_player, is_monster, damageable_target, is_explobox)
+            || hurt_gated(spawnflags, is_player, is_monster, self.timestamp, now)
+            || hurt_clip_gated(spawnflags, clip_ok);
+        if gated {
+            return HurtTouchOutcome {
+                applied: false,
+                damage: 0,
+                flags: 0,
+                means: 0,
+                noise: false,
+                timestamp: self.timestamp,
+            };
+        }
+        self.timestamp = hurt_timestamp(now, (spawnflags & 16) != 0);
+        let sound_time = self
+            .sound_times
+            .iter()
+            .find(|(a, _)| *a == actor)
+            .map(|(_, t)| *t)
+            .unwrap_or(0.0);
+        let noise = hurt_sound_ok(spawnflags, sound_time, now);
+        if noise {
+            let next = hurt_sound_next_time(now);
+            if let Some(entry) = self.sound_times.iter_mut().find(|(a, _)| *a == actor) {
+                entry.1 = next;
+            } else {
+                self.sound_times.push((actor, next));
+            }
+        }
+        HurtTouchOutcome {
+            applied: true,
+            damage: hurt_damage(damage),
+            flags: hurt_flags(spawnflags),
+            means: HURT_MEANS,
+            noise,
+            timestamp: self.timestamp,
+        }
+    }
+
+    /// `gravityTouch` clip gate + application flag.
+    pub fn gravity_touch(&self, spawnflags: i32, clip_ok: bool, has_target: bool) -> bool {
+        !gravity_clip_gated(spawnflags, clip_ok) && has_target
+    }
+
+    /// `monsterJumpTouch` knock: victim gate + full velocity
+    /// (`movedir * speed`, grounded z).
+    pub fn monsterjump_touch(
+        &self,
+        movedir: [f64; 3],
+        speed: f64,
+        grounded: bool,
+        current_z: f64,
+        is_monster: bool,
+        flags: i32,
+        server_flags: i32,
+        spawnflags: i32,
+        clip_ok: bool,
+    ) -> Option<[f64; 3]> {
+        if !monsterjump_victim(is_monster, flags, server_flags) {
+            return None;
+        }
+        if gravity_clip_gated(spawnflags, clip_ok) {
+            return None;
+        }
+        Some(monsterjump_velocity(movedir, speed, grounded, current_z))
+    }
+
+    /// `toggleUse` solid target from the current solid.
+    pub fn toggle_use(&self, is_none: bool) -> &'static str {
+        toggle_solid(is_none)
+    }
+
+    /// `killboxUse` + `killQ2RereleaseBox`: set the deadly flag from
+    /// spawnflag 2, run the linked overlap loop over every
+    /// observation, then clear the flag. Coop player-player pairs
+    /// clear the collision clip and skip damage; noclip skips the
+    /// loop entirely. Returns the damage records.
+    pub fn killbox_use(
+        &mut self,
+        self_actor: i32,
+        origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        spawnflags: i32,
+        spawning: bool,
+        noclip: bool,
+        is_coop: bool,
+        coop_collision: bool,
+        entity_is_player: bool,
+        observations: &[KillboxObservation],
+    ) -> Vec<KillboxVictim> {
+        if killbox_noclip_skip(noclip) {
+            return Vec::new();
+        }
+        self.deadly_kill_box = killbox_deadly(spawnflags);
+        let exact = killbox_exact(spawnflags);
+        let min = killbox_absolute_min(origin, bounds_min);
+        let max = killbox_absolute_max(origin, bounds_max);
+        let means = killbox_means(spawning);
+        let mut victims = Vec::new();
+        for observation in observations {
+            if observation.actor == self_actor {
+                continue;
+            }
+            if killbox_skip_coop_player(spawning, is_coop, coop_collision, observation.is_player) {
+                continue;
+            }
+            if killbox_exact_skip(exact, observation.is_brush_model, observation.clip_ok) {
+                continue;
+            }
+            if killbox_coop_collision(is_coop, entity_is_player, observation.is_player) {
+                continue;
+            }
+            if !killbox_victim_gate(observation.has_linked, observation.can_take_damage, observation.is_box_solid) {
+                continue;
+            }
+            if !killbox_overlap(min, max, observation.omin, observation.omax) {
+                continue;
+            }
+            victims.push(KillboxVictim {
+                actor: observation.actor,
+                damage: KILLBOX_DAMAGE,
+                means,
+                flags: KILLBOX_FLAGS,
+            });
+        }
+        self.deadly_kill_box = false;
+        victims
+    }
+
+    /// `use_target_gravity` / `worldGravityUse` gate: world gravity
+    /// write (host applies).
+    pub fn world_gravity(&self, gravity: f64) -> f64 {
+        gravity
+    }
+
+    /// `soundFxUse` / `soundFxThink`: delay + volume/attenuation
+    /// defaults for the scheduled `game.sound` event.
+    pub fn soundfx_think(&self, delay: f64, volume: f64, attenuation: f64) -> (f64, f64, f64) {
+        (soundfx_delay(delay), soundfx_volume(volume), soundfx_attenuation(attenuation))
+    }
+}
+
 #[cfg(test)]
 mod q2_rerelease_triggers_tests {
     use super::*;

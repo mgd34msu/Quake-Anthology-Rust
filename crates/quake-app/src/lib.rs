@@ -338,3 +338,6 @@ pub mod q3_combat_bridge_live;
 pub mod bot_world_host;
 pub mod app_q1client_live;
 pub mod app_q2client_live;
+pub mod app_component_media_live;
+pub mod app_model_loader_live;
+pub mod app_session_live;
