@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 shadow light kernels.
-//! Port of the pure field rules of
-//! `src/content/q2/foundation/shadow-lights.ts`
-//! (`dynamic_light_use`, `spawnQ2ShadowLight`, `emitQ2ShadowLight`).
-//! Entity/host wiring stays with the simulation.
+//! Q2 shadow light kernels and execution.
+//! Port of `src/content/q2/foundation/shadow-lights.ts`
+//! (`dynamic_light_use`, `spawnQ2ShadowLight`, `emitQ2ShadowLight`,
+//! `emitQ2ShadowLights`). Entity/host wiring stays with the simulation:
+//! execution returns the flag/body/link/use writes and the `dynamic-light`
+//! payload for the host to apply and emit. The field-driven execution is
+//! shared with `q2_foundation_lights` so the two ports cannot diverge.
 
 /// Visible unless the server flag's low bit is set.
 pub fn shadow_light_visible(server_flags: i32) -> bool {
@@ -40,6 +42,44 @@ pub const SHADOW_LIGHT_RENDER_FLAG: i32 = 1 << 14;
 pub const DEFAULT_INTENSITY: f64 = 1.0;
 pub const DEFAULT_LIGHTSTYLE: i64 = -1;
 pub const DEFAULT_CONE_DEGREES: f64 = 45.0;
+
+// ---------------------------------------------------------------------------
+// Shadow-light execution (`foundation/shadow-lights.ts`). Shared with
+// `q2_foundation_lights`: one implementation of spawn/use/emit.
+// ---------------------------------------------------------------------------
+
+pub use crate::q2_foundation_lights::{
+    DynamicLightUseExec, Q2ShadowLightState, ShadowCone, ShadowLightEntity, ShadowLightSpawnExec,
+};
+
+/// `spawnQ2ShadowLight`: `shadowlightradius > 0` stamps render flags,
+/// zeroes bounds, and links; `targetname` installs the use; spawnflag 1
+/// toggles visibility.
+pub fn spawn_q2_shadow_light(entity: &ShadowLightEntity) -> ShadowLightSpawnExec {
+    crate::q2_foundation_lights::spawn_q2_shadow_light(entity)
+}
+
+/// `dynamic_light_use`: toggles flag 1, recomputes visibility, re-emits.
+pub fn dynamic_light_use(
+    entity: &ShadowLightEntity,
+    entities: &[ShadowLightEntity],
+) -> DynamicLightUseExec {
+    crate::q2_foundation_lights::dynamic_light_use(entity, entities)
+}
+
+/// `emitQ2ShadowLight`: build the `dynamic-light` payload, resolving the
+/// cone target and `shadowlightstyletarget` style entity by targetname.
+pub fn emit_q2_shadow_light(
+    entity: &ShadowLightEntity,
+    entities: &[ShadowLightEntity],
+) -> Q2ShadowLightState {
+    crate::q2_foundation_lights::emit_q2_shadow_light(entity, entities)
+}
+
+/// `emitQ2ShadowLights`: emit every `dynamic_light` entity, in order.
+pub fn emit_q2_shadow_lights(entities: &[ShadowLightEntity]) -> Vec<Q2ShadowLightState> {
+    crate::q2_foundation_lights::emit_q2_shadow_lights(entities)
+}
 
 #[cfg(test)]
 mod tests {

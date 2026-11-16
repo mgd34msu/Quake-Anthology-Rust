@@ -2,6 +2,8 @@
 //! Q2 foundation transient effects + shadow lights. Pure core of
 //! `src/content/q2/foundation/effect-resources.ts`, `shadow-lights.ts`.
 
+use crate::q2_entities::{integer_field, number_field, Q2SpawnFields};
+
 /// Shadow light render flag: 1<<14.
 pub const SHADOW_RENDER_FLAG: i32 = 1 << 14;
 /// Shadow light default color.
@@ -152,17 +154,23 @@ pub fn dynamic_light_use_plan(server_flags: i32) -> DynamicLightUsePlan {
     }
 }
 
-/// Normalized `sub3(target_origin, origin)` direction (zero stays zero).
+/// `normalize3OrZero(sub3(target_origin, origin))` direction (zero stays
+/// zero). Computed on the f32 `Vec3` pipeline (`Math.fround` per operation
+/// in TS), then widened.
 pub fn shadow_cone_direction(origin: [f64; 3], target_origin: [f64; 3]) -> [f64; 3] {
-    let dx = target_origin[0] - origin[0];
-    let dy = target_origin[1] - origin[1];
-    let dz = target_origin[2] - origin[2];
-    let len = (dx * dx + dy * dy + dz * dz).sqrt();
-    if len == 0.0 {
-        [0.0, 0.0, 0.0]
-    } else {
-        [dx / len, dy / len, dz / len]
-    }
+    let direction = quake_core::math::normalize3_or_zero(quake_core::math::sub3(
+        quake_contracts::math::Vec3 {
+            x: target_origin[0] as f32,
+            y: target_origin[1] as f32,
+            z: target_origin[2] as f32,
+        },
+        quake_contracts::math::Vec3 {
+            x: origin[0] as f32,
+            y: origin[1] as f32,
+            z: origin[2] as f32,
+        },
+    ));
+    [direction.x as f64, direction.y as f64, direction.z as f64]
 }
 
 /// `emitQ2ShadowLight` state builder. `style_override` is the style from
@@ -221,6 +229,148 @@ pub fn shadow_intensity(authored: f64) -> f64 {
 /// Lightstyle default (`shadowlightstyle` defaults to -1 when absent).
 pub fn shadow_style_field(authored: Option<i32>) -> i32 {
     authored.unwrap_or(SHADOW_STYLE_DEFAULT)
+}
+
+// ---------------------------------------------------------------------------
+// Shadow-light execution (`foundation/shadow-lights.ts`): field-driven
+// `spawnQ2ShadowLight` / `dynamic_light_use` / `emitQ2ShadowLight` /
+// `emitQ2ShadowLights`. Pure: the host applies render flags, body writes,
+// links, the use install, and the `dynamic-light` emit itself.
+// ---------------------------------------------------------------------------
+
+/// Entity view read by shadow-light execution: the `Q2Entity` fields plus
+/// body origin the TS reads via `game.body(entity).origin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowLightEntity<'a> {
+    pub actor: u32,
+    pub classname: &'a str,
+    pub target: &'a str,
+    pub targetname: &'a str,
+    pub spawnflags: i32,
+    pub server_flags: i32,
+    pub skin: i32,
+    pub style: i32,
+    pub origin: [f64; 3],
+    pub spawn: &'a Q2SpawnFields,
+}
+
+/// `spawnQ2ShadowLight` result: when `shadowlightradius > 0` the host
+/// assigns `render_flags`, writes zero bounds, and links; `has_use`
+/// installs `dynamic_light_use`; `server_flags`/`visible` are the stored
+/// post-spawn values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowLightSpawnExec {
+    pub render_flags: Option<i32>,
+    pub zero_bounds: bool,
+    pub link: bool,
+    pub has_use: bool,
+    pub server_flags: i32,
+    pub visible: bool,
+}
+
+/// `spawnQ2ShadowLight`: radius gate from spawn fields, use from a
+/// non-empty targetname, spawnflag 1 toggles visibility.
+pub fn spawn_q2_shadow_light(entity: &ShadowLightEntity) -> ShadowLightSpawnExec {
+    let active = number_field(entity.spawn, "shadowlightradius", 0.0) > 0.0;
+    let server_flags = if (entity.spawnflags & 1) != 0 {
+        entity.server_flags ^ 1
+    } else {
+        entity.server_flags
+    };
+    ShadowLightSpawnExec {
+        render_flags: if active {
+            Some(SHADOW_RENDER_FLAG)
+        } else {
+            None
+        },
+        zero_bounds: active,
+        link: active,
+        has_use: !entity.targetname.is_empty(),
+        server_flags,
+        visible: shadow_visible(server_flags),
+    }
+}
+
+/// `emitQ2ShadowLight`: resolves the cone target (first entity whose
+/// targetname matches `target`; empty target means no lookup) and the
+/// `shadowlightstyletarget` style entity (absent key means no lookup; a
+/// present key still searches, even for `""`), parses the radius /
+/// intensity / resolution / fade / style / cone-angle fields with their TS
+/// fallbacks, and builds the `dynamic-light` payload.
+pub fn emit_q2_shadow_light(
+    entity: &ShadowLightEntity,
+    entities: &[ShadowLightEntity],
+) -> Q2ShadowLightState {
+    let target = if entity.target.is_empty() {
+        None
+    } else {
+        entities.iter().find(|c| c.targetname == entity.target)
+    };
+    let style = match entity.spawn.get("shadowlightstyletarget") {
+        None => None,
+        Some(name) => entities.iter().find(|c| c.targetname == name),
+    };
+    let lightstyle = match style {
+        Some(found) => found.style,
+        None => integer_field(entity.spawn, "shadowlightstyle", SHADOW_STYLE_DEFAULT),
+    };
+    let cone = target.map(|found| ShadowCone {
+        direction: shadow_cone_direction(entity.origin, found.origin),
+        cos_half_angle: shadow_cone_cos(number_field(
+            entity.spawn,
+            "shadowlightconeangle",
+            SHADOW_CONE_ANGLE,
+        )),
+    });
+    Q2ShadowLightState {
+        actor: entity.actor,
+        origin: entity.origin,
+        color: shadow_color(entity.skin as u32),
+        visible: shadow_visible(entity.server_flags),
+        radius: number_field(entity.spawn, "shadowlightradius", 0.0),
+        intensity: number_field(entity.spawn, "shadowlightintensity", SHADOW_INTENSITY_DEFAULT),
+        resolution: integer_field(entity.spawn, "shadowlightresolution", 0),
+        fade_start: number_field(entity.spawn, "shadowlightstartfadedistance", 0.0),
+        fade_end: number_field(entity.spawn, "shadowlightendfadedistance", 0.0),
+        lightstyle,
+        cone,
+    }
+}
+
+/// `dynamic_light_use` result: toggled stored flags/visibility plus the
+/// re-emitted `dynamic-light` payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicLightUseExec {
+    pub server_flags: i32,
+    pub visible: bool,
+    pub emitted: Q2ShadowLightState,
+}
+
+/// `dynamic_light_use`: toggles flag 1, recomputes visibility, then emits.
+/// Candidate reads in the emit (targetname/origin/style) are unaffected by
+/// the toggle, so `entities` may still hold the pre-toggle self view.
+/// The TS `other`/`activator` parameters are unused.
+pub fn dynamic_light_use(
+    entity: &ShadowLightEntity,
+    entities: &[ShadowLightEntity],
+) -> DynamicLightUseExec {
+    let plan = dynamic_light_use_plan(entity.server_flags);
+    let mut toggled = *entity;
+    toggled.server_flags = plan.server_flags;
+    DynamicLightUseExec {
+        server_flags: plan.server_flags,
+        visible: plan.visible,
+        emitted: emit_q2_shadow_light(&toggled, entities),
+    }
+}
+
+/// `emitQ2ShadowLights`: emit every `dynamic_light` entity, in order.
+pub fn emit_q2_shadow_lights(entities: &[ShadowLightEntity]) -> Vec<Q2ShadowLightState> {
+    entities
+        .iter()
+        .filter(|entity| is_shadow_light(entity.classname))
+        .map(|entity| emit_q2_shadow_light(entity, entities))
+        .collect()
 }
 
 #[cfg(test)]
