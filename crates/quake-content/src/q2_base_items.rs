@@ -2363,6 +2363,27 @@ pub struct FloorOutcome {
     pub scheduled: Vec<ScheduledThink>,
 }
 
+/// Per-entity world inputs a think body reads from the host
+/// (`dropToFloor` floor trace, `respawn` random draw); legs a body
+/// does not read stay at their defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ThinkWorldInput {
+    pub start_solid: bool,
+    pub trace_end: [f64; 3],
+    pub random01: f64,
+}
+
+/// Aggregated result of firing one think body over the world
+/// (events + follow-up schedules across every think leg).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThinkRunOutcome {
+    pub events: Vec<ItemEvent>,
+    pub scheduled: Vec<ScheduledThink>,
+    pub diagnostic: Option<String>,
+    pub selected: Option<ItemActor>,
+    pub removed: bool,
+}
+
 /// Custom pickup body (`custom.pickup`): (definition, entity, player).
 pub type CustomPickup<'a> = &'a mut dyn FnMut(&Q2ItemDefinition, ItemActor, ItemActor) -> bool;
 
@@ -4440,6 +4461,225 @@ impl Q2ItemModule {
             entity.use_tag = None;
             entity.solid = if (entity.spawnflags & 2) != 0 { ItemSolid::Box } else { ItemSolid::Trigger };
         }
+    }
+
+    // -- live orchestration over the tracked entity world ------------------
+    //
+    // The TS host owns the loop around `Q2ItemModule`: it spawns every
+    // map entity through `spawn`, applies `game.schedule` by stamping
+    // think/nextThink, fires due thinks and resolves touch/use through
+    // the `callbacks` name tables. The methods below are that loop over
+    // this module's entity table; per-entity trace/random legs arrive
+    // through `ThinkWorldInput`, hook emissions leave as `ItemEvent`s.
+
+    /// `game.schedule`: stamp a returned schedule onto its entity
+    /// (think tag + `now + delay`); false when the entity is gone.
+    pub fn schedule_think(&mut self, scheduled: &ScheduledThink, now: f64) -> bool {
+        match self.entities.get_mut(&scheduled.actor) {
+            Some(entity) => {
+                entity.think = Some(scheduled.think);
+                entity.next_think = Some(now + scheduled.delay);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Apply a batch of returned schedules; returns how many landed.
+    pub fn apply_scheduled(&mut self, scheduled: &[ScheduledThink], now: f64) -> usize {
+        scheduled.iter().filter(|row| self.schedule_think(row, now)).count()
+    }
+
+    /// Spawn a whole map's item entities (`Q2SpawnModule.spawn` per
+    /// entity, in order), stamping each spawned pickup's
+    /// drop-to-floor think at `now + 2 * frameSeconds`.
+    pub fn spawn_all(
+        &mut self,
+        spawns: &[(ItemActor, String, SpawnInput)],
+        options: &ItemGameOptions,
+        now: f64,
+    ) -> Vec<(ItemActor, SpawnOutcome)> {
+        let mut outcomes = Vec::with_capacity(spawns.len());
+        for (actor, classname, input) in spawns {
+            let outcome = self.spawn(*actor, classname, input.clone(), options);
+            if let SpawnOutcome::Spawned { drop_to_floor_delay } = outcome {
+                self.schedule_think(
+                    &ScheduledThink { actor: *actor, delay: drop_to_floor_delay, think: THINK_DROP_TO_FLOOR },
+                    now,
+                );
+            }
+            outcomes.push((*actor, outcome));
+        }
+        outcomes
+    }
+
+    /// Fire a think callback by name (`callbacks.think` keys plus the
+    /// `freeQ2Entity` schedule tag). `None` when the name is not owned
+    /// by this module; the caller keeps ownership of unknown names.
+    pub fn dispatch_think(
+        &mut self,
+        name: &str,
+        actor: ItemActor,
+        options: &ItemGameOptions,
+        now: f64,
+        input: &ThinkWorldInput,
+        random_respawn: &mut dyn FnMut(ItemActor) -> Option<ItemActor>,
+    ) -> Option<Result<ThinkRunOutcome, String>> {
+        let mut outcome = ThinkRunOutcome::default();
+        match name {
+            THINK_RESPAWN => {
+                let ran = self.respawn_think(actor, options, input.random01, random_respawn);
+                outcome.events = ran.events;
+                outcome.selected = ran.selected;
+                outcome.removed = ran.removed_replaced.is_some();
+            }
+            THINK_DROP_TO_FLOOR => {
+                let ran = self.drop_to_floor_think(actor, input.start_solid, input.trace_end, options, now);
+                outcome.scheduled = ran.scheduled;
+                outcome.diagnostic = ran.diagnostic;
+                outcome.removed = ran.removed;
+            }
+            THINK_MAKE_TOUCHABLE => match self.make_touchable_now(actor, options, now) {
+                Ok(Some(scheduled)) => outcome.scheduled = vec![scheduled],
+                Ok(None) => {}
+                Err(error) => return Some(Err(error)),
+            },
+            THINK_MEGA_HEALTH => {
+                outcome.scheduled = self.mega_health_think(actor, options, now);
+                outcome.removed = !self.entities.contains_key(&actor);
+            }
+            THINK_INVULNERABILITY_EXPIRY => {
+                self.invulnerability_expiry_think(actor, now);
+                outcome.removed = true;
+            }
+            THINK_REGEN => {
+                outcome.scheduled = self.regen_think(actor, now);
+                outcome.removed = !self.entities.contains_key(&actor);
+            }
+            THINK_FREE => {
+                self.free_think(actor);
+                outcome.removed = true;
+            }
+            _ => return None,
+        }
+        Some(Ok(outcome))
+    }
+
+    /// Entities whose scheduled think is due at `now`, in actor order
+    /// (deterministic world sweep; TS iterates its entity table).
+    pub fn due_thinks(&self, now: f64) -> Vec<(ItemActor, &'static str)> {
+        let mut due: Vec<(ItemActor, &'static str)> = self
+            .entities
+            .iter()
+            .filter_map(|(actor, entity)| match (entity.think, entity.next_think) {
+                (Some(think), Some(at)) if at <= now => Some((*actor, think)),
+                _ => None,
+            })
+            .collect();
+        due.sort();
+        due
+    }
+
+    /// World step: fire every due think until none remain due at
+    /// `now` (follow-up schedules a body stamps with a zero/past delay
+    /// run in the same step, bounded against think cycles). The
+    /// pending think is cleared before its body runs, so a body that
+    /// does not reschedule leaves the entity think-free; returned
+    /// follow-up schedules are applied back onto their entities.
+    pub fn run_due_thinks(
+        &mut self,
+        options: &ItemGameOptions,
+        now: f64,
+        input_for: &mut dyn FnMut(ItemActor, &'static str) -> ThinkWorldInput,
+        random_respawn: &mut dyn FnMut(ItemActor) -> Option<ItemActor>,
+    ) -> Result<Vec<(ItemActor, &'static str, ThinkRunOutcome)>, String> {
+        let mut ran = Vec::new();
+        for _ in 0..8192 {
+            let due = self.due_thinks(now);
+            if due.is_empty() {
+                return Ok(ran);
+            }
+            for (actor, think) in due {
+                let Some(entity) = self.entities.get_mut(&actor) else { continue };
+                if entity.think != Some(think) {
+                    continue;
+                }
+                entity.think = None;
+                entity.next_think = None;
+                let input = input_for(actor, think);
+                let Some(result) = self.dispatch_think(think, actor, options, now, &input, random_respawn) else {
+                    continue;
+                };
+                let outcome = result?;
+                self.apply_scheduled(&outcome.scheduled.clone(), now);
+                ran.push((actor, think, outcome));
+            }
+        }
+        Ok(ran)
+    }
+
+    /// Fire a touch callback by name (`callbacks.touch` keys).
+    /// `None` when the name is not owned by this module.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_touch(
+        &mut self,
+        name: &str,
+        actor: ItemActor,
+        player: ItemActor,
+        options: &ItemGameOptions,
+        now: f64,
+        context: &TouchContext,
+        weapon_respawn_seconds: Option<i32>,
+        custom_pickup: CustomPickup<'_>,
+    ) -> Option<Result<TouchOutcome, String>> {
+        match name {
+            TOUCH_ITEM => Some(self.touch_pickup(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)),
+            TOUCH_TEMP => Some(self.temporary_touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup)),
+            _ => None,
+        }
+    }
+
+    /// Live contact: route a touch through the entity's own binding
+    /// (`Touch_Item` / `drop_temp_touch`); unbound or foreign touches
+    /// and missing entities are ignored, as in the host touch sweep.
+    #[allow(clippy::too_many_arguments)]
+    pub fn touch_entity(
+        &mut self,
+        actor: ItemActor,
+        player: ItemActor,
+        options: &ItemGameOptions,
+        now: f64,
+        context: &TouchContext,
+        weapon_respawn_seconds: Option<i32>,
+        custom_pickup: CustomPickup<'_>,
+    ) -> Result<TouchOutcome, String> {
+        match self.entities.get(&actor).map(|entity| entity.touch) {
+            Some(ItemTouch::Pickup) => self.touch_pickup(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup),
+            Some(ItemTouch::Temporary) => self.temporary_touch(actor, player, options, now, context, weapon_respawn_seconds, custom_pickup),
+            _ => Ok(TouchOutcome { ignored: true, ..Default::default() }),
+        }
+    }
+
+    /// Fire a use callback by name (`callbacks.use` keys); true when
+    /// the name belongs to this module.
+    pub fn dispatch_use(&mut self, name: &str, actor: ItemActor, activator: Option<ItemActor>) -> bool {
+        match name {
+            USE_ITEM => self.use_item_callback(actor),
+            USE_REMOVE_POWERUPS => {
+                self.remove_powerups(activator);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Live use: fire the entity's own use binding (`entity.use`);
+    /// false when the entity is gone or carries no item use.
+    pub fn use_entity(&mut self, actor: ItemActor, activator: Option<ItemActor>) -> bool {
+        let Some(tag) = self.entities.get(&actor).and_then(|entity| entity.use_tag) else {
+            return false;
+        };
+        self.dispatch_use(tag, actor, activator)
     }
 }
 
