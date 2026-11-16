@@ -403,6 +403,444 @@ pub fn pad_spawn() -> PadSpawn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live-execution remainder (`q2DeathBallRules` / `capture` / `restore` /
+// `checkRules` print / `clientBegin` / `selectSpawn` / `postSpawn` /
+// `changeKnockback` gate / `goalTouch` awards / `ballTouch` slam vectors /
+// `goalEffect` + `respawn` spec / `spawn` branching).
+//
+// HOST REMAINDER (documented, not faked): skin reads/writes, `addScore`,
+// `endLevel`, saved-actor resolution (`resolveSaved`/`referenceSaved`),
+// entity iteration, and every `game.*` write stay host-bound. Kernels
+// below consume already-read skins, distances, and classnames.
+// ---------------------------------------------------------------------------
+
+/// Rules stop speed (`q2DeathBallRules`).
+pub const STOP_SPEED: f64 = 0.0;
+
+/// Combined rules (`q2DeathBallRules`): stop speed 0, flags OR-ed in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeathballRules {
+    pub stop_speed: f64,
+    pub deathmatch_flags: i32,
+}
+
+/// Rules for a base deathmatch flag set.
+pub fn deathball_rules(deathmatch_flags: i32) -> DeathballRules {
+    DeathballRules {
+        stop_speed: STOP_SPEED,
+        deathmatch_flags: deathmatch_flags | RULES_FLAGS,
+    }
+}
+
+/// Live checkpoint (`Q2DeathBallCheckpoint`): ball id plus match fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeathballCheckpoint {
+    pub ball: Option<i32>,
+    pub starts: i32,
+    pub team1_score: i32,
+    pub team2_score: i32,
+}
+
+/// Capture (`capture`): snapshot ball/starts/scores.
+pub fn capture_checkpoint(state: &DeathballState, ball: Option<i32>) -> DeathballCheckpoint {
+    DeathballCheckpoint {
+        ball,
+        starts: state.starts,
+        team1_score: state.team1_score,
+        team2_score: state.team2_score,
+    }
+}
+
+/// Restore (`restore`): copy starts/scores back; the host resolves
+/// `saved.ball` (`resolveSaved` falling back to `referenceSaved`).
+pub fn restore_checkpoint(state: &mut DeathballState, saved: &DeathballCheckpoint) {
+    state.starts = saved.starts;
+    state.team1_score = saved.team1_score;
+    state.team2_score = saved.team2_score;
+}
+
+/// Winner print text (`checkRules`): `Team {winner} Wins.\n`, level high.
+pub const WINNER_PRINT_LEVEL: &str = "high";
+
+/// Winner print text.
+pub fn winner_text(winner: i32) -> String {
+    format!("Team {winner} Wins.\n")
+}
+
+/// Slash-gated skin team (`clientBegin` / `goalTouch`): the skin must
+/// contain `/` and equal a team skin, else unassigned (`None`).
+pub fn skin_team(skin: &str, team1_skin: &str, team2_skin: &str) -> Option<i32> {
+    if !skin.contains('/') {
+        return None;
+    }
+    if skin == team1_skin {
+        Some(1)
+    } else if skin == team2_skin {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// `clientBegin` tally over the other players' skins (host excludes self).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientBegin {
+    pub team: i32,
+    pub team1_count: i32,
+    pub team2_count: i32,
+    pub unassigned: i32,
+}
+
+/// `clientBegin`: count team skins, assign the minority team (ties team 1).
+pub fn client_begin(skins: &[&str], team1_skin: &str, team2_skin: &str) -> ClientBegin {
+    let mut begin = ClientBegin {
+        team: 1,
+        team1_count: 0,
+        team2_count: 0,
+        unassigned: 0,
+    };
+    for skin in skins {
+        match skin_team(skin, team1_skin, team2_skin) {
+            Some(1) => begin.team1_count += 1,
+            Some(_) => begin.team2_count += 1,
+            None => begin.unassigned += 1,
+        }
+    }
+    begin.team = assign_team(begin.team1_count, begin.team2_count);
+    begin
+}
+
+/// `clientBegin` diagnostic when unassigned players are present.
+pub fn client_begin_diagnostic(unassigned: i32) -> Option<String> {
+    if unassigned != 0 {
+        Some(format!("{unassigned} unassigned players present!"))
+    } else {
+        None
+    }
+}
+
+/// Skin for an assigned team (`clientBegin` `setSkin` argument).
+pub fn assigned_skin<'a>(team: i32, team1_skin: &'a str, team2_skin: &'a str) -> &'a str {
+    if team == 2 {
+        team2_skin
+    } else {
+        team1_skin
+    }
+}
+
+/// Fallback spawn classname (`selectSpawn` unassigned skin).
+pub const FALLBACK_SPAWN_CLASSNAME: &str = "info_player_deathmatch";
+
+/// `selectSpawn` spot classname by plain skin equality (no slash gate):
+/// team start, else `info_player_deathmatch`.
+pub fn spawn_classname(skin: &str, team1_skin: &str, team2_skin: &str) -> &'static str {
+    if skin == team1_skin {
+        TEAM1_START_CLASSNAME
+    } else if skin == team2_skin {
+        TEAM2_START_CLASSNAME
+    } else {
+        FALLBACK_SPAWN_CLASSNAME
+    }
+}
+
+/// `selectSpawn` farthest spot: first index whose distance strictly beats
+/// the running best (seeded at 0); `None` defers to the host fallback.
+pub fn farthest_spot(distances: &[f64]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut distance = 0.0;
+    for (index, candidate) in distances.iter().enumerate() {
+        if *candidate > distance {
+            best = Some(index);
+            distance = *candidate;
+        }
+    }
+    best
+}
+
+/// Teleporter destination classname cleared by `postSpawn`.
+pub const TELEPORTER_DEST_CLASSNAME: &str = "misc_teleporter_dest";
+
+/// `postSpawn` tally: ball starts plus teleporter dests made non-solid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostSpawn {
+    pub starts: i32,
+    pub teleporter_dests: i32,
+}
+
+/// `postSpawn`: count ball starts and teleporter destinations.
+pub fn post_spawn(classnames: &[&str]) -> PostSpawn {
+    let mut spawn = PostSpawn {
+        starts: 0,
+        teleporter_dests: 0,
+    };
+    for classname in classnames {
+        if *classname == TELEPORTER_DEST_CLASSNAME {
+            spawn.teleporter_dests += 1;
+        } else if *classname == BALL_START_CLASSNAME {
+            spawn.starts += 1;
+        }
+    }
+    spawn
+}
+
+/// `postSpawn` diagnostic when no ball starts exist.
+pub fn post_spawn_diagnostic(starts: i32) -> Option<&'static str> {
+    if starts == 0 {
+        Some("No Deathball start points!")
+    } else {
+        None
+    }
+}
+
+/// `changeKnockback`: non-ball targets keep their knockback untouched;
+/// ball targets use the means table. Second value flags the diagnostic.
+pub fn change_knockback(is_ball_target: bool, knockback: i32, means: i32) -> (i32, bool) {
+    if !is_ball_target {
+        return (knockback, false);
+    }
+    ball_knockback(knockback, means)
+}
+
+/// Zero-knockback diagnostic text (`changeKnockback`).
+pub fn knockback_diagnostic(means: i32) -> String {
+    format!("zero knockback, mod {means}")
+}
+
+/// Unassigned-player diagnostic (`goalTouch`).
+pub const UNASSIGNED_PLAYER_DIAGNOSTIC: &str = "unassigned player!!!!";
+
+/// Per-player `goalTouch` award.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalAward {
+    /// No score change (slash-less skin, or opposing non-carrier).
+    Skip,
+    /// Slashed skin on neither team: host emits the diagnostic.
+    Unassigned,
+    /// Signed `addScore` amount (negative for the opposing carrier).
+    Award(i32),
+}
+
+/// `goalTouch` award for one player: `trunc(wait + (carrier ? 5 : 0))`
+/// to the scoring team, negated for the opposing ball carrier.
+pub fn goal_award(
+    skin: &str,
+    team1_skin: &str,
+    team2_skin: &str,
+    scoring_team: i32,
+    is_ball_enemy: bool,
+    wait: i32,
+) -> GoalAward {
+    if !skin.contains('/') {
+        return GoalAward::Skip;
+    }
+    let score = goal_player_score(wait, is_ball_enemy);
+    match skin_team(skin, team1_skin, team2_skin) {
+        None => GoalAward::Unassigned,
+        Some(team) if team == scoring_team => GoalAward::Award(score),
+        Some(_) if is_ball_enemy => GoalAward::Award(-score),
+        Some(_) => GoalAward::Skip,
+    }
+}
+
+impl DeathballState {
+    /// `goalTouch` team half: score `wait` for the goal's team (by
+    /// spawnflags) and return that team. Per-player awards, the ball
+    /// reset, and `useTargets` stay host-side.
+    pub fn apply_goal(&mut self, spawnflags: i32, wait: i32) -> i32 {
+        let team = goal_team(spawnflags);
+        if team == 1 {
+            self.team1_score = goal_team_score(self.team1_score, wait);
+        } else {
+            self.team2_score = goal_team_score(self.team2_score, wait);
+        }
+        team
+    }
+}
+
+/// Vector length (`length` in `ballTouch` / `speedTouch`).
+pub fn vec_length(velocity: [f64; 3]) -> f64 {
+    (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]).sqrt()
+}
+
+/// Raw slam alignment (`ballTouch`): `dot(ball - other, velocity)`,
+/// deliberately unnormalized; the slam needs it above 0.7.
+pub fn slam_dot(ball_origin: [f64; 3], other_origin: [f64; 3], velocity: [f64; 3]) -> f64 {
+    (ball_origin[0] - other_origin[0]) * velocity[0]
+        + (ball_origin[1] - other_origin[1]) * velocity[1]
+        + (ball_origin[2] - other_origin[2]) * velocity[2]
+}
+
+/// Ball slam hit (`ballTouch` `damage` arguments): damage and knockback
+/// are both `trunc(speed / 10)`, means 52, at the ball origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BallSlam {
+    pub damage: i32,
+    pub knockback: i32,
+    pub means: i32,
+}
+
+/// Slam hit for a ball speed.
+pub fn ball_slam(speed: f64) -> BallSlam {
+    let damage = slam_damage(speed);
+    BallSlam {
+        damage,
+        knockback: damage,
+        means: SLAM_MEANS,
+    }
+}
+
+/// `ballTouch` live dispatch: players that can take damage are slammed
+/// only with a present body, nonzero speed, and raw dot above 0.7.
+pub fn ball_touch_slam(
+    is_player: bool,
+    can_take_damage: bool,
+    ball_origin: [f64; 3],
+    other_origin: Option<[f64; 3]>,
+    velocity: [f64; 3],
+) -> Option<BallSlam> {
+    if !is_player || !can_take_damage {
+        return None;
+    }
+    let other = other_origin?;
+    let speed = vec_length(velocity);
+    if speed != 0.0 && slam_aligned(slam_dot(ball_origin, other, velocity)) {
+        Some(ball_slam(speed))
+    } else {
+        None
+    }
+}
+
+/// Goal/respawn effect (`goalEffect`).
+pub const GOAL_EFFECT: &str = "q2:dball_goal";
+/// Respawn entity event (`respawn`).
+pub const RESPAWN_EVENT: i32 = 6;
+/// Missing-start diagnostic (`respawn`).
+pub const NO_BALL_START_DIAGNOSTIC: &str = "No ball start points found!";
+
+/// Ball respawn spec (`respawn`): model restored, solid box, event 6,
+/// goal effect at the old origin. Zeroed angles/velocity, cleared
+/// ground, `killQ2Box`, show, and link stay host-side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BallRespawn {
+    pub model: &'static str,
+    pub solid: &'static str,
+    pub event: i32,
+    pub effect: &'static str,
+}
+
+/// Ball respawn spec.
+pub fn ball_respawn_spec() -> BallRespawn {
+    BallRespawn {
+        model: BALL_MODEL,
+        solid: "box",
+        event: RESPAWN_EVENT,
+        effect: GOAL_EFFECT,
+    }
+}
+
+/// `respawn` diagnostic when no ball start entities exist (the ball
+/// then stays at its current origin).
+pub fn respawn_diagnostic(available: i32) -> Option<&'static str> {
+    if available == 0 {
+        Some(NO_BALL_START_DIAGNOSTIC)
+    } else {
+        None
+    }
+}
+
+/// `spawn` branching by classname and mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnAction {
+    /// Unknown classname: not handled (`false`).
+    NotHandled,
+    /// Deathball classname outside deathmatch: remove, handled (`true`).
+    Remove,
+    /// Deathball classname in deathmatch: register callbacks and set up.
+    Handled,
+}
+
+/// `spawn` admission: classname gate first, then the deathmatch gate.
+pub fn spawn_action(classname: &str, is_deathmatch: bool) -> SpawnAction {
+    if !deathball_spawn(classname) {
+        SpawnAction::NotHandled
+    } else if !is_deathmatch {
+        SpawnAction::Remove
+    } else {
+        SpawnAction::Handled
+    }
+}
+
+/// Pad speed default (`speed ||= 2`): falsy speeds become 2.
+pub fn pad_speed_or_default(speed: f64) -> f64 {
+    if speed == 0.0 || speed.is_nan() {
+        PAD_SPEED
+    } else {
+        speed
+    }
+}
+
+/// Pad delay default (`delay ||= 0.2`): falsy delays become 0.2.
+pub fn pad_delay_or_default(delay: f64) -> f64 {
+    if delay == 0.0 || delay.is_nan() {
+        PAD_DELAY
+    } else {
+        delay
+    }
+}
+
+/// Goal weight default (`wait ||= 10`): zero becomes 10.
+pub fn goal_wait_or_default(wait: i32) -> i32 {
+    if wait == 0 {
+        GOAL_POINTS
+    } else {
+        wait
+    }
+}
+
+/// Live ball setup (`spawn` ball branch): ±32 box, `new-toss` motion,
+/// damageable and not invulnerable. Clip mask and combat creation
+/// (no armor, no team) stay host-side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallLiveSpawn {
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub solid: &'static str,
+    pub motion: &'static str,
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+}
+
+/// Live ball setup spec.
+pub fn ball_live_spawn() -> BallLiveSpawn {
+    BallLiveSpawn {
+        bounds_min: [-32.0, -32.0, -32.0],
+        bounds_max: [32.0, 32.0, 32.0],
+        solid: "box",
+        motion: "new-toss",
+        can_take_damage: true,
+        invulnerable: false,
+    }
+}
+
+/// Live goal/pad setup (`spawn` trigger branch): hidden stationary
+/// trigger; `movedir` comes from the spawn angles, then angles zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerSpawn {
+    pub solid: &'static str,
+    pub motion: &'static str,
+    pub visible: bool,
+}
+
+/// Live goal/pad setup spec.
+pub fn trigger_spawn() -> TriggerSpawn {
+    TriggerSpawn {
+        solid: "trigger",
+        motion: "stationary",
+        visible: false,
+    }
+}
+
 #[cfg(test)]
 mod q2_deathball_tests {
     use super::*;
