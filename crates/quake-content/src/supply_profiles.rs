@@ -107,6 +107,36 @@ pub fn q2_q3_supply_profile() -> PickupSupplyProfile {
     }
 }
 
+/// `Q2_HIPNOTIC_SUPPLY_PROFILE` in
+/// `src/content/composition/q2-q1-supply.ts`: the Q2-Q1 table with the
+/// Hipnotic overlay stacked on its source weapons.
+pub fn q2_hipnotic_supply_profile() -> PickupSupplyProfile {
+    use crate::hipnotic_overlay::{overlay_owners, overlay_weapons, HipnoticOverlay};
+    let base = q2_q1_supply_profile();
+    let mut overlay = HipnoticOverlay::new();
+    overlay.entries.push((
+        "q2:weapon_hyperblaster".to_string(),
+        vec!["q1:weapon/hipnotic:laser".to_string()],
+    ));
+    overlay.entries.push((
+        "q2:weapon_grenadelauncher".to_string(),
+        vec!["q1:weapon/hipnotic:proximity".to_string()],
+    ));
+    overlay.entries.push((
+        "q2:weapon_bfg".to_string(),
+        vec!["q1:weapon/hipnotic:mjolnir".to_string()],
+    ));
+    let mut weapon_owners = base.weapon_owners.clone();
+    weapon_owners.extend(overlay_owners(&overlay));
+    PickupSupplyProfile {
+        id: "composition:q2-hipnotic-supply".to_string(),
+        ammo: base.ammo,
+        weapon_owners,
+        ammo_owners: base.ammo_owners,
+        weapons: overlay_weapons(&base.weapons, &overlay),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

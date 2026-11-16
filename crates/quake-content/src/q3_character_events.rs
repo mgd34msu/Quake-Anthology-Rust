@@ -172,6 +172,215 @@ pub const JUMPPAD_RADIUS: i32 = 32;
 /// Jump-pad smoke duration in ms.
 pub const JUMPPAD_DURATION: i32 = 1000;
 
+// --- Live presenter ---
+// `Q3CharacterEventPresenter` from `src/content/q3/foundation/events.ts`:
+// owns the pose plus cgame-clock short-term timers and maps one
+// character event to presentation effects. The random stream is the
+// seat's cgame stream (injected), independent of simulation RNG.
+
+/// `Q3CharacterEvent` (`foundation/character.ts`) input subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3CharacterEvent {
+    pub event: i32,
+    pub parameter: i32,
+    pub time_milliseconds: i32,
+}
+
+/// Presentation effect (`Q3CharacterPresentationEffect`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Q3CharacterPresentationEffect {
+    CustomSound { channel: String, name: String },
+    Sound { channel: String, path: String },
+    Footstep { material: String, variant: i32 },
+    JumpPadSmoke { radius: i32, duration_milliseconds: i32 },
+    Teleport { direction: String },
+    WeaponFire,
+    OutOfAmmo,
+    GibPlayer,
+    StopLoopingSound,
+    SourceEvent { event: Q3CharacterEvent },
+}
+
+/// `Q3CharacterEventOptions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q3CharacterEventOptions {
+    pub local: bool,
+    pub footsteps: bool,
+    pub predict_steps: bool,
+    pub source_flags: i32,
+}
+
+/// Per-seat event presenter state.
+pub struct Q3CharacterEventPresenter {
+    pub step_time: i32,
+    pub step_change: f64,
+    pub land_time: i32,
+    pub land_change: i32,
+    pub muzzle_flash_time: i32,
+    pub pose: crate::q3_pose::PlayerPoseState,
+    pub footsteps: String,
+}
+
+impl Q3CharacterEventPresenter {
+    pub fn new(footsteps: String) -> Self {
+        Self {
+            step_time: 0,
+            step_change: 0.0,
+            land_time: 0,
+            land_change: 0,
+            muzzle_flash_time: MUZZLE_FLASH_INITIAL,
+            pose: crate::q3_pose::create_player_pose_state(),
+            footsteps,
+        }
+    }
+
+    /// `pain(timeMilliseconds, health)`.
+    pub fn pain(&mut self, time_milliseconds: i32, health: i32) -> Vec<Q3CharacterPresentationEffect> {
+        if pain_debounced(time_milliseconds, self.pose.pain_time) {
+            return Vec::new();
+        }
+        self.pose.pain_time = time_milliseconds;
+        self.pose.pain_direction = !self.pose.pain_direction;
+        vec![Q3CharacterPresentationEffect::CustomSound {
+            channel: "voice".to_string(),
+            name: pain_sound(health),
+        }]
+    }
+
+    /// `event(source, options)`.
+    pub fn event(
+        &mut self,
+        source: Q3CharacterEvent,
+        options: Q3CharacterEventOptions,
+        random: &mut dyn FnMut() -> i32,
+    ) -> Vec<Q3CharacterPresentationEffect> {
+        let event = masked_event(source.event);
+        let time = source.time_milliseconds;
+        let sound = |path: &str, channel: Option<&str>| Q3CharacterPresentationEffect::Sound {
+            channel: channel.unwrap_or("auto").to_string(),
+            path: path.to_string(),
+        };
+        let custom = |name: &str, channel: Option<&str>| Q3CharacterPresentationEffect::CustomSound {
+            channel: channel.unwrap_or("voice").to_string(),
+            name: name.to_string(),
+        };
+        match event {
+            EV_NONE => Vec::new(),
+            EV_FOOTSTEP | EV_FOOTSTEP_METAL | EV_FOOTSPLASH | EV_FOOTWADE | EV_SWIM => {
+                if !options.footsteps {
+                    Vec::new()
+                } else {
+                    vec![Q3CharacterPresentationEffect::Footstep {
+                        material: footstep_material(event, &self.footsteps).to_string(),
+                        variant: random() & 3,
+                    }]
+                }
+            }
+            EV_FALL_SHORT | EV_FALL_MEDIUM | EV_FALL_FAR => {
+                if event == EV_FALL_FAR {
+                    self.pose.pain_time = time;
+                }
+                if options.local {
+                    self.land_change = land_change(event);
+                    self.land_time = time;
+                }
+                vec![if event == EV_FALL_SHORT {
+                    sound("sound/player/land1.wav", None)
+                } else if event == EV_FALL_MEDIUM {
+                    custom("*pain100_1.wav", Some("voice"))
+                } else {
+                    custom("*fall1.wav", None)
+                }]
+            }
+            EV_STEP_4 | EV_STEP_8 | EV_STEP_12 | EV_STEP_16 => {
+                if !options.local || !options.predict_steps {
+                    Vec::new()
+                } else {
+                    let elapsed = time - self.step_time;
+                    self.step_change = step_change(self.step_change, elapsed, event);
+                    self.step_time = time;
+                    Vec::new()
+                }
+            }
+            EV_JUMP_PAD => vec![
+                Q3CharacterPresentationEffect::JumpPadSmoke {
+                    radius: JUMP_PAD_RADIUS,
+                    duration_milliseconds: JUMP_PAD_DURATION,
+                },
+                sound("sound/world/jumppad.wav", Some("voice")),
+                custom("*jump1.wav", None),
+            ],
+            EV_JUMP => vec![custom("*jump1.wav", None)],
+            EV_TAUNT => vec![custom("*taunt.wav", None)],
+            EV_WATER_TOUCH => vec![sound("sound/player/watr_in.wav", None)],
+            EV_WATER_LEAVE => vec![sound("sound/player/watr_out.wav", None)],
+            EV_WATER_UNDER => vec![sound("sound/player/watr_un.wav", None)],
+            EV_WATER_CLEAR => vec![custom("*gasp.wav", Some("auto"))],
+            EV_NOAMMO => {
+                if options.local {
+                    vec![Q3CharacterPresentationEffect::OutOfAmmo]
+                } else {
+                    Vec::new()
+                }
+            }
+            EV_CHANGE_WEAPON => vec![sound("sound/weapons/change.wav", None)],
+            EV_FIRE_WEAPON => {
+                self.muzzle_flash_time = time;
+                vec![Q3CharacterPresentationEffect::WeaponFire]
+            }
+            EV_PLAYER_TELEPORT_IN => vec![
+                sound("sound/world/telein.wav", None),
+                Q3CharacterPresentationEffect::Teleport {
+                    direction: "in".to_string(),
+                },
+            ],
+            EV_PLAYER_TELEPORT_OUT => vec![
+                sound("sound/world/teleout.wav", None),
+                Q3CharacterPresentationEffect::Teleport {
+                    direction: "out".to_string(),
+                },
+            ],
+            EV_PAIN => {
+                if options.local {
+                    Vec::new()
+                } else {
+                    self.pain(time, source.parameter)
+                }
+            }
+            EV_DEATH1 | EV_DEATH2 | EV_DEATH3 => {
+                let index = death_sound(event).unwrap_or(1);
+                vec![custom(&format!("*death{index}.wav"), None)]
+            }
+            EV_GIB_PLAYER => {
+                if (options.source_flags & 0x200) != 0 {
+                    vec![Q3CharacterPresentationEffect::GibPlayer]
+                } else {
+                    vec![
+                        sound("sound/player/gibsplt1.wav", Some("body")),
+                        Q3CharacterPresentationEffect::GibPlayer,
+                    ]
+                }
+            }
+            EV_STOPLOOPINGSOUND => vec![Q3CharacterPresentationEffect::StopLoopingSound],
+            _ => vec![Q3CharacterPresentationEffect::SourceEvent { event: source }],
+        }
+    }
+
+    /// Remote (non-local) pain shortcut matching `EV_PAIN` handling.
+    pub fn remote_pain(
+        &mut self,
+        time_milliseconds: i32,
+        health: i32,
+        local: bool,
+    ) -> Vec<Q3CharacterPresentationEffect> {
+        if local {
+            Vec::new()
+        } else {
+            self.pain(time_milliseconds, health)
+        }
+    }
+}
+
 #[cfg(test)]
 mod q3_character_events_tests {
     use super::*;

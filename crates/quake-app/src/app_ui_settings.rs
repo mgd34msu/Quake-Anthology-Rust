@@ -300,17 +300,20 @@ pub fn scroll_content_height(rows: usize) -> usize {
 }
 
 /// One planned settings page: menu id, title, and the bindings rendered on
-/// it (the `Back` control is appended by the host, as in TS).
+/// it. `group_links` lists the groups the category hub navigates to (empty
+/// for group pages and single-page categories); the `Back` control is
+/// appended by the definition builder, as in TS.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsPage {
     pub menu_id: String,
     pub title: String,
     pub bindings: Vec<SettingBinding>,
+    pub group_links: Vec<String>,
 }
 
 impl SettingsPage {
     pub fn scroll_content_height(&self) -> usize {
-        scroll_content_height(self.bindings.len())
+        scroll_content_height(self.bindings.len() + self.group_links.len())
     }
 }
 
@@ -347,6 +350,7 @@ pub fn plan_settings_pages(bindings: &[SettingBinding]) -> Vec<SettingsPage> {
                 menu_id: category_menu_id(category),
                 title: category.label().to_string(),
                 bindings: direct,
+                group_links: Vec::new(),
             });
             continue;
         }
@@ -360,12 +364,14 @@ pub fn plan_settings_pages(bindings: &[SettingBinding]) -> Vec<SettingsPage> {
                 menu_id: group_menu_id(category, group),
                 title: group.clone(),
                 bindings: page_bindings,
+                group_links: Vec::new(),
             });
         }
         pages.push(SettingsPage {
             menu_id: category_menu_id(category),
             title: category.label().to_string(),
             bindings: direct,
+            group_links: groups,
         });
     }
     pages
@@ -828,6 +834,664 @@ pub fn image_settings_bindings() -> Vec<SettingBinding> {
         ));
     }
     bindings
+}
+
+// ---------------------------------------------------------------------------
+// Remaining `bind*` tables (settings/index.ts, services.ts, images.ts,
+// console.ts): audio geometry / playlist / device / format, gamepad,
+// model, console, and controller vibration.
+// ---------------------------------------------------------------------------
+
+/// `bindAudioGeometrySettings` (`settings/index.ts`): geometry sound
+/// obstruction toggle. Empty without a registry (TS `null` leg).
+pub fn audio_geometry_bindings(registry: Option<&CvarRegistry>) -> Vec<SettingBinding> {
+    if registry.is_none() {
+        return Vec::new();
+    }
+    vec![SettingBinding::cvar_spec(
+        SettingBinding::cvar_id("s_geometryAcoustics"),
+        "Geometry sound obstruction",
+        SettingCategory::Audio,
+        Some("Output".to_string()),
+        SettingKind::Toggle,
+        0.0,
+        1.0,
+        1.0,
+    )]
+}
+
+/// `bindMusicPlaylistSettings` (`settings/index.ts`): shuffle toggle plus
+/// the menu-track choice when a track supplier is present.
+pub fn music_playlist_bindings(registry: Option<&CvarRegistry>, has_tracks: bool) -> Vec<SettingBinding> {
+    if registry.is_none() {
+        return Vec::new();
+    }
+    let mut bindings = vec![SettingBinding::cvar_spec(
+        "ui:audio:shuffle",
+        "Shuffle Quake II gameplay music",
+        SettingCategory::Audio,
+        Some("Music".to_string()),
+        SettingKind::Toggle,
+        0.0,
+        1.0,
+        1.0,
+    )];
+    if has_tracks {
+        bindings.push(SettingBinding::cvar_spec(
+            "ui:audio:menu-track",
+            "Menu music",
+            SettingCategory::Audio,
+            Some("Music".to_string()),
+            SettingKind::Choice,
+            0.0,
+            1.0,
+            1.0,
+        ));
+    }
+    bindings
+}
+
+/// `bindAudioSettings` output device choice (`settings/index.ts`, `Output`
+/// group): `default` or `device:<name>`.
+pub fn audio_device_bindings() -> Vec<SettingBinding> {
+    vec![SettingBinding::choice(
+        "ui:audio:device",
+        "Output device",
+        SettingCategory::Audio,
+        Some("Output".to_string()),
+    )]
+}
+
+/// `bindAudioSettings` output format choices (`settings/index.ts`, `Output`
+/// group): sample rate, sample bits, and channels.
+pub fn audio_format_bindings() -> Vec<SettingBinding> {
+    vec![
+        SettingBinding::choice(
+            "ui:audio:rate",
+            "Output sample rate",
+            SettingCategory::Audio,
+            Some("Output".to_string()),
+        ),
+        SettingBinding::choice(
+            "ui:audio:bits",
+            "Output sample bits",
+            SettingCategory::Audio,
+            Some("Output".to_string()),
+        ),
+        SettingBinding::choice(
+            "ui:audio:channels",
+            "Output channels",
+            SettingCategory::Audio,
+            Some("Output".to_string()),
+        ),
+    ]
+}
+
+/// `bindGamepadSettings` (`settings/index.ts`): per-stick curve choices,
+/// outer thresholds, live previews, stick toggles, and the speed/deadzone/
+/// curve/trigger/sensitivity sliders in the `Gamepad` group.
+pub fn gamepad_bindings() -> Vec<SettingBinding> {
+    let mut bindings = vec![
+        SettingBinding::toggle(
+            "ui:input:invert-controller",
+            "Invert controller",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+        ),
+        SettingBinding::toggle(
+            "ui:input:swap-sticks",
+            "Swap controller sticks",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+        ),
+        SettingBinding::slider(
+            "ui:input:look-speed",
+            "Controller turn speed",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            30.0,
+            720.0,
+            10.0,
+        ),
+        SettingBinding::slider(
+            "ui:input:pitch-speed",
+            "Controller look speed",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            30.0,
+            720.0,
+            10.0,
+        ),
+        SettingBinding::slider(
+            "ui:input:move-deadzone",
+            "Move stick deadzone",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.0,
+            0.5,
+            0.01,
+        ),
+        SettingBinding::slider(
+            "ui:input:look-deadzone",
+            "Look stick deadzone",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.0,
+            0.5,
+            0.01,
+        ),
+        SettingBinding::slider(
+            "ui:input:look-curve",
+            "Look response curve",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.5,
+            4.0,
+            0.1,
+        ),
+        SettingBinding::slider(
+            "ui:input:trigger",
+            "Trigger threshold",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.05,
+            0.95,
+            0.05,
+        ),
+        SettingBinding::slider(
+            "ui:input:move-curve",
+            "Move response curve",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.5,
+            4.0,
+            0.1,
+        ),
+        SettingBinding::slider(
+            "ui:input:forward-sensitivity",
+            "Forward controller sensitivity",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.0,
+            3.0,
+            0.05,
+        ),
+        SettingBinding::slider(
+            "ui:input:side-sensitivity",
+            "Side controller sensitivity",
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.0,
+            3.0,
+            0.05,
+        ),
+    ];
+    for stick in ["move", "look"] {
+        let name = if stick == "move" { "Move" } else { "Look" };
+        bindings.push(SettingBinding::choice(
+            format!("ui:input:{stick}-curve-type"),
+            format!("{name} deadzone shape"),
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+        ));
+        bindings.push(SettingBinding::slider(
+            format!("ui:input:{stick}-outer"),
+            format!("{name} outer threshold"),
+            SettingCategory::Input,
+            Some("Gamepad".to_string()),
+            0.0,
+            0.49,
+            0.01,
+        ));
+        for component in ["x", "y"] {
+            bindings.push(SettingBinding::slider(
+                format!("ui:input:{stick}-preview-{component}"),
+                format!("{name} {} live", component.to_uppercase()),
+                SettingCategory::Input,
+                Some("Gamepad".to_string()),
+                -1.0,
+                1.0,
+                0.01,
+            ));
+        }
+    }
+    bindings
+}
+
+/// `bindModelSettings` (`settings/images.ts`): enhanced-model toggles plus
+/// the model-range text entry (submit-only).
+pub fn model_settings_bindings() -> Vec<SettingBinding> {
+    vec![
+        SettingBinding::toggle(
+            SettingBinding::cvar_id("r_enhancedmodels"),
+            "Q1 enhanced models",
+            SettingCategory::Video,
+            None,
+        ),
+        SettingBinding::toggle(
+            SettingBinding::cvar_id("gl_md5_load"),
+            "Load Q2 enhanced models",
+            SettingCategory::Video,
+            None,
+        ),
+        SettingBinding::toggle(
+            SettingBinding::cvar_id("gl_md5_use"),
+            "Draw Q2 enhanced models",
+            SettingCategory::Video,
+            None,
+        ),
+        SettingBinding::text_entry(
+            SettingBinding::cvar_id("r_model_distance"),
+            "Model range (map units)",
+            SettingCategory::Video,
+            None,
+            16,
+        ),
+    ]
+}
+
+/// `bindConsoleSettings` (`settings/console.ts`): console text-size choice
+/// (`Auto` / `1x` / `2x` / `3x` / `4x`).
+pub fn console_settings_bindings() -> Vec<SettingBinding> {
+    vec![SettingBinding::cvar_spec(
+        SettingBinding::cvar_id("con_scale"),
+        "Console text size",
+        SettingCategory::Accessibility,
+        None,
+        SettingKind::Choice,
+        0.0,
+        1.0,
+        1.0,
+    )]
+}
+
+/// `bindControllerVibration` (`settings/index.ts`): vibration toggle plus
+/// strength slider in the `Gamepad` group.
+pub fn vibration_bindings() -> Vec<SettingBinding> {
+    use crate::ui_controller::{controller_vibration_specs, SettingKind as SpecKind};
+    controller_vibration_specs()
+        .into_iter()
+        .map(|spec| match spec.kind {
+            SpecKind::Toggle => SettingBinding::toggle(
+                format!("ui:input:{}", spec.id),
+                spec.label,
+                SettingCategory::Input,
+                Some("Gamepad".to_string()),
+            ),
+            _ => SettingBinding::slider(
+                format!("ui:input:{}", spec.id),
+                spec.label,
+                SettingCategory::Input,
+                Some("Gamepad".to_string()),
+                spec.minimum,
+                spec.maximum,
+                spec.step,
+            ),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Bindings menus (`registerBindingMenus` in `settings/bindings.ts`):
+// search, action/key rows, add/remove/clear, scope toggle, reset
+// confirmation, and the pending-conflict replace flow over
+// `NativeUiController`.
+// ---------------------------------------------------------------------------
+
+/// `menu:bindings:reset` confirmation id (`bindings.ts`).
+pub const BINDINGS_RESET_MENU: &str = "menu:bindings:reset";
+
+/// One bindable action (`BindingAction` in `settings/bindings.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindingActionInfo {
+    pub id: String,
+    pub label: String,
+    pub target: quake_contracts::ui::InputBindingTarget,
+}
+
+/// One action/key row (`BindingRow` in `settings/bindings.ts`): the input
+/// is `None` for unbound actions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindingRow {
+    pub id: String,
+    pub action_id: String,
+    pub label: String,
+    pub input: Option<quake_contracts::ui::PhysicalInput>,
+    pub input_label: String,
+}
+
+impl BindingRow {
+    /// Row id (`${action.id}:${JSON.stringify(input)}` in TS): action id
+    /// plus the input label, or the bare action id when unbound.
+    pub fn row_id(action_id: &str, input: Option<&quake_contracts::ui::PhysicalInput>) -> String {
+        match input {
+            Some(input) => format!("{action_id}:{}", crate::ui_controller::physical_input_label(input)),
+            None => action_id.to_string(),
+        }
+    }
+}
+
+/// Bindings menu state (the `query`/`selected`/`pending` closures in
+/// `settings/bindings.ts`).
+#[derive(Clone, Debug, Default)]
+pub struct BindingMenusState {
+    pub query: String,
+    pub selected: Option<String>,
+    pub pending_input: Option<quake_contracts::ui::PhysicalInput>,
+    pub pending_action_id: Option<String>,
+    pub pending_previous: Option<String>,
+}
+
+impl BindingMenusState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Keep rows whose `label + key` text matches every query term
+    /// (`terms.every(...)` in the TS factory).
+    pub fn rows(&self, bindings: &[quake_contracts::ui::InputBinding], actions: &[BindingActionInfo]) -> Vec<BindingRow> {
+        let terms: Vec<String> = self.query.to_ascii_lowercase().split_whitespace().map(str::to_string).collect();
+        let mut rows = Vec::new();
+        for action in actions {
+            let bound: Vec<&quake_contracts::ui::InputBinding> = bindings
+                .iter()
+                .filter(|binding| binding.target == action.target)
+                .collect();
+            let searchable = {
+                let mut text = action.label.to_ascii_lowercase();
+                for binding in &bound {
+                    text.push(' ');
+                    text.push_str(&crate::ui_controller::physical_input_label(&binding.input).to_ascii_lowercase());
+                }
+                text
+            };
+            if !terms.iter().all(|term| searchable.contains(term)) {
+                continue;
+            }
+            if bound.is_empty() {
+                let id = BindingRow::row_id(&action.id, None);
+                rows.push(BindingRow {
+                    id,
+                    action_id: action.id.clone(),
+                    label: action.label.clone(),
+                    input: None,
+                    input_label: "Unbound".to_string(),
+                });
+            } else {
+                for binding in bound {
+                    let id = BindingRow::row_id(&action.id, Some(&binding.input));
+                    rows.push(BindingRow {
+                        id,
+                        action_id: action.id.clone(),
+                        label: action.label.clone(),
+                        input: Some(binding.input),
+                        input_label: crate::ui_controller::physical_input_label(&binding.input),
+                    });
+                }
+            }
+        }
+        rows
+    }
+    /// Normalize selection (`rows.find(...) ?? rows[0]` in TS).
+    pub fn normalize_selected(&mut self, rows: &[BindingRow]) {
+        match self.selected.clone() {
+            Some(selected) if rows.iter().any(|row| row.id == selected) => {}
+            _ => {
+                self.selected = rows.first().map(|row| row.id.clone());
+            }
+        }
+    }
+    /// The selected row, if still present.
+    pub fn current<'a>(&self, rows: &'a [BindingRow]) -> Option<&'a BindingRow> {
+        rows.iter().find(|row| Some(&row.id) == self.selected.as_ref())
+    }
+    /// Arm a conflict for `pending` (`capture` conflict branch in TS).
+    pub fn arm_conflict(&mut self, input: quake_contracts::ui::PhysicalInput, action_id: &str, previous_label: String) {
+        self.pending_input = Some(input);
+        self.pending_action_id = Some(action_id.to_string());
+        self.pending_previous = Some(previous_label);
+    }
+    /// Clear a pending conflict (conflict close in TS).
+    pub fn clear_pending(&mut self) {
+        self.pending_input = None;
+        self.pending_action_id = None;
+        self.pending_previous = None;
+    }
+}
+
+/// Bindings root definition (`registerBindingMenus` in `settings/bindings.ts`).
+pub fn binding_menu_definition(state: &BindingMenusState, rows: &[BindingRow], reset_available: Option<bool>) -> crate::ui_legacy::UiMenuDefinition {
+    use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiListBoxDefinition, UiRect, UiWindowFlag};
+    fn item(id: &str, label: &str, rect: UiRect, item_type: i32, enabled: bool, action: Option<String>) -> UiItemDefinition {
+        UiItemDefinition {
+            name: Some(id.to_string()),
+            text: Some(label.to_string()),
+            item_type,
+            rect,
+            flags: UiWindowFlag::Visible.value(),
+            not_selectable: !enabled,
+            action,
+            ..UiItemDefinition::default()
+        }
+    }
+    let current = state.current(rows);
+    let mut items = vec![
+        UiItemDefinition {
+            name: Some("ui:bindings:search".to_string()),
+            text: Some("Search actions".to_string()),
+            item_type: 4,
+            rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 28.0 },
+            flags: UiWindowFlag::Visible.value(),
+            edit: Some(UiEditFieldDefinition { max_chars: 80, ..UiEditFieldDefinition::default() }),
+            ..UiItemDefinition::default()
+        },
+        item("ui:bindings:head", "Action", UiRect { x: 48.0, y: 112.0, width: 316.0, height: 24.0 }, 1, false, None),
+        item("ui:bindings:key-head", "Key", UiRect { x: 364.0, y: 112.0, width: 228.0, height: 24.0 }, 1, false, None),
+        UiItemDefinition {
+            name: Some("ui:bindings:list".to_string()),
+            text: Some("Bindings".to_string()),
+            item_type: 6,
+            rect: UiRect { x: 48.0, y: 136.0, width: 544.0, height: 240.0 },
+            flags: UiWindowFlag::Visible.value(),
+            not_selectable: rows.is_empty(),
+            list: Some(UiListBoxDefinition { element_height: 24.0, ..UiListBoxDefinition::default() }),
+            ..UiItemDefinition::default()
+        },
+        item("ui:bindings:add", "Add binding", UiRect { x: 48.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some(), Some("bindings:add".to_string())),
+        item("ui:bindings:remove", "Remove key", UiRect { x: 232.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some_and(|row| row.input.is_some()), Some("bindings:remove".to_string())),
+        item("ui:bindings:clear", "Clear action", UiRect { x: 416.0, y: 380.0, width: 176.0, height: 28.0 }, 1, current.is_some_and(|row| row.input.is_some()), Some("bindings:clear".to_string())),
+    ];
+    if let Some(available) = reset_available {
+        items.push(item("ui:bindings:reset", "Reset bindings", UiRect { x: 416.0, y: 412.0, width: 176.0, height: 28.0 }, 1, available, Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{BINDINGS_RESET_MENU}"))));
+    }
+    items.push(item("ui:bindings:back", "Back", UiRect { x: 48.0, y: 412.0, width: 100.0, height: 28.0 }, 1, true, Some(SETTINGS_CLOSE_ACTION.to_string())));
+    crate::ui_legacy::UiMenuDefinition {
+        name: Some("Bindings".to_string()),
+        full_screen: false,
+        rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 360.0 },
+        items,
+        ..crate::ui_legacy::UiMenuDefinition::default()
+    }
+}
+
+/// Conflict definition (`menu:bindings:conflict` in `settings/bindings.ts`).
+/// Requires a pending conflict (TS throws `No pending binding conflict`).
+pub fn binding_conflict_definition(state: &BindingMenusState) -> Result<crate::ui_legacy::UiMenuDefinition, String> {
+    use crate::ui_legacy::{UiItemDefinition, UiRect};
+    let input = state.pending_input.clone().ok_or_else(|| "No pending binding conflict".to_string())?;
+    let action_id = state.pending_action_id.clone().unwrap_or_default();
+    let previous = state.pending_previous.clone().unwrap_or_default();
+    let input_label = crate::ui_controller::physical_input_label(&input);
+    let title = format!("{input_label} is already bound");
+    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type: 1,
+        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 },
+        flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        action,
+        ..UiItemDefinition::default()
+    };
+    Ok(crate::ui_legacy::UiMenuDefinition {
+        name: Some(title),
+        full_screen: false,
+        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        items: vec![
+            item("ui:bindings:old", &format!("Currently: {previous}"), 1, false, None),
+            item("ui:bindings:new", &format!("Replace with: {action_id}"), 2, false, None),
+            item("ui:bindings:cancel", "Cancel", 4, true, Some("bindings:cancel".to_string())),
+            item("ui:bindings:replace", "Replace binding", 5, true, Some("bindings:replace".to_string())),
+        ],
+        ..crate::ui_legacy::UiMenuDefinition::default()
+    })
+}
+
+/// Reset-confirmation definition (`menu:bindings:reset` in `bindings.ts`).
+pub fn binding_reset_definition(reset_available: bool) -> crate::ui_legacy::UiMenuDefinition {
+    use crate::ui_legacy::{UiItemDefinition, UiRect};
+    let item = |id: &str, label: &str, row: usize, enabled: bool, action: Option<String>| UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type: 1,
+        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 },
+        flags: crate::ui_legacy::UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        action,
+        ..UiItemDefinition::default()
+    };
+    crate::ui_legacy::UiMenuDefinition {
+        name: Some("Restore this player's default bindings?".to_string()),
+        full_screen: false,
+        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        items: vec![
+            item("ui:bindings:keep", "Keep bindings", 3, true, Some(SETTINGS_CLOSE_ACTION.to_string())),
+            item("ui:bindings:restore", "Restore defaults", 4, reset_available, Some("bindings:restore".to_string())),
+        ],
+        ..crate::ui_legacy::UiMenuDefinition::default()
+    }
+}
+
+/// Register the bindings root plus the reset confirmation (when
+/// `reset_available` is `Some`) on a live
+/// [`crate::ui_controller::NativeUiController`] (`registerBindingMenus` in
+/// `settings/bindings.ts`). The conflict menu registers when a conflict is
+/// pending (the host re-registers after arming one). Returns the registered
+/// ids (root first). The host pushes live list rows through
+/// [`crate::ui_controller::NativeUiController::set_control_list`].
+pub fn register_binding_menus(
+    controller: &mut crate::ui_controller::NativeUiController,
+    actions: &[BindingActionInfo],
+    state: &mut BindingMenusState,
+    reset_available: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let bindings = controller.bindings().to_vec();
+    let rows = state.rows(&bindings, actions);
+    state.normalize_selected(&rows);
+    controller.register_menu(
+        BINDINGS_MENU,
+        binding_menu_definition(state, &rows, reset_available),
+    )?;
+    let mut ids = vec![BINDINGS_MENU.to_string()];
+    if let Some(available) = reset_available {
+        controller.register_menu(BINDINGS_RESET_MENU, binding_reset_definition(available))?;
+        ids.push(BINDINGS_RESET_MENU.to_string());
+    }
+    if state.pending_input.is_some() {
+        controller.register_menu(BINDINGS_CONFLICT_MENU, binding_conflict_definition(state)?)?;
+        ids.push(BINDINGS_CONFLICT_MENU.to_string());
+    }
+    let list_rows = if rows.is_empty() {
+        vec![crate::ui_controller::NativeListRow {
+            id: "empty".to_string(),
+            cells: vec!["No matching actions".to_string()],
+            enabled: false,
+        }]
+    } else {
+        rows
+            .iter()
+            .map(|row| crate::ui_controller::NativeListRow {
+                id: row.id.clone(),
+                cells: vec![row.label.clone(), row.input_label.clone()],
+                enabled: true,
+            })
+            .collect()
+    };
+    let selected = state.selected.as_ref().and_then(|id| rows.iter().position(|row| &row.id == id));
+    controller.set_control_list("ui:bindings:list", list_rows, selected);
+    controller.set_control_text("ui:bindings:search", state.query.clone());
+    Ok(ids)
+}
+
+/// Navigation outcome of one bindings action (`controller.openMenu` /
+/// `controller.closeMenu` in `settings/bindings.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BindingActionEffect {
+    pub open_menu: Option<&'static str>,
+    pub close_menu: bool,
+}
+
+/// Apply one bindings button action (`bindings:*` scripts) against the
+/// controller's bindings: `remove` unbinds the selected row's input,
+/// `clear` unbinds every binding for the selected action, `replace` assigns
+/// the pending conflict input to its action, `cancel` clears the pending
+/// conflict, `restore` clears the pending state and selection for the
+/// host-driven reset. `add` arms the host binding capture (see
+/// [`crate::ui_controller::NativeUiController::capture_binding`]).
+pub fn apply_binding_action(
+    controller: &mut crate::ui_controller::NativeUiController,
+    state: &mut BindingMenusState,
+    actions: &[BindingActionInfo],
+    action: &str,
+) -> BindingActionEffect {
+    let mut effect = BindingActionEffect::default();
+    match action {
+        "bindings:remove" => {
+            let bindings = controller.bindings().to_vec();
+            let rows = state.rows(&bindings, actions);
+            if let Some(current) = state.current(&rows).cloned() {
+                if let Some(input) = current.input {
+                    controller.unbind(&input);
+                }
+            }
+        }
+        "bindings:clear" => {
+            let bindings = controller.bindings().to_vec();
+            let rows = state.rows(&bindings, actions);
+            if let Some(current) = state.current(&rows).cloned() {
+                if let Some(info) = actions.iter().find(|info| info.id == current.action_id) {
+                    let inputs: Vec<quake_contracts::ui::PhysicalInput> = bindings
+                        .iter()
+                        .filter(|binding| binding.target == info.target)
+                        .map(|binding| binding.input)
+                        .collect();
+                    for input in inputs {
+                        controller.unbind(&input);
+                    }
+                }
+            }
+        }
+        "bindings:replace" => {
+            if let (Some(input), Some(action_id)) = (state.pending_input.clone(), state.pending_action_id.clone()) {
+                if let Some(info) = actions.iter().find(|info| info.id == action_id) {
+                    controller.bind(input, info.target.clone());
+                    state.selected = Some(BindingRow::row_id(&action_id, controller.bindings().iter().find(|binding| binding.target == info.target).map(|binding| &binding.input)));
+                }
+            }
+            state.clear_pending();
+            effect.close_menu = true;
+        }
+        "bindings:cancel" => {
+            state.clear_pending();
+            effect.close_menu = true;
+        }
+        "bindings:restore" => {
+            state.selected = None;
+            state.clear_pending();
+            effect.close_menu = true;
+        }
+        _ => {}
+    }
+    effect
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,33 +2172,147 @@ fn write_menu_catalog_file(path: &std::path::Path, text: &str) -> Result<(), Str
 // implementation.
 // ---------------------------------------------------------------------------
 
+/// Navigation action for settings buttons: `openmenu <id>` and
+/// `closemenu` are the generated-menu script tasks the host maps to
+/// [`crate::ui_controller::NativeUiController::open_menu`]/`close_menu`.
+pub const SETTINGS_OPEN_ACTION_PREFIX: &str = "openmenu ";
+/// Close action for generated settings Back buttons (see
+/// [`SETTINGS_OPEN_ACTION_PREFIX`]).
+pub const SETTINGS_CLOSE_ACTION: &str = "closemenu";
+/// Reset-confirm apply action (`reset.apply()` in TS, host-side).
+pub const SETTINGS_RESET_APPLY_ACTION: &str = "settings:reset-apply";
+
+/// `SettingBinding` kind → parsed item type (`settingControl` in
+/// `settings/index.ts`): toggle is a checkbox, slider a slider, choice a
+/// combo, text-entry an edit field, button a button.
+pub fn setting_item_type(kind: SettingKind) -> i32 {
+    match kind {
+        SettingKind::Toggle => 3,
+        SettingKind::Slider => 10,
+        SettingKind::Choice => 5,
+        SettingKind::TextEntry => 4,
+        SettingKind::Button => 1,
+    }
+}
+
+/// Cvar name for a `bindCvarSetting` control id (`ui:settings:<name>`),
+/// or `None` for non-cvar controls.
+pub fn cvar_name_for_control(id: &str) -> Option<&str> {
+    id.strip_prefix("ui:settings:")
+}
+
+/// Build one settings item at `row` (`settingControl` in `settings/index.ts`
+/// over the parsed definitions): kind-aware item type, slider bounds and
+/// text-entry length carried on the edit definition. Cvar controls are
+/// disabled when `registry` reports them non-editable (`bindCvarSetting`
+/// `enabled` gate).
+pub fn setting_item(
+    binding: &SettingBinding,
+    row: usize,
+    registry: Option<&CvarRegistry>,
+) -> crate::ui_legacy::UiItemDefinition {
+    use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiRect, UiWindowFlag};
+    let item_type = setting_item_type(binding.kind);
+    let enabled = match registry {
+        Some(registry) => match cvar_name_for_control(&binding.id) {
+            Some(name) => cvar_editable(registry, name),
+            None => true,
+        },
+        None => true,
+    };
+    let edit = match binding.kind {
+        SettingKind::Slider => Some(UiEditFieldDefinition {
+            minimum: binding.minimum,
+            maximum: binding.maximum,
+            default_value: binding.minimum,
+            range: binding.maximum - binding.minimum,
+            max_chars: 0,
+            max_paint_chars: 0,
+            paint_offset: 0.0,
+        }),
+        SettingKind::TextEntry => Some(UiEditFieldDefinition {
+            max_chars: binding.maximum_length as i32,
+            ..UiEditFieldDefinition::default()
+        }),
+        _ => None,
+    };
+    UiItemDefinition {
+        name: Some(binding.id.clone()),
+        text: Some(binding.label.clone()),
+        item_type,
+        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 496.0, height: 28.0 },
+        flags: UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        edit,
+        ..UiItemDefinition::default()
+    }
+}
+
+/// Category-hub group button (`ui:settings:group:<category>:<slug>` in
+/// `registerSettingsMenus`): opens the group page.
+pub fn group_nav_item(category: SettingCategory, group: &str, row: usize) -> crate::ui_legacy::UiItemDefinition {
+    use crate::ui_legacy::{UiItemDefinition, UiRect, UiWindowFlag};
+    UiItemDefinition {
+        name: Some(format!("ui:settings:group:{}:{}", category.id(), group_slug(group))),
+        text: Some(group.to_string()),
+        item_type: 1,
+        rect: UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 496.0, height: 28.0 },
+        flags: UiWindowFlag::Visible.value(),
+        action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{}", group_menu_id(category, group))),
+        ..UiItemDefinition::default()
+    }
+}
+
+/// Settings `Back` button (`ui:settings:back` in `registerSettingsMenus`):
+/// closes the current menu.
+pub fn settings_back_item() -> crate::ui_legacy::UiItemDefinition {
+    use crate::ui_legacy::{UiItemDefinition, UiRect, UiWindowFlag};
+    UiItemDefinition {
+        name: Some("ui:settings:back".to_string()),
+        text: Some("Back".to_string()),
+        item_type: 1,
+        rect: UiRect { x: 64.0, y: 92.0 + 11.0 * 28.0, width: 512.0, height: 28.0 },
+        flags: UiWindowFlag::Visible.value(),
+        action: Some(SETTINGS_CLOSE_ACTION.to_string()),
+        ..UiItemDefinition::default()
+    }
+}
+
 /// Build the `UiMenuDefinition` for one planned settings page (the
-/// page-plan -> definition conversion `registerSettingsMenus` drives).
+/// page-plan -> definition conversion `registerSettingsMenus` drives):
+/// category-hub group navigation first, then the page bindings, then
+/// `Back`.
 pub fn settings_page_menu_definition(
     page: &SettingsPage,
 ) -> crate::ui_legacy::UiMenuDefinition {
-    use crate::ui_legacy::{UiItemDefinition, UiRect, UiWindowFlag};
-    let items = page
-        .bindings
-        .iter()
-        .enumerate()
-        .map(|(index, binding)| {
-            let rect = UiRect {
-                x: 64.0,
-                y: 92.0 + index as f64 * 28.0,
-                width: 496.0,
-                height: 28.0,
-            };
-            UiItemDefinition {
-                name: Some(binding.id.clone()),
-                text: Some(binding.label.clone()),
-                item_type: 1,
-                rect,
-                flags: UiWindowFlag::Visible.value(),
-                ..UiItemDefinition::default()
+    settings_page_menu_definition_with_registry(page, None)
+}
+
+/// Build the `UiMenuDefinition` for one planned settings page with an
+/// optional cvar registry driving the `enabled` gate (see [`setting_item`]).
+pub fn settings_page_menu_definition_with_registry(
+    page: &SettingsPage,
+    registry: Option<&CvarRegistry>,
+) -> crate::ui_legacy::UiMenuDefinition {
+    use crate::ui_legacy::{UiItemDefinition, UiRect};
+    let mut items: Vec<UiItemDefinition> = Vec::new();
+    for (index, group) in page.group_links.iter().enumerate() {
+        let category = SettingCategory::all()
+            .into_iter()
+            .find(|category| page.menu_id == category_menu_id(*category));
+        match category {
+            Some(category) => items.push(group_nav_item(category, group, index)),
+            None => {
+                // Hub page outside the known categories cannot recover its
+                // category; the binding rows still render.
             }
-        })
-        .collect();
+        }
+    }
+    let offset = items.len();
+    for (index, binding) in page.bindings.iter().enumerate() {
+        items.push(setting_item(binding, offset + index, registry));
+    }
+    items.push(settings_back_item());
     crate::ui_legacy::UiMenuDefinition {
         name: Some(page.title.clone()),
         full_screen: false,
@@ -1544,27 +2322,85 @@ pub fn settings_page_menu_definition(
     }
 }
 
+/// Options for the full `registerSettingsMenus` registration (`llm` and
+/// `reset` in `settings/index.ts`): the LLM menu id (`LLM options` entry),
+/// the reset-confirm label, and the optional cvar registry driving the
+/// `enabled` gate.
+#[derive(Clone, Default)]
+pub struct SettingsRegistrationOptions<'a> {
+    pub llm_root: Option<&'a str>,
+    pub reset_label: Option<&'a str>,
+    pub cvars: Option<&'a CvarRegistry>,
+}
+
 /// Register every planned settings page plus the `Options` root menu on
 /// a live [`crate::ui_controller::NativeUiController`]
 /// (`registerSettingsMenus` in TS). Returns the registered menu ids
-/// (pages first, root last). The LLM and reset-confirm entries are
-/// appended by the caller when present, as in TS.
+/// (pages first, root last).
 pub fn register_settings_pages_on_controller(
     controller: &mut crate::ui_controller::NativeUiController,
     bindings: &[SettingBinding],
+) -> Result<Vec<String>, String> {
+    register_settings_pages_with_options(controller, bindings, &SettingsRegistrationOptions::default())
+}
+
+/// Register every planned settings page plus the `Options` root menu with
+/// the LLM/reset entries (`registerSettingsMenus` in TS): root holds the
+/// category entries, `LLM options`, the reset entry, and `Back`; the reset
+/// label also registers the `menu:settings:reset-confirm` pair
+/// (`Keep current settings` / `Restore defaults`). Returns the registered
+/// menu ids (pages first, reset-confirm, root last).
+pub fn register_settings_pages_with_options(
+    controller: &mut crate::ui_controller::NativeUiController,
+    bindings: &[SettingBinding],
+    options: &SettingsRegistrationOptions<'_>,
 ) -> Result<Vec<String>, String> {
     use crate::ui_legacy::{UiItemDefinition, UiMenuDefinition, UiRect, UiWindowFlag};
     let pages = plan_settings_pages(bindings);
     let mut ids = Vec::new();
     for page in &pages {
-        controller.register_menu(&page.menu_id, settings_page_menu_definition(page))?;
+        controller.register_menu(
+            &page.menu_id,
+            settings_page_menu_definition_with_registry(page, options.cvars),
+        )?;
         ids.push(page.menu_id.clone());
     }
-    let root_entries = settings_root_entries(bindings);
-    let items = root_entries
+    if let Some(label) = options.reset_label {
+        controller.register_menu(
+            SETTINGS_RESET_CONFIRM_MENU,
+            UiMenuDefinition {
+                name: Some(label.to_string()),
+                full_screen: false,
+                rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+                items: vec![
+                    UiItemDefinition {
+                        name: Some("ui:settings:keep".to_string()),
+                        text: Some("Keep current settings".to_string()),
+                        item_type: 1,
+                        rect: UiRect { x: 64.0, y: 92.0 + 3.0 * 28.0, width: 512.0, height: 28.0 },
+                        flags: UiWindowFlag::Visible.value(),
+                        action: Some(SETTINGS_CLOSE_ACTION.to_string()),
+                        ..UiItemDefinition::default()
+                    },
+                    UiItemDefinition {
+                        name: Some("ui:settings:reset-apply".to_string()),
+                        text: Some("Restore defaults".to_string()),
+                        item_type: 1,
+                        rect: UiRect { x: 64.0, y: 92.0 + 5.0 * 28.0, width: 512.0, height: 28.0 },
+                        flags: UiWindowFlag::Visible.value(),
+                        action: Some(SETTINGS_RESET_APPLY_ACTION.to_string()),
+                        ..UiItemDefinition::default()
+                    },
+                ],
+                ..UiMenuDefinition::default()
+            },
+        )?;
+        ids.push(SETTINGS_RESET_CONFIRM_MENU.to_string());
+    }
+    let mut root_items = settings_root_entries(bindings)
         .iter()
         .enumerate()
-        .map(|(index, (control_id, label, _menu_id))| UiItemDefinition {
+        .map(|(index, (control_id, label, menu_id))| UiItemDefinition {
             name: Some(control_id.clone()),
             text: Some(label.clone()),
             item_type: 1,
@@ -1575,16 +2411,42 @@ pub fn register_settings_pages_on_controller(
                 height: 28.0,
             },
             flags: UiWindowFlag::Visible.value(),
+            action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{menu_id}")),
             ..UiItemDefinition::default()
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let mut next_row = root_items.len();
+    if let Some(llm_root) = options.llm_root {
+        root_items.push(UiItemDefinition {
+            name: Some("ui:settings:llm".to_string()),
+            text: Some("LLM options".to_string()),
+            item_type: 1,
+            rect: UiRect { x: 64.0, y: 92.0 + next_row as f64 * 28.0, width: 512.0, height: 28.0 },
+            flags: UiWindowFlag::Visible.value(),
+            action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{llm_root}")),
+            ..UiItemDefinition::default()
+        });
+        next_row += 1;
+    }
+    if let Some(label) = options.reset_label {
+        root_items.push(UiItemDefinition {
+            name: Some("ui:settings:reset".to_string()),
+            text: Some(label.to_string()),
+            item_type: 1,
+            rect: UiRect { x: 64.0, y: 92.0 + next_row as f64 * 28.0, width: 512.0, height: 28.0 },
+            flags: UiWindowFlag::Visible.value(),
+            action: Some(format!("{SETTINGS_OPEN_ACTION_PREFIX}{SETTINGS_RESET_CONFIRM_MENU}")),
+            ..UiItemDefinition::default()
+        });
+    }
+    root_items.push(settings_back_item());
     controller.register_menu(
         SETTINGS_ROOT_MENU,
         UiMenuDefinition {
             name: Some("Options".to_string()),
             full_screen: false,
             rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
-            items,
+            items: root_items,
             ..UiMenuDefinition::default()
         },
     )?;

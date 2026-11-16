@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use quake_contracts::identity::{ActorId, ClientId};
+use quake_contracts::identity::{create_identity_owner, ActorId, ClientId};
 use quake_contracts::math::Vec3;
 use quake_contracts::protocol::{Q1UserCommand, QwUserCommand, UserCommand};
 use quake_network::endpoint::NetworkAddress;
@@ -25,6 +25,7 @@ use quake_network::q1_constants::{entalpha_encode, entscale_encode};
 use quake_network::qw_constants::{MAX_CLIENTS as QW_MAX_CLIENTS, PROTOCOL_VERSION as QW_PROTOCOL};
 use quake_network::transport::{DatagramLimits, UdpTransport, UNIFIED_DATAGRAM_LIMITS};
 use quake_network::unified_packet::{UnifiedChannel, UnifiedDelivery};
+use quake_world::session::{EngineSession, SessionClient, SessionConnectionKind, SessionMode};
 
 /// `Q1ApplicationPlayer` subset (simulation-independent).
 #[derive(Clone, Debug, PartialEq)]
@@ -303,6 +304,16 @@ impl Q1Host {
         } else {
             Some(slot)
         }
+    }
+
+    /// First free slot in `0..max_clients` (TS `admit` slot scan).
+    pub fn free_slot(&self) -> Option<u32> {
+        (0..self.max_clients).find(|slot| !self.players.contains_key(&(*slot as i32)))
+    }
+
+    /// Player admitted for `client` (TS `carriedPlayer` lookup).
+    pub fn player_for(&self, client: &ClientId) -> Option<Q1ApplicationPlayer> {
+        self.players.values().find(|player| player.client == *client).cloned()
     }
 
     fn resource(&self, path: &str, table: &HashMap<String, i32>) -> Result<i32, String> {
@@ -659,6 +670,16 @@ impl Q3Host {
         }
     }
 
+    /// First free slot in `0..max_clients` (TS slot scan).
+    pub fn free_slot(&self) -> Option<u32> {
+        (0..self.max_clients as u32).find(|slot| !self.players.contains_key(&(*slot as i32)))
+    }
+
+    /// Player admitted for `client` (TS `carriedPlayer` lookup).
+    pub fn player_for(&self, client: &ClientId) -> Option<Q3ApplicationPlayer> {
+        self.players.values().find(|player| player.client == *client).cloned()
+    }
+
     pub fn admit(&mut self, client: ClientId, actor: ActorId, source_entity: i32) -> Result<Q3ApplicationPlayer, String> {
         let slot = self.slot(&client).ok_or_else(|| "Server is full".to_string())?;
         let player = Q3ApplicationPlayer { client, actor, source_entity };
@@ -758,6 +779,16 @@ impl QwHost {
         } else {
             Some(slot)
         }
+    }
+
+    /// First free slot in `0..32` (TS slot scan).
+    pub fn free_slot(&self) -> Option<u32> {
+        (0..QW_MAX_CLIENTS as u32).find(|slot| !self.players.contains_key(&(*slot as i32)))
+    }
+
+    /// Player admitted for `client` (TS `carriedPlayer` lookup).
+    pub fn player_for(&self, client: &ClientId) -> Option<QwApplicationPlayer> {
+        self.players.values().find(|player| player.client == *client).cloned()
     }
 
     pub fn admit(&mut self, client: ClientId, actor: ActorId, source_entity: i32, role: QwRole) -> Result<QwApplicationPlayer, String> {
@@ -1066,6 +1097,376 @@ impl FamilyUnifiedBridge {
 
     pub fn closed(&self) -> bool {
         self.channel.closed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EngineSession-backed session clients for q1/q3/qw hosts over the
+// quake-network transports. Port of the admit/disconnect/carried
+// legs in `createQ1ApplicationServerHost` (`network-q1.ts`),
+// `createQ3ApplicationServerHost` (`network-q3.ts`) and
+// `createQwApplicationServerHost` (`network-qw.ts`): scan for the
+// free slot, `session.createClient(slot)`, `client.connect`,
+// family-host admit, `session.closeClient` on failure; disconnect
+// retires the host player, the session client and the peer.
+// ---------------------------------------------------------------------------
+
+fn network_from_socket(addr: &std::net::SocketAddr) -> NetworkAddress {
+    match addr {
+        std::net::SocketAddr::V4(v4) => NetworkAddress::Ipv4 {
+            host: v4.ip().octets(),
+            port: v4.port(),
+        },
+        std::net::SocketAddr::V6(v6) => NetworkAddress::Ipv6 {
+            host: v6.ip().to_string(),
+            port: v6.port(),
+        },
+    }
+}
+
+fn session_connection_kind(addr: &std::net::SocketAddr) -> SessionConnectionKind {
+    if addr.ip().is_loopback() {
+        SessionConnectionKind::Loopback
+    } else {
+        SessionConnectionKind::Remote
+    }
+}
+
+fn family_session(owner: &str) -> Result<EngineSession, String> {
+    Ok(EngineSession::new(
+        create_identity_owner(owner),
+        SessionMode::Headless,
+    ))
+}
+
+/// Q1 live session: `EngineSession` client + `Q1Host` over
+/// `LiveUdpSession`. Actors and source entities are allocated by
+/// the simulation layer and handed in, as in TS `admitPlayer`.
+pub struct Q1SessionHost {
+    session: EngineSession,
+    udp: LiveUdpSession,
+    host: Q1Host,
+    clients: HashMap<u32, SessionClient>,
+    sockets: HashMap<u32, std::net::SocketAddr>,
+}
+
+impl Q1SessionHost {
+    pub fn new(
+        owner: &str,
+        bind: &str,
+        broadcast: bool,
+        protocol: i32,
+        max_clients: u32,
+        models: Vec<String>,
+        sounds: Vec<String>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            session: family_session(owner)?,
+            udp: LiveUdpSession::bind(bind, broadcast)?,
+            host: Q1Host::new(protocol, max_clients, models, sounds)?,
+            clients: HashMap::new(),
+            sockets: HashMap::new(),
+        })
+    }
+
+    /// `admit`: free slot, session client, connect, host admit.
+    pub fn admit(
+        &mut self,
+        from: &std::net::SocketAddr,
+        actor: ActorId,
+        source_entity: u32,
+    ) -> Result<Q1ApplicationPlayer, String> {
+        let slot = self.host.free_slot().ok_or_else(|| "Server is full".to_string())?;
+        let client = self.session.create_client(slot)?;
+        client.connect(session_connection_kind(from))?;
+        let id = client.id();
+        let address = network_from_socket(from);
+        match self.host.admit(&address, id.clone(), actor, source_entity) {
+            Ok(player) => {
+                self.clients.insert(slot, client);
+                self.sockets.insert(slot, *from);
+                Ok(player)
+            }
+            Err(error) => {
+                let _ = self.session.close_client(&id);
+                Err(error)
+            }
+        }
+    }
+
+    /// `carriedPlayer`: the player an admitted session client owns.
+    pub fn carried_player(&self, client: &ClientId) -> Result<Q1ApplicationPlayer, String> {
+        self.host
+            .player_for(client)
+            .ok_or_else(|| "Carried Q1 player has not been admitted".to_string())
+    }
+
+    /// `disconnect`: host player, session client, peer.
+    pub fn disconnect(&mut self, player: &Q1ApplicationPlayer) {
+        let slot = player.client.slot();
+        self.host.disconnect(player);
+        self.clients.remove(&slot);
+        if let Some(socket) = self.sockets.remove(&slot) {
+            self.udp.remove_peer(&socket);
+        }
+        let _ = self.session.close_client(&player.client);
+    }
+
+    /// `poll`: inbound datagrams, disconnected peers and heartbeat
+    /// destinations for `now` ms.
+    pub fn poll(&mut self, now: u64) -> (Vec<(std::net::SocketAddr, Vec<u8>)>, Vec<std::net::SocketAddr>, Vec<std::net::SocketAddr>) {
+        self.udp.poll(now)
+    }
+
+    pub fn submit(&self, to: std::net::SocketAddr, payload: &[u8]) -> Result<usize, String> {
+        self.udp.submit(to, payload)
+    }
+
+    pub fn send_heartbeats(&mut self, now: u64, active: bool) -> usize {
+        self.udp.send_heartbeats(now, active)
+    }
+
+    pub fn host(&self) -> &Q1Host {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut Q1Host {
+        &mut self.host
+    }
+
+    pub fn session_client(&self, slot: u32) -> Option<&SessionClient> {
+        self.clients.get(&slot)
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.udp.peer_count()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.udp.is_closed()
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        self.udp.close();
+        self.session.close()
+    }
+}
+
+/// Q3 live session: `EngineSession` client + `Q3Host` over
+/// `LiveUdpSession`. Admission runs the password/ping gates from
+/// `Q3AdmissionInputs` before the session client is created.
+pub struct Q3SessionHost {
+    session: EngineSession,
+    udp: LiveUdpSession,
+    host: Q3Host,
+    clients: HashMap<u32, SessionClient>,
+    sockets: HashMap<u32, std::net::SocketAddr>,
+}
+
+impl Q3SessionHost {
+    pub fn new(
+        owner: &str,
+        bind: &str,
+        broadcast: bool,
+        mode: impl Into<String>,
+        guest: bool,
+        max_clients: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            session: family_session(owner)?,
+            udp: LiveUdpSession::bind(bind, broadcast)?,
+            host: Q3Host::new(mode, guest, max_clients)?,
+            clients: HashMap::new(),
+            sockets: HashMap::new(),
+        })
+    }
+
+    /// `connect` gate plus `admit`: password/ping, free slot,
+    /// session client, connect, host admit.
+    pub fn admit(
+        &mut self,
+        from: &std::net::SocketAddr,
+        actor: ActorId,
+        source_entity: i32,
+        inputs: &Q3AdmissionInputs,
+        ping: f64,
+        password: &str,
+    ) -> Result<Q3ApplicationPlayer, String> {
+        Q3Host::admission_check(inputs, ping, password)?;
+        let slot = self.host.free_slot().ok_or_else(|| "Server is full".to_string())?;
+        let client = self.session.create_client(slot)?;
+        client.connect(session_connection_kind(from))?;
+        let id = client.id();
+        match self.host.admit(id.clone(), actor, source_entity) {
+            Ok(player) => {
+                self.clients.insert(slot, client);
+                self.sockets.insert(slot, *from);
+                Ok(player)
+            }
+            Err(error) => {
+                let _ = self.session.close_client(&id);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn carried_player(&self, client: &ClientId) -> Result<Q3ApplicationPlayer, String> {
+        self.host
+            .player_for(client)
+            .ok_or_else(|| "Application has not admitted the Q3 client".to_string())
+    }
+
+    pub fn disconnect(&mut self, player: &Q3ApplicationPlayer) {
+        let slot = player.client.slot();
+        self.host.disconnect(player);
+        self.clients.remove(&slot);
+        if let Some(socket) = self.sockets.remove(&slot) {
+            self.udp.remove_peer(&socket);
+        }
+        let _ = self.session.close_client(&player.client);
+    }
+
+    pub fn poll(&mut self, now: u64) -> (Vec<(std::net::SocketAddr, Vec<u8>)>, Vec<std::net::SocketAddr>, Vec<std::net::SocketAddr>) {
+        self.udp.poll(now)
+    }
+
+    pub fn submit(&self, to: std::net::SocketAddr, payload: &[u8]) -> Result<usize, String> {
+        self.udp.submit(to, payload)
+    }
+
+    pub fn send_heartbeats(&mut self, now: u64, active: bool) -> usize {
+        self.udp.send_heartbeats(now, active)
+    }
+
+    pub fn host(&self) -> &Q3Host {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut Q3Host {
+        &mut self.host
+    }
+
+    pub fn session_client(&self, slot: u32) -> Option<&SessionClient> {
+        self.clients.get(&slot)
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.udp.peer_count()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.udp.is_closed()
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        self.udp.close();
+        self.session.close()
+    }
+}
+
+/// QW live session: `EngineSession` client + `QwHost` over
+/// `LiveUdpSession`.
+pub struct QwSessionHost {
+    session: EngineSession,
+    udp: LiveUdpSession,
+    host: QwHost,
+    clients: HashMap<u32, SessionClient>,
+    sockets: HashMap<u32, std::net::SocketAddr>,
+}
+
+impl QwSessionHost {
+    pub fn new(
+        owner: &str,
+        bind: &str,
+        broadcast: bool,
+        models: Vec<String>,
+        sounds: Vec<String>,
+        server_count: i64,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            session: family_session(owner)?,
+            udp: LiveUdpSession::bind(bind, broadcast)?,
+            host: QwHost::new(models, sounds, server_count)?,
+            clients: HashMap::new(),
+            sockets: HashMap::new(),
+        })
+    }
+
+    pub fn admit(
+        &mut self,
+        from: &std::net::SocketAddr,
+        actor: ActorId,
+        source_entity: i32,
+        role: QwRole,
+    ) -> Result<QwApplicationPlayer, String> {
+        let slot = self.host.free_slot().ok_or_else(|| "Server is full".to_string())?;
+        let client = self.session.create_client(slot)?;
+        client.connect(session_connection_kind(from))?;
+        let id = client.id();
+        match self.host.admit(id.clone(), actor, source_entity, role) {
+            Ok(player) => {
+                self.clients.insert(slot, client);
+                self.sockets.insert(slot, *from);
+                Ok(player)
+            }
+            Err(error) => {
+                let _ = self.session.close_client(&id);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn carried_player(&self, client: &ClientId) -> Result<QwApplicationPlayer, String> {
+        self.host
+            .player_for(client)
+            .ok_or_else(|| "Application has not admitted the QW client".to_string())
+    }
+
+    pub fn disconnect(&mut self, player: &QwApplicationPlayer) {
+        let slot = player.client.slot();
+        self.host.disconnect(player);
+        self.clients.remove(&slot);
+        if let Some(socket) = self.sockets.remove(&slot) {
+            self.udp.remove_peer(&socket);
+        }
+        let _ = self.session.close_client(&player.client);
+    }
+
+    pub fn poll(&mut self, now: u64) -> (Vec<(std::net::SocketAddr, Vec<u8>)>, Vec<std::net::SocketAddr>, Vec<std::net::SocketAddr>) {
+        self.udp.poll(now)
+    }
+
+    pub fn submit(&self, to: std::net::SocketAddr, payload: &[u8]) -> Result<usize, String> {
+        self.udp.submit(to, payload)
+    }
+
+    pub fn send_heartbeats(&mut self, now: u64, active: bool) -> usize {
+        self.udp.send_heartbeats(now, active)
+    }
+
+    pub fn host(&self) -> &QwHost {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut QwHost {
+        &mut self.host
+    }
+
+    pub fn session_client(&self, slot: u32) -> Option<&SessionClient> {
+        self.clients.get(&slot)
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.udp.peer_count()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.udp.is_closed()
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        self.udp.close();
+        self.session.close()
     }
 }
 

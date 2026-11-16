@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use quake_contracts::math::{vec3, Vec3};
+use quake_contracts::scene::{DecodedWorld, Q3BspSurfaceKind};
 
 use super::aas::AasAsset;
 use super::nav::{KexKind, KexNavigationAsset, TraversalHint};
@@ -330,9 +331,10 @@ fn clear(world: &dyn NavWorld, profile: &NavigationProfile, start: Vec3, end: Ve
 // ---------------------------------------------------------------------------
 // Constructed navigation (`bots/navigation/construct.ts`).
 // Geometry sampling (polygon/patch ground-face probes and leaf
-// centers over `DecodedWorld`) stays caller-provided; this live
-// layer owns grounding, deduplication, edge linking, connection
-// resolution, and clustering over the injected candidates.
+// centers over `DecodedWorld`) is ported here as
+// [`geometry_candidates`] / [`leaf_candidates`]; the live layer
+// owns grounding, deduplication, edge linking, connection
+// resolution, and clustering over the sampled candidates.
 // ---------------------------------------------------------------------------
 
 /// Construction limits (`constructNavigation` options).
@@ -490,11 +492,338 @@ pub fn edge_travel_seconds(from: Vec3, to: Vec3) -> f64 {
     (distance(from, to) / 320.0).max(0.01)
 }
 
+// ---------------------------------------------------------------------------
+// Geometry sampling (`bots/navigation/construct.ts`): polygon/patch
+// ground-face probes and leaf centers over `DecodedWorld`.
+// ---------------------------------------------------------------------------
+
+/// Decoded-world kind string (`geometry.kind` in `construct.ts`).
+pub fn decoded_world_kind(geometry: &DecodedWorld) -> &'static str {
+    match geometry {
+        DecodedWorld::Q1(_) => "q1-bsp",
+        DecodedWorld::Q2(_) => "q2-bsp",
+        DecodedWorld::Q3(_) => "q3-bsp",
+    }
+}
+
+/// `triangleNormal` (`construct.ts`): normalized cross of `b - a`
+/// and `c - a`; a zero-length result stays the zero vector.
+fn triangle_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ax = a.x as f64;
+    let ay = a.y as f64;
+    let az = a.z as f64;
+    let bx = b.x as f64 - ax;
+    let by = b.y as f64 - ay;
+    let bz = b.z as f64 - az;
+    let cx = c.x as f64 - ax;
+    let cy = c.y as f64 - ay;
+    let cz = c.z as f64 - az;
+    let x = by * cz - bz * cy;
+    let y = bz * cx - bx * cz;
+    let z = bx * cy - by * cx;
+    let length = (x * x + y * y + z * z).sqrt();
+    if length == 0.0 {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    vec3((x / length) as f32, (y / length) as f32, (z / length) as f32)
+}
+
+/// `inside` (`construct.ts`): same-sign cross test over the
+/// polygon edges with a `0.001` tolerance band.
+fn point_inside_polygon(point: Vec3, polygon: &[Vec3]) -> bool {
+    let px = point.x as f64;
+    let py = point.y as f64;
+    let mut sign = 0.0f64;
+    let count = polygon.len();
+    for index in 0..count {
+        let a = polygon[index];
+        let b = polygon[(index + 1) % count];
+        let cross = (b.x as f64 - a.x as f64) * (py - a.y as f64)
+            - (b.y as f64 - a.y as f64) * (px - a.x as f64);
+        if cross.abs() < 0.001 {
+            continue;
+        }
+        let next = cross.signum();
+        if sign != 0.0 && next != sign {
+            return false;
+        }
+        sign = next;
+    }
+    true
+}
+
+/// `polygonCandidates` (`construct.ts`): the polygon center, the
+/// center-to-vertex midpoints, and the `spacing` grid points inside
+/// the polygon, published in that order.
+fn polygon_candidates(
+    polygon: &[Vec3],
+    normal: Vec3,
+    spacing: f64,
+    source: NavigationSource,
+    out: &mut Vec<ConstructionCandidate>,
+) {
+    if polygon.len() < 3 || (normal.z as f64) <= 0.0 {
+        return;
+    }
+    let count = polygon.len() as f64;
+    let mut center = vec3(0.0, 0.0, 0.0);
+    for point in polygon {
+        center.x += point.x / count as f32;
+        center.y += point.y / count as f32;
+        center.z += point.z / count as f32;
+    }
+    out.push(ConstructionCandidate { point: center, source });
+    for vertex in polygon {
+        out.push(ConstructionCandidate { point: midpoint(center, *vertex), source });
+    }
+    let first = polygon[0];
+    let nx = normal.x as f64;
+    let ny = normal.y as f64;
+    let nz = normal.z as f64;
+    let plane = first.x as f64 * nx + first.y as f64 * ny + first.z as f64 * nz;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for point in polygon {
+        min_x = min_x.min(point.x as f64);
+        max_x = max_x.max(point.x as f64);
+        min_y = min_y.min(point.y as f64);
+        max_y = max_y.max(point.y as f64);
+    }
+    let mut x = (min_x / spacing).ceil() * spacing;
+    while x <= max_x {
+        let mut y = (min_y / spacing).ceil() * spacing;
+        while y <= max_y {
+            let point = vec3(
+                x as f32,
+                y as f32,
+                ((plane - x * nx - y * ny) / nz) as f32,
+            );
+            if point_inside_polygon(point, polygon) {
+                out.push(ConstructionCandidate { point, source });
+            }
+            y += spacing;
+        }
+        x += spacing;
+    }
+}
+
+/// `geometryCandidates` (`construct.ts`): ground-face probe
+/// candidates over decoded BSP geometry. Q1/Q2 faces walk the
+/// surface-edge loops with back-face flipped normals; Q3 surfaces
+/// walk patch grids and triangle index triples with authored-normal
+/// flips. `slope` is `profile.minimumFloorNormal`.
+pub fn geometry_candidates(
+    geometry: &DecodedWorld,
+    spacing: f64,
+    slope: f64,
+) -> Result<Vec<ConstructionCandidate>, String> {
+    if !spacing.is_finite() || spacing <= 0.0 {
+        return Err("Invalid navigation construction limits".to_string());
+    }
+    let mut out: Vec<ConstructionCandidate> = Vec::new();
+    match geometry {
+        DecodedWorld::Q1(world) => {
+            let Some(model) = world.models.first() else {
+                return Err("Navigation construction requires a world model".to_string());
+            };
+            for index in model.faces.first..(model.faces.first + model.faces.count) {
+                let face = at(&world.faces, index as usize)?;
+                let plane = at(&world.planes, face.plane as usize)?;
+                let sign = if face.back { -1.0 } else { 1.0 };
+                let normal = vec3(
+                    plane.plane.normal.x * sign,
+                    plane.plane.normal.y * sign,
+                    plane.plane.normal.z * sign,
+                );
+                if (normal.z as f64) < slope {
+                    continue;
+                }
+                let mut polygon: Vec<Vec3> = Vec::new();
+                for edge_index in face.edges.first..(face.edges.first + face.edges.count) {
+                    let signed = *at(&world.surface_edges, edge_index as usize)?;
+                    let edge = at(&world.edges, signed.unsigned_abs() as usize)?;
+                    let vertex = at(&world.vertices, edge.vertices[if signed < 0 { 1 } else { 0 }] as usize)?;
+                    polygon.push(*vertex);
+                }
+                polygon_candidates(
+                    &polygon,
+                    normal,
+                    spacing,
+                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None },
+                    &mut out,
+                );
+            }
+        }
+        DecodedWorld::Q2(world) => {
+            let Some(model) = world.models.first() else {
+                return Err("Navigation construction requires a world model".to_string());
+            };
+            for index in model.faces.first..(model.faces.first + model.faces.count) {
+                let face = at(&world.faces, index as usize)?;
+                let plane = at(&world.planes, face.plane as usize)?;
+                let sign = if face.back { -1.0 } else { 1.0 };
+                let normal = vec3(
+                    plane.plane.normal.x * sign,
+                    plane.plane.normal.y * sign,
+                    plane.plane.normal.z * sign,
+                );
+                if (normal.z as f64) < slope {
+                    continue;
+                }
+                let mut polygon: Vec<Vec3> = Vec::new();
+                for edge_index in face.edges.first..(face.edges.first + face.edges.count) {
+                    let signed = *at(&world.surface_edges, edge_index as usize)?;
+                    let edge = at(&world.edges, signed.unsigned_abs() as usize)?;
+                    let vertex = at(&world.vertices, edge.vertices[if signed < 0 { 1 } else { 0 }] as usize)?;
+                    polygon.push(*vertex);
+                }
+                polygon_candidates(
+                    &polygon,
+                    normal,
+                    spacing,
+                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None },
+                    &mut out,
+                );
+            }
+        }
+        DecodedWorld::Q3(world) => {
+            let Some(model) = world.models.first() else {
+                return Err("Navigation construction requires a world model".to_string());
+            };
+            for index in model.surfaces.first..(model.surfaces.first + model.surfaces.count) {
+                let surface = at(&world.surfaces, index as usize)?;
+                let source =
+                    NavigationSource::Constructed { surface: Some(index as u32), leaf: None };
+                if surface.kind == Q3BspSurfaceKind::Flare {
+                    continue;
+                }
+                if surface.kind == Q3BspSurfaceKind::Patch {
+                    for row in 0..(surface.height - 1) {
+                        for column in 0..(surface.width - 1) {
+                            let first = surface.vertices.first + row * surface.width + column;
+                            let polygon = [
+                                at(&world.vertices, first as usize)?.position,
+                                at(&world.vertices, (first + 1) as usize)?.position,
+                                at(&world.vertices, (first + surface.width + 1) as usize)?.position,
+                                at(&world.vertices, (first + surface.width) as usize)?.position,
+                            ];
+                            let mut normal = triangle_normal(polygon[0], polygon[1], polygon[2]);
+                            let authored = at(&world.vertices, first as usize)?.normal;
+                            if normal.x * authored.x + normal.y * authored.y + normal.z * authored.z
+                                < 0.0
+                            {
+                                normal = vec3(-normal.x, -normal.y, -normal.z);
+                            }
+                            if (normal.z as f64) >= slope {
+                                polygon_candidates(&polygon, normal, spacing, source, &mut out);
+                            }
+                        }
+                    }
+                } else {
+                    let mut offset = surface.indices.first;
+                    while offset + 2 < surface.indices.first + surface.indices.count {
+                        let slots = [
+                            surface.vertices.first + at(&world.indices, offset as usize)?,
+                            surface.vertices.first + at(&world.indices, (offset + 1) as usize)?,
+                            surface.vertices.first + at(&world.indices, (offset + 2) as usize)?,
+                        ];
+                        let polygon = [
+                            at(&world.vertices, slots[0] as usize)?.position,
+                            at(&world.vertices, slots[1] as usize)?.position,
+                            at(&world.vertices, slots[2] as usize)?.position,
+                        ];
+                        let mut normal = triangle_normal(polygon[0], polygon[1], polygon[2]);
+                        let authored = at(&world.vertices, slots[0] as usize)?.normal;
+                        if normal.x * authored.x + normal.y * authored.y + normal.z * authored.z
+                            < 0.0
+                        {
+                            normal = vec3(-normal.x, -normal.y, -normal.z);
+                        }
+                        if (normal.z as f64) >= slope {
+                            polygon_candidates(&polygon, normal, spacing, source, &mut out);
+                        }
+                        offset += 3;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Leaf-center candidates (the `constructNavigation` leaf loop):
+/// one candidate per decoded leaf at its bounds midpoint. The
+/// contents gate (`(medium & 9) != 0 && (medium & 6) == 0`) needs
+/// the live world and is applied by [`construct_from_geometry`].
+pub fn leaf_candidates(geometry: &DecodedWorld) -> Vec<ConstructionCandidate> {
+    match geometry {
+        DecodedWorld::Q1(world) => world
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| ConstructionCandidate {
+                point: midpoint(leaf.bounds.min, leaf.bounds.max),
+                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+            })
+            .collect(),
+        DecodedWorld::Q2(world) => world
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| ConstructionCandidate {
+                point: midpoint(leaf.bounds.min, leaf.bounds.max),
+                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+            })
+            .collect(),
+        DecodedWorld::Q3(world) => world
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(index, leaf)| ConstructionCandidate {
+                point: midpoint(leaf.bounds.min, leaf.bounds.max),
+                source: NavigationSource::Constructed { surface: None, leaf: Some(index as u32) },
+            })
+            .collect(),
+    }
+}
+
+/// Full constructed-navigation pipeline (`constructNavigation`
+/// `load.ts` path): sample ground-face probes and leaf centers
+/// over `geometry`, contents-gate the leaf centers over the live
+/// world, then ground/link the combined candidates.
+pub fn construct_from_geometry(
+    map: &NavMapIdentity,
+    profile: &NavigationProfile,
+    world: &dyn NavWorld,
+    geometry: &DecodedWorld,
+    limits: &ConstructionLimits,
+    connections: &[NavigationConnection],
+) -> Result<NavigationGraph, String> {
+    // Error precedence mirrors `constructNavigation`: profile,
+    // identity, and limits validate before any sampling runs.
+    validate_profile(profile)?;
+    if map.format != decoded_world_kind(geometry) {
+        return Err("Navigation map identity and decoded geometry disagree".to_string());
+    }
+    validate_construction_limits(limits)?;
+    let mut candidates = geometry_candidates(geometry, limits.spacing, profile.minimum_floor_normal)?;
+    for center in leaf_candidates(geometry) {
+        let medium = world.contents_for(profile, center.point);
+        if (medium & 9) != 0 && (medium & 6) == 0 {
+            candidates.push(center);
+        }
+    }
+    construct_navigation(map, decoded_world_kind(geometry), profile, world, &candidates, limits, connections)
+}
+
 /// `constructNavigation` (`construct.ts`) over injected
 /// ground-face candidates. `geometry_kind` is the decoded-world
 /// kind (`map.format` agreement mirrors the TS identity check);
-/// `candidates` are the polygon/patch probe products (BSP
-/// geometry sampling lives outside this crate, host remainder).
+/// `candidates` are the polygon/patch probe products (see
+/// [`geometry_candidates`] / [`construct_from_geometry`] for the
+/// sampled path over `DecodedWorld`).
 pub fn construct_navigation(
     map: &NavMapIdentity,
     geometry_kind: &str,
@@ -717,7 +1046,8 @@ pub fn construct_navigation(
 
 /// `NavigationConstructionProvider` over injected candidates:
 /// wires [`construct_navigation`] into the `load.ts` pipeline.
-/// BSP geometry sampling stays host-provided via `candidates`.
+/// For decoded BSP geometry, use [`construct_from_geometry`],
+/// which samples candidates via [`geometry_candidates`].
 pub struct CandidateConstructionProvider {
     pub candidates: Vec<ConstructionCandidate>,
     pub limits: ConstructionLimits,

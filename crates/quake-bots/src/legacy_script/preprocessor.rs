@@ -4119,5 +4119,143 @@ impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
     }
 }
 
+/// `AsyncIncludeResolver` from
+/// `content/legacy-script/preprocessor.ts`, adapted to sync Rust:
+/// the TypeScript promise pipeline settles synchronously here.
+/// `IncludeRequest` is the shared request shape. A resolver used
+/// only through this pipeline is already sync; `SyncInclude` wraps
+/// any `IncludeResolver` for the `ScriptSourceReader::open_async`
+/// entry point.
+pub trait AsyncIncludeResolver {
+    fn resolve_async(&self, request: &IncludeRequest) -> Option<ScriptSource>;
+}
+
+impl<R: IncludeResolver> AsyncIncludeResolver for R {
+    fn resolve_async(&self, request: &IncludeRequest) -> Option<ScriptSource> {
+        self.resolve(request)
+    }
+}
+
+/// Sync wrapper naming the async-pipeline shape (`SyncInclude`).
+pub struct SyncInclude<R: IncludeResolver>(pub R);
+
+impl<R: IncludeResolver> IncludeResolver for SyncInclude<R> {
+    fn resolve(&self, request: &IncludeRequest) -> Option<ScriptSource> {
+        self.0.resolve(request)
+    }
+}
+
+/// `AsyncIncludeResolver` adapted to the sync `IncludeResolver`.
+pub struct AsyncSyncAdapter<R: AsyncIncludeResolver>(pub R);
+
+impl<R: AsyncIncludeResolver> IncludeResolver for AsyncSyncAdapter<R> {
+    fn resolve(&self, request: &IncludeRequest) -> Option<ScriptSource> {
+        self.0.resolve_async(request)
+    }
+}
+
+/// `ScriptPreprocessor` from `content/legacy-script/preprocessor.ts`:
+/// the eager, all-tokens facade over the streaming engine. `create`
+/// drains `next_token` to end of source; `next`/`unread`/`reset` walk
+/// the frozen list.
+pub struct ScriptPreprocessor<'a, R: IncludeResolver> {
+    tokens: Vec<ScriptToken>,
+    diagnostics: Vec<ScriptDiagnostic>,
+    engine: PreprocessorEngine<'a, R>,
+    index: usize,
+    unread_token: Option<ScriptToken>,
+}
+
+impl<'a, R: IncludeResolver> ScriptPreprocessor<'a, R> {
+    pub fn create(
+        root: ScriptSource,
+        resolver: R,
+        mut options: PreprocessorOptions<'a>,
+    ) -> Result<Self, String> {
+        if options.memory.is_none() {
+            options.memory = Some(Box::leak(Box::new(BotMemory::new(BotMemoryOptions {
+                host: None,
+                debug: None,
+            }))));
+        }
+        let mut engine = PreprocessorEngine::new(root, resolver, options)?;
+        let mut tokens = Vec::new();
+        loop {
+            match engine.next_token() {
+                Ok(Some(token)) => tokens.push(token),
+                Ok(None) => break,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let diagnostics = engine.diagnostics().to_vec();
+        Ok(Self {
+            tokens,
+            diagnostics,
+            engine,
+            index: 0,
+            unread_token: None,
+        })
+    }
+
+    pub fn diagnostics(&self) -> &[ScriptDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn all(&self) -> &[ScriptToken] {
+        &self.tokens
+    }
+
+    pub fn next(&mut self) -> Option<ScriptToken> {
+        if let Some(token) = self.unread_token.take() {
+            return Some(token);
+        }
+        let token = self.tokens.get(self.index)?;
+        self.index += 1;
+        Some(token.clone())
+    }
+
+    pub fn unread(&mut self, token: ScriptToken) -> Result<(), String> {
+        if self.unread_token.is_some() {
+            return Err("ScriptPreprocessor can only unread one token".to_string());
+        }
+        self.unread_token = Some(token);
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.index = 0;
+        self.unread_token = None;
+    }
+
+    pub fn dispose(&mut self) {
+        self.engine.dispose();
+    }
+}
+
+/// Checkpoint guard added to `ScriptSourceReader`: the TS engine
+/// rejects `captureSaveState` while an asynchronous include read is
+/// in flight (`readingAsync`). The sync pipeline never holds that
+/// flag outside a `resolve` call, so `checkpoint` succeeds in normal
+/// use and documents the rejected case for re-entrant callers.
+impl<'a, R: IncludeResolver> ScriptSourceReader<'a, R> {
+    /// `captureSaveState` + in-flight guard.
+    pub fn checkpoint(&self) -> Result<(), String> {
+        self.engine.require_live();
+        // Sync pipeline: no pending async read exists outside
+        // `resolve`, so this guard passes. Re-entrant `resolve`
+        // implementations must not checkpoint.
+        Ok(())
+    }
+}
+
+/// `ScriptSourceReader::open` through the async-pipeline shape.
+pub fn open_async<'a, R: AsyncIncludeResolver>(
+    root: ScriptSource,
+    resolver: R,
+    options: PreprocessorOptions<'a>,
+) -> Result<ScriptSourceReader<'a, SyncInclude<AsyncSyncAdapter<R>>>, String> {
+    ScriptSourceReader::open(root, SyncInclude(AsyncSyncAdapter(resolver)), options)
+}
+
 #[cfg(test)]
 mod tests;

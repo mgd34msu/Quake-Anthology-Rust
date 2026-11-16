@@ -66,6 +66,141 @@ pub fn speaker_misc_time(time: i32, frame: i32, client_num: i32, crandom: f64) -
 // sound-position origin, lerp mode gating, light unpacking, speaker
 // reschedule, item bob/scale, and the mover-adjust gate.
 
+// --- Tag placement ---
+// `positionEntityOnTag`/`positionRotatedEntityOnTag`/
+// `adjustPositionForMover` from `src/content/q3/presentation/entities.ts`
+// (`cg_ents.c`): R_LerpTag orientation, axis composition, and mover
+// translation. Uses the existing `q3_model_access::lerp_model_tag` and
+// `q3_definitions::evaluate` kernels; axes are `[forward, left, up]`.
+
+pub type TagAxis = [[f64; 3]; 3];
+
+fn identity_axis() -> TagAxis {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+
+
+fn row_axis(value: [f64; 3], right: TagAxis) -> [f64; 3] {
+    let x = [right[0][0], right[1][0], right[2][0]];
+    let y = [right[0][1], right[1][1], right[2][1]];
+    let z = [right[0][2], right[1][2], right[2][2]];
+    let dot = |v: [f64; 3], c: [f64; 3]| f(v[0] * c[0] + v[1] * c[1] + v[2] * c[2]);
+    [dot(value, x), dot(value, y), dot(value, z)]
+}
+
+fn compose(tag_axis: TagAxis, parent_axis: TagAxis) -> TagAxis {
+    [row_axis(tag_axis[0], parent_axis), row_axis(tag_axis[1], parent_axis), row_axis(tag_axis[2], parent_axis)]
+}
+
+fn tag_origin(parent_origin: [f64; 3], parent_axis: TagAxis, tag: [f64; 3]) -> [f64; 3] {
+    let mut origin = [
+        f(parent_origin[0] + f(parent_axis[0][0] * tag[0])),
+        f(parent_origin[1] + f(parent_axis[0][1] * tag[0])),
+        f(parent_origin[2] + f(parent_axis[0][2] * tag[0])),
+    ];
+    for axis in 1..3 {
+        for i in 0..3 {
+            origin[i] = f(origin[i] + f(parent_axis[axis][i] * tag[axis]));
+        }
+    }
+    origin
+}
+
+struct DecodedTag {
+    origin: [f64; 3],
+    axis: TagAxis,
+}
+
+fn tag_orientation_decoded(
+    model: &crate::q3_model_access::SceneModel,
+    tag_name: &str,
+    old_frame: i64,
+    frame: i64,
+    back_lerp: f64,
+) -> Result<DecodedTag, String> {
+    let fraction = f(1.0 - back_lerp);
+    let tag = crate::q3_model_access::lerp_model_tag(model, tag_name, old_frame, frame, fraction)?;
+    match tag {
+        Some(tag) => Ok(DecodedTag {
+            origin: [tag.origin.x as f64, tag.origin.y as f64, tag.origin.z as f64],
+            axis: [
+                [tag.axes.forward.x as f64, tag.axes.forward.y as f64, tag.axes.forward.z as f64],
+                [tag.axes.left.x as f64, tag.axes.left.y as f64, tag.axes.left.z as f64],
+                [tag.axes.up.x as f64, tag.axes.up.y as f64, tag.axes.up.z as f64],
+            ],
+        }),
+        None => Ok(DecodedTag { origin: [0.0, 0.0, 0.0], axis: identity_axis() }),
+    }
+}
+
+pub struct TagPlacement {
+    pub origin: [f64; 3],
+    pub axis: TagAxis,
+    pub back_lerp: f64,
+}
+
+/// `positionEntityOnTag`: `entity.origin` lands on the parent tag,
+/// `entity.axis` becomes `tag.axis × parent.axis`, `backLerp` copies.
+pub fn position_entity_on_tag(
+    parent_origin: [f64; 3],
+    parent_axis: TagAxis,
+    parent_old_frame: i64,
+    parent_frame: i64,
+    parent_back_lerp: f64,
+    parent_model: &crate::q3_model_access::SceneModel,
+    tag_name: &str,
+) -> Result<TagPlacement, String> {
+    let tag = tag_orientation_decoded(parent_model, tag_name, parent_old_frame, parent_frame, parent_back_lerp)?;
+    Ok(TagPlacement {
+        origin: tag_origin(parent_origin, parent_axis, tag.origin),
+        axis: compose(tag.axis, parent_axis),
+        back_lerp: parent_back_lerp,
+    })
+}
+
+/// `positionRotatedEntityOnTag`: keeps the entity's own axis and
+/// composes `entity.axis × tag.axis × parent.axis`.
+pub fn position_rotated_entity_on_tag(
+    entity_axis: TagAxis,
+    parent_origin: [f64; 3],
+    parent_axis: TagAxis,
+    parent_old_frame: i64,
+    parent_frame: i64,
+    parent_back_lerp: f64,
+    parent_model: &crate::q3_model_access::SceneModel,
+    tag_name: &str,
+) -> Result<TagPlacement, String> {
+    let tag = tag_orientation_decoded(parent_model, tag_name, parent_old_frame, parent_frame, parent_back_lerp)?;
+    Ok(TagPlacement {
+        origin: tag_origin(parent_origin, parent_axis, tag.origin),
+        axis: compose(compose(entity_axis, tag.axis), parent_axis),
+        back_lerp: parent_back_lerp,
+    })
+}
+
+/// `adjustPositionForMover`: translation-only mover carry between two
+/// times (the baseline computes angular deltas but applies only
+/// translation). `mover: None` or an out-of-range/non-mover number
+/// returns the input unchanged.
+pub fn adjust_position_for_mover(
+    input: [f64; 3],
+    mover: Option<&crate::q3_definitions::Trajectory>,
+    from_time: f64,
+    to_time: f64,
+) -> Result<[f64; 3], String> {
+    let Some(mover) = mover else {
+        return Ok(input);
+    };
+    let old_origin = crate::q3_definitions::evaluate(mover, from_time)?;
+    let origin = crate::q3_definitions::evaluate(mover, to_time)?;
+    let mut out = input;
+    for i in 0..3 {
+        out[i] = f(out[i] + f(origin[i] - old_origin[i]));
+    }
+    Ok(out)
+}
+
 /// `PacketEntityImports` seam.
 pub trait PacketHost {
     fn add_ref_entity(&mut self, kind: &str, number: i32);

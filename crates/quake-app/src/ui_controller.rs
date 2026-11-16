@@ -18,10 +18,18 @@ use quake_contracts::ui::{
     CenterPrintState, InputBinding, SeatInputEvent, SeatInputEventKind, SeatInputFocus, SeatUiState, UiDrawCommand, UiDrawContext,
 };
 
+use crate::app_startup_library::{
+    LibraryEntry, ScopeViews, activate_entry, can_submit_create, filter_entries, library_row, normalize_selection, open_enabled,
+    status_text as library_status_text,
+};
+use crate::app_startup_saves::{StartupSaveList, StartupSaveRow};
+use crate::mod_menu::{MOD_MENU, ModMenuRow, can_toggle, filter_rows as filter_mod_rows, status_message as mod_status_message};
+use crate::saved_game_menu::{CONFIRM_MENU, LOAD_MENU, NAME_MENU, SAVE_MENU, unavailable_reason as save_unavailable_reason};
 use crate::ui_accessibility::{Appearance, ColorMode, SkinColors, accessible_colors};
 use crate::ui_layout::{Rect as LayoutRect, fit_ui};
 use crate::ui_legacy::{
-    UiItemDefinition, UiItemTypeCode, UiMenuDefinition, UiRect, hud_status_rows, hud_vital_rects, parse_menu_source,
+    UiEditFieldDefinition, UiItemDefinition, UiItemTypeCode, UiListBoxDefinition, UiMenuDefinition, UiRect, UiWindowFlag,
+    hud_status_rows, hud_vital_rects, parse_menu_source,
 };
 use crate::ui_preferences::UiPreferences;
 use crate::ui_skin::{UiSkin, nine_slice};
@@ -183,6 +191,85 @@ pub fn control_from_item(menu_index: usize, item: &UiItemDefinition) -> NativeCo
         action: item.action.clone(),
         masked: false,
     }
+}
+
+/// Menu row geometry (`menuRow` in `ui/common/layout.ts`): x 64, y 92 + 28
+/// per row, width 512, height 28.
+pub fn menu_row(row: usize) -> UiRect {
+    UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width: 512.0, height: 28.0 }
+}
+
+/// Menu row with an explicit width (settings pages use width 496).
+pub fn menu_row_with_width(row: usize, width: f64) -> UiRect {
+    UiRect { x: 64.0, y: 92.0 + row as f64 * 28.0, width, height: 28.0 }
+}
+
+/// Plain activating button (`buttonControl` in `ui/common/controls.ts`):
+/// menus wrap this with their own id prefix and row geometry. The `activate`
+/// closure becomes the control's `action` script, which the controller
+/// drains as a [`UiControllerEvent::Script`].
+pub fn button_control(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    rect: UiRect,
+    action: Option<String>,
+    enabled: bool,
+) -> NativeControl {
+    NativeControl {
+        id: id.into(),
+        label: label.into(),
+        rect,
+        enabled,
+        visible: true,
+        kind: NativeControlKind::Button,
+        checked: false,
+        slider_min: 0.0,
+        slider_max: 0.0,
+        slider_step: 0.0,
+        slider_value: 0.0,
+        choice_labels: Vec::new(),
+        choice_selected: None,
+        text: String::new(),
+        max_chars: 0,
+        list_rows: Vec::new(),
+        list_selected: None,
+        action,
+        masked: false,
+    }
+}
+
+/// Greedy word wrap at `width` characters (`wrapWords` in
+/// `ui/common/controls.ts`): a word longer than the width is split rather
+/// than overflowing. Width counts characters (TS slices UTF-16 code units).
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut rest: Vec<char> = word.chars().collect();
+        loop {
+            let piece: String = rest.iter().take(width).collect();
+            let last = rest.len() <= width;
+            if !line.is_empty() && line.chars().count() + 1 + piece.chars().count() > width {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&piece);
+            if last {
+                break;
+            }
+            rest = rest[width..].to_vec();
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// Per-menu cursor state (`MenuCursor` in `controller.ts`).
@@ -372,6 +459,28 @@ impl NativeUiController {
     pub fn take_events(&mut self) -> Vec<UiControllerEvent> {
         std::mem::take(&mut self.events)
     }
+
+    /// Current input bindings (`SeatInput.bindings` in `bindings.ts`).
+    pub fn bindings(&self) -> &[InputBinding] {
+        &self.bindings
+    }
+
+    /// Look up the target bound to `input` (`input.binding(...)`).
+    pub fn binding_for(&self, input: &quake_contracts::ui::PhysicalInput) -> Option<&InputBinding> {
+        self.bindings.iter().find(|binding| &binding.input == input)
+    }
+
+    /// Bind `input` to `target`, replacing any existing binding for it
+    /// (`input.bind(...)` in `bindings.ts`).
+    pub fn bind(&mut self, input: quake_contracts::ui::PhysicalInput, target: quake_contracts::ui::InputBindingTarget) {
+        self.bindings.retain(|binding| binding.input != input);
+        self.bindings.push(InputBinding { input, target });
+    }
+
+    /// Unbind `input` (`input.unbind(...)` in `bindings.ts`).
+    pub fn unbind(&mut self, input: &quake_contracts::ui::PhysicalInput) {
+        self.bindings.retain(|binding| &binding.input != input);
+    }
     /// Control text (test/verification surface).
     pub fn control_text(&self, id: &str) -> Option<&str> {
         self.controls.get(id).map(|c| c.text.as_str())
@@ -379,6 +488,44 @@ impl NativeUiController {
     /// Slider value (test/verification surface).
     pub fn slider_value(&self, id: &str) -> Option<f64> {
         self.controls.get(id).map(|c| c.slider_value)
+    }
+
+    /// Sync a list control's rows after registration (TS factories re-run
+    /// per open; Rust definitions snapshot, so the host pushes live rows
+    /// through this setter before opening the menu).
+    pub fn set_control_list(&mut self, id: &str, rows: Vec<NativeListRow>, selected: Option<usize>) -> bool {
+        match self.controls.get_mut(id) {
+            Some(control) => {
+                control.list_rows = rows;
+                control.list_selected = selected;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sync a text-entry control's text after registration (see
+    /// [`NativeUiController::set_control_list`]).
+    pub fn set_control_text(&mut self, id: &str, text: String) -> bool {
+        match self.controls.get_mut(id) {
+            Some(control) => {
+                control.text = text;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sync a control's enabled state after registration (see
+    /// [`NativeUiController::set_control_list`]).
+    pub fn set_control_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        match self.controls.get_mut(id) {
+            Some(control) => {
+                control.enabled = enabled;
+                true
+            }
+            None => false,
+        }
     }
 
     fn emit_focus(&mut self) {
@@ -2042,6 +2189,701 @@ pub fn gameplay_defaults() -> Vec<SettingSpec> {
         spec("difficulty", "Difficulty", "gameplay", "Game", SettingKind::Choice, 0.0, 2.0, 1.0),
         spec("timedemo", "Timedemo", "gameplay", "Game", SettingKind::Toggle, 0.0, 1.0, 1.0),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// Library / mods / saved-game menus (`registerLibraryMenu` in
+// `ui/library/menu.ts`, `registerModMenu` in `ui/mods/menu.ts`,
+// `registerSavedGameMenus` in `ui/saves/menu.ts`): control definitions plus
+// live `NativeUiController` registration. Pure kernels (filtering,
+// selection, paging) are reused from `app_startup_library`, `mod_menu`,
+// and `saved_game_menu`; the service effects are applied through the
+// `apply_*_action` legs with the item `action` scripts the controller
+// drains as [`UiControllerEvent::Script`].
+// ---------------------------------------------------------------------------
+
+/// Library service shape (`LibraryMenuService` in `ui/library/menu.ts`).
+pub trait LibraryMenuService {
+    /// Current view scope (`scope?()`).
+    fn scope(&self) -> String;
+    /// All entries (`entries()`).
+    fn entries(&self) -> Vec<LibraryEntry>;
+    /// Status line (`status()`).
+    fn status(&self) -> String;
+    /// Create label (`create?.label`).
+    fn create_label(&self) -> Option<String> {
+        None
+    }
+    /// Stop label (`stop?.label`).
+    fn stop_label(&self) -> Option<String> {
+        None
+    }
+    /// Refresh the catalog (`refresh()`).
+    fn refresh(&mut self);
+    /// Activate one entry (`activate(id)`).
+    fn activate(&mut self, id: &str);
+    /// Submit a create name (`create.submit(name)`).
+    fn create_submit(&mut self, name: &str);
+    /// Activate the stop action (`stop.activate()`).
+    fn stop_activate(&mut self);
+}
+
+/// Library menu state (the `selected`/`query`/`name` closures plus the
+/// per-scope `views` map in `ui/library/menu.ts`).
+#[derive(Clone, Debug, Default)]
+pub struct LibraryMenuState {
+    pub query: String,
+    pub selected: Option<String>,
+    pub name: String,
+    views: ScopeViews,
+}
+
+impl LibraryMenuState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Set the search query (search `change`/`submit`).
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+    }
+    /// Set the selected entry (list `select`).
+    pub fn set_selected(&mut self, selected: Option<String>) {
+        self.selected = selected;
+    }
+    /// Set the create name (name `change`/`submit`).
+    pub fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    /// Search haystacks for the current query (`entries` filtered by
+    /// `label + detail` substring, case-insensitive).
+    pub fn filtered(&self, entries: &[LibraryEntry]) -> Vec<LibraryEntry> {
+        filter_entries(entries, &self.query)
+    }
+    /// In scope changes: save the old view, restore the new one (the
+    /// `nextScope !== scope` branch of the TS factory).
+    pub fn sync_scope(&mut self, old_scope: &str, next_scope: &str) {
+        if old_scope != next_scope {
+            let (query, selected) = self.views.swap(old_scope, next_scope, &self.query, self.selected.as_deref());
+            self.query = query;
+            self.selected = selected;
+        }
+    }
+}
+
+/// Item helper: visible parsed item with `not_selectable` tracking `enabled`.
+fn library_item(id: &str, label: &str, rect: UiRect, item_type: i32, enabled: bool, action: Option<String>) -> UiItemDefinition {
+    UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type,
+        rect,
+        flags: UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        action,
+        ..UiItemDefinition::default()
+    }
+}
+
+/// Item helper for text-entry controls: the edit definition carries the
+/// `maximumLength` bound (`text-entry` controls in the TS factories).
+fn text_entry_item(id: &str, label: &str, rect: UiRect, max_chars: i32, enabled: bool) -> UiItemDefinition {
+    UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type: 4,
+        rect,
+        flags: UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        edit: Some(UiEditFieldDefinition { max_chars, ..UiEditFieldDefinition::default() }),
+        ..UiItemDefinition::default()
+    }
+}
+
+/// Item helper for list controls: the list definition carries the
+/// `rowHeight` band (`list` controls in the TS factories).
+fn list_item(id: &str, label: &str, rect: UiRect, row_height: f64, enabled: bool, action: Option<String>) -> UiItemDefinition {
+    UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type: 6,
+        rect,
+        flags: UiWindowFlag::Visible.value(),
+        not_selectable: !enabled,
+        action,
+        list: Some(UiListBoxDefinition { element_height: row_height, ..UiListBoxDefinition::default() }),
+        ..UiItemDefinition::default()
+    }
+}
+
+/// Build the library menu definition (`registerLibraryMenu` in
+/// `ui/library/menu.ts`): search entry, row list, open/refresh/stop/create
+/// buttons, status line, and back. The scope swap and selection
+/// normalization run here, as in the TS factory.
+pub fn library_menu_definition(
+    title: &str,
+    service: &dyn LibraryMenuService,
+    state: &mut LibraryMenuState,
+    scope: &str,
+) -> UiMenuDefinition {
+    state.sync_scope(scope, &service.scope());
+    let entries = state.filtered(&service.entries());
+    state.selected = normalize_selection(state.selected.as_deref(), &entries);
+    let status = service.status();
+    let status_label = library_status_text(&status, entries.len());
+    let mut items = vec![
+        text_entry_item("ui:library:search", "Search", UiRect { x: 48.0, y: 88.0, width: 544.0, height: 28.0 }, 80, true),
+        list_item("ui:library:entries", title, UiRect { x: 48.0, y: 122.0, width: 544.0, height: 198.0 }, 33.0, true, Some("library:list".to_string())),
+        library_item(
+            "ui:library:open",
+            "Open",
+            UiRect { x: 48.0, y: 326.0, width: 164.0, height: 28.0 },
+            1,
+            open_enabled(state.selected.as_deref(), &entries),
+            Some("library:open".to_string()),
+        ),
+        library_item("ui:library:refresh", "Refresh", UiRect { x: 222.0, y: 326.0, width: 164.0, height: 28.0 }, 1, true, Some("library:refresh".to_string())),
+    ];
+    if let Some(label) = service.stop_label() {
+        items.push(library_item("ui:library:stop", &label, UiRect { x: 396.0, y: 326.0, width: 196.0, height: 28.0 }, 1, true, Some("library:stop".to_string())));
+    }
+    if let Some(label) = service.create_label() {
+        items.push(text_entry_item("ui:library:name", "Name", UiRect { x: 48.0, y: 358.0, width: 354.0, height: 28.0 }, 128, true));
+        items.push(library_item(
+            "ui:library:create",
+            &label,
+            UiRect { x: 414.0, y: 358.0, width: 178.0, height: 28.0 },
+            1,
+            can_submit_create(&state.name),
+            Some("library:create".to_string()),
+        ));
+    }
+    items.push(library_item(
+        "ui:library:status",
+        &status_label,
+        UiRect { x: 48.0, y: 390.0, width: 544.0, height: 22.0 },
+        1,
+        false,
+        None,
+    ));
+    items.push(library_item("ui:library:back", "Back", UiRect { x: 48.0, y: 418.0, width: 544.0, height: 28.0 }, 1, true, Some("library:back".to_string())));
+    UiMenuDefinition {
+        name: Some(title.to_string()),
+        full_screen: true,
+        rect: UiRect { x: 48.0, y: 88.0, width: 544.0, height: 374.0 },
+        items,
+        ..UiMenuDefinition::default()
+    }
+}
+
+/// Register the library menu on a live [`NativeUiController`]
+/// (`registerLibraryMenu` in `ui/library/menu.ts`). Returns the registered
+/// root id. The host pushes live list rows through
+/// [`NativeUiController::set_control_list`] after registration.
+pub fn register_library_menu(
+    controller: &mut NativeUiController,
+    id: &str,
+    title: &str,
+    service: &dyn LibraryMenuService,
+    state: &mut LibraryMenuState,
+) -> Result<String, String> {
+    let scope = service.scope();
+    let definition = library_menu_definition(title, service, state, &scope);
+    controller.register_menu(id, definition)?;
+    let entries = state.filtered(&service.entries());
+    let rows = entries.iter().map(|entry| {
+        let row = library_row(entry);
+        NativeListRow { id: row.id, cells: vec![row.label, row.detail], enabled: row.enabled }
+    }).collect();
+    let selected = state.selected.as_ref().and_then(|id| entries.iter().position(|entry| &entry.id == id));
+    controller.set_control_list("ui:library:entries", rows, selected);
+    controller.set_control_text("ui:library:search", state.query.clone());
+    controller.set_control_text("ui:library:name", state.name.clone());
+    Ok(id.to_string())
+}
+
+/// Apply one library button action (`library:*` scripts): `open` activates
+/// the selected entry when available, `refresh`/`stop`/`create` route to
+/// the service. `back` is host-side (close the menu).
+pub fn apply_library_action(state: &LibraryMenuState, service: &mut dyn LibraryMenuService, action: &str) {
+    match action {
+        "library:open" => {
+            if let Some(selected) = state.selected.clone() {
+                if let Some(id) = activate_entry(&service.entries(), &selected) {
+                    service.activate(&id);
+                }
+            }
+        }
+        "library:refresh" => service.refresh(),
+        "library:stop" => service.stop_activate(),
+        "library:create" => {
+            if can_submit_create(&state.name) {
+                service.create_submit(&state.name);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mod menu service shape (`ModMenuService` in `ui/mods/menu.ts`).
+pub trait ModMenuService {
+    /// All rows (`rows()`).
+    fn rows(&self) -> Vec<ModMenuRow>;
+    /// Enable or disable one row (`setEnabled(id, enabled)`).
+    fn set_enabled(&mut self, id: &str, enabled: bool);
+    /// Refresh the catalog (`refresh()`).
+    fn refresh(&mut self);
+    /// Status message (`status()`).
+    fn status(&self) -> String;
+}
+
+/// Mod menu state (the `query`/`selected` closures in `ui/mods/menu.ts`).
+#[derive(Clone, Debug, Default)]
+pub struct ModsMenuState {
+    pub query: String,
+    pub selected: Option<String>,
+}
+
+impl ModsMenuState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Filtered rows (`terms.every(...)` over `title + source`).
+    pub fn filtered(&self, rows: &[ModMenuRow]) -> Vec<ModMenuRow> {
+        filter_mod_rows(rows, &self.query)
+    }
+}
+
+/// Modes toggle label for the current row (`Disable` when enabled).
+pub fn mods_toggle_label(current: Option<&ModMenuRow>) -> String {
+    match current {
+        Some(row) if row.enabled => "Disable".to_string(),
+        _ => "Enable".to_string(),
+    }
+}
+
+/// Modes toggle eligibility of the current row (`can_toggle`).
+pub fn mods_toggle_enabled(current: Option<&ModMenuRow>) -> bool {
+    current.is_some_and(|row| can_toggle(row))
+}
+
+/// Build the mods menu definition (`registerModMenu` in `ui/mods/menu.ts`):
+/// search entry, column headers, row list, toggle/refresh/back buttons,
+/// wrapped detail lines, and the detail scroll band. (The TS scroll
+/// geometry `48, 372, 544, 72` with `contentHeight = lines * 24` has no
+/// counterpart on [`UiMenuDefinition`]; the host tracks it when paging.)
+pub fn mods_menu_definition(service: &dyn ModMenuService, state: &mut ModsMenuState) -> UiMenuDefinition {
+    let all_rows = service.rows();
+    let rows = state.filtered(&all_rows);
+    let current = rows.iter().find(|row| Some(&row.id) == state.selected.as_ref()).or(rows.first());
+    state.selected = current.map(|row| row.id.clone());
+    let status = service.status();
+    let messages = {
+        let mut messages = Vec::new();
+        if let Some(current) = current {
+            messages.push(format!("{} ({})", current.title, current.source));
+            if let Some(unavailable) = &current.unavailable {
+                messages.push(unavailable.clone());
+            }
+        }
+        messages.push(mod_status_message(&all_rows, &status));
+        messages
+    };
+    let lines = messages.iter().flat_map(|message| wrap_words(message, 42)).collect::<Vec<_>>();
+    let mut items = vec![
+        text_entry_item("ui:mods:search", "Search mods", UiRect { x: 48.0, y: 80.0, width: 544.0, height: 28.0 }, 80, true),
+        library_item("ui:mods:title", "Mod", UiRect { x: 48.0, y: 112.0, width: 216.0, height: 28.0 }, 1, false, None),
+        library_item("ui:mods:source", "Source", UiRect { x: 264.0, y: 112.0, width: 168.0, height: 28.0 }, 1, false, None),
+        library_item("ui:mods:state", "State", UiRect { x: 432.0, y: 112.0, width: 160.0, height: 28.0 }, 1, false, None),
+        list_item("ui:mods:list", "Mods", UiRect { x: 48.0, y: 140.0, width: 544.0, height: 192.0 }, 32.0, !rows.is_empty(), Some("mods:list".to_string())),
+        library_item(
+            "ui:mods:toggle",
+            &mods_toggle_label(current),
+            UiRect { x: 48.0, y: 340.0, width: 176.0, height: 28.0 },
+            1,
+            mods_toggle_enabled(current),
+            Some("mods:toggle".to_string()),
+        ),
+        library_item("ui:mods:refresh", "Refresh", UiRect { x: 232.0, y: 340.0, width: 176.0, height: 28.0 }, 1, true, Some("mods:refresh".to_string())),
+        library_item("ui:mods:back", "Back", UiRect { x: 416.0, y: 340.0, width: 176.0, height: 28.0 }, 1, true, Some("mods:back".to_string())),
+    ];
+    for (index, line) in lines.iter().enumerate() {
+        items.push(library_item(
+            &format!("ui:mods:detail:{index}"),
+            line.trim(),
+            UiRect { x: 48.0, y: 372.0 + index as f64 * 24.0, width: 528.0, height: 24.0 },
+            1,
+            false,
+            None,
+        ));
+    }
+    UiMenuDefinition {
+        name: Some("Mods".to_string()),
+        full_screen: true,
+        rect: UiRect { x: 48.0, y: 80.0, width: 544.0, height: 416.0 },
+        items,
+        ..UiMenuDefinition::default()
+    }
+}
+
+/// Register the mods menu on a live [`NativeUiController`]
+/// (`registerModMenu` in `ui/mods/menu.ts`). Returns the registered root id.
+/// The host pushes live list rows through
+/// [`NativeUiController::set_control_list`] after registration.
+pub fn register_mods_menu(
+    controller: &mut NativeUiController,
+    service: &dyn ModMenuService,
+    state: &mut ModsMenuState,
+) -> Result<String, String> {
+    let definition = mods_menu_definition(service, state);
+    controller.register_menu(MOD_MENU, definition)?;
+    let rows = service.rows();
+    let filtered = state.filtered(&rows);
+    let list_rows = if filtered.is_empty() {
+        vec![NativeListRow {
+            id: "empty".to_string(),
+            cells: vec![if rows.is_empty() { "No mods available".to_string() } else { "No matching mods".to_string() }],
+            enabled: false,
+        }]
+    } else {
+        filtered
+            .iter()
+            .map(|row| NativeListRow {
+                id: row.id.clone(),
+                cells: vec![
+                    row.title.clone(),
+                    row.source.clone(),
+                    if row.enabled {
+                        "Enabled".to_string()
+                    } else if row.unavailable.is_none() {
+                        "Disabled".to_string()
+                    } else {
+                        "Unavailable".to_string()
+                    },
+                ],
+                enabled: true,
+            })
+            .collect()
+    };
+    let selected = state.selected.as_ref().and_then(|id| filtered.iter().position(|row| &row.id == id));
+    controller.set_control_list("ui:mods:list", list_rows, selected);
+    controller.set_control_text("ui:mods:search", state.query.clone());
+    Ok(MOD_MENU.to_string())
+}
+
+/// Apply the mods toggle action (`mods:toggle`): flip the selected row when
+/// eligible (`toggle` in `ui/mods/menu.ts`).
+pub fn apply_mods_action(state: &ModsMenuState, service: &mut dyn ModMenuService, action: &str) {
+    match action {
+        "mods:toggle" => {
+            if let Some(selected) = state.selected.clone() {
+                let rows = service.rows();
+                if let Some(row) = rows.iter().find(|row| row.id == selected) {
+                    if row.enabled || row.unavailable.is_none() {
+                        let enabled = !row.enabled;
+                        service.set_enabled(&selected, enabled);
+                    }
+                }
+            }
+        }
+        "mods:refresh" => service.refresh(),
+        _ => {}
+    }
+}
+
+/// Saved-game menu service shape (`SavedGameMenuService` in
+/// `ui/saves/menu.ts`): the synchronous subset the controller can drive
+/// (TS `Promise` legs collapse to effects plus `busy` gating in state).
+pub trait SavedGameMenuService {
+    /// Current save list (`list()`).
+    fn list(&self) -> StartupSaveList;
+    /// Refresh the list (`refresh()`).
+    fn refresh(&mut self);
+    /// Unavailable reason for `saving` vs load (`unavailable(action)`).
+    fn unavailable(&self, _saving: bool) -> Option<String> {
+        None
+    }
+    /// Save under `name`, overwriting `overwrite` when set (`save`).
+    fn save(&mut self, name: &str, overwrite: Option<String>);
+    /// Load one row (`load(id)`).
+    fn load(&mut self, id: &str);
+}
+
+/// Saved-game menu state (the `page`/`draft`/`selected`/`busy`/`message`
+/// closures in `ui/saves/menu.ts`).
+#[derive(Clone, Debug)]
+pub struct SavesMenuState {
+    pub page: usize,
+    pub draft: String,
+    pub selected: Option<String>,
+    pub busy: bool,
+    pub message: String,
+}
+
+impl Default for SavesMenuState {
+    fn default() -> Self {
+        SavesMenuState { page: 0, draft: "Save 001".to_string(), selected: None, busy: false, message: String::new() }
+    }
+}
+
+impl SavesMenuState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Next unused `Save NNN` draft (`New saved game` in `ui/saves/menu.ts`).
+    pub fn next_save_name(rows: &[StartupSaveRow]) -> String {
+        let mut index = 1usize;
+        loop {
+            let name = format!("Save {index:03}");
+            if !rows.iter().any(|row| row.label == name) {
+                return name;
+            }
+            index += 1;
+        }
+    }
+    /// Page count for `rows` (`max(1, ceil(len / 5))`).
+    pub fn page_count(rows: &[StartupSaveRow]) -> usize {
+        rows.len().div_ceil(5).max(1)
+    }
+    /// Clamp the page into range and return the visible slice.
+    pub fn visible_rows<'a>(&mut self, rows: &'a [StartupSaveRow]) -> &'a [StartupSaveRow] {
+        self.page = self.page.min(Self::page_count(rows) - 1);
+        let start = self.page * 5;
+        let end = (start + 5).min(rows.len());
+        &rows[start..end]
+    }
+}
+
+/// Save slot button label (`"${label} - ${map | unavailable}"`).
+pub fn save_slot_label(row: &StartupSaveRow) -> String {
+    match &row.unavailable {
+        Some(_) => format!("{} - unavailable", row.label),
+        None => format!("{} - {}", row.label, row.map),
+    }
+}
+
+/// Build the save/load slot rows (`rows(saving)` in `ui/saves/menu.ts`):
+/// `New saved game` on save, five slots, paging, refresh, info lines, back.
+fn saves_rows_controls(
+    service: Option<&dyn SavedGameMenuService>,
+    state: &mut SavesMenuState,
+    saving: bool,
+) -> Vec<UiItemDefinition> {
+    let list = service.map(|service| service.list()).unwrap_or_default();
+    let pages = SavesMenuState::page_count(&list.rows);
+    state.page = state.page.min(pages - 1);
+    let reason = service
+        .and_then(|service| service.unavailable(saving))
+        .or_else(|| save_unavailable_reason(service.is_some(), saving));
+    let enabled = reason.is_none() && !state.busy;
+    let mut controls = Vec::new();
+    if saving {
+        controls.push(library_item(
+            "ui:saves:new",
+            "New saved game",
+            menu_row(0),
+            1,
+            enabled,
+            Some("saves:new".to_string()),
+        ));
+    }
+    let start = state.page * 5;
+    for (index, row) in list.rows[start..].iter().take(5).enumerate() {
+        controls.push(library_item(
+            &format!("ui:saves:slot:{}", row.id),
+            &save_slot_label(row),
+            menu_row(index + 1),
+            1,
+            enabled,
+            Some("saves:slot".to_string()),
+        ));
+    }
+    if pages > 1 {
+        controls.push(library_item(
+            "ui:saves:previous",
+            "Previous page",
+            menu_row(6),
+            1,
+            true,
+            Some("saves:previous".to_string()),
+        ));
+        controls.push(library_item(
+            "ui:saves:next",
+            &format!("Next page ({}/{})", state.page + 1, pages),
+            menu_row(7),
+            1,
+            true,
+            Some("saves:next".to_string()),
+        ));
+    }
+    controls.push(library_item("ui:saves:refresh", "Refresh", menu_row(8), 1, true, Some("saves:refresh".to_string())));
+    let info = if !state.message.is_empty() {
+        state.message.clone()
+    } else if let Some(reason) = &reason {
+        reason.clone()
+    } else if let Some(error) = &list.error {
+        error.clone()
+    } else if list.rows.is_empty() {
+        "No saved games yet.".to_string()
+    } else {
+        String::new()
+    };
+    for (index, line) in wrap_words(&info, 48).iter().take(2).enumerate() {
+        controls.push(library_item(&format!("ui:saves:message:{index}"), line, menu_row(9 + index), 1, false, None));
+    }
+    controls.push(library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())));
+    controls
+}
+
+/// Build one saves menu definition (`registerSavedGameMenus` in
+/// `ui/saves/menu.ts`): `saving` selects the save variant (with the `New`
+/// row), otherwise the load variant.
+pub fn saves_menu_definition(
+    title: &str,
+    service: Option<&dyn SavedGameMenuService>,
+    state: &mut SavesMenuState,
+    saving: bool,
+) -> UiMenuDefinition {
+    UiMenuDefinition {
+        name: Some(title.to_string()),
+        full_screen: true,
+        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        items: saves_rows_controls(service, state, saving),
+        ..UiMenuDefinition::default()
+    }
+}
+
+/// Register the four saved-game menus (`menu:saves:save`, `:load`, `:name`,
+/// `:overwrite`) on a live [`NativeUiController`] (`registerSavedGameMenus`
+/// in `ui/saves/menu.ts`). `service == None` reproduces the remote-game
+/// fallback ("Remote games cannot be saved or loaded here."). Returns the
+/// registered (save, load) ids.
+pub fn register_saves_menus(
+    controller: &mut NativeUiController,
+    service: Option<&dyn SavedGameMenuService>,
+    state: &mut SavesMenuState,
+) -> Result<(String, String), String> {
+    controller.register_menu(SAVE_MENU, saves_menu_definition("Save game", service, state, true))?;
+    controller.register_menu(LOAD_MENU, saves_menu_definition("Load game", service, state, false))?;
+    let name_items = vec![
+        text_entry_item("ui:saves:name", "Name", menu_row(1), 48, !state.busy),
+        library_item("ui:saves:write", "Save game", menu_row(3), 1, true, Some("saves:write".to_string())),
+        library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())),
+    ];
+    controller.register_menu(
+        NAME_MENU,
+        UiMenuDefinition {
+            name: Some("New saved game".to_string()),
+            full_screen: true,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: name_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    let confirm_items = vec![
+        library_item("ui:saves:selected", &state.draft, menu_row(1), 1, false, None),
+        library_item("ui:saves:overwrite", "Overwrite this saved game", menu_row(3), 1, true, Some("saves:write".to_string())),
+        library_item("ui:saves:back", "Cancel", menu_row(11), 1, true, Some("saves:back".to_string())),
+    ];
+    controller.register_menu(
+        CONFIRM_MENU,
+        UiMenuDefinition {
+            name: Some("Overwrite saved game?".to_string()),
+            full_screen: true,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items: confirm_items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    Ok((SAVE_MENU.to_string(), LOAD_MENU.to_string()))
+}
+
+/// Navigation outcome of one saves action (`controller.openMenu` /
+/// `controller.closeMenu` legs in `ui/saves/menu.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavesActionEffect {
+    /// Menu to open (`menu:saves:overwrite` or `menu:saves:name`).
+    pub open_menu: Option<&'static str>,
+    /// Whether the menu closes (`write` success closes in TS).
+    pub close_menu: bool,
+}
+
+/// Apply one saves button action (`saves:*` scripts): slot activation
+/// (save selects + drafts + opens confirm; load loads), `new` drafts the
+/// next unused `Save NNN` and opens the name menu, `previous`/`next` page
+/// cyclically, `refresh` re-scans, `write` saves and refreshes (busy-gated
+/// like the TS `run` wrapper). `back` is host-side (close the menu).
+pub fn apply_saves_action(
+    state: &mut SavesMenuState,
+    service: Option<&mut dyn SavedGameMenuService>,
+    action: &str,
+    saving: bool,
+    slot: Option<&StartupSaveRow>,
+) -> SavesActionEffect {
+    let mut effect = SavesActionEffect::default();
+    match action {
+        "saves:slot" => {
+            if let Some(row) = slot {
+                if let Some(reason) = &row.unavailable {
+                    state.message = reason.clone();
+                    return effect;
+                }
+                if saving {
+                    state.selected = Some(row.id.clone());
+                    state.draft = row.label.clone();
+                    effect.open_menu = Some(CONFIRM_MENU);
+                } else if let Some(service) = service {
+                    if state.busy {
+                        return effect;
+                    }
+                    state.busy = true;
+                    service.load(&row.id);
+                    state.busy = false;
+                }
+            }
+        }
+        "saves:new" => {
+            let rows = service.map(|service| service.list()).map(|list| list.rows).unwrap_or_default();
+            state.selected = None;
+            state.draft = SavesMenuState::next_save_name(&rows);
+            effect.open_menu = Some(NAME_MENU);
+        }
+        "saves:previous" | "saves:next" => {
+            let rows = service.map(|service| service.list()).map(|list| list.rows).unwrap_or_default();
+            let pages = SavesMenuState::page_count(&rows);
+            state.page = if action == "saves:previous" {
+                (state.page + pages - 1) % pages
+            } else {
+                (state.page + 1) % pages
+            };
+        }
+        "saves:refresh" => {
+            if state.busy {
+                return effect;
+            }
+            state.busy = true;
+            if let Some(service) = service {
+                service.refresh();
+            }
+            state.busy = false;
+        }
+        "saves:write" => {
+            if state.busy {
+                return effect;
+            }
+            let Some(service) = service else {
+                state.message = save_unavailable_reason(false, true).unwrap_or_else(|| "Saving unavailable".to_string());
+                return effect;
+            };
+            state.busy = true;
+            service.save(&state.draft.clone(), state.selected.clone());
+            service.refresh();
+            state.busy = false;
+            state.message = String::new();
+            effect.close_menu = true;
+        }
+        _ => {}
+    }
+    effect
 }
 
 #[cfg(test)]

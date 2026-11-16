@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod save_image_schema; in crates/quake-persistence/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Remaining SaveImage schema codecs (`save-image.ts`).
 //!

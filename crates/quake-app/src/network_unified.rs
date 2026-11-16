@@ -595,6 +595,110 @@ pub fn assemble_and_encode_frame(
     encode_frame_bytes(&projected, scene_entities)
 }
 
+// ---------------------------------------------------------------------------
+// Unified content composition (`unified-content.ts`): build, read,
+// encode/decode, resolve and load. The authoritative implementation
+// lives in `sim_host_unified`; the network layer re-exports it so
+// unified composition travels with the presentation/frame surface.
+// ---------------------------------------------------------------------------
+
+pub use crate::sim_host_unified::{
+    LoadedUnifiedContent, UnifiedCompositionIdentity, UnifiedMapSidecar,
+    UnifiedMountCatalog, UNIFIED_COMPOSITION_SNAPSHOT_SCHEMA,
+};
+
+/// Re-exported host-side implementation types (`MountPlan`,
+/// `MountedFileReader`, `DigestCache` gate).
+pub use quake_content::mount_gate::{DigestCache, MountPlan, MountedFileReader, OpenedResource};
+
+/// `createUnifiedComposition` (`unified-content.ts`): canonical
+/// rebinding (logical mount ids/generations, offered precedence)
+/// plus the canonical digest.
+pub fn create_unified_composition(
+    recipe: &serde_json::Value,
+    sidecars: &[UnifiedMapSidecar],
+) -> Result<UnifiedCompositionIdentity, String> {
+    crate::sim_host_unified::create_unified_composition(recipe, sidecars)
+}
+
+/// `buildUnifiedComposition` (`unified-content.ts`): creation leg
+/// over observed map sidecars.
+pub fn build_unified_composition(
+    recipe: &serde_json::Value,
+    sidecars: &[UnifiedMapSidecar],
+) -> Result<UnifiedCompositionIdentity, String> {
+    crate::sim_host_unified::build_unified_composition(recipe, sidecars)
+}
+
+/// `readUnifiedComposition` (`unified-content.ts`): validate the
+/// envelope and require the stored digest to match the re-created
+/// identity.
+pub fn read_unified_composition(
+    value: &serde_json::Value,
+) -> Result<UnifiedCompositionIdentity, String> {
+    crate::sim_host_unified::read_unified_composition(value)
+}
+
+/// `encodeUnifiedComposition` (`unified-content.ts`).
+pub fn encode_unified_composition(
+    identity: &UnifiedCompositionIdentity,
+) -> Result<Vec<u8>, String> {
+    crate::sim_host_unified::encode_unified_composition(identity)
+}
+
+/// `decodeUnifiedComposition` (`unified-content.ts`).
+pub fn decode_unified_composition(bytes: &[u8]) -> Result<UnifiedCompositionIdentity, String> {
+    crate::sim_host_unified::decode_unified_composition(bytes)
+}
+
+/// `resolveUnifiedComposition` plan leg (`unified-content.ts`):
+/// reconstruct a local mount plan exclusively from installed
+/// catalog mounts, preserving the offered precedence.
+pub fn resolve_unified_plan(
+    offered: &serde_json::Value,
+    catalog: &dyn UnifiedMountCatalog,
+) -> Result<(serde_json::Value, MountPlan), String> {
+    crate::sim_host_unified::resolve_unified_plan(offered, catalog)
+}
+
+/// `resolveUnifiedComposition` (`unified-content.ts`): local recipe
+/// verified through the opened mount plan.
+pub fn resolve_unified_composition(
+    offered: &serde_json::Value,
+    catalog: &dyn UnifiedMountCatalog,
+    cache: &mut DigestCache,
+) -> Result<serde_json::Value, String> {
+    crate::sim_host_unified::resolve_unified_composition(offered, catalog, cache)
+}
+
+/// `loadUnifiedContent` (`unified-content.ts`): resolve and open the
+/// unified content, then require the observed sidecars to reproduce
+/// the offered digest.
+pub fn load_unified_content(
+    offered: &serde_json::Value,
+    catalog: &dyn UnifiedMountCatalog,
+    cache: &mut DigestCache,
+) -> Result<LoadedUnifiedContent, String> {
+    crate::sim_host_unified::load_unified_content(offered, catalog, cache)
+}
+
+/// `resolveUnifiedResource` (`unified-content.ts`): resolve one wire
+/// resource key through locally opened content, verifying content,
+/// digest and byte length. The frame-codec `UnifiedResourceKey`
+/// converts field-for-field into the composition key.
+pub fn resolve_unified_resource(
+    reader: &mut MountedFileReader,
+    key: &UnifiedResourceKey,
+) -> Result<OpenedResource, String> {
+    let composition_key = crate::sim_host_unified::UnifiedResourceKey {
+        content: key.content.clone(),
+        path: key.path.clone(),
+        digest: key.digest.clone(),
+        byte_length: key.byte_length,
+    };
+    crate::sim_host_unified::resolve_unified_resource(reader, &composition_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

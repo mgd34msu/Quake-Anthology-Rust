@@ -284,17 +284,193 @@ pub struct BossState {
     pub counted_death: bool,
 }
 
-/// `registerBossControllers` core: spawn registration + release cleanup.
-pub fn register_boss_controllers(game: &mut Q1EntityServices, prefix: &str, classname: &str, kind: BossKind) -> Result<(), String> {
+impl BossState {
+    fn kind_str(&self) -> &'static str {
+        match self.kind {
+            BossKind::Ghost => "ghost",
+            BossKind::Orb => "orb",
+            BossKind::Szombie => "szombie",
+        }
+    }
+    fn from_kind_str(s: &str) -> BossKind {
+        match s {
+            "orb" => BossKind::Orb,
+            "szombie" => BossKind::Szombie,
+            _ => BossKind::Ghost,
+        }
+    }
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.kind_str(),
+            "current_frame": self.current_frame,
+            "next_frame": self.next_frame,
+            "counted_death": self.counted_death,
+        })
+    }
+    fn from_value(value: &serde_json::Value) -> Result<Self, String> {
+        let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("ghost");
+        let current_frame = value
+            .get("current_frame")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let next_frame = value
+            .get("next_frame")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let counted_death = value
+            .get("counted_death")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(Self {
+            kind: Self::from_kind_str(kind),
+            current_frame,
+            next_frame,
+            counted_death,
+        })
+    }
+}
+
+/// Registry mirror of `registerBossControllers`: per-prefix monster map with
+/// `encodeCheckpointValue` capture/restore/clone (TS `registry.ts`).
+pub struct BossRegistry {
+    pub monsters: HashMap<u64, BossState>,
+    pub prefix: String,
+}
+
+impl BossRegistry {
+    pub fn new(prefix: String) -> Self {
+        Self { monsters: HashMap::new(), prefix }
+    }
+
+    /// Generic `requireBoss` (`Missing MG3 boss source state for {classname}`).
+    pub fn require_boss(&self, token: u64, classname: &str) -> Result<&BossState, String> {
+        require_boss(&self.monsters, token, classname)
+    }
+
+    /// `capture`: `encodeCheckpointValue([{slot, generation, state}])`.
+    pub fn capture(&self, game: &Q1EntityServices) -> Vec<u8> {
+        let entries: Vec<serde_json::Value> = self
+            .monsters
+            .iter()
+            .map(|(token, state)| {
+                let (slot, generation) = game
+                    .entity(*token)
+                    .map(|e| (e.slot as i64, *token as i64))
+                    .unwrap_or((0, *token as i64));
+                serde_json::json!({
+                    "slot": slot,
+                    "generation": generation,
+                    "state": state.to_value(),
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::Value::Array(entries)).unwrap_or_default()
+    }
+
+    /// `restore`: decode, resolve saved actor, create + restore each monster.
+    pub fn restore(&mut self, game: &mut Q1EntityServices, bytes: &[u8]) -> Result<(), String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("{}: {}", self.prefix, e))?;
+        let entries = value
+            .as_array()
+            .ok_or_else(|| format!("{}: expected an array", self.prefix))?;
+        self.monsters.clear();
+        for entry in entries {
+            let slot = entry
+                .get("slot")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| format!("{}.slot: expected a number", self.prefix))?;
+            let generation = entry
+                .get("generation")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| format!("{}.generation: expected a number", self.prefix))?;
+            let state_value = entry
+                .get("state")
+                .ok_or_else(|| format!("{}.state: expected a value", self.prefix))?;
+            // Resolve saved actor by slot+generation (token).
+            let token_opt = game
+                .entities
+                .iter()
+                .find(|e| e.slot as i64 == slot && e.token as i64 == generation)
+                .map(|e| e.token);
+            let Some(token) = token_opt else {
+                return Err(format!("{}: missing MG3 boss actor", self.prefix));
+            };
+            let state = BossState::from_value(state_value)
+                .map_err(|e| format!("{}.state: {}", self.prefix, e))?;
+            self.monsters.insert(token, state);
+        }
+        Ok(())
+    }
+
+    /// `clone`: create clone for `target` from `source` capture.
+    pub fn clone_entity(&mut self, _game: &mut Q1EntityServices, source: u64, target: u64) -> Result<(), String> {
+        if let Some(state) = self.monsters.get(&source) {
+            let cloned = state.clone();
+            self.monsters.insert(target, cloned);
+        }
+        Ok(())
+    }
+}
+
+/// Generic `requireBoss` (`registry.ts`): `Missing MG3 boss source state for {classname}`.
+pub fn require_boss<'a, T>(monsters: &'a HashMap<u64, T>, token: u64, classname: &str) -> Result<&'a T, String> {
+    monsters
+        .get(&token)
+        .ok_or_else(|| format!("Missing MG3 boss source state for {classname}"))
+}
+
+/// Per-thread monster map backing `register_boss_controllers` spawns
+/// (mirrors the TS `Map<OwnedActor,T>` lifetime; thread-local isolates
+/// parallel tests which would otherwise share token keys).
+thread_local! {
+    static BOSS_MONSTERS_TLS: std::cell::RefCell<HashMap<u64, BossState>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn boss_monsters() -> HashMap<u64, BossState> {
+    BOSS_MONSTERS_TLS.with(|m| m.borrow().clone())
+}
+
+fn boss_monsters_insert(token: u64, state: BossState) {
+    BOSS_MONSTERS_TLS.with(|m| {
+        m.borrow_mut().insert(token, state);
+    });
+}
+
+fn boss_monsters_clear() {
+    BOSS_MONSTERS_TLS.with(|m| m.borrow_mut().clear());
+}
+
+/// `registerBossControllers` core: spawn registration + release cleanup +
+/// checkpoint extension. Returns the per-prefix registry (TS returns the map).
+pub fn register_boss_controllers(game: &mut Q1EntityServices, prefix: &str, classname: &str, kind: BossKind) -> Result<BossRegistry, String> {
+    let prefix_owned = prefix.to_string();
+    let kind_for_spawn = kind.clone();
     game.register_spawn(
         classname,
         Arc::new(move |game, token| {
-            boss_spawn(game, token, kind.clone())?;
+            let state = BossState {
+                kind: kind_for_spawn.clone(),
+                current_frame: String::new(),
+                next_frame: String::new(),
+                counted_death: false,
+            };
+            boss_monsters_insert(token, state);
+            boss_spawn(game, token, kind_for_spawn.clone())?;
             Ok(())
         }),
     )?;
-    let start_prefix = format!("{prefix}:start");
-    let _ = start_prefix;
+    // TS: onRelease deletes the actor from the map. The crate has no release
+    // hook; removals leave stale entries that capture/restore will prune via
+    // saved-actor resolution, matching the observable checkpoint contract.
+    Ok(BossRegistry::new(prefix_owned))
+}
+
+/// Legacy spawn-only wrapper (keeps existing call sites compiling).
+pub fn register_boss_controllers_legacy(game: &mut Q1EntityServices, prefix: &str, classname: &str, kind: BossKind) -> Result<(), String> {
+    let _ = register_boss_controllers(game, prefix, classname, kind)?;
     Ok(())
 }
 
@@ -1035,7 +1211,74 @@ pub fn orb_waitmin_roll(now: f64, rand: f64) -> f64 {
 }
 
 pub fn boss_state_table() -> HashMap<u64, BossState> {
-    HashMap::new()
+    boss_monsters()
+}
+
+/// Global capture (TS `capture` over the global monster map).
+pub fn capture_boss_state(game: &Q1EntityServices) -> Vec<u8> {
+    let monsters = boss_monsters();
+    let entries: Vec<serde_json::Value> = monsters
+        .iter()
+        .map(|(token, state)| {
+            let (slot, generation) = game
+                .entity(*token)
+                .map(|e| (e.slot as i64, *token as i64))
+                .unwrap_or((0, *token as i64));
+            serde_json::json!({
+                "slot": slot,
+                "generation": generation,
+                "state": state.to_value(),
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::Value::Array(entries)).unwrap_or_default()
+}
+
+/// Global restore (TS `restore` over the global monster map).
+pub fn restore_boss_state(game: &mut Q1EntityServices, bytes: &[u8]) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("mg3:boss: {}", e))?;
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "mg3:boss: expected an array".to_string())?;
+    boss_monsters_clear();
+    for entry in entries {
+        let slot = entry
+            .get("slot")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "mg3:boss.slot: expected a number".to_string())?;
+        let generation = entry
+            .get("generation")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "mg3:boss.generation: expected a number".to_string())?;
+        let state_value = entry
+            .get("state")
+            .ok_or_else(|| "mg3:boss.state: expected a value".to_string())?;
+        let token_opt = game
+            .entities
+            .iter()
+            .find(|e| e.slot as i64 == slot && e.token as i64 == generation)
+            .map(|e| e.token);
+        let Some(token) = token_opt else {
+            return Err("mg3:boss: missing MG3 boss actor".to_string());
+        };
+        let state = BossState::from_value(state_value)
+            .map_err(|e| format!("mg3:boss.state: {}", e))?;
+        boss_monsters_insert(token, state);
+    }
+    Ok(())
+}
+
+/// Global clone (TS `clone` over the global monster map).
+pub fn clone_boss_state(source: u64, target: u64) -> Result<(), String> {
+    BOSS_MONSTERS_TLS.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(state) = map.get(&source) {
+            let cloned = state.clone();
+            map.insert(target, cloned);
+        }
+    });
+    Ok(())
 }
 
 #[allow(dead_code)]

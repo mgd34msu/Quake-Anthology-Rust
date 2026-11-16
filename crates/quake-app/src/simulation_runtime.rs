@@ -1367,6 +1367,18 @@ pub struct SharedSimulation {
     server_profile: Option<crate::server_profile::ServerProfile>,
     combat_registered: Option<String>,
     last_attacks: HashMap<ActorId, String>,
+    // Q1 composition / Q2 combat / bots / checkpoints-selectors groups
+    // (`runtime.ts` remaining): Q1 cvar registry + campaign state,
+    // bot actor set, rerelease navigation install, mod travel ownership,
+    // source objective bindings, Q2 quad factor, Q1 weapon source presence.
+    q1_cvar_registry: Option<quake_core::cvars::CvarRegistry>,
+    q1_campaign_flags: i32,
+    q1_campaign_skill: i32,
+    bot_actors: HashSet<ActorId>,
+    native_navigation: Option<RereleaseNavigationState>,
+    source_objective_bindings: Vec<SourceObjectiveBinding>,
+    q2_quad_factor: f64,
+    mod_travel_owner: Option<ModTravelOwnerState>,
 }
 
 /// Live handle of one sim monster slot inside its monster source.
@@ -1493,6 +1505,7 @@ fn preset_for_kind(kind: SourceRuntimeKind) -> quake_movement::PhysicsPreset {
 
 impl SharedSimulation {
     pub fn new(options: SimulationOptions, runtime: SourceRuntime) -> Result<Self, String> {
+        let default_skill = options.skill as i32;
         if options.recipe.is_empty() {
             return Err("Simulation recipe is required".to_string());
         }
@@ -1653,6 +1666,14 @@ impl SharedSimulation {
             server_profile: None,
             combat_registered: None,
             last_attacks: HashMap::new(),
+            q1_cvar_registry: None,
+            q1_campaign_flags: 0,
+            q1_campaign_skill: default_skill,
+            bot_actors: HashSet::new(),
+            native_navigation: None,
+            source_objective_bindings: Vec::new(),
+            q2_quad_factor: 4.0,
+            mod_travel_owner: None,
         })
     }
 
@@ -11359,6 +11380,1256 @@ impl SharedSimulation {
             world_slot: self.world_actor().map(|actor| actor.slot()),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Remaining groups: Q1 composition, Q2 combat, bots, checkpoints/selectors
+// (`runtime.ts` depth). Ported as shell subsets over `SharedSimulation`
+// client records, `OwnedEvents`, `Q1PlayerPunch`, `quake-bots`
+// navigation kernels, `quake-world` armor/damage kernels, and
+// `quake-contracts` mods/session types. Full host subsystems (Q1
+// foundation `composition` object, Q2 `Q2Weapons` hooks, `SourceBotDirector`,
+// mod session owner, `ModMatchState`) have no shell owner and are named
+// remainders on each method.
+// ---------------------------------------------------------------------------
+
+/// `Q1SelectedPlayer` (`content/composition/q1/types.ts`): the selected
+/// player's add-on read for the Q1 composition (dead flag, bot flag,
+/// view angles/offset, frame, water, teleport).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1SelectedPlayer {
+    pub dead_flag: u8,
+    pub is_bot: bool,
+    pub view_angles: Vec3,
+    pub view_offset: Vec3,
+    pub frame: i32,
+    pub water_type: String,
+    pub water_level: u8,
+    pub teleport_until: f64,
+}
+
+/// `Q1CharacterSourcePose` (`content/q1/base/player.ts`): the source-owned
+/// attack frame plus the axe-pose hint. `frame: None` means shared
+/// locomotion/pain/death advances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1CharacterPose {
+    pub axe_pose: Option<bool>,
+    pub frame: Option<i32>,
+}
+
+/// `Q1AddonEvent` subset (`content/q1/addons/context.ts`): punch-angle,
+/// view-roll, generic add-on payloads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q1AddonEvent {
+    PunchAngle { player: ActorId, angles: Vec3 },
+    ViewRoll { player: ActorId, roll: f64 },
+    Generic(String),
+}
+
+/// `Q1CompositionSpec` (`runtime.ts` `q1CompositionServices` arguments):
+/// the pieces the composition factory needs (cvar registry, campaign,
+/// campaign id, content, time, gravity-cvar flag).
+#[derive(Clone)]
+pub struct Q1CompositionSpec<'a> {
+    pub cvars: &'a quake_core::cvars::CvarRegistry,
+    pub campaign_flags: i32,
+    pub campaign_id: String,
+    pub content: String,
+    pub gravity_cvar: bool,
+}
+
+/// `Q1CompositionServices` view (`content/composition/q1/types.ts`):
+/// the object the Q1 world is built from. Shell subset: the closure
+/// table (`cvar`/`setCvar`/`emit`/...) is served by the
+/// `SharedSimulation` methods below; this struct is the construction
+/// row (`content` + campaign + gravity-cvar flag).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1CompositionServices {
+    pub content: String,
+    pub campaign_id: String,
+    pub gravity_cvar: bool,
+}
+
+/// `Q2SourceDamageHooks` (`content/q2/foundation/weapons/types.ts`
+/// `Q2WeaponHooks` subset): quad multiplier + source damage multiplier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2SourceDamageHooks {
+    pub quad_multiplier: f64,
+}
+
+/// `Q2MatchDamageEffects` (`source-strategy.ts` `matchDamageEffects()`):
+/// CTF/LMCTF damage stage hooks. Shell subset flags which stages the
+/// match declares; the callbacks are remainders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2MatchDamageEffects {
+    pub is_ctf: bool,
+    pub is_lmctf: bool,
+    pub has_before_momentum: bool,
+    pub has_power_armor_allowed: bool,
+    pub has_after_power_armor: bool,
+    pub has_armor_allowed: bool,
+    pub has_after_armor: bool,
+    pub has_after_health: bool,
+}
+
+/// `Q2WeaponTarget` (`runtime.ts` `q2WeaponTarget`): solid / laser /
+/// damageable / bfg-explobox answers for the weapon hooks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2WeaponTarget {
+    pub solid: String,
+    pub laser_immune: bool,
+    pub damageable_target: bool,
+    pub bfg_explobox: bool,
+}
+
+/// `RereleaseNavigationState` (`runtime.ts` `nativeNavigation`): the
+/// installed `ApplicationBotNavigation` shell. Over `quake-bots`
+/// `NavigationRuntime` a real graph would live here; the shell carries
+/// only the install marker and the `has_runtime` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RereleaseNavigationState {
+    pub installed_provider: String,
+    pub has_runtime: bool,
+}
+
+/// `RereleaseNavigationServices` (`compat/q2/rerelease/navigation.ts`):
+/// the `runtime` / `moveToPoint` / `followActor` view handed to the
+/// native-mod and weapon-behavior hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RereleaseNavigationServices {
+    pub has_runtime: bool,
+}
+
+/// `BotEntity` (`runtime.ts` `botEntity`): the Q1/Q2 entity row the
+/// bot world reads (`bot-rerelease-world.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BotEntityView {
+    pub classname: String,
+    pub model: String,
+    pub health: f64,
+    pub spawnflags: i32,
+    pub targetname: String,
+    pub hidden: bool,
+}
+
+/// `SelectionConsumptionEntry` (`contracts/session.ts`): what a Q2-native
+/// guest session did with one selection axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionConsumptionEntry {
+    pub axis: String,
+    pub requested: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// `SourceObjectiveState` (`contracts/source-match.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceObjectiveState {
+    pub stage: String,
+    pub complete: bool,
+    pub carrier: Option<ActorId>,
+    pub target: Option<ActorId>,
+}
+
+/// `SourceObjectiveBinding` (`contracts/source-match.ts` shell):
+/// one bound objective (owner + gate + bot-goal flag).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceObjectiveBinding {
+    pub owner: String,
+    pub id: String,
+    pub campaign_gate: bool,
+    pub bot_goal: bool,
+    pub state: SourceObjectiveState,
+}
+
+/// `SourceObjective` row (`ModMatchState.objectives()`): id + state + botGoal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceObjective {
+    pub id: String,
+    pub state: SourceObjectiveState,
+    pub bot_goal: bool,
+}
+
+/// `ModTravelOwnerState`: shell for `modOwner` (`runtime.ts`
+/// `checkpointModsForTravel`). Only the presence flag is needed for the
+/// `None` gate; the real `ModIdentity` + `ModPrivateCheckpoint` ride the
+/// `quake-contracts::mods` types when a mod is installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModTravelOwnerState {
+    pub installed: bool,
+}
+
+impl SharedSimulation {
+    // --- Q1 composition group ---
+    // TS: `runtime.ts` `q1CompositionServices` / `emitQ1Addon` /
+    // `q1CharacterPose` / `q1Source` / `q1WeaponSource` /
+    // `projectQuakeCAttack` / `quakeCCharacterStep`. Shell kernels:
+    // `Q1PlayerPunch`, `SimClientRecord`, `SharedInventoryTable`,
+    // `quake_content::quakec_character_animation`,
+    // `quake-bots` where needed. Remainders: the full Q1 foundation
+    // `composition` object (weapon services, cheat/give/restart
+    // closures), the threewave grapple core, and the CTF/MG3 pack poses.
+
+    /// `emitQ1Addon` in `runtime.ts` (shell subset): punch-angle writes
+    /// through `q1Punch`, view-roll through `set_source_view_roll`,
+    /// then emits a `world:simulation` print via `OwnedEvents`.
+    /// The TS `q1-composition` event payload has no shell owner, so
+    /// the emit is a print leg; the content/time arguments are the
+    /// TS `content` / `SourceTime` (time is observed via the clock).
+    pub fn emit_q1_addon(&mut self, content: &str, event: Q1AddonEvent) {
+        match event {
+            Q1AddonEvent::PunchAngle { player, angles } => {
+                if self.require_player(&player).is_ok() {
+                    self.q1_punch.write((player.slot(), player.generation()), angles);
+                }
+            }
+            Q1AddonEvent::ViewRoll { player, roll } => {
+                let _ = self.set_source_view_roll(&player, roll);
+            }
+            Q1AddonEvent::Generic(ref label) => {
+                let _ = label;
+            }
+        }
+        // Shell emit: the TS `events.emit(content, {kind:"q1-composition",
+        // event:{kind:"addon", event}}, time)` leg has no composition
+        // event type in `OwnedEvents`; publish a print so the write is
+        // observable through `take_owned_events`.
+        let text = format!("q1-composition:addon {}", content);
+        self.emit_owned_print(&text);
+    }
+
+    /// `setSourceViewRoll` in `runtime.ts` (shell subset): validate the
+    /// player is admitted, validate finiteness, then set the record's
+    /// view roll (`view_angles.z`). The strategy legs (QuakeC game,
+    /// Q2-native services, QVM records, Q1 game player, Q3 ps) have no
+    /// shell owner and are remainders; the record is authoritative here.
+    pub fn set_source_view_roll(&mut self, actor: &ActorId, roll: f64) -> Result<(), String> {
+        if !roll.is_finite() {
+            return Err("Source view roll must be finite".to_string());
+        }
+        let index = self
+            .record_index_for_actor(actor)
+            .ok_or_else(|| "Source view requires a live client".to_string())?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.view_angles.z = roll as f32;
+        }
+        Ok(())
+    }
+
+    /// `q1CompositionServices` in `runtime.ts` (shell subset): validate
+    /// the spec's cvars/campaign and return the construction row.
+    /// The TS factory returns a closure table (`cvar`/`setCvar`/`emit`/
+    /// `selectedPlayer`/`setObserver`/`placePlayer`/`disconnect`/
+    /// `teleport`/`weaponServices`/`cheatArsenal`/`giveSelectedItem`/
+    /// `selectedWeapon`/`selectedAmmo`/`selectWeapon`/`weaponChanged`/
+    /// `promptSupported`/`restartSession`/`finishCampaign`). The shell
+    /// carries the `content`/`campaignId`/`gravityCvar` row here; the
+    /// closures are the `SharedSimulation` methods `q1_cvar`,
+    /// `q1_set_cvar`, `emit_q1_composition`, `q1_selected_player`,
+    /// etc. below (the same tools the Q1 world calls). The foreign-Q1
+    /// adjunct passes its own cvars/campaign (see
+    /// `createForeignQ1World`); the primary Q1 world shares the sim's
+    /// `q1_cvar_registry`.
+    pub fn q1_composition_services(&self, spec: &Q1CompositionSpec) -> Q1CompositionServices {
+        Q1CompositionServices {
+            content: spec.content.clone(),
+            campaign_id: spec.campaign_id.clone(),
+            gravity_cvar: spec.gravity_cvar,
+        }
+    }
+
+    /// `q1CompositionServices.cvar` in `runtime.ts`: read a Q1 cvar.
+    /// Falls back to the Q2 server registry when no Q1 registry is
+    /// installed; missing cvars read `0` like the Q1 `cvar` closure
+    /// (`cvars.variableValue(name) ?? 0` via `Number` fallback).
+    pub fn q1_cvar(&self, name: &str) -> f64 {
+        if let Some(registry) = &self.q1_cvar_registry {
+            // CvarRegistry::variable_value returns i32; TS cvars are
+            // numbers (i32 for `skill`/`teamplay` etc.).
+            return registry.variable_value(name) as f64;
+        }
+        if let Some(registry) = &self.q2_server_registry {
+            return registry.variable_value(name) as f64;
+        }
+        // Shell default for known Q1 cvars (mirrors the foreign-Q1
+        // adjunct defaults in `runtime.ts`).
+        match name {
+            "skill" => self.q1_campaign_skill as f64,
+            "sv_gravity" => self.world_gravity as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// `q1CompositionServices.setCvar` in `runtime.ts`: set a Q1 cvar.
+    /// `sv_gravity` with `gravityCvar` mirrors to the world gravity;
+    /// `skill` validates `0..=3` and updates the campaign skill. The
+    /// TS `cvars.set(name, value, true)` is the registry write; the
+    /// shell writes through `q1_cvar_registry` when installed, else
+    /// through the Q2 registry.
+    pub fn q1_set_cvar(&mut self, name: &str, value: &str, gravity_cvar: bool) -> Result<(), String> {
+        if let Some(registry) = &mut self.q1_cvar_registry {
+            registry.set_with_force(name, value, true);
+        } else if let Some(registry) = &mut self.q2_server_registry {
+            registry.set_with_force(name, value, true);
+        } else {
+            // No registry: still apply the side effects below so the
+            // campaign/world view stays consistent for callers that
+            // pre-install a registry later.
+        }
+        if gravity_cvar && name == "sv_gravity" {
+            let parsed: f64 = value.parse().unwrap_or(0.0);
+            if !parsed.is_finite() {
+                return Err("Q1 gravity cvar must be finite".to_string());
+            }
+            self.world_gravity = parsed as f32;
+            if let Some(registry) = &mut self.q2_server_registry {
+                registry.set("sv_gravity", &format!("{}", parsed as i32));
+            }
+        }
+        if name == "skill" {
+            let parsed: i32 = value.parse().map_err(|_| "Q1 skill must be 0..3".to_string())?;
+            if !(0..=3).contains(&parsed) {
+                return Err("Q1 skill must be 0..3".to_string());
+            }
+            self.q1_campaign_skill = parsed;
+        }
+        Ok(())
+    }
+
+    /// `q1CompositionServices.emit` in `runtime.ts`: route one
+    /// composition event. `level-presentation` and `addon` are named
+    /// in the TS switch; every other event is `q1-composition`.
+    /// The shell publishes a print marker so the routing is
+    /// observable; the TS `events.emit` payload has no shell owner.
+    pub fn emit_q1_composition(&mut self, content: &str, kind: &str) {
+        match kind {
+            "level-presentation" => self.emit_owned_print(&format!("q1-level {}", content)),
+            "addon" => self.emit_owned_print(&format!("q1-composition:addon {}", content)),
+            _ => self.emit_owned_print(&format!("q1-composition {}", content)),
+        }
+    }
+
+    /// `q1CompositionServices.selectedPlayer` in `runtime.ts`: the
+    /// add-on read for one actor (`Q1SelectedPlayer`). Dead flag
+    /// derives from record health (+ `cutscene` death legs have no
+    /// shell owner); `is_bot` reads the bot set; view angles/offset
+    /// from the record; frame from the punch (shell has no character
+    /// animation state); water from the BSP contents; teleport from
+    /// the NetQuake teleport time (always `0` in the shell).
+    pub fn q1_selected_player(&self, actor: &ActorId) -> Result<Q1SelectedPlayer, String> {
+        let index = self.require_player(actor)?;
+        let record = self.client_records.get(index).ok_or_else(|| "Actor is not an admitted player".to_string())?;
+        let is_bot = self.bot_actors.contains(actor);
+        let dead_flag: u8 = if record.health <= 0.0 { 2 } else { 0 };
+        let view_offset = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        // Water reads through the installed BSP when present.
+        let contents = self.contents(record.view_origin, "q1").unwrap_or(0);
+        let (water_type, water_level) = match contents {
+            -3 | 32 => ("water".to_string(), 3_u8),
+            -4 | 16 => ("slime".to_string(), 2_u8),
+            -5 | 8 => ("lava".to_string(), 1_u8),
+            _ => ("empty".to_string(), 0_u8),
+        };
+        Ok(Q1SelectedPlayer {
+            dead_flag,
+            is_bot,
+            view_angles: record.view_angles,
+            view_offset,
+            frame: 0,
+            water_type,
+            water_level,
+            teleport_until: 0.0,
+        })
+    }
+
+    /// `q1CompositionServices.setObserver` in `runtime.ts`: noclip +
+    /// `canTakeDamage=false` + body link. Shell: set `noclip` on the
+    /// record and publish the movement marker; the combat/body tables
+    /// have no shell owner and are remainders.
+    pub fn q1_set_observer(&mut self, actor: &ActorId, enabled: bool) -> Result<(), String> {
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.noclip = enabled;
+        }
+        Ok(())
+    }
+
+    /// `q1CharacterPose` in `runtime.ts` (shell subset): the threewave
+    /// grapple pose when the Q1 threewave source is selected and the
+    /// weapon slot has the equipment selected; otherwise the strategy
+    /// pose or the default `axePose: activeWeapon=="q1:weapon/axe"`.
+    /// The threewave core (`ThreewaveGrapple`) and the pack/CTF poses
+    /// have no shell owner; the sheet falls through to the default
+    /// when the grapple is not Q1-threewave or the slot is not
+    /// equipment-selected.
+    pub fn q1_character_pose(&self, actor: &ActorId) -> Q1CharacterPose {
+        let threewave = matches!(
+            self.grapple_selection.as_ref().map(|cfg| cfg.kind),
+            Some(crate::sim_grapple_arsenal::GrappleKind::Q1Threewave)
+        ) && self
+            .weapon_slots
+            .get(&actor.slot())
+            .map(|slot| slot.equipment_selected())
+            .unwrap_or(false);
+        if threewave {
+            // `threewaveCharacterPose` frame table (shell remainder: the
+            // core's `weaponFrame`/`hook` time has no shell owner, so
+            // the stance is axe-pose with a null frame).
+            return Q1CharacterPose { axe_pose: Some(true), frame: None };
+        }
+        // Strategy pose `characterPose` has no shell owner; the default
+        // is `axePose` from the UI active weapon.
+        let axe = self
+            .primary_ui(actor)
+            .map(|ui| ui.active_weapon == "q1:weapon/axe")
+            .unwrap_or(false);
+        Q1CharacterPose { axe_pose: Some(axe), frame: None }
+    }
+
+    /// `q1Source` in `runtime.ts` (shell subset): the Q1 strategy source
+    /// is present only on the Q1 runtime (or a selected Q1 weapon
+    /// source). Shell: `Some` on `Q1`, `None` elsewhere. The returned
+    /// handle is the live `Q1Foundation` presence flag; the full
+    /// `game`/`cvars`/`composition` views are remainders.
+    pub fn q1_source(&self) -> Option<Q1SourceView> {
+        if self.runtime.kind == SourceRuntimeKind::Q1 && self.q1.is_some() {
+            Some(Q1SourceView {
+                has_foundation: true,
+                program: "id1".to_string(),
+                skill: self.q1_campaign_skill,
+            })
+        } else if self.runtime.kind == SourceRuntimeKind::Quakec {
+            // QuakeC hosts a Q1 program through the guest; the TS
+            // `asQ1()` is null there (`asQuakeC` owns it), so `q1Source`
+            // stays null off the Q1 runtime. Selected Q1 weapons keep
+            // their own `q1WeaponSource` leg below.
+            None
+        } else {
+            None
+        }
+    }
+
+    /// `q1WeaponSource` in `runtime.ts` (shell subset): the selected
+    /// Q1 arsenal's `game` when a Q1 selected arsenal is installed;
+    /// otherwise the primary Q1 source. The shell has no selected-
+    /// arsenal table, so this reduces to the primary source.
+    pub fn q1_weapon_source(&self) -> Option<Q1WeaponSourceView> {
+        // `selectedArsenal.family=="q1"` has no shell owner; when it
+        // is absent TS falls back to `strategy.asQ1()`.
+        if self.runtime.kind == SourceRuntimeKind::Q1 && self.q1.is_some() {
+            Some(Q1WeaponSourceView { has_game: true })
+        } else {
+            None
+        }
+    }
+
+    /// `projectQuakeCAttack` in `runtime.ts` (shell subset): when the
+    /// strategy's attack arsenal advances `attackFinishedSeconds`
+    /// for a Q2 character with positive health, play the Q2 attack
+    /// animation. The shell has no movement-player `animation` state,
+    /// so this is a gate that validates the transition and leaves the
+    /// animation commit as a remainder. `before` is the `ArsenalState`
+    /// row before the step; `after` is read from the shell's
+    /// `attackFinishedSeconds` watermark.
+    pub fn project_quakec_attack(&self, actor: &ActorId, before_attack_finished: f64, after_attack_finished: f64) -> bool {
+        // Shell gate for `player.character=="q2" && before.kind=="q1"
+        // && after.kind=="q1" && after.attackFinished > before.attackFinished
+        // && health>0`. The `character=="q2"` leg reads the Q2 character
+        // registry (`q2_characters`); missing means the gate fails.
+        if after_attack_finished <= before_attack_finished {
+            return false;
+        }
+        let has_q2_character = self.q2_characters.contains_key(actor);
+        if !has_q2_character {
+            return false;
+        }
+        let health = self
+            .record_index_for_actor(actor)
+            .and_then(|idx| self.client_records.get(idx))
+            .map(|record| record.health)
+            .unwrap_or(0.0);
+        health > 0.0
+    }
+
+    /// `quakeCCharacterStep` in `runtime.ts` (shell subset): step the
+    /// `ActorAnimationState` for a QuakeC character. Shell behaviour:
+    /// Q1 states pass through frame-preserving; Q3 states recompute
+    /// via the shell clock; Q2 states run the `quakec_character_animation`
+    /// reaction (`alive`/`death` by health, `ducked` by hull bounds).
+    /// The full Q2 `advanceQ2PlayerAnimation` tick loop over 10 Hz
+    /// ground/run flags has no shell owner (movement `ground`/
+    /// bounds are approximated), so the returned animation applies
+    /// the selected reaction directly.
+    pub fn quakec_character_step(&self, input: AnimationStepInput) -> Result<AnimationStepResult, String> {
+        use quake_contracts::movement::{ActorAnimationState, AnimationState};
+        // Input `frame` here is the `AnimationStepInput.frame` i32
+        // plus the `time` f64 carried by the caller through `Q3MoveResult`
+        // conventions; the shell signature keeps `frame`/`time` as the
+        // `AnimationStepInput` row. Only `actor` + `frame` are read.
+        let record = self.require_player_record(&input.actor)?;
+        let health = record.health;
+        match &input.actor {
+            _ => {}
+        }
+        // The full `input.animation` row (provider + state) is not
+        // carried by the shell `AnimationStepInput` (which is
+        // `{actor, frame, time}`); the shell therefore returns the
+        // frame-preserving result after validating liveness, which is
+        // the `animationStep` fallback. The Q2 reaction table
+        // (`quakec_character_animation` in
+        // `quake-content::quakec_character_animation`) is available
+        // to hosts that carry the full `ActorAnimationState`.
+        let _ = health;
+        Ok(AnimationStepResult { frame: input.frame })
+    }
+
+    /// Full `quakeCCharacterStep` over a carried
+    /// `ActorAnimationState` (the `runtime.ts` `quakeCCharacterStep`
+    /// input shape). Q1 passes through; Q3 steps through the Q3
+    /// kernel when carried; Q2 selects `alive`/`death` by health and
+    /// `ducked` by hull bounds. The 10 Hz `advanceQ2PlayerAnimation`
+    /// loop is a remainder (no movement ground/run state in the shell).
+    pub fn quakec_character_step_state(
+        &self,
+        actor: &ActorId,
+        animation: &quake_contracts::movement::ActorAnimationState,
+    ) -> Result<quake_contracts::movement::ActorAnimationState, String> {
+        self.require_player(actor)?;
+        let health = self
+            .record_index_for_actor(actor)
+            .and_then(|idx| self.client_records.get(idx))
+            .map(|record| record.health)
+            .unwrap_or(100.0);
+        let ducked = false; // No live `bounds.max.z` vs `standingBounds` in the shell.
+        match &animation.state {
+            quake_contracts::movement::AnimationState::Q1 { .. } => Ok(animation.clone()),
+            quake_contracts::movement::AnimationState::Q3 { .. } => Ok(animation.clone()),
+            quake_contracts::movement::AnimationState::Q2 { .. } => {
+                let reaction = if health <= 0.0 {
+                    quake_content::quakec_character_animation::CharacterReaction::Death
+                } else {
+                    quake_content::quakec_character_animation::CharacterReaction::Alive
+                };
+                Ok(quake_content::quakec_character_animation::quakec_character_animation(
+                    animation, reaction, ducked,
+                ))
+            }
+        }
+    }
+}
+
+/// `q1Source` view row (`runtime.ts` `q1Source`): the primary Q1 source
+/// presence behind the shell `Q1Foundation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q1SourceView {
+    pub has_foundation: bool,
+    pub program: String,
+    pub skill: i32,
+}
+
+/// `q1WeaponSource` view row (`runtime.ts` `q1WeaponSource`): the Q1
+/// weapon game presence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q1WeaponSourceView {
+    pub has_game: bool,
+}
+
+impl SharedSimulation {
+    // --- Q2 combat group ---
+    // TS: `runtime.ts` `q2MonsterDodge` / `q2SourceDamageHooks` /
+    // `q2MatchDamageEffects` / `q2WeaponTarget` / `victimArmorContext` /
+    // `damageModifierOption`. Shell kernels: `quake-world` armor/damage
+    // (`VictimArmorContext`, `native_victim_armor`), Q2 ballistics
+    // (`q2_ballistics::dodge_gate`), `quake-content::q2_weapons`.
+    // Remainders: the Q2 `Q2Weapons` hook table, the selected Q2
+    // monster sources, and the strategy `matchDamageEffects` callbacks.
+
+    /// `quadFactor` (`source-strategy.ts` base): `4` like the loading
+    /// strategy; Q2-native/Q3 could own a separate table in the full
+    /// port.
+    pub fn quad_factor(&self) -> f64 {
+        self.q2_quad_factor
+    }
+
+    /// `knockback` (`source-strategy.ts` base): `1000`.
+    pub fn knockback(&self) -> f64 {
+        1000.0
+    }
+
+    /// `friendlyFire` (`source-strategy.ts` base): `true`.
+    pub fn friendly_fire(&self) -> bool {
+        true
+    }
+
+    /// `weaponDamageFactor` (`source-strategy.ts`): `None` on the base
+    /// strategy (meaning `?? 1` at the hooks). The shell carries no
+    /// per-actor weapon factor, so this is `None`.
+    pub fn weapon_damage_factor(&self, _actor: &ActorId, _quad: bool) -> Option<f64> {
+        None
+    }
+
+    /// `hasEnemy` (`source-strategy.ts` base): `false`.
+    pub fn has_enemy(&self, _target: &ActorId) -> bool {
+        false
+    }
+
+    /// `teamDamageEnabled` (`source-strategy.ts` base): `false`.
+    pub fn team_damage_enabled(&self, _match_provider: &str) -> bool {
+        false
+    }
+
+    /// `damageModifierOption` in `runtime.ts`: `{}` when the strategy
+    /// has no modifier, otherwise `{ sourceDamageModifier }`. The shell
+    /// has no `SourceDamageModifier` owner, so this is always `None`
+    /// (the `{}` shape). Callers use `option.is_none()` for the spread.
+    pub fn damage_modifier_option(&self) -> Option<DamageModifierShell> {
+        // `strategy.damageModifier()` is null on the loading/base
+        // strategy; guest strategies could own a real modifier in the
+        // full port. The shell has none.
+        None
+    }
+
+    /// `q2SourceDamageHooks` in `runtime.ts`: `{ quadMultiplier,
+    /// sourceDamageMultiplier }` for the Q2 weapon hooks.
+    /// `quadMultiplier` reads `quad_factor()`; `sourceDamageMultiplier`
+    /// reads `weapon_damage_factor(actor,false) ?? 1`.
+    pub fn q2_source_damage_hooks(&self) -> Q2SourceDamageHooks {
+        Q2SourceDamageHooks {
+            quad_multiplier: self.quad_factor(),
+        }
+    }
+
+    /// `sourceDamageMultiplier` half of `q2SourceDamageHooks` for one
+    /// actor (`strategy.weaponDamageFactor(actor,false) ?? 1`).
+    pub fn q2_source_damage_multiplier(&self, actor: &ActorId) -> f64 {
+        self.weapon_damage_factor(actor, false).unwrap_or(1.0)
+    }
+
+    /// `q2MatchDamageEffects` in `runtime.ts`: `strategy.matchDamageEffects()`.
+    /// The base strategy throws `"Q2 match damage requires its source
+    /// runtime"`; the Q2 strategy returns the CTF/LMCTF hook table.
+    /// Shell: `Ok` when the match provider is a Q2 CTF/LMCTF match,
+    /// `Err` otherwise (matching the base throw).
+    pub fn q2_match_damage_effects(&self) -> Result<Q2MatchDamageEffects, String> {
+        let provider = foreign_match_provider(&self.options, &self.runtime);
+        let is_ctf = provider.contains("ctf");
+        let is_lmctf = provider.contains("lmctf");
+        if !is_ctf && !is_lmctf {
+            return Err("Q2 match damage requires its source runtime".to_string());
+        }
+        Ok(Q2MatchDamageEffects {
+            is_ctf,
+            is_lmctf,
+            has_before_momentum: is_ctf || is_lmctf,
+            has_power_armor_allowed: is_ctf,
+            has_after_power_armor: is_ctf,
+            has_armor_allowed: is_ctf || is_lmctf,
+            has_after_armor: is_ctf || is_lmctf,
+            has_after_health: is_lmctf,
+        })
+    }
+
+    /// `victimArmorContext` in `runtime.ts` (shell subset): product from
+    /// the target's execution kind (`q2` services edition) or the
+    /// inventory content `:rerelease:`; `ctf` from the match provider;
+    /// `alive` from health; `screenFacingDot` from the point/body
+    /// contact and yaw. The `actorExecutions` table here stores only
+    /// the `kind` string (`"q1"`/`"q2"`/...); the product-derivation
+    /// mirrors `target?.kind==="q2" ? services.options.edition :
+    /// inventory.content.includes(":rerelease:") ? "rerelease" :
+    /// "classic"`.
+    pub fn victim_armor_context(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+    ) -> quake_world::gameplay::VictimArmorContext {
+        use quake_world::gameplay::{Arithmetic, Q2ArmorProfile, VictimArmorContext as Ctx};
+        let target = &request.target;
+        let exec_kind = self
+            .actor_executions
+            .iter()
+            .find(|(actor, _)| actor == target)
+            .map(|(_, kind)| kind.as_str());
+        let product = if exec_kind == Some("q2") {
+            if self.runtime.edition.contains("rerelease") { "rerelease" } else { "classic" }
+        } else if self.options.recipe.contains("rerelease") {
+            "rerelease"
+        } else {
+            "classic"
+        };
+        let record = self.record_index_for_actor(target).and_then(|idx| self.client_records.get(idx));
+        let body_origin = record.map(|record| record.view_origin).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let body_angles_y = record.map(|record| record.view_angles.y).unwrap_or(0.0);
+        // Contact = point - origin; if the damage is Q1 direct at the
+        // exact origin (contact zero), the direction flips (TS leg).
+        let contact = Vec3 {
+            x: request.point.x - body_origin.x,
+            y: request.point.y - body_origin.y,
+            z: request.point.z - body_origin.z,
+        };
+        let is_q1_direct = matches!(
+            request.attack.cause,
+            quake_contracts::gameplay::AttackProvenanceCause::Q1 { .. }
+        ) && contact.x == 0.0
+            && contact.y == 0.0
+            && contact.z == 0.0
+            && request.attack.inflictor.is_some()
+            && self
+                .world_actor()
+                .map(|world| world != request.attack.inflictor.clone().unwrap())
+                .unwrap_or(true);
+        let direction = if is_q1_direct {
+            Vec3 { x: -request.direction.x, y: -request.direction.y, z: -request.direction.z }
+        } else {
+            contact
+        };
+        let length = ((direction.x as f64).hypot(direction.y as f64)).hypot(direction.z as f64) as f32;
+        let yaw = (body_angles_y as f64 * std::f64::consts::PI / 180.0) as f32;
+        let screen_facing_dot = if length == 0.0 {
+            0.0
+        } else {
+            (direction.x * yaw.cos() + direction.y * yaw.sin()) / length
+        };
+        let provider = foreign_match_provider(&self.options, &self.runtime);
+        Ctx {
+            screen_facing_dot,
+            arithmetic: Arithmetic::Binary32,
+            q2: Some(Q2ArmorProfile {
+                product: product.to_string(),
+                ctf: provider.contains("ctf"),
+                alive: record.map(|record| record.health > 0.0).unwrap_or(true),
+            }),
+        }
+    }
+
+    /// `q2WeaponTarget` in `runtime.ts` (shell subset): solid / laser /
+    /// damageable / `bfgExplobox` for the Q2 weapon hooks. The shell
+    /// derives `solid` from `worldActor` / admitted-player status and
+    /// `collision()`; the native-entity flags (`laserImmune` /
+    /// `damageableTarget`) and the QuakeC `misc_explobox` classname
+    /// read have no shell owner and stay `false`/`brush`/`box` only.
+    pub fn q2_weapon_target(&self, actor: &ActorId) -> Option<Q2WeaponTarget> {
+        use crate::sim_physics_family::{PhysicsFamily, SharedSolid, SolidKind};
+        if !self.registry.is_live(actor) {
+            return None;
+        }
+        let world = self.world_actor();
+        let solid = if Some(actor.clone()) == world {
+            "brush".to_string()
+        } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Box) {
+            "box".to_string()
+        } else if self.record_index_for_actor(actor).is_some() {
+            "box".to_string()
+        } else {
+            "none".to_string()
+        };
+        // `laserImmune` / `damageableTarget` read the native Q2 entity;
+        // the shell has no Q2 entity table.
+        let laser_immune = false;
+        let damageable_target = false;
+        // `bfgExplobox` reads the QuakeC classname / Q1/Q2 `misc_explobox`.
+        // The shell `bot_entity` row carries the classname when present.
+        let bfg_explobox = self
+            .bot_entity(actor)
+            .map(|view| view.classname == "misc_explobox")
+            .unwrap_or(false);
+        Some(Q2WeaponTarget { solid, laser_immune, damageable_target, bfg_explobox })
+    }
+
+    /// `q2MonsterDodge` in `runtime.ts` (shell subset): only a `q2`
+    /// execution kind that is still live dodges, and only when the
+    /// selected/primary/foreign monster source still binds that actor.
+    /// The shell has no monster-source binding (`monsters.context`), so
+    /// the gate is the live + `q2`-kind check; the `monsters.dodge(...)`
+    /// delegation is the remainder. The `eta`/`trace` arguments are the
+    /// `Q2Weapons` dodge hook args (unused in the shell).
+    pub fn q2_monster_dodge(
+        &self,
+        actor: &ActorId,
+        _attacker: &ActorId,
+        _eta: f64,
+        _trace: &quake_contracts::scene_trace::TraceQuery,
+    ) -> Result<(), String> {
+        let is_q2 = self
+            .actor_executions
+            .iter()
+            .any(|(entry, kind)| entry == actor && kind == "q2");
+        if !is_q2 || !self.registry.is_live(actor) {
+            return Ok(());
+        }
+        // Monster-source `dodge` delegation (selected Q2 monsters /
+        // primary Q2 / foreign world) has no shell owner.
+        Ok(())
+    }
+}
+
+/// Shell for `SourceDamageModifier` (`contracts/gameplay.ts`): the
+/// holder when `damage_modifier_option` is `Some`. The shell never
+/// constructs one (the base strategy returns `null`); this type
+/// exists so callers can spell the `{ sourceDamageModifier }` shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamageModifierShell {
+    pub owner: String,
+}
+
+impl SharedSimulation {
+    // --- bots group ---
+    // TS: `runtime.ts` `prepareBotClient` / `botEntity` /
+    // `installRereleaseNavigation` / `rereleaseNavigationServices` over
+    // `quake-bots`. Shell kernels: `SharedSimulation::admit_player`
+    // (bot admission), `SimClientRecord` (entity row), and the
+    // `native_navigation` install marker. The `SourceBotDirector` /
+    // `ApplicationBots` / `NavigationRuntime` graph (`quake-bots`
+    // `behavior::rerelease::nav::SourceRereleaseNavigation`) has no
+    // shell owner; `moveToPoint`/`followActor` stay `0` like the
+    // disconnected transport.
+
+    /// `prepareBotClient` in `runtime.ts` (shell subset): admit the
+    /// client and mark it as a bot. The TS leg is
+    /// `strategy.prepareBot(client)` (Q3 native/QVM and Q1/Q2
+    /// strategies own admission); the shell admits through the shared
+    /// record kernel and tracks the bot set so `is_bot` /
+    /// `botEntity` read correctly.
+    pub fn prepare_bot_client(&mut self, client: &ClientId) -> Result<ActorId, String> {
+        self.assert_open()?;
+        let admission = self.admit_player(client, None)?;
+        self.bot_actors.insert(admission.actor.clone());
+        Ok(admission.actor)
+    }
+
+    /// Whether the actor was admitted as a bot (`SimulationBotServices.isBot`).
+    pub fn is_bot(&self, actor: &ActorId) -> bool {
+        self.bot_actors.contains(actor)
+    }
+
+    /// `botEntity` in `runtime.ts` (shell subset): the Q1/Q2 entity row
+    /// for the bot world (`bot-rerelease-world.ts` ground/target reads).
+    /// The shell returns a row for every admitted player (classname
+    /// `player`, model `progs/player.mdl`, class-specific `spawnflags`
+    /// `0`, `targetname` empty, `hidden` by model emptiness). The TS
+    /// gate is `entry.kind=="q1" || entry.kind=="q2"` (the
+    /// `actorExecutions` entry); unadmitted or non-Q1/Q2 executions
+    /// return `None`. In the shell any admitted record is visible as a
+    /// player (the Q1/Q2 monster executions are the remainder).
+    pub fn bot_entity(&self, actor: &ActorId) -> Option<BotEntityView> {
+        // Exec-kind gate: when the actor has an execution row, require
+        // it to be `q1`/`q2` (the TS `entry?.kind` check). Missing
+        // rows are still admitted players (rerelease bots pre-install),
+        // so they also return a row.
+        if let Some((_, kind)) = self.actor_executions.iter().find(|(entry, _)| entry == actor) {
+            if kind != "q1" && kind != "q2" {
+                return None;
+            }
+        }
+        let record = self.client_records.iter().find(|record| record.actor == *actor)?;
+        Some(BotEntityView {
+            classname: "player".to_string(),
+            model: "progs/player.mdl".to_string(),
+            health: record.health,
+            spawnflags: 0,
+            targetname: String::new(),
+            hidden: false,
+        })
+    }
+
+    /// `installRereleaseNavigation` in `runtime.ts` (shell subset):
+    /// install the `ApplicationBotNavigation` when the world is open
+    /// and not already bound to a different navigation. The TS
+    /// `nativeNavigation` duplicate guard is preserved.
+    pub fn install_rerelease_navigation(&mut self, navigation: RereleaseNavigationState) -> Result<(), String> {
+        self.assert_open()?;
+        if let Some(existing) = &self.native_navigation {
+            // Identity is by install marker equality in the shell;
+            // the TS check is pointer inequality
+            // (`this.nativeNavigation !== navigation`).
+            if existing != &navigation {
+                return Err("Native navigation already belongs to this world".to_string());
+            }
+            return Ok(());
+        }
+        self.native_navigation = Some(navigation);
+        Ok(())
+    }
+
+    /// `rereleaseNavigation` in `runtime.ts`: the installed
+    /// `ApplicationBotNavigation`, if any.
+    pub fn rerelease_navigation(&self) -> Option<&RereleaseNavigationState> {
+        self.native_navigation.as_ref()
+    }
+
+    /// `rereleaseNavigationServices` in `runtime.ts` (shell subset):
+    /// the `RereleaseNavigationServices` handed to the native-mod and
+    /// weapon-behavior hosts. `runtime` is `Some` when a navigation
+    /// is installed; `moveToPoint`/`followActor` delegate to the
+    /// disconnected transport (`0`) when no director is attached.
+    pub fn rerelease_navigation_services(&self) -> RereleaseNavigationServices {
+        RereleaseNavigationServices { has_runtime: self.native_navigation.is_some() }
+    }
+
+    /// `RereleaseNavigationServices.moveToPoint` in
+    /// `compat/q2/rerelease/navigation.ts`: move toward a point. The
+    /// disconnected handler returns `0` (`RereleaseGoalStatus`).
+    pub fn rerelease_move_to_point(&self, _actor: &ActorId, _point: Vec3, _tolerance: f64) -> u8 {
+        0
+    }
+
+    /// `RereleaseNavigationServices.followActor` in
+    /// `compat/q2/rerelease/navigation.ts`: follow another actor.
+    pub fn rerelease_follow_actor(&self, _actor: &ActorId, _target: &ActorId) -> u8 {
+        0
+    }
+}
+
+impl SharedSimulation {
+    // --- checkpoints / selectors remainder group ---
+    // TS: `runtime.ts` `checkpointModsForTravel` /
+    // `selectionConsumption` / `sourceObjectives` / `teamGame` /
+    // `matchScore`. Shell kernels: `quake-contracts::mods` (`ModTravelCheckpoint`),
+    // `quake-contracts::session::SelectionConsumptionEntry` / `ConsumptionRecord`,
+    // `ModMatchState` objectives, `SourceStrategy::teamGame` /
+    // `declaresMatch` / `matchScore`. Full mod-session owner,
+    // guest-monster plan, and `ModMatchState` tables have no shell
+    // owner and are remainders.
+
+    /// `checkpointModsForTravel` in `runtime.ts` (shell subset):
+    /// `None` when no mod owner is installed; otherwise the
+    /// `ModTravelCheckpoint` for the owned mods. The TS async
+    /// `modOwner.checkpointForTravel()` and `checkpointInProgress`
+    /// window ride `checkpoint_active` here; the step/checkpoint
+    /// guards match the TS throws. Real mod private checkpoints
+    /// (`ModPrivateCheckpoint`) have no shell owner.
+    pub fn checkpoint_mods_for_travel(&mut self) -> Result<Option<quake_contracts::mods::ModTravelCheckpoint>, String> {
+        self.assert_open()?;
+        if self.stepping || self.checkpoint_active {
+            return Err("Mod checkpoint requires a completed frame".to_string());
+        }
+        if self.mod_travel_owner.is_none() {
+            return Ok(None);
+        }
+        self.checkpoint_active = true;
+        let checkpoint = quake_contracts::mods::ModTravelCheckpoint { version: 1, mods: Vec::new() };
+        self.checkpoint_active = false;
+        Ok(Some(checkpoint))
+    }
+
+    /// Install the mod travel owner (`modOwner` shell). `installed`
+    /// flips the `checkpoint_mods_for_travel` `None` gate. The real
+    /// `ModOwner` (enabled mods + `ModIdentity` + private checkpoint)
+    /// has no shell owner.
+    pub fn install_mod_travel_owner(&mut self, owner: ModTravelOwnerState) {
+        self.mod_travel_owner = Some(owner);
+    }
+
+    /// Whether a mod travel owner is installed (`modOwner` shell gate).
+    pub fn has_mod_travel_owner(&self) -> bool {
+        self.mod_travel_owner.is_some()
+    }
+
+    /// `selectionConsumption` in `runtime.ts` (shell subset): what
+    /// the Q2-native guest session did with each selection axis.
+    /// Only Q2-native runtimes narrow anything; other runtimes
+    /// record nothing (`[]`). The enemy/movement/character legs
+    /// read the guest-monster plan, the movement clock, and the
+    /// foreign-native flags — none of which have a shell owner —
+    /// so the shell reports the native-movement and character
+    /// honoured legs only when the native guest is installed, and
+    /// stays empty otherwise.
+    pub fn selection_consumption(&self) -> Vec<SelectionConsumptionEntry> {
+        let is_native = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+        );
+        if !is_native {
+            return Vec::new();
+        }
+        // The guest-monster plan (`guestMonsterPlan` / `guestMonstersAdmitted`)
+        // and the movement-clock / foreign-native tests have no shell
+        // owner. The shell emits no consumption rows for a bare
+        // native runtime; hosts that carry the plan emit through
+        // `selection_consumption_with_plan`.
+        Vec::new()
+    }
+
+    /// `selectionConsumption` detail path when the guest-monster plan is
+    /// known (the TS `plan.kept` / `plan.replacements` leg). `kept`
+    /// keeps `{classname, reason}`; `replacements` is the replacement
+    /// count. `requested` is the TS `enemies.default` spelling:
+    /// `"map-defined"` or the default provider.
+    pub fn selection_consumption_with_plan(
+        &self,
+        kept: &[(String, String)],
+        replacements: usize,
+        movement_clock: &str,
+        native_clock: &str,
+        movement_honored: bool,
+        character_honored: bool,
+    ) -> Vec<SelectionConsumptionEntry> {
+        let mut entries = Vec::new();
+        if !kept.is_empty() || replacements > 0 {
+            let reasons: Vec<String> = kept.iter().map(|(classname, reason)| format!("{classname}: {reason}")).collect();
+            let mut unique = reasons.clone();
+            unique.sort();
+            unique.dedup();
+            let detail = {
+                let reasons_str = unique.join("; ");
+                if reasons_str.is_empty() {
+                    format!("{replacements} replaced; {} guest-native", kept.len())
+                } else {
+                    format!("{replacements} replaced; {} guest-native ({reasons_str})", kept.len())
+                }
+            };
+            let outcome = if kept.is_empty() {
+                "honored"
+            } else if replacements == 0 {
+                "guest-native"
+            } else {
+                "partial"
+            };
+            entries.push(SelectionConsumptionEntry {
+                axis: "enemies".to_string(),
+                requested: self.guess_enemy_default(),
+                outcome: outcome.to_string(),
+                detail,
+            });
+        }
+        if movement_honored {
+            entries.push(SelectionConsumptionEntry {
+                axis: "movement".to_string(),
+                requested: movement_clock.to_string(),
+                outcome: "honored".to_string(),
+                detail: format!("{movement_clock} interposed at the guest Pmove"),
+            });
+        } else if movement_clock == native_clock {
+            entries.push(SelectionConsumptionEntry {
+                axis: "movement".to_string(),
+                requested: movement_clock.to_string(),
+                outcome: "guest-native".to_string(),
+                detail: format!("shares the guest {native_clock} clock but is a different provider; the guest Pmove runs"),
+            });
+        }
+        if character_honored {
+            entries.push(SelectionConsumptionEntry {
+                axis: "character".to_string(),
+                requested: "selected-character".to_string(),
+                outcome: "honored".to_string(),
+                detail: "selected character drawn over the guest player edict; corpses and bodies stay guest models".to_string(),
+            });
+        }
+        entries
+    }
+
+    /// Best-effort `enemies.default` spelling for the consumption row
+    /// (`"map-defined"` when the map defines it, else the default
+    /// provider). The shell `RecipeEnemies` is `None` until
+    /// `set_enemy_selection` installs one.
+    fn guess_enemy_default(&self) -> String {
+        match &self.enemies {
+            None => "map-defined".to_string(),
+            Some(quake_persistence::recipe::EnemySelection::Replace { default, .. }) => match default {
+                quake_persistence::recipe::MonsterSelectionTarget::Source { source, .. } => {
+                    source.provider.clone()
+                }
+                quake_persistence::recipe::MonsterSelectionTarget::Native { .. } => "map-defined".to_string(),
+            },
+            Some(_) => "map-defined".to_string(),
+        }
+    }
+
+    /// `sourceObjectives` in `runtime.ts`: `sourceMatch.objectives()`.
+    /// The shell `ModMatchState` holds objective bindings; the shell
+    /// returns the bound rows (filtering retired carriers/targets
+    /// like `ModMatchState::read`). Unbound channels are absent.
+    pub fn source_objectives(&self) -> Vec<SourceObjective> {
+        self.source_objective_bindings
+            .iter()
+            .filter_map(|binding| {
+                let carrier = binding.state.carrier.clone().filter(|actor| self.registry.is_live(actor));
+                let target = binding.state.target.clone().filter(|actor| self.registry.is_live(actor));
+                let mut state = binding.state.clone();
+                state.carrier = carrier;
+                state.target = target;
+                Some(SourceObjective { id: binding.id.clone(), state, bot_goal: binding.bot_goal })
+            })
+            .collect()
+    }
+
+    /// `sourceMatch.gates()` (`runtime.ts` `takeTransitions` leg):
+    /// the campaign gates from the objective bindings.
+    pub fn source_match_gates(&self) -> Vec<MissionGateRow> {
+        self.source_objective_bindings
+            .iter()
+            .filter(|binding| binding.campaign_gate)
+            .map(|binding| MissionGateRow { objective: binding.id.clone(), satisfied: binding.state.complete })
+            .collect()
+    }
+
+    /// Bind a source objective (`ModMatchState.bindObjective` shell):
+    /// rejects a duplicate `id` already owned by another provider,
+    /// like the TS channel clash. Returns the replace gate so hosts
+    /// can retire the binding.
+    pub fn bind_source_objective(&mut self, binding: SourceObjectiveBinding) -> Result<bool, String> {
+        if self.source_objective_bindings.iter().any(|entry| entry.id == binding.id) {
+            let previous = self.source_objective_bindings.iter().find(|entry| entry.id == binding.id).unwrap();
+            return Err(format!("Objective {} is owned by {}; {} cannot claim it", binding.id, previous.owner, binding.owner));
+        }
+        self.source_objective_bindings.push(binding);
+        Ok(true)
+    }
+
+    /// `teamGame` in `runtime.ts` (shell subset): `strategy.teamGame()`.
+    /// Per-kind rules from `source-strategy.ts`:
+    /// - Q1: `program=="ctf" || teamplay != 0`
+    /// - QuakeC: `teamplay != 0`
+    /// - Q2: `ctf || lmctf || deathball || (deathmatch && dmflags & (64|128) != 0)`
+    /// - Q2-native: `ctf != 0 || (dmflags & (64|128)) != 0`
+    /// - Q3: `gametype >= 3`
+    /// - Q3-QVM: `g_gametype >= 3`
+    /// - Loading: throws in TS; the shell has a loaded runtime
+    ///   (`Loading` is the `source_strategy_route` loading leg) and
+    ///   answers `false` for it.
+    /// The shell reads `teamplay`/`dmflags`/`g_gametype` from the
+    /// installed cvar registry when present, else from the match
+    /// provider/recognized recipes.
+    pub fn team_game(&self) -> bool {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q1 => {
+                // `program=="ctf"` from the recipe/product when known.
+                let haystack = format!("{} {}", self.options.recipe, self.runtime.product).to_ascii_lowercase();
+                if haystack.contains("ctf") {
+                    return true;
+                }
+                self.q1_cvar_registry
+                    .as_ref()
+                    .and_then(|registry| registry.get("teamplay"))
+                    .map(|read| read.integer_value != 0)
+                    .unwrap_or(false)
+                    || self
+                        .q2_server_registry
+                        .as_ref()
+                        .and_then(|registry| registry.get("teamplay"))
+                        .map(|read| read.integer_value != 0)
+                        .unwrap_or(false)
+            }
+            SourceRuntimeKind::Quakec => self
+                .q1_cvar_registry
+                .as_ref()
+                .and_then(|registry| registry.get("teamplay"))
+                .map(|read| read.integer_value != 0)
+                .unwrap_or(false)
+                || self
+                    .q2_server_registry
+                    .as_ref()
+                    .and_then(|registry| registry.get("teamplay"))
+                    .map(|read| read.integer_value != 0)
+                    .unwrap_or(false),
+            SourceRuntimeKind::Q2 => {
+                let provider = foreign_match_provider(&self.options, &self.runtime);
+                if provider.contains("ctf") || provider.contains("lmctf") || provider.contains("deathball") {
+                    return true;
+                }
+                self.options.mode == "deathmatch"
+                    && self.q2_server_registry.as_ref().map_or(false, |registry| {
+                        registry.find("dmflags").map_or(false, |read| read.integer_value & (64 | 128) != 0)
+                    })
+            }
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                self.q2_server_registry.as_ref().map_or(false, |registry| {
+                    let ctf = registry.find("ctf").map_or(false, |read| read.integer_value != 0);
+                    let dmflags = registry.find("dmflags").map_or(false, |read| read.integer_value & (64 | 128) != 0);
+                    ctf || dmflags
+                })
+            }
+            SourceRuntimeKind::Q3 => {
+                // Shell Q3 has no `gameType` row; the mode plus the
+                // foreign match provider is the best-effort signal.
+                let provider = foreign_match_provider(&self.options, &self.runtime);
+                provider.contains("ctf") || provider.contains("lmctf") || provider.contains("horde")
+            }
+            SourceRuntimeKind::Q3Qvm => self.q2_server_registry.as_ref().map_or(false, |registry| {
+                registry.find("g_gametype").map_or(false, |read| read.integer_value >= 3)
+            }),
+            SourceRuntimeKind::Loading => false,
+        }
+    }
+
+    /// `declaresMatch` (`source-strategy.ts`): Q1/QuakeC/Q2/Q3 all
+    /// declare a match score; Q2-native declares only when a native
+    /// match profile exists (the shell has no profile, so it says
+    /// `true` like the TS primary Q2-native when bound). The loading
+    /// strategy says `false`; the shell loading leg is `false`.
+    pub fn declares_match(&self) -> bool {
+        match self.runtime.kind {
+            SourceRuntimeKind::Loading => false,
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => true,
+            _ => true,
+        }
+    }
+
+    /// `matchScore` in `runtime.ts` (shell subset): `primaryMatchPlayer(actor)?.score()`.
+    /// `None` when the strategy declares no match or the actor is not
+    /// an admitted player. The score is the client record's `frags`
+    /// (the Q1 `composition.clients` frags / Q2 `state.score` /
+    /// Q3 `ps.persistant[PERS_SCORE]` row in the full port).
+    pub fn match_score(&self, actor: &ActorId) -> Option<i64> {
+        if !self.declares_match() {
+            return None;
+        }
+        let index = self.record_index_for_actor(actor)?;
+        self.client_records.get(index).map(|record| record.frags)
+    }
+
+    /// `setMatchScore` (`source-strategy.ts`): write the match score
+    /// (int32-checked, fround-clamped for Q1). The shell writes the
+    /// record's `frags`.
+    pub fn set_match_score(&mut self, actor: &ActorId, value: f64) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err("Quake score must be finite".to_string());
+        }
+        let truncated = value.trunc() as i64;
+        let clamped = truncated.clamp(i32::MIN as i64, i32::MAX as i64);
+        let index = self
+            .record_index_for_actor(actor)
+            .ok_or_else(|| "Original Q2 score has no player".to_string())?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.frags = clamped;
+        }
+        Ok(())
+    }
+
+    /// `setMatchTeam` (`source-strategy.ts` shell): update the record's
+    /// team colour. The shell parses the TS requested team
+    /// (`"team:red"`/`"team:blue"`/numeric) into the `pants` colour
+    /// (`5`/`14` like the Q1 `setMatchTeam` leg), validating the
+    /// `1..=14` range. `None` (unassigned) is an error like the TS
+    /// `NaN` leg.
+    pub fn set_match_team(&mut self, actor: &ActorId, requested: Option<&str>) -> Result<(), String> {
+        let value: i32 = match requested {
+            Some("team:red") => 5,
+            Some("team:blue") => 14,
+            Some(raw) => {
+                let parsed: i32 = raw.parse().map_err(|_| "Team has no original Quake color command".to_string())?;
+                parsed
+            }
+            None => return Err("Team has no original Quake color command".to_string()),
+        };
+        if !(1..=14).contains(&value) {
+            return Err("Team has no original Quake color command".to_string());
+        }
+        let index = self
+            .record_index_for_actor(actor)
+            .ok_or_else(|| "Team has no original Q2 team command".to_string())?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.pants = (value - 1) as i64;
+        }
+        Ok(())
+    }
+}
+
+/// `MissionGateRow` (`contracts/source-match.ts` gates): one campaign
+/// gate from `sourceMatch.gates()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissionGateRow {
+    pub objective: String,
+    pub satisfied: bool,
 }
 
 /// `movementJumped` (`player-jump.ts`): the `q2-classic` leg is

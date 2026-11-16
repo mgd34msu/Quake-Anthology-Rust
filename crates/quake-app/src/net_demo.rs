@@ -20,9 +20,10 @@
 //! re-entrant guarded; the Rust state machines are synchronous
 //! and report end-of-stream as `Q*DemoProgress`/`Q*DemoAdvance`
 //! values. QWD packet decode covers the signon arms
-//! (server-data, model/sound lists, disconnect) via the `qw_*`
-//! kernels; entity delta arms stay host-side (the packet tail is
-//! left undecoded). Q2 playback time derives from MVD frame
+//! (server-data, model/sound lists, disconnect) and the entity
+//! delta arms (static/baseline, packet-entities full/delta,
+//! invalid-delta) via the `qw_*` kernels, retaining base frames
+//! in `QwdDecoder` exactly like `QuakeWorldDecoder`. Q2 playback time derives from MVD frame
 //! events at the TS 10 Hz server default for both legs (the Rust
 //! record kernel has no frame events); dm2 batches gate the same
 //! clock. Q3 message delivery stays host-side through
@@ -43,6 +44,9 @@ use quake_network::q2_mvd::{MvdPlayback, MvdPlaybackEvent};
 use quake_network::q2_server_messages::{Q2ServerEvent, Q2ServerMessageOptions, Q2ServerRecord};
 use quake_network::q3_client_clock::{Q3ClientClock, Q3ClockOptions};
 use quake_network::q3_demo::{DemoEndKind, DemoReader, DemoStep};
+use quake_network::q1_discovery::quake_world_protocol_flags;
+use quake_network::qw_delta::{read_qw_baseline, QwEntityState};
+use quake_network::qw_entities_reader::{qw_max_packet_entities, QwFrameStore};
 use quake_network::qw_precache::{
     read_quake_world_precache, PrecacheList, QW28_MAX_PRECACHE, QW29_MAX_PRECACHE,
 };
@@ -338,7 +342,7 @@ pub trait QwDemoRemote {
     fn ready(&self) -> bool;
 }
 
-/// Decoded QWD signon messages (`QuakeWorldDecoder.decode` subset).
+/// Decoded QWD messages (`QuakeWorldDecoder.decode` subset).
 #[derive(Clone, Debug, PartialEq)]
 pub enum QwdMessage {
     Nop,
@@ -346,52 +350,141 @@ pub enum QwdMessage {
     ServerData(QwServerData),
     ModelList(PrecacheList),
     SoundList(PrecacheList),
+    Static(QwEntityState),
+    Baseline(QwEntityState),
+    /// Resolved packet entities. `delta` is false for the full
+    /// arm (opcode 47) and true for the delta arm (opcode 48),
+    /// whose base was resolved inside the frame store; TS
+    /// `deltaSequence === null` is the full arm.
+    PacketEntities { delta: bool, states: Vec<QwEntityState> },
+    /// Delta arm with no retained base frame.
+    InvalidDelta { sequence: i32, requested: i32 },
     Other { opcode: u8 },
 }
 
-/// Decode one QWD packet payload (after the 8-byte netchannel
-/// header): signon arms via the `qw_*` kernels. Unknown tail
-/// opcodes (entity arms, host-side) stop the decode.
-pub fn decode_qwd_packet(payload: &[u8]) -> Result<Vec<QwdMessage>, String> {
-    let mut reader = MessageReader::new(payload);
-    let mut messages = Vec::new();
-    let mut wide = false;
-    let mut max_precache = QW28_MAX_PRECACHE;
-    while reader.offset < payload.len() {
-        let op = reader.byte();
-        match op {
-            1 => messages.push(QwdMessage::Nop),
-            2 => messages.push(QwdMessage::Disconnect),
-            11 => {
-                let data = read_quake_world_server_data(&mut reader)?;
-                wide = matches!(data.protocol, QwProtocol::DonorWide { .. });
-                max_precache = if wide {
-                    QW29_MAX_PRECACHE
-                } else {
-                    QW28_MAX_PRECACHE
-                };
-                messages.push(QwdMessage::ServerData(data));
-            }
-            45 => {
-                if let Some(list) = read_quake_world_precache(&mut reader, wide, max_precache)? {
-                    messages.push(QwdMessage::ModelList(list));
-                }
-            }
-            46 => {
-                if let Some(list) = read_quake_world_precache(&mut reader, wide, max_precache)? {
-                    messages.push(QwdMessage::SoundList(list));
-                }
-            }
-            other => {
-                messages.push(QwdMessage::Other { opcode: other });
-                break;
-            }
-        }
-        if reader.badread {
-            return Err("Truncated QWD packet".to_string());
+/// `QuakeWorldDecoder` in `quakeworld.ts` for demo playback:
+/// stateful decode retaining baselines and base frames across
+/// packets (64-sequence window inside `QwFrameStore`).
+pub struct QwdDecoder {
+    store: QwFrameStore,
+    flags: u32,
+    wide: bool,
+    max_precache: i32,
+}
+
+impl QwdDecoder {
+    pub fn new() -> Self {
+        let flags = quake_world_protocol_flags(QwProtocol::Classic) as u32;
+        Self {
+            store: QwFrameStore::new(),
+            flags,
+            wide: false,
+            max_precache: QW28_MAX_PRECACHE,
         }
     }
-    Ok(messages)
+
+    /// Decode one QWD packet payload (after the 8-byte netchannel
+    /// header) for packet sequence `sequence`: signon, static,
+    /// baseline and entity delta arms. Unknown tail opcodes stop
+    /// the decode as before.
+    pub fn decode(&mut self, payload: &[u8], sequence: i32) -> Result<Vec<QwdMessage>, String> {
+        let mut reader = MessageReader::new(payload);
+        let mut messages = Vec::new();
+        while reader.offset < payload.len() {
+            let op_offset = reader.offset;
+            let op = reader.byte();
+            match op {
+                1 => messages.push(QwdMessage::Nop),
+                2 => messages.push(QwdMessage::Disconnect),
+                11 => {
+                    let data = read_quake_world_server_data(&mut reader)?;
+                    self.flags = quake_world_protocol_flags(data.protocol.clone()) as u32;
+                    self.wide = matches!(data.protocol, QwProtocol::DonorWide { .. });
+                    self.max_precache = if self.wide {
+                        QW29_MAX_PRECACHE
+                    } else {
+                        QW28_MAX_PRECACHE
+                    };
+                    self.store = QwFrameStore::new();
+                    messages.push(QwdMessage::ServerData(data));
+                }
+                20 => {
+                    let state = read_qw_baseline(&mut reader, self.flags);
+                    messages.push(QwdMessage::Static(state));
+                }
+                22 => {
+                    let number = reader.short() as u16 as i32;
+                    let mut state = read_qw_baseline(&mut reader, self.flags);
+                    state.number = number;
+                    self.store.record_baseline(state.clone());
+                    messages.push(QwdMessage::Baseline(state));
+                }
+                45 => {
+                    if let Some(list) = read_quake_world_precache(&mut reader, self.wide, self.max_precache)? {
+                        messages.push(QwdMessage::ModelList(list));
+                    }
+                }
+                46 => {
+                    if let Some(list) = read_quake_world_precache(&mut reader, self.wide, self.max_precache)? {
+                        messages.push(QwdMessage::SoundList(list));
+                    }
+                }
+                47 => {
+                    let states = self.store.read_entities(
+                        &mut reader,
+                        sequence as i64,
+                        false,
+                        self.flags,
+                        qw_max_packet_entities(),
+                    )?;
+                    let states: Vec<QwEntityState> =
+                        states.into_values().collect();
+                    messages.push(QwdMessage::PacketEntities { delta: false, states });
+                }
+                48 => {
+                    let requested = payload.get(op_offset + 1).copied().unwrap_or(0) as i32;
+                    match self.store.read_entities(
+                        &mut reader,
+                        sequence as i64,
+                        true,
+                        self.flags,
+                        qw_max_packet_entities(),
+                    ) {
+                        Ok(states) => {
+                            let states: Vec<QwEntityState> =
+                                states.into_values().collect();
+                            messages.push(QwdMessage::PacketEntities { delta: true, states });
+                        }
+                        Err(error) if error == "invalid-delta" => {
+                            messages.push(QwdMessage::InvalidDelta { sequence, requested });
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                other => {
+                    messages.push(QwdMessage::Other { opcode: other });
+                    break;
+                }
+            }
+            if reader.badread {
+                return Err("Truncated QWD packet".to_string());
+            }
+        }
+        Ok(messages)
+    }
+}
+
+impl Default for QwdDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decode one QWD packet payload (after the 8-byte netchannel
+/// header) without retained state (signon-only payloads). Demos
+/// use `QwdDecoder`, which keeps base frames across packets.
+pub fn decode_qwd_packet(payload: &[u8]) -> Result<Vec<QwdMessage>, String> {
+    QwdDecoder::new().decode(payload, 0)
 }
 
 /// QWD netchannel header (`sequence`/`acknowledged`, `0x7fffffff`
@@ -413,6 +506,7 @@ pub fn qwd_header(message: &[u8]) -> Result<Option<(i32, i32)>, String> {
 pub struct QuakeWorldDemoInput<'a, R: QwDemoRemote> {
     reader: QuakeWorldDemoReader<'a>,
     remote: R,
+    decoder: QwdDecoder,
     operation: DemoOperation,
     pending: Option<QuakeWorldDemoRecord>,
     data: Option<QwServerData>,
@@ -439,6 +533,7 @@ impl<'a, R: QwDemoRemote> QuakeWorldDemoInput<'a, R> {
         Ok(Self {
             reader,
             remote,
+            decoder: QwdDecoder::new(),
             operation: DemoOperation::new(),
             pending,
             data: None,
@@ -575,7 +670,7 @@ impl<'a, R: QwDemoRemote> QuakeWorldDemoInput<'a, R> {
         self.remote
             .prediction()
             .acknowledged(acknowledged, seconds * 1000.0);
-        let messages = decode_qwd_packet(&message[8..])?;
+        let messages = self.decoder.decode(&message[8..], sequence)?;
         for message in &messages {
             match message {
                 QwdMessage::ServerData(data) => {

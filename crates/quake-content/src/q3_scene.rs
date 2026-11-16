@@ -108,6 +108,88 @@ pub fn q3_procedural_fog(origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> 
         .cloned()
 }
 
+// --- Admission snapshot and model preparation ---
+// `snapshotQ3SceneAdmission`/`prepareQ3Model` from
+// `src/content/q3/presentation/scene.ts` over the typed
+// `ref-entity` records in `crate::q3_ref_entity`.
+
+use crate::q3_ref_entity::{copy_ref_entity, copy_ref_poly as copy_typed_poly, RefEntity, RefModelEntity};
+
+/// Scene-admission origin (`"native"` | `"mixed"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneOrigin {
+    Native,
+    Mixed,
+}
+
+/// `Q3SceneAdmission`: an immutable copy of admitted entities/polygons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3SceneAdmission {
+    pub origin: SceneOrigin,
+    pub entities: Vec<RefEntity>,
+    pub polygons: Vec<crate::q3_ref_entity::RefPoly>,
+}
+
+/// `snapshotQ3SceneAdmission`: freezes copies; the caller keeps the
+/// live lists and the snapshot keeps value copies.
+pub fn snapshot_q3_scene_admission(
+    origin: SceneOrigin,
+    entities: &[RefEntity],
+    polygons: &[crate::q3_ref_entity::RefPoly],
+) -> Q3SceneAdmission {
+    Q3SceneAdmission {
+        origin,
+        entities: entities.iter().map(copy_ref_entity).collect(),
+        polygons: polygons.iter().map(copy_typed_poly).collect(),
+    }
+}
+
+/// Presented model fields (`PresentedModel` minus the scene graph).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentedModel {
+    pub entity_index: usize,
+    pub model_path: String,
+    pub origin: Vec3,
+    pub old_origin: Vec3,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub back_lerp: f64,
+    pub skin_num: i32,
+    pub color: Vec4,
+    pub render_flags: i32,
+    pub shadow_plane: f64,
+}
+
+/// `prepareQ3Model`: converts the already-authored source pose; a
+/// default model yields `None` (its special-entity path stays with
+/// the recorder).
+pub fn prepare_q3_model(
+    entity: &RefModelEntity,
+    entity_index: usize,
+) -> Option<PresentedModel> {
+    if entity.model.is_default() {
+        return None;
+    }
+    Some(PresentedModel {
+        entity_index,
+        model_path: entity.model.path().to_string(),
+        origin: entity.origin,
+        old_origin: entity.old_origin,
+        frame: entity.frame,
+        old_frame: entity.old_frame,
+        back_lerp: entity.back_lerp,
+        skin_num: entity.skin_num,
+        color: Vec4 {
+            x: entity.shaded.shader_rgba.x / 255.0,
+            y: entity.shaded.shader_rgba.y / 255.0,
+            z: entity.shaded.shader_rgba.z / 255.0,
+            w: entity.shaded.shader_rgba.w / 255.0,
+        },
+        render_flags: entity.shaded.render_flags,
+        shadow_plane: entity.shadow_plane,
+    })
+}
+
 // --- Live layer: Q3SceneRecorder ---
 // Port of `Q3SceneRecorder` in `src/content/q3/presentation/scene.ts`:
 // per-seat admission lists with reject-once warnings, fog attachment,

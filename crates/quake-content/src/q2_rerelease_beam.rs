@@ -163,6 +163,198 @@ pub fn fire_monster_beam_spec(medic: bool, secondary: bool) -> BeamFireSpec {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `updateMonsterBeam` loop completion: the multi-step driver.
+//
+// The host runs the world traces one step at a time and hands them
+// back in order; this driver threads the exclude list, endpoint,
+// damage/heal events, sparks and the final beam emit exactly as the
+// TS `for(;;)` loop does. It never invents a trace.
+// ---------------------------------------------------------------------------
+
+/// One `updateMonsterBeam` trace step (host-supplied world outcome).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamTraceStep {
+    /// `trace.hit.kind === "actor"`.
+    pub hit_actor: bool,
+    /// `trace.hit.actor` when `hit_actor`.
+    pub target: Option<u32>,
+    /// `trace.end`.
+    pub end: Vec3,
+    /// Plane normal, or zero when the contact is not a plane.
+    pub normal: Vec3,
+    /// `combat?.canTakeDamage === true` (damage branch).
+    pub can_take_damage: bool,
+    /// `entity?.laserImmune === true`.
+    pub laser_immune: bool,
+    /// `beam.owner?.equals(target) === true`.
+    pub owner_eq_target: bool,
+    /// `combat` presence for the heal branch (null combat skips heals).
+    pub has_combat: bool,
+    /// `entity` presence for the heal branch.
+    pub has_entity: bool,
+    /// `combat.health` (heal branch).
+    pub health: f64,
+    /// `entity.maxHealth` (heal branch).
+    pub max_health: f64,
+    /// `game.host.isMonster(target)` / `isPlayer(target)`.
+    pub is_monster: bool,
+    pub is_player: bool,
+}
+
+/// One damage event (host calls `game.damage(..., 30, 4)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamDamageEvent {
+    pub target: u32,
+    pub end: Vec3,
+}
+
+/// One heal event (host calls `setHealth` with [`beam_healed_health`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamHealEvent {
+    pub target: u32,
+    pub healed_health: f64,
+}
+
+/// Beam emit spec (`{ kind: "beam", actor, start, end, width, color,
+/// visible }`); sparks follow the same shape host-side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamEmit {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub width: f64,
+    pub color: u32,
+    pub visible: bool,
+}
+
+/// `updateMonsterBeam` loop result: final endpoint (`beam.pos2`),
+/// damage/heal events in trace order, whether sparks fired, and the
+/// excluded actors after the loop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeamLoopResult {
+    pub endpoint: Vec3,
+    pub damaged: Vec<BeamDamageEvent>,
+    pub healed: Vec<BeamHealEvent>,
+    pub sparked: bool,
+    pub exclude: Vec<u32>,
+}
+
+/// `updateMonsterBeam` driver: iterates `steps` like the TS
+/// `for(;;)` loop (`start`, `movedir`, `beam_damage`, `damage_pass`
+/// and the beam skin/width for the emit spec). Each step updates the
+/// endpoint first (`end + normal`), then applies the actor breaks.
+/// An empty step list leaves `endpoint = start + movedir * 2048`.
+pub fn update_monster_beam_loop(
+    start: Vec3,
+    movedir: Vec3,
+    beam_damage: i32,
+    damage_pass: bool,
+    steps: &[BeamTraceStep],
+) -> BeamLoopResult {
+    let mut endpoint = beam_end(start, movedir);
+    let mut damaged = Vec::new();
+    let mut healed = Vec::new();
+    let mut sparked = false;
+    let mut exclude: Vec<u32> = Vec::new();
+    for step in steps {
+        endpoint = beam_endpoint(step.end, step.normal);
+        if !step.hit_actor {
+            break;
+        }
+        let Some(target) = step.target else {
+            break;
+        };
+        if exclude.contains(&target) {
+            break;
+        }
+        if beam_damage_gate(
+            damage_pass,
+            beam_damage,
+            step.can_take_damage,
+            step.laser_immune,
+            step.owner_eq_target,
+        ) {
+            damaged.push(BeamDamageEvent {
+                target,
+                end: step.end,
+            });
+        } else if step.has_combat
+            && step.has_entity
+            && beam_heal_gate(damage_pass, beam_damage, step.health, step.max_health)
+        {
+            healed.push(BeamHealEvent {
+                target,
+                healed_health: beam_healed_health(beam_damage, step.health, step.max_health),
+            });
+        }
+        if beam_breaks_on_world(step.is_monster, step.is_player) {
+            if damage_pass {
+                sparked = true;
+            }
+            break;
+        }
+        if beam_exclude_full(exclude.len()) {
+            break;
+        }
+        exclude.push(target);
+    }
+    BeamLoopResult {
+        endpoint,
+        damaged,
+        healed,
+        sparked,
+        exclude,
+    }
+}
+
+/// Final beam emit (`pos2 = endpoint`, `width = frame`, `visible`).
+pub fn beam_emit(start: Vec3, endpoint: Vec3, width: f64, skin: u32, visible: bool) -> BeamEmit {
+    BeamEmit {
+        start,
+        end: endpoint,
+        width,
+        color: skin,
+        visible,
+    }
+}
+
+/// `freeMonsterBeam` outcome: the owner slot cleared (`beam2` when
+/// secondary), the hidden beam emit, and the removal. The host
+/// performs the clear/emit/remove.
+pub fn free_monster_beam_spec(secondary: bool, start: Vec3, end: Vec3, width: f64, skin: u32) -> (BeamEmit, &'static str) {
+    (
+        beam_emit(start, end, width, skin, false),
+        beam_free_slot(secondary),
+    )
+}
+
+/// `fireMonsterBeam` full sequence spec (host order: register
+/// `beam_think`, reuse or create `dabeam`, stamp fields, stationary,
+/// no solid, loop sound, schedule 0.2, `update`, then the damage
+/// pass). `reused` reports whether the owner slot already held a beam
+/// (then no creation fields apply).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamFireSequence {
+    pub reused: bool,
+    pub spec: BeamFireSpec,
+    pub motion: &'static str,
+    pub solid: &'static str,
+    pub schedule: f64,
+    pub damage_pass: bool,
+}
+
+/// `fireMonsterBeam` sequence for a (possibly reused) beam.
+pub fn fire_monster_beam_sequence(medic: bool, secondary: bool, reused: bool) -> BeamFireSequence {
+    BeamFireSequence {
+        reused,
+        spec: fire_monster_beam_spec(medic, secondary),
+        motion: "stationary",
+        solid: "none",
+        schedule: BEAM_FREE,
+        damage_pass: true,
+    }
+}
+
 #[cfg(test)]
 mod beam_tests {
     use super::*;

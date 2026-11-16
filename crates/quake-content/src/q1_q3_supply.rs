@@ -112,6 +112,67 @@ pub fn q1_q3_supply_loadout(provider: String, missionpack: bool) -> ArsenalState
     loadout
 }
 
+/// `Q1_Q3_SUPPLY_PROFILE` in `src/content/composition/q1-q3-supply.ts`.
+pub fn q1_q3_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
+    use quake_contracts::pickups::{PickupAmmoDestination, PickupOwnerPair};
+    let dest = |source: &str, destinations: &[&str]| PickupAmmoDestination {
+        source: source.to_string(),
+        destinations: destinations.iter().map(|id| (*id).to_string()).collect(),
+    };
+    let _ = PickupOwnerPair {
+        item: String::new(),
+        source: String::new(),
+    };
+    quake_contracts::pickups::PickupSupplyProfile {
+        id: "composition:q1-base-q3-supply".to_string(),
+        ammo: Q1_Q3_AMMO.iter().map(|(source, destinations)| dest(source, destinations)).collect(),
+        weapon_owners: Vec::new(),
+        ammo_owners: Vec::new(),
+        weapons: Q1_Q3_WEAPONS.iter().map(|(source, destinations)| dest(source, destinations)).collect(),
+    }
+}
+
+/// `Q1_HIPNOTIC_SUPPLY_PROFILE` in
+/// `src/content/composition/q1-hipnotic-supply.ts`: Q1-Q3 ammo/weapons
+/// collapsed to identity destinations with the Hipnotic overlay.
+pub fn q1_hipnotic_supply_profile() -> quake_contracts::pickups::PickupSupplyProfile {
+    use quake_contracts::pickups::{PickupAmmoDestination, PickupOwnerPair};
+    let dest = |source: &str, destinations: &[&str]| PickupAmmoDestination {
+        source: source.to_string(),
+        destinations: destinations.iter().map(|id| (*id).to_string()).collect(),
+    };
+    let base = q1_q3_supply_profile();
+    let identity = |rows: &[PickupAmmoDestination]| -> Vec<PickupAmmoDestination> {
+        rows.iter()
+            .map(|row| PickupAmmoDestination {
+                source: row.source.clone(),
+                destinations: vec![row.source.clone()],
+            })
+            .collect()
+    };
+    let mut overlay = crate::hipnotic_overlay::HipnoticOverlay::new();
+    overlay.entries.push((
+        "q1:weapon/lightning".to_string(),
+        vec!["q1:weapon/hipnotic:laser".to_string(), "q1:weapon/hipnotic:mjolnir".to_string()],
+    ));
+    overlay.entries.push((
+        "q1:weapon/grenadelauncher".to_string(),
+        vec!["q1:weapon/hipnotic:proximity".to_string()],
+    ));
+    let weapons = crate::hipnotic_overlay::overlay_weapons(&identity(&base.weapons), &overlay);
+    let _ = PickupOwnerPair {
+        item: String::new(),
+        source: String::new(),
+    };
+    quake_contracts::pickups::PickupSupplyProfile {
+        id: "composition:q1-hipnotic-supply".to_string(),
+        ammo: identity(&base.ammo),
+        weapon_owners: Vec::new(),
+        ammo_owners: Vec::new(),
+        weapons,
+    }
+}
+
 #[cfg(test)]
 mod q1_q3_supply_tests {
     use super::*;

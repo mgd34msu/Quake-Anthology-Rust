@@ -122,23 +122,31 @@ pub fn decode_q1_ctf_travel(
     }
 }
 
-/// Pure `captureTravel` (namespace `q1:ctf:travel`) encode: `lastTeam|status|access`.
+/// Pure `captureTravel` (namespace `q1:ctf:travel`) encode: TS
+/// `encodeCheckpointValue({lastTeam, status, access})` JSON envelope.
 pub fn encode_ctf_travel(last_team: i32, status: i64, access: i64) -> Vec<u8> {
-    format!("{}|{}|{}\n", last_team, status, access).into_bytes()
+    serde_json::to_vec(&serde_json::json!({
+        "lastTeam": last_team,
+        "status": status,
+        "access": access,
+    }))
+    .unwrap_or_default()
 }
 
-/// Pure `restoreTravel` decode.
+/// Pure `restoreTravel` decode: `SaveReader` over `decodeCheckpointValue`.
 pub fn decode_ctf_travel(bytes: &[u8]) -> Result<(i32, i64, i64), String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
-    let mut lines = text.lines();
-    let first = lines.next().ok_or_else(|| "Invalid q1:ctf:travel bytes".to_string())?;
-    let parts: Vec<&str> = first.split('|').collect();
-    if parts.len() != 3 {
-        return Err("Invalid q1:ctf:travel bytes".to_string());
-    }
-    let last_team: i32 = parts[0].parse().map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
-    let status: i64 = parts[1].parse().map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
-    let access: i64 = parts[2].parse().map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid q1:ctf:travel bytes".to_string())?;
+    let obj = value.as_object().ok_or_else(|| "q1:ctf:travel: expected a record".to_string())?;
+    let get_number = |key: &str| -> Result<i64, String> {
+        obj.get(key)
+            .and_then(|v| v.as_i64())
+            .or_else(|| obj.get(key).and_then(|v| v.as_f64()).map(|f| f as i64))
+            .ok_or_else(|| format!("q1:ctf:travel.{}: expected a number", key))
+    };
+    let last_team = get_number("lastTeam")? as i32;
+    let status = get_number("status")?;
+    let access = get_number("access")?;
     Ok((last_team, status, access))
 }
 

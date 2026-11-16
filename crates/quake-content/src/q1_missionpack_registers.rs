@@ -42,9 +42,10 @@ use crate::q1_missionpack_misc_world::{
 use crate::q1_missionpack_rotate::{continuous_scale, continuous_use, reverse_rotate, train_travel, ROTATE_DOOR_THINK, ROTATE_THINK};
 use crate::q1_missionpack_shooters::{hip_shooter, rogue_shooter, ShooterKind, SPIKE_SPEED};
 use crate::q1_missionpack_tag_time::{TAG_ANNOUNCE, TAG_BOUNDS, TAG_HOVER_Z, TAG_PLACE, TAG_THINK, TIME_CUTSCENE_HEALTH, TIME_GIB_HEALTH, TIME_SKIN_HEALTH};
-use crate::q1_missionpack_world::{mission_finale_text, normalize_angles, rotate_type, BULLET_HOLE_LIMIT, BULLET_HOLE_LIFETIME, ROTATE_WALL_VELOCITY};
+use crate::q1_missionpack_world::{mission_finale_text, normalize_angles, rotate_type, BULLET_HOLE_LIMIT, BULLET_HOLE_LIFETIME, BULLET_HOLE_OFFSET, ROTATE_WALL_VELOCITY};
 use crate::q1_rogue_teams::{FLAG_BOUNDS, FLAG_PLACE_DELAY, FLAG_THINK_DELAY};
-use crate::q1_registration::movedir_of;
+use crate::q1_registration::{forward, movedir_of};
+use crate::q1_mission_weapons::velocity_angles;
 
 // ---- common.ts helpers ----
 
@@ -690,32 +691,43 @@ pub fn register_mission_hipnotic_hazards(game: &mut Q1EntityServices) -> Result<
 
 /// `sourceBulletHole`: at most ten `bullethole` sprites living 300s.
 pub fn source_bullet_hole(game: &mut Q1EntityServices, shooter: u64, position: [f64; 3], normal: [f64; 3]) -> u64 {
-    let mut holes: Vec<u64> = game
+    // TS: filter live bulletholes before creating the new one.
+    let holes: Vec<u64> = game
         .entities
         .iter()
         .filter(|e| e.classname == "bullethole" && game.is_live(e.token))
         .map(|e| e.token)
         .collect();
+    // TS: forward comes from the shooter's body angles, not the new hole's angles.
+    let shooter_angles = game.entity(shooter).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+    let fwd = forward(shooter_angles);
+    let direction = (-normal[0], -normal[1], normal[2]);
+    let hole_angle = velocity_angles(direction);
     let hole = game.create("bullethole", None, None);
     if let Some(actor) = game.entity_mut(hole) {
         actor.model = "progs/s_bullet.spr".to_string();
         actor.solid = "none".to_string();
         actor.movement = "none".to_string();
-        let direction = [-normal[0], -normal[1], normal[2]];
-        let yaw = f(direction[0].atan2(direction[1]) * 180.0 / std::f64::consts::PI);
-        actor.origin = vsub(position, vscale(movedir_of(actor.angles), 0.2));
-        actor.angles = [0.0, yaw, 0.0];
+        actor.origin = vsub(position, vscale(fwd, BULLET_HOLE_OFFSET));
+        let (px, py, pz) = hole_angle;
+        actor.angles = [px, py, pz];
+        // POINT bounds (zero-size).
+        actor.bounds_min = [0.0, 0.0, 0.0];
+        actor.bounds_max = [0.0, 0.0, 0.0];
     }
-    let _ = shooter;
+    game.link(hole);
     game.schedule(hole, BULLET_HOLE_LIFETIME, "hip:remove_bullethole");
-    holes.push(hole);
-    if holes.len() > BULLET_HOLE_LIMIT {
-        let _ = game.remove(holes[0]);
+    let mut all_holes = holes;
+    all_holes.push(hole);
+    if all_holes.len() > BULLET_HOLE_LIMIT {
+        let _ = game.remove(all_holes[0]);
     }
     hole
 }
 
 pub fn register_mission_hipnotic_holes(game: &mut Q1EntityServices) -> Result<(), String> {
+    // TS: worldPrecaches push precacheModel("progs/s_bullet.spr").
+    let _ = game.precaches.model_checked("progs/s_bullet.spr");
     register_named(game, "hip:remove_bullethole", {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, token| game.remove(token)));
@@ -747,6 +759,19 @@ fn hip_explode(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// `becomeExplosion`: turn `token` into the short-lived `s_explod.spr`.
+fn hip_become_explosion(game: &mut Q1EntityServices, token: u64) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.solid = "none".to_string();
+        actor.movement = "none".to_string();
+        actor.touch = None;
+        actor.model = "progs/s_explod.spr".to_string();
+        actor.frame = 0;
+        actor.velocity = [0.0, 0.0, 0.0];
+    }
+    later(game, token, 0.1, "base:explosion_frame");
+}
+
 fn hip_multi_explode(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     let wait = game.entity(token).map(|e| e.wait).unwrap_or(0.25);
     later(game, token, wait, "hip:multi_explode");
@@ -758,17 +783,65 @@ fn hip_multi_explode(game: &mut Q1EntityServices, token: u64) -> Result<(), Stri
     if game.time > num(game, token, "duration") {
         return game.remove(token);
     }
+    // TS: random point inside the spawner's origin ± bounds.
+    let spawner_origin = origin(game, token);
+    let (bmin, bmax) = game
+        .entity(token)
+        .map(|e| (e.bounds_min, e.bounds_max))
+        .unwrap_or(([0.0; 3], [0.0; 3]));
+    let min = [spawner_origin[0] + bmin[0], spawner_origin[1] + bmin[1], spawner_origin[2] + bmin[2]];
+    let max = [spawner_origin[0] + bmax[0], spawner_origin[1] + bmax[1], spawner_origin[2] + bmax[2]];
+    let rand_origin = [
+        min[0] + game.host.random() * (max[0] - min[0]),
+        min[1] + game.host.random() * (max[1] - min[1]),
+        min[2] + game.host.random() * (max[2] - min[2]),
+    ];
     let explosion = game.create("hip_explosion", None, None);
     let owner = game.entity(token).and_then(|e| e.owner);
     let damage = game.entity(token).map(|e| e.damage).unwrap_or(0.0);
-    let token_origin = origin(game, token);
     if let Some(actor) = game.entity_mut(explosion) {
         actor.owner = owner;
         actor.damage = damage;
-        actor.origin = token_origin;
+        actor.origin = rand_origin;
     }
-    game.radius_damage(explosion, owner, damage, Some(token), "direct")?;
-    hip_explode(game, explosion)
+    game.link(explosion);
+    emit(game, "sound", "misc/shortexp.wav", Some(explosion), rand_origin);
+    // TS: radiusDamage(explosion, entity.owner, damage, explosion, null) — ignore the explosion itself.
+    game.radius_damage(explosion, owner, damage, Some(explosion), "direct")?;
+    if (spawnflags(game, token) & 1) != 0 {
+        emit(game, "explosion", "", Some(explosion), rand_origin);
+    }
+    hip_become_explosion(game, explosion);
+    Ok(())
+}
+
+/// `multiExplosion` (`hipnotic-misc.ts`): spawner `hip_multi_explosion`
+/// with `wait = pause`, `owner = world`, `duration`/`volume`, and
+/// ±`radius` bounds, then the first `multiExplode`.
+pub fn multi_explosion(
+    game: &mut Q1EntityServices,
+    _source: u64,
+    origin: [f64; 3],
+    radius: f64,
+    damage: f64,
+    duration: f64,
+    pause: f64,
+    volume: f64,
+) -> u64 {
+    let entity = game.create("hip_multi_explosion", None, None);
+    let world_owner = game.world_token;
+    if let Some(actor) = game.entity_mut(entity) {
+        actor.damage = damage;
+        actor.wait = pause;
+        actor.owner = world_owner;
+        actor.origin = origin;
+        actor.bounds_min = [-radius, -radius, -radius];
+        actor.bounds_max = [radius, radius, radius];
+    }
+    set_num(game, entity, "duration", duration);
+    set_num(game, entity, "volume", volume);
+    let _ = hip_multi_explode(game, entity);
+    entity
 }
 
 pub fn register_mission_hipnotic_misc(game: &mut Q1EntityServices) -> Result<(), String> {
@@ -2341,7 +2414,9 @@ pub fn register_mission_rogue_pendulum(game: &mut Q1EntityServices) -> Result<()
     register_named(game, "rogue:pend_touch", {
         let mut h = Q1CallbackHandlers::none();
         h.touch = Some(Arc::new(|game, token, other, _n| {
+            // TS: health <1 or not canTakeDamage aborts.
             if health(game, other) < 1.0 { return Ok(()); }
+            if !game.can_take_damage(other) { return Ok(()); }
             let finished = game.entity(token).map(|e| e.attack_finished).unwrap_or(0.0);
             if finished < game.time {
                 emit(game, "sound", "pendulum/hit.wav", Some(token), origin(game, token));
@@ -2352,6 +2427,31 @@ pub fn register_mission_rogue_pendulum(game: &mut Q1EntityServices) -> Result<()
             }
             let amount = num(game, token, "currentammo");
             game.damage(other, token, Some(token), amount, "direct")?;
+            // TS: knockback velocity write via host.bodies.write + meat-spray effect.
+            let (body_velocity, body_origin) = game
+                .entity(other)
+                .map(|e| (e.velocity, e.origin))
+                .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+            // Owner is the resolved owned actor (here the token itself).
+            let impact = game
+                .world_token
+                .and_then(|w| game.entity(w))
+                .map(|e| e.number("rogue:impactVelocity"))
+                .unwrap_or(0.0);
+            let spawnflags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+            let mut velocity = body_velocity;
+            if (spawnflags & 2) != 0 {
+                velocity[1] = f(impact * -crate::q1_missionpack_pendulum::IMPACT_SCALE);
+                velocity[2] = crate::q1_missionpack_pendulum::IMPACT_POP;
+            } else {
+                velocity[0] = f(impact * crate::q1_missionpack_pendulum::IMPACT_SCALE);
+                velocity[2] = crate::q1_missionpack_pendulum::IMPACT_POP;
+            }
+            if let Some(actor) = game.entity_mut(other) {
+                actor.velocity = velocity;
+            }
+            // TS: g.effect("meat-spray", body.origin, other)
+            emit(game, "effect", "meat-spray", Some(other), body_origin);
             Ok(())
         }));
         h

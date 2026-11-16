@@ -87,6 +87,164 @@ pub fn body_profile(digest: &str) -> Option<BodyProfile> {
     }
 }
 
+/// `QvmBodySubmission` (`compat/qvm/cgame-body.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmBodySubmission {
+    pub entry: i64,
+    pub actor_argument: i64,
+    pub entity_number_offset: i64,
+    pub reference_kind: String,
+    pub reference_index: Option<i64>,
+    pub when: Option<(i64, i64)>,
+    pub mesh: Option<QvmBodyMesh>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmBodyMesh {
+    pub entry: i64,
+    pub entity_argument: i64,
+    pub state_argument: i64,
+    pub shader_offset: i64,
+    pub parts: Vec<(i64, String)>,
+}
+
+/// `readCgameBodyProfile` (`cgame-presentation.json` reader):
+/// validates the artifact binding and decodes the submission list.
+/// An empty `json_bytes` means the mount had no
+/// `cgame-presentation.json`, falling back to the verified digest
+/// tables above.
+pub fn read_cgame_body_profile(
+    role: &str,
+    artifact_path: &str,
+    artifact_digest: &str,
+    json_bytes: &[u8],
+) -> Result<Option<Vec<QvmBodySubmission>>, String> {
+    if role != "cgame" {
+        return Ok(None);
+    }
+    if json_bytes.is_empty() {
+        return Ok(body_profile(artifact_digest).map(|profile| {
+            profile
+                .entries
+                .iter()
+                .map(|&entry| {
+                    let mesh = if entry == profile.player {
+                        Some(QvmBodyMesh {
+                            entry: profile.entry as i64,
+                            entity_argument: profile.entity_argument as i64,
+                            state_argument: profile.state_argument as i64,
+                            shader_offset: profile.shader_offset as i64,
+                            parts: profile
+                                .parts
+                                .iter()
+                                .map(|part| (part.call as i64, part.part.to_string()))
+                                .collect(),
+                        })
+                    } else {
+                        None
+                    };
+                    QvmBodySubmission {
+                        entry: entry as i64,
+                        actor_argument: 0,
+                        entity_number_offset: 0,
+                        reference_kind: "locals".to_string(),
+                        reference_index: None,
+                        when: None,
+                        mesh,
+                    }
+                })
+                .collect()
+        }));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(json_bytes).map_err(|error| format!("cgame-presentation.json: {error}"))?;
+    let version = value.get("version").and_then(serde_json::Value::as_i64).ok_or_else(|| {
+        "cgame-presentation.json: version must be 1".to_string()
+    })?;
+    if version != PROFILE_VERSION as i64 {
+        return Err("cgame-presentation.json: version must be 1".to_string());
+    }
+    let declared_path = value
+        .get("artifactPath")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "cgame-presentation.json: artifactPath must be a string".to_string())?;
+    let declared_digest = value
+        .get("artifactDigest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "cgame-presentation.json: artifactDigest must be a string".to_string())?;
+    let normalized = crate::paths::normalize_resource_path(declared_path).unwrap_or_else(|_| declared_path.to_string());
+    if normalized != artifact_path || declared_digest != artifact_digest {
+        return Err("cgame-presentation.json: presentation declaration belongs to different cgame bytes".to_string());
+    }
+    let rows = value
+        .get("bodySubmissions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "cgame-presentation.json: bodySubmissions must be a list".to_string())?;
+    let mut result = Vec::new();
+    for row in rows {
+        let entry = row.get("entry").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let actor_argument = row.get("actorArgument").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let entity_number_offset = row.get("entityNumberOffset").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let storage = row.get("reference").ok_or_else(|| "cgame-presentation.json: reference is required".to_string())?;
+        let kind = storage.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+        if kind != "locals" && kind != "argument" {
+            return Err("cgame-presentation.json: reference kind must be locals or argument".to_string());
+        }
+        let index = if kind == "argument" {
+            Some(storage.get("index").and_then(serde_json::Value::as_i64).unwrap_or(0))
+        } else {
+            None
+        };
+        let when = match row.get("when") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(condition) => Some((
+                condition.get("argument").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                condition.get("equals").and_then(serde_json::Value::as_i64).unwrap_or(0),
+            )),
+        };
+        let mesh = match row.get("mesh") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(mesh) => {
+                let parts = match mesh.get("parts") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(list) => {
+                        let Some(list) = list.as_array() else {
+                            return Err("cgame-presentation.json: mesh parts must be a list".to_string());
+                        };
+                        let mut parsed = Vec::new();
+                        for part in list {
+                            let call = part.get("call").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                            let name = part.get("part").and_then(serde_json::Value::as_str).unwrap_or("");
+                            if !matches!(name, "body" | "lower" | "upper" | "head") {
+                                return Err("cgame-presentation.json: mesh part must be body/lower/upper/head".to_string());
+                            }
+                            parsed.push((call, name.to_string()));
+                        }
+                        parsed
+                    }
+                };
+                Some(QvmBodyMesh {
+                    entry: mesh.get("entry").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    entity_argument: mesh.get("entityArgument").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    state_argument: mesh.get("stateArgument").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    shader_offset: mesh.get("shaderOffset").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                    parts,
+                })
+            }
+        };
+        result.push(QvmBodySubmission {
+            entry,
+            actor_argument,
+            entity_number_offset,
+            reference_kind: kind.to_string(),
+            reference_index: index,
+            when,
+            mesh,
+        });
+    }
+    Ok(Some(result))
+}
+
 /// Whether an entry is the player submission.
 pub fn is_player_entry(profile: &BodyProfile, entry: i32) -> bool {
     entry == profile.player

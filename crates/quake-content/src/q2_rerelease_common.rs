@@ -704,6 +704,92 @@ pub fn blocked_check_platform(
     false
 }
 
+// ---------------------------------------------------------------------------
+// `checkGib` / `monsterFlash` / `rereleaseRandom`
+// (`src/content/q2/rerelease/monsters/common.ts`).
+//
+// The MT19937 engine itself lives in `quake_core::q2_random`
+// (`Q2RereleaseRandom`); this section is the monster-common accessor:
+// the missing-stream throw gate, the gib predicate with its exact
+// cause shape, and the muzzle-flash emit spec the host stamps.
+// ---------------------------------------------------------------------------
+
+/// Message of the missing-stream throw.
+pub const RERELEASE_RANDOM_ERROR: &str = "Rerelease monster source requires the session random stream";
+/// `checkGib` chainfist means (`cause.kind === "q2" && means === 20`).
+pub const GIB_MEANS_OF_DEATH: i32 = 20;
+/// `chainfist` means (`cause.kind === "q2" && means === 40`).
+pub const CHAINFIST_MEANS_OF_DEATH: i32 = 40;
+/// `monsterFlash` emit kind.
+pub const MONSTER_FLASH_KIND: &str = "monster-muzzleflash";
+
+/// Last-attack cause shape (`entity.lastAttack?.cause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastAttackCause {
+    pub is_q2: bool,
+    pub means_of_death: i32,
+}
+
+/// `chainfist(context)`: q2 cause with means 40.
+pub fn chainfist_cause(cause: Option<LastAttackCause>) -> bool {
+    matches!(cause, Some(c) if c.is_q2 && c.means_of_death == CHAINFIST_MEANS_OF_DEATH)
+}
+
+/// `checkGib(context)`: health at/below `gibHealth`, or dead by the
+/// q2 chainfist gib (means 20).
+pub fn check_gib(health: f64, gib_health: f64, dead: bool, cause: Option<LastAttackCause>) -> bool {
+    health <= gib_health
+        || (dead
+            && matches!(cause, Some(c) if c.is_q2 && c.means_of_death == GIB_MEANS_OF_DEATH))
+}
+
+/// `monsterFlash` emit spec (host emits `{ kind, actor, flash,
+/// origin, direction }`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonsterFlash {
+    pub actor: u32,
+    pub flash: i32,
+    pub origin: Vec3,
+    pub direction: Vec3,
+}
+
+/// `monsterFlash` spec construction.
+pub fn monster_flash(actor: u32, flash: i32, origin: Vec3, direction: Vec3) -> MonsterFlash {
+    MonsterFlash {
+        actor,
+        flash,
+        origin,
+        direction,
+    }
+}
+
+/// `rereleaseRandom(context)`: the session stream, or the source
+/// throw when the host provides none. Callers pass the host's
+/// `Option<&mut Q2RereleaseRandom>` and keep the mutable stream.
+pub fn rerelease_random<'a>(
+    stream: &'a mut Option<quake_core::q2_random::Q2RereleaseRandom>,
+) -> Result<&'a mut quake_core::q2_random::Q2RereleaseRandom, &'static str> {
+    match stream {
+        Some(random) => Ok(random),
+        None => Err(RERELEASE_RANDOM_ERROR),
+    }
+}
+
+/// `rereleaseRandom(context).integer(maxExclusive)`: die-roll helper
+/// over the shared stream (`integer(2) !== 0` coin flips).
+pub fn rerelease_integer(random: &mut quake_core::q2_random::Q2RereleaseRandom, max_exclusive: i64) -> i64 {
+    random.integer_max(max_exclusive)
+}
+
+/// `rereleaseRandom(context).integer(minInclusive, maxExclusive)`.
+pub fn rerelease_integer_range(
+    random: &mut quake_core::q2_random::Q2RereleaseRandom,
+    minimum: i64,
+    maximum: i64,
+) -> i64 {
+    random.integer_range(minimum, maximum)
+}
+
 #[cfg(test)]
 mod q2_rerelease_common_tests {
     use super::*;

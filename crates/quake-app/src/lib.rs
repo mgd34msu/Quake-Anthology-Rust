@@ -319,3 +319,7 @@ pub mod app_audio_music_host;
 pub mod app_effects_particles;
 pub mod app_qvm_display;
 pub mod q1_world_host;
+pub mod app_campaign_live;
+pub mod app_remote_application_live;
+pub mod app_server_browser_live;
+pub mod app_startup_menu_live;

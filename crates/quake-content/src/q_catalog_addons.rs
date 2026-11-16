@@ -470,6 +470,58 @@ fn parse_addon_row(row: &serde_json::Value) -> Result<Option<AddonPackage>, Stri
     }))
 }
 
+/// `^qd_[a-f0-9]{20}_[a-f0-9]{20}$` on the last path segment
+/// (`managedAddonHidden`/`managedAddonTitle` in
+/// `src/content/catalog/addons.ts`).
+pub fn is_managed_addon_directory(directory: &str) -> bool {
+    let last = directory.split('/').next_back().unwrap_or("");
+    let Some(rest) = last.strip_prefix("qd_") else {
+        return false;
+    };
+    let Some((left, right)) = rest.split_once('_') else {
+        return false;
+    };
+    let hex = |value: &str| value.len() == 20 && value.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    // TS regex is lowercase-hex only.
+    let lower_hex = |value: &str| value.len() == 20 && value.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    hex(left) && lower_hex(right) && left.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// `managedAddonHidden` in `src/content/catalog/addons.ts` (sync):
+/// a managed content directory is hidden when
+/// `root/.addons/removed/<directory>` exists. Non-managed directories
+/// are never hidden; a missing marker means not hidden.
+pub fn managed_addon_hidden(root: &str, directory: &str) -> Result<bool, String> {
+    if !is_managed_addon_directory(directory) {
+        return Ok(false);
+    }
+    quake_foundation::contained_file_parts(directory)?;
+    let marker = std::path::Path::new(root).join(".addons").join("removed").join(directory);
+    match std::fs::metadata(&marker) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `managedAddonTitle` in `src/content/catalog/addons.ts` (sync):
+/// the `.quaddicted.json` title for a managed content directory.
+pub fn managed_addon_title(root: &str, content_directory: &str) -> Result<Option<String>, String> {
+    if !is_managed_addon_directory(content_directory) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(root).join(content_directory).join(".quaddicted.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    Ok(value.get("title").and_then(serde_json::Value::as_str).map(String::from))
+}
+
 #[cfg(test)]
 mod q_catalog_addons_tests {
     use super::*;
