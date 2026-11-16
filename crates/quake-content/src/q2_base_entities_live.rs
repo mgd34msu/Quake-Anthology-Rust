@@ -532,6 +532,64 @@ pub trait BaseEntityLiveHost {
         None
     }
     fn resume_monster(&mut self, _actor: SavedActorId) {}
+    // -- Entity-field reads/writes for the environmental triggers
+    // (`triggers.ts` reads `movedir`/`speed`/`timestamp`/`gravity`/
+    // `solid`/`flags`/`serverFlags` and spawn values directly). All
+    // defaulted so existing hosts keep compiling; a stateful host
+    // overrides what it models.
+    fn movedir_of(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    fn speed_of(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
+    fn timestamp_of(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
+    fn gravity_of(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
+    fn solid_is_none(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    fn flags_of(&self, _actor: SavedActorId) -> i32 {
+        0
+    }
+    fn actor_server_flags(&self, _actor: SavedActorId) -> i32 {
+        0
+    }
+    fn has_body(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    fn has_entity(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    fn motion_of(&self, _actor: SavedActorId) -> String {
+        String::new()
+    }
+    fn set_ground(&mut self, _actor: SavedActorId, _ground: Option<SavedActorId>) {}
+    fn spawn_has(&self, _actor: SavedActorId, _key: &str) -> bool {
+        false
+    }
+    fn spawn_int(&self, _actor: SavedActorId, _key: &str) -> i32 {
+        0
+    }
+    fn spawn_float(&self, _actor: SavedActorId, _key: &str) -> f64 {
+        0.0
+    }
+    /// Damage with source flags (`hurt_touch` world bit); defaults to
+    /// plain `damage` for hosts that do not model flags.
+    fn damage_flagged(
+        &mut self,
+        target: SavedActorId,
+        inflictor: SavedActorId,
+        attacker: SavedActorId,
+        amount: i32,
+        means: i32,
+        _flags: i32,
+    ) {
+        self.damage(target, inflictor, attacker, amount, means);
+    }
 }
 
 /// Adapter: `BaseEntityLiveHost` -> `MoverLiveHost` (superset forwards).
@@ -941,11 +999,55 @@ impl TargetsLive {
     }
 }
 
+/// Reapply an actor's current motion kind (`game.motion(entity,
+/// entity.motion)` after a body write in `triggers.ts`).
+fn refresh_actor_motion(actor: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
+    let motion = host.motion_of(actor);
+    if !motion.is_empty() {
+        host.set_motion(actor, &motion);
+    }
+}
+
+/// `velocity` helper in `triggers.ts`: write the velocity (keeping
+/// ground unless `clear_ground`), then reapply motion for entities.
+/// A missing body drops the write, as in TS.
+fn apply_trigger_velocity(
+    other: SavedActorId,
+    value: [f64; 3],
+    clear_ground: bool,
+    host: &mut dyn BaseEntityLiveHost,
+) {
+    if !host.has_body(other) {
+        return;
+    }
+    host.set_velocity(other, value);
+    if clear_ground {
+        host.set_ground(other, None);
+    }
+    if host.has_entity(other) {
+        refresh_actor_motion(other, host);
+    }
+}
+
+/// `init` helper in `triggers.ts` (InitTrigger): hide, derive
+/// movedir from the authored angles (zero stays zero), clear the
+/// angles, solid trigger.
+fn init_trigger(actor: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
+    let angles = host.body_angles(actor);
+    host.set_visible(actor, false);
+    host.set_movedir(actor, q2_triggers::trigger_movedir(angles));
+    host.set_angles(actor, [0.0, 0.0, 0.0]);
+    host.set_solid(actor, "trigger");
+}
+
 /// Environmental triggers live (`Q2EnvironmentalTriggers`).
 #[derive(Clone, Debug, Default)]
 pub struct TriggersLive {
     /// `actor -> until` wind sounds.
     pub wind_times: HashMap<LiveActorKey, f64>,
+    /// `connect` ran (TS registers the actor-release cleanup once;
+    /// hosts call `release_actor` on release).
+    pub connected: bool,
 }
 
 impl TriggersLive {
@@ -953,59 +1055,211 @@ impl TriggersLive {
         Self::default()
     }
 
-    pub fn connect(&mut self) {}
+    /// `connect` in `triggers.ts` (once-only release hookup).
+    pub fn connect(&mut self) {
+        self.connected = true;
+    }
 
-    /// `trigger_push_touch` (`pushTouch`).
+    /// Actor-release cleanup (`actors.onRelease` drops the wind entry).
+    pub fn release_actor(&mut self, actor: SavedActorId) {
+        self.wind_times.remove(&live_key(actor));
+    }
+
+    /// `Q2EnvironmentalTriggers::capture`: live actors only, sorted.
+    pub fn capture_wind_times(
+        &self,
+        is_live: &impl Fn(SavedActorId) -> bool,
+    ) -> Vec<SavedWindTime> {
+        let mut wind: Vec<SavedWindTime> = self
+            .wind_times
+            .iter()
+            .filter(|(key, _)| is_live(live_actor(**key)))
+            .map(|(key, until)| SavedWindTime {
+                actor: live_actor(*key),
+                until: *until,
+            })
+            .collect();
+        wind.sort_by_key(|w| (w.actor.slot, w.actor.generation));
+        wind
+    }
+
+    /// `trigger_push_touch` (`pushTouch`): grenades or living
+    /// combatants take `movedir * speed * 10`; players also go
+    /// through `playerPush` and the 1.5s wind-sound throttle (the
+    /// deadline rearms even without a body, only the sound is
+    /// body-gated). Spawnflag 1 removes the trigger afterwards.
     pub fn push_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
-        // Grenade or living combatant gets a push velocity.
-        let _ = (actor, other, host);
+        use crate::q2_base_entity_hooks::{push_remove_self, push_touch_applies, WIND_FLY_SOUND};
+        let classname = host.classname(other);
+        if push_touch_applies(classname.as_deref(), Some(host.health(other))) {
+            let push = q2_triggers::push_velocity(host.movedir_of(actor), host.speed_of(actor));
+            apply_trigger_velocity(other, push, false, host);
+            if host.is_player(other) {
+                host.player_push(other, push);
+                let now = host.now();
+                let until = self
+                    .wind_times
+                    .get(&live_key(other))
+                    .copied()
+                    .unwrap_or(0.0);
+                if until < now {
+                    self.wind_times
+                        .insert(live_key(other), q2_triggers::wind_cooldown(now));
+                    if host.has_body(other) {
+                        host.sound(other, WIND_FLY_SOUND);
+                    }
+                }
+            }
+        }
+        if push_remove_self(host.spawnflags(actor)) {
+            host.remove(actor);
+        }
     }
 
-    /// `hurt_touch` (`hurtTouch`).
+    /// `hurt_touch` (`hurtTouch`): body + takedamage + rearm gates,
+    /// electro sound every tenth frame unless flag 4, means 31 with
+    /// the flag-8 world bit.
     pub fn hurt_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
-        let flags = host.spawnflags(actor);
-        let now = host.now();
-        // Re-arm timestamp via `hurt_rearm`.
-        let _ = q2_triggers::hurt_rearm(flags, now, host.frame_seconds());
-        host.damage(other, actor, actor, host.damage_field(actor), q2_triggers::HURT_MEANS);
-    }
-
-    /// `trigger_gravity_touch` (`gravityTouch`).
-    pub fn gravity_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
-        host.set_actor_gravity(other, host.spawnflags(actor) as f64);
-    }
-
-    /// `trigger_monsterjump_touch` (`jumpTouch`).
-    pub fn jump_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
-        if !host.is_monster(other) {
+        if !host.has_body(other)
+            || !host.can_take_damage(other)
+            || host.timestamp_of(actor) > host.now()
+        {
             return;
         }
-        let _ = actor;
+        let flags = host.spawnflags(actor);
+        let now = host.now();
+        host.set_timestamp(
+            actor,
+            q2_triggers::hurt_rearm(flags, now, host.frame_seconds()),
+        );
+        if q2_triggers::hurt_electro_sound(flags, now, host.frame_seconds()) {
+            host.sound(other, "world/electro.wav");
+        }
+        host.damage_flagged(
+            other,
+            actor,
+            actor,
+            host.damage_field(actor),
+            q2_triggers::HURT_MEANS,
+            q2_triggers::hurt_damage_flags(flags),
+        );
     }
 
-    /// `hurt_use` (`hurtUse`).
+    /// `trigger_gravity_touch` (`gravityTouch`): mirror the gravity
+    /// onto the touched entity (with a motion reapply), then hand it
+    /// to the actor-gravity hook unconditionally.
+    pub fn gravity_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
+        let gravity = host.gravity_of(actor);
+        if host.has_entity(other) {
+            host.set_gravity(other, gravity);
+            refresh_actor_motion(other, host);
+        }
+        host.set_actor_gravity(other, gravity);
+    }
+
+    /// `trigger_monsterjump_touch` (`jumpTouch`): monsters only,
+    /// flag/server-flag veto for entities, `movedir * speed` in x/y
+    /// with z from the body while airborne, ground cleared.
+    pub fn jump_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
+        if !host.has_body(other) || !host.is_monster(other) {
+            return;
+        }
+        if host.has_entity(other)
+            && !q2_triggers::jump_allowed(
+                true,
+                host.flags_of(other),
+                host.actor_server_flags(other),
+            )
+        {
+            return;
+        }
+        let velocity = q2_triggers::jump_velocity(
+            host.movedir_of(actor),
+            host.speed_of(actor),
+            host.body_velocity(other)[2],
+            host.body_ground(other).is_none(),
+        );
+        apply_trigger_velocity(other, velocity, true, host);
+    }
+
+    /// `hurt_use` (`hurtUse`): toggle solid none/trigger; one-shot
+    /// unless spawnflag 2 keeps the use bound.
     pub fn hurt_use(&mut self, actor: SavedActorId, host: &mut dyn BaseEntityLiveHost) {
-        let _ = actor;
-        let _ = host;
+        host.set_solid(actor, if host.solid_is_none(actor) { "trigger" } else { "none" });
+        if host.spawnflags(actor) & 2 == 0 {
+            host.set_use(actor, None);
+        }
     }
 
-    /// Spawn dispatch (`Q2EnvironmentalTriggers::spawn`).
-    pub fn spawn(actor: SavedActorId, classname: &str, host: &mut dyn BaseEntityLiveHost) -> bool {
+    /// Spawn dispatch (`Q2EnvironmentalTriggers::spawn`): `connect`
+    /// first, then per-classname `init` + defaults + touch/use binds.
+    pub fn spawn(&mut self, actor: SavedActorId, classname: &str, host: &mut dyn BaseEntityLiveHost) -> bool {
+        self.connect();
         match classname {
             "trigger_push" => {
-                host.set_solid(actor, "trigger");
+                init_trigger(actor, host);
+                if host.speed_of(actor) == 0.0 {
+                    host.set_speed(actor, q2_triggers::PUSH_DEFAULT_SPEED);
+                }
+                host.set_touch(actor, Some("trigger_push_touch"));
                 true
             }
             "trigger_hurt" => {
-                host.set_solid(actor, "trigger");
+                init_trigger(actor, host);
+                if host.damage_field(actor) == 0 {
+                    host.set_damage(actor, q2_triggers::HURT_DEFAULT_DAMAGE);
+                }
+                host.set_timestamp(actor, 0.0);
+                let (starts_off, toggleable) =
+                    q2_triggers::hurt_defaults(host.spawnflags(actor));
+                if starts_off {
+                    host.set_solid(actor, "none");
+                }
+                if toggleable {
+                    host.set_use(actor, Some("hurt_use"));
+                }
+                host.set_touch(actor, Some("hurt_touch"));
                 true
             }
             "trigger_gravity" => {
-                host.set_solid(actor, "trigger");
+                if !host.spawn_has(actor, "gravity") {
+                    host.diagnostic("trigger_gravity without gravity set".to_string());
+                    host.remove(actor);
+                    return true;
+                }
+                init_trigger(actor, host);
+                // Classic reads an integer field, rerelease a number.
+                let gravity = if host.edition_rerelease() {
+                    host.spawn_float(actor, "gravity")
+                } else {
+                    host.spawn_int(actor, "gravity") as f64
+                };
+                host.set_gravity(actor, gravity);
+                host.set_touch(actor, Some("trigger_gravity_touch"));
                 true
             }
             "trigger_monsterjump" => {
-                host.set_solid(actor, "trigger");
+                if host.speed_of(actor) == 0.0 {
+                    host.set_speed(actor, q2_triggers::JUMP_DEFAULT_SPEED);
+                }
+                let angles = host.body_angles(actor);
+                let jump_angles = q2_triggers::jump_angles(angles);
+                if angles[1] == 0.0 {
+                    host.set_angles(actor, jump_angles);
+                }
+                init_trigger(actor, host);
+                let movedir = q2_triggers::trigger_movedir(jump_angles);
+                let height = host.spawn_float(actor, "height");
+                host.set_movedir(actor, [
+                    movedir[0],
+                    movedir[1],
+                    if height == 0.0 {
+                        q2_triggers::JUMP_DEFAULT_HEIGHT
+                    } else {
+                        height
+                    },
+                ]);
+                host.set_touch(actor, Some("trigger_monsterjump_touch"));
                 true
             }
             _ => false,
@@ -1223,7 +1477,7 @@ impl BaseEntitiesLive {
             "func_killbox" => true,
             "func_object" => true,
             "trigger_push" | "trigger_hurt" | "trigger_gravity" | "trigger_monsterjump" => {
-                TriggersLive::spawn(actor, classname, host)
+                self.triggers.spawn(actor, classname, host)
             }
             "target_temp_entity" | "target_spawner" | "target_blaster"
             | "target_crosslevel_trigger" | "target_crosslevel_target" | "target_laser"
