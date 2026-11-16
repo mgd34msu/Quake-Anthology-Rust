@@ -626,6 +626,19 @@ depth + guest worlds (88); compat native-primary/qvm live
 binding classes (70); foundations FFI bodies (70); Q1 monster
 drivers (18).
 
+## Re-audit #18 (after closures batches 23–24, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,400 (65.5%), partial 710, stub 0,
+missing 28. Weighted completion 82.1%.
+Goal % = strict ported share = **65%** (world auditor counted
+27 index.ts barrels as missing where prior audits counted
+them covered by lib.rs; app-sim again read stricter).
+
+Per cluster P/Pa/S/M: q1 201/8/0/0 · q2a 44/88/0/0 ·
+q2b 63/89/0/0 · q3+rest 135/83/0/0 · compat+guest 273/2/0/0 ·
+app-sim 39/170/0/0 · app-rest+ui 119/112/0/0 ·
+world/move/render/net/bots 266/124/0/27 · foundations 260/34/0/1.
+
 ## Re-audit #17 (after closures batches 21–22, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,544 (72.2%), partial 587, stub 0,
