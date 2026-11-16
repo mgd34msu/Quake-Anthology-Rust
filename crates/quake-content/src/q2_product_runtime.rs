@@ -55,6 +55,189 @@ impl Q2Program {
     }
 }
 
+/// `Q2ClassicProgram` in `src/content/composition/q2/types.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2ClassicProgram {
+    BaseQ2,
+    Xatrix,
+    Rogue,
+}
+
+impl Q2ClassicProgram {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Q2ClassicProgram::BaseQ2 => "baseq2",
+            Q2ClassicProgram::Xatrix => "xatrix",
+            Q2ClassicProgram::Rogue => "rogue",
+        }
+    }
+
+    pub fn to_q2_program(&self) -> Q2Program {
+        match self {
+            Q2ClassicProgram::BaseQ2 => Q2Program::BaseQ2,
+            Q2ClassicProgram::Xatrix => Q2Program::Xatrix,
+            Q2ClassicProgram::Rogue => Q2Program::Rogue,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "baseq2" => Some(Q2ClassicProgram::BaseQ2),
+            "xatrix" => Some(Q2ClassicProgram::Xatrix),
+            "rogue" => Some(Q2ClassicProgram::Rogue),
+            _ => None,
+        }
+    }
+}
+
+/// `Q2CompositionCommon` in `src/content/composition/q2/types.ts`: the shared
+/// run-time inputs that `Q2CompositionOptions` layers edition/program over.
+/// In the pure sync core the host/weapons/hooks are abstracted by the
+/// `Q2CompositionServices` trait and the `Q2MatchSelection`/`mode` fields below.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2CompositionCommon {
+    pub mode: String,
+    pub deathmatch_flags: i32,
+    pub match_selection: Option<Q2MatchSelection>,
+    pub hunter_camera: bool,
+    pub strong_mines: bool,
+    pub has_shared_grapple: bool,
+    pub has_random_items: bool,
+    pub has_foreign_powerups: bool,
+}
+
+impl Q2CompositionCommon {
+    pub fn new(mode: &str, deathmatch_flags: i32) -> Self {
+        Q2CompositionCommon {
+            mode: mode.to_string(),
+            deathmatch_flags,
+            match_selection: None,
+            hunter_camera: false,
+            strong_mines: false,
+            has_shared_grapple: false,
+            has_random_items: false,
+            has_foreign_powerups: false,
+        }
+    }
+
+    pub fn with_match(mut self, m: Q2MatchSelection) -> Self {
+        self.match_selection = Some(m);
+        self
+    }
+
+    pub fn with_match_opt(mut self, m: Option<Q2MatchSelection>) -> Self {
+        self.match_selection = m;
+        self
+    }
+}
+
+/// `Q2ProductArmory` in `src/content/composition/q2/index.ts`:
+/// `ReturnType<typeof registerQ2MissionPackArmory>`. The sync core carries the
+/// mission-pack armory presence: `packs` are the xatrix/rogue packs the armory
+/// registers (rerelease registers both).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2ProductArmory {
+    pub packs: Vec<String>,
+    pub edition: Q2Edition,
+}
+
+impl Q2ProductArmory {
+    pub fn for_edition(edition: Q2Edition, packs: &[&str]) -> Self {
+        Q2ProductArmory {
+            packs: packs.iter().map(|pack| pack.to_string()).collect(),
+            edition,
+        }
+    }
+
+    pub fn for_classic_program(common: &Q2CompositionCommon, program: Q2ClassicProgram) -> Self {
+        let kind = common.match_selection.as_ref().map(|m| m.kind()).unwrap_or("standard");
+        let packs = packs_for(Q2Edition::Classic, program.to_q2_program(), kind);
+        Q2ProductArmory::for_edition(Q2Edition::Classic, &packs)
+    }
+
+    pub fn for_rerelease(common: &Q2CompositionCommon) -> Self {
+        let kind = common.match_selection.as_ref().map(|m| m.kind()).unwrap_or("standard");
+        let packs = packs_for(Q2Edition::Rerelease, Q2Program::BaseQ2, kind);
+        Q2ProductArmory::for_edition(Q2Edition::Rerelease, &packs)
+    }
+}
+
+/// `Q2ProductExpansion` in `src/content/composition/q2/index.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2ProductExpansion {
+    pub pack: String,
+}
+
+impl Q2ProductExpansion {
+    pub fn new(pack: &str) -> Self {
+        Q2ProductExpansion { pack: pack.to_string() }
+    }
+}
+
+/// `Q2ProductRerelease` in `src/content/composition/q2/index.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2ProductRerelease {
+    pub players_present: bool,
+    pub entities_present: bool,
+    pub monsters_present: bool,
+}
+
+impl Q2ProductRerelease {
+    pub fn new(players_present: bool, entities_present: bool, monsters_present: bool) -> Self {
+        Q2ProductRerelease {
+            players_present,
+            entities_present,
+            monsters_present,
+        }
+    }
+
+    pub fn assembled() -> Self {
+        Q2ProductRerelease {
+            players_present: true,
+            entities_present: true,
+            monsters_present: true,
+        }
+    }
+}
+
+/// `Q2CompositionOptions` as a discriminated union over the common inputs,
+/// mirroring the TS `Q2CompositionCommon & ( {edition: classic...} | {edition: rerelease...} )`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q2CompositionOptionsUnion {
+    Classic {
+        common: Q2CompositionCommon,
+        program: Q2ClassicProgram,
+    },
+    Rerelease {
+        common: Q2CompositionCommon,
+        program: Q2RereleaseProgram,
+    },
+}
+
+impl Q2CompositionOptionsUnion {
+    pub fn classic(common: Q2CompositionCommon, program: Q2ClassicProgram) -> Self {
+        Q2CompositionOptionsUnion::Classic { common, program }
+    }
+
+    pub fn rerelease(common: Q2CompositionCommon, program: Q2RereleaseProgram) -> Self {
+        Q2CompositionOptionsUnion::Rerelease { common, program }
+    }
+
+    pub fn common(&self) -> &Q2CompositionCommon {
+        match self {
+            Q2CompositionOptionsUnion::Classic { common, .. } => common,
+            Q2CompositionOptionsUnion::Rerelease { common, .. } => common,
+        }
+    }
+
+    pub fn edition(&self) -> Q2Edition {
+        match self {
+            Q2CompositionOptionsUnion::Classic { .. } => Q2Edition::Classic,
+            Q2CompositionOptionsUnion::Rerelease { .. } => Q2Edition::Rerelease,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Q2RereleaseProgram {
     BaseQ2,

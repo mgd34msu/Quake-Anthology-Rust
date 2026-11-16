@@ -221,6 +221,8 @@ impl BaseProviderState {
     }
 
     /// `Q1Base::useLightning`: pair-state gate + 1s window + boss shock.
+    /// TS gate is `lightningEnd >= time + 1` (a second use within the
+    /// one-second window is a no-op).
     pub fn use_lightning(
         &mut self,
         time: f64,
@@ -228,7 +230,7 @@ impl BaseProviderState {
         pair_states: (String, String),
         boss_health: Option<i32>,
     ) -> LightningOutcome {
-        if self.lightning_end > time {
+        if self.lightning_end >= time + 1.0 {
             return LightningOutcome { fired: false, armed: false, boss_shock: None, schedule_next: false };
         }
         if !electrodes_valid {
@@ -250,6 +252,12 @@ impl BaseProviderState {
             }
         }
         LightningOutcome { fired: true, armed: true, boss_shock: shock, schedule_next: true }
+    }
+
+    /// Record the electrode pair armed by `useLightning` (TS
+    /// `this.electrodes = [first, second]`).
+    pub fn store_electrodes(&mut self, first: u32, second: u32) {
+        self.electrodes = Some((first, second));
     }
 
     /// `Q1Base::fireLightning`: beam while time < end, else doors down.
@@ -502,8 +510,10 @@ mod q1_base_monsters_tests {
         assert!(state.fire_lightning(10.5, true));
         assert!(!state.fire_lightning(11.5, true));
         assert!(!state.fire_lightning(10.5, false));
-        // second use inside the 1s window is a no-op (end >= time+1)
-        let blocked = state.use_lightning(10.5, true, ("top".to_string(), "top".to_string()), None);
+        // second use inside the 1s window is a no-op (end >= time+1):
+        // end is 11 after firing at 10, so 10.0 is still inside the window
+        // while 10.5 would already pass the TS gate.
+        let blocked = state.use_lightning(10.0, true, ("top".to_string(), "top".to_string()), None);
         assert!(!blocked.fired);
         let fin = state.finale().unwrap();
         assert_eq!(fin.stage, 1);

@@ -158,10 +158,58 @@ pub fn final_boss_awake(game: &mut Q1EntityServices, token: u64, activator: Opti
     Ok(())
 }
 
+/// Final-boss pain ladder (`final.ts` `pain`): frags steps at health
+/// fractions, boss-immune window, pain sound, 3s pain clock, shock frame.
 pub fn final_boss_pain(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
-    // Pain lightning: emit the beam effect; damage delivery stays host-bound.
-    emit(game, "pain-lightning", "", Some(token), origin(game, token));
+    let (attack_finished, pain_finished, immune) = game
+        .entity(token)
+        .map(|e| (e.monster_attack_finished, e.monster_pain_finished, num(game, token, "boss_immune")))
+        .unwrap_or((0.0, 0.0, 0.0));
+    if attack_finished > game.time || pain_finished > game.time || immune != 0.0 {
+        return Ok(());
+    }
+    let mut frags = num(game, token, "frags") as i32;
+    let mut event = "";
+    if frags == 0 {
+        event = "boss_final_shocka1";
+        frags = 1;
+    }
+    let hp = health(game, token);
+    let max_hp = game.entity(token).map(|e| e.max_health).unwrap_or(FINAL_HEALTH as f64);
+    for (step, fraction, frame) in [
+        (1, 0.83, "boss_final_shocka1"),
+        (2, 0.66, "boss_final_shocka1"),
+        (3, 0.5, "boss_final_shockb1"),
+        (4, 0.33, "boss_final_shocka1"),
+        (5, 0.16, "boss_final_shockb1"),
+    ] {
+        if frags == step && hp < f(max_hp * f(fraction)) {
+            event = frame;
+            frags += 1;
+        }
+    }
+    set_num(game, token, "frags", frags as f64);
+    if event.is_empty() {
+        return Ok(());
+    }
+    set_num(game, token, "boss_immune", 1.0);
+    emit(game, "sound", "boss1/pain.wav", Some(token), origin(game, token));
+    let pain_until = f(game.time + 3.0);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_pain_finished = pain_until;
+    }
+    emit(game, "frame", event, Some(token), origin(game, token));
     Ok(())
+}
+
+/// Final-boss shock-frame action (`final.ts` shock tail): pain
+/// lightning at +100z (the 10th frame upgrades instead).
+pub fn final_boss_shock_action(game: &mut Q1EntityServices, token: u64, name: &str) {
+    if name.ends_with("10") {
+        emit(game, "boss-upgrade", "", Some(token), origin(game, token));
+        return;
+    }
+    crate::q1_boss_effects::pain_lightning_live(game, token, [0.0, 0.0, 100.0]);
 }
 
 pub fn final_boss_die(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
@@ -194,6 +242,18 @@ pub fn register_final_boss(game: &mut Q1EntityServices) -> Result<(), String> {
         }));
         h
     })?;
+    // Shock-frame pain lightning (`final.ts` shock tail).
+    for name in ["boss_final_shocka2", "boss_final_shocka5", "boss_final_shocka8", "boss_final_shockb2", "boss_final_shockb5", "boss_final_shockb8", "boss_final_shockc2", "boss_final_shockc5", "boss_final_shockc8"] {
+        register_named(game, &format!("{FINAL_PREFIX}:{name}"), {
+            let mut h = Q1CallbackHandlers::none();
+            let action_name = name.to_string();
+            h.action = Some(Arc::new(move |game, token| {
+                final_boss_shock_action(game, token, &action_name);
+                Ok(())
+            }));
+            h
+        })?;
+    }
     set_spawn(game, "monster_boss_final", Arc::new(final_boss_spawn))?;
     Ok(())
 }
@@ -254,6 +314,57 @@ pub fn oldnew_pain(game: &mut Q1EntityServices, token: u64) -> Result<(), String
     }
     set_num(game, token, "boss_immune", 1.0);
     emit(game, "sound", "orb/orb_pain.wav", Some(token), origin(game, token));
+    let pain_until = f(game.time + 2.1);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_pain_finished = pain_until;
+    }
+    // Phase waves: eye on 1->2, then wave1/wave2 triggers.
+    match (phase, next) {
+        (1, 2) => {
+            crate::q1_addon_boss_runtime::spawn_eye(game, token);
+            emit(game, "boss-wave", "wave1", Some(token), origin(game, token));
+        }
+        (2, 3) | (3, 4) => emit(game, "boss-wave", "wave2", Some(token), origin(game, token)),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `registerOldnew` damage gate (`mg3:oldone` beforeHealth): health
+/// damage is refused while the boss is immune.
+pub fn oldnew_damage_allowed(game: &Q1EntityServices, target: u64) -> bool {
+    game.classname(target) != "monster_oldone_new" || num(game, target, "boss_immune") != 1.0
+}
+
+/// `oldnewCredits` (`oldnew.ts`): intermission text + travel start.
+pub fn oldnew_credits(game: &mut Q1EntityServices) {
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("addon.intermissiontext".to_string(), "$map_dopa_endtext_final".to_string());
+        }
+    }
+    emit(game, "travel", "start", None, [0.0, 0.0, 0.0]);
+}
+
+/// `Q1Oldnew::die`: counted-death guard, immune window, children
+/// cleanup and the sphere-manager finale.
+pub fn oldnew_die(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    if num(game, token, "boss_counted") != 0.0 {
+        return Ok(());
+    }
+    set_num(game, token, "boss_counted", 1.0);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.damageable = false;
+        actor.touch = None;
+        actor.monster_enemy = attacker;
+    }
+    set_num(game, token, "boss_immune", 1.0);
+    set_num(game, token, "cnt", 0.0);
+    emit(game, "frame", "oldnew_death1", Some(token), origin(game, token));
+    crate::q1_addon_boss_runtime::cleanup_oldnew(game);
+    let phase = num(game, token, "boss_phase") as i32;
+    emit(game, "sphere-manager", &format!("{}", if game.skill > 2 { phase } else { 1 }), Some(token), origin(game, token));
+    oldnew_credits(game);
     Ok(())
 }
 
@@ -265,16 +376,31 @@ pub fn register_oldnew(game: &mut Q1EntityServices) -> Result<(), String> {
     })?;
     register_named(game, &format!("{OLDNEW_PREFIX}monster_die"), {
         let mut h = Q1CallbackHandlers::none();
-        h.die = Some(Arc::new(|game, token, _attacker| {
-            emit(game, "monster-die", "", Some(token), origin(game, token));
-            Ok(())
-        }));
+        h.die = Some(Arc::new(|game, token, attacker| oldnew_die(game, token, attacker)));
         h
     })?;
     register_named(game, &format!("{OLDNEW_PREFIX}monster_use"), {
         let mut h = Q1CallbackHandlers::none();
         h.use_ = Some(Arc::new(|game, token, _other, _activator| {
             emit(game, "boss-use", "", Some(token), origin(game, token));
+            Ok(())
+        }));
+        h
+    })?;
+    // Old/new credits timer (`oldnew_credits` named action).
+    register_named(game, &format!("{OLDNEW_PREFIX}oldnew_credits"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, _token| {
+            oldnew_credits(game);
+            Ok(())
+        }));
+        h
+    })?;
+    // Boss-immune damage gate (`mg3:oldone` beforeHealth).
+    register_named(game, "mg3:oldone:beforeHealth", {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            emit(game, "oldnew-damage-gate", &format!("{}", oldnew_damage_allowed(game, token)), Some(token), origin(game, token));
             Ok(())
         }));
         h

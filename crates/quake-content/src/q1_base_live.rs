@@ -1485,45 +1485,140 @@ pub fn register_base_monster_callbacks(
     Ok(())
 }
 
+/// Electrode pair for a lightning use (`target == "lightning"`).
+fn lightning_electrodes(game: &Q1EntityServices) -> Vec<u64> {
+    game.entities.iter().filter(|e| e.target == "lightning").map(|e| e.token).collect()
+}
+
+/// Stored firing window for a lightning entity (`base.lightningEnd`).
+fn lightning_end(game: &Q1EntityServices, token: u64) -> f64 {
+    game.entity(token).map(|e| e.number("base.lightningEnd")).unwrap_or(-1.0)
+}
+
+/// Stored electrode pair (`base.electrode1` / `base.electrode2`).
+fn lightning_stored_pair(game: &Q1EntityServices, token: u64) -> Option<(u64, u64)> {
+    let (first, second) = game
+        .entity(token)
+        .map(|e| (e.number("base.electrode1"), e.number("base.electrode2")))
+        .unwrap_or((0.0, 0.0));
+    if first == 0.0 || second == 0.0 {
+        None
+    } else {
+        Some((first as u64, second as u64))
+    }
+}
+
+/// `doorDown` (`movers.ts`): sound, state down, health, calc move out.
+fn electrode_door_down(game: &mut Q1EntityServices, token: u64) {
+    sound(game, token, crate::q1_doors::door_sound(game.entity(token).map(|e| e.sounds as i32).unwrap_or(0), true));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.state = "down".to_string();
+        if actor.max_health > 0.0 {
+            actor.damageable = true;
+        }
+    }
+    let (speed, pos1) = game.entity(token).map(|e| (e.speed, e.pos1)).unwrap_or((0.0, [0.0; 3]));
+    let _ = game.calc_move(token, pos1, speed, "door_hit_bottom");
+}
+
+/// `fireLightning` (`provider.ts`): beam while the window is open,
+/// otherwise pull both electrode doors down.
+fn fire_lightning_now(game: &mut Q1EntityServices, token: u64) {
+    let Some((first, second)) = lightning_stored_pair(game, token) else {
+        return;
+    };
+    if game.time >= lightning_end(game, token) {
+        electrode_door_down(game, first);
+        electrode_door_down(game, second);
+        return;
+    }
+    let body = |token: u64| game.entity(token).map(|e| (e.origin, e.bounds_min, e.bounds_max)).unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+    let (a_origin, a_min, a_max) = body(first);
+    let (b_origin, b_min, b_max) = body(second);
+    let p1 = [f((a_min[0] + a_max[0]) * 0.5 + a_origin[0]), f((a_min[1] + a_max[1]) * 0.5 + a_origin[1]), f(a_origin[2] + a_min[2] - 16.0)];
+    let mut p2 = [f((b_min[0] + b_max[0]) * 0.5 + b_origin[0]), f((b_min[1] + b_max[1]) * 0.5 + b_origin[1]), f(b_origin[2] + b_min[2] - 16.0)];
+    let delta = vsub(p2, p1);
+    let direction = vnormalize(delta);
+    p2 = vsub(p2, vscale(direction, 100.0));
+    emit(game, "beam", &format!("lightning3:{p1:?}:{p2:?}"), Some(token), p1);
+    game.schedule(token, 0.1, "base:lightning_fire");
+}
+
+/// `hasFinishedFinale` over the world actor (`base.finaleFinished`).
+pub fn has_finished_finale_live(game: &Q1EntityServices) -> bool {
+    game.world_token
+        .and_then(|world| game.entity(world))
+        .map(|e| e.number("base.finaleFinished") != 0.0)
+        .unwrap_or(false)
+}
+
+/// Mark the finale finished (`finishFinale` fired `old_thrash20`).
+pub fn mark_finale_finished_live(game: &mut Q1EntityServices) {
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("base.finaleFinished".to_string(), "1".to_string());
+        }
+    }
+}
+
 /// Finale / lightning named callbacks (`provider.ts`).
 /// `base:lightning_use` / `base:lightning_fire` reproduce the
 /// pair-state + 1s window over actor states; the beam emit and door
 /// pull-down reuse the mover's `door_down`.
 pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
     let mut h = Q1CallbackHandlers::none();
-    h.use_ = Some(Arc::new(|game, token, _o, _a| {
-        // Electrode pair lookup (`target == "lightning"`).
-        let electrodes: Vec<u64> = game
-            .entities
-            .iter()
-            .filter(|e| e.target == "lightning")
-            .map(|e| e.token)
-            .collect();
-        if electrodes.len() < 2 {
+    h.use_ = Some(Arc::new(|game, token, _o, activator| {
+        // TS gate: a second use inside the window is a no-op.
+        if lightning_end(game, token) >= game.time + 1.0 {
             return Ok(());
         }
-        emit(
-            game,
-            "sound",
-            "misc/power.wav",
-            Some(token),
-            game.entity(token)
-                .map(|e| e.origin)
-                .unwrap_or([0.0, 0.0, 0.0]),
+        // Electrode pair lookup (`target == "lightning"`).
+        let electrodes = lightning_electrodes(game);
+        let (Some(&first), Some(&second)) = (electrodes.first(), electrodes.get(1)) else {
+            return Ok(());
+        };
+        let (first_state, second_state) = (
+            game.entity(first).map(|e| e.state.clone()).unwrap_or_default(),
+            game.entity(second).map(|e| e.state.clone()).unwrap_or_default(),
         );
+        if first_state != second_state || (first_state != "top" && first_state != "bottom") {
+            return Ok(());
+        }
+        game.cancel(first);
+        game.cancel(second);
+        let end = f(game.time + 1.0);
+        if let Some(actor) = game.entity_mut(token) {
+            actor.fields.insert("base.lightningEnd".to_string(), format!("{end}"));
+            actor.fields.insert("base.electrode1".to_string(), format!("{first}"));
+            actor.fields.insert("base.electrode2".to_string(), format!("{second}"));
+        }
+        sound(game, token, "misc/power.wav");
+        fire_lightning_now(game, token);
+        // Boss shock: the species-`boss` monster takes the activator as
+        // its enemy and 1 damage on a top pair.
+        let boss = game
+            .entities
+            .iter()
+            .find(|e| e.monster_species.as_deref() == Some("boss") || e.classname == "monster_boss" || e.classname == "monster_boss_final")
+            .map(|e| e.token);
+        if let Some(boss_token) = boss {
+            if let Some(actor) = game.entity_mut(boss_token) {
+                actor.monster_enemy = activator;
+            }
+            if first_state == "top" && game.host.health_of(boss_token) > 0.0 {
+                sound(game, boss_token, "boss1/pain.wav");
+                let reduced = game.host.health_of(boss_token) - 1.0;
+                game.set_health(boss_token, reduced);
+                let shock = crate::q1_base_monsters::boss_shock_frame(reduced as i32);
+                emit(game, "boss-shock", shock, Some(boss_token), game.entity(boss_token).map(|e| e.origin).unwrap_or([0.0; 3]));
+            }
+        }
         Ok(())
     }));
     game.named.register("base:lightning_use", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
-        // The 0.1s beam loop re-arms while doors are `top`/`bottom`.
-        let a_state = game
-            .entities
-            .iter()
-            .find(|e| e.target == "lightning")
-            .map(|e| e.state.clone());
-        let _ = a_state;
-        game.schedule(token, 0.1, "base:lightning_fire");
+        fire_lightning_now(game, token);
         Ok(())
     }));
     game.named.register("base:lightning_fire", h)?;
@@ -1533,6 +1628,7 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
         let origin = owner
             .and_then(|o| game.entity(o).map(|e| e.origin))
             .unwrap_or([0.0, 0.0, 0.0]);
+        sound(game, token, "misc/r_tele1.wav");
         emit(
             game,
             "effect",
@@ -1540,7 +1636,7 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
             owner,
             vsub(origin, [0.0, 100.0, 0.0]),
         );
-        emit(game, "finale", "", owner, [0.0, 0.0, 0.0]);
+        emit(game, "finale", "2", owner, [0.0, 0.0, 0.0]);
         game.schedule(token, 2.0, "base:finale_3");
         Ok(())
     }));
@@ -1548,6 +1644,7 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
         let owner = game.entity(token).and_then(|e| e.owner);
+        sound(game, token, "boss2/death.wav");
         emit(
             game,
             "lightstyle",
@@ -1555,20 +1652,35 @@ pub fn register_lightning_finale_callbacks(game: &mut Q1EntityServices) -> Resul
             owner,
             [0.0, 0.0, 0.0],
         );
-        emit(game, "finale", "", owner, [0.0, 0.0, 0.0]);
+        emit(game, "finale", "3", owner, [0.0, 0.0, 0.0]);
+        if let Some(shub) = owner {
+            if let Some(actor) = game.entity_mut(shub) {
+                actor.monster_mode = "old_thrash1".to_string();
+            }
+            emit(game, "frame", "old_thrash1", Some(shub), game.entity(shub).map(|e| e.origin).unwrap_or([0.0; 3]));
+        }
         game.remove(token)
     }));
     game.named.register("base:finale_3", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
-        // `finale_finished` campaign state is host-side; re-arm.
-        game.schedule(token, 0.1, "base:finale_wait");
+        if !has_finished_finale_live(game) {
+            game.schedule(token, 0.1, "base:finale_wait");
+            return Ok(());
+        }
+        emit(game, "finale", "5", None, [0.0, 0.0, 0.0]);
+        game.schedule(token, 5.0, "base:finale_6");
         Ok(())
     }));
     game.named.register("base:finale_wait", h)?;
     let mut h = Q1CallbackHandlers::none();
     h.action = Some(Arc::new(|game, token| {
-        emit(game, "finale", "", None, [0.0, 0.0, 0.0]);
+        emit(game, "finale", "6", None, [0.0, 0.0, 0.0]);
+        if game.coop {
+            emit(game, "travel", "start", None, [0.0, 0.0, 0.0]);
+        } else {
+            emit(game, "finale-finished", "campaign", None, [0.0, 0.0, 0.0]);
+        }
         game.remove(token)
     }));
     game.named.register("base:finale_6", h)?;

@@ -794,7 +794,7 @@ fn register_loot(game: &mut Q1EntityServices) -> Result<(), String> {
             handlers
         },
     )?;
-    // Armor touch: record the absorption tier.
+    // Armor touch: protection comparison then `setRegularArmor`.
     game.named.register(
         "mg1:horde:armor_touch",
         {
@@ -804,12 +804,27 @@ fn register_loot(game: &mut Q1EntityServices) -> Result<(), String> {
                     return Ok(());
                 }
                 let classname = game.entity(token).map(|e| e.classname.clone()).unwrap_or_default();
-                let absorption = match classname.as_str() {
-                    "item_armor1" => 0.3,
-                    "item_armor2" => 0.6,
-                    _ => 0.8,
+                let (absorption, points) = match classname.as_str() {
+                    "item_armor1" => (0.3, 100.0),
+                    "item_armor2" => (0.6, 150.0),
+                    _ => (0.8, 200.0),
                 };
+                // TS `armor_touch` original: reject source armor, then
+                // reject a pickup no better than the worn protection.
+                let (worn_points, worn_absorption) = game.armor(other);
+                let protection = if worn_absorption <= 0.0 { 0.0 } else { worn_points * worn_absorption };
+                if protection >= absorption * points {
+                    return Ok(());
+                }
+                game.set_armor(other, points, absorption);
                 emit(game, "armor", &format!("{}", absorption), Some(other), [0.0, 0.0, 0.0]);
+                emit(game, "message", "$qc_item_armor", Some(other), game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]));
+                let owner = game.entity(token).and_then(|e| e.owner);
+                if let Some(owner) = owner {
+                    if let Some(actor) = game.entity_mut(owner) {
+                        actor.wait = 0.0;
+                    }
+                }
                 game.remove(token)?;
                 Ok(())
             }));

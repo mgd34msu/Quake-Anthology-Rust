@@ -3,6 +3,44 @@
 //! Port of `src/content/catalog/source-program.ts` and the
 //! `expectedProducts` table in `src/content/catalog/products.ts`.
 
+/// `Q1_WEAPON_PROVIDERS` in `src/content/catalog/weapons.ts`.
+pub const Q1_WEAPON_PROVIDERS: [(&str, &str); 2] = [
+    ("classic", "q1:weapons/classic/id1"),
+    ("rerelease", "q1:weapons/rerelease/id1"),
+];
+
+/// `Q1_HIPNOTIC_WEAPON_PROVIDERS` in `src/content/catalog/weapons.ts`.
+pub const Q1_HIPNOTIC_WEAPON_PROVIDERS: [(&str, &str); 2] = [
+    ("classic", "q1:weapons/classic/hipnotic"),
+    ("rerelease", "q1:weapons/rerelease/hipnotic"),
+];
+
+/// `Q2_WEAPON_PROVIDERS` in `src/content/catalog/weapons.ts`.
+pub const Q2_WEAPON_PROVIDERS: [(&str, &str); 2] = [
+    ("classic", "q2:weapons/classic/baseq2"),
+    ("rerelease", "q2:weapons/rerelease/baseq2"),
+];
+
+/// Lookup for `Q1_WEAPON_PROVIDERS` by edition.
+pub fn q1_weapon_provider(edition: &str) -> Option<&'static str> {
+    Q1_WEAPON_PROVIDERS.iter().find(|(key, _)| *key == edition).map(|(_, value)| *value)
+}
+
+/// Lookup for `Q1_HIPNOTIC_WEAPON_PROVIDERS` by edition.
+pub fn q1_hipnotic_weapon_provider(edition: &str) -> Option<&'static str> {
+    Q1_HIPNOTIC_WEAPON_PROVIDERS.iter().find(|(key, _)| *key == edition).map(|(_, value)| *value)
+}
+
+/// Lookup for `Q2_WEAPON_PROVIDERS` by edition.
+pub fn q2_weapon_provider(edition: &str) -> Option<&'static str> {
+    Q2_WEAPON_PROVIDERS.iter().find(|(key, _)| *key == edition).map(|(_, value)| *value)
+}
+
+/// All weapon admission providers (Q1 + Q1-Hipnotic + Q2) for `selectedSourceIds`.
+pub fn all_weapon_providers() -> Vec<&'static str> {
+    Q1_WEAPON_PROVIDERS.iter().chain(Q1_HIPNOTIC_WEAPON_PROVIDERS.iter()).chain(Q2_WEAPON_PROVIDERS.iter()).map(|(_, provider)| *provider).collect()
+}
+
 /// `supportsSelectedWeaponProduct` in `src/content/catalog/weapons.ts`.
 pub fn supports_selected_weapon_product(product: &ProductExpectation) -> bool {
     supports_selected_weapon_product_fields(product.family, product.edition, product.campaign)

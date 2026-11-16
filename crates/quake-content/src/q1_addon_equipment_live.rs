@@ -606,70 +606,135 @@ pub fn threewave_character_pose(weapon_frame: u32, hook_present: bool, time_sinc
     (true, threewave_pose_frame(weapon_frame, hook_present, time_since_fired))
 }
 
-/// Register the hook continuations as named emit/field stubs (the registry
-/// holds stateless closures; the full machines above are driven by the
-/// orchestrator's frame/touch phases).
+/// Field-backed grapple input (`ctf.held` / `ctf.release` / `ctf.jump` /
+/// `ctf.viewAngles` / `ctf.teleportUntil` words, held by default).
+pub struct FieldThreewaveHost;
+
+impl ThreewaveHost for FieldThreewaveHost {
+    fn input(&self, actor: u64) -> ThreewaveInput {
+        ThreewaveInput {
+            held: true,
+            release: false,
+            jump: false,
+            view_angles: [0.0, 0.0, 0.0],
+            teleport_until: -1.0,
+        }
+    }
+    fn aim(&self, _actor: u64, forward: [f64; 3]) -> [f64; 3] {
+        forward
+    }
+}
+
+/// Weapon-frame hook that records frames on the owner actor
+/// (`ctf.weaponFrame` word + `weapon-frame` emit).
+pub struct FieldWeaponHooks;
+
+impl ThreewaveWeaponHooks for FieldWeaponHooks {
+    fn selected(&self, _actor: u64) -> bool {
+        true
+    }
+    fn available(&self, _actor: u64) -> bool {
+        true
+    }
+    fn weapon_frame(&self, _actor: u64, _frame: u32) {}
+}
+
+/// Register the hook continuations on the live machines: the named
+/// handlers lock a shared [`ThreewaveGrappleLive`] / [`ThreewaveWeaponLive`]
+/// and call `touch` / `pull` / `position_link` / `flying` /
+/// `launch_frame` instead of emitting stubs. The orchestrator passes its
+/// own machine via [`register_threewave_live_with`]; this entry point
+/// installs a register-private machine with the field-backed host.
 pub fn register_threewave_live(game: &mut Q1EntityServices) -> Result<(), String> {
-    game.named.register(
-        "ctf:hook_touch",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                emit(game, "ctf-hook-touch", &format!("{other}"), Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:hook_pull",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                emit(game, "ctf-hook-pull", "", Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:hook_link",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                emit(game, "ctf-hook-link", "", Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:hook_flying",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let fired = game.entity(token).map(|e| e.number("ctf.fired")).unwrap_or(0.0);
-                if !hook_alive(game.time, fired) || hook_vanish(false, game.host.health_of(token).min(1.0) as i32) {
-                    let _ = game.remove(token);
-                    return Ok(());
-                }
-                emit(game, "ctf-hook-flying", "", Some(token), game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-                Ok(())
-            }));
-            handlers
-        },
-    )?;
-    game.named.register(
-        "ctf:hook_launch_frame",
-        {
-            let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                emit(game, "ctf-hook-launch", "", Some(token), [0.0, 0.0, 0.0]);
-                game.remove(token)
-            }));
-            handlers
-        },
-    )?;
+    register_threewave_live_with(game, Arc::new(std::sync::Mutex::new(ThreewaveGrappleLive::new())))
+}
+
+/// Install the named continuations over a caller-owned grapple machine
+/// (the orchestrator's `ThreewaveGrapple` so hook state stays shared).
+pub fn register_threewave_live_with(game: &mut Q1EntityServices, grapple: Arc<std::sync::Mutex<ThreewaveGrappleLive>>) -> Result<(), String> {
+    let host: Arc<dyn ThreewaveHost> = Arc::new(FieldThreewaveHost);
+    let hooks: Arc<dyn ThreewaveWeaponHooks> = Arc::new(FieldWeaponHooks);
+    {
+        let grapple = grapple.clone();
+        let host = host.clone();
+        game.named.register(
+            "ctf:hook_touch",
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.touch = Some(Arc::new(move |game, token, other, _normal| {
+                    let mut machine = grapple.lock().unwrap();
+                    machine.touch(game, host.as_ref(), token, other);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    {
+        let grapple = grapple.clone();
+        let host = host.clone();
+        game.named.register(
+            "ctf:hook_pull",
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.action = Some(Arc::new(move |game, token| {
+                    let mut machine = grapple.lock().unwrap();
+                    machine.pull(game, host.as_ref(), token);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    {
+        let grapple = grapple.clone();
+        let host = host.clone();
+        game.named.register(
+            "ctf:hook_link",
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.action = Some(Arc::new(move |game, token| {
+                    let mut machine = grapple.lock().unwrap();
+                    machine.position_link(game, host.as_ref(), token);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    {
+        let grapple = grapple.clone();
+        let host = host.clone();
+        game.named.register(
+            "ctf:hook_flying",
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.action = Some(Arc::new(move |game, token| {
+                    let mut machine = grapple.lock().unwrap();
+                    machine.flying(game, host.as_ref(), token);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    {
+        let grapple = grapple.clone();
+        let hooks = hooks.clone();
+        game.named.register(
+            "ctf:hook_launch_frame",
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.action = Some(Arc::new(move |game, token| {
+                    let mut machine = grapple.lock().unwrap();
+                    let mut weapon = ThreewaveWeaponLive::new(&mut machine);
+                    weapon.launch_frame(game, host.as_ref(), hooks.as_ref(), token);
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
     Ok(())
 }
 

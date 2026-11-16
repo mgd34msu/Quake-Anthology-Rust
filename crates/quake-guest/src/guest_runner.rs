@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Guest call runner and host callback table.
 //! Port of `GuestCallbackTable` in `guest/core/callbacks.ts` and
-//! `GuestCallRunner` in `guest/abi/runner.ts` (synchronous drive).
+//! `GuestCallRunner` in `guest/abi/runner.ts`.
 //!
 //! The TS runner is generator-driven so `invokeAsync` can await host
-//! futures and `invokeLoading` can yield frames. Rust host callbacks
-//! are synchronous `Rc` closures behind the same seams; `invoke_async`
-//! and `invoke_loading` share the synchronous drive and the async
-//! remainder (a future executor for callback futures) is named in the
-//! task evidence. Guest memory is addressed by flat byte offsets
-//! (`X87Memory`), matching the CPU engines; module identity is the
-//! runner's module string.
+//! futures and `invokeLoading` can yield frames. Rust has no future
+//! executor, so the async remainder is an explicit resumable state
+//! machine: `GuestCallContinuation` polls with `step`, parks on
+//! `Host` suspensions (the `{kind:"host", completion}` yield) and
+//! `Slice` suspensions (the `{kind:"slice"}` yield), and resumes
+//! with `resume_host` (`steps.next(completed)` / `steps.throw(error)`)
+//! and `run_frame` (`await nextFrame()`). The synchronous `invoke`,
+//! `invoke_async`, and `invoke_loading` entry points keep their exact
+//! behavior and share only the per-iteration `drive_iteration` step
+//! with the continuation. Guest memory is addressed by flat byte
+//! offsets (`X87Memory`), matching the CPU engines; module identity
+//! is the runner's module string.
 //!
 //! NEEDS-LIB-REGISTRATION: add `pub mod guest_runner;` to `lib.rs`.
 
@@ -25,7 +30,7 @@ use quake_contracts::execution::{
 use crate::abi_adapter::{
     x86_abi_arguments, x86_abi_enter, x86_abi_leave, x86_abi_return_value,
 };
-use crate::abi_plan::{build_call_plan, CallAbiKind, GuestCallSignature};
+use crate::abi_plan::{build_call_plan, AbiCallPlan, CallAbiKind, GuestCallSignature};
 use crate::abi_snapshot::{capture_processor_state, restore_processor_state, AbiProcessorSnapshot};
 use crate::guest_regs::ProcessorState;
 use crate::x87::X87Memory;
@@ -423,6 +428,21 @@ impl GuestCallbackTable {
         callback.invoke.host_call(scope, context, arguments)
     }
 
+    /// `GuestCallbackTable.invokeSync` in `guest/core/callbacks.ts`:
+    /// for callers that cannot wait. Rust callbacks complete
+    /// synchronously, so every `invoke` result already satisfies the
+    /// sync contract; callers that park on asynchronous host work use
+    /// `GuestCallContinuation::resume_host` instead.
+    pub fn invoke_sync(
+        &self,
+        scope: &mut RunnerScope<'_>,
+        address: u64,
+        context: &CallbackContext,
+        arguments: &[GuestCallValue],
+    ) -> Result<GuestCallResult, String> {
+        self.invoke(scope, address, context, arguments)
+    }
+
     pub fn checkpoint(&self) -> Vec<SavedHostCallbackAddress> {
         self.by_id
             .values()
@@ -573,6 +593,104 @@ struct ActiveCall {
     remaining: u64,
 }
 
+/// Entered-call state shared by `invoke_steps` and the continuation
+/// (`invokeSteps` head/tail in `guest/abi/runner.ts`).
+#[derive(Clone)]
+struct CallEntry {
+    saved: Option<AbiProcessorSnapshot>,
+    caller_stack: u64,
+    caller_instruction: u64,
+    entry_stack: u64,
+    plan: AbiCallPlan,
+}
+
+/// Host operation parked by `drive_iteration` (`{kind:"host"}`).
+#[derive(Clone)]
+struct PendingHost {
+    callback: GuestHostCallback,
+    address: u64,
+    context: CallbackContext,
+    arguments: Vec<GuestCallValue>,
+}
+
+/// One `drive_iteration` outcome (`GuestCallSuspension` in
+/// `guest/abi/runner.ts`).
+enum DriveOutcome {
+    /// Inline-region intercept, budget-slice wrap: iterate again.
+    Continue,
+    /// Slice budget exhausted; the caller yields a loading frame.
+    Slice,
+    /// A host callback is parked, not yet invoked.
+    Host(PendingHost),
+    /// The guest returned.
+    Done,
+}
+
+/// Drive mode of a `GuestCallContinuation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestCallMode {
+    /// `invokeAsync`: host suspensions park for `resume_host`.
+    Async,
+    /// `invokeLoading`: 16,384-instruction slices park for
+    /// `run_frame`; host operations complete synchronously inline.
+    Loading,
+}
+
+/// Parked host operation (`{kind:"host", completion}` in
+/// `guest/abi/runner.ts`): the trap address, context, and decoded
+/// arguments. Serve it (deferred, framed, or inline) and deliver the
+/// result with `GuestCallContinuation::resume_host`
+/// (`steps.next(completed)`; `Err` is `steps.throw(error)`).
+#[derive(Clone, Debug)]
+pub struct GuestHostCall {
+    pub address: u64,
+    pub context: CallbackContext,
+    pub arguments: Vec<GuestCallValue>,
+}
+
+/// `GuestCallSuspension` in `guest/abi/runner.ts` plus call
+/// completion: one `GuestCallContinuation::step` outcome.
+#[derive(Clone, Debug)]
+pub enum GuestCallStep {
+    /// Slice budget exhausted; resume with `run_frame`
+    /// (`await nextFrame()`).
+    Slice,
+    /// Waiting for a host operation; resume with `resume_host`.
+    Host(GuestHostCall),
+    /// The guest returned with this value (`invokeSteps` tail).
+    Completed(GuestCallResult),
+    /// The call failed; the faulting processor is retained for
+    /// `GuestCallRunner::recover` (TS `finally` only pops the frame).
+    Failed(String),
+}
+
+/// Resumable guest call: the TS `invokeAsync` / `invokeLoading`
+/// generator as an explicit poll/step state machine. Poll with
+/// `step`; resume host suspensions with `resume_host`; resume slice
+/// suspensions with `run_frame`. Synchronous `invoke` behavior is
+/// unchanged (it still drains inline via `drive`).
+///
+/// Unlike the TS generator, Rust borrows make a second continuation
+/// on the same runner impossible while one is parked; nested
+/// synchronous calls from inside a served host callback (the
+/// `RunnerScope` seam) remain legal.
+pub struct GuestCallContinuation<'a> {
+    runner: &'a mut GuestCallRunner,
+    state: &'a mut ProcessorState,
+    memory: &'a mut dyn X87Memory,
+    run_slice: &'a mut dyn GuestCpuDrive,
+    mode: GuestCallMode,
+    signature: GuestCallSignature,
+    entry: CallEntry,
+    return_address: u64,
+    slice: u64,
+    slice_remaining: u64,
+    pending_host: Option<PendingHost>,
+    parked_slice: bool,
+    frame_popped: bool,
+    done: Option<GuestCallStep>,
+}
+
 struct InlineRegion {
     entry: u64,
     join: u64,
@@ -700,6 +818,87 @@ impl GuestCallRunner {
         self.invoke_steps(state, memory, run_slice, request, 16_384, Some(next_frame))
     }
 
+    /// Start an `invokeAsync` continuation: the generator becomes a
+    /// poll/step state machine (`GuestCallContinuation`). Host
+    /// suspensions park for `resume_host`; slice suspensions do not
+    /// occur (`Number.MAX_SAFE_INTEGER` slice in TS).
+    pub fn start_async_call<'a>(
+        &'a mut self,
+        state: &'a mut ProcessorState,
+        memory: &'a mut dyn X87Memory,
+        run_slice: &'a mut dyn GuestCpuDrive,
+        request: GuestCallRequest,
+    ) -> Result<GuestCallContinuation<'a>, String> {
+        if self.loading_suspended {
+            return Err("Guest loading call is suspended".to_string());
+        }
+        self.start_continuation(
+            GuestCallMode::Async,
+            state,
+            memory,
+            run_slice,
+            request,
+            u64::MAX,
+        )
+    }
+
+    /// Start an `invokeLoading` continuation: 16,384-instruction
+    /// slices park for `run_frame` (`await nextFrame()`); host
+    /// operations complete synchronously inline (`Guest loading
+    /// calls cannot await host operations` has no reachable Rust
+    /// leg because Rust callbacks never suspend).
+    pub fn start_loading_call<'a>(
+        &'a mut self,
+        state: &'a mut ProcessorState,
+        memory: &'a mut dyn X87Memory,
+        run_slice: &'a mut dyn GuestCpuDrive,
+        request: GuestCallRequest,
+    ) -> Result<GuestCallContinuation<'a>, String> {
+        if self.depth() != 0 {
+            return Err("Guest loading requires an idle call runner".to_string());
+        }
+        if self.loading_suspended {
+            return Err("Guest loading call is suspended".to_string());
+        }
+        self.start_continuation(
+            GuestCallMode::Loading,
+            state,
+            memory,
+            run_slice,
+            request,
+            16_384,
+        )
+    }
+
+    fn start_continuation<'a>(
+        &'a mut self,
+        mode: GuestCallMode,
+        state: &'a mut ProcessorState,
+        memory: &'a mut dyn X87Memory,
+        run_slice: &'a mut dyn GuestCpuDrive,
+        request: GuestCallRequest,
+        slice: u64,
+    ) -> Result<GuestCallContinuation<'a>, String> {
+        let return_address = self.return_address;
+        let entry = self.enter_call(state, memory, &request)?;
+        Ok(GuestCallContinuation {
+            runner: self,
+            state,
+            memory,
+            run_slice,
+            mode,
+            signature: request.signature.clone(),
+            entry,
+            return_address,
+            slice,
+            slice_remaining: slice,
+            pending_host: None,
+            parked_slice: false,
+            frame_popped: false,
+            done: None,
+        })
+    }
+
     fn invoke_steps(
         &mut self,
         state: &mut ProcessorState,
@@ -707,8 +906,29 @@ impl GuestCallRunner {
         run_slice: &mut dyn GuestCpuDrive,
         request: GuestCallRequest,
         slice: u64,
-        mut next_frame: Option<&mut dyn FnMut() -> Result<(), String>>,
+        next_frame: Option<&mut dyn FnMut() -> Result<(), String>>,
     ) -> Result<GuestCallResult, String> {
+        let entry = self.enter_call(state, memory, &request)?;
+        // Stops retain the faulting processor and memory: on a drive
+        // error the entry state stays for `recover` and nothing is
+        // restored (TS `finally` only pops the frame).
+        let runner_return = self.return_address;
+        if let Err(error) = self.drive(state, memory, run_slice, runner_return, slice, next_frame)
+        {
+            self.active.pop();
+            return Err(error);
+        }
+        self.finish_call(state, memory, &request.signature, &entry)
+    }
+
+    /// Validate, capture, enter, and push the active frame
+    /// (`invokeSteps` head in `guest/abi/runner.ts`).
+    fn enter_call(
+        &mut self,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        request: &GuestCallRequest,
+    ) -> Result<CallEntry, String> {
         if request.instruction_budget == 0 {
             return Err("Guest instruction budget must be positive".to_string());
         }
@@ -741,51 +961,69 @@ impl GuestCallRunner {
             &request.arguments,
             self.return_address,
         )?;
-        let word = request.signature.abi.pointer_bytes();
         let entry_stack = read_rsp(state, self.pointer_bytes)?;
-        let callee_pop = plan.callee_pop_bytes;
         self.active.push(ActiveCall {
             module: request.module.clone(),
             remaining,
         });
-        // Stops retain the faulting processor and memory: on a drive
-        // error the entry state stays for `recover` and nothing is
-        // restored (TS `finally` only pops the frame).
-        let runner_return = self.return_address;
-        if let Err(error) = self.drive(state, memory, run_slice, runner_return, slice, next_frame)
-        {
-            self.active.pop();
-            return Err(error);
-        }
+        Ok(CallEntry {
+            saved,
+            caller_stack,
+            caller_instruction,
+            entry_stack,
+            plan,
+        })
+    }
+
+    /// Check ABI stack cleanup, read the return value, restore the
+    /// caller state, and pop the active frame (`invokeSteps` tail).
+    /// On error the frame is popped and the faulting processor is
+    /// retained for `recover` (TS `finally` only pops the frame).
+    fn finish_call(
+        &mut self,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        signature: &GuestCallSignature,
+        entry: &CallEntry,
+    ) -> Result<GuestCallResult, String> {
+        let word = signature.abi.pointer_bytes();
         let rsp = read_rsp(state, self.pointer_bytes)?;
-        if rsp != entry_stack.wrapping_add(word as u64 + callee_pop as u64) {
+        if rsp != entry
+            .entry_stack
+            .wrapping_add(word as u64 + entry.plan.callee_pop_bytes as u64)
+        {
             self.active.pop();
             return Err("Guest returned with incorrect ABI stack cleanup".to_string());
         }
-        let result = match x86_abi_return_value(state, memory, &request.signature, &plan) {
+        let result = match x86_abi_return_value(state, memory, signature, &entry.plan) {
             Ok(result) => result,
             Err(error) => {
                 self.active.pop();
                 return Err(error);
             }
         };
-        if let Some(saved) = &saved {
+        if let Some(saved) = &entry.saved {
             if let Err(error) = restore_processor_state(state, saved) {
                 self.active.pop();
                 return Err(error);
             }
         } else {
-            if let Err(error) = write_rsp(state, self.pointer_bytes, caller_stack) {
+            if let Err(error) = write_rsp(state, self.pointer_bytes, entry.caller_stack) {
                 self.active.pop();
                 return Err(error);
             }
-            state.instruction_pointer = caller_instruction;
+            state.instruction_pointer = entry.caller_instruction;
             self.entry_state = None;
         }
         self.active.pop();
         Ok(result)
     }
 
+    /// Synchronous drive loop (`invoke`/`invokeAsync`/`invokeLoading`
+    /// drain): iterates `drive_iteration` until return, serving
+    /// `Host` suspensions inline and `Slice` suspensions with the
+    /// loading frame callback. Behavior is unchanged from the
+    /// pre-continuation drive; only the loop shape moved.
     fn drive(
         &mut self,
         state: &mut ProcessorState,
@@ -797,146 +1035,199 @@ impl GuestCallRunner {
     ) -> Result<(), String> {
         let mut slice_remaining = slice;
         loop {
-            let remaining = self.active.last().map(|frame| frame.remaining).unwrap_or(0);
-            if slice_remaining == 0 && remaining > 0 {
-                if let Some(frame) = next_frame.as_mut() {
-                    self.loading_suspended = true;
-                    let frame_fn: &mut dyn FnMut() -> Result<(), String> = &mut **frame;
-                    let frame_result = frame_fn();
-                    self.loading_suspended = false;
-                    frame_result?;
-                }
-                slice_remaining = slice;
-            }
-            let budget = remaining.min(slice_remaining);
-            if budget == 0 {
-                if state.instruction_pointer == return_address {
-                    return Ok(());
-                }
-                return Err(stopped_message(
-                    &GuestExecutionStop::Budget { instructions: 0 },
-                    &self.module,
-                ));
-            }
-            let started = Instant::now();
-            let raw_stop = run_slice.run(state, budget, return_address, memory);
-            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-            if elapsed > self.maximum_loading_slice_milliseconds {
-                self.maximum_loading_slice_milliseconds = elapsed;
-            }
-            let stop = if matches!(raw_stop, GuestExecutionStop::Budget { .. })
-                && state.instruction_pointer == return_address
-            {
-                GuestExecutionStop::Return {
-                    instructions: stop_instructions(&raw_stop),
-                    byte_offset: return_address as i64,
-                }
-            } else {
-                raw_stop
-            };
-            let instructions = stop_instructions(&stop);
-            let frame_remaining = self.active.last().map(|frame| frame.remaining).unwrap_or(0);
-            if instructions > frame_remaining {
-                return Err("CPU returned an invalid instruction count".to_string());
-            }
-            self.instructions_executed = self.instructions_executed.saturating_add(instructions);
-            slice_remaining = slice_remaining.saturating_sub(instructions);
-            for frame in &mut self.active {
-                frame.remaining = frame.remaining.saturating_sub(instructions);
-            }
-            match stop {
-                GuestExecutionStop::Return { .. } => return Ok(()),
-                GuestExecutionStop::Budget { .. }
-                    if self.active.last().is_some_and(|frame| frame.remaining > 0)
-                        && slice_remaining == 0 =>
-                {
-                    continue
-                }
-                GuestExecutionStop::HostCall { byte_offset, .. } => {
-                    let address = byte_offset as u64;
-                    if self.regions.contains_key(&address) {
-                        if self.active.last().is_some_and(|frame| frame.remaining == 0) {
-                            return Err(stopped_message(
-                                &GuestExecutionStop::Budget { instructions: 0 },
-                                &self.module,
-                            ));
-                        }
-                        for frame in &mut self.active {
-                            frame.remaining = frame.remaining.saturating_sub(1);
-                        }
-                        slice_remaining = slice_remaining.saturating_sub(1);
-                        self.intercept_region(state, memory, run_slice, address)?;
-                        continue;
+            let (next, outcome) = Self::drive_iteration(
+                self,
+                state,
+                memory,
+                run_slice,
+                return_address,
+                slice_remaining,
+            )?;
+            slice_remaining = next;
+            match outcome {
+                DriveOutcome::Continue => continue,
+                DriveOutcome::Done => return Ok(()),
+                DriveOutcome::Slice => {
+                    if let Some(frame) = next_frame.as_mut() {
+                        self.loading_suspended = true;
+                        let frame_fn: &mut dyn FnMut() -> Result<(), String> = &mut **frame;
+                        let frame_result = frame_fn();
+                        self.loading_suspended = false;
+                        frame_result?;
                     }
-                    let Some(callback) = self.callbacks.resolve(address)? else {
-                        return Err(format!(
-                            "Unknown guest callback at 0x{address:x}"
+                    slice_remaining = slice;
+                }
+                DriveOutcome::Host(pending) => {
+                    self.serve_host_pending(state, memory, run_slice, &pending)?;
+                }
+            }
+        }
+    }
+
+    /// Invoke the parked host callback and apply the ABI leave
+    /// (the synchronous `runSteps` host leg).
+    fn serve_host_pending(
+        &mut self,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        pending: &PendingHost,
+    ) -> Result<(), String> {
+        let previous_context = self.callback_context.replace(pending.context.clone());
+        let callback_result = {
+            let mut scope = RunnerScope {
+                runner: &mut *self,
+                state: &mut *state,
+                memory: &mut *memory,
+                run_slice: &mut *run_slice,
+            };
+            pending
+                .callback
+                .invoke
+                .host_call(&mut scope, &pending.context, &pending.arguments)
+        };
+        self.callback_context = previous_context;
+        let host_result = callback_result?;
+        let full_plan = build_call_plan(
+            &pending.callback.signature,
+            &pending.callback.signature.parameters,
+        )?;
+        x86_abi_leave(
+            state,
+            memory,
+            &pending.callback.signature,
+            &full_plan,
+            &host_result,
+        )
+    }
+
+    /// One bounded drive step (`runSteps` iteration in
+    /// `guest/abi/runner.ts`): runs at most one CPU slice (or one
+    /// inline-region intercept) and reports the suspension without
+    /// serving host work. Returns the new slice remainder.
+    fn drive_iteration(
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        return_address: u64,
+        slice_remaining: u64,
+    ) -> Result<(u64, DriveOutcome), String> {
+        let mut slice_remaining = slice_remaining;
+        let remaining = runner.active.last().map(|frame| frame.remaining).unwrap_or(0);
+        if slice_remaining == 0 && remaining > 0 {
+            return Ok((slice_remaining, DriveOutcome::Slice));
+        }
+        let budget = remaining.min(slice_remaining);
+        if budget == 0 {
+            if state.instruction_pointer == return_address {
+                return Ok((slice_remaining, DriveOutcome::Done));
+            }
+            return Err(stopped_message(
+                &GuestExecutionStop::Budget { instructions: 0 },
+                &runner.module,
+            ));
+        }
+        let started = Instant::now();
+        let raw_stop = run_slice.run(state, budget, return_address, memory);
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        if elapsed > runner.maximum_loading_slice_milliseconds {
+            runner.maximum_loading_slice_milliseconds = elapsed;
+        }
+        let stop = if matches!(raw_stop, GuestExecutionStop::Budget { .. })
+            && state.instruction_pointer == return_address
+        {
+            GuestExecutionStop::Return {
+                instructions: stop_instructions(&raw_stop),
+                byte_offset: return_address as i64,
+            }
+        } else {
+            raw_stop
+        };
+        let instructions = stop_instructions(&stop);
+        let frame_remaining = runner.active.last().map(|frame| frame.remaining).unwrap_or(0);
+        if instructions > frame_remaining {
+            return Err("CPU returned an invalid instruction count".to_string());
+        }
+        runner.instructions_executed = runner
+            .instructions_executed
+            .saturating_add(instructions);
+        slice_remaining = slice_remaining.saturating_sub(instructions);
+        for frame in &mut runner.active {
+            frame.remaining = frame.remaining.saturating_sub(instructions);
+        }
+        match stop {
+            GuestExecutionStop::Return { .. } => Ok((slice_remaining, DriveOutcome::Done)),
+            GuestExecutionStop::Budget { .. }
+                if runner.active.last().is_some_and(|frame| frame.remaining > 0)
+                    && slice_remaining == 0 =>
+            {
+                Ok((slice_remaining, DriveOutcome::Continue))
+            }
+            GuestExecutionStop::HostCall { byte_offset, .. } => {
+                let address = byte_offset as u64;
+                if runner.regions.contains_key(&address) {
+                    if runner.active.last().is_some_and(|frame| frame.remaining == 0) {
+                        return Err(stopped_message(
+                            &GuestExecutionStop::Budget { instructions: 0 },
+                            &runner.module,
                         ));
-                    };
-                    let argument_plan = build_call_plan(
-                        &callback.signature,
-                        &callback.signature.parameters,
-                    )?;
-                    let callback_context = CallbackContext {
-                        module: self.module.clone(),
-                        callback_address: Some(address),
-                    };
-                    let fixed = x86_abi_arguments(
-                        state,
-                        memory,
-                        &callback.signature,
-                        &argument_plan,
-                    )?;
-                    let extra: Vec<GuestValueLayout> = if callback.signature.variadic {
-                        let Some(resolver) = &self.variadic_layouts else {
-                            return Err(
-                                "Variadic host callback requires a layout resolver".to_string(),
-                            );
-                        };
-                        resolver.layouts(&callback, &fixed, &callback_context)
-                    } else {
-                        Vec::new()
-                    };
-                    let arguments = if extra.is_empty() {
-                        fixed
-                    } else {
-                        let mut layouts = callback.signature.parameters.clone();
-                        layouts.extend(extra);
-                        let full = build_call_plan(&callback.signature, &layouts)?;
-                        x86_abi_arguments(state, memory, &callback.signature, &full)?
-                    };
-                    slice_remaining = slice_remaining.saturating_sub(1);
-                    for frame in &mut self.active {
+                    }
+                    for frame in &mut runner.active {
                         frame.remaining = frame.remaining.saturating_sub(1);
                     }
-                    let previous_context = self.callback_context.replace(callback_context.clone());
-                    let callback_result = {
-                        let mut scope = RunnerScope {
-                            runner: &mut *self,
-                            state: &mut *state,
-                            memory: &mut *memory,
-                            run_slice: &mut *run_slice,
-                        };
-                        callback.invoke.host_call(&mut scope, &callback_context, &arguments)
+                    slice_remaining = slice_remaining.saturating_sub(1);
+                    runner.intercept_region(state, memory, run_slice, address)?;
+                    return Ok((slice_remaining, DriveOutcome::Continue));
+                }
+                let Some(callback) = runner.callbacks.resolve(address)? else {
+                    return Err(format!("Unknown guest callback at 0x{address:x}"));
+                };
+                let argument_plan =
+                    build_call_plan(&callback.signature, &callback.signature.parameters)?;
+                let callback_context = CallbackContext {
+                    module: runner.module.clone(),
+                    callback_address: Some(address),
+                };
+                let fixed = x86_abi_arguments(
+                    state,
+                    memory,
+                    &callback.signature,
+                    &argument_plan,
+                )?;
+                let extra: Vec<GuestValueLayout> = if callback.signature.variadic {
+                    let Some(resolver) = &runner.variadic_layouts else {
+                        return Err(
+                            "Variadic host callback requires a layout resolver".to_string(),
+                        );
                     };
-                    self.callback_context = previous_context;
-                    let host_result = callback_result?;
-                    let full_plan = build_call_plan(
-                        &callback.signature,
-                        &callback.signature.parameters,
-                    )?;
-                    x86_abi_leave(
-                        state,
-                        memory,
-                        &callback.signature,
-                        &full_plan,
-                        &host_result,
-                    )?;
+                    resolver.layouts(&callback, &fixed, &callback_context)
+                } else {
+                    Vec::new()
+                };
+                let arguments = if extra.is_empty() {
+                    fixed
+                } else {
+                    let mut layouts = callback.signature.parameters.clone();
+                    layouts.extend(extra);
+                    let full = build_call_plan(&callback.signature, &layouts)?;
+                    x86_abi_arguments(state, memory, &callback.signature, &full)?
+                };
+                slice_remaining = slice_remaining.saturating_sub(1);
+                for frame in &mut runner.active {
+                    frame.remaining = frame.remaining.saturating_sub(1);
                 }
-                ref other => {
-                    return Err(stopped_message(other, &self.module));
-                }
+                Ok((
+                    slice_remaining,
+                    DriveOutcome::Host(PendingHost {
+                        callback,
+                        address,
+                        context: callback_context,
+                        arguments,
+                    }),
+                ))
             }
+            ref other => Err(stopped_message(other, &runner.module)),
         }
     }
 
@@ -1065,6 +1356,244 @@ impl GuestCallRunner {
     pub fn unbind_inline_region(&mut self, entry: u64) {
         self.regions.remove(&entry);
         self.callbacks.unbind_entry(entry);
+    }
+}
+
+impl GuestCallContinuation<'_> {
+    /// Drive mode of this continuation.
+    pub fn mode(&self) -> GuestCallMode {
+        self.mode
+    }
+
+    /// Whether the call has completed or failed.
+    pub fn is_done(&self) -> bool {
+        self.done.is_some()
+    }
+
+    /// Poll one step (`steps.next()` in `guest/abi/runner.ts`):
+    /// runs drive iterations until a suspension, return, or
+    /// failure. Re-polling while parked returns the same
+    /// suspension; resume with `resume_host` / `run_frame`.
+    /// Terminal steps are sticky.
+    pub fn step(&mut self) -> GuestCallStep {
+        if let Some(done) = &self.done {
+            return done.clone();
+        }
+        if let Some(pending) = &self.pending_host {
+            return GuestCallStep::Host(pending.guest_host_call());
+        }
+        if self.parked_slice {
+            return GuestCallStep::Slice;
+        }
+        let started = Instant::now();
+        let outcome = self.drive_until_suspension();
+        if self.mode == GuestCallMode::Loading {
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            if elapsed > self.runner.maximum_loading_slice_milliseconds {
+                self.runner.maximum_loading_slice_milliseconds = elapsed;
+            }
+        }
+        outcome
+    }
+
+    /// Deliver a host operation's result (`steps.next(completed)`)
+    /// and continue to the next suspension. `Err` throws the error
+    /// into the call (`steps.throw(error)`) and fails it. When not
+    /// parked on a host suspension, returns the current step
+    /// unchanged.
+    pub fn resume_host(&mut self, result: Result<GuestCallResult, String>) -> GuestCallStep {
+        let Some(pending) = self.pending_host.take() else {
+            return self.step();
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.fail(error.clone());
+                return GuestCallStep::Failed(error);
+            }
+        };
+        let leave = build_call_plan(
+            &pending.callback.signature,
+            &pending.callback.signature.parameters,
+        )
+        .and_then(|plan| {
+            x86_abi_leave(
+                self.state,
+                self.memory,
+                &pending.callback.signature,
+                &plan,
+                &value,
+            )
+        });
+        if let Err(error) = leave {
+            self.fail(error.clone());
+            return GuestCallStep::Failed(error);
+        }
+        self.step()
+    }
+
+    /// Serve the parked host operation inline with the held
+    /// callback (the synchronous `invokeAsync` drain), then continue.
+    pub fn serve_pending(&mut self) -> GuestCallStep {
+        let Some(pending) = self.pending_host.clone() else {
+            return self.step();
+        };
+        let previous_context = self
+            .runner
+            .callback_context
+            .replace(pending.context.clone());
+        let result = {
+            let mut scope = RunnerScope {
+                runner: &mut *self.runner,
+                state: &mut *self.state,
+                memory: &mut *self.memory,
+                run_slice: &mut *self.run_slice,
+            };
+            pending
+                .callback
+                .invoke
+                .host_call(&mut scope, &pending.context, &pending.arguments)
+        };
+        self.runner.callback_context = previous_context;
+        self.resume_host(result)
+    }
+
+    /// Yield one loading frame (`await nextFrame()`): runs the frame
+    /// callback while the runner reports the loading call suspended
+    /// (reentrant `invoke`/`invokeAsync` fail), then continues.
+    /// `Err` from the frame callback fails the call (TS: the
+    /// `await` throws and `invokeLoading` rejects).
+    pub fn run_frame(
+        &mut self,
+        next_frame: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<GuestCallStep, String> {
+        if !self.parked_slice {
+            return Err("Guest continuation is not parked on a slice suspension".to_string());
+        }
+        self.runner.loading_suspended = true;
+        let frame_result = next_frame();
+        self.runner.loading_suspended = false;
+        if let Err(error) = frame_result {
+            self.fail(error.clone());
+            return Ok(GuestCallStep::Failed(error));
+        }
+        self.parked_slice = false;
+        self.slice_remaining = self.slice;
+        Ok(self.step())
+    }
+
+    fn drive_until_suspension(&mut self) -> GuestCallStep {
+        loop {
+            let (return_address, slice_remaining) = (self.return_address, self.slice_remaining);
+            let (runner, state, memory, run_slice) = (
+                &mut *self.runner,
+                &mut *self.state,
+                &mut *self.memory,
+                &mut *self.run_slice,
+            );
+            let iteration = GuestCallRunner::drive_iteration(
+                runner,
+                state,
+                memory,
+                run_slice,
+                return_address,
+                slice_remaining,
+            );
+            let (next, outcome) = match iteration {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.fail(error.clone());
+                    return GuestCallStep::Failed(error);
+                }
+            };
+            self.slice_remaining = next;
+            match outcome {
+                DriveOutcome::Continue => continue,
+                DriveOutcome::Done => return self.finish(),
+                DriveOutcome::Slice => {
+                    self.parked_slice = true;
+                    if self.mode == GuestCallMode::Loading {
+                        self.runner.loading_suspended = true;
+                    }
+                    return GuestCallStep::Slice;
+                }
+                DriveOutcome::Host(pending) => {
+                    if self.mode == GuestCallMode::Loading {
+                        // TS `invokeLoading` rejects only when a host
+                        // operation cannot complete synchronously
+                        // (`Guest loading calls cannot await host
+                        // operations`); Rust callbacks always
+                        // complete synchronously, so serve inline
+                        // exactly like the synchronous drive and keep
+                        // slicing. The async-host rejection has no
+                        // reachable Rust leg.
+                        let served =
+                            runner.serve_host_pending(state, memory, run_slice, &pending);
+                        if let Err(error) = served {
+                            self.fail(error.clone());
+                            return GuestCallStep::Failed(error);
+                        }
+                        continue;
+                    }
+                    let call = pending.guest_host_call();
+                    self.pending_host = Some(pending);
+                    return GuestCallStep::Host(call);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> GuestCallStep {
+        let signature = self.signature.clone();
+        let entry = self.entry.clone();
+        let (runner, state, memory) = (&mut *self.runner, &mut *self.state, &mut *self.memory);
+        let outcome = runner.finish_call(state, memory, &signature, &entry);
+        self.frame_popped = true;
+        self.runner.loading_suspended = false;
+        let step = match outcome {
+            Ok(value) => GuestCallStep::Completed(value),
+            Err(error) => GuestCallStep::Failed(error),
+        };
+        self.done = Some(step.clone());
+        step
+    }
+
+    /// Fail the call: pop the active frame, retain the faulting
+    /// processor (TS `finally` only pops the frame), keep the entry
+    /// state for `GuestCallRunner::recover`.
+    fn fail(&mut self, error: String) {
+        if !self.frame_popped {
+            self.runner.active.pop();
+            self.frame_popped = true;
+        }
+        self.runner.loading_suspended = false;
+        self.done = Some(GuestCallStep::Failed(error));
+    }
+}
+
+impl Drop for GuestCallContinuation<'_> {
+    /// Dropping an unfinished continuation unwinds like the TS
+    /// generator's `return()`: the active frame is popped (entry
+    /// state stays for `recover`) and any loading suspension clears.
+    /// The faulting processor is not restored.
+    fn drop(&mut self) {
+        if self.done.is_some() {
+            return;
+        }
+        if !self.frame_popped {
+            self.runner.active.pop();
+        }
+        self.runner.loading_suspended = false;
+    }
+}
+
+impl PendingHost {
+    fn guest_host_call(&self) -> GuestHostCall {
+        GuestHostCall {
+            address: self.address,
+            context: self.context.clone(),
+            arguments: self.arguments.clone(),
+        }
     }
 }
 

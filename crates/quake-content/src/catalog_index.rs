@@ -45,6 +45,125 @@ pub fn resolve_path(path: &str) -> String {
     result
 }
 
+/// `gameDownloadDirectory` in `src/content/catalog/index.ts`: the folder a
+/// product's downloads are written to (the game's own folder), with the
+/// test redirect applied when present. Sync FS version: creates the
+/// directory and returns the existing or canonical path.
+pub fn game_download_directory(
+    corpus_root: &str,
+    family: &str,
+    content_directory: &str,
+    redirect: Option<&str>,
+) -> Result<String, String> {
+    let canonical = content_directory;
+    let base = game_write_redirect(redirect, corpus_root);
+    let root = base.clone().unwrap_or_else(|| resolve_path(corpus_root));
+    let game_family = quake_contracts::content::GameFamily::from_str(family);
+    let game_root = if base.is_some() {
+        None
+    } else if let Some(family_enum) = game_family {
+        crate::roots::game_root_in(std::path::Path::new(&root), family_enum).map(|path| path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let existing = if let Some(game_root) = game_root.as_deref() {
+        let relative = crate::roots::game_relative_path(canonical, game_family.unwrap_or(quake_contracts::content::GameFamily::Q1));
+        crate::paths::find_content_path(game_root, &relative, true).map_err(|error| error.to_string())?
+    } else {
+        crate::paths::find_content_path(&root, canonical, true).map_err(|error| error.to_string())?
+    };
+    let path = existing
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            if let Some(game_root) = game_root {
+                let relative = crate::roots::game_relative_path(canonical, game_family.unwrap_or(quake_contracts::content::GameFamily::Q1));
+                if relative.is_empty() {
+                    resolve_path(&game_root)
+                } else {
+                    resolve_path(&format!("{}/{}", game_root, relative))
+                }
+            } else {
+                resolve_path(&format!("{}/{}", root, canonical))
+            }
+        });
+    std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+/// Add-on game directory under a Nightdive/Steam root (`AddonDirectory` in
+/// `src/content/catalog/index.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddonDirectory {
+    pub family: String,
+    pub name: String,
+    pub content_directory: String,
+    pub physical: String,
+    pub title: Option<String>,
+}
+
+/// `discoverAddonDirectories` in `src/content/catalog/index.ts`: enumerate
+/// add-on game directories under Nightdive/Steam roots, first copy wins,
+/// keyed by canonical rerelease content directory (lowercased).
+pub fn discover_addon_directories(
+    roots: &[crate::user_data::NightdiveAddonRoot],
+) -> std::collections::HashMap<String, AddonDirectory> {
+    let mut found = std::collections::HashMap::new();
+    for nightdive_root in roots {
+        if nightdive_root.family == "q3" {
+            continue;
+        }
+        let prefix = if nightdive_root.family == "q1" { "q1/rerelease" } else { "q2/rerelease" };
+        let titles: std::collections::HashMap<String, String> = crate::q_catalog_addons::read_nightdive_addons(&nightdive_root.root)
+            .into_iter()
+            .map(|addon| (addon.game_directory.to_lowercase(), addon.title))
+            .collect();
+        let entries = match std::fs::read_dir(&nightdive_root.root) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_lowercase();
+            if ["id1", "baseq2", "baseq3", "rerelease", "save"].contains(&lower.as_str()) {
+                continue;
+            }
+            if !is_valid_addon_name(&name) {
+                continue;
+            }
+            let physical = entry.path();
+            let is_dir = entry.file_type().map(|file_type| file_type.is_dir()).unwrap_or(false)
+                || (physical.symlink_metadata().map(|metadata| metadata.file_type().is_symlink()).unwrap_or(false)
+                    && physical.is_dir());
+            if !is_dir {
+                continue;
+            }
+            let content_directory = format!("{prefix}/{name}");
+            let key = content_directory.to_lowercase();
+            if !found.contains_key(&key) {
+                let physical_str = physical.to_string_lossy().into_owned();
+                found.insert(key, AddonDirectory {
+                    family: nightdive_root.family.clone(),
+                    name: name.clone(),
+                    content_directory,
+                    physical: physical_str,
+                    title: titles.get(&lower).cloned(),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// `^[a-zA-Z0-9][a-zA-Z0-9._+-]*$` for addon directory names.
+fn is_valid_addon_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+}
+
 /// `gameWriteRedirect`: explicit redirect wins; otherwise the test root is
 /// shared beneath `QTS_TEST_GAME_WRITE_ROOT` with a per-install hash folder.
 pub fn game_write_redirect(explicit: Option<&str>, corpus_root: &str) -> Option<String> {

@@ -524,6 +524,18 @@ pub fn register_orb(game: &mut Q1EntityServices) -> Result<(), String> {
         },
     )?;
     game.named.register(
+        "mg3:orb:orb_pain2",
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                // TS `orb:orb_pain2`: pain lightning at the origin.
+                crate::q1_boss_effects::pain_lightning_live(game, token, [0.0, 0.0, 0.0]);
+                Ok(())
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
         "mg3:orb:missile_touch",
         {
             let mut handlers = Q1CallbackHandlers::none();

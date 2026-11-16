@@ -23,6 +23,7 @@ use crate::q1_addon_ctf::{
     ctf_check_team, ctf_flag_distance, ctf_grapple, ctf_observer_impulse, ctf_spawn_classname, CTF_DISABLE_GRAPPLE,
     CTF_FLAG_MAX, CTF_FLAG_MIN, CTF_GRAPPLE_ITEM, CTF_SELECT_TEAM,
 };
+use crate::q1_addon_ctf_live::{apply_spawn_arsenal, drop_flag, drop_rune, score_death};
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 
@@ -92,6 +93,8 @@ impl Q1Ctf {
         actor: u64,
         first_admission: bool,
     ) -> Result<(), String> {
+        // TS `spawnPlayer` invokes `spawnArsenal` on every admission.
+        apply_spawn_arsenal(game, actor, self.start_map, self.native_grapple_enabled, self.teamplay);
         for name in ["lastHurtCarrier", "lastReturned", "lastFraggedCarrier", "flagSince"] {
             Self::set(ctx, actor, name, -10.0)?;
         }
@@ -239,12 +242,15 @@ impl Q1Ctf {
         self.native_grapple_enabled && services.grapple_selected(actor) && !services.observer(actor)
     }
 
-    /// `death`: record the kill, drop the flag/rune, unhook.
-    pub fn death(&self, ctx: &mut Q1AddonContext, game: &mut Q1EntityServices, victim: u64, _attacker: Option<u64>) -> Result<(), String> {
+    /// `death`: score first, then drop the flag/rune and unhook.
+    pub fn death(&self, ctx: &mut Q1AddonContext, game: &mut Q1EntityServices, services: &dyn Q1CtfServices, victim: u64, attacker: Option<u64>) -> Result<(), String> {
+        // TS `death`: `scoreDeath` replaces the ordinary frag decision
+        // before the drops (the carrier read needs the flag still held).
+        score_death(game, ctx, services, victim, attacker);
         Self::set(ctx, victim, "killed", 1.0)?;
         Self::set(ctx, victim, "flagSince", -10.0)?;
-        emit(game, "ctf-drop-flag", "team", Some(victim), game.entity(victim).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
-        emit(game, "ctf-drop-rune", "team", Some(victim), [0.0, 0.0, 0.0]);
+        drop_flag(game, victim);
+        drop_rune(game, victim);
         if let Some(entity) = game.entity_mut(victim) {
             entity.ground = None;
         }
@@ -253,8 +259,8 @@ impl Q1Ctf {
 
     /// `disconnectPlayer`: drop flag/rune and unhook.
     pub fn disconnect_player(&self, _ctx: &Q1AddonContext, game: &mut Q1EntityServices, actor: u64) {
-        emit(game, "ctf-drop-flag", "team", Some(actor), [0.0, 0.0, 0.0]);
-        emit(game, "ctf-drop-rune", "team", Some(actor), [0.0, 0.0, 0.0]);
+        drop_flag(game, actor);
+        drop_rune(game, actor);
     }
 
     /// `suicide`: capped at 4, costs 2 score.
@@ -268,6 +274,9 @@ impl Q1Ctf {
             return Ok(());
         }
         emit(game, "announce", "$qc_suicides", Some(actor), [0.0, 0.0, 0.0]);
+        // TS `suicide`: drop flag/rune and unhook before the respawn.
+        drop_flag(game, actor);
+        drop_rune(game, actor);
         services.add_score(actor, -2);
         Self::set(ctx, actor, "suicideCount", count + 1.0)?;
         let spot = game.find(&format!("{}", self.select_spawn(ctx, game, actor)));

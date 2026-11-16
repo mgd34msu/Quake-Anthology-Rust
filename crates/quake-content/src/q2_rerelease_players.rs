@@ -142,6 +142,469 @@ pub fn coop_respawn_time(now: f64) -> f64 {
     now + COOP_RESPAWN_DELAY
 }
 
+// ---------------------------------------------------------------------------
+// Remaining live behavior (`src/content/q2/rerelease/players.ts`,
+// `Q2RereleasePlayers` methods over the base `Q2Players` seams). Pure
+// decision kernels only; the host owns entity mutation, inventory writes,
+// traces and hook emission. Names/lines track the TS methods they serve.
+// ---------------------------------------------------------------------------
+
+/// Rerelease option defaults (`createQ2RereleaseOptions` in `types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RereleaseOptions {
+    pub coop_squad_respawn: bool,
+    pub coop_instanced_items: bool,
+    pub coop_lives: bool,
+    pub coop_num_lives: i32,
+    pub deathmatch_force_respawn: bool,
+    pub deathmatch_no_fall_damage: bool,
+    pub deathmatch_spawn_farthest: bool,
+    pub deathmatch_force_respawn_time: f64,
+    pub deathmatch_allow_exit: bool,
+    pub coop_player_collision: bool,
+    pub auto_save_minimum_time: f64,
+}
+
+/// Default rerelease options (TS `createQ2RereleaseOptions` defaults).
+pub fn rerelease_options_default() -> RereleaseOptions {
+    RereleaseOptions {
+        coop_squad_respawn: true,
+        coop_instanced_items: true,
+        coop_lives: false,
+        coop_num_lives: 2,
+        deathmatch_force_respawn: false,
+        deathmatch_no_fall_damage: false,
+        deathmatch_spawn_farthest: true,
+        deathmatch_force_respawn_time: 0.0,
+        deathmatch_allow_exit: false,
+        coop_player_collision: false,
+        auto_save_minimum_time: 60.0,
+    }
+}
+
+/// `q2UsesInstancedItems`: instanced coop items or squad respawn.
+pub fn uses_instanced_items(options: &RereleaseOptions) -> bool {
+    options.coop_instanced_items || options.coop_squad_respawn
+}
+
+/// Connect rejection reasons (`connect`).
+pub const CONNECT_SPECTATOR_PASSWORD: &str = "Spectator password required or incorrect.";
+/// Connect rejection: player password.
+pub const CONNECT_PASSWORD: &str = "Password required or incorrect.";
+/// Connect rejection: spectator limit.
+pub const CONNECT_SPECTATOR_LIMIT: &str = "Server spectator limit is full.";
+/// Speaker / bot bypass value.
+pub const PASSWORD_NONE: &str = "none";
+
+/// Spectator requested: deathmatch mode with a nonzero `spectator` value.
+pub fn is_spectator_request(mode_deathmatch: bool, spectator_value: Option<&str>) -> bool {
+    mode_deathmatch && spectator_value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Password check over the TS `connect` branches. Returns `Some(reason)`
+/// when the attempt must be rejected, `None` when allowed.
+pub fn connect_reject(
+    spectator: bool,
+    is_bot: bool,
+    password: &str,
+    spectator_password: &str,
+    stored_spectator: Option<&str>,
+    stored_password: Option<&str>,
+    spectator_count: usize,
+    max_spectators: i32,
+) -> Option<String> {
+    let want = if spectator { spectator_password } else { password };
+    let got = if spectator { stored_spectator } else { stored_password };
+    if (spectator || !is_bot) && !want.is_empty() && want != PASSWORD_NONE && got != Some(want) {
+        return Some(if spectator { CONNECT_SPECTATOR_PASSWORD } else { CONNECT_PASSWORD }.to_string());
+    }
+    if spectator && spectator_count >= max_spectators.max(0) as usize {
+        return Some(CONNECT_SPECTATOR_LIMIT.to_string());
+    }
+    None
+}
+
+/// `rejmsg` userinfo suffix (`\rejmsg\<reason>`).
+pub fn rejmsg_userinfo(reason: &str) -> String {
+    format!("\\rejmsg\\{reason}")
+}
+
+/// Weapon pickup autoswitch gate (`weaponPicked`). Returns whether the
+/// host should queue the weapon as pending.
+pub fn should_pick_weapon(
+    auto_switch: i32,
+    ammo_weapon: bool,
+    ammo_insufficient: bool,
+    already: bool,
+    first_pick: bool,
+    deathmatch: bool,
+    current_is_blaster: bool,
+) -> bool {
+    if already || ammo_insufficient {
+        return false;
+    }
+    if auto_switch == 3 {
+        return false;
+    }
+    if auto_switch == 2 && ammo_weapon {
+        return false;
+    }
+    if auto_switch == 0 && !current_is_blaster && (deathmatch || !first_pick) {
+        return false;
+    }
+    true
+}
+
+/// `clearDeathInventory`: coop without instanced items clears via base.
+pub fn clear_death_inventory(coop: bool, instanced: bool) -> bool {
+    coop && !instanced
+}
+
+/// `canDropCoopStayItems`: coop with instanced items.
+pub fn can_drop_coop_stay(coop: bool, instanced: bool) -> bool {
+    coop && instanced
+}
+
+/// Tracker death: means with the friendly bit stripped equals 51.
+pub fn death_tracker(means: i32) -> bool {
+    means & !0x8000000 == TRACKER_MEANS
+}
+
+/// Damage feedback window (`recordDamage` sets `lastDamageUntil`).
+pub const DAMAGE_WINDOW: f64 = 2.0;
+/// Damage feedback deadline.
+pub fn damage_feedback_until(now: f64) -> f64 {
+    now + DAMAGE_WINDOW
+}
+
+/// Weapon firing record deadline (`recordWeaponFire`).
+pub fn firing_until(now: f64) -> f64 {
+    now + FIRING_WINDOW
+}
+
+/// Invisibility reveal deadline helper (host sets the fade deadline).
+pub fn reveal_fade(until: f64) -> f64 {
+    until
+}
+
+/// Awaiting-respawn pump: every 500ms (`beginFrame`).
+pub const AWAITING_PUMP_MS: f64 = 500.0;
+/// Whether the awaiting-respawn pump fires at `now`.
+pub fn awaiting_pump(now: f64) -> bool {
+    ((now * 1000.0).round() as i64).rem_euclid(500) == 0
+}
+
+/// Death-frame respawn gate (`deadFrame`): coop squad/lives routes to
+/// `coopRespawn`; otherwise latched-button / force-respawn respawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadFrame {
+    Wait,
+    Coop,
+    Respawn,
+}
+/// Death-frame decision; `coop_gate` is squad-respawn or coop-lives.
+pub fn dead_frame(now: f64, respawn_time: f64, coop_restart_time: f64, latched: i32, deathmatch: bool, force_respawn: bool, coop_gate: bool) -> DeadFrame {
+    if now <= respawn_time || coop_restart_time != 0.0 {
+        return DeadFrame::Wait;
+    }
+    if coop_gate {
+        return DeadFrame::Coop;
+    }
+    let mask = if deathmatch { 1 } else { -1 };
+    if (latched & mask) != 0 || (deathmatch && force_respawn) {
+        DeadFrame::Respawn
+    } else {
+        DeadFrame::Wait
+    }
+}
+
+/// After-client-think intermission gate: buttons only during the N64
+/// non-`"*"` intermission camera hold.
+pub fn intermission_buttons_only(intermission: bool, map_empty: bool, is_n64: bool, deathmatch: bool, camera_set: bool) -> bool {
+    intermission && (map_empty || (is_n64 && !deathmatch && !camera_set))
+}
+
+/// End-of-unit maps contain `*`.
+pub fn end_of_unit(map: &str) -> bool {
+    map.contains('*')
+}
+
+/// Intermission flags (`beginRereleaseIntermission` / `checkRules`).
+pub const INTERMISSION_FADE_FLAG: i32 = 32;
+/// Intermission fade delay.
+pub const INTERMISSION_FADE_DELAY: f64 = 1.3;
+/// Intermission: flag 16 suppresses `endOfUnit`.
+pub const INTERMISSION_SKIP_END: i32 = 16;
+/// Intermission: flag 64 forces exit with `endOfUnit` set.
+pub const INTERMISSION_EXIT_END: i32 = 64;
+/// Exit-level inventory clear flag.
+pub const INTERMISSION_CLEAR_FLAG: i32 = 8;
+
+/// Intermission exit after `beginRereleaseIntermission`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntermissionExit {
+    Stay,
+    Exit,
+}
+/// Exit decision for end-of-unit vs normal maps.
+pub fn intermission_exit(map_end_of_unit: bool, flags: i32, deathmatch: bool) -> IntermissionExit {
+    if map_end_of_unit {
+        if (flags & INTERMISSION_SKIP_END) == 0 {
+            IntermissionExit::Stay
+        } else if (flags & INTERMISSION_EXIT_END) != 0 && !deathmatch {
+            IntermissionExit::Exit
+        } else {
+            IntermissionExit::Stay
+        }
+    } else if !deathmatch {
+        IntermissionExit::Exit
+    } else {
+        IntermissionExit::Stay
+    }
+}
+
+/// Intermission camera slot (`info_player_intermission` random-of-4).
+pub const INTERMISSION_CAMERA_COUNT: usize = 4;
+/// Pick the camera index `random_4 % len` (0 when un-authored).
+pub fn intermission_camera_index(authored: usize, random_4: usize) -> usize {
+    if authored == 0 {
+        0
+    } else {
+        random_4 % authored
+    }
+}
+
+/// Intermission fade update (`checkRules`): returns the new fade deadline
+/// and whether the flag clears at this tick.
+pub fn intermission_fade(flags: i32, fade_until: Option<f64>, now: f64) -> (Option<f64>, bool) {
+    if (flags & INTERMISSION_FADE_FLAG) == 0 {
+        (fade_until, false)
+    } else if fade_until.is_none() {
+        (Some(now + INTERMISSION_FADE_DELAY), false)
+    } else if now < fade_until.unwrap_or(now) {
+        (fade_until, false)
+    } else {
+        (None, true)
+    }
+}
+
+/// Whether `beforeExitLevel` runs the full inventory clear.
+pub fn exit_level_clears(flags: i32) -> bool {
+    (flags & INTERMISSION_CLEAR_FLAG) != 0
+}
+
+/// `finishCamera` exit derivation.
+pub fn finish_camera_exit(playing: bool, map: &str) -> bool {
+    if playing {
+        false
+    } else {
+        !map.is_empty() && !map.contains('*')
+    }
+}
+
+/// Flashlight emission gate (`emitFlashlight`).
+pub fn flashlight_enabled(flashlight: bool, playing: bool, health: f64) -> bool {
+    flashlight && playing && health > 0.0
+}
+
+/// Invisibility fade on confirmed fire (`endFrame`): `lastFiringTime`
+/// beyond `now + 2.4` restarts the 2s fade.
+pub const INVIS_FIRE_THRESHOLD: f64 = 2.4;
+/// Returns the new fade deadline when fire is confirmed.
+pub fn invis_fade_on_fire(last_firing: f64, now: f64) -> Option<f64> {
+    if last_firing > now + INVIS_FIRE_THRESHOLD {
+        Some(now + INVIS_FADE_DIVISOR)
+    } else {
+        None
+    }
+}
+
+/// Per-frame invisibility alpha (`endFrame`): 1 unless playing, alive and
+/// invisible.
+pub fn frame_alpha(playing: bool, health: f64, invisibility_until: f64, fade_until: f64, now: f64) -> f64 {
+    if playing && health > 0.0 && invisibility_until > now {
+        ((fade_until - now) / INVIS_FADE_DIVISOR).clamp(0.1, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Player collision clip bit.
+pub const COLLISION_BIT: i32 = 0x40000000;
+/// Coop player-collision claim gate (`endFrame`).
+pub fn coop_collision_claim(clip_mask: i32, can_take_damage: bool, coop: bool, collision_enabled: bool) -> bool {
+    coop && collision_enabled && (clip_mask & COLLISION_BIT) == 0 && can_take_damage
+}
+
+/// `putInServer` clip masks.
+pub const CLIP_DEFAULT: i32 = 0x42010003;
+/// Coop no-collision clip mask.
+pub const CLIP_COOP: i32 = 0x2010003;
+/// Clip mask for `putInServer`.
+pub fn clip_mask(coop: bool, collision_enabled: bool) -> i32 {
+    if coop && !collision_enabled {
+        CLIP_COOP
+    } else {
+        CLIP_DEFAULT
+    }
+}
+
+/// Selected-spawn z nudge (deathmatch +10, else +1).
+pub fn spawn_z_offset(deathmatch: bool) -> f64 {
+    if deathmatch {
+        10.0
+    } else {
+        1.0
+    }
+}
+
+/// Respawn timeout after a failed spawn (`putInServer`).
+pub const RESPAWN_TIMEOUT: f64 = 3.0;
+/// Respawn timeout deadline.
+pub fn awaiting_timeout(now: f64) -> f64 {
+    now + RESPAWN_TIMEOUT
+}
+
+/// Nuke key for the `rboss` map.
+pub const NUKE_MAP: &str = "rboss";
+/// Nuke key item.
+pub const NUKE_ITEM: &str = "q2:key_nuke";
+/// Whether the host gives the nuke key after spawn.
+pub fn gives_nuke(map_name: &str, deathmatch: bool, use_q2_inventory: bool) -> bool {
+    map_name.eq_ignore_ascii_case(NUKE_MAP) && !deathmatch && use_q2_inventory
+}
+
+/// Post-respawn hold and event (`postRespawn`).
+pub const POST_RESPAWN_HOLD_MS: i32 = 112;
+/// Post-respawn event name.
+pub const POST_RESPAWN_EVENT: &str = "q2:player-teleport";
+
+/// Respawn singleplayer gate (`respawn` emits `load-menu`).
+pub fn respawn_is_singleplayer(singleplayer: bool) -> bool {
+    singleplayer
+}
+
+/// Coop respawn states (`Q2CoopRespawnState` in `types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopRespawnState {
+    None,
+    InCombat,
+    BadArea,
+    Blocked,
+    Waiting,
+    NoLives,
+}
+/// Coop respawn gate (`coopRespawn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopGate {
+    Respawn,
+    Spectate,
+    NoLives,
+}
+/// Coop respawn decision: lives-out beats squad-waiting.
+pub fn coop_respawn_gate(coop_lives: bool, lives: i32, squad_respawn: bool, any_alive: bool, has_target: bool) -> CoopGate {
+    if coop_lives && lives == 0 {
+        return CoopGate::NoLives;
+    }
+    if squad_respawn && any_alive && !has_target {
+        return CoopGate::Spectate;
+    }
+    CoopGate::Respawn
+}
+
+/// Squad candidate verdict (`squadTarget`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SquadVerdict {
+    Ok,
+    InCombat,
+    BadArea,
+    Blocked,
+}
+/// Squad candidate gate over the TS checks in order.
+pub fn squad_candidate(
+    last_damage_until: f64,
+    monsters_searching_self: bool,
+    searching_global: bool,
+    firing_until: f64,
+    now: f64,
+    grounded: bool,
+    water_level: i32,
+    spot_found: bool,
+) -> SquadVerdict {
+    if last_damage_until >= now || monsters_searching_self || (searching_global && firing_until >= now) {
+        return SquadVerdict::InCombat;
+    }
+    if !grounded || water_level >= 3 {
+        return SquadVerdict::BadArea;
+    }
+    if !spot_found {
+        return SquadVerdict::Blocked;
+    }
+    SquadVerdict::Ok
+}
+
+/// `findRespawnSpot` trace mask and probe constants.
+pub const RESPAWN_MASK: i32 = 0x201001b;
+/// Respawn yaw sweep.
+pub const RESPAWN_YAWS: [f64; 5] = [0.0, 90.0, 45.0, -45.0, -90.0];
+/// Respawn vertical probes.
+pub const RESPAWN_UP: f64 = 128.0;
+/// Respawn back probe.
+pub const RESPAWN_BACK: f64 = 128.0;
+/// Respawn floor probe.
+pub const RESPAWN_FLOOR: f64 = 512.0;
+/// Respawn contents gates.
+pub const RESPAWN_CONTENTS: i32 = 24;
+/// Respawn low-ceiling gate.
+pub const RESPAWN_CEILING: i32 = 56;
+/// Respawn floor-normal gate.
+pub const RESPAWN_NORMAL_Z: f64 = 0.7;
+/// Respawn height gates.
+pub const RESPAWN_HEIGHT_MAX: f64 = 72.0;
+/// Respawn long-height gate.
+pub const RESPAWN_HEIGHT_FAR: f64 = 18.0;
+/// Floor-normal gate.
+pub fn respawn_floor_ok(normal_z: f64) -> bool {
+    normal_z >= RESPAWN_NORMAL_Z
+}
+/// Height gates.
+pub fn respawn_height_ok(height: f64) -> bool {
+    height <= RESPAWN_HEIGHT_MAX
+}
+
+/// Bob gate (`updateBob`): below 5 u/s the bob resets; grounded advances
+/// through [`bob_move`].
+pub const BOB_MIN_SPEED: f64 = 5.0;
+/// Whether bob advances this frame.
+pub fn bob_advances(speed: f64, grounded: bool) -> bool {
+    speed >= BOB_MIN_SPEED && grounded
+}
+
+/// View blend during intermission fade (`buildView`).
+pub fn build_view_blend(fade_until: Option<f64>, now: f64) -> Option<f64> {
+    fade_until.map(|until| screen_blend(until, now))
+}
+
+/// `help` client-command gate (`clientCommand`): non-deathmatch with an
+/// extension handler.
+pub fn help_command(command: &str, deathmatch: bool, has_extension: bool) -> bool {
+    command.eq_ignore_ascii_case("help") && !deathmatch && has_extension
+}
+
+/// Coop lose centerprint.
+pub const COOP_LOSE_PRINT: &str = "$g_coop_lose";
+
+/// `recordDeath` all-dead check (healths + lives + kill box).
+pub fn coop_all_dead(healths: &[f64], lives: &[i32], deadly_kill_box: bool, coop_lives: bool) -> bool {
+    healths.iter().all(|h| *h <= 0.0)
+        && (deadly_kill_box || !coop_lives || lives.iter().all(|l| *l <= 0))
+}
+
+/// `recordDeath` coop respawn delay after a survivor exists.
+pub fn coop_respawn_deadline(now: f64) -> f64 {
+    now + COOP_RESPAWN_DELAY
+}
+
 #[cfg(test)]
 mod q2_rerelease_players_tests {
     use super::*;

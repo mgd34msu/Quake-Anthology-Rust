@@ -23,6 +23,21 @@ pub struct NightdiveAddon {
     pub title: String,
 }
 
+/// `readNightdiveAddons` in `src/content/catalog/addons.ts`: read `addons.json` beside an addon root,
+/// returning an empty list when the file is missing or unparseable (sync FS read).
+pub fn read_nightdive_addons(root: &str) -> Vec<NightdiveAddon> {
+    let path = std::path::Path::new(root).join("addons.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Vec::new(),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    parse_nightdive_addons(&value)
+}
+
 /// `parseNightdiveAddons`.
 pub fn parse_nightdive_addons(value: &serde_json::Value) -> Vec<NightdiveAddon> {
     let Some(rows) = value.get("addons").and_then(serde_json::Value::as_array) else {

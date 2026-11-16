@@ -299,3 +299,6 @@ pub mod app_startup_saves;
 pub mod net_q2_guest_hosts;
 pub mod sim_monster_navigation;
 pub mod sim_equipment_runtime;
+pub mod sim_grapple_arsenal;
+pub mod app_original_save;
+pub mod app_application_tools;

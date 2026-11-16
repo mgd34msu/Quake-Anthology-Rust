@@ -9251,9 +9251,11 @@ pub fn q2_remote_view_height(rerelease: bool, movement_view_height: f64, offset_
     }
 }
 
-/// Remote eye position z: origin z + offset z (classic only).
+/// Remote eye position z: origin z + offset z (rerelease only).
+/// Mirrors `q2RemoteViewPosition` in `q2-remote-view.ts`: classic
+/// includes stance in viewoffset, rerelease carries it separately.
 pub fn q2_remote_eye_z(origin_z: f64, offset_z: f64, rerelease: bool) -> f64 {
-    origin_z + if rerelease { 0.0 } else { offset_z }
+    origin_z + if rerelease { offset_z } else { 0.0 }
 }
 
 /// Body bounds min/max z from gib/dead/ducked gates.
@@ -9285,8 +9287,8 @@ mod q2view_tests {
     fn views() {
         assert_eq!(q2_remote_view_height(true, 22.0, 64.0), 22.0);
         assert_eq!(q2_remote_view_height(false, 22.0, 64.0), 64.0);
-        assert_eq!(q2_remote_eye_z(10.0, 64.0, true), 10.0);
-        assert_eq!(q2_remote_eye_z(10.0, 64.0, false), 74.0);
+        assert_eq!(q2_remote_eye_z(10.0, 64.0, true), 74.0);
+        assert_eq!(q2_remote_eye_z(10.0, 64.0, false), 10.0);
         let (_, max) = q2_remote_body_bounds(true, false, false);
         assert_eq!(max.2, 16.0);
         let (_, max) = q2_remote_body_bounds(false, false, true);

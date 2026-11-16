@@ -487,6 +487,62 @@ pub fn rune_spawn_advances(random: f64) -> usize {
     (random * 10.0) as usize
 }
 
+/// `startRunes` gate: lobby or already-spawned runes stay quiet.
+pub fn start_runes_allowed(start_map: bool, runes_spawned: f64) -> bool {
+    !start_map && runes_spawned == 0.0
+}
+
+/// `nextRuneSpawn`: the next `info_player_deathmatch` spot after the
+/// `ctf.runeSpawn` cursor on the world actor (wraps; None when the map
+/// has no spot).
+pub fn next_rune_spawn(game: &mut Q1EntityServices) -> Option<u64> {
+    let spots: Vec<u64> = game
+        .entities
+        .iter()
+        .filter(|e| e.classname == "info_player_deathmatch")
+        .map(|e| e.token)
+        .collect();
+    if spots.is_empty() {
+        return None;
+    }
+    let previous = game
+        .world_token
+        .and_then(|world| game.entity(world))
+        .and_then(|e| e.fields.get("ctf.runeSpawn"))
+        .and_then(|v| v.parse::<u64>().ok());
+    let ordinal = previous.and_then(|token| spots.iter().position(|spot| *spot == token));
+    // TS: index of previous or -1, then (ordinal+1) % len.
+    let next = ordinal.map(|index| index + 1).unwrap_or(0);
+    let spot = spots[next % spots.len()];
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("ctf.runeSpawn".to_string(), format!("{spot}"));
+        }
+    }
+    Some(spot)
+}
+
+/// `startRunes` (`runes.ts`): one schedule of `ctf:rune_spawn` per map,
+/// unless the lobby already seeded runes.
+pub fn start_runes(game: &mut Q1EntityServices, start_map: bool) -> bool {
+    let spawned = game
+        .world_token
+        .and_then(|world| game.entity(world))
+        .map(|e| e.number("ctf.runesSpawned"))
+        .unwrap_or(0.0);
+    if !start_runes_allowed(start_map, spawned) {
+        return false;
+    }
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert("ctf.runesSpawned".to_string(), "1".to_string());
+        }
+    }
+    let timer = game.create("ctf_rune_spawn", None, None);
+    game.schedule(timer, 0.1, "ctf:rune_spawn");
+    true
+}
+
 /// Register rune touches/timers (emit-stub handlers over live fields).
 pub fn register_ctf_runes_live(game: &mut Q1EntityServices) -> Result<(), String> {
     game.named.register(
@@ -512,8 +568,14 @@ pub fn register_ctf_runes_live(game: &mut Q1EntityServices) -> Result<(), String
         {
             let mut handlers = Q1CallbackHandlers::none();
             handlers.action = Some(Arc::new(|game, token| {
-                let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-                emit(game, "ctf-rune-respawn", &game.entity(token).map(|e| e.text("ctf.rune")).unwrap_or_default(), None, origin);
+                let kind = game.entity(token).map(|e| e.text("ctf.rune")).unwrap_or_default();
+                let origin = next_rune_spawn(game)
+                    .and_then(|spot| game.entity(spot))
+                    .map(|e| e.origin)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                if !kind.is_empty() {
+                    dropped_rune(game, &kind, origin);
+                }
                 game.remove(token)
             }));
             handlers
@@ -524,8 +586,20 @@ pub fn register_ctf_runes_live(game: &mut Q1EntityServices) -> Result<(), String
         {
             let mut handlers = Q1CallbackHandlers::none();
             handlers.action = Some(Arc::new(|game, token| {
+                // TS: random-advance the cursor, then drop every rune at
+                // successive spots.
+                let advances = rune_spawn_advances(game.host.random());
+                for _ in 0..advances {
+                    if next_rune_spawn(game).is_none() {
+                        break;
+                    }
+                }
                 for rune in CTF_RUNES {
-                    dropped_rune(game, rune, [0.0, 0.0, 0.0]);
+                    let origin = next_rune_spawn(game)
+                        .and_then(|spot| game.entity(spot))
+                        .map(|e| e.origin)
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    dropped_rune(game, rune, origin);
                 }
                 game.remove(token)
             }));
@@ -729,6 +803,114 @@ pub fn combat_markers() -> &'static [&'static str] {
     &["ctf:team_damage"]
 }
 
+// ---- scoring.ts `registerCombat` damage-effects pipeline ----
+//
+// The crate has no `registerDamageSourceEffects` registry, so the four
+// TS effects run as ordered free functions over live actors. The
+// orchestrator calls `ctf_pipeline_before_quad`,
+// `ctf_pipeline_before_health` and `ctf_pipeline_after_quad` in TS
+// effect order around its damage seam; `register_ctf_combat_live`
+// installs the named entry points for the same gates.
+
+/// `registerCombat` beforeQuad: falling damage is cancelled while the
+/// grapple pulls.
+pub fn ctf_pipeline_before_quad(falling: bool, grapple_pulling: bool) -> bool {
+    falling && grapple_pulling
+}
+
+/// `registerCombat` armorAllowed: teammates are denied armor under
+/// Armor-Protect (negative teamplay, the lobby, or non-teammates pass).
+pub fn ctf_pipeline_armor_allowed(teamplay: i32, start_map: bool, teammates: bool) -> bool {
+    ctf_armor_allowed(teamplay, start_map, teammates)
+}
+
+/// `registerCombat` protectionApplies: the target's team must match its
+/// last team.
+pub fn ctf_pipeline_protection_applies(team: Option<&str>, last_team: Option<&str>) -> bool {
+    team == last_team
+}
+
+/// `registerCombat` beforeHealth decision: teammates are denied health
+/// damage under Health-Protect (return false); reflects fire under
+/// Mirror-Damage. The reflect itself is host-routed via `game.damage`.
+pub fn ctf_pipeline_before_health(teamplay: i32, start_map: bool, teammates: bool) -> bool {
+    if teamplay < 0 || start_map || !teammates {
+        return true;
+    }
+    (teamplay & 1) == 0
+}
+
+/// Live `registerCombat` beforeHealth: reflect under Mirror-Damage, then
+/// the Health-Protect allow verdict.
+pub fn ctf_apply_before_health(
+    game: &mut Q1EntityServices,
+    target: u64,
+    inflictor: Option<u64>,
+    attacker: Option<u64>,
+    damage: f64,
+    teamplay: i32,
+    start_map: bool,
+    teammates: bool,
+) -> bool {
+    let allowed = ctf_pipeline_before_health(teamplay, start_map, teammates);
+    // TS reflects whenever the friendly gate passed and Mirror-Damage is
+    // set, even when Health-Protect is unset (which then allows damage).
+    let friendly_pass = teamplay >= 0 && !start_map && teammates;
+    if friendly_pass && attacker.is_some() && (teamplay & 4) != 0 {
+        let attacker_token = attacker.unwrap_or(0);
+        let source = inflictor.unwrap_or_else(|| game.world_token.unwrap_or(attacker_token));
+        let _ = game.damage(attacker_token, source, Some(attacker_token), damage, "direct");
+    }
+    allowed
+}
+
+/// `registerRunes` afterQuad: strength doubles, resistance halves (the
+/// resistance body sound and the carrier-hurt marker are live emits).
+pub fn ctf_pipeline_after_quad(amount: f64, attacker_rune: Option<&str>, target_rune: Option<&str>) -> f64 {
+    let mut amount = rune_strength_amount(amount, attacker_rune);
+    amount = f(amount);
+    rune_resistance_amount(amount, target_rune)
+}
+
+/// Live `registerRunes` afterQuad: rune amounts plus the
+/// `lastHurtCarrier` marker when hurting an opposing carrier.
+pub fn ctf_apply_after_quad(
+    game: &mut Q1EntityServices,
+    ctx: &mut Q1AddonContext,
+    target: u64,
+    attacker: Option<u64>,
+    amount: f64,
+) -> f64 {
+    let result = ctf_pipeline_after_quad(amount, attacker.and_then(|a| rune_of(game, a)), rune_of(game, target));
+    if let Some(attacker_token) = attacker {
+        if game.host.is_player(attacker_token)
+            && carried_flag(game, target).is_some()
+            && live_last_team(ctx, attacker_token) != live_last_team(ctx, target)
+            && live_last_team(ctx, target).is_some()
+        {
+            let _ = live_set(ctx, attacker_token, "lastHurtCarrier", f(game.time));
+        }
+    }
+    result
+}
+
+/// `registerCombat` + `registerRunes` damage-effects entry points
+/// (`ctf:team_damage` / `ctf:runes`): stateless gates over live fields;
+/// the orchestrator/feeds call the `ctf_apply_*` fns in effect order.
+pub fn register_ctf_combat_live(game: &mut Q1EntityServices) -> Result<(), String> {
+    for name in ["ctf:team_damage", "ctf:runes"] {
+        game.named.register(
+            name,
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.action = Some(Arc::new(|_game, _token| Ok(())));
+                handlers
+            },
+        )?;
+    }
+    Ok(())
+}
+
 // ---- drops.ts ----
 
 /// `ammoTypes` toss table (ammo, limit, owning weapons).
@@ -896,6 +1078,24 @@ pub fn spawn_armor(start_map: bool) -> Option<(i32, f64, &'static str)> {
 /// `spawnArsenal` starting weapon.
 pub fn spawn_weapon(start_map: bool) -> &'static str {
     if start_map { "axe" } else { "shotgun" }
+}
+
+/// Live `spawnArsenal` (`arsenal.ts` `spawnArsenal`): powerup clear, the
+/// grant list from [`spawn_arsenal_grants`], spawn armor and the starting
+/// weapon. Inventory writes are host emits; armor uses the crate ledger.
+pub fn apply_spawn_arsenal(game: &mut Q1EntityServices, actor: u64, start_map: bool, native_grapple: bool, teamplay: i32) {
+    emit(game, "ctf-clear-powerups", "", Some(actor), [0.0, 0.0, 0.0]);
+    for grant in spawn_arsenal_grants(start_map, native_grapple, teamplay) {
+        emit(game, "inventory-grant", &format!("{} {} {}", grant.item, grant.count, grant.capacity), Some(actor), [0.0, 0.0, 0.0]);
+    }
+    match spawn_armor(start_map) {
+        Some((points, absorption, item)) => {
+            game.set_armor(actor, points as f64, absorption);
+            emit(game, "armor-grant", item, Some(actor), [0.0, 0.0, 0.0]);
+        }
+        None => game.set_armor(actor, 0.0, 0.0),
+    }
+    emit(game, "select-weapon", spawn_weapon(start_map), Some(actor), [0.0, 0.0, 0.0]);
 }
 
 /// `grappleAttack` gate (native, declared, prepared; awaited by the session).
@@ -1162,8 +1362,10 @@ pub fn register_ctf_maps_live(game: &mut Q1EntityServices) -> Result<(), String>
     game.register_spawn(
         "info_player_deathmatch",
         Arc::new(|game, _token| {
+            // TS: `deathmatch != 0` triggers `startRunes`.
             if game.deathmatch != 0 {
-                emit(game, "ctf-runes-start", "", None, [0.0, 0.0, 0.0]);
+                let start_map = game.map_name == "start" || game.map_name == "ctfstart";
+                start_runes(game, start_map);
             }
             Ok(())
         }),

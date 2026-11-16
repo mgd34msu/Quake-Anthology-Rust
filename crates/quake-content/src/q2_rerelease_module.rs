@@ -376,6 +376,233 @@ pub fn touch_callbacks() -> Vec<&'static str> {
     vec![ACTOR_TOUCH]
 }
 
+// ---------------------------------------------------------------------------
+// Q2RereleaseModule assembly (`src/content/q2/rerelease/index.ts`):
+// entities/triggers/goals/lights/q64 spawn dispatch, callback merges,
+// pickup policy, powerups, compass/POI, admitted/spawned hooks and
+// capture/restore shape. Pure decision kernels over the existing seams
+// (`q2_rerelease_entities`, `q2_rerelease_triggers`,
+// `q2_rerelease_campaign`); the host owns entity mutation and emission.
+// ---------------------------------------------------------------------------
+
+/// `Q2RereleaseModule::spawn` dispatch order: q64, lights, goals,
+/// triggers, then entities (super). First claimant wins.
+pub const SPAWN_DISPATCH_ORDER: &[&str] = &["q64", "lights", "goals", "triggers", "entities"];
+
+/// Spawn dispatch step for a sub-module name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnStep {
+    Q64,
+    Lights,
+    Goals,
+    Triggers,
+    Entities,
+}
+/// Resolve a dispatch name to its step (None when unknown).
+pub fn spawn_step(name: &str) -> Option<SpawnStep> {
+    match name {
+        "q64" => Some(SpawnStep::Q64),
+        "lights" => Some(SpawnStep::Lights),
+        "goals" => Some(SpawnStep::Goals),
+        "triggers" => Some(SpawnStep::Triggers),
+        "entities" => Some(SpawnStep::Entities),
+        _ => None,
+    }
+}
+
+/// `Q2RereleaseModule::spawn` skin source fields (`rgba` wins).
+pub const SKIN_RGBA: &str = "rgba";
+/// Fallback skin field.
+pub const SKIN_COLOR: &str = "_color";
+
+/// Callback tables merged by `Q2RereleaseModule::callbacks`. Think and use
+/// merge base + triggers + q64 + lights + goals; touch merges base +
+/// triggers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackMerge {
+    pub think: &'static [&'static str],
+    pub touch: &'static [&'static str],
+    pub use_: &'static [&'static str],
+}
+/// Merged module callbacks, preserving TS spread order.
+pub const MODULE_CALLBACKS: CallbackMerge = CallbackMerge {
+    think: &["base", "triggers", "q64", "lights", "goals"],
+    touch: &["base", "triggers"],
+    use_: &["base", "triggers", "q64", "lights", "goals"],
+};
+/// Whether a group merges into the module table.
+pub fn callback_group_merged(group: &str, table: &str) -> bool {
+    match table {
+        "think" => ["base", "triggers", "q64", "lights", "goals"].contains(&group),
+        "touch" => ["base", "triggers"].contains(&group),
+        "use" => ["base", "triggers", "q64", "lights", "goals"].contains(&group),
+        _ => false,
+    }
+}
+
+/// Rerelease special item specs (`Q2RereleaseModule` constructor).
+/// Invisibility, flashlight and compass registration rows in TS order.
+pub const INVISIBILITY_MODEL: &str = "models/items/cloaker/tris.md2";
+/// Flashlight model.
+pub const FLASHLIGHT_MODEL: &str = "models/items/flashlight/tris.md2";
+/// Flashlight pickup sound.
+pub const FLASHLIGHT_SOUND: &str = "items/pkup.wav";
+/// Flashlight capacity.
+pub const FLASHLIGHT_CAPACITY: i32 = 1;
+/// Flashlight quantity.
+pub const FLASHLIGHT_QUANTITY: i32 = 1;
+/// Compass icon.
+pub const COMPASS_ICON: &str = "p_compass";
+/// Compass pickup gate: never picked up as a world item.
+pub const COMPASS_PICKUP: bool = false;
+
+/// Invisibility extension (`usePowerup`): extends to `max(until, now) + 30`.
+pub const INVISIBILITY_DURATION: f64 = 30.0;
+/// Invisibility sound.
+pub const INVISIBILITY_SOUND: &str = "items/protect.wav";
+/// Adrenaline sound.
+pub const ADRENALINE_SOUND: &str = "items/n_health.wav";
+/// Invisibility deadline after use.
+pub fn invisibility_deadline(until: f64, now: f64) -> f64 {
+    until.max(now) + INVISIBILITY_DURATION
+}
+/// Adrenaline max-health bump: non-deathmatch only (+1).
+pub fn adrenaline_max_health(max_health: f64, deathmatch: bool) -> f64 {
+    if deathmatch {
+        max_health
+    } else {
+        max_health + 1.0
+    }
+}
+
+/// Instanced-coop gate (`instanced`): coop + (`coopInstancedItems` or
+/// `coopSquadRespawn`).
+pub fn is_instanced(coop: bool, coop_instanced_items: bool, coop_squad_respawn: bool) -> bool {
+    coop && (coop_instanced_items || coop_squad_respawn)
+}
+
+/// `publishItemVisibility`: hide items already picked by this slot.
+pub fn visibility_hidden(picked_slots: &[i32], slot: i32) -> bool {
+    picked_slots.contains(&slot)
+}
+
+/// `beforePickup` message stash gate: instanced or deathmatch.
+pub fn stash_pickup_message(instanced: bool, deathmatch: bool) -> bool {
+    instanced || deathmatch
+}
+
+/// `keepAfterPickup`: instanced without the `0x20000` spawnflag.
+pub fn keep_after_pickup_full(instanced: bool, spawnflags: i32) -> bool {
+    instanced && (spawnflags & 0x20000) == 0
+}
+
+/// `beforeTargets` bonus alpha.
+pub const PICKUP_BONUS_ALPHA: f64 = 0.25;
+/// Compass give item.
+pub const COMPASS_ITEM: &str = "q2:item_compass";
+/// Compass give gate (`admitted`): Q2 inventory outside deathmatch.
+pub fn compass_given(use_q2_inventory: bool, deathmatch: bool) -> bool {
+    use_q2_inventory && !deathmatch
+}
+
+/// `afterPlayerFrames` level-time advance gate: host (slot 0) connected
+/// while playing.
+pub fn advance_level_time(playing: bool, host_connected: bool) -> bool {
+    playing && host_connected
+}
+
+/// `leaveUnit` lives reset: `coopNumLives + 1` when coop-lives is on.
+pub fn leave_unit_lives(coop_lives: bool, coop_num_lives: i32) -> Option<i32> {
+    if coop_lives {
+        Some(coop_num_lives + 1)
+    } else {
+        None
+    }
+}
+
+/// POI send spec (`sendPoi`): 10s marker, color 208.
+pub const POI_DURATION_MS: i32 = 10000;
+/// POI color.
+pub const POI_COLOR: i32 = 208;
+/// POI marker deadline.
+pub fn poi_deadline(now: f64) -> f64 {
+    now + 10.0
+}
+
+/// Compass path cap (128 points first).
+pub const COMPASS_PATH_CAP: usize = 128;
+/// Compass advance radius (192 units).
+pub const COMPASS_ADVANCE_RANGE: f64 = 192.0;
+/// Compass forward-dot gate.
+pub const COMPASS_DOT_GATE: f64 = 0.3;
+/// Compass trace length.
+pub const COMPASS_TRACE_LENGTH: f64 = 64.0;
+/// Compass miss banner.
+pub const COMPASS_NO_POI: &str = "$no_valid_poi";
+/// Compass marker sound.
+pub const COMPASS_SOUND: &str = "misc/help_marker.wav";
+/// Compass redraw distance gate (4096 units).
+pub const COMPASS_REDRAW_RANGE: f64 = 4096.0;
+/// Compass redraw delay.
+pub const COMPASS_REDRAW_DELAY: f64 = 0.2;
+
+/// Advance the compass index while points stay within range.
+pub fn compass_advance(points: usize, index: usize, within_range: impl Fn(usize) -> bool) -> usize {
+    let mut i = index;
+    while i + 1 < points && within_range(i) {
+        i += 1;
+    }
+    i
+}
+/// Compass redraw gate: point must be within range and in-PHS.
+pub fn compass_redraw_ok(distance: f64, in_phs: bool) -> bool {
+    distance <= COMPASS_REDRAW_RANGE && in_phs
+}
+/// Compass next redraw deadline.
+pub fn compass_redraw_deadline(now: f64) -> f64 {
+    now + COMPASS_REDRAW_DELAY
+}
+
+/// End-of-unit button lead (`resumePresentation`).
+pub const END_OF_UNIT_BUTTON_LEAD: f64 = 5.0;
+/// End-of-unit button time.
+pub fn end_of_unit_button(started: f64) -> f64 {
+    started + END_OF_UNIT_BUTTON_LEAD
+}
+
+/// Goals spawn classnames (`Q2RereleaseGoals::spawn`).
+pub const GOAL_CLASSNAMES: &[&str] = &["target_help", "target_secret", "target_goal"];
+/// Whether goals handle a classname (worldspawn is observed, not handled).
+pub fn goals_spawn(classname: &str) -> bool {
+    GOAL_CLASSNAMES.contains(&classname)
+}
+/// Goals deathmatch removal.
+pub fn goals_removed_in_deathmatch(classname: &str) -> bool {
+    goals_spawn(classname)
+}
+/// Goals help message cap.
+pub const GOAL_MESSAGE_CAP: usize = 511;
+/// Goals note-use sound.
+pub const GOAL_SECRET_SOUND: &str = "misc/secret.wav";
+/// Goals verify delay.
+pub const GOAL_VERIFY_DELAY: f64 = 0.01;
+/// Goals help entry delay (`hub_map` worldspawn).
+pub const GOAL_HELP_CHANGED_RESET: i32 = 0;
+
+/// Goals notify gate: spawned and entered at least 0.3s ago, not deathmatch.
+pub fn goal_notify_gate(deathmatch: bool, spawned: bool, entered_at: f64, now: f64) -> bool {
+    !deathmatch && spawned && now - entered_at >= 0.3
+}
+/// Goals help-chime step delay.
+pub const GOAL_HELP_STEP: f64 = 5.0;
+/// Goals chime deadline.
+pub fn goal_help_deadline(now: f64) -> f64 {
+    now + GOAL_HELP_STEP
+}
+
+/// Module checkpoint shape version.
+pub const CHECKPOINT_VERSION: i32 = 1;
+
 /// Assembled rerelease module (`createQ2RereleaseModule` equivalent).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RereleaseModule {

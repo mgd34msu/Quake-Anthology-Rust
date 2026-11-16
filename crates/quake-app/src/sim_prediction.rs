@@ -389,6 +389,113 @@ pub const PREDICTION_EXPORTS: [&str; 15] = [
     "predictMovementSequence",
 ];
 
+// ---------------------------------------------------------------------------
+// bot-prediction.ts: `projectBotMovement` / AAS-stop composition.
+// The core replay (`projectBotMovement` in `quake-bots`) and the area
+// stop (`aas_prediction_stop` in `quake-bots`) already exist; this
+// ports the `predictApplicationBotMovement` composition that sits on
+// top: the numeric-policy lookup, the presence-4 sail pose override,
+// and the per-frame stop-flags merge (AAS crossing first, then
+// ground/medium/stop-area/gap/hitbox). The probes themselves live in
+// `crate::bot_prediction` and are reused, not duplicated.
+// ---------------------------------------------------------------------------
+
+use crate::bot_prediction as bot_pred;
+
+/// One frame of the stop-flags merge in `predictApplicationBotMovement`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BotPredictionStopInput {
+    pub status: String,
+    pub grounded: bool,
+    pub medium: String,
+    pub damaging_fall: bool,
+    pub stop_area: i32,
+    pub stop_events: i32,
+    pub was_grounded: bool,
+    pub at_gap: bool,
+    pub hit_box: Option<([f64; 3], [f64; 3])>,
+    pub body: Option<([f64; 3], [f64; 3])>,
+    pub area: Option<i32>,
+}
+
+/// AAS crossing stop, when the `aas_prediction_stop` closure fires.
+/// The closure mirrors `aasPredictionStop(asset, start, origin, frame,
+/// query.stopEvents, query.stopArea)`; `None` falls through to the
+/// flag merge below, exactly like TS.
+pub type AasStop = Option<i32>;
+
+/// Stop-flags merge: the projection removed its actor unless the
+/// status is `active` (TS throws), then AAS origin-events are
+/// layered over the ground/medium/stop-area/gap/hitbox tests.
+/// `aas` carries the AAS-stop closure result for this frame.
+pub fn predict_bot_stop(input: &BotPredictionStopInput, aas: AasStop) -> Result<i32, String> {
+    if input.status != "active" {
+        return Err("Navigation projection removed its actor".to_string());
+    }
+    if let Some(stop) = aas {
+        return Ok(stop);
+    }
+    let mut flags = if input.grounded { 1 } else { 2 };
+    if input.medium != "dry" {
+        flags |= match input.medium.as_str() {
+            "slime" => 8,
+            "lava" => 16,
+            _ => 4,
+        };
+    }
+    if input.stop_area != 0 && input.area == Some(input.stop_area) {
+        flags |= 512 | if !input.was_grounded && input.grounded { 1024 } else { 0 };
+    }
+    if input.damaging_fall {
+        flags |= 32;
+    }
+    if input.stop_events & bot_pred::SE_GAP != 0 && input.at_gap {
+        flags |= bot_pred::SE_GAP;
+    }
+    if input.stop_events & bot_pred::SE_HITBOUNDINGBOX != 0 {
+        if let (Some((bmin, bmax)), Some((hmin, hmax))) = (input.body, input.hit_box) {
+            if bot_pred::boxes_overlap(bmin, bmax, hmin, hmax) {
+                flags |= bot_pred::SE_HITBOUNDINGBOX;
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// Presence pose override: presence 4 forces sail pose z = -400
+/// (`input()` maps `query.presence === 4` to `{ ...command, z: -400 }`).
+pub fn predict_input_z(presence: i32, command_z: f64) -> f64 {
+    bot_pred::presence_pose_z(presence, command_z)
+}
+
+/// Frame milliseconds for the movement replay
+/// (`Math.round(query.frameTime * 1000)`).
+pub fn predict_frame_milliseconds(frame_seconds: f64) -> i64 {
+    bot_pred::frame_milliseconds(frame_seconds)
+}
+
+/// Numeric-policy gate: bot prediction requires its source numeric
+/// profile (`recipe.timing` lookup in TS).
+pub fn predict_numeric_policy(numeric_present: bool) -> Result<(), String> {
+    if numeric_present {
+        Ok(())
+    } else {
+        Err("Bot prediction has no source numeric policy".to_string())
+    }
+}
+
+/// Gap probe composition (`atGap`): crouch-box floor search below
+/// the origin, reusing the `crate::bot_prediction` probes.
+pub fn predict_at_gap(start_solid: bool, end_z: f64, origin_z: f64, liquid_below: bool) -> bool {
+    bot_pred::at_gap(start_solid, end_z, origin_z, liquid_below)
+}
+
+/// Liquid-below probe (`liquidBelow`): Q1 uses contents == -3, Q2/Q3
+/// use bit 32.
+pub fn predict_liquid_below(kind: &str, contents: i32, merged: Option<i32>) -> bool {
+    bot_pred::liquid_below(kind, contents, merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -467,6 +467,167 @@ pub trait RereleaseWorldSeam {
     fn bot_carrying(&self, actor: &str) -> bool;
 }
 
+// ---------------------------------------------------------------------------
+// bot-objectives.ts: objective logic (beyond the team legs in
+// `bot_objectives.rs`): the full admit/mode/team/carrying/goal
+// composition of `rereleaseBotObjectives`. Live match classes
+// (`Q2Ctf` / `Q2Lmctf` / `Q2Tag` / `Q2DeathBall`) are carried as
+// plain flags so the orchestration stays a pure port; the team
+// strings still parse through `crate::bot_objectives`.
+// ---------------------------------------------------------------------------
+
+use crate::bot_objectives as objectives;
+
+/// One `rereleaseBotObjectives` source objective row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BotSourceObjective {
+    pub bot_goal: bool,
+    pub complete: bool,
+    pub target: Option<String>,
+    pub carrier: Option<String>,
+}
+
+/// The five-leg objective composition of `rereleaseBotObjectives`.
+/// Construction validates the source registry is available, like TS.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BotObjectivesSnapshot {
+    pub ctf_match: bool,
+    pub q1_ctf: bool,
+    pub deathball: bool,
+    pub tag: bool,
+    pub simulation_mode: String,
+    pub horde: bool,
+    pub game_type: String,
+    pub has_teams: bool,
+    pub actor: String,
+    pub actor_team: i32,
+    pub actor_combat_team: Option<String>,
+    pub has_movement: bool,
+    pub non_deathmatch_movement: bool,
+    pub deathball_skin: Option<String>,
+    pub deathball_team1_skin: Option<String>,
+    pub deathball_team2_skin: Option<String>,
+    pub lmctf_carried: bool,
+    pub ctf_flag_count: i64,
+    pub tag_owner: Option<String>,
+    pub deathball_ball: Option<String>,
+    pub poi_origin: Option<[f64; 3]>,
+    pub body_origins: Vec<(String, [f64; 3])>,
+    pub objectives: Vec<BotSourceObjective>,
+}
+
+impl BotObjectivesSnapshot {
+    pub fn body(&self, actor: &str) -> Option<[f64; 3]> {
+        self.body_origins.iter().find(|(id, _)| id == actor).map(|(_, o)| *o)
+    }
+}
+
+/// Admit leg: only CTF/LMCTF matches admit, only for teamless actors,
+/// joining the smaller tally. Returns the team assignment, if any.
+pub fn objectives_admit(snap: &BotObjectivesSnapshot, player_teams: &[i32]) -> Option<String> {
+    if !objectives::ctf_admits(snap.ctf_match, snap.actor_team) {
+        return None;
+    }
+    Some(objectives::ctf_balanced_pick(player_teams).to_string())
+}
+
+/// Mode leg: CTF/LMCTF forces `ctf` with teams; coop/singleplayer
+/// selects `horde` when the horde cvar is nonzero; deathball only
+/// adds teams. Returns `(game_type, has_teams)`, falling back to the
+/// knowledge game mode.
+pub fn objectives_mode(snap: &BotObjectivesSnapshot) -> (String, bool) {
+    let ctf = snap.ctf_match || snap.q1_ctf;
+    if ctf {
+        return ("ctf".to_string(), true);
+    }
+    if snap.simulation_mode == "coop" || snap.simulation_mode == "singleplayer" {
+        return (if snap.horde { "horde".to_string() } else { "coop".to_string() }, true);
+    }
+    if snap.deathball {
+        return (snap.game_type.clone(), true);
+    }
+    (snap.game_type.clone(), snap.has_teams)
+}
+
+/// Team leg: non-deathmatch movement players join team 1; CTF matches
+/// use their own team; deathball compares skins; otherwise the combat
+/// team string parses through `bot_objectives::team_of`.
+pub fn objectives_team(snap: &BotObjectivesSnapshot) -> i32 {
+    if snap.non_deathmatch_movement && snap.has_movement {
+        return objectives::simulation_team(true, true);
+    }
+    if snap.ctf_match {
+        return snap.actor_team;
+    }
+    if snap.deathball {
+        if let (Some(skin), Some(t1), Some(t2)) = (
+            snap.deathball_skin.as_deref(),
+            snap.deathball_team1_skin.as_deref(),
+            snap.deathball_team2_skin.as_deref(),
+        ) {
+            return objectives::deathball_team(skin, t1, t2);
+        }
+        return 0;
+    }
+    objectives::team_of(snap.actor_combat_team.as_deref())
+}
+
+/// Carrying leg: any source-objective carrier match, Q1 CTF carry,
+/// LMCTF flag carry, CTF flag inventory, or tag ownership.
+pub fn objectives_carrying(snap: &BotObjectivesSnapshot) -> bool {
+    if snap.objectives.iter().any(|o| o.carrier.as_deref() == Some(snap.actor.as_str())) {
+        return true;
+    }
+    if snap.q1_ctf && snap.lmctf_carried {
+        return true;
+    }
+    if snap.ctf_match && snap.ctf_flag_count > 0 {
+        return true;
+    }
+    if snap.tag && snap.tag_owner.as_deref() == Some(snap.actor.as_str()) {
+        return true;
+    }
+    false
+}
+
+/// Goal leg: the first incomplete bot-goal objective whose target is
+/// neither missing nor the actor wins (its body origin, or `None`
+/// when that body is absent); non-deathmatch falls back to the POI;
+/// otherwise tag owner / deathball ball, suppressed for self.
+pub fn objectives_goal(snap: &BotObjectivesSnapshot) -> Option<[f64; 3]> {
+    for objective in &snap.objectives {
+        if let Some(target) = objective.target.as_deref() {
+            if objectives::objective_goal_target(objective.bot_goal, objective.complete, Some(target), &snap.actor) {
+                return snap.body(target);
+            }
+        }
+    }
+    if snap.simulation_mode != "deathmatch" {
+        return snap.poi_origin;
+    }
+    let target = if snap.tag { snap.tag_owner.clone() } else if snap.deathball { snap.deathball_ball.clone() } else { None };
+    let target = target?;
+    if target == snap.actor {
+        return None;
+    }
+    snap.body(&target)
+}
+
+/// Full five-leg objective turn, mirroring `RereleaseBotObjectives`.
+/// Errors when the source cvar registry is unavailable, like TS.
+pub fn objectives_turn(snap: &BotObjectivesSnapshot, player_teams: &[i32], registry_available: bool) -> Result<(Option<String>, (String, bool), i32, bool, Option<[f64; 3]>), String> {
+    if !registry_available {
+        return Err("Bot objective source registry unavailable".to_string());
+    }
+    Ok((
+        objectives_admit(snap, player_teams),
+        objectives_mode(snap),
+        objectives_team(snap),
+        objectives_carrying(snap),
+        objectives_goal(snap),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

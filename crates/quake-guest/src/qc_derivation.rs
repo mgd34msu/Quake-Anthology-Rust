@@ -1477,7 +1477,11 @@ pub fn qc_reactions(program: &QcProgram) -> Result<Vec<(i32, &'static str)>, Str
                     break;
                 };
                 if oop == QcOpcode::LoadFn && oc == word {
-                    if !written.contains(&ob) {
+                    if !written.contains(&ob)
+                        && program.globals.iter().any(|g| {
+                            g.offset as i32 == ob && g.value_type == QcValueType::Field
+                        })
+                    {
                         if let Some(&bits) = view.get(ob as usize) {
                             let field = bits as i32;
                             if field == pain as i32 {
@@ -1499,6 +1503,15 @@ pub fn qc_reactions(program: &QcProgram) -> Result<Vec<(i32, &'static str)>, Str
                     || oop == QcOpcode::IfNot
                     || oop == QcOpcode::Goto
                 {
+                    break;
+                }
+                if is_store_op(oop)
+                    && ob <= word
+                    && word < ob + if oop == QcOpcode::StoreV { 3 } else { 1 }
+                {
+                    break;
+                }
+                if is_result_op(oop) && oc <= word && word < oc + 3 {
                     break;
                 }
                 cursor -= 1;
@@ -1559,6 +1572,422 @@ pub fn qc_is_projectile_site(
         return Err("projectile statement outside caller".to_string());
     }
     qc_statement_at(program, statement).map(|(op, _, _, _)| op.call_argument_count().is_some())
+}
+
+// ---- id1-program.ts binding assembly (deriveNativeBinding / id1ProgramBinding) ----
+
+/// One pinned damage statement check (`id1-program.ts` `statements`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id1DamageStatement {
+    pub statement: i32,
+    pub opcode: QcOpcode,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+}
+
+/// Pinned (`sites`) or derived (`calls`) damage description.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Id1DamageDescription {
+    Sites {
+        health_store: i32,
+        take: i32,
+        death: [i32; 2],
+        pain: [i32; 2],
+        statements: Vec<Id1DamageStatement>,
+    },
+    Calls {
+        reactions: Vec<(i32, &'static str)>,
+    },
+}
+
+/// Synchronous attack layout (`id1-attacks.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1AttackLayout {
+    pub axe: i32,
+    pub shotgun: i32,
+    pub super_shotgun: i32,
+    pub add_multi: i32,
+    pub trace_attack: i32,
+    pub axe_damage: Vec<i32>,
+    pub apply_multi_damage: [i32; 2],
+}
+
+/// One environmental damage site (`id1-program.ts` `environment`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1EnvironmentSite {
+    pub caller: i32,
+    pub name: &'static str,
+    pub statement: i32,
+    pub hazard: &'static str,
+    pub context: &'static str,
+    pub native: Option<&'static str>,
+    pub attacker_goalentity: bool,
+}
+
+/// `Id1ProgramBinding` assembled against one program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id1ProgramBinding {
+    pub kind: &'static str,
+    pub attribution: &'static str,
+    pub digest: String,
+    pub armor_field: String,
+    pub armor_masks: [i32; 3],
+    pub damage_index: i32,
+    pub damage_first_statement: i32,
+    pub damage_parameter_start: i32,
+    pub damage_local_words: i32,
+    pub damage_global: i32,
+    pub damage: Id1DamageDescription,
+    pub attacks: Option<Id1AttackLayout>,
+    pub environment: Vec<Id1EnvironmentSite>,
+}
+
+fn is_store_op(op: QcOpcode) -> bool {
+    matches!(
+        op,
+        QcOpcode::StoreF
+            | QcOpcode::StoreV
+            | QcOpcode::StoreS
+            | QcOpcode::StoreEnt
+            | QcOpcode::StoreFld
+            | QcOpcode::StoreFn
+    )
+}
+
+/// Result-word opcodes (`MulF..Address`, `NotF..NotFn`, `And..BitOr` in `id1-program.ts`).
+fn is_result_op(op: QcOpcode) -> bool {
+    matches!(
+        op,
+        QcOpcode::MulF
+            | QcOpcode::MulV
+            | QcOpcode::MulFV
+            | QcOpcode::MulVF
+            | QcOpcode::DivF
+            | QcOpcode::AddF
+            | QcOpcode::AddV
+            | QcOpcode::SubF
+            | QcOpcode::SubV
+            | QcOpcode::EqF
+            | QcOpcode::EqV
+            | QcOpcode::EqS
+            | QcOpcode::EqE
+            | QcOpcode::EqFn
+            | QcOpcode::NeF
+            | QcOpcode::NeV
+            | QcOpcode::NeS
+            | QcOpcode::NeE
+            | QcOpcode::NeFn
+            | QcOpcode::Le
+            | QcOpcode::Ge
+            | QcOpcode::Lt
+            | QcOpcode::Gt
+            | QcOpcode::LoadF
+            | QcOpcode::LoadV
+            | QcOpcode::LoadS
+            | QcOpcode::LoadEnt
+            | QcOpcode::LoadFld
+            | QcOpcode::LoadFn
+            | QcOpcode::Address
+            | QcOpcode::NotF
+            | QcOpcode::NotV
+            | QcOpcode::NotS
+            | QcOpcode::NotEnt
+            | QcOpcode::NotFn
+            | QcOpcode::And
+            | QcOpcode::Or
+            | QcOpcode::BitAnd
+            | QcOpcode::BitOr
+    )
+}
+
+fn result_width(op: QcOpcode) -> usize {
+    if matches!(
+        op,
+        QcOpcode::MulFV | QcOpcode::MulVF | QcOpcode::AddV | QcOpcode::SubV | QcOpcode::LoadV
+    ) {
+        3
+    } else {
+        1
+    }
+}
+
+fn native_reject(program: &QcProgram, reason: &str) -> String {
+    format!("Unsupported native damage semantics: {reason}: {}", program.source)
+}
+
+/// Pinned NetQuake binding (`netquake` in `id1-program.ts`). Statement
+/// literals mirror `quake-content::q1_quakec_id1::NETQUAKE_*`.
+pub fn pinned_netquake_binding() -> Id1ProgramBinding {
+    use QcOpcode::*;
+    Id1ProgramBinding {
+        kind: "netquake",
+        attribution: "pinned",
+        digest: NETQUAKE_DIGEST.to_string(),
+        armor_field: "items".to_string(),
+        armor_masks: [8192, 16384, 32768],
+        damage_index: 117,
+        damage_first_statement: 1421,
+        damage_parameter_start: 1580,
+        damage_local_words: 10,
+        damage_global: 520,
+        damage: Id1DamageDescription::Sites {
+            health_store: 1526,
+            take: 1589,
+            death: [1532, 1559],
+            pain: [1568, 1701],
+            statements: vec![
+                Id1DamageStatement { statement: 1421, opcode: LoadF, a: 1580, b: 163, c: 1590 },
+                Id1DamageStatement { statement: 1442, opcode: StorePF, a: 213, b: 1600, c: 0 },
+                Id1DamageStatement { statement: 1450, opcode: StorePF, a: 1607, b: 1601, c: 0 },
+                Id1DamageStatement { statement: 1454, opcode: StorePF, a: 1610, b: 1608, c: 0 },
+                Id1DamageStatement { statement: 1492, opcode: StorePV, a: 1655, b: 1643, c: 0 },
+                Id1DamageStatement { statement: 1526, opcode: StorePF, a: 1677, b: 1675, c: 0 },
+                Id1DamageStatement { statement: 1532, opcode: Call2, a: 1559, b: 0, c: 0 },
+                Id1DamageStatement { statement: 1568, opcode: Call2, a: 1701, b: 0, c: 0 },
+            ],
+        },
+        attacks: Some(Id1AttackLayout {
+            axe: 163,
+            shotgun: 174,
+            super_shotgun: 175,
+            add_multi: 171,
+            trace_attack: 172,
+            axe_damage: vec![3460],
+            apply_multi_damage: [170, 3580],
+        }),
+        environment: vec![
+            Id1EnvironmentSite { caller: 239, name: "WaterMove", statement: 6446, hazard: "drown", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 239, name: "WaterMove", statement: 6489, hazard: "lava", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 239, name: "WaterMove", statement: 6509, hazard: "slime", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 243, name: "PlayerPostThink", statement: 6935, hazard: "fall", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 434, name: "hurt_touch", statement: 10462, hazard: "trigger", context: "touch", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 375, name: "door_blocked", statement: 8690, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 397, name: "secret_blocked", statement: 9589, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 448, name: "plat_crush", statement: 10736, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 451, name: "train_blocked", statement: 10877, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+        ],
+    }
+}
+
+/// Pinned QuakeWorld binding (`quakeworld` in `id1-program.ts`). Statement
+/// literals mirror `quake-content::q1_quakec_id1::QUAKEWORLD_*`.
+pub fn pinned_quakeworld_binding() -> Id1ProgramBinding {
+    use QcOpcode::*;
+    Id1ProgramBinding {
+        kind: "quakeworld",
+        attribution: "pinned",
+        digest: QUAKEWORLD_DIGEST.to_string(),
+        armor_field: "items".to_string(),
+        armor_masks: [8192, 16384, 32768],
+        damage_index: 83,
+        damage_first_statement: 359,
+        damage_parameter_start: 855,
+        damage_local_words: 13,
+        damage_global: 542,
+        damage: Id1DamageDescription::Sites {
+            health_store: 517,
+            take: 864,
+            death: [523, 833],
+            pain: [532, 1008],
+            statements: vec![
+                Id1DamageStatement { statement: 359, opcode: LoadF, a: 855, b: 158, c: 868 },
+                Id1DamageStatement { statement: 388, opcode: StorePF, a: 207, b: 884, c: 0 },
+                Id1DamageStatement { statement: 396, opcode: StorePF, a: 891, b: 885, c: 0 },
+                Id1DamageStatement { statement: 400, opcode: StorePF, a: 894, b: 892, c: 0 },
+                Id1DamageStatement { statement: 439, opcode: StorePV, a: 939, b: 927, c: 0 },
+                Id1DamageStatement { statement: 457, opcode: StorePV, a: 965, b: 953, c: 0 },
+                Id1DamageStatement { statement: 517, opcode: StorePF, a: 1004, b: 1002, c: 0 },
+                Id1DamageStatement { statement: 523, opcode: Call2, a: 833, b: 0, c: 0 },
+                Id1DamageStatement { statement: 532, opcode: Call2, a: 1008, b: 0, c: 0 },
+            ],
+        },
+        attacks: Some(Id1AttackLayout {
+            axe: 134,
+            shotgun: 145,
+            super_shotgun: 146,
+            add_multi: 141,
+            trace_attack: 143,
+            axe_damage: vec![2887, 2893],
+            apply_multi_damage: [140, 3027],
+        }),
+        environment: vec![
+            Id1EnvironmentSite { caller: 383, name: "tdeath_touch", statement: 9808, hazard: "trigger", context: "touch", native: Some("teledeath"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 383, name: "tdeath_touch", statement: 9817, hazard: "trigger", context: "touch", native: Some("teledeath"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 383, name: "tdeath_touch", statement: 9828, hazard: "trigger", context: "touch", native: Some("teledeath"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 383, name: "tdeath_touch", statement: 9836, hazard: "trigger", context: "touch", native: Some("teledeath"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 186, name: "changelevel_touch", statement: 5410, hazard: "trigger", context: "touch", native: Some("exit"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 431, name: "fire_touch", statement: 10926, hazard: "lava", context: "touch", native: Some("fireball"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 435, name: "Laser_Touch", statement: 11091, hazard: "trigger", context: "touch", native: Some("laser"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 158, name: "spike_touch", statement: 3900, hazard: "trigger", context: "touch", native: Some("spike"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 159, name: "superspike_touch", statement: 3973, hazard: "trigger", context: "touch", native: Some("spike"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 84, name: "T_RadiusDamage", statement: 580, hazard: "trigger", context: "radius", native: Some("barrel"), attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 202, name: "WaterMove", statement: 6020, hazard: "drown", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 202, name: "WaterMove", statement: 6063, hazard: "lava", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 202, name: "WaterMove", statement: 6083, hazard: "slime", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 206, name: "PlayerPostThink", statement: 6533, hazard: "fall", context: "world", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 393, name: "hurt_touch", statement: 10071, hazard: "trigger", context: "touch", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 335, name: "door_blocked", statement: 8275, hazard: "crush", context: "blocked", native: None, attacker_goalentity: true },
+            Id1EnvironmentSite { caller: 357, name: "secret_blocked", statement: 9183, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 407, name: "plat_crush", statement: 10349, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+            Id1EnvironmentSite { caller: 410, name: "train_blocked", statement: 10492, hazard: "crush", context: "blocked", native: None, attacker_goalentity: false },
+        ],
+    }
+}
+
+/// `deriveNativeBinding` (no declared damage): native `kind: "calls"`
+/// layout with `attacks: null` and `environment: []`.
+pub fn derive_native_binding(program: &QcProgram) -> Result<Id1ProgramBinding, String> {
+    let call = qc_damage_call_layout(program, "T_Damage", &[])?;
+    let damage = program
+        .function_at(call.function_index as usize)
+        .map_err(|e| native_reject(program, &format!("damage function {}", e.message)))?;
+    let mut mutable: HashSet<i32> = HashSet::new();
+    for statement in &program.statements {
+        if is_store_op(statement.opcode) {
+            let width = if statement.opcode == QcOpcode::StoreV { 3 } else { 1 };
+            for w in 0..width {
+                mutable.insert(statement.b as i32 + w as i32);
+            }
+        } else if is_result_op(statement.opcode) {
+            let width = result_width(statement.opcode);
+            for w in 0..width {
+                mutable.insert(statement.c as i32 + w as i32);
+            }
+        }
+    }
+    let words = program.initial_globals_words();
+    let global = program
+        .global_definition(&damage.name.clone())
+        .ok_or_else(|| native_reject(program, "damage global references"))?;
+    if global.value_type != QcValueType::Function
+        || mutable.contains(&(global.offset as i32))
+        || words.get(global.offset).copied().map(|w| w as i32) != Some(damage.index as i32)
+    {
+        return Err(native_reject(program, "damage global references"));
+    }
+    for (name, ty) in [
+        ("health", "float"),
+        ("armorvalue", "float"),
+        ("armortype", "float"),
+        ("velocity", "vector"),
+        ("th_pain", "function"),
+        ("th_die", "function"),
+    ] {
+        let field_ok = program
+            .field_definition(name)
+            .map(|d| d.value_type.as_str() == ty)
+            .unwrap_or(false);
+        if !field_ok {
+            return Err(native_reject(program, &format!("field {name}")));
+        }
+    }
+    let self_ok = program
+        .global_definition("self")
+        .map(|d| d.value_type.as_str() == "entity")
+        .unwrap_or(false);
+    if !self_ok {
+        return Err(native_reject(program, "self global"));
+    }
+    let armor_mask = |name: &str| -> Result<i32, String> {
+        let def = program
+            .global_definition(name)
+            .ok_or_else(|| native_reject(program, &format!("armor inventory constant {name}")))?;
+        if def.value_type != QcValueType::Float || mutable.contains(&(def.offset as i32)) {
+            return Err(native_reject(program, &format!("armor inventory constant {name}")));
+        }
+        let bits = words
+            .get(def.offset)
+            .copied()
+            .ok_or_else(|| native_reject(program, &format!("armor inventory constant {name}")))?;
+        let mask = f32::from_bits(bits) as i32;
+        if mask < 1 || (mask & (mask - 1)) != 0 {
+            return Err(native_reject(program, &format!("armor inventory bit {name}")));
+        }
+        Ok(mask)
+    };
+    let inventories: Vec<String> = program
+        .fields
+        .iter()
+        .filter(|field| {
+            if field.value_type != QcValueType::Float {
+                return false;
+            }
+            let Some(suffix) = field.name.strip_prefix("items") else {
+                return false;
+            };
+            if !suffix.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            (1..=3).all(|grade| {
+                program
+                    .global_definition(&format!("IT{suffix}_ARMOR{grade}"))
+                    .is_some()
+            })
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    if inventories.len() != 1 {
+        return Err(native_reject(
+            program,
+            "ambiguous or missing armor inventory constants",
+        ));
+    }
+    let armor_field = inventories[0].clone();
+    let prefix = &armor_field["items".len()..];
+    let armor_masks = [
+        armor_mask(&format!("IT{prefix}_ARMOR1"))?,
+        armor_mask(&format!("IT{prefix}_ARMOR2"))?,
+        armor_mask(&format!("IT{prefix}_ARMOR3"))?,
+    ];
+    if armor_masks[0] == armor_masks[1]
+        || armor_masks[1] == armor_masks[2]
+        || armor_masks[0] == armor_masks[2]
+    {
+        return Err(native_reject(program, "overlapping armor inventory bits"));
+    }
+    let reactions = qc_reactions(program)
+        .map_err(|reason| native_reject(program, &reason))?;
+    Ok(Id1ProgramBinding {
+        kind: if program.api.kind == "q1-quakeworld" { "quakeworld" } else { "netquake" },
+        attribution: "native",
+        digest: program.digest.clone(),
+        armor_field,
+        armor_masks,
+        damage_index: damage.index as i32,
+        damage_first_statement: damage.first_statement,
+        damage_parameter_start: damage.parameter_start as i32,
+        damage_local_words: damage.local_words as i32,
+        damage_global: global.offset as i32,
+        damage: Id1DamageDescription::Calls { reactions },
+        attacks: None,
+        environment: Vec::new(),
+    })
+}
+
+/// `deriveNativeProgramBinding`: entry for native artifacts.
+pub fn derive_native_program_binding(program: &QcProgram) -> Result<Id1ProgramBinding, String> {
+    derive_native_binding(program)
+}
+
+/// `id1ProgramBinding`: pinned artifacts return their qualified layout,
+/// anything else derives the native layout. Declared-damage caching stays
+/// a host remainder (`qc_damage_call_layout` declared roles).
+pub fn id1_program_binding(program: &QcProgram) -> Result<Id1ProgramBinding, String> {
+    let binding = if program.digest == NETQUAKE_DIGEST {
+        pinned_netquake_binding()
+    } else if program.digest == QUAKEWORLD_DIGEST {
+        pinned_quakeworld_binding()
+    } else {
+        derive_native_binding(program)?
+    };
+    if (program.api.kind == "q1-quakeworld") != (binding.kind == "quakeworld") {
+        return Err(
+            "QuakeC source requires a verified classic id1 or native QuakeWorld artifact"
+                .to_string(),
+        );
+    }
+    Ok(binding)
 }
 
 // ---- Execute paths (damage-call.ts / damage-scale.ts / weapon-stage.ts) ----
@@ -1899,6 +2328,409 @@ pub fn read_qc_weapon_stage_declaration(
     quake_persistence::save_value::SaveFormatError,
 > {
     quake_persistence::weapon_stage::read_weapon_stage_declaration(reader)
+}
+
+/// `readQcPrimaryWeaponStage` (weapon-stage-declaration.ts). The
+/// canonical decode lives in `quake_persistence::weapon_stage`.
+pub fn read_qc_primary_weapon_stage(
+    reader: quake_persistence::save_value::SaveReader<'_>,
+) -> Result<
+    quake_persistence::weapon_stage::QcPrimaryWeaponStage,
+    quake_persistence::save_value::SaveFormatError,
+> {
+    quake_persistence::weapon_stage::read_primary_weapon_stage(reader)
+}
+
+// ---- weapon-stage.ts declared assembly (qcDeclaredWeaponStage) ----
+
+/// One declared repeat instruction (`weapon-stage-declaration.ts` proof row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredStatement {
+    pub opcode: QcOpcode,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+}
+
+/// One declared repeat gate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredRepeat {
+    pub function: String,
+    pub entry: i32,
+    pub exit: i32,
+    pub result_word: i32,
+    pub result_value: i32,
+    pub statements: Vec<DeclaredStatement>,
+}
+
+/// Declared weapon stage (`QcWeaponStageDeclaration`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclaredWeaponStage {
+    pub dispatcher: String,
+    pub continuations: Vec<String>,
+    pub repeats: Vec<DeclaredRepeat>,
+}
+
+fn declared_stage_fn(program: &QcProgram, name: &str) -> Result<usize, String> {
+    let func = program.function_named(name).map_err(|e| e.to_string())?;
+    if func.index == 0
+        || func.first_statement <= 0
+        || func.named_builtin
+        || !func.parameter_sizes.is_empty()
+    {
+        return Err(
+            "QC weapon stage requires original parameterless source functions".to_string(),
+        );
+    }
+    let end = program
+        .function_end(func.first_statement as usize)
+        .min(program.statements.len());
+    let start = func.first_statement as usize;
+    if start >= program.statements.len() {
+        return Err("QC weapon stage function returns a source value".to_string());
+    }
+    for stmt in &program.statements[start..end] {
+        if matches!(stmt.opcode, QcOpcode::Return | QcOpcode::Done) && stmt.a != 0 {
+            return Err("QC weapon stage function returns a source value".to_string());
+        }
+    }
+    Ok(func.index)
+}
+
+/// `qcDeclaredWeaponStage`: qualify a declared dispatcher + continuations +
+/// repeat gates against the program. Returns the declared stage core
+/// (`dispatcher`, `continuations`, `repeats`); client calls are qualified
+/// by [`qc_weapon_stage_declared`].
+pub fn qc_declared_weapon_stage(
+    program: &QcProgram,
+    declared: &DeclaredWeaponStage,
+) -> Result<WeaponStageSummary, String> {
+    let dispatcher = declared_stage_fn(program, &declared.dispatcher)?;
+    let mut continuations: Vec<i32> = Vec::new();
+    let mut seen: HashSet<i32> = HashSet::new();
+    for name in &declared.continuations {
+        let index = declared_stage_fn(program, name)? as i32;
+        continuations.push(index);
+        seen.insert(index);
+    }
+    if seen.is_empty() || seen.len() != declared.continuations.len() || seen.contains(&(dispatcher as i32))
+    {
+        return Err("QC weapon continuation declarations overlap or are empty".to_string());
+    }
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    let mut repeats: Vec<RepeatGate> = Vec::new();
+    for source in &declared.repeats {
+        let owner_index = declared_stage_fn(program, &source.function)?;
+        let owner = program
+            .function_at(owner_index)
+            .map_err(|e| e.to_string())?;
+        let end = program.function_end(owner.first_statement as usize) as i32;
+        let parameter_start = owner.parameter_start as i32;
+        let local_words = owner.local_words as i32;
+        if !seen.contains(&(owner_index as i32))
+            || ranges
+                .iter()
+                .any(|(re, rx)| source.entry <= *rx && source.exit >= *re)
+            || source.entry < owner.first_statement
+            || source.exit <= source.entry
+            || source.exit + 2 >= end
+            || !is_temporary_word(program, source.result_word, parameter_start, local_words)
+            || (source.result_value != 0 && source.result_value != 1)
+            || source.statements.len() as i32 != source.exit - source.entry + 1
+        {
+            return Err(
+                "QC weapon repeat boundary is outside its original continuation".to_string(),
+            );
+        }
+        ranges.push((source.entry, source.exit));
+        let mut result_written = false;
+        for (offset, expected) in source.statements.iter().enumerate() {
+            let actual = qc_statement_at(program, source.entry + offset as i32)?;
+            if actual.0 != expected.opcode
+                || actual.1 != expected.a
+                || actual.2 != expected.b
+                || actual.3 != expected.c
+            {
+                return Err(
+                    "QC weapon repeat boundary differs from its declared original instructions"
+                        .to_string(),
+                );
+            }
+            if offset == source.statements.len() - 1 {
+                continue;
+            }
+            if !is_pure_scalar(expected.opcode)
+                || !is_temporary_word(program, expected.c, parameter_start, local_words)
+            {
+                return Err(
+                    "QC weapon repeat must be a pure scalar predicate using source temporaries"
+                        .to_string(),
+                );
+            }
+            if expected.c == source.result_word {
+                result_written = true;
+            }
+        }
+        let join = qc_statement_at(program, source.exit)
+            .map_err(|_| "QC weapon predicate does not join its original release-call and return branch".to_string())?;
+        let release = qc_statement_at(program, source.exit + 1)
+            .map_err(|_| "QC weapon predicate does not join its original release-call and return branch".to_string())?;
+        let returned = qc_statement_at(program, source.exit + 2)
+            .map_err(|_| "QC weapon predicate does not join its original release-call and return branch".to_string())?;
+        let join_opcode = if source.result_value == 0 { QcOpcode::If } else { QcOpcode::IfNot };
+        if !result_written
+            || join.1 != source.result_word
+            || join.0 != join_opcode
+            || signed_qc_branch(join.2) != 3
+            || release.0 != QcOpcode::Call0
+            || returned.0 != QcOpcode::Return
+            || returned.1 != 0
+        {
+            return Err(
+                "QC weapon predicate does not join its original release-call and return branch"
+                    .to_string(),
+            );
+        }
+        if release.1 < 0 || (release.1 as usize) * 4 + 4 > program.initial_globals.len() {
+            return Err("QC weapon release call is outside source globals".to_string());
+        }
+        let words = program.initial_globals_words();
+        let callee_index = words
+            .get(release.1 as usize)
+            .copied()
+            .ok_or_else(|| "QC weapon release call is outside source globals".to_string())?;
+        let callee = program
+            .function_at(callee_index as usize)
+            .map_err(|e| e.to_string())?;
+        let callee_name = callee.name.clone();
+        declared_stage_fn(program, &callee_name)?;
+        repeats.push(RepeatGate {
+            region_function: owner_index as i32,
+            entry: source.entry,
+            exit: source.exit,
+            released_word: source.result_word,
+            released_value: source.result_value,
+        });
+    }
+    Ok(WeaponStageSummary {
+        dispatcher: dispatcher as i32,
+        spawn: None,
+        select_spawn: None,
+        continuations,
+        repeats,
+    })
+}
+
+/// `qcDeclaredWeaponStage` over the persistence decode
+/// (`readQcWeaponStageDeclaration`): integer opcodes map via
+/// [`QcOpcode::from_u16`]; out-of-range opcodes reject as a proof mismatch.
+pub fn qc_declared_weapon_stage_persistence(
+    program: &QcProgram,
+    declaration: &quake_persistence::weapon_stage::WeaponStageDeclaration,
+) -> Result<WeaponStageSummary, String> {
+    let mut repeats: Vec<DeclaredRepeat> = Vec::new();
+    for repeat in &declaration.repeats {
+        let mut statements: Vec<DeclaredStatement> = Vec::new();
+        for stmt in &repeat.statements {
+            if !(0..=u16::MAX as i64).contains(&stmt.opcode) {
+                return Err(
+                    "QC weapon repeat boundary differs from its declared original instructions"
+                        .to_string(),
+                );
+            }
+            let opcode = QcOpcode::from_u16(stmt.opcode as u16).ok_or_else(|| {
+                "QC weapon repeat boundary differs from its declared original instructions"
+                    .to_string()
+            })?;
+            statements.push(DeclaredStatement {
+                opcode,
+                a: stmt.a as i32,
+                b: stmt.b as i32,
+                c: stmt.c as i32,
+            });
+        }
+        repeats.push(DeclaredRepeat {
+            function: repeat.function.clone(),
+            entry: repeat.entry as i32,
+            exit: repeat.exit as i32,
+            result_word: repeat.result.word as i32,
+            result_value: repeat.result.value as i32,
+            statements,
+        });
+    }
+    let declared = DeclaredWeaponStage {
+        dispatcher: declaration.dispatcher.clone(),
+        continuations: declaration.continuations.clone(),
+        repeats,
+    };
+    qc_declared_weapon_stage(program, &declared)
+}
+
+fn qc_client_stage_index(
+    program: &QcProgram,
+    function: &str,
+    wants_entity: bool,
+) -> Result<i32, String> {
+    let func = program.function_named(function).map_err(|e| e.to_string())?;
+    if func.first_statement <= 0 || func.named_builtin {
+        return Err("QC client stage requires an original source function".to_string());
+    }
+    let end = program
+        .function_end(func.first_statement as usize)
+        .min(program.statements.len());
+    let start = func.first_statement as usize;
+    let mut returns: Vec<usize> = Vec::new();
+    for stmt in &program.statements[start..end] {
+        if matches!(stmt.opcode, QcOpcode::Return | QcOpcode::Done) && stmt.a != 0 {
+            returns.push(stmt.a);
+        }
+    }
+    if !wants_entity {
+        if !returns.is_empty() {
+            return Err(format!("QC client stage {function} does not return void"));
+        }
+    } else if returns.is_empty()
+        || returns.iter().any(|&a| {
+            !program.globals.iter().any(|g| g.offset == a && g.value_type == QcValueType::Entity)
+        })
+    {
+        return Err(format!("QC client stage {function} does not return entity"));
+    }
+    Ok(func.index as i32)
+}
+
+fn mod_value_type(value: &quake_persistence::mod_source::ModCallbackValue) -> &'static str {
+    match value {
+        quake_persistence::mod_source::ModCallbackValue::Input { name } if name == "self" => "entity",
+        quake_persistence::mod_source::ModCallbackValue::Input { .. } => "float",
+        quake_persistence::mod_source::ModCallbackValue::Float { .. } => "float",
+        quake_persistence::mod_source::ModCallbackValue::Text { .. } => "string",
+        quake_persistence::mod_source::ModCallbackValue::Vector { .. } => "vector",
+    }
+}
+
+fn validate_client_source_call(
+    program: &QcProgram,
+    call: &quake_persistence::mod_source::ModSourceCall,
+) -> Result<usize, String> {
+    for value in call.arguments.iter().chain(call.globals.iter().map(|(_, v)| v)) {
+        if let quake_persistence::mod_source::ModCallbackValue::Input { name } = value {
+            if name != "self" && name != "time" {
+                return Err(format!("Mod client stage cannot read {name}"));
+            }
+        }
+    }
+    let func = program.function_named(&call.function).map_err(|e| e.to_string())?;
+    if func.first_statement <= 0 || func.named_builtin {
+        return Err("QC client stage requires an original source function".to_string());
+    }
+    if func.parameter_sizes.len() != call.arguments.len() {
+        return Err(format!(
+            "Mod callback {} has an incompatible source signature",
+            call.function
+        ));
+    }
+    let mut word = func.parameter_start;
+    for (index, size) in func.parameter_sizes.iter().enumerate() {
+        let actual = program
+            .globals
+            .iter()
+            .find(|g| g.offset == word && g.value_type != QcValueType::Void)
+            .map(|g| g.value_type.as_str());
+        let Some(actual) = actual else {
+            return Err(format!(
+                "Mod callback {} has an incompatible source signature",
+                call.function
+            ));
+        };
+        if !matches!(actual, "entity" | "float" | "vector" | "string" | "function") {
+            return Err(format!(
+                "Mod callback {} has an incompatible source signature",
+                call.function
+            ));
+        }
+        let want = if actual == "vector" { 3 } else { 1 };
+        if *size != want || mod_value_type(&call.arguments[index]) != actual {
+            return Err(format!(
+                "Mod callback {} has an incompatible source signature",
+                call.function
+            ));
+        }
+        word += *size;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, value) in &call.globals {
+        if seen.contains(name.as_str()) {
+            return Err(format!(
+                "Mod callback global {name} is duplicated or has an incompatible type"
+            ));
+        }
+        seen.insert(name.as_str());
+        let Some(def) = program.global_definition(name) else {
+            return Err(format!(
+                "Mod callback global {name} is duplicated or has an incompatible type"
+            ));
+        };
+        if mod_value_type(value) != def.value_type.as_str() {
+            return Err(format!(
+                "Mod callback global {name} is duplicated or has an incompatible type"
+            ));
+        }
+    }
+    Ok(func.index)
+}
+
+fn qc_client_call_index(
+    program: &QcProgram,
+    client_call: &quake_persistence::weapon_stage::QcClientCall,
+    wants_entity: bool,
+) -> Result<i32, String> {
+    let function = match client_call {
+        quake_persistence::weapon_stage::QcClientCall::Name { function } => function.clone(),
+        quake_persistence::weapon_stage::QcClientCall::SourceCall { call } => call.function.clone(),
+    };
+    match client_call {
+        quake_persistence::weapon_stage::QcClientCall::Name { .. } => {
+            let func = program.function_named(&function).map_err(|e| e.to_string())?;
+            if !func.parameter_sizes.is_empty() {
+                return Err(format!(
+                    "Mod callback {function} has an incompatible source signature"
+                ));
+            }
+            qc_client_stage_index(program, &function, wants_entity)
+        }
+        quake_persistence::weapon_stage::QcClientCall::SourceCall { call } => {
+            let _ = validate_client_source_call(program, call)?;
+            qc_client_stage_index(program, &function, wants_entity)
+        }
+    }
+}
+
+/// `qcWeaponStage` declared path: declared stage plus client spawn /
+/// selectSpawn (void/entity) and objectives (void) qualification.
+pub fn qc_weapon_stage_declared(
+    program: &QcProgram,
+    primary: &quake_persistence::weapon_stage::QcPrimaryWeaponStage,
+) -> Result<WeaponStageSummary, String> {
+    let mut stage = qc_declared_weapon_stage_persistence(program, &primary.stage)?;
+    stage.spawn = Some(qc_client_call_index(program, &primary.spawn, false)?);
+    stage.select_spawn = Some(qc_client_call_index(program, &primary.select_spawn, true)?);
+    match &primary.objectives {
+        quake_persistence::weapon_stage::QcClientObjectives::None => {}
+        quake_persistence::weapon_stage::QcClientObjectives::Function { function } => {
+            let call = quake_persistence::weapon_stage::QcClientCall::Name {
+                function: function.clone(),
+            };
+            qc_client_call_index(program, &call, false)?;
+        }
+        quake_persistence::weapon_stage::QcClientObjectives::Call { call } => {
+            let client_call = quake_persistence::weapon_stage::QcClientCall::SourceCall {
+                call: call.clone(),
+            };
+            qc_client_call_index(program, &client_call, false)?;
+        }
+    }
+    Ok(stage)
 }
 
 #[cfg(test)]

@@ -354,6 +354,257 @@ pub fn prepare_launch_mount_plan(
     ))
 }
 
+/// `ResolveLaunchOptions` in `src/content/catalog/launch.ts` (sync mount-read variant: the
+/// catalog is the caller's `SyncInstalledCatalog`, and `mounts` are the open options).
+#[derive(Clone, Debug)]
+pub struct ResolveLaunchOptions {
+    pub choice: LaunchChoice,
+    pub preset: LaunchPreset,
+    pub id: Option<String>,
+    pub geometry_content: String,
+    pub assets_content: String,
+    pub rules_content: Option<String>,
+    pub explicit_presentation: bool,
+    pub additional_contents: Vec<String>,
+    pub execution_artifacts: Vec<(String, String)>,
+    pub execution_roles: Vec<String>,
+    pub mount_options: crate::mount_gate::MountOptions,
+    pub weapon_map: ProviderReference,
+    pub weapon_references: Vec<ProviderReference>,
+    pub preset_timing: Vec<crate::catalog_timing::ProviderTiming>,
+    pub preset_ordering_kind: String,
+    pub preset_ordering_providers: Vec<String>,
+}
+
+/// `ExecutableRecipe` subset produced by `resolveLaunch` (sync mount scan): the
+/// selected launch, its mount plan, the admitted provider timing, ordering and
+/// the resolved geometry resource (other source resources resolve through the same
+/// `order_for_content` borrow pattern).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedLaunch {
+    pub selected: SelectedLaunch,
+    pub plan: crate::mount_gate::MountPlan,
+    pub timing: Vec<crate::catalog_timing::ProviderTiming>,
+    pub ordering_kind: String,
+    pub ordering_providers: Vec<String>,
+    pub geometry_path: String,
+}
+
+/// Helper matching `mountPath` in `src/content/catalog/launch.ts`.
+pub fn mount_path(mount: &crate::mount_gate::Mount) -> String {
+    match &mount.kind {
+        crate::mount_gate::MountKind::Archive { archive_path, .. } => archive_path.clone(),
+        crate::mount_gate::MountKind::Loose { root_path } => root_path.clone(),
+    }
+}
+
+/// `resolveLaunch` in `src/content/catalog/launch.ts` (sync mount-scan core).
+/// Mirrors `prepareLaunchMountPlan` shaping and then appends the
+/// `selectedWeaponTiming`/`admitWeaponTiming` admission and the `mixed`
+/// ordering construction over the sync catalog.
+pub fn resolve_launch(
+    catalog: &crate::catalog_index::SyncInstalledCatalog,
+    options: &ResolveLaunchOptions,
+) -> Result<ResolvedLaunch, String> {
+    let prepare_options = PrepareLaunchMountPlanOptions {
+        choice: options.choice.clone(),
+        preset: options.preset.clone(),
+        id: options.id.clone(),
+        geometry_content: options.geometry_content.clone(),
+        assets_content: options.assets_content.clone(),
+        rules_content: options.rules_content.clone(),
+        explicit_presentation: options.explicit_presentation,
+        additional_contents: options.additional_contents.clone(),
+        execution_artifacts: options.execution_artifacts.clone(),
+        execution_roles: options.execution_roles.clone(),
+    };
+    let (mut selected, plan) = prepare_launch_mount_plan(catalog, &prepare_options)?;
+    // Canonical weapon source mapping is the `canonicalWeaponSource` step from
+    // `prepareLaunchMountPlan`: carried as `selected.weapons`. The staged sync
+    // preset already holds canonical provider strings; the per-weapon canonical
+    // lookup would require `InstalledCatalog`, so the map is carried through and
+    // validated by `selected_weapon_timing_sync` below.
+    selected.weapons = options.weapon_references.iter().map(|reference| reference.provider.clone()).collect();
+    // `selectedSourceIds` in `resolveLaunch`: equipment providers, Q1/Q2 weapon
+    // provider values and the equipment-selected providers.
+    let mut selected_source_ids: Vec<String> = crate::q_catalog_addons::EQUIPMENT_PROVIDERS
+        .iter()
+        .map(|(_, provider)| provider.to_string())
+        .collect();
+    selected_source_ids.extend(crate::catalog_products::all_weapon_providers().into_iter().map(str::to_string));
+    // Weapon admission: `selectedWeaponTiming` over the sync catalog.
+    let weapon_profiles = selected_weapon_timing_sync(
+        &options.weapon_map,
+        &options.weapon_references,
+        catalog,
+    )?;
+    // `timing` assembly in `resolveLaunch`.
+    let mut timing: Vec<crate::catalog_timing::ProviderTiming> = options
+        .preset_timing
+        .iter()
+        .filter(|timing| !selected_source_ids.contains(&timing.provider))
+        .cloned()
+        .collect();
+    for profile in &weapon_profiles {
+        crate::catalog_timing::admit_weapon_timing(&mut timing, profile.clone())?;
+    }
+    // `ordering` assembly in `resolveLaunch`.
+    let selected_source_order: Vec<String> = selected_source_ids.clone();
+    let (ordering_kind, ordering_providers) = if options.preset_ordering_kind == "mixed" {
+        let mut providers: Vec<String> = options
+            .preset_ordering_providers
+            .iter()
+            .filter(|provider| !selected_source_order.contains(provider))
+            .cloned()
+            .collect();
+        providers.extend(selected_source_order.iter().cloned());
+        for provider in weapon_profiles.iter().map(|profile| profile.provider.clone()) {
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
+        }
+        ("mixed".to_string(), providers)
+    } else if weapon_profiles.is_empty() {
+        (options.preset_ordering_kind.clone(), options.preset_ordering_providers.clone())
+    } else {
+        let mut providers = vec![options.weapon_map.provider.clone()];
+        providers.extend(options.preset_timing.iter().map(|timing| timing.provider.clone()));
+        providers.extend(selected_source_order.iter().cloned());
+        providers.extend(weapon_profiles.iter().map(|profile| profile.provider.clone()));
+        let mut deduped: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for provider in providers {
+            if seen.insert(provider.clone()) {
+                deduped.push(provider);
+            }
+        }
+        ("mixed".to_string(), deduped)
+    };
+    // Geometry resource request: resolved against the plan in
+    // `resolveLaunch` as a `map` kind. The sync kernel returns the canonical
+    // request path; byte resolution is a mount-reader scan
+    // (`resolve_launch_resource`).
+    let geometry_path = options.geometry_content.clone();
+    Ok(ResolvedLaunch {
+        selected,
+        plan,
+        timing,
+        ordering_kind,
+        ordering_providers,
+        geometry_path,
+    })
+}
+
+/// `selectedWeaponTiming` in `src/content/catalog/weapons.ts` over a sync catalog.
+/// Mirrors the `InstalledCatalog` variant in
+/// `crate::catalog_weapon_resources::selected_weapon_timing`.
+pub fn selected_weapon_timing_sync(
+    map: &ProviderReference,
+    weapons: &[ProviderReference],
+    catalog: &crate::catalog_index::SyncInstalledCatalog,
+) -> Result<Vec<crate::catalog_timing::ProviderTiming>, String> {
+    let map_family = catalog.product(&map.content).map(|product| product.family.clone()).unwrap_or_else(|_| "q2".to_string());
+    let mut timing = Vec::new();
+    let mut providers: Vec<(String, String)> = Vec::new();
+    for reference in weapons {
+        if crate::q_catalog_addons::EQUIPMENT_PROVIDERS.iter().any(|(_, provider)| *provider == reference.provider) {
+            continue;
+        }
+        if reference.content == map.content {
+            continue;
+        }
+        let product = match catalog.product(&reference.content) {
+            Ok(product) => product.clone(),
+            Err(_) => continue,
+        };
+        let family_ok = match product.family.as_str() {
+            "q3" => product.campaign == "baseq3" || product.campaign == "missionpack",
+            _ => {
+                if product.edition != "classic" && product.edition != "rerelease" {
+                    false
+                } else if product.family == "q1" {
+                    ["id1", "hipnotic", "rogue"].contains(&product.campaign.as_str())
+                        || (product.edition == "rerelease" && ["dopa", "mg1", "mg3"].contains(&product.campaign.as_str()))
+                } else {
+                    product.family == "q2"
+                        && (["baseq2", "xatrix", "rogue"].contains(&product.campaign.as_str())
+                            || (product.edition == "rerelease" && product.campaign == "mg2"))
+                }
+            }
+        };
+        let supported = family_ok && reference.provider.starts_with(&format!("{}:", product.family));
+        if !supported {
+            continue;
+        }
+        let prior = providers.iter().find(|(provider, _)| *provider == reference.provider).map(|(_, content)| content.clone());
+        if reference.provider == map.provider
+            || (prior.is_some() && prior.as_deref() != Some(reference.content.as_str()))
+        {
+            return Err(format!(
+                "Selected weapon provider {} has conflicting content",
+                reference.provider
+            ));
+        }
+        if (map_family == product.family && !reference.provider.starts_with(&format!("{}:weapons/", product.family)))
+            || prior.is_some()
+        {
+            continue;
+        }
+        providers.push((reference.provider.clone(), reference.content.clone()));
+        let family = match product.family.as_str() {
+            "q1" => crate::catalog_timing::GameFamily::Q1,
+            "q2" => crate::catalog_timing::GameFamily::Q2,
+            _ => crate::catalog_timing::GameFamily::Q3,
+        };
+        timing.push(crate::catalog_timing::native_provider_timing(
+            &reference.provider,
+            family,
+            product.edition == "rerelease",
+        ));
+    }
+    Ok(timing)
+}
+
+/// `resolveLaunchResource` in `src/content/catalog/launch.ts` (sync variant):
+/// open a resource through its content's mount order and verify the provenance
+/// mount is allowed.
+pub fn resolve_launch_resource(
+    catalog: &crate::catalog_index::SyncInstalledCatalog,
+    mounted: &crate::mount_gate::MountedFileReader,
+    content: &str,
+    path: &str,
+    kind: &str,
+) -> Result<crate::mount_gate::ResolvedResource, String> {
+    let allowed = catalog.mounts_for(content)?;
+    let plan = crate::mount_gate::MountPlan {
+        id: mounted.plan_id().to_string(),
+        mounts: mounted.mounts().to_vec(),
+        default_order: mounted.default_order().to_vec(),
+        prefix_orders: mounted.prefix_orders().to_vec(),
+    };
+    let order = order_for_content(catalog, &plan, content)?;
+    let reader = mounted.borrow_ordered_reader(
+        quake_contracts::content::create_mount_plan_id(
+            kind,
+            &crate::mount_gate::digest_bytes(content.as_bytes()),
+        ),
+        order,
+        Vec::new(),
+    )?;
+    let opened = reader.open(path)?.ok_or_else(|| format!("Required resource is missing: {content}/{path}"))?;
+    let allowed_paths: std::collections::HashSet<String> = allowed.iter().map(mount_path).collect();
+    let provenance_path = match &opened.reference.provenance {
+        quake_contracts::content::ResourceProvenance::Archive { archive_path, .. } => archive_path.clone(),
+        quake_contracts::content::ResourceProvenance::Loose { root_path, .. } => root_path.clone(),
+    };
+    if !allowed_paths.contains(&provenance_path) {
+        return Err(format!(
+            "Required {kind} is absent from its selected content and base: {content}/{path}"
+        ));
+    }
+    Ok(opened.reference)
+}
+
 /// `validateLaunchRoles` in `content/catalog/launch.ts`.
 pub fn validate_launch_roles(
     launch: &SelectedLaunch,

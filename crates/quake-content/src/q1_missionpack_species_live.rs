@@ -1532,6 +1532,148 @@ pub fn gremlin_die_live(game: &mut Q1EntityServices, token: u64, health: f64) ->
     Ok(())
 }
 
+// --- Gremlin stolen-weapon fires (`gremlin-weapons.ts`) ---
+
+fn vnormalize_sp(a: [f64; 3]) -> [f64; 3] {
+    let l = vlen_sp(a);
+    if l == 0.0 { [0.0, 0.0, 0.0] } else { [f(a[0] / l), f(a[1] / l), f(a[2] / l)] }
+}
+fn vscale_sp(a: [f64; 3], s: f64) -> [f64; 3] {
+    [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
+}
+fn vadd_sp(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+
+/// Gremlin ammo use (`ammo` in `gremlin-weapons.ts`): the `currentammo`
+/// word tracks the stolen-weapon counter.
+fn gremlin_use_ammo(game: &mut Q1EntityServices, token: u64, used: f64) {
+    let next = num_sp(game, token, "currentammo") - used;
+    set_sp(game, token, "currentammo", f(next.max(0.0)));
+}
+
+/// Gremlin aim (`aim`): normalized direction to the target with spread
+/// on the right/up basis.
+fn gremlin_aim(game: &mut Q1EntityServices, token: u64, spread: f64) -> [f64; 3] {
+    let origin = origin_sp(game, token);
+    let target = game.entity(token).and_then(|e| e.monster_enemy).map(|enemy| origin_sp(game, enemy)).unwrap_or([0.0; 3]);
+    let direction = vnormalize_sp(vsub_sp(target, origin));
+    let basis = crate::q1_addon_ctf_live::basis_q1(game.entity(token).map(|e| e.angles).unwrap_or([0.0; 3]));
+    let ro = game.host.random();
+    let ru = game.host.random();
+    let jitter = vadd_sp(
+        vscale_sp(basis.right, f((ro * 2.0 - 1.0) * spread)),
+        vscale_sp(basis.up, f((ru * 2.0 - 1.0) * spread)),
+    );
+    vnormalize_sp(vadd_sp(direction, jitter))
+}
+
+/// `gremlinFireNail`: 1 nail, rocket1i sound, spike at 1000.
+pub fn gremlin_fire_nail(game: &mut Q1EntityServices, token: u64) {
+    gremlin_use_ammo(game, token, 1.0);
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    emit_sp(game, "sound", "weapons/rocket1i.wav", Some(token));
+    let direction = gremlin_aim(game, token, 0.1);
+    let start = vadd_sp(origin_sp(game, token), [0.0, 0.0, 16.0]);
+    crate::q1_base_live::launch_spike(game, Some(token), start, vscale_sp(direction, 1000.0), "spike");
+}
+
+/// `gremlinFireLaser`: 1 cell, rocket1i sound, hipnotic laser.
+pub fn gremlin_fire_laser(game: &mut Q1EntityServices, token: u64) {
+    gremlin_use_ammo(game, token, 1.0);
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    emit_sp(game, "sound", "weapons/rocket1i.wav", Some(token));
+    let direction = gremlin_aim(game, token, 0.1);
+    let start = vadd_sp(origin_sp(game, token), [0.0, 0.0, 16.0]);
+    crate::q1_hipnotic_live::launch_hipnotic_laser_default(game, token, start, direction, false);
+}
+
+/// `gremlinFireLightning`: water discharge, else the 600u beam + three
+/// offset monster traces at 30 damage (`electric`).
+pub fn gremlin_fire_lightning(game: &mut Q1EntityServices, token: u64) {
+    let water = game.entity(token).map(|e| e.water_type).unwrap_or(0);
+    let origin = origin_sp(game, token);
+    if water <= -3 {
+        let cells = num_sp(game, token, "currentammo");
+        set_sp(game, token, "currentammo", 0.0);
+        let source = game.world_token.unwrap_or(token);
+        let _ = game.radius_damage(token, Some(token), f(35.0 * cells), Some(source), "lightning");
+        return;
+    }
+    if let Some(a) = game.entity_mut(token) { a.effects |= 2; }
+    gremlin_use_ammo(game, token, 2.0);
+    let start = vadd_sp(origin, [0.0, 0.0, 16.0]);
+    let direction = gremlin_aim(game, token, 0.1);
+    let wall = game.trace(start, vadd_sp(origin, vscale_sp(direction, 600.0)), Some(token), false);
+    emit_sp(game, "beam", &format!("lightning2:{start:?}:{:?}", wall.end), Some(token));
+    let end = vadd_sp(wall.end, vscale_sp(direction, 4.0));
+    let delta = vsub_sp(end, start);
+    let side = [f(-delta[1] * 16.0), f(-delta[1] * 16.0), 0.0];
+    let mut hit: Vec<u64> = Vec::new();
+    for offset in [[0.0, 0.0, 0.0], side, vscale_sp(side, -1.0)] {
+        let trace = game.trace(vadd_sp(start, offset), vadd_sp(end, offset), Some(token), true);
+        let Some(target) = trace.actor else { continue };
+        if hit.contains(&target) {
+            continue;
+        }
+        hit.push(target);
+        if game.can_damage(target, token) {
+            emit_sp(game, "particles", &format!("{:?}", trace.end), Some(token));
+            let _ = game.damage(target, token, Some(token), 30.0, "lightning");
+        }
+    }
+}
+
+/// `gremlinWeaponAttack` (`gremlin-weapons.ts`): stolen-weapon attack
+/// (nail / laser / lightning live; shotgun / grenade / rocket / proximity
+/// stay projectile remainders on the frame continuations).
+pub fn gremlin_weapon_attack(game: &mut Q1EntityServices, token: u64) -> bool {
+    let weapon = game.entity(token).map(|e| e.text("gremlin:weapon")).unwrap_or_default();
+    if weapon.is_empty() || num_sp(game, token, "currentammo") <= 0.0 {
+        return false;
+    }
+    set_sp(game, token, "show_hostile", f(game.time + 1.0));
+    match weapon.as_str() {
+        "nailgun" | "supernailgun" => {
+            emit_sp(game, "frame", "gremlin_nail3", Some(token));
+            gremlin_fire_nail(game, token);
+            true
+        }
+        "hipnotic:laser" => {
+            emit_sp(game, "frame", "gremlin_laser3", Some(token));
+            gremlin_fire_laser(game, token);
+            true
+        }
+        "lightning" => {
+            emit_sp(game, "frame", "gremlin_light1", Some(token));
+            emit_sp(game, "sound", "weapons/lstart.wav", Some(token));
+            gremlin_fire_lightning(game, token);
+            true
+        }
+        "shotgun" | "supershotgun" => {
+            emit_sp(game, "frame", "gremlin_shot1", Some(token));
+            emit_sp(game, "gremlin-shotgun", if weapon == "shotgun" { "6" } else { "14" }, Some(token));
+            true
+        }
+        "grenadelauncher" => {
+            emit_sp(game, "frame", "gremlin_rocket1", Some(token));
+            emit_sp(game, "gremlin-grenade", "", Some(token));
+            true
+        }
+        "rocketlauncher" => {
+            emit_sp(game, "frame", "gremlin_rocket1", Some(token));
+            emit_sp(game, "gremlin-rocket", "", Some(token));
+            true
+        }
+        "hipnotic:proximity" => {
+            emit_sp(game, "frame", "gremlin_rocket1", Some(token));
+            emit_sp(game, "gremlin-proximity", "", Some(token));
+            true
+        }
+        _ => false,
+    }
+}
+
 // --- Dragon flight / scourge dodge / wrath homing / gremlin AI (live) ---
 
 fn vsub_sp(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

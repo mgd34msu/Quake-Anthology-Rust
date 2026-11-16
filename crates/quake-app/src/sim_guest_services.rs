@@ -844,6 +844,124 @@ pub trait Q3ServerGameSeam {
     fn entity_count(&self) -> usize;
 }
 
+// ---------------------------------------------------------------------------
+// q3/guest-bots.ts: `Q3GuestBots` syscall dispatch + checkpoint /
+// restore / close. The observation lifecycle (sorted valid order,
+// `sourceBounds`, update intervals) already lives in
+// `crate::q3_guest_bots`; this ports the composition on top: the
+// library-then-navigation syscall fallback, the versioned checkpoint
+// shape with its asset-provenance gate, the restore validation, and
+// the `close()` shutdown.
+// ---------------------------------------------------------------------------
+
+use crate::q3_guest_bots as guest_bots;
+
+/// `Q3GuestBots.checkpoint()` shape (version 1): mounted-asset
+/// provenance plus the botlib memory image, the library save state,
+/// the BSP-entity checkpoint, the navigation checkpoint, and the
+/// entity observations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q3GuestBotsCheckpoint {
+    pub version: i64,
+    pub assets: String,
+    pub initialized: bool,
+    pub loaded: bool,
+    pub memory_present: bool,
+    pub library_present: bool,
+    pub bsp_present: bool,
+    pub navigation_present: bool,
+    pub observations: Vec<i64>,
+}
+
+/// Syscall dispatch result: the bot library trap is tried first,
+/// then the bot navigation trap, exactly like `Q3GuestBots.syscall`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestBotsDispatch {
+    LibraryHandled,
+    NavigationHandled,
+    Unhandled,
+}
+
+/// `Q3GuestBots.syscall`: library syscall falls through to the
+/// navigation syscall; neither returns `None` for the host.
+pub fn guest_bots_syscall(library_handles: bool, navigation_handles: bool) -> GuestBotsDispatch {
+    if library_handles {
+        GuestBotsDispatch::LibraryHandled
+    } else if navigation_handles {
+        GuestBotsDispatch::NavigationHandled
+    } else {
+        GuestBotsDispatch::Unhandled
+    }
+}
+
+/// Navigation readiness gate (`initialized && loaded && navigation.ready`).
+pub fn guest_bots_syscall_ready(initialized: bool, loaded: bool, navigation_ready: bool) -> bool {
+    initialized && loaded && navigation_ready
+}
+
+/// Checkpoint asset-provenance gate: the bot files must match the
+/// mounted source, and the checkpoint must be version 1.
+pub fn guest_bots_checkpoint_gate(checkpoint: &Q3GuestBotsCheckpoint, expected_assets: &str) -> Result<(), String> {
+    if checkpoint.version != 1 {
+        return Err("Invalid guest bot checkpoint version".to_string());
+    }
+    if checkpoint.assets != expected_assets {
+        return Err("Guest bot assets differ from saved source".to_string());
+    }
+    if !checkpoint.memory_present || !checkpoint.library_present || !checkpoint.bsp_present || !checkpoint.navigation_present {
+        return Err("Guest bot checkpoint is incomplete".to_string());
+    }
+    Ok(())
+}
+
+/// Restore validation: duplicate observations are rejected, like
+/// `Q3GuestBots.restore` ("Duplicate guest bot observation").
+pub fn guest_bots_restore_observations(observations: &[i64]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for number in observations {
+        if !seen.insert(*number) {
+            return Err("Duplicate guest bot observation".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Restore initialization gate: `initialized`/`loaded` must match
+/// the checkpoint; the saved actor resolution is the host's job.
+pub fn guest_bots_restore_flags(initialized: bool, loaded: bool) -> (bool, bool) {
+    (initialized, loaded)
+}
+
+/// `close()`: shuts the bot services down, clearing initialization
+/// and loaded state. Returns the cleared `(initialized, loaded)`.
+pub fn guest_bots_close() -> (bool, bool) {
+    (false, false)
+}
+
+/// `loadMap` gate: the bot map name must match the active guest
+/// world, and the observations reset with the valid order.
+pub fn guest_bots_loadmap_ok(requested: &str, active: &str) -> Result<(), String> {
+    if requested != active {
+        return Err(format!("Bot map {requested} does not match active guest world {active}"));
+    }
+    Ok(())
+}
+
+/// Model-classname mover kind (`modelInfo` in `guest-bots.ts`).
+pub fn guest_bots_model_kind(classname: &str) -> &'static str {
+    match classname {
+        "func_plat" => "elevator",
+        "func_bobbing" => "bobbing",
+        "func_door" => "door",
+        "func_train" => "train",
+        _ => "static",
+    }
+}
+
+/// Observation update error surface, re-exported for the dispatch
+/// composition (`updateEntity` returns `BLERR_*` codes).
+pub type GuestBotsUpdateError = guest_bots::Q3GuestBotUpdateError;
+
 #[cfg(test)]
 mod tests {
     use super::*;

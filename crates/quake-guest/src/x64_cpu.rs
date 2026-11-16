@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! x64 CPU run loop.
-//! Port of `src/guest/x64/cpu.ts` (`X64Cpu`, `run`, `#execute`
-//! dispatch bridge). Decode-cache blocking, managed blocks, and
-//! callback entries stay staged behind the single-step loop.
+//! Port of `src/guest/x64/cpu.ts` (`X64Cpu`, `run`, `#runGeneric`,
+//! `#execute` dispatch bridge): a persistent decode cache with
+//! program-ordered semantic blocks, callback-table instruction
+//! entries (`host-call` stops), and the `decodeCacheClears`
+//! counter. Managed-block construction lives in `x64_cache`
+//! (`DecodeCache::managed_block`); managed execution stays staged
+//! because it needs a managed processor flavor and a
+//! `SparseGuestMemory: X87Memory` adapter, both outside the x64
+//! files. The `#runManaged` kernel `executeBlock` path is therefore
+//! not wired into `run`.
+
+use std::rc::Rc;
 
 use quake_contracts::execution::GuestExecutionStop;
 
 use crate::guest_regs::{GuestFlag, ProcessorState};
+use crate::guest_runner::GuestCallbackTable;
+use crate::x64_cache::{cached_unchanged, DecodeCache, SemanticBlock};
 use crate::x64_decode::{
     canonical_address, Segment, X64Cursor, X64Error, X64Operand, X64RegisterOperand,
 };
@@ -29,64 +40,249 @@ fn shift_table() -> [ShiftOperation; 8] {
     [Rol, Ror, Rcl, Rcr, Shl, Shr, Shl, Sar]
 }
 
-/// `X64CpuOptions` in `src/guest/x64/cpu.ts`.
+/// `X64CpuOptions` in `src/guest/x64/cpu.ts`. The callback table
+/// and the custom host-call predicate are mutually exclusive (TS
+/// throws when both are supplied); separate constructors make that
+/// structural. Semantic block execution is allowed only without a
+/// custom predicate (`#blocksAllowed` in TS).
 pub struct X64Cpu<'a> {
     pub state: &'a mut ProcessorState,
     last_plan: Option<X64SemanticPlan>,
+    cache: DecodeCache,
+    callbacks: Option<&'a GuestCallbackTable>,
+    host_call: Option<Rc<dyn Fn(u64) -> bool>>,
 }
 
-impl X64Cpu<'_> {
+impl<'a> X64Cpu<'a> {
+    pub fn new(state: &'a mut ProcessorState) -> Self {
+        Self {
+            state,
+            last_plan: None,
+            cache: DecodeCache::new(),
+            callbacks: None,
+            host_call: None,
+        }
+    }
+
+    /// Callback entries owned exclusively by `callbacks` (TS
+    /// `X64CpuOptions.callbacks`): every instruction entry is
+    /// checked against the table before fetch, and a bound trap
+    /// stops with a host-call.
+    pub fn with_callbacks(state: &'a mut ProcessorState, callbacks: &'a GuestCallbackTable) -> Self {
+        Self {
+            state,
+            last_plan: None,
+            cache: DecodeCache::new(),
+            callbacks: Some(callbacks),
+            host_call: None,
+        }
+    }
+
+    /// Custom instruction-entry predicate (`X64CpuOptions.isHostCall`
+    /// in TS). Blocks are never assembled while this is set.
+    pub fn with_host_call(state: &'a mut ProcessorState, host_call: Rc<dyn Fn(u64) -> bool>) -> Self {
+        Self {
+            state,
+            last_plan: None,
+            cache: DecodeCache::new(),
+            callbacks: None,
+            host_call: Some(host_call),
+        }
+    }
+
+    /// `decodeCacheClears` in `src/guest/x64/cpu.ts`: how many times
+    /// the decode cache reached its limit and was discarded.
+    pub fn decode_cache_clears(&self) -> u64 {
+        self.cache.clears
+    }
+
+    fn blocks_allowed(&self) -> bool {
+        self.host_call.is_none()
+    }
+
+    fn entry_revision(&self) -> Option<u64> {
+        self.callbacks.map(|table| table.entry_revision())
+    }
+
+    /// `isHostCall` in `src/guest/x64/cpu.ts`: the custom predicate,
+    /// or the callback table's `enter` (which notifies entry
+    /// observers and reports whether a bound trap answers).
+    fn is_host_call(&self, start: u64) -> Result<bool, String> {
+        if let Some(predicate) = &self.host_call {
+            return Ok(predicate(start));
+        }
+        match self.callbacks {
+            Some(table) => table.enter(start),
+            None => Ok(false),
+        }
+    }
+
     pub fn run(&mut self, instruction_budget: u64, return_address: Option<u64>, memory: &mut dyn X87Memory) -> GuestExecutionStop {
         let mut instructions = 0u64;
-        let mut checkpoint: Option<Vec<u8>> = None;
-        let mut next_ip: u64 = self.state.instruction_pointer;
-        let mut cache = crate::x64_cache::DecodeCache::new();
+        let mut block: Option<SemanticBlock> = None;
+        let mut block_index = 0usize;
         while instructions < instruction_budget {
-            let start = next_ip;
-            // Decode-cache hit: execute the retained plan.
-            if let Some(entry) = cache.get(start).and_then(|entry| entry.plan) {
-                let snapshot = self.snapshot();
-                checkpoint = Some(snapshot);
+            let start = self.state.instruction_pointer;
+            if return_address == Some(start) {
+                return GuestExecutionStop::Return { instructions, byte_offset: start as i64 };
+            }
+            let revision = self.entry_revision();
+            let block_valid = block
+                .as_ref()
+                .is_some_and(|head| head.revision == revision && head.instructions.get(block_index) == Some(&start));
+            if !block_valid {
+                block = None;
+            }
+            // Assemble a semantic block when this entry has a retained
+            // plan and blocks are allowed (TS `#block` leg).
+            if block.is_none() && self.blocks_allowed() {
+                let has_plan = self.cache.get(start).is_some_and(|entry| entry.plan.is_some());
+                if has_plan {
+                    let callbacks = self.callbacks;
+                    let hooked = move |address: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(address));
+                    block = self.cache.block(start, revision, &hooked);
+                    block_index = 0;
+                }
+            }
+            // Callback entries: which addresses stop as host-calls.
+            if block.is_none() {
+                let callbacks = self.callbacks;
+                let hooked = move |address: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(address));
+                let needs_check = match self.cache.get(start) {
+                    None => true,
+                    Some(_) => !self.cache.entry_unhooked(start, revision, &hooked),
+                };
+                if needs_check {
+                    match self.is_host_call(start) {
+                        Ok(true) => {
+                            return GuestExecutionStop::HostCall { instructions, byte_offset: start as i64 };
+                        }
+                        Ok(false) => {}
+                        Err(detail) => {
+                            return GuestExecutionStop::Exception {
+                                instructions,
+                                exception: quake_contracts::execution::GuestException::Processor {
+                                    vector: 6,
+                                    error_code: None,
+                                    instruction_byte_offset: start as i64,
+                                    detail,
+                                },
+                            };
+                        }
+                    }
+                }
+            }
+            // Stale cached bytes invalidate the block head (TS checks
+            // `retained.decoded.unchanged()`).
+            let decoded_ok = self
+                .cache
+                .get(start)
+                .is_some_and(|entry| cached_unchanged(entry, memory));
+            if block.is_some() && !decoded_ok {
+                // Stale bytes invalidate the block's owner (its head).
+                let head = block.as_ref().map(|head| head.instructions[0]);
+                if let Some(head) = head {
+                    self.cache.clear_block(head);
+                }
+                block = None;
+            }
+            let snapshot = self.snapshot();
+            // Decode-cache hit: execute the retained plan when the
+            // cached bytes still match (stale entries re-decode).
+            let cached_plan = if decoded_ok {
+                self.cache.get(start).and_then(|entry| entry.plan)
+            } else {
+                None
+            };
+            if let Some(entry) = cached_plan {
                 match execute_x64_plan(&entry, memory, self.state).map_err(|error| map_error(error, start)) {
                     Ok(flow) => {
-                        next_ip = match flow {
-                            X64Flow::Branch { target } => target,
-                            _ => entry.next_ip,
-                        };
-                        self.state.instruction_pointer = next_ip;
-                        instructions += 1;
+                        match flow {
+                            X64Flow::Halt => {
+                                self.state.instruction_pointer = entry.next_ip;
+                                return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
+                            }
+                            X64Flow::Trap { vector } => {
+                                self.state.instruction_pointer = entry.next_ip;
+                                return GuestExecutionStop::Exception {
+                                    instructions: instructions + 1,
+                                    exception: quake_contracts::execution::GuestException::Processor {
+                                        vector,
+                                        error_code: None,
+                                        instruction_byte_offset: start as i64,
+                                        detail: "Software breakpoint".to_string(),
+                                    },
+                                };
+                            }
+                            flow => {
+                                let next_ip = match flow {
+                                    X64Flow::Branch { target } => target,
+                                    _ => entry.next_ip,
+                                };
+                                self.state.instruction_pointer = next_ip;
+                                instructions += 1;
+                                if block.is_some() {
+                                    block_index += 1;
+                                    let ends = entry.ends_block
+                                        || block
+                                            .as_ref()
+                                            .is_some_and(|head| block_index >= head.instructions.len());
+                                    if ends {
+                                        block = None;
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     Err(stop) => {
-                        self.restore(checkpoint.as_ref().unwrap());
+                        self.restore(&snapshot);
                         return stop;
                     }
                 }
             }
-            let snapshot = self.snapshot();
-            checkpoint = Some(snapshot);
             let result = self.step(start, memory);
             match result {
-                Ok((flow, consumed)) => {
+                Ok((flow, consumed, bytes)) => {
                     let plan = self.last_plan.take();
-                    // The opcode byte identifies the cached decode for
-                    // diagnostics; plans carry the executable form.
-                    cache.admit(consumed, 0, start, plan);
-                    next_ip = match flow {
-                        X64Flow::Branch { target } => target,
-                        _ => start + consumed as u64,
-                    };
-                    self.state.instruction_pointer = next_ip;
-                    instructions += 1;
+                    let opcode = bytes.first().copied().unwrap_or(0);
+                    self.cache.admit(consumed, opcode, start, plan, &bytes);
+                    // Fresh decodes never continue a block.
+                    block = None;
+                    match flow {
+                        X64Flow::Halt => {
+                            self.state.instruction_pointer = start + consumed as u64;
+                            return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
+                        }
+                        X64Flow::Trap { vector } => {
+                            self.state.instruction_pointer = start + consumed as u64;
+                            return GuestExecutionStop::Exception {
+                                instructions: instructions + 1,
+                                exception: quake_contracts::execution::GuestException::Processor {
+                                    vector,
+                                    error_code: None,
+                                    instruction_byte_offset: start as i64,
+                                    detail: "Software breakpoint".to_string(),
+                                },
+                            };
+                        }
+                        flow => {
+                            let next_ip = match flow {
+                                X64Flow::Branch { target } => target,
+                                _ => start + consumed as u64,
+                            };
+                            self.state.instruction_pointer = next_ip;
+                            instructions += 1;
+                        }
+                    }
                 }
                 Err(stop) => {
-                    self.restore(checkpoint.as_ref().unwrap());
+                    self.restore(&snapshot);
                     return stop;
                 }
             }
-            let _ = &mut checkpoint;
         }
-        self.state.instruction_pointer = next_ip;
+        let next_ip = self.state.instruction_pointer;
         let address = next_ip as i64;
         if let Some(return_address) = return_address {
             if return_address == next_ip {
@@ -108,7 +304,7 @@ impl X64Cpu<'_> {
         X64Operand::Register(X64RegisterOperand { index, width, high_byte: false })
     }
 
-    fn step(&mut self, start: u64, memory: &mut dyn X87Memory) -> Result<(X64Flow, usize), GuestExecutionStop> {
+    fn step(&mut self, start: u64, memory: &mut dyn X87Memory) -> Result<(X64Flow, usize, Vec<u8>), GuestExecutionStop> {
         canonical_address(start).map_err(|error| map_error(error, start))?;
         // Single-step decode: load the opcode byte from memory.
         let code = memory.copy(start, 15).map(|bytes| bytes).map_err(|_| GuestExecutionStop::Exception {
@@ -123,7 +319,9 @@ impl X64Cpu<'_> {
         let mut cursor = X64Cursor::new(&code, start);
         cursor.prefixes().map_err(|e| map_error(e, start))?;
         let flow = self.execute(&mut cursor, memory, start)?;
-        Ok((flow, cursor.consumed()))
+        let consumed = cursor.consumed();
+        let bytes = code[..consumed.min(code.len())].to_vec();
+        Ok((flow, consumed, bytes))
     }
 
     fn planned(
@@ -1028,7 +1226,7 @@ mod tests {
         code[0x100C] = 0x90;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
+        let mut cpu = X64Cpu::new(&mut state);
         let _ = cpu.run(10, None, &mut memory);
         let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
         assert_eq!(eax, 42);
@@ -1053,7 +1251,7 @@ mod tests {
         code[0x42] = 0x33;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
+        let mut cpu = X64Cpu::new(&mut state);
         let _ = cpu.run(50, None, &mut memory);
         assert_eq!(memory.0[0x80..0x83], [0x11, 0x22, 0x33]);
         assert_eq!(state.registers.read(crate::guest_regs::Register::Rcx, 64, false).unwrap(), 0);
@@ -1071,7 +1269,7 @@ mod tests {
         code[0x1005] = 0xc9;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
+        let mut cpu = X64Cpu::new(&mut state);
         let _ = cpu.run(10, None, &mut memory);
         let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
         assert_eq!(eax, 7);
@@ -1090,7 +1288,7 @@ mod tests {
         code[0x1005] = 0x00;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
+        let mut cpu = X64Cpu::new(&mut state);
         let stop = cpu.run(10, None, &mut memory);
         assert!(matches!(stop, GuestExecutionStop::Budget { .. } | GuestExecutionStop::Return { .. } | GuestExecutionStop::Unsupported { .. }));
     }

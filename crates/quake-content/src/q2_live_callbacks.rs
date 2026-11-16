@@ -507,7 +507,7 @@ pub fn species_die_move_with_rand(
         "monster_supertank" => Some("supertank_move_death"),
         "monster_boss2" => Some("boss2_move_death"),
         "monster_jorg" => Some("jorg_move_death"),
-        "monster_makron" => Some("makron_move_death"),
+        "monster_makron" => Some("makron_move_death2"),
         "misc_actor" => Some(if rand < 0.5 { "actor_move_death1" } else { "actor_move_death2" }),
         "misc_insane" => Some("insane_move_stand_death"),
         "monster_infantry" => Some(infantry_die_move(rand)),
@@ -567,7 +567,7 @@ pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<
             "boss2_move_attack_rocket"
         }),
         "monster_jorg" => Some(if base_monsters::jorg_attack_first(rand) {
-            "jorg_move_attack1"
+            "jorg_move_start_attack1"
         } else {
             "jorg_move_attack2"
         }),
@@ -586,6 +586,27 @@ pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<
 /// Returns the sound path for standard species.
 pub fn species_sight(classname: &str) -> Option<&'static str> {
     base_monsters::species_sight(classname)
+}
+
+/// Tiered pain sound for one tick (host emits through the sound seam).
+pub fn species_pain_sound_live(
+    classname: &str,
+    kind: &str,
+    damage: f64,
+    rand: f64,
+    health: f64,
+) -> Option<&'static str> {
+    base_monsters::pain_sound_decision(classname, kind, damage, rand, health)
+}
+
+/// Death sound for one tick (host emits through the sound seam).
+pub fn species_death_sound_live(kind: &str, rand: f64) -> Option<&'static str> {
+    base_monsters::death_sound_decision(kind, rand)
+}
+
+/// Sight dispatch plan for one tick.
+pub fn species_sight_plan(classname: &str, kind: &str) -> base_monsters::SightPlan {
+    base_monsters::sight_plan(classname, kind)
 }
 
 // ---------------------------------------------------------------------------

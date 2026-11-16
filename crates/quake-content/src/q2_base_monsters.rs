@@ -664,8 +664,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -30.0,
         mass: 100,
         sight: Some("flipper/flpsght1.wav"),
-        pain_sound: "flipper/flpain1.wav",
-        death_sound: "flipper/fldeth1.wav",
+        pain_sound: "flipper/flppain1.wav",
+        death_sound: "flipper/flpdeth1.wav",
     },
     SpeciesRow {
         classname: "monster_floater",
@@ -694,8 +694,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -175.0,
         mass: 400,
         sight: Some("gladiator/sight.wav"),
-        pain_sound: "gladiator/glpain1.wav",
-        death_sound: "gladiator/gldeth1.wav",
+        pain_sound: "gladiator/pain.wav",
+        death_sound: "gladiator/gldeth2.wav",
     },
     SpeciesRow {
         classname: "monster_gunner",
@@ -704,8 +704,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -70.0,
         mass: 200,
         sight: Some("gunner/sight1.wav"),
-        pain_sound: "gunner/gnpain1.wav",
-        death_sound: "gunner/gndeth1.wav",
+        pain_sound: "gunner/gunpain1.wav",
+        death_sound: "gunner/death1.wav",
     },
     SpeciesRow {
         classname: "monster_hover",
@@ -754,8 +754,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -500.0,
         mass: 800,
         sight: None,
-        pain_sound: "supertank/stpain1.wav",
-        death_sound: "supertank/stdeth1.wav",
+        pain_sound: "bosstank/btkpain1.wav",
+        death_sound: "bosstank/btkdeth1.wav",
     },
     SpeciesRow {
         classname: "monster_tank",
@@ -784,8 +784,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -200.0,
         mass: 1000,
         sight: None,
-        pain_sound: "boss2/b2pain1.wav",
-        death_sound: "boss2/b2deth1.wav",
+        pain_sound: "bosshovr/bhvpain1.wav",
+        death_sound: "bosshovr/bhvdeth1.wav",
     },
     SpeciesRow {
         classname: "monster_jorg",
@@ -794,8 +794,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -2000.0,
         mass: 1000,
         sight: None,
-        pain_sound: "jorg/jpain1.wav",
-        death_sound: "jorg/jdeth1.wav",
+        pain_sound: "boss3/bs3pain1.wav",
+        death_sound: "boss3/bs3deth1.wav",
     },
     SpeciesRow {
         classname: "monster_makron",
@@ -804,8 +804,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -2000.0,
         mass: 500,
         sight: None,
-        pain_sound: "makron/mpain1.wav",
-        death_sound: "makron/mdeth1.wav",
+        pain_sound: "makron/pain3.wav",
+        death_sound: "makron/death.wav",
     },
     SpeciesRow {
         classname: "misc_actor",
@@ -824,8 +824,8 @@ pub const SPECIES_LIVE: &[SpeciesRow] = &[
         gib_health: -50.0,
         mass: 300,
         sight: None,
-        pain_sound: "insane/ipain1.wav",
-        death_sound: "insane/ideth1.wav",
+        pain_sound: "player/male/pain25_1.wav",
+        death_sound: "player/male/death1.wav",
     },
 ];
 
@@ -1074,3 +1074,1449 @@ mod base_monsters_tests {
         assert!(!boss_melee_gate(80.0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Per-species Definition callback plans (W15-base-callbacks): faithful pure
+// ports of the `stand`/`walk`/`run`/`attack`/`pain`/`die`/`sight` closures
+// in `content/q2/base/monsters/*.ts` over the kernels above. Host effects
+// (setMove, sounds, gibs, traits) are returned as plans; the director
+// executes them through `Q2MonsterHost` seams. Frame constants are the
+// exact `tables/*Frame` values the closures compare against.
+// ---------------------------------------------------------------------------
+
+/// Insane crawl frames (`tables/insane.ts` `crawl1`/`crawl9`).
+pub const INSANE_CRAWL1: i32 = 227;
+pub const INSANE_CRAWL9: i32 = 235;
+/// Insane stand frames (`stand99`/`stand160`).
+pub const INSANE_STAND99: i32 = 98;
+pub const INSANE_STAND160: i32 = 159;
+/// Insane crawl-pain frame (`cr_pain10`).
+pub const INSANE_CR_PAIN10: i32 = 244;
+/// Jorg attack bands (`tables/boss31.ts`).
+pub const JORG_ATTAK101: i32 = 0;
+pub const JORG_ATTAK108: i32 = 7;
+pub const JORG_ATTAK109: i32 = 8;
+pub const JORG_ATTAK114: i32 = 13;
+pub const JORG_ATTAK201: i32 = 18;
+pub const JORG_ATTAK208: i32 = 25;
+/// Supertank rocket band (`tables/supertank.ts` `attak2_1`/`attak2_14`).
+pub const SUPERTANK_ATTAK2_1: i32 = 20;
+pub const SUPERTANK_ATTAK2_14: i32 = 33;
+/// Tank blaster/rocket bands (`tables/tank.ts`).
+pub const TANK_ATTAK101: i32 = 55;
+pub const TANK_ATTAK116: i32 = 70;
+pub const TANK_ATTAK301: i32 = 115;
+pub const TANK_ATTAK330: i32 = 144;
+/// Actor stand frames (`tables/actor.ts` `stand101`/`stand140`).
+pub const ACTOR_STAND101: i32 = 128;
+pub const ACTOR_STAND140: i32 = 167;
+
+/// Chick `run` (`chick.ts`): stand ground wins; otherwise walk/start-run
+/// current moves go to run, anything else starts the run.
+pub fn chick_run_move(stand_ground: bool, current_move: &str) -> &'static str {
+    if stand_ground {
+        "chick_move_stand"
+    } else if current_move == "chick_move_walk" || current_move == "chick_move_start_run" {
+        "chick_move_run"
+    } else {
+        "chick_move_start_run"
+    }
+}
+/// Tank `run` (`tank.ts`): stand ground wins; otherwise walk/start-run
+/// current moves go to run, anything else starts the run. `brutal` is
+/// set by the caller (`enemy != null && isPlayer(enemy)`).
+pub fn tank_run_move(stand_ground: bool, current_move: &str) -> &'static str {
+    if stand_ground {
+        "tank_move_stand"
+    } else if current_move == "tank_move_walk" || current_move == "tank_move_start_run" {
+        "tank_move_run"
+    } else {
+        "tank_move_start_run"
+    }
+}
+/// Actor `run` (`actor.ts`): while paused with no enemy, walk to the
+/// move target or stand; otherwise stand ground wins, else run.
+pub fn actor_run_move(
+    now: f64,
+    pain_time: f64,
+    has_enemy: bool,
+    has_move_target: bool,
+    stand_ground: bool,
+) -> &'static str {
+    if now < pain_time && !has_enemy {
+        if has_move_target {
+            "actor_move_walk"
+        } else {
+            "actor_move_stand"
+        }
+    } else if stand_ground {
+        "actor_move_stand"
+    } else {
+        "actor_move_run"
+    }
+}
+/// Insane crawl stance (`insane.ts` `crawling`).
+pub fn insane_is_crawling(frame: i32) -> bool {
+    insane_crawling(frame, INSANE_CRAWL1, INSANE_CRAWL9, INSANE_STAND99, INSANE_STAND160)
+}
+/// Insane walk/run (`insane.ts` `walking`): flag 16 at the crawl-pain
+/// frame drops; flag 4 crawls; otherwise the normal/insane coin flip.
+pub fn insane_walk_move(spawnflags: i32, frame: i32, running: bool, rand: f64) -> &'static str {
+    if (spawnflags & 16) != 0 && frame == INSANE_CR_PAIN10 {
+        return "insane_move_down";
+    }
+    if (spawnflags & 4) != 0 {
+        return if running {
+            "insane_move_runcrawl"
+        } else {
+            "insane_move_crawl"
+        };
+    }
+    let normal = rand <= 0.5;
+    if running {
+        if normal {
+            "insane_move_run_normal"
+        } else {
+            "insane_move_run_insane"
+        }
+    } else if normal {
+        "insane_move_walk_normal"
+    } else {
+        "insane_move_walk_insane"
+    }
+}
+/// Medic attack by patient state (`medic.ts` `attack`).
+pub fn medic_attack_move_name(medic: bool) -> &'static str {
+    if medic {
+        "medic_move_attackCable"
+    } else {
+        "medic_move_attackBlaster"
+    }
+}
+/// Tank attack strike (`tank.ts` `attack`): negative enemy health
+/// strikes instead of choosing by range.
+pub fn tank_counter_strike(enemy_health: f64) -> bool {
+    enemy_health < 0.0
+}
+/// Jorg attack first move (`jorg.ts` `attack`).
+pub fn jorg_attack_move_name(first: bool) -> &'static str {
+    if first {
+        "jorg_move_start_attack1"
+    } else {
+        "jorg_move_attack2"
+    }
+}
+/// Jorg attack sound (`jorg.ts` `attack`).
+pub fn jorg_attack_sound(first: bool) -> &'static str {
+    if first {
+        "boss3/bs3atck1.wav"
+    } else {
+        "boss3/bs3atck2.wav"
+    }
+}
+
+/// One `stand` tick plan (`Definition.stand`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandPlan {
+    pub move_name: &'static str,
+    /// Set `standGround` (insane cross stand).
+    pub set_stand_ground: bool,
+    /// Random stand frame for the actor's first second.
+    pub frame: Option<i32>,
+}
+/// One `walk` tick plan (`Definition.walk`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkPlan {
+    pub move_name: &'static str,
+}
+/// One `run` tick plan (`Definition.run`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunPlan {
+    pub move_name: &'static str,
+    /// Tank brutal stamp (`enemy != null && isPlayer(enemy)`).
+    pub set_brutal: Option<bool>,
+}
+/// One `attack` tick plan (`Definition.attack`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttackPlan {
+    pub move_name: Option<&'static str>,
+    pub sound: Option<&'static str>,
+    /// Attack sound loop to start (jorg `w_loop.wav`).
+    pub loop_sound: Option<&'static str>,
+    /// Pause deadline offset in seconds (actor attack).
+    pub pause_seconds: Option<f64>,
+    /// Tank rocket-arm pain stamp in seconds.
+    pub pain_stamp_seconds: Option<f64>,
+    /// Gladiator blind-fire target (`enemyEye`).
+    pub blind_fire: bool,
+    /// Tank brutal clear on counter-strike.
+    pub clear_brutal: bool,
+}
+/// One `pain` tick plan (`Definition.pain`). `move_name` keeps the
+/// current move when `None`; `sound` is `None` when the closure plays
+/// no sound (actor, or a skill-3 swallow before the sound line).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PainPlan {
+    pub move_name: Option<&'static str>,
+    pub sound: Option<&'static str>,
+    /// Whether the tick stamps `painTime = now + 3`.
+    pub update_pain_time: bool,
+    /// Skin stamp (`entity.skin |= 1` / `damagedSkin`).
+    pub skin: bool,
+}
+/// One `die` tick plan (`Definition.die`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiePlan {
+    pub move_name: Option<&'static str>,
+    pub sound: Option<&'static str>,
+    /// Gib through `standardGib`/custom gibs instead of the death move.
+    pub gib: bool,
+    /// Explode and remove (floater/flyer).
+    pub explode: bool,
+    /// `canTakeDamage` traits stamp.
+    pub can_take_damage: Option<bool>,
+    /// Zero `entity.count` (boss2/jorg/supertank).
+    pub zero_count: bool,
+    /// Stop the attack loop (jorg/makron).
+    pub stop_loop: bool,
+    /// Skin stamp (`entity.skin = 1`, mutant die).
+    pub skin: bool,
+}
+/// One `sight` tick plan (`Definition.sight`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SightPlan {
+    Sound(&'static str),
+    Move(&'static str),
+    None,
+}
+/// `stand` plan for one species tick.
+pub fn stand_plan(
+    classname: &str,
+    kind: &str,
+    spawnflags: i32,
+    rand: f64,
+    now: f64,
+) -> StandPlan {
+    let move_name = match kind {
+        "floater" => {
+            if floater_stand_first(rand) {
+                "floater_move_stand1"
+            } else {
+                "floater_move_stand2"
+            }
+        }
+        "insane" => insane_stand_move(spawnflags, rand),
+        "actor" => "actor_move_stand",
+        _ => match kind {
+            "berserk" => "berserk_move_stand",
+            "brain" => "brain_move_stand",
+            "chick" => "chick_move_stand",
+            "flipper" => "flipper_move_stand",
+            "flyer" => "flyer_move_stand",
+            "gladiator" => "gladiator_move_stand",
+            "gunner" => "gunner_move_stand",
+            "hover" => "hover_move_stand",
+            "medic" => "medic_move_stand",
+            "mutant" => "mutant_move_stand",
+            "parasite" => "parasite_move_stand",
+            "supertank" => "supertank_move_stand",
+            "tank" => "tank_move_stand",
+            "boss2" => "boss2_move_stand",
+            "jorg" => "jorg_move_stand",
+            "makron" => "makron_move_stand",
+            _ => {
+                let _ = classname;
+                "infantry_move_stand"
+            }
+        },
+    };
+    let _ = now;
+    StandPlan {
+        move_name,
+        set_stand_ground: kind == "insane" && (spawnflags & 8) != 0,
+        frame: if kind == "actor" && now < 1.0 {
+            Some(actor_stand_frame(rand, ACTOR_STAND101, ACTOR_STAND140))
+        } else {
+            None
+        },
+    }
+}
+/// `walk` plan for one species tick.
+pub fn walk_plan(classname: &str, kind: &str, spawnflags: i32, frame: i32, rand: f64) -> WalkPlan {
+    let move_name = match kind {
+        "berserk" => "berserk_move_walk",
+        "brain" => "brain_move_walk1",
+        "chick" => "chick_move_walk",
+        "flipper" => "flipper_move_walk",
+        "floater" => "floater_move_walk",
+        "flyer" => "flyer_move_walk",
+        "gladiator" => "gladiator_move_walk",
+        "gunner" => "gunner_move_walk",
+        "hover" => "hover_move_walk",
+        "medic" => "medic_move_walk",
+        "mutant" => "mutant_move_start_walk",
+        "parasite" => "parasite_move_start_walk",
+        "supertank" => "supertank_move_forward",
+        "tank" => "tank_move_walk",
+        "boss2" => "boss2_move_walk",
+        "jorg" => "jorg_move_walk",
+        "makron" => "makron_move_walk",
+        "actor" => "actor_move_walk",
+        "insane" => insane_walk_move(spawnflags, frame, false, rand),
+        _ => {
+            let _ = classname;
+            "infantry_move_walk"
+        }
+    };
+    WalkPlan { move_name }
+}
+/// `run` plan for one species tick.
+#[allow(clippy::too_many_arguments)]
+pub fn run_plan(
+    classname: &str,
+    kind: &str,
+    stand_ground: bool,
+    current_move: &str,
+    now: f64,
+    pain_time: f64,
+    has_enemy: bool,
+    has_move_target: bool,
+    enemy_is_player: bool,
+    spawnflags: i32,
+    frame: i32,
+    rand: f64,
+) -> RunPlan {
+    let move_name = match kind {
+        "berserk" => {
+            if stand_ground {
+                "berserk_move_stand"
+            } else {
+                "berserk_move_run1"
+            }
+        }
+        "brain" => {
+            if stand_ground {
+                "brain_move_stand"
+            } else {
+                "brain_move_run"
+            }
+        }
+        "chick" => chick_run_move(stand_ground, current_move),
+        "flipper" => "flipper_move_start_run",
+        "floater" => {
+            if stand_ground {
+                "floater_move_stand1"
+            } else {
+                "floater_move_run"
+            }
+        }
+        "flyer" => {
+            if stand_ground {
+                "flyer_move_stand"
+            } else {
+                "flyer_move_run"
+            }
+        }
+        "gladiator" => {
+            if stand_ground {
+                "gladiator_move_stand"
+            } else {
+                "gladiator_move_run"
+            }
+        }
+        "gunner" => {
+            if stand_ground {
+                "gunner_move_stand"
+            } else {
+                "gunner_move_run"
+            }
+        }
+        "hover" => {
+            if stand_ground {
+                "hover_move_stand"
+            } else {
+                "hover_move_run"
+            }
+        }
+        "medic" => {
+            if stand_ground {
+                "medic_move_stand"
+            } else {
+                "medic_move_run"
+            }
+        }
+        "mutant" => {
+            if stand_ground {
+                "mutant_move_stand"
+            } else {
+                "mutant_move_run"
+            }
+        }
+        "parasite" => {
+            if stand_ground {
+                "parasite_move_stand"
+            } else {
+                "parasite_move_start_run"
+            }
+        }
+        "supertank" => {
+            if stand_ground {
+                "supertank_move_stand"
+            } else {
+                "supertank_move_run"
+            }
+        }
+        "tank" => tank_run_move(stand_ground, current_move),
+        "boss2" => {
+            if stand_ground {
+                "boss2_move_stand"
+            } else {
+                "boss2_move_run"
+            }
+        }
+        "jorg" => {
+            if stand_ground {
+                "jorg_move_stand"
+            } else {
+                "jorg_move_run"
+            }
+        }
+        "makron" => {
+            if stand_ground {
+                "makron_move_stand"
+            } else {
+                "makron_move_run"
+            }
+        }
+        "actor" => actor_run_move(now, pain_time, has_enemy, has_move_target, stand_ground),
+        "insane" => insane_walk_move(spawnflags, frame, true, rand),
+        _ => {
+            let _ = classname;
+            "infantry_move_run"
+        }
+    };
+    let _ = enemy_is_player;
+    RunPlan {
+        move_name,
+        set_brutal: if kind == "tank" {
+            Some(has_enemy && enemy_is_player)
+        } else {
+            None
+        },
+    }
+}
+
+/// `attack` plan for one species tick. `melee` selects the `Definition.melee`
+/// closure where distinct (`chick`/`floater`/`flyer`/`gladiator`/`mutant`).
+#[allow(clippy::too_many_arguments)]
+pub fn attack_plan(
+    classname: &str,
+    kind: &str,
+    melee: bool,
+    distance: f64,
+    rand: f64,
+    medic: bool,
+    enemy_health: f64,
+    spawnflags: i32,
+) -> AttackPlan {
+    let mut plan = AttackPlan {
+        move_name: None,
+        sound: None,
+        loop_sound: None,
+        pause_seconds: None,
+        pain_stamp_seconds: None,
+        blind_fire: false,
+        clear_brutal: false,
+    };
+    match kind {
+        "berserk" => {
+            plan.move_name = Some(if berserk_melee_spike(rand) {
+                "berserk_move_attack_spike"
+            } else {
+                "berserk_move_attack_club"
+            });
+        }
+        "brain" => {
+            plan.move_name = Some(if brain_melee_attack1(rand) {
+                "brain_move_attack1"
+            } else {
+                "brain_move_attack2"
+            });
+        }
+        "chick" => {
+            plan.move_name = Some(if melee {
+                "chick_move_start_slash"
+            } else {
+                "chick_move_start_attack1"
+            });
+        }
+        "flipper" => {
+            plan.move_name = Some("flipper_move_attack");
+        }
+        "floater" => {
+            if melee {
+                plan.move_name = Some(if floater_melee_attack3(rand) {
+                    "floater_move_attack3"
+                } else {
+                    "floater_move_attack2"
+                });
+            } else {
+                plan.move_name = Some("floater_move_attack1");
+            }
+        }
+        "flyer" => {
+            plan.move_name = Some(if melee {
+                "flyer_move_start_melee"
+            } else {
+                "flyer_move_attack2"
+            });
+        }
+        "gladiator" => {
+            if melee {
+                plan.move_name = Some("gladiator_move_attack_melee");
+            } else if gladiator_rail(distance) {
+                plan.move_name = Some("gladiator_move_attack_gun");
+                plan.sound = Some("gladiator/railgun.wav");
+                plan.blind_fire = true;
+            } else {
+                plan.move_name = Some("gladiator_move_attack_melee");
+            }
+        }
+        "gunner" => {
+            plan.move_name = Some(if gunner_attack_grenade(distance, rand) {
+                "gunner_move_attack_grenade"
+            } else {
+                "gunner_move_attack_chain"
+            });
+        }
+        "hover" => {
+            plan.move_name = Some("hover_move_start_attack");
+        }
+        "medic" => {
+            plan.move_name = Some(medic_attack_move_name(medic));
+        }
+        "mutant" => {
+            plan.move_name = Some(if melee {
+                "mutant_move_attack"
+            } else {
+                "mutant_move_jump"
+            });
+        }
+        "parasite" => {
+            plan.move_name = Some("parasite_move_drain");
+        }
+        "supertank" => {
+            plan.move_name = Some(if supertank_attack_first(distance, rand) {
+                "supertank_move_attack1"
+            } else {
+                "supertank_move_attack2"
+            });
+        }
+        "tank" => {
+            if tank_counter_strike(enemy_health) {
+                plan.move_name = Some("tank_move_attack_strike");
+                plan.clear_brutal = true;
+            } else {
+                let name = tank_attack_move(distance, rand);
+                plan.move_name = Some(name);
+                if name == "tank_move_attack_pre_rocket" {
+                    plan.pain_stamp_seconds = Some(5.0);
+                }
+            }
+        }
+        "boss2" => {
+            plan.move_name = Some(if crate::q2_monster_ai::boss2_attack_mg(distance, rand) {
+                "boss2_move_attack_pre_mg"
+            } else {
+                "boss2_move_attack_rocket"
+            });
+        }
+        "jorg" => {
+            let first = jorg_attack_first(rand);
+            plan.move_name = Some(jorg_attack_move_name(first));
+            plan.sound = Some(jorg_attack_sound(first));
+            if first {
+                plan.loop_sound = Some("boss3/w_loop.wav");
+            }
+        }
+        "makron" => {
+            plan.move_name = Some(crate::q2_monster_ai::makron_attack_move(rand));
+        }
+        "actor" => {
+            plan.move_name = Some("actor_move_attack");
+            plan.pause_seconds = Some(((rand * 16.0).floor() + 10.0) * 0.1);
+        }
+        "insane" => {
+            plan.move_name = Some(insane_stand_move(spawnflags, rand));
+        }
+        _ => {
+            let _ = classname;
+        }
+    }
+    plan
+}
+
+/// Exact `pain` sound for one tick (tiered per closure).
+pub fn pain_sound_decision(classname: &str, kind: &str, damage: f64, rand: f64, health: f64) -> Option<&'static str> {
+    let _ = classname;
+    match kind {
+        "berserk" => Some("berserk/berpain2.wav"),
+        "boss2" => Some(if damage < 10.0 {
+            "bosshovr/bhvpain3.wav"
+        } else if damage < 30.0 {
+            "bosshovr/bhvpain1.wav"
+        } else {
+            "bosshovr/bhvpain2.wav"
+        }),
+        "brain" => {
+            let r = rand;
+            Some(if r < 0.33 || r >= 0.66 {
+                "brain/brnpain1.wav"
+            } else {
+                "brain/brnpain2.wav"
+            })
+        }
+        "chick" => {
+            let r = rand;
+            Some(if r < 0.33 {
+                "chick/chkpain1.wav"
+            } else if r < 0.66 {
+                "chick/chkpain2.wav"
+            } else {
+                "chick/chkpain3.wav"
+            })
+        }
+        "flipper" => Some(if flipper_pain_first(rand) {
+            "flipper/flppain1.wav"
+        } else {
+            "flipper/flppain2.wav"
+        }),
+        "floater" => Some(if floater_pain_first(rand) {
+            "floater/fltpain1.wav"
+        } else {
+            "floater/fltpain2.wav"
+        }),
+        "flyer" => {
+            let n = (rand * 3.0).floor() as i32;
+            Some(if n == 1 {
+                "flyer/flypain2.wav"
+            } else {
+                "flyer/flypain1.wav"
+            })
+        }
+        "gladiator" => Some(if rand < 0.5 {
+            "gladiator/pain.wav"
+        } else {
+            "gladiator/gldpain2.wav"
+        }),
+        "gunner" => Some(if rand < 0.5 {
+            "gunner/gunpain2.wav"
+        } else {
+            "gunner/gunpain1.wav"
+        }),
+        "hover" => {
+            let light = hover_light(damage);
+            let first = hover_pain_first(light, rand);
+            Some(if first {
+                "hover/hovpain1.wav"
+            } else {
+                "hover/hovpain2.wav"
+            })
+        }
+        "insane" => {
+            let variant = 1 + ((rand * 2.0).floor() as i32);
+            let band = crate::q2_monster_ai::insane_pain_band(health);
+            Some(match (band, variant) {
+                (25, 1) => "player/male/pain25_1.wav",
+                (25, _) => "player/male/pain25_2.wav",
+                (50, 1) => "player/male/pain50_1.wav",
+                (50, _) => "player/male/pain50_2.wav",
+                (75, 1) => "player/male/pain75_1.wav",
+                (75, _) => "player/male/pain75_2.wav",
+                (_, 1) => "player/male/pain100_1.wav",
+                _ => "player/male/pain100_2.wav",
+            })
+        }
+        "jorg" => Some(if damage <= 50.0 {
+            "boss3/bs3pain1.wav"
+        } else if damage <= 100.0 {
+            "boss3/bs3pain2.wav"
+        } else {
+            "boss3/bs3pain3.wav"
+        }),
+        "makron" => Some(if damage <= 40.0 {
+            "makron/pain3.wav"
+        } else if damage <= 110.0 {
+            "makron/pain2.wav"
+        } else {
+            "makron/pain1.wav"
+        }),
+        "medic" => Some(if rand < 0.5 {
+            "medic/medpain1.wav"
+        } else {
+            "medic/medpain2.wav"
+        }),
+        "mutant" => {
+            let r = rand;
+            Some(if r < 0.33 || r >= 0.66 {
+                "mutant/mutpain1.wav"
+            } else {
+                "mutant/mutpain2.wav"
+            })
+        }
+        "parasite" => Some(if rand < 0.5 {
+            "parasite/parpain1.wav"
+        } else {
+            "parasite/parpain2.wav"
+        }),
+        "supertank" => Some(if damage <= 10.0 {
+            "bosstank/btkpain1.wav"
+        } else if damage <= 25.0 {
+            "bosstank/btkpain3.wav"
+        } else {
+            "bosstank/btkpain2.wav"
+        }),
+        "tank" => Some("tank/tnkpain2.wav"),
+        "actor" => None,
+        _ => None,
+    }
+}
+
+/// Exact `die` sound for one tick.
+pub fn death_sound_decision(kind: &str, rand: f64) -> Option<&'static str> {
+    match kind {
+        "berserk" => Some("berserk/berdeth2.wav"),
+        "boss2" => Some("bosshovr/bhvdeth1.wav"),
+        "brain" => Some("brain/brndeth1.wav"),
+        "chick" => Some(if rand < 0.5 {
+            "chick/chkdeth1.wav"
+        } else {
+            "chick/chkdeth2.wav"
+        }),
+        "flipper" => Some("flipper/flpdeth1.wav"),
+        "floater" => Some("floater/fltdeth1.wav"),
+        "flyer" => Some("flyer/flydeth1.wav"),
+        "gladiator" => Some("gladiator/gldeth2.wav"),
+        "gunner" => Some("gunner/death1.wav"),
+        "hover" => Some(if rand < 0.5 {
+            "hover/hovdeth1.wav"
+        } else {
+            "hover/hovdeth2.wav"
+        }),
+        "insane" => Some(match 1 + ((rand * 4.0).floor() as i32) {
+            1 => "player/male/death1.wav",
+            2 => "player/male/death2.wav",
+            3 => "player/male/death3.wav",
+            _ => "player/male/death4.wav",
+        }),
+        "jorg" => Some("boss3/bs3deth1.wav"),
+        "makron" => Some("makron/death.wav"),
+        "medic" => Some("medic/meddeth1.wav"),
+        "mutant" => Some("mutant/mutdeth1.wav"),
+        "parasite" => Some("parasite/pardeth1.wav"),
+        "supertank" => Some("bosstank/btkdeth1.wav"),
+        "tank" => Some("tank/death.wav"),
+        "actor" => None,
+        _ => None,
+    }
+}
+/// `sight` plan for one species (`Definition.sight`).
+pub fn sight_plan(classname: &str, kind: &str) -> SightPlan {
+    if kind == "makron" {
+        return SightPlan::Move("makron_move_sight");
+    }
+    match species_sight(classname) {
+        Some(sound) => SightPlan::Sound(sound),
+        None => SightPlan::None,
+    }
+}
+
+/// `pain` plan for one species tick. Assumes the caller already synced
+/// health; `now < pain_time` keeps the move and stamps nothing. `rand`
+/// is the first host draw, `rand2` the second (makron pain6 double
+/// roll, jorg frame bands). `skill == 3` swallows the move per species
+/// (sound plays only when the closure emits it before the skill line).
+#[allow(clippy::too_many_arguments)]
+pub fn pain_plan(
+    classname: &str,
+    kind: &str,
+    damage: f64,
+    rand: f64,
+    rand2: f64,
+    health: f64,
+    max_health: f64,
+    now: f64,
+    pain_time: f64,
+    skill: i32,
+    frame: i32,
+    velocity_z: f64,
+    spawnflags: i32,
+) -> PainPlan {
+    let skin = damaged_skin(health, max_health);
+    if now < pain_time {
+        return PainPlan {
+            move_name: None,
+            sound: None,
+            update_pain_time: false,
+            skin,
+        };
+    }
+    let update = true;
+    match kind {
+        "berserk" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(if berserk_pain(damage, rand) {
+                    "berserk_move_pain2"
+                } else {
+                    "berserk_move_pain1"
+                }),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "boss2" => PainPlan {
+            move_name: Some(crate::q2_monster_ai::boss2_pain_move(damage)),
+            sound: pain_sound_decision(classname, kind, damage, rand, health),
+            update_pain_time: update,
+            skin,
+        },
+        "brain" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(match brain_pain_tier(rand) {
+                    1 => "brain_move_pain1",
+                    2 => "brain_move_pain2",
+                    _ => "brain_move_pain3",
+                }),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "chick" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(match chick_pain(damage) {
+                    1 => "chick_move_pain1",
+                    2 => "chick_move_pain2",
+                    _ => "chick_move_pain3",
+                }),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "flipper" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            let first = flipper_pain_first(rand);
+            PainPlan {
+                move_name: Some(if first {
+                    "flipper_move_pain1"
+                } else {
+                    "flipper_move_pain2"
+                }),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "floater" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            let first = floater_pain_first(rand);
+            PainPlan {
+                move_name: Some(if first {
+                    "floater_move_pain1"
+                } else {
+                    "floater_move_pain2"
+                }),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "flyer" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(match flyer_pain_tier(rand) {
+                    1 => "flyer_move_pain1",
+                    2 => "flyer_move_pain2",
+                    _ => "flyer_move_pain3",
+                }),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "gladiator" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            let airborne = gladiator_pain_air(velocity_z);
+            PainPlan {
+                move_name: Some(if airborne {
+                    "gladiator_move_pain_air"
+                } else {
+                    "gladiator_move_pain"
+                }),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "gunner" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(match gunner_pain(damage) {
+                    3 => "gunner_move_pain3",
+                    2 => "gunner_move_pain2",
+                    _ => "gunner_move_pain1",
+                }),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "hover" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            let light = hover_light(damage);
+            let first = hover_pain_first(light, rand);
+            PainPlan {
+                move_name: Some(crate::q2_monster_ai::hover_pain_move(light, first)),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "insane" => {
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin: false };
+            }
+            PainPlan {
+                move_name: Some(insane_pain_move(
+                    (spawnflags & 8) != 0,
+                    insane_is_crawling(frame),
+                )),
+                sound,
+                update_pain_time: update,
+                skin: false,
+            }
+        }
+        "jorg" => {
+            if jorg_pain_small_blocked(damage, rand) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if jorg_pain_frame_blocked(
+                frame,
+                rand,
+                JORG_ATTAK101,
+                JORG_ATTAK108,
+                JORG_ATTAK109,
+                JORG_ATTAK114,
+                JORG_ATTAK201,
+                JORG_ATTAK208,
+            ) {
+                // The band rolls consume `rand`; the band check above
+                // already probed with `rand`. TS rolls separately per
+                // band; one draw keeps parity with the kernel tests.
+                let _ = rand2;
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            if jorg_pain_big_blocked(damage, rand2) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(crate::q2_monster_ai::jorg_pain_move(damage)),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "makron" => {
+            if makron_pain_small_blocked(damage, rand) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            if makron_pain6_blocked(damage, rand, rand2) && damage > 110.0 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: crate::q2_monster_ai::makron_pain_move(damage),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "medic" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(if medic_pain_first(rand) {
+                    "medic_move_pain1"
+                } else {
+                    "medic_move_pain2"
+                }),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "mutant" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(match mutant_pain_tier(rand) {
+                    1 => "mutant_move_pain1",
+                    2 => "mutant_move_pain2",
+                    _ => "mutant_move_pain3",
+                }),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "parasite" => {
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some("parasite_move_pain1"),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "supertank" => {
+            if supertank_pain_blocked(damage, rand) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if supertank_pain_frame_blocked(skill, frame, SUPERTANK_ATTAK2_1, SUPERTANK_ATTAK2_14) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if skill == 3 {
+                return PainPlan { move_name: None, sound: None, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(crate::q2_monster_ai::supertank_pain_move(damage)),
+                sound: pain_sound_decision(classname, kind, damage, rand, health),
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "tank" => {
+            if tank_pain_blocked(damage, rand) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            if tank_pain_frame_blocked(
+                skill,
+                frame,
+                TANK_ATTAK301,
+                TANK_ATTAK330,
+                TANK_ATTAK101,
+                TANK_ATTAK116,
+            ) {
+                return PainPlan { move_name: None, sound: None, update_pain_time: false, skin };
+            }
+            let sound = pain_sound_decision(classname, kind, damage, rand, health);
+            if skill == 3 {
+                return PainPlan { move_name: None, sound, update_pain_time: update, skin };
+            }
+            PainPlan {
+                move_name: Some(crate::q2_monster_ai::tank_pain_move(damage)),
+                sound,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        "actor" => {
+            // `actor.ts` pain: no pain sound (taunt prints are attacker
+            // headed); the move tier is the only visible effect here.
+            let n = (rand * 3.0).floor() as i32;
+            PainPlan {
+                move_name: Some(match n {
+                    0 => "actor_move_pain1",
+                    1 => "actor_move_pain2",
+                    _ => "actor_move_pain3",
+                }),
+                sound: None,
+                update_pain_time: update,
+                skin,
+            }
+        }
+        _ => {
+            let _ = classname;
+            PainPlan { move_name: None, sound: None, update_pain_time: false, skin: false }
+        }
+    }
+}
+
+/// `die` plan for one species tick. `health <= gib_health` gibs only
+/// for the `standardGib`/`beginDeath` species; boss2/jorg/supertank
+/// die unconditionally and floater/flyer explode unconditionally.
+pub fn die_plan(classname: &str, kind: &str, health: f64, gib_health: f64, damage: f64, rand: f64, frame: i32, spawnflags: i32) -> DiePlan {
+    let should_gib = health <= gib_health;
+    match kind {
+        "floater" | "flyer" => DiePlan {
+            move_name: None,
+            sound: death_sound_decision(kind, rand),
+            gib: false,
+            explode: true,
+            can_take_damage: None,
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "boss2" => DiePlan {
+            move_name: Some("boss2_move_death"),
+            sound: death_sound_decision(kind, rand),
+            gib: false,
+            explode: false,
+            can_take_damage: Some(false),
+            zero_count: true,
+            stop_loop: false,
+            skin: false,
+        },
+        "jorg" => DiePlan {
+            move_name: Some("jorg_move_death"),
+            sound: death_sound_decision(kind, rand),
+            gib: false,
+            explode: false,
+            can_take_damage: Some(false),
+            zero_count: true,
+            stop_loop: true,
+            skin: false,
+        },
+        "makron" => {
+            if should_gib {
+                DiePlan {
+                    move_name: None,
+                    sound: Some("misc/udeath.wav"),
+                    gib: true,
+                    explode: false,
+                    can_take_damage: None,
+                    zero_count: false,
+                    stop_loop: true,
+                    skin: false,
+                }
+            } else {
+                DiePlan {
+                    move_name: Some("makron_move_death2"),
+                    sound: death_sound_decision(kind, rand),
+                    gib: false,
+                    explode: false,
+                    can_take_damage: Some(true),
+                    zero_count: false,
+                    stop_loop: true,
+                    skin: false,
+                }
+            }
+        }
+        "supertank" => DiePlan {
+            move_name: Some("supertank_move_death"),
+            sound: death_sound_decision(kind, rand),
+            gib: false,
+            explode: false,
+            can_take_damage: Some(false),
+            zero_count: true,
+            stop_loop: false,
+            skin: false,
+        },
+        "tank" => {
+            if should_gib {
+                DiePlan {
+                    move_name: None,
+                    sound: Some("misc/udeath.wav"),
+                    gib: true,
+                    explode: false,
+                    can_take_damage: None,
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            } else {
+                DiePlan {
+                    move_name: Some("tank_move_death"),
+                    sound: death_sound_decision(kind, rand),
+                    gib: false,
+                    explode: false,
+                    can_take_damage: Some(true),
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            }
+        }
+        "insane" => {
+            if should_gib {
+                DiePlan {
+                    move_name: None,
+                    sound: Some("misc/udeath.wav"),
+                    gib: true,
+                    explode: false,
+                    can_take_damage: None,
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            } else if (spawnflags & 8) != 0 {
+                DiePlan {
+                    move_name: None,
+                    sound: death_sound_decision(kind, rand),
+                    gib: false,
+                    explode: false,
+                    can_take_damage: Some(true),
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            } else {
+                DiePlan {
+                    move_name: Some(if insane_is_crawling(frame) {
+                        "insane_move_crawl_death"
+                    } else {
+                        "insane_move_stand_death"
+                    }),
+                    sound: death_sound_decision(kind, rand),
+                    gib: false,
+                    explode: false,
+                    can_take_damage: Some(true),
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            }
+        }
+        "berserk" => DiePlan {
+            move_name: Some(if berserk_death1_move(damage) {
+                "berserk_move_death1"
+            } else {
+                "berserk_move_death2"
+            }),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "brain" => DiePlan {
+            move_name: Some(if brain_death_first(rand) {
+                "brain_move_death1"
+            } else {
+                "brain_move_death2"
+            }),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "chick" => DiePlan {
+            move_name: Some(if rand < 0.5 {
+                "chick_move_death1"
+            } else {
+                "chick_move_death2"
+            }),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "flipper" => DiePlan {
+            move_name: Some("flipper_move_death"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "gladiator" => DiePlan {
+            move_name: Some("gladiator_move_death"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "gunner" => DiePlan {
+            move_name: Some("gunner_move_death"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "hover" => DiePlan {
+            move_name: Some("hover_move_death1"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "medic" => DiePlan {
+            move_name: Some("medic_move_death"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "mutant" => DiePlan {
+            move_name: Some(if rand < 0.5 {
+                "mutant_move_death1"
+            } else {
+                "mutant_move_death2"
+            }),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: true,
+        },
+        "parasite" => DiePlan {
+            move_name: Some("parasite_move_death"),
+            sound: if should_gib {
+                Some("misc/udeath.wav")
+            } else {
+                death_sound_decision(kind, rand)
+            },
+            gib: should_gib,
+            explode: false,
+            can_take_damage: if should_gib { None } else { Some(true) },
+            zero_count: false,
+            stop_loop: false,
+            skin: false,
+        },
+        "actor" => {
+            if should_gib {
+                DiePlan {
+                    move_name: None,
+                    sound: Some("misc/udeath.wav"),
+                    gib: true,
+                    explode: false,
+                    can_take_damage: None,
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            } else {
+                DiePlan {
+                    move_name: Some(if rand < 0.5 {
+                        "actor_move_death1"
+                    } else {
+                        "actor_move_death2"
+                    }),
+                    sound: None,
+                    gib: false,
+                    explode: false,
+                    can_take_damage: Some(true),
+                    zero_count: false,
+                    stop_loop: false,
+                    skin: false,
+                }
+            }
+        }
+        _ => {
+            let _ = classname;
+            DiePlan {
+                move_name: None,
+                sound: None,
+                gib: false,
+                explode: false,
+                can_take_damage: None,
+                zero_count: false,
+                stop_loop: false,
+                skin: false,
+            }
+        }
+    }
+}
+
+
+
+

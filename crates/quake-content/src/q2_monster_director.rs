@@ -213,6 +213,12 @@ pub trait Q2MonsterHost {
     fn set_can_damage(&mut self, actor: u32, can: bool) {
         let _ = (actor, can);
     }
+    fn set_skin(&mut self, actor: u32, skin: i32) {
+        let _ = (actor, skin);
+    }
+    fn set_count(&mut self, actor: u32, count: i32) {
+        let _ = (actor, count);
+    }
     fn blocked_check(&self, actor: u32, distance: f64) -> bool {
         let _ = (actor, distance);
         false
@@ -475,6 +481,7 @@ pub struct MonsterLive {
     pub normal_height: f64,
     pub turret_orientation: i32,
     pub turret_lead_end: Option<[f64; 3]>,
+    pub brutal: bool,
     pub sidestep_scale: f64,
     pub random_change_time: f64,
     pub old_enemy: Option<u32>,
@@ -980,13 +987,7 @@ pub fn species_stand_move(
         "jorg" => "jorg_move_stand",
         "makron" => "makron_move_stand",
         "actor" => "actor_move_stand",
-        "insane" => {
-            if rand < 0.5 {
-                "insane_move_stand_normal"
-            } else {
-                "insane_move_stand_insane"
-            }
-        }
+        "insane" => crate::q2_base_monsters::insane_stand_move(spawnflags, rand),
         _ => "infantry_move_stand",
     }
 }
@@ -1038,12 +1039,14 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
         "gunner" => "gunner_move_walk",
         "hover" => "hover_move_walk",
         "medic" => "medic_move_walk",
-        "mutant" => "mutant_move_walk",
-        "parasite" => "parasite_move_stand",
-        "supertank" => "supertank_move_stand",
-        "tank" => "tank_move_stand",
+        "mutant" => "mutant_move_start_walk",
+        "parasite" => "parasite_move_start_walk",
+        "supertank" => "supertank_move_forward",
+        "tank" => "tank_move_walk",
         "boss2" => "boss2_move_walk",
-        "jorg" | "makron" => "makron_move_walk",
+        "jorg" => "jorg_move_walk",
+        "makron" => "makron_move_walk",
+        "actor" => "actor_move_walk",
         "insane" => "insane_move_walk_normal",
         _ => "infantry_move_walk",
     }
@@ -1121,7 +1124,7 @@ pub fn species_run_move(
                 "brain_move_run"
             }
         }
-        "chick" => "chick_move_run",
+        "chick" => crate::q2_base_monsters::chick_run_move(stand_ground, current_move),
         "flipper" => "flipper_move_start_run",
         "floater" => {
             if stand_ground {
@@ -1158,7 +1161,13 @@ pub fn species_run_move(
                 "hover_move_run"
             }
         }
-        "medic" => "medic_move_run",
+        "medic" => {
+            if stand_ground {
+                "medic_move_stand"
+            } else {
+                "medic_move_run"
+            }
+        }
         "mutant" => {
             if stand_ground {
                 "mutant_move_stand"
@@ -1166,7 +1175,13 @@ pub fn species_run_move(
                 "mutant_move_run"
             }
         }
-        "parasite" => "parasite_move_run",
+        "parasite" => {
+            if stand_ground {
+                "parasite_move_stand"
+            } else {
+                "parasite_move_start_run"
+            }
+        }
         "supertank" => {
             if stand_ground {
                 "supertank_move_stand"
@@ -1174,13 +1189,7 @@ pub fn species_run_move(
                 "supertank_move_run"
             }
         }
-        "tank" => {
-            if stand_ground {
-                "tank_move_stand"
-            } else {
-                "tank_move_run"
-            }
-        }
+        "tank" => crate::q2_base_monsters::tank_run_move(stand_ground, current_move),
         "boss2" => {
             if stand_ground {
                 "boss2_move_stand"
@@ -1212,6 +1221,83 @@ pub fn species_run_move(
         "insane" => "insane_move_run_normal",
         _ => "infantry_move_run",
     }
+}
+
+/// Live `walk` for base species needing flags/frame (`insane.ts`
+/// `walking`); other species match `species_walk_move`.
+pub fn species_walk_move_live(
+    classname: &str,
+    kind: &str,
+    spawnflags: i32,
+    frame: i32,
+    rand: f64,
+) -> &'static str {
+    if kind == "insane" {
+        return crate::q2_base_monsters::insane_walk_move(spawnflags, frame, false, rand);
+    }
+    species_walk_move(classname, kind, rand)
+}
+
+/// Live `run` for base species needing live state (chick/tank current
+/// moves, actor pause, insane flags); other species match
+/// `species_run_move`.
+#[allow(clippy::too_many_arguments)]
+pub fn species_run_move_live(
+    classname: &str,
+    kind: &str,
+    stand_ground: bool,
+    current_move: &str,
+    now: f64,
+    pain_time: f64,
+    has_enemy: bool,
+    has_move_target: bool,
+    enemy_is_player: bool,
+    spawnflags: i32,
+    frame: i32,
+    rand: f64,
+) -> &'static str {
+    let _ = enemy_is_player;
+    match kind {
+        "chick" => crate::q2_base_monsters::chick_run_move(stand_ground, current_move),
+        "tank" => crate::q2_base_monsters::tank_run_move(stand_ground, current_move),
+        "parasite" => {
+            if stand_ground {
+                "parasite_move_stand"
+            } else {
+                "parasite_move_start_run"
+            }
+        }
+        "medic" => {
+            if stand_ground {
+                "medic_move_stand"
+            } else {
+                "medic_move_run"
+            }
+        }
+        "actor" => crate::q2_base_monsters::actor_run_move(
+            now,
+            pain_time,
+            has_enemy,
+            has_move_target,
+            stand_ground,
+        ),
+        "insane" => crate::q2_base_monsters::insane_walk_move(spawnflags, frame, true, rand),
+        "flipper" | "floater" | "flyer" | "gladiator" | "gunner" | "hover" | "mutant"
+        | "supertank" | "boss2" | "jorg" | "makron" | "berserk" | "brain" => {
+            species_run_move(classname, kind, stand_ground, current_move)
+        }
+        _ => species_run_move(classname, kind, stand_ground, current_move),
+    }
+}
+
+/// Tank brutal stamp (`tank.ts` `run`).
+pub fn tank_brutal(has_enemy: bool, enemy_is_player: bool) -> bool {
+    has_enemy && enemy_is_player
+}
+
+/// Sight dispatch plan for one tick (makron sights by move).
+pub fn dispatch_sight_plan(classname: &str, kind: &str) -> crate::q2_base_monsters::SightPlan {
+    crate::q2_base_monsters::sight_plan(classname, kind)
 }
 
 /// Live choice inputs for the summoner families (`medic.ts`/`carrier.ts`/
@@ -1405,6 +1491,23 @@ pub fn dispatch_attack_move_live(
     // Infantry ranged band (classic <80 -> attack2).
     if kind == "infantry" {
         return Some(infantry_attack_move(distance, 80.0));
+    }
+    // Base species melee vs ranged attack closures (`Definition.attack` /
+    // `Definition.melee`): distinct where `attack != melee`.
+    if attack_state == AttackState::Melee || kind == "medic" {
+        let plan = crate::q2_base_monsters::attack_plan(
+            classname,
+            kind,
+            attack_state == AttackState::Melee,
+            distance,
+            rand,
+            live.medic,
+            1.0,
+            spawnflags,
+        );
+        if let Some(name) = plan.move_name {
+            return Some(name);
+        }
     }
     species_attack_move(classname, distance, rand)
 }
@@ -1778,6 +1881,7 @@ impl Q2MonsterDirector {
             normal_height: bmax[2],
             turret_orientation: host.body_yaw(actor).trunc() as i32,
             turret_lead_end: None,
+            brutal: false,
             sidestep_scale: 1.0,
             random_change_time: 0.0,
             old_enemy: None,
@@ -2145,8 +2249,25 @@ impl Q2MonsterDirector {
                 .get(&actor)
                 .map(|m| (m.classname.clone(), m.kind.clone()))
                 .unwrap_or_default();
-            if let Some(sound) = dispatch_sight_sound(&classname, &kind, self.edition_rerelease, rand) {
-                host.emit_sound(actor, &sound);
+            // Base species sight plans (makron sights by move); other
+            // families keep the `dispatch_sight_sound` table.
+            let base_sight = dispatch_sight_plan(&classname, &kind);
+            let base_handled = !matches!(base_sight, crate::q2_base_monsters::SightPlan::None);
+            match base_sight {
+                crate::q2_base_monsters::SightPlan::Sound(sound) => {
+                    host.emit_sound(actor, sound);
+                }
+                crate::q2_base_monsters::SightPlan::Move(name) => {
+                    self.set_move(actor, name);
+                }
+                crate::q2_base_monsters::SightPlan::None => {}
+            }
+            if !base_handled {
+                if let Some(sound) =
+                    dispatch_sight_sound(&classname, &kind, self.edition_rerelease, rand)
+                {
+                    host.emit_sound(actor, &sound);
+                }
             }
             if let Some(m) = self.monsters.get_mut(&actor) {
                 m.sight_pending = false;
@@ -2224,6 +2345,7 @@ impl Q2MonsterDirector {
     /// `context.stand()` / `walk()` / `run()` via the species handlers.
     pub fn set_stand(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
         let rand = host.random();
+        let now = host.now();
         let (classname, kind, current, spawnflags, rerelease) = match self.monsters.get(&actor) {
             Some(m) => (
                 m.classname.clone(),
@@ -2236,29 +2358,57 @@ impl Q2MonsterDirector {
         };
         let name = species_stand_move(&classname, &kind, rerelease, rand, &current, spawnflags);
         self.set_move(actor, name);
+        // Insane cross stand stamps `standGround`; actor stand picks a
+        // random frame for the first second (`actor.ts` `stand`).
+        if kind == "insane" && (spawnflags & 8) != 0 {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.stand_ground = true;
+            }
+        }
+        if kind == "actor" && now < 1.0 {
+            let frame = crate::q2_base_monsters::actor_stand_frame(
+                rand,
+                crate::q2_base_monsters::ACTOR_STAND101,
+                crate::q2_base_monsters::ACTOR_STAND140,
+            );
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.frame = frame;
+            }
+        }
     }
 
     pub fn set_walk(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
         let rand = host.random();
-        let (classname, kind) = match self.monsters.get(&actor) {
-            Some(m) => (m.classname.clone(), m.kind.clone()),
-            None => return,
-        };
-        let name = species_walk_move(&classname, &kind, rand);
-        self.set_move(actor, name);
-    }
-
-    pub fn set_run(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
-        let (classname, kind, stand_ground, current, medic) = match self.monsters.get(&actor) {
+        let (classname, kind, spawnflags, frame) = match self.monsters.get(&actor) {
             Some(m) => (
                 m.classname.clone(),
                 m.kind.clone(),
-                m.stand_ground,
-                m.current_move.name.clone(),
-                m.medic,
+                m.spawnflags,
+                m.frame,
             ),
             None => return,
         };
+        let name = species_walk_move_live(&classname, &kind, spawnflags, frame, rand);
+        self.set_move(actor, name);
+    }
+
+    pub fn set_run(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
+        let (classname, kind, stand_ground, current, medic, pain_time, enemy, move_target, spawnflags, frame) =
+            match self.monsters.get(&actor) {
+                Some(m) => (
+                    m.classname.clone(),
+                    m.kind.clone(),
+                    m.stand_ground,
+                    m.current_move.name.clone(),
+                    m.medic,
+                    m.pain_time,
+                    m.enemy,
+                    m.move_target,
+                    m.spawnflags,
+                    m.frame,
+                ),
+                None => return,
+            };
         // Medic run (`medic.ts` `run`): try to acquire a patient before
         // moving; `preserve_enemy` is true on the run path.
         if kind == "medic" && !medic {
@@ -2279,8 +2429,30 @@ impl Q2MonsterDirector {
                 return;
             }
         }
-        let name = species_run_move(&classname, &kind, stand_ground, &current);
+        let enemy_is_player = enemy.map(|e| host.is_player(e)).unwrap_or(false);
+        let rand = host.random();
+        let name = species_run_move_live(
+            &classname,
+            &kind,
+            stand_ground,
+            &current,
+            host.now(),
+            pain_time,
+            enemy.is_some(),
+            move_target.is_some(),
+            enemy_is_player,
+            spawnflags,
+            frame,
+            rand,
+        );
         self.set_move(actor, name);
+        // Tank `run` stamps `brutal` (`tank.ts`).
+        if kind == "tank" {
+            let brutal = tank_brutal(enemy.is_some(), enemy_is_player);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.brutal = brutal;
+            }
+        }
     }
 
     /// Actor `use` (`actor.ts` `actor_use`): resolve the actor's `target`
@@ -3633,6 +3805,23 @@ impl Q2MonsterDirector {
         // Live choice inputs: summoner slots/time/frame from state, never
         // zeroed (`medic.ts`/`carrier.ts`/`widow.ts` `attack`).
         let now = host.now();
+        // Tank counter-strike (`tank.ts` `attack`): negative enemy
+        // health strikes regardless of the check-attack band.
+        if kind == "tank" {
+            let enemy_health = self
+                .monsters
+                .get(&actor)
+                .and_then(|m| m.enemy)
+                .map(|e| host.health(e))
+                .unwrap_or(100.0);
+            if crate::q2_base_monsters::tank_counter_strike(enemy_health) {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.brutal = false;
+                }
+                self.set_move(actor, "tank_move_attack_strike");
+                return;
+            }
+        }
         let (front, back, below) = self.carrier_direction(actor, host);
         let live = AttackChoiceArgs {
             monster_slots: self.monsters.get(&actor).map(|m| m.monster_slots).unwrap_or(0),
@@ -3663,6 +3852,59 @@ impl Q2MonsterDirector {
             &live,
         ) {
             self.set_move(actor, name);
+            // Base species attack side effects (`Definition.attack`):
+            // jorg sounds + loop, gladiator blind target + railgun
+            // sound, actor pause, tank rocket-arm pain stamp.
+            let enemy_health = self
+                .monsters
+                .get(&actor)
+                .and_then(|m| m.enemy)
+                .map(|e| host.health(e))
+                .unwrap_or(100.0);
+            let plan = crate::q2_base_monsters::attack_plan(
+                &classname,
+                &kind,
+                state == AttackState::Melee,
+                distance,
+                rand,
+                live.medic,
+                enemy_health,
+                spawnflags,
+            );
+            if let Some(sound) = plan.sound {
+                host.emit_sound(actor, sound);
+            }
+            if let Some(loop_sound) = plan.loop_sound {
+                host.emit_sound(actor, loop_sound);
+            }
+            if let Some(offset) = plan.pause_seconds {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pause_time = now + offset;
+                }
+            }
+            if let Some(offset) = plan.pain_stamp_seconds {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pain_time = now + offset;
+                }
+            }
+            if plan.blind_fire {
+                if let Some(e) = self.monsters.get(&actor).and_then(|m| m.enemy) {
+                    let origin = host.origin(e);
+                    let eye = [
+                        origin[0],
+                        origin[1],
+                        origin[2] + if host.is_player(e) { host.view_height(e) } else { 22.0 },
+                    ];
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.blind_target = eye;
+                    }
+                }
+            }
+            if plan.clear_brutal {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.brutal = false;
+                }
+            }
             // `medic.ts` clears `blocked` and `widow.ts` clears
             // `blocked`/`targetAnger` after the attack decision.
             if classname.starts_with("monster_medic") || classname.starts_with("monster_widow") {
@@ -4150,7 +4392,7 @@ impl Q2MonsterDirector {
     fn sync_damage_and_death(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
         let now = host.now();
         let h = host.health(actor);
-        let (classname, kind, gib_health, dead, gibbed, prev, pain_time, origin, bounds_min, bounds_max, rerelease) =
+        let (classname, kind, gib_health, dead, gibbed, prev, pain_time, origin, bounds_min, bounds_max, rerelease, max_health, frame, spawnflags) =
             match self.monsters.get(&actor) {
                 Some(m) => (
                     m.classname.clone(),
@@ -4164,6 +4406,9 @@ impl Q2MonsterDirector {
                     m.bounds_min,
                     m.bounds_max,
                     self.edition_rerelease,
+                    m.max_health,
+                    m.frame,
+                    m.spawnflags,
                 ),
                 None => return,
             };
@@ -4207,7 +4452,89 @@ impl Q2MonsterDirector {
                     }
                 }
             }
-            if h <= gib_health {
+            // Base species die plans (`Definition.die`); other families
+            // keep the dispatch table.
+            let base_kind = matches!(
+                kind.as_str(),
+                "berserk"
+                    | "brain"
+                    | "chick"
+                    | "flipper"
+                    | "floater"
+                    | "flyer"
+                    | "gladiator"
+                    | "gunner"
+                    | "hover"
+                    | "medic"
+                    | "mutant"
+                    | "parasite"
+                    | "supertank"
+                    | "tank"
+                    | "boss2"
+                    | "jorg"
+                    | "makron"
+                    | "actor"
+                    | "insane"
+            );
+            if base_kind {
+                let plan = crate::q2_base_monsters::die_plan(
+                    &classname, &kind, h, gib_health, damage, rand, frame, spawnflags,
+                );
+                if plan.gib {
+                    // Gib-on-death via q2_gibs plans.
+                    let velocity = host.velocity(actor);
+                    let plans = die_gib_plans(
+                        &classname,
+                        &kind,
+                        origin,
+                        bounds_min,
+                        bounds_max,
+                        velocity,
+                        damage,
+                        rerelease,
+                        [rand, host.random(), host.random()],
+                    );
+                    for gib in &plans {
+                        host.spawn_gib(gib);
+                    }
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.dead = true;
+                        m.gibbed = true;
+                        m.prev_health = h;
+                    }
+                    if let Some(sound) = plan.sound {
+                        host.emit_sound(actor, sound);
+                    }
+                } else {
+                    if let Some(move_name) = plan.move_name {
+                        self.set_move(actor, move_name);
+                    }
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.dead = true;
+                        m.prev_health = h;
+                    }
+                    if let Some(can) = plan.can_take_damage {
+                        host.set_can_damage(actor, can);
+                    }
+                    if plan.zero_count {
+                        host.set_count(actor, 0);
+                    }
+                    if plan.skin {
+                        host.set_skin(actor, 1);
+                    }
+                    if let Some(sound) = plan.sound {
+                        host.emit_sound(actor, sound);
+                    }
+                    // Makron `die` spawns the torso (`makron.ts`).
+                    if kind == "makron" {
+                        let yaw = host.body_yaw(actor);
+                        let torso_origin = [origin[0], origin[1] - 84.0, origin[2]];
+                        host.summon_monster(actor, "makron_torso", torso_origin, yaw);
+                    }
+                    let _ = plan.explode;
+                    let _ = plan.stop_loop;
+                }
+            } else if h <= gib_health {
                 // Gib-on-death via q2_gibs plans.
                 let velocity = host.velocity(actor);
                 let plans = die_gib_plans(
@@ -4256,16 +4583,88 @@ impl Q2MonsterDirector {
             // Stalker pain split: false death / jump / pain (`stalker.ts`).
             if classname == "monster_stalker" {
                 self.stalker_pain(actor, damage, host);
-            } else if now >= pain_time {
-                if let Some(m) = self.monsters.get_mut(&actor) {
-                    m.pain_time = now + 3.0;
-                }
-                let rand = host.random();
-                if let Some(move_name) = dispatch_pain_move(&classname, damage, rand, rerelease) {
-                    self.set_move(actor, move_name);
-                }
-                if let Some(sound) = species_pain_sound(&classname) {
-                    host.emit_sound(actor, sound);
+            } else {
+                let base_kind = matches!(
+                    kind.as_str(),
+                    "berserk"
+                        | "brain"
+                        | "chick"
+                        | "flipper"
+                        | "floater"
+                        | "flyer"
+                        | "gladiator"
+                        | "gunner"
+                        | "hover"
+                        | "medic"
+                        | "mutant"
+                        | "parasite"
+                        | "supertank"
+                        | "tank"
+                        | "boss2"
+                        | "jorg"
+                        | "makron"
+                        | "actor"
+                        | "insane"
+                );
+                if base_kind {
+                    // Gladiator airborne swap while on pain cooldown
+                    // (`gladiator.ts` `pain`).
+                    if kind == "gladiator" && now < pain_time {
+                        let current = self
+                            .monsters
+                            .get(&actor)
+                            .map(|m| m.current_move.name.clone())
+                            .unwrap_or_default();
+                        if current == "gladiator_move_pain"
+                            && crate::q2_base_monsters::gladiator_pain_air(host.velocity(actor)[2])
+                        {
+                            self.set_move(actor, "gladiator_move_pain_air");
+                        }
+                    }
+                    let rand = host.random();
+                    let rand2 = host.random();
+                    let skill = host.skill();
+                    let velocity_z = host.velocity(actor)[2];
+                    let plan = crate::q2_base_monsters::pain_plan(
+                        &classname,
+                        &kind,
+                        damage,
+                        rand,
+                        rand2,
+                        h,
+                        max_health,
+                        now,
+                        pain_time,
+                        skill,
+                        frame,
+                        velocity_z,
+                        spawnflags,
+                    );
+                    if plan.update_pain_time {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.pain_time = now + 3.0;
+                        }
+                    }
+                    if plan.skin {
+                        host.set_skin(actor, 1);
+                    }
+                    if let Some(move_name) = plan.move_name {
+                        self.set_move(actor, move_name);
+                    }
+                    if let Some(sound) = plan.sound {
+                        host.emit_sound(actor, sound);
+                    }
+                } else if now >= pain_time {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.pain_time = now + 3.0;
+                    }
+                    let rand = host.random();
+                    if let Some(move_name) = dispatch_pain_move(&classname, damage, rand, rerelease) {
+                        self.set_move(actor, move_name);
+                    }
+                    if let Some(sound) = species_pain_sound(&classname) {
+                        host.emit_sound(actor, sound);
+                    }
                 }
             }
         }

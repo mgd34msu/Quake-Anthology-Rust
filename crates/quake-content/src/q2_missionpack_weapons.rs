@@ -443,6 +443,190 @@ pub fn missionpack_weapon(table: &str, name: &str) -> Option<&'static WeaponFram
         .and_then(|(_, weapons)| weapons.iter().find(|w| w.name == name))
 }
 
+// ---------------------------------------------------------------------------
+// Live `Weapon_Generic` callbacks (`missionpacks/weapons/player.ts`):
+// `tracker` (disintegrator), `heat` (heatbeam) and `chainfist` fire arms
+// plus the rerelease/classic think frame hooks. Pure decision kernels;
+// the host owns traces, projectile creation, damage and loop sounds.
+// ---------------------------------------------------------------------------
+
+/// Tracker trace masks (`tracker`): rerelease `0x46004003`, classic `0x6000003`.
+pub const TRACKER_MASK_RERELEASE: i32 = 0x46004003;
+/// Tracker classic mask.
+pub const TRACKER_MASK_CLASSIC: i32 = 0x6000003;
+/// Tracker probe length.
+pub const TRACKER_PROBE_LENGTH: f64 = 8192.0;
+/// Tracker retry box half-extent.
+pub const TRACKER_RETRY_EXTENT: f64 = 16.0;
+/// Tracker flash.
+pub const TRACKER_FLASH: i32 = 35;
+
+/// Tracker mask with the players-collide gate stripped.
+pub fn tracker_mask(rerelease: bool, players_collide: bool) -> i32 {
+    let base = if rerelease { TRACKER_MASK_RERELEASE } else { TRACKER_MASK_CLASSIC };
+    if rerelease && !players_collide {
+        base & !0x40000000
+    } else {
+        base
+    }
+}
+
+/// Whether the first trace hit is an actor (retry with the 16 box
+/// otherwise). `hit_actor` is whether the first trace hit an actor;
+/// `is_world` is the world-actor case.
+pub fn tracker_retry(hit_actor: bool, is_world: bool) -> bool {
+    !hit_actor || is_world
+}
+
+/// Tracker enemy gate: actor, creature/player/damageable, and alive.
+pub fn tracker_enemy(is_actor: bool, creature_or_player: bool, damageable: bool, health: f64) -> bool {
+    is_actor && (creature_or_player || damageable) && health > 0.0
+}
+
+/// Tracker muzzle flash (35, silenced in rerelease).
+pub fn tracker_flash(rerelease: bool, silenced: bool) -> (i32, bool) {
+    (TRACKER_FLASH, rerelease && silenced)
+}
+
+/// Heatbeam rerelease loop sound.
+pub const HEAT_LOOP: &str = "weapons/bfg__l1a.wav";
+/// Heatbeam classic viewmodel.
+pub const HEAT_CLASSIC_MODEL: &str = "models/weapons/v_beamer2/tris.md2";
+/// Heatbeam flash.
+pub const HEAT_FLASH: i32 = 33;
+
+/// Heatbeam rerelease frame step: `frame > 12 || frame == 11 -> 8`,
+/// else +1.
+pub fn heat_rerelease_frame(frame: i32) -> i32 {
+    if frame > 12 || frame == 11 {
+        8
+    } else {
+        frame + 1
+    }
+}
+
+/// Heatbeam rerelease gate: not continuing or ammo < 2 snaps to 13.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeatGate {
+    Stop,
+    Continue,
+    NoAmmo,
+}
+/// Heatbeam rerelease think gate.
+pub fn heat_rerelease_gate(continues: bool, ammo: i32) -> HeatGate {
+    if !continues {
+        HeatGate::Stop
+    } else if ammo < 2 {
+        HeatGate::NoAmmo
+    } else {
+        HeatGate::Continue
+    }
+}
+
+/// Heatbeam beam offset (`fireHeatBeam` local offset).
+pub const HEAT_LOCAL_OFFSET: [f64; 3] = [2.0, 7.0, -3.0];
+
+/// Chainfist rerelease: not continuing on 13/23/>=32 settles to 33.
+pub fn chainfist_rerelease_settle(frame: i32, continues: bool) -> Option<i32> {
+    if !continues && (frame == 13 || frame == 23 || frame >= 32) {
+        Some(33)
+    } else {
+        None
+    }
+}
+
+/// Chainfist rerelease loop step: 12->14, 22->24, >=32->7 while continuing.
+pub fn chainfist_rerelease_step(frame: i32, continues: bool) -> i32 {
+    if !continues {
+        return frame;
+    }
+    match frame {
+        12 => 14,
+        22 => 24,
+        f if f >= 32 => 7,
+        f => f,
+    }
+}
+
+/// Chainfist rerelease pain nibble: `-0.005 - random * 0.07`.
+pub fn chainfist_pain_nibble(random: f64) -> f64 {
+    -(0.005 + random * 0.07)
+}
+
+/// Chainfist rerelease melee sounds / flags.
+pub const CHAINFIST_FLAGS: i32 = 64 | 8;
+/// Chainfist rerelease slice sound.
+pub const CHAINFIST_SLICE_SOUND: &str = "weapons/sawslice.wav";
+/// Chainfist rerelease slice debounce.
+pub const CHAINFIST_SOUND_DEBOUNCE: f64 = 0.5;
+/// Chainfist rerelease radial target cap.
+pub const CHAINFIST_TARGET_CAP: usize = 4;
+/// Chainfist rerelease expansion shell.
+pub const CHAINFIST_EXPAND: f64 = 23.0;
+/// Chainfist rerelease closest-point range.
+pub const CHAINFIST_RANGE: f64 = 24.0;
+/// Chainfist shrink for the intersection check.
+pub const CHAINFIST_SHRINK: f64 = 2.0;
+/// Chainfist facing-dot gate.
+pub const CHAINFIST_DOT_GATE: f64 = 0.7;
+
+/// Chainfist AABB gate: expanded own-box overlap, closest range, facing.
+/// `mind`/`maxd` are the target box, `own_min`/`own_max` the owner's.
+pub fn chainfist_aabb_gate(
+    mind: [f64; 3],
+    maxd: [f64; 3],
+    own_min: [f64; 3],
+    own_max: [f64; 3],
+    closest_dist: f64,
+    dot_value: f64,
+) -> bool {
+    if mind[0] > own_max[0] + CHAINFIST_EXPAND
+        || maxd[0] < own_min[0] - CHAINFIST_EXPAND
+        || mind[1] > own_max[1] + CHAINFIST_EXPAND
+        || maxd[1] < own_min[1] - CHAINFIST_EXPAND
+        || mind[2] > own_max[2] + CHAINFIST_EXPAND
+        || maxd[2] < own_min[2] - CHAINFIST_EXPAND
+    {
+        return false;
+    }
+    if closest_dist > CHAINFIST_RANGE {
+        return false;
+    }
+    let intersect = mind[0] + CHAINFIST_SHRINK <= own_max[0] - CHAINFIST_SHRINK
+        && maxd[0] - CHAINFIST_SHRINK >= own_min[0] + CHAINFIST_SHRINK
+        && mind[1] + CHAINFIST_SHRINK <= own_max[1] - CHAINFIST_SHRINK
+        && maxd[1] - CHAINFIST_SHRINK >= own_min[1] + CHAINFIST_SHRINK
+        && mind[2] + CHAINFIST_SHRINK <= own_max[2] - CHAINFIST_SHRINK
+        && maxd[2] - CHAINFIST_SHRINK >= own_min[2] + CHAINFIST_SHRINK;
+    if !intersect && dot_value < CHAINFIST_DOT_GATE {
+        return false;
+    }
+    true
+}
+
+/// Chainfist classic trace reach / mask.
+pub const CHAINFIST_CLASSIC_REACH: f64 = 64.0;
+/// Chainfist classic lunge impulse.
+pub const CHAINFIST_LUNGE: f64 = 75.0;
+/// Chainfist classic wall effect.
+pub const CHAINFIST_WALL_EFFECT: &str = "q2:gunshot";
+
+/// Classic chainfist think redirect after `generic`: into 13/23/32
+/// continuing arms `last_sequence` and enters 6.
+pub fn chainfist_classic_arm(frame: i32, continues: bool) -> Option<(i32, i32)> {
+    if continues && (frame == 13 || frame == 23 || frame == 32) {
+        Some((6, frame))
+    } else {
+        None
+    }
+}
+
+/// ETF rerelease think frame (shared with `etf_rerelease_frame`):
+/// not continuing snaps to 8. Re-exported host name for the generic step.
+pub fn etf_think_rerelease(frame: i32, continues: bool) -> Option<i32> {
+    etf_rerelease_frame(frame, continues)
+}
+
 #[cfg(test)]
 mod weapon_def_tests {
     use super::*;
