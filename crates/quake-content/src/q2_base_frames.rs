@@ -31193,6 +31193,35 @@ pub fn base_move(table: &str, name: &str) -> Option<&'static Q2Move> {
         .and_then(|(_, moves)| moves.iter().find(|m| m.name == name))
 }
 
+// ---------------------------------------------------------------------------
+// Live frame resolution over the tables above (hand port; the tables
+// themselves stay generated). Mirrors how `base/monsters/*.ts` reads the
+// `tables/*Frame` objects and how the shared frame runner reads a move:
+// named model-frame indices (`actorFrame.stand101`, gunner/tank flash
+// gates, the boss3 stand cycle) and the checked per-frame record at
+// `entity.frame - move.firstFrame`. Frame advance (wrap, `end` dispatch,
+// `nextFrame`/`holdFrame`) stays with the runner (`q2_monster_director`).
+// ---------------------------------------------------------------------------
+
+/// Looks up a model-frame index by table stem and frame name, as in the
+/// TS `xxxFrame.<name>` accesses. `None` for an unknown table or name.
+pub fn base_frame(table: &str, name: &str) -> Option<i32> {
+    BASE_FRAME_MAPS
+        .iter()
+        .find(|(stem, _)| *stem == table)
+        .and_then(|(_, entries)| entries.iter().find(|(n, _)| *n == name).map(|(_, v)| *v))
+}
+
+/// Frame record for an absolute model frame: the checked
+/// `frames[frame - first]` read (TS `recordAt`, which throws outside the
+/// table). No clamping or wrapping; `None` when the index falls outside
+/// `frames`, including frames inside `first..=last` whose table is short
+/// (e.g. `floater_move_activate`).
+pub fn base_move_frame(mv: &'static Q2Move, frame: i32) -> Option<&'static Q2Frame> {
+    let index = frame as i64 - mv.first as i64;
+    usize::try_from(index).ok().and_then(|i| mv.frames.get(i))
+}
+
 #[cfg(test)]
 mod base_frames_tests {
     use super::*;
