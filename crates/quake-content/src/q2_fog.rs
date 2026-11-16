@@ -4,7 +4,11 @@
 //! `src/app/bootstrap/rerelease-presentation/fog.ts`
 //! (`q2FogFromSource`, `q2FogFromWire`, `RereleaseFog`), and
 //! `src/network/q2/fog.ts` (`SvcFogDataBitsT`): binary32 color
-//! bytes, flagged component merges, and transition lerps.
+//! bytes, flagged component merges, and transition lerps. The
+//! live-execution sections at the end port the `trigger_fog` /
+//! `forceFog` legs of `src/content/q2/rerelease/entities.ts` (with
+//! their `index.ts` call sites) and the rerelease world/falling
+//! execution of `src/content/q2/rerelease/environment.ts`.
 
 /// `SvcFogDataBitsT` bits.
 pub const BIT_DENSITY: i32 = 1 << 0;
@@ -367,5 +371,449 @@ mod fog_fields_tests {
         assert_eq!(mid.color, [1.0, 2.0, 3.0]);
         assert!(equal_q2_fog(&off, &off));
         assert!(!equal_q2_fog(&off, &on));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution: fog triggers. Port of the fog legs of
+// `Q2RereleaseEntities` in `src/content/q2/rerelease/entities.ts`
+// (`spawn` `worldspawn` / `trigger_fog` cases, `fogTouch`, `forceFog`,
+// the `forceFog(actor, false)` head of `endPlayerFrame`, and the
+// `rr.trigger_fog_touch` callback binding) with their call sites in
+// `src/content/q2/rerelease/index.ts` (`admitted` / `spawned` set
+// `wantedFog = worldFog` then `forceFog(actor, true)`; `capture` /
+// `restore` clone `worldFog`). Decision kernels (`fog_fraction`,
+// `fog_selection`, delays, transition clamp) stay in
+// `q2_rerelease_entities`; this layer preserves the source order of
+// the timestamp / transition writes and the emit.
+// ---------------------------------------------------------------------------
+
+use quake_contracts::identity::ActorId;
+
+use crate::q2_rerelease_entities::{fog_fraction, fog_needs_diagnostic, fog_selection, fog_spawn_delay, fog_transition_ms};
+
+/// `trigger_fog` classname.
+pub const TRIGGER_FOG_CLASSNAME: &str = "trigger_fog";
+/// Touch callback id bound to `fogTouch` (`callbacks.touch`).
+pub const FOG_TOUCH_CALLBACK: &str = "rr.trigger_fog_touch";
+/// `trigger_fog` spawnflag 1: the surface fog follows the trigger.
+pub const FOG_SPAWNFLAG_FOG: i32 = 1;
+/// `trigger_fog` spawnflag 2: the height fog follows the trigger.
+pub const FOG_SPAWNFLAG_HEIGHT_FOG: i32 = 2;
+/// `trigger_fog` spawnflag 4: apply with a zero transition.
+pub const FOG_SPAWNFLAG_INSTANT: i32 = 4;
+/// `trigger_fog` spawnflag 8: always select the on state.
+pub const FOG_SPAWNFLAG_FORCED_ON: i32 = 8;
+/// `trigger_fog` spawnflag 16: interpolate across the brush.
+pub const FOG_SPAWNFLAG_INTERPOLATE: i32 = 16;
+/// Spawn diagnostic when neither fog component is affected.
+pub const FOG_NO_AFFECT_DIAGNOSTIC: &str = "trigger_fog does not affect fog or height fog";
+
+/// Per-player fog extra (`Q2RereleasePlayerState` fog fields in
+/// `rerelease/types.ts`): last emitted, wanted, and transition seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2FogPlayerExtra {
+    pub fog: Q2FogState,
+    pub wanted_fog: Q2FogState,
+    pub fog_transition: f64,
+}
+
+impl Default for Q2FogPlayerExtra {
+    fn default() -> Self {
+        Self {
+            fog: create_q2_fog(),
+            wanted_fog: create_q2_fog(),
+            fog_transition: 0.0,
+        }
+    }
+}
+
+/// Body snapshot `fogTouch` reads (`game.host.bodies.read` /
+/// `game.body`): origin, velocity, and relative bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogBody {
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+}
+
+/// Entity subset whose spawn fields carry fog values (`values` in
+/// `fogTouch`): the spawn record and the (already defaulted) `delay`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FogValuesEntity {
+    pub spawn: Q2SpawnFields,
+    pub delay: f64,
+}
+
+/// `trigger_fog` entity subset (`Q2Entity` fields the fog legs touch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FogTriggerEntity {
+    pub actor: ActorId,
+    pub spawnflags: i32,
+    pub timestamp: f64,
+    pub wait: f64,
+    pub delay: f64,
+    pub goal: Option<ActorId>,
+    pub movedir: [f64; 3],
+    pub spawn: Q2SpawnFields,
+}
+
+/// Host seam for fog execution (`Q2GameServices` + `Q2RereleaseHooks`
+/// subset used by the fog legs of `entities.ts`).
+pub trait Q2FogHost {
+    /// `game.host.now()`.
+    fn now(&self) -> f64;
+    /// `game.host.isPlayer(actor)`.
+    fn is_player(&self, actor: &ActorId) -> bool;
+    /// `game.host.bodies.read(actor)`; the trigger's own body
+    /// (`game.body`, present in TS) is read through the same seam.
+    fn body(&self, actor: &ActorId) -> Option<FogBody>;
+    /// `game.entity(actor)` as the fog-values subset.
+    fn entity_values(&self, actor: &ActorId) -> Option<FogValuesEntity>;
+    /// `game.pickTarget(target)?.actor.id`.
+    fn pick_target(&self, target: &str) -> Option<ActorId>;
+    /// `game.host.diagnostic(message)`.
+    fn diagnostic(&mut self, message: &str);
+    /// `hooks.emit({ kind: "fog", actor, value, transitionMilliseconds })`.
+    fn emit_fog(&mut self, actor: &ActorId, value: &Q2FogState, transition_milliseconds: i32);
+}
+
+/// World fog holder (`Q2RereleaseEntities.worldFog`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q2FogWorld {
+    pub world_fog: Q2FogState,
+}
+
+impl Q2FogWorld {
+    /// `spawn` `worldspawn` case: capture the world fog from the spawn
+    /// fields. TS returns `false` (host falls through), preserved here.
+    pub fn capture_worldspawn(&mut self, spawn: &Q2SpawnFields) -> bool {
+        self.world_fog = q2_rerelease_fog_fields(spawn, false);
+        false
+    }
+
+    /// `capture()` leg: `worldFog: structuredClone(this.worldFog)`.
+    pub fn checkpoint_world_fog(&self) -> Q2FogState {
+        self.world_fog.clone()
+    }
+
+    /// `restore()` leg: `this.worldFog = structuredClone(checkpoint.worldFog)`.
+    pub fn restore_world_fog(&mut self, world_fog: &Q2FogState) {
+        self.world_fog = world_fog.clone();
+    }
+}
+
+/// `spawn` `trigger_fog` case, after the caller runs the generic
+/// `trigger()` setup (movedir / hidden / solid / link) and binds the
+/// touch to [`FOG_TOUCH_CALLBACK`] / [`fog_touch_exec`]: default the
+/// delay, resolve `goal` from the target, and diagnose a trigger that
+/// affects neither component. Returns `true` (handled), as in TS.
+pub fn spawn_trigger_fog_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, target: &str) -> bool {
+    entity.delay = fog_spawn_delay(entity.delay);
+    entity.goal = host.pick_target(target);
+    if fog_needs_diagnostic(entity.spawnflags) {
+        host.diagnostic(FOG_NO_AFFECT_DIAGNOSTIC);
+    }
+    true
+}
+
+/// `forceFog`: emit the wanted fog when it differs from the last
+/// emitted one, then adopt it. `instant` zeroes the transition; the
+/// non-instant milliseconds clamp `fogTransition` to `0..=65535`.
+/// Call sites: `endPlayerFrame` (non-instant) and the `index.ts`
+/// player-admission legs via [`fog_player_spawned_exec`] (instant).
+pub fn force_fog_exec(host: &mut dyn Q2FogHost, actor: &ActorId, extra: &mut Q2FogPlayerExtra, instant: bool) {
+    if equal_q2_fog(&extra.fog, &extra.wanted_fog) {
+        return;
+    }
+    let transition_milliseconds = if instant { 0 } else { fog_transition_ms(extra.fog_transition) };
+    host.emit_fog(actor, &extra.wanted_fog, transition_milliseconds);
+    extra.fog = extra.wanted_fog.clone();
+}
+
+/// Player-admission fog leg (`admitted` / `spawned` in `index.ts`):
+/// want the world fog and force it instantly.
+pub fn fog_player_spawned_exec(host: &mut dyn Q2FogHost, actor: &ActorId, extra: &mut Q2FogPlayerExtra, world_fog: &Q2FogState) {
+    extra.wanted_fog = world_fog.clone();
+    force_fog_exec(host, actor, extra, true);
+}
+
+fn fog_hypot3(value: [f64; 3]) -> f64 {
+    value[0].hypot(value[1]).hypot(value[2])
+}
+
+/// `normalize` (`normalize3DoubleHypot`): a zero vector returns itself.
+fn fog_normalize(value: [f64; 3]) -> [f64; 3] {
+    let magnitude = fog_hypot3(value);
+    if magnitude == 0.0 {
+        value
+    } else {
+        let scale = 1.0 / magnitude;
+        [value[0] * scale, value[1] * scale, value[2] * scale]
+    }
+}
+
+/// `fogTouch` (`rr.trigger_fog_touch`): players retarget their wanted
+/// fog from the trigger's goal entity (or the trigger itself). The
+/// timestamp is stamped before the body checks, so a missing body or
+/// a too-slow crossing still consumes the `wait`; likewise the
+/// transition write lands before the velocity early-out. The caller
+/// resolves `extra` (`players.extra(other)`) for the touching player.
+pub fn fog_touch_exec(host: &mut dyn Q2FogHost, entity: &mut FogTriggerEntity, other: &ActorId, extra: &mut Q2FogPlayerExtra) {
+    let now = host.now();
+    if !host.is_player(other) || entity.timestamp > now {
+        return;
+    }
+    entity.timestamp = now + entity.wait;
+    let (values_spawn, values_delay) = match &entity.goal {
+        Some(goal) => match host.entity_values(goal) {
+            Some(values) => (values.spawn, values.delay),
+            None => (entity.spawn.clone(), entity.delay),
+        },
+        None => (entity.spawn.clone(), entity.delay),
+    };
+    let Some(body) = host.body(other) else {
+        return;
+    };
+    extra.fog_transition = if (entity.spawnflags & FOG_SPAWNFLAG_INSTANT) != 0 {
+        0.0
+    } else {
+        fog_spawn_delay(values_delay)
+    };
+    let value = if (entity.spawnflags & FOG_SPAWNFLAG_INTERPOLATE) != 0 {
+        // TS `game.body(entity)` is non-null in `absoluteBounds`; a
+        // bodyless trigger has no defined fraction, so skip then.
+        let Some(trigger_body) = host.body(&entity.actor) else {
+            return;
+        };
+        let fraction = fog_fraction(
+            body.origin,
+            trigger_body.origin,
+            trigger_body.bounds_min,
+            trigger_body.bounds_max,
+            entity.movedir,
+            body.bounds_min,
+            body.bounds_max,
+        );
+        interpolate_q2_fog(&q2_rerelease_fog_fields(&values_spawn, true), &q2_rerelease_fog_fields(&values_spawn, false), fraction as f32)
+    } else {
+        let facing = if (entity.spawnflags & FOG_SPAWNFLAG_FORCED_ON) != 0 {
+            // TS short-circuits `on` on flag 8 without the facing dot.
+            0.0
+        } else {
+            let dir = fog_normalize(body.velocity);
+            dir[0] * entity.movedir[0] + dir[1] * entity.movedir[1] + dir[2] * entity.movedir[2]
+        };
+        let Some(on) = fog_selection(entity.spawnflags, fog_hypot3(body.velocity), facing) else {
+            return;
+        };
+        q2_rerelease_fog_fields(&values_spawn, !on)
+    };
+    if (entity.spawnflags & FOG_SPAWNFLAG_FOG) != 0 {
+        extra.wanted_fog.density = value.density;
+        extra.wanted_fog.color = value.color;
+        extra.wanted_fog.sky_factor = value.sky_factor;
+    }
+    if (entity.spawnflags & FOG_SPAWNFLAG_HEIGHT_FOG) != 0 {
+        extra.wanted_fog.height_start_color = value.height_start_color;
+        extra.wanted_fog.height_start_distance = value.height_start_distance;
+        extra.wanted_fog.height_end_color = value.height_end_color;
+        extra.wanted_fog.height_end_distance = value.height_end_distance;
+        extra.wanted_fog.height_falloff = value.height_falloff;
+        extra.wanted_fog.height_density = value.height_density;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution: rerelease environment. Port of
+// `src/content/q2/rerelease/environment.ts`
+// (`q2RereleaseWorldEffects`, `q2RereleaseFallingDamage`), invoked
+// from `rerelease/players.ts` (`worldEffects` override and
+// `afterClientThink`, which passes `game.host.frameSeconds()`).
+// Damage lands through `context.environmentDamage`, the
+// `base/player/index.ts` world-attack application already ported as
+// `q2_environment::q2_environment_damage`; the event-returning
+// sequencing in `q2_rerelease_environment` stays for plan consumers.
+// Rerelease deltas from the base execution in `q2_environment`:
+// health-gated gasps, the rounded-millisecond breather cycle, the
+// `*drown1.wav` spelling, the wade-warning branch, the slime
+// debounce on the player extra, and the pmove impact-delta fall
+// (grapple guards, ladder footstep suppression, frame-relative
+// `fallTime` / pain debounce, post-damage alive check for the noise).
+// The noise seam is the character context hook: callers apply
+// `q2_environment::character_noise_suppressed` around it, as
+// `environment.ts` calls the hook unconditionally.
+// ---------------------------------------------------------------------------
+
+use crate::q2_environment::{q2_environment_damage, EnvironmentEntity, Q2WorldEffectsHost, FL_INWATER};
+use crate::q2_items::Q2PowerupsLive;
+use crate::q2_missionpack_state::{Q2RereleaseOptions, Q2RereleasePlayerState};
+use crate::q2_player_rules::Q2PlayerState;
+use crate::q2_port_absences::Q2PlayerMovement;
+
+/// `q2RereleaseWorldEffects` execution: water transitions, drowning
+/// (with the wade warning), and debounce-gated lava/slime damage,
+/// with sound/noise/combat legs in source order. Host-random rolls
+/// are drawn lazily at the TS roll points.
+pub fn q2_rerelease_world_effects_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    entity: &mut EnvironmentEntity,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    powerups: &Q2PowerupsLive,
+    extra: &mut Q2RereleasePlayerState,
+) {
+    let now = host.now();
+    if state.noclip || state.spectator {
+        state.air_finished = now + 12.0;
+        return;
+    }
+    let water = movement.water_level;
+    let old = state.old_water_level;
+    let breather = powerups.breather_until > now;
+    let suit = powerups.enviro_until > now;
+    state.old_water_level = water;
+    let actor = entity.actor.clone();
+    if old == 0 && water != 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(&actor, if (movement.water_type & 8) != 0 { "player/lava_in.wav" } else { "player/watr_in.wav" }, 4);
+        entity.flags |= FL_INWATER;
+    }
+    if old != 0 && water == 0 {
+        let origin = host.body_origin(&actor);
+        host.noise(&actor, origin);
+        host.sound(&actor, "player/watr_out.wav", 4);
+        entity.flags &= !FL_INWATER;
+    }
+    if old != 3 && water == 3 {
+        host.sound(&actor, "player/watr_un.wav", 4);
+    }
+    if old == 3 && water != 3 && host.combat_health(&actor).unwrap_or(0.0) > 0.0 {
+        if state.air_finished < now {
+            host.sound(&actor, "player/gasp1.wav", 2);
+            let origin = host.body_origin(&actor);
+            host.noise(&actor, origin);
+        } else if state.air_finished < now + 11.0 {
+            host.sound(&actor, "player/gasp2.wav", 2);
+        }
+    }
+    if water == 3 {
+        if breather || suit {
+            state.air_finished = now + 10.0;
+            if (((powerups.breather_until - now) * 1000.0).round() as i64) % 2500 == 0 {
+                host.sound(&actor, if state.breather_sound == 0 { "player/u_breath1.wav" } else { "player/u_breath2.wav" }, 0);
+                state.breather_sound ^= 1;
+                let origin = host.body_origin(&actor);
+                host.noise(&actor, origin);
+            }
+        }
+        let health = host.combat_health(&actor).unwrap_or(0.0);
+        if state.air_finished < now && state.next_drown_time < now && health > 0.0 {
+            state.next_drown_time = now + 1.0;
+            state.drown_damage = (state.drown_damage + 2).min(15);
+            let path = if health <= state.drown_damage as f64 {
+                "*drown1.wav"
+            } else if host.random() < 0.5 {
+                "*gurp2.wav"
+            } else {
+                "*gurp1.wav"
+            };
+            host.sound(&actor, path, 2);
+            state.pain_debounce = now;
+            q2_environment_damage(host, &actor, state.drown_damage as f64, 17, 2);
+        } else if state.air_finished <= now + 3.0 && state.next_drown_time < now {
+            let path = format!("player/wade{}.wav", 1 + ((now.trunc() as i64) % 3));
+            host.sound(&actor, &path, 2);
+            state.next_drown_time = now + 1.0;
+        }
+    } else {
+        state.air_finished = now + 12.0;
+        state.drown_damage = 2;
+    }
+    if water != 0 && (movement.water_type & 24) != 0 && extra.slime_debounce <= now {
+        if (movement.water_type & 8) != 0 {
+            if host.combat_health(&actor).unwrap_or(0.0) > 0.0 && state.pain_debounce <= now && powerups.invuln_until < now {
+                let path = if host.random() < 0.5 { "player/burn2.wav" } else { "player/burn1.wav" };
+                host.sound(&actor, path, 2);
+                state.pain_debounce = now + 1.0;
+            }
+            q2_environment_damage(host, &actor, ((if suit { 1 } else { 3 }) * water) as f64, 19, 0);
+        }
+        if (movement.water_type & 16) != 0 && !suit {
+            q2_environment_damage(host, &actor, water as f64, 18, 0);
+        }
+        extra.slime_debounce = now + 0.1;
+    }
+}
+
+/// `q2RereleaseFallingDamage` execution: consumes the pmove
+/// `impactDelta` (written by `movementImpact` in `players.ts`) even
+/// when a guard skips the fall, then runs the landmark cap, ladder
+/// footstep, and short/heavy branches. `deathmatch` is
+/// `game.options.mode === "deathmatch"`; heavy-fall damage (means 22)
+/// applies unless deathmatch opts out via `deathmatchNoFallDamage`.
+/// The closing noise re-reads health after any damage lands.
+pub fn q2_rerelease_falling_damage_exec(
+    host: &mut dyn Q2WorldEffectsHost,
+    actor: &ActorId,
+    state: &mut Q2PlayerState,
+    movement: &Q2PlayerMovement,
+    extra: &mut Q2RereleasePlayerState,
+    options: &Q2RereleaseOptions,
+    deathmatch: bool,
+    frame_seconds: f64,
+) {
+    let now = host.now();
+    let impact = extra.impact_delta;
+    extra.impact_delta = 0.0;
+    if state.dead
+        || state.noclip
+        || state.spectator
+        || host.combat_health(actor).unwrap_or(0.0) <= 0.0
+        || movement.water_level == 3
+        || extra.grapple_released_until >= now
+        || extra.grapple_attached
+    {
+        return;
+    }
+    let mut delta = impact * impact * 0.0001;
+    if movement.water_level == 2 {
+        delta *= 0.25;
+    }
+    if movement.water_level == 1 {
+        delta *= 0.5;
+    }
+    if delta < 1.0 {
+        return;
+    }
+    state.bob_time = 0.0;
+    if state.landmark_free_fall {
+        delta = delta.min(30.0);
+        state.landmark_free_fall = false;
+        state.landmark_noise_time = now + 0.1;
+    }
+    if delta < 15.0 {
+        if !extra.on_ladder {
+            state.event = "q2:footstep".to_string();
+        }
+        return;
+    }
+    state.fall_value = (delta * 0.5).min(40.0);
+    state.fall_time = now + 0.3 + (0.1 - frame_seconds);
+    if delta > 30.0 {
+        state.event = if delta >= 55.0 { "q2:fall-far" } else { "q2:fall" }.to_string();
+        state.pain_debounce = now + frame_seconds;
+        if !deathmatch || !options.deathmatch_no_fall_damage {
+            let amount = (((delta - 30.0) / 2.0).trunc() as i64).max(1);
+            q2_environment_damage(host, actor, amount as f64, 22, 0);
+        }
+    } else {
+        state.event = "q2:fall-short".to_string();
+    }
+    if host.combat_health(actor).unwrap_or(0.0) != 0.0 {
+        let origin = host.body_origin(actor);
+        host.noise(actor, origin);
     }
 }
