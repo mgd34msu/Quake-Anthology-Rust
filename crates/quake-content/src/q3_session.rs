@@ -8,10 +8,23 @@ pub const TEAM_FREE: i32 = 0;
 pub const TEAM_RED: i32 = 1;
 pub const TEAM_BLUE: i32 = 2;
 pub const TEAM_SPECTATOR: i32 = 3;
+pub const TEAM_NUM_TEAMS: i32 = 4;
 pub const GT_FFA: i32 = 0;
 pub const GT_TOURNAMENT: i32 = 1;
 pub const GT_SINGLE_PLAYER: i32 = 2;
 pub const GT_TEAM: i32 = 3;
+pub const GT_CTF: i32 = 4;
+pub const GT_1FCTF: i32 = 5;
+pub const GT_OBELISK: i32 = 6;
+pub const GT_HARVESTER: i32 = 7;
+pub const GT_MAX_GAME_TYPE: i32 = 8;
+pub const SPECTATOR_NOT: i32 = 0;
+pub const SPECTATOR_FREE: i32 = 1;
+pub const SPECTATOR_FOLLOW: i32 = 2;
+pub const SPECTATOR_SCOREBOARD: i32 = 3;
+pub const CONNECTION_DISCONNECTED: i32 = 0;
+pub const CONNECTION_CONNECTING: i32 = 1;
+pub const CONNECTION_CONNECTED: i32 = 2;
 
 /// Pick the smaller team; ties break towards the team trailing in score,
 /// defaulting to blue.
@@ -149,8 +162,8 @@ impl ClientSession {
         Self {
             team: TEAM_FREE,
             spectator_time: 0,
-            spectator_state: 0,
-            spectator_client: -1,
+            spectator_state: SPECTATOR_NOT,
+            spectator_client: 0,
             wins: 0,
             losses: 0,
             team_leader: 0,
@@ -162,7 +175,8 @@ impl ClientSession {
 #[derive(Clone, Debug)]
 pub struct SessionWorld {
     pub sessions: Vec<ClientSession>,
-    pub connected: Vec<bool>,
+    /// `pers.connected` per client (`CONNECTION_*` values).
+    pub connected: Vec<i32>,
     pub max_clients: usize,
     pub team_scores: [i32; 4],
     pub game_type: i32,
@@ -177,7 +191,7 @@ impl SessionWorld {
     pub fn new(max_clients: usize) -> Self {
         Self {
             sessions: vec![ClientSession::empty(); max_clients],
-            connected: vec![false; max_clients],
+            connected: vec![CONNECTION_DISCONNECTED; max_clients],
             max_clients,
             team_scores: [0, 0, 0, 0],
             game_type: GT_FFA,
@@ -191,11 +205,19 @@ impl SessionWorld {
 
     pub fn team_count(&self, ignore: i32, team: i32) -> i32 {
         let mut count = 0;
-        for (idx, sess) in self.sessions.iter().enumerate() {
+        for idx in 0..self.max_clients {
             if idx as i32 == ignore {
                 continue;
             }
-            if idx >= self.connected.len() || !self.connected[idx] {
+            let Some(sess) = self.sessions.get(idx) else {
+                continue;
+            };
+            let connected = self
+                .connected
+                .get(idx)
+                .copied()
+                .unwrap_or(CONNECTION_DISCONNECTED);
+            if connected == CONNECTION_DISCONNECTED {
                 continue;
             }
             if sess.team == team {
@@ -231,6 +253,14 @@ impl SessionWorld {
 #[derive(Debug)]
 pub struct SessionDataError(pub String);
 
+impl std::fmt::Display for SessionDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionDataError: {}", self.0)
+    }
+}
+
+impl std::error::Error for SessionDataError {}
+
 /// Session cvar buffer with byte guard (throws when >255 char).
 pub fn cvar_buffer_checked(value: &str) -> Result<String, SessionDataError> {
     let nul = value.find('\0').unwrap_or(value.len());
@@ -246,14 +276,102 @@ pub fn cvar_buffer_checked(value: &str) -> Result<String, SessionDataError> {
     Ok(bounded)
 }
 
-/// Signed byte at offset (already checked).
-pub fn signed_byte_str(buffer: &str, offset: usize) -> Result<i32, SessionDataError> {
-    if offset >= buffer.len() {
+/// Checked cvar buffer as code units (one `u8` per char, each <= 255),
+/// matching the TS string model where offsets index code units.
+fn cvar_code_units(value: &str) -> Result<Vec<u8>, SessionDataError> {
+    let checked = cvar_buffer_checked(value)?;
+    Ok(checked.chars().map(|c| c as u32 as u8).collect())
+}
+
+fn signed_byte_at(units: &[u8], offset: usize) -> i32 {
+    let byte = units[offset] as i32;
+    if byte < 128 {
+        byte
+    } else {
+        byte - 256
+    }
+}
+
+/// `gameAtoi` over code units (bg_lib atoi; reads past the end see NUL).
+fn game_atoi(units: &[u8]) -> i32 {
+    let byte_at = |offset: usize| -> i32 {
+        if offset >= units.len() {
+            0
+        } else {
+            signed_byte_at(units, offset)
+        }
+    };
+    let mut offset = 0usize;
+    while byte_at(offset) <= 32 && byte_at(offset) != 0 {
+        offset += 1;
+    }
+    if byte_at(offset) == 0 {
+        return 0;
+    }
+    let sign = match byte_at(offset) {
+        43 => {
+            offset += 1;
+            1
+        }
+        45 => {
+            offset += 1;
+            -1
+        }
+        _ => 1,
+    };
+    let mut value: i32 = 0;
+    loop {
+        let character = byte_at(offset);
+        offset += 1;
+        if !(48..=57).contains(&character) {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(character - 48);
+    }
+    value.wrapping_mul(sign)
+}
+
+/// `scanInteger` over code units: the value comes from `gameAtoi`, and the
+/// next offset consumes one delimiter (or lands one past the end when the
+/// digits run to the buffer end, so a later scan reports truncated data).
+fn scan_integer_units(units: &[u8], offset: usize) -> Result<(i32, usize), SessionDataError> {
+    if offset > units.len() {
         return Err(SessionDataError(
             "truncated session data scans beyond its terminating NUL".to_string(),
         ));
     }
-    let byte = buffer.as_bytes()[offset] as i32;
+    let value = game_atoi(&units[offset..]);
+    let mut cursor = offset;
+    while cursor < units.len() && signed_byte_at(units, cursor) <= 32 {
+        cursor += 1;
+    }
+    if cursor == units.len() {
+        return Ok((value, cursor));
+    }
+    let sign = units[cursor] as i32;
+    if sign == 43 || sign == 45 {
+        cursor += 1;
+    }
+    loop {
+        if cursor == units.len() {
+            return Ok((value, cursor + 1));
+        }
+        let character = units[cursor] as i32;
+        cursor += 1;
+        if !(48..=57).contains(&character) {
+            return Ok((value, cursor));
+        }
+    }
+}
+
+/// Signed byte at a code-unit offset (buffer must hold byte characters).
+pub fn signed_byte_str(buffer: &str, offset: usize) -> Result<i32, SessionDataError> {
+    let Some(ch) = buffer.chars().nth(offset) else {
+        return Err(SessionDataError(
+            "truncated session data scans beyond its terminating NUL".to_string(),
+        ));
+    };
+    let byte = ch as u32 as i32;
     if byte < 128 {
         Ok(byte)
     } else {
@@ -261,70 +379,21 @@ pub fn signed_byte_str(buffer: &str, offset: usize) -> Result<i32, SessionDataEr
     }
 }
 
-/// `scanInteger` port (gameAtoi via `valueForKey` semantics, skipping `signedByte <= 32`).
+/// `scanInteger` port. The buffer must hold byte characters (as produced by
+/// `cvar_buffer_checked`); offsets index code units, one per char.
 /// Returns the parsed value and the next offset.
 pub fn scan_integer(buffer: &str, offset: usize) -> Result<(i32, usize), SessionDataError> {
-    if offset > buffer.len() {
-        return Err(SessionDataError(
-            "truncated session data scans beyond its terminating NUL".to_string(),
-        ));
-    }
-    // gameAtoi: reads leading whitespace, sign, digits.
-    let slice = &buffer[offset..];
-    let mut cursor = offset;
-    // skip whitespace as signedByte <=32
-    while cursor < buffer.len() {
-        let b = signed_byte_str(buffer, cursor)?;
-        if b <= 32 {
-            cursor += 1;
-        } else {
-            break;
+    let mut units = Vec::with_capacity(buffer.len());
+    for ch in buffer.chars() {
+        let code = ch as u32;
+        if code > 255 {
+            return Err(SessionDataError(
+                "Game numbers require byte characters".to_string(),
+            ));
         }
+        units.push(code as u8);
     }
-    if cursor == buffer.len() {
-        return Ok((0, cursor));
-    }
-    // parse int
-    let mut p = cursor;
-    let mut sign = 1i32;
-    if p < buffer.len() {
-        let c = buffer.as_bytes()[p] as char;
-        if c == '+' {
-            p += 1;
-        } else if c == '-' {
-            sign = -1;
-            p += 1;
-        }
-    }
-    let mut value: i32 = 0;
-    let mut has_digit = false;
-    let mut q = p;
-    while q < buffer.len() {
-        let ch = buffer.as_bytes()[q] as char;
-        if !ch.is_ascii_digit() {
-            break;
-        }
-        has_digit = true;
-        value = value.wrapping_mul(10).wrapping_add((ch as u32 - '0' as u32) as i32);
-        q += 1;
-    }
-    let parsed = if has_digit { value.wrapping_mul(sign) } else { 0 };
-    // advance to end of number + optional delimiter (mirrors TS cursor logic)
-    let mut next = q;
-    if has_digit {
-        // skip one non-digit char if present (space)
-        if next < buffer.len() {
-            next += 1;
-        }
-    } else {
-        // no digits: skip the single char the TS loop consumes
-        if next < buffer.len() {
-            next += 1;
-        }
-    }
-    // TS returns scalar nextOffset; on error path above we already handled.
-    let _ = slice;
-    Ok((parsed, next))
+    scan_integer_units(&units, offset)
 }
 
 /// `GameSessionManager` live manager.
@@ -338,7 +407,7 @@ impl<S: SessionServices> GameSessionManager<S> {
         if world.max_clients > world.sessions.len() {
             return Err("session maxClients exceeds its client storage".to_string());
         }
-        if world.team_scores.len() != 4 {
+        if world.team_scores.len() != TEAM_NUM_TEAMS as usize {
             return Err("session team scores require TEAM_NUM_TEAMS slots".to_string())
         }
         // validate all client indices are within
@@ -376,21 +445,24 @@ impl<S: SessionServices> GameSessionManager<S> {
             .map_err(|e| SessionDataError(e))?;
         let name = format!("session{}", client_num);
         let raw = self.services.get_session(&name);
-        let buffer = cvar_buffer_checked(&raw)?;
-        let (team, off1) = scan_integer(&buffer, 0)?;
-        let (spectator_time, off2) = scan_integer(&buffer, off1)?;
-        let (spectator_state, off3) = scan_integer(&buffer, off2)?;
-        let (spectator_client, off4) = scan_integer(&buffer, off3)?;
-        let (wins, off5) = scan_integer(&buffer, off4)?;
-        let (losses, off6) = scan_integer(&buffer, off5)?;
-        let (team_leader, _) = scan_integer(&buffer, off6)?;
+        let units = cvar_code_units(&raw)?;
+        // Assignment order mirrors the TS: spectatorTime, spectatorClient,
+        // wins and losses land as scanned, so a truncated tail leaves those
+        // fields updated; team, spectatorState and teamLeader land last.
+        let (session_team, off1) = scan_integer_units(&units, 0)?;
+        let (spectator_time, off2) = scan_integer_units(&units, off1)?;
+        self.world.sessions[idx].spectator_time = spectator_time;
+        let (spectator_state, off3) = scan_integer_units(&units, off2)?;
+        let (spectator_client, off4) = scan_integer_units(&units, off3)?;
+        self.world.sessions[idx].spectator_client = spectator_client;
+        let (wins, off5) = scan_integer_units(&units, off4)?;
+        self.world.sessions[idx].wins = wins;
+        let (losses, off6) = scan_integer_units(&units, off5)?;
+        self.world.sessions[idx].losses = losses;
+        let (team_leader, _) = scan_integer_units(&units, off6)?;
         let sess = &mut self.world.sessions[idx];
-        sess.team = team;
-        sess.spectator_time = spectator_time;
+        sess.team = session_team;
         sess.spectator_state = spectator_state;
-        sess.spectator_client = spectator_client;
-        sess.wins = wins;
-        sess.losses = losses;
         sess.team_leader = team_leader;
         Ok(())
     }
@@ -421,21 +493,15 @@ impl<S: SessionServices> GameSessionManager<S> {
         };
         let sess = &mut self.world.sessions[idx];
         sess.team = chosen;
-        sess.spectator_state = 0; // SpectatorState::FREE
+        sess.spectator_state = SPECTATOR_FREE;
         sess.spectator_time = time;
         self.write_client(client_num)
     }
 
     /// `initializeWorld`: gametype change clears session data.
     pub fn initialize_world(&mut self) -> Result<(), SessionDataError> {
-        let prev_raw = self.services.get_session("session");
-        let prev_buf = cvar_buffer_checked(&prev_raw)?;
-        let prev = if prev_buf.is_empty() {
-            0
-        } else {
-            // gameAtoi on the whole buffer
-            scan_integer(&prev_buf, 0)?.0
-        };
+        let prev_units = cvar_code_units(&self.services.get_session("session"))?;
+        let prev = game_atoi(&prev_units);
         if self.world.game_type != prev {
             self.world.new_session = true;
             self.services.print("Gametype changed, clearing session data.\n");
@@ -443,16 +509,23 @@ impl<S: SessionServices> GameSessionManager<S> {
         Ok(())
     }
 
-    /// `writeWorld`: persists gametype + all connected clients.
-    pub fn write_world(&mut self) {
+    /// `writeWorld`: persists gametype + all `CONNECTED` clients.
+    pub fn write_world(&mut self) -> Result<(), String> {
         self.services
             .set_session("session".to_string(), self.world.game_type.to_string());
         for idx in 0..self.world.max_clients as i32 {
-            let connected = self.world.connected[idx as usize];
-            if connected {
-                let _ = self.write_client(idx);
+            let i = self.world.client_at(idx)?;
+            let connected = self
+                .world
+                .connected
+                .get(i)
+                .copied()
+                .unwrap_or(CONNECTION_DISCONNECTED);
+            if connected == CONNECTION_CONNECTED {
+                self.write_client(idx)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -484,7 +557,12 @@ mod live_session_tests {
     #[test]
     fn manager_roundtrip() {
         let mut world = SessionWorld::new(4);
-        world.connected = vec![true, true, false, false];
+        world.connected = vec![
+            CONNECTION_CONNECTED,
+            CONNECTION_CONNECTED,
+            CONNECTION_DISCONNECTED,
+            CONNECTION_DISCONNECTED,
+        ];
         world.sessions[0].team = TEAM_RED;
         world.sessions[0].spectator_time = 100;
         world.sessions[0].spectator_client = -1;
@@ -495,7 +573,12 @@ mod live_session_tests {
         let stored = mgr.services.get_session("session0");
         assert_eq!(stored, "1 100 0 -1 2 1 0");
         let mut world2 = SessionWorld::new(4);
-        world2.connected = vec![true, false, false, false];
+        world2.connected = vec![
+            CONNECTION_CONNECTED,
+            CONNECTION_DISCONNECTED,
+            CONNECTION_DISCONNECTED,
+            CONNECTION_DISCONNECTED,
+        ];
         let mut mgr2 = GameSessionManager::new(world2, MemServices::default()).unwrap();
         mgr2.services.set_session("session1".to_string(), "2 200 1 3 4 5 6".to_string());
         mgr2.read_client(1).unwrap();
@@ -513,24 +596,29 @@ mod live_session_tests {
         world.team_auto_join = true;
         world.num_non_spectators = 0;
         world.team_scores = [0, 0, 0, 0];
-        world.connected = vec![false, false, false];
+        world.connected = vec![CONNECTION_DISCONNECTED; 3];
         let mut mgr = GameSessionManager::new(world, MemServices::default()).unwrap();
         // auto-join picks smaller team (blue when tie)
         mgr.initialize_client(0, "r").unwrap();
         assert_eq!(mgr.world.sessions[0].team, TEAM_BLUE);
         assert_eq!(mgr.services.broadcasts.len(), 1);
-        assert_eq!(mgr.world.sessions[0].spectator_state, 0);
+        assert_eq!(mgr.world.sessions[0].spectator_state, SPECTATOR_FREE);
         mgr.initialize_world().unwrap();
         // gametype 3 vs empty prev (0) triggers new session
         assert!(mgr.world.new_session);
-        mgr.write_world();
+        mgr.write_world().unwrap();
         assert_eq!(mgr.services.get_session("session"), "3");
     }
 
     #[test]
     fn pick_team_counts() {
         let mut world = SessionWorld::new(4);
-        world.connected = vec![true, true, true, false];
+        world.connected = vec![
+            CONNECTION_CONNECTED,
+            CONNECTION_CONNECTED,
+            CONNECTION_CONNECTED,
+            CONNECTION_DISCONNECTED,
+        ];
         world.sessions[0].team = TEAM_RED;
         world.sessions[1].team = TEAM_RED;
         world.sessions[2].team = TEAM_BLUE;
@@ -589,3 +677,4 @@ mod q3_session_tests {
         assert!(gametype_changed(0, 3));
     }
 }
+
