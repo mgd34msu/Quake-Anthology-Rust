@@ -9,16 +9,26 @@
 //! `src/content/q2/base/player/index.ts` + `character.ts` + `types.ts`
 //! (`Q2Players`, `Q2CharacterActor`, `Q2PlayerState`).
 //!
-//! `quake-content` does not depend on `quake-world` / `quake-movement` /
-//! `quake-guest`, so this module defines the minimal host trait it needs
-//! (`Q2Host`) and implements the complete in-crate behavior against it.
-//! Wiring the trait to the shared registries, body tables, combat
-//! authority and movement providers is the orchestrator remainder (see
-//! `unresolved`).
+//! `quake-content` does not depend on `quake-world` / `quake-guest`
+//! (the dependency would cycle through `quake-persistence`), so the
+//! TS `Q2FoundationHost` authorities — session actor registry
+//! (`host.actors`), shared body table (`host.bodies`), callback table
+//! (`host.callbacks`), combat authority (`host.combat`), movement
+//! (`host.setMotion` / `host.weaponBehavior`) — are executed through
+//! the defaulted authority seams on [`Q2Host`] in this module. A
+//! session host implements those seams over the shared tables;
+//! [`MockQ2Host`] implements them in memory; hosts that implement
+//! only the original core methods keep the in-crate fallbacks
+//! documented per seam (entity fields as body/health truth).
 
 use std::collections::{HashMap, HashSet};
 
+use quake_contracts::gameplay::{
+    AttackProvenance, AttackProvenanceCause, SourceDamageModifier,
+};
 use quake_contracts::identity::{create_identity_owner, ActorId, IdentityOwner, OwnedActor};
+use quake_contracts::time::SourceTime;
+use quake_contracts::weapon_behaviors::WeaponTrajectoryUpdate;
 
 use crate::q2_character::{eye_height, gib_velocity, respawn_ready, GIB_HEALTH, RESPAWN_DELAY};
 use crate::q2_entities::{
@@ -120,7 +130,12 @@ pub struct Q2Counters {
     pub server_flags: i32,
 }
 
-/// Spawn report for `load`.
+/// Spawn report for `load` (TS `Q2SpawnReport`): `authored` counts
+/// every parsed field block (including keep-filtered ordinals),
+/// `replaced` counts admission-replaced actors (also in
+/// `replaced_actors`, not in `entities`), `removed_by_source` lists
+/// ordinals whose spawn left no live actor, and `unsupported` counts
+/// the cumulative unsupported set (TS `[...this.unsupported]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q2SpawnReport {
     pub authored: usize,
@@ -132,11 +147,318 @@ pub struct Q2SpawnReport {
     pub monsters: Vec<ActorId>,
     pub inhibited_ordinals: Vec<usize>,
     pub unsupported_classnames: Vec<String>,
+    /// Admission-replaced actors (TS `replaced: OwnedActor[]` ids).
+    pub replaced_actors: Vec<ActorId>,
+    /// Ordinals removed by their spawn source (TS `removedBySource`).
+    pub removed_by_source: Vec<usize>,
 }
 
-/// Minimal host seam. The shared session owns the frame clock, scheduling,
-/// actor authorities, bodies, combat and movement; this trait is the
-/// in-crate substitute until `quake-content` may depend on `quake-world`.
+/// Shared-body snapshot (`contracts/world.ts` `BodyState`, carried in
+/// this module's `[f64; 3]` shape like `LinearMotionWorld`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2BodyState {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub velocity: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub ground: Option<ActorId>,
+}
+
+/// Partial body write (TS `move(entity, changes: Partial<BodyState>)`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Q2BodyChanges {
+    pub origin: Option<[f64; 3]>,
+    pub angles: Option<[f64; 3]>,
+    pub velocity: Option<[f64; 3]>,
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    pub ground: Option<Option<ActorId>>,
+}
+
+/// Full motion record (`host.ts` `Q2Motion`, `host.setMotion` input).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2Motion {
+    pub actor: OwnedActor,
+    pub kind: String,
+    pub velocity: [f64; 3],
+    pub angular_velocity: [f64; 3],
+    pub gravity: f64,
+    pub gravity_vector: [f64; 3],
+    pub clip_mask: i32,
+    pub owner: Option<ActorId>,
+}
+
+/// Combat-authority state (`GameplayAuthority.create`/`read` shape as
+/// used by `runtime.ts` load and `entity-services.ts` radiusDamage).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2CombatState {
+    pub health: f64,
+    pub armor_regular: String,
+    pub armor_powered: String,
+    pub mass: f64,
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+    pub team: Option<String>,
+}
+
+/// One damage submission (`contracts/gameplay.ts` `DamageRequest` in
+/// this module's `[f64; 3]` shape; `attack` is the contracts type).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2DamageRequest {
+    pub attack: AttackProvenance,
+    pub target: ActorId,
+    pub amount: f64,
+    pub knockback: f64,
+    pub direction: [f64; 3],
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    pub delivery: String,
+}
+
+/// Weapon-target observation (`host.ts` `Q2WeaponTarget`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2WeaponTarget {
+    pub solid: String,
+    pub laser_immune: bool,
+    pub damageable_target: bool,
+    pub bfg_explobox: bool,
+}
+
+/// Monster-target observation (`monsters/target.ts`
+/// `MonsterTargetObservation` as produced by `monsterTarget`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2MonsterTarget {
+    pub view_height: f64,
+    pub notarget: bool,
+    pub invisible: bool,
+    pub light_level: f64,
+    pub hostile_until: Option<f64>,
+}
+
+/// Trace request (`host.ts` `Q2TraceRequest`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2TraceRequest {
+    pub start: [f64; 3],
+    pub end: [f64; 3],
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    pub ignore: Option<ActorId>,
+    pub mask: i32,
+    pub exclude: Vec<ActorId>,
+}
+
+/// Landmark carry (`host.ts` `Q2LandmarkCarry`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2LandmarkCarry {
+    pub player: ActorId,
+    pub name: String,
+    pub relative_origin: [f64; 3],
+    pub relative_velocity: [f64; 3],
+    pub relative_view_angles: [f64; 3],
+}
+
+/// Presentation event (`host.ts` `Q2PresentationEvent`). Hosts that
+/// only implement `emit_event` receive [`Self::describe`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q2PresentationEvent {
+    Model {
+        actor: ActorId,
+        path: String,
+        attached_models: Vec<String>,
+        frame: i32,
+        old_frame: i32,
+        scale: f64,
+        alpha: f64,
+        skin: i32,
+        effects: i32,
+        render_flags: i32,
+    },
+    Visibility {
+        actor: ActorId,
+        visible: bool,
+    },
+    Sound {
+        actor: Option<ActorId>,
+        origin: [f64; 3],
+        path: String,
+        channel: i32,
+        volume: f64,
+        attenuation: f64,
+        reliable: bool,
+        loop_kind: String,
+        local: bool,
+    },
+    Centerprint {
+        actor: ActorId,
+        text: String,
+    },
+    Print {
+        actor: Option<ActorId>,
+        level: String,
+        text: String,
+    },
+    Help {
+        slot: i32,
+        text: String,
+    },
+    Lightstyle {
+        style: i32,
+        pattern: String,
+    },
+    Music {
+        track: String,
+    },
+    Effect {
+        effect: String,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        count: i32,
+        color: i32,
+    },
+    DamageIndicator {
+        actor: ActorId,
+        origin: [f64; 3],
+        amount: f64,
+    },
+    Pickup {
+        player: ActorId,
+        item: String,
+        icon: String,
+        name: String,
+    },
+    Poi {
+        origin: [f64; 3],
+        message: String,
+    },
+    DynamicLight {
+        actor: ActorId,
+        origin: [f64; 3],
+        color: [f64; 3],
+        visible: bool,
+        radius: f64,
+        intensity: f64,
+    },
+    Beam {
+        actor: ActorId,
+        start: [f64; 3],
+        end: [f64; 3],
+        width: f64,
+        color: i32,
+        visible: bool,
+    },
+    MonsterBeam {
+        effect: String,
+        actor: ActorId,
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    MonsterMuzzleflash {
+        actor: ActorId,
+        flash: i32,
+        origin: [f64; 3],
+        direction: [f64; 3],
+    },
+    EntityEvent {
+        actor: ActorId,
+        event: i32,
+    },
+}
+
+impl Q2PresentationEvent {
+    /// Stable one-line form for the string event sink.
+    pub fn describe(&self) -> String {
+        match self {
+            Q2PresentationEvent::Model { actor, path, attached_models, frame, old_frame, scale, alpha, skin, effects, render_flags } => format!(
+                "model {} {} [{},{},{}] frame={} old={} scale={} alpha={} skin={} effects={} render={}",
+                actor.slot(), path,
+                attached_models.first().map(|value| value.as_str()).unwrap_or(""),
+                attached_models.get(1).map(|value| value.as_str()).unwrap_or(""),
+                attached_models.get(2).map(|value| value.as_str()).unwrap_or(""),
+                frame, old_frame, scale, alpha, skin, effects, render_flags
+            ),
+            Q2PresentationEvent::Visibility { actor, visible } => {
+                format!("visibility {} {}", actor.slot(), visible)
+            }
+            Q2PresentationEvent::Sound { actor, origin, path, channel, volume, attenuation, .. } => format!(
+                "sound {} {} origin={},{},{} channel={} volume={} attenuation={}",
+                actor.as_ref().map(|id| id.slot() as i64).unwrap_or(-1),
+                path, origin[0], origin[1], origin[2], channel, volume, attenuation
+            ),
+            Q2PresentationEvent::Centerprint { actor, text } => {
+                format!("centerprint {} {}", actor.slot(), text)
+            }
+            Q2PresentationEvent::Print { actor, level, text } => format!(
+                "print {} {} {}",
+                actor.as_ref().map(|id| id.slot() as i64).unwrap_or(-1), level, text
+            ),
+            Q2PresentationEvent::Help { slot, text } => format!("help {} {}", slot, text),
+            Q2PresentationEvent::Lightstyle { style, pattern } => {
+                format!("lightstyle {} {}", style, pattern)
+            }
+            Q2PresentationEvent::Music { track } => format!("music {}", track),
+            Q2PresentationEvent::Effect { effect, origin, count, color, .. } => format!(
+                "effect {} origin={},{},{} count={} color={}",
+                effect, origin[0], origin[1], origin[2], count, color
+            ),
+            Q2PresentationEvent::DamageIndicator { actor, amount, .. } => {
+                format!("damage-indicator {} {}", actor.slot(), amount)
+            }
+            Q2PresentationEvent::Pickup { player, item, .. } => {
+                format!("pickup {} {}", player.slot(), item)
+            }
+            Q2PresentationEvent::Poi { message, .. } => format!("poi {}", message),
+            Q2PresentationEvent::DynamicLight { actor, radius, intensity, .. } => format!(
+                "dynamic-light {} radius={} intensity={}",
+                actor.slot(), radius, intensity
+            ),
+            Q2PresentationEvent::Beam { actor, width, color, visible, .. } => format!(
+                "beam {} width={} color={} visible={}",
+                actor.slot(), width, color, visible
+            ),
+            Q2PresentationEvent::MonsterBeam { effect, actor, .. } => {
+                format!("monster-beam {} {}", effect, actor.slot())
+            }
+            Q2PresentationEvent::MonsterMuzzleflash { actor, flash, .. } => {
+                format!("monster-muzzleflash {} {}", actor.slot(), flash)
+            }
+            Q2PresentationEvent::EntityEvent { actor, event } => {
+                format!("entity-event {} {}", actor.slot(), event)
+            }
+        }
+    }
+}
+
+/// Scene flare derived from an entity (`Q2Entity.flare` in `host.ts`;
+/// `contracts/flare.ts` `SceneFlare` in this module's value shape).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2Flare {
+    pub image: String,
+    pub fade_start: i32,
+    pub fade_end: i32,
+    pub scale: f64,
+    pub lock_angle: bool,
+    pub color: [f64; 3],
+    pub rim_color: Option<[f64; 3]>,
+}
+
+/// Foreign authored target (`AuthoredTarget` structural subset the
+/// `useTargets`/`targetActors` scans read for actors owned by other
+/// providers).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2AuthoredTarget {
+    pub actor: OwnedActor,
+    pub classname: String,
+    pub targetname: String,
+    pub delay: f64,
+    pub message: String,
+    pub target: String,
+    pub killtarget: String,
+}
+
+/// Host seam. The shared session owns the frame clock, scheduling,
+/// actor registry, body table, callback table, combat authority and
+/// movement providers (TS `Q2FoundationHost`); the core methods below
+/// are required and every authority seam after them is defaulted to
+/// the honest in-crate fallback so existing hosts keep compiling.
 pub trait Q2Host {
     fn now(&self) -> f64;
     fn random(&mut self) -> f64;
@@ -222,6 +544,133 @@ pub trait Q2Host {
     fn key_consumed(&mut self, _player: &ActorId) {}
     fn prepare_level_change(&mut self, _map: &str, _server_flags: i32) {}
     fn transition(&mut self, _intent: &str) {}
+    // --- Authority wiring seams (`host.ts` `Q2FoundationHost`:
+    // `actors` registry, `bodies` table, `callbacks` table, `combat`
+    // authority, movement/weapon-behavior ports). Defaults keep the
+    // in-crate entity fields as the body/health truth; `MockQ2Host`
+    // and session hosts override them with the shared tables. ---
+    /// Registry allocation record (TS
+    /// `host.actors.allocateAtSource(provider, slot, definition)`;
+    /// the `OwnedActor` itself is minted by the foundation's
+    /// `IdentityOwner` in-crate).
+    fn register_actor(
+        &mut self,
+        _actor: &OwnedActor,
+        _provider: &str,
+        _source_slot: i32,
+        _definition: &str,
+    ) {
+    }
+    /// Registry release (TS `host.actors.release`).
+    fn release_actor(&mut self, _actor: &OwnedActor) {}
+    /// Registry liveness (TS `host.actors.isLive`). The default is
+    /// permissive: the foundation's entity map is the in-crate truth.
+    fn actor_live(&self, _actor: &ActorId) -> bool {
+        true
+    }
+    /// Authored source slot (TS `host.actors.sourceOf()?.slot`).
+    fn registry_source_slot(&self, _actor: &ActorId) -> Option<i32> {
+        None
+    }
+    /// Resolve a saved actor (TS `host.actors.referenceSaved`).
+    fn reference_saved(&self, _slot: i32, _generation: i32) -> Option<ActorId> {
+        None
+    }
+    /// Entity registration hook (TS `host.registerEntity?.(entity, this)`).
+    fn register_entity(&mut self, _actor: &ActorId) {}
+    /// Callback binding record (TS `host.callbacks.bind` in
+    /// `bindCallbacks`); dispatch itself runs through the in-crate
+    /// `Q2CallbackLive` registry for local actors.
+    fn bind_callbacks(&mut self, _actor: &OwnedActor) {}
+    /// Foreign use routing (TS `host.callbacks.use` for an authored
+    /// target owned by another provider). Returns true when routed.
+    fn host_use(
+        &mut self,
+        _target: &OwnedActor,
+        _other: Option<&ActorId>,
+        _activator: Option<&ActorId>,
+    ) -> bool {
+        false
+    }
+    /// Body creation (TS `host.bodies.create` in `allocateActor`).
+    fn create_body(&mut self, _actor: &OwnedActor, _state: &Q2BodyState) {}
+    /// Body read (TS `host.bodies.read`); `None` keeps entity fields.
+    fn read_body(&self, _actor: &ActorId) -> Option<Q2BodyState> {
+        None
+    }
+    /// Body write (TS `host.bodies.write` in `move`).
+    fn write_body(&mut self, _actor: &OwnedActor, _state: &Q2BodyState) {}
+    /// Body unlink (TS `host.bodies.unlink` in `remove`).
+    fn unlink_body(&mut self, _actor: &OwnedActor) {}
+    /// Body attachment anchor (TS `host.bodies.attachment`).
+    fn body_attachment(&self, _actor: &ActorId) -> Option<ActorId> {
+        None
+    }
+    /// Solid write with inline-model index (TS
+    /// `host.setSolid(actor, solid, model)`).
+    fn set_solid_model(&mut self, actor: &ActorId, solid: &str, _model: Option<i32>) {
+        self.set_solid(actor, solid);
+    }
+    /// Full motion write (TS `host.setMotion(Q2Motion)`).
+    fn set_motion_full(&mut self, motion: &Q2Motion) {
+        self.set_motion(motion.actor.id(), &motion.kind);
+    }
+    /// Combat state creation (TS `host.combat.create` in `load`).
+    fn combat_create(&mut self, _actor: &OwnedActor, _state: &Q2CombatState) {}
+    /// Combat state read (TS `host.combat.read` in `radiusDamage`);
+    /// `None` keeps the in-crate health fields as the gate.
+    fn combat_read(&self, _actor: &ActorId) -> Option<Q2CombatState> {
+        None
+    }
+    /// Combat application (TS `host.combat.apply`): `Some(survived)`
+    /// when the host authority committed the request (TS
+    /// `DamageOutcome::Committed`), `None` when it holds no state
+    /// for the target and the in-crate health leg applies instead.
+    fn combat_apply(&mut self, _request: &Q2DamageRequest) -> Option<bool> {
+        None
+    }
+    /// Typed trace (TS `host.trace(Q2TraceRequest)`); the default
+    /// forwards start/end/ignore/mask to `trace_fraction`.
+    fn trace(&self, request: &Q2TraceRequest) -> (f64, Option<(u32, u32)>) {
+        self.trace_fraction(request.start, request.end, request.ignore.as_ref(), request.mask)
+    }
+    /// Typed presentation emit (TS `host.emit(Q2PresentationEvent)`).
+    fn emit_presentation(&mut self, event: &Q2PresentationEvent) {
+        self.emit_event(event.describe());
+    }
+    /// Weapon-behavior projectile step (TS
+    /// `host.weaponBehavior?.step(actor, body, seconds)`).
+    fn weapon_step(
+        &mut self,
+        _actor: &OwnedActor,
+        _body: &Q2BodyState,
+        _seconds: f64,
+    ) -> Option<WeaponTrajectoryUpdate> {
+        None
+    }
+    /// Host weapon-target override (TS `host.weaponTarget?.(actor)`).
+    fn weapon_target_override(&self, _actor: &ActorId) -> Option<Q2WeaponTarget> {
+        None
+    }
+    /// Host monster-target override (TS `host.monsterTarget?.(actor)`).
+    fn monster_target_override(&self, _actor: &ActorId) -> Option<Q2MonsterTarget> {
+        None
+    }
+    /// Rerelease random stream (TS `host.rereleaseRandom`); classic
+    /// hosts omit it and the foundation uses `random`.
+    fn rerelease_random(&mut self) -> Option<f64> {
+        None
+    }
+    /// Level-change preparation with landmark carry (TS
+    /// `host.prepareLevelChange(map, landmark, serverFlags)`).
+    fn prepare_level_change_carry(
+        &mut self,
+        map: &str,
+        _landmark: Option<&Q2LandmarkCarry>,
+        server_flags: i32,
+    ) {
+        self.prepare_level_change(map, server_flags);
+    }
 }
 
 /// Monster admission hook (`runtime.ts` `monsterAdmission`).
@@ -275,6 +724,35 @@ pub struct MockQ2Host {
     pub damages: Vec<(u32, u32, Option<u32>, f64, i32)>,
     pub links: HashMap<(u32, u32), u32>,
     pub trace_mode: MockQ2Trace,
+    /// Registry records `(provider, source_slot, definition)` by actor
+    /// (TS `host.actors.allocateAtSource`).
+    pub registry: HashMap<(u32, u32), (String, i32, String)>,
+    /// Live registry actors in registration order (TS `isLive`).
+    pub live_actors: Vec<ActorId>,
+    /// Released actors (TS `host.actors.release`).
+    pub released: Vec<ActorId>,
+    /// Shared bodies (TS `host.bodies`).
+    pub bodies: HashMap<(u32, u32), Q2BodyState>,
+    /// Body attachment anchors (TS `host.bodies.attachment`).
+    pub attachments: HashMap<(u32, u32), ActorId>,
+    /// Combat states (TS `host.combat`).
+    pub combat: HashMap<(u32, u32), Q2CombatState>,
+    /// Committed combat requests `(target_slot, amount, delivery)`.
+    pub combat_requests: Vec<(u32, f64, String)>,
+    /// Callback-bound actors (TS `host.callbacks.bind`).
+    pub bound: Vec<ActorId>,
+    /// Entities passed to `registerEntity`.
+    pub registered_entities: Vec<ActorId>,
+    /// Typed presentation events (TS `host.emit`).
+    pub presentation: Vec<Q2PresentationEvent>,
+    /// Full motion records (TS `host.setMotion`).
+    pub motions_full: HashMap<(u32, u32), Q2Motion>,
+    /// Inline-model indices seen by `setSolid`.
+    pub solid_models: HashMap<(u32, u32), Option<i32>>,
+    /// Foreign uses routed through `host.callbacks.use`.
+    pub host_uses: Vec<(u32, Option<u32>, Option<u32>)>,
+    /// Injected weapon-behavior update (`host.weaponBehavior.step`).
+    pub weapon_update: Option<WeaponTrajectoryUpdate>,
 }
 
 impl MockQ2Host {
@@ -291,7 +769,40 @@ impl MockQ2Host {
             damages: Vec::new(),
             links: HashMap::new(),
             trace_mode: MockQ2Trace::Open,
+            registry: HashMap::new(),
+            live_actors: Vec::new(),
+            released: Vec::new(),
+            bodies: HashMap::new(),
+            attachments: HashMap::new(),
+            combat: HashMap::new(),
+            combat_requests: Vec::new(),
+            bound: Vec::new(),
+            registered_entities: Vec::new(),
+            presentation: Vec::new(),
+            motions_full: HashMap::new(),
+            solid_models: HashMap::new(),
+            host_uses: Vec::new(),
+            weapon_update: None,
         }
+    }
+
+    fn key(actor: &ActorId) -> (u32, u32) {
+        (actor.slot(), actor.generation())
+    }
+
+    /// Shared body recorded for one actor.
+    pub fn body_state(&self, actor: &ActorId) -> Option<Q2BodyState> {
+        self.bodies.get(&Self::key(actor)).cloned()
+    }
+
+    /// Combat state recorded for one actor.
+    pub fn combat_state(&self, actor: &ActorId) -> Option<Q2CombatState> {
+        self.combat.get(&Self::key(actor)).cloned()
+    }
+
+    /// Typed presentation events recorded so far.
+    pub fn presentation(&self) -> Vec<Q2PresentationEvent> {
+        self.presentation.clone()
     }
 
     /// Set the trace behavior (`MockQ1Host::with_trace` analogue).
@@ -400,6 +911,158 @@ impl Q2Host for MockQ2Host {
             means,
         ));
     }
+
+    fn register_actor(
+        &mut self,
+        actor: &OwnedActor,
+        provider: &str,
+        source_slot: i32,
+        definition: &str,
+    ) {
+        let id = actor.id().clone();
+        self.registry.insert(
+            Self::key(&id),
+            (provider.to_string(), source_slot, definition.to_string()),
+        );
+        if !self.live_actors.iter().any(|live| live.equals(&id)) {
+            self.live_actors.push(id);
+        }
+    }
+
+    fn release_actor(&mut self, actor: &OwnedActor) {
+        let id = actor.id().clone();
+        self.live_actors.retain(|live| !live.equals(&id));
+        self.bodies.remove(&Self::key(&id));
+        self.released.push(id);
+    }
+
+    fn actor_live(&self, actor: &ActorId) -> bool {
+        self.live_actors.iter().any(|live| live.equals(actor))
+    }
+
+    fn registry_source_slot(&self, actor: &ActorId) -> Option<i32> {
+        self.registry.get(&Self::key(actor)).map(|entry| entry.1)
+    }
+
+    fn reference_saved(&self, slot: i32, generation: i32) -> Option<ActorId> {
+        if slot < 0 || generation < 0 {
+            return None;
+        }
+        self.live_actors
+            .iter()
+            .find(|id| id.slot() == slot as u32 && id.generation() == generation as u32)
+            .cloned()
+    }
+
+    fn register_entity(&mut self, actor: &ActorId) {
+        self.registered_entities.push(actor.clone());
+    }
+
+    fn bind_callbacks(&mut self, actor: &OwnedActor) {
+        self.bound.push(actor.id().clone());
+    }
+
+    fn host_use(
+        &mut self,
+        target: &OwnedActor,
+        other: Option<&ActorId>,
+        activator: Option<&ActorId>,
+    ) -> bool {
+        self.host_uses.push((
+            target.id().slot(),
+            other.map(|id| id.slot()),
+            activator.map(|id| id.slot()),
+        ));
+        true
+    }
+
+    fn create_body(&mut self, actor: &OwnedActor, state: &Q2BodyState) {
+        self.bodies.insert(Self::key(actor.id()), state.clone());
+    }
+
+    fn read_body(&self, actor: &ActorId) -> Option<Q2BodyState> {
+        self.bodies.get(&Self::key(actor)).cloned()
+    }
+
+    fn write_body(&mut self, actor: &OwnedActor, state: &Q2BodyState) {
+        self.bodies.insert(Self::key(actor.id()), state.clone());
+    }
+
+    fn unlink_body(&mut self, actor: &OwnedActor) {
+        self.links.remove(&Self::key(actor.id()));
+    }
+
+    fn body_attachment(&self, actor: &ActorId) -> Option<ActorId> {
+        self.attachments.get(&Self::key(actor)).cloned()
+    }
+
+    fn set_solid_model(&mut self, actor: &ActorId, solid: &str, model: Option<i32>) {
+        self.solid_models.insert(Self::key(actor), model);
+        self.set_solid(actor, solid);
+    }
+
+    fn set_motion_full(&mut self, motion: &Q2Motion) {
+        self.motions_full
+            .insert(Self::key(motion.actor.id()), motion.clone());
+        self.set_motion(motion.actor.id(), &motion.kind);
+    }
+
+    fn combat_create(&mut self, actor: &OwnedActor, state: &Q2CombatState) {
+        self.combat.insert(Self::key(actor.id()), state.clone());
+    }
+
+    fn combat_read(&self, actor: &ActorId) -> Option<Q2CombatState> {
+        self.combat.get(&Self::key(actor)).cloned()
+    }
+
+    fn combat_apply(&mut self, request: &Q2DamageRequest) -> Option<bool> {
+        let state = self.combat.get_mut(&Self::key(&request.target))?;
+        self.combat_requests
+            .push((request.target.slot(), request.amount, request.delivery.clone()));
+        if !state.can_take_damage || state.invulnerable {
+            return Some(true);
+        }
+        state.health -= request.amount;
+        Some(state.health > 0.0)
+    }
+
+    fn emit_presentation(&mut self, event: &Q2PresentationEvent) {
+        self.presentation.push(event.clone());
+        self.emitted.push(event.describe());
+    }
+
+    fn weapon_step(
+        &mut self,
+        _actor: &OwnedActor,
+        _body: &Q2BodyState,
+        _seconds: f64,
+    ) -> Option<WeaponTrajectoryUpdate> {
+        self.weapon_update.clone()
+    }
+
+    fn nearby(&self, origin: [f64; 3], radius: f64) -> Vec<ActorId> {
+        let mut found: Vec<ActorId> = self
+            .live_actors
+            .iter()
+            .filter(|id| match self.bodies.get(&Self::key(id)) {
+                Some(body) => {
+                    let dx = body.origin[0] - origin[0];
+                    let dy = body.origin[1] - origin[1];
+                    let dz = body.origin[2] - origin[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() <= radius
+                }
+                None => false,
+            })
+            .cloned()
+            .collect();
+        found.sort_by_key(|id| {
+            self.registry
+                .get(&Self::key(id))
+                .map(|entry| entry.1)
+                .unwrap_or(id.slot() as i32)
+        });
+        found
+    }
 }
 
 /// Player runtime wrapping the `Q2PlayerState` / `Q2PlayerRules` kernels.
@@ -409,8 +1072,10 @@ pub struct Q2PlayerRuntime {
     pub rules: Q2PlayerRules,
 }
 
-/// Live entity continuation (in-crate body; the shared body table is the
-/// host remainder).
+/// Live entity continuation (TS `Q2Entity` in `host.ts`; provider-owned
+/// fields only — shared body/health truth is read through the host
+/// body/combat seams when the host provides those tables, with the
+/// in-crate `origin`/`health` fields as the fallback store).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q2Entity {
     pub actor: OwnedActor,
@@ -420,18 +1085,42 @@ pub struct Q2Entity {
     pub target: String,
     pub targetname: String,
     pub killtarget: String,
+    /// `combattarget` spawn field.
+    pub combat_target: String,
+    /// `deathtarget` spawn field.
+    pub death_target: String,
+    /// `healthtarget` spawn field.
+    pub health_target: String,
+    /// `itemtarget` spawn field.
+    pub item_target: String,
     pub message: String,
     pub model: String,
+    pub model2: String,
+    pub model3: String,
+    pub model4: String,
     pub spawnflags: i32,
     pub delay: f64,
     pub wait: f64,
     pub speed: f64,
     pub damage: i32,
+    /// `damageRadius` (explosion radius for damageable props).
+    pub damage_radius: f64,
+    /// `radiusDamage` (explosion amount for damageable props).
+    pub radius_damage_amount: f64,
     pub health: f64,
     pub max_health: f64,
     pub flags: i32,
     pub frame: i32,
+    pub old_frame: i32,
+    pub scale: f64,
+    pub alpha: f64,
     pub skin: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub server_flags: i32,
+    pub light_level: f64,
+    pub power_cubes: i32,
+    pub timestamp: f64,
     pub origin: [f64; 3],
     pub angles: [f64; 3],
     pub velocity: [f64; 3],
@@ -442,17 +1131,26 @@ pub struct Q2Entity {
     pub decel: f64,
     pub count: i32,
     pub noise: String,
+    /// Looping/ambient sound path (`sound` field).
+    pub sound: String,
     pub map: String,
     pub volume: f64,
     pub attenuation: f64,
     pub random: f64,
     pub style: i32,
+    pub transition_started: bool,
+    pub item_dropped: bool,
+    pub clip_mask: i32,
     pub projectile: bool,
     pub dodgeable: bool,
     pub laser_immune: bool,
     pub damageable_target: bool,
+    /// Last attack that damaged this entity (`lastAttack`).
+    pub last_attack: Option<crate::q2_checkpoint::LiveAttack>,
     pub gravity: f64,
+    pub gravity_vector: [f64; 3],
     pub angular_velocity: [f64; 3],
+    pub movedir: [f64; 3],
     pub bounds_min: [f64; 3],
     pub bounds_max: [f64; 3],
     pub think: Option<String>,
@@ -499,26 +1197,55 @@ impl Q2Entity {
         } else {
             [0.0, number_field(&spawn, "angle", 0.0), 0.0]
         };
+        // TS `Q2Entity` constructor reads the targeting/model fields
+        // from the spawn values; the rest take the class defaults.
+        let target = spawn.get("target").unwrap_or("").to_string();
+        let targetname = spawn.get("targetname").unwrap_or("").to_string();
+        let killtarget = spawn.get("killtarget").unwrap_or("").to_string();
+        let combat_target = spawn.get("combattarget").unwrap_or("").to_string();
+        let death_target = spawn.get("deathtarget").unwrap_or("").to_string();
+        let health_target = spawn.get("healthtarget").unwrap_or("").to_string();
+        let item_target = spawn.get("itemtarget").unwrap_or("").to_string();
+        let message = spawn.get("message").unwrap_or("").to_string();
+        let model = spawn.get("model").unwrap_or("").to_string();
         Self {
             actor,
             source_slot,
             classname,
             spawn,
-            target: String::new(),
-            targetname: String::new(),
-            killtarget: String::new(),
-            message: String::new(),
-            model: String::new(),
+            target,
+            targetname,
+            killtarget,
+            combat_target,
+            death_target,
+            health_target,
+            item_target,
+            message,
+            model,
+            model2: String::new(),
+            model3: String::new(),
+            model4: String::new(),
             spawnflags: 0,
             delay: 0.0,
             wait: 0.0,
             speed: 0.0,
             damage: 0,
+            damage_radius: 0.0,
+            radius_damage_amount: 0.0,
             health: 0.0,
             max_health: 0.0,
             flags: 0,
             frame: 0,
+            old_frame: -1,
+            scale: 1.0,
+            alpha: 1.0,
             skin: 0,
+            effects: 0,
+            render_flags: 0,
+            server_flags: 0,
+            light_level: 128.0,
+            power_cubes: 0,
+            timestamp: 0.0,
             origin,
             angles,
             velocity: [0.0, 0.0, 0.0],
@@ -529,17 +1256,24 @@ impl Q2Entity {
             decel: 0.0,
             count: 0,
             noise: String::new(),
+            sound: String::new(),
             map: String::new(),
             volume: 0.0,
             attenuation: 0.0,
             random: 0.0,
             style: 0,
+            transition_started: false,
+            item_dropped: false,
+            clip_mask: 0x6000003,
             projectile: false,
             dodgeable: false,
             laser_immune: false,
             damageable_target: false,
+            last_attack: None,
             gravity: 1.0,
+            gravity_vector: [0.0, 0.0, -1.0],
             angular_velocity: [0.0, 0.0, 0.0],
+            movedir: [0.0, 0.0, 0.0],
             bounds_min: [0.0, 0.0, 0.0],
             bounds_max: [0.0, 0.0, 0.0],
             think: None,
@@ -577,6 +1311,50 @@ impl Q2Entity {
             player: None,
         }
     }
+
+    /// Scene flare (TS `get flare()` in `host.ts`): `None` unless the
+    /// flare render flag (`0x200000`) is set.
+    pub fn flare(&self) -> Option<Q2Flare> {
+        if self.render_flags & 0x200000 == 0 {
+            return None;
+        }
+        let shell = self.render_flags & 0x1c00;
+        let skin = self.skin as u32;
+        Some(Q2Flare {
+            image: if self.render_flags & 256 != 0 {
+                let authored = self.spawn.get("image").unwrap_or("");
+                if authored.is_empty() {
+                    "misc/flare.tga".to_string()
+                } else {
+                    authored.to_string()
+                }
+            } else {
+                "misc/flare.tga".to_string()
+            },
+            fade_start: number_field(&self.spawn, "fade_start_dist", 96.0) as i32,
+            fade_end: number_field(&self.spawn, "fade_end_dist", 384.0) as i32,
+            scale: if self.scale == 0.0 { 1.0 } else { self.scale },
+            lock_angle: self.render_flags & 1 != 0,
+            color: if self.skin == 0 {
+                [255.0, 255.0, 255.0]
+            } else {
+                [
+                    (skin >> 24) as f64,
+                    ((skin >> 16) & 255) as f64,
+                    ((skin >> 8) & 255) as f64,
+                ]
+            },
+            rim_color: if shell == 0 {
+                None
+            } else {
+                Some([
+                    if shell & 0x400 != 0 { 255.0 } else { 0.0 },
+                    if shell & 0x800 != 0 { 255.0 } else { 0.0 },
+                    if shell & 0x1000 != 0 { 255.0 } else { 0.0 },
+                ])
+            },
+        })
+    }
 }
 
 /// Foundation runtime: `Q2Foundation` / `Q2EntityServices` in-crate core.
@@ -609,6 +1387,26 @@ pub struct Q2Foundation<H: Q2Host> {
     help_changed: i32,
     /// `disguiseViolation` (`level.disguise_violator` + expiry).
     disguise_violation: Option<(ActorId, f64)>,
+    /// Unsupported-spawn actors (TS `unsupported: Set<Q2Entity>`).
+    unsupported_actors: HashSet<ActorId>,
+    /// Dodge candidates (TS `dodgeCandidates`).
+    dodge_candidates: HashSet<ActorId>,
+    /// Foreign authored targets (TS `authoredTargets`).
+    authored_targets: HashMap<ActorId, Q2AuthoredTarget>,
+    /// Module item names (TS `Q2SpawnModule.itemName` results).
+    item_names: HashMap<String, String>,
+    /// Attack-provenance providers (TS `options.combatProvider` etc.;
+    /// default to `options.provider`, overridable via `set_providers`
+    /// so `Q2GameOptions` literals keep their current shape).
+    combat_provider: String,
+    inventory_provider: String,
+    movement_provider: String,
+    campaign: String,
+    damage_powerup_owner: Option<String>,
+    /// Original-attacker damage policy (TS
+    /// `options.sourceDamageModifier`, applied by
+    /// `applySourceDamageModifier`).
+    source_damage_modifier: Option<Box<dyn SourceDamageModifier>>,
 }
 
 impl<H: Q2Host> Q2Foundation<H> {
@@ -739,6 +1537,11 @@ impl<H: Q2Host> Q2Foundation<H> {
                 ("rotating_blocked", "rotating_blocked"),
             ],
         );
+        // Internal delayed-use entity (`create("DelayedUse")` in
+        // `useTargets`): TS `create` runs no spawn module, so it must
+        // not raise the unsupported diagnostic.
+        registered.insert("DelayedUse".to_string());
+        let provider = options.provider.clone();
         Self {
             host,
             options,
@@ -761,11 +1564,104 @@ impl<H: Q2Host> Q2Foundation<H> {
             current_actor: None,
             help_changed: 0,
             disguise_violation: None,
+            unsupported_actors: HashSet::new(),
+            dodge_candidates: HashSet::new(),
+            authored_targets: HashMap::new(),
+            item_names: HashMap::new(),
+            combat_provider: provider.clone(),
+            inventory_provider: provider.clone(),
+            movement_provider: provider.clone(),
+            campaign: provider,
+            damage_powerup_owner: None,
+            source_damage_modifier: None,
         }
     }
 
     pub fn register_classname(&mut self, classname: &str) {
         self.registered.insert(classname.to_string());
+    }
+
+    /// Register a module item name (TS `Q2SpawnModule.itemName`).
+    pub fn register_item_name(&mut self, classname: &str, name: &str) {
+        self.item_names.insert(classname.to_string(), name.to_string());
+    }
+
+    /// First module item name for a classname (TS `itemName`).
+    pub fn item_name(&self, classname: &str) -> Option<String> {
+        self.item_names.get(classname).cloned()
+    }
+
+    /// Register a dodgeable projectile (TS `markDodgeable`).
+    pub fn mark_dodgeable(&mut self, actor: &ActorId) {
+        self.dodge_candidates.insert(actor.clone());
+    }
+
+    /// Live dodgeable projectiles (TS `dodgeables`): stale members
+    /// (released, or no longer projectile+dodgeable) drop as found.
+    pub fn dodgeables(&mut self) -> Vec<ActorId> {
+        let candidates: Vec<ActorId> = self.dodge_candidates.iter().cloned().collect();
+        let mut live: Vec<ActorId> = Vec::new();
+        for id in candidates {
+            let keep = self
+                .entities
+                .get(&id)
+                .map(|entity| entity.projectile && entity.dodgeable)
+                .unwrap_or(false);
+            if keep {
+                live.push(id);
+            } else {
+                self.dodge_candidates.remove(&id);
+            }
+        }
+        live.sort_by_key(|id| self.source_slot_of(id));
+        live
+    }
+
+    /// Register a foreign authored target (TS `authoredTargets` set
+    /// by the session for actors owned by other providers).
+    pub fn register_authored_target(&mut self, target: Q2AuthoredTarget) {
+        self.authored_targets
+            .insert(target.actor.id().clone(), target);
+    }
+
+    /// One foreign authored target by actor.
+    pub fn authored_target(&self, actor: &ActorId) -> Option<&Q2AuthoredTarget> {
+        self.authored_targets.get(actor)
+    }
+
+    /// Weapon-target observation (TS `weaponTarget`): host override
+    /// first, else the local entity (`misc_explobox` is the BFG
+    /// explobox); `None` for dead/unknown actors.
+    pub fn weapon_target(&self, actor: &ActorId) -> Option<Q2WeaponTarget> {
+        if !self.entities.contains_key(actor) && !self.host.actor_live(actor) {
+            return None;
+        }
+        if let Some(target) = self.host.weapon_target_override(actor) {
+            return Some(target);
+        }
+        self.entities.get(actor).map(|entity| Q2WeaponTarget {
+            solid: entity.solid.clone(),
+            laser_immune: entity.laser_immune,
+            damageable_target: entity.damageable_target,
+            bfg_explobox: entity.classname == "misc_explobox",
+        })
+    }
+
+    /// Monster-target observation (TS `monsterTarget`): host
+    /// override first, else the local entity with the notarget flag
+    /// mask (`32`, plus rerelease `0x1008000`).
+    pub fn monster_target(&self, actor: Option<&ActorId>) -> Option<Q2MonsterTarget> {
+        let actor = actor?;
+        if let Some(target) = self.host.monster_target_override(actor) {
+            return Some(target);
+        }
+        self.entities.get(actor).map(|entity| Q2MonsterTarget {
+            view_height: entity.view_height,
+            notarget: entity.flags & (32 | if self.rerelease() { 0x1008000 } else { 0 }) != 0,
+            invisible: false,
+            light_level: entity.light_level,
+            hostile_until: None,
+        })
     }
 
     pub fn is_registered(&self, classname: &str) -> bool {
@@ -781,6 +1677,45 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// Borrow the admission hook (for host-driven `resolve`/`spawn`).
     pub fn monster_admission(&self) -> Option<&dyn MonsterAdmission> {
         self.monster_admission.as_deref()
+    }
+
+    /// Set the attack-provenance providers (TS `options.campaign` /
+    /// `combatProvider` / `inventoryProvider` / `movementProvider` /
+    /// `damagePowerupOwner`).
+    pub fn set_providers(
+        &mut self,
+        campaign: &str,
+        combat: &str,
+        inventory: &str,
+        movement: &str,
+        damage_powerup_owner: Option<&str>,
+    ) {
+        self.campaign = campaign.to_string();
+        self.combat_provider = combat.to_string();
+        self.inventory_provider = inventory.to_string();
+        self.movement_provider = movement.to_string();
+        self.damage_powerup_owner = damage_powerup_owner.map(|name| name.to_string());
+    }
+
+    /// Install the source damage modifier (TS
+    /// `options.sourceDamageModifier`).
+    pub fn set_source_damage_modifier(
+        &mut self,
+        modifier: Option<Box<dyn SourceDamageModifier>>,
+    ) {
+        self.source_damage_modifier = modifier;
+    }
+
+    /// Random value for source callbacks: the rerelease stream when
+    /// the edition is rerelease and the host provides one (TS
+    /// `host.rereleaseRandom`), else `host.random`.
+    pub fn next_random(&mut self) -> f64 {
+        if self.rerelease() {
+            if let Some(value) = self.host.rerelease_random() {
+                return value;
+            }
+        }
+        self.host.random()
     }
 
     pub fn monster_definition(&self, classname: &str) -> Option<&Q2MonsterDefinition> {
@@ -860,6 +1795,14 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 
     fn allocate_actor(&mut self, fields: &Q2SpawnFields) -> OwnedActor {
+        let definition = format!("q2:{}", fields.classname);
+        self.allocate_actor_with(fields, &definition)
+    }
+
+    /// `allocateActor` (TS `entity-services.ts`): reusable-slot scan,
+    /// registry allocation at the source slot, then shared-body
+    /// creation at the authored origin/angles with zero bounds.
+    fn allocate_actor_with(&mut self, fields: &Q2SpawnFields, definition: &str) -> OwnedActor {
         let now = self.host.now();
         let freed: Vec<i32> = self.freed_slots.keys().copied().collect();
         let times: Vec<f64> = freed.iter().map(|key| self.freed_slots[key]).collect();
@@ -870,8 +1813,28 @@ impl<H: Q2Host> Q2Foundation<H> {
         let generation = *self.generations.get(&slot).unwrap_or(&0);
         self.generations.insert(slot, generation + 1);
         let id = self.identity.actor(slot, generation);
-        let owned = self.identity.owned_actor(id.clone(), self.options.provider.clone());
+        let provider = self.options.provider.clone();
+        let owned = self.identity.owned_actor(id.clone(), provider.clone());
         self.source_slots.insert(id, slot);
+        // Registry + body wiring (`allocateAtSource` + `bodies.create`).
+        self.host.register_actor(&owned, &provider, slot_i32, definition);
+        let origin = vector_field(fields, "origin");
+        let angles = if fields.get("angles").is_some() {
+            vector_field(fields, "angles")
+        } else {
+            [0.0, number_field(fields, "angle", 0.0), 0.0]
+        };
+        self.host.create_body(
+            &owned,
+            &Q2BodyState {
+                origin,
+                angles,
+                velocity: [0.0, 0.0, 0.0],
+                bounds_min: [0.0, 0.0, 0.0],
+                bounds_max: [0.0, 0.0, 0.0],
+                ground: None,
+            },
+        );
         owned
     }
 
@@ -915,6 +1878,7 @@ impl<H: Q2Host> Q2Foundation<H> {
                     entity.monster_kind = Some(def.kind.to_string());
                     entity.model = def.model.to_string();
                     entity.skin = def.skin;
+                    entity.scale = def.scale;
                     entity.max_health = def.health;
                     entity.health = def.health;
                     entity.current_move = def.initial_move.to_string();
@@ -1062,21 +2026,65 @@ impl<H: Q2Host> Q2Foundation<H> {
         self.bind_entity(&mut entity);
         let id = actor.id().clone();
         self.entities.insert(id.clone(), entity);
+        // Callback-table binding + entity registration (TS
+        // `bindCallbacks` + `host.registerEntity?.(entity, this)`).
+        self.host.bind_callbacks(&actor);
+        self.host.register_entity(&id);
         id
     }
 
-    /// Spawn one authored field block.
+    /// Register a continuation around an existing shared actor and
+    /// body, without spawning (TS `attach`): fails when the actor
+    /// already has a continuation or has neither a shared body nor a
+    /// foundation allocation.
+    pub fn attach_actor(
+        &mut self,
+        actor: OwnedActor,
+        fields: Q2SpawnFields,
+    ) -> Result<ActorId, String> {
+        if self.entities.contains_key(actor.id()) {
+            return Err("Q2 actor already has an entity continuation".to_string());
+        }
+        let has_body = self.host.read_body(actor.id()).is_some();
+        let allocated = self.source_slots.contains_key(actor.id());
+        if !has_body && !allocated {
+            return Err("Q2 entity attachment requires an existing shared body".to_string());
+        }
+        if !allocated {
+            self.source_slots
+                .insert(actor.id().clone(), actor.id().slot());
+        }
+        Ok(self.attach(actor, fields))
+    }
+
+    /// Run the spawn-module leg for one attached entity (TS
+    /// `spawnEntity`): registered classnames are handled by
+    /// `bind_entity`; anything else joins the unsupported set with
+    /// the TS diagnostic. Returns true when a module handled it.
+    pub fn spawn_entity(&mut self, actor: &ActorId) -> bool {
+        let Some(entity) = self.entities.get(actor) else {
+            return false;
+        };
+        let classname = entity.classname.clone();
+        let ordinal = entity.spawn.ordinal;
+        if self.is_registered(&classname) {
+            return true;
+        }
+        self.unsupported.insert(classname.clone());
+        self.unsupported_actors.insert(actor.clone());
+        self.host.diagnostic(format!(
+            "Q2 spawn handler not yet imported: {} at authored entity {}",
+            classname, ordinal
+        ));
+        false
+    }
+
+    /// Spawn one authored field block (TS `spawn`: allocate, then
+    /// `spawnEntity`).
     pub fn spawn(&mut self, fields: Q2SpawnFields) -> ActorId {
         let actor = self.allocate_actor(&fields);
         let id = self.attach(actor, fields);
-        let classname = self.entities[&id].classname.clone();
-        if !self.is_registered(&classname) {
-            self.unsupported.insert(classname.clone());
-            self.host.diagnostic(format!(
-                "Q2 spawn handler not yet imported: {} at authored ordinal {}",
-                classname, self.entities[&id].spawn.ordinal
-            ));
-        }
+        self.spawn_entity(&id);
         id
     }
 
@@ -1136,6 +2144,8 @@ impl<H: Q2Host> Q2Foundation<H> {
     ) -> Result<Q2SpawnReport, String> {
         let rerelease = self.rerelease();
         let parsed = parse_q2_entities(source, rerelease)?;
+        // TS `authored: fields.length` counts keep-filtered rows too.
+        let authored = parsed.len();
         let deathmatch = self.options.mode == Q2GameMode::Deathmatch;
         let coop = self.options.mode == Q2GameMode::Coop;
         // First pass: resolve replacements.
@@ -1166,7 +2176,8 @@ impl<H: Q2Host> Q2Foundation<H> {
         let mut inhibited_ordinals: Vec<usize> = Vec::new();
         let mut entities: Vec<ActorId> = Vec::new();
         let mut monsters: Vec<ActorId> = Vec::new();
-        let mut unsupported_now: Vec<String> = Vec::new();
+        let mut replaced_actors: Vec<ActorId> = Vec::new();
+        let mut removed_by_source: Vec<usize> = Vec::new();
         for field in parsed {
             let ordinal = field.ordinal;
             if !keep_spawn(keep, ordinal) {
@@ -1179,12 +2190,33 @@ impl<H: Q2Host> Q2Foundation<H> {
             if replacement_ordinals.contains(&ordinal) {
                 if let Some(admission) = admission {
                     if let Some(def) = admission.resolve(&field.classname, &field) {
-                        let actor = self.allocate_actor(&field);
+                        // TS allocates under the definition provider
+                        // (`${definition.source.provider}/${classname}`);
+                        // the in-crate definition carries no provider,
+                        // so the game provider names the definition.
+                        let definition =
+                            format!("{}/{}", self.options.provider, def.classname);
+                        let actor = self.allocate_actor_with(&field, &definition);
                         let id = actor.id().clone();
-                        // Replacement body: allocate the actor slot, then
-                        // let the admission hook admit the definition body.
-                        // The in-crate entity is attached with the definition
-                        // stats so `monsters` counts it uniformly.
+                        // Inert combat placeholder (TS `combat.create`:
+                        // health 0, no armor, mass 100, not damageable)
+                        // until the admission spawn installs real stats.
+                        self.host.combat_create(
+                            &actor,
+                            &Q2CombatState {
+                                health: 0.0,
+                                armor_regular: "none".to_string(),
+                                armor_powered: "none".to_string(),
+                                mass: 100.0,
+                                can_take_damage: false,
+                                invulnerable: false,
+                                team: None,
+                            },
+                        );
+                        // The in-crate entity is attached with the
+                        // definition stats so `monsters` counts it
+                        // uniformly; TS replaced actors are reported
+                        // separately from `spawned`.
                         let mut replacement = Q2SpawnFields {
                             ordinal,
                             classname: field.classname.clone(),
@@ -1198,34 +2230,50 @@ impl<H: Q2Host> Q2Foundation<H> {
                         if self.entities.get(&replaced_id).map(|e| e.monster_kind.is_some()).unwrap_or(false) {
                             monsters.push(replaced_id.clone());
                         }
-                        entities.push(replaced_id.clone());
+                        replaced_actors.push(replaced_id.clone());
+                        let _ = id;
                         admission.spawn(&replaced_id, &field, &def);
                         continue;
                     }
                 }
             }
-            let was_registered = self.is_registered(&field.classname);
             let id = self.spawn(field);
-            let entity = self.entities.get(&id).unwrap();
-            entities.push(id.clone());
-            if entity.monster_kind.is_some() {
-                monsters.push(id);
+            // TS: live spawns report as `spawned`; a spawn whose
+            // module removed/released its actor is `removedBySource`.
+            let live = self.entities.contains_key(&id) && self.host.actor_live(&id);
+            if !live {
+                if self.entities.contains_key(&id) {
+                    self.handle_release(&id);
+                }
+                removed_by_source.push(ordinal);
+                continue;
             }
-            if !was_registered {
-                unsupported_now.push(entity.classname.clone());
+            entities.push(id.clone());
+            if self.entities.get(&id).map(|e| e.monster_kind.is_some()).unwrap_or(false) {
+                monsters.push(id);
             }
         }
         self.find_teams();
+        // TS reports the cumulative unsupported set in entity order.
+        let mut unsupported_ids: Vec<ActorId> =
+            self.unsupported_actors.iter().cloned().collect();
+        unsupported_ids.sort_by_key(|id| self.source_slot_of(id));
+        let unsupported_classnames: Vec<String> = unsupported_ids
+            .iter()
+            .filter_map(|id| self.entities.get(id).map(|entity| entity.classname.clone()))
+            .collect();
         Ok(Q2SpawnReport {
-            authored: entities.len() + inhibited_ordinals.len(),
+            authored,
             inhibited: inhibited_ordinals.len(),
             spawned: entities.len(),
-            replaced: monsters.len(),
-            unsupported: unsupported_now.len(),
+            replaced: replaced_actors.len(),
+            unsupported: unsupported_classnames.len(),
             entities,
             monsters,
             inhibited_ordinals,
-            unsupported_classnames: unsupported_now,
+            unsupported_classnames,
+            replaced_actors,
+            removed_by_source,
         })
     }
 
@@ -1256,13 +2304,15 @@ impl<H: Q2Host> Q2Foundation<H> {
             let Some(name) = team_of(self, &master) else {
                 continue;
             };
-            let is_master = self.entities[&master].team_master.is_none();
-            if is_master {
-                if let Some(entity) = self.entities.get_mut(&master) {
-                    entity.team_master = Some(master.clone());
-                    if rerelease {
-                        entity.flags |= 0x4000000;
-                    }
+            // TS re-checks the member flag per row (earlier masters
+            // flag their members), then sets the master unconditionally.
+            if self.entities[&master].flags & TEAM_MEMBER_FLAG != 0 {
+                continue;
+            }
+            if let Some(entity) = self.entities.get_mut(&master) {
+                entity.team_master = Some(master.clone());
+                if rerelease {
+                    entity.flags |= 0x4000000;
                 }
             }
             let master_slot = *self.source_slots.get(&master).unwrap_or(&0) as i32;
@@ -1344,18 +2394,27 @@ impl<H: Q2Host> Q2Foundation<H> {
                     entity.team_chain = None;
                     entity.flags = (entity.flags & !0x4000000) | TEAM_MEMBER_FLAG;
                     entity.speed = master_speed;
-                    entity.motion = "push".to_string();
                 }
-                self.host.set_motion(&member, "push");
+                // TS `this.motion(member, "push")`: full motion record.
+                self.motion(&member, "push");
                 chain_head = member;
             }
         }
     }
 
-    /// Walk the team chain rooted at `actor`.
+    /// Walk the team chain (TS `pushTeam`): resolve through
+    /// `teamMaster` first, then follow `teamChain` from the master.
     pub fn push_team(&self, actor: &ActorId) -> Vec<ActorId> {
+        let Some(entity) = self.entities.get(actor) else {
+            return Vec::new();
+        };
+        let master = entity
+            .team_master
+            .clone()
+            .filter(|id| self.entities.contains_key(id))
+            .unwrap_or_else(|| actor.clone());
         let mut out: Vec<ActorId> = Vec::new();
-        let mut current = Some(actor.clone());
+        let mut current = Some(master);
         while let Some(id) = current {
             out.push(id.clone());
             current = self.entities.get(&id).and_then(|entity| entity.team_chain.clone());
@@ -1385,16 +2444,57 @@ impl<H: Q2Host> Q2Foundation<H> {
         targets.get(index).cloned()
     }
 
-    /// Targeted remove with slot reuse bookkeeping.
+    /// Registry-release cleanup (TS `host.actors.onRelease` handler
+    /// registered in the `Q2EntityServices` constructor): drop the
+    /// unsupported/dodge/authored records, free the source slot for
+    /// reuse when it is above the client range, and delete the
+    /// continuation. Session hosts that release an actor directly
+    /// call this to mirror the TS callback.
+    pub fn handle_release(&mut self, actor: &ActorId) {
+        self.unsupported_actors.remove(actor);
+        self.dodge_candidates.remove(actor);
+        self.authored_targets.remove(actor);
+        let slot = self
+            .source_slots
+            .get(actor)
+            .map(|value| *value as i32)
+            .or_else(|| self.host.registry_source_slot(actor));
+        if let Some(slot) = slot {
+            if slot > self.options.max_clients {
+                let now = self.host.now();
+                self.freed_slots.insert(slot, now);
+            }
+        }
+        self.source_slots.remove(actor);
+        self.entities.remove(actor);
+        self.host.schedule(actor, None);
+    }
+
+    /// Remove one entity (TS `remove`): unlink the body; `bodyque`
+    /// and client-slot actors are never released; otherwise cancel
+    /// the think, hide the actor, and release it through the
+    /// registry (which runs `handle_release` cleanup in-crate).
     pub fn remove(&mut self, actor: &ActorId) {
-        let Some(entity) = self.entities.remove(actor) else {
+        let Some((owned, classname, source_slot)) = self.entities.get(actor).map(|entity| {
+            (
+                entity.actor.clone(),
+                entity.classname.clone(),
+                entity.source_slot as i32,
+            )
+        }) else {
             return;
         };
-        let slot = entity.source_slot as i32;
-        let now = self.host.now();
-        self.freed_slots.insert(slot, now);
-        self.source_slots.remove(actor);
-        self.host.schedule(actor, None);
+        self.host.unlink_body(&owned);
+        if classname == "bodyque" || source_slot <= self.options.max_clients {
+            return;
+        }
+        self.cancel(actor);
+        self.host.emit_presentation(&Q2PresentationEvent::Visibility {
+            actor: actor.clone(),
+            visible: false,
+        });
+        self.host.release_actor(&owned);
+        self.handle_release(actor);
     }
 
     /// Schedule a think (`schedule` in entity-services).
@@ -1645,7 +2745,7 @@ impl<H: Q2Host> Q2Foundation<H> {
             classname: "player".to_string(),
             values: vec![],
         };
-        let mut entity = Q2Entity::blank(owned, slot, fields);
+        let mut entity = Q2Entity::blank(owned.clone(), slot, fields);
         entity.max_health = 100.0;
         entity.health = 100.0;
         entity.view_height = 22.0;
@@ -1657,6 +2757,35 @@ impl<H: Q2Host> Q2Foundation<H> {
             rules: Q2PlayerRules::default(),
         });
         self.entities.insert(id.clone(), entity);
+        // Registry/body/callback wiring for the player slot (the
+        // session allocated this actor; record it like `attach`).
+        let provider = self.options.provider.clone();
+        self.host.register_actor(&owned, &provider, slot as i32, "q2:player");
+        self.host.bind_callbacks(&owned);
+        self.host.register_entity(&id);
+        id
+    }
+
+    /// Wrap the session's existing player actor (TS
+    /// `attachPlayer(actor: OwnedActor)`): an existing continuation
+    /// is returned unchanged; otherwise attach with player fields
+    /// (`maxHealth` 100, `viewHeight` 22; character/movement state
+    /// stays with their own providers).
+    pub fn attach_player_actor(&mut self, actor: OwnedActor) -> ActorId {
+        if self.entities.contains_key(actor.id()) {
+            return actor.id().clone();
+        }
+        let fields = Q2SpawnFields {
+            ordinal: usize::MAX,
+            classname: "player".to_string(),
+            values: vec![],
+        };
+        let id = self.attach(actor, fields);
+        if let Some(entity) = self.entities.get_mut(&id) {
+            entity.max_health = 100.0;
+            entity.health = 100.0;
+            entity.view_height = 22.0;
+        }
         id
     }
 
@@ -1786,7 +2915,10 @@ mod runtime_tests {
         let report = foundation.load(source).unwrap();
         assert_eq!(report.authored, 3);
         assert_eq!(report.spawned, 3);
-        assert_eq!(report.replaced, 1);
+        // TS `replaced` counts admission replacements only (none here).
+        assert_eq!(report.replaced, 0);
+        assert!(report.replaced_actors.is_empty());
+        assert!(report.removed_by_source.is_empty());
         assert_eq!(report.monsters.len(), 1);
         assert_eq!(foundation.entity_count(), 3);
         assert_eq!(foundation.counters().total_monsters, 1);
@@ -1973,12 +3105,25 @@ use crate::q2_motion::{
 };
 
 impl<H: Q2Host> Q2Foundation<H> {
-    /// Source slot of an actor (TS `host.actors.sourceOf`).
+    /// Source slot of an actor (TS
+    /// `host.actors.sourceOf(actor)?.slot ?? actor.slot`): the shared
+    /// registry wins, then the in-crate allocation map, then the
+    /// identity slot.
     pub fn source_slot_of(&self, actor: &ActorId) -> i32 {
+        if let Some(slot) = self.host.registry_source_slot(actor) {
+            return slot;
+        }
         self.source_slots
             .get(actor)
             .map(|slot| *slot as i32)
             .unwrap_or(actor.slot() as i32)
+    }
+
+    /// Liveness through the registry and local maps (TS
+    /// `host.actors.isLive` as read by `load`/`useTargets`).
+    pub fn actor_live(&self, actor: &ActorId) -> bool {
+        (self.entities.contains_key(actor) || self.authored_targets.contains_key(actor))
+            && self.host.actor_live(actor)
     }
 
     /// Find a live actor by identity slot.
@@ -2014,13 +3159,38 @@ impl<H: Q2Host> Q2Foundation<H> {
         self.callbacks.register(family, definitions)
     }
 
-    /// Body truth for one actor: `(origin, velocity)`.
-    pub fn body(&self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
-        self.entities.get(actor).map(|e| (e.origin, e.velocity))
+    /// Register one trajectory projection keyed by a named touch
+    /// callback (`Q2SourceCallbacks::register` trajectory leg).
+    pub fn register_trajectory(&mut self, touch: &str, projector: &str) -> Result<(), String> {
+        self.callbacks.register_trajectory(touch, projector)
     }
 
-    /// `move` (TS `move`: keyword in Rust, hence `move_body`): write
-    /// `origin`/`velocity`, then optionally link.
+    /// Body truth for one actor: `(origin, velocity)` (shared body
+    /// table first, entity fields as the in-crate fallback).
+    pub fn body(&self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        self.body_state(actor).map(|state| (state.origin, state.velocity))
+    }
+
+    /// Full body state (TS `body(entity)`: `host.bodies.read`,
+    /// failing for released bodies — `None` here; entity fields are
+    /// the fallback when the host holds no body table entry).
+    pub fn body_state(&self, actor: &ActorId) -> Option<Q2BodyState> {
+        if let Some(state) = self.host.read_body(actor) {
+            return Some(state);
+        }
+        self.entities.get(actor).map(|entity| Q2BodyState {
+            origin: entity.origin,
+            angles: entity.angles,
+            velocity: entity.velocity,
+            bounds_min: entity.bounds_min,
+            bounds_max: entity.bounds_max,
+            ground: None,
+        })
+    }
+
+    /// `move` (TS `move`: keyword in Rust, hence `move_body`): apply
+    /// the partial body write through the shared body table, then
+    /// optionally link.
     pub fn move_body(
         &mut self,
         actor: &ActorId,
@@ -2028,24 +3198,64 @@ impl<H: Q2Host> Q2Foundation<H> {
         velocity: Option<[f64; 3]>,
         link: bool,
     ) -> bool {
-        {
-            let Some(entity) = self.entities.get_mut(actor) else {
-                return false;
-            };
-            if let Some(value) = origin {
-                entity.origin = value;
-            }
-            if let Some(value) = velocity {
-                entity.velocity = value;
-            }
+        self.move_body_full(
+            actor,
+            Q2BodyChanges {
+                origin,
+                velocity,
+                ..Q2BodyChanges::default()
+            },
+            link,
+        )
+    }
+
+    /// Partial body write (TS `move(entity, changes, link)`:
+    /// `bodies.write(actor, {...body(entity), ...changes})`).
+    pub fn move_body_full(
+        &mut self,
+        actor: &ActorId,
+        changes: Q2BodyChanges,
+        link: bool,
+    ) -> bool {
+        let Some(mut state) = self.body_state(actor) else {
+            return false;
+        };
+        if let Some(value) = changes.origin {
+            state.origin = value;
         }
+        if let Some(value) = changes.angles {
+            state.angles = value;
+        }
+        if let Some(value) = changes.velocity {
+            state.velocity = value;
+        }
+        if let Some((min, max)) = changes.bounds {
+            state.bounds_min = min;
+            state.bounds_max = max;
+        }
+        if let Some(value) = changes.ground {
+            state.ground = value;
+        }
+        let owned = match self.entities.get(actor) {
+            Some(entity) => entity.actor.clone(),
+            None => return false,
+        };
+        if let Some(entity) = self.entities.get_mut(actor) {
+            entity.origin = state.origin;
+            entity.angles = state.angles;
+            entity.velocity = state.velocity;
+            entity.bounds_min = state.bounds_min;
+            entity.bounds_max = state.bounds_max;
+        }
+        self.host.write_body(&owned, &state);
         if link {
             self.host.link_body(actor);
         }
         true
     }
 
-    /// `link`: bump the body link count.
+    /// `link`: link the body into spatial queries (TS
+    /// `host.bodies.link`).
     pub fn link(&mut self, actor: &ActorId) -> bool {
         if !self.entities.contains_key(actor) {
             return false;
@@ -2054,20 +3264,39 @@ impl<H: Q2Host> Q2Foundation<H> {
         true
     }
 
-    /// `solid`: set solid, then link (inline-model bounds stay the
-    /// in-crate `bounds_*` fields; the session host owns real geometry).
+    /// `solid` (TS `solid`): set the solid kind; an inline model
+    /// (`*N`) first adopts the host's inline-model bounds without
+    /// linking, then `setSolid` carries the model index and links.
     pub fn solid(&mut self, actor: &ActorId, solid: &str) -> bool {
-        {
+        let model = {
             let Some(entity) = self.entities.get_mut(actor) else {
                 return false;
             };
             entity.solid = solid.to_string();
+            entity
+                .model
+                .strip_prefix('*')
+                .and_then(|index| index.parse::<i32>().ok())
+        };
+        if let Some(index) = model {
+            if let Some(bounds) = self.host.inline_model_bounds(index) {
+                self.move_body_full(
+                    actor,
+                    Q2BodyChanges {
+                        bounds: Some(bounds),
+                        ..Q2BodyChanges::default()
+                    },
+                    false,
+                );
+            }
         }
-        self.host.set_solid(actor, solid);
+        self.host.set_solid_model(actor, solid, model);
         self.link(actor)
     }
 
-    /// `motion`: set the motion kind.
+    /// `motion` (TS `motion`): set the kind and submit the full
+    /// `Q2Motion` record (body velocity, angular velocity, gravity,
+    /// clip mask, owner) to the movement provider.
     pub fn motion(&mut self, actor: &ActorId, kind: &str) -> bool {
         {
             let Some(entity) = self.entities.get_mut(actor) else {
@@ -2075,33 +3304,141 @@ impl<H: Q2Host> Q2Foundation<H> {
             };
             entity.motion = kind.to_string();
         }
-        self.host.set_motion(actor, kind);
-        true
-    }
-
-    /// `show`: emit the model presentation event.
-    pub fn show(&mut self, actor: &ActorId) -> bool {
-        let model = match self.entities.get(actor) {
-            Some(entity) => entity.model.clone(),
-            None => return false,
-        };
-        self.host
-            .emit_event(format!("model {} {}", actor.slot(), model));
-        true
-    }
-
-    /// `sound`: emit a one-shot sound event.
-    pub fn sound(&mut self, actor: &ActorId, path: &str) -> bool {
-        if !self.entities.contains_key(actor) {
+        let Some(entity) = self.entities.get(actor) else {
             return false;
-        }
-        self.host
-            .emit_event(format!("sound {} {}", actor.slot(), path));
+        };
+        let velocity = self
+            .body_state(actor)
+            .map(|state| state.velocity)
+            .unwrap_or(entity.velocity);
+        let motion = Q2Motion {
+            actor: entity.actor.clone(),
+            kind: kind.to_string(),
+            velocity,
+            angular_velocity: entity.angular_velocity,
+            gravity: entity.gravity,
+            gravity_vector: entity.gravity_vector,
+            clip_mask: entity.clip_mask,
+            owner: entity.owner.clone(),
+        };
+        self.host.set_motion_full(&motion);
         true
     }
 
-    /// `attack`: post-increment sequence (in-crate return is the sequence;
-    /// TS returns the full `AttackProvenance`).
+    /// `show` (TS `show`): model event (attachments, frames, scale,
+    /// alpha, skin, effects, render flags) then visibility.
+    pub fn show(&mut self, actor: &ActorId) -> bool {
+        let Some(entity) = self.entities.get(actor) else {
+            return false;
+        };
+        let event = Q2PresentationEvent::Model {
+            actor: actor.clone(),
+            path: entity.model.clone(),
+            attached_models: vec![
+                entity.model2.clone(),
+                entity.model3.clone(),
+                entity.model4.clone(),
+            ],
+            frame: entity.frame,
+            old_frame: entity.old_frame,
+            scale: entity.scale,
+            alpha: entity.alpha,
+            skin: entity.skin,
+            effects: entity.effects,
+            render_flags: entity.render_flags,
+        };
+        let visible = entity.visible;
+        self.host.emit_presentation(&event);
+        self.host.emit_presentation(&Q2PresentationEvent::Visibility {
+            actor: actor.clone(),
+            visible,
+        });
+        true
+    }
+
+    /// `sound`: one-shot sound with TS defaults (channel 2).
+    pub fn sound(&mut self, actor: &ActorId, path: &str) -> bool {
+        self.sound_full(actor, path, 2, 1.0, 1.0)
+    }
+
+    /// `sound(entity, path, channel, volume, attenuation)` at the
+    /// body origin.
+    pub fn sound_full(
+        &mut self,
+        actor: &ActorId,
+        path: &str,
+        channel: i32,
+        volume: f64,
+        attenuation: f64,
+    ) -> bool {
+        let Some(origin) = self.body_state(actor).map(|state| state.origin) else {
+            return false;
+        };
+        self.host.emit_presentation(&Q2PresentationEvent::Sound {
+            actor: Some(actor.clone()),
+            origin,
+            path: path.to_string(),
+            channel,
+            volume,
+            attenuation,
+            reliable: false,
+            loop_kind: "once".to_string(),
+            local: false,
+        });
+        true
+    }
+
+    /// Emit one typed presentation event (TS `host.emit`).
+    pub fn emit(&mut self, event: &Q2PresentationEvent) {
+        self.host.emit_presentation(event);
+    }
+
+    /// Projectile-behavior step (TS `applyProjectileBehavior`):
+    /// attached bodies are skipped; a host weapon-behavior update
+    /// is projected through `projectTrajectory`.
+    pub fn apply_projectile_behavior(&mut self, actor: &ActorId, seconds: f64) {
+        let Some(owned) = self.entities.get(actor).map(|entity| entity.actor.clone()) else {
+            return;
+        };
+        if self.host.body_attachment(actor).is_some() {
+            return;
+        }
+        let Some(body) = self.body_state(actor) else {
+            return;
+        };
+        if let Some(update) = self.host.weapon_step(&owned, &body, seconds) {
+            self.project_trajectory(actor, &update);
+        }
+    }
+
+    /// Trajectory projection (TS `projectTrajectory`): resolve the
+    /// touch callback's registered projector name (projector bodies
+    /// are spawn-module closures in TS; in-crate the name resolution
+    /// is the registry leg), then move and re-assert motion.
+    pub fn project_trajectory(&mut self, actor: &ActorId, update: &WeaponTrajectoryUpdate) {
+        let (touch, kind) = match self.entities.get(actor) {
+            Some(entity) => (entity.touch.clone(), entity.motion.clone()),
+            None => return,
+        };
+        if let Some(touch) = touch.as_deref() {
+            let _ = self.callbacks.project_trajectory_name(touch);
+        }
+        let vec = |value: &quake_contracts::math::Vec3| [value.x as f64, value.y as f64, value.z as f64];
+        self.move_body_full(
+            actor,
+            Q2BodyChanges {
+                origin: Some(vec(&update.origin)),
+                velocity: Some(vec(&update.velocity)),
+                angles: Some(vec(&update.angles)),
+                ..Q2BodyChanges::default()
+            },
+            true,
+        );
+        self.motion(actor, &kind);
+    }
+
+    /// `attack`: sequence number of the full provenance (kept for
+    /// existing callers; `attack_provenance` returns the record).
     pub fn attack(
         &mut self,
         inflictor: &ActorId,
@@ -2109,10 +3446,132 @@ impl<H: Q2Host> Q2Foundation<H> {
         means_of_death: i32,
         flags: i32,
     ) -> i64 {
-        let _ = (inflictor, attacker, means_of_death, flags);
-        let value = self.sequence as i64;
+        self.attack_provenance(inflictor, attacker, means_of_death, flags, None)
+            .sequence
+    }
+
+    /// `attack(inflictor, attacker, meansOfDeath, flags, weapon)`:
+    /// post-increment sequence, source-clock time, and the provider
+    /// set (weapon provider is the game provider; the damage
+    /// powerup owner defaults to it).
+    pub fn attack_provenance(
+        &mut self,
+        inflictor: &ActorId,
+        attacker: Option<&ActorId>,
+        means_of_death: i32,
+        flags: i32,
+        weapon: Option<String>,
+    ) -> AttackProvenance {
+        let sequence = self.sequence as i64;
         self.sequence += 1;
-        value
+        AttackProvenance {
+            sequence,
+            time: SourceTime::Seconds(self.host.now()),
+            attacker: attacker.cloned(),
+            inflictor: Some(inflictor.clone()),
+            originating_projectile: None,
+            weapon,
+            weapon_provider: self.options.provider.clone(),
+            damage_powerup_owner: Some(
+                self.damage_powerup_owner
+                    .clone()
+                    .unwrap_or_else(|| self.options.provider.clone()),
+            ),
+            combat_provider: self.combat_provider.clone(),
+            inventory_provider: self.inventory_provider.clone(),
+            movement_provider: self.movement_provider.clone(),
+            cause: AttackProvenanceCause::Q2 {
+                means_of_death,
+                damage_flags: flags,
+                native: None,
+            },
+        }
+    }
+
+    /// Convert provenance to the checkpoint `LiveAttack` shape
+    /// (`lastAttack` on the damaged entity).
+    fn live_attack(attack: &AttackProvenance) -> crate::q2_checkpoint::LiveAttack {
+        let saved = |actor: &Option<ActorId>| {
+            actor
+                .as_ref()
+                .map(|id| (id.slot() as i32, id.generation() as i32))
+        };
+        let (means_of_death, damage_flags) = match &attack.cause {
+            AttackProvenanceCause::Q2 {
+                means_of_death,
+                damage_flags,
+                ..
+            } => (*means_of_death, *damage_flags),
+            _ => (0, 0),
+        };
+        crate::q2_checkpoint::LiveAttack {
+            sequence: attack.sequence,
+            time: attack.time.to_seconds(),
+            attacker: saved(&attack.attacker),
+            inflictor: saved(&attack.inflictor),
+            originating_projectile: saved(&attack.originating_projectile),
+            weapon: attack.weapon.clone(),
+            weapon_provider: attack.weapon_provider.clone(),
+            damage_powerup_owner: attack.damage_powerup_owner.clone(),
+            combat_provider: attack.combat_provider.clone(),
+            inventory_provider: attack.inventory_provider.clone(),
+            movement_provider: attack.movement_provider.clone(),
+            cause_kind: "q2".to_string(),
+            means_of_death,
+            damage_flags,
+        }
+    }
+
+    /// `applySourceDamageModifier` (`world/gameplay/damage-modifier.ts`):
+    /// stale attacker/inflictor references null out; the modifier
+    /// transforms the amount unless it already owns the damage
+    /// powerup, and stamps itself as that owner either way. Source
+    /// kick (knockback) is never transformed.
+    pub fn apply_source_damage_modifier(
+        &self,
+        mut request: Q2DamageRequest,
+    ) -> Q2DamageRequest {
+        let Some(modifier) = self.source_damage_modifier.as_deref() else {
+            return request;
+        };
+        let current = |actor: Option<ActorId>| -> Option<ActorId> {
+            actor.filter(|id| self.actor_live(id))
+        };
+        request.attack.attacker = current(request.attack.attacker.clone());
+        request.attack.inflictor = current(request.attack.inflictor.clone());
+        if request.attack.damage_powerup_owner.as_deref() != Some(modifier.owner().as_str()) {
+            request.amount = modifier.transform(request.attack.attacker.clone(), request.amount);
+        }
+        request.attack.damage_powerup_owner = Some(modifier.owner().clone());
+        request
+    }
+
+    /// Submit one damage request (TS `host.combat.apply` leg shared
+    /// by `damage`/`radiusDamage`): record `lastAttack` on a local
+    /// target, let the host combat authority commit when it holds
+    /// state, else apply the in-crate health leg. Returns true when
+    /// the target died.
+    pub fn apply_damage_request(&mut self, request: &Q2DamageRequest) -> bool {
+        let means = match &request.attack.cause {
+            AttackProvenanceCause::Q2 { means_of_death, .. } => *means_of_death,
+            _ => 0,
+        };
+        if let Some(inflictor) = request.attack.inflictor.as_ref() {
+            self.host.note_damage(
+                &request.target,
+                inflictor,
+                request.attack.attacker.as_ref(),
+                request.amount,
+                means,
+            );
+        }
+        if let Some(entity) = self.entities.get_mut(&request.target) {
+            entity.last_attack = Some(Self::live_attack(&request.attack));
+        }
+        if let Some(survived) = self.host.combat_apply(request) {
+            return !survived;
+        }
+        self.apply_damage(&request.target, request.amount)
     }
 
     /// Apply one damage amount (health), dispatching `die` when lethal.
@@ -2160,9 +3619,8 @@ impl<H: Q2Host> Q2Foundation<H> {
         died
     }
 
-    /// `damage`: record + apply (combat authority in-crate is the health
-    /// fields; the session host replaces `note_damage` with the real
-    /// `combat.apply` leg).
+    /// `damage` (short form kept for existing callers): direct
+    /// delivery with no knockback geometry.
     pub fn damage(
         &mut self,
         target: &ActorId,
@@ -2171,25 +3629,82 @@ impl<H: Q2Host> Q2Foundation<H> {
         amount: f64,
         means_of_death: i32,
     ) -> bool {
-        self.host
-            .note_damage(target, inflictor, attacker, amount, means_of_death);
-        self.apply_damage(target, amount)
+        self.damage_full(
+            target,
+            inflictor,
+            attacker,
+            amount,
+            0.0,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            means_of_death,
+            0,
+            None,
+        )
     }
 
-    /// `canDamage`: primary trace, target-hit check, corner fallback.
+    /// `damage(target, inflictor, attacker, amount, knockback,
+    /// direction, point, normal, meansOfDeath, flags, weapon)`:
+    /// build provenance, run the source damage modifier, and submit
+    /// to the combat authority (in-crate health leg as fallback).
+    /// Returns true when the target died (TS returns the full
+    /// `DamageOutcome`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn damage_full(
+        &mut self,
+        target: &ActorId,
+        inflictor: &ActorId,
+        attacker: Option<&ActorId>,
+        amount: f64,
+        knockback: f64,
+        direction: [f64; 3],
+        point: [f64; 3],
+        normal: [f64; 3],
+        means_of_death: i32,
+        flags: i32,
+        weapon: Option<String>,
+    ) -> bool {
+        let attack = self.attack_provenance(inflictor, attacker, means_of_death, flags, weapon);
+        let request = self.apply_source_damage_modifier(Q2DamageRequest {
+            attack,
+            target: target.clone(),
+            amount,
+            knockback,
+            direction,
+            point,
+            normal,
+            delivery: "direct".to_string(),
+        });
+        self.apply_damage_request(&request)
+    }
+
+    /// `canDamage` (TS `canDamage`): body-table reads for target and
+    /// inflictor, push-motion center destination, primary trace,
+    /// target-hit check, then the four corner fallbacks for
+    /// non-push targets.
     pub fn can_damage(&mut self, target: &ActorId, inflictor: &ActorId) -> bool {
-        let Some((target_origin, target_bounds, push)) = self.entities.get(target).map(|e| {
-            (e.origin, (e.bounds_min, e.bounds_max), e.motion == "push")
-        }) else {
+        let Some(body) = self.body_state(target) else {
             return false;
         };
-        let Some(source) = self.entities.get(inflictor).map(|e| e.origin) else {
+        let Some(source) = self.body_state(inflictor).map(|state| state.origin) else {
             return false;
         };
+        let push = self
+            .entities
+            .get(target)
+            .map(|entity| entity.motion == "push")
+            .unwrap_or(false);
         let destination =
-            can_damage_destination(target_origin, target_bounds.0, target_bounds.1, push);
-        let (fraction, hit) =
-            self.host.trace_fraction(source, destination, Some(inflictor), MASK_SOLID);
+            can_damage_destination(body.origin, body.bounds_min, body.bounds_max, push);
+        let (fraction, hit) = self.host.trace(&Q2TraceRequest {
+            start: source,
+            end: destination,
+            bounds: None,
+            ignore: Some(inflictor.clone()),
+            mask: MASK_SOLID,
+            exclude: Vec::new(),
+        });
         if fraction >= 1.0 {
             return true;
         }
@@ -2207,17 +3722,28 @@ impl<H: Q2Host> Q2Foundation<H> {
                 destination[1] + corner.1,
                 destination[2] + corner.2,
             ];
-            if self.host.trace_fraction(source, end, Some(inflictor), MASK_SOLID).0
-                >= 1.0
-            {
+            let (fraction, _) = self.host.trace(&Q2TraceRequest {
+                start: source,
+                end,
+                bounds: None,
+                ignore: Some(inflictor.clone()),
+                mask: MASK_SOLID,
+                exclude: Vec::new(),
+            });
+            if fraction >= 1.0 {
                 return true;
             }
         }
         false
     }
 
-    /// `radiusDamage`: iterate live actors within `radius`, apply
-    /// center-distance points gated on `canDamage`.
+    /// `radiusDamage` (TS `radiusDamage`): iterate `host.nearby`
+    /// (foreign actors included; unioned with the in-crate scan so
+    /// hosts without a spatial index keep working), gate on the
+    /// combat authority's `canTakeDamage` when it holds state and
+    /// on `canDamage`, and submit truncated center-distance points
+    /// as amount and knockback with `damageFlags | 1`, direction
+    /// `body.origin - origin`, point at the inflictor origin.
     pub fn radius_damage(
         &mut self,
         inflictor: &ActorId,
@@ -2228,35 +3754,59 @@ impl<H: Q2Host> Q2Foundation<H> {
         means_of_death: i32,
         flags: i32,
     ) {
-        let Some(origin) = self.entities.get(inflictor).map(|e| e.origin) else {
+        self.radius_damage_weapon(
+            inflictor, attacker, damage, ignore, radius, means_of_death, flags, None,
+        );
+    }
+
+    /// `radiusDamage` with the TS `weapon` argument.
+    #[allow(clippy::too_many_arguments)]
+    pub fn radius_damage_weapon(
+        &mut self,
+        inflictor: &ActorId,
+        attacker: Option<ActorId>,
+        damage: f64,
+        ignore: Option<ActorId>,
+        radius: f64,
+        means_of_death: i32,
+        flags: i32,
+        weapon: Option<String>,
+    ) {
+        let Some(origin) = self.body_state(inflictor).map(|state| state.origin) else {
             return;
         };
-        let mut targets: Vec<ActorId> = self
-            .entities
-            .keys()
-            .filter(|id| {
-                let entity = &self.entities[*id];
-                let dx = entity.origin[0] - origin[0];
-                let dy = entity.origin[1] - origin[1];
-                let dz = entity.origin[2] - origin[2];
-                (dx * dx + dy * dy + dz * dz).sqrt() <= radius
-            })
-            .cloned()
-            .collect();
+        let mut targets: Vec<ActorId> = self.host.nearby(origin, radius);
+        for id in self.entities.keys() {
+            if targets.iter().any(|known| known.equals(id)) {
+                continue;
+            }
+            let entity = &self.entities[id];
+            let dx = entity.origin[0] - origin[0];
+            let dy = entity.origin[1] - origin[1];
+            let dz = entity.origin[2] - origin[2];
+            if (dx * dx + dy * dy + dz * dz).sqrt() <= radius {
+                targets.push(id.clone());
+            }
+        }
         targets.sort_by_key(|id| self.source_slot_of(id));
         for target in targets {
             if ignore.as_ref().map(|id| id.equals(&target)).unwrap_or(false) {
                 continue;
             }
-            let Some((target_origin, target_bounds)) =
-                self.entities.get(&target).map(|e| (e.origin, (e.bounds_min, e.bounds_max)))
-            else {
+            // TS skips targets the combat authority cannot damage;
+            // `None` state keeps the in-crate health gate instead.
+            if let Some(state) = self.host.combat_read(&target) {
+                if !state.can_take_damage {
+                    continue;
+                }
+            }
+            let Some(body) = self.body_state(&target) else {
                 continue;
             };
             let center = [
-                target_origin[0] + (target_bounds.0[0] + target_bounds.1[0]) * 0.5,
-                target_origin[1] + (target_bounds.0[1] + target_bounds.1[1]) * 0.5,
-                target_origin[2] + (target_bounds.0[2] + target_bounds.1[2]) * 0.5,
+                body.origin[0] + (body.bounds_min[0] + body.bounds_max[0]) * 0.5,
+                body.origin[1] + (body.bounds_min[1] + body.bounds_max[1]) * 0.5,
+                body.origin[2] + (body.bounds_min[2] + body.bounds_max[2]) * 0.5,
             ];
             let distance = ((center[0] - origin[0]).powi(2)
                 + (center[1] - origin[1]).powi(2)
@@ -2267,14 +3817,29 @@ impl<H: Q2Host> Q2Foundation<H> {
             if !radius_eligible(points, self.can_damage(&target, inflictor)) {
                 continue;
             }
-            self.damage(
-                &target,
+            let truncated = (points as f64).trunc();
+            let attack = self.attack_provenance(
                 inflictor,
                 attacker.as_ref(),
-                points as f64,
                 means_of_death,
+                radius_flags(flags),
+                weapon.clone(),
             );
-            let _ = radius_flags(flags);
+            let request = self.apply_source_damage_modifier(Q2DamageRequest {
+                attack,
+                target: target.clone(),
+                amount: truncated,
+                knockback: truncated,
+                direction: [
+                    body.origin[0] - origin[0],
+                    body.origin[1] - origin[1],
+                    body.origin[2] - origin[2],
+                ],
+                point: origin,
+                normal: [0.0, 0.0, 0.0],
+                delivery: "radius".to_string(),
+            });
+            self.apply_damage_request(&request);
         }
     }
 
@@ -2287,18 +3852,37 @@ impl<H: Q2Host> Q2Foundation<H> {
         activator: Option<ActorId>,
         ignore_delay: bool,
     ) -> Result<(), String> {
-        let snapshot = self.entities.get(actor).map(|e| {
-            (
-                e.classname.clone(),
-                e.delay,
-                e.message.clone(),
-                e.target.clone(),
-                e.killtarget.clone(),
-                e.spawnflags,
-                crate::q2_entities::integer_field(&e.spawn, "sounds", 0),
-                e.noise.clone(),
-            )
-        });
+        // TS `useTargets(entity: AuthoredTarget, ...)` accepts a
+        // foreign authored target as the subject too.
+        let snapshot = self
+            .entities
+            .get(actor)
+            .map(|e| {
+                (
+                    e.classname.clone(),
+                    e.delay,
+                    e.message.clone(),
+                    e.target.clone(),
+                    e.killtarget.clone(),
+                    e.spawnflags,
+                    crate::q2_entities::integer_field(&e.spawn, "sounds", 0),
+                    e.noise.clone(),
+                )
+            })
+            .or_else(|| {
+                self.authored_targets.get(actor).map(|entry| {
+                    (
+                        entry.classname.clone(),
+                        entry.delay,
+                        entry.message.clone(),
+                        entry.target.clone(),
+                        entry.killtarget.clone(),
+                        0,
+                        0,
+                        String::new(),
+                    )
+                })
+            });
         let Some((classname, delay, message, target, killtarget, sounds, sounds_field, noise)) =
             snapshot
         else {
@@ -2323,26 +3907,43 @@ impl<H: Q2Host> Q2Foundation<H> {
         if !message.is_empty() {
             if let Some(ref user) = activator {
                 if !self.host.is_monster(user) {
-                    let path = noise_index(&classname, sounds, Some(&noise));
-                    self.host.emit_event(format!(
-                        "centerprint {} {}",
-                        user.slot(),
-                        message
-                    ));
-                    self.host.emit_event(format!(
-                        "sound {} {} centerprint",
-                        user.slot(),
-                        path
-                    ));
+                    // TS: centerprint always; the talk sound only
+                    // when the activator has a shared body.
+                    self.host.emit_presentation(&Q2PresentationEvent::Centerprint {
+                        actor: user.clone(),
+                        text: message.clone(),
+                    });
+                    if let Some(origin) = self.body_state(user).map(|state| state.origin) {
+                        let path = noise_index(&classname, sounds, Some(&noise));
+                        self.host.emit_presentation(&Q2PresentationEvent::Sound {
+                            actor: Some(user.clone()),
+                            origin,
+                            path: path.to_string(),
+                            channel: 0,
+                            volume: 1.0,
+                            attenuation: 1.0,
+                            reliable: false,
+                            loop_kind: "once".to_string(),
+                            local: false,
+                        });
+                    }
                 }
             }
         }
-        let kills = self.targets(&killtarget);
+        // Killtargets (TS `targetActors(killtarget)`): native
+        // entities remove; foreign authored targets release through
+        // the registry.
+        let kills = self.target_actors(&killtarget);
         for victim in kills {
             if self.entities.contains_key(&victim) {
                 self.remove(&victim);
+            } else if let Some(foreign) = self.authored_targets.get(&victim).cloned() {
+                if self.host.actor_live(&victim) {
+                    self.host.release_actor(&foreign.actor);
+                }
+                self.authored_targets.remove(&victim);
             }
-            if !self.entities.contains_key(actor) {
+            if !self.actor_live(actor) {
                 return Ok(());
             }
         }
@@ -2360,33 +3961,76 @@ impl<H: Q2Host> Q2Foundation<H> {
                     .entities
                     .get(&next)
                     .map(|e| e.classname.clone())
+                    .or_else(|| {
+                        self.authored_targets
+                            .get(&next)
+                            .map(|entry| entry.classname.clone())
+                    })
                     .unwrap_or_default();
                 if !areaportal_skip(&target_class, &classname) {
-                    self.dispatch_use(&next, Some(actor.clone()), activator.clone())?;
+                    if self.entities.contains_key(&next) {
+                        self.dispatch_use(&next, Some(actor.clone()), activator.clone())?;
+                    } else if let Some(foreign) = self.authored_targets.get(&next).cloned() {
+                        // TS `host.callbacks.use` routes to the
+                        // provider that bound the foreign actor.
+                        self.host.host_use(
+                            &foreign.actor,
+                            Some(actor),
+                            activator.as_ref(),
+                        );
+                    }
                 }
             }
-            if !self.entities.contains_key(actor) {
+            if !self.actor_live(actor) {
                 break;
             }
         }
         Ok(())
     }
 
+    /// Live authored targets by `targetname` (TS `targetActors`:
+    /// native entities plus foreign authored targets, source order).
+    pub fn target_actors(&self, name: &str) -> Vec<ActorId> {
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<ActorId> = Vec::new();
+        for (id, entity) in &self.entities {
+            if entity.targetname == name && self.host.actor_live(id) {
+                found.push(id.clone());
+            }
+        }
+        for (id, entry) in &self.authored_targets {
+            if entry.targetname == name && self.host.actor_live(id) {
+                found.push(id.clone());
+            }
+        }
+        found.sort_by_key(|id| self.source_slot_of(id));
+        found
+    }
+
     /// The live target with the lowest source slot above `after`
-    /// (TS `nextTargetActor`, non-sorting scan).
+    /// (TS `nextTargetActor`, non-sorting scan over native entities
+    /// and foreign authored targets).
     pub fn next_target_actor(&self, name: &str, after: i32) -> Option<ActorId> {
         if name.is_empty() {
             return None;
         }
         let mut best: Option<(i32, ActorId)> = None;
-        for (id, entity) in &self.entities {
-            if entity.targetname != name {
-                continue;
+        let consider = |id: &ActorId, targetname: &str, best: &mut Option<(i32, ActorId)>| {
+            if targetname != name || !self.host.actor_live(id) {
+                return;
             }
             let slot = self.source_slot_of(id);
             if slot > after && best.as_ref().map(|(best_slot, _)| slot < *best_slot).unwrap_or(true) {
-                best = Some((slot, id.clone()));
+                *best = Some((slot, id.clone()));
             }
+        };
+        for (id, entity) in &self.entities {
+            consider(id, &entity.targetname, &mut best);
+        }
+        for (id, entry) in &self.authored_targets {
+            consider(id, &entry.targetname, &mut best);
         }
         best.map(|(_, id)| id)
     }
@@ -2425,12 +4069,53 @@ impl<H: Q2Host> Q2Foundation<H> {
         Ok(true)
     }
 
-    /// `runActor`: scope `currentActor` around a callback body.
+    /// `runActor`: scope `currentActor` around a callback body
+    /// (kept as the no-body form for existing callers).
     pub fn run_actor(&mut self, actor: &ActorId) -> Result<(), String> {
+        self.run_actor_with(actor, |_| Ok(()))
+    }
+
+    /// `runActor(actor, callback)` / `invoke`: run `body` with
+    /// `level.current_entity` (`currentActor`) scoped to `actor`,
+    /// restoring the previous value afterwards.
+    pub fn run_actor_with<F>(&mut self, actor: &ActorId, body: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+    {
         let previous = self.current_actor.clone();
         self.current_actor = Some(actor.clone());
+        let result = body(self);
         self.current_actor = previous;
-        Ok(())
+        result
+    }
+
+    /// Dispatch one named think-family callback with invoke scoping
+    /// (the `prethink`/`postthink` execution shape: `nextThink` is
+    /// not cleared, unlike the scheduled think wrapper).
+    pub fn dispatch_named_think(&mut self, actor: &ActorId, name: &str) -> Result<(), String> {
+        let name = name.to_string();
+        self.run_actor_with(actor, move |this| {
+            let callbacks = std::mem::take(&mut this.callbacks);
+            let result = callbacks.dispatch_think(this, actor, Some(&name));
+            this.callbacks = callbacks;
+            result.map(|_| ())
+        })
+    }
+
+    /// `prePhysics`: invoke the entity's `prethink` when bound.
+    pub fn pre_physics(&mut self, actor: &ActorId) -> Result<(), String> {
+        let Some(name) = self.entities.get(actor).and_then(|e| e.prethink.clone()) else {
+            return Ok(());
+        };
+        self.dispatch_named_think(actor, &name)
+    }
+
+    /// `postPhysics`: invoke the entity's `postthink` when bound.
+    pub fn post_physics(&mut self, actor: &ActorId) -> Result<(), String> {
+        let Some(name) = self.entities.get(actor).and_then(|e| e.postthink.clone()) else {
+            return Ok(());
+        };
+        self.dispatch_named_think(actor, &name)
     }
 
     /// Registry-resolved use dispatch (TS `use?.(...)`).
@@ -2638,15 +4323,15 @@ impl<H: Q2Host> Q2Foundation<H> {
                 target: entity.target.clone(),
                 targetname: entity.targetname.clone(),
                 killtarget: entity.killtarget.clone(),
-                combat_target: String::new(),
-                death_target: String::new(),
-                health_target: String::new(),
-                item_target: String::new(),
+                combat_target: entity.combat_target.clone(),
+                death_target: entity.death_target.clone(),
+                health_target: entity.health_target.clone(),
+                item_target: entity.item_target.clone(),
                 message: entity.message.clone(),
                 model: entity.model.clone(),
-                model2: String::new(),
-                model3: String::new(),
-                model4: String::new(),
+                model2: entity.model2.clone(),
+                model3: entity.model3.clone(),
+                model4: entity.model4.clone(),
                 spawnflags: entity.spawnflags,
                 delay: entity.delay,
                 wait: entity.wait,
@@ -2654,33 +4339,33 @@ impl<H: Q2Host> Q2Foundation<H> {
                 accel: entity.accel,
                 decel: entity.decel,
                 damage: entity.damage as f64,
-                damage_radius: 0.0,
-                radius_damage: 0.0,
+                damage_radius: entity.damage_radius,
+                radius_damage: entity.radius_damage_amount,
                 count: entity.count,
                 max_health: entity.max_health,
                 view_height: entity.view_height,
                 frame: entity.frame,
-                old_frame: -1,
-                scale: 1.0,
-                alpha: 1.0,
+                old_frame: entity.old_frame,
+                scale: entity.scale,
+                alpha: entity.alpha,
                 skin: entity.skin,
-                effects: 0,
-                render_flags: 0,
+                effects: entity.effects,
+                render_flags: entity.render_flags,
                 flags: entity.flags,
-                server_flags: 0,
-                light_level: 128.0,
-                power_cubes: 0,
-                timestamp: 0.0,
+                server_flags: entity.server_flags,
+                light_level: entity.light_level,
+                power_cubes: entity.power_cubes,
+                timestamp: entity.timestamp,
                 noise: entity.noise.clone(),
-                sound: String::new(),
+                sound: entity.sound.clone(),
                 volume: entity.volume,
                 attenuation: entity.attenuation,
                 random: entity.random,
                 map: entity.map.clone(),
                 style: entity.style,
-                transition_started: false,
-                item_dropped: false,
-                clip_mask: 0x6000003,
+                transition_started: entity.transition_started,
+                item_dropped: entity.item_dropped,
+                clip_mask: entity.clip_mask,
                 projectile: entity.projectile,
                 dodgeable: entity.dodgeable,
                 laser_immune: entity.laser_immune,
@@ -2689,9 +4374,9 @@ impl<H: Q2Host> Q2Foundation<H> {
                 solid: entity.solid.clone(),
                 motion: entity.motion.clone(),
                 gravity: entity.gravity,
-                gravity_vector: [0.0, 0.0, -1.0],
+                gravity_vector: entity.gravity_vector,
                 angular_velocity: entity.angular_velocity,
-                movedir: [0.0, 0.0, 0.0],
+                movedir: entity.movedir,
                 pos1: entity.plat_top,
                 pos2: entity.plat_bottom,
                 next_think: entity.next_think,
@@ -2735,7 +4420,10 @@ impl<H: Q2Host> Q2Foundation<H> {
                 spawn,
                 values,
                 links,
-                None,
+                entity
+                    .last_attack
+                    .as_ref()
+                    .map(crate::q2_checkpoint::save_attack),
                 callbacks,
             ));
         }
@@ -2763,9 +4451,9 @@ impl<H: Q2Host> Q2Foundation<H> {
     /// `restore` (`Q2EntityServices::restore`): rebuild entities directly
     /// (no spawn callbacks), re-resolve callbacks, then wire the linear,
     /// angular and mover motion checkpoints. Body origins re-derive from
-    /// the saved spawn fields (the shared body table is a session-host
-    /// remainder); `lastAttack` restores as `None` (provenance helpers in
-    /// `q2_checkpoint.rs` carry the full shape when the combat leg lands).
+    /// the saved spawn fields in-crate (session hosts restore the
+    /// shared body table first, per TS); `lastAttack`, callback
+    /// bindings and entity registration restore with each entity.
     pub fn restore(
         &mut self,
         checkpoint: &Q2FoundationCheckpoint,
@@ -2781,6 +4469,10 @@ impl<H: Q2Host> Q2Foundation<H> {
         self.entities.clear();
         self.source_slots.clear();
         self.freed_slots.clear();
+        // TS `restore` also clears the unsupported/dodge sets.
+        self.unsupported.clear();
+        self.unsupported_actors.clear();
+        self.dodge_candidates.clear();
         self.next_source_slot = checkpoint.next_source_slot;
         self.sequence = checkpoint.sequence as i32;
         for (key, value) in &checkpoint.counters {
@@ -2798,7 +4490,10 @@ impl<H: Q2Host> Q2Foundation<H> {
         for (slot, time) in &checkpoint.freed_slots {
             self.freed_slots.insert(*slot, *time);
         }
-        // Pass 1: mint ids so links resolve against the restored set.
+        // Pass 1: resolve saved actors through the shared registry
+        // (`restoreQ2Actor` / `referenceSaved`; the in-crate identity
+        // owner mints the same slot/generation when the host holds
+        // no registry), validating saved source slots against it.
         let mut ids: std::collections::HashMap<(i32, i32), ActorId> =
             std::collections::HashMap::new();
         for entry in &checkpoint.entities {
@@ -2808,24 +4503,31 @@ impl<H: Q2Host> Q2Foundation<H> {
                     entry.actor.slot, entry.actor.generation
                 ));
             }
-            let id = self.identity.actor(
-                entry.actor.slot as u32,
-                entry.actor.generation as u32,
-            );
+            let id = self
+                .host
+                .reference_saved(entry.actor.slot, entry.actor.generation)
+                .unwrap_or_else(|| {
+                    self.identity.actor(
+                        entry.actor.slot as u32,
+                        entry.actor.generation as u32,
+                    )
+                });
+            if let Some(source_slot) = entry.source_slot {
+                if let Some(registry_slot) = self.host.registry_source_slot(&id) {
+                    if registry_slot != source_slot {
+                        return Err(
+                            "Q2 checkpoint source slot disagrees with the shared registry"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             ids.insert((entry.actor.slot, entry.actor.generation), id);
         }
-        let resolve_link = |saved: Option<SavedActor>| -> Result<Option<ActorId>, String> {
-            match saved {
-                None => Ok(None),
-                Some(link) => match ids.get(&(link.slot, link.generation)) {
-                    Some(id) => Ok(Some(id.clone())),
-                    None => Err(format!(
-                        "Q2 checkpoint references missing actor {}:{}",
-                        link.slot, link.generation
-                    )),
-                },
-            }
-        };
+        // Link resolution (`reference` in TS `restore`): restored
+        // set first, then the shared registry (`referenceSaved`).
+        // Defined as a macro-free inline helper through a closure
+        // created per entry below so host borrows stay short.
         // Pass 2: rebuild entities (no spawn callbacks run here).
         for entry in &checkpoint.entities {
             let id = ids[&(entry.actor.slot, entry.actor.generation)].clone();
@@ -2838,13 +4540,20 @@ impl<H: Q2Host> Q2Foundation<H> {
                 classname: entry.spawn.classname.clone(),
                 values: entry.spawn.values.clone(),
             };
-            let mut entity = Q2Entity::blank(owned, source_slot as u32, fields);
+            let mut entity = Q2Entity::blank(owned.clone(), source_slot as u32, fields);
             let v = &entry.values;
             entity.target = v.target.clone();
             entity.targetname = v.targetname.clone();
             entity.killtarget = v.killtarget.clone();
+            entity.combat_target = v.combat_target.clone();
+            entity.death_target = v.death_target.clone();
+            entity.health_target = v.health_target.clone();
+            entity.item_target = v.item_target.clone();
             entity.message = v.message.clone();
             entity.model = v.model.clone();
+            entity.model2 = v.model2.clone();
+            entity.model3 = v.model3.clone();
+            entity.model4 = v.model4.clone();
             entity.spawnflags = v.spawnflags;
             entity.delay = v.delay;
             entity.wait = v.wait;
@@ -2852,46 +4561,90 @@ impl<H: Q2Host> Q2Foundation<H> {
             entity.accel = v.accel;
             entity.decel = v.decel;
             entity.damage = v.damage as i32;
+            entity.damage_radius = v.damage_radius;
+            entity.radius_damage_amount = v.radius_damage;
             entity.count = v.count;
             entity.max_health = v.max_health;
             entity.view_height = v.view_height;
             entity.frame = v.frame;
+            entity.old_frame = v.old_frame;
+            entity.scale = v.scale;
+            entity.alpha = v.alpha;
             entity.skin = v.skin;
+            entity.effects = v.effects;
+            entity.render_flags = v.render_flags;
             entity.flags = v.flags;
+            entity.server_flags = v.server_flags;
+            entity.light_level = v.light_level;
+            entity.power_cubes = v.power_cubes;
+            entity.timestamp = v.timestamp;
             entity.noise = v.noise.clone();
+            entity.sound = v.sound.clone();
             entity.map = v.map.clone();
             entity.volume = v.volume;
             entity.attenuation = v.attenuation;
             entity.random = v.random;
             entity.style = v.style;
+            entity.transition_started = v.transition_started;
+            entity.item_dropped = v.item_dropped;
+            entity.clip_mask = v.clip_mask;
             entity.projectile = v.projectile;
             entity.dodgeable = v.dodgeable;
             entity.laser_immune = v.laser_immune;
             entity.damageable_target = v.damageable_target;
             entity.gravity = v.gravity;
+            entity.gravity_vector = v.gravity_vector;
             entity.angular_velocity = v.angular_velocity;
+            entity.movedir = v.movedir;
             entity.solid = v.solid.clone();
             entity.motion = v.motion.clone();
             entity.plat_top = v.pos1;
             entity.plat_bottom = v.pos2;
             entity.visible = v.visible;
             entity.next_think = v.next_think;
+            // `lastAttack` restores through the registry reference
+            // shape (saved ids are slot/generation pairs in-crate).
+            entity.last_attack = entry.last_attack.as_ref().map(|saved| {
+                crate::q2_checkpoint::restore_attack(saved, &|actor: &SavedActor| {
+                    (actor.slot, actor.generation)
+                })
+            });
             // Monster identity re-derives from the saved classname (TS
             // restores the module-bound `monster_*` behavior for the
             // saved class); value fields above already carry health/move.
             if let Some(def) = self.monster_defs.get(&entry.spawn.classname).copied() {
                 entity.monster_kind = Some(def.kind.to_string());
             }
-            entity.activator = resolve_link(entry.links.activator)?;
-            entity.enemy = resolve_link(entry.links.enemy)?;
-            entity.owner = resolve_link(entry.links.owner)?;
-            entity.goal = resolve_link(entry.links.goal)?;
-            entity.team_master = resolve_link(entry.links.team_master)?;
-            entity.team_chain = resolve_link(entry.links.team_chain)?;
-            entity.chain = resolve_link(entry.links.chain)?;
-            entity.beam = resolve_link(entry.links.beam)?;
-            entity.beam2 = resolve_link(entry.links.beam2)?;
-            entity.proboscus = resolve_link(entry.links.proboscus)?;
+            {
+                let resolve_link =
+                    |saved: Option<SavedActor>| -> Result<Option<ActorId>, String> {
+                        match saved {
+                            None => Ok(None),
+                            Some(link) => match ids
+                                .get(&(link.slot, link.generation))
+                                .cloned()
+                                .or_else(|| {
+                                    self.host.reference_saved(link.slot, link.generation)
+                                }) {
+                                Some(id) => Ok(Some(id)),
+                                None => Err(format!(
+                                    "Q2 checkpoint references missing actor {}:{}",
+                                    link.slot, link.generation
+                                )),
+                            },
+                        }
+                    };
+                entity.activator = resolve_link(entry.links.activator)?;
+                entity.enemy = resolve_link(entry.links.enemy)?;
+                entity.owner = resolve_link(entry.links.owner)?;
+                entity.goal = resolve_link(entry.links.goal)?;
+                entity.team_master = resolve_link(entry.links.team_master)?;
+                entity.team_chain = resolve_link(entry.links.team_chain)?;
+                entity.chain = resolve_link(entry.links.chain)?;
+                entity.beam = resolve_link(entry.links.beam)?;
+                entity.beam2 = resolve_link(entry.links.beam2)?;
+                entity.proboscus = resolve_link(entry.links.proboscus)?;
+            }
             // TS restores against the full module callback table; the
             // in-crate table is built from the entities themselves, so
             // carried names self-register here (handles are names, so the
@@ -2919,7 +4672,14 @@ impl<H: Q2Host> Q2Foundation<H> {
             entity.die = self.checkpoint_callback(CallbackFamily::Die, entry.callbacks.die.as_deref())?;
             entity.blocked = self.checkpoint_callback(CallbackFamily::Blocked, entry.callbacks.blocked.as_deref())?;
             self.source_slots.insert(id.clone(), source_slot as u32);
+            // TS `restore` re-adds dodgeable projectiles, re-binds
+            // callbacks, and re-registers the entity with the host.
+            if entity.projectile && entity.dodgeable {
+                self.dodge_candidates.insert(id.clone());
+            }
             self.entities.insert(id.clone(), entity);
+            self.host.bind_callbacks(&owned);
+            self.host.register_entity(&id);
         }
         // Motion wiring: actor + end-function resolution gates.
         let resolve_actor = |saved: &SavedActor| ids.contains_key(&(saved.slot, saved.generation));
@@ -3200,10 +4960,10 @@ impl<H: Q2Host> LinearMotionWorld for Q2Foundation<H> {
                 .get(&actor)
                 .map(|e| e.motion.clone())
                 .unwrap_or_else(|| "stationary".to_string());
-            if let Some(entity) = self.entities.get_mut(&actor) {
-                entity.velocity = velocity;
-            }
-            self.host.set_motion(&actor, &kind);
+            // Body-table write + full motion record (TS `move` +
+            // `setMotion` legs of the linear stepper).
+            self.move_body(&actor, None, Some(velocity), false);
+            self.motion(&actor, &kind);
         }
     }
 
@@ -3266,7 +5026,8 @@ impl<H: Q2Host> AngularMotionWorld for Q2Foundation<H> {
             if let Some(entity) = self.entities.get_mut(&actor) {
                 entity.angular_velocity = velocity;
             }
-            self.host.set_motion(&actor, &kind);
+            // Full motion record carries the angular velocity.
+            self.motion(&actor, &kind);
         }
     }
 

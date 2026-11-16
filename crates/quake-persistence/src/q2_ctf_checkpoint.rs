@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 CTF checkpoint codec.
-//! Port of `decodeQ2CtfCheckpoint` / `encodeQ2CtfCheckpoint` from
+//! Port of `decodeQ2CtfCheckpoint` / `encodeQ2CtfCheckpoint` and the
+//! pure `restoreQ2Ctf` state reapplication from
 //! `src/content/q2/multiplayer/ctf/checkpoint.ts`.
-//! `captureQ2Ctf`/`restoreQ2Ctf` dispatch over live host services and
-//! stay host-bound.
+//! `captureQ2Ctf` dispatches over live host services and stays
+//! host-bound; restore takes actor resolution from the host.
 
 use serde_json::{json, Value};
 
+use crate::grapple_checkpoint::CtfGrappleState;
 use crate::q1_foundation::read_saved_actor;
 use crate::save_image::SavedActorId;
 use crate::save_value::{
@@ -280,6 +282,252 @@ fn read_player_checkpoint(reader: &SaveReader<'_>) -> Result<CtfPlayerCheckpoint
         tech_sound_time: reader.field("techSoundTime")?.finite()?,
         last_tech_message: reader.field("lastTechMessage")?.finite()?,
         match_respawn_at: reader.field("matchRespawnAt")?.nullable(|f| f.finite())?,
+    })
+}
+
+/// `restoreQ2Ctf` failure when a saved player actor has no shared
+/// player/entity (`game.entity(actor.id) === null ||
+/// context.hooks.player(actor.id) === null`).
+pub const RESTORE_ERROR: &str =
+    "CTF restore requires the existing shared player and source entity";
+
+fn restore_error(message: &str) -> SaveFormatError {
+    SaveFormatError {
+        path: "q2-ctf".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn missing_actor_error(saved: &SavedActorId) -> SaveFormatError {
+    restore_error(&format!(
+        "Q2 checkpoint references missing actor {}:{}",
+        saved.slot, saved.generation
+    ))
+}
+
+/// Match-private player state reapplied by `restoreQ2Ctf`
+/// (`Object.assign(state, matchState)`); the grapple fields split off
+/// into [`CtfGrappleState`] through the equipment hook.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredCtfPlayerState {
+    pub team: i64,
+    pub spawn_state: i64,
+    pub last_hurt_carrier: Option<f64>,
+    pub last_returned_flag: Option<f64>,
+    pub last_fragged_carrier: Option<f64>,
+    pub flag_since: f64,
+    pub voted: bool,
+    pub ready: bool,
+    pub admin: bool,
+    pub id_view: bool,
+    pub ghost_code: Option<i64>,
+    pub regen_time: f64,
+    pub tech_sound_time: f64,
+    pub last_tech_message: f64,
+    pub match_respawn_at: Option<f64>,
+}
+
+/// Ghost record reapplied by `restoreQ2Ctf`, actor resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredCtfGhost {
+    pub code: i64,
+    pub team: i64,
+    pub name: String,
+    pub actor: Option<SavedActorId>,
+    pub score: i64,
+    pub deaths: i64,
+    pub kills: i64,
+    pub captures: i64,
+    pub base_defense: i64,
+    pub carrier_defense: i64,
+}
+
+/// Election reapplied by `restoreQ2Ctf`, target resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredCtfElection {
+    pub kind: String,
+    pub target: SavedActorId,
+    pub map: String,
+    pub message: String,
+    pub votes: i64,
+    pub needed: i64,
+    pub expires: f64,
+}
+
+/// Match state reapplied by `restoreQ2Ctf`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredCtfMatch {
+    pub team1: i64,
+    pub team2: i64,
+    pub total1: i64,
+    pub total2: i64,
+    pub last_flag_capture: Option<f64>,
+    pub last_capture_team: Option<i64>,
+    pub phase: String,
+    pub match_time: f64,
+    pub last_time: i64,
+    pub election: Option<RestoredCtfElection>,
+    pub ghosts: Vec<RestoredCtfGhost>,
+}
+
+/// Live CTF state reapplied by [`restore_q2_ctf`]. Secret rules
+/// (`adminPassword`/`warpList`) stay with the host rules; the
+/// checkpoint never carries them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredQ2Ctf {
+    pub rules: CtfRulesCheckpoint,
+    pub match_: RestoredCtfMatch,
+    pub players: Vec<(SavedActorId, RestoredCtfPlayerState)>,
+    pub grapple: Vec<(SavedActorId, CtfGrappleState)>,
+}
+
+/// `restoreQ2Ctf` grapple split: prediction stays suppressed only for a
+/// classic-edition player still hanging on a live grapple.
+pub fn grapple_prediction_suppressed(
+    is_classic: bool,
+    grapple: &Option<SavedActorId>,
+    grapple_state: &str,
+) -> bool {
+    is_classic && grapple.is_some() && grapple_state == "hang"
+}
+
+/// `restoreQ2Ctf` ghost reapplication: a saved ghost actor resolves to
+/// a live actor; `None` ghosts stay actor-less.
+pub fn reapply_ghost_actor(
+    actor: &Option<SavedActorId>,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> Option<SavedActorId> {
+    actor.as_ref().and_then(|saved| resolve(saved))
+}
+
+/// `restoreQ2Ctf` election reapplication: the saved target always
+/// resolves (a null resolution is a restore failure at the host).
+pub fn reapply_election_target(
+    election: &CtfElectionCheckpoint,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> Option<SavedActorId> {
+    resolve(&election.target)
+}
+
+/// `restoreQ2Ctf` state reapplication: the match-private player fields
+/// (`Object.assign(state, matchState)`), grapple fields removed.
+pub fn reapply_player_state(state: &CtfPlayerCheckpoint) -> RestoredCtfPlayerState {
+    RestoredCtfPlayerState {
+        team: state.team,
+        spawn_state: state.spawn_state,
+        last_hurt_carrier: state.last_hurt_carrier,
+        last_returned_flag: state.last_returned_flag,
+        last_fragged_carrier: state.last_fragged_carrier,
+        flag_since: state.flag_since,
+        voted: state.voted,
+        ready: state.ready,
+        admin: state.admin,
+        id_view: state.id_view,
+        ghost_code: state.ghost_code,
+        regen_time: state.regen_time,
+        tech_sound_time: state.tech_sound_time,
+        last_tech_message: state.last_tech_message,
+        match_respawn_at: state.match_respawn_at,
+    }
+}
+
+/// `restoreQ2Ctf` grapple reapplication: the grapple fields reapplied
+/// through the equipment hook; a saved grapple actor that does not
+/// resolve is a restore failure.
+pub fn reapply_player_grapple(
+    state: &CtfPlayerCheckpoint,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> Result<CtfGrappleState, SaveFormatError> {
+    let grapple = match &state.grapple {
+        None => None,
+        Some(saved) => Some(resolve(saved).ok_or_else(|| missing_actor_error(saved))?),
+    };
+    Ok(CtfGrappleState {
+        grapple,
+        grapple_state: state.grapple_state.clone(),
+        grapple_release_time: state.grapple_release_time,
+        grapple_no_knockback: state.grapple_no_knockback,
+    })
+}
+
+/// `restoreQ2Ctf` ghost reapplication over one ghost record.
+pub fn reapply_ghost(
+    ghost: &CtfGhostCheckpoint,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> RestoredCtfGhost {
+    RestoredCtfGhost {
+        code: ghost.code,
+        team: ghost.team,
+        name: ghost.name.clone(),
+        actor: reapply_ghost_actor(&ghost.actor, resolve),
+        score: ghost.score,
+        deaths: ghost.deaths,
+        kills: ghost.kills,
+        captures: ghost.captures,
+        base_defense: ghost.base_defense,
+        carrier_defense: ghost.carrier_defense,
+    }
+}
+
+/// `restoreQ2Ctf` election reapplication over one election record.
+pub fn reapply_election(
+    election: &CtfElectionCheckpoint,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> Result<RestoredCtfElection, SaveFormatError> {
+    Ok(RestoredCtfElection {
+        kind: election.kind.clone(),
+        target: reapply_election_target(election, resolve)
+            .ok_or_else(|| missing_actor_error(&election.target))?,
+        map: election.map.clone(),
+        message: election.message.clone(),
+        votes: election.votes,
+        needed: election.needed,
+        expires: election.expires,
+    })
+}
+
+/// `restoreQ2Ctf` in `src/content/q2/multiplayer/ctf/checkpoint.ts`:
+/// reapply rules, match (election/ghosts) and per-player state from a
+/// decoded checkpoint. Every saved player actor must resolve to the
+/// existing shared player and source entity, otherwise the restore
+/// fails with [`RESTORE_ERROR`].
+pub fn restore_q2_ctf(
+    checkpoint: &Q2CtfCheckpoint,
+    resolve: &dyn Fn(&SavedActorId) -> Option<SavedActorId>,
+) -> Result<RestoredQ2Ctf, SaveFormatError> {
+    let mut players = Vec::with_capacity(checkpoint.players.len());
+    let mut grapple = Vec::with_capacity(checkpoint.players.len());
+    for (saved, state) in &checkpoint.players {
+        let actor = resolve(saved).ok_or_else(|| restore_error(RESTORE_ERROR))?;
+        grapple.push((actor.clone(), reapply_player_grapple(state, resolve)?));
+        players.push((actor, reapply_player_state(state)));
+    }
+    let match_ = &checkpoint.match_;
+    Ok(RestoredQ2Ctf {
+        rules: checkpoint.rules.clone(),
+        match_: RestoredCtfMatch {
+            team1: match_.team1,
+            team2: match_.team2,
+            total1: match_.total1,
+            total2: match_.total2,
+            last_flag_capture: match_.last_flag_capture,
+            last_capture_team: match_.last_capture_team,
+            phase: match_.phase.clone(),
+            match_time: match_.match_time,
+            last_time: match_.last_time,
+            election: match_
+                .election
+                .as_ref()
+                .map(|election| reapply_election(election, resolve))
+                .transpose()?,
+            ghosts: match_
+                .ghosts
+                .iter()
+                .map(|ghost| reapply_ghost(ghost, resolve))
+                .collect(),
+        },
+        players,
+        grapple,
     })
 }
 
