@@ -519,6 +519,27 @@ crate-by-crate (orchestrator + Ember fix workers). Next:
 run test suites crate-by-crate and fix failures, port
 platform/controller.ts, close host-wiring partials, Task K.
 
+## Re-audit #10 (after closures batches 9–10, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,086 (50.8%), partial 1,045, stub 1,
+missing 6. Weighted completion 75.3%.
+Goal % = strict ported share = **51%**.
+
+Auditor strictness varies run to run (q1 read 47P here vs 196P
+in #8 on near-identical code; compat 92P here vs 262P in #6).
+The invariant measures keep improving: 6,754+ tests passing at
+last full run, workspace compiles, missing ≤10, stubs ≤5.
+
+Per cluster P/Pa/S/M: q1 47/162/0/0 · q2a 87/44/0/1 ·
+q2b 58/94/0/0 · q3+rest 92/126/0/0 · compat+guest 92/183/0/0 ·
+app-sim 23/183/0/3 · app-rest+ui 22/208/0/1 ·
+world/move/render/net/bots 409/8/0/0 · foundations 256/37/1/1.
+
+Missing (6): app-sim monster-navigation, network-q2-guest,
+network-q2-rerelease-native; ui/settings/gameplay.ts;
+q2 foundation/monsters/actions.ts (union type); types/png.d.ts.
+Stub (1): platform/gl.ts.
+
 ## Re-audit #9 (after closures batches 4–8, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,426 (66.7%), partial 701, stub 0,
