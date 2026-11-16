@@ -11,6 +11,10 @@
 //! `UnifiedAudio` surface that `ApplicationAudio` drives (play,
 //! loop, stop, statics, listeners, output, pump). Hosts wire the
 //! real engine; tests and headless runs use a recording fake.
+//! Admission queues (UI, effect, cgame) are bounded
+//! `EventRing`s at the TS capacities, drained with a cursor and
+//! retired each frame, and random picks use the exact
+//! `GameRandom` stream.
 //! Pure kernels are reused, not re-declared: output fallback and
 //! volume clamping from [`crate::app_audio_host`], music
 //! selection/playback from [`crate::app_audio_music_host`],
@@ -22,6 +26,8 @@ use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::{ActorId, SeatId};
 use quake_contracts::math::{Axis, Vec3, ZERO_VEC3};
+use quake_core::game_numeric::GameRandom;
+use quake_foundation::{EventCursor, EventRing};
 
 use crate::app_audio_host::{
     clamp_volume, geometry_acoustics_enabled, open_output_device, unique_by_actor,
@@ -31,10 +37,18 @@ use crate::app_audio_music_host::{
     ApplicationMusicHost, MusicPlaybackHost, MusicSource, PlaybackReason,
 };
 use crate::audio_commands::APPLICATION_AUDIO_COMMANDS;
+use crate::music_settings::{read_music_settings, MusicPreferences};
 use crate::scores::{menu_sound_path, world_music_track};
 
 /// Effect/music volume default (`private volume = 0.7` in TS).
 pub const DEFAULT_VOLUME: f64 = DEFAULT_EFFECTS_VOLUME;
+
+/// UI-sound ring capacity (`new EventRing(1024)` in TS).
+pub const UI_SOUND_CAPACITY: usize = 1024;
+/// Effect-sound ring capacity (`new EventRing(8192)` in TS).
+pub const EFFECT_SOUND_CAPACITY: usize = 8192;
+/// Cgame-frame ring capacity (`new EventRing(1024)` in TS).
+pub const CGAME_FRAME_CAPACITY: usize = 1024;
 
 /// Q3 `EntityEvent` codes (`movement/q3/constants.ts`).
 pub mod ev {
@@ -253,6 +267,24 @@ pub fn same_presentation_owner(
     right: &PresentationOwner,
 ) -> bool {
     left.is_some_and(|owner| owner.provider == right.provider && owner.generation == right.generation)
+}
+
+/// Drain one admission ring through its cursor, then retire
+/// the freed prefix (`ring.take(cursor); ring.retire()` in TS
+/// `frame`). Records admitted after the take wait for the next
+/// frame.
+fn take_ring<T: Clone>(ring: &mut EventRing<T>, cursor: &mut EventCursor) -> Vec<T> {
+    let taken = ring.take(cursor);
+    ring.retire();
+    taken
+}
+
+/// Reset one admission ring and rewind its cursor handle to the
+/// ring's tracked position (`ring.reset()` in TS, whose cursor
+/// objects rewind in place).
+fn reset_ring<T>(ring: &mut EventRing<T>, cursor: &mut EventCursor) {
+    ring.reset();
+    cursor.next = ring.first();
 }
 
 /// `ApplicationAudioCommand` (`audio.ts`).
@@ -551,7 +583,7 @@ pub struct ApplicationAudioLive<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: 
     music: ApplicationMusicHost<M>,
     resolver: R,
     seed: u32,
-    random_state: u64,
+    random: GameRandom,
     character_model: String,
     q3_team_game: bool,
     banks: HashSet<String>,
@@ -567,9 +599,13 @@ pub struct ApplicationAudioLive<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: 
     pause_owner: Option<PresentationOwner>,
     music_request: u64,
     loops: Vec<LoopEntry>,
-    ui_sounds: Vec<(SeatId, String)>,
-    effect_sounds: Vec<EffectSound>,
-    cgame_frames: Vec<CgameFrame>,
+    ui_sounds: EventRing<(SeatId, String)>,
+    ui_sounds_cursor: EventCursor,
+    effect_sounds: EventRing<EffectSound>,
+    effect_sounds_cursor: EventCursor,
+    cgame_frames: EventRing<CgameFrame>,
+    cgame_frames_cursor: EventCursor,
+    music_settings: MusicPreferences,
     listeners: Vec<AudioListener>,
     seat_scenes: Vec<SeatId>,
     snapshot: Option<Snapshot>,
@@ -619,12 +655,18 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         map_family: &str,
         q1_bsp: bool,
     ) -> Result<Self, String> {
+        let mut ui_sounds = EventRing::new(UI_SOUND_CAPACITY);
+        let ui_sounds_cursor = ui_sounds.open_cursor(false);
+        let mut effect_sounds = EventRing::new(EFFECT_SOUND_CAPACITY);
+        let effect_sounds_cursor = effect_sounds.open_cursor(false);
+        let mut cgame_frames = EventRing::new(CGAME_FRAME_CAPACITY);
+        let cgame_frames_cursor = cgame_frames.open_cursor(false);
         let mut live = Self {
             engine,
             music,
             resolver,
             seed,
-            random_state: u64::from(seed).max(1).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
+            random: GameRandom::new(i64::from(seed)),
             character_model: character_model.to_string(),
             q3_team_game: false,
             banks: HashSet::new(),
@@ -640,9 +682,13 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             pause_owner: None,
             music_request: 0,
             loops: Vec::new(),
-            ui_sounds: Vec::new(),
-            effect_sounds: Vec::new(),
-            cgame_frames: Vec::new(),
+            ui_sounds,
+            ui_sounds_cursor,
+            effect_sounds,
+            effect_sounds_cursor,
+            cgame_frames,
+            cgame_frames_cursor,
+            music_settings: read_music_settings(None, None),
             listeners: Vec::new(),
             seat_scenes: Vec::new(),
             snapshot: None,
@@ -693,15 +739,11 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         self.seed
     }
 
-    /// Next `GameRandom.rand()` value (xorshift stand-in; the
-    /// footstep pick only needs the low two bits).
+    /// Next `GameRandom.rand()` value: the exact bg_lib stream
+    /// (`seed & 0x7fff`, so `% 5` / `& 3` picks in the Q2 and
+    /// footstep tables match TS).
     fn rand(&mut self) -> i64 {
-        let mut state = self.random_state.max(1);
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        self.random_state = state;
-        i64::from(state as u32 as i32)
+        i64::from(self.random.rand())
     }
 
     /// `prepareOutputTransfer` (`audio.ts`): hands the output
@@ -804,6 +846,19 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         let _ = self.music.set_volume(music);
     }
 
+    /// Bind the music settings cvars (`readMusicSettings` over
+    /// the bound registry in TS; parsed values here, matching
+    /// the `music_settings` seam). Unbound, the preferences are
+    /// the TS defaults: shuffle off, menu track `auto`.
+    pub fn bind_music_settings(&mut self, shuffle: Option<i64>, menu_track: Option<&str>) {
+        self.music_settings = read_music_settings(shuffle, menu_track);
+    }
+
+    /// Music preferences (`get musicPreferences()` in TS).
+    pub fn music_preferences(&self) -> MusicPreferences {
+        self.music_settings.clone()
+    }
+
     /// `get effectsVolume()` in TS (cvar shadows the local
     /// field while bound).
     pub fn effects_volume(&self) -> f64 {
@@ -839,21 +894,26 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         let _ = self.music.set_volume(value);
     }
 
-    /// Queue one UI sound (`uiSound` in TS).
+    /// Queue one UI sound (`uiSound` in TS): admitted to the
+    /// bounded ring; admission past [`UI_SOUND_CAPACITY`]
+    /// undrained sounds fails like the TS `admit` RangeError.
     pub fn ui_sound(&mut self, seat: SeatId, sound: &str) {
-        self.ui_sounds.push((seat, sound.to_string()));
+        self.ui_sounds.admit((seat, sound.to_string()));
     }
 
-    /// Admit effect sounds (`receiveEffectSounds` in TS).
+    /// Admit effect sounds (`receiveEffectSounds` in TS): an
+    /// empty batch admits nothing; a batch is all-or-nothing
+    /// against [`EFFECT_SOUND_CAPACITY`].
     pub fn receive_effect_sounds(&mut self, sounds: Vec<EffectSound>) {
         if !sounds.is_empty() {
-            self.effect_sounds.extend(sounds);
+            self.effect_sounds.admit_all(&sounds);
         }
     }
 
-    /// Admit one cgame frame (`receiveCgameFrame` in TS).
+    /// Admit one cgame frame (`receiveCgameFrame` in TS):
+    /// bounded by [`CGAME_FRAME_CAPACITY`] undrained frames.
     pub fn receive_cgame_frame(&mut self, frame: CgameFrame) {
-        self.cgame_frames.push(frame);
+        self.cgame_frames.admit(frame);
     }
 
     /// Whether the audio system is closed (`close()` in TS).
@@ -1069,8 +1129,8 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
     }
 
     fn music_shuffle(&self) -> bool {
-        // `readMusicSettings` in TS; the host persists the flag.
-        true
+        // `musicPreferences.musicShuffle` in TS.
+        self.music_settings.music_shuffle
     }
 
     /// `playComponentMedia` (`audio.ts`).
@@ -1775,9 +1835,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 self.engine.stop_all();
                 self.statics.clear();
                 self.loops.clear();
-                self.ui_sounds.clear();
-                self.effect_sounds.clear();
-                self.cgame_frames.clear();
+                reset_ring(&mut self.ui_sounds, &mut self.ui_sounds_cursor);
+                reset_ring(&mut self.effect_sounds, &mut self.effect_sounds_cursor);
+                reset_ring(&mut self.cgame_frames, &mut self.cgame_frames_cursor);
                 Ok(true)
             }
             "play" => {
@@ -1907,7 +1967,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             }
         }
         self.engine.begin_loop_frame();
-        let ui_sounds = std::mem::take(&mut self.ui_sounds);
+        let ui_sounds = take_ring(&mut self.ui_sounds, &mut self.ui_sounds_cursor);
         for (seat, sound) in ui_sounds {
             let content = self.audio_content.clone();
             let family = self.audio_family.clone();
@@ -1934,7 +1994,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             let audience = AudioAudience::Seat(batch.seat.clone());
             self.receive(&batch.events, &audience, batch.music);
         }
-        let effect_sounds = std::mem::take(&mut self.effect_sounds);
+        let effect_sounds = take_ring(&mut self.effect_sounds, &mut self.effect_sounds_cursor);
         let mut batched: Vec<(EffectSound, AudioAudience)> = effect_sounds
             .into_iter()
             .map(|sound| (sound, AudioAudience::World))
@@ -2005,14 +2065,16 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 let Some(actor) = &listener.actor else {
                     return listener.clone();
                 };
-                let (_underwater, chase) = {
+                let (underwater, chase) = {
                     let state = self.actor(actor);
                     (state.underwater, state.chase.clone())
                 };
-                let followed = chase.as_ref().map(|id| {
-                    let next = self.actor(id);
-                    next.underwater
-                }).flatten();
+                // The chased actor's state replaces the seat
+                // actor's own; either may defer to the listener.
+                let followed = match &chase {
+                    Some(id) => self.actor(id).underwater,
+                    None => underwater,
+                };
                 AudioListener {
                     seat: listener.seat.clone(),
                     actor: listener.actor.clone(),
@@ -2049,29 +2111,24 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
             let _ = self.engine.start_loop(&request);
         }
         let seat_audiences = self.listeners.clone();
-        for sound in self.statics.clone() {
-            let mut depth = sound.seats.len();
-            while depth > 0 {
-                depth -= 1;
-                if !seat_audiences.iter().any(|listener| listener.seat.equals(&sound.seats[depth])) {
-                    if let Some(pos) = self
-                        .statics
-                        .iter()
-                        .position(|entry| entry.key == sound.key)
-                    {
-                        let len = self.statics[pos].seats.len();
-                        if len > 0 {
-                            self.statics[pos].seats.remove(depth.min(len - 1));
-                        }
-                    }
-                }
-            }
+        for index in 0..self.statics.len() {
+            self.statics[index].seats.retain(|seat| {
+                seat_audiences
+                    .iter()
+                    .any(|listener| listener.seat.equals(seat))
+            });
+            let sound = self.statics[index].clone();
             for listener in &seat_audiences {
                 let matches = match &sound.audience {
                     AudioAudience::World => true,
                     AudioAudience::Seat(seat) => seat.equals(&listener.seat),
                 };
-                if matches && !sound.seats.iter().any(|seat| seat.equals(&listener.seat)) {
+                if matches
+                    && !self.statics[index]
+                        .seats
+                        .iter()
+                        .any(|seat| seat.equals(&listener.seat))
+                {
                     self.engine.add_static_sound(
                         &listener.seat,
                         &sound.sound,
@@ -2080,6 +2137,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                         sound.attenuation,
                         sound.key,
                     )?;
+                    self.statics[index].seats.push(listener.seat.clone());
                 }
             }
         }
@@ -2098,7 +2156,7 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
                 }
             }
         }
-        let cgame_frames = std::mem::take(&mut self.cgame_frames);
+        let cgame_frames = take_ring(&mut self.cgame_frames, &mut self.cgame_frames_cursor);
         for frame in cgame_frames {
             if !listeners.iter().any(|listener| listener.seat.equals(&frame.seat)) {
                 continue;
@@ -2149,9 +2207,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         self.actor_audio.clear();
         self.loops.clear();
         self.statics.clear();
-        self.ui_sounds.clear();
-        self.effect_sounds.clear();
-        self.cgame_frames.clear();
+        reset_ring(&mut self.ui_sounds, &mut self.ui_sounds_cursor);
+        reset_ring(&mut self.effect_sounds, &mut self.effect_sounds_cursor);
+        reset_ring(&mut self.cgame_frames, &mut self.cgame_frames_cursor);
         self.listeners.clear();
         self.seat_scenes.clear();
         self.snapshot = None;
@@ -2175,9 +2233,9 @@ impl<E: UnifiedAudioEngine, M: MusicPlaybackHost, R: SoundResolver> ApplicationA
         self.actor_audio.clear();
         self.loops.clear();
         self.statics.clear();
-        self.ui_sounds.clear();
-        self.effect_sounds.clear();
-        self.cgame_frames.clear();
+        reset_ring(&mut self.ui_sounds, &mut self.ui_sounds_cursor);
+        reset_ring(&mut self.effect_sounds, &mut self.effect_sounds_cursor);
+        reset_ring(&mut self.cgame_frames, &mut self.cgame_frames_cursor);
         self.listeners.clear();
         self.seat_scenes.clear();
         self.snapshot = None;
