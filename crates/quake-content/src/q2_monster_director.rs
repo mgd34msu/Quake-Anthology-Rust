@@ -6775,9 +6775,15 @@ mod tests {
         dir.get_mut(100).unwrap().enemy = Some(1);
         let melee = dir.check_attack(100, 10.0, &mut host);
         assert_eq!(melee, AttackState::Melee);
-        // far with low random -> missile (random 0.1 < chance 0.1 for classic <500 is 0.1)
+        // far while attack_finished cooldown is active -> straight
+        // (TS perception.ts: ranged refused until now >= attackFinished;
+        // step() found the target and set attack_finished = now + 1.0)
         host.random_val = 0.05;
         host.skill = 1;
+        let m = dir.check_attack(100, 200.0, &mut host);
+        assert_eq!(m, AttackState::Straight);
+        // after the cooldown, far with low random -> missile
+        host.now = 1.3;
         let m = dir.check_attack(100, 200.0, &mut host);
         assert_eq!(m, AttackState::Missile);
         // find_target picks the sight client
