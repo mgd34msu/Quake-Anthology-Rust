@@ -626,6 +626,28 @@ depth + guest worlds (88); compat native-primary/qvm live
 binding classes (70); foundations FFI bodies (70); Q1 monster
 drivers (18).
 
+## Re-audit #12 (after closures batches 12–13, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,186 (55.5%), partial 946, stub 1,
+missing 5. Weighted completion 77.6%.
+Goal % = strict ported share = **55%**.
+
+Per cluster P/Pa/S/M: q1 196/13/0/0 · q2a 51/78/0/3 ·
+q2b 62/90/0/0 · q3+rest 103/115/0/0 · compat+guest 245/30/0/0 ·
+app-sim 133/76/0/0 · app-rest+ui 31/199/0/1 ·
+world/move/render/net/bots 151/266/0/0 · foundations 214/79/1/1.
+
+Auditor variance again dominates the delta vs #11 (65%):
+world read 410P in #11 vs 151P here, compat 90P vs 245P, on
+code that only grew (+17k lines batches 12–13). Invariants:
+missing fell 20→5, stubs 0→1 (platform/sdl.ts), workspace and
+test targets compile.
+
+Missing (5): q2 foundation/weapons/index.ts (barrel),
+multiplayer/ctf/grapple.ts + lmctf/grapple.ts live adapters,
+ui/settings/gyro.ts menu, types/png.d.ts (ambient decl).
+Stub (1): platform/sdl.ts (SdlStub recording device).
+
 ## Re-audit #11 (after closures batch 11, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,381 (64.6%), partial 737, stub 0,
