@@ -626,6 +626,30 @@ depth + guest worlds (88); compat native-primary/qvm live
 binding classes (70); foundations FFI bodies (70); Q1 monster
 drivers (18).
 
+## Re-audit #11 (after closures batch 11, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,381 (64.6%), partial 737, stub 0,
+missing 20. Weighted completion 81.8%.
+Goal % = strict ported share = **65%**.
+
+Per cluster P/Pa/S/M: q1 181/27/0/1 · q2a 41/91/0/0 ·
+q2b 61/91/0/0 · q3+rest 144/74/0/0 · compat+guest 90/175/0/10 ·
+app-sim 160/48/0/1 · app-rest+ui 47/184/0/0 ·
+world/move/render/net/bots 410/7/0/0 · foundations 247/40/0/8.
+
+Missing (20): q1 addons/ctf/travel.ts; app-sim
+simulation/equipment-runtime.ts; foundations core/commands/
+filter.ts, core/common-error.ts, debug/world.ts, formats/images/
+q3-bmp.ts, q3-pcx.ts, llm/codex.ts, text/world.ts, types/png.d.ts;
+10 compat/guest index.ts barrels (covered by lib.rs pub mods,
+auditor artifact). Stubs: 0.
+
+Top partial concentrations: app-rest live hosts (184); compat
+host-bound syscalls/providers (175); Q2 live classes/monsters
+(182 across q2a/q2b); Q3 live runtimes/presentation (74);
+app-sim SharedSimulation depth (48); foundations FFI/media (40);
+Q1 grant/callback wiring (27).
+
 ## Test milestone (2026-11-15)
 
 `CARGO_BUILD_JOBS=4 cargo test --workspace`: **6,507 passed,
