@@ -8,6 +8,7 @@
 //! field bounds.
 
 use crate::qvm_image::{QvmImage, QvmOpcode, QVM_MAX_PRIVATE_ARGUMENT_WORDS};
+use crate::qvm_regions::QvmRegionEvaluation;
 
 fn opcode_at(image: &QvmImage, index: usize) -> Option<u8> {
     image.instructions.get(index).map(|instruction| instruction.opcode)
@@ -116,6 +117,180 @@ pub fn check_field(value: i64, entity_stride: i64) -> Result<i64, String> {
         return Err("pickup field is outside its aligned entity record".to_string());
     }
     Ok(value)
+}
+
+/// One `entry` / `calls` pair (`functionCalls` in
+/// `primary-pickup-profile.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickupFunctionCalls {
+    pub entry: usize,
+    pub calls: Vec<usize>,
+}
+
+/// Pickup gate: the target entry plus its item/player arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickupGate {
+    pub entry: usize,
+    pub calls: Vec<usize>,
+    pub item_argument: usize,
+    pub player_argument: usize,
+}
+
+/// Weapon quantity evaluation of a region grant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupWeapon {
+    pub inventory_storage: bool,
+    pub bits_offset: i64,
+    pub ammo_offset: i64,
+    pub quantity: QvmRegionEvaluation,
+}
+
+/// Region grant operation (`operation.kind === "region"`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupRegion {
+    pub entry: usize,
+    pub join: usize,
+    pub quantity: usize,
+    pub weapon: Option<PickupWeapon>,
+}
+
+/// Grant operation (`operation.kind === "return" | "region"`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickupGrantOperation {
+    Return { accepted_return: usize },
+    Region(PickupRegion),
+}
+
+/// One pickup grant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickupGrant {
+    pub entry: usize,
+    pub calls: Vec<usize>,
+    pub item_type: i64,
+    pub operation: PickupGrantOperation,
+    pub branches: Vec<usize>,
+}
+
+/// Aligned entity fields (`fields` in the pickup declaration).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickupFields {
+    pub inuse: i64,
+    pub client: i64,
+    pub health: i64,
+    pub item: i64,
+    pub count: i64,
+    pub flags: i64,
+}
+
+/// Validated pickup profile (`readQvmPrimaryPickupProfile`
+/// composition; instruction/entry/branch kernels above).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrimaryPickup {
+    pub entity_stride: i64,
+    pub client_stride: i64,
+    pub fields: PickupFields,
+    pub dropped_flag: i64,
+    pub touch: usize,
+    pub gate: PickupGate,
+    pub targets: PickupFunctionCalls,
+    pub free: usize,
+    pub objective_types: Vec<i64>,
+    pub grants: Vec<PickupGrant>,
+}
+
+/// `readQvmPrimaryPickupProfile` composition: role gate, stride
+/// alignment, field bounds, gate/targets/touch/free entries,
+/// grants (return/region operations, quantity frames, weapon
+/// storage), and eligibility branches.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_primary_pickup(
+    is_qagame: bool,
+    image: &QvmImage,
+    entity_stride: i64,
+    client_stride: i64,
+    fields: PickupFields,
+    dropped_flag: i64,
+    touch: usize,
+    gate: PickupGate,
+    targets: PickupFunctionCalls,
+    free: usize,
+    objective_types: Vec<i64>,
+    grants: Vec<PickupGrant>,
+) -> Result<PrimaryPickup, String> {
+    if !is_qagame {
+        return Err("primary pickup declarations require a qagame ABI".to_string());
+    }
+    check_strides(entity_stride, client_stride)?;
+    for value in [
+        fields.inuse,
+        fields.client,
+        fields.health,
+        fields.item,
+        fields.count,
+        fields.flags,
+    ] {
+        check_field(value, entity_stride)?;
+    }
+    if dropped_flag < 0 || objective_types.iter().any(|value| *value < 0) {
+        return Err("pickup field is outside its aligned entity record".to_string());
+    }
+    check_entry(image, touch)?;
+    check_entry(image, gate.entry)?;
+    check_calls(image, gate.entry, &gate.calls)?;
+    check_argument(gate.item_argument as i64)?;
+    check_argument(gate.player_argument as i64)?;
+    check_entry(image, targets.entry)?;
+    check_calls(image, targets.entry, &targets.calls)?;
+    check_entry(image, free)?;
+    let instructions = crate::qvm_primary_player::region_instructions(image);
+    for grant in &grants {
+        if grant.item_type < 0 {
+            return Err("pickup field is outside its aligned entity record".to_string());
+        }
+        check_entry(image, grant.entry)?;
+        check_calls(image, grant.entry, &grant.calls)?;
+        match &grant.operation {
+            PickupGrantOperation::Return { accepted_return } => {
+                check_accepted_return(image, grant.entry, *accepted_return)?;
+            }
+            PickupGrantOperation::Region(region) => {
+                let frame = crate::qvm_regions::qualify_qvm_region(
+                    &instructions,
+                    grant.entry,
+                    region.entry,
+                    region.join,
+                )?;
+                if region.quantity < 8 {
+                    return Err("pickup quantity is outside the original local frame".to_string());
+                }
+                check_quantity(region.quantity, frame)?;
+                if let Some(weapon) = &region.weapon {
+                    // A declared weapon storage is the literal
+                    // `inventory`; otherwise the declared
+                    // bits/ammo offsets apply as read.
+                    crate::qvm_regions::qualify_qvm_region_evaluation(
+                        &instructions,
+                        grant.entry,
+                        &weapon.quantity,
+                        false,
+                    )?;
+                }
+            }
+        }
+        check_branches(image, gate.entry, &grant.branches)?;
+    }
+    Ok(PrimaryPickup {
+        entity_stride,
+        client_stride,
+        fields,
+        dropped_flag,
+        touch,
+        gate,
+        targets,
+        free,
+        objective_types,
+        grants,
+    })
 }
 
 #[cfg(test)]

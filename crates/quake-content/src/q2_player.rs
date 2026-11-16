@@ -229,6 +229,18 @@ use std::collections::HashMap;
 pub trait Q2PlayersLiveHost {
     fn max_clients(&self) -> i32;
     fn now(&self) -> f64;
+    fn mode(&self) -> &str {
+        ""
+    }
+    fn deathmatch_flags(&self) -> i32 {
+        0
+    }
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    fn banned(&self, _address: &str) -> bool {
+        false
+    }
 }
 
 /// Player view composition inputs (pure part of `q2BuildView`).
@@ -359,6 +371,677 @@ impl Q2PlayersLive {
 
     pub fn userinfo(&self, actor: u32) -> Option<&UserinfoState> {
         self.states.get(&actor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Q2Players` director: admission/connection/intermission execution over
+// the full `Q2PlayerState`. `Q2PlayersLive` above keeps the lightweight
+// admission/view composition for existing callers; this director owns the
+// per-player state table, corpse/death/pain indices, intermission and the
+// rules so `connect`, `attach`, `beginIntermission`, `checkRules` etc.
+// execute against live spectator counts. Host entity/combat/inventory/
+// movement writes stay plans; the director mutates only its state table.
+// ---------------------------------------------------------------------------
+
+use crate::q2_player_rules::{Q2PlayerRules, Q2PlayerState};
+
+/// `Q2Players` callback names (`Q2Players.callbacks` merged table).
+pub const PLAYER_PAIN_CALLBACK: &str = "player_pain";
+pub const PLAYER_DIE_CALLBACK: &str = "player_die";
+pub const BODY_DIE_CALLBACK: &str = "body_die";
+
+/// `Q2Players` think/pain/die callback keys (spawn thinks live in
+/// `q2_spawns::PLAYER_SPAWN_THINK`).
+pub const PLAYER_CALLBACKS: &[&str] = &[PLAYER_PAIN_CALLBACK, PLAYER_DIE_CALLBACK, BODY_DIE_CALLBACK];
+
+/// Intermission kind (`Q2Intermission`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum IntermissionKind {
+    #[default]
+    Playing,
+    Intermission {
+        map: String,
+        started: f64,
+        exit: bool,
+    },
+}
+
+/// Full client connection (`Q2Players.connect` over the director).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectorConnection {
+    pub allowed: bool,
+    pub userinfo: String,
+    pub reason: String,
+}
+
+/// Admission execution (`Q2Players.attach`): slot-validated state with
+/// the `airFinished = now + 12` reset. Host inventory/combat/entity
+/// bindings stay plans returned alongside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectorAdmission {
+    pub slot: i32,
+    pub state: Q2PlayerState,
+    pub respawn_delay: f64,
+}
+
+/// `putInServer` full plan: state resets + placement + traits + movement.
+/// Health/armor/inventory resets are host combat writes; the plan carries
+/// the decision so the host executes exactly the TS branches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutInServerPlan {
+    pub restore_loadout: bool,
+    pub coop_carry: bool,
+    pub deathmatch_reset: bool,
+    pub spectator: bool,
+    pub noclip: bool,
+    pub visible: bool,
+    pub view_height: f64,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+    pub clear_server_flags: i32,
+    pub clear_flags: i32,
+    pub initial_weapon: String,
+    pub sync_loadout: bool,
+}
+
+/// `spectatorRespawn` plan (deathmatch re-connect gate).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpectatorRespawnPlan {
+    pub reconnect: bool,
+    pub reset_score: bool,
+    pub emit_joined: bool,
+    pub teleport_event: bool,
+    pub reject_reason: String,
+}
+
+/// `beginIntermission` plan (camera/intermission setup).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeginIntermissionPlan {
+    pub already: bool,
+    pub revive_dead: bool,
+    pub clear_coop_keys: bool,
+    pub exit: bool,
+    pub needs_camera: bool,
+    pub show_scores: bool,
+}
+
+/// `checkRules` plan (intermission exit / timelimit/fraglimit).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRulesPlan {
+    pub exit_intermission: bool,
+    pub limit_message: String,
+    pub end_deathmatch: bool,
+}
+
+/// `chase` execution result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChaseResult {
+    pub target: Option<u32>,
+    pub show_empty: bool,
+}
+
+/// `Q2Players` director (`Q2Players` in `base/player/index.ts`).
+#[derive(Clone, Debug)]
+pub struct Q2PlayersDirector {
+    rules: Q2PlayerRules,
+    states: HashMap<u32, Q2PlayerState>,
+    intermission: IntermissionKind,
+    corpse_index: i32,
+    death_animation: i32,
+    pain_animation: i32,
+}
+
+impl Default for Q2PlayersDirector {
+    fn default() -> Self {
+        Self {
+            rules: Q2PlayerRules::default(),
+            states: HashMap::new(),
+            intermission: IntermissionKind::Playing,
+            corpse_index: 0,
+            death_animation: 0,
+            pain_animation: 0,
+        }
+    }
+}
+
+impl Q2PlayersDirector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_rules(rules: Q2PlayerRules) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
+    pub fn rules(&self) -> &Q2PlayerRules {
+        &self.rules
+    }
+
+    pub fn rules_mut(&mut self) -> &mut Q2PlayerRules {
+        &mut self.rules
+    }
+
+    pub fn state(&self, actor: u32) -> Option<&Q2PlayerState> {
+        self.states.get(&actor)
+    }
+
+    pub fn state_mut(&mut self, actor: u32) -> Option<&mut Q2PlayerState> {
+        self.states.get_mut(&actor)
+    }
+
+    pub fn intermission(&self) -> &IntermissionKind {
+        &self.intermission
+    }
+
+    /// Live connected spectator count (`connect` limit).
+    pub fn spectator_count(&self) -> usize {
+        self.states
+            .values()
+            .filter(|s| s.connected && s.requested_spectator)
+            .count()
+    }
+
+    /// `Q2Players.connect` over the director. Ban comes from the host
+    /// address check; the limit counts live requested spectators.
+    pub fn connect(
+        &self,
+        host: &dyn Q2PlayersLiveHost,
+        userinfo: &str,
+        address: &str,
+    ) -> DirectorConnection {
+        let mode = host.mode().to_string();
+        let check = connect_check(
+            &mode,
+            userinfo,
+            &self.rules.password,
+            &self.rules.spectator_password,
+            self.rules.max_spectators,
+            host.banned(address),
+            self.spectator_count() as i32,
+        );
+        DirectorConnection {
+            allowed: check.allowed,
+            userinfo: check.userinfo,
+            reason: check.reason,
+        }
+    }
+
+    /// `Q2Players.attach`: slot-validated admission with the state reset
+    /// (`airFinished = now + 12`). Returns the admission; the caller
+    /// performs host inventory/combat/entity bindings. Errors mirror TS
+    /// (`RangeError` on bad slot, lifecycle error on duplicate).
+    pub fn attach(
+        &mut self,
+        host: &dyn Q2PlayersLiveHost,
+        actor: u32,
+        slot: i32,
+        userinfo: &str,
+        use_q2_weapons: Option<bool>,
+        use_q2_inventory: Option<bool>,
+    ) -> Result<DirectorAdmission, String> {
+        if slot < 0 || slot >= host.max_clients() {
+            return Err("Q2 player slot is outside maxclients".to_string());
+        }
+        if self.states.contains_key(&actor) {
+            return Err("Q2 player lifecycle already bound".to_string());
+        }
+        let mode = host.mode().to_string();
+        let flags = host.deathmatch_flags();
+        let now = host.now();
+        let info = userinfo_changed(userinfo, &mode, flags);
+        let mut state = Q2PlayerState::new(slot, now);
+        state.use_q2_weapons = use_q2_weapons.unwrap_or(true);
+        state.use_q2_inventory = use_q2_inventory.unwrap_or(true);
+        state.air_finished = now + 12.0;
+        state.userinfo = info.userinfo.clone();
+        state.name = info.name.clone();
+        state.skin = info.skin.clone();
+        state.gender = info.gender.clone();
+        state.fov = info.fov as f64;
+        state.hand = info.hand.clone();
+        state.requested_spectator = info.requested_spectator;
+        state.spectator = state.requested_spectator;
+        self.states.insert(actor, state.clone());
+        Ok(DirectorAdmission {
+            slot,
+            state,
+            respawn_delay: crate::q2_character::RESPAWN_DELAY,
+        })
+    }
+
+    /// `userinfoChanged` execution over the director table.
+    pub fn userinfo_changed(
+        &mut self,
+        host: &dyn Q2PlayersLiveHost,
+        actor: u32,
+        source: &str,
+    ) -> Result<UserinfoState, String> {
+        if !self.states.contains_key(&actor) {
+            return Err("Q2 userinfo requires an admitted player".to_string());
+        }
+        let mode = host.mode().to_string();
+        let flags = host.deathmatch_flags();
+        let info = userinfo_changed(source, &mode, flags);
+        if let Some(state) = self.states.get_mut(&actor) {
+            state.userinfo = info.userinfo.clone();
+            state.name = info.name.clone();
+            state.skin = info.skin.clone();
+            state.gender = info.gender.clone();
+            state.fov = info.fov as f64;
+            state.hand = info.hand.clone();
+            state.requested_spectator = info.requested_spectator;
+        }
+        Ok(info)
+    }
+
+    /// `putInServer` plan decision (`putInServer` branches without host
+    /// writes). `health` is the live combat health; `coop_carry` mirrors
+    /// `state.coopRespawn !== null` (host seam).
+    pub fn put_in_server_plan(
+        &self,
+        mode: &str,
+        health: f64,
+        coop_carry: bool,
+        instagib: bool,
+        rerelease: bool,
+        requested_spectator: bool,
+    ) -> PutInServerPlan {
+        let restore_loadout = true;
+        let coop = mode == "coop" && coop_carry;
+        let deathmatch_reset =
+            mode == "deathmatch" || (!coop && health <= 0.0);
+        let spectator = requested_spectator;
+        let initial_weapon = if mode == "deathmatch" {
+            "blaster".to_string()
+        } else if instagib {
+            "q2:weapon_railgun".to_string()
+        } else {
+            "blaster".to_string()
+        };
+        PutInServerPlan {
+            restore_loadout,
+            coop_carry: coop,
+            deathmatch_reset,
+            spectator,
+            noclip: spectator,
+            visible: !spectator,
+            view_height: 22.0,
+            frame: 0,
+            old_frame: -1,
+            effects: 0,
+            render_flags: if rerelease { 32768 } else { 0 },
+            can_take_damage: !spectator,
+            invulnerable: false,
+            clear_server_flags: 1 | 2,
+            clear_flags: 1024 | 0x20000,
+            initial_weapon,
+            sync_loadout: deathmatch_reset,
+        }
+    }
+
+    /// `putInServer` state resets (`dead=false`, timers, spectator,
+    /// noclip, landmark flag). Body/combat writes stay with the host
+    /// executing [`put_in_server_plan`].
+    pub fn put_in_server(
+        &mut self,
+        actor: u32,
+        now: f64,
+        requested_spectator: bool,
+        from_landmark: bool,
+    ) -> Result<(), String> {
+        let state = self
+            .states
+            .get_mut(&actor)
+            .ok_or_else(|| "Q2 player has not been admitted".to_string())?;
+        state.dead = false;
+        state.gibbed = false;
+        state.old_water_level = 0;
+        state.air_finished = now + 12.0;
+        state.drown_damage = 2;
+        state.damage_alpha = 0.0;
+        state.bonus_alpha = 0.0;
+        state.damage_blood = 0.0;
+        state.damage_armor = 0.0;
+        state.damage_power_armor = 0.0;
+        state.damage_knockback = 0.0;
+        state.fall_time = 0.0;
+        state.bob_time = 0.0;
+        state.bob_move = 0.0;
+        state.animation_priority = 0;
+        state.animation_end = 39;
+        state.spectator = requested_spectator;
+        state.noclip = requested_spectator;
+        state.old_velocity = [0.0, 0.0, 0.0];
+        state.landmark_free_fall = from_landmark;
+        Ok(())
+    }
+
+    /// `spectatorRespawn` plan: re-connect gate. When the reconnect is
+    /// refused the requested flag reverts to the live spectator flag.
+    pub fn spectator_respawn_plan(
+        &self,
+        host: &dyn Q2PlayersLiveHost,
+        actor: u32,
+        address: &str,
+    ) -> Result<SpectatorRespawnPlan, String> {
+        let state = self
+            .states
+            .get(&actor)
+            .ok_or_else(|| "Q2 player has not been admitted".to_string())?;
+        let check = self.connect(host, &state.userinfo, address);
+        if check.allowed {
+            Ok(SpectatorRespawnPlan {
+                reconnect: true,
+                reset_score: true,
+                emit_joined: true,
+                teleport_event: !state.spectator,
+                reject_reason: String::new(),
+            })
+        } else {
+            Ok(SpectatorRespawnPlan {
+                reconnect: false,
+                reset_score: false,
+                emit_joined: false,
+                teleport_event: false,
+                reject_reason: check.reason,
+            })
+        }
+    }
+
+    /// `disconnect` execution: `connected=false`, map removal. Print,
+    /// solid/show, logout effect and userinfo blank emit stay host
+    /// emissions; the plan above carries the text.
+    pub fn disconnect(&mut self, actor: u32) -> Result<DisconnectPlan, String> {
+        let name = self
+            .states
+            .get(&actor)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        if let Some(state) = self.states.get_mut(&actor) {
+            state.connected = false;
+        }
+        let plan = disconnect_plan(&name);
+        self.states.remove(&actor);
+        Ok(plan)
+    }
+
+    /// `beginIntermission` plan: revive, coop key clear, exit flag and
+    /// camera need. Host executes the respawns and camera placement.
+    pub fn begin_intermission_plan(&self, mode: &str, map: &str) -> BeginIntermissionPlan {
+        let already = !matches!(self.intermission, IntermissionKind::Playing);
+        let end_unit = map.contains('*');
+        let clear_coop_keys = end_unit && mode == "coop";
+        let exit = !end_unit && mode != "deathmatch";
+        BeginIntermissionPlan {
+            already,
+            revive_dead: !already,
+            clear_coop_keys,
+            exit,
+            needs_camera: !already && !exit,
+            show_scores: mode != "singleplayer",
+        }
+    }
+
+    /// `beginIntermission` execution: records the intermission window.
+    pub fn begin_intermission(&mut self, host: &dyn Q2PlayersLiveHost, map: &str, mode: &str) -> BeginIntermissionPlan {
+        let plan = self.begin_intermission_plan(mode, map);
+        if plan.already {
+            return plan;
+        }
+        self.intermission = IntermissionKind::Intermission {
+            map: map.to_string(),
+            started: host.now(),
+            exit: plan.exit,
+        };
+        plan
+    }
+
+    /// `checkRules` plan: exits intermission or fires timelimit/fraglimit.
+    pub fn check_rules_plan(&self, host: &dyn Q2PlayersLiveHost) -> CheckRulesPlan {
+        if let IntermissionKind::Intermission { exit, .. } = &self.intermission {
+            if !exit {
+                return CheckRulesPlan {
+                    exit_intermission: false,
+                    limit_message: String::new(),
+                    end_deathmatch: false,
+                };
+            }
+            return CheckRulesPlan {
+                exit_intermission: true,
+                limit_message: String::new(),
+                end_deathmatch: false,
+            };
+        }
+        if host.mode() != "deathmatch" {
+            return CheckRulesPlan {
+                exit_intermission: false,
+                limit_message: String::new(),
+                end_deathmatch: false,
+            };
+        }
+        let now = host.now();
+        let mut message = String::new();
+        if self.rules.time_limit_minutes != 0.0 && now >= self.rules.time_limit_minutes * 60.0 {
+            message = "Timelimit hit.\n".to_string();
+        } else if self.rules.frag_limit != 0
+            && self
+                .states
+                .values()
+                .any(|s| s.connected && s.score >= self.rules.frag_limit)
+        {
+            message = "Fraglimit hit.\n".to_string();
+        }
+        let end_deathmatch = !message.is_empty();
+        CheckRulesPlan {
+            exit_intermission: false,
+            limit_message: message,
+            end_deathmatch,
+        }
+    }
+
+    /// `endDeathmatchLevel` map rotation over the director rules.
+    /// `current_map` is the host current map (host seam);
+    /// `shuffle_after` is the host-supplied Fisher-Yates order when the
+    /// rerelease shuffle applies; `target_changelevel` is the map's
+    /// authored `map` value (host seam).
+    pub fn end_deathmatch_level(
+        &mut self,
+        current_map: &str,
+        shuffle_after: Option<Vec<String>>,
+        target_changelevel: Option<String>,
+    ) -> String {
+        let current = current_map.to_string();
+        let next = next_deathmatch_map(
+            &current,
+            &self.rules.map_list,
+            shuffle_after.clone(),
+            String::new(),
+        );
+        if let Some(shuffled) = shuffle_after {
+            self.rules.map_list = shuffled;
+        }
+        if self.rules.map_list.contains(&next) {
+            next
+        } else if let Some(target) = target_changelevel {
+            if !target.is_empty() {
+                let _ = &self.rules.next_map;
+                target
+            } else {
+                next
+            }
+        } else {
+            next
+        }
+    }
+
+    /// `needPassword` bitmask.
+    pub fn need_password(&self) -> i32 {
+        let mut need = 0;
+        if !self.rules.password.is_empty() && self.rules.password.to_ascii_lowercase() != "none" {
+            need |= 1;
+        }
+        if !self.rules.spectator_password.is_empty()
+            && self.rules.spectator_password.to_ascii_lowercase() != "none"
+        {
+            need |= 2;
+        }
+        need
+    }
+
+    /// `scoreboard` rows: connected non-spectator players, score desc,
+    /// slot asc, first 12, ping capped at 999.
+    pub fn scoreboard_rows(&self, now: f64) -> Vec<ScoreRow> {
+        let mut rows: Vec<ScoreRow> = self
+            .states
+            .values()
+            .filter(|s| s.connected && !s.spectator)
+            .map(|s| ScoreRow {
+                slot: s.slot,
+                name: s.name.clone(),
+                score: s.score,
+                ping: s.ping.min(999),
+                minutes: ((now - s.entered_at) / 60.0).trunc() as i32,
+                spectator: s.spectator,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.slot.cmp(&b.slot)));
+        rows.truncate(12);
+        rows
+    }
+
+    /// `chase` execution: toggle clears, otherwise step from the old
+    /// target's slot (which may already be gone).
+    pub fn chase(
+        &mut self,
+        actor: u32,
+        direction: i32,
+        toggle: bool,
+        from: Option<u32>,
+    ) -> Result<ChaseResult, String> {
+        let candidates: Vec<(i32, u32)> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.connected && !s.spectator)
+            .map(|(&a, s)| (s.slot, a))
+            .collect();
+        let mut sorted = candidates.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let old_slot = from
+            .and_then(|f| self.states.get(&f))
+            .map(|s| s.slot);
+        let target = if toggle {
+            None
+        } else {
+            match old_slot {
+                None => {
+                    if direction > 0 {
+                        sorted.first().map(|&(_, a)| a)
+                    } else {
+                        sorted.last().map(|&(_, a)| a)
+                    }
+                }
+                Some(slot) => {
+                    if direction > 0 {
+                        sorted
+                            .iter()
+                            .find(|(s, _)| *s > slot)
+                            .map(|&(_, a)| a)
+                            .or_else(|| sorted.first().map(|&(_, a)| a))
+                    } else {
+                        sorted
+                            .iter()
+                            .rev()
+                            .find(|(s, _)| *s < slot)
+                            .map(|&(_, a)| a)
+                            .or_else(|| sorted.last().map(|&(_, a)| a))
+                    }
+                }
+            }
+        };
+        if let Some(state) = self.states.get_mut(&actor) {
+            let _ = state;
+        }
+        let show_empty = target.is_none() && from.is_none();
+        Ok(ChaseResult {
+            target,
+            show_empty,
+        })
+    }
+
+    /// `copyToBodyQueue` corpse advance (mod 8) + index readback.
+    pub fn next_corpse(&mut self) -> i32 {
+        let current = self.corpse_index;
+        self.corpse_index = (current + 1) % 8;
+        current
+    }
+
+    pub fn corpse_index(&self) -> i32 {
+        self.corpse_index
+    }
+
+    /// `deathAnimation` advance (mod 3).
+    pub fn advance_death_animation(&mut self) -> i32 {
+        self.death_animation = (self.death_animation + 1) % 3;
+        self.death_animation
+    }
+
+    pub fn death_animation(&self) -> i32 {
+        self.death_animation
+    }
+
+    /// `painAnimation` mirror.
+    pub fn set_pain_animation(&mut self, index: i32) {
+        self.pain_animation = index;
+    }
+
+    pub fn pain_animation(&self) -> i32 {
+        self.pain_animation
+    }
+
+    /// Exit intermission back to playing (after the host fires the
+    /// landmark `endFrame` sweep and level transition).
+    pub fn exit_intermission(&mut self) {
+        self.intermission = IntermissionKind::Playing;
+    }
+}
+
+/// `scoreboard` row (`Q2ScoreRow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreRow {
+    pub slot: i32,
+    pub name: String,
+    pub score: i32,
+    pub ping: i32,
+    pub minutes: i32,
+    pub spectator: bool,
+}
+
+/// `copyToBodyQueue` field copy plan (host locates the reserved body slot).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyToBodyPlan {
+    pub corpse_index: i32,
+    pub copy_model: bool,
+    pub copy_frame: bool,
+    pub copy_skin: bool,
+    pub copy_effects: bool,
+}
+
+/// `copyToBodyQueue` plan: corpse slot + field copies.
+pub fn copy_to_body_plan(corpse_index: i32) -> CopyToBodyPlan {
+    CopyToBodyPlan {
+        corpse_index,
+        copy_model: true,
+        copy_frame: true,
+        copy_skin: true,
+        copy_effects: true,
     }
 }
 

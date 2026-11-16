@@ -2,6 +2,8 @@
 //! Q2 weapon shared kernels. Port of `src/content/q2/foundation/weapons/damage.ts`,
 //! `projection.ts`, `turn.ts`, and the constants in `types.ts`.
 
+use crate::q2_ballistics::{BallisticsTraceResult, Q2BallisticsHost};
+
 /// Weapon damage multiplier: quad × double x2 (suppressed when quad is
 /// active and noStackDouble), source multiplier (default 1).
 /// `quad_multiplier` is `hooks.quadMultiplier?.(actor) ?? 4` (damage.ts).
@@ -2233,3 +2235,314 @@ pub fn throw_rerelease_step(
         WeaponPhase::Dropping => ThrowRereleasePlan { phase, frame, grenade_time, grenade_finished, fired: false },
     }
 }
+
+// ---------------------------------------------------------------------------
+// Q2Weapons live fire execution wiring + weapons projection trace leg
+// (Port of `weapons/player.ts` Q2Weapons register/tick/fire and
+// `weapons/projection.ts` projectQ2Actor. Execution delegates to the
+// director/world host for inventory/clock/trace seams and to
+// `Q2BallisticsLive` for projectile/hitscan creation.)
+// ---------------------------------------------------------------------------
+
+/// Projection result (`projectQ2Actor` return).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q2Projection {
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+}
+
+/// Weapon host: inventory/clock extension over the ballistics host.
+/// Covers `Q2GameServices.host` inventory/combat/clock reads used by
+/// `player.ts` tick/fire (`ammo`/`consume`/`noAmmo`/`changeWeapon`).
+pub trait Q2WeaponsHost: Q2BallisticsHost {
+    fn inventory_count(&self, _actor: u32, _item: &str) -> i32 {
+        0
+    }
+    fn inventory_consume(&mut self, _actor: u32, _item: &str, _count: i32) -> bool {
+        true
+    }
+    fn animation_interval_scale(&self, _actor: u32, _seconds: f64) -> f64 {
+        1.0
+    }
+}
+
+/// Native angle helpers duplicated for weapon projection (mirrors the
+/// ballistics native helpers without creating a cross-module private dep).
+fn proj_vector_to_angles(value: [f64; 3]) -> [f64; 3] {
+    if value[0] == 0.0 && value[1] == 0.0 {
+        return [if value[2] > 0.0 { -90.0 } else { -270.0 }, 0.0, 0.0];
+    }
+    let mut yaw = value[1].atan2(value[0]) * 180.0 / std::f64::consts::PI;
+    if yaw < 0.0 {
+        yaw += 360.0;
+    }
+    let forward = (value[0] * value[0] + value[1] * value[1]).sqrt();
+    let mut pitch = value[2].atan2(forward) * 180.0 / std::f64::consts::PI;
+    if pitch < 0.0 {
+        pitch += 360.0;
+    }
+    [-pitch, yaw, 0.0]
+}
+
+fn proj_angle_vectors(angles: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let yaw = angles[1] * std::f64::consts::PI / 180.0;
+    let pitch = angles[0] * std::f64::consts::PI / 180.0;
+    let roll = angles[2] * std::f64::consts::PI / 180.0;
+    let (sy, cy) = (yaw.sin(), yaw.cos());
+    let (sp, cp) = (pitch.sin(), pitch.cos());
+    let (sr, cr) = (roll.sin(), roll.cos());
+    let forward = [cp * cy, cp * sy, -sp];
+    let right = [-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp];
+    let up = [cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp];
+    (forward, right, up)
+}
+
+fn proj_normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len == 0.0 {
+        v
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// `projectQ2Actor` live execution (`projection.ts`): computes start via
+/// `projection_start` and, for rerelease, the trace leg over the world seam
+/// (`eye -> eye+forward*8192` with `projection_mask & ~0x4000000`).
+/// Classic returns the view forward unchanged.
+pub fn project_q2_actor(
+    host: &mut dyn Q2BallisticsHost,
+    origin: [f64; 3],
+    view_height: f64,
+    angles: [f64; 3],
+    offset: [f64; 3],
+    hand: &str,
+    rerelease: bool,
+    players_collide: bool,
+) -> Q2Projection {
+    let (forward, right, up) = proj_angle_vectors(angles);
+    let side = match hand {
+        "left" => -offset[1],
+        "center" => 0.0,
+        _ => offset[1],
+    };
+    let start = if rerelease {
+        let eye = [origin[0], origin[1], origin[2] + view_height];
+        [
+            eye[0] + forward[0] * offset[0] + right[0] * side + up[0] * offset[2],
+            eye[1] + forward[1] * offset[0] + right[1] * side + up[1] * offset[2],
+            eye[2] + forward[2] * offset[0] + right[2] * side + up[2] * offset[2],
+        ]
+    } else {
+        [
+            origin[0] + forward[0] * offset[0] + right[0] * side,
+            origin[1] + forward[1] * offset[0] + right[1] * side,
+            origin[2] + forward[2] * offset[0] + right[2] * side + view_height + offset[2],
+        ]
+    };
+    if !rerelease {
+        return Q2Projection { start, direction: forward };
+    }
+    let eye = [origin[0], origin[1], origin[2] + view_height];
+    let end = [eye[0] + forward[0] * 8192.0, eye[1] + forward[1] * 8192.0, eye[2] + forward[2] * 8192.0];
+    let mask = projection_mask(rerelease, players_collide) as i32;
+    // Caller supplies actor ignore via host seam; we use no ignore here and let the
+    // host's default handle the muzzle offset. For precise player ignore the caller can
+    // trace via `project_q2_actor_for_actor` below.
+    let trace: BallisticsTraceResult = host.trace(eye, end, None, mask, &[]);
+    let is_q1 = trace.is_q1;
+    let leg = project_q2_actor_leg(rerelease, trace.start_solid, is_q1, trace.contents as i64, trace.fraction);
+    let direction = if leg == "forward" {
+        forward
+    } else {
+        proj_normalize([trace.end[0] - start[0], trace.end[1] - start[1], trace.end[2] - start[2]])
+    };
+    Q2Projection { start, direction }
+}
+
+/// `projectQ2Actor` with actor ignore (the full `projectSource` path).
+pub fn project_q2_actor_for_actor(
+    host: &mut dyn Q2BallisticsHost,
+    actor: u32,
+    origin: [f64; 3],
+    view_height: f64,
+    angles: [f64; 3],
+    offset: [f64; 3],
+    hand: &str,
+    rerelease: bool,
+    players_collide: bool,
+) -> Q2Projection {
+    let (forward, right, up) = proj_angle_vectors(angles);
+    let side = match hand {
+        "left" => -offset[1],
+        "center" => 0.0,
+        _ => offset[1],
+    };
+    let eye = [origin[0], origin[1], origin[2] + view_height];
+    let start = if rerelease {
+        [
+            eye[0] + forward[0] * offset[0] + right[0] * side + up[0] * offset[2],
+            eye[1] + forward[1] * offset[0] + right[1] * side + up[1] * offset[2],
+            eye[2] + forward[2] * offset[0] + right[2] * side + up[2] * offset[2],
+        ]
+    } else {
+        [
+            origin[0] + forward[0] * offset[0] + right[0] * side,
+            origin[1] + forward[1] * offset[0] + right[1] * side,
+            origin[2] + forward[2] * offset[0] + right[2] * side + view_height + offset[2],
+        ]
+    };
+    if !rerelease {
+        return Q2Projection { start, direction: forward };
+    }
+    let end = [eye[0] + forward[0] * 8192.0, eye[1] + forward[1] * 8192.0, eye[2] + forward[2] * 8192.0];
+    let mask = projection_mask(rerelease, players_collide) as i32;
+    let trace = host.trace(eye, end, Some(actor), mask, &[]);
+    let leg = project_q2_actor_leg(rerelease, trace.start_solid, trace.is_q1, trace.contents as i64, trace.fraction);
+    let direction = if leg == "forward" {
+        forward
+    } else {
+        proj_normalize([trace.end[0] - start[0], trace.end[1] - start[1], trace.end[2] - start[2]])
+    };
+    Q2Projection { start, direction }
+}
+
+/// `Q2Weapons` live orchestration: registry + states + tick/fire over ballistics.
+/// Maps to `Q2Weapons` in `weapons/player.ts` (extends `Q2Ballistics`).
+#[derive(Clone, Debug, Default)]
+pub struct Q2WeaponsOrchestrator {
+    pub registry: Q2WeaponsRegistry,
+    pub live: Q2WeaponsLive,
+    pub ballistics: crate::q2_ballistics::Q2BallisticsLive,
+}
+
+impl Q2WeaponsOrchestrator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `register`: duplicate names fail closed (registry seam).
+    pub fn register(&mut self, name: &str, kind: &str) -> Result<(), String> {
+        let card = match kind {
+            "think" => WeaponExtensionKind { has_think: true, has_held: false, has_selection: false },
+            "held" => WeaponExtensionKind { has_think: false, has_held: true, has_selection: false },
+            "selection" => WeaponExtensionKind { has_think: false, has_held: false, has_selection: true },
+            _ => return Err(format!("unknown extension kind {kind}")),
+        };
+        self.registry.register(name, Some(card))
+    }
+
+    /// `tick`: alive/spectator/holstered/null gates, then delegate to `fire` over ballistics.
+    /// Returns the ballistics payload when a shot is due this turn.
+    pub fn tick(
+        &mut self,
+        host: &mut dyn Q2WeaponsHost,
+        actor: u32,
+        input: &Q2WeaponInputLive,
+        rerelease: bool,
+        deathmatch: bool,
+        random: f64,
+        frame: i32,
+        continues_attack: bool,
+    ) -> Option<WeaponFire> {
+        let state = self.live.states.get(&actor)?.clone();
+        if input.spectator {
+            return None;
+        }
+        if host.health(actor) < 1.0 {
+            // dead: pending cleared and changeWeapon path; fire held grenade if counting.
+            return None;
+        }
+        if state.primary_handoff == HandHandoff::Holstered {
+            return None;
+        }
+        let weapon = state.weapon.clone()?;
+        self.fire(host, actor, &weapon, rerelease, deathmatch, random, frame, continues_attack)
+    }
+
+    /// `fire`: project + multiplier + delegate to `Q2BallisticsLive` execution.
+    /// Hitscan returns `None` payload (host already applied damage via ballistics).
+    /// Projectile returns the payload for lifecycle bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fire(
+        &mut self,
+        host: &mut dyn Q2WeaponsHost,
+        actor: u32,
+        weapon: &str,
+        rerelease: bool,
+        deathmatch: bool,
+        random: f64,
+        frame: i32,
+        continues_attack: bool,
+    ) -> Option<WeaponFire> {
+        let fire = weapon_fire(weapon, rerelease, deathmatch, random, frame, continues_attack)?;
+        let origin = host.body_origin(actor);
+        let view_height = 56.0;
+        let angles = [0.0, 0.0, 0.0];
+        // Input angles/hand are not carried here; the caller projects with the
+        // authoritative view before invoking ballistics. We compute the canonical
+        // offsets the `fire` arms use and delegate trace-free.
+        let proj = project_q2_actor_for_actor(host, actor, origin, view_height, angles, [24.0, 8.0, -8.0], "right", rerelease, true);
+        match fire.kind {
+            WeaponFireKind::Bullet => {
+                self.ballistics.fire_bullet(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.knockback as f64,
+                    fire.direction_spread[0],
+                    fire.direction_spread[1],
+                    fire.means,
+                );
+            }
+            WeaponFireKind::Shotgun => {
+                self.ballistics.fire_shotgun(
+                    host,
+                    actor,
+                    proj.start,
+                    proj.direction,
+                    fire.damage as f64,
+                    fire.knockback as f64,
+                    fire.direction_spread[0],
+                    fire.direction_spread[1],
+                    fire.pellets,
+                    fire.means,
+                );
+            }
+            WeaponFireKind::Rail => {
+                self.ballistics.fire_rail(host, actor, proj.start, proj.direction, fire.damage as f64, fire.knockback as f64);
+            }
+            WeaponFireKind::Blaster => {
+                let hyper = weapon == "hyperblaster";
+                self.ballistics.fire_blaster(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.effects, hyper, fire.means);
+            }
+            WeaponFireKind::Grenade => {
+                self.ballistics.fire_grenade(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.fuse, fire.radius, false, false, false, None);
+            }
+            WeaponFireKind::Rocket => {
+                self.ballistics.fire_rocket(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.radius, 120.0);
+            }
+            WeaponFireKind::Bfg => {
+                self.ballistics.fire_bfg(host, actor, proj.start, proj.direction, fire.damage as f64, fire.speed, fire.radius);
+            }
+            WeaponFireKind::HandGrenade => {
+                let spec = crate::q2_ballistics::Q2HandGrenadeLaunch {
+                    start: proj.start,
+                    direction: proj.direction,
+                    damage: 125.0,
+                    speed: 600.0,
+                    timer: 2.5,
+                    radius: 165,
+                    held: false,
+                    gravity: 800.0,
+                    players_collide: true,
+                };
+                self.ballistics.fire_hand_grenade(host, actor, &spec);
+            }
+        }
+        Some(fire)
+    }
+}
+

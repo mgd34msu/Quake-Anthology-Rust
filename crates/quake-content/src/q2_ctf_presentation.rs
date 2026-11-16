@@ -18,6 +18,178 @@ pub const LOCATION_RANGE: f64 = 1024.0;
 /// Ghost code minimum.
 pub const GHOST_CODE_MIN: i32 = 10000;
 
+/// `techNames` table (`presentation.ts`): classname to display name.
+pub const TECH_NAMES: [(&str, &str); 4] = [
+    ("item_tech1", "Disruptor Shield"),
+    ("item_tech2", "Power Amplifier"),
+    ("item_tech3", "Time Accel"),
+    ("item_tech4", "AutoDoc"),
+];
+
+/// `ctfTech`: first held tech classname in table order (`None` if none).
+pub fn ctf_tech_first(held: [bool; 4]) -> Option<&'static str> {
+    held.iter()
+        .position(|held| *held)
+        .map(|index| TECH_NAMES[index].0)
+}
+
+/// `ctfTech` display name for a classname (`None` when unknown).
+pub fn ctf_tech_name(classname: &str) -> Option<&'static str> {
+    TECH_NAMES
+        .iter()
+        .find(|entry| entry.0 == classname)
+        .map(|entry| entry.1)
+}
+
+/// Scoreboard layout cap (`layout.length + text.length >= 1000`).
+pub const SCOREBOARD_LAYOUT_CAP: usize = 1000;
+/// Scoreboard row count per team (16 iterations).
+pub const SCOREBOARD_ROWS: usize = 16;
+/// Scoreboard stats print cap.
+pub const STATS_CAP: usize = 1399;
+/// `sayTeam` output cap.
+pub const SAY_TEAM_CAP: usize = 1023;
+
+/// Scoreboard row (`Q2CtfScoreRow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreRow {
+    pub slot: i32,
+    pub name: String,
+    pub score: i32,
+    pub ping: i32,
+    pub carried_flag: Option<i32>,
+}
+
+/// Team rows: players on `team` sorted by score descending, then slot.
+/// Each entry is `(team, slot, name, score, ping, carried_flag)`.
+pub fn scoreboard_rows(players: &[(i32, i32, String, i32, i32, Option<i32>)], team: i32) -> Vec<ScoreRow> {
+    let mut rows: Vec<ScoreRow> = players
+        .iter()
+        .filter(|entry| entry.0 == team)
+        .map(|entry| ScoreRow {
+            slot: entry.1,
+            name: entry.2.clone(),
+            score: entry.3,
+            ping: entry.4.min(999),
+            carried_flag: entry.5,
+        })
+        .collect();
+    rows.sort_by(|a, b| b.score.cmp(&a.score).then(a.slot.cmp(&b.slot)));
+    rows
+}
+
+/// Scoreboard header (`totals[0]/red` left, `totals[1]/blue` right).
+pub fn scoreboard_header(red_total: i32, red_len: usize, blue_total: i32, blue_len: usize) -> String {
+    format!(
+        "if 24 xv 8 yv 8 pic 24 endif xv 40 yv 28 string \"{:>4}/{:<3}\" xv 98 yv 12 num 2 18 if 25 xv 168 yv 8 pic 25 endif xv 200 yv 28 string \"{:>4}/{:<3}\" xv 256 yv 12 num 2 20 ",
+        red_total, red_len, blue_total, blue_len
+    )
+}
+
+/// Append one scoreboard fragment when under the layout cap.
+pub fn scoreboard_append(layout: &mut String, text: &str) -> bool {
+    if layout.len() + text.len() >= SCOREBOARD_LAYOUT_CAP {
+        return false;
+    }
+    layout.push_str(text);
+    true
+}
+
+/// `joinMenu` lock: match-locked pregame/game phases hide team joins.
+pub fn join_menu_locked(match_lock: bool, phase: &str) -> bool {
+    match_lock && (phase == "pregame" || phase == "game")
+}
+
+/// `joinMenu` action for a side (`None` when locked or force-joined away).
+pub fn join_menu_action(locked: bool, force_join: &str, team: i32) -> Option<&'static str> {
+    if locked {
+        return None;
+    }
+    if team == 1 && force_join == "blue" {
+        return None;
+    }
+    if team == 2 && force_join == "red" {
+        return None;
+    }
+    Some(if team == 1 { "join-red" } else { "join-blue" })
+}
+
+/// `joinMenu` match-request gate (competition set and no phase).
+pub fn join_menu_match(competition: i32, phase: &str) -> Option<&'static str> {
+    if competition != 0 && phase == "none" {
+        Some("match")
+    } else {
+        None
+    }
+}
+
+/// `stats`: ghost table header.
+pub const STATS_HEADER: &str = "Name             Frags Deaths Caps Base Carrier\n";
+
+/// `stats`: one ghost line (`name` truncated to 16, padded to 16).
+pub fn stats_ghost_line(name: &str, kills: i32, deaths: i32, captures: i32, base_defense: i32, carrier_defense: i32) -> String {
+    let truncated: String = name.chars().take(16).collect();
+    format!(
+        "{:<16} {} {} {} {} {}\n",
+        truncated, kills, deaths, captures, base_defense, carrier_defense
+    )
+}
+
+/// `sayTeam` quote strip: leading `"` and/or trailing `"` removed.
+pub fn say_team_strip_quotes(words: &str) -> &str {
+    let mut s = words;
+    if s.starts_with('"') {
+        s = &s[1..];
+    }
+    if s.ends_with('"') {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+/// `sayTeam` expansion dispatch for one `%x` code (`l/a/h/t/w/n`, else
+/// the character itself).
+pub fn say_team_expand_code(code: char, location: &str, armor: &str, health: &str, tech: &str, weapon: &str, sight: &str) -> String {
+    match code.to_ascii_lowercase() {
+        'l' => location.to_string(),
+        'a' => armor.to_string(),
+        'h' => health.to_string(),
+        't' => tech.to_string(),
+        'w' => weapon.to_string(),
+        'n' => sight.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `location` vertical tag: above / below / near.
+pub fn location_where(delta: [f64; 3]) -> &'static str {
+    if delta[2].abs() > delta[0].abs() && delta[2].abs() > delta[1].abs() {
+        if delta[2] > 0.0 {
+            "above"
+        } else {
+            "below"
+        }
+    } else {
+        "near"
+    }
+}
+
+/// `location` water check: point contents bit mask 56.
+pub fn location_in_water(contents: i32) -> bool {
+    (contents & 56) != 0
+}
+
+/// `location` team tag: closer flag base wins; tie gives no tag.
+pub fn location_team_tag(red_dist: f64, blue_dist: f64) -> &'static str {
+    if red_dist < blue_dist {
+        "red "
+    } else if blue_dist < red_dist {
+        "blue "
+    } else {
+        ""
+    }
+}
+
 /// ID trace: a player body hit resolves directly.
 pub fn id_direct(hit_player: bool) -> Option<bool> {
     if hit_player {

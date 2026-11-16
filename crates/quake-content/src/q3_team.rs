@@ -237,6 +237,211 @@ impl TeamRuntime {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: save codec + printMessage / addTeamScore / setFlagStatus /
+// obelisk wiring. Ports `src/content/q3/team-arena/team.ts` (`TeamRuntime`)
+// `captureSaveState` / `restoreSaveState` / `printMessage` /
+// `addTeamScore` / `setFlagStatus` / `checkObeliskAttack` / obelisk
+// regen/die/touch/pain over the `TeamRuntime` state above.
+// ---------------------------------------------------------------------------
+
+/// Save slice (`captureSaveState` return).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamSaveState {
+    pub last_flag_capture: i32,
+    pub last_capture_team: i32,
+    pub red_status: i32,
+    pub blue_status: i32,
+    pub flag_status: i32,
+    pub red_taken_time: i32,
+    pub blue_taken_time: i32,
+    pub red_obelisk_attacked_time: i32,
+    pub blue_obelisk_attacked_time: i32,
+    pub neutral_obelisk_slot: Option<usize>,
+    pub last_team_location_time: i32,
+}
+
+/// Obelisk settings (see `ObeliskSettings`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObeliskSettings {
+    pub health: i32,
+    pub regen_period_seconds: i32,
+    pub regen_amount: i32,
+    pub respawn_delay_seconds: i32,
+}
+
+pub fn default_obelisk_settings() -> ObeliskSettings {
+    ObeliskSettings { health: 1000, regen_period_seconds: 1, regen_amount: 10, respawn_delay_seconds: 5 }
+}
+
+/// `printMessage` in `team.ts`: NUL cut, quote swap, 1024 cap, then `print "..."`.
+pub fn format_print_message(text: &str) -> Result<String, String> {
+    let message = crate::q3_team_scoring::print_message(text);
+    if message.len() > 1024 {
+        return Err("PrintMsg overrun".to_string());
+    }
+    Ok(format!("print \"{message}\""))
+}
+
+/// `setFlagStatus` configstring value (CS 23): CTF `ctfStatus(red)+ctfStatus(blue)`,
+/// else the neutral digit.
+pub fn flag_status_value(red: i32, blue: i32, flag: i32, game_type: i32) -> String {
+    if game_type == crate::q3_team_scoring::GT_CTF {
+        let mut s = String::new();
+        let r = crate::q3_team_scoring::ctf_status(red);
+        let b = crate::q3_team_scoring::ctf_status(blue);
+        if r != '\0' {
+            s.push(r);
+        }
+        if b != '\0' {
+            s.push(b);
+        }
+        let nul = s.find('\0').unwrap_or(s.len());
+        s[..nul].to_string()
+    } else {
+        flag.to_string()
+    }
+}
+
+impl TeamRuntime {
+    /// `captureSaveState`.
+    pub fn capture_save_state(&self) -> TeamSaveState {
+        TeamSaveState {
+            last_flag_capture: self.state.last_flag_capture,
+            last_capture_team: self.state.last_capture_team,
+            red_status: self.state.red_status,
+            blue_status: self.state.blue_status,
+            flag_status: self.state.flag_status,
+            red_taken_time: self.state.red_taken_time,
+            blue_taken_time: self.state.blue_taken_time,
+            red_obelisk_attacked_time: self.state.red_obelisk_attacked_time,
+            blue_obelisk_attacked_time: self.state.blue_obelisk_attacked_time,
+            neutral_obelisk_slot: self.neutral_obelisk_slot,
+            last_team_location_time: self.last_team_location_time,
+        }
+    }
+
+    /// `restoreSaveState`.
+    pub fn restore_save_state(&mut self, saved: TeamSaveState) {
+        self.state.last_flag_capture = saved.last_flag_capture;
+        self.state.last_capture_team = saved.last_capture_team;
+        self.state.red_status = saved.red_status;
+        self.state.blue_status = saved.blue_status;
+        self.state.flag_status = saved.flag_status;
+        self.state.red_taken_time = saved.red_taken_time;
+        self.state.blue_taken_time = saved.blue_taken_time;
+        self.state.red_obelisk_attacked_time = saved.red_obelisk_attacked_time;
+        self.state.blue_obelisk_attacked_time = saved.blue_obelisk_attacked_time;
+        self.neutral_obelisk_slot = saved.neutral_obelisk_slot;
+        self.last_team_location_time = saved.last_team_location_time;
+    }
+
+    /// `printMessage` descriptor: the server-command line for `text`.
+    pub fn print_message(&self, text: &str) -> Result<String, String> {
+        format_print_message(text)
+    }
+
+    /// `addTeamScore` sound decision before increment (pure over scores).
+    pub fn add_team_score_sound(&self, red: i32, blue: i32, team: i32, score: i32) -> i32 {
+        if team == TEAM_RED {
+            crate::q3_team_scoring::score_sound(red, blue, true, score)
+        } else {
+            crate::q3_team_scoring::score_sound(red, blue, false, score)
+        }
+    }
+
+    /// `setFlagStatus` public step: update one slot and return the value to
+    /// publish on CS 23 (caller writes the configstring).
+    pub fn set_flag_status(&mut self, team: i32, status: i32, game_type: i32) -> Option<String> {
+        let key = match team {
+            TEAM_RED => 0,
+            TEAM_BLUE => 1,
+            0 => 2,
+            _ => return None,
+        };
+        let slot = match key {
+            0 => &mut self.state.red_status,
+            1 => &mut self.state.blue_status,
+            _ => &mut self.state.flag_status,
+        };
+        if *slot == status {
+            return None;
+        }
+        *slot = status;
+        Some(flag_status_value(self.state.red_status, self.state.blue_status, self.state.flag_status, game_type))
+    }
+
+    /// `flagSound` gate (`takeFlagSound` debounce): within 10000 ms of the
+    /// last taken time the sound is suppressed.
+    pub fn flag_sound_gate(&self, team: i32, time: i32) -> bool {
+        if team == TEAM_RED {
+            let taken = self.state.blue_taken_time;
+            !(self.state.blue_status != AT_BASE && time.wrapping_sub(taken) < 10000)
+        } else if team == TEAM_BLUE {
+            let taken = self.state.red_taken_time;
+            !(self.state.red_status != AT_BASE && time.wrapping_sub(taken) < 10000)
+        } else {
+            true
+        }
+    }
+
+    /// Obelisk wiring: `checkObeliskAttack` pure gate.
+    /// Returns `true` when the attack is a same-team suicide (no sound).
+    pub fn check_obelisk_attack(&mut self, obelisk_team: i32, attacker_team: i32, time: i32) -> bool {
+        if obelisk_team == attacker_team {
+            return true;
+        }
+        let is_red = obelisk_team == TEAM_RED;
+        let is_blue = obelisk_team == TEAM_BLUE;
+        if !is_red && !is_blue {
+            return false;
+        }
+        let window_ok = if is_red {
+            self.state.red_obelisk_attacked_time < time.wrapping_sub(20000)
+        } else {
+            self.state.blue_obelisk_attacked_time < time.wrapping_sub(20000)
+        };
+        if window_ok {
+            if is_red {
+                self.state.red_obelisk_attacked_time = time;
+            } else {
+                self.state.blue_obelisk_attacked_time = time;
+            }
+        }
+        false
+    }
+
+    /// Obelisk regen health step: `min(health + regen, settings.health)`.
+    pub fn obelisk_regen_health(&self, health: i32, settings: &ObeliskSettings) -> i32 {
+        if health >= settings.health {
+            return health;
+        }
+        (health + settings.regen_amount).min(settings.health)
+    }
+
+    /// Obelisk model index from health: `trunc(health * 255 / health_max)`.
+    pub fn obelisk_model_index(&self, health: i32, settings: &ObeliskSettings) -> i32 {
+        if settings.health == 0 {
+            return 0;
+        }
+        (health * 255) / settings.health
+    }
+
+    /// Obelisk pain damage: `max(1, trunc(amount / 10))`.
+    pub fn obelisk_pain_damage(&self, amount: i32) -> i32 {
+        (amount / 10).max(1)
+    }
+
+    /// Obelisk die / respawn schedules are pure time adds.
+    pub fn obelisk_regen_time(&self, time: i32, settings: &ObeliskSettings) -> i32 {
+        time.wrapping_add(settings.regen_period_seconds.wrapping_mul(1000))
+    }
+
+    pub fn obelisk_respawn_time(&self, time: i32, settings: &ObeliskSettings) -> i32 {
+        time.wrapping_add(settings.respawn_delay_seconds.wrapping_mul(1000))
+    }
+}
+
 #[cfg(test)]
 mod live_team_tests {
     use super::*;

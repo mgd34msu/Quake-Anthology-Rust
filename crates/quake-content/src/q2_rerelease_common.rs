@@ -790,6 +790,213 @@ pub fn rerelease_integer_range(
     random.integer_range(minimum, maximum)
 }
 
+/// `reactsToPain(context)`: `!ducked && !combatPoint && (skill < 3 || chainfist)`.
+pub fn reacts_to_pain(ducked: bool, combat_point: bool, skill: i32, chainfist: bool) -> bool {
+    !ducked && !combat_point && (skill < 3 || chainfist)
+}
+
+// ---------------------------------------------------------------------------
+// `q2DebugShape` event construction (`rerelease/debug-shapes.ts` +
+// `debug/shapes.ts` `debugShapeLines`).
+//
+// Host remainder: `game.host.emit` stays host-bound; this section is the
+// pure event construction the host stamps (`lines` + `lifetime_ms`).
+// ---------------------------------------------------------------------------
+
+/// RGBA color (`Vec4`).
+pub type Vec4 = [f64; 4];
+
+/// Debug line (`debug/shapes.ts` `DebugLine`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugLine {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub color: Vec4,
+    pub depth_test: bool,
+}
+
+/// Debug shape (`debug/shapes.ts` `DebugShape`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DebugShape {
+    Line { start: Vec3, end: Vec3 },
+    Point { origin: Vec3, size: f64 },
+    Circle { origin: Vec3, radius: f64 },
+    Sphere { origin: Vec3, radius: f64 },
+    Bounds { min: Vec3, max: Vec3 },
+    Cylinder { origin: Vec3, half_height: f64, radius: f64 },
+    Ray { origin: Vec3, direction: Vec3, length: f64, size: f64 },
+    Arrow { start: Vec3, end: Vec3, size: f64, cap_color: Vec4 },
+}
+
+/// `debug-shapes` event (`Q2RereleaseEvent` extract).
+pub const DEBUG_SHAPES_KIND: &str = "debug-shapes";
+
+/// Debug-shapes event plus lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugShapesEvent {
+    pub kind: &'static str,
+    pub lines: Vec<DebugLine>,
+    pub lifetime_ms: u32,
+}
+
+/// Error for `rereleaseDebugLifetime` non-finite input.
+pub const RERELEASE_DEBUG_LIFETIME_ERROR: &str = "Invalid debug lifetime";
+
+fn fround(v: f64) -> f64 {
+    v as f32 as f64
+}
+
+/// `rereleaseDebugLifetime(seconds)`:
+/// `Math.trunc(Math.fround(Math.fround(seconds) * 1000)) >>> 0`.
+pub fn rerelease_debug_lifetime(seconds: f64) -> Result<u32, &'static str> {
+    if !seconds.is_finite() {
+        return Err(RERELEASE_DEBUG_LIFETIME_ERROR);
+    }
+    let v = fround(fround(seconds) * 1000.0);
+    let t = v.trunc();
+    // `>>> 0` wrapping: reinterpret signed trunc as unsigned.
+    Ok((t as i64) as u32)
+}
+
+/// `debugShapeLines(shape, color, depthTest)`: expands a shape to lines.
+pub fn debug_shape_lines(shape: &DebugShape, color: Vec4, depth_test: bool) -> Vec<DebugLine> {
+    let mut lines: Vec<DebugLine> = Vec::new();
+    let mut push = |start: Vec3, end: Vec3, tint: Vec4| {
+        lines.push(DebugLine { start, end, color: tint, depth_test });
+    };
+    // Local fround helpers matching `core/math.ts` `add3`/`sub3`/`scale3`.
+    let add = |a: Vec3, b: Vec3| -> Vec3 { [fround(a[0] + b[0]), fround(a[1] + b[1]), fround(a[2] + b[2])] };
+    let sub = |a: Vec3, b: Vec3| -> Vec3 { [fround(a[0] - b[0]), fround(a[1] - b[1]), fround(a[2] - b[2])] };
+    let scale = |a: Vec3, s: f64| -> Vec3 { [fround(a[0] * s), fround(a[1] * s), fround(a[2] * s)] };
+    let dot = |a: Vec3, b: Vec3| -> f64 { fround(fround(fround(a[0] * b[0]) + fround(a[1] * b[1])) + fround(a[2] * b[2])) };
+    let length = |a: Vec3| -> f64 { fround((dot(a, a)).sqrt()) };
+    let normalize = |a: Vec3| -> Vec3 {
+        let len = length(a);
+        if len == 0.0 { a } else { scale(a, fround(1.0 / len)) }
+    };
+    let arrow_fn = |lines: &mut Vec<DebugLine>, start: Vec3, end: Vec3, size: f64, cap_color: Vec4| {
+        let delta = sub(end, start);
+        let len = length(delta);
+        let dir = normalize(delta);
+        let apex = if len > size { add(start, scale(dir, fround(len - size))) } else { end };
+        if len > size {
+            lines.push(DebugLine { start, end: apex, color, depth_test });
+        }
+        let extent = if len > size { size } else { len };
+        let tip = add(apex, scale(dir, extent));
+        let rotated = [dir[2], -dir[0], dir[1]];
+        let proj = dot(rotated, dir);
+        let right_raw = sub(rotated, scale(dir, proj));
+        let rlen = length(right_raw);
+        let right = if rlen > 0.0 { scale(right_raw, fround(1.0 / rlen)) } else { [1.0, 0.0, 0.0] };
+        lines.push(DebugLine { start: apex, end: tip, color: cap_color, depth_test });
+        lines.push(DebugLine { start: add(apex, scale(right, extent)), end: tip, color: cap_color, depth_test });
+        lines.push(DebugLine { start: add(apex, scale(right, -extent)), end: tip, color: cap_color, depth_test });
+    };
+    match shape {
+        DebugShape::Line { start, end } => push(*start, *end, color),
+        DebugShape::Point { origin, size } => {
+            let h = size * 0.5;
+            for a in [[h, 0.0, 0.0], [0.0, h, 0.0], [0.0, 0.0, h]] {
+                push(sub(*origin, a), add(*origin, a), color);
+            }
+        }
+        DebugShape::Bounds { min, max } => {
+            let corner = |i: usize, z: f64| -> Vec3 {
+                let x = if i > 1 { min[0] } else { max[0] };
+                let y = if (i + 1) % 4 > 1 { min[1] } else { max[1] };
+                [x, y, z]
+            };
+            for i in 0..4 {
+                push(corner(i, min[2]), corner(i, max[2]), color);
+                for z in [min[2], max[2]] {
+                    push(corner(i, z), corner((i + 1) % 4, z), color);
+                }
+            }
+        }
+        DebugShape::Circle { origin, radius } | DebugShape::Cylinder { origin, radius, half_height: _ } => {
+            let trunc = ((5.0f64 + *radius / 8.0).min(16.0)).trunc() as i64;
+            let count = if trunc <= 0 { 1 } else { trunc as usize };
+            let point = |i: usize, z: f64| -> Vec3 {
+                let t = (i as f64) * std::f64::consts::PI * 2.0 / count as f64;
+                [origin[0] + t.cos() * radius, origin[1] + t.sin() * radius, z]
+            };
+            if matches!(shape, DebugShape::Circle { .. }) {
+                for i in 0..count {
+                    push(point(i, origin[2]), point((i + 1) % count, origin[2]), color);
+                }
+            } else if let DebugShape::Cylinder { origin, half_height, .. } = shape {
+                let bottom = origin[2] - *half_height;
+                let top = origin[2] + *half_height;
+                for i in 0..count {
+                    let next = (i + 1) % count;
+                    push(point(i, bottom), point(next, bottom), color);
+                    push(point(i, top), point(next, top), color);
+                    push(point(i, bottom), point(i, top), color);
+                }
+            }
+        }
+        DebugShape::Sphere { origin, radius } => {
+            let stacks = ((4.0f64 + *radius / 32.0).min(10.0)).trunc() as i64;
+            let slices = ((6.0f64 + *radius / 32.0).min(16.0)).trunc() as i64;
+            // Guards against 0/1 which would make `ring` undefined; TS assumes
+            // positive radius. Fall back to 2/3 like the guest port.
+            let stacks = if stacks < 2 { 2 } else { stacks as usize };
+            let slices = if slices < 3 { 3 } else { slices as usize };
+            let ring = |stack: usize, slice: usize| -> Vec3 {
+                let phi = std::f64::consts::PI * (stack as f64 + 1.0) / stacks as f64;
+                let theta = std::f64::consts::PI * 2.0 * slice as f64 / slices as f64;
+                let v = [phi.sin() * theta.cos(), phi.sin() * theta.sin(), phi.cos()];
+                add(*origin, scale(v, *radius))
+            };
+            let north = add(*origin, [0.0, 0.0, *radius]);
+            let south = sub(*origin, [0.0, 0.0, *radius]);
+            for i in 0..slices {
+                let next = (i + 1) % slices;
+                let r0_i = ring(0, i);
+                let r0_next = ring(0, next);
+                let rs_i = ring(stacks - 2, i);
+                let rs_next = ring(stacks - 2, next);
+                push(north, r0_next, color);
+                push(r0_next, r0_i, color);
+                push(r0_i, north, color);
+                push(south, rs_i, color);
+                push(rs_i, rs_next, color);
+                push(rs_next, south, color);
+            }
+            for j in 0..stacks.saturating_sub(2) {
+                for i in 0..slices {
+                    let next = (i + 1) % slices;
+                    push(ring(j, i), ring(j, next), color);
+                    push(ring(j, next), ring(j + 1, next), color);
+                    push(ring(j + 1, next), ring(j + 1, i), color);
+                    push(ring(j + 1, i), ring(j, i), color);
+                }
+            }
+        }
+        DebugShape::Arrow { start, end, size, cap_color } => {
+            arrow_fn(&mut lines, *start, *end, *size, *cap_color);
+        }
+        DebugShape::Ray { origin, direction, length, size } => {
+            let end = add(*origin, scale(*direction, *length));
+            arrow_fn(&mut lines, *origin, end, *size, color);
+        }
+    }
+    lines
+}
+
+/// `q2DebugShape(shape, color, lifetimeSeconds, depthTest)`.
+pub fn q2_debug_shape(
+    shape: DebugShape,
+    color: Vec4,
+    lifetime_seconds: f64,
+    depth_test: bool,
+) -> Result<DebugShapesEvent, &'static str> {
+    let lifetime_ms = rerelease_debug_lifetime(lifetime_seconds)?;
+    let lines = debug_shape_lines(&shape, color, depth_test);
+    Ok(DebugShapesEvent { kind: DEBUG_SHAPES_KIND, lines, lifetime_ms })
+}
+
 #[cfg(test)]
 mod q2_rerelease_common_tests {
     use super::*;

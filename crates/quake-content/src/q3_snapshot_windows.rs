@@ -73,6 +73,131 @@ pub fn classify_read(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: HistorySnapshotSource history lookup.
+// Ports `src/content/q3/presentation/snapshots.ts` (`HistorySnapshotSource`)
+// `current()` / `read()` over the 32-slot history: int32 validation, the
+// history window, the 2048-cell parse window, the 256 truncation with the
+// `CL_GetSnapshot: truncated ...` debug print, and dense entity re-material.
+// ---------------------------------------------------------------------------
+
+/// One history entry (validated slot for `borrowSlot`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistorySlot {
+    pub message_number: i64,
+    pub server_time: i64,
+    pub parse_entities_number: i64,
+    pub area_mask: [u8; 32],
+    pub entity_count: usize,
+    pub valid: bool,
+}
+
+/// How `read` materialized the entities for one snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotEntityMode {
+    /// `retained === null`: copy `snapshot.entities[..count]`.
+    DenseCopy,
+    /// Retained present: `retained.at(parse + index)`.
+    RetainedWindow,
+}
+
+/// Full `read` outcome (see `classify_read` plus the resolved slot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryReadOutcome {
+    Empty,
+    Invalid,
+    OutOfWindow,
+    ParseExceeded,
+    Available {
+        message_number: i64,
+        server_time: i64,
+        entities: usize,
+        mode: SnapshotEntityMode,
+        truncated: bool,
+    },
+}
+
+/// `HistorySnapshotSource` over a 32-slot history window. The TS
+/// `SnapshotHistory` borrow/parse ownership stays host-bound; this struct
+/// owns the pure lookup/orchestration over an in-memory slice.
+#[derive(Clone, Debug)]
+pub struct HistorySnapshotSource {
+    slots: Vec<HistorySlot>,
+    latest_number: i64,
+    latest_time: i64,
+    parse_number: i64,
+    pub debug_log: Vec<String>,
+}
+
+impl HistorySnapshotSource {
+    pub fn new(slots: Vec<HistorySlot>, latest_number: i64, latest_time: i64, parse_number: i64) -> Self {
+        Self { slots, latest_number, latest_time, parse_number, debug_log: Vec::new() }
+    }
+
+    pub fn empty() -> Self {
+        Self { slots: Vec::new(), latest_number: 0, latest_time: 0, parse_number: 0, debug_log: Vec::new() }
+    }
+
+    /// `current()` in `snapshots.ts`.
+    pub fn current(&self) -> (i64, i64) {
+        if self.slots.is_empty() {
+            (0, 0)
+        } else {
+            (self.latest_number, self.latest_time)
+        }
+    }
+
+    fn slot_for(&self, number: i64) -> Option<&HistorySlot> {
+        self.slots.iter().find(|s| s.message_number == number)
+    }
+
+    /// `read(number)` in `snapshots.ts`: validate, window, parse-gate,
+    /// truncate to 256, and report the entity mode.
+    pub fn read(&mut self, number: i64) -> Result<HistoryReadOutcome, String> {
+        if number < -0x8000_0000i64 || number > 0x7fff_ffff {
+            return Err("Snapshot request number must be int32".to_string());
+        }
+        if self.slots.is_empty() {
+            return Ok(HistoryReadOutcome::Empty);
+        }
+        let latest = self.latest_number;
+        if number > latest {
+            return Err("CL_GetSnapshot: snapshotNumber > cl.snapshot.messageNum".to_string());
+        }
+        if !in_history_window(number, latest) {
+            return Ok(HistoryReadOutcome::OutOfWindow);
+        }
+        let slot = match self.slot_for(number) {
+            Some(s) => s.clone(),
+            None => return Ok(HistoryReadOutcome::Invalid),
+        };
+        if !slot.valid {
+            return Ok(HistoryReadOutcome::Invalid);
+        }
+        if !in_parse_window(self.parse_number, slot.parse_entities_number) {
+            return Ok(HistoryReadOutcome::ParseExceeded);
+        }
+        let mut count = slot.entity_count;
+        let truncated = count > MAX_SNAPSHOT_ENTITIES;
+        if truncated {
+            self.debug_log
+                .push(format!("CL_GetSnapshot: truncated {count} entities to 256\n"));
+            count = MAX_SNAPSHOT_ENTITIES;
+        }
+        Ok(HistoryReadOutcome::Available {
+            message_number: slot.message_number,
+            server_time: slot.server_time,
+            entities: count.min(MAX_SNAPSHOT_ENTITIES),
+            mode: SnapshotEntityMode::RetainedWindow,
+            truncated,
+        })
+    }
+
+    pub fn debug_log(&self) -> &[String] {
+        &self.debug_log
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

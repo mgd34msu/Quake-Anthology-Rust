@@ -503,6 +503,194 @@ pub fn select_tournament_candidate(clients: &[RankInput]) -> Option<i32> {
     best.map(|(_, n)| n)
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: MatchRuntime tournament host orchestration.
+// Ports `src/content/q3/team-arena/match.ts` (`MatchRuntime`) tournament
+// orchestration: `addTournamentPlayer` / `removeTournament*` /
+// `adjustTournamentScores` / `checkTournament` / `checkIntermissionExit` /
+// `checkExitRules` wiring over `MatchState` + `MatchHost`. Renderer/world
+// writes stay host-bound.
+// ---------------------------------------------------------------------------
+
+/// Tournament host over `MatchState` (see `MatchHost` for scalars).
+/// Keeps the module-state copy (`passwordModificationCount`) that the TS
+/// `MatchModuleState` owns.
+#[derive(Clone, Debug)]
+pub struct MatchRuntime {
+    pub state: MatchState,
+    pub module_password_count: i32,
+}
+
+impl MatchRuntime {
+    pub fn new(state: MatchState) -> Self {
+        Self { state, module_password_count: -1 }
+    }
+
+    /// `addTournamentPlayer`: promote the best spectator when under 2 playing.
+    pub fn tournament_candidate(&self, clients: &[RankInput]) -> Option<i32> {
+        if self.state.num_playing >= 2 || self.state.intermission_time != 0 {
+            return None;
+        }
+        select_tournament_candidate(clients)
+    }
+
+    /// Apply the tournament promotion: clear warmup and report the client.
+    pub fn add_tournament_player(&mut self, clients: &[RankInput]) -> Option<i32> {
+        if self.state.num_playing >= 2 || self.state.intermission_time != 0 {
+            return None;
+        }
+        let selected = select_tournament_candidate(clients)?;
+        self.state.warmup_time = -1;
+        Some(selected)
+    }
+
+    /// `removeTournamentPlayer(rank)`: spectate the ranked client when playing == 2.
+    pub fn remove_tournament_player(&self, rank: usize) -> Option<i32> {
+        if self.state.num_playing != 2 {
+            return None;
+        }
+        match self.state.sorted_clients.get(rank) {
+            Some(&n) => Some(n),
+            None => None,
+        }
+    }
+
+    pub fn remove_tournament_loser(&self) -> Option<i32> {
+        self.remove_tournament_player(1)
+    }
+
+    pub fn remove_tournament_winner(&self) -> Option<i32> {
+        self.remove_tournament_player(0)
+    }
+
+    /// `adjustTournamentScores`: wins/losses for sorted 0/1 when connected.
+    pub fn adjust_tournament_scores(&mut self, connected0: bool, connected1: bool) -> (i32, i32) {
+        let mut wins = 0;
+        let mut losses = 0;
+        if connected0 {
+            wins = 1;
+        }
+        if connected1 {
+            losses = 1;
+        }
+        (wins, losses)
+    }
+
+    /// `checkTournament` warmup gate (pure decision).
+    /// Returns: 0 continue, 1 wait-for-players, 2 restarted, 3 proceed.
+    pub fn check_tournament(
+        &self,
+        game_type: i32,
+        warmup_seconds: i32,
+        warmup_mod_count: i32,
+        team_red_count: i32,
+        team_blue_count: i32,
+    ) -> u8 {
+        if self.state.num_playing == 0 {
+            return 0;
+        }
+        if game_type == GT_TOURNAMENT {
+            if self.state.num_playing < 2 {
+                return 1;
+            }
+            if self.state.num_playing != 2 {
+                return 1;
+            }
+            if self.state.warmup_time == 0 {
+                return 3;
+            }
+        } else {
+            if game_type == GT_SINGLE_PLAYER || self.state.warmup_time == 0 {
+                return 3;
+            }
+            let not_enough = if game_type > GT_TEAM {
+                team_red_count < 1 || team_blue_count < 1
+            } else {
+                self.state.num_playing < 2
+            };
+            if not_enough {
+                return 1;
+            }
+        }
+        if warmup_mod_count != self.state.warmup_mod_count {
+            return 1; // caller resets warmup timer
+        }
+        if self.state.warmup_time < 0 {
+            return 1; // caller sets warmupTime = time + (seconds-1)*1000
+        }
+        if self.state.time > self.state.warmup_time {
+            return 2; // restart +10s
+        }
+        let _ = warmup_seconds;
+        3
+    }
+
+    /// `checkIntermissionExit` pure gate: (should_exit, ready_flag, exit_time).
+    pub fn check_intermission_exit(&self, ready: i32, not_ready: i32, game_type: i32) -> (bool, bool) {
+        if game_type == GT_SINGLE_PLAYER {
+            return (false, false);
+        }
+        if self.state.time < self.state.intermission_time.wrapping_add(INTERMISSION_GRACE) {
+            return (false, false);
+        }
+        if ready == 0 {
+            return (false, false);
+        }
+        if not_ready == 0 {
+            return (true, true);
+        }
+        let ready_to_exit = self.state.ready_to_exit
+            || self.state.time >= self.state.exit_time.wrapping_add(READY_WINDOW);
+        (ready_to_exit, true)
+    }
+
+    /// `beginIntermission` descriptor: adjustment + timing + victory pads.
+    pub fn begin_intermission_decision(&self, game_type: i32, missionpack_single: bool) -> (bool, bool) {
+        let adjust = game_type == GT_TOURNAMENT;
+        let pads = !missionpack_single && game_type == GT_SINGLE_PLAYER;
+        (adjust, pads)
+    }
+
+    /// `exitLevel` descriptor: tournament restart vs normal nextmap.
+    pub fn exit_level_decision(&self, game_type: i32, restarted: bool) -> &'static str {
+        if game_type == GT_TOURNAMENT && !restarted {
+            "restart"
+        } else {
+            "nextmap"
+        }
+    }
+
+    /// Vote execution helper (`checkVote`): returns (print, execute_delay).
+    pub fn vote_execution(&self, vote: &VoteState, elapsed: i32, num_voting: i32) -> (Option<&'static str>, Option<i32>) {
+        if vote.execute_time != 0 && vote.execute_time < self.state.time {
+            return (None, Some(0));
+        }
+        if vote.time == 0 {
+            return (None, None);
+        }
+        if elapsed >= VOTE_TIMEOUT {
+            return (Some("fail"), None);
+        }
+        if vote.yes > num_voting / 2 {
+            return (Some("pass"), Some(VOTE_EXECUTE_DELAY));
+        }
+        if vote.no >= num_voting / 2 {
+            return (Some("fail"), None);
+        }
+        (None, None)
+    }
+
+    /// Save codec (`captureSaveState`).
+    pub fn capture_save_state(&self) -> i32 {
+        self.module_password_count
+    }
+
+    /// Restore codec (`restoreSaveState`): any int32 round-trips.
+    pub fn restore_save_state(&mut self, value: i32) {
+        self.module_password_count = value;
+    }
+}
+
 #[cfg(test)]
 mod live_match_tests {
     use super::*;

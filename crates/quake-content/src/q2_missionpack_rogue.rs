@@ -149,6 +149,12 @@ pub fn drain_reachable_any(start: Vec3, origins: &[Vec3; 3]) -> bool {
     origins.iter().any(|end| parasite_drain_reachable(start, *end))
 }
 
+/// `rogueParasiteDrainTrace` gate: `true` means the host traces
+/// `start -> enemy.origin` with mask `0x6000003`; `false` means no trace.
+pub fn rogue_parasite_drain_should_trace(start: Vec3, enemy_origin: Vec3, bounds_min: Vec3, bounds_max: Vec3) -> bool {
+    drain_reachable_any(start, &drain_probe_origins(enemy_origin, bounds_min, bounds_max))
+}
+
 // --- `rogueBlockedCheckShot` ---
 
 /// Parasite classname (`entity.classname === "monster_parasite"`).

@@ -93,6 +93,77 @@ pub fn barrel_step(
     (next_angle, stopped)
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: Q3WeaponBarrel stateful struct.
+// Ports `src/content/q3/foundation/weapon-pose.ts` (`Q3WeaponBarrel`):
+// persistent time/angle/spinning + `step(time, firing)` with the
+// `qvmAngleMod` snap when the firing edge changes.
+// ---------------------------------------------------------------------------
+
+/// Stateful barrel: machinegun spin angle with `qvmAngleMod` snap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q3WeaponBarrel {
+    time: i32,
+    angle: f64,
+    spinning: bool,
+}
+
+impl Default for Q3WeaponBarrel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Q3WeaponBarrel {
+    pub fn new() -> Self {
+        Self { time: 0, angle: 0.0, spinning: false }
+    }
+
+    /// `qvmAngleMod` (angle modulo 360, nonnegative, f-rounded).
+    pub fn angle_mod(angle: f64) -> f64 {
+        let mut a = f(angle % 360.0);
+        if a < 0.0 {
+            a = f(a + 360.0);
+        }
+        f(a)
+    }
+
+    /// `step(timeMilliseconds, firing)`: advance the spin and report
+    /// whether the barrel just stopped (`spinning && !firing`).
+    /// Returned angle is f-rounded; stored angle is `angleMod`.
+    pub fn step(&mut self, time_ms: i32, firing: bool) -> (f64, bool) {
+        let mut delta = time_ms - self.time;
+        let angle = if self.spinning {
+            f(self.angle + f(f(delta as f64) * f(0.9)))
+        } else {
+            if delta > 1000 {
+                delta = 1000;
+            }
+            let speed = f(f(0.5) * f(f(0.9) + f(f((1000 - delta) as f64) / 1000.0)));
+            f(self.angle + f(f(delta as f64) * speed))
+        };
+        let stopped = self.spinning && !firing;
+        if self.spinning != firing {
+            self.time = time_ms;
+            self.angle = Self::angle_mod(angle);
+            self.spinning = firing;
+        }
+        (angle, stopped)
+    }
+
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    pub fn spinning(&self) -> bool {
+        self.spinning
+    }
+
+    pub fn time(&self) -> i32 {
+        self.time
+    }
+}
+
 /// Projectile role for a weapon number, if it launches one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProjectileRole {

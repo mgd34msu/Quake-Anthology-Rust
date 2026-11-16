@@ -191,6 +191,261 @@ pub fn kamikaze_phases(count: i32) -> (bool, bool, bool) {
     (count >= 0, count >= KAMIKAZE_MAIN_AFTER, count >= KAMIKAZE_DONE_AFTER)
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: WeaponRuntime over EntityPool + hitscan kernels.
+// Ports `src/content/q3/base/game/weapon.ts` (`WeaponRuntime`) live bodies
+// that were staged: `attack` eye/muzzle construction, `scaled`, `quad`,
+// `fire` dispatch to `q3ShotgunFire`/`q3LightningFire`/`q3RailFire`/
+// `q3BulletFire` and `logAccuracyHit` over `EntityPool`. World trace and
+// damage delivery stay behind `WeaponHitscanHost`; this module owns the
+// pure dispatch and EntityPool ownership check.
+// ---------------------------------------------------------------------------
+
+/// Weapon numbers (mirrors `movement/q3/constants.ts` `Weapon`).
+pub const WP_NONE: i32 = 0;
+pub const WP_GAUNTLET: i32 = 1;
+pub const WP_MACHINEGUN: i32 = 2;
+pub const WP_SHOTGUN: i32 = 3;
+pub const WP_GRENADE_LAUNCHER: i32 = 4;
+pub const WP_ROCKET_LAUNCHER: i32 = 5;
+pub const WP_LIGHTNING: i32 = 6;
+pub const WP_RAILGUN: i32 = 7;
+pub const WP_PLASMAGUN: i32 = 8;
+pub const WP_BFG: i32 = 9;
+pub const WP_GRAPPLING_HOOK: i32 = 10;
+pub const WP_NAILGUN: i32 = 11;
+pub const WP_PROX_LAUNCHER: i32 = 12;
+pub const WP_CHAINGUN: i32 = 13;
+
+/// `Q3BulletAttack` in `hitscan.ts` (mirrored over `game_state::BulletAttack`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponAttack {
+    pub forward: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub muzzle: [f64; 3],
+    pub quad: f64,
+}
+
+/// What `WeaponRuntime::fire` decides for one weapon (live dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponFireKind {
+    Silent,
+    Gauntlet,
+    Lightning,
+    Shotgun,
+    BulletMachinegun,
+    BulletChaingun,
+    GrenadeLaunch,
+    RocketLaunch,
+    PlasmaLaunch,
+    BfgLaunch,
+    Railgun,
+    Grapple,
+    Nail,
+    Prox,
+    None_,
+}
+
+/// Pure `fire` dispatch: which hitscan/missile path a weapon takes.
+/// Missionpack gates are kept explicit so the host does not need to
+/// re-derive them (matches the `switch` in `weapon.ts`).
+pub fn weapon_fire_kind(weapon: i32, missionpack: bool) -> WeaponFireKind {
+    match weapon {
+        WP_GAUNTLET => WeaponFireKind::Silent,
+        WP_LIGHTNING => WeaponFireKind::Lightning,
+        WP_SHOTGUN => WeaponFireKind::Shotgun,
+        WP_MACHINEGUN => WeaponFireKind::BulletMachinegun,
+        WP_GRENADE_LAUNCHER => WeaponFireKind::GrenadeLaunch,
+        WP_ROCKET_LAUNCHER => WeaponFireKind::RocketLaunch,
+        WP_PLASMAGUN => WeaponFireKind::PlasmaLaunch,
+        WP_RAILGUN => WeaponFireKind::Railgun,
+        WP_BFG => WeaponFireKind::BfgLaunch,
+        WP_GRAPPLING_HOOK => WeaponFireKind::Grapple,
+        WP_NAILGUN => {
+            if missionpack {
+                WeaponFireKind::Nail
+            } else {
+                WeaponFireKind::None_
+            }
+        }
+        WP_PROX_LAUNCHER => {
+            if missionpack {
+                WeaponFireKind::Prox
+            } else {
+                WeaponFireKind::None_
+            }
+        }
+        WP_CHAINGUN => {
+            if missionpack {
+                WeaponFireKind::BulletChaingun
+            } else {
+                WeaponFireKind::None_
+            }
+        }
+        _ => WeaponFireKind::None_,
+    }
+}
+
+/// Accuracy-hit subject for `logAccuracyHit` (mirrors `accuracySubject`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AccuracySubject {
+    pub damageable: bool,
+    pub player: bool,
+    pub health: i32,
+    /// `q3-team:<n>` string; `None` for non-clients (matches TS `null`).
+    pub team: Option<i32>,
+    pub same_actor: bool,
+}
+
+/// `logAccuracyHit` in `weapon.ts` / `q3AccuracyHit` in `hitscan.ts`:
+/// damageable other player, alive, team-split at team gametypes.
+pub fn log_accuracy_hit(
+    game_type: i32,
+    target: &AccuracySubject,
+    attacker: &AccuracySubject,
+) -> bool {
+    if !target.damageable || target.same_actor || !target.player || !attacker.player || target.health <= 0 {
+        return false;
+    }
+    let team_game = game_type >= crate::q3_definitions::GT_TEAM;
+    if team_game && target.team == attacker.team && target.team.is_some() {
+        return false;
+    }
+    // Non-team or cross-team: hit eligible.
+    true
+}
+
+/// Ownership check from `WeaponRuntime::owned` over `EntityPool`:
+/// the slot must be in-use in the supplied pool.
+pub fn weapon_owned(pool: &crate::game_state::EntityPool, slot: usize) -> Result<(), String> {
+    match pool.entities.get(slot) {
+        Some(e) if e.inuse => Ok(()),
+        _ => Err("Weapon entity does not belong to this pool".to_string()),
+    }
+}
+
+/// `WeaponRuntime` live host: quad factor + product + game type.
+/// Damage/trace effects stay host-bound; this struct owns the pure
+/// attack/quad/scaled/fire-dispatch decisions over `EntityPool`.
+#[derive(Clone, Copy, Debug)]
+pub struct WeaponRuntime {
+    pub missionpack: bool,
+    pub quad_factor: f64,
+    pub game_type: i32,
+}
+
+impl WeaponRuntime {
+    pub fn new(missionpack: bool, quad_factor: f64, game_type: i32) -> Self {
+        Self { missionpack, quad_factor, game_type }
+    }
+
+    pub fn with_product(product: &str, quad_factor: f64, game_type: i32) -> Self {
+        Self::new(product == "missionpack", quad_factor, game_type)
+    }
+
+    /// `quad()` in `weapon.ts`: `damageFactor` override or `q3WeaponDamageFactor`.
+    pub fn quad(&self, has_quad: bool, has_doubler: bool) -> f64 {
+        let product = if self.missionpack { "missionpack" } else { "baseq3" };
+        weapon_damage_factor(has_quad, self.quad_factor, has_doubler, product == "missionpack")
+    }
+
+    /// `attack()` in `weapon.ts`: eye + snapped muzzle over the view vectors.
+    pub fn attack(
+        &self,
+        origin: [f64; 3],
+        viewheight: f64,
+        forward: [f64; 3],
+        right: [f64; 3],
+        up: [f64; 3],
+        quad: f64,
+    ) -> WeaponAttack {
+        let eye = eye_point(origin, viewheight);
+        let muzzle = muzzle_point(eye, forward);
+        WeaponAttack { forward, right, up, muzzle, quad }
+    }
+
+    /// `scaled()` in `weapon.ts`.
+    pub fn scaled(&self, amount: f64, attack: &WeaponAttack) -> i32 {
+        scaled_damage(amount, attack.quad)
+    }
+
+    /// `fire()` dispatch descriptor (see `weapon_fire_kind`).
+    pub fn fire_kind(&self, weapon: i32) -> WeaponFireKind {
+        weapon_fire_kind(weapon, self.missionpack)
+    }
+
+    /// Whether `fire()` counts this shot toward accuracy (`accuracyShots` bump).
+    pub fn counts_accuracy(&self, weapon: i32) -> bool {
+        weapon != WP_GRAPPLING_HOOK && weapon != WP_GAUNTLET
+    }
+
+    /// Accuracy-shots increment for the weapon (`accuracyShots` line in `fire`).
+    pub fn accuracy_increment(&self, weapon: i32) -> i32 {
+        accuracy_shots(self.missionpack && weapon == WP_NAILGUN, self.missionpack)
+    }
+
+    /// Grenade/prox forward bias for `fire` (`attack.forward` rewrite).
+    pub fn biased_forward(&self, forward: [f64; 3]) -> [f64; 3] {
+        pitched_forward(forward)
+    }
+
+    /// `logAccuracyHit` over this runtime's game type.
+    pub fn log_accuracy_hit(&self, target: &AccuracySubject, attacker: &AccuracySubject) -> bool {
+        log_accuracy_hit(self.game_type, target, attacker)
+    }
+
+    /// `q3ShotgunFire` pellet/damage constants for the host bridge.
+    pub fn shotgun_damage(&self, attack: &WeaponAttack) -> i32 {
+        self.scaled(10.0, attack)
+    }
+
+    /// `q3LightningFire` damage (host draws the lightning bolt).
+    pub fn lightning_damage(&self, attack: &WeaponAttack) -> i32 {
+        self.scaled(8.0, attack)
+    }
+
+    /// `q3RailFire` damage (host pierces up to 4).
+    pub fn rail_damage(&self, attack: &WeaponAttack) -> i32 {
+        self.scaled(100.0, attack)
+    }
+
+    /// `kamikazeDamage` step: advance the counter and report the phases.
+    /// Returns `(new_count, shock_active, main_active, done)`.
+    pub fn kamikaze_step(&self, count: i32) -> (i32, bool, bool, bool) {
+        let next = count.wrapping_add(100);
+        let (shock, main, done) = kamikaze_phases(next);
+        (next, shock, main, done)
+    }
+
+    /// `fireWeapon` rankings hook descriptor: the weapon number is recorded
+    /// except for gauntlet silence (handled by `fire_kind`).
+    pub fn records_weapon(&self, weapon: i32) -> bool {
+        weapon != WP_GAUNTLET
+    }
+}
+
+/// Host seam for the hitscan bodies (`q3ShotgunFire`/`q3LightningFire`/
+/// `q3RailFire`/`q3BulletFire`) when wired over `EntityPool`. The world
+/// trace/damage closures stay host-bound; these helpers expose the pure
+/// parameters the host must supply (spreads, pellet count, rail limits).
+pub fn shotgun_pellets() -> i32 {
+    crate::q3_missile::SHOTGUN_PELLETS
+}
+
+pub fn machinegun_spread() -> (i32, i32) {
+    (MACHINEGUN.0, MACHINEGUN.1)
+}
+
+pub fn chaingun_spread() -> (i32, i32) {
+    (CHAINGUN.0, CHAINGUN.1)
+}
+
+/// Machinegun bullet amount at the current game type (`fire` line).
+pub fn machinegun_amount(game_type: i32) -> i32 {
+    if game_type >= crate::q3_definitions::GT_TEAM { 5 } else { 7 }
+}
+
 #[cfg(test)]
 mod q3_weapon_tests {
     use super::*;

@@ -226,6 +226,11 @@ fn q3_nullable_string(value: &Value, name: &str) -> Result<Option<String>, Strin
     }
 }
 
+/// `readVector` in `save-values.ts`.
+pub fn read_vector(value: &Value) -> Result<Vec3, String> {
+    q3_vector(value)
+}
+
 fn q3_vector(value: &Value) -> Result<Vec3, String> {
     Ok(Vec3 {
         x: value.get("x").and_then(|v| v.as_f64()).ok_or("expected a number")? as f32,
@@ -344,7 +349,10 @@ fn read_bytes_field(value: &Value, name: &str) -> Result<Option<Vec<u8>>, String
     }
 }
 
-fn read_entity_values(value: &Value) -> Result<crate::game_state::EntityValues, String> {
+/// `readEntityValues` in `save-values.ts` (mirrors
+/// `quake-persistence::q3_save_values::read_entity_values` over the
+/// same value type).
+pub fn read_entity_values(value: &Value) -> Result<crate::game_state::EntityValues, String> {
     // Mirrors `readEntityValues` in `save-values.ts` via the JSON envelope.
     Ok(crate::game_state::EntityValues {
         spawnflags: q3_int(value, "spawnflags")?,
@@ -396,7 +404,8 @@ fn read_entity_values(value: &Value) -> Result<crate::game_state::EntityValues, 
     })
 }
 
-fn read_network_values(value: &Value) -> Result<crate::game_state::NetworkValues, String> {
+/// `readNetworkValues` in `save-values.ts` (mirrors persistence).
+pub fn read_network_values(value: &Value) -> Result<crate::game_state::NetworkValues, String> {
     Ok(crate::game_state::NetworkValues {
         number: q3_int(value, "number")?,
         e_type: q3_int(value, "eType")?,
@@ -427,7 +436,8 @@ fn read_network_values(value: &Value) -> Result<crate::game_state::NetworkValues
     })
 }
 
-fn read_client_values(value: &Value) -> Result<crate::game_state::ClientValues, String> {
+/// `readClientValues` in `save-values.ts` (mirrors persistence).
+pub fn read_client_values(value: &Value) -> Result<crate::game_state::ClientValues, String> {
     Ok(crate::game_state::ClientValues {
         ready_to_exit: q3_bool(value, "readyToExit")?,
         noclip: q3_bool(value, "noclip")?,
@@ -461,7 +471,8 @@ fn read_client_values(value: &Value) -> Result<crate::game_state::ClientValues, 
     })
 }
 
-fn read_player_values(value: &Value) -> Result<crate::game_state::PlayerValues, String> {
+/// `readPlayerValues` in `save-values.ts` (mirrors persistence).
+pub fn read_player_values(value: &Value) -> Result<crate::game_state::PlayerValues, String> {
     Ok(crate::game_state::PlayerValues {
         command_time: q3_int(value, "commandTime")?,
         pm_type: q3_int(value, "pmType")?,
@@ -503,7 +514,8 @@ fn read_player_values(value: &Value) -> Result<crate::game_state::PlayerValues, 
     })
 }
 
-fn read_persistant_values(value: &Value) -> Result<crate::game_state::PersistantValues, String> {
+/// `readPersistantValues` in `save-values.ts` (mirrors persistence).
+pub fn read_persistant_values(value: &Value) -> Result<crate::game_state::PersistantValues, String> {
     Ok(crate::game_state::PersistantValues {
         connected: q3_int(value, "connected")?,
         local_client: q3_bool(value, "localClient")?,
@@ -519,7 +531,8 @@ fn read_persistant_values(value: &Value) -> Result<crate::game_state::Persistant
     })
 }
 
-fn read_team_values(value: &Value) -> Result<crate::game_state::TeamValues, String> {
+/// `readTeamValues` in `save-values.ts` (mirrors persistence).
+pub fn read_team_values(value: &Value) -> Result<crate::game_state::TeamValues, String> {
     Ok(crate::game_state::TeamValues {
         state: q3_int(value, "state")?,
         location: q3_int(value, "location")?,
@@ -536,7 +549,8 @@ fn read_team_values(value: &Value) -> Result<crate::game_state::TeamValues, Stri
     })
 }
 
-fn read_session_values(value: &Value) -> Result<crate::game_state::SessionValues, String> {
+/// `readSessionValues` in `save-values.ts` (mirrors persistence).
+pub fn read_session_values(value: &Value) -> Result<crate::game_state::SessionValues, String> {
     Ok(crate::game_state::SessionValues {
         session_team: q3_int(value, "sessionTeam")?,
         spectator_time: q3_int(value, "spectatorTime")?,
@@ -545,6 +559,36 @@ fn read_session_values(value: &Value) -> Result<crate::game_state::SessionValues
         wins: q3_int(value, "wins")?,
         losses: q3_int(value, "losses")?,
         team_leader: q3_int(value, "teamLeader")?,
+    })
+}
+
+/// `readLevelValues` in `save-values.ts` (mirrors
+/// `quake-persistence::q3_save_values::read_level_values`; level
+/// tables stay in `save-level.ts`/`game_state::restore_q3_level`).
+pub fn read_level_values(value: &Value) -> Result<crate::game_state::LevelValues, String> {
+    Ok(crate::game_state::LevelValues {
+        time: q3_int(value, "time")?,
+        start_time: q3_int(value, "startTime")?,
+        warmup_time: q3_int(value, "warmupTime")?,
+        warmup_modification_count: q3_int(value, "warmupModificationCount")?,
+        restarted: q3_bool(value, "restarted")?,
+        num_connected_clients: q3_int(value, "numConnectedClients")?,
+        num_non_spectator_clients: q3_int(value, "numNonSpectatorClients")?,
+        num_playing_clients: q3_int(value, "numPlayingClients")?,
+        num_voting_clients: q3_int(value, "numVotingClients")?,
+        follow1: q3_int(value, "follow1")?,
+        follow2: q3_int(value, "follow2")?,
+        intermission_time: q3_int(value, "intermissionTime")?,
+        intermission_queued: q3_int(value, "intermissionQueued")?,
+        intermission_origin: q3_vector_field(value, "intermissionOrigin")?,
+        intermission_angle: q3_vector_field(value, "intermissionAngle")?,
+        changemap: q3_nullable_string(value, "changemap")?,
+        ready_to_exit: q3_bool(value, "readyToExit")?,
+        exit_time: q3_int(value, "exitTime")?,
+        frame_num: q3_int(value, "frameNum")?,
+        previous_time: q3_int(value, "previousTime")?,
+        new_session: q3_bool(value, "newSession")?,
+        fry_sound: q3_int(value, "frySound")?,
     })
 }
 

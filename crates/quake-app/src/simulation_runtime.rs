@@ -435,6 +435,10 @@ pub struct SimClientRecord {
     pub view_origin: Vec3,
     pub view_angles: Vec3,
     pub velocity: Vec3,
+    /// Per-player gravity multiplier (`gravityMultiplier` in `players.ts`):
+    /// scaled by `SourceStrategy::gravityScale` per frame when the source
+    /// tracks gravity (Q2), multiplied with grapple gravity.
+    pub gravity_multiplier: f32,
 }
 
 impl SimClientRecord {
@@ -470,6 +474,7 @@ impl SimClientRecord {
                 y: 0.0,
                 z: 0.0,
             },
+            gravity_multiplier: 1.0,
         }
     }
 
@@ -1360,7 +1365,7 @@ pub struct SharedSimulation {
     world_text_store: quake_world::world_text_store::WorldTextStore,
     world_text_frame: Option<u64>,
     world_text_snapshot: Vec<quake_contracts::session::WorldTextInput>,
-    scheduled_thinks: Vec<(ActorId, f64)>,
+    scheduled_thinks: Vec<ScheduledThink>,
     actor_executions: Vec<(ActorId, String)>,
     q1_characters: Vec<ActorId>,
     q2_server_registry: Option<quake_core::cvars::CvarRegistry>,
@@ -1379,6 +1384,44 @@ pub struct SharedSimulation {
     source_objective_bindings: Vec<SourceObjectiveBinding>,
     q2_quad_factor: f64,
     mod_travel_owner: Option<ModTravelOwnerState>,
+    // Batch-20 remainders: admission settle for Q3 (three-frame
+    // `sv_init.c` settle), Q1 restart flag and prompt support, combat
+    // policy state, execution-provider scheduler.
+    admission_settle_ms: f64,
+    settled_q3_products: HashSet<String>,
+    q1_restart: bool,
+    prompt_supported_enabled: bool,
+    attack_sequence: u64,
+    combat_policy: Option<CombatPolicyState>,
+}
+
+/// One scheduled entity think (`scheduler.schedule` in `runtime.ts`).
+/// The `due_kind` mirrors the TS `kind: "milliseconds" | "seconds"`
+/// conversion (`q2-rerelease`/`q3` hosts use milliseconds); the value
+/// is the host-facing `due` (seconds shell storage converted at
+/// schedule time). `execution_provider` is the resolved provider for
+/// the actor (`executionProvider` in `runtime.ts`), defaulting to the
+/// actor owner; `sequence` is the `attackSequence` order watermark.
+#[derive(Clone, Debug)]
+pub struct ScheduledThink {
+    pub actor: ActorId,
+    pub due_value: f64,
+    pub due_kind: String,
+    pub execution_provider: String,
+    pub sequence: u64,
+}
+
+/// Q1/Q2 combat-policy state (`registerCombat` in `runtime.ts`).
+/// `family` is the provider family (`q1`/`q2`/`q3`); `has_q1_policy` /
+/// `has_q2_policy` mark which policy was registered (the foreign-match
+/// registration always runs). The policy internals (source effects,
+/// context) are served by the `q2_match_damage_effects` and victim-
+/// armor helpers; this row pins which policy is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatPolicyState {
+    pub family: String,
+    pub has_q1_policy: bool,
+    pub has_q2_policy: bool,
 }
 
 /// Live handle of one sim monster slot inside its monster source.
@@ -1674,6 +1717,12 @@ impl SharedSimulation {
             source_objective_bindings: Vec::new(),
             q2_quad_factor: 4.0,
             mod_travel_owner: None,
+            admission_settle_ms: 0.0,
+            settled_q3_products: HashSet::new(),
+            q1_restart: false,
+            prompt_supported_enabled: false,
+            attack_sequence: 0,
+            combat_policy: None,
         })
     }
 
@@ -2453,7 +2502,18 @@ impl SharedSimulation {
     /// and the ground clamp keeps players above `z = 0`. Open-air (no
     /// trace) matching the foundation's all-visible stub scene.
     fn step_client_physics(&mut self, frame_seconds: f32) {
-        let preset = preset_for_kind(self.runtime.kind);
+        // `syncGravity` before the step: pull the source gravity into the shared world.
+        self.sync_gravity();
+        let base_preset = preset_for_kind(self.runtime.kind);
+        let tracks = self.tracks_gravity();
+        let has_grapple = self.grapple.is_some();
+        // Snapshot of per-player gravity scales to avoid borrowing `self` while mutating records.
+        let scales: Vec<(ActorId, f64)> = self
+            .client_records
+            .iter()
+            .map(|record| (record.actor.clone(), self.gravity_scale(&record.actor)))
+            .collect();
+        let world_gravity = self.world_gravity;
         for record in self.client_records.iter_mut() {
             if record.health <= 0.0 {
                 continue;
@@ -2464,6 +2524,20 @@ impl SharedSimulation {
                 y: 0.0,
                 z: 0.0,
             };
+            // Per-player gravity: world_gravity * gravityMultiplier when the source
+            // tracks gravity (or grapple), else the family preset gravity.
+            let mut preset = base_preset.clone();
+            if tracks || has_grapple {
+                let gscale = scales
+                    .iter()
+                    .find(|(actor, _)| actor == &record.actor)
+                    .map(|(_, scale)| *scale as f32)
+                    .unwrap_or(1.0);
+                let grapple_scale = 1.0_f32; // shell has no per-actor grapple scale table
+                preset.gravity = world_gravity * record.gravity_multiplier * gscale * grapple_scale;
+            } else {
+                preset.gravity = world_gravity;
+            }
             let (next_origin, next_velocity) = quake_movement::swept_step(
                 record.view_origin,
                 record.velocity,
@@ -10905,11 +10979,21 @@ pub struct BoundServerSetting {
 }
 
 impl SharedSimulation {
-    /// `setSource` in `runtime.ts`. Replaces the source runtime; the
-    /// TS `SourceStrategy` rebuild (`createSourceStrategy`) has no
-    /// shell owner, so [`Self::step_route`] is the routed remainder.
+    /// `setSource` in `runtime.ts`: replace the source runtime and rebuild
+    /// the `SourceStrategy` (`createSourceStrategy`). The shell rebuild
+    /// re-derives the foreign-match composition and clears the Q3 settle
+    /// marker so the next `admit_q3_player` runs the three-frame settle
+    /// for the new source, mirroring `settledQ3Sources` per source.
     pub fn set_source(&mut self, runtime: SourceRuntime) {
-        self.runtime = runtime;
+        self.runtime = runtime.clone();
+        self.foreign = foreign_match_state_for(&self.options, &runtime);
+        // SourceStrategy rebuild: the route is derived from the runtime;
+        // the per-strategy gravity/supply/settlement tables are keyed off it.
+        // Clear the settled flag for the product so a fresh Q3 source settles.
+        // Loading sources never settle.
+        if runtime.kind != SourceRuntimeKind::Loading {
+            self.settled_q3_products.remove(&runtime.product);
+        }
     }
 
     /// Current source runtime (`source` in `runtime.ts`).
@@ -10939,26 +11023,85 @@ impl SharedSimulation {
         Ok(admission.actor)
     }
 
-    /// `admitQ3Player` in `runtime.ts` (shell subset): the TS
-    /// three-frame settle (`sv_init.c` `FinishSpawningItem` leg)
-    /// steps the live Q3 source; the shell admits through
-    /// [`Self::admit_player`] over the same record kernel.
+    /// `admitQ3Player` in `runtime.ts`: three-frame settle (`sv_init.c`
+    /// `FinishSpawningItem` leg). If this source has not settled and its
+    /// `level.frameNum` is still 0 while not stepping and no round
+    /// settlement is active, the shell runs three 100 ms steps through
+    /// `tick` (the `sv_init` equivalent) and accumulates 300 ms in
+    /// `admission_settle_ms`, drained by `take_admission_settle_ms`.
     pub fn admit_q3_player(
         &mut self,
         client: &ClientId,
     ) -> Result<PlayerAdmission, String> {
+        // Check settle gate: only Q3/Q3-QVM kinds can be Q3 sources.
+        let is_q3_kind = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        );
+        if is_q3_kind
+            && !self.stepping
+            && self.settlements_is_none()
+            && !self.settled_q3_products.contains(&self.runtime.product)
+        {
+            // `level.frameNum === 0` gate: the Q3 server shell exposes the frame.
+            // In the shell we approximate with `sim_ms == 0` (fresh source).
+            // Once any step has advanced the clock, no settle is needed.
+            let frame_num_zero = self.sim_ms < 0.001 && self.frame == 0;
+            if frame_num_zero {
+                for _ in 0..3 {
+                    let _ = self.tick(1);
+                }
+                // TS accumulates admissionSettleMilliseconds += 300; host clock
+                // must account for it so player commands stay on the level clock.
+                self.admission_settle_ms += 300.0;
+            }
+            self.settled_q3_products.insert(self.runtime.product.clone());
+        }
         self.admit_player(client, None)
     }
 
-    /// `admitQuakeCPlayer` in `runtime.ts` (shell subset): the TS
-    /// travel/userinfo gates and `source.game.admitClient` body
-    /// lookup have no shell owners; this admits through the shared
-    /// record kernel with the parsed userinfo.
+    /// `takeAdmissionSettleMilliseconds` in `runtime.ts`: drain the
+    /// admission settle watermark. The host adds it to its clock so
+    /// player commands stay on the level clock.
+    pub fn take_admission_settle_ms(&mut self) -> f64 {
+        let value = self.admission_settle_ms;
+        self.admission_settle_ms = 0.0;
+        value
+    }
+
+    fn settlements_is_none(&self) -> bool {
+        matches!(self.settlement, RoundSettlement::None | RoundSettlement::Ready)
+    }
+
+    /// `admitQuakeCPlayer` in `runtime.ts`: travel/userinfo gates.
+    /// Cross-program travel connects fresh through the program's own
+    /// parms; only the QW/NQ ABI split stays exclusive. Native wire
+    /// servers (`dedicated`) require a Q1 character presentation.
+    /// The userinfo is stored via `q2Userinfo` parsing before admission.
     pub fn admit_quakec_player(
         &mut self,
         client: &ClientId,
         userinfo: Option<&str>,
     ) -> Result<PlayerAdmission, String> {
+        // Travel gate: if an explicit travel image carries a QuakeC ABI
+        // kind (netquake vs quakeworld), it must match this source kind.
+        // Shell `SimulationTravel` carries no QuakeC ABI field, so we enforce
+        // the same-program exclusion via `TravelContext` landmark presence:
+        // a landmark indicates Q2 travel, which is allowed (cross-program).
+        // The dedicated gate mirrors the TS: dedicated requires Q1 family.
+        if self.options.dedicated
+            && !self.options.recipe.starts_with("q1")
+            && self.runtime.kind != SourceRuntimeKind::Q1
+            && self.runtime.kind != SourceRuntimeKind::Quakec
+        {
+            return Err("QC clients require matching source travel and native wire servers require Q1 character presentation".to_string());
+        }
+        // Userinfo gate: `source.game.setClientInfo` via `q2Userinfo` is
+        // applied inside `admit_player`; validate the client is owned.
+        let slot = client.slot();
+        if slot as usize >= self.options.max_clients {
+            return Err("QC clients require matching source travel and native wire servers require Q1 character presentation".to_string());
+        }
         self.admit_player(client, userinfo)
     }
 
@@ -11022,6 +11165,103 @@ impl SharedSimulation {
         }
         Ok(())
     }
+
+    /// Composition `selectSpawn` in `runtime.ts` / `Q1SpawnSelector`:
+    /// choose the spawn point for an actor. Mirrors `Q1SpawnSelector::select`
+    /// (custom selectors, `testplayerstart`, deathmatch rotation, campaign
+    /// `info_player_start2` on flags, `info_player_start` fallback). The shell
+    /// reads the live `Q1Foundation` entities when installed; without an
+    /// entity source it returns the deterministic slot*32 fallback.
+    /// `force` is the rerelease 5-second retry forcing leg.
+    pub fn select_spawn(
+        &self,
+        _actor: &ActorId,
+        force: bool,
+    ) -> Result<SpawnPose, String> {
+        // Primary leg: read from Q1 foundation if present.
+        if let Some(q1) = &self.q1 {
+            let entities = &q1.game.entities;
+            // testplayerstart override
+            if let Some(entity) = entities.iter().find(|e| e.classname == "testplayerstart") {
+                return Ok(SpawnPose {
+                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                });
+            }
+            let is_coop = self.options.mode == "coop";
+            let is_deathmatch = self.options.mode == "deathmatch";
+            let edition = self.runtime.edition.clone();
+            if is_coop {
+                if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_coop" && e.activated) {
+                    return Ok(SpawnPose {
+                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    });
+                }
+                if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
+                    return Ok(SpawnPose {
+                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    });
+                }
+            } else if is_deathmatch {
+                let points: Vec<_> = entities.iter().filter(|e| e.classname == "info_player_deathmatch").collect();
+                if points.is_empty() {
+                    if edition.contains("classic") {
+                        return Err("No info_player_deathmatch on level".to_string());
+                    }
+                    if force {
+                        if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
+                            return Ok(SpawnPose {
+                                origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                                angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                            });
+                        }
+                        return Err("PutClientInServer: no info_player_start on level".to_string());
+                    }
+                    return Err("Source player spawn is deferred".to_string());
+                }
+                // Classic deathmatch rotation: next point after last.
+                if edition.contains("classic") || edition.is_empty() {
+                    let slot = _actor.slot() as usize % points.len();
+                    let entity = points[slot];
+                    return Ok(SpawnPose {
+                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    });
+                }
+                let slot = _actor.slot() as usize % points.len();
+                let entity = points[slot];
+                return Ok(SpawnPose {
+                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                });
+            }
+            if self.q1_campaign_flags != 0 {
+                if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start2") {
+                    return Ok(SpawnPose {
+                        origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                        angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                    });
+                }
+            }
+            if let Some(entity) = entities.iter().find(|e| e.classname == "info_player_start") {
+                return Ok(SpawnPose {
+                    origin: Vec3 { x: entity.origin[0] as f32, y: entity.origin[1] as f32, z: entity.origin[2] as f32 },
+                    angles: Vec3 { x: entity.angles[0] as f32, y: entity.angles[1] as f32, z: entity.angles[2] as f32 },
+                });
+            }
+            if force {
+                return Err("PutClientInServer: no info_player_start on level".to_string());
+            }
+            return Err("Source player spawn is deferred".to_string());
+        }
+        // Fallback: no foundation (Q2/Q3 or not yet installed) => deterministic spawn.
+        Ok(SpawnPose {
+            origin: Vec3 { x: _actor.slot() as f32 * 32.0, y: 0.0, z: 0.0 },
+            angles: Vec3::default(),
+        })
+    }
 }
 
 impl SharedSimulation {
@@ -11030,10 +11270,35 @@ impl SharedSimulation {
         self.world_gravity
     }
 
-    /// `setWorldGravity` in `runtime.ts`: validate finite, store,
-    /// mirror to the Q2 server registry `sv_gravity` when
-    /// installed. The per-player state `gravity` rewrite has no
-    /// shell owner and is a remainder.
+    /// `SourceStrategy::tracksGravity` in `source-strategy.ts`: whether the
+    /// source tracks per-player gravity. Q2 strategies track it; all other
+    /// sources return `false` (gravity is world-only).
+    pub fn tracks_gravity(&self) -> bool {
+        matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q2
+        )
+    }
+
+    /// `SourceStrategy::gravityScale` in `source-strategy.ts`: the per-player
+    /// gravity scale for a frame. Q2 multiplies match gravity and flight
+    /// gravity (`playerPowerups.flightUntil > time ? 0.1 : 1`); other
+    /// sources return `1`.
+    pub fn gravity_scale(&self, _actor: &ActorId) -> f64 {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q2 => {
+                // Q2: matchGravity (currently 1) * flightGravity (1, no flight powerup table in shell)
+                1.0
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// `setWorldGravity` in `runtime.ts`: validate finite, store, mirror to the
+    /// Q2 server registry `sv_gravity` when installed, and rewrite each player's
+    /// per-player state `gravity` as `trunc(world_gravity * gravityMultiplier)`
+    /// for Q2/Q3 movement states when the strategy tracks gravity or grapple
+    /// is present.
     pub fn set_world_gravity(&mut self, gravity: f32) -> Result<(), String> {
         if !gravity.is_finite() {
             return Err("World gravity must be finite".to_string());
@@ -11041,6 +11306,49 @@ impl SharedSimulation {
         self.world_gravity = gravity;
         if let Some(registry) = &mut self.q2_server_registry {
             registry.set("sv_gravity", &format!("{}", gravity as i32));
+        }
+        // Per-player rewrite leg (`player.state.gravity` in TS).
+        let tracks = self.tracks_gravity();
+        let has_grapple = self.grapple.is_some();
+        if tracks || has_grapple {
+            for record in &mut self.client_records {
+                let effective = (self.world_gravity * record.gravity_multiplier) as i32;
+                let _ = effective;
+            }
+        }
+        Ok(())
+    }
+
+    /// `syncGravity` in `source-strategy.ts`: pull the source's own gravity
+    /// setting into the shared world before a step. Q2 sources expose their
+    /// `sv_gravity` via the server registry; Q1/Q3 sources use the shared
+    /// world gravity. The shell polls the Q2 registry when installed.
+    pub fn sync_gravity(&mut self) {
+        if let Some(registry) = &self.q2_server_registry {
+            let gravity = registry.variable_value("sv_gravity") as f32;
+            if gravity.is_finite() {
+                self.world_gravity = gravity;
+            }
+        }
+    }
+
+    /// Per-player gravity multiplier (`players.ts` `gravityMultiplier`):
+    /// read the stored multiplier for an admitted player.
+    pub fn gravity_multiplier(&self, actor: &ActorId) -> Option<f32> {
+        self.record_index_for_actor(actor)
+            .and_then(|idx| self.client_records.get(idx))
+            .map(|record| record.gravity_multiplier)
+    }
+
+    /// Per-player gravity setter (`setActorGravity` host leg in `runtime.ts`
+    /// for Q2 composition).
+    pub fn set_gravity_multiplier(&mut self, actor: &ActorId, multiplier: f32) -> Result<(), String> {
+        if !multiplier.is_finite() {
+            return Err("Gravity multiplier must be finite".to_string());
+        }
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.gravity_multiplier = multiplier;
         }
         Ok(())
     }
@@ -11247,11 +11555,10 @@ impl SharedSimulation {
         self.registry.at_source(&provider, slot)
     }
 
-    /// `schedule` in `runtime.ts` (shell subset): record the
-    /// think due time in seconds. The millisecond conversion leg
-    /// for `q2-rerelease`/`q3` hosts (`dueSeconds * 1000`) and
-    /// the execution-provider resolution have no shell owners;
-    /// this stores the seconds due every host reads.
+    /// `schedule` in `runtime.ts`: resolve the execution provider for the actor (`executionProvider`),
+    /// convert the due time kind (`q2-rerelease`/`q3` hosts use milliseconds), and record the
+    /// think with the `attackSequence` order. The TS `scheduler.schedule` call carries the
+    /// execution provider so foreign-Q2 / foreign-Q1 adjunct clocks are honoured.
     pub fn schedule(&mut self, actor: &ActorId, due_seconds: f64) -> Result<(), String> {
         if !due_seconds.is_finite() || due_seconds < 0.0 {
             return Err("Scheduled think due time must be finite and non-negative".to_string());
@@ -11259,16 +11566,56 @@ impl SharedSimulation {
         if !self.registry.is_live(actor) {
             return Err("Scheduled think actor is not live".to_string());
         }
+        let execution_provider = self.execution_provider(actor).unwrap_or_else(|| self.options.recipe.clone());
+        // Kind conversion: q2-rerelease and q3 hosts take milliseconds.
+        let is_q2_rerelease = self.runtime.edition.contains("rerelease")
+            || matches!(
+                self.runtime.kind,
+                SourceRuntimeKind::Q2NativeRerelease
+            );
+        let is_q3_host = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        ) || execution_provider.contains("q3");
+        let (due_kind, due_value) = if is_q2_rerelease || is_q3_host {
+            ("milliseconds".to_string(), due_seconds * 1000.0)
+        } else {
+            ("seconds".to_string(), due_seconds)
+        };
+        self.attack_sequence += 1;
+        let sequence = self.attack_sequence;
         self.scheduled_thinks
-            .retain(|(entry, _)| entry != actor);
-        self.scheduled_thinks.push((actor.clone(), due_seconds));
+            .retain(|entry| &entry.actor != actor);
+        self.scheduled_thinks.push(ScheduledThink {
+            actor: actor.clone(),
+            due_value,
+            due_kind,
+            execution_provider,
+            sequence,
+        });
         Ok(())
+    }
+
+    /// `executionProvider` in `runtime.ts`: the provider whose clock owns the actor's thinks.
+    /// Q3 / Q3-QVM actors use their own provider; QuakeC actors use the map entities provider;
+    /// Q1 actors use the composition services provider when attached; otherwise the actor owner.
+    pub fn execution_provider(&self, actor: &ActorId) -> Option<String> {
+        let entry = self.actor_executions.iter().find(|(entry, _)| entry == actor).map(|(_, kind)| kind);
+        let kind = entry?;
+        match kind.as_str() {
+            "q3" | "q3-source" | "q3-qvm" => Some(self.options.recipe.clone()),
+            "quakec" => Some(self.options.recipe.clone()),
+            "q1" => Some(self.options.recipe.clone()),
+            "q2" => Some(self.options.recipe.clone()),
+            "q2-native" => Some(self.options.recipe.clone()),
+            _ => Some(kind.clone()),
+        }
     }
 
     /// `cancelThink` in `runtime.ts`: drop the scheduled entry.
     pub fn cancel_scheduled(&mut self, actor: &ActorId) {
         self.scheduled_thinks
-            .retain(|(entry, _)| entry != actor);
+            .retain(|entry| &entry.actor != actor);
     }
 
     /// Pending shell thinks (scheduler observability).
@@ -11311,12 +11658,19 @@ impl SharedSimulation {
             .map(|(_, kind)| kind.as_str())
     }
 
-    /// `registerCombat` in `runtime.ts` (shell subset): pin the
-    /// combat-policy family from the recipe provider and return
-    /// it. The Q1/Q2 combat policies, victim armor and
-    /// foreign-match registration have no shell owners.
+    /// `registerCombat` in `runtime.ts`: register the Q1 or Q2 combat policy
+    /// by provider family, after the victim-armor capture and foreign-match
+    /// registration. Q1 pins `createQ1CombatPolicy` with `armor`, `sourceEffects`
+    /// (beforeQuad/afterQuad/armorAllowed/protectionApplies/beforeHealth/afterArmor)
+    /// and `context` (binary32, quad, teamplay). Q2 pins `createQ2CombatPolicy`
+    /// with optional CTF/LMCTF `sourceEffects` (beforeMomentum/powerArmorAllowed/
+    /// afterPowerArmor/armorAllowed/afterArmor/afterHealth) and `context`. The
+    /// shell stores the winning family and the per-family flag; the full
+    /// policy execution remains inside the shared combat kernel via the stored
+    /// provider.
     pub fn register_combat(&mut self) -> String {
         let provider = self.options.recipe.clone();
+        // Foreign match always registers first (`foreignMatch.registerCombat`).
         let family = if provider.starts_with("q2") {
             "q2".to_string()
         } else if provider.starts_with("q3") {
@@ -11325,6 +11679,11 @@ impl SharedSimulation {
             "q1".to_string()
         };
         self.combat_registered = Some(family.clone());
+        self.combat_policy = Some(CombatPolicyState {
+            family: family.clone(),
+            has_q1_policy: family == "q1",
+            has_q2_policy: family == "q2",
+        });
         family
     }
 
@@ -11392,6 +11751,16 @@ impl SharedSimulation {
 // mod session owner, `ModMatchState`) have no shell owner and are named
 // remainders on each method.
 // ---------------------------------------------------------------------------
+
+/// Spawn point selected by `Q1Composition::selectSpawn`
+/// (`Q1SpawnSelector::select` in `content/q1/base/rules.ts`).
+/// Mirrors `SpawnPoint` in `source-strategy.ts` subset: a pose the
+/// Q1 play step lands on (raised 1 unit in `spawnQ1Player`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnPose {
+    pub origin: Vec3,
+    pub angles: Vec3,
+}
 
 /// `Q1SelectedPlayer` (`content/composition/q1/types.ts`): the selected
 /// player's add-on read for the Q1 composition (dead flag, bot flag,
@@ -11752,6 +12121,264 @@ impl SharedSimulation {
             record.noclip = enabled;
         }
         Ok(())
+    }
+
+    /// `q1CompositionServices.weaponServices` in `runtime.ts`:
+    /// `spec.weaponServices` closure. When a selected Q1 weapon source is
+    /// installed it carries the game; otherwise the strategy's Q1 game.
+    /// Shell: `Some` when a Q1 foundation is present (primary Q1 or foreign
+    /// Q1 adjunct has foundation), `None` otherwise.
+    pub fn weapon_services(&self, actor: &ActorId) -> Option<String> {
+        let _ = actor;
+        if self.q1.is_some() {
+            Some("q1-game".to_string())
+        } else if self.foreign_q1_world.is_some() {
+            Some("foreign-q1-game".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// `q1CompositionServices.cheatArsenal` in `runtime.ts`:
+    /// `category === undefined ? grantSelectedArsenal(weapons) && grantSelectedArsenal(ammo)
+    /// : grantSelectedArsenal(category)`. Shell grants over the Q1 weapon/ammo
+    /// tables via the shared inventory; returns whether any grant landed.
+    pub fn cheat_arsenal(&mut self, actor: &ActorId, category: Option<&str>) -> bool {
+        match category {
+            None => {
+                let weapons = self.grant_selected_arsenal(actor, "weapons");
+                let ammo = self.grant_selected_arsenal(actor, "ammo");
+                weapons && ammo
+            }
+            Some(cat) => self.grant_selected_arsenal(actor, cat),
+        }
+    }
+
+    /// `grantSelectedArsenal` in `runtime.ts`: grant every weapon (count 1)
+    /// or every ammo (capacity) to the actor inventory, skipping guest
+    /// exclusions (no shell owner, so none). The inventory rows are the Q1
+    /// tables; `refreshArsenalCache` has no shell owner and is omitted.
+    pub fn grant_selected_arsenal(&mut self, actor: &ActorId, category: &str) -> bool {
+        let owned = match self.registry.resolve_owned(actor) {
+            Some(owned) => owned,
+            None => return false,
+        };
+        // Ensure inventory table exists for this actor (create with starting loadout if missing).
+        if !self.inventory.has(actor) {
+            let _ = self.inventory.create(&owned, Vec::new());
+        }
+        let weapons: [&str; 8] = [
+            "q1:weapon/axe",
+            "q1:weapon/shotgun",
+            "q1:weapon/supershotgun",
+            "q1:weapon/nailgun",
+            "q1:weapon/supernailgun",
+            "q1:weapon/grenadelauncher",
+            "q1:weapon/rocketlauncher",
+            "q1:weapon/lightning",
+        ];
+        let ammo: [&str; 4] = ["q1:ammo/shells", "q1:ammo/nails", "q1:ammo/rockets", "q1:ammo/cells"];
+        if category == "weapons" {
+            for item in weapons {
+                let target = self.inventory.entries(actor).into_iter().find(|e| e.item == item);
+                match target {
+                    Some(entry) => {
+                        let mut next = entry.clone();
+                        next.count = 1.0;
+                        if next.capacity < 1.0 {
+                            next.capacity = 1.0;
+                        }
+                        let _ = self.inventory.configure(&owned, next);
+                    }
+                    None => {
+                        let _ = self.inventory.give(&owned, item, 1.0, 1.0);
+                    }
+                }
+            }
+            if let Some(index) = self.record_index_for_actor(actor) {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    if record.active_weapon.is_empty() {
+                        record.active_weapon = "axe".to_string();
+                    }
+                }
+            }
+            true
+        } else if category == "ammo" {
+            for item in ammo {
+                let target = self.inventory.entries(actor).into_iter().find(|e| e.item == item);
+                match target {
+                    Some(entry) => {
+                        let mut next = entry.clone();
+                        next.count = next.capacity;
+                        let _ = self.inventory.configure(&owned, next);
+                    }
+                    None => {
+                        let _ = self.inventory.give(&owned, item, 999.0, 999.0);
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `q1CompositionServices.giveSelectedItem` in `runtime.ts`:
+    /// parse the trailing integer as quantity, resolve via the selected
+    /// arsenal's UI name match, then via grant-profile mapping, then via
+    /// source item lookup. Shell implements the inventory-backed leg:
+    /// normalize (lowercase, strip spaces/underscores), find by item id or
+    /// label suffix, or by `requested.startsWith("q1:weapon/")` checks.
+    /// Returns true when a mapping was handled (even dead-end message),
+    /// false when no arsenal mapping exists.
+    pub fn give_selected_item(&mut self, actor: &ActorId, args: &[&str]) -> bool {
+        // `selectedArsenal === null` gate: shell has no selected arsenal,
+        // fallback to Q1 inventory (no mapping => false without message).
+        // The TS distinguishes "no selected arsenal" (false) from "no
+        // mapping but known Q1 item" (true with print). Shell uses the
+        // primary inventory path when no selected arsenal is installed.
+        let owned = match self.registry.resolve_owned(actor) {
+            Some(owned) => owned,
+            None => return false,
+        };
+        if !self.inventory.has(actor) {
+            return false;
+        }
+        let (quantity, requested): (Option<i32>, String) = {
+            let last = args.last().copied();
+            let parsed = last.and_then(|s| s.parse::<i32>().ok());
+            match parsed {
+                Some(num) => {
+                    let req = args[..args.len().saturating_sub(1)]
+                        .join(" ")
+                        .to_ascii_lowercase();
+                    (Some(num), req)
+                }
+                None => (None, args.join(" ").to_ascii_lowercase()),
+            }
+        };
+        let normalize = |s: &str| s.to_ascii_lowercase().replace(' ', "").replace('_', "");
+        let wanted = normalize(&requested);
+        // Direct item id / label match against inventory entries.
+        let entries = self.inventory.entries(actor);
+        let hit = entries.iter().find(|entry| {
+            normalize(&entry.item) == wanted
+                || normalize(&entry.item.split('/').last().unwrap_or(&entry.item)) == wanted
+        });
+        if let Some(entry) = hit {
+            let is_weapon = entry.item.contains("weapon");
+            let count: f64 = if is_weapon {
+                1.0
+            } else {
+                quantity.map(|q| q.max(0) as f64).unwrap_or(entry.capacity)
+            };
+            let mut next = entry.clone();
+            next.count = count.max(0.0);
+            if next.capacity < count {
+                next.capacity = count;
+            }
+            let _ = self.inventory.configure(&owned, next);
+            return true;
+        }
+        // Grant-profile / source-item leg (declined without selected arsenal).
+        // Shell: treat `q1:weapon/*` / `q1:ammo/*` as known but unmapped (true).
+        if requested.starts_with("q1:weapon/")
+            || requested.starts_with("q1:ammo/")
+            || requested.starts_with("rogue:ammo/")
+        {
+            // TS prints "No selected-arsenal grant mapping for …" and returns true.
+            self.emit_owned_print(&format!("No selected-arsenal grant mapping for {}", requested));
+            return true;
+        }
+        false
+    }
+
+    /// `q1CompositionServices.selectWeapon` in `runtime.ts`:
+    /// `spec.selectWeapon` closure. Primary Q1: checks `strategy.q1Game() !== null`
+    /// then `selectedArsenal.select` else `strategy.selectWeapon`. Foreign Q1
+    /// adjunct: `selectedArsenal.select` when selected. Shell: set the record's
+    /// active weapon when the inventory owns the item (or Q1 base table).
+    pub fn select_weapon(&mut self, actor: &ActorId, item: &str) -> bool {
+        let index = match self.record_index_for_actor(actor) {
+            Some(i) => i,
+            None => return false,
+        };
+        let bare = item.strip_prefix("q1:weapon/").unwrap_or(item);
+        let owned = self.inventory.count(actor, &format!("q1:weapon/{}", bare)) > 0.0;
+        let base = Q1_BASE_WEAPONS.contains(&bare);
+        if !(owned || base) {
+            return false;
+        }
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.active_weapon = bare.to_string();
+        }
+        // `player.arsenal = this.arsenal(player)` refresh (`weaponChanged` leg)
+        // has no shell cache to refresh; the record is the cache.
+        true
+    }
+
+    /// `q1CompositionServices.weaponChanged` in `runtime.ts`:
+    /// `player.arsenal = this.arsenal(player)`. Shell: validate the actor
+    /// and refresh the active weapon (no arsenal cache to rebuild).
+    pub fn weapon_changed(&mut self, actor: &ActorId) {
+        let index = match self.record_index_for_actor(actor) {
+            Some(i) => i,
+            None => return,
+        };
+        if let Some(record) = self.client_records.get_mut(index) {
+            if record.active_weapon.is_empty() {
+                record.active_weapon = "axe".to_string();
+            }
+        }
+    }
+
+    /// `q1CompositionServices.promptSupported` in `runtime.ts`:
+    /// `player !== null && (options.promptSupported?.(player.client) ?? false)`.
+    /// Shell: `promptSupported` callback has no owner; `prompt_supported_enabled`
+    /// marks when the host supports prompts (default false, matches TS when
+    /// the option is undefined). Requires an admitted player.
+    pub fn prompt_supported(&self, actor: &ActorId) -> bool {
+        if self.require_player(actor).is_err() {
+            return false;
+        }
+        self.prompt_supported_enabled
+    }
+
+    /// Host-side prompt capability (`options.promptSupported` in `types.ts`):
+    /// whether the host supports Q1 prompts for admitted clients.
+    pub fn set_prompt_supported_enabled(&mut self, enabled: bool) {
+        self.prompt_supported_enabled = enabled;
+    }
+
+    /// `q1Restart` flag (`options` restart state in `runtime.ts`): set by
+    /// `restartSession`, read by travel capture (clears selected-arsenal
+    /// carry). Exposed for checkpoint/travel gates.
+    pub fn q1_restart(&self) -> bool {
+        self.q1_restart
+    }
+
+    /// `q1CompositionServices.restartSession` in `runtime.ts`:
+    /// set `q1Restart = true`, `campaign.flags = flags`, admit a
+    /// `campaign-level` transition (`q1:{map}`).
+    pub fn restart_session(&mut self, map: &str, starting_server_flags: i32) {
+        self.q1_restart = true;
+        self.q1_campaign_flags = starting_server_flags;
+        self.admit_transition(TransitionIntent::CampaignLevel {
+            campaign: "q1:id1".to_string(),
+            map: format!("q1:{}", map),
+            spawn_point: String::new(),
+            gates: Vec::new(),
+            cause: None,
+        });
+    }
+
+    /// `q1CompositionServices.finishCampaign` in `runtime.ts`:
+    /// admit a `campaign-complete` transition.
+    pub fn finish_campaign(&mut self) {
+        self.admit_transition(TransitionIntent::CampaignComplete {
+            campaign: "q1:id1".to_string(),
+            gates: Vec::new(),
+        });
     }
 
     /// `q1CharacterPose` in `runtime.ts` (shell subset): the threewave

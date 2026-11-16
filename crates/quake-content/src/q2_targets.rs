@@ -199,6 +199,134 @@ pub fn help_slot(spawnflags: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `createQ2TargetModule` factory (`src/content/q2/foundation/targets.ts`)
+// ---------------------------------------------------------------------------
+
+/// `createQ2TargetModule` spawn route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSpawn {
+    Worldspawn,
+    Info,
+    Remove,
+    Light,
+    DynamicLight,
+    Speaker,
+    Timer,
+    TriggerMultiple,
+    Relay,
+    Teleport,
+    Delay,
+    Static,
+    Portal,
+    Always,
+    Counter,
+    Key,
+    Help,
+    SecretOrGoal,
+    ChangeLevel,
+    Explosion,
+    Splash,
+    Poi,
+    Areaportal,
+}
+
+/// `createQ2TargetModule` classname dispatch (`None` = unhandled).
+pub fn target_spawn_route(classname: &str, rerelease: bool) -> Option<TargetSpawn> {
+    match classname {
+        "worldspawn" => Some(TargetSpawn::Worldspawn),
+        "info_player_start" | "info_player_coop" | "info_player_deathmatch"
+        | "info_player_intermission" | "info_notnull" | "info_landmark"
+        | "func_group" | "target_location" | "target_position"
+        | "info_player_team1" | "info_player_team2" | "info_player_single"
+        | "info_spectator" | "info_camp" | "info_podium" => Some(TargetSpawn::Info),
+        "info_null" => Some(TargetSpawn::Remove),
+        "light" => Some(TargetSpawn::Light),
+        "dynamic_light" => Some(TargetSpawn::DynamicLight),
+        "target_speaker" => Some(TargetSpawn::Speaker),
+        "func_timer" => Some(TargetSpawn::Timer),
+        "trigger_once" | "trigger_multiple" => Some(TargetSpawn::TriggerMultiple),
+        "trigger_relay" | "target_relay" => Some(TargetSpawn::Relay),
+        "trigger_teleport" => Some(TargetSpawn::Teleport),
+        "target_delay" => Some(TargetSpawn::Delay),
+        "func_static" => Some(TargetSpawn::Static),
+        "misc_portal_surface" | "misc_portal_camera" => Some(TargetSpawn::Portal),
+        "trigger_always" => Some(TargetSpawn::Always),
+        "trigger_counter" => Some(TargetSpawn::Counter),
+        "trigger_key" => Some(TargetSpawn::Key),
+        "target_help" => Some(TargetSpawn::Help),
+        "target_secret" | "target_goal" => Some(TargetSpawn::SecretOrGoal),
+        "target_changelevel" => Some(TargetSpawn::ChangeLevel),
+        "target_explosion" => Some(TargetSpawn::Explosion),
+        "target_splash" => Some(TargetSpawn::Splash),
+        "target_poi" if rerelease => Some(TargetSpawn::Poi),
+        "func_areaportal" => Some(TargetSpawn::Areaportal),
+        _ => None,
+    }
+}
+
+/// `targetCallbacks` think/use/touch registration names.
+pub const TARGET_THINKS: [&str; 4] = ["multi_wait", "func_timer_think", "target_explosion_explode", "target_delay_fire"];
+/// `targetCallbacks` use names.
+pub const TARGET_USES: [&str; 17] = [
+    "dynamic_light_use",
+    "Use_Multi",
+    "Use_Target_Speaker",
+    "func_timer_use",
+    "use_target_changelevel",
+    "light_use",
+    "trigger_relay_use",
+    "trigger_counter_use",
+    "trigger_key_use",
+    "use_target_help",
+    "use_target_secret_or_goal",
+    "use_target_explosion",
+    "use_target_splash",
+    "use_target_poi",
+    "Use_Areaportal",
+    "target_delay_use",
+    "func_static_use",
+];
+/// `targetCallbacks` touch names.
+pub const TARGET_TOUCHES: [&str; 2] = ["touch_multi", "teleport_touch"];
+
+/// Worldspawn body-queue count (8 invisible `bodyque` entities).
+pub const WORLDSPAWN_BODYQUE_COUNT: usize = 8;
+
+/// `light` spawn: styled light keeps the entity; otherwise removed.
+pub fn light_kept(targetname_empty: bool, deathmatch: bool) -> bool {
+    !targetname_empty && !deathmatch
+}
+
+/// `trigger_always` delay floor: `max(delay, 0.2)`.
+pub fn trigger_always_delay(delay: f64) -> f64 {
+    delay.max(0.2)
+}
+
+/// `trigger_counter` pre-count default (`count || 2`).
+pub fn trigger_counter_count(count: i32) -> i32 {
+    if count != 0 {
+        count
+    } else {
+        2
+    }
+}
+
+/// `target_splash` count default (`count || 32`).
+pub fn target_splash_count(count: i32) -> i32 {
+    if count != 0 {
+        count
+    } else {
+        TARGET_SPLASH_DEFAULT_COUNT
+    }
+}
+
+/// `target_delay` use: schedule after `max(0, wait)` (fire-and-forget).
+pub fn target_delay_fire(wait: f64) -> bool {
+    let _ = wait;
+    true
+}
+
 #[cfg(test)]
 mod target_tests {
     use super::*;

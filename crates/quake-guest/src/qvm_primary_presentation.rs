@@ -94,6 +94,189 @@ pub fn check_held_weapon(
     Ok((held_entry, frame as usize))
 }
 
+/// View branch: entry, decision PC, and the taken direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationView {
+    pub entry: usize,
+    pub decision: usize,
+    pub taken: bool,
+}
+
+/// Warning branch: entry, state word, and int32 states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationWarning {
+    pub entry: usize,
+    pub state: i64,
+    pub none_state: i32,
+    pub low_state: i32,
+    pub empty_state: i32,
+}
+
+/// Held-weapon branch: entry, gun refEntity word, and arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentationHeld {
+    pub entry: usize,
+    pub gun: i64,
+    pub parent_argument: usize,
+    pub state_argument: usize,
+    pub entity_argument: usize,
+    pub entity_number_offset: i64,
+}
+
+/// One status ammo region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusAmmoRegion {
+    pub entry: usize,
+    pub join: usize,
+}
+
+/// One status entry: a function or a region with its decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusEntry {
+    Function(usize),
+    Region {
+        entry: usize,
+        decision: usize,
+        taken: bool,
+        ammo: Vec<StatusAmmoRegion>,
+    },
+}
+
+impl StatusEntry {
+    fn entry(&self) -> usize {
+        match self {
+            StatusEntry::Function(entry) => *entry,
+            StatusEntry::Region { entry, .. } => *entry,
+        }
+    }
+}
+
+/// Validated equipment presentation (`readQvmEquipmentPresentation`
+/// assembly): HUD, view, warning, held, and status interfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquipmentPresentationProfile {
+    pub hud: usize,
+    pub view: PresentationView,
+    pub warning: PresentationWarning,
+    pub held: PresentationHeld,
+    pub status: Vec<StatusEntry>,
+}
+
+/// `readQvmEquipmentPresentation` loader assembly: `cgame`
+/// role/profile gate, entry/decision/argument/word kernels, the
+/// held-weapon frame, status functions/regions (ammo regions
+/// qualified under their owners), and the ownership overlap
+/// check.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_equipment_presentation(
+    is_cgame: bool,
+    profile_matches: bool,
+    image: &QvmImage,
+    hud: usize,
+    view_entry: usize,
+    view_decision: usize,
+    view_taken: bool,
+    warning_entry: usize,
+    warning_state: i64,
+    warning_none: i64,
+    warning_low: i64,
+    warning_empty: i64,
+    held_entry: usize,
+    held_gun: i64,
+    held_parent_argument: i64,
+    held_state_argument: i64,
+    held_entity_argument: i64,
+    held_entity_number_offset: i64,
+    status: &[StatusEntry],
+) -> Result<EquipmentPresentationProfile, String> {
+    if !is_cgame || !profile_matches {
+        return Err("equipment presentation requires the declared cgame ABI".to_string());
+    }
+    check_entry(image, hud)?;
+    check_entry(image, view_entry)?;
+    check_decision(image, view_decision, view_entry)?;
+    check_entry(image, warning_entry)?;
+    let warning_bytes =
+        (image.data_length + image.literal_length + image.bss_length) as i64;
+    let warning_state = check_word(warning_state, warning_bytes)?;
+    check_entry(image, held_entry)?;
+    let (held_entry, _frame) = check_held_weapon(image, held_entry, held_gun)?;
+    let warning = PresentationWarning {
+        entry: warning_entry,
+        state: warning_state,
+        none_state: check_integer(warning_none)?,
+        low_state: check_integer(warning_low)?,
+        empty_state: check_integer(warning_empty)?,
+    };
+    let held = PresentationHeld {
+        entry: held_entry,
+        gun: held_gun,
+        parent_argument: check_argument(held_parent_argument)?,
+        state_argument: check_argument(held_state_argument)?,
+        entity_argument: check_argument(held_entity_argument)?,
+        entity_number_offset: check_word(
+            held_entity_number_offset,
+            image.allocated_data_length,
+        )?,
+    };
+    let instructions = crate::qvm_primary_player::region_instructions(image);
+    let mut owned_status: Vec<StatusEntry> = Vec::new();
+    for entry in status {
+        match entry {
+            StatusEntry::Function(function) => {
+                check_entry(image, *function)?;
+                owned_status.push(StatusEntry::Function(*function));
+            }
+            StatusEntry::Region {
+                entry,
+                decision,
+                taken,
+                ammo,
+            } => {
+                check_entry(image, *entry)?;
+                check_decision(image, *decision, *entry)?;
+                for region in ammo {
+                    crate::qvm_regions::qualify_qvm_region(
+                        &instructions,
+                        *entry,
+                        region.entry,
+                        region.join,
+                    )?;
+                }
+                owned_status.push(StatusEntry::Region {
+                    entry: *entry,
+                    decision: *decision,
+                    taken: *taken,
+                    ammo: ammo.clone(),
+                });
+            }
+        }
+    }
+    let mut entries = vec![hud, warning_entry, held_entry, view_entry];
+    entries.extend(owned_status.iter().map(StatusEntry::entry));
+    let distinct = entries.len()
+        - entries
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+    if distinct != 0 || owned_status.is_empty() {
+        return Err(
+            "equipment interfaces overlap original function ownership or omit status".to_string(),
+        );
+    }
+    Ok(EquipmentPresentationProfile {
+        hud,
+        view: PresentationView {
+            entry: view_entry,
+            decision: view_decision,
+            taken: view_taken,
+        },
+        warning,
+        held,
+        status: owned_status,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

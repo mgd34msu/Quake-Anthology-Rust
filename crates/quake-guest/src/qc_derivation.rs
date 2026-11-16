@@ -948,12 +948,12 @@ fn pickup_fn(
 }
 
 /// `qcPickupStages`: verify the pinned id1 pickup statement proofs and
-/// return the recipient regions. QuakeWorld artifacts are a separate
-/// host remainder (see TS `quakeWorldPickupStages`); unknown digests
-/// return no stages.
+/// return the recipient regions. QuakeWorld artifacts dispatch to
+/// [`qc_quakeworld_pickup_stages`] (`quakeWorldPickupStages` in TS);
+/// unknown digests return no stages.
 pub fn qc_pickup_stages(program: &QcProgram) -> Result<Vec<PickupStageSummary>, String> {
     if program.digest == QUAKEWORLD_DIGEST {
-        return Err("QuakeWorld pickup stages are a separate host remainder".to_string());
+        return qc_quakeworld_pickup_stages(program);
     }
     if program.digest != NETQUAKE_DIGEST {
         return Ok(vec![]);
@@ -1091,27 +1091,361 @@ pub fn qc_pickup_stages(program: &QcProgram) -> Result<Vec<PickupStageSummary>, 
     Ok(stages)
 }
 
-/// `qcDeclaredPickupStages`: map save-file caller declarations onto the
-/// program. Each declaration names a function, entry/exit and a proof of
-/// `exit - entry + 1` statements; the function must exist with matching
-/// frame shape and the proof must verify statement-by-statement.
+/// `quakeWorldPickupStages` (`pickup-stage.ts`): verify the pinned
+/// QuakeWorld pickup statement proofs and return the recipient regions
+/// for the four touch callers (armor/ammo/weapon/backpack) plus the
+/// held-selection `Deathmatch_Weapon` / `WeaponCode` frame checks.
+/// Operation names mirror `QcPickupRegion["operation"]["kind"]`;
+/// `word` carries the decision/counter/cargo word (0 for grants).
+pub fn qc_quakeworld_pickup_stages(program: &QcProgram) -> Result<Vec<PickupStageSummary>, String> {
+    let armor = pickup_fn(program, "armor_touch", 98, 1115, 1350, 3)?;
+    let ammo = pickup_fn(program, "ammo_touch", 113, 1627, 1592, 2)?;
+    let weapon = pickup_fn(program, "weapon_touch", 106, 1312, 1451, 7)?;
+    let backpack = pickup_fn(program, "BackpackTouch", 130, 2412, 1929, 7)?;
+    // Held-selection frame checks (no stages, validation only).
+    let _ = pickup_fn(program, "Deathmatch_Weapon", 105, 1300, 1442, 4)?;
+    let _ = pickup_fn(program, "WeaponCode", 104, 1280, 1434, 0)?;
+
+    // Armor hold: LoadF/Ge/Address/StorePF/Address proofs + decision join.
+    qc_expect_statement(program, 1147, QcOpcode::LoadF, 29, 181, 1373)?;
+    qc_expect_statement(program, 1151, QcOpcode::Ge, 1375, 1376, 1377)?;
+    qc_expect_statement(program, 1154, QcOpcode::Address, 29, 181, 1378)?;
+    qc_expect_statement(program, 1166, QcOpcode::StorePF, 1387, 1380, 0)?;
+    qc_expect_statement(program, 1167, QcOpcode::Address, 28, 103, 1388)?;
+    qc_expect_statement(program, 1152, QcOpcode::IfNot, 1377, 2, 0)?;
+    qc_expect_statement(program, 1153, QcOpcode::Return, 0, 0, 0)?;
+    let mut stages = vec![
+        PickupStageSummary {
+            function_index: armor,
+            dropped_word: 0,
+            regions: vec![
+                PickupRegionSummary {
+                    function_index: armor,
+                    entry: 1147,
+                    exit: 1152,
+                    operation: "decision",
+                    word: 1377,
+                },
+                PickupRegionSummary {
+                    function_index: armor,
+                    entry: 1154,
+                    exit: 1167,
+                    operation: "grant",
+                    word: 0,
+                },
+            ],
+        },
+        PickupStageSummary {
+            function_index: ammo,
+            dropped_word: 0,
+            regions: vec![],
+        },
+        PickupStageSummary {
+            function_index: weapon,
+            dropped_word: 0,
+            regions: vec![],
+        },
+        PickupStageSummary {
+            function_index: backpack,
+            dropped_word: 0,
+            regions: vec![],
+        },
+    ];
+    // Ammo branches: four counters with decision/grant pairs.
+    let branches: [(i32, i32, i32); 4] = [
+        (1643, 153, 1600),
+        (1655, 154, 1608),
+        (1667, 155, 1616),
+        (1679, 156, 1624),
+    ];
+    for (entry, field, temporary) in branches {
+        qc_expect_statement(program, entry, QcOpcode::LoadF, 29, field, temporary)?;
+        qc_expect_statement(program, entry + 4, QcOpcode::Address, 29, field, temporary + 2)?;
+        qc_expect_statement(program, entry + 8, QcOpcode::StorePF, temporary + 5, temporary + 2, 0)?;
+        qc_expect_statement(program, entry + 2, QcOpcode::IfNot, temporary + 1, 2, 0)?;
+        qc_expect_statement(program, entry + 3, QcOpcode::Return, 0, 0, 0)?;
+        stages[1].regions.push(PickupRegionSummary {
+            function_index: ammo,
+            entry,
+            exit: entry + 2,
+            operation: "decision",
+            word: temporary + 1,
+        });
+        stages[1].regions.push(PickupRegionSummary {
+            function_index: ammo,
+            entry: entry + 4,
+            exit: entry + 9,
+            operation: "grant",
+            word: 0,
+        });
+    }
+    qc_expect_statement(program, 1688, QcOpcode::Call0, 1412, 0, 0)?;
+    qc_expect_statement(program, 1711, QcOpcode::LoadF, 29, 149, 1632)?;
+    qc_expect_statement(program, 1724, QcOpcode::StoreEnt, 1592, 28, 0)?;
+    qc_expect_statement(program, 1725, QcOpcode::Address, 28, 125, 1635)?;
+    stages[1].regions.push(PickupRegionSummary {
+        function_index: ammo,
+        entry: 1688,
+        exit: 1689,
+        operation: "grant",
+        word: 0,
+    });
+    stages[1].regions.push(PickupRegionSummary {
+        function_index: ammo,
+        entry: 1711,
+        exit: 1725,
+        operation: "weapon-selection",
+        word: 0,
+    });
+    // Weapon table: six weapons with decision/grant pairs.
+    let weapons: [(i32, i32, i32, i32); 6] = [
+        (1349, 1471, 154, 298),
+        (1365, 1481, 154, 298),
+        (1381, 1491, 153, 224),
+        (1397, 1501, 155, 224),
+        (1413, 1511, 155, 224),
+        (1429, 1521, 156, 1276),
+    ];
+    for (entry, temporary, field, amount) in weapons {
+        qc_expect_statement(program, entry, QcOpcode::LoadF, 29, 157, temporary)?;
+        qc_expect_statement(program, entry + 2, QcOpcode::And, 1456, temporary + 1, temporary + 2)?;
+        qc_expect_statement(program, entry + 8, QcOpcode::Address, 29, field, temporary + 4)?;
+        qc_expect_statement(program, entry + 10, QcOpcode::AddF, temporary + 5, amount, temporary + 6)?;
+        qc_expect_statement(program, entry + 11, QcOpcode::StorePF, temporary + 6, temporary + 4, 0)?;
+        qc_expect_statement(program, entry + 3, QcOpcode::IfNot, temporary + 2, 2, 0)?;
+        qc_expect_statement(program, entry + 4, QcOpcode::Return, 0, 0, 0)?;
+        stages[2].regions.push(PickupRegionSummary {
+            function_index: weapon,
+            entry,
+            exit: entry + 3,
+            operation: "decision",
+            word: temporary + 2,
+        });
+        stages[2].regions.push(PickupRegionSummary {
+            function_index: weapon,
+            entry: entry + 8,
+            exit: entry + 12,
+            operation: "grant",
+            word: 0,
+        });
+    }
+    qc_expect_statement(program, 1466, QcOpcode::Call0, 1412, 0, 0)?;
+    qc_expect_statement(program, 1473, QcOpcode::StoreEnt, 28, 1455, 0)?;
+    qc_expect_statement(program, 1491, QcOpcode::Call0, 1084, 0, 0)?;
+    qc_expect_statement(program, 1492, QcOpcode::StoreEnt, 1455, 28, 0)?;
+    stages[2].regions.push(PickupRegionSummary {
+        function_index: weapon,
+        entry: 1466,
+        exit: 1473,
+        operation: "grant",
+        word: 0,
+    });
+    stages[2].regions.push(PickupRegionSummary {
+        function_index: weapon,
+        entry: 1491,
+        exit: 1492,
+        operation: "weapon-selection",
+        word: 0,
+    });
+    // Held-selection calls (`Deathmatch_Weapon` sites).
+    for call in [1486, 1490, 2704, 2708] {
+        qc_expect_statement(program, call, QcOpcode::Call2, 1441, 0, 0)?;
+    }
+    // Backpack hold proofs (statement surface mirrors TS).
+    qc_expect_statement(program, 2478, QcOpcode::StoreV, 28, 4, 0)?;
+    qc_expect_statement(program, 2479, QcOpcode::Call1, 479, 0, 0)?;
+    qc_expect_statement(program, 2522, QcOpcode::StoreEnt, 29, 28, 0)?;
+    qc_expect_statement(program, 2446, QcOpcode::EqF, 364, 223, 1946)?;
+    qc_expect_statement(program, 2447, QcOpcode::IfNot, 1946, 77, 0)?;
+    qc_expect_statement(program, 2448, QcOpcode::Address, 29, 147, 1947)?;
+    qc_expect_statement(program, 2449, QcOpcode::LoadF, 29, 147, 1948)?;
+    qc_expect_statement(program, 2450, QcOpcode::AddF, 1948, 229, 1949)?;
+    qc_expect_statement(program, 2451, QcOpcode::StorePF, 1949, 1947, 0)?;
+    qc_expect_statement(program, 2504, QcOpcode::Address, 29, 156, 1973)?;
+    qc_expect_statement(program, 2505, QcOpcode::StorePF, 207, 1973, 0)?;
+    qc_expect_statement(program, 2524, QcOpcode::LoadF, 28, 157, 1977)?;
+    qc_expect_statement(program, 2525, QcOpcode::IfNot, 1977, 16, 0)?;
+    qc_expect_statement(program, 2526, QcOpcode::LoadF, 29, 157, 1978)?;
+    qc_expect_statement(program, 2529, QcOpcode::EqF, 1980, 207, 1981)?;
+    qc_expect_statement(program, 2546, QcOpcode::Address, 29, 153, 1984)?;
+    qc_expect_statement(program, 2565, QcOpcode::StorePF, 1999, 1996, 0)?;
+    qc_expect_statement(program, 2570, QcOpcode::LoadF, 29, 149, 2002)?;
+    qc_expect_statement(program, 2571, QcOpcode::StoreF, 2002, 1932, 0)?;
+    qc_expect_statement(program, 2572, QcOpcode::LoadF, 29, 157, 2003)?;
+    qc_expect_statement(program, 2579, QcOpcode::Call0, 1412, 0, 0)?;
+    qc_expect_statement(program, 2660, QcOpcode::EqF, 364, 222, 2021)?;
+    qc_expect_statement(program, 2661, QcOpcode::EqF, 364, 224, 2022)?;
+    qc_expect_statement(program, 2662, QcOpcode::Or, 2021, 2022, 2023)?;
+    qc_expect_statement(program, 2663, QcOpcode::StoreV, 1932, 4, 0)?;
+    qc_expect_statement(program, 2664, QcOpcode::Call1, 1433, 0, 0)?;
+    qc_expect_statement(program, 2665, QcOpcode::EqF, 1, 225, 2024)?;
+    qc_expect_statement(program, 2666, QcOpcode::StoreV, 1932, 4, 0)?;
+    qc_expect_statement(program, 2667, QcOpcode::Call1, 1433, 0, 0)?;
+    qc_expect_statement(program, 2668, QcOpcode::EqF, 1, 226, 2025)?;
+    qc_expect_statement(program, 2669, QcOpcode::Or, 2024, 2025, 2026)?;
+    qc_expect_statement(program, 2670, QcOpcode::BitAnd, 2023, 2026, 2027)?;
+    qc_expect_statement(program, 2671, QcOpcode::LoadF, 29, 155, 2028)?;
+    qc_expect_statement(program, 2672, QcOpcode::Lt, 2028, 224, 2029)?;
+    qc_expect_statement(program, 2673, QcOpcode::BitAnd, 2027, 2029, 2030)?;
+    qc_expect_statement(program, 2674, QcOpcode::IfNot, 2030, 3, 0)?;
+    qc_expect_statement(program, 2675, QcOpcode::Address, 29, 155, 2031)?;
+    qc_expect_statement(program, 2676, QcOpcode::StorePF, 224, 2031, 0)?;
+    qc_expect_statement(program, 2690, QcOpcode::StoreV, 28, 4, 0)?;
+    qc_expect_statement(program, 2691, QcOpcode::Call1, 479, 0, 0)?;
+    qc_expect_statement(program, 2692, QcOpcode::StoreEnt, 29, 28, 0)?;
+    qc_expect_statement(program, 2709, QcOpcode::Call0, 1084, 0, 0)?;
+    stages[3].regions = vec![
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2448,
+            exit: 2452,
+            operation: "source-effect",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2478,
+            exit: 2523,
+            operation: "consume",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2504,
+            exit: 2506,
+            operation: "counter",
+            word: 1973,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2524,
+            exit: 2525,
+            operation: "admission",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2526,
+            exit: 2530,
+            operation: "cargo-ownership",
+            word: 1981,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2546,
+            exit: 2566,
+            operation: "grant",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2570,
+            exit: 2572,
+            operation: "cargo-current",
+            word: 1932,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2572,
+            exit: 2580,
+            operation: "grant",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2660,
+            exit: 2677,
+            operation: "counter",
+            word: 2031,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2690,
+            exit: 2693,
+            operation: "consume",
+            word: 0,
+        },
+        PickupRegionSummary {
+            function_index: backpack,
+            entry: 2709,
+            exit: 2710,
+            operation: "consumed-selection",
+            word: 0,
+        },
+    ];
+    Ok(stages)
+}
+
+/// `qcDeclaredPickupStages` (`pickup-callers.ts`): map save-file caller
+/// declarations onto the program. Each declaration names a function,
+/// entry/exit and a proof of `exit - entry + 1` statements; the
+/// function must be a parameterless touch caller, regions must be
+/// in-function, ordered and non-overlapping, the proof must verify
+/// statement-by-statement, and no source branch may enter the middle
+/// of a declared region.
 pub fn qc_declared_pickup_stages(
     program: &QcProgram,
     declarations: &[(String, i32, i32, Vec<(QcOpcode, i32, i32, i32)>)],
 ) -> Result<Vec<PickupStageSummary>, String> {
+    // Validate per-function region ordering (sorted by entry, TS shape).
+    let mut by_function: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+    for (function, entry, exit, _proof) in declarations {
+        let func = program
+            .function_named(function)
+            .map_err(|e| e.to_string())?;
+        by_function
+            .entry(func.index as i32)
+            .or_default()
+            .push((*entry, *exit));
+    }
+    for (index, mut regions) in by_function {
+        regions.sort_by_key(|(entry, _)| *entry);
+        let first = program
+            .functions
+            .get(index as usize)
+            .map(|f| f.first_statement as i32)
+            .unwrap_or(0);
+        let mut previous_end = first;
+        for (entry, exit) in regions {
+            if entry < previous_end || exit <= entry {
+                return Err("overlapping or out-of-function regions".to_string());
+            }
+            previous_end = exit;
+        }
+    }
     let mut out = Vec::new();
     for (function, entry, exit, proof) in declarations {
         let func = program
             .function_named(function)
             .map_err(|e| e.to_string())?;
-        if func.first_statement <= 0 || func.named_builtin {
+        if func.first_statement <= 0 || func.named_builtin || !func.parameter_sizes.is_empty() {
             return Err(format!("Unsupported original pickup caller {function}"));
         }
-        if proof.len() as i32 != exit - entry + 1 {
+        let end = program.function_end(func.first_statement as usize) as i32;
+        if *entry < func.first_statement as i32 || *exit <= *entry || *exit >= end {
+            return Err("overlapping or out-of-function regions".to_string());
+        }
+        if proof.len() as i32 != *exit - *entry + 1 {
             return Err("incomplete original instructions".to_string());
         }
         for (off, (op, a, b, c)) in proof.iter().enumerate() {
-            qc_expect_statement(program, entry + off as i32, *op, *a, *b, *c)?;
+            qc_expect_statement(program, *entry + off as i32, *op, *a, *b, *c)?;
+        }
+        // No source branch may enter the middle of a declared region.
+        for at in func.first_statement as i32..end {
+            let (opcode, a, b, _c) = qc_statement_at(program, at)?;
+            let target = match opcode {
+                QcOpcode::Goto => at + signed_qc_branch(a),
+                QcOpcode::If | QcOpcode::IfNot => at + signed_qc_branch(b),
+                _ => -1,
+            };
+            if target != -1
+                && (at < *entry || at >= *exit)
+                && target > *entry
+                && target < *exit
+            {
+                return Err("source branch enters the middle of a declared region".to_string());
+            }
         }
         out.push(PickupStageSummary {
             function_index: func.index as i32,

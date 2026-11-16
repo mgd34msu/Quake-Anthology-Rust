@@ -89,6 +89,81 @@ pub fn widow_gib_size(model: &str) -> f64 {
     }
 }
 
+/// `widowGib` signed random pile (`random()*2 - 1` per axis).
+pub fn widow_gib_signed(randoms: [f64; 3]) -> Vec3 {
+    [
+        randoms[0] * 2.0 - 1.0,
+        randoms[1] * 2.0 - 1.0,
+        randoms[2] * 2.0 - 1.0,
+    ]
+}
+
+/// `widowGib` base velocity before sized/unsized branches:
+/// `clip(body.velocity + scale({damage*signed, damage*signed,
+/// damage*signed+200}, organic?0.5:1))`.
+pub fn widow_gib_velocity_base(body_velocity: Vec3, damage: f64, organic: bool, signed: Vec3) -> Vec3 {
+    let scale = widow_gib_scale(organic);
+    let inner = [
+        damage * signed[0],
+        damage * signed[1],
+        damage * signed[2] + 200.0,
+    ];
+    let add = [body_velocity[0] + inner[0] * scale, body_velocity[1] + inner[1] * scale, body_velocity[2] + inner[2] * scale];
+    widow_gib_clip(add)
+}
+
+/// `widowGib` sized branch velocity: `clip(x*2, y*2, |z|)` then
+/// `z = max(350 + rand*100, z)`.
+pub fn widow_gib_velocity_sized(base: Vec3, random: f64) -> Vec3 {
+    let doubled = widow_gib_clip([base[0] * 2.0, base[1] * 2.0, base[2].abs()]);
+    let floor = 350.0 + random * 100.0;
+    [doubled[0], doubled[1], doubled[2].max(floor)]
+}
+
+/// `widowGib` unsized branch velocity: `x*2, y*2` (z unchanged).
+pub fn widow_gib_velocity_unsized(base: Vec3) -> Vec3 {
+    [base[0] * 2.0, base[1] * 2.0, base[2]]
+}
+
+/// `widowGib` sized angular velocity (`400, 400, 200` scaled by randoms).
+pub fn widow_gib_angular_sized(randoms: [f64; 3]) -> Vec3 {
+    [randoms[0] * 400.0, randoms[1] * 400.0, randoms[2] * 200.0]
+}
+
+/// `widowGib` unsized angular velocity (`600` per axis).
+pub fn widow_gib_angular_unsized(randoms: [f64; 3]) -> Vec3 {
+    [randoms[0] * 600.0, randoms[1] * 600.0, randoms[2] * 600.0]
+}
+
+/// `widowGib` bounds: sized -> `±size` box, else zero.
+pub fn widow_gib_bounds(sized: bool, size: f64) -> (Vec3, Vec3) {
+    if sized {
+        ([-size, -size, 0.0], [size, size, size])
+    } else {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    }
+}
+
+/// `widowGib` center (`origin + min + half - [1,1,1]`).
+pub fn widow_gib_center(body_origin: Vec3, bounds_min: Vec3, bounds_max: Vec3) -> (Vec3, Vec3) {
+    let half = [
+        (bounds_max[0] - bounds_min[0]) * 0.5,
+        (bounds_max[1] - bounds_min[1]) * 0.5,
+        (bounds_max[2] - bounds_min[2]) * 0.5,
+    ];
+    let center = [
+        body_origin[0] + bounds_min[0] + half[0] - 1.0,
+        body_origin[1] + bounds_min[1] + half[1] - 1.0,
+        body_origin[2] + bounds_min[2] + half[2] - 1.0,
+    ];
+    (center, half)
+}
+
+/// `widowGib` spawn point when no explicit `origin` is given.
+pub fn widow_gib_point(center: Vec3, half: Vec3, signed: Vec3) -> Vec3 {
+    [center[0] + signed[0] * half[0], center[1] + signed[1] * half[1], center[2] + signed[2] * half[2]]
+}
+
 /// `widowGib` spec for one gib (host creates the entity from it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WidowGib {

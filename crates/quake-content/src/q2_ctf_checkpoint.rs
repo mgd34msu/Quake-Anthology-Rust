@@ -432,10 +432,45 @@ mod tests {
 /// Live actor id (`ActorId`).
 pub type LiveActor = (i32, i32);
 
+/// `restoreQ2Ctf` failure when a saved player actor has no shared
+/// player/entity (`game.entity(actor.id) === null ||
+/// context.hooks.player(actor.id) === null`).
+pub const RESTORE_ERROR: &str = "CTF restore requires the existing shared player and source entity";
+
 /// Strip secrets: the captured rules carry neither `adminPassword` nor
 /// `warpList` (they stay host-owned). Returns the captured rules.
 pub fn strip_rules_secrets(rules: &CtfRulesCheckpoint) -> CtfRulesCheckpoint {
     rules.clone()
+}
+
+/// `restoreQ2Ctf` player split: the grapple fields (`grapple`,
+/// `grappleState`, `grappleReleaseTime`, `grappleNoKnockback`) are
+/// reapplied through the equipment hook; the remaining fields are the
+/// match state (`Object.assign(state, matchState)`).
+pub fn grapple_prediction_suppressed(
+    is_classic: bool,
+    grapple: &Option<SavedActor>,
+    grapple_state: &str,
+) -> bool {
+    is_classic && grapple.is_some() && grapple_state == "hang"
+}
+
+/// `restoreQ2Ctf` ghost reapplication: a saved ghost actor resolves to a
+/// live actor; `None` ghosts stay actor-less.
+pub fn reapply_ghost_actor(
+    actor: &Option<SavedActor>,
+    resolve: &dyn Fn(&SavedActor) -> Option<LiveActor>,
+) -> Option<LiveActor> {
+    actor.as_ref().and_then(|saved| resolve(saved))
+}
+
+/// `restoreQ2Ctf` election reapplication: the saved target always
+/// resolves (a null resolution is a restore failure at the host).
+pub fn reapply_election_target(
+    election: &ElectionCheckpoint,
+    resolve: &dyn Fn(&SavedActor) -> Option<LiveActor>,
+) -> Option<LiveActor> {
+    resolve(&election.target)
 }
 
 /// Capture (`captureQ2Ctf`): secrets are dropped by construction (the

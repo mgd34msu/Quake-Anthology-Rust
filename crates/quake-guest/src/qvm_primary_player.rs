@@ -313,6 +313,93 @@ pub fn validate_private_combat_field(
     Ok(offset)
 }
 
+/// End of the function owning `entry` (`functionEnd` in
+/// `mod-weapon-stage.ts`): the next original `OP_ENTER`.
+pub fn function_end(image: &QvmImage, entry: usize) -> Result<usize, String> {
+    if !matches!(
+        image.instructions.get(entry).map(|instruction| instruction.opcode),
+        Some(opcode) if opcode == QvmOpcode::Enter as u8
+    ) {
+        return Err("QVM weapon entry is not an original function".to_string());
+    }
+    let mut end = entry + 1;
+    while end < image.instructions.len()
+        && image.instructions[end].opcode != QvmOpcode::Enter as u8
+    {
+        end += 1;
+    }
+    Ok(end)
+}
+
+/// One weapon predicate (`predicates` in `mod-weapon-stage.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponPredicate {
+    pub instruction: usize,
+    pub unselected: bool,
+}
+
+/// `validateQvmWeaponDispatcher` in `mod-weapon-stage.ts`:
+/// predicates must be distinct conditionals inside the
+/// dispatcher; the stage must declare decisions and settlement.
+pub fn validate_weapon_dispatcher(
+    dispatcher_entry: usize,
+    request_entry: usize,
+    request_argument: i64,
+    predicates: &[WeaponPredicate],
+    settled_count: usize,
+    accepted_count: usize,
+    image: &QvmImage,
+) -> Result<(), String> {
+    let end = function_end(image, dispatcher_entry)?;
+    let mut seen = HashSet::new();
+    for predicate in predicates {
+        let opcode = image
+            .instructions
+            .get(predicate.instruction)
+            .map(|instruction| instruction.opcode);
+        let conditional = opcode.map_or(false, |opcode| {
+            opcode >= QvmOpcode::Eq as u8 && opcode <= QvmOpcode::Gef as u8
+        });
+        if predicate.instruction <= dispatcher_entry
+            || predicate.instruction >= end
+            || !seen.insert(predicate.instruction)
+            || opcode.is_none()
+            || !conditional
+        {
+            return Err(
+                "QVM weapon predicate is not a distinct conditional in its original dispatcher"
+                    .to_string(),
+            );
+        }
+    }
+    function_end(image, request_entry)?;
+    if predicates.is_empty()
+        || settled_count == 0
+        || accepted_count == 0
+        || !(0..QVM_MAX_PRIVATE_ARGUMENT_WORDS as i64).contains(&request_argument)
+    {
+        return Err("QVM weapon stage lacks its original decisions or settlement state".to_string());
+    }
+    Ok(())
+}
+
+/// Named-grant local frame (`give.named` in
+/// `primary-player-profile.ts`): offset at least 8, aligned,
+/// and inside the `give` function frame.
+pub fn check_named_grant_frame(offset: usize, frame: usize) -> Result<usize, String> {
+    if offset < 8 || offset % 4 != 0 || offset + 4 > frame {
+        return Err("named grant local exceeds its original function frame".to_string());
+    }
+    Ok(offset)
+}
+
+/// Intermission list (`readQvmPrimaryInput` in
+/// `primary-player-profile.ts`): declared integers as read
+/// (unbounded SaveReader integers).
+pub fn validate_intermission(values: &[i64]) -> Result<Vec<i64>, String> {
+    Ok(values.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -457,6 +457,221 @@ pub struct DeathBookkeeping {
     pub death_index: i32,
 }
 
+// ---------------------------------------------------------------------------
+// Body/combat application legs (`character.ts` `die` body writes,
+// `throwClientHead`, `bodyDie`, `respawned` body reset, `recordDamage`
+// combat accumulation). `die()` only books the state; these pure plans
+// turn that bookkeeping into the host body/combat writes so a live host
+// can execute them without re-deriving the source math.
+// ---------------------------------------------------------------------------
+
+/// Death body pose (`die` first step): level angles, flattened bounds,
+/// toss motion. `z` flatten is on the max corner only (source writes
+/// `bounds.max.z = -8`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DieBodyPose {
+    pub angles: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub motion: &'static str,
+    pub solid: &'static str,
+    pub can_take_damage: bool,
+}
+
+/// `die` body pose: yaw preserved, pitch/roll zeroed, max Z flattened
+/// to -8, motion toss, solid box. Always applied, even on repeat deaths.
+pub fn die_body_pose(
+    body_angles: [f64; 3],
+    body_bounds_min: [f64; 3],
+    body_bounds_max: [f64; 3],
+) -> DieBodyPose {
+    DieBodyPose {
+        angles: [0.0, body_angles[1], 0.0],
+        bounds_min: body_bounds_min,
+        bounds_max: [body_bounds_max[0], body_bounds_max[1], -8.0],
+        motion: "toss",
+        solid: "box",
+        can_take_damage: true,
+    }
+}
+
+/// Thrown client head body (`throwClientHead` / gib head leg): origin
+/// lifted 32, head bounds, bounce motion, no solid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GibHeadBody {
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub solid: &'static str,
+    pub motion: &'static str,
+    pub can_take_damage: bool,
+}
+
+/// Head leg from the gib storm bookkeeping: the impulse is the full
+/// `gib_velocity` draw (source adds it to the body velocity without the
+/// 0.5 gib scaling).
+pub fn gib_head_body(
+    body_origin: [f64; 3],
+    body_velocity: [f64; 3],
+    head_impulse: [f64; 3],
+) -> GibHeadBody {
+    GibHeadBody {
+        origin: [body_origin[0], body_origin[1], body_origin[2] + 32.0],
+        velocity: [
+            body_velocity[0] + head_impulse[0],
+            body_velocity[1] + head_impulse[1],
+            body_velocity[2] + head_impulse[2],
+        ],
+        bounds_min: [-16.0, -16.0, 0.0],
+        bounds_max: [16.0, 16.0, 16.0],
+        solid: "none",
+        motion: "bounce",
+        can_take_damage: false,
+    }
+}
+
+/// `bodyDie` fallback body (`bodyDie` when health < -40): drop 48, head
+/// throw, gib sound. Kept separate so the host can route foreign actors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyDiePlan {
+    pub drop_z: f64,
+    pub gib_sound: &'static str,
+    pub gib_count: i32,
+    pub gib_model: &'static str,
+}
+
+/// `bodyDie` plan: only when health is below the gib threshold.
+pub fn body_die_plan(health: f64) -> Option<BodyDiePlan> {
+    if health < GIB_HEALTH {
+        Some(BodyDiePlan {
+            drop_z: -48.0,
+            gib_sound: "misc/udeath.wav",
+            gib_count: GIB_COUNT,
+            gib_model: GIB_MEAT_MODEL,
+        })
+    } else {
+        None
+    }
+}
+
+/// Combat traits (`setTraits` legs) after a death/gib.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombatTraits {
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+}
+
+/// Traits after `die`: gibbed -> no damage; otherwise damage allowed.
+pub fn combat_traits_after_die(gibbed: bool, god: bool) -> CombatTraits {
+    CombatTraits {
+        can_take_damage: !gibbed,
+        invulnerable: god || gibbed,
+    }
+}
+
+/// Traits after `putInServer`: spectators take no damage; otherwise
+/// damage follows god.
+pub fn combat_traits_after_put_in_server(spectator: bool, god: bool) -> CombatTraits {
+    CombatTraits {
+        can_take_damage: !spectator,
+        invulnerable: god,
+    }
+}
+
+/// Respawn entity mirror (`respawned`): option model/skin restored,
+/// frame 0, effects 0, rerelease render flag, view height 22.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RespawnBodyReset {
+    pub model: String,
+    pub skin: i32,
+    pub frame: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub view_height: f64,
+}
+
+/// `respawned` body reset over the actor's option model/skin.
+pub fn respawn_body_reset(
+    option_model: &str,
+    option_skin: i32,
+    rerelease: bool,
+) -> RespawnBodyReset {
+    RespawnBodyReset {
+        model: option_model.to_string(),
+        skin: option_skin,
+        frame: 0,
+        effects: 0,
+        render_flags: if rerelease { 32768 } else { 0 },
+        view_height: RESPAWN_VIEW_HEIGHT,
+    }
+}
+
+/// `recordDamage` combat accumulation (`damageBlood` etc. + power-armor
+/// timestamp). Mirrors `Q2CharacterActor::record_damage` as a free leg so
+/// the player director can execute the same math over `Q2PlayerState`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_record_damage(
+    state: &mut crate::q2_player_rules::Q2PlayerState,
+    now: f64,
+    applied_damage: f64,
+    feedback: Option<DamageFeedback>,
+    request_knockback: f64,
+    point: [f64; 3],
+    is_death: bool,
+) {
+    if is_death {
+        return;
+    }
+    let blood = feedback.as_ref().map_or(applied_damage, |f| f.blood);
+    let armor = feedback.as_ref().map_or(0.0, |f| f.armor);
+    let power_armor = feedback.as_ref().map_or(0.0, |f| f.power_armor);
+    let knockback = feedback.as_ref().map_or(request_knockback, |f| f.knockback);
+    state.damage_blood += blood;
+    state.damage_armor += armor;
+    state.damage_power_armor += power_armor;
+    state.damage_knockback += knockback;
+    state.damage_from = point;
+    if power_armor > 0.0 {
+        state.power_armor_time = now + 0.2;
+    }
+}
+
+impl Q2CharacterActor {
+    /// `die` body pose application (host executes the pose write).
+    pub fn die_body_pose(
+        &self,
+        body_angles: [f64; 3],
+        body_bounds_min: [f64; 3],
+        body_bounds_max: [f64; 3],
+    ) -> DieBodyPose {
+        die_body_pose(body_angles, body_bounds_min, body_bounds_max)
+    }
+
+    /// Gib head leg from a `die` bookkeeping result (None when not gibbed).
+    pub fn gib_head_body_from(
+        &self,
+        bookkeeping: &DeathBookkeeping,
+        body_origin: [f64; 3],
+        body_velocity: [f64; 3],
+    ) -> Option<GibHeadBody> {
+        match (bookkeeping.head_model, bookkeeping.head_impulse) {
+            (Some(_), Some(impulse)) => Some(gib_head_body(body_origin, body_velocity, impulse)),
+            _ => None,
+        }
+    }
+
+    /// Combat traits for the current gib/god state.
+    pub fn combat_traits(&self) -> CombatTraits {
+        combat_traits_after_die(self.state.gibbed, self.state.god)
+    }
+
+    /// `respawned` body reset over this actor's option model/skin.
+    pub fn respawn_body_reset(&self) -> RespawnBodyReset {
+        respawn_body_reset(&self.option_model, self.option_skin, self.rerelease)
+    }
+}
+
 /// Checkpoint version.
 pub const CHARACTER_CHECKPOINT_VERSION: u32 = 1;
 

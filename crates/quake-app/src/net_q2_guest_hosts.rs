@@ -709,6 +709,62 @@ where
         let cvars = &self.core.cvars;
         expand_command_macros(text, |name| cvars.variable_string(name), print, CommandTextMode::Source)
     }
+
+    /// `supportsSourceWire` host leg (shared surface).
+    pub fn supports_source_wire(
+        &self,
+        readiness: crate::q2_guest_host::Q2GuestSourceWireReadiness,
+    ) -> crate::q2_guest_host::Q2GuestSourceWireSupport {
+        self.core.supports_source_wire(readiness)
+    }
+
+    /// `discovery.status` host leg.
+    pub fn discovery_status(&self) -> crate::q2_guest_host::Q2GuestDiscoveryStatus {
+        self.core.discovery_status()
+    }
+
+    /// `discovery.info` host leg.
+    pub fn discovery_info(&self) -> crate::q2_guest_host::Q2GuestDiscoveryInfo {
+        self.core.discovery_info()
+    }
+
+    /// `carriedPlayer` host leg: re-registers a carried client/actor.
+    pub fn carried_player(
+        &mut self,
+        client: ClientId,
+        actor: ActorId,
+    ) -> Q2ApplicationPlayer {
+        self.core.carried_player(client, actor)
+    }
+
+    /// `begin` host leg.
+    pub fn begin(&mut self, player: &Q2ApplicationPlayer) -> Result<(), String> {
+        self.core.begin(player)
+    }
+
+    /// `userinfo` host leg.
+    pub fn userinfo(&mut self, player: &Q2ApplicationPlayer, value: &str) -> Result<(), String> {
+        self.core.userinfo(player, value)
+    }
+
+    /// `command` host leg (tokenized `commandText` core).
+    pub fn command(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.core.command(player, name, args)
+    }
+
+    /// `commandText` host leg.
+    pub fn command_text(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+        text: &str,
+    ) -> Result<(), String> {
+        self.core.command_text(player, text)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,4 +1317,97 @@ where
         let cvars = &self.core.cvars;
         expand_command_macros(text, |name| cvars.variable_string(name), print, CommandTextMode::Source)
     }
+
+    /// `supportsSourceWire` host leg (shared surface).
+    pub fn supports_source_wire(
+        &self,
+        readiness: crate::q2_guest_host::Q2GuestSourceWireReadiness,
+    ) -> crate::q2_guest_host::Q2GuestSourceWireSupport {
+        self.core.supports_source_wire(readiness)
+    }
+
+    /// `discovery.status` host leg.
+    pub fn discovery_status(&self) -> crate::q2_guest_host::Q2GuestDiscoveryStatus {
+        self.core.discovery_status()
+    }
+
+    /// `discovery.info` host leg.
+    pub fn discovery_info(&self) -> crate::q2_guest_host::Q2GuestDiscoveryInfo {
+        self.core.discovery_info()
+    }
+
+    /// `carriedPlayer` host leg: re-registers a carried client/actor.
+    pub fn carried_player(
+        &mut self,
+        client: ClientId,
+        actor: ActorId,
+    ) -> Q2ApplicationPlayer {
+        self.core.carried_player(client, actor)
+    }
+
+    /// `begin` host leg.
+    pub fn begin(&mut self, player: &Q2ApplicationPlayer) -> Result<(), String> {
+        self.core.begin(player)
+    }
+
+    /// `userinfo` host leg.
+    pub fn userinfo(&mut self, player: &Q2ApplicationPlayer, value: &str) -> Result<(), String> {
+        self.core.userinfo(player, value)
+    }
+
+    /// `command` host leg (tokenized `commandText` core).
+    pub fn command(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+        name: &str,
+        args: &[String],
+    ) -> Result<(), String> {
+        self.core.command(player, name, args)
+    }
+
+    /// `commandText` host leg.
+    pub fn command_text(
+        &mut self,
+        player: &Q2ApplicationPlayer,
+        text: &str,
+    ) -> Result<(), String> {
+        self.core.command_text(player, text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host live-leg helpers shared by both editions.
+// ---------------------------------------------------------------------------
+
+/// `messageOptions` host leg (`Q2ApplicationServerHost.messageOptions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q2GuestMessageOptions {
+    pub max_config_strings: usize,
+    pub inventory_slots: usize,
+    pub max_clients: usize,
+}
+
+pub fn classic_message_options(max_clients: usize) -> Q2GuestMessageOptions {
+    Q2GuestMessageOptions {
+        max_config_strings: 2080,
+        inventory_slots: 256,
+        max_clients,
+    }
+}
+
+pub fn rerelease_message_options(max_clients: usize) -> Q2GuestMessageOptions {
+    Q2GuestMessageOptions {
+        max_config_strings: 12448,
+        inventory_slots: 256,
+        max_clients,
+    }
+}
+
+/// Classic `frame(milliseconds)` cadence gate: only 100ms (the source
+/// `RunFrame` cadence) is valid.
+pub fn classic_frame_cadence_ok(milliseconds: f64) -> Result<(), String> {
+    if milliseconds != 100.0 {
+        return Err("API 3 RunFrame requires the source 100ms cadence".to_string());
+    }
+    Ok(())
 }

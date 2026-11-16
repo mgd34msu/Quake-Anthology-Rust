@@ -271,6 +271,107 @@ pub trait CombatBridgeHost {
     fn knockback(&self) -> f64;
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: Q3CombatBridge struct over GameplayAuthority.
+// Ports `src/content/q3/base/combat-bridge.ts` (`Q3CombatBridge`) live wiring:
+// `context` / `policy()` / `beforeReaction` / `attack` provenance /
+// `dispatch` call stack. The `GameplayAuthority` itself lives in
+// `quake-world`; `quake-content` cannot depend on it, so the authority
+// surface is represented by the scalar `CombatBridgeHost` above plus the
+// `CombatBridge` sequence guard. This struct is the host wiring layer the
+// TS `Q3CombatBridge` provides (shared authority + policy derivation).
+// ---------------------------------------------------------------------------
+
+/// Attack provenance (`attack` closure return).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombatAttack {
+    pub sequence: i64,
+    pub time: i32,
+    pub means_of_death: i32,
+    pub damage_flags: i32,
+}
+
+/// One in-flight damage call on the dispatch stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatCall {
+    pub target_slot: usize,
+    pub attacker_slot: usize,
+}
+
+/// Live bridge orchestrating the shared authority policy.
+#[derive(Debug, Default)]
+pub struct Q3CombatBridge {
+    inner: CombatBridge,
+    stack: Vec<CombatCall>,
+}
+
+impl Q3CombatBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sequence(&self) -> i64 {
+        self.inner.sequence()
+    }
+
+    pub fn call_depth(&self) -> usize {
+        self.inner.call_depth()
+    }
+
+    /// `attack` closure: next provenance sequence.
+    pub fn attack(&mut self, host: &impl CombatBridgeHost, means_of_death: i32, damage_flags: i32) -> CombatAttack {
+        CombatAttack {
+            sequence: self.inner.attack_sequence(),
+            time: host.time(),
+            means_of_death,
+            damage_flags,
+        }
+    }
+
+    /// `dispatch` closure: push, run, pop (finally in TS).
+    pub fn dispatch<R>(&mut self, call: CombatCall, operation: impl FnOnce(&mut Self) -> R) -> R {
+        self.stack.push(call);
+        self.inner.enter_call();
+        let result = operation(self);
+        self.inner.leave_call();
+        self.stack.pop();
+        result
+    }
+
+    pub fn current_call(&self) -> Option<&CombatCall> {
+        self.stack.last()
+    }
+
+    /// `captureSaveState` / `restoreSaveState` (guarded by the call stack).
+    pub fn capture_save_state(&self) -> Result<SaveState, String> {
+        self.inner.capture_save_state()
+    }
+
+    pub fn restore_save_state(&mut self, state: SaveState) -> Result<(), String> {
+        self.inner.restore_save_state(state)
+    }
+
+    /// `policy()` context derivation: build the combat context from raw
+    /// host scalars plus the damage request cause.
+    pub fn policy_context(&self, host: &impl CombatBridgeHost, inputs: &mut CombatContextInputs) -> CombatContext {
+        inputs.time = host.time();
+        inputs.intermission_queued = host.intermission_queued();
+        inputs.knockback_scale = host.knockback();
+        inputs.friendly_fire = host.friendly_fire();
+        inputs.product = host.product();
+        derive_combat_context(inputs)
+    }
+
+    /// `beforeReaction` routing: Q3 calls vs foreign feedback is a host
+    /// decision; this helper reports which path the current call takes.
+    pub fn reacts_to_q3_call(&self, decision_target_slot: usize, cause_is_q3: bool) -> bool {
+        cause_is_q3
+            && self
+                .current_call()
+                .is_some_and(|call| call.target_slot == decision_target_slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

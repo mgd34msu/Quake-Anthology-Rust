@@ -993,6 +993,256 @@ pub fn give_q2_start_items(
     crate::sim_physics_player::give_q2_start_items(inventory, actor, expression)
 }
 
+// ---------------------------------------------------------------------------
+// Live execution completion: strategy overrides executing guest memory.
+// The TS strategies read their guest prefixes directly in these legs:
+// `Q2NativeStrategy.guestGrounded/guestClientView/teleportBits`
+// (`playerState(slot).movement.flags & 32`),
+// `Q3QvmStrategy.guestGrounded/guestClientView/teleportBits`
+// (`groundEntityNumber`/`movementFlags & 4`), `outputsSuspended`
+// (`movement.type === 4|6`), `weaponVisible` (`gunIndex !== 0`),
+// `guestHealth` (`stats[0]`), and `playerAvailable` record gates.
+// These execute the same probes against `GuestMemory` bytes so the
+// routed helpers (`teleport_bits_for_kind`/`player_available_for_kind`)
+// run over live guest state instead of caller-supplied scalars.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Source-strategy live execution completion: overrides that execute guest
+// memory (Q2-native/Q3-QVM guest legs) plus the step-route driver.
+// ---------------------------------------------------------------------------
+
+use quake_guest::memory::GuestMemory;
+
+/// Live guest-view row (`guestClientView` return).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuestClientViewRow {
+    pub view_offset: [f32; 3],
+    pub crouched: bool,
+}
+
+/// `guestGrounded` executing classic guest memory: the edict's
+/// `client` pointer must be live, then `pm_flags & 4`.
+pub fn guest_grounded_classic_memory(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<Option<bool>, String> {
+    let client = crate::sim_guest_services::classic_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    Ok(Some(crate::sim_guest_services::classic_player_grounded(memory, client)?))
+}
+
+/// `guestClientView` executing classic guest memory.
+pub fn guest_client_view_classic_memory(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<Option<GuestClientViewRow>, String> {
+    let client = crate::sim_guest_services::classic_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    let view = crate::sim_guest_services::classic_player_view(memory, client)?;
+    Ok(Some(GuestClientViewRow { view_offset: view.view_offset, crouched: view.crouched }))
+}
+
+/// `guestGrounded` executing rerelease guest memory (`pm_flags & 4` on
+/// the 16-bit rerelease `pm_flags`).
+pub fn guest_grounded_rerelease_memory(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<Option<bool>, String> {
+    let client = crate::sim_guest_services::rerelease_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    Ok(Some(crate::sim_guest_services::rerelease_player_grounded(memory, client)?))
+}
+
+/// `guestClientView` executing rerelease guest memory: the public
+/// `viewOffset` plus `viewHeight` folded into z, crouched from flag bit 1.
+pub fn guest_client_view_rerelease_memory(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<Option<GuestClientViewRow>, String> {
+    let client = crate::sim_guest_services::rerelease_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    let view = crate::sim_guest_services::rerelease_player_view(memory, client)?;
+    Ok(Some(GuestClientViewRow {
+        view_offset: [view.view_offset[0], view.view_offset[1], view.view_offset[2] + view.view_height as f32],
+        crouched: (view.movement_flags & 1) != 0,
+    }))
+}
+
+/// `teleportBits` executing classic guest memory
+/// (`movement.flags & 32`, Q2-native leg).
+pub fn teleport_bits_classic_memory(memory: &GuestMemory, client: u64) -> Result<i32, String> {
+    let state = crate::sim_guest_services::classic_player_state(memory, client)?;
+    Ok(state.movement_flags as i32 & 32)
+}
+
+/// `teleportBits` executing rerelease guest memory: rerelease
+/// `pm_flags` (16-bit) masked by 32.
+pub fn teleport_bits_rerelease_memory(memory: &GuestMemory, client: u64) -> Result<i32, String> {
+    let flags = crate::sim_guest_services::rerelease_player_movement_flags(memory, client)?;
+    Ok(flags as i32 & 32)
+}
+
+/// Q3-QVM `teleportBits` leg (`flags & 4`) executing a QVM pm_flags word.
+pub fn teleport_bits_qvm_flags(movement_flags: i32) -> i32 {
+    movement_flags & 4
+}
+
+/// Why a record is unavailable for `playerAvailable` evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestAvailability {
+    Available,
+    NoRecord,
+    GuestNotReady,
+    Dead,
+}
+
+/// `playerAvailable` executing the Q2-native gate over guest memory:
+/// a live client pointer plus the native-ready callable.
+pub fn player_available_q2_native_memory(
+    memory: &GuestMemory,
+    edict: u64,
+    native_ready: bool,
+) -> Result<GuestAvailability, String> {
+    match crate::sim_guest_services::classic_client_pointer(memory, edict)? {
+        None => Ok(GuestAvailability::NoRecord),
+        Some(_) if !native_ready => Ok(GuestAvailability::GuestNotReady),
+        Some(_) => Ok(GuestAvailability::Available),
+    }
+}
+
+/// `playerAvailable` executing the Q3-QVM gate: live client pointer,
+/// positive guest health, and QVM readiness.
+pub fn player_available_q3_qvm_memory(
+    memory: &GuestMemory,
+    edict: u64,
+    guest_ready: bool,
+) -> Result<GuestAvailability, String> {
+    let client = crate::sim_guest_services::rerelease_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(GuestAvailability::NoRecord);
+    };
+    let state = crate::sim_guest_services::rerelease_player_state(memory, client)?;
+    if state.stats[0] as i32 <= 0 {
+        return Ok(GuestAvailability::Dead);
+    }
+    if !guest_ready {
+        return Ok(GuestAvailability::GuestNotReady);
+    }
+    Ok(GuestAvailability::Available)
+}
+
+/// `outputsSuspended` executing classic guest memory: the player is in
+/// the classic-death movement type (4) ...
+pub fn outputs_suspended_classic(movement_type: i32) -> bool {
+    movement_type == 4
+}
+
+/// `outputsSuspended` executing rerelease guest memory (type 6).
+pub fn outputs_suspended_rerelease(movement_type: i32) -> bool {
+    movement_type == 6
+}
+
+/// `weaponVisible` executing guest memory: `gunIndex != 0` plus the
+/// native weapon availability gate.
+pub fn weapon_visible_guest(gun_index: i32, available: bool) -> bool {
+    gun_index != 0 && available
+}
+
+/// `guestWeaponViews` leg: only the guest-UI strategies draw first-person
+/// weapon models without shared player state.
+pub fn guest_weapon_views_for_kind(kind: &str) -> bool {
+    matches!(kind, "q2-native" | "q2Native" | "q3-qvm" | "q3Qvm")
+}
+
+/// `guestHealth` executing rerelease guest memory: `stats[0]`.
+pub fn guest_health_rerelease_memory(
+    memory: &GuestMemory,
+    edict: u64,
+) -> Result<Option<i32>, String> {
+    let client = crate::sim_guest_services::rerelease_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    let state = crate::sim_guest_services::rerelease_player_state(memory, client)?;
+    Ok(Some(state.stats[0] as i32))
+}
+
+/// `setGuestHealth` executing rerelease guest memory: writes `stats[0]`.
+pub fn set_guest_health_rerelease_memory(
+    memory: &mut GuestMemory,
+    edict: u64,
+    health: i32,
+) -> Result<bool, String> {
+    let client = crate::sim_guest_services::rerelease_client_pointer(memory, edict)?;
+    let Some(client) = client else {
+        return Ok(false);
+    };
+    memory
+        .write_bytes(client + 166, &(health as i16).to_le_bytes())
+        .map(|_| true)
+        .map_err(|e| format!("guest health write failed: {e:?}"))
+}
+
+/// `stepRoute()` leg driver: `native` runs the guest run-frame closure,
+/// `awaited` awaits the guest step closure, `shared` runs the shared
+/// step closure. The shell owns all three; this is the dispatch the
+/// strategy layer routes through.
+pub enum StepRouteAction {
+    Native,
+    Awaited,
+    Shared,
+}
+
+pub fn step_action_for_kind(kind: &str) -> StepRouteAction {
+    match step_route_for_kind(kind) {
+        "native" => StepRouteAction::Native,
+        "awaited" => StepRouteAction::Awaited,
+        _ => StepRouteAction::Shared,
+    }
+}
+
+/// Drive one step by route: exactly one closure runs.
+pub fn drive_step_route<T>(
+    kind: &str,
+    native: impl FnOnce() -> T,
+    awaited: impl FnOnce() -> T,
+    shared: impl FnOnce() -> T,
+) -> T {
+    match step_action_for_kind(kind) {
+        StepRouteAction::Native => native(),
+        StepRouteAction::Awaited => awaited(),
+        StepRouteAction::Shared => shared(),
+    }
+}
+
+/// `finishFrame`/`afterStep`/`syncGravity`/`settles` combined gate for
+/// one step: which pre/post legs this kind runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLegs {
+    pub sync_gravity: bool,
+    pub settles: bool,
+    pub after_step: bool,
+    pub finish_frame: bool,
+}
+
+pub fn step_legs_for_kind(kind: &str) -> StepLegs {
+    StepLegs {
+        sync_gravity: sync_gravity_for_kind(kind),
+        settles: settles_for_kind(kind),
+        after_step: true,
+        finish_frame: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

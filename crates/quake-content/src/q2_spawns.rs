@@ -282,6 +282,318 @@ pub const COOP_CREATION_SPOTS: [(f64, f64, f64); 3] = [
 ];
 pub const COOP_VIEW_ANGLES: [f64; 3] = [0.0, 90.0, 0.0];
 
+// ---------------------------------------------------------------------------
+// `Q2PlayerSpawnCallbacks` table + spawn-module execution + coop thinks.
+// Port of `src/content/q2/base/player/spawns.ts` (`q2PlayerSpawnCallbacks`,
+// `q2PlayerSpawns.spawn`, `SP_CreateCoopSpots`, `SP_FixCoopSpots`,
+// `q2PlayersRange`, `q2KillBox`). Pure routing lives above; this layer is
+// the live execution the host runs (schedule/remove/model/bounds/solid/
+// show) plus the live registry. Entity lookup stays a host seam modeled
+// as slices in source-slot order.
+// ---------------------------------------------------------------------------
+
+/// Think callback creating the security coop spots (`SP_CreateCoopSpots`).
+pub const SP_CREATE_COOP_SPOTS: &str = "SP_CreateCoopSpots";
+/// Think callback fixing a coop spot's targetname (`SP_FixCoopSpots`).
+pub const SP_FIX_COOP_SPOTS: &str = "SP_FixCoopSpots";
+/// `q2PlayerSpawnCallbacks.think` keys.
+pub const PLAYER_SPAWN_THINK: &[&str] = &[SP_CREATE_COOP_SPOTS, SP_FIX_COOP_SPOTS];
+/// Deathmatch spot model/skin (`info_player_deathmatch` in deathmatch).
+pub const DM_SPOT_MODEL: &str = "models/objects/dmspot/tris.md2";
+pub const DM_SPOT_SKIN: i32 = 1;
+pub const DM_SPOT_BOUNDS_MIN: [f64; 3] = [-32.0, -32.0, -24.0];
+pub const DM_SPOT_BOUNDS_MAX: [f64; 3] = [32.0, 32.0, -16.0];
+
+/// One coop creation spot (`SP_CreateCoopSpots` body).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoopCreationSpot {
+    pub classname: &'static str,
+    pub targetname: &'static str,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// `SP_CreateCoopSpots` execution plan (three `info_player_coop` spots).
+pub fn coop_creation_spots() -> [CoopCreationSpot; 3] {
+    [
+        CoopCreationSpot {
+            classname: "info_player_coop",
+            targetname: COOP_CREATION_TARGET,
+            origin: [COOP_CREATION_SPOTS[0].0, COOP_CREATION_SPOTS[0].1, COOP_CREATION_SPOTS[0].2],
+            angles: COOP_VIEW_ANGLES,
+        },
+        CoopCreationSpot {
+            classname: "info_player_coop",
+            targetname: COOP_CREATION_TARGET,
+            origin: [COOP_CREATION_SPOTS[1].0, COOP_CREATION_SPOTS[1].1, COOP_CREATION_SPOTS[1].2],
+            angles: COOP_VIEW_ANGLES,
+        },
+        CoopCreationSpot {
+            classname: "info_player_coop",
+            targetname: COOP_CREATION_TARGET,
+            origin: [COOP_CREATION_SPOTS[2].0, COOP_CREATION_SPOTS[2].1, COOP_CREATION_SPOTS[2].2],
+            angles: COOP_VIEW_ANGLES,
+        },
+    ]
+}
+
+/// `SP_CreateCoopSpots` think execution (host creates the spots).
+pub fn execute_create_coop_spots() -> [CoopCreationSpot; 3] {
+    coop_creation_spots()
+}
+
+/// `SP_FixCoopSpots` think execution: nearest qualifying start spot wins,
+/// copies its targetname when it differs (case-insensitive).
+pub fn execute_fix_coop_spots(
+    self_origin: [f64; 3],
+    self_targetname: &str,
+    starts: &[([f64; 3], &str)],
+) -> Option<String> {
+    fix_coop_targetname(self_origin, self_targetname, starts)
+}
+
+/// Whether `q2PlayerSpawns.spawn` accepts the classname (TS `return true`).
+pub fn spawn_module_accepts(classname: &str) -> bool {
+    matches!(
+        classname,
+        "info_player_start"
+            | "info_player_deathmatch"
+            | "info_player_coop"
+            | "info_player_intermission"
+    )
+}
+
+/// Live spawn-module execution (`q2PlayerSpawns.spawn`). Schedule, remove,
+/// model/bounds/solid/show decisions are returned as a plan; the host
+/// executes the writes and schedules the thinks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnExecution {
+    /// TS `spawn` return: true accepted (including removes), false
+    /// unsupported classname.
+    pub accepted: bool,
+    pub remove: bool,
+    /// Scheduled think `(name, delay)`; `None` = no schedule.
+    pub schedule: Option<(&'static str, f64)>,
+    pub model: Option<&'static str>,
+    pub skin: Option<i32>,
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    pub solid: Option<&'static str>,
+    pub show: bool,
+}
+
+/// `q2PlayerSpawns.spawn` execution over a classname/mode/map triple.
+pub fn execute_player_spawn(classname: &str, mode: &str, map_name: &str) -> SpawnExecution {
+    match player_spawn_dispatch(classname, mode, map_name) {
+        SpawnDispatch::Start { schedule_creation } => SpawnExecution {
+            accepted: true,
+            remove: false,
+            schedule: if schedule_creation {
+                Some((SP_CREATE_COOP_SPOTS, COOP_THINK_DELAY))
+            } else {
+                None
+            },
+            model: None,
+            skin: None,
+            bounds: None,
+            solid: None,
+            show: false,
+        },
+        SpawnDispatch::DeathmatchSpot { model, skin } => SpawnExecution {
+            accepted: true,
+            remove: false,
+            schedule: None,
+            model: Some(model),
+            skin: Some(skin),
+            bounds: Some((DM_SPOT_BOUNDS_MIN, DM_SPOT_BOUNDS_MAX)),
+            solid: Some("box"),
+            show: true,
+        },
+        SpawnDispatch::CoopSpot { schedule_fix } => SpawnExecution {
+            accepted: true,
+            remove: false,
+            schedule: if schedule_fix {
+                Some((SP_FIX_COOP_SPOTS, COOP_THINK_DELAY))
+            } else {
+                None
+            },
+            model: None,
+            skin: None,
+            bounds: None,
+            solid: None,
+            show: false,
+        },
+        SpawnDispatch::Intermission => SpawnExecution {
+            accepted: true,
+            remove: false,
+            schedule: None,
+            model: None,
+            skin: None,
+            bounds: None,
+            solid: None,
+            show: false,
+        },
+        SpawnDispatch::Remove => SpawnExecution {
+            accepted: true,
+            remove: true,
+            schedule: None,
+            model: None,
+            skin: None,
+            bounds: None,
+            solid: None,
+            show: false,
+        },
+        SpawnDispatch::Unsupported => SpawnExecution {
+            accepted: false,
+            remove: false,
+            schedule: None,
+            model: None,
+            skin: None,
+            bounds: None,
+            solid: None,
+            show: false,
+        },
+    }
+}
+
+/// Closest live-player distance to a spot (`q2PlayersRange`).
+/// `player_origins` holds only live, connected origins; empty -> 9999999.
+pub fn players_range(spot: [f64; 3], player_origins: &[[f64; 3]]) -> f64 {
+    if player_origins.is_empty() {
+        return NO_PLAYER_RANGE;
+    }
+    let mut closest = f64::INFINITY;
+    for &o in player_origins {
+        let d = ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
+        if d < closest {
+            closest = d;
+        }
+    }
+    if closest.is_infinite() {
+        NO_PLAYER_RANGE
+    } else {
+        closest
+    }
+}
+
+/// `q2KillBox` trace mask (`0x2010003`).
+pub const KILL_BOX_MASK: i32 = 0x2010003;
+
+/// One `q2KillBox` trace iteration outcome (host supplies the trace).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillBoxStep {
+    Finish(bool),
+    Damage(u32),
+}
+
+/// `q2KillBox` trace step.
+pub fn kill_box_step(hit_actor: Option<u32>, start_solid: bool) -> KillBoxStep {
+    match hit_actor {
+        None => KillBoxStep::Finish(!start_solid),
+        Some(actor) => KillBoxStep::Damage(actor),
+    }
+}
+
+/// Post-damage `q2KillBox` check (`isLive` + solid query, host-supplied).
+pub fn kill_box_after_damage(is_live: bool, has_entity: bool, solid_is_none: bool) -> bool {
+    !(is_live && (!has_entity || !solid_is_none))
+}
+
+/// Host seam for the spawn director. All reads are defaulted so existing
+/// hosts keep compiling; a live world overrides the decisions it owns.
+pub trait Q2SpawnHost {
+    fn mode(&self) -> &str {
+        ""
+    }
+    fn map_name(&self) -> &str {
+        ""
+    }
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+}
+
+/// Spawn director: spawn-module execution, coop thinks and selection over
+/// the host. Spot geometry stays host-owned; the director routes modes and
+/// composes the pure selectors above.
+#[derive(Clone, Debug, Default)]
+pub struct Q2PlayerSpawnsDirector;
+
+impl Q2PlayerSpawnsDirector {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// `q2PlayerSpawns.spawn` execution for one entity.
+    pub fn spawn(&self, host: &dyn Q2SpawnHost, classname: &str) -> SpawnExecution {
+        execute_player_spawn(classname, host.mode(), host.map_name())
+    }
+
+    /// `SP_CreateCoopSpots` execution.
+    pub fn create_coop_spots(&self) -> [CoopCreationSpot; 3] {
+        execute_create_coop_spots()
+    }
+
+    /// `SP_FixCoopSpots` execution.
+    pub fn fix_coop_spots(
+        &self,
+        self_origin: [f64; 3],
+        self_targetname: &str,
+        starts: &[([f64; 3], &str)],
+    ) -> Option<String> {
+        execute_fix_coop_spots(self_origin, self_targetname, starts)
+    }
+
+    /// `selectQ2Spawn` execution over per-family slices.
+    pub fn select_spawn<'a>(
+        &self,
+        host: &mut dyn Q2SpawnHost,
+        dm512: bool,
+        slot: i32,
+        spawn_point: &str,
+        dm_ranges: &[f64],
+        coop_targetnames: &[&'a str],
+        start_targetnames: &[&'a str],
+    ) -> Result<(SpawnFamily, usize), String> {
+        let random = host.random();
+        let mode = host.mode().to_string();
+        let map = host.map_name().to_string();
+        select_q2_spawn(
+            &mode,
+            dm512,
+            slot,
+            spawn_point,
+            dm_ranges,
+            random,
+            coop_targetnames,
+            start_targetnames,
+            &map,
+        )
+    }
+
+    /// `q2PlayersRange` execution.
+    pub fn players_range(&self, spot: [f64; 3], player_origins: &[[f64; 3]]) -> f64 {
+        players_range(spot, player_origins)
+    }
+
+    /// `q2KillBox` single trace step.
+    pub fn kill_box_step(&self, hit_actor: Option<u32>, start_solid: bool) -> KillBoxStep {
+        kill_box_step(hit_actor, start_solid)
+    }
+}
+
+/// Register the player spawn think callbacks into the live registry
+/// (`q2PlayerSpawnCallbacks.think`). Duplicate names fail closed via the
+/// underlying `SourceCallbacks` guard.
+pub fn register_player_spawns(
+    registry: &mut crate::q2_live_callbacks::Q2LiveCallbacks,
+) -> Result<(), String> {
+    use crate::q2_callbacks::CallbackFamily;
+    for name in PLAYER_SPAWN_THINK {
+        registry.register_family(CallbackFamily::Think, &[(*name, *name)])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod spawn_tests {
     use super::*;
