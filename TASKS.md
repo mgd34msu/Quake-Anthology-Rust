@@ -519,6 +519,30 @@ crate-by-crate (orchestrator + Ember fix workers). Next:
 run test suites crate-by-crate and fix failures, port
 platform/controller.ts, close host-wiring partials, Task K.
 
+## Re-audit #7 (after closures batch 2, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,102 (51.5%), partial 1,018, stub 3,
+missing 15. Weighted completion 75.4%.
+Goal % = strict ported share = **52%**.
+
+Auditor strictness drifted stricter again in compat/app
+clusters (compat 205→49, app-sim 121→9 ported on seam-hosted
+live classes; compile+tests unchanged and green: 6,681 tests
+passing). Per-cluster trends under each auditor's own reading:
+q1 191P, world 334P, foundations 263P are the solid core.
+
+Per cluster P/Pa/S/M: q1 191/18/0/0 · q2a 55/77/0/0 ·
+q2b 65/87/0/0 · q3+rest 104/113/0/1 · compat+guest 49/216/0/10 ·
+app-sim 9/197/0/3 · app-rest+ui 32/196/3/0 ·
+world/move/render/net/bots 334/83/0/0 · foundations 263/31/0/1.
+
+Missing (15): 9 compat/guest barrels (index.ts re-exports —
+covered by lib.rs pub mods, auditor artifact), rerelease
+world-text live class, mods/selection.ts ModSelectionSet,
+bootstrap/network q1/q2/q3 transport classes, types/png.d.ts.
+Stubs (3): app-rest seat-factory, world-replacement rollback,
+component-client-save.
+
 ## Re-audit #6 (after host-wiring batch, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,357 (63.5%), partial 777, stub 2,
