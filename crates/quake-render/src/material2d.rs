@@ -7,18 +7,20 @@
 //! with the viewport NDC projection and no fog, and force the
 //! batch state to always-test / no-write / unculled.
 //!
-//! Remap selection (`currentRemap` in TS) is a caller-supplied
-//! seam: the staged contracts have no `CompiledMaterial` to
-//! `RegisteredSceneMaterial` bridge, so the caller resolves the
-//! remap (if any) through
-//! [`crate::material_registrations::SceneMaterialRegistrations`]
-//! and passes the replacement material with its time offset.
+//! Remap selection (`currentRemap` in TS) resolves through
+//! [`crate::material_registrations::SceneMaterialRegistrations`]:
+//! [`prepare_material_text_live`] executes the TS lookup by shader
+//! name + registration and bridges the replacement's
+//! `RegisteredSceneMaterial` back to its `CompiledMaterial` through
+//! the caller's registry lookup; [`prepare_material_text`] keeps
+//! the pre-resolved form.
 
+use crate::material_registrations::SceneMaterialRegistrations;
 use crate::materials::compile::CompiledMaterial;
 use crate::materials::evaluate::{prepare_material_batches, MaterialDrawContext};
 use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
 use crate::materials::legacy::LegacyDrawBatch;
-use crate::submissions::{CullMode, DepthTest, Rect};
+use crate::submissions::{CullMode, DepthTest, Rect, RegisteredSceneMaterial, ShaderRegistration};
 use crate::text_draw2d::{clip_picture, TextureRect};
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use std::rc::Rc;
@@ -137,6 +139,35 @@ pub fn prepare_material_text<'a>(
             batch
         })
         .collect()
+}
+
+/// `prepareMaterialText` in `render/commands/material2d.ts`, full
+/// execution including its internal `currentRemap(original)`:
+/// resolve the effective remap for `registration` under the
+/// picture's shader name, bridge the replacement material to its
+/// compiled form via `compiled_of` (the scene registry's
+/// `compiled_material` lookup), and evaluate with the remap's
+/// time offset. Without a registration — or when the bridge
+/// misses — the original material evaluates, as a non-handle
+/// material does in TS (`currentRemap` returns null).
+pub fn prepare_material_text_live<'a>(
+    draw: &MaterialTextDraw,
+    viewport: &Rect,
+    context: &MaterialDrawContext<'a>,
+    registrations: Option<&SceneMaterialRegistrations>,
+    registration: Option<&ShaderRegistration>,
+    compiled_of: &dyn Fn(&RegisteredSceneMaterial) -> Option<CompiledMaterial>,
+) -> Vec<LegacyDrawBatch> {
+    let resolved = registrations.zip(registration).and_then(|(scene, registration)| {
+        let remap = scene.current_remap_by(registration, &draw.picture.name)?;
+        compiled_of(&remap.material).map(|compiled| (compiled, remap.time_offset))
+    });
+    match &resolved {
+        Some((compiled, time_offset)) => {
+            prepare_material_text(draw, viewport, context, Some((compiled, *time_offset)))
+        }
+        None => prepare_material_text(draw, viewport, context, None),
+    }
 }
 
 #[cfg(test)]

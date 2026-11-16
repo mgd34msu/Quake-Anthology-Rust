@@ -892,15 +892,22 @@ mod class_registration_tests {
 
 // ---------------------------------------------------------------------------
 // Live angular motion (`Q2AngularMotion` in `foundation/angular-motion.ts`):
-// `moveTo` / `AngleMove_Begin` / `AngleMove_Final` / `AngleMove_Done`,
-// executing in-crate against an in-memory world (trait seam). The float
-// kernels above (`angular_start_speed`, `angular_final_velocity`) are
-// reused verbatim; `begin` inlines `angular_begin`'s math so the ramped
-// speed persists on the runtime, exactly like TS `state.speed`.
+// `callbacks` / `moveTo` / `AngleMove_Begin` / `AngleMove_Final` /
+// `AngleMove_Done`, executing in-crate against an in-memory world (trait
+// seam). Think names derive from the instance callback prefix exactly
+// like the TS `callbacks` getter, `moveTo` registers them before
+// recording the move, and [`AngularMotionLive::dispatch_think`]
+// executes a scheduled think by name. The float kernels above
+// (`angular_start_speed`, `angular_final_velocity`) are reused verbatim;
+// `begin` inlines `angular_begin`'s math so the ramped speed persists
+// on the runtime, exactly like TS `state.speed`.
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
 
+/// Default callback prefix (`Q2AngularMotion` constructor default
+/// `callbackPrefix = "q2:angular"`).
+pub const ANGULAR_CALLBACK_PREFIX: &str = "q2:angular";
 /// Think name (`Q2AngularMotion.callbacks`): angular begin.
 pub const ANGULAR_THINK_BEGIN: &str = "q2:angular/AngleMove_Begin";
 /// Think name (`Q2AngularMotion.callbacks`): angular final leg.
@@ -918,9 +925,16 @@ pub struct AngularMoveRuntime {
     pub done: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AngularMotionLive {
+    callback_prefix: String,
     moves: HashMap<u32, AngularMoveRuntime>,
+}
+
+impl Default for AngularMotionLive {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// In-memory world seam the angular steppers execute against
@@ -942,14 +956,94 @@ pub trait AngularMotionWorld {
     fn am_is_anchor(&self, slot: u32) -> bool;
     /// Schedule the slot's next think.
     fn am_schedule(&mut self, slot: u32, delay: f64, think: &str);
+    /// Register this instance's think callbacks (TS
+    /// `game.sourceCallbacks.register(this.callbacks)`, the first
+    /// statement of `moveTo`). The default keeps hosts that
+    /// pre-register the default-prefixed names working unchanged.
+    fn am_register_think_callbacks(&mut self, _names: &[String]) -> Result<(), String> {
+        Ok(())
+    }
     /// Run the `done` callback after `AngleMove_Done`.
     fn am_run_done(&mut self, slot: u32, done: &str) -> Result<(), String>;
 }
 
 impl AngularMotionLive {
-    /// Empty live table.
+    /// Empty live table with the default callback prefix
+    /// (`constructor(callbackPrefix = "q2:angular")`).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_callback_prefix(ANGULAR_CALLBACK_PREFIX)
+    }
+
+    /// Empty live table with a caller callback prefix (TS
+    /// `Q2AngularMotion(callbackPrefix)`, e.g. the mover module's
+    /// `"q2:foundation/angular"` instance).
+    pub fn with_callback_prefix(callback_prefix: &str) -> Self {
+        Self {
+            callback_prefix: callback_prefix.to_string(),
+            moves: HashMap::new(),
+        }
+    }
+
+    /// This instance's callback prefix.
+    pub fn callback_prefix(&self) -> &str {
+        &self.callback_prefix
+    }
+
+    /// `AngleMove_Begin` think name for this instance's prefix.
+    pub fn begin_think_name(&self) -> String {
+        format!("{}/AngleMove_Begin", self.callback_prefix)
+    }
+
+    /// `AngleMove_Final` think name for this instance's prefix.
+    pub fn final_think_name(&self) -> String {
+        format!("{}/AngleMove_Final", self.callback_prefix)
+    }
+
+    /// `AngleMove_Done` think name for this instance's prefix.
+    pub fn done_think_name(&self) -> String {
+        format!("{}/AngleMove_Done", self.callback_prefix)
+    }
+
+    /// Think names of the `callbacks` getter, in source record order
+    /// (`AngleMove_Done`, `AngleMove_Final`, `AngleMove_Begin`).
+    pub fn think_names(&self) -> [String; 3] {
+        [
+            self.done_think_name(),
+            self.final_think_name(),
+            self.begin_think_name(),
+        ]
+    }
+
+    /// `callbacks` getter (`Q2CallbackDefinitions` think leg): the
+    /// three prefixed think names as `(name, handle)` definitions,
+    /// the handle being the source name itself.
+    pub fn callbacks(&self) -> Vec<(String, String)> {
+        self.think_names()
+            .into_iter()
+            .map(|name| (name.clone(), name))
+            .collect()
+    }
+
+    /// Execute one scheduled think by name: this instance's
+    /// `AngleMove_Begin` / `AngleMove_Final` / `AngleMove_Done`
+    /// steppers run and the result is `Ok(true)`; any other name is
+    /// not this instance's callback (`Ok(false)`).
+    pub fn dispatch_think(
+        &mut self,
+        world: &mut dyn AngularMotionWorld,
+        slot: u32,
+        name: &str,
+    ) -> Result<bool, String> {
+        if name == self.begin_think_name() {
+            self.begin(world, slot)?;
+        } else if name == self.final_think_name() {
+            self.final_step(world, slot)?;
+        } else if name == self.done_think_name() {
+            self.done_step(world, slot)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// True when an angular move is active for the slot.
@@ -957,7 +1051,10 @@ impl AngularMotionLive {
         self.moves.contains_key(&slot)
     }
 
-    /// `moveTo`: start an angular move to `destination` ending in `done`.
+    /// `moveTo`: register this instance's think callbacks, record the
+    /// move at the rerelease start speed, zero the angular velocity,
+    /// then run `AngleMove_Begin` immediately for the team anchor or
+    /// schedule it one frame out.
     pub fn move_to(
         &mut self,
         world: &mut dyn AngularMotionWorld,
@@ -966,6 +1063,8 @@ impl AngularMotionLive {
         destination: [f64; 3],
         done: &str,
     ) -> Result<(), String> {
+        let names = self.think_names();
+        world.am_register_think_callbacks(&names)?;
         let (entity_speed, accel) = world
             .am_entity_rates(slot)
             .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
@@ -988,7 +1087,7 @@ impl AngularMotionLive {
             self.begin(world, slot)
         } else {
             let frame = world.am_frame_seconds();
-            world.am_schedule(slot, frame, ANGULAR_THINK_BEGIN);
+            world.am_schedule(slot, frame, &self.begin_think_name());
             Ok(())
         }
     }
@@ -1000,14 +1099,13 @@ impl AngularMotionLive {
         slot: u32,
     ) -> Result<(), String> {
         let frame = world.am_frame_seconds();
+        let (destination, mut speed) = {
+            let state = self.state(slot)?;
+            (state.destination, state.speed)
+        };
         let (entity_speed, accel) = world
             .am_entity_rates(slot)
             .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
-        let state = self.moves.get(&slot).ok_or_else(|| {
-            "Q2 angular callback has no active move".to_string()
-        })?;
-        let destination = state.destination;
-        let mut speed = state.speed;
         if speed < entity_speed {
             speed = entity_speed.min(speed + accel);
             if let Some(runtime) = self.moves.get_mut(&slot) {
@@ -1031,9 +1129,9 @@ impl AngularMotionLive {
         world.am_set_angular_velocity(slot, omega);
         if speed >= entity_speed {
             let delay = (time / frame).floor() * frame;
-            world.am_schedule(slot, delay, ANGULAR_THINK_FINAL);
+            world.am_schedule(slot, delay, &self.final_think_name());
         } else {
-            world.am_schedule(slot, frame, ANGULAR_THINK_BEGIN);
+            world.am_schedule(slot, frame, &self.begin_think_name());
         }
         Ok(())
     }
@@ -1045,9 +1143,7 @@ impl AngularMotionLive {
         slot: u32,
     ) -> Result<(), String> {
         let frame = world.am_frame_seconds();
-        let destination = self.moves.get(&slot).ok_or_else(|| {
-            "Q2 angular callback has no active move".to_string()
-        })?.destination;
+        let destination = self.state(slot)?.destination;
         let angles = world
             .am_angles(slot)
             .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
@@ -1060,7 +1156,7 @@ impl AngularMotionLive {
             return self.done_step(world, slot);
         }
         world.am_set_angular_velocity(slot, angular_final_velocity(delta, frame));
-        world.am_schedule(slot, frame, ANGULAR_THINK_DONE);
+        world.am_schedule(slot, frame, &self.done_think_name());
         Ok(())
     }
 
@@ -1112,6 +1208,70 @@ impl AngularMotionLive {
         }
         self.moves = moves;
         Ok(())
+    }
+
+    /// Capture with end-function naming (`Q2AngularMotion::capture`):
+    /// each live move's `done` is named through the think registry
+    /// (`game.sourceCallbacks.think.name(state.done)`); a move whose
+    /// end function has no name fails with
+    /// `Q2 angular move checkpoint has no end function`.
+    pub fn capture_named(
+        &self,
+        name_done: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Q2AngularMotionCheckpoint, String> {
+        let mut entries = Vec::new();
+        for state in self.moves.values() {
+            let done = name_done(&state.done).ok_or_else(|| {
+                "Q2 angular move checkpoint has no end function".to_string()
+            })?;
+            entries.push(AngularMotionCheckpoint {
+                actor: state.actor,
+                destination: state.destination,
+                speed: state.speed,
+                done,
+            });
+        }
+        entries.sort_by_key(|entry| entry.actor.slot);
+        Ok(entries)
+    }
+
+    /// Restore with actor + end-function resolution
+    /// (`Q2AngularMotion::restore`): the live table is cleared
+    /// first, then each saved move is re-bound; an entry whose
+    /// actor or end function does not resolve fails with
+    /// `Q2 angular move checkpoint has no actor or end function`,
+    /// leaving earlier entries in place exactly like the TS loop.
+    pub fn restore_resolved(
+        &mut self,
+        checkpoint: &Q2AngularMotionCheckpoint,
+        resolve_actor: &impl Fn(&CheckpointSavedActor) -> bool,
+        resolve_done: &impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        self.moves.clear();
+        for entry in checkpoint {
+            if !resolve_actor(&entry.actor) || !resolve_done(&entry.done) {
+                return Err(
+                    "Q2 angular move checkpoint has no actor or end function".to_string(),
+                );
+            }
+            self.moves.insert(
+                entry.actor.slot.max(0) as u32,
+                AngularMoveRuntime {
+                    actor: entry.actor,
+                    slot: entry.actor.slot.max(0) as u32,
+                    destination: entry.destination,
+                    speed: entry.speed,
+                    done: entry.done.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn state(&self, slot: u32) -> Result<&AngularMoveRuntime, String> {
+        self.moves
+            .get(&slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())
     }
 }
 

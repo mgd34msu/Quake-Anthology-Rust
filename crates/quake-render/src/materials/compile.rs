@@ -265,11 +265,9 @@ pub fn compile_shader_script(
             .map_err(|error| format!("{error:?}"))?;
     let mut materials: Vec<CompiledMaterial> = Vec::new();
     for entry in &entries {
-        let program = crate::materials::material::CompiledShaderRegistrationProgram {
-            instructions: entry.instructions.clone(),
-            terminal: entry.text_result.clone(),
-        };
-        let registered = program.register(host)?;
+        // `entry.program.register(host)`: resolve images/cinematics
+        // through the host before finishing each shader.
+        let registered = entry.register(host)?;
         let finished = finish_shader(&crate::materials::material_finish::FinishShaderInput {
             definition: registered.definition.clone(),
             images: registered.stages.clone(),

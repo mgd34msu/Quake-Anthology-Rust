@@ -100,15 +100,15 @@ pub fn texture_binding(binding: &FinishedStageBinding, time: f64) -> TextureBind
     match binding {
         FinishedStageBinding::RetainCurrentTexture => TextureBinding::RetainCurrentTexture,
         FinishedStageBinding::Video { source } => {
-            // TS returns the cinematic source itself as a `DynamicImageSource`;
-            // the staged Rust contract only tracks numeric identity, so the
-            // image is hashed from its path until the GL port resolves them.
-            let mut hash: u32 = 0;
-            for byte in source.path.bytes() {
-                hash = hash.wrapping_mul(31).wrapping_add(byte as u32);
-            }
+            // TS returns the cinematic source itself as a
+            // `DynamicImageSource`; its `resolve(apply)` uploads the
+            // current frame at draw execution. The staged Rust
+            // contract tracks numeric identity (see
+            // `ShaderCinematicSource::dynamic_id`).
             TextureBinding::DynamicImage {
-                source: Rc::new(crate::submissions::DynamicImageSource { id: hash }),
+                source: Rc::new(crate::submissions::DynamicImageSource {
+                    id: source.dynamic_id(),
+                }),
             }
         }
         FinishedStageBinding::Images { playback } => {

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Shader stage types + evaluation (part of `src/materials/material.ts`).
 //!
-//! The parser and registration program land in a later slice; this
-//! module carries the data model, name utilities and per-fragment
-//! evaluation (`evaluateWaveform`, `evaluateTexCoords`, `stageState`).
+//! Carries the data model, name utilities, per-fragment evaluation
+//! (`evaluateWaveform`, `evaluateTexCoords`, `stageState`), the shader
+//! script parser, and the registration programs whose `register`
+//! execution resolves stage/sky images, cinematics, sun and sky state
+//! through a [`ShaderRegistrationHost`].
 
 use crate::submissions::{AlphaTest, BlendFactor, CullMode, DepthTest, RenderState};
 use crate::vmath::{Vec2f64, Vec3f64};
@@ -713,12 +715,41 @@ pub enum RegistrationTerminal {
     },
 }
 
-/// `ShaderCatalogEntry` in `materials/material.ts`.
+/// `ShaderCatalogEntry` in `materials/material.ts` (the TS `program`
+/// is the compiled registration program over `instructions` +
+/// `text_result`; see [`ShaderCatalogEntry::program`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderCatalogEntry {
     pub name: String,
     pub instructions: Vec<RegistrationInstruction>,
     pub text_result: RegistrationTerminal,
+}
+
+impl ShaderCatalogEntry {
+    /// `ShaderCatalogEntry.program` in `materials/material.ts`
+    /// (`CompiledShaderRegistrationProgram`).
+    pub fn program(&self) -> CompiledShaderRegistrationProgram {
+        CompiledShaderRegistrationProgram {
+            instructions: self.instructions.clone(),
+            terminal: self.text_result.clone(),
+        }
+    }
+
+    /// `entry.program.register(host)` in `materials/compile.ts`:
+    /// execute this entry's registration instructions against `host`
+    /// (image resolve, cinematic play, sky/sun application).
+    pub fn register(
+        &self,
+        host: &mut dyn ShaderRegistrationHost,
+    ) -> Result<RegisteredExplicitShader, String> {
+        self.program().register(host)
+    }
+}
+
+/// `ShaderScriptInspection` in `materials/material.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderScriptInspection {
+    pub entries: Vec<ShaderCatalogEntry>,
 }
 
 /// `normalizeImageName` in `materials/material.ts`.
@@ -2710,16 +2741,52 @@ pub fn inspect_shader_script(
     text: &str,
     source: &str,
 ) -> Result<Vec<ShaderCatalogEntry>, ShaderParseError> {
-    let mut parser = ShaderParser::new(text, source, None);
-    parser.parse(true)
+    Ok(inspect_shader_script_named(text, source, None)?.entries)
 }
 
-/// `DynamicImageSource` / `ShaderCinematicSource` in
-/// `materials/cinematic.ts` (staged; renderer images land with the
-/// render-contract port).
+/// `inspectShaderScript(text, source, registrationName)` in
+/// `materials/material.ts`: with a registration name, diagnostics and
+/// image requests are attributed to that shader (the
+/// `SourceShaderRegistrationProgram` re-parse path).
+pub fn inspect_shader_script_named(
+    text: &str,
+    source: &str,
+    registration_name: Option<&str>,
+) -> Result<ShaderScriptInspection, ShaderParseError> {
+    let mut parser = ShaderParser::new(
+        text,
+        source,
+        registration_name.map(|name| name.to_string()),
+    );
+    Ok(ShaderScriptInspection {
+        entries: parser.parse(true)?,
+    })
+}
+
+/// `ShaderCinematicSource` in `materials/cinematic.ts`
+/// (`DynamicImageSource` with a renderer `image`; the image facet is
+/// carried by [`RegisteredShaderVideo::image`] at registration and by
+/// the resolved texture binding at draw time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderCinematicSource {
     pub path: String,
+}
+
+impl ShaderCinematicSource {
+    /// Identity of this source as a staged
+    /// `submissions::DynamicImageSource` id: TS passes the source
+    /// object itself as the `dynamic-image` binding, whose
+    /// `resolve(apply)` uploads the current frame and returns its
+    /// renderer image. The staged contract tracks numeric identity,
+    /// derived here from the cinematic path in one place (consumed by
+    /// `materials/evaluate.ts`'s `textureBinding`).
+    pub fn dynamic_id(&self) -> u32 {
+        let mut hash: u32 = 0;
+        for byte in self.path.bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(byte as u32);
+        }
+        hash
+    }
 }
 
 /// `FinishedStageImage` in `materials/material.ts`.
@@ -3041,9 +3108,10 @@ pub fn register_shader(
                     }
                 };
                 let bundle = &mut bundles[stage_index];
-                if let Some(image) = &image {
-                    bundle.images[frame_index] = Some(image.clone());
-                }
+                // TS stores the result (including null) before the
+                // missing-image return, so a failed resolve clears
+                // any previously bound frame in the defaulted stages.
+                bundle.images[frame_index] = image.clone();
                 if image.is_none() {
                     host.print_warning(&format!(
                         "WARNING: R_FindImageFile could not find '{}' in shader '{}'\n",
@@ -3052,8 +3120,8 @@ pub fn register_shader(
                     return Ok(RegisteredExplicitShader {
                         kind: ExplicitKind::Defaulted,
                         definition: missing.clone(),
-                        stages: registered_stages(missing, &bundles).unwrap_or_default(),
-                        sky: registered_sky(sky).unwrap_or(None),
+                        stages: registered_stages(missing, &bundles)?,
+                        sky: registered_sky(sky)?,
                         failure: Some(ShaderRegistrationFailure::MissingImage {
                             request: request.clone(),
                         }),
@@ -3082,11 +3150,15 @@ pub fn register_shader(
             RegistrationInstruction::PlayVideo { stage, name } => {
                 let video = host.play_shader_cinematic(name);
                 let bundle = &mut bundles[stage.0 as usize];
-                if let Some(video) = video {
-                    bundle.images[0] = Some(video.image.clone());
+                // TS assigns `bundle.video = video` unconditionally: a
+                // later null play clears the source (the stage then
+                // retains the current texture) but leaves
+                // `videoEnabled` and the bound image untouched.
+                if let Some(video) = &video {
                     bundle.video_enabled = true;
-                    bundle.video = Some(video);
+                    bundle.images[0] = Some(video.image.clone());
                 }
+                bundle.video = video;
             }
             RegistrationInstruction::FindSkyImage {
                 box_outer,
