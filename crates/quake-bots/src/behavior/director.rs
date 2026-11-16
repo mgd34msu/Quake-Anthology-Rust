@@ -143,9 +143,71 @@ impl SourceBotDirector {
         self.running = true;
         (self.round.start_frame)(milliseconds);
         self.running = false;
+        self.drain_commands()
+    }
+
+    fn drain_commands(&mut self) -> Vec<ActorCommand> {
         let taken = self.generated.take(&mut self.generated_cursor);
         self.generated.retire();
         taken
+    }
+
+    /// Live dispatch composing the director frame with a real
+    /// `GameAi`: runs `GameAi.startFrame` through `host` (per-bot
+    /// `botDeathmatchAI` thinking — goal selection, AAS route
+    /// search/traversal, combat — then `botUpdateInput` emission),
+    /// whose user commands the host admits back through
+    /// [`admit_bot_command`](Self::admit_bot_command), and drains
+    /// the admitted `ActorCommand`s. Mirrors `frame` plus the TS
+    /// `createRound` user-command wiring (`ai.startFrame` drives
+    /// `userCommand`, which encodes and admits into the ring).
+    pub fn frame_with_ai<H>(
+        &mut self,
+        ai: &mut crate::behavior::q3::ai_main::GameAi,
+        host: &mut H,
+        milliseconds: i32,
+    ) -> Vec<ActorCommand>
+    where
+        H: crate::behavior::q3::ai_main::AiHost
+            + crate::behavior::q3::ai_main::BotFrameHost
+            + crate::behavior::q3::ai_main::DeathmatchHost
+            + crate::behavior::q3::ai_combat::EventHost
+            + crate::behavior::q3::ai_combat::SnapshotHost
+            + crate::behavior::q3::ai_combat::PlayerStateHost
+            + crate::behavior::q3::ai_navigation::MovementHost
+            + crate::behavior::q3::ai_navigation::AlternativeRouteHost
+            + crate::behavior::q3::ai_decision::LtgHost
+            + crate::behavior::q3::ai_decision::DecisionHost,
+    {
+        self.require_live();
+        self.require_drained();
+        self.running = true;
+        let _ = ai.start_frame(host, milliseconds);
+        self.running = false;
+        self.drain_commands()
+    }
+
+    /// Live-loop emission: resolve the client to its admitted
+    /// actor and admit one movement/attack command into the
+    /// output ring. Frame hosts call this from their
+    /// `BotFrameHost::send_user_command` seam, mirroring the TS
+    /// `createRound` `userCommand` closure (actor resolution,
+    /// sequence bump, encode, admit).
+    pub fn admit_bot_command(
+        &mut self,
+        client: i32,
+        command: &quake_contracts::protocol::UserCommand,
+    ) {
+        let Some(actor) = (self.options.host.actor)(client) else {
+            panic!(
+                "Bot command has no admitted shared actor for client {}",
+                client
+            );
+        };
+        if !self.sequences.contains_key(&actor) {
+            self.sequences.insert(actor.clone(), 0);
+        }
+        self.signal_actor_command(&actor, command);
     }
 
     pub fn signal_actor_command(

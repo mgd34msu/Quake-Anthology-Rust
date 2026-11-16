@@ -116,6 +116,159 @@ pub fn q2_spawn_origin(origin: [f64; 3]) -> [f64; 3] {
     [origin[0], origin[1], origin[2] + 10.0]
 }
 
+// ---------------------------------------------------------------------------
+// `q2PlayerSpawns` spawn dispatch + coop thinks (`spawns.ts`).
+// ---------------------------------------------------------------------------
+
+/// Coop creation spot targetname (`SP_CreateCoopSpots`).
+pub const COOP_CREATION_TARGET: &str = "jail3";
+/// Think delay for both coop thinks.
+pub const COOP_THINK_DELAY: f64 = 0.1;
+/// Max distance for `SP_FixCoopSpots` to inherit a start targetname.
+pub const COOP_FIX_RANGE: f64 = 384.0;
+
+/// Dispatch decision for one `q2PlayerSpawns.spawn` call over a spawn
+/// classname. Body writes (remove/model/bounds) and think scheduling are
+/// host actions; the mode gates and schedule flags are the pure routing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpawnDispatch {
+    /// `info_player_start`: schedule `SP_CreateCoopSpots` iff coop+security.
+    Start { schedule_creation: bool },
+    /// `info_player_deathmatch` in deathmatch: dmspot model.
+    DeathmatchSpot { model: &'static str, skin: i32 },
+    /// `info_player_coop`: schedule `SP_FixCoopSpots` on fixed maps.
+    CoopSpot { schedule_fix: bool },
+    /// `info_player_intermission`: accepted, no body changes.
+    Intermission,
+    /// Non-deathmatch dmspot / non-coop coop spot: remove the entity.
+    Remove,
+    /// Unknown classname: reject.
+    Unsupported,
+}
+
+/// `q2PlayerSpawns.spawn` routing (security map schedules creation spots).
+pub fn player_spawn_dispatch(classname: &str, mode: &str, map_name: &str) -> SpawnDispatch {
+    match classname {
+        "info_player_start" => SpawnDispatch::Start {
+            schedule_creation: mode == "coop" && map_name.to_ascii_lowercase() == "security",
+        },
+        "info_player_deathmatch" => {
+            if mode != "deathmatch" {
+                SpawnDispatch::Remove
+            } else {
+                SpawnDispatch::DeathmatchSpot {
+                    model: "models/objects/dmspot/tris.md2",
+                    skin: 1,
+                }
+            }
+        }
+        "info_player_coop" => {
+            if mode != "coop" {
+                SpawnDispatch::Remove
+            } else {
+                SpawnDispatch::CoopSpot {
+                    schedule_fix: fixed_coop_map(map_name),
+                }
+            }
+        }
+        "info_player_intermission" => SpawnDispatch::Intermission,
+        _ => SpawnDispatch::Unsupported,
+    }
+}
+
+/// `SP_FixCoopSpots` target copy: nearest start spot within 384 units with
+/// a non-empty targetname wins; copies it when it differs (case-insensitive).
+/// `starts` is in source-slot order; the first qualifying spot ends the scan.
+pub fn fix_coop_targetname(
+    self_origin: [f64; 3],
+    self_targetname: &str,
+    starts: &[([f64; 3], &str)],
+) -> Option<String> {
+    for &(origin, targetname) in starts {
+        if targetname.is_empty() {
+            continue;
+        }
+        let dx = origin[0] - self_origin[0];
+        let dy = origin[1] - self_origin[1];
+        let dz = origin[2] - self_origin[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        if distance < COOP_FIX_RANGE {
+            if self_targetname.to_ascii_lowercase() != targetname.to_ascii_lowercase() {
+                return Some(targetname.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Spawn spot family chosen by `selectQ2Spawn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnFamily {
+    Deathmatch,
+    Coop,
+    Start,
+}
+
+/// `selectQ2Spawn` composition over per-family spot-index slices.
+/// `dm_ranges` / `coop_targetnames` / `start_targetnames` are parallel to
+/// the host's `q2EntitiesNamed` result order for each classname; the
+/// returned index addresses the winning slice. Host entity lookup + throw
+/// for the empty result stays a seam.
+pub fn select_q2_spawn<'a>(
+    mode: &str,
+    dm512: bool,
+    slot: i32,
+    spawn_point: &str,
+    dm_ranges: &[f64],
+    random: f64,
+    coop_targetnames: &[&'a str],
+    start_targetnames: &[&'a str],
+    map_name: &str,
+) -> Result<(SpawnFamily, usize), String> {
+    if mode == "deathmatch" {
+        let pick = if dm512 {
+            farthest_spot(dm_ranges)
+        } else {
+            deathmatch_spot(dm_ranges, random)
+        };
+        if let Some(index) = pick {
+            return Ok((SpawnFamily::Deathmatch, index));
+        }
+    } else if mode == "coop" && slot != 0 {
+        let want = spawn_point.to_ascii_lowercase();
+        let mut seen = 0usize;
+        for (index, target) in coop_targetnames.iter().enumerate() {
+            if target.to_ascii_lowercase() == want {
+                seen += 1;
+                if seen == slot as usize {
+                    return Ok((SpawnFamily::Coop, index));
+                }
+            }
+        }
+    }
+    let want = spawn_point.to_ascii_lowercase();
+    for (index, target) in start_targetnames.iter().enumerate() {
+        let found = if spawn_point.is_empty() {
+            target.is_empty()
+        } else {
+            target.to_ascii_lowercase() == want
+        };
+        if found {
+            return Ok((SpawnFamily::Start, index));
+        }
+    }
+    if spawn_point.is_empty() {
+        if let Some(index) = start_targetnames.first().map(|_| 0) {
+            return Ok((SpawnFamily::Start, index));
+        }
+    }
+    Err(format!(
+        "No Q2 player spawn for '{}' on {}",
+        spawn_point, map_name
+    ))
+}
+
 /// Kill-box damage per trace hit (means 21, flags 32).
 pub const KILL_BOX_DAMAGE: i32 = 100000;
 pub const KILL_BOX_MEANS: i32 = 21;

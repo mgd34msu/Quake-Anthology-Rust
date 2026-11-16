@@ -443,8 +443,16 @@ pub fn validate_other_service(base_url: &str, model: &str) -> Result<OtherServic
             "Use HTTPS or loopback HTTP, without URL credentials, query, or fragment.".to_string(),
         );
     }
-    let host = authority.split(':').next().unwrap_or("");
-    let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.to_ascii_lowercase();
+    let loopback = host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]";
     let scheme_ok = scheme == "https" || (scheme == "http" && loopback);
     if !scheme_ok {
         return Err(
@@ -539,14 +547,24 @@ fn reference_efforts(id: &str) -> Option<Vec<String>> {
 
 /// The reference record for an API model id (`apiModel`).
 pub fn api_model(id: &str) -> LlmModel {
-    let base = id.rsplit_once('-').and_then(|(_head, tail)| {
-        if tail.len() == 10 && tail.as_bytes()[4] == b'-' && tail.as_bytes()[7] == b'-' {
-            Some(&id[..id.len() - 11])
+    let bytes = id.as_bytes();
+    let base = if bytes.len() >= 11 && bytes[bytes.len() - 11] == b'-' {
+        let tail = &id[bytes.len() - 10..];
+        let tail_bytes = tail.as_bytes();
+        let dated = tail_bytes[4] == b'-'
+            && tail_bytes[7] == b'-'
+            && [0, 1, 2, 3, 5, 6, 8, 9]
+                .iter()
+                .all(|index| tail_bytes[*index].is_ascii_digit());
+        if dated {
+            &id[..bytes.len() - 11]
         } else {
-            None
+            id
         }
-    });
-    let efforts = reference_efforts(base.unwrap_or(id)).unwrap_or_default();
+    } else {
+        id
+    };
+    let efforts = reference_efforts(base).unwrap_or_default();
     LlmModel {
         id: id.to_string(),
         name: id.to_string(),
@@ -967,7 +985,30 @@ impl LlmSettingsService {
             self.write_other_service(&other)?;
             self.other = other;
         } else {
-            self.preferences.models.insert(provider, name);
+            self.preferences.models.insert(provider, name.clone());
+            if provider == LlmProvider::Api {
+                // Only an explicit user choice is stored; drop an effort the
+                // new reference model cannot support (TS `setModel`).
+                let supported = api_model(&name).reasoning_efforts;
+                let keep = self
+                    .preferences
+                    .reasoning_efforts
+                    .get(&provider)
+                    .cloned()
+                    .flatten()
+                    .is_some_and(|effort| supported.contains(&effort));
+                let previous = self
+                    .preferences
+                    .reasoning_efforts
+                    .get(&provider)
+                    .cloned()
+                    .flatten();
+                if previous.is_some() && !keep {
+                    self.preferences
+                        .reasoning_efforts
+                        .insert(provider, None);
+                }
+            }
             self.write_preferences()?;
         }
         if provider == self.preferences.provider {
@@ -1019,16 +1060,12 @@ impl LlmSettingsService {
         self.write_other_service(&next)?;
         self.other = next;
         if connection_changed || model_changed {
-            // An effort the model no longer supports is dropped.
-            let supported: Vec<String> = self
-                .preferences
+            // An effort the model no longer supports is dropped. Core keeps
+            // no catalog, so the previous effort cannot be proven supported
+            // and is cleared (TS `saveOtherService`).
+            self.preferences
                 .reasoning_efforts
-                .get(&LlmProvider::Other)
-                .cloned()
-                .flatten()
-                .map(|effort| vec![effort])
-                .unwrap_or_default();
-            let _ = supported;
+                .insert(LlmProvider::Other, None);
             self.write_preferences()?;
         }
         if self.preferences.provider == LlmProvider::Other && (connection_changed || model_changed)
@@ -1215,12 +1252,29 @@ impl LlmSettingsService {
                 "Choose a Model in LLM options before sending a request.",
             ));
         }
-        let effort = self
+        let explicit_effort = self
             .preferences
             .reasoning_efforts
             .get(&self.preferences.provider)
             .cloned()
             .flatten();
+        let effort = match self.preferences.provider {
+            LlmProvider::Api => {
+                // `modelMetadata` for ChatGPT API falls back to the
+                // reference table (`apiModel`); validate an explicit effort
+                // and otherwise use the fastest level (`requestDirect`).
+                let record = api_model(&model);
+                if let Some(effort) = explicit_effort.as_deref() {
+                    if !record.reasoning_efforts.iter().any(|item| item == effort) {
+                        return Err(LlmError::message(
+                            "The selected reasoning effort is not supported by this model. Choose a supported effort or Model default in LLM options.",
+                        ));
+                    }
+                }
+                explicit_effort.or_else(|| fastest_reasoning_effort(&record.reasoning_efforts))
+            }
+            _ => explicit_effort,
+        };
         self.transport.request_direct(
             self.preferences.provider,
             &model,

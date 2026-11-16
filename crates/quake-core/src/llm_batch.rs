@@ -5,8 +5,8 @@
 //
 // Ports of `lines`/`rankedCatalog`/`catalogDocumentation`
 // (`console/llm-batch.ts`): the `;`-splitter, the word-scored catalog
-// ranking, and the documentation builder. `validateLlmBatch` itself needs
-// the CommandBuffer host and stays staged out.
+// ranking, and the documentation builder. `validateLlmBatch` lives in
+// `console_session` over the `CommandBuffer` host.
 
 use crate::command_text::ascii_fold;
 use crate::console_discovery::ConsoleDiscoveryEntry;

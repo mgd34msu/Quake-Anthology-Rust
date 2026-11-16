@@ -143,7 +143,7 @@ pub fn playerlist_line(seconds: i64, ping: i32, score: i32, name: &str, spectato
 pub const PLAYER_LIST_CAP: usize = 1280;
 
 /// Item filter for inventory cycling.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemFilter {
     All,
     Weapon,
@@ -589,4 +589,410 @@ pub fn classify_give(args: &[String], rerelease: bool) -> GivePlan {
         return GivePlan::PowerShield;
     }
     GivePlan::SingleItem { name: requested }
+}
+
+// ---------------------------------------------------------------------------
+// Client-command execution (`commands.ts` handlers). State-acting part.
+// ---------------------------------------------------------------------------
+
+use crate::q2_player_rules::Q2PlayerState;
+
+/// Handler family for a client command (execution routing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandHandlerKind {
+    Chat { team_only: bool },
+    ListPlayers,
+    Score,
+    Help,
+    Use,
+    Drop,
+    Inventory,
+    SelectItem,
+    SelectedItem { is_use: bool },
+    WeaponPrevious,
+    WeaponNext,
+    WeaponLast,
+    Kill,
+    PutAway,
+    Wave,
+    Cheat,
+    Give,
+    Target,
+}
+
+/// Execution routing for a defined client command name.
+pub fn command_handler_kind(name: &str) -> Option<CommandHandlerKind> {
+    match name {
+        "say" => Some(CommandHandlerKind::Chat { team_only: false }),
+        "say_team" => Some(CommandHandlerKind::Chat { team_only: true }),
+        "players" | "playerlist" => Some(CommandHandlerKind::ListPlayers),
+        "score" => Some(CommandHandlerKind::Score),
+        "help" => Some(CommandHandlerKind::Help),
+        "use" => Some(CommandHandlerKind::Use),
+        "drop" => Some(CommandHandlerKind::Drop),
+        "inven" => Some(CommandHandlerKind::Inventory),
+        "invnext" | "invprev" | "invnextw" | "invprevw" | "invnextp" | "invprevp" => {
+            Some(CommandHandlerKind::SelectItem)
+        }
+        "invuse" => Some(CommandHandlerKind::SelectedItem { is_use: true }),
+        "invdrop" => Some(CommandHandlerKind::SelectedItem { is_use: false }),
+        "weapprev" => Some(CommandHandlerKind::WeaponPrevious),
+        "weapnext" => Some(CommandHandlerKind::WeaponNext),
+        "weaplast" => Some(CommandHandlerKind::WeaponLast),
+        "kill" => Some(CommandHandlerKind::Kill),
+        "putaway" => Some(CommandHandlerKind::PutAway),
+        "wave" => Some(CommandHandlerKind::Wave),
+        "god" | "notarget" | "noclip" => Some(CommandHandlerKind::Cheat),
+        "give" => Some(CommandHandlerKind::Give),
+        "target" => Some(CommandHandlerKind::Target),
+        _ => None,
+    }
+}
+
+/// Direction + item filter for `invnext*` / `invprev*` (`selectItem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemSelectPlan {
+    pub direction: i32,
+    pub filter: ItemFilter,
+}
+
+/// `selectItem` direction/filter mapping. `weapon` = weapon cycle,
+/// `power` = powerup cycle, otherwise all items.
+pub fn item_select_plan(command: &str) -> Option<ItemSelectPlan> {
+    if !command.starts_with("invnext") && !command.starts_with("invprev") {
+        return None;
+    }
+    let direction = if command.starts_with("invnext") { 1 } else { -1 };
+    let filter = if command.ends_with('w') {
+        ItemFilter::Weapon
+    } else if command.ends_with('p') {
+        ItemFilter::Power
+    } else {
+        ItemFilter::All
+    };
+    Some(ItemSelectPlan { direction, filter })
+}
+
+/// Outcome of the `score` handler (inventory publish + scoreboard emit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreOutcome {
+    pub publish_inventory: bool,
+    pub show_scoreboard: bool,
+}
+
+/// `score` handler state transitions (singleplayer only publishes).
+pub fn score_command(state: &mut Q2PlayerState, mode: &str) -> ScoreOutcome {
+    state.show_inventory = false;
+    state.show_help = false;
+    if mode == "singleplayer" {
+        return ScoreOutcome {
+            publish_inventory: true,
+            show_scoreboard: false,
+        };
+    }
+    state.show_scores = !state.show_scores;
+    ScoreOutcome {
+        publish_inventory: true,
+        show_scoreboard: state.show_scores,
+    }
+}
+
+/// Outcome of the `help` handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelpOutcome {
+    pub show_scoreboard: bool,
+    pub emit_help: bool,
+}
+
+/// `showHelp` handler state transitions. Deathmatch delegates to `score`;
+/// the classic edition keeps the unread-objective gate.
+pub fn help_command(
+    state: &mut Q2PlayerState,
+    mode: &str,
+    classic: bool,
+    game_help_changed: i32,
+) -> HelpOutcome {
+    if mode == "deathmatch" {
+        let out = score_command(state, mode);
+        return HelpOutcome {
+            show_scoreboard: out.show_scoreboard,
+            emit_help: false,
+        };
+    }
+    state.show_inventory = false;
+    state.show_scores = false;
+    if classic {
+        if state.show_help && state.game_help_changed == game_help_changed {
+            state.show_help = false;
+        } else {
+            state.show_help = true;
+            state.help_changed = 0;
+        }
+    } else {
+        state.show_help = !state.show_help;
+    }
+    HelpOutcome {
+        show_scoreboard: false,
+        emit_help: state.show_help,
+    }
+}
+
+/// `inven` handler state transitions.
+pub fn inventory_command(state: &mut Q2PlayerState) {
+    state.show_scores = false;
+    state.show_help = false;
+    state.show_inventory = !state.show_inventory;
+}
+
+/// `putaway` handler state transitions.
+pub fn put_away(state: &mut Q2PlayerState) {
+    state.show_scores = false;
+    state.show_help = false;
+    state.show_inventory = false;
+}
+
+/// `kill` handler outcome. The god clear happens before the dead check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KillOutcome {
+    Blocked,
+    GodCleared,
+    Execute { amount: f64 },
+}
+
+/// `kill` gate (rerelease spectator block, 5s respawn delay) + clear.
+pub fn kill_command(
+    state: &mut Q2PlayerState,
+    rerelease: bool,
+    now: f64,
+    health: f64,
+) -> KillOutcome {
+    if (rerelease && state.spectator) || (now - state.respawn_time) < 5.0 {
+        return KillOutcome::Blocked;
+    }
+    state.god = false;
+    if health <= 0.0 {
+        return KillOutcome::GodCleared;
+    }
+    KillOutcome::Execute { amount: health }
+}
+
+/// `kill` damage constants (means 23, flags 32).
+pub const KILL_MEANS: i32 = 23;
+pub const KILL_FLAGS: i32 = 32;
+
+/// `wave` animation gated on duck and animation priority (host sets frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WavePlan {
+    pub priority: i32,
+    pub first: i32,
+    pub last: i32,
+}
+
+/// `wave` handler decision: parse the arg (`parseInt`; out-of-range and
+/// NaN both fall back to the last gesture), then apply the duck/priority
+/// gate. Frame entry is `first - 1` (host writes it).
+pub fn wave_command(ducked: bool, animation_priority: i32, arg: Option<&str>) -> Option<WavePlan> {
+    if ducked || animation_priority > 1 {
+        return None;
+    }
+    let wave = arg.map_or(Some(0), parse_int_radix10);
+    let index = match wave {
+        Some(value) if (0..GESTURES.len() as i32).contains(&value) => value as usize,
+        _ => GESTURES.len() - 1,
+    };
+    let (_name, first, last) = GESTURES[index];
+    Some(WavePlan {
+        priority: 1,
+        first: first - 1,
+        last,
+    })
+}
+
+/// `Number.parseInt(s, 10)` port: leading whitespace/sign/digits; None on NaN.
+fn parse_int_radix10(value: &str) -> Option<i32> {
+    let trimmed = value.trim_start();
+    let (sign, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (-1i32, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (1i32, rest)
+    } else {
+        (1i32, trimmed)
+    };
+    let mut end = 0usize;
+    for c in digits.chars() {
+        if c.is_ascii_digit() {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        None
+    } else {
+        Some(sign * digits[..end].parse::<i32>().unwrap_or(0))
+    }
+}
+
+/// `god`/`notarget`/`noclip` toggle message (`cheat` handler).
+pub fn cheat_message(command: &str, now_on: bool) -> Option<&'static str> {
+    match (command, now_on) {
+        ("god", true) => Some("godmode ON\n"),
+        ("god", false) => Some("godmode OFF\n"),
+        ("notarget", true) => Some("notarget ON\n"),
+        ("notarget", false) => Some("notarget OFF\n"),
+        ("noclip", true) => Some("noclip ON\n"),
+        ("noclip", false) => Some("noclip OFF\n"),
+        _ => None,
+    }
+}
+
+/// Item facts for the `use` / `drop` gates (host item rows).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemFact {
+    pub id: String,
+    pub name: String,
+    pub usable: bool,
+    pub droppable: bool,
+    pub stay_coop: bool,
+    pub kind: String,
+    pub quantity: i64,
+}
+
+/// `use` outcome (host performs the weapon request / item use, then the
+/// selection re-validation).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UseOutcome {
+    Print(String),
+    WeaponAmmoMissing { item: String },
+    UseItem,
+}
+
+/// `use` gate decisions (`unknown item`, usability, ownership, ammo).
+pub fn use_gate(
+    item: Option<&ItemFact>,
+    requested: &str,
+    owned: bool,
+    weapon_ammo_missing: bool,
+) -> UseOutcome {
+    let item = match item {
+        None => {
+            return UseOutcome::Print(format!("unknown item: {requested}\n"));
+        }
+        Some(item) => item,
+    };
+    if !item.usable {
+        return UseOutcome::Print("Item is not usable.\n".to_string());
+    }
+    if !owned {
+        return UseOutcome::Print(format!("Out of item: {}\n", item.name));
+    }
+    if weapon_ammo_missing {
+        return UseOutcome::WeaponAmmoMissing {
+            item: item.name.clone(),
+        };
+    }
+    UseOutcome::UseItem
+}
+
+/// `drop` outcome (host performs the drop + consume).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DropOutcome {
+    Print(String),
+    Execute { quantity: i64 },
+}
+
+/// `drop` gate decisions (host performs the drop + consume).
+#[allow(clippy::too_many_arguments)]
+pub fn drop_gate(
+    item: Option<&ItemFact>,
+    requested: &str,
+    owned_count: i64,
+    mode: &str,
+    can_drop_coop_stay: bool,
+    is_current_weapon: bool,
+    holding_grenades: bool,
+) -> DropOutcome {
+    let item = match item {
+        None => {
+            return DropOutcome::Print(format!("unknown item: {requested}\n"));
+        }
+        Some(item) => item,
+    };
+    if !item.droppable || (mode == "coop" && item.stay_coop && !can_drop_coop_stay) {
+        return DropOutcome::Print("Item is not dropable.\n".to_string());
+    }
+    if owned_count == 0 {
+        return DropOutcome::Print(format!("Out of item: {}\n", item.name));
+    }
+    if is_current_weapon {
+        return DropOutcome::Print("Can't drop current weapon\n".to_string());
+    }
+    let quantity = if item.kind == "ammo" {
+        item.quantity.min(owned_count)
+    } else {
+        1
+    };
+    if holding_grenades && owned_count - quantity <= 0 {
+        return DropOutcome::Print("Can't drop current weapon\n".to_string());
+    }
+    DropOutcome::Execute { quantity }
+}
+
+/// `invuse` / `invdrop` pre-check (`selectedItem` handler).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelectedItemOutcome {
+    SelectThenAct,
+    Act,
+}
+
+/// `invuse` / `invdrop` decision: re-select when nothing is selected or the
+/// selection is not owned; act when the selection is owned.
+pub fn selected_item_check(selected_owned: bool) -> SelectedItemOutcome {
+    if !selected_owned {
+        SelectedItemOutcome::SelectThenAct
+    } else {
+        SelectedItemOutcome::Act
+    }
+}
+
+/// `invuse` / `invdrop` message when no item can be selected.
+pub fn selected_item_empty_message(is_use: bool) -> &'static str {
+    if is_use {
+        "No item to use.\n"
+    } else {
+        "No item to drop.\n"
+    }
+}
+
+/// Single-item `give` catalog lookup (name, then first word, then rerelease
+/// classname/id). Returns the catalog index.
+pub fn give_single_lookup(
+    catalog: &[(&str, &str, &str)],
+    requested: &str,
+    first: &str,
+    rerelease: bool,
+) -> Option<usize> {
+    if let Some(index) = catalog
+        .iter()
+        .position(|(name, _, _)| name.to_ascii_lowercase() == requested)
+    {
+        return Some(index);
+    }
+    if let Some(index) = catalog
+        .iter()
+        .position(|(name, _, _)| name.to_ascii_lowercase() == first)
+    {
+        return Some(index);
+    }
+    if rerelease {
+        if let Some(index) = catalog
+            .iter()
+            .position(|(_, classname, id)| {
+                classname.to_ascii_lowercase() == first || id.to_ascii_lowercase() == first
+            })
+        {
+            return Some(index);
+        }
+    }
+    None
 }

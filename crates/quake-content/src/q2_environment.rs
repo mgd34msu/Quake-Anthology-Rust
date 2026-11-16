@@ -513,6 +513,13 @@ pub struct FallingInputs {
     pub now: f64,
     pub in_deathmatch_noflag: bool,
     pub health: f64,
+    /// Noclip/spectator players skip falling damage entirely (TS early-out).
+    pub noclip: bool,
+    pub spectator: bool,
+    /// Previous fall state; returned unchanged for footstep/no-delta paths
+    /// (TS leaves `fallValue`/`fallTime` untouched there).
+    pub prev_fall_value: f64,
+    pub prev_fall_time: f64,
 }
 
 /// `q2FallingDamage` sequencing: delta, landmark cap, footstep / short /
@@ -524,19 +531,22 @@ pub struct FallingOutcome {
     pub fall_value: f64,
     pub fall_time: f64,
     pub damage: Option<(i32, i32)>,
+    /// Pain-debounce write on heavy falls (`state.painDebounce = now`).
+    pub pain_debounce: Option<f64>,
     pub landmark_noise_time: Option<f64>,
     pub landmark_free_fall: bool,
 }
 
 /// Port of `q2FallingDamage` (pure sequencing over kernels).
 pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
-    if !inputs.animate_q2 {
+    if !inputs.animate_q2 || inputs.noclip || inputs.spectator {
         return FallingOutcome {
             delta: None,
             event: None,
-            fall_value: 0.0,
-            fall_time: 0.0,
+            fall_value: inputs.prev_fall_value,
+            fall_time: inputs.prev_fall_time,
             damage: None,
+            pain_debounce: None,
             landmark_noise_time: None,
             landmark_free_fall: inputs.landmark_free_fall,
         };
@@ -547,9 +557,10 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
             return FallingOutcome {
                 delta: None,
                 event: None,
-                fall_value: 0.0,
-                fall_time: 0.0,
+                fall_value: inputs.prev_fall_value,
+                fall_time: inputs.prev_fall_time,
                 damage: None,
+                pain_debounce: None,
                 landmark_noise_time: None,
                 landmark_free_fall: inputs.landmark_free_fall,
             };
@@ -566,9 +577,10 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
         Some(FallOutcome::Footstep) => FallingOutcome {
             delta: Some(capped),
             event: Some("q2:footstep"),
-            fall_value: 0.0,
-            fall_time: 0.0,
+            fall_value: inputs.prev_fall_value,
+            fall_time: inputs.prev_fall_time,
             damage: None,
+            pain_debounce: None,
             landmark_noise_time,
             landmark_free_fall,
         },
@@ -578,6 +590,7 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
             fall_value: value,
             fall_time: inputs.now + 0.3,
             damage: None,
+            pain_debounce: None,
             landmark_noise_time,
             landmark_free_fall,
         },
@@ -602,6 +615,7 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
                 fall_value: value,
                 fall_time: inputs.now + 0.3,
                 damage: dmg,
+                pain_debounce: Some(inputs.now),
                 landmark_noise_time,
                 landmark_free_fall,
             }
@@ -609,9 +623,10 @@ pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
         None => FallingOutcome {
             delta: Some(capped),
             event: None,
-            fall_value: 0.0,
-            fall_time: 0.0,
+            fall_value: inputs.prev_fall_value,
+            fall_time: inputs.prev_fall_time,
             damage: None,
+            pain_debounce: None,
             landmark_noise_time,
             landmark_free_fall,
         },

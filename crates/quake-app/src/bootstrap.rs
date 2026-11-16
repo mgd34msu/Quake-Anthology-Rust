@@ -3256,6 +3256,210 @@ pub fn run_lifecycle(options: ApplicationOptions) -> Result<LifecycleOutcome, St
     Ok(LifecycleOutcome::new(frames, splash_opened, true))
 }
 
+// ---------------------------------------------------------------------------
+// Graphical run loop (`Application.run` / `RemoteApplication.run` legs)
+// ---------------------------------------------------------------------------
+
+impl GraphicalApplication {
+    /// Drive the graphical frame loop until `frame_limit`, quit, or a
+    /// hard fault (`Application.run` / `RemoteApplication.run` over
+    /// `runFrameLoop` via `app_hosts_a::GraphicalFrameHost`).
+    /// Consumes the graphical application; returns the presented
+    /// frame count. SDL/GL stays on the host side (`WindowHost`,
+    /// `AudioHost`, and the input leg); presentation legs run over
+    /// the shared scene hosts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run<W, A, I>(
+        self,
+        window_host: W,
+        audio: crate::app_host_slice::AudioSlice<A>,
+        order: crate::app_presentation_host::SourceSceneOrderHost,
+        admission: crate::app_presentation_host::WorldSurfaceAdmissionHost,
+        world: u32,
+        surface: crate::app_presentation_host::SceneSurfaceOrder,
+        label: String,
+        input_leg: I,
+        window_id: u32,
+        minimum_milliseconds: f64,
+    ) -> Result<u64, String>
+    where
+        W: crate::app_host_slice::WindowHost,
+        A: crate::app_audio_host::AudioHost,
+        I: crate::app_host_slice::GraphicalInputLeg,
+    {
+        let mut host = crate::app_hosts_a::GraphicalFrameHost::new(
+            self,
+            window_host,
+            audio,
+            order,
+            admission,
+            world,
+            surface,
+            label,
+            input_leg,
+            window_id,
+            minimum_milliseconds,
+        );
+        crate::app_hosts_a::run_graphical_loop(&mut host)?;
+        Ok(host.frames)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup live load sequence (`PreparedStartup.execute` live driver)
+// ---------------------------------------------------------------------------
+//
+// TS `StartupApplication.open` materializes the live application only
+// after `PreparedStartup.execute` drains the startup command phases
+// (variables, early, per-seat `StartupConfig` frames, late) one frame
+// at a time, yielding to `nextFrame` (the graphical frame) between
+// advances and stopping the moment a world action (map/save/load/quit
+// deferred command) is forwarded. The kernel
+// (`scores::PreparedStartup`) owns the phase steps; this driver owns
+// the frame interleave and the launch-options gate (`applyLaunchOptions`
+// runs when startup is still pending — i.e. a world action
+// interrupted the load).
+
+/// Command dialect key for the kernel (`CommandDialect` label).
+fn startup_dialect_str(dialect: crate::app_startup_config::StartupDialect) -> &'static str {
+    match dialect {
+        crate::app_startup_config::StartupDialect::Q1Netquake => "q1-netquake",
+        crate::app_startup_config::StartupDialect::Q1Quakeworld => "q1-quakeworld",
+        crate::app_startup_config::StartupDialect::Q3 => "q3",
+        crate::app_startup_config::StartupDialect::Q2Classic => "q2-classic",
+        crate::app_startup_config::StartupDialect::Q2Rerelease => "q2-rerelease",
+    }
+}
+
+/// Startup live-load driver over `PreparedStartupHost` (TS
+/// `PreparedStartup.execute`).
+pub struct StartupLiveLoad {
+    host: crate::app_prepared_startup_host::PreparedStartupHost,
+    frames: u64,
+    launch_applied: bool,
+}
+
+impl StartupLiveLoad {
+    pub fn new(
+        startup: crate::scores::PreparedStartup,
+        dialect: crate::app_startup_config::StartupDialect,
+        default_bindings: Vec<crate::scores::StartupBinding>,
+    ) -> Self {
+        Self {
+            host: crate::app_prepared_startup_host::PreparedStartupHost::new(
+                startup,
+                dialect,
+                default_bindings,
+            ),
+            frames: 0,
+            launch_applied: false,
+        }
+    }
+
+    /// Schedule the run steps (`begin_execute` in TS `execute` setup).
+    pub fn begin(&mut self, startup_lines: &[String], startup_commands: &[String]) {
+        self.host.startup.begin_execute(startup_lines, startup_commands);
+    }
+
+    /// Whether startup work remains (TS `pending`).
+    pub fn pending(&self) -> bool {
+        self.host.pending()
+    }
+
+    /// Whether a world action interrupted the load (TS `worldAction`).
+    pub fn world_action(&self) -> bool {
+        self.host.startup.world_action
+    }
+
+    /// Whether launch options were applied on interruption
+    /// (`applyLaunchOptions` in TS `execute`).
+    pub fn launch_applied(&self) -> bool {
+        self.launch_applied
+    }
+
+    /// Graphical frames driven between startup advances.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn host(&self) -> &crate::app_prepared_startup_host::PreparedStartupHost {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut crate::app_prepared_startup_host::PreparedStartupHost {
+        &mut self.host
+    }
+
+    /// Advance one startup frame (TS `advanceFrame`).
+    pub fn advance(&mut self) -> Result<bool, String> {
+        self.host.advance_frame()
+    }
+
+    /// Drive startup until done or a world action interrupts
+    /// (TS `execute` loop): advance once, then per round present one
+    /// graphical frame via `next_frame` and advance again. Returns
+    /// the graphical frames driven.
+    pub fn drive(
+        &mut self,
+        next_frame: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<u64, String> {
+        self.host.advance_frame()?;
+        while self.pending() && !self.world_action() {
+            next_frame()?;
+            self.frames += 1;
+            self.host.advance_frame()?;
+        }
+        if self.pending() {
+            self.launch_applied = true;
+        }
+        Ok(self.frames)
+    }
+}
+
+/// Run the startup live load over a fresh kernel (TS
+/// `PreparedStartup.execute` with a caller-driven `nextFrame`).
+/// Returns the graphical frames driven before load completion or
+/// world-action interruption.
+#[allow(clippy::too_many_arguments)]
+pub fn run_startup_live_load(
+    startup_lines: Vec<String>,
+    startup_commands: Vec<String>,
+    seats: Vec<usize>,
+    dialect: crate::app_startup_config::StartupDialect,
+    default_bindings: Vec<crate::scores::StartupBinding>,
+    next_frame: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<u64, String> {
+    let startup = crate::scores::PreparedStartup::new(startup_dialect_str(dialect), &[], &seats);
+    let mut load = StartupLiveLoad::new(startup, dialect, default_bindings);
+    load.begin(&startup_lines, &startup_commands);
+    load.drive(next_frame)
+}
+
+/// Live-load an already-open application: drains the startup command
+/// queue the application materialized at open through the prepared
+/// live-load driver (TS `StartupApplication.open` +
+/// `PreparedStartup.execute` ordering over `Application`).
+/// Returns the application and the graphical frames driven.
+pub fn load_startup_application(
+    application: Application,
+    seats: Vec<usize>,
+    dialect: crate::app_startup_config::StartupDialect,
+    default_bindings: Vec<crate::scores::StartupBinding>,
+    next_frame: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(Application, u64), String> {
+    let mut application = application;
+    let startup_commands = application.take_pending_startup_commands();
+    let frames = run_startup_live_load(
+        Vec::new(),
+        startup_commands,
+        seats,
+        dialect,
+        default_bindings,
+        next_frame,
+    )?;
+    Ok((application, frames))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

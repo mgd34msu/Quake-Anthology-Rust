@@ -23,6 +23,9 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use quake_foundation::{EventCursor, EventRing};
 
 use quake_contracts::identity::SeatId;
 use quake_contracts::ui::UiDrawCommand;
@@ -911,6 +914,257 @@ pub fn settings_controller(
     bindings: Vec<quake_contracts::ui::InputBinding>,
 ) -> NativeUiController {
     NativeUiController::new(seat, skin, bindings)
+}
+
+// ---------------------------------------------------------------------------
+// remote-seat-pump.ts: RemoteSeatPump (remote application frame pump)
+// ---------------------------------------------------------------------------
+//
+// A seat awaits world publication without holding another seat's packet
+// poll: `poll` drives the wire lane, `enqueue` queues a publication
+// guarded by a `ready` predicate, `drain_ready` executes ready
+// publications in admission order, and `close` retires pending
+// publications then closes the source. The Rust port is synchronous:
+// TS `Promise` rendezvous become admission ids plus recorded outcomes
+// (`Completed` / `Failed` / `Retired`), and the async pending-poll /
+// pending-drain guards collapse into the synchronous call order — the
+// ordering and failure policy are unchanged.
+
+/// Retirement error (`retirementError` in TS).
+pub const REMOTE_PUMP_RETIREMENT_ERROR: &str = "Remote seat publication was retired";
+/// Publication ring capacity (`new EventRing(4096)` in TS).
+pub const REMOTE_PUMP_PUBLICATION_CAPACITY: usize = 4096;
+
+/// Wire-lane seam (`RemoteSeatSource["network"]["poll"]` + `close`).
+pub trait RemotePumpSource {
+    fn poll(&mut self, now_milliseconds: u64) -> Result<(), String>;
+    fn close(&mut self) -> Result<(), String>;
+}
+
+/// One queued publication operation (`Publication` in TS).
+pub struct RemoteSeatPublication {
+    ready: Box<dyn Fn() -> bool>,
+    operation: Option<Box<dyn FnOnce() -> Result<(), String>>>,
+}
+
+/// Clonable ring handle: the ring clones handles, the operation runs
+/// once through the shared slot.
+type PublicationHandle = Arc<Mutex<RemoteSeatPublication>>;
+
+/// Recorded publication outcome (the sync stand-in for the TS
+/// `enqueue` promise result).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemotePublicationOutcome {
+    Completed(u64),
+    Failed(u64, String),
+    Retired(u64),
+}
+
+/// `RemoteSeatPump` in TS, synchronous port.
+pub struct RemoteSeatPump<S: RemotePumpSource> {
+    source: S,
+    publications: EventRing<PublicationHandle>,
+    cursor: EventCursor,
+    closed: bool,
+    closing: bool,
+    poll_in_flight: bool,
+    failure: Option<String>,
+    drain_error: Option<String>,
+    outcomes: Vec<RemotePublicationOutcome>,
+}
+
+impl<S: RemotePumpSource> RemoteSeatPump<S> {
+    pub fn new(source: S) -> Self {
+        let mut publications = EventRing::new(REMOTE_PUMP_PUBLICATION_CAPACITY);
+        let cursor = publications.open_cursor(false);
+        Self {
+            source,
+            publications,
+            cursor,
+            closed: false,
+            closing: false,
+            poll_in_flight: false,
+            failure: None,
+            drain_error: None,
+            outcomes: Vec::new(),
+        }
+    }
+
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    pub fn source_mut(&mut self) -> &mut S {
+        &mut self.source
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Latched fault (`failure` in TS).
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// `throwFailure` in TS.
+    pub fn throw_failure(&self) -> Result<(), String> {
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Publications awaiting admission-order drain.
+    pub fn pending_publications(&self) -> u64 {
+        self.publications.pending(&self.cursor)
+    }
+
+    /// Recorded publication outcomes in completion order.
+    pub fn outcomes(&self) -> &[RemotePublicationOutcome] {
+        &self.outcomes
+    }
+
+    /// `poll` in TS: no-op while closed, a poll is in flight, or a
+    /// failure is latched; a non-retirement poll error latches.
+    pub fn poll(&mut self, now_milliseconds: u64) {
+        if self.closed || self.poll_in_flight || self.failure.is_some() {
+            return;
+        }
+        self.poll_in_flight = true;
+        let result = self.source.poll(now_milliseconds);
+        self.poll_in_flight = false;
+        if let Err(error) = result {
+            if error != REMOTE_PUMP_RETIREMENT_ERROR {
+                self.failure = Some(error);
+            }
+        }
+    }
+
+    /// `enqueue` in TS: queues `operation` behind the `ready` gate and
+    /// returns its admission id; a closed pump rejects with the
+    /// retirement error (the sync stand-in for the rejected promise).
+    pub fn enqueue(
+        &mut self,
+        operation: impl FnOnce() -> Result<(), String> + 'static,
+        ready: impl Fn() -> bool + 'static,
+    ) -> Result<u64, String> {
+        if self.closed {
+            return Err(REMOTE_PUMP_RETIREMENT_ERROR.to_string());
+        }
+        let handle = Arc::new(Mutex::new(RemoteSeatPublication {
+            ready: Box::new(ready),
+            operation: Some(Box::new(operation)),
+        }));
+        let id = self.publications.append(handle);
+        if id == 0 {
+            return Err("Remote seat publication queue is full".to_string());
+        }
+        Ok(id)
+    }
+
+    /// `enqueue` with an always-true `ready` gate.
+    pub fn enqueue_ready(
+        &mut self,
+        operation: impl FnOnce() -> Result<(), String> + 'static,
+    ) -> Result<u64, String> {
+        self.enqueue(operation, || true)
+    }
+
+    /// `drainReady` in TS: executes ready publications in admission
+    /// order until the head is not ready or the pump closes. The
+    /// first operation error is recorded and returned (TS propagates
+    /// it out of `drainReady`); later publications wait.
+    pub fn drain_ready(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        loop {
+            if self.closed {
+                return Ok(());
+            }
+            let Some(handle) = self.publications.peek(&self.cursor).cloned() else {
+                return Ok(());
+            };
+            if !(handle.lock().unwrap().ready)() {
+                return Ok(());
+            }
+            let id = self.cursor.next;
+            self.publications.read(&mut self.cursor);
+            self.publications.retire();
+            let operation = handle
+                .lock()
+                .unwrap()
+                .operation
+                .take()
+                .ok_or_else(|| "Remote seat publication was already executed".to_string())?;
+            match operation() {
+                Ok(()) => self.outcomes.push(RemotePublicationOutcome::Completed(id)),
+                Err(error) => {
+                    self.outcomes.push(RemotePublicationOutcome::Failed(id, error.clone()));
+                    self.drain_error = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// `close` in TS: retires every pending publication (recorded as
+    /// `Retired`), captures a pending drain error as the latched
+    /// failure, closes the source, then surfaces the failure.
+    /// Idempotent.
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.closing {
+            return self.throw_failure();
+        }
+        self.closing = true;
+        self.closed = true;
+        let pending = self.publications.snapshot();
+        let first = self.publications.first();
+        self.publications.retire_before(self.publications.next());
+        for (index, handle) in pending.iter().enumerate() {
+            let _ = index;
+            handle.lock().unwrap().operation = None;
+            self.outcomes.push(RemotePublicationOutcome::Retired(
+                first + index as u64,
+            ));
+        }
+        if self.failure.is_none() {
+            self.failure = self.drain_error.take();
+        }
+        if let Err(error) = self.source.close() {
+            if self.failure.is_none() && error != REMOTE_PUMP_RETIREMENT_ERROR {
+                self.failure = Some(error);
+            }
+        }
+        self.throw_failure()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graphical input leg (ApplicationControls.pump seam for the frame loop)
+// ---------------------------------------------------------------------------
+
+/// Seat input leg for the graphical frame loop: window events are
+/// routed into seat input exactly once per frame, before the
+/// presentation leg (TS `controls.pump` in `remote-application.ts`
+/// `step` / `prepareRemoteSeatFrames`). SDL/GL stays on the host side;
+/// hosts implement this over their input devices.
+pub trait GraphicalInputLeg {
+    fn pump(&mut self, events: &[WindowEvent], elapsed_milliseconds: f64) -> Result<(), String>;
+}
+
+impl<F> GraphicalInputLeg for F
+where
+    F: FnMut(&[WindowEvent], f64) -> Result<(), String>,
+{
+    fn pump(&mut self, events: &[WindowEvent], elapsed_milliseconds: f64) -> Result<(), String> {
+        (*self)(events, elapsed_milliseconds)
+    }
 }
 
 #[cfg(test)]

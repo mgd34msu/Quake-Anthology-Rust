@@ -309,8 +309,9 @@ impl Q2PlayersLive {
     }
 
     /// `spawnPlacement` composition: classname, spectator flag, initial weapon.
-    pub fn spawn_spec(&self, mode: &str, requested_spectator: bool, coop_weapon: Option<&'static str>) -> Option<PlayerSpawnSpec> {
-        player_spawn(mode, requested_spectator, coop_weapon, "")
+    /// `spawn_point` is the rules spawn point (`rules.spawnPoint`).
+    pub fn spawn_spec(&self, mode: &str, requested_spectator: bool, coop_weapon: Option<&'static str>, spawn_point: &str) -> Option<PlayerSpawnSpec> {
+        player_spawn(mode, requested_spectator, coop_weapon, spawn_point)
     }
 
     /// `q2BuildView` pure composition: bob, kicks, gun offsets via `q2_view`.
@@ -491,7 +492,7 @@ mod player_players_live_tests {
         assert_eq!(adm.respawn_delay, 1.0);
         // duplicate slot check
         assert!(live.attach(&host, 7, 0, "\\name\\Bob", "coop", 0).is_err());
-        let spec = live.spawn_spec("deathmatch", false, None).unwrap();
+        let spec = live.spawn_spec("deathmatch", false, None, "").unwrap();
         assert_eq!(spec.classname, "info_player_deathmatch");
         let view = live.build_view(
             &PlayerViewInputs {
@@ -740,34 +741,166 @@ pub const COOP_SPOT_ORIGINS: [[f64; 3]; 3] = [
     [316.0, -164.0, 80.0],
 ];
 
-/// `q2KillBox` single-step decision: trace hit actor vs content vs start-solid.
-/// Returns `Continue` to damage the target and loop, `Done` to finish.
+/// One `q2KillBox` trace iteration outcome (host supplies the trace).
+/// `Finish(result)` is the loop return (`!startSolid` on a miss,
+/// `false` when the damaged target is still solid); `Damage(actor)` applies
+/// the 100000/21/32 hit, then the host calls `kill_box_after_damage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillBoxStep {
-    Done,
-    DamageAndLoop(u32),
+    Finish(bool),
+    Damage(u32),
 }
 
-/// One `q2KillBox` iteration (host supplies the trace outcome).
-pub fn kill_box_step(
-    hit_actor: Option<u32>,
-    start_solid: bool,
-    target_live: bool,
-    target_solid: &str,
-) -> KillBoxStep {
+/// `q2KillBox` trace step.
+pub fn kill_box_step(hit_actor: Option<u32>, start_solid: bool) -> KillBoxStep {
     match hit_actor {
-        None => KillBoxStep::Done,
-        Some(actor) => {
-            if target_live && target_solid != "none" {
-                KillBoxStep::Done
-            } else if !target_live {
-                // `isLive` false exits the source loop as done.
-                let _ = start_solid;
-                KillBoxStep::Done
-            } else {
-                KillBoxStep::DamageAndLoop(actor)
-            }
-        }
+        None => KillBoxStep::Finish(!start_solid),
+        Some(actor) => KillBoxStep::Damage(actor),
+    }
+}
+
+/// `q2KillBox` verdict after the damage: stop with `false` when the target
+/// is still live as a non-`none` solid (or has no entity), else loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillBoxVerdict {
+    Stop(bool),
+    Loop,
+}
+
+/// Post-damage `q2KillBox` check (`isLive` + solid query, host-supplied).
+pub fn kill_box_after_damage(is_live: bool, has_entity: bool, solid_is_none: bool) -> KillBoxVerdict {
+    if is_live && (!has_entity || !solid_is_none) {
+        KillBoxVerdict::Stop(false)
+    } else {
+        KillBoxVerdict::Loop
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spawn placement + per-frame lifecycle (`index.ts`).
+// ---------------------------------------------------------------------------
+
+/// Host-selected spawn override (`hooks.selectSpawn`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectedSpawn {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// Resolved landmark landing (`placeQ2Landmark`, host-composed over the
+/// landmark traces; see `q2_landmarks::place_q2_landmark`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LandmarkLanding {
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// `spawnPlacement` result: final origin, face angles, velocity, and
+/// whether the frame arrived by landmark free-fall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPlacement {
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+    pub velocity: [f64; 3],
+    pub from_landmark: bool,
+}
+
+/// `spawnPlacement` sequencing: a selected override wins with zero velocity
+/// and no landmark state; otherwise the spot (or landmark) origin lifts one
+/// more unit with angle normalization (spot yaw only, or pitch / 3).
+pub fn spawn_placement(
+    selected: Option<SelectedSpawn>,
+    spot_origin: [f64; 3],
+    spot_angles: [f64; 3],
+    landmark: Option<LandmarkLanding>,
+) -> SpawnPlacement {
+    if let Some(picked) = selected {
+        return SpawnPlacement {
+            origin: picked.origin,
+            angles: picked.angles,
+            velocity: [0.0, 0.0, 0.0],
+            from_landmark: false,
+        };
+    }
+    match landmark {
+        Some(landing) => SpawnPlacement {
+            origin: [landing.origin[0], landing.origin[1], landing.origin[2] + 1.0],
+            angles: [landing.angles[0] / 3.0, landing.angles[1], landing.angles[2]],
+            velocity: landing.velocity,
+            from_landmark: true,
+        },
+        None => SpawnPlacement {
+            origin: crate::q2_spawns::q2_spawn_origin(spot_origin),
+            angles: [0.0, spot_angles[1], 0.0],
+            velocity: [0.0, 0.0, 0.0],
+            from_landmark: false,
+        },
+    }
+}
+
+/// Per-frame plan (`beginFrame` routing; weapon ticks, respawns and trail
+/// emits are host actions). All applicable flags fire, in TS order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BeginFramePlan {
+    pub intermission: bool,
+    pub spectator_respawn: bool,
+    pub weapon_tick: bool,
+    pub dead_respawn: bool,
+    pub trail: bool,
+    pub clear_latch: bool,
+}
+
+/// `Q2Players::beginFrame` decision ordering.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_frame_plan(
+    mode: &str,
+    intermission: bool,
+    requested_spectator: bool,
+    spectator: bool,
+    now: f64,
+    respawn_time: f64,
+    dead: bool,
+    use_q2_weapons: bool,
+    deathmatch_flags: i32,
+    latched_buttons: i32,
+) -> BeginFramePlan {
+    let mut plan = BeginFramePlan::default();
+    if intermission {
+        plan.intermission = true;
+        return plan;
+    }
+    if mode == "deathmatch" && requested_spectator != spectator && (now - respawn_time) >= 5.0 {
+        plan.spectator_respawn = true;
+        return plan;
+    }
+    plan.weapon_tick = use_q2_weapons && !spectator;
+    if dead {
+        plan.dead_respawn = now > respawn_time
+            && crate::q2_character::respawn_ready(mode == "deathmatch", deathmatch_flags, latched_buttons);
+        return plan;
+    }
+    // Non-deathmatch emits a trail, then clears the button latch.
+    plan.trail = mode != "deathmatch";
+    plan.clear_latch = true;
+    plan
+}
+
+/// `disconnect` print + state plan. The logout effect, entity hide/solid
+/// writes and map removal are host actions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisconnectPlan {
+    pub print_message: String,
+    pub emit_userinfo_blank: bool,
+    pub entity_visible: bool,
+}
+
+/// `Q2Players::disconnect` plan.
+pub fn disconnect_plan(name: &str) -> DisconnectPlan {
+    DisconnectPlan {
+        print_message: format!("{name} disconnected\n"),
+        emit_userinfo_blank: true,
+        entity_visible: false,
     }
 }
 

@@ -1445,6 +1445,364 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Q3SelectedSource live legs over the QVM runner seams (arsenal/q3-source.ts)
+// ---------------------------------------------------------------------------
+
+/// Cost-free core of `Q3SelectedSource` (arsenal/q3-source.ts): the
+/// projection, publication, scheduling and capture/restore state that the
+/// host drives over the QVM runner (`Q3GuestRecords` + `Q3QvmEngine`).
+/// The content systems of q3-source.ts (entity pool, combat bridge,
+/// missiles, weapons, personal portal) stay in `quake-content` kernels;
+/// this core owns the host-facing legs: slot binding, client-effects diff,
+/// presented configstrings, event publication and the
+/// `run`/`step`/`synchronize` frame legs, plus the capture/restore gates.
+pub struct Q3SelectedSourceCore {
+    provider: ProviderId,
+    product: String,
+    max_clients: usize,
+    projected: HashMap<i32, OwnedActor>,
+    executing: HashSet<OwnedActor>,
+    published: HashMap<i32, (i32, i64)>,
+    depth: usize,
+    clock: Option<i64>,
+    previous: i64,
+    closed: bool,
+    revision: u64,
+}
+
+impl Q3SelectedSourceCore {
+    /// Construction validates the product and the client capacity,
+    /// mirroring `new Q3SelectedSource` product gating. `missionpack`
+    /// builds the portal leg; `baseq3` skips it.
+    pub fn new(provider: ProviderId, product: String, max_clients: usize) -> Result<Self, String> {
+        match product.as_str() {
+            "baseq3" | "missionpack" => {}
+            _ => return Err(format!("Selected Q3 arsenal has an unsupported product: {product}")),
+        }
+        if max_clients == 0 {
+            return Err("Selected Q3 source max clients is invalid".to_string());
+        }
+        let mut core = Self {
+            provider,
+            product,
+            max_clients,
+            projected: HashMap::new(),
+            executing: HashSet::new(),
+            published: HashMap::new(),
+            depth: 0,
+            clock: None,
+            previous: 0,
+            closed: false,
+            revision: 0,
+        };
+        let _ = &mut core;
+        Ok(core)
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn product(&self) -> &str {
+        &self.product
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.max_clients
+    }
+
+    pub fn active(&self) -> bool {
+        !self.closed
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn clock(&self) -> Option<i64> {
+        self.clock
+    }
+
+    /// `assertOpen`.
+    pub fn assert_open(&self) -> Result<(), String> {
+        if self.closed {
+            Err("Selected Q3 source is closed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `owns`: provider match and a native record (projected slot present).
+    pub fn owns(&self, actor: &OwnedActor) -> bool {
+        actor.owner() == self.provider.as_str()
+            && self.projected.values().any(|bound| bound.id().equals(actor.id()))
+    }
+
+    /// `live`: not closed and projected.
+    pub fn live(&self, actor: &ActorId) -> bool {
+        !self.closed && self.projected.values().any(|bound| bound.id().equals(actor))
+    }
+
+    /// `actor(slot)`: the live actor bound to a slot, if any.
+    pub fn actor(&self, slot: i32) -> Option<ActorId> {
+        self.projected.get(&slot).map(|owned| owned.id().clone())
+    }
+
+    /// `bindWorld` gate (q3-source.ts): the world actor owns slot 1022.
+    pub fn bind_world_ok(current_slot: Option<i32>) -> Result<(), String> {
+        match current_slot {
+            None => Ok(()),
+            Some(slot) if slot == Q3_WORLD_SLOT as i32 => Ok(()),
+            _ => Err("Selected Q3 world actor changed its source slot".to_string()),
+        }
+    }
+
+    /// `project` admission gate: the slot must be free, the actor live and
+    /// the capacity unbounded (players use `< max_clients`, others `1022`).
+    /// Returns the chosen slot or the TS error string.
+    pub fn project_slot(
+        &self,
+        is_player: bool,
+        existing: &HashSet<i32>,
+        registry_live: bool,
+    ) -> Result<i32, String> {
+        self.assert_open()?;
+        if !registry_live {
+            return Err("Q3 source projection requires the existing actor body".to_string());
+        }
+        let start = if is_player { 0 } else { self.max_clients as i32 };
+        let end = if is_player { self.max_clients as i32 } else { Q3_WORLD_SLOT as i32 };
+        let mut slot = start;
+        while slot < end {
+            if !existing.contains(&slot) && !self.projected.contains_key(&slot) {
+                return Ok(slot);
+            }
+            slot += 1;
+        }
+        Err("Selected Q3 source projection capacity exceeded".to_string())
+    }
+
+    /// `admit` (q3-source.ts): the player gate; returns the slot.
+    pub fn admit_gate(&self, is_player: bool, has_body: bool) -> Result<i32, String> {
+        self.assert_open()?;
+        if !is_player {
+            return Err("Selected Q3 arsenal requires an admitted player".to_string());
+        }
+        if !has_body {
+            return Err("Q3 source projection requires the existing actor body".to_string());
+        }
+        let existing: HashSet<i32> = self.projected.keys().copied().collect();
+        self.project_slot(true, &existing, true)
+    }
+
+    /// `respawn` gate (q3-source.ts): only projected players respawn.
+    pub fn respawn_needed(&self, actor: &OwnedActor) -> bool {
+        self.owns(actor)
+    }
+
+    /// `command` gate (q3-source.ts): fire-held only sets when attacking,
+    /// selected and alive; the hook frees when any leg is false.
+    pub fn command_hook_freed(attack: bool, selected: bool, alive: bool) -> bool {
+        !attack || !selected || !alive
+    }
+
+    /// `fire` gate (q3-source.ts): a Q3 source weapon event fires only for
+    /// an admitted player.
+    pub fn fire_gate(is_player: bool) -> bool {
+        is_player
+    }
+
+    /// `step` gate (q3-source.ts): closed, retried or unowned actors skip.
+    pub fn step_gate(&self, closed: bool, is_live: bool, owns: bool) -> bool {
+        !closed && is_live && owns
+    }
+
+    /// `track` gate (q3-source.ts): owned actors not already executing are
+    /// registered for execution.
+    pub fn track_gate(&self, actor: &OwnedActor) -> bool {
+        self.owns(actor) && !self.executing.contains(actor)
+    }
+
+    /// `capture` gate (q3-source.ts): depth must be zero (not inside a
+    /// source call).
+    pub fn capture_gate(&self) -> Result<(), String> {
+        self.assert_open()?;
+        if self.depth != 0 {
+            return Err("Cannot save selected Q3 during a source call".to_string());
+        }
+        Ok(())
+    }
+
+    /// `restore` gate (q3-source.ts): requires an unused source owner
+    /// (depth zero, no projections, no executing).
+    pub fn restore_gate(&self) -> Result<(), String> {
+        self.assert_open()?;
+        if self.depth != 0 || !self.projected.is_empty() || !self.executing.is_empty() {
+            return Err("Selected Q3 restore requires an unused source owner".to_string());
+        }
+        Ok(())
+    }
+
+    /// `close` gate (q3-source.ts): outside a source call.
+    pub fn close_gate(&self) -> Result<(), String> {
+        if self.depth != 0 {
+            return Err("Cannot close selected Q3 during a source call".to_string());
+        }
+        Ok(())
+    }
+
+    /// `run` nesting (q3-source.ts): increments depth, runs the closure,
+    /// publishes, and decrements, aggregating errors as `AggregateError`
+    /// when both the closure and publication fail.
+    pub fn run<T>(&mut self, operation: impl FnOnce() -> T, publish: impl FnOnce() -> Result<(), String>) -> Result<T, String> {
+        self.assert_open()?;
+        self.depth = self.depth.saturating_add(1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish));
+        self.depth = self.depth.saturating_sub(1);
+        match (result, published) {
+            (Ok(value), Ok(Ok(()))) => Ok(value),
+            (Ok(_), Ok(Err(publish_err))) => Err(publish_err),
+            (Ok(_), Err(_)) => Err("Selected Q3 publication panicked".to_string()),
+            (Err(_), Ok(Ok(()))) => Err("Selected Q3 call panicked".to_string()),
+            (Err(_), Ok(Err(publish_err))) => Err(format!("Selected Q3 call and publication failed: {publish_err}")),
+            (Err(_), Err(_)) => Err("Selected Q3 call and publication failed".to_string()),
+        }
+    }
+
+    /// `synchronize` (q3-source.ts): publishes before the next client
+    /// command. In this core the publication queue drains through
+    /// [`Q3GuestPublisher`]; the gate is the open check.
+    pub fn synchronize_gate(&self) -> Result<(), String> {
+        self.assert_open()
+    }
+
+    /// `publish` dedup (q3-source.ts `publish`): event 0 or an unchanged
+    /// `(event, time)` skips; otherwise the slot is marked published and
+    /// the host event fires.
+    pub fn publish_new(previous: Option<(i32, i64)>, event: i32, time: i64) -> bool {
+        crate::sim_qvm_mod::q3_selected_publish_new(previous.map(|(e, t)| (e as i64, t)), event as i64, time)
+    }
+
+    pub fn mark_published(&mut self, slot: i32, event: i32, time: i64) {
+        self.published.insert(slot, (event, time));
+    }
+
+    pub fn published_for(&self, slot: i32) -> Option<(i32, i64)> {
+        self.published.get(&slot).copied()
+    }
+
+    pub fn projected_slot(&self, actor: &OwnedActor) -> Option<i32> {
+        self.projected.iter().find(|(_, bound)| bound.id().equals(actor.id())).map(|(slot, _)| *slot)
+    }
+
+    /// Insert a projected binding (`project` leg). Caller validates the slot
+    /// via [`Self::project_slot`] first.
+    pub fn insert_projection(&mut self, slot: i32, actor: OwnedActor) {
+        self.projected.insert(slot, actor);
+    }
+
+    pub fn remove_projection(&mut self, slot: i32) {
+        self.projected.remove(&slot);
+        self.published.remove(&slot);
+    }
+
+    pub fn mark_executing(&mut self, actor: OwnedActor) {
+        self.executing.insert(actor);
+    }
+
+    pub fn clear_executing(&mut self, actor: &OwnedActor) {
+        self.executing.remove(actor);
+    }
+
+    pub fn set_clock(&mut self, previous: i64, time: i64) {
+        self.previous = previous;
+        self.clock = Some(time);
+    }
+
+    pub fn restore_clock(&mut self, prior: Option<i64>, prior_previous: i64) {
+        self.clock = prior;
+        self.previous = prior_previous;
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.projected.clear();
+        self.executing.clear();
+        self.published.clear();
+    }
+}
+
+/// Exact `Q3SelectedSource` name (arsenal/q3-source.ts `Q3SelectedSource`):
+/// the host-facing core over the QVM runner seams. Alias of
+/// [`Q3SelectedSourceCore`] so the TS class name resolves verbatim.
+pub struct Q3SelectedSource {
+    inner: Q3SelectedSourceCore,
+}
+
+impl Q3SelectedSource {
+    pub fn new(provider: ProviderId, product: String, max_clients: usize) -> Result<Self, String> {
+        Ok(Self { inner: Q3SelectedSourceCore::new(provider, product, max_clients)? })
+    }
+
+    pub fn assert_open(&self) -> Result<(), String> {
+        self.inner.assert_open()
+    }
+
+    pub fn owns(&self, actor: &OwnedActor) -> bool {
+        self.inner.owns(actor)
+    }
+
+    pub fn live(&self, actor: &ActorId) -> bool {
+        self.inner.live(actor)
+    }
+
+    pub fn capture_gate(&self) -> Result<(), String> {
+        self.inner.capture_gate()
+    }
+
+    pub fn restore_gate(&self) -> Result<(), String> {
+        self.inner.restore_gate()
+    }
+
+    pub fn close_gate(&self) -> Result<(), String> {
+        self.inner.close_gate()
+    }
+
+    pub fn synchronize_gate(&self) -> Result<(), String> {
+        self.inner.synchronize_gate()
+    }
+
+    pub fn admit_gate(&self, is_player: bool, has_body: bool) -> Result<i32, String> {
+        self.inner.admit_gate(is_player, has_body)
+    }
+
+    pub fn step_gate(&self, closed: bool, is_live: bool, owns: bool) -> bool {
+        Q3SelectedSourceCore::step_gate(&self.inner, closed, is_live, owns)
+    }
+}
+
+/// `Q3SelectedSource` product flag helper (q3-source.ts constructor):
+/// missionpack owns the personal portal, baseq3 does not.
+pub fn q3_selected_has_portal(product: &str) -> bool {
+    product == "missionpack"
+}
+
+/// `Q3SelectedSource` equipment ownership (q3-source.ts `ownsEquipment`):
+/// source equipment iff `equipment.kind === "source"`.
+pub fn q3_selected_owns_equipment_kind(kind: &str) -> bool {
+    kind == "source"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

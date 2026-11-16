@@ -126,9 +126,7 @@ impl ConsoleBuffer {
             }
             row.cells[self.x] = ConsoleCell { character, color, alternate };
             self.x += 1;
-            if time.is_some() || self.rows[self.write_row].time_milliseconds.is_none() {
-                self.rows[self.write_row].time_milliseconds = time;
-            }
+            self.rows[self.write_row].time_milliseconds = time;
             if self.x >= self.width {
                 self.linefeed(time, true);
             }
@@ -173,9 +171,6 @@ impl ConsoleBuffer {
                         time_milliseconds: None,
                     });
                     self.next_sequence += 1;
-                    if offset == 0 || offset >= paragraph.len() {
-                        break;
-                    }
                     offset += width;
                     if offset >= paragraph.len() {
                         break;

@@ -949,6 +949,8 @@ pub struct BuildViewInputs {
     pub view_height: f64,
     pub kick_angles: [f64; 3],
     pub health: f64,
+    /// Damage flashes from `q2DamageFeedback` (TS `flashes` field).
+    pub flashes: i32,
     pub armor_regular_points: i64,
     pub armor_powered_cells: i64,
     pub armor_has_powered: bool,
@@ -959,6 +961,8 @@ pub struct BuildViewInputs {
     pub breather_until: f64,
     pub now: f64,
     pub intermission: bool,
+    /// Deathmatch mode (drives the scoreboard layout bit).
+    pub deathmatch: bool,
 }
 
 /// `q2BuildView` output (TS `Q2PlayerView` subset).
@@ -972,6 +976,7 @@ pub struct BuildViewOutput {
     pub blend: [f64; 4],
     pub fov: f64,
     pub underwater: bool,
+    pub flashes: i32,
     pub health: f64,
     pub armor: i64,
     pub ammo: i64,
@@ -1072,7 +1077,7 @@ pub fn q2_build_view(
     let armor = armor_display(inputs.armor_has_powered, inputs.armor_powered_cells, inputs.armor_regular_points, inputs.now);
     let timer = power_timer(power, inputs.now);
     let layouts = layout_bits(
-        false,
+        inputs.deathmatch,
         state.show_scores,
         inputs.health,
         inputs.intermission,
@@ -1093,6 +1098,7 @@ pub fn q2_build_view(
         blend: out_blend,
         fov: out_fov,
         underwater: !inputs.intermission && (inputs.contents & 56) != 0,
+        flashes: inputs.flashes,
         health: inputs.health,
         armor,
         ammo: inputs.ammo_count,
@@ -1144,5 +1150,51 @@ pub fn q2_client_loop(
             loop_sound: desired.to_string(),
             start,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic help beep (`Q2Players::buildView` classic branch in `index.ts`).
+// ---------------------------------------------------------------------------
+
+/// Help-computer counters (`helpChanged` / `game_help_changed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClassicHelp {
+    pub help_changed: i32,
+    pub game_help_changed: i32,
+}
+
+/// Classic-edition help-icon update. Returns the next counters and whether
+/// the icon shows (the beep itself is `misc/pc_up.wav`, host emission).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassicHelpUpdate {
+    pub next: ClassicHelp,
+    pub help_icon: bool,
+    pub beep: bool,
+}
+
+/// Port of the classic branch of `Q2Players::buildView`: sync the game
+/// counter (resetting the beep count to 1), beep up to 3 times 64 frames
+/// apart, and blink the icon every 8 frames while pending.
+pub fn classic_help_update(help: ClassicHelp, game_help_changed: i32, now: f64) -> ClassicHelpUpdate {
+    let mut help_changed = help.help_changed;
+    let mut game = help.game_help_changed;
+    if game != game_help_changed {
+        game = game_help_changed;
+        help_changed = 1;
+    }
+    let frame = (now * 10.0).round() as i64;
+    let beep = help_changed > 0 && help_changed <= 3 && (frame & 63) == 0;
+    if beep {
+        help_changed += 1;
+    }
+    let help_icon = help_changed > 0 && (frame & 8) != 0;
+    ClassicHelpUpdate {
+        next: ClassicHelp {
+            help_changed,
+            game_help_changed: game,
+        },
+        help_icon,
+        beep,
     }
 }

@@ -310,43 +310,64 @@ impl GameAi {
     }
 
     /// `GameAi.ai` port: input reset, player-state copy, console
-    /// drain, delta-angle wrap, node dispatch, weapon select.
-    /// `botDeathmatchAI` is the `runAiNode` dispatch; state
-    /// origin/eye/area come pre-filled from observations.
+    /// drain, delta-angle wrap, `botDeathmatchAI` decision-tree
+    /// dispatch, weapon select. The state lives in the store, so
+    /// the deathmatch brain runs on a detached clone and writes
+    /// back (mirrors the `botUpdateInput` detach in
+    /// `emit_connected_inputs`).
     pub fn ai<
         H: AiHost
+            + DeathmatchHost
+            + crate::behavior::q3::ai_combat::EventHost
+            + crate::behavior::q3::ai_combat::SnapshotHost
+            + crate::behavior::q3::ai_combat::PlayerStateHost
             + crate::behavior::q3::ai_navigation::MovementHost
-            + crate::behavior::q3::ai_decision::LtgHost,
+            + crate::behavior::q3::ai_navigation::AlternativeRouteHost
+            + crate::behavior::q3::ai_decision::LtgHost
+            + crate::behavior::q3::ai_decision::DecisionHost,
     >(
         &mut self,
         host: &mut H,
         client: i32,
         think_time: f64,
     ) {
+        {
+            let Some(state) = self.context.states.get_mut(client as usize) else {
+                return;
+            };
+            host.reset_input(state);
+            host.copy_player_state(state);
+            while host.next_console_message(state) {}
+            crate::behavior::q3::ai_input::bot_add_delta_angles(
+                &mut state.viewangles,
+                state.viewangle_speed,
+            );
+            // TS: `state.ltime = f(state.ltime + thinkTime)` and the
+            // origin/eye copy from curPs (BotMoveFlag eye = origin+z
+            // viewheight, area from point-area query).
+            state.ltime = (state.ltime as f32 as f64) + think_time;
+            let _ = AiHost::time(host);
+            let player = host.cur_player(state);
+            state.origin = player.origin;
+            state.eye = quake_contracts::math::Vec3 {
+                x: player.origin.x,
+                y: player.origin.y,
+                z: (player.origin.z as f64 + player.viewheight as f64) as f32,
+            };
+            state.area_num =
+                crate::behavior::q3::ai_navigation::bot_point_area_num(host, state.origin);
+        }
+        let mut detached = {
+            let Some(state) = self.context.states.get(client as usize) else {
+                return;
+            };
+            state.clone()
+        };
+        bot_deathmatch_ai(&mut self.context, &mut detached, &mut *host);
         let Some(state) = self.context.states.get_mut(client as usize) else {
             return;
         };
-        host.reset_input(state);
-        host.copy_player_state(state);
-        while host.next_console_message(state) {}
-        crate::behavior::q3::ai_input::bot_add_delta_angles(
-            &mut state.viewangles,
-            state.viewangle_speed,
-        );
-        // TS: `state.ltime = f(state.ltime + thinkTime)` and the
-        // origin/eye copy from curPs (BotMoveFlag eye = origin+z
-        // viewheight, area from point-area query).
-        state.ltime = (state.ltime as f32 as f64) + think_time;
-        let _ = AiHost::time(host);
-        let player = host.cur_player(state);
-        state.origin = player.origin;
-        state.eye = quake_contracts::math::Vec3 {
-            x: player.origin.x,
-            y: player.origin.y,
-            z: (player.origin.z as f64 + player.viewheight as f64) as f32,
-        };
-        state.area_num = crate::behavior::q3::ai_navigation::bot_point_area_num(host, state.origin);
-        crate::behavior::q3::ai_decision::run_ai_node(&mut self.context.node_switches, host, state);
+        *state = detached;
         AiHost::choose_weapon(host, state);
         host.user_command(state);
         crate::behavior::q3::ai_input::bot_subtract_delta_angles(
@@ -673,8 +694,14 @@ impl GameAi {
     pub fn start_frame<
         H: AiHost
             + BotFrameHost
+            + DeathmatchHost
+            + crate::behavior::q3::ai_combat::EventHost
+            + crate::behavior::q3::ai_combat::SnapshotHost
+            + crate::behavior::q3::ai_combat::PlayerStateHost
             + crate::behavior::q3::ai_navigation::MovementHost
-            + crate::behavior::q3::ai_decision::LtgHost,
+            + crate::behavior::q3::ai_navigation::AlternativeRouteHost
+            + crate::behavior::q3::ai_decision::LtgHost
+            + crate::behavior::q3::ai_decision::DecisionHost,
     >(
         &mut self,
         host: &mut H,

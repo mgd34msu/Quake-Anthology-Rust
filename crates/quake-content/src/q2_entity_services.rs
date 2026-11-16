@@ -539,3 +539,168 @@ impl Q2EntityServicesLive {
         radius_points(damage, distance, is_attacker_self)
     }
 }
+
+// ---------------------------------------------------------------------------
+// In-memory host (`MockQ2ServicesHost`, like `MockQ1Host` in `q1_runtime`):
+// owns the world state `Q2EntityServicesHost` reads — seeded `random`,
+// live actor set, source slots, motions, origins and bounds — and records
+// the trace behavior (`open` vs `blocked` vs `hits`) instead of delegating
+// to an engine. `Q2EntityServicesLive::can_damage` executes against it.
+// ---------------------------------------------------------------------------
+
+use std::collections::{HashMap, HashSet};
+
+/// In-memory `Q2EntityServicesHost`.
+#[derive(Debug, Default)]
+pub struct MockQ2ServicesHost {
+    now: f64,
+    seed: u64,
+    live: HashSet<u32>,
+    source_slots: HashMap<u32, i32>,
+    motions: HashMap<u32, &'static str>,
+    origins: HashMap<u32, [f64; 3]>,
+    bounds: HashMap<u32, ([f64; 3], [f64; 3])>,
+    trace_open: bool,
+    trace_hits: HashSet<u32>,
+    max_clients: i32,
+    rerelease: bool,
+}
+
+impl MockQ2ServicesHost {
+    /// New host with the given clock (trace open by default).
+    pub fn new(now: f64) -> Self {
+        Self {
+            now,
+            seed: 0x1234_5678_9ABC_DEF1,
+            trace_open: true,
+            max_clients: 8,
+            ..Self::default()
+        }
+    }
+
+    /// Traces blocked (`fraction == 0`).
+    pub fn with_trace_blocked(mut self) -> Self {
+        self.trace_open = false;
+        self
+    }
+
+    /// Traces hitting the given actors (primary-leg `canDamage` hit).
+    pub fn with_trace_hits(mut self, targets: Vec<u32>) -> Self {
+        self.trace_hits.extend(targets);
+        self
+    }
+
+    /// Rerelease edition selector.
+    pub fn with_rerelease(mut self, rerelease: bool) -> Self {
+        self.rerelease = rerelease;
+        self
+    }
+
+    /// Max-clients selector (freed-slot / team bookkeeping).
+    pub fn with_max_clients(mut self, max_clients: i32) -> Self {
+        self.max_clients = max_clients;
+        self
+    }
+
+    /// Admit one actor with its motion/source/origin/bounds.
+    pub fn admit(
+        &mut self,
+        actor: u32,
+        motion: &'static str,
+        source_slot: i32,
+        origin: [f64; 3],
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        self.live.insert(actor);
+        self.motions.insert(actor, motion);
+        self.source_slots.insert(actor, source_slot);
+        self.origins.insert(actor, origin);
+        if let Some(entry) = bounds {
+            self.bounds.insert(actor, entry);
+        }
+    }
+
+    /// Release one actor (mirrors `host.actors.onRelease`).
+    pub fn release(&mut self, actor: u32) {
+        self.live.remove(&actor);
+        self.motions.remove(&actor);
+        self.source_slots.remove(&actor);
+        self.origins.remove(&actor);
+        self.bounds.remove(&actor);
+    }
+
+    /// Advance the clock (tests drive schedule execution).
+    pub fn set_now(&mut self, now: f64) {
+        self.now = now;
+    }
+}
+
+impl Q2EntityServicesHost for MockQ2ServicesHost {
+    fn now(&self) -> f64 {
+        self.now
+    }
+
+    fn random(&mut self) -> f64 {
+        // xorshift64*, same stream shape as `MockQ1Host::random`.
+        let mut state = self.seed;
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        self.seed = state;
+        let raw = state.wrapping_mul(2685821657736338717);
+        ((raw >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn trace_fraction(
+        &self,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        _ignore: Option<u32>,
+        _mask: i32,
+    ) -> f64 {
+        if self.trace_open {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn trace_hits_target(
+        &self,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        target: u32,
+        _ignore: u32,
+        _mask: i32,
+    ) -> bool {
+        self.trace_hits.contains(&target)
+    }
+
+    fn is_live(&self, actor: u32) -> bool {
+        self.live.contains(&actor)
+    }
+
+    fn source_slot(&self, actor: u32) -> Option<i32> {
+        self.source_slots.get(&actor).copied()
+    }
+
+    fn entity_motion(&self, actor: u32) -> &'static str {
+        self.motions.get(&actor).copied().unwrap_or("stationary")
+    }
+
+    fn entity_origin(&self, actor: u32) -> Option<[f64; 3]> {
+        self.origins.get(&actor).copied()
+    }
+
+    fn entity_bounds(&self, actor: u32) -> Option<([f64; 3], [f64; 3])> {
+        self.bounds.get(&actor).copied()
+    }
+
+    fn max_clients(&self) -> i32 {
+        self.max_clients
+    }
+
+    fn rerelease(&self) -> bool {
+        self.rerelease
+    }
+}

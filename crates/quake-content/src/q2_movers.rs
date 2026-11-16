@@ -141,6 +141,9 @@ pub struct MoverCheckpoint {
     pub doors: Vec<(u32, DoorLive)>,
     pub trains: Vec<(u32, TrainLive)>,
     pub linear: Vec<(u32, [f64; 3])>,
+    pub rotating: Vec<RotatingLive>,
+    pub bobbing: Vec<BobbingLive>,
+    pub path: Vec<PathLive>,
 }
 
 /// Live mover module: steps doors/trains and dispatches use/touch.
@@ -148,6 +151,9 @@ pub struct MoverCheckpoint {
 pub struct Q2MoverModule {
     doors: HashMap<u32, DoorLive>,
     trains: HashMap<u32, TrainLive>,
+    rotating: HashMap<u32, RotatingLive>,
+    bobbing: HashMap<u32, BobbingLive>,
+    path: HashMap<u32, PathLive>,
 }
 
 impl Q2MoverModule {
@@ -342,7 +348,11 @@ impl Q2MoverModule {
     pub fn capture(&self) -> MoverCheckpoint {
         let doors = self.doors.values().cloned().map(|d| (d.actor, d)).collect();
         let trains = self.trains.values().cloned().map(|t| (t.actor, t)).collect();
-        MoverCheckpoint { doors, trains, linear: vec![] }
+        let linear = Vec::new();
+        let rotating: Vec<RotatingLive> = self.rotating.values().cloned().collect();
+        let bobbing: Vec<BobbingLive> = self.bobbing.values().cloned().collect();
+        let path: Vec<PathLive> = self.path.values().cloned().collect();
+        MoverCheckpoint { doors, trains, linear, rotating, bobbing, path }
     }
 
     /// Checkpoint restore: missing actors are a hard error.
@@ -354,11 +364,23 @@ impl Q2MoverModule {
         }
         self.doors.clear();
         self.trains.clear();
+        self.rotating.clear();
+        self.bobbing.clear();
+        self.path.clear();
         for (actor, d) in cp.doors {
             self.doors.insert(actor, d);
         }
         for (actor, t) in cp.trains {
             self.trains.insert(actor, t);
+        }
+        for state in cp.rotating {
+            self.rotating.insert(state.actor, state);
+        }
+        for state in cp.bobbing {
+            self.bobbing.insert(state.actor, state);
+        }
+        for state in cp.path {
+            self.path.insert(state.actor, state);
         }
         Ok(())
     }
@@ -614,5 +636,330 @@ mod q2_movers_live_tests {
         assert_eq!(smart_water_speed(100.0, 400.0, 20.0), 20.0);
         assert_eq!(path_half(true), 16.0);
         assert_eq!(path_half(false), 8.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution (`Q2MoverModule` think/use/touch in `foundation/movers.ts`).
+// State machines return `MoverAction` plans; the Foundation applies the
+// move/schedule, like the existing `spawn_plan` / `door_think` style.
+// ---------------------------------------------------------------------------
+
+/// Think name: train route search.
+pub const TRAIN_THINK_FIND: &str = "func_train_find";
+/// Think name: train wait.
+pub const TRAIN_THINK_WAIT: &str = "train_wait";
+/// Think name: train next corner.
+pub const TRAIN_THINK_NEXT: &str = "train_next";
+/// Think name: train team-piece wait.
+pub const TRAIN_THINK_PIECE_WAIT: &str = "train_piece_wait";
+/// Think name: bobbing hit top.
+pub const BOB_THINK_TOP: &str = "bob_hit_top";
+/// Think name: bobbing hit bottom.
+pub const BOB_THINK_BOTTOM: &str = "bob_hit_bottom";
+/// Think name: bobbing go up.
+pub const BOB_THINK_UP: &str = "bob_go_up";
+/// Think name: bobbing go down.
+pub const BOB_THINK_DOWN: &str = "bob_go_down";
+/// Think name: path touch stop.
+pub const PATH_THINK: &str = "q2_path_touch";
+/// Think name: door hit bottom.
+pub const DOOR_THINK_BOTTOM: &str = "door_hit_bottom";
+/// Think name: door hit top.
+pub const DOOR_THINK_TOP: &str = "door_hit_top";
+/// Think name: door go down.
+pub const DOOR_THINK_DOWN: &str = "door_go_down";
+/// Think name: rotating door/touch damage.
+pub const ROTATING_TOUCH: &str = "rotating_touch";
+/// Use name: door activate.
+pub const DOOR_USE: &str = "door_use";
+/// Use name: door activate alternate.
+pub const DOOR_ACTIVATE: &str = "Door_Activate";
+/// Use name: train.
+pub const TRAIN_USE: &str = "train_use";
+/// Use name: rotating.
+pub const ROTATING_USE: &str = "rotating_use";
+/// Blocked name: train.
+pub const TRAIN_BLOCKED: &str = "train_blocked";
+/// Blocked name: rotating.
+pub const ROTATING_BLOCKED: &str = "rotating_blocked";
+
+/// In-crate mover action plan applied by the Foundation world.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MoverAction {
+    /// No action.
+    None,
+    /// Schedule `think` after `delay` seconds.
+    Schedule(f64, &'static str),
+    /// Move the actor body to `origin`.
+    Move(u32, [f64; 3]),
+    /// Move the actor, then schedule `think` after `delay` seconds.
+    MoveAndSchedule(u32, [f64; 3], f64, &'static str),
+}
+
+/// Rotating mover live state (`func_rotating` / `func_door_rotating` body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RotatingLive {
+    pub actor: u32,
+    pub movedir: [f64; 3],
+    pub speed: f64,
+    pub damage: i32,
+    pub angle: [f64; 3],
+}
+
+/// Bobbing mover live state (`func_bobbing` ping-pong endpoints).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BobbingLive {
+    pub actor: u32,
+    pub top: [f64; 3],
+    pub bottom: [f64; 3],
+    pub at_top: bool,
+    pub wait: f64,
+    pub speed: f64,
+}
+
+/// Path live state (`path_corner` / `point_combat` stop trigger).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathLive {
+    pub actor: u32,
+    pub half: f64,
+}
+
+/// Train live state was previously declared in this module as `TrainLive`
+/// (`actor`, `destination`, `wait`, `ship`); the execution helpers below
+/// drive it through `Q2MoverModule::trains`, mirroring `TrainState`.
+
+impl Q2MoverModule {
+    /// Register a train (`spawn` leg for `func_train` / `misc_strogg_ship`).
+    pub fn register_train(&mut self, actor: u32, ship: bool) {
+        self.trains.insert(
+            actor,
+            TrainLive {
+                actor,
+                destination: None,
+                wait: 0.0,
+                ship,
+            },
+        );
+    }
+
+    /// `train_use`: kick the route search one frame out.
+    pub fn train_use(&mut self, actor: u32) -> Result<MoverAction, String> {
+        if !self.trains.contains_key(&actor) {
+            return Err(format!("Missing Q2 train state {actor}"));
+        }
+        Ok(MoverAction::Schedule(
+            crate::q2_foundation::Q2_FRAME_SECONDS,
+            TRAIN_THINK_FIND,
+        ))
+    }
+
+    /// `func_train_find` leg: with no target corner the train stays idle;
+    /// with a corner it moves to the corner destination and waits for
+    /// `target_wait` before the next leg.
+    pub fn train_find(
+        &mut self,
+        actor: u32,
+        target: Option<(u32, [f64; 3], f64)>,
+        _corner_origin: [f64; 3],
+        bounds_min: [f64; 3],
+        rerelease: bool,
+        spawnflags: i32,
+    ) -> Result<MoverAction, String> {
+        if !self.trains.contains_key(&actor) {
+            return Err(format!("Missing Q2 train state {actor}"));
+        }
+        match target {
+            None => Ok(MoverAction::None),
+            Some((corner_actor, corner, target_wait)) => {
+                let destination = train_destination(
+                    corner,
+                    bounds_min,
+                    rerelease,
+                    spawnflags,
+                );
+                if let Some(state) = self.trains.get_mut(&actor) {
+                    state.destination = Some(corner_actor);
+                    state.wait = target_wait;
+                }
+                Ok(MoverAction::MoveAndSchedule(
+                    actor,
+                    destination,
+                    0.0,
+                    TRAIN_THINK_WAIT,
+                ))
+            }
+        }
+    }
+
+    /// `train_wait`: the wait gate before `train_next`. `wait == 0` goes
+    /// immediately; `wait > 0` schedules; `wait < 0` (rerelease-only
+    /// permanent idle) clears the destination, classic resumes.
+    pub fn train_wait(
+        &mut self,
+        actor: u32,
+        wait: f64,
+        rerelease: bool,
+    ) -> Result<MoverAction, String> {
+        if !self.trains.contains_key(&actor) {
+            return Err(format!("Missing Q2 train state {actor}"));
+        }
+        if wait == 0.0 {
+            Ok(MoverAction::Schedule(0.0, TRAIN_THINK_NEXT))
+        } else if wait > 0.0 {
+            Ok(MoverAction::Schedule(wait, TRAIN_THINK_NEXT))
+        } else if rerelease {
+            if let Some(state) = self.trains.get_mut(&actor) {
+                state.destination = None;
+            }
+            Ok(MoverAction::None)
+        } else {
+            Ok(MoverAction::Schedule(0.0, TRAIN_THINK_NEXT))
+        }
+    }
+
+    /// `train_piece_wait`: team-piece no-op (TS returns `undefined`).
+    pub fn train_piece_wait(&mut self, actor: u32) -> Result<MoverAction, String> {
+        if !self.trains.contains_key(&actor) {
+            return Err(format!("Missing Q2 train state {actor}"));
+        }
+        Ok(MoverAction::None)
+    }
+
+    /// Register a rotating mover.
+    pub fn register_rotating(
+        &mut self,
+        actor: u32,
+        movedir: [f64; 3],
+        speed: f64,
+        damage: i32,
+    ) {
+        self.rotating.insert(
+            actor,
+            RotatingLive {
+                actor,
+                movedir,
+                speed,
+                damage,
+                angle: [0.0, 0.0, 0.0],
+            },
+        );
+    }
+
+    /// `rotating_use`: re-kick the rotating schedule.
+    pub fn rotating_use(&mut self, actor: u32) -> Result<MoverAction, String> {
+        if !self.rotating.contains_key(&actor) {
+            return Err(format!("Missing Q2 rotating state {actor}"));
+        }
+        Ok(MoverAction::Schedule(
+            crate::q2_foundation::Q2_FRAME_SECONDS,
+            ROTATING_USE,
+        ))
+    }
+
+    /// One rotating step (`seconds`): integrate and return the new angle.
+    pub fn rotating_step(&mut self, actor: u32, seconds: f64) -> Result<[f64; 3], String> {
+        let frame = seconds.min(crate::q2_foundation::Q2_FRAME_SECONDS);
+        let state = self
+            .rotating
+            .get_mut(&actor)
+            .ok_or_else(|| format!("Missing Q2 rotating state {actor}"))?;
+        for axis in 0..3 {
+            state.angle[axis] += state.movedir[axis] * state.speed * frame;
+        }
+        Ok(state.angle)
+    }
+
+    /// Register a bobbing mover between `bottom` and `top`.
+    pub fn register_bobbing(
+        &mut self,
+        actor: u32,
+        bottom: [f64; 3],
+        top: [f64; 3],
+        wait: f64,
+        speed: f64,
+    ) {
+        self.bobbing.insert(
+            actor,
+            BobbingLive {
+                actor,
+                top,
+                bottom,
+                at_top: true,
+                wait,
+                speed,
+            },
+        );
+    }
+
+    /// `bob_hit_top` -> move to bottom unless waiting; `bob_hit_bottom` ->
+    /// move to top unless waiting.
+    pub fn bob_step(&mut self, actor: u32) -> Result<MoverAction, String> {
+        let state = self
+            .bobbing
+            .get_mut(&actor)
+            .ok_or_else(|| format!("Missing Q2 bobbing state {actor}"))?;
+        if state.at_top {
+            let bottom = state.bottom;
+            let wait = state.wait;
+            state.at_top = false;
+            if wait > 0.0 {
+                Ok(MoverAction::Schedule(wait, BOB_THINK_DOWN))
+            } else {
+                Ok(MoverAction::MoveAndSchedule(
+                    actor,
+                    bottom,
+                    0.0,
+                    BOB_THINK_BOTTOM,
+                ))
+            }
+        } else {
+            let top = state.top;
+            let wait = state.wait;
+            state.at_top = true;
+            if wait > 0.0 {
+                Ok(MoverAction::Schedule(wait, BOB_THINK_UP))
+            } else {
+                Ok(MoverAction::MoveAndSchedule(actor, top, 0.0, BOB_THINK_TOP))
+            }
+        }
+    }
+
+    /// Register a path stop trigger with its half extent.
+    pub fn register_path(&mut self, actor: u32, half: f64) {
+        self.path.insert(actor, PathLive { actor, half });
+    }
+
+    /// `q2_path_touch`: stop triggers consume the touch without action.
+    pub fn path_touch(&mut self, actor: u32) -> Result<MoverAction, String> {
+        if !self.path.contains_key(&actor) {
+            return Err(format!("Missing Q2 path state {actor}"));
+        }
+        Ok(MoverAction::None)
+    }
+
+    /// Door think name for a phase (for Foundation scheduling).
+    pub fn door_think_name(phase: DoorPhase) -> &'static str {
+        match phase {
+            DoorPhase::Bottom => DOOR_THINK_BOTTOM,
+            DoorPhase::Down => DOOR_THINK_DOWN,
+            DoorPhase::Top => DOOR_THINK_TOP,
+            DoorPhase::Up => DOOR_THINK_BOTTOM,
+        }
+    }
+
+    /// Access a rotating state.
+    pub fn rotating(&self, actor: u32) -> Option<&RotatingLive> {
+        self.rotating.get(&actor)
+    }
+
+    /// Access a bobbing state.
+    pub fn bobbing(&self, actor: u32) -> Option<&BobbingLive> {
+        self.bobbing.get(&actor)
+    }
+
+    /// Access a path state.
+    pub fn path(&self, actor: u32) -> Option<&PathLive> {
+        self.path.get(&actor)
     }
 }

@@ -656,9 +656,8 @@ pub fn read_responses(
             return Err(settings_error(&format!("{label} returned an unsupported tool call.")));
         }
         if kind == "response.output_item.added" || kind == "response.output_item.done" {
-            if let Some(inner) = item.get("item") {
-                output_item_text(inner, label)?;
-            }
+            let inner = item.get("item").ok_or_else(|| settings_error("Invalid LLM response."))?;
+            output_item_text(inner, label)?;
         }
         if kind == "response.content_part.added" || kind == "response.content_part.done" {
             let part = item.get("part").ok_or_else(|| settings_error("Invalid LLM response."))?;

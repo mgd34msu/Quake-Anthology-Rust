@@ -115,6 +115,7 @@ pub const TAG_TOKEN_MODEL: &str = "models/items/tagtoken/tris.md2";
 /// Tag token state (TS `Q2Tag` fields).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TagState {
+    pub token: Option<i32>,
     pub owner: Option<i32>,
     pub count: i32,
 }
@@ -169,6 +170,132 @@ pub fn drop_velocity(forward: [f64; 3]) -> [f64; 3] {
         forward[1] * DROP_SPEED,
         forward[2] * DROP_SPEED + DROP_UP,
     ]
+}
+
+// ---------------------------------------------------------------------------
+// Executing state machines over host traits (`modes/tag.ts` `spawn` /
+// `drop` / `Tag_Respawn` / `Tag_MakeTouchable` / `score` / `bonus` /
+// `playerDeath`).
+//
+// HOST REMAINDER (documented, not faked): inventory give/consume,
+// `items.spawn/touch/use`, `farthestSpawn` / `selectSpawn`, `trace`,
+// `game.create|move|schedule|remove`, health/armor writes stay
+// host-bound. Steps below are pure kernels over `TagHost` (now /
+// point contents) and never invent a spawn location.
+// ---------------------------------------------------------------------------
+
+/// Tag host seam (`Q2GameServices` subset).
+pub trait TagHost {
+    fn now(&self) -> f64;
+    fn point_contents(&self, point: [f64; 3]) -> i32;
+}
+
+/// Token respawn dispatch (`Tag_Respawn`): move to the farthest spawn,
+/// else retry in 1s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagRespawnAction {
+    /// Spot found: move the token there.
+    Move,
+    /// No spot: reschedule in 1s.
+    Retry,
+}
+
+/// Respawn dispatch by spot presence.
+pub fn tag_respawn_action(spot_present: bool) -> TagRespawnAction {
+    if spot_present {
+        TagRespawnAction::Move
+    } else {
+        TagRespawnAction::Retry
+    }
+}
+
+/// Respawn retry interval (1.0).
+pub fn tag_respawn_retry() -> f64 {
+    1.0
+}
+
+/// Drop spec (`drop`): token spawnflags/effects/origin/velocity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagDrop {
+    pub spawnflags: i32,
+    pub effects: i32,
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub touchable_after: f64,
+}
+
+/// Drop spec: the host performs the trace + schedule(makeTouchable).
+pub fn tag_drop_spec(origin: [f64; 3], forward: [f64; 3], contents: i32) -> TagDrop {
+    TagDrop {
+        spawnflags: DROP_SPAWNFLAGS,
+        effects: TOKEN_EFFECTS,
+        origin: drop_origin(origin, forward),
+        velocity: drop_velocity(forward),
+        touchable_after: tag_touchable(contents),
+    }
+}
+
+/// `playerDeath` dispatch: drop only when the owner dies with a live token.
+pub fn tag_death_action(token_present: bool, dead: bool, is_owner: bool) -> bool {
+    token_present && tag_drop(dead, is_owner)
+}
+
+/// `score` outcome detail (change + drop + quad) is returned by
+/// [`TagState::score_kill`]; this helper names the quad gate.
+pub fn tag_quad_due(count: i32) -> bool {
+    count >= KILLS_PER_QUAD
+}
+
+/// Token effects by ownership (owner bit 0x20000000).
+pub fn tag_effects(is_owner: bool) -> i32 {
+    has_effect(is_owner)
+}
+
+/// Spawn admission: `dm_tag_token` only, deathmatch-gated by the host.
+pub fn tag_spawn_admits(classname: &str) -> bool {
+    classname == TAG_CLASSNAME
+}
+
+/// Spawn spec (`spawn`): model/count/effects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TagSpawn {
+    pub classname: &'static str,
+    pub model: &'static str,
+    pub count: i32,
+    pub effects: i32,
+}
+
+/// Token spawn spec.
+pub fn tag_spawn() -> TagSpawn {
+    TagSpawn {
+        classname: TAG_CLASSNAME,
+        model: TAG_TOKEN_MODEL,
+        count: 1,
+        effects: OWNER_EFFECT,
+    }
+}
+
+/// Bonus health after a pickup/transfer (cap at the max).
+pub fn tag_bonus_health(health: i32, maximum: i32) -> Option<i32> {
+    bonus_health(health, maximum)
+}
+
+/// Bonus armor spawnflags (0x10000).
+pub fn tag_bonus_armor_flags() -> i32 {
+    BONUS_ARMOR_FLAGS
+}
+
+impl TagState {
+    /// `playerDeath`: drop when the dead entity is the owner with a live token.
+    pub fn should_drop_on_death(&self, dead_entity: i32) -> bool {
+        tag_death_action(self.token.is_some(), true, self.owner == Some(dead_entity))
+    }
+    /// `pickup`: record the token and reset the streak.
+    pub fn pickup_token(&mut self, token: i32, player: i32) {
+        self.token = Some(token);
+        self.owner = Some(player);
+        self.count = 0;
+    }
 }
 
 #[cfg(test)]

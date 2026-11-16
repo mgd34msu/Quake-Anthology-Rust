@@ -889,3 +889,229 @@ mod class_registration_tests {
         assert_eq!(register_class(&[], "func_plat"), Ok(Q2ClassModule::Entities));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live angular motion (`Q2AngularMotion` in `foundation/angular-motion.ts`):
+// `moveTo` / `AngleMove_Begin` / `AngleMove_Final` / `AngleMove_Done`,
+// executing in-crate against an in-memory world (trait seam). The float
+// kernels above (`angular_start_speed`, `angular_final_velocity`) are
+// reused verbatim; `begin` inlines `angular_begin`'s math so the ramped
+// speed persists on the runtime, exactly like TS `state.speed`.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Think name (`Q2AngularMotion.callbacks`): angular begin.
+pub const ANGULAR_THINK_BEGIN: &str = "q2:angular/AngleMove_Begin";
+/// Think name (`Q2AngularMotion.callbacks`): angular final leg.
+pub const ANGULAR_THINK_FINAL: &str = "q2:angular/AngleMove_Final";
+/// Think name (`Q2AngularMotion.callbacks`): angular completion (`done`).
+pub const ANGULAR_THINK_DONE: &str = "q2:angular/AngleMove_Done";
+
+/// Live angular move state (one `moves` entry in `angular-motion.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AngularMoveRuntime {
+    pub actor: CheckpointSavedActor,
+    pub slot: u32,
+    pub destination: [f64; 3],
+    pub speed: f64,
+    pub done: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AngularMotionLive {
+    moves: HashMap<u32, AngularMoveRuntime>,
+}
+
+/// In-memory world seam the angular steppers execute against
+/// (`Q2GameServices` subset used by `Q2AngularMotion`). Implemented by
+/// `Q2Foundation`.
+pub trait AngularMotionWorld {
+    /// Body angles for the actor slot (TS `game.body(entity).angles`).
+    fn am_angles(&self, slot: u32) -> Option<[f64; 3]>;
+    /// Write angular velocity and pump motion.
+    fn am_set_angular_velocity(&mut self, slot: u32, velocity: [f64; 3]);
+    /// Edition selector (rerelease start-speed leg).
+    fn am_rerelease(&self) -> bool;
+    /// Frame cadence (TS `game.host.frameSeconds()`).
+    fn am_frame_seconds(&self) -> f64;
+    /// Entity speed `(speed, accel)` (TS `entity.speed/accel`).
+    fn am_entity_rates(&self, slot: u32) -> Option<(f64, f64)>;
+    /// Team-anchor check for the immediate begin (TS
+    /// `game.currentActor?.equals(entity.teamMaster ?? entity.actor.id)`).
+    fn am_is_anchor(&self, slot: u32) -> bool;
+    /// Schedule the slot's next think.
+    fn am_schedule(&mut self, slot: u32, delay: f64, think: &str);
+    /// Run the `done` callback after `AngleMove_Done`.
+    fn am_run_done(&mut self, slot: u32, done: &str) -> Result<(), String>;
+}
+
+impl AngularMotionLive {
+    /// Empty live table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when an angular move is active for the slot.
+    pub fn is_active(&self, slot: u32) -> bool {
+        self.moves.contains_key(&slot)
+    }
+
+    /// `moveTo`: start an angular move to `destination` ending in `done`.
+    pub fn move_to(
+        &mut self,
+        world: &mut dyn AngularMotionWorld,
+        slot: u32,
+        generation: i32,
+        destination: [f64; 3],
+        done: &str,
+    ) -> Result<(), String> {
+        let (entity_speed, accel) = world
+            .am_entity_rates(slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
+        let speed = angular_start_speed(world.am_rerelease(), entity_speed, accel);
+        self.moves.insert(
+            slot,
+            AngularMoveRuntime {
+                actor: CheckpointSavedActor {
+                    slot: slot as i32,
+                    generation,
+                },
+                slot,
+                destination,
+                speed,
+                done: done.to_string(),
+            },
+        );
+        world.am_set_angular_velocity(slot, [0.0, 0.0, 0.0]);
+        if world.am_is_anchor(slot) {
+            self.begin(world, slot)
+        } else {
+            let frame = world.am_frame_seconds();
+            world.am_schedule(slot, frame, ANGULAR_THINK_BEGIN);
+            Ok(())
+        }
+    }
+
+    /// `AngleMove_Begin`: ramp, then cruise to `AngleMove_Final`.
+    pub fn begin(
+        &mut self,
+        world: &mut dyn AngularMotionWorld,
+        slot: u32,
+    ) -> Result<(), String> {
+        let frame = world.am_frame_seconds();
+        let (entity_speed, accel) = world
+            .am_entity_rates(slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
+        let state = self.moves.get(&slot).ok_or_else(|| {
+            "Q2 angular callback has no active move".to_string()
+        })?;
+        let destination = state.destination;
+        let mut speed = state.speed;
+        if speed < entity_speed {
+            speed = entity_speed.min(speed + accel);
+            if let Some(runtime) = self.moves.get_mut(&slot) {
+                runtime.speed = speed;
+            }
+        }
+        let angles = world
+            .am_angles(slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
+        let delta = [
+            destination[0] - angles[0],
+            destination[1] - angles[1],
+            destination[2] - angles[2],
+        ];
+        let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let time = length / speed;
+        if time < frame {
+            return self.final_step(world, slot);
+        }
+        let omega = angular_final_velocity(delta, time);
+        world.am_set_angular_velocity(slot, omega);
+        if speed >= entity_speed {
+            let delay = (time / frame).floor() * frame;
+            world.am_schedule(slot, delay, ANGULAR_THINK_FINAL);
+        } else {
+            world.am_schedule(slot, frame, ANGULAR_THINK_BEGIN);
+        }
+        Ok(())
+    }
+
+    /// `AngleMove_Final`: last leg to `AngleMove_Done`.
+    pub fn final_step(
+        &mut self,
+        world: &mut dyn AngularMotionWorld,
+        slot: u32,
+    ) -> Result<(), String> {
+        let frame = world.am_frame_seconds();
+        let destination = self.moves.get(&slot).ok_or_else(|| {
+            "Q2 angular callback has no active move".to_string()
+        })?.destination;
+        let angles = world
+            .am_angles(slot)
+            .ok_or_else(|| "Q2 angular callback has no active move".to_string())?;
+        let delta = [
+            destination[0] - angles[0],
+            destination[1] - angles[1],
+            destination[2] - angles[2],
+        ];
+        if delta[0] == 0.0 && delta[1] == 0.0 && delta[2] == 0.0 {
+            return self.done_step(world, slot);
+        }
+        world.am_set_angular_velocity(slot, angular_final_velocity(delta, frame));
+        world.am_schedule(slot, frame, ANGULAR_THINK_DONE);
+        Ok(())
+    }
+
+    /// `AngleMove_Done`: stop, forget the move, run the `done` callback.
+    pub fn done_step(
+        &mut self,
+        world: &mut dyn AngularMotionWorld,
+        slot: u32,
+    ) -> Result<(), String> {
+        let state = self.moves.remove(&slot).ok_or_else(|| {
+            "Q2 angular callback has no active move".to_string()
+        })?;
+        world.am_set_angular_velocity(slot, [0.0, 0.0, 0.0]);
+        world.am_run_done(slot, &state.done)
+    }
+
+    /// Capture live moves into the save shape (`Q2AngularMotion::capture`).
+    pub fn capture(&self) -> Q2AngularMotionCheckpoint {
+        let mut entries: Vec<AngularMotionCheckpoint> = self
+            .moves
+            .values()
+            .map(|state| AngularMotionCheckpoint {
+                actor: state.actor,
+                destination: state.destination,
+                speed: state.speed,
+                done: state.done.clone(),
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.actor.slot);
+        entries
+    }
+
+    /// Restore save-shaped moves (`Q2AngularMotion::restore`); actor and
+    /// `done` resolution is the caller's (Foundation) gate, matching the
+    /// pure `restore_angular_motion` contract.
+    pub fn restore(&mut self, checkpoint: &Q2AngularMotionCheckpoint) -> Result<(), String> {
+        let mut moves = HashMap::new();
+        for entry in checkpoint {
+            moves.insert(
+                entry.actor.slot.max(0) as u32,
+                AngularMoveRuntime {
+                    actor: entry.actor,
+                    slot: entry.actor.slot.max(0) as u32,
+                    destination: entry.destination,
+                    speed: entry.speed,
+                    done: entry.done.clone(),
+                },
+            );
+        }
+        self.moves = moves;
+        Ok(())
+    }
+}
+

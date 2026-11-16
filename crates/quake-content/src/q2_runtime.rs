@@ -26,8 +26,10 @@ use crate::q2_entities::{
     vector_field, Q2EntityKind, Q2SpawnFields, TEAM_MEMBER_FLAG,
 };
 use crate::q2_entity_services::{
-    allocated_slot, masked_spawnflags, pick_target_index, reusable_slot, schedule_time,
-    team_member_eligible, train_repair_applies,
+    allocated_slot, areaportal_skip, can_damage_destination, can_damage_needs_corners,
+    masked_spawnflags, noise_index, pick_target_index, radius_eligible, radius_flags,
+    radius_points, reusable_slot, schedule_time, team_member_eligible, train_repair_applies,
+    use_targets_delayed, CAN_DAMAGE_CORNERS, MASK_SOLID,
 };
 use crate::q2_foundation::{
     monster_definition as find_monster_definition, q2_all_monster_definitions,
@@ -37,8 +39,21 @@ use crate::q2_monster_moves::{
     move_by_name, CLASSIC_INFANTRY_MOVES, CLASSIC_SOLDIER_MOVES, RERELEASE_INFANTRY_MOVES,
     RERELEASE_SOLDIER_MOVES,
 };
-use crate::q2_movers::{deathmatch_speed, door_speed, plat_speed};
+use crate::q2_movers::{
+    door_speed, deathmatch_speed, plat_speed, MoverAction, Q2MoverModule,
+};
+use crate::q2_motion::{
+    LinearMotionLive, LinearMotionWorld, LINEAR_THINK_ACCELERATE, LINEAR_THINK_BEGIN,
+    LINEAR_THINK_CURVE, LINEAR_THINK_DONE, LINEAR_THINK_FINAL,
+};
+use crate::q2_foundation::{
+    AngularMotionLive, AngularMotionWorld, ANGULAR_THINK_BEGIN, ANGULAR_THINK_DONE,
+    ANGULAR_THINK_FINAL,
+};
 use crate::q2_player_rules::{Q2PlayerRules, Q2PlayerState};
+use crate::q2_callbacks::{
+    CallbackFamily, Q2CallbackLive, Q2CallbackWorld, Q2ThinkOutcome,
+};
 
 /// Q2 edition selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +144,36 @@ pub trait Q2Host {
     fn set_solid(&mut self, actor: &ActorId, solid: &str);
     fn set_motion(&mut self, actor: &ActorId, kind: &str);
     fn diagnostic(&mut self, message: String);
+    // --- In-memory world seams (`MockQ2Host` implements them; other hosts
+    // keep the honest fallbacks below) ---
+    /// Advance the frame clock (`step_time`).
+    fn set_now(&mut self, _time: f64) {}
+    /// Trace fraction + hit `(slot, generation)` (TS `host.trace`; the id
+    /// is surfaced as slot/generation since only `IdentityOwner` mints
+    /// `ActorId` — callers compare against the target's slot/generation).
+    fn trace_fraction(
+        &self,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        _ignore: Option<&ActorId>,
+        _mask: i32,
+    ) -> (f64, Option<(u32, u32)>) {
+        (1.0, None)
+    }
+    /// Presentation event sink (TS `host.emit`).
+    fn emit_event(&mut self, _event: String) {}
+    /// Body link sink (TS `host.bodies.link`).
+    fn link_body(&mut self, _actor: &ActorId) {}
+    /// Damage observation sink (TS `host.combat.apply` leg).
+    fn note_damage(
+        &mut self,
+        _target: &ActorId,
+        _inflictor: &ActorId,
+        _attacker: Option<&ActorId>,
+        _amount: f64,
+        _means: i32,
+    ) {
+    }
     // --- Remaining pure methods (`foundation/host.ts` `Q2FoundationHost`
     // pure reads) kept as defaulted seams so existing hosts keep compiling.
     // Host-bound scene writes (`emit`, `transition`, combat) stay host-owned;
@@ -199,7 +244,24 @@ pub fn keep_spawn(keep: Option<&std::collections::HashSet<usize>>, ordinal: usiz
     }
 }
 
-/// Deterministic mock host for in-crate tests.
+/// Trace behavior the in-memory world answers (`MockQ1Host` injects a
+/// trace closure; here the mode is data so the host stays `Debug`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockQ2Trace {
+    /// Unblocked world (`fraction == 1.0`).
+    Open,
+    /// Blocked world (`fraction == 0.0`, no hit).
+    Blocked,
+    /// Blocked world hitting one actor (primary-leg `canDamage` hit).
+    HitsActor(u32, u32),
+}
+
+/// Deterministic in-memory world host for in-crate tests, the Q2 analogue
+/// of `MockQ1Host`: it owns the sinks the foundation emits into (scheduled
+/// thinks, solids, motions, link counts, presentation events, damage log)
+/// instead of delegating to an engine, and answers trace queries from
+/// [`MockQ2Trace`]. Entity state itself lives in `Q2Foundation::entities`
+/// exactly like `Q1EntityServices` owns `Q1Actor`s.
 #[derive(Debug)]
 pub struct MockQ2Host {
     pub now: f64,
@@ -209,6 +271,10 @@ pub struct MockQ2Host {
     pub motions: HashMap<(u32, u32), String>,
     pub diagnostics: Vec<String>,
     pub random_next: f64,
+    pub emitted: Vec<String>,
+    pub damages: Vec<(u32, u32, Option<u32>, f64, i32)>,
+    pub links: HashMap<(u32, u32), u32>,
+    pub trace_mode: MockQ2Trace,
 }
 
 impl MockQ2Host {
@@ -221,7 +287,35 @@ impl MockQ2Host {
             motions: HashMap::new(),
             diagnostics: Vec::new(),
             random_next: 0.5,
+            emitted: Vec::new(),
+            damages: Vec::new(),
+            links: HashMap::new(),
+            trace_mode: MockQ2Trace::Open,
         }
+    }
+
+    /// Set the trace behavior (`MockQ1Host::with_trace` analogue).
+    pub fn set_trace_mode(&mut self, mode: MockQ2Trace) {
+        self.trace_mode = mode;
+    }
+
+    /// Presentation events recorded so far.
+    pub fn emitted(&self) -> Vec<String> {
+        self.emitted.clone()
+    }
+
+    /// Damage observations `(target_slot, inflictor_slot, attacker_slot,
+    /// amount, means)`.
+    pub fn damages(&self) -> Vec<(u32, u32, Option<u32>, f64, i32)> {
+        self.damages.clone()
+    }
+
+    /// Link count for one actor (`BodyTable.linkCount` analogue).
+    pub fn link_count(&self, actor: &ActorId) -> u32 {
+        self.links
+            .get(&(actor.slot(), actor.generation()))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -259,6 +353,52 @@ impl Q2Host for MockQ2Host {
 
     fn diagnostic(&mut self, message: String) {
         self.diagnostics.push(message);
+    }
+
+    fn set_now(&mut self, time: f64) {
+        self.now = time;
+    }
+
+    fn trace_fraction(
+        &self,
+        _start: [f64; 3],
+        _end: [f64; 3],
+        _ignore: Option<&ActorId>,
+        _mask: i32,
+    ) -> (f64, Option<(u32, u32)>) {
+        match self.trace_mode {
+            MockQ2Trace::Open => (1.0, None),
+            MockQ2Trace::Blocked => (0.0, None),
+            MockQ2Trace::HitsActor(slot, generation) => (0.0, Some((slot, generation))),
+        }
+    }
+
+    fn emit_event(&mut self, event: String) {
+        self.emitted.push(event);
+    }
+
+    fn link_body(&mut self, actor: &ActorId) {
+        *self
+            .links
+            .entry((actor.slot(), actor.generation()))
+            .or_insert(0) += 1;
+    }
+
+    fn note_damage(
+        &mut self,
+        target: &ActorId,
+        inflictor: &ActorId,
+        attacker: Option<&ActorId>,
+        amount: f64,
+        means: i32,
+    ) {
+        self.damages.push((
+            target.slot(),
+            inflictor.slot(),
+            attacker.map(|id| id.slot()),
+            amount,
+            means,
+        ));
     }
 }
 
@@ -298,10 +438,35 @@ pub struct Q2Entity {
     pub view_height: f64,
     pub solid: String,
     pub motion: String,
+    pub accel: f64,
+    pub decel: f64,
+    pub count: i32,
+    pub noise: String,
+    pub map: String,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub random: f64,
+    pub style: i32,
+    pub projectile: bool,
+    pub dodgeable: bool,
+    pub laser_immune: bool,
+    pub damageable_target: bool,
+    pub gravity: f64,
+    pub angular_velocity: [f64; 3],
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
     pub think: Option<String>,
     pub touch: Option<String>,
     pub pain: Option<String>,
     pub die: Option<String>,
+    pub use_: Option<String>,
+    pub blocked: Option<String>,
+    pub prethink: Option<String>,
+    pub postthink: Option<String>,
+    pub owner: Option<ActorId>,
+    pub beam: Option<ActorId>,
+    pub beam2: Option<ActorId>,
+    pub proboscus: Option<ActorId>,
     pub next_think: Option<f64>,
     pub enemy: Option<ActorId>,
     pub goal: Option<ActorId>,
@@ -360,10 +525,35 @@ impl Q2Entity {
             view_height: 0.0,
             solid: "none".to_string(),
             motion: "stationary".to_string(),
+            accel: 0.0,
+            decel: 0.0,
+            count: 0,
+            noise: String::new(),
+            map: String::new(),
+            volume: 0.0,
+            attenuation: 0.0,
+            random: 0.0,
+            style: 0,
+            projectile: false,
+            dodgeable: false,
+            laser_immune: false,
+            damageable_target: false,
+            gravity: 1.0,
+            angular_velocity: [0.0, 0.0, 0.0],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [0.0, 0.0, 0.0],
             think: None,
             touch: None,
             pain: None,
             die: None,
+            use_: None,
+            blocked: None,
+            prethink: None,
+            postthink: None,
+            owner: None,
+            beam: None,
+            beam2: None,
+            proboscus: None,
             next_think: None,
             enemy: None,
             goal: None,
@@ -405,6 +595,20 @@ pub struct Q2Foundation<H: Q2Host> {
     counters: Q2Counters,
     sequence: i32,
     monster_admission: Option<Box<dyn MonsterAdmission>>,
+    /// Live callback registry (`Q2EntityServices.sourceCallbacks`).
+    callbacks: Q2CallbackLive,
+    /// Live linear motion steppers (`Q2LinearMotion`).
+    linear: LinearMotionLive,
+    /// Live angular motion steppers (`Q2AngularMotion`).
+    angular: AngularMotionLive,
+    /// Live mover module (`Q2MoverModule`).
+    movers: Q2MoverModule,
+    /// `currentActor` invoke scoping (`entity-services.ts` `invoke`).
+    current_actor: Option<ActorId>,
+    /// `helpChanged` counter (`use_target_help` firings).
+    help_changed: i32,
+    /// `disguiseViolation` (`level.disguise_violator` + expiry).
+    disguise_violation: Option<(ActorId, f64)>,
 }
 
 impl<H: Q2Host> Q2Foundation<H> {
@@ -432,6 +636,109 @@ impl<H: Q2Host> Q2Foundation<H> {
         // `target_actor` is a trigger spawn module, not a species.
         registered.insert("target_actor".to_string());
         let max_clients = options.max_clients;
+        let mut callbacks = Q2CallbackLive::new();
+        // Built-in registrations (`entity-services.ts` constructor +
+        // `Q2LinearMotion` / `Q2AngularMotion` / `Q2MoverModule` callback
+        // definitions). Registration cannot fail on a fresh table.
+        let _ = callbacks.register(
+            CallbackFamily::Think,
+            &[
+                ("Think_Delay", "Think_Delay"),
+                ("G_FreeEdict", "G_FreeEdict"),
+                ("freeQ2Entity", "freeQ2Entity"),
+                ("monster_stand", "monster_stand"),
+                ("soldier_stand", "soldier_stand"),
+                ("infantry_stand", "infantry_stand"),
+                ("plat_go_down", "plat_go_down"),
+                ("plat_go_up", "plat_go_up"),
+                ("plat_hit_bottom", "plat_hit_bottom"),
+                ("plat_hit_top", "plat_hit_top"),
+                ("player_think", "player_think"),
+                ("worldspawn", "worldspawn"),
+                ("use_touch", "use_touch"),
+                (
+                    LINEAR_THINK_BEGIN,
+                    LINEAR_THINK_BEGIN,
+                ),
+                (
+                    LINEAR_THINK_FINAL,
+                    LINEAR_THINK_FINAL,
+                ),
+                (
+                    LINEAR_THINK_DONE,
+                    LINEAR_THINK_DONE,
+                ),
+                (
+                    LINEAR_THINK_ACCELERATE,
+                    LINEAR_THINK_ACCELERATE,
+                ),
+                (
+                    LINEAR_THINK_CURVE,
+                    LINEAR_THINK_CURVE,
+                ),
+                (
+                    ANGULAR_THINK_BEGIN,
+                    ANGULAR_THINK_BEGIN,
+                ),
+                (
+                    ANGULAR_THINK_FINAL,
+                    ANGULAR_THINK_FINAL,
+                ),
+                (
+                    ANGULAR_THINK_DONE,
+                    ANGULAR_THINK_DONE,
+                ),
+                ("door_hit_bottom", "door_hit_bottom"),
+                ("door_hit_top", "door_hit_top"),
+                ("door_go_down", "door_go_down"),
+                ("func_train_find", "func_train_find"),
+                ("train_wait", "train_wait"),
+                ("train_next", "train_next"),
+                ("train_piece_wait", "train_piece_wait"),
+                ("bob_hit_top", "bob_hit_top"),
+                ("bob_hit_bottom", "bob_hit_bottom"),
+                ("bob_go_up", "bob_go_up"),
+                ("bob_go_down", "bob_go_down"),
+                ("q2_path_touch", "q2_path_touch"),
+            ],
+        );
+        let _ = callbacks.register(
+            CallbackFamily::Die,
+            &[
+                ("G_FreeEdict", "G_FreeEdict"),
+                ("freeQ2Entity", "freeQ2Entity"),
+                ("door_killed", "door_killed"),
+            ],
+        );
+        let _ = callbacks.register(
+            CallbackFamily::Use,
+            &[
+                ("door_use", "door_use"),
+                ("Door_Activate", "Door_Activate"),
+                ("train_use", "train_use"),
+                ("rotating_use", "rotating_use"),
+            ],
+        );
+        let _ = callbacks.register(
+            CallbackFamily::Touch,
+            &[
+                ("button_touch", "button_touch"),
+                ("door_touch", "door_touch"),
+                ("Touch_DoorTrigger", "Touch_DoorTrigger"),
+                ("Touch_Plat_Center", "Touch_Plat_Center"),
+                ("rotating_touch", "rotating_touch"),
+                ("q2_path_touch", "q2_path_touch"),
+            ],
+        );
+        let _ = callbacks.register(
+            CallbackFamily::Blocked,
+            &[
+                ("door_blocked", "door_blocked"),
+                ("smart_water_blocked", "smart_water_blocked"),
+                ("train_blocked", "train_blocked"),
+                ("rotating_blocked", "rotating_blocked"),
+            ],
+        );
         Self {
             host,
             options,
@@ -447,6 +754,13 @@ impl<H: Q2Host> Q2Foundation<H> {
             counters: Q2Counters::default(),
             sequence: 0,
             monster_admission: None,
+            callbacks,
+            linear: LinearMotionLive::new(),
+            angular: AngularMotionLive::new(),
+            movers: Q2MoverModule::new(),
+            current_actor: None,
+            help_changed: 0,
+            disguise_violation: None,
         }
     }
 
@@ -479,6 +793,26 @@ impl<H: Q2Host> Q2Foundation<H> {
 
     pub fn entity(&self, actor: &ActorId) -> Option<&Q2Entity> {
         self.entities.get(actor)
+    }
+
+    /// Mutable entity access (hosts/tests adjust fields directly).
+    pub fn entity_mut(&mut self, actor: &ActorId) -> Option<&mut Q2Entity> {
+        self.entities.get_mut(actor)
+    }
+
+    /// Capture the live linear-motion table (`Q2LinearMotion::capture`).
+    pub fn linear_capture(&self) -> Q2LinearMotionCheckpoint {
+        self.linear.capture()
+    }
+
+    /// Capture the live angular-motion table (`Q2AngularMotion::capture`).
+    pub fn angular_capture(&self) -> crate::q2_foundation::Q2AngularMotionCheckpoint {
+        self.angular.capture()
+    }
+
+    /// Capture the mover module (`Q2MoverModule::capture`).
+    pub fn movers_capture(&self) -> crate::q2_movers::MoverCheckpoint {
+        self.movers.capture()
     }
 
     pub fn counters(&self) -> &Q2Counters {
@@ -590,8 +924,21 @@ impl<H: Q2Host> Q2Foundation<H> {
                     entity.frame = first;
                     entity.move_index = 0;
                     entity.view_height = 22.0;
-                    entity.pain = Some(format!("{}_pain", def.kind));
-                    entity.die = Some(format!("{}_death", def.kind));
+                    entity.bounds_min = def.bounds_min;
+                    entity.bounds_max = def.bounds_max;
+                    let pain = format!("{}_pain", def.kind);
+                    let die = format!("{}_death", def.kind);
+                    entity.pain = Some(pain.clone());
+                    entity.die = Some(die.clone());
+                    // TS binds live closures (registered by spawn modules);
+                    // here names are registered so `dispatch_pain/die`
+                    // resolve through the registry.
+                    let _ = self
+                        .callbacks
+                        .register(CallbackFamily::Pain, &[(&pain, pain.as_str())]);
+                    let _ = self
+                        .callbacks
+                        .register(CallbackFamily::Die, &[(&die, die.as_str())]);
                     entity.think = Some("monster_stand".to_string());
                     self.counters.total_monsters += 1;
                 }
@@ -599,6 +946,76 @@ impl<H: Q2Host> Q2Foundation<H> {
             Q2EntityKind::Mover => {
                 self.mover_speed(entity);
                 entity.think = Some("plat_go_down".to_string());
+                // `Q2MoverModule::spawn` plans override the plat default
+                // for door/train/rotating/bobbing/path classnames.
+                let slot = entity.source_slot;
+                let origin = entity.origin;
+                let spawnflags = entity.spawnflags;
+                let size = [0.0, 0.0, 0.0];
+                let deathmatch = self.options.mode == Q2GameMode::Deathmatch;
+                let authored_speed = entity.speed;
+                let authored_wait = entity.wait;
+                if let Ok(plan) = self.movers.spawn_plan(
+                    &classname,
+                    spawnflags,
+                    size,
+                    origin,
+                    deathmatch,
+                    self.rerelease(),
+                    authored_speed,
+                    authored_wait,
+                    0.0,
+                ) {
+                    match plan.kind {
+                        "door" => {
+                            self.movers.register_door(
+                                slot,
+                                &plan,
+                                classname == "func_door_rotating",
+                                classname == "func_water",
+                                classname == "func_button",
+                                authored_wait,
+                            );
+                            entity.use_ = plan.use_.map(|name| name.to_string());
+                            entity.touch = plan.touch.map(|name| name.to_string());
+                        }
+                        "train" => {
+                            self.movers
+                                .register_train(slot, classname == "misc_strogg_ship");
+                            entity.use_ = plan.use_.map(|name| name.to_string());
+                        }
+                        "rotating" => {
+                            let movedir =
+                                crate::q2_foundation_movers::rotating_movedir(spawnflags);
+                            self.movers.register_rotating(
+                                slot,
+                                movedir,
+                                authored_speed,
+                                entity.damage,
+                            );
+                            entity.use_ = plan.use_.map(|name| name.to_string());
+                            entity.touch = plan.touch.map(|name| name.to_string());
+                        }
+                        "bobbing" => {
+                            let height = size[2].max(32.0);
+                            let top = [
+                                origin[0],
+                                origin[1],
+                                origin[2] + height,
+                            ];
+                            self.movers.register_bobbing(
+                                slot, origin, top, authored_wait, authored_speed,
+                            );
+                        }
+                        "path" => {
+                            let half = crate::q2_movers::path_half(classname == "point_combat");
+                            self.movers.register_path(slot, half);
+                            entity.touch = plan.touch.map(|name| name.to_string());
+                        }
+                        _ => {}
+                    }
+                    entity.think = Some(plan.think.to_string());
+                }
             }
             Q2EntityKind::Worldspawn => {
                 entity.think = Some("worldspawn".to_string());
@@ -628,6 +1045,15 @@ impl<H: Q2Host> Q2Foundation<H> {
         entity.delay = number_field(&fields, "delay", 0.0);
         entity.wait = number_field(&fields, "wait", 0.0);
         entity.speed = number_field(&fields, "speed", 0.0);
+        entity.accel = number_field(&fields, "accel", 0.0);
+        entity.decel = number_field(&fields, "decel", 0.0);
+        entity.count = integer_field(&fields, "count", 0);
+        entity.noise = fields.get("noise").unwrap_or("").to_string();
+        entity.map = fields.get("map").unwrap_or("").to_string();
+        entity.volume = number_field(&fields, "volume", 0.0);
+        entity.attenuation = number_field(&fields, "attenuation", 0.0);
+        entity.random = number_field(&fields, "random", 0.0);
+        entity.style = integer_field(&fields, "style", 0);
         entity.damage = integer_field(&fields, "dmg", 0);
         let hp = integer_field(&fields, "health", 0) as f64;
         entity.max_health = hp;
@@ -993,6 +1419,7 @@ impl<H: Q2Host> Q2Foundation<H> {
     }
 
     fn advance_monster_frame(&mut self, actor: &ActorId) -> bool {
+        let due = schedule_time(self.host.now(), 0.1, self.rerelease());
         let Some(entity) = self.entities.get_mut(actor) else {
             return false;
         };
@@ -1002,7 +1429,7 @@ impl<H: Q2Host> Q2Foundation<H> {
         let span = (entity.move_last - entity.move_first + 1).max(1);
         entity.move_index = (entity.move_index + 1) % span;
         entity.frame = entity.move_first + entity.move_index;
-        let due = schedule_time(self.host.now(), 0.1, self.rerelease());
+        entity.next_think = Some(due);
         let id = actor.clone();
         self.host.schedule(&id, Some(due));
         true
@@ -1042,28 +1469,17 @@ impl<H: Q2Host> Q2Foundation<H> {
             }
         }
         let due = schedule_time(self.host.now(), 0.5, self.rerelease());
+        if let Some(entity) = self.entities.get_mut(actor) {
+            entity.next_think = Some(due);
+        }
         self.host.schedule(actor, Some(due));
         true
     }
 
-    /// Step one think dispatch.
+    /// Step one think dispatch (registry-resolved; the `dispatch_think`
+    /// entry point below is the fallible form).
     pub fn think(&mut self, actor: &ActorId) -> bool {
-        let Some(think) = self.entities.get(actor).and_then(|entity| entity.think.clone()) else {
-            return false;
-        };
-        if think == "monster_stand" || think == "soldier_stand" || think == "infantry_stand" {
-            self.advance_monster_frame(actor)
-        } else if think == "plat_go_down" || think == "plat_go_up" || think == "plat_hit_bottom" || think == "plat_hit_top" {
-            self.advance_plat(actor)
-        } else if think == "player_think" {
-            self.player_think(actor)
-        } else if think == "worldspawn" {
-            true
-        } else if think == "use_touch" {
-            true
-        } else {
-            self.advance_monster_frame(actor)
-        }
+        self.dispatch_think(actor).unwrap_or(false)
     }
 
     /// Step a fixed number of frames for all entities (test stepping).
@@ -1258,13 +1674,14 @@ impl<H: Q2Host> Q2Foundation<H> {
         let now = self.host.now();
         let _ = (respawn_time, air_finished, now);
         let _ = dead;
+        let due = schedule_time(now, 0.1, self.rerelease());
         if let Some(entity) = self.entities.get_mut(actor) {
             entity.frame += 1;
             if entity.frame > 39 {
                 entity.frame = 0;
             }
+            entity.next_think = Some(due);
         }
-        let due = schedule_time(now, 0.1, self.rerelease());
         self.host.schedule(actor, Some(due));
         true
     }
@@ -1534,6 +1951,1365 @@ mod runtime_tests {
         assert_eq!(foundation.entity_count(), 3);
         let reused = foundation.create("func_plat", vec![]);
         assert_eq!(foundation.entity(&reused).unwrap().classname, "func_plat");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live execution (`Q2EntityServices` / `Q2Foundation` in
+// `foundation/entity-services.ts` + `foundation/runtime.ts`): spawn/attach
+// (above) plus `move`/`link`/`solid`/`motion`, `useTargets`, `canDamage`/
+// `radiusDamage`/`damage`, callback-registry dispatch, schedule execution
+// (`step_time`), motion steppers, and checkpoint wiring — all executing
+// in-crate over the in-memory world (`MockQ2Host`, the `MockQ1Host`
+// analogue) through the existing host trait.
+// ---------------------------------------------------------------------------
+
+use crate::q2_checkpoint::{
+    capture_entity_checkpoint, Q2EntityCallbacks, Q2EntityCheckpoint, Q2EntityLinks,
+    Q2EntitySpawn, Q2EntityValues, Q2FoundationCheckpoint, SavedActor, CHECKPOINT_VERSION,
+};
+use crate::q2_motion::{
+    restore_linear_motion, Q2LinearMotionCheckpoint,
+};
+
+impl<H: Q2Host> Q2Foundation<H> {
+    /// Source slot of an actor (TS `host.actors.sourceOf`).
+    pub fn source_slot_of(&self, actor: &ActorId) -> i32 {
+        self.source_slots
+            .get(actor)
+            .map(|slot| *slot as i32)
+            .unwrap_or(actor.slot() as i32)
+    }
+
+    /// Find a live actor by identity slot.
+    pub fn entity_by_slot(&self, slot: u32) -> Option<ActorId> {
+        self.entities
+            .keys()
+            .find(|id| id.slot() == slot)
+            .cloned()
+    }
+
+    /// `currentActor` invoke scoping (TS `invoke` / `runActor`).
+    pub fn current_actor(&self) -> Option<ActorId> {
+        self.current_actor.clone()
+    }
+
+    /// `helpChanged` (`use_target_help` firings).
+    pub fn help_changed(&self) -> i32 {
+        self.help_changed
+    }
+
+    /// `disguiseViolation` (actor + expiry).
+    pub fn disguise_violation(&self) -> Option<(ActorId, f64)> {
+        self.disguise_violation.clone()
+    }
+
+    /// Register callback names into the live registry
+    /// (`sourceCallbacks.register`).
+    pub fn register_callbacks(
+        &mut self,
+        family: CallbackFamily,
+        definitions: &[(&str, &str)],
+    ) -> Result<(), String> {
+        self.callbacks.register(family, definitions)
+    }
+
+    /// Body truth for one actor: `(origin, velocity)`.
+    pub fn body(&self, actor: &ActorId) -> Option<([f64; 3], [f64; 3])> {
+        self.entities.get(actor).map(|e| (e.origin, e.velocity))
+    }
+
+    /// `move` (TS `move`: keyword in Rust, hence `move_body`): write
+    /// `origin`/`velocity`, then optionally link.
+    pub fn move_body(
+        &mut self,
+        actor: &ActorId,
+        origin: Option<[f64; 3]>,
+        velocity: Option<[f64; 3]>,
+        link: bool,
+    ) -> bool {
+        {
+            let Some(entity) = self.entities.get_mut(actor) else {
+                return false;
+            };
+            if let Some(value) = origin {
+                entity.origin = value;
+            }
+            if let Some(value) = velocity {
+                entity.velocity = value;
+            }
+        }
+        if link {
+            self.host.link_body(actor);
+        }
+        true
+    }
+
+    /// `link`: bump the body link count.
+    pub fn link(&mut self, actor: &ActorId) -> bool {
+        if !self.entities.contains_key(actor) {
+            return false;
+        }
+        self.host.link_body(actor);
+        true
+    }
+
+    /// `solid`: set solid, then link (inline-model bounds stay the
+    /// in-crate `bounds_*` fields; the session host owns real geometry).
+    pub fn solid(&mut self, actor: &ActorId, solid: &str) -> bool {
+        {
+            let Some(entity) = self.entities.get_mut(actor) else {
+                return false;
+            };
+            entity.solid = solid.to_string();
+        }
+        self.host.set_solid(actor, solid);
+        self.link(actor)
+    }
+
+    /// `motion`: set the motion kind.
+    pub fn motion(&mut self, actor: &ActorId, kind: &str) -> bool {
+        {
+            let Some(entity) = self.entities.get_mut(actor) else {
+                return false;
+            };
+            entity.motion = kind.to_string();
+        }
+        self.host.set_motion(actor, kind);
+        true
+    }
+
+    /// `show`: emit the model presentation event.
+    pub fn show(&mut self, actor: &ActorId) -> bool {
+        let model = match self.entities.get(actor) {
+            Some(entity) => entity.model.clone(),
+            None => return false,
+        };
+        self.host
+            .emit_event(format!("model {} {}", actor.slot(), model));
+        true
+    }
+
+    /// `sound`: emit a one-shot sound event.
+    pub fn sound(&mut self, actor: &ActorId, path: &str) -> bool {
+        if !self.entities.contains_key(actor) {
+            return false;
+        }
+        self.host
+            .emit_event(format!("sound {} {}", actor.slot(), path));
+        true
+    }
+
+    /// `attack`: post-increment sequence (in-crate return is the sequence;
+    /// TS returns the full `AttackProvenance`).
+    pub fn attack(
+        &mut self,
+        inflictor: &ActorId,
+        attacker: Option<&ActorId>,
+        means_of_death: i32,
+        flags: i32,
+    ) -> i64 {
+        let _ = (inflictor, attacker, means_of_death, flags);
+        let value = self.sequence as i64;
+        self.sequence += 1;
+        value
+    }
+
+    /// Apply one damage amount (health), dispatching `die` when lethal.
+    /// Returns true when the target died.
+    pub fn apply_damage(&mut self, target: &ActorId, amount: f64) -> bool {
+        if self.entities.contains_key(target) {
+            let is_monster =
+                self.entities[target].monster_kind.is_some();
+            if is_monster {
+                // `pain`/`die` both subtract health; lethal goes to
+                // `die`, otherwise the debounced `pain` dispatch.
+                let health = self.entities[target].health;
+                if health - amount <= 0.0 {
+                    let _ = self.die(target, amount);
+                    return true;
+                }
+                let _ = self.pain(target, amount);
+                return false;
+            }
+        }
+        let died = {
+            let Some(entity) = self.entities.get_mut(target) else {
+                return false;
+            };
+            if entity.dead {
+                return false;
+            }
+            entity.health -= amount;
+            if entity.health <= 0.0 {
+                entity.dead = true;
+                true
+            } else {
+                false
+            }
+        };
+        if died {
+            let die_name = self
+                .entities
+                .get(target)
+                .and_then(|e| e.die.clone());
+            let callbacks = std::mem::take(&mut self.callbacks);
+            let _ = callbacks.dispatch_die(self, target, die_name.as_deref(), amount);
+            self.callbacks = callbacks;
+        }
+        died
+    }
+
+    /// `damage`: record + apply (combat authority in-crate is the health
+    /// fields; the session host replaces `note_damage` with the real
+    /// `combat.apply` leg).
+    pub fn damage(
+        &mut self,
+        target: &ActorId,
+        inflictor: &ActorId,
+        attacker: Option<&ActorId>,
+        amount: f64,
+        means_of_death: i32,
+    ) -> bool {
+        self.host
+            .note_damage(target, inflictor, attacker, amount, means_of_death);
+        self.apply_damage(target, amount)
+    }
+
+    /// `canDamage`: primary trace, target-hit check, corner fallback.
+    pub fn can_damage(&mut self, target: &ActorId, inflictor: &ActorId) -> bool {
+        let Some((target_origin, target_bounds, push)) = self.entities.get(target).map(|e| {
+            (e.origin, (e.bounds_min, e.bounds_max), e.motion == "push")
+        }) else {
+            return false;
+        };
+        let Some(source) = self.entities.get(inflictor).map(|e| e.origin) else {
+            return false;
+        };
+        let destination =
+            can_damage_destination(target_origin, target_bounds.0, target_bounds.1, push);
+        let (fraction, hit) =
+            self.host.trace_fraction(source, destination, Some(inflictor), MASK_SOLID);
+        if fraction >= 1.0 {
+            return true;
+        }
+        if let Some((slot, generation)) = hit {
+            if slot == target.slot() && generation == target.generation() {
+                return true;
+            }
+        }
+        if !can_damage_needs_corners(push) {
+            return false;
+        }
+        for corner in CAN_DAMAGE_CORNERS {
+            let end = [
+                destination[0] + corner.0,
+                destination[1] + corner.1,
+                destination[2] + corner.2,
+            ];
+            if self.host.trace_fraction(source, end, Some(inflictor), MASK_SOLID).0
+                >= 1.0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `radiusDamage`: iterate live actors within `radius`, apply
+    /// center-distance points gated on `canDamage`.
+    pub fn radius_damage(
+        &mut self,
+        inflictor: &ActorId,
+        attacker: Option<ActorId>,
+        damage: f64,
+        ignore: Option<ActorId>,
+        radius: f64,
+        means_of_death: i32,
+        flags: i32,
+    ) {
+        let Some(origin) = self.entities.get(inflictor).map(|e| e.origin) else {
+            return;
+        };
+        let mut targets: Vec<ActorId> = self
+            .entities
+            .keys()
+            .filter(|id| {
+                let entity = &self.entities[*id];
+                let dx = entity.origin[0] - origin[0];
+                let dy = entity.origin[1] - origin[1];
+                let dz = entity.origin[2] - origin[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() <= radius
+            })
+            .cloned()
+            .collect();
+        targets.sort_by_key(|id| self.source_slot_of(id));
+        for target in targets {
+            if ignore.as_ref().map(|id| id.equals(&target)).unwrap_or(false) {
+                continue;
+            }
+            let Some((target_origin, target_bounds)) =
+                self.entities.get(&target).map(|e| (e.origin, (e.bounds_min, e.bounds_max)))
+            else {
+                continue;
+            };
+            let center = [
+                target_origin[0] + (target_bounds.0[0] + target_bounds.1[0]) * 0.5,
+                target_origin[1] + (target_bounds.0[1] + target_bounds.1[1]) * 0.5,
+                target_origin[2] + (target_bounds.0[2] + target_bounds.1[2]) * 0.5,
+            ];
+            let distance = ((center[0] - origin[0]).powi(2)
+                + (center[1] - origin[1]).powi(2)
+                + (center[2] - origin[2]).powi(2))
+            .sqrt();
+            let is_self = attacker.as_ref().map(|id| id.equals(&target)).unwrap_or(false);
+            let points = radius_points(damage, distance, is_self);
+            if !radius_eligible(points, self.can_damage(&target, inflictor)) {
+                continue;
+            }
+            self.damage(
+                &target,
+                inflictor,
+                attacker.as_ref(),
+                points as f64,
+                means_of_death,
+            );
+            let _ = radius_flags(flags);
+        }
+    }
+
+    /// `useTargets`: delayed `DelayedUse` thought routing, message/sound
+    /// emit, killtargets, then next-slot `target` traversal with
+    /// `dispatch_use` (self-target diagnostic + areaportal skip).
+    pub fn use_targets(
+        &mut self,
+        actor: &ActorId,
+        activator: Option<ActorId>,
+        ignore_delay: bool,
+    ) -> Result<(), String> {
+        let snapshot = self.entities.get(actor).map(|e| {
+            (
+                e.classname.clone(),
+                e.delay,
+                e.message.clone(),
+                e.target.clone(),
+                e.killtarget.clone(),
+                e.spawnflags,
+                crate::q2_entities::integer_field(&e.spawn, "sounds", 0),
+                e.noise.clone(),
+            )
+        });
+        let Some((classname, delay, message, target, killtarget, sounds, sounds_field, noise)) =
+            snapshot
+        else {
+            return Ok(());
+        };
+        let _ = sounds_field;
+        if use_targets_delayed(delay, ignore_delay) {
+            let delayed = self.create(
+                "DelayedUse",
+                vec![
+                    ("message".to_string(), message.clone()),
+                    ("target".to_string(), target.clone()),
+                    ("killtarget".to_string(), killtarget.clone()),
+                ],
+            );
+            if let Some(entity) = self.entities.get_mut(&delayed) {
+                entity.activator = activator.clone();
+            }
+            self.schedule(&delayed, delay, "Think_Delay");
+            return Ok(());
+        }
+        if !message.is_empty() {
+            if let Some(ref user) = activator {
+                if !self.host.is_monster(user) {
+                    let path = noise_index(&classname, sounds, Some(&noise));
+                    self.host.emit_event(format!(
+                        "centerprint {} {}",
+                        user.slot(),
+                        message
+                    ));
+                    self.host.emit_event(format!(
+                        "sound {} {} centerprint",
+                        user.slot(),
+                        path
+                    ));
+                }
+            }
+        }
+        let kills = self.targets(&killtarget);
+        for victim in kills {
+            if self.entities.contains_key(&victim) {
+                self.remove(&victim);
+            }
+            if !self.entities.contains_key(actor) {
+                return Ok(());
+            }
+        }
+        let mut after: i32 = -1;
+        loop {
+            let Some(next) = self.next_target_actor(&target, after) else {
+                break;
+            };
+            after = self.source_slot_of(&next);
+            if next.equals(actor) {
+                self.host
+                    .diagnostic(format!("Q2 {classname} targets itself"));
+            } else {
+                let target_class = self
+                    .entities
+                    .get(&next)
+                    .map(|e| e.classname.clone())
+                    .unwrap_or_default();
+                if !areaportal_skip(&target_class, &classname) {
+                    self.dispatch_use(&next, Some(actor.clone()), activator.clone())?;
+                }
+            }
+            if !self.entities.contains_key(actor) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The live target with the lowest source slot above `after`
+    /// (TS `nextTargetActor`, non-sorting scan).
+    pub fn next_target_actor(&self, name: &str, after: i32) -> Option<ActorId> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i32, ActorId)> = None;
+        for (id, entity) in &self.entities {
+            if entity.targetname != name {
+                continue;
+            }
+            let slot = self.source_slot_of(id);
+            if slot > after && best.as_ref().map(|(best_slot, _)| slot < *best_slot).unwrap_or(true) {
+                best = Some((slot, id.clone()));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// `Think_Delay` (`delayedUse`): re-fire `useTargets` then remove.
+    fn delayed_use(&mut self, actor: &ActorId) -> Result<Q2ThinkOutcome, String> {
+        let activator = self
+            .entities
+            .get(actor)
+            .and_then(|e| e.activator.clone());
+        self.use_targets(actor, activator, true)?;
+        self.remove(actor);
+        Ok(Q2ThinkOutcome::Removed)
+    }
+
+    /// `invoke` + registry-resolved think dispatch (TS `bindCallbacks`
+    /// think wrapper: clears `nextThink`, scopes `currentActor`).
+    pub fn dispatch_think(&mut self, actor: &ActorId) -> Result<bool, String> {
+        let think = self
+            .entities
+            .get(actor)
+            .and_then(|e| e.think.clone());
+        let Some(name) = think else {
+            return Ok(false);
+        };
+        if let Some(entity) = self.entities.get_mut(actor) {
+            entity.next_think = None;
+        }
+        let previous = self.current_actor.clone();
+        self.current_actor = Some(actor.clone());
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_think(self, actor, Some(&name));
+        self.callbacks = callbacks;
+        self.current_actor = previous;
+        result?;
+        Ok(true)
+    }
+
+    /// `runActor`: scope `currentActor` around a callback body.
+    pub fn run_actor(&mut self, actor: &ActorId) -> Result<(), String> {
+        let previous = self.current_actor.clone();
+        self.current_actor = Some(actor.clone());
+        self.current_actor = previous;
+        Ok(())
+    }
+
+    /// Registry-resolved use dispatch (TS `use?.(...)`).
+    pub fn dispatch_use(
+        &mut self,
+        actor: &ActorId,
+        other: Option<ActorId>,
+        activator: Option<ActorId>,
+    ) -> Result<(), String> {
+        let name = self.entities.get(actor).and_then(|e| e.use_.clone());
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_use(
+            self,
+            actor,
+            name.as_deref(),
+            other.as_ref(),
+            activator.as_ref(),
+        );
+        self.callbacks = callbacks;
+        result
+    }
+
+    /// Registry-resolved touch dispatch (TS `touch?.(...)`).
+    pub fn dispatch_touch(&mut self, actor: &ActorId, other: &ActorId) -> Result<(), String> {
+        let name = self.touch(actor, other);
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_touch(self, actor, name.as_deref(), other);
+        self.callbacks = callbacks;
+        result
+    }
+
+    /// Registry-resolved pain dispatch (TS `pain?.(...)`).
+    pub fn dispatch_pain(&mut self, actor: &ActorId, damage: f64) -> Result<(), String> {
+        let name = self.entities.get(actor).and_then(|e| e.pain.clone());
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_pain(self, actor, name.as_deref(), damage);
+        self.callbacks = callbacks;
+        result
+    }
+
+    /// Registry-resolved die dispatch (TS `die?.(...)`).
+    pub fn dispatch_die(&mut self, actor: &ActorId, damage: f64) -> Result<(), String> {
+        let name = self.entities.get(actor).and_then(|e| e.die.clone());
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_die(self, actor, name.as_deref(), damage);
+        self.callbacks = callbacks;
+        result
+    }
+
+    /// Registry-resolved blocked dispatch (TS `blocked?.(...)`).
+    pub fn dispatch_blocked(&mut self, actor: &ActorId, other: &ActorId) -> Result<(), String> {
+        let name = self.entities.get(actor).and_then(|e| e.blocked.clone());
+        let callbacks = std::mem::take(&mut self.callbacks);
+        let result = callbacks.dispatch_blocked(self, actor, name.as_deref(), other);
+        self.callbacks = callbacks;
+        result
+    }
+
+    /// Fire due thinks up to `to`, in due/source-slot order, through
+    /// `dispatch_think`; returns the number fired. Mirrors the scheduler
+    /// leg of `Q1EntityServices::step_time` (the shared session clock
+    /// replaces `self.time` here).
+    pub fn step_time(&mut self, to: f64) -> Result<usize, String> {
+        if self.current_actor.is_some() {
+            return Err(
+                "Q2 source saves require a completed callback boundary".to_string()
+            );
+        }
+        let mut fired = 0usize;
+        loop {
+            let mut best: Option<(f64, i32, ActorId)> = None;
+            for (id, entity) in &self.entities {
+                let Some(due) = entity.next_think else {
+                    continue;
+                };
+                if due > to {
+                    continue;
+                }
+                let slot = self.source_slot_of(id);
+                let better = match &best {
+                    None => true,
+                    Some((best_due, best_slot, _)) => {
+                        due < *best_due || (due == *best_due && slot < *best_slot)
+                    }
+                };
+                if better {
+                    best = Some((due, slot, id.clone()));
+                }
+            }
+            let Some((due, _, actor)) = best else {
+                break;
+            };
+            self.host.set_now(due);
+            self.dispatch_think(&actor)?;
+            fired += 1;
+            if fired > 1_000_000 {
+                return Err("Q2 think step budget exceeded".to_string());
+            }
+        }
+        self.host.set_now(to);
+        Ok(fired)
+    }
+
+    /// Start a linear move (`Q2LinearMotion::moveTo`) ending in `done`.
+    pub fn linear_move_to(
+        &mut self,
+        actor: &ActorId,
+        destination: [f64; 3],
+        done: &str,
+    ) -> Result<(), String> {
+        let _ = self.callbacks.register(
+            CallbackFamily::Think,
+            &[(done, done)],
+        );
+        let slot = actor.slot();
+        let generation = actor.generation() as i32;
+        let mut linear = std::mem::take(&mut self.linear);
+        let result = linear.move_to(self, slot, generation, destination, done);
+        self.linear = linear;
+        result
+    }
+
+    /// Start an angular move (`Q2AngularMotion::moveTo`) ending in `done`.
+    pub fn angular_move_to(
+        &mut self,
+        actor: &ActorId,
+        destination: [f64; 3],
+        done: &str,
+    ) -> Result<(), String> {
+        let _ = self.callbacks.register(
+            CallbackFamily::Think,
+            &[(done, done)],
+        );
+        let slot = actor.slot();
+        let generation = actor.generation() as i32;
+        let mut angular = std::mem::take(&mut self.angular);
+        let result = angular.move_to(self, slot, generation, destination, done);
+        self.angular = angular;
+        result
+    }
+
+    /// Apply one `MoverAction` plan (move and/or schedule).
+    pub fn apply_mover_action(&mut self, actor: &ActorId, action: MoverAction) -> Result<(), String> {
+        match action {
+            MoverAction::None => Ok(()),
+            MoverAction::Schedule(delay, think) => {
+                self.schedule(actor, delay, think);
+                Ok(())
+            }
+            MoverAction::Move(_, origin) => {
+                self.move_body(actor, Some(origin), None, true);
+                Ok(())
+            }
+            MoverAction::MoveAndSchedule(_, origin, delay, think) => {
+                self.move_body(actor, Some(origin), None, true);
+                if delay > 0.0 {
+                    self.schedule(actor, delay, think);
+                } else {
+                    // Immediate re-think: dispatch inline (TS schedules
+                    // with zero delay on the same think).
+                    self.schedule(actor, 0.0, think);
+                    let due = self.host.now();
+                    self.host.set_now(due);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve + validate one checkpoint callback name; `None` saves as
+    /// `None`, unregistered names fail closed like TS `name()` / `resolve()`.
+    fn checkpoint_callback(
+        &self,
+        family: CallbackFamily,
+        name: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        match name {
+            None => Ok(None),
+            Some(value) => {
+                self.callbacks.resolve(family, value)?;
+                Ok(Some(value.to_string()))
+            }
+        }
+    }
+
+    /// `capture` (`Q2EntityServices::capture`): entity checkpoints with
+    /// callback names from the live registry (unnamed handlers fail closed).
+    pub fn capture(&self) -> Result<Q2FoundationCheckpoint, String> {
+        if self.current_actor.is_some() {
+            return Err(
+                "Q2 source saves require a completed callback boundary".to_string()
+            );
+        }
+        let mut order: Vec<ActorId> = self.entities.keys().cloned().collect();
+        order.sort_by_key(|id| self.source_slot_of(id));
+        let mut entities: Vec<Q2EntityCheckpoint> = Vec::new();
+        for id in &order {
+            let entity = &self.entities[id];
+            let saved = SavedActor {
+                slot: id.slot() as i32,
+                generation: id.generation() as i32,
+            };
+            let values = Q2EntityValues {
+                classname: entity.classname.clone(),
+                target: entity.target.clone(),
+                targetname: entity.targetname.clone(),
+                killtarget: entity.killtarget.clone(),
+                combat_target: String::new(),
+                death_target: String::new(),
+                health_target: String::new(),
+                item_target: String::new(),
+                message: entity.message.clone(),
+                model: entity.model.clone(),
+                model2: String::new(),
+                model3: String::new(),
+                model4: String::new(),
+                spawnflags: entity.spawnflags,
+                delay: entity.delay,
+                wait: entity.wait,
+                speed: entity.speed,
+                accel: entity.accel,
+                decel: entity.decel,
+                damage: entity.damage as f64,
+                damage_radius: 0.0,
+                radius_damage: 0.0,
+                count: entity.count,
+                max_health: entity.max_health,
+                view_height: entity.view_height,
+                frame: entity.frame,
+                old_frame: -1,
+                scale: 1.0,
+                alpha: 1.0,
+                skin: entity.skin,
+                effects: 0,
+                render_flags: 0,
+                flags: entity.flags,
+                server_flags: 0,
+                light_level: 128.0,
+                power_cubes: 0,
+                timestamp: 0.0,
+                noise: entity.noise.clone(),
+                sound: String::new(),
+                volume: entity.volume,
+                attenuation: entity.attenuation,
+                random: entity.random,
+                map: entity.map.clone(),
+                style: entity.style,
+                transition_started: false,
+                item_dropped: false,
+                clip_mask: 0x6000003,
+                projectile: entity.projectile,
+                dodgeable: entity.dodgeable,
+                laser_immune: entity.laser_immune,
+                damageable_target: entity.damageable_target,
+                visible: entity.visible,
+                solid: entity.solid.clone(),
+                motion: entity.motion.clone(),
+                gravity: entity.gravity,
+                gravity_vector: [0.0, 0.0, -1.0],
+                angular_velocity: entity.angular_velocity,
+                movedir: [0.0, 0.0, 0.0],
+                pos1: entity.plat_top,
+                pos2: entity.plat_bottom,
+                next_think: entity.next_think,
+            };
+            let link = |value: &Option<ActorId>| {
+                value.clone().map(|id| SavedActor {
+                    slot: id.slot() as i32,
+                    generation: id.generation() as i32,
+                })
+            };
+            let links = Q2EntityLinks {
+                activator: link(&entity.activator),
+                enemy: link(&entity.enemy),
+                owner: link(&entity.owner),
+                goal: link(&entity.goal),
+                team_master: link(&entity.team_master),
+                team_chain: link(&entity.team_chain),
+                chain: link(&entity.chain),
+                beam: link(&entity.beam),
+                beam2: link(&entity.beam2),
+                proboscus: link(&entity.proboscus),
+            };
+            let callbacks = Q2EntityCallbacks {
+                think: self.checkpoint_callback(CallbackFamily::Think, entity.think.as_deref())?,
+                prethink: self.checkpoint_callback(CallbackFamily::Think, entity.prethink.as_deref())?,
+                postthink: self.checkpoint_callback(CallbackFamily::Think, entity.postthink.as_deref())?,
+                use_: self.checkpoint_callback(CallbackFamily::Use, entity.use_.as_deref())?,
+                touch: self.checkpoint_callback(CallbackFamily::Touch, entity.touch.as_deref())?,
+                pain: self.checkpoint_callback(CallbackFamily::Pain, entity.pain.as_deref())?,
+                die: self.checkpoint_callback(CallbackFamily::Die, entity.die.as_deref())?,
+                blocked: self.checkpoint_callback(CallbackFamily::Blocked, entity.blocked.as_deref())?,
+            };
+            let spawn = Q2EntitySpawn {
+                classname: entity.spawn.classname.clone(),
+                ordinal: entity.spawn.ordinal as i32,
+                values: entity.spawn.values.clone(),
+            };
+            entities.push(capture_entity_checkpoint(
+                saved,
+                Some(entity.source_slot as i32),
+                spawn,
+                values,
+                links,
+                None,
+                callbacks,
+            ));
+        }
+        let mut freed: Vec<(i32, f64)> = self.freed_slots.iter().map(|(slot, time)| (*slot, *time)).collect();
+        // HashMap order is nondeterministic; sort for checkpoint stability.
+        freed.sort_by_key(|(slot, _)| *slot);
+        Ok(Q2FoundationCheckpoint {
+            version: CHECKPOINT_VERSION,
+            next_source_slot: self.next_source_slot,
+            sequence: self.sequence as i64,
+            freed_slots: freed,
+            counters: vec![
+                ("totalSecrets".to_string(), self.counters.total_secrets as i64),
+                ("foundSecrets".to_string(), self.counters.found_secrets as i64),
+                ("totalGoals".to_string(), self.counters.total_goals as i64),
+                ("foundGoals".to_string(), self.counters.found_goals as i64),
+                ("totalMonsters".to_string(), self.counters.total_monsters as i64),
+                ("killedMonsters".to_string(), self.counters.killed_monsters as i64),
+                ("serverFlags".to_string(), self.counters.server_flags as i64),
+            ],
+            entities,
+        })
+    }
+
+    /// `restore` (`Q2EntityServices::restore`): rebuild entities directly
+    /// (no spawn callbacks), re-resolve callbacks, then wire the linear,
+    /// angular and mover motion checkpoints. Body origins re-derive from
+    /// the saved spawn fields (the shared body table is a session-host
+    /// remainder); `lastAttack` restores as `None` (provenance helpers in
+    /// `q2_checkpoint.rs` carry the full shape when the combat leg lands).
+    pub fn restore(
+        &mut self,
+        checkpoint: &Q2FoundationCheckpoint,
+        linear_cp: &Q2LinearMotionCheckpoint,
+        angular_cp: &crate::q2_foundation::Q2AngularMotionCheckpoint,
+        movers_cp: crate::q2_movers::MoverCheckpoint,
+    ) -> Result<(), String> {
+        if self.current_actor.is_some() {
+            return Err(
+                "Q2 source restore requires a completed callback boundary".to_string()
+            );
+        }
+        self.entities.clear();
+        self.source_slots.clear();
+        self.freed_slots.clear();
+        self.next_source_slot = checkpoint.next_source_slot;
+        self.sequence = checkpoint.sequence as i32;
+        for (key, value) in &checkpoint.counters {
+            match key.as_str() {
+                "totalSecrets" => self.counters.total_secrets = *value as i32,
+                "foundSecrets" => self.counters.found_secrets = *value as i32,
+                "totalGoals" => self.counters.total_goals = *value as i32,
+                "foundGoals" => self.counters.found_goals = *value as i32,
+                "totalMonsters" => self.counters.total_monsters = *value as i32,
+                "killedMonsters" => self.counters.killed_monsters = *value as i32,
+                "serverFlags" => self.counters.server_flags = *value as i32,
+                _ => {}
+            }
+        }
+        for (slot, time) in &checkpoint.freed_slots {
+            self.freed_slots.insert(*slot, *time);
+        }
+        // Pass 1: mint ids so links resolve against the restored set.
+        let mut ids: std::collections::HashMap<(i32, i32), ActorId> =
+            std::collections::HashMap::new();
+        for entry in &checkpoint.entities {
+            if entry.actor.slot < 0 || entry.actor.generation < 0 {
+                return Err(format!(
+                    "Q2 checkpoint references missing actor {}:{}",
+                    entry.actor.slot, entry.actor.generation
+                ));
+            }
+            let id = self.identity.actor(
+                entry.actor.slot as u32,
+                entry.actor.generation as u32,
+            );
+            ids.insert((entry.actor.slot, entry.actor.generation), id);
+        }
+        let resolve_link = |saved: Option<SavedActor>| -> Result<Option<ActorId>, String> {
+            match saved {
+                None => Ok(None),
+                Some(link) => match ids.get(&(link.slot, link.generation)) {
+                    Some(id) => Ok(Some(id.clone())),
+                    None => Err(format!(
+                        "Q2 checkpoint references missing actor {}:{}",
+                        link.slot, link.generation
+                    )),
+                },
+            }
+        };
+        // Pass 2: rebuild entities (no spawn callbacks run here).
+        for entry in &checkpoint.entities {
+            let id = ids[&(entry.actor.slot, entry.actor.generation)].clone();
+            let source_slot = entry.source_slot.unwrap_or(entry.actor.slot);
+            let owned = self
+                .identity
+                .owned_actor(id.clone(), self.options.provider.clone());
+            let fields = Q2SpawnFields {
+                ordinal: entry.spawn.ordinal as usize,
+                classname: entry.spawn.classname.clone(),
+                values: entry.spawn.values.clone(),
+            };
+            let mut entity = Q2Entity::blank(owned, source_slot as u32, fields);
+            let v = &entry.values;
+            entity.target = v.target.clone();
+            entity.targetname = v.targetname.clone();
+            entity.killtarget = v.killtarget.clone();
+            entity.message = v.message.clone();
+            entity.model = v.model.clone();
+            entity.spawnflags = v.spawnflags;
+            entity.delay = v.delay;
+            entity.wait = v.wait;
+            entity.speed = v.speed;
+            entity.accel = v.accel;
+            entity.decel = v.decel;
+            entity.damage = v.damage as i32;
+            entity.count = v.count;
+            entity.max_health = v.max_health;
+            entity.view_height = v.view_height;
+            entity.frame = v.frame;
+            entity.skin = v.skin;
+            entity.flags = v.flags;
+            entity.noise = v.noise.clone();
+            entity.map = v.map.clone();
+            entity.volume = v.volume;
+            entity.attenuation = v.attenuation;
+            entity.random = v.random;
+            entity.style = v.style;
+            entity.projectile = v.projectile;
+            entity.dodgeable = v.dodgeable;
+            entity.laser_immune = v.laser_immune;
+            entity.damageable_target = v.damageable_target;
+            entity.gravity = v.gravity;
+            entity.angular_velocity = v.angular_velocity;
+            entity.solid = v.solid.clone();
+            entity.motion = v.motion.clone();
+            entity.plat_top = v.pos1;
+            entity.plat_bottom = v.pos2;
+            entity.visible = v.visible;
+            entity.next_think = v.next_think;
+            // Monster identity re-derives from the saved classname (TS
+            // restores the module-bound `monster_*` behavior for the
+            // saved class); value fields above already carry health/move.
+            if let Some(def) = self.monster_defs.get(&entry.spawn.classname).copied() {
+                entity.monster_kind = Some(def.kind.to_string());
+            }
+            entity.activator = resolve_link(entry.links.activator)?;
+            entity.enemy = resolve_link(entry.links.enemy)?;
+            entity.owner = resolve_link(entry.links.owner)?;
+            entity.goal = resolve_link(entry.links.goal)?;
+            entity.team_master = resolve_link(entry.links.team_master)?;
+            entity.team_chain = resolve_link(entry.links.team_chain)?;
+            entity.chain = resolve_link(entry.links.chain)?;
+            entity.beam = resolve_link(entry.links.beam)?;
+            entity.beam2 = resolve_link(entry.links.beam2)?;
+            entity.proboscus = resolve_link(entry.links.proboscus)?;
+            // TS restores against the full module callback table; the
+            // in-crate table is built from the entities themselves, so
+            // carried names self-register here (handles are names, so the
+            // inserts are idempotent and conflict-free).
+            for (family, carried) in [
+                (CallbackFamily::Think, entry.callbacks.think.as_deref()),
+                (CallbackFamily::Think, entry.callbacks.prethink.as_deref()),
+                (CallbackFamily::Think, entry.callbacks.postthink.as_deref()),
+                (CallbackFamily::Use, entry.callbacks.use_.as_deref()),
+                (CallbackFamily::Touch, entry.callbacks.touch.as_deref()),
+                (CallbackFamily::Pain, entry.callbacks.pain.as_deref()),
+                (CallbackFamily::Die, entry.callbacks.die.as_deref()),
+                (CallbackFamily::Blocked, entry.callbacks.blocked.as_deref()),
+            ] {
+                if let Some(name) = carried {
+                    let _ = self.callbacks.register(family, &[(name, name)]);
+                }
+            }
+            entity.think = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.think.as_deref())?;
+            entity.prethink = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.prethink.as_deref())?;
+            entity.postthink = self.checkpoint_callback(CallbackFamily::Think, entry.callbacks.postthink.as_deref())?;
+            entity.use_ = self.checkpoint_callback(CallbackFamily::Use, entry.callbacks.use_.as_deref())?;
+            entity.touch = self.checkpoint_callback(CallbackFamily::Touch, entry.callbacks.touch.as_deref())?;
+            entity.pain = self.checkpoint_callback(CallbackFamily::Pain, entry.callbacks.pain.as_deref())?;
+            entity.die = self.checkpoint_callback(CallbackFamily::Die, entry.callbacks.die.as_deref())?;
+            entity.blocked = self.checkpoint_callback(CallbackFamily::Blocked, entry.callbacks.blocked.as_deref())?;
+            self.source_slots.insert(id.clone(), source_slot as u32);
+            self.entities.insert(id.clone(), entity);
+        }
+        // Motion wiring: actor + end-function resolution gates.
+        let resolve_actor = |saved: &SavedActor| ids.contains_key(&(saved.slot, saved.generation));
+        restore_linear_motion(linear_cp, &resolve_actor, &|done| {
+            self.callbacks.resolve(CallbackFamily::Think, done).is_ok()
+        })?;
+        crate::q2_foundation::restore_angular_motion(angular_cp, &resolve_actor, &|done| {
+            self.callbacks.resolve(CallbackFamily::Think, done).is_ok()
+        })?;
+        self.linear.restore(linear_cp)?;
+        self.angular.restore(angular_cp)?;
+        self.movers.restore(movers_cp)?;
+        // Re-arm scheduled thinks on the shared clock.
+        let ids_to_arm: Vec<ActorId> = self
+            .entities
+            .values()
+            .filter(|e| e.next_think.is_some())
+            .map(|e| e.actor.id().clone())
+            .collect();
+        for id in ids_to_arm {
+            let due = self.entities[&id].next_think;
+            let _ = due;
+            let due = self.entities[&id].next_think;
+            self.host.schedule(&id, due);
+        }
+        Ok(())
+    }
+}
+
+impl<H: Q2Host> Q2CallbackWorld for Q2Foundation<H> {
+    fn q2_think(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+    ) -> Result<Q2ThinkOutcome, String> {
+        match name {
+            "monster_stand" | "soldier_stand" | "infantry_stand" => {
+                if !self.advance_monster_frame(actor) {
+                    return Err(format!("Q2 think {name} has no live entity"));
+                }
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "plat_go_down" | "plat_go_up" | "plat_hit_bottom" | "plat_hit_top" => {
+                if !self.advance_plat(actor) {
+                    return Err(format!("Q2 think {name} has no live entity"));
+                }
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "player_think" => {
+                if !self.player_think(actor) {
+                    return Err(format!("Q2 think {name} has no live entity"));
+                }
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "worldspawn" | "use_touch" => Ok(Q2ThinkOutcome::Complete),
+            "G_FreeEdict" | "freeQ2Entity" => {
+                self.remove(actor);
+                Ok(Q2ThinkOutcome::Removed)
+            }
+            "Think_Delay" => self.delayed_use(actor),
+            LINEAR_THINK_BEGIN => {
+                let mut linear = std::mem::take(&mut self.linear);
+                let result = linear.begin(self, actor.slot());
+                self.linear = linear;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            LINEAR_THINK_FINAL => {
+                let mut linear = std::mem::take(&mut self.linear);
+                let result = linear.final_step(self, actor.slot());
+                self.linear = linear;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            LINEAR_THINK_DONE => {
+                let mut linear = std::mem::take(&mut self.linear);
+                let result = linear.done_step(self, actor.slot());
+                self.linear = linear;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            LINEAR_THINK_ACCELERATE => {
+                let mut linear = std::mem::take(&mut self.linear);
+                let result = linear.accelerate_step(self, actor.slot());
+                self.linear = linear;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            LINEAR_THINK_CURVE => {
+                let mut linear = std::mem::take(&mut self.linear);
+                let result = linear.curve_step(self, actor.slot());
+                self.linear = linear;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            ANGULAR_THINK_BEGIN => {
+                let mut angular = std::mem::take(&mut self.angular);
+                let result = angular.begin(self, actor.slot());
+                self.angular = angular;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            ANGULAR_THINK_FINAL => {
+                let mut angular = std::mem::take(&mut self.angular);
+                let result = angular.final_step(self, actor.slot());
+                self.angular = angular;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            ANGULAR_THINK_DONE => {
+                let mut angular = std::mem::take(&mut self.angular);
+                let result = angular.done_step(self, actor.slot());
+                self.angular = angular;
+                result?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "door_hit_bottom" | "door_hit_top" | "door_go_down" => {
+                let now = self.host.now();
+                let (phase, after) =
+                    self.movers.door_think(actor.slot(), now, 0.0)?;
+                if let Some(delay) = after {
+                    self.schedule(actor, delay, Q2MoverModule::door_think_name(phase));
+                }
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "func_train_find" | "train_next" => {
+                let action = self.train_find_action(actor)?;
+                self.apply_mover_action(actor, action)?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "train_wait" => {
+                let wait = self.entities.get(actor).map(|e| e.wait).unwrap_or(0.0);
+                let action = self
+                    .movers
+                    .train_wait(actor.slot(), wait, self.rerelease())?;
+                self.apply_mover_action(actor, action)?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "train_piece_wait" => {
+                let action = self.movers.train_piece_wait(actor.slot())?;
+                self.apply_mover_action(actor, action)?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "bob_hit_top" | "bob_hit_bottom" | "bob_go_up" | "bob_go_down" => {
+                let action = self.movers.bob_step(actor.slot())?;
+                self.apply_mover_action(actor, action)?;
+                Ok(Q2ThinkOutcome::Complete)
+            }
+            "q2_path_touch" => Ok(Q2ThinkOutcome::Complete),
+            _ => Err(format!("Q2 no live handler for think {name}")),
+        }
+    }
+
+    fn q2_use(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+        other: Option<&ActorId>,
+        activator: Option<&ActorId>,
+    ) -> Result<(), String> {
+        let _ = (other, activator);
+        match name {
+            "door_use" | "Door_Activate" => {
+                self.movers.door_use(actor.slot())?;
+                Ok(())
+            }
+            "train_use" => {
+                let action = self.movers.train_use(actor.slot())?;
+                self.apply_mover_action(actor, action)
+            }
+            "rotating_use" => {
+                let action = self.movers.rotating_use(actor.slot())?;
+                self.apply_mover_action(actor, action)
+            }
+            _ => Err(format!("Q2 no live handler for use {name}")),
+        }
+    }
+
+    fn q2_touch(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+        other: &ActorId,
+    ) -> Result<(), String> {
+        let _ = other;
+        match name {
+            "q2_path_touch" => {
+                let action = self.movers.path_touch(actor.slot())?;
+                self.apply_mover_action(actor, action)
+            }
+            "rotating_touch" | "button_touch" | "door_touch"
+            | "Touch_DoorTrigger" | "Touch_Plat_Center" => Ok(()),
+            _ => Err(format!("Q2 no live handler for touch {name}")),
+        }
+    }
+
+    fn q2_pain(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+        damage: f64,
+    ) -> Result<(), String> {
+        let _ = name;
+        let _ = self.pain(actor, damage);
+        Ok(())
+    }
+
+    fn q2_die(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+        damage: f64,
+    ) -> Result<(), String> {
+        let _ = name;
+        let _ = self.die(actor, damage);
+        Ok(())
+    }
+
+    fn q2_blocked(
+        &mut self,
+        name: &str,
+        actor: &ActorId,
+        other: &ActorId,
+    ) -> Result<(), String> {
+        let _ = (actor, other);
+        match name {
+            "door_blocked" | "smart_water_blocked" | "train_blocked"
+            | "rotating_blocked" => Ok(()),
+            _ => Err(format!("Q2 no live handler for blocked {name}")),
+        }
+    }
+}
+
+impl<H: Q2Host> Q2Foundation<H> {
+    /// `func_train_find` / `train_next` target resolution + destination
+    /// plan (`Q2MoverModule::trainFind`/`trainNext` legs): the train
+    /// follows its authored `target` name to the first live corner.
+    fn train_find_action(&mut self, actor: &ActorId) -> Result<MoverAction, String> {
+        let (target_name, bounds_min, spawnflags) = match self.entities.get(actor) {
+            Some(entity) => (
+                entity.target.clone(),
+                entity.bounds_min,
+                entity.spawnflags,
+            ),
+            None => return Err(format!("Missing Q2 train state {}", actor.slot())),
+        };
+        let corner = self.targets(&target_name).first().cloned();
+        let target = corner.map(|corner_id| {
+            let (corner_actor, corner_origin, corner_wait) =
+                self.entities
+                    .get(&corner_id)
+                    .map(|e| (corner_id.slot(), e.origin, e.wait))
+                    .unwrap_or((corner_id.slot(), [0.0, 0.0, 0.0], 0.0));
+            (corner_actor, corner_origin, corner_wait)
+        });
+        let corner_origin = target.map(|(_, origin, _)| origin).unwrap_or([0.0, 0.0, 0.0]);
+        self.movers.train_find(
+            actor.slot(),
+            target,
+            corner_origin,
+            bounds_min,
+            self.rerelease(),
+            spawnflags,
+        )
+    }
+}
+
+impl<H: Q2Host> LinearMotionWorld for Q2Foundation<H> {
+    fn lm_origin(&self, slot: u32) -> Option<[f64; 3]> {
+        self.entity_by_slot(slot)
+            .and_then(|id| self.entities.get(&id).map(|e| e.origin))
+    }
+
+    fn lm_set_velocity(&mut self, slot: u32, velocity: [f64; 3]) {
+        if let Some(actor) = self.entity_by_slot(slot) {
+            let kind = self
+                .entities
+                .get(&actor)
+                .map(|e| e.motion.clone())
+                .unwrap_or_else(|| "stationary".to_string());
+            if let Some(entity) = self.entities.get_mut(&actor) {
+                entity.velocity = velocity;
+            }
+            self.host.set_motion(&actor, &kind);
+        }
+    }
+
+    fn lm_rerelease(&self) -> bool {
+        self.rerelease()
+    }
+
+    fn lm_frame_seconds(&self) -> f64 {
+        self.host.frame_seconds()
+    }
+
+    fn lm_entity_rates(&self, slot: u32) -> Option<(f64, f64, f64)> {
+        self.entity_by_slot(slot).and_then(|id| {
+            self.entities
+                .get(&id)
+                .map(|e| (e.speed, e.accel, e.decel))
+        })
+    }
+
+    fn lm_is_anchor(&self, slot: u32) -> bool {
+        let Some(actor) = self.entity_by_slot(slot) else {
+            return false;
+        };
+        let anchor = self
+            .entities
+            .get(&actor)
+            .and_then(|e| e.team_master.clone())
+            .unwrap_or_else(|| actor.clone());
+        self.current_actor.as_ref().map(|cur| cur.equals(&anchor)).unwrap_or(false)
+    }
+
+    fn lm_schedule(&mut self, slot: u32, delay: f64, think: &str) {
+        if let Some(actor) = self.entity_by_slot(slot) {
+            self.schedule(&actor, delay, think);
+        }
+    }
+
+    fn lm_run_done(&mut self, slot: u32, done: &str) -> Result<(), String> {
+        let Some(actor) = self.entity_by_slot(slot) else {
+            return Err("Q2 mover callback has no active move".to_string());
+        };
+        let _ = self.q2_think(done, &actor)?;
+        Ok(())
+    }
+}
+
+impl<H: Q2Host> AngularMotionWorld for Q2Foundation<H> {
+    fn am_angles(&self, slot: u32) -> Option<[f64; 3]> {
+        self.entity_by_slot(slot)
+            .and_then(|id| self.entities.get(&id).map(|e| e.angles))
+    }
+
+    fn am_set_angular_velocity(&mut self, slot: u32, velocity: [f64; 3]) {
+        if let Some(actor) = self.entity_by_slot(slot) {
+            let kind = self
+                .entities
+                .get(&actor)
+                .map(|e| e.motion.clone())
+                .unwrap_or_else(|| "stationary".to_string());
+            if let Some(entity) = self.entities.get_mut(&actor) {
+                entity.angular_velocity = velocity;
+            }
+            self.host.set_motion(&actor, &kind);
+        }
+    }
+
+    fn am_rerelease(&self) -> bool {
+        self.rerelease()
+    }
+
+    fn am_frame_seconds(&self) -> f64 {
+        self.host.frame_seconds()
+    }
+
+    fn am_entity_rates(&self, slot: u32) -> Option<(f64, f64)> {
+        self.entity_by_slot(slot).and_then(|id| {
+            self.entities
+                .get(&id)
+                .map(|e| (e.speed, e.accel))
+        })
+    }
+
+    fn am_is_anchor(&self, slot: u32) -> bool {
+        let Some(actor) = self.entity_by_slot(slot) else {
+            return false;
+        };
+        let anchor = self
+            .entities
+            .get(&actor)
+            .and_then(|e| e.team_master.clone())
+            .unwrap_or_else(|| actor.clone());
+        self.current_actor.as_ref().map(|cur| cur.equals(&anchor)).unwrap_or(false)
+    }
+
+    fn am_schedule(&mut self, slot: u32, delay: f64, think: &str) {
+        if let Some(actor) = self.entity_by_slot(slot) {
+            self.schedule(&actor, delay, think);
+        }
+    }
+
+    fn am_run_done(&mut self, slot: u32, done: &str) -> Result<(), String> {
+        let Some(actor) = self.entity_by_slot(slot) else {
+            return Err("Q2 angular callback has no active move".to_string());
+        };
+        let _ = self.q2_think(done, &actor)?;
+        Ok(())
     }
 }
 

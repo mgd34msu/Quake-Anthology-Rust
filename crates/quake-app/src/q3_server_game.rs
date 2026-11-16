@@ -386,6 +386,208 @@ impl Q3ServerGame {
     }
 }
 
+// ---------------------------------------------------------------------------
+// beginQvmSelectedFrame / runQvmSelectedActors (runtime.ts SharedSimulation)
+// ---------------------------------------------------------------------------
+
+/// Family of the selected arsenal (`selectedArsenal.family`).
+/// The frame/actor schedulers dispatch on family first, then on the
+/// Q2/Q3 source presence, exactly as TS does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmSelectedFamily {
+    Q1,
+    Q2,
+    Q3,
+}
+
+/// Steps `beginQvmSelectedFrame` issues when the Q1 family is selected.
+/// TS skips every leg for Q2/Q3 families, so this is `None` there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QvmSelectedFrameSteps {
+    /// `game.beginFrame(seconds(time), seconds(elapsed))`
+    pub begin_game_frame: bool,
+    /// `missionWeapons.frame(seconds(elapsed))` when a Q1 source exists
+    pub mission_frame: bool,
+    /// `selectedArsenal.frame(seconds(time))`
+    pub arsenal_frame: bool,
+}
+
+/// `beginQvmSelectedFrame` (runtime.ts): the Q1 family owns the begin
+/// leg; other families do nothing. `has_mission` mirrors
+/// `selectedWeaponSource?.kind === "q1"` presence.
+pub fn begin_qvm_selected_frame(
+    family: QvmSelectedFamily,
+    has_mission: bool,
+) -> Option<QvmSelectedFrameSteps> {
+    if family != QvmSelectedFamily::Q1 {
+        return None;
+    }
+    let _ = has_mission;
+    Some(QvmSelectedFrameSteps {
+        begin_game_frame: true,
+        mission_frame: has_mission,
+        arsenal_frame: true,
+    })
+}
+
+/// `runQvmSelectedActors` deadline collection (runtime.ts):
+/// - Q2: every `interval` from `q2_next` through `now_ms`
+/// - Q3: every `server_frame` from `q3_next` through `now_ms`
+/// - Q1: the host deadline itself, `now_ms`, once
+/// Returned sorted ascending, deduplicated, as TS builds a `Set`.
+pub fn qvm_selected_deadlines(
+    q2_next: Option<i64>,
+    q2_interval: i64,
+    q3_next: Option<i64>,
+    q3_step: i64,
+    family_is_q1: bool,
+    now_ms: i64,
+) -> Vec<i64> {
+    let mut deadlines = std::collections::HashSet::new();
+    if let Some(mut due) = q2_next {
+        if q2_interval <= 0 {
+            deadlines.insert(due);
+        } else {
+            while due <= now_ms {
+                deadlines.insert(due);
+                due = due.checked_add(q2_interval).unwrap_or(now_ms.saturating_add(1));
+                if due > now_ms {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(mut due) = q3_next {
+        if q3_step <= 0 {
+            deadlines.insert(due);
+        } else {
+            while due <= now_ms {
+                deadlines.insert(due);
+                due = due.checked_add(q3_step).unwrap_or(now_ms.saturating_add(1));
+                if due > now_ms {
+                    break;
+                }
+            }
+        }
+    }
+    if family_is_q1 {
+        deadlines.insert(now_ms);
+    }
+    let mut sorted: Vec<i64> = deadlines.into_iter().collect();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// One deadline of `runQvmSelectedActors` (runtime.ts): whether the Q2 / Q3
+/// source frame runs at `due` and what the previous Q3 time was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QvmSelectedActorRun {
+    pub due: i64,
+    pub run_q2: bool,
+    pub run_q3: bool,
+    pub previous_q3: i64,
+}
+
+/// `runQvmSelectedActors` per-deadline flags (runtime.ts):
+/// `runQ2 = due === q2.next`, `runQ3 = due === q3.next`.
+/// `previous_q3` is the Q3 time before this deadline (`selectedQ3Time`).
+pub fn qvm_selected_actor_run(
+    due: i64,
+    q2_next: Option<i64>,
+    q3_next: Option<i64>,
+    previous_q3: i64,
+) -> QvmSelectedActorRun {
+    QvmSelectedActorRun {
+        due,
+        run_q2: q2_next.is_some_and(|next| due == next),
+        run_q3: q3_next.is_some_and(|next| due == next),
+        previous_q3,
+    }
+}
+
+/// Actor execution kind as `runQvmSelectedActors` dispatches on it
+/// (`q3-source` / `q2` / `q1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmSelectedActorKind {
+    Q3Source,
+    Q2,
+    Q1,
+    Other,
+}
+
+/// `runQvmSelectedActors` per-actor dispatch (runtime.ts):
+/// - `q3-source` runs only when `run_q3`
+/// - `q2` runs only when `run_q2` and its services are the Q2 game
+/// - `q1` runs when the family is Q1 and its services are the arsenal game
+pub fn should_run_qvm_selected_actor(
+    kind: QvmSelectedActorKind,
+    run_q2: bool,
+    run_q3: bool,
+    family_is_q1: bool,
+    services_match: bool,
+    has_player: bool,
+) -> bool {
+    match kind {
+        QvmSelectedActorKind::Q3Source => run_q3,
+        QvmSelectedActorKind::Q2 => run_q2 && services_match,
+        QvmSelectedActorKind::Q1 => family_is_q1 && services_match && !has_player,
+        QvmSelectedActorKind::Other => false,
+    }
+}
+
+/// Q3 selected time advance at one deadline (runtime.ts `runQvmSelectedActors`):
+/// when the Q3 leg runs, `selectedQ3Time = due` and
+/// `selectedQ3Next = due + server_frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QvmSelectedTimeAdvance {
+    pub selected_q3_time: i64,
+    pub selected_q3_next: i64,
+}
+
+/// `runQvmSelectedActors` (runtime.ts): builds the sorted deadline
+/// schedule and pairs each deadline with its Q2/Q3 flags. `initial_q3_time`
+/// is the `selectedQ3Time` before the first deadline; each Q3 leg advances
+/// it to `due` for the next deadline (TS `previousQ3`).
+pub fn run_qvm_selected_actors(
+    q2_next: Option<i64>,
+    q2_interval: i64,
+    q3_next: Option<i64>,
+    q3_step: i64,
+    family_is_q1: bool,
+    now_ms: i64,
+    initial_q3_time: i64,
+) -> Vec<QvmSelectedActorRun> {
+    let deadlines = qvm_selected_deadlines(q2_next, q2_interval, q3_next, q3_step, family_is_q1, now_ms);
+    let mut previous = initial_q3_time;
+    let mut runs = Vec::new();
+    for due in deadlines {
+        let run = qvm_selected_actor_run(due, q2_next, q3_next, previous);
+        if run.run_q3 {
+            previous = due;
+        }
+        runs.push(run);
+    }
+    runs
+}
+
+/// Zero advance when the Q3 leg does not run.
+pub fn qvm_selected_time_advance(
+    due: i64,
+    server_frame: i64,
+    run_q3: bool,
+    current_time: i64,
+    current_next: i64,
+) -> QvmSelectedTimeAdvance {
+    if run_q3 {
+        QvmSelectedTimeAdvance {
+            selected_q3_time: due,
+            selected_q3_next: due + server_frame,
+        }
+    } else {
+        QvmSelectedTimeAdvance { selected_q3_time: current_time, selected_q3_next: current_next }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

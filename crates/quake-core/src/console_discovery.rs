@@ -41,6 +41,10 @@ pub fn find_console_entries(entries: &[ConsoleDiscoveryEntry], text: &str) -> Ve
         .collect()
 }
 
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+}
+
 /// `consoleEntryHelp`: the canonical multi-line help rendering.
 pub fn console_entry_help(entry: &ConsoleDiscoveryEntry) -> Vec<String> {
     let mut lines = vec![
@@ -49,10 +53,10 @@ pub fn console_entry_help(entry: &ConsoleDiscoveryEntry) -> Vec<String> {
         format!("Usage: {}", entry.usage.as_deref().unwrap_or("not documented")),
     ];
     if entry.kind == "cvar" {
-        lines.push(format!("Current: \"{}\"", entry.value));
-        lines.push(format!("Default: \"{}\"", entry.reset_value));
+        lines.push(format!("Current: {}", json_string(&entry.value)));
+        lines.push(format!("Default: {}", json_string(&entry.reset_value)));
         if let Some(latched) = &entry.latched_value {
-            lines.push(format!("Pending: \"{latched}\""));
+            lines.push(format!("Pending: {}", json_string(latched)));
         }
     } else if entry.kind == "alias" {
         lines.push(format!("Expands to: {}", entry.value.trim_end()));

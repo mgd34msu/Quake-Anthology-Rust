@@ -136,6 +136,306 @@ pub const MINE_SOUND: f64 = 90.0;
 pub const TRAP_DAMAGE: f64 = 100000.0;
 pub const TRAP_SPIN: f64 = 150.0;
 
+// ---------------------------------------------------------------------------
+// Executing state machines over host traits (`common.ts` `projectile` /
+// `projectileMask` / `explode` + `bolts.ts` ion/plasma/flechette/green/
+// tracker/heat loops).
+//
+// HOST REMAINDER (documented, not faked): `game.create` / `game.move` /
+// `game.schedule` / `game.remove` / `game.damage` / `radiusDamage` /
+// `trace` / `sight` / `nearby` / sounds / effects stay host-bound. Steps
+// below are pure kernels over `BoltHost` (now/frame clock/random) and
+// never invent a trace result.
+// ---------------------------------------------------------------------------
+
+/// Projectile trace mask by edition (`projectileMask`).
+pub fn projectile_mask(rerelease: bool) -> i32 {
+    if rerelease { 0x46004003 } else { SHOT_MASK }
+}
+
+/// Sight mask (`common.ts` `sight`).
+pub const SIGHT_MASK: i32 = 25;
+
+/// Explode effect name (`common.ts` `explode`, default `explosion1`).
+pub fn explode_effect(name: Option<&str>) -> String {
+    format!("q2:{}", name.unwrap_or("explosion1"))
+}
+
+/// Bolt kind (`Q2MissionPackBolts` fire surface).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoltKind {
+    Ion,
+    Plasma,
+    Flechette,
+    Blaster2,
+    Tracker,
+    HeatBeam,
+}
+
+impl BoltKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BoltKind::Ion => "ion",
+            BoltKind::Plasma => "plasma",
+            BoltKind::Flechette => "flechette",
+            BoltKind::Blaster2 => "bolt",
+            BoltKind::Tracker => "tracker",
+            BoltKind::HeatBeam => "heatbeam",
+        }
+    }
+    pub fn parse(value: &str) -> Option<BoltKind> {
+        match value {
+            "ion" => Some(BoltKind::Ion),
+            "plasma" => Some(BoltKind::Plasma),
+            "flechette" => Some(BoltKind::Flechette),
+            "bolt" | "blaster2" => Some(BoltKind::Blaster2),
+            "tracker" => Some(BoltKind::Tracker),
+            "heatbeam" => Some(BoltKind::HeatBeam),
+            _ => None,
+        }
+    }
+    pub fn model(self) -> Option<&'static str> {
+        bolt_model(self.as_str())
+    }
+}
+
+/// Bolt host seam (`Q2GameServices` subset).
+pub trait BoltHost {
+    fn now(&self) -> f64;
+    fn frame_seconds(&self) -> f64;
+    fn random(&mut self) -> f64;
+    fn rerelease(&self) -> bool;
+}
+
+/// Bolt fire spec (`fire*` post-`projectile` fields).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoltFireSpec {
+    pub kind: BoltKind,
+    pub model: Option<&'static str>,
+    pub lifetime: f64,
+    pub render_flags: i32,
+    pub damage_radius: f64,
+}
+
+/// Bolt fire spec by kind + speed.
+pub fn bolt_fire_spec(kind: BoltKind, speed: f64) -> BoltFireSpec {
+    let (lifetime, render_flags, damage_radius) = match kind {
+        BoltKind::Ion => (3.0, BOLT_RENDER_FLAGS, ION_RADIUS),
+        BoltKind::Plasma => (bolt_lifetime(speed), 0, PHALANX_RADIUS),
+        BoltKind::Flechette => (bolt_lifetime(speed), BOLT_RENDER_FLAGS, RIPPER_RADIUS),
+        BoltKind::Blaster2 => (2.0, 0, BLASTER2_RADIUS),
+        BoltKind::Tracker => (10.0, 0, 0.0),
+        BoltKind::HeatBeam => (0.0, 0, 0.0),
+    };
+    BoltFireSpec {
+        kind,
+        model: bolt_model(kind.as_str()),
+        lifetime,
+        render_flags,
+        damage_radius,
+    }
+}
+
+/// Ion/plasma/flechette/green touch dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoltTouchAction {
+    /// Owner self-touch.
+    Ignore,
+    /// Sky (nativeFlags bit 4): remove.
+    Remove,
+    /// Damageable target: direct damage + remove.
+    DirectDamage,
+    /// Non-damageable: effect only + remove.
+    EffectOnly,
+    /// Plasma only: radius damage variant.
+    RadiusDamage,
+}
+
+/// Shared bolt touch dispatch: owner gate, sky gate, damage leg.
+pub fn bolt_touch_action(
+    is_owner_touch: bool,
+    is_sky: bool,
+    can_take_damage: bool,
+) -> BoltTouchAction {
+    if is_owner_touch {
+        return BoltTouchAction::Ignore;
+    }
+    if is_sky {
+        return BoltTouchAction::Remove;
+    }
+    if can_take_damage {
+        BoltTouchAction::DirectDamage
+    } else {
+        BoltTouchAction::EffectOnly
+    }
+}
+
+/// Plasma follow-up: radius damage at the impact point.
+pub fn plasma_radius_action() -> BoltTouchAction {
+    BoltTouchAction::RadiusDamage
+}
+
+/// Green splash point (`greenTouch`): damage*(2 rerelease|3 classic)
+/// minus half the center distance.
+pub fn green_splash(damage: f64, distance: f64, rerelease: bool) -> Option<f64> {
+    if damage < GREEN_GATE {
+        return None;
+    }
+    let points = green_points(damage, distance, rerelease);
+    if points > 0.0 { Some(points) } else { None }
+}
+
+/// Green MOD by edition.
+pub fn green_mod(rerelease: bool) -> i32 {
+    if rerelease { GREEN_MOD_RERELEASE } else { GREEN_MOD_CLASSIC }
+}
+
+/// Tracker latched state (`trackerFly` / `trackerPain`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrackerState {
+    pub enemy: Option<i32>,
+    pub damage: f64,
+    pub speed: f64,
+    pub timestamp: f64,
+}
+
+/// Tracker fly tick (`trackerFly`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackerFlyAction {
+    /// No enemy, dead enemy, or no body: explode.
+    Explode,
+    /// Home on the destination and reschedule 0.1.
+    Home,
+}
+
+/// Tracker fly dispatch: latched while the enemy lives.
+pub fn tracker_fly_step(
+    enemy_present: bool,
+    enemy_alive: bool,
+    body_present: bool,
+) -> TrackerFlyAction {
+    if !enemy_present || !body_present || !tracker_fly_ok(enemy_alive) {
+        TrackerFlyAction::Explode
+    } else {
+        TrackerFlyAction::Home
+    }
+}
+
+/// Tracker destination: player eye (+ view height) vs bounds center.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackerDestination {
+    pub point: [f64; 3],
+}
+
+/// Tracker destination helper: players at origin+view, others at the
+/// bounds center (host supplies `view_height` / `bounds_center`).
+pub fn tracker_destination(
+    origin: [f64; 3],
+    view_height: f64,
+    bounds_center: [f64; 3],
+    is_player: bool,
+) -> [f64; 3] {
+    if is_player {
+        [origin[0], origin[1], origin[2] + view_height]
+    } else {
+        bounds_center
+    }
+}
+
+/// Tracker pain tick (`tracker_pain_daemon_think`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackerPainAction {
+    /// Expired (>0.5s), dead, or missing: clear effects + remove.
+    Remove,
+    /// Damage tick at the pain interval.
+    Damage,
+}
+
+/// Tracker pain dispatch: `now - timestamp > 0.5` or a dead target
+/// ends the daemon.
+pub fn tracker_pain_step(now: f64, timestamp: f64, enemy_alive: bool) -> TrackerPainAction {
+    if now - timestamp > 0.5 || !enemy_alive {
+        TrackerPainAction::Remove
+    } else {
+        TrackerPainAction::Damage
+    }
+}
+
+/// Tracker touch knock radius: `damage * 3`.
+pub fn tracker_knock_radius(damage: f64) -> f64 {
+    damage * 3.0
+}
+
+/// Tracker daemon spawn (live creature arm): gib-aware follow-up flag
+/// is host-owned; the daemon damage is one pain tick.
+pub fn tracker_daemon_damage(damage: f64, frame_seconds: f64, rerelease: bool) -> f64 {
+    tracker_pain_damage(damage, frame_seconds, rerelease)
+}
+
+/// Heat classic think pick: nearest player within 1024 with
+/// dot > 0.3 (host filters by `sight`). Input is (index, distance, dot).
+pub fn heat_nearest_pick(candidates: &[(usize, f64, f64)]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (index, distance, dot_value) in candidates {
+        if !heat_hot(*dot_value) {
+            continue;
+        }
+        if best.is_none_or(|(_, d)| *distance < d) {
+            best = Some((*index, *distance));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Heat classic steer speed (500).
+pub fn heat_steer_speed() -> f64 {
+    HEAT_SPEED
+}
+
+/// Heat rerelease flip gate: alignment in (-0.45, 0.45) reverses the
+/// desired vector before the slerp.
+pub fn heat_rerelease_flip(alignment: f64) -> bool {
+    alignment < 0.45 && alignment > -0.45
+}
+
+/// Heat beam end: `start + normalize(direction) * 8192`.
+pub fn heatbeam_end(start: [f64; 3], direction: [f64; 3]) -> [f64; 3] {
+    let len = (direction[0] * direction[0]
+        + direction[1] * direction[1]
+        + direction[2] * direction[2])
+        .sqrt();
+    if len == 0.0 {
+        return start;
+    }
+    [
+        start[0] + direction[0] / len * HEAT_BEAM_RANGE,
+        start[1] + direction[1] / len * HEAT_BEAM_RANGE,
+        start[2] + direction[2] / len * HEAT_BEAM_RANGE,
+    ]
+}
+
+/// Heat beam damage: water halves the direct leg.
+pub fn heatbeam_damage(damage: f64, water: bool) -> f64 {
+    if water {
+        heatbeam_water(damage)
+    } else {
+        damage
+    }
+}
+
+/// Ion sparks think: effect + remove.
+pub const ION_SPARKS_SCHEDULE: f64 = 3.0;
+
+/// Tracker daemon interval: 0.1 rerelease, frame seconds classic.
+pub fn tracker_pain_interval(rerelease: bool, frame_seconds: f64) -> f64 {
+    if rerelease { 0.1 } else { frame_seconds }
+}
+
+/// Tracker TODO: fly schedule (0.1).
+pub fn tracker_fly_schedule() -> f64 {
+    0.1
+}
+
 #[cfg(test)]
 mod projectile_tests {
     use super::*;

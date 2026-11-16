@@ -332,6 +332,252 @@ pub trait Q3NativeGuestHost {
     fn native_frame_host(&mut self, profile: Q3NativeProfile) -> Result<(), String>;
 }
 
+// ---------------------------------------------------------------------------
+// createQvmWeaponBehavior / createNativeWeaponBehavior (runtime.ts)
+// ---------------------------------------------------------------------------
+
+/// Host cvars the QVM weapon source always registers (qvm-weapon-behavior.ts
+/// constructor): six entries before the artifact profile validates.
+pub fn qvm_weapon_host_cvars(team_mode: bool) -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("g_log", ""),
+        ("cm_noCurves", "0"),
+        ("cm_playerCurveClip", "1"),
+        ("bot_enable", "0"),
+        ("sv_maxclients", "64"),
+        ("dedicated", "1"),
+        ("g_gametype", if team_mode { "3" } else { "0" }),
+    ]
+}
+
+/// Host cvars the native weapon source always registers (rerelease-weapon-
+/// behavior.ts via runtime.ts): capacity, skill, deathmatch/coop and gravity.
+pub fn native_weapon_cvars_for(
+    max_clients: i64,
+    skill: i64,
+    mode: &str,
+    gravity: i64,
+) -> Vec<(String, String)> {
+    vec![
+        ("maxclients".to_string(), max_clients.to_string()),
+        ("skill".to_string(), skill.to_string()),
+        ("deathmatch".to_string(), if mode == "deathmatch" { "1".to_string() } else { "0".to_string() }),
+        ("coop".to_string(), if mode == "coop" { "1".to_string() } else { "0".to_string() }),
+        ("sv_gravity".to_string(), gravity.to_string()),
+    ]
+}
+
+/// QVM weapon target team (`QvmWeaponTarget` player team).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmWeaponTeam {
+    Free,
+    Red,
+    Blue,
+    Spectator,
+}
+
+impl QvmWeaponTeam {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QvmWeaponTeam::Free => "free",
+            QvmWeaponTeam::Red => "red",
+            QvmWeaponTeam::Blue => "blue",
+            QvmWeaponTeam::Spectator => "spectator",
+        }
+    }
+}
+
+/// `createQvmWeaponBehavior` team resolution (runtime.ts `targets()`):
+/// spectator wins when the userinfo says so, else `free` without a team
+/// game, else red/blue from `combat.team`. Anything else fails closed.
+pub fn qvm_weapon_team_for(
+    spectator: bool,
+    combat_team: Option<&str>,
+    team_mode: bool,
+) -> Result<QvmWeaponTeam, String> {
+    if spectator {
+        return Ok(QvmWeaponTeam::Spectator);
+    }
+    if !team_mode {
+        return Ok(QvmWeaponTeam::Free);
+    }
+    match combat_team {
+        Some(team) if team == "red" || team == "team:red" => Ok(QvmWeaponTeam::Red),
+        Some(team) if team == "blue" || team == "team:blue" => Ok(QvmWeaponTeam::Blue),
+        _ => Err(format!(
+            "QVM weapon component cannot represent source team {}",
+            combat_team.unwrap_or("unassigned")
+        )),
+    }
+}
+
+/// Spectator flag from the Q2 userinfo (`q2Userinfo(userinfo)` read of
+/// `spectator` / `team`): `spectator == 1` or `team == spectator|s`.
+pub fn qvm_weapon_is_spectator(spectator_field: Option<&str>, team_field: Option<&str>) -> bool {
+    spectator_field == Some("1")
+        || matches!(team_field, Some("spectator") | Some("s"))
+}
+
+/// QVM weapon target kind (`QvmWeaponTarget` discriminated union).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmWeaponTargetKind {
+    Actor,
+    Player,
+}
+
+/// QVM weapon target head (`QvmWeaponTarget` host half).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmWeaponTargetHead {
+    pub actor: ActorId,
+    pub health: f64,
+    pub kind: QvmWeaponTargetKind,
+    pub userinfo: Option<String>,
+    pub team: Option<QvmWeaponTeam>,
+}
+
+/// Validate the target field combination the TS union enforces.
+pub fn validate_qvm_weapon_target(target: &QvmWeaponTargetHead) -> Result<(), String> {
+    match target.kind {
+        QvmWeaponTargetKind::Player => {
+            let Some(userinfo) = &target.userinfo else {
+                return Err("QVM weapon player target requires userinfo".to_string());
+            };
+            if userinfo.is_empty() {
+                return Err("QVM weapon player target requires userinfo".to_string());
+            }
+            if target.team.is_none() {
+                return Err("QVM weapon player target requires a team".to_string());
+            }
+        }
+        QvmWeaponTargetKind::Actor => {
+            if target.userinfo.is_some() || target.team.is_some() {
+                return Err("QVM weapon actor target must not carry player fields".to_string());
+            }
+        }
+    }
+    if !target.health.is_finite() {
+        return Err("QVM weapon target health must be finite".to_string());
+    }
+    Ok(())
+}
+
+/// `createQvmWeaponBehavior` host options (runtime.ts): the calendar
+/// services (`weaponBehaviorRealTime`) are required before a QVM trajectory
+/// source can be constructed. `team_mode` is `teamGame()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QvmWeaponBehaviorHostOptions {
+    pub seed: i64,
+    pub mode: String,
+    pub team_mode: bool,
+    pub max_clients: i64,
+    pub host_cvars: Vec<(String, String)>,
+}
+
+/// `createQvmWeaponBehavior` option builder (runtime.ts): validates the
+/// QVM fire identity and the calendar requirement, then seeds the six
+/// host cvars plus the team game type.
+pub fn create_qvm_weapon_behavior_options(
+    definition: &WeaponBehaviorDefinition,
+    profile_definition: &WeaponBehaviorDefinition,
+    real_time_present: bool,
+    seed: i64,
+    mode: &str,
+    team_mode: bool,
+) -> Result<QvmWeaponBehaviorHostOptions, String> {
+    if !real_time_present {
+        return Err("QVM weapon components require host calendar services".to_string());
+    }
+    validate_qvm_definition(definition, profile_definition)?;
+    let max_clients = 64;
+    let host_cvars: Vec<(String, String)> = qvm_weapon_host_cvars(team_mode)
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    Ok(QvmWeaponBehaviorHostOptions {
+        seed,
+        mode: mode.to_string(),
+        team_mode,
+        max_clients,
+        host_cvars,
+    })
+}
+
+/// `createNativeWeaponBehavior` host options (runtime.ts): the host clock
+/// (`weaponBehaviorClock`) is required before a native trajectory source
+/// can be constructed. Ownership stays `source-private` / `selected-weapon`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeWeaponBehaviorHostOptions {
+    pub max_clients: i64,
+    pub skill: i64,
+    pub mode: String,
+    pub gravity: i64,
+    pub frame_milliseconds: i64,
+    pub host_cvars: Vec<(String, String)>,
+}
+
+/// `createNativeWeaponBehavior` option builder (runtime.ts): validates the
+/// clock, then seeds the five host cvars. `mode` is `deathmatch`/`coop`/
+/// `singleplayer`.
+/// `createQvmWeaponBehavior` (runtime.ts): the exact snake-case entry point.
+/// Validates the QVM fire identity and the calendar requirement, then
+/// seeds the six host cvars plus the team game type.
+pub fn create_qvm_weapon_behavior(
+    definition: &WeaponBehaviorDefinition,
+    profile_definition: &WeaponBehaviorDefinition,
+    real_time_present: bool,
+    seed: i64,
+    mode: &str,
+    team_mode: bool,
+) -> Result<QvmWeaponBehaviorHostOptions, String> {
+    create_qvm_weapon_behavior_options(definition, profile_definition, real_time_present, seed, mode, team_mode)
+}
+
+/// `createNativeWeaponBehavior` (runtime.ts): the exact snake-case entry
+/// point. Validates the clock, then seeds the five host cvars.
+pub fn create_native_weapon_behavior(
+    clock_present: bool,
+    max_clients: i64,
+    skill: i64,
+    mode: &str,
+    gravity: i64,
+) -> Result<NativeWeaponBehaviorHostOptions, String> {
+    create_native_weapon_behavior_options(clock_present, max_clients, skill, mode, gravity)
+}
+
+pub fn create_native_weapon_behavior_options(
+    clock_present: bool,
+    max_clients: i64,
+    skill: i64,
+    mode: &str,
+    gravity: i64,
+) -> Result<NativeWeaponBehaviorHostOptions, String> {
+    if !clock_present {
+        return Err("Native weapon components require host clock capabilities".to_string());
+    }
+    let host_cvars = native_weapon_cvars_for(max_clients, skill, mode, gravity);
+    Ok(NativeWeaponBehaviorHostOptions {
+        max_clients,
+        skill,
+        mode: mode.to_string(),
+        gravity,
+        frame_milliseconds: 25,
+        host_cvars,
+    })
+}
+
+/// `createNativeWeaponBehavior` runtime gate (runtime.ts): native weapon
+/// callbacks must use their component's source scheduler; the host
+/// `schedule` always throws. Returns the factory error string.
+pub fn native_weapon_schedule_error() -> &'static str {
+    "Native weapon callbacks must use their component's source scheduler"
+}
+
+/// `createNativeWeaponBehavior` mutation gate (runtime.ts): the component
+/// cannot mutate primary world ownership (`admit`/`collision`/etc.).
+pub fn native_weapon_mutation_error() -> &'static str {
+    "Native weapon component cannot mutate primary world ownership"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

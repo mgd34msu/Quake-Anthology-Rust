@@ -168,6 +168,215 @@ pub const BLIND_TARGET_FLAG: i32 = 0x10000;
 /// Blast radius multiplier for nearby scan.
 pub const NEARBY_FACTOR: f64 = 2.0;
 
+// ---------------------------------------------------------------------------
+// Executing state machines over host traits (`nuke.ts` `fireNuke` /
+// `Nuke_Think` / `nukeExplode` / `Nuke_Quake` / `nukeBounce` / `nukeDie`).
+//
+// HOST REMAINDER (documented, not faked): `game.create` / `game.move` /
+// `game.schedule` / `game.remove` / `game.damage` / `nearby` / `trace` /
+// sounds / effects / `playerEffect` stay host-bound. Steps below are
+// pure kernels over `NukeHost` (now/frame clock/random) and never
+// invent a trace result.
+// ---------------------------------------------------------------------------
+
+/// Live nuke state (`Nuke_Think` + `nukeExplode` + `Nuke_Quake` fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NukeState {
+    pub damage: i32,
+    pub damage_radius: i32,
+    pub wait: f64,
+    pub timestamp: f64,
+    pub delay: f64,
+    pub frame: i32,
+    pub speed: f64,
+}
+
+/// Nuke host seam (`Q2GameServices` subset).
+pub trait NukeHost {
+    fn now(&self) -> f64;
+    fn frame_seconds(&self) -> f64;
+    fn random(&mut self) -> f64;
+}
+
+/// Nuke die dispatch (`nukeDie`): a nuke attacker removes silently;
+/// anything else detonates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NukeDieAction {
+    /// Attacker is a nuke: remove.
+    Remove,
+    /// Other attacker: detonate.
+    Detonate,
+}
+
+/// Nuke die dispatch by attacker classname.
+pub fn nuke_die_action(attacker_classname: Option<&str>) -> NukeDieAction {
+    if attacker_classname == Some("nuke") {
+        NukeDieAction::Remove
+    } else {
+        NukeDieAction::Detonate
+    }
+}
+
+/// Blast hit (`nukeExplode` per-target): points + truncated damage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NukeBlastHit {
+    pub points: f64,
+    pub damage: i32,
+    pub sets_blind_flag: bool,
+    pub blind_duration: f64,
+}
+
+/// Blast hit for a target at `distance` from the center. `is_player`
+/// and direct inside-radius set the 0x10000 flag; blind is always 2s
+/// for direct blast players, else a trace-blind channel length is
+/// reported by the host (see [`nuke_trace_blind`]).
+pub fn nuke_blast_hit(
+    distance: f64,
+    damage: i32,
+    radius: i32,
+    is_player: bool,
+) -> Option<NukeBlastHit> {
+    let points = blast_points(distance, damage as f64, radius as f64);
+    if !blast_hit(points) {
+        return None;
+    }
+    let direct = distance <= radius as f64;
+    Some(NukeBlastHit {
+        points,
+        damage: points.trunc() as i32,
+        sets_blind_flag: is_player && direct,
+        blind_duration: if is_player { BLIND_DIRECT } else { 0.0 },
+    })
+}
+
+/// Indirect trace blind (`nukeExplode` second pass): a clear trace
+/// (`fraction == 1`) blinds 2s; a blocked trace blinds 1.5s within
+/// 2048, else 1s.
+pub fn nuke_trace_blind(trace_fraction: f64, distance: f64) -> f64 {
+    if trace_fraction == 1.0 {
+        BLIND_DIRECT
+    } else {
+        blind_duration(false, distance)
+    }
+}
+
+/// Detonation environment follow-up: quake speed/timestamp/delay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NukeDetonation {
+    pub speed: f64,
+    pub quake_until: f64,
+    pub delay_reset: f64,
+}
+
+/// Detonation follow-up (`nukeExplode` tail): speed 100, quake 3s,
+/// rumble delay reset.
+pub fn nuke_detonation(now: f64) -> NukeDetonation {
+    NukeDetonation {
+        speed: QUAKE_SPEED,
+        quake_until: now + QUAKE_SECONDS,
+        delay_reset: 0.0,
+    }
+}
+
+/// Quake tick (`Nuke_Quake`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NukeQuakeAction {
+    /// Before `timestamp`: rumble (when due) + push, then reschedule.
+    Push,
+    /// At/past `timestamp`: remove.
+    Remove,
+}
+
+/// Quake dispatch.
+pub fn nuke_quake_step(state: &NukeState, now: f64) -> NukeQuakeAction {
+    if now < state.timestamp {
+        NukeQuakeAction::Push
+    } else {
+        NukeQuakeAction::Remove
+    }
+}
+
+/// Whether the rumble fires this quake tick.
+pub fn nuke_rumble_due(delay: f64, now: f64) -> bool {
+    delay < now
+}
+
+/// Next rumble delay: `now + 0.5`.
+pub fn nuke_rumble_next(now: f64) -> f64 {
+    now + RUMBLE_INTERVAL
+}
+
+/// Quake push for a grounded player: random +-150 xy, z `speed*100/mass`.
+/// Returns the full velocity delta head (xy handled by the host).
+pub fn nuke_quake_push(speed: f64, mass: f64, random_x: f64, random_y: f64) -> [f64; 3] {
+    [
+        (random_x * 2.0 - 1.0) * QUAKE_PUSH,
+        (random_y * 2.0 - 1.0) * QUAKE_PUSH,
+        quake_velocity(speed, mass),
+    ]
+}
+
+/// Warn think tick (`Nuke_Think`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NukeThinkAction {
+    /// `wait < now` (or lava in the warn window): detonate.
+    Detonate,
+    /// Warn window (within 6s): flash cycle + warn sound.
+    WarnNear,
+    /// Early fuse: warn sound on a 1s cadence.
+    WarnFar,
+}
+
+/// Warn dispatch: the lava leg is the same Detonate as the fuse
+/// expiry; the host supplies `lava` for the warn window only.
+pub fn nuke_think_step(state: &NukeState, now: f64, lava_in_warn: bool) -> NukeThinkAction {
+    if state.wait < now {
+        return NukeThinkAction::Detonate;
+    }
+    if now >= state.wait - WARN_THRESHOLD {
+        if lava_in_warn {
+            return NukeThinkAction::Detonate;
+        }
+        return NukeThinkAction::WarnNear;
+    }
+    NukeThinkAction::WarnFar
+}
+
+/// Warn frame cycle: ++frame, wrap past 11 to 6.
+pub fn nuke_warn_frame(frame: i32) -> i32 {
+    let next = frame + 1;
+    if next > 11 { 6 } else { next }
+}
+
+/// Warn cadence: near (<=3s left) 0.3, mid (<=6s) 0.5, else 1.0.
+pub fn nuke_warn_cadence(wait: f64, now: f64) -> f64 {
+    nuke_warn_interval(wait, now)
+}
+
+/// Warn due: `timestamp <= now`.
+pub fn nuke_warn_due(timestamp: f64, now: f64) -> bool {
+    timestamp <= now
+}
+
+/// `fireNuke` spawn spec (host performs `throwMine`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NukeFireSpec {
+    pub damage: i32,
+    pub radius: i32,
+    pub wait_offset: f64,
+    pub health: i32,
+}
+
+/// Nuke fire spec: damage 400*multiplier, radius 512 / +128*multiplier.
+pub fn nuke_fire_spec(multiplier: i32) -> NukeFireSpec {
+    NukeFireSpec {
+        damage: nuke_damage(multiplier),
+        radius: nuke_radius(multiplier),
+        wait_offset: FUSE,
+        health: NUKE_HEALTH,
+    }
+}
+
 #[cfg(test)]
 mod q2_nuke_tests {
     use super::*;

@@ -128,7 +128,10 @@ impl DedicatedConsole {
 
     fn split(&mut self) {
         while let Some(index) = self.pending.find('\n') {
-            let line = self.pending[..index].trim_end_matches('\r').to_string();
+            let line = self.pending[..index]
+                .strip_suffix('\r')
+                .unwrap_or(&self.pending[..index])
+                .to_string();
             self.pending.drain(..=index);
             self.enqueue(line);
         }

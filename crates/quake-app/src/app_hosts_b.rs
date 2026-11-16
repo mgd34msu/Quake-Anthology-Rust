@@ -24,6 +24,7 @@ use quake_network::services_online::{
     Lobby, LobbyMember, LobbyPhase, RankedPlayer, RankingReport,
 };
 
+use crate::app_host_slice::{RemotePumpSource, RemoteSeatPump};
 use crate::game_prompt::{
     choice_label, has_next, key_choice, next_label, page_count, page_first, CHOICES_PER_PAGE,
     GAME_PROMPT_MENU,
@@ -1610,6 +1611,64 @@ pub fn menu_typography(choice: TypographyChoice) -> MenuTypography {
             title_name: "conchars".to_string(),
             classic_fallback: false,
         },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// remote-application.ts: remote seat frame pump (per-peer poll/drain/close)
+// ---------------------------------------------------------------------------
+//
+// The remote application pumps every live peer once per frame
+// (`for (const peer of this.remoteSeats) if (!peer.closed &&
+// peer.disconnected === null) peer.pump.poll(now)`), drains each
+// peer's ready publications before presentation (`peer.pump.
+// drainReady()` + `throwFailure()` in `step`), and closes every pump
+// on retire. Closed/failed peers no-op inside `RemoteSeatPump::poll`,
+// so these helpers stay unconditional — matching the TS guards.
+//
+// The pump gang is homogeneous over one wire-lane source type (`S`);
+// hosts with mixed families keep one pump per family.
+
+/// Poll every peer's wire lane once (`peer.pump.poll(now)` per frame).
+pub fn poll_remote_peers<S: RemotePumpSource>(
+    peers: &mut [RemoteSeatPump<S>],
+    now_milliseconds: u64,
+) {
+    for peer in peers {
+        peer.poll(now_milliseconds);
+    }
+}
+
+/// Drain every peer's ready publications in peer order, surfacing the
+/// first publication error (`peer.pump.drainReady()` then
+/// `throwFailure()` per peer in `step`).
+pub fn drain_remote_peers<S: RemotePumpSource>(
+    peers: &mut [RemoteSeatPump<S>],
+) -> Result<(), String> {
+    for peer in peers {
+        peer.drain_ready()?;
+        peer.throw_failure()?;
+    }
+    Ok(())
+}
+
+/// Close every peer pump (`await peer.pump.close()` per peer on
+/// retire). Every peer is closed; the first close failure is
+/// returned after the gang is sealed.
+pub fn close_remote_peers<S: RemotePumpSource>(
+    peers: &mut [RemoteSeatPump<S>],
+) -> Result<(), String> {
+    let mut first: Option<String> = None;
+    for peer in peers {
+        if let Err(error) = peer.close() {
+            if first.is_none() {
+                first = Some(error);
+            }
+        }
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

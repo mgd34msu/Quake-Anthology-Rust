@@ -34,8 +34,10 @@ use quake_formats::capture::{
     encode_screenshot, screenshot_name, ScreenshotFormat, ScreenshotNaming,
 };
 
+use crate::app_audio_host::AudioHost;
 use crate::app_capture::application_capture_root;
 use crate::app_console_host::{ConsoleRouting, ConsoleServer, CvarOwner};
+use crate::app_host_slice::{AudioSlice, GraphicalInputLeg, WindowHost};
 use crate::demo_playback::{demo_family, DemoFamily};
 use crate::demo_recording::{recording_extension, recording_needs_demos_prefix, DemoRecordingIdentity};
 use crate::frame_time::{frame_time_cvar_names, minimum_frame_milliseconds};
@@ -1919,6 +1921,172 @@ impl FrameLoopHost for SimulationFrameHost {
 // Re-export the capture root for hosts that need it without the kernel dep.
 pub fn capture_root(user_content_root: Option<&str>) -> String {
     application_capture_root(user_content_root)
+}
+
+// ---------------------------------------------------------------------------
+// Graphical frame loop over GraphicalApplication (application.ts `run`)
+// ---------------------------------------------------------------------------
+//
+// `Application.run` / `RemoteApplication.run` drive `runFrameLoop` with
+// `alive` (stopping/closed/frameLimit), `minimumMilliseconds`
+// (`minimumFrameMilliseconds` over the source cvars, 4 ms for the
+// remote lane), `step`, `clockState` (video-restart generation +
+// world-operation count), and a dedicated-only `recover`. This host
+// is the graphical counterpart of `SimulationFrameHost`: each step
+// executes the window, input, presentation, and audio legs in TS
+// order — poll window events, route them through the seat input leg,
+// submit one scene surface, bind the carried audio volumes, then
+// present. SDL/GL stays behind the `WindowHost` seam; the host owns
+// orchestration state only.
+
+/// One graphical frame-loop step outcome: the leg results observed by
+/// the caller after [`GraphicalFrameHost::step`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicalStepOutcome {
+    /// Window events polled this frame (window-id filtered).
+    pub events: usize,
+    /// Whether the scene surface was admitted by the presentation leg.
+    pub submitted: bool,
+    /// Presented frame index from the window host.
+    pub presented: u64,
+    /// Audio volumes carried into the shared graphical context.
+    pub effects_volume: f64,
+    pub music_volume: f64,
+}
+
+/// `FrameLoopHost` over the graphical application seat wiring: the
+/// `runFrameLoop` host for `GraphicalApplication` (the graphical
+/// counterpart of `SimulationFrameHost` over the read-only tick).
+pub struct GraphicalFrameHost<
+    W: WindowHost,
+    A: AudioHost,
+    I: GraphicalInputLeg,
+> {
+    pub app: crate::bootstrap::GraphicalApplication,
+    pub window_host: W,
+    pub audio: AudioSlice<A>,
+    pub order: crate::app_presentation_host::SourceSceneOrderHost,
+    pub admission: crate::app_presentation_host::WorldSurfaceAdmissionHost,
+    pub world: u32,
+    pub surface: crate::app_presentation_host::SceneSurfaceOrder,
+    pub label: String,
+    pub input_leg: I,
+    pub window_id: u32,
+    pub stopping: bool,
+    pub frames: u64,
+    pub world_epoch: u64,
+    pub last_outcome: Option<GraphicalStepOutcome>,
+    minimum_milliseconds: f64,
+}
+
+impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> GraphicalFrameHost<W, A, I> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app: crate::bootstrap::GraphicalApplication,
+        window_host: W,
+        audio: AudioSlice<A>,
+        order: crate::app_presentation_host::SourceSceneOrderHost,
+        admission: crate::app_presentation_host::WorldSurfaceAdmissionHost,
+        world: u32,
+        surface: crate::app_presentation_host::SceneSurfaceOrder,
+        label: String,
+        input_leg: I,
+        window_id: u32,
+        minimum_milliseconds: f64,
+    ) -> Self {
+        if !minimum_milliseconds.is_finite() || minimum_milliseconds < 0.0 {
+            debug_assert!(false, "frame minimum must be finite and nonnegative");
+        }
+        Self {
+            app,
+            window_host,
+            audio,
+            order,
+            admission,
+            world,
+            surface,
+            label,
+            input_leg,
+            window_id,
+            stopping: false,
+            frames: 0,
+            world_epoch: 0,
+            last_outcome: None,
+            minimum_milliseconds,
+        }
+    }
+
+    pub fn request_stop(&mut self) {
+        self.stopping = true;
+    }
+
+    /// Note a world operation or video restart between frames so the
+    /// frame clock resyncs (`clockState` change in `runFrameLoop`).
+    pub fn note_world_change(&mut self) {
+        self.world_epoch += 1;
+    }
+
+    pub fn minimum_milliseconds(&self) -> f64 {
+        self.minimum_milliseconds
+    }
+}
+
+impl<W: WindowHost, A: AudioHost, I: GraphicalInputLeg> FrameLoopHost for GraphicalFrameHost<W, A, I> {
+    fn alive(&self) -> bool {
+        if self.stopping || self.app.is_closed() || self.app.window_quit_requested() {
+            return false;
+        }
+        match self.app.options.frame_limit {
+            Some(limit) => self.frames < limit,
+            None => true,
+        }
+    }
+
+    fn minimum_milliseconds(&self) -> f64 {
+        self.minimum_milliseconds
+    }
+
+    fn step(&mut self, elapsed_milliseconds: f64) -> Result<(), String> {
+        let events = self.app.poll_window(&mut self.window_host, self.window_id)?;
+        self.input_leg.pump(&events, elapsed_milliseconds)?;
+        let submitted = self.app.submit_scene_surface(
+            &self.order,
+            &mut self.admission,
+            self.world,
+            self.surface.clone(),
+            self.label.clone(),
+        )?;
+        let (effects_volume, music_volume) = self.app.bind_audio(&self.audio);
+        let presented = self.app.present_frame(&mut self.window_host)?;
+        self.frames += 1;
+        self.last_outcome = Some(GraphicalStepOutcome {
+            events: events.len(),
+            submitted,
+            presented,
+            effects_volume,
+            music_volume,
+        });
+        Ok(())
+    }
+
+    fn clock_state(&self) -> String {
+        self.world_epoch.to_string()
+    }
+}
+
+/// Synchronous `runFrameLoop` for the graphical host
+/// (`Application.run` / `RemoteApplication.run` in TS).
+pub fn run_graphical_loop<W: WindowHost, A: AudioHost, I: GraphicalInputLeg>(
+    host: &mut GraphicalFrameHost<W, A, I>,
+) -> Result<(), String> {
+    run_frame_loop(host)
+}
+
+/// Graphical frame minimum (`minimumFrameMilliseconds` in TS): the
+/// remote lane paces at 4 ms, the local lane follows the source
+/// cvar/ticrate/dedicated rules of `frame_time`.
+pub fn graphical_minimum_milliseconds(dialect: &str, ticrate: Option<f64>, dedicated: bool) -> f64 {
+    minimum_frame_milliseconds(dialect, ticrate, dedicated)
 }
 
 // Silence unused-import warnings for kernel re-exports used in tests.

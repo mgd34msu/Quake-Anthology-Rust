@@ -472,6 +472,259 @@ pub fn q3_source_consume_ok(held_item: i64, item: i64, is_holdable: bool) -> Res
     q3_validate_consume(held_item, item, is_holdable)
 }
 
+// ---------------------------------------------------------------------------
+// qvmQ2WeaponInput / qvmWeaponStep / qvmClientSpawned (runtime.ts)
+// ---------------------------------------------------------------------------
+
+/// `qvmQ2WeaponInput` attack gate (runtime.ts): `available(actor, true)`
+/// and (`application is null` or the last decision `reached`) and
+/// `buttons & 1` and `primarySelected()`.
+pub fn qvm_q2_attack_gate(
+    available: bool,
+    application_present: bool,
+    decision_reached: bool,
+    buttons: i64,
+    primary_selected: bool,
+) -> bool {
+    available && (!application_present || decision_reached) && buttons & 1 != 0 && primary_selected
+}
+
+/// `qvmQ2WeaponInput` output (runtime.ts): `quadUntil: 0` and `haste: false`
+/// always; only `attack` varies by the gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QvmQ2WeaponInput {
+    pub attack: bool,
+    pub quad_until: i64,
+    pub haste: bool,
+}
+
+/// `qvmQ2WeaponInput` (runtime.ts): the Q2-weapon input for a QVM-selected
+/// actor. `application_present` is `currentQvmArsenalApplication !== null`
+/// and `decision_reached` is `qvmWeaponDecisions.at(-1)?.reached === true`.
+pub fn qvm_q2_weapon_input(
+    available: bool,
+    application_present: bool,
+    decision_reached: bool,
+    buttons: i64,
+    primary_selected: bool,
+) -> QvmQ2WeaponInput {
+    QvmQ2WeaponInput {
+        attack: qvm_q2_attack_gate(available, application_present, decision_reached, buttons, primary_selected),
+        quad_until: 0,
+        haste: false,
+    }
+}
+
+/// `qvmQ2WeaponInput` button source (runtime.ts): the live application
+/// wins when it targets this actor, else the captured Q2 turn, else 0.
+/// Returns `(buttons, application_present)` for [`qvm_q2_weapon_input`].
+pub fn qvm_q2_weapon_buttons(
+    application_targets_actor: bool,
+    application_buttons: i64,
+    family_is_q2: bool,
+    has_arsenal_entry: bool,
+    captured_buttons: i64,
+) -> (i64, bool) {
+    if application_targets_actor {
+        (application_buttons, true)
+    } else if family_is_q2 && has_arsenal_entry {
+        (captured_buttons, false)
+    } else {
+        (0, false)
+    }
+}
+
+/// `qvmClientSpawned` admission gate (runtime.ts): needs the Q3-QVM
+/// strategy and a selected arsenal, and the actor must resolve to an owner.
+pub fn qvm_client_spawned_needed(
+    has_strategy: bool,
+    has_selected_arsenal: bool,
+    has_owner: bool,
+) -> bool {
+    has_strategy && has_selected_arsenal && has_owner
+}
+
+/// One `qvmClientSpawned` step (runtime.ts) in its original order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmClientSpawnedStep {
+    RemoveExisting,
+    Admit,
+    RespawnSource,
+    AdmitSource,
+    BindPickups,
+    BindWeaponSlot,
+    HandGrenadeRespawn,
+    GrappleRelease,
+}
+
+/// `qvmClientSpawned` step list (runtime.ts): `remove` runs only when the
+/// actor already has an arsenal entry. Returned in execution order.
+/// `qvmClientSpawned` (runtime.ts): when the Q3-QVM strategy and the
+/// selected arsenal are present and the owner resolves, admits the actor
+/// and re-admits the selected Q3 source. Returns the ordered steps taken;
+/// `has_existing` appends the `remove` leg (TS `if (has) remove`).
+pub fn qvm_client_spawned(
+    has_strategy: bool,
+    has_selected_arsenal: bool,
+    has_owner: bool,
+    has_existing: bool,
+) -> Vec<QvmClientSpawnedStep> {
+    if !qvm_client_spawned_needed(has_strategy, has_selected_arsenal, has_owner) {
+        return Vec::new();
+    }
+    qvm_client_spawned_steps(has_existing)
+}
+
+pub fn qvm_client_spawned_steps(has_existing: bool) -> Vec<QvmClientSpawnedStep> {
+    let mut steps = Vec::new();
+    if has_existing {
+        steps.push(QvmClientSpawnedStep::RemoveExisting);
+    }
+    steps.extend([
+        QvmClientSpawnedStep::Admit,
+        QvmClientSpawnedStep::RespawnSource,
+        QvmClientSpawnedStep::AdmitSource,
+        QvmClientSpawnedStep::BindPickups,
+        QvmClientSpawnedStep::BindWeaponSlot,
+        QvmClientSpawnedStep::HandGrenadeRespawn,
+        QvmClientSpawnedStep::GrappleRelease,
+    ]);
+    steps
+}
+
+/// `qvmWeaponStep` admission gate (runtime.ts): the strategy and the
+/// selected arsenal must both be present, the actor must resolve, and the
+/// actor must be `available(actor, true)`.
+pub fn qvm_weapon_step_should_run(
+    has_strategy: bool,
+    has_selected_arsenal: bool,
+    has_owner: bool,
+    available: bool,
+) -> bool {
+    has_strategy && has_selected_arsenal && has_owner && available
+}
+
+/// `qvmWeaponStep` active gate (runtime.ts): `primarySelected()` and
+/// `reachedAttackDecision`.
+pub fn qvm_weapon_active(primary_selected: bool, reached_attack_decision: bool) -> bool {
+    primary_selected && reached_attack_decision
+}
+
+/// `qvmWeaponStep` command rewrite (runtime.ts): when inactive, bit 0
+/// clears; otherwise the application buttons pass through untouched.
+pub fn qvm_weapon_buttons(active: bool, application_buttons: i64) -> i64 {
+    if active { application_buttons } else { application_buttons & !1 }
+}
+
+/// `qvmWeaponStep` gauntlet gate (runtime.ts): active Q3 source weapon 1
+/// with the attack bit and positive health.
+pub fn qvm_weapon_gauntlet_hit(
+    active: bool,
+    is_q3_arsenal: bool,
+    source_weapon: i64,
+    buttons: i64,
+    health: f64,
+) -> bool {
+    active && is_q3_arsenal && source_weapon == 1 && buttons & 1 != 0 && health > 0.0
+}
+
+/// `qvmWeaponStep` frame pick (runtime.ts): Q1 selected frame, else the Q2
+/// source frame, else the application frame retimed to `selected_ms`.
+/// Returns which frame the step runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QvmWeaponFrameKind {
+    Q1Selected,
+    Q2Source,
+    Application,
+}
+
+/// `qvmWeaponStep` frame pick helper (runtime.ts).
+pub fn qvm_weapon_frame_kind(
+    family_is_q1: bool,
+    has_q2_source: bool,
+) -> QvmWeaponFrameKind {
+    if family_is_q1 {
+        QvmWeaponFrameKind::Q1Selected
+    } else if has_q2_source {
+        QvmWeaponFrameKind::Q2Source
+    } else {
+        QvmWeaponFrameKind::Application
+    }
+}
+
+/// `qvmWeaponStep` environment (runtime.ts): QVM steps never fly, haste or
+/// invulnerable; health comes from the QVM player `stats[0]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QvmWeaponEnvironment {
+    pub health: f64,
+    pub flight: bool,
+    pub haste: bool,
+    pub invulnerable: bool,
+    pub gravity_multiplier: f64,
+}
+
+/// `qvmWeaponStep` output (runtime.ts): the gated command plus the decision
+/// to run the selected-arsenal step and reconcile the weapon slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QvmWeaponStep {
+    pub active: bool,
+    pub buttons: i64,
+    pub gauntlet_hit: bool,
+    pub environment: QvmWeaponEnvironment,
+}
+
+/// `qvmWeaponStep` (runtime.ts): builds the step the selected arsenal runs
+/// with. `reached` is the attack-decision reach, `primary_selected` is the
+/// weapon-slot gate, `available` is the QVM weapons availability.
+pub fn qvm_weapon_step(
+    available: bool,
+    reached: bool,
+    primary_selected: bool,
+    application_buttons: i64,
+    health: f64,
+    is_q3_arsenal: bool,
+    source_weapon: i64,
+) -> Option<QvmWeaponStep> {
+    if !available {
+        return None;
+    }
+    let active = qvm_weapon_active(primary_selected, reached);
+    let buttons = qvm_weapon_buttons(active, application_buttons);
+    Some(QvmWeaponStep {
+        active,
+        buttons,
+        gauntlet_hit: qvm_weapon_gauntlet_hit(active, is_q3_arsenal, source_weapon, buttons, health),
+        environment: QvmWeaponEnvironment {
+            health,
+            flight: false,
+            haste: false,
+            invulnerable: false,
+            gravity_multiplier: 1.0,
+        },
+    })
+}
+
+/// `ownership` return from `Q3SelectedSource.owns` (q3-source.ts): the actor
+/// belongs to this provider and has a native record.
+pub fn q3_selected_owns(provider_matches: bool, has_record: bool) -> bool {
+    provider_matches && has_record
+}
+
+/// `Q3SelectedSource.step` gate (q3-source.ts): closed, dead or unowned
+/// actors skip the step body.
+pub fn q3_selected_step_gate(closed: bool, is_live: bool, owns: bool) -> bool {
+    !closed && is_live && owns
+}
+
+/// `Q3SelectedSource` publish dedup (q3-source.ts `publish`): event 0 or an
+/// unchanged `(event, time)` pair publishes nothing.
+pub fn q3_selected_publish_new(previous: Option<(i64, i64)>, event: i64, time: i64) -> bool {
+    if event == 0 {
+        return false;
+    }
+    previous.is_none_or(|(prev_event, prev_time)| prev_event != event || prev_time != time)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

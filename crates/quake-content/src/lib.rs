@@ -3061,3 +3061,8 @@ pub mod q1_audit_port;
 pub mod q2_alternate_fly_live;
 pub mod q2_base_entities_live;
 pub mod q2_base_monster_defs;
+pub mod composition_q1_mutations;
+pub mod composition_q2_save;
+pub mod q1_live_classes;
+pub mod q3_guest_items;
+pub mod supply_q2q3_pickup;

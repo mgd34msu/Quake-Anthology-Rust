@@ -443,6 +443,9 @@ fn json_reasoning_effort(value: Option<&serde_json::Value>) -> Result<Option<Str
             if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(settings_error("The service returned invalid model metadata."));
             }
+            if trimmed.len() > 64 {
+                return Err(settings_error("Invalid reasoning effort."));
+            }
             if !trimmed.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
                 return Err(settings_error("Invalid reasoning effort."));
             }

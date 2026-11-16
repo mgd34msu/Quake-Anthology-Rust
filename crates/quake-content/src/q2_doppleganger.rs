@@ -126,6 +126,176 @@ pub fn jitter_due(timestamp: f64, now: f64, random: f64) -> bool {
     timestamp < now && random < JITTER_CHANCE
 }
 
+// ---------------------------------------------------------------------------
+// Executing state machine over host traits (`doppleganger.ts` `use` /
+// `fire` / `bodyThink` / `timeout` / `die` / `pain`).
+//
+// HOST REMAINDER (documented, not faked): `findRogueSpawnPoint` /
+// `checkRogueGroundSpawnPoint` / inventory consume / `rogueSpawnGrow`,
+// `game.create` / `game.move` / `game.schedule` / `explode`, and
+// `spheres.launch` stay host-bound. The structs and steps below are
+// pure decision/execution kernels over `DopplegangerHost` (now/random)
+// they never invent a spawn trace or a spawned entity.
+// ---------------------------------------------------------------------------
+
+/// Live doppleganger body state (`bodyThink` fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DopplegangerBodyState {
+    pub frame: i32,
+    pub pos1_y: f64,
+    pub timestamp: f64,
+    pub speed: f64,
+}
+
+/// Body think outcome (`bodyThink` yaw leg).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DopplegangerBodyAction {
+    /// Jitter fired: new target yaw + next jitter timestamp.
+    Jitter { yaw: f64, timestamp: f64 },
+    /// Yaw steer toward the target.
+    Steer { yaw: f64 },
+    /// Within tolerance and not due: frame tick only.
+    FrameOnly,
+}
+
+/// Jitter target yaw: `random * 350` (second draw in TS).
+pub fn jitter_yaw(random: f64) -> f64 {
+    random * 350.0
+}
+
+/// Jitter timestamp after a jitter: `now + 1`.
+pub fn jitter_timestamp(now: f64) -> f64 {
+    now + JITTER_DELAY
+}
+
+/// One `bodyThink` step: quantized yaw, jitter gate, yaw steer, frame
+/// cycle. `roll` is the first random draw (the 0.1 gate); `jitter_draw`
+/// is the second draw used only when the gate fires. Mutates `state`
+/// (frame, and jitter yaw/timestamp when firing); the host performs
+/// `game.move` / `game.show` / `game.schedule(THINK_INTERVAL)`.
+pub fn body_think_step(
+    state: &mut DopplegangerBodyState,
+    angles_y: f64,
+    now: f64,
+    roll: f64,
+    jitter_draw: f64,
+) -> DopplegangerBodyAction {
+    let yaw = quantized_yaw(angles_y);
+    let action = if (state.pos1_y - yaw).abs() < YAW_TOLERANCE {
+        if jitter_due(state.timestamp, now, roll) {
+            state.pos1_y = jitter_yaw(jitter_draw);
+            state.timestamp = jitter_timestamp(now);
+            DopplegangerBodyAction::Jitter {
+                yaw: state.pos1_y,
+                timestamp: state.timestamp,
+            }
+        } else {
+            DopplegangerBodyAction::FrameOnly
+        }
+    } else {
+        DopplegangerBodyAction::Steer {
+            yaw: body_yaw_step(angles_y, state.pos1_y, state.speed),
+        }
+    };
+    state.frame = body_frame(state.frame);
+    action
+}
+
+/// Reschedule interval for `bodyThink` (0.1).
+pub fn body_think_schedule() -> f64 {
+    THINK_INTERVAL
+}
+
+/// Host seam for [`body_think_step`] (`Q2GameServices` subset).
+pub trait DopplegangerHost {
+    fn now(&self) -> f64;
+    fn random(&mut self) -> f64;
+    fn frame_seconds(&self) -> f64;
+}
+
+/// `bodyThink` over the host: draws now/roll/jitter and steps.
+pub fn body_think_over_host(
+    state: &mut DopplegangerBodyState,
+    host: &mut dyn DopplegangerHost,
+    angles_y: f64,
+) -> DopplegangerBodyAction {
+    let now = host.now();
+    let roll = host.random();
+    let jitter_draw = host.random();
+    body_think_step(state, angles_y, now, roll, jitter_draw)
+}
+
+/// `doppleganger_timeout`: explode the chained body then the base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DopplegangerTimeout {
+    /// Body present: explode body, then base.
+    ExplodeBoth,
+    /// No body: explode base only.
+    ExplodeBase,
+}
+
+/// Timeout dispatch by body presence.
+pub fn dopple_timeout(body_present: bool) -> DopplegangerTimeout {
+    if body_present {
+        DopplegangerTimeout::ExplodeBoth
+    } else {
+        DopplegangerTimeout::ExplodeBase
+    }
+}
+
+/// `doppleganger_die` retaliation: launch only when the enemy exists
+/// and is not the team master; kind by distance (>768 hunter).
+pub fn dopple_die_retaliation(
+    enemy_present: bool,
+    distance: f64,
+    enemy_is_team_master: bool,
+) -> Option<&'static str> {
+    if enemy_present && !enemy_is_team_master {
+        Some(dopple_retaliate(distance))
+    } else {
+        None
+    }
+}
+
+/// `doppleganger_pain`: record the attacker as the enemy.
+pub fn dopple_pain(attacker: i32) -> i32 {
+    attacker
+}
+
+/// `fire` spawn spec (host stamps `game.create` / `game.move`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplegangerFireSpec {
+    pub classname: &'static str,
+    pub body_classname: &'static str,
+    pub health: i32,
+    pub timeout: f64,
+    pub body_speed: f64,
+    pub body_z_offset: f64,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub addressable: bool,
+}
+
+/// `fire` spec: base `doppleganger` (health 30, timeout 30) + body.
+pub fn dopple_fire_spec() -> DopplegangerFireSpec {
+    DopplegangerFireSpec {
+        classname: DOPPLE_CLASSNAME,
+        body_classname: DOPPLE_BODY_CLASSNAME,
+        health: BASE_HEALTH,
+        timeout: BASE_TIMEOUT,
+        body_speed: BODY_SPEED,
+        body_z_offset: BODY_Z_OFFSET,
+        bounds_min: BASE_BOUNDS_MIN,
+        bounds_max: BASE_BOUNDS_MAX,
+        addressable: true,
+    }
+}
+
+/// `use` spawn point (48 forward) ready for the clearance host checks.
+pub fn dopple_use_point(origin: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
+    spawn_point(origin, forward)
+}
+
 #[cfg(test)]
 mod q2_doppleganger_tests {
     use super::*;

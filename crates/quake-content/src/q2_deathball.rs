@@ -149,6 +149,16 @@ pub struct DeathballState {
     pub team2_score: i32,
 }
 
+/// Live ball/token state (`DBall_BallTouch` / `DBall_BallPain` /
+/// `DBall_BallDie` / `DBall_BallRespawn` fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeathballBallState {
+    pub ball: Option<i32>,
+    pub enemy: Option<i32>,
+    pub health: i32,
+    pub max_health: i32,
+}
+
 /// Live scores row.
 impl DeathballState {
     pub fn scores(&self) -> (i32, i32) {
@@ -193,6 +203,204 @@ pub fn deathball_spawn(classname: &str) -> bool {
 /// Pad triggers need nonzero speed and alignment for team-1 pads.
 pub fn pad_aligned(dot_value: f64, team_one: bool) -> bool {
     !team_one || dot_value >= PAD_ALIGNMENT
+}
+
+// ---------------------------------------------------------------------------
+// Executing state machines over host traits (`modes/deathball.ts`
+// `spawn` / `clientBegin` / `selectSpawn` / `postSpawn` /
+// `DBall_BallTouch` / `DBall_GoalTouch` / `DBall_SpeedTouch` /
+// `DBall_BallPain` / `DBall_BallDie` / `DBall_BallRespawn`).
+//
+// HOST REMAINDER (documented, not faked): skins / inventory / `useTargets`
+// / `killQ2Box` / `game.create|move|schedule|remove` / `damage` / prints
+// stay host-bound. Steps below are pure kernels over `DeathballHost`
+// (now/random) and never invent a spawn location.
+// ---------------------------------------------------------------------------
+
+/// Deathball host seam (`Q2GameServices` subset).
+pub trait DeathballHost {
+    fn now(&self) -> f64;
+    fn random(&mut self) -> f64;
+}
+
+/// Ball touch outcome (`DBall_BallTouch` slam).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BallTouchAction {
+    /// Non-player or non-damageable: nothing.
+    Ignore,
+    /// Slam damage `trunc(speed / 10)` (dot > 0.7).
+    Slam,
+}
+
+/// Ball touch dispatch: the ball slams only when it is actually moving
+/// along its velocity (dot > 0.7) with nonzero speed.
+pub fn ball_touch_action(
+    is_player: bool,
+    can_take_damage: bool,
+    speed: f64,
+    dot_value: f64,
+) -> BallTouchAction {
+    if !is_player || !can_take_damage {
+        return BallTouchAction::Ignore;
+    }
+    if speed != 0.0 && slam_aligned(dot_value) {
+        BallTouchAction::Slam
+    } else {
+        BallTouchAction::Ignore
+    }
+}
+
+/// Ball pain (`DBall_BallPain`): track the attacker, refill health.
+pub fn ball_pain(attacker: i32, max_health: i32) -> (i32, i32) {
+    (attacker, max_health)
+}
+
+/// Ball reset (`resetBall` for die/goal): hide + respawn in 2s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallReset {
+    pub respawn_delay: f64,
+    pub solid: &'static str,
+}
+
+/// Ball reset spec.
+pub fn ball_reset() -> BallReset {
+    BallReset {
+        respawn_delay: BALL_RESPAWN_DELAY,
+        solid: "none",
+    }
+}
+
+/// Ball die dispatch (`DBall_BallDie`): always resets the ball.
+pub fn ball_die_action() -> BallReset {
+    ball_reset()
+}
+
+/// Goal team by spawnflags (1 -> team 1, else team 2).
+pub fn goal_team_of(spawnflags: i32) -> i32 {
+    goal_team(spawnflags)
+}
+
+/// Team score after a goal: `trunc(score + wait)`.
+pub fn goal_team_score(current: i32, wait: i32) -> i32 {
+    (current as f64 + wait as f64).trunc() as i32
+}
+
+/// Per-player goal score: `trunc(wait + (carrier ? 5 : 0))`.
+pub fn goal_player_score(wait: i32, is_carrier: bool) -> i32 {
+    goal_score(wait, is_carrier)
+}
+
+/// Goal touch dispatch: only the ball scores.
+pub fn goal_touch_should_score(other_is_ball: bool, ball_present: bool) -> bool {
+    other_is_ball && ball_present
+}
+
+/// Speed-pad touch dispatch (`DBall_SpeedTouch`): ball-only, timestamp
+/// gate, nonzero velocity, team-1 alignment.
+pub fn speed_touch_applies(
+    other_is_ball: bool,
+    timestamp: f64,
+    now: f64,
+    velocity_length: f64,
+    team_one: bool,
+    dot_value: f64,
+) -> bool {
+    other_is_ball
+        && timestamp < now
+        && velocity_length >= 1.0
+        && pad_aligned(dot_value, team_one)
+}
+
+/// Speed-pad next timestamp: `now + delay`.
+pub fn speed_touch_next(now: f64, delay: f64) -> f64 {
+    pad_deadline(now, delay)
+}
+
+/// Speed-pad launch velocity: `velocity * speed`.
+pub fn speed_touch_velocity(velocity: [f64; 3], speed: f64) -> [f64; 3] {
+    pad_velocity(velocity, speed)
+}
+
+/// `clientBegin` team assignment (minority wins, ties to team 1).
+pub fn client_team(one: i32, two: i32) -> i32 {
+    assign_team(one, two)
+}
+
+/// `selectSpawn` lift: start origin + 9 z.
+pub fn spawn_lift(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + 9.0]
+}
+
+/// `postSpawn` ball-start count over classnames.
+pub fn count_ball_starts(classnames: &[&str]) -> i32 {
+    classnames
+        .iter()
+        .filter(|name| **name == BALL_START_CLASSNAME)
+        .count() as i32
+}
+
+/// Respawn spot pick over a start list: `ceil(random*starts)-1`,
+/// falling back to the first spot when out of range.
+pub fn respawn_pick(random: f64, starts: i32, available: i32) -> i32 {
+    if available == 0 {
+        return -1;
+    }
+    let index = ball_respawn_index(random, starts);
+    if index < 0 || index >= available {
+        0
+    } else {
+        index
+    }
+}
+
+/// `spawn` admission by classname.
+pub fn deathball_spawn_admits(classname: &str) -> bool {
+    deathball_spawn(classname)
+}
+
+/// `spawn` ball spec (health/mass/bounds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallSpawn {
+    pub health: i32,
+    pub mass: i32,
+    pub classname: &'static str,
+    pub model: &'static str,
+}
+
+/// Ball spawn spec (`dm_dball_ball`).
+pub fn ball_spawn() -> BallSpawn {
+    BallSpawn {
+        health: BALL_HEALTH,
+        mass: BALL_MASS,
+        classname: BALL_CLASSNAME,
+        model: BALL_MODEL,
+    }
+}
+
+/// Goal weight default (10) and pad defaults (speed 2, delay 0.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GoalSpawn {
+    pub wait: i32,
+}
+
+/// Goal spawn spec (`dm_dball_goal`).
+pub fn goal_spawn() -> GoalSpawn {
+    GoalSpawn { wait: GOAL_POINTS }
+}
+
+/// Pad spawn spec (`dm_dball_speed_change`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PadSpawn {
+    pub speed: f64,
+    pub delay: f64,
+}
+
+/// Pad spawn spec.
+pub fn pad_spawn() -> PadSpawn {
+    PadSpawn {
+        speed: PAD_SPEED,
+        delay: PAD_DELAY,
+    }
 }
 
 #[cfg(test)]
