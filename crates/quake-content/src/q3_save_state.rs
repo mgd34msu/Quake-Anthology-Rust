@@ -45,17 +45,35 @@ pub fn unknown_item(index: i32) -> bool {
 // `quake-persistence::q3_save_values`/`q3_save_reader`.
 //
 // Rust adaptations (host-bound in TS): the session actor/ownership
-// registry, entity callbacks, `shared`/`sharedPrivate`/`pos`/`apos`
-// trajectories, `activation`/`client` links, and per-client backing
-// have no live storage on `GameEntity`/`GameClient`/`EntityPool`.
-// Capture emits neutral defaults for those seams (trajectories zeroed,
-// shared `box` with `ownerNum` copied, no client/activation/callbacks,
-// backing zeroed 16×2, ownership `actor: None` with `active: inuse`)
-// and restore validates then drops them, documenting the remainder
-// rather than inventing storage. Everything with live storage
-// (all 8 value groups per slot, slot links, `item`, `nextthink`);
-// command; event/persistant/powerup/ammo slots; `areabits`; and pool
-// counts) round-trips faithfully.
+// registry, entity callbacks, `shared`/`sharedPrivate`, the `apos`
+// trajectory, the `activation` participant, cross-slot `client`
+// links, and per-client backing have no live storage on
+// `GameEntity`/`GameClient`/`EntityPool`. Capture emits neutral
+// defaults for those seams (shared `box` with `ownerNum` copied, no
+// activation/callbacks, backing zeroed 16×2, ownership `actor: None`
+// with `active: inuse`) and restore validates then drops them,
+// documenting the remainder rather than inventing storage.
+//
+// Representable seams are wired: `setOrigin` (`entities.ts`) stores
+// a stationary `pos` trajectory at the entity origin, which Rust
+// keeps as the single `GameEntity::origin` (collapsing TS
+// `s.origin`/`s.pos.base`/`r.currentOrigin`), so capture emits that
+// stationary `pos` plus `network.origin` and restore writes
+// `pos.base` back (TS order: network values, then trajectories, so
+// `pos` wins). The pool links `entities[i]` to `clients[i]` for
+// `i < maxClients` (constructor/`initializeClients` in
+// `entities.ts`), so capture emits that same-slot `client` link; a
+// `client-name` classname restores as a snapshot of the bound
+// client's restored `netname` (the live binding itself has no Rust
+// storage). `prepare_q3_graph` performs every pure pre-mutation
+// check TS makes across `prepareQ3Graph`/`restoreQ3Graph` (retained
+// shape, ownership length and duplicate actors, backing shape, all
+// entity/client/activation/item/hook references), leaving actor
+// liveness, ownership hydration, backing application, and callback
+// resolution to the host. Everything with live storage (all 8 value
+// groups per slot, slot links, `item`, `nextthink`, command,
+// event/persistant/powerup/ammo slots, `areabits`, and pool counts)
+// round-trips faithfully.
 
 use crate::game_state::EntityPool;
 use crate::q3_save_reader::{
@@ -97,14 +115,32 @@ fn item_index(item: &crate::ItemDefinition) -> Result<i32, String> {
         .ok_or_else(|| "Q3 entity has an unknown item identity".to_string())
 }
 
-fn item_at(index: i32) -> Result<Option<crate::ItemDefinition>, String> {
-    if unknown_item(index) {
-        return Ok(None);
+/// `itemAt` (`shared/items.ts`): any index outside the retained
+/// item table (including the `-1` capture sentinel, which a saved
+/// graph can only carry when corrupt) is out of range. The product
+/// split (`itemList`) is not representable here: `EntityPool`
+/// retains no product, so the full table is the retained table.
+fn item_at(index: i32) -> Result<crate::ItemDefinition, String> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| crate::ITEM_DEFINITIONS.get(index).copied())
+        .ok_or_else(|| format!("Item index out of range: {index}"))
+}
+
+fn check_entity_slot(value: Option<i32>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(slot) if valid_entity_slot(slot) => Ok(()),
+        Some(_) => Err("Q3 source reference outside retained table".to_string()),
     }
-    crate::ITEM_DEFINITIONS
-        .get(index as usize)
-        .map(|item| Some(*item))
-        .ok_or_else(|| "Q3 entity has an unknown item identity".to_string())
+}
+
+fn check_client_slot(value: Option<i32>) -> Result<(), String> {
+    match value {
+        None => Ok(()),
+        Some(slot) if valid_client_slot(slot) => Ok(()),
+        Some(_) => Err("Q3 source reference outside retained table".to_string()),
+    }
 }
 
 fn restore_slots(
@@ -120,6 +156,70 @@ fn restore_slots(
     Ok(())
 }
 
+/// `trajectory` (`save-state.ts`): field-by-field copy of a saved
+/// trajectory (`type/time/duration/base/delta`).
+pub fn trajectory(value: &SavedTrajectory) -> SavedTrajectory {
+    SavedTrajectory {
+        type_: value.type_,
+        time: value.time,
+        duration: value.duration,
+        base: value.base,
+        delta: value.delta,
+    }
+}
+
+/// Capture a live `crate::Trajectory` into its saved shape.
+pub fn capture_trajectory(value: &crate::Trajectory) -> SavedTrajectory {
+    SavedTrajectory {
+        type_: value.tr_type as i32,
+        time: value.time,
+        duration: value.duration,
+        base: value.base,
+        delta: value.delta,
+    }
+}
+
+/// Restore a saved trajectory into the live shape. A `type` tag
+/// outside `TrajectoryType` (0..=5) fails with the
+/// `BG_EvaluateTrajectory` message from `shared/trajectory.ts`
+/// (the source interpolates `tr.time` there).
+pub fn restore_trajectory(value: &SavedTrajectory) -> Result<crate::Trajectory, String> {
+    let tr_type = match value.type_ {
+        0 => crate::TrajectoryType::Stationary,
+        1 => crate::TrajectoryType::Interpolate,
+        2 => crate::TrajectoryType::Linear,
+        3 => crate::TrajectoryType::LinearStop,
+        4 => crate::TrajectoryType::Sine,
+        5 => crate::TrajectoryType::Gravity,
+        _ => {
+            return Err(format!(
+                "BG_EvaluateTrajectory: unknown trType: {}",
+                value.time
+            ))
+        }
+    };
+    Ok(crate::Trajectory {
+        tr_type,
+        time: value.time,
+        duration: value.duration,
+        base: value.base,
+        delta: value.delta,
+    })
+}
+
+/// The fixed trajectory `setOrigin` (`entities.ts`) stores:
+/// stationary at the entity origin. This is the only `pos` shape
+/// `GameEntity::origin` can represent.
+fn stationary_trajectory(base: quake_contracts::math::Vec3) -> SavedTrajectory {
+    SavedTrajectory {
+        type_: crate::TrajectoryType::Stationary as i32,
+        time: 0,
+        duration: 0,
+        base,
+        delta: quake_contracts::math::Vec3::default(),
+    }
+}
+
 /// `captureQ3Graph` (`save-state.ts`).
 pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
     if pool.entities.len() != MAX_GENTITIES || pool.clients.len() != MAX_CLIENTS {
@@ -132,6 +232,7 @@ pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
             borrowed: false,
         })
         .collect::<Vec<_>>();
+    let max_clients = pool.max_clients();
     let mut entities = Vec::with_capacity(MAX_GENTITIES);
     for slot in 0..MAX_GENTITIES {
         let entity = &pool.entities[slot];
@@ -143,12 +244,16 @@ pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
             values: crate::q3_save_values::capture_entity_values(entity),
             network: crate::game_state::NetworkValues {
                 number: entity.number,
+                origin: entity.origin,
                 ground_entity_num: entity.ground_entity_num,
                 event: entity.event,
                 event_parm: entity.event_parm,
                 ..Default::default()
             },
-            pos: SavedTrajectory::default(),
+            // `entity.s.pos` via `trajectory(...)`: Rust keeps only
+            // the `setOrigin` stationary form at `entity.origin`.
+            // `apos` (angle trajectory) has no live storage.
+            pos: stationary_trajectory(entity.origin),
             apos: SavedTrajectory::default(),
             shared: SavedShared {
                 sv_flags: 0,
@@ -158,7 +263,15 @@ pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
                 model: SavedSharedModel::Box,
             },
             shared_private: SavedSharedPrivate::default(),
-            client: None,
+            // `clientSlot(entity.client)`: the pool's only client
+            // link is the same-slot link it installs for
+            // `slot < maxClients`; cross-slot links (e.g. victory
+            // pad bodies) have no Rust storage.
+            client: if (slot as i32) < max_clients {
+                Some(slot as i32)
+            } else {
+                None
+            },
             classname: SavedClassname::Value {
                 value: entity.classname.clone(),
             },
@@ -222,12 +335,19 @@ pub fn capture_q3_graph(pool: &EntityPool) -> Result<Q3Graph, String> {
     })
 }
 
-/// `prepareQ3Graph` (`save-state.ts`): retained-table shape plus
-/// private-backing validation. Actor resolution
-/// (`resolveSaved`) and ownership hydration are host-bound in Rust
-/// (`EntityPool` owns no actor registry), so `prepare` validates the
-/// saved envelope and leaves ownership/backing application to the
-/// host; `restore_q3_graph` applies every field with live storage.
+/// `prepareQ3Graph` (`save-state.ts`): retained-table shape,
+/// ownership length and duplicate-actor checks
+/// (`records.restoreOwnership`), and private-backing validation
+/// (`records.restoreClientBacking`), plus every reference
+/// `restoreQ3Graph` dereferences (`pool.at`/`pool.clientAt`/
+/// `itemAt`), so a corrupt graph fails before any live state is
+/// mutated. Actor resolution (`resolveSaved`, including the
+/// "Q3 saved ownership actor is not live" and active-without-actor
+/// checks, which need the live registry) and ownership/backing
+/// application are host-bound in Rust (`EntityPool` owns no actor
+/// registry or client backing), so `prepare` validates the saved
+/// envelope and leaves application to the host;
+/// `restore_q3_graph` applies every field with live storage.
 pub fn prepare_q3_graph(state: &Q3Graph) -> Result<(), String> {
     if state.entities.len() != MAX_GENTITIES || state.clients.len() != MAX_CLIENTS {
         return Err("Q3 save must retain all entity and client slots".to_string());
@@ -235,11 +355,47 @@ pub fn prepare_q3_graph(state: &Q3Graph) -> Result<(), String> {
     if state.ownership.len() != MAX_GENTITIES {
         return Err("Restored Q3 ownership requires all retained slots".to_string());
     }
+    let mut seen_actors: Vec<crate::q3_save_reader::SavedActorId> = Vec::new();
+    for entry in &state.ownership {
+        if let Some(actor) = entry.actor {
+            if seen_actors.contains(&actor) {
+                return Err("Duplicate restored Q3 actor".to_string());
+            }
+            seen_actors.push(actor);
+        }
+    }
     for client in &state.clients {
         if client.backing_source_stats.len() != 16
             || client.backing_special_ammo.len() != 16
         {
             return Err("Invalid Q3 private client backing".to_string());
+        }
+        check_entity_slot(client.hook)?;
+        check_entity_slot(client.persistant_powerup)?;
+    }
+    for saved in &state.entities {
+        check_client_slot(saved.client)?;
+        if let SavedClassname::ClientName { client } = &saved.classname {
+            check_client_slot(Some(*client))?;
+        }
+        for link in [
+            saved.parent,
+            saved.next_train,
+            saved.prev_train,
+            saved.target_ent,
+            saved.chain,
+            saved.enemy,
+            saved.activator,
+            saved.teamchain,
+            saved.teammaster,
+        ] {
+            check_entity_slot(link)?;
+        }
+        if let Some(SavedActivation::Entity { slot }) = &saved.activation {
+            check_entity_slot(Some(*slot))?;
+        }
+        if let Some(index) = saved.item {
+            item_at(index)?;
         }
     }
     Ok(())
@@ -251,10 +407,24 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
     if pool.entities.len() != MAX_GENTITIES || pool.clients.len() != MAX_CLIENTS {
         return Err("Q3 save must retain all entity and client slots".to_string());
     }
+    // `bindClientName` targets, applied after the client loop so
+    // each name snapshots the bound client's restored `netname`
+    // (TS binds the live client; Rust has no binding storage).
+    let mut bound_names: Vec<(usize, usize)> = Vec::new();
     for (slot, saved) in state.entities.iter().enumerate() {
         let target = &mut pool.entities[slot];
         crate::q3_save_values::restore_entity_values(target, &saved.values);
+        // `restoreNetworkValues` onto the fields `GameEntity`
+        // retains, then `s.pos = trajectory(...)`: both write the
+        // single Rust `origin`, so `pos.base` wins as in TS order.
+        // `s.apos` and the remaining network fields have no live
+        // storage. All references were validated by
+        // `prepare_q3_graph`; `client` (pool same-slot link only),
+        // `activation` (participant), `shared`/`sharedPrivate`
+        // beyond `ownerNum`, and the callback names likewise have
+        // no live storage and drop after validation.
         target.number = saved.network.number;
+        target.origin = trajectory(&saved.pos).base;
         target.ground_entity_num = saved.network.ground_entity_num;
         target.event = saved.network.event;
         target.event_parm = saved.network.event_parm;
@@ -262,21 +432,7 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
         match &saved.classname {
             SavedClassname::Value { value } => target.classname = value.clone(),
             SavedClassname::ClientName { client } => {
-                if !valid_client_slot(*client) {
-                    return Err(
-                        "Q3 source reference outside retained table".to_string(),
-                    );
-                }
-                // `bindClientName` is host-bound; the plain classname
-                // has no client binding in Rust.
-                target.classname = None;
-            }
-        }
-        if let Some(client) = saved.client {
-            if !valid_client_slot(client) {
-                return Err(
-                    "Q3 source reference outside retained table".to_string(),
-                );
+                bound_names.push((slot, *client as usize));
             }
         }
         target.parent = entity_slot_usize(saved.parent)?;
@@ -288,21 +444,9 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
         target.activator = entity_slot_usize(saved.activator)?;
         target.teamchain = entity_slot_usize(saved.teamchain)?;
         target.teammaster = entity_slot_usize(saved.teammaster)?;
-        if let Some(activation) = &saved.activation {
-            match activation {
-                SavedActivation::Entity { slot } => {
-                    if !valid_entity_slot(*slot) {
-                        return Err(
-                            "Q3 source reference outside retained table".to_string(),
-                        );
-                    }
-                }
-                SavedActivation::Actor { .. } => {}
-            }
-        }
         target.item = match saved.item {
             None => None,
-            Some(index) => item_at(index)?,
+            Some(index) => Some(item_at(index)?),
         };
         target.nextthink = saved.nextthink;
     }
@@ -325,21 +469,13 @@ pub fn restore_q3_graph(pool: &mut EntityPool, state: &Q3Graph) -> Result<(), St
         restore_slots(&mut target.ps.persistant, &saved.persistant_slots)?;
         restore_slots(&mut target.ps.powerups, &saved.powerups)?;
         restore_slots(&mut target.ammo_times, &saved.ammo_times)?;
-        if let Some(hook) = saved.hook {
-            if !valid_entity_slot(hook) {
-                return Err(
-                    "Q3 source reference outside retained table".to_string(),
-                );
-            }
-        }
-        if let Some(powerup) = saved.persistant_powerup {
-            if !valid_entity_slot(powerup) {
-                return Err(
-                    "Q3 source reference outside retained table".to_string(),
-                );
-            }
-        }
+        // `hook`/`persistantPowerup` entity links have no live
+        // storage on `GameClient`; validated by `prepare_q3_graph`.
         target.areabits = saved.areabits.clone();
+    }
+    for (slot, client) in bound_names {
+        let netname = pool.clients[client].pers.netname.clone();
+        pool.entities[slot].classname = Some(netname);
     }
     pool.restore_counts(state.num_entities, state.max_clients)?;
     Ok(())
