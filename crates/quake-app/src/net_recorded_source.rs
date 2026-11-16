@@ -328,6 +328,51 @@ mod recorded_source_tests {
     }
 }
 
+/// Recorded-resource family (`DemoResource.kind` in
+/// `recorded-source.ts`): the `RecordedRemoteSource` constructor
+/// requires the recording kind to match the remote presentation
+/// family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedResourceKind {
+    Q1,
+    Qw,
+    Q2,
+    Q3,
+}
+
+/// Family gate (`"Recording and remote presentation families
+/// differ"` throw in `recorded-source.ts`): untyped composition
+/// callers check here; the per-family constructors below make a
+/// mismatch unrepresentable.
+pub fn check_recorded_family(
+    kind: RecordedResourceKind,
+    remote: RecordedResourceKind,
+) -> Result<(), String> {
+    if kind == remote {
+        Ok(())
+    } else {
+        Err("Recording and remote presentation families differ".to_string())
+    }
+}
+
+/// Q2 playback preflight: the TS constructor reads the Q2
+/// playback header (MVD gamestate) before building
+/// `Q2DemoPlayback`, so a header-less MVD fails here rather than
+/// mid-playback.
+pub fn q2_playback_header(bytes: &[u8]) -> Result<crate::net_demo::Q2PlaybackHeader, String> {
+    crate::net_demo::read_q2_playback_header(bytes)
+}
+
+/// Whether a Q2 recording is an MVD needing the MVD presentation
+/// (source BSP visibility + viewer binding), mirroring the TS
+/// `readQ2PlaybackHeader(...).kind === "mvd"` branch.
+pub fn q2_needs_mvd_presentation(bytes: &[u8]) -> Result<bool, String> {
+    Ok(matches!(
+        q2_playback_header(bytes)?,
+        crate::net_demo::Q2PlaybackHeader::Mvd { .. }
+    ))
+}
+
 impl<'a, R1, Rq, R2, R3, F, C> RecordedRemoteSource<'a, R1, Rq, R2, R3, F, C>
 where
     R1: Q1DemoRemote,

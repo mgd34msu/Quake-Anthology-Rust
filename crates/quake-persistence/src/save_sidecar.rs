@@ -8,7 +8,9 @@ use quake_foundation::sha256;
 use std::path::Path;
 
 use crate::container;
+use crate::q1_save::{decode_saved_game, encode_q1_save, SavedGame};
 use crate::save_image::{parse_save_image, SaveImage};
+use crate::save_policy::write_contained_save;
 use crate::save_value::{decode_checkpoint_value, SaveFormatError};
 use crate::write::write_save_image;
 
@@ -148,6 +150,61 @@ pub fn write_save_sidecar_file(
 pub fn read_save_sidecar_file(path: &Path, digest: &[u8; 32]) -> Option<SaveImage> {
     let bytes = std::fs::read(path).ok()?;
     decode_save_sidecar(&bytes, digest)
+}
+
+/// `readSavedGame` in `src/persistence/saved-game.ts` over `std::fs`:
+/// read the original file at `path`, and when it is not a shared save
+/// (`QT` magic) agree the sidecar beside it while the two still match.
+/// The sidecar lives at [`sidecar_path`] beside `path`; the shared
+/// image rides in the sidecar, otherwise the original bytes are
+/// decoded via [`decode_saved_game`].
+///
+/// Missing or unreadable original bytes are a `SaveFormatError` at
+/// `save.read`, matching the container envelope's error path.
+pub fn read_saved_game_file(path: &Path) -> Result<SavedGame, SaveFormatError> {
+    let bytes = std::fs::read(path).map_err(|error| SaveFormatError {
+        path: "save.read".to_string(),
+        message: error.to_string(),
+    })?;
+    let is_shared = bytes.len() >= 2 && bytes[0] == 81 && bytes[1] == 84;
+    if !is_shared {
+        let sidecar_str = sidecar_path(&path.to_string_lossy());
+        let sidecar_path = Path::new(&sidecar_str);
+        if sidecar_path.exists() {
+            let digest = digest_bytes(&bytes);
+            if let Some(image) = read_save_sidecar_file(sidecar_path, &digest) {
+                return Ok(SavedGame::Shared { image });
+            }
+        }
+    }
+    decode_saved_game(&bytes)
+}
+
+/// `writeSavedGame` in `src/persistence/saved-game.ts` over `std::fs`:
+/// encode `save` and write it via the contained write at `directory`,
+/// and when `sidecar` is provided for a `Q1Source` save write the
+/// engine sidecar beside it at [`sidecar_path`] under
+/// [`SIDECAR_EXTENSION`].
+pub fn write_saved_game_file(
+    directory: &str,
+    path: &str,
+    save: &SavedGame,
+    sidecar: Option<&SaveImage>,
+) -> std::io::Result<()> {
+    let bytes = match save {
+        SavedGame::Shared { image } => write_save_image(image),
+        SavedGame::Q1Source { data } => encode_q1_save(data).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.message)
+        })?,
+    };
+    write_contained_save(directory, path, &bytes, ".sav")?;
+    if let (Some(image), SavedGame::Q1Source { .. }) = (sidecar, save) {
+        let digest = digest_bytes(&bytes);
+        let sidecar_bytes = encode_save_sidecar(&digest, image);
+        let sidecar_target = sidecar_path(path);
+        write_contained_save(directory, &sidecar_target, &sidecar_bytes, SIDECAR_EXTENSION)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

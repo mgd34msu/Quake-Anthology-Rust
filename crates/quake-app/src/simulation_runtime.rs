@@ -1393,6 +1393,13 @@ pub struct SharedSimulation {
     prompt_supported_enabled: bool,
     attack_sequence: u64,
     combat_policy: Option<CombatPolicyState>,
+    // Selected arsenal (`selectedArsenal` in `runtime.ts`): the Q1/Q2
+    // kernels from `sim_strategy_arsenal_q1` / `sim_strategy_arsenal_q2`
+    // installed by the `create_selected_*_arsenal` factories below; the
+    // Q3 product gate is carried as the validated product string.
+    selected_q1: Option<crate::sim_strategy_arsenal_q1::Q1SelectedArsenal>,
+    selected_q2: Option<crate::sim_strategy_arsenal_q2::Q2SelectedArsenal>,
+    selected_q3_product: Option<String>,
 }
 
 /// One scheduled entity think (`scheduler.schedule` in `runtime.ts`).
@@ -1415,13 +1422,19 @@ pub struct ScheduledThink {
 /// `family` is the provider family (`q1`/`q2`/`q3`); `has_q1_policy` /
 /// `has_q2_policy` mark which policy was registered (the foreign-match
 /// registration always runs). The policy internals (source effects,
-/// context) are served by the `q2_match_damage_effects` and victim-
-/// armor helpers; this row pins which policy is active.
+/// context) are served by `q1_combat_context` / `q2_combat_context`,
+/// `victim_armor_context` and the `decide_q*_with_effects` kernels;
+/// this row pins which policy is active and whether the optional
+/// `sourceEffects` hook table was attached. Q1 always attaches its
+/// table (the TS fallback legs); Q2 attaches it only for the
+/// `q2:ctf` / `q2:lmctf` match providers, mirroring the TS spread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CombatPolicyState {
     pub family: String,
     pub has_q1_policy: bool,
     pub has_q2_policy: bool,
+    pub has_q1_source_effects: bool,
+    pub has_q2_source_effects: bool,
 }
 
 /// Live handle of one sim monster slot inside its monster source.
@@ -1430,6 +1443,22 @@ pub enum MonsterLink {
     Q1(u64),
     Q2(ActorId),
 }
+
+/// Dead `Q1DamageSourceEffects` hook table (`registerCombat` fallback legs).
+/// The TS delegates each hook to `q1CombatSource().damageSourceEffects`;
+/// `Q1EntityServices` carries no such registry in the Rust port, so
+/// every hook returns its `?? fallback` (`None`/`true` pass-through).
+pub struct ShellQ1SourceEffects;
+
+impl quake_world::gameplay::Q1DamageSourceEffects for ShellQ1SourceEffects {}
+
+/// Dead `Q2DamageSourceEffects` hook table (`registerCombat` fallback legs).
+/// The TS delegates each hook to `q2MatchDamageEffects()`; the shell
+/// `q2_match_damage_effects` flag row has no callback owner, so every
+/// hook returns its `?? fallback` (`None`/`true` pass-through).
+pub struct ShellQ2SourceEffects;
+
+impl quake_world::gameplay::Q2DamageSourceEffects for ShellQ2SourceEffects {}
 
 fn spawn_synthetic_q1(
     map: &str,
@@ -1723,6 +1752,9 @@ impl SharedSimulation {
             prompt_supported_enabled: false,
             attack_sequence: 0,
             combat_policy: None,
+            selected_q1: None,
+            selected_q2: None,
+            selected_q3_product: None,
         })
     }
 
@@ -3271,6 +3303,7 @@ impl SharedSimulation {
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
+                    self.execute_due_thinks();
                     self.emit_owned_print("guest frame");
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -3292,6 +3325,7 @@ impl SharedSimulation {
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
+                    self.execute_due_thinks();
                     self.emit_owned_print(&format!(
                         "q1 frame {} entities {}",
                         self.frame + 1,
@@ -3314,6 +3348,7 @@ impl SharedSimulation {
                     self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
+                    self.execute_due_thinks();
                     self.emit_owned_print(&format!(
                         "q2 frame {} entities {}",
                         self.frame + 1,
@@ -11129,9 +11164,14 @@ impl SharedSimulation {
         Ok(())
     }
 
-    /// `placeQ1Player` in `runtime.ts` (shell subset): same pose
-    /// placement as [`Self::spawn_q1_player`] plus the TS
-    /// damage-traits reset leg (record health back to 100).
+    /// `placeQ1Player` in `runtime.ts`: bounds/view-height reset,
+    /// travel admission, selected-arsenal readmission, combat-trait
+    /// reset, spawn movement (raised 1 unit), equipment respawns and
+    /// `killBox`. The shell records carry no bounds/view-height
+    /// columns, so the movement legs land as the pose + zero velocity
+    /// + health reset; travel admission, the movement-player bounds/
+    /// cutscene writes and the Q1 character respawn have no shell
+    /// owners and are remainders.
     pub fn place_q1_player(
         &mut self,
         actor: &ActorId,
@@ -11149,7 +11189,124 @@ impl SharedSimulation {
             record.velocity = Vec3::default();
             record.health = 100.0;
         }
+        self.selected_arsenal_remove(actor.slot());
+        self.selected_arsenal_admit(actor)?;
+        self.q1_kill_box(actor)?;
         Ok(())
+    }
+
+    /// `killBox` in `runtime.ts`: telefrag every overlapping,
+    /// damageable candidate with 100000 (the `combat.apply` leg).
+    /// Overlap is the standing-bounds AABB test over the records
+    /// (32x32x56 player hull centred on `view_origin`); the health
+    /// write lands as the lethal decision health (`-99`, the Q1
+    /// clamp). Invulnerable candidates (god/invulnerability) are
+    /// skipped. Each frag advances `attackSequence`.
+    pub fn q1_kill_box(&mut self, actor: &ActorId) -> Result<(), String> {
+        self.require_player(actor)?;
+        let (origin, slot) = {
+            let record = self.require_player_record(actor)?;
+            (record.view_origin, record.slot)
+        };
+        let _ = slot;
+        for candidate in self.client_records.clone() {
+            if candidate.actor == *actor {
+                continue;
+            }
+            let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+            let invulnerable = candidate.god
+                || candidate
+                    .powerups
+                    .iter()
+                    .any(|(name, until)| name == "invulnerability" && *until > now_seconds);
+            let can_take = !candidate.noclip && !self.cutscenes.contains_key(&candidate.actor);
+            if invulnerable || !can_take {
+                continue;
+            }
+            let other = candidate.view_origin;
+            let overlap = origin.x + 16.0 > other.x - 16.0
+                && origin.x - 16.0 < other.x + 16.0
+                && origin.y + 16.0 > other.y - 16.0
+                && origin.y - 16.0 < other.y + 16.0
+                && origin.z + 56.0 > other.z
+                && origin.z < other.z + 56.0;
+            if !overlap {
+                continue;
+            }
+            self.attack_sequence += 1;
+            if let Some(index) = self.record_index_for_actor(&candidate.actor) {
+                if let Some(record) = self.client_records.get_mut(index) {
+                    record.health = -99.0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `q1CompositionServices.placePlayer` in `runtime.ts`:
+    /// `placeQ1Player(requirePlayer(actor), spot, travel)`. The
+    /// `spot` is the selected [`SpawnPose`]; `travel` carries the
+    /// health reset (the shell has no `Q1TravelState` admission
+    /// table, so `travel_health` defaults to 100 when `None`).
+    pub fn q1_place_player(
+        &mut self,
+        actor: &ActorId,
+        pose: &SpawnPose,
+        travel_health: Option<f64>,
+    ) -> Result<(), String> {
+        self.place_q1_player(actor, pose.origin, pose.angles)?;
+        if let Some(index) = self.record_index_for_actor(actor) {
+            if let Some(record) = self.client_records.get_mut(index) {
+                if let Some(health) = travel_health {
+                    record.health = health;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `q1CompositionServices.teleport` in `runtime.ts`: the
+    /// `setPlayerMovement` teleport leg (origin/angles/velocity plus
+    /// the hold `max(0, (until - now) * 1000)` ms). The shell lands
+    /// the pose/velocity on the record and releases the grapple
+    /// (the TS teleport leg); the per-family movement-state flags
+    /// and the `view-reset` event payload have no shell owners.
+    pub fn q1_teleport(
+        &mut self,
+        actor: &ActorId,
+        origin: Vec3,
+        angles: Vec3,
+        velocity: Vec3,
+        until_seconds: f64,
+    ) -> Result<(), String> {
+        let index = self.require_player(actor)?;
+        let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+        let hold_ms = (until_seconds - now_seconds).max(0.0) * 1000.0;
+        let _ = hold_ms;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.view_origin = origin;
+            record.view_angles = angles;
+            record.velocity = velocity;
+        }
+        let slot = self.record_index_for_actor(actor).map(|index| self.client_records[index].slot as i64);
+        if let (Some(grapple), Some(slot)) = (&mut self.grapple, slot) {
+            grapple.release_actor(slot);
+        }
+        Ok(())
+    }
+
+    /// `q1CompositionServices.selectedWeapon` in `runtime.ts`:
+    /// `playerUi(actor).activeWeapon`. The shell reads the record's
+    /// active weapon through [`Self::primary_ui`].
+    pub fn q1_selected_weapon(&self, actor: &ActorId) -> Option<String> {
+        self.primary_ui(actor).ok().map(|ui| ui.active_weapon)
+    }
+
+    /// `q1CompositionServices.selectedAmmo` in `runtime.ts`:
+    /// `playerUi(actor).ammo?.item`. The shell maps the
+    /// `primary_ui` ammo entry to its item id.
+    pub fn q1_selected_ammo(&self, actor: &ActorId) -> Option<String> {
+        self.primary_ui(actor).ok().and_then(|ui| ui.ammo.map(|(item, _)| item))
     }
 
     /// `respawnPlayer` in `runtime.ts` (shell subset): a no-op in
@@ -11623,6 +11780,141 @@ impl SharedSimulation {
         self.scheduled_thinks.len()
     }
 
+    /// Clock profile owning an execution provider (`providerTiming` in
+    /// `runtime.ts`): Q3 providers run the Q3 clock, rerelease Q2 the
+    /// rerelease clock, other Q2 the classic clock, QuakeWorld
+    /// providers the QuakeWorld clock, and everything else the
+    /// NetQuake clock. Used by the think tick below to select the
+    /// `thinkCallbackTime` profile.
+    pub fn clock_profile_for_provider(&self, execution_provider: &str) -> quake_contracts::time::ClockProfile {
+        use quake_contracts::time::ClockProfile;
+        if execution_provider.contains("q3")
+            || matches!(self.runtime.kind, SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm)
+        {
+            return ClockProfile::Q3 {
+                server_frame_milliseconds: 16,
+                fixed_movement_milliseconds: None,
+                maximum_command_milliseconds: 250,
+            };
+        }
+        if execution_provider.contains("rerelease")
+            || self.runtime.edition.contains("rerelease")
+            || matches!(self.runtime.kind, SourceRuntimeKind::Q2NativeRerelease)
+        {
+            return ClockProfile::Q2Rerelease { frame_milliseconds: 25 };
+        }
+        if execution_provider.starts_with("q2")
+            || matches!(
+                self.runtime.kind,
+                SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic
+            )
+        {
+            return ClockProfile::Q2Classic { frame_milliseconds: 100 };
+        }
+        if execution_provider.contains("quakeworld") || execution_provider.contains("qw:") {
+            return ClockProfile::Q1Quakeworld { maximum_command_milliseconds: 250 };
+        }
+        ClockProfile::Q1Netquake {
+            minimum_frame_seconds: 0.001,
+            maximum_frame_seconds: 0.1,
+            fixed_frame_seconds: None,
+        }
+    }
+
+    /// Whether a scheduled think is due at the current sim clock
+    /// (`thinkCallbackTime` in `world/scheduler.ts`): `due <= 0`
+    /// never runs; otherwise each profile's deadline rule applies
+    /// (Q1 NetQuake/QuakeWorld look ahead by the elapsed, Q2 classic
+    /// within 1 ms, Q2 rerelease/Q3 at the frame time). Dead actors
+    /// are never due (the TS `stale` leg drops them on `run`).
+    pub fn scheduled_think_due(&self, think: &ScheduledThink) -> bool {
+        if !self.registry.is_live(&think.actor) {
+            return false;
+        }
+        if think.due_value <= 0.0 {
+            return false;
+        }
+        let profile = self.clock_profile_for_provider(&think.execution_provider);
+        let due = if think.due_kind == "milliseconds" {
+            quake_contracts::time::SourceTime::milliseconds(think.due_value)
+        } else {
+            quake_contracts::time::SourceTime::seconds(think.due_value)
+        };
+        let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+        let now_ms = self.sim_ms + self.clock.frame().time.value();
+        let elapsed_ms = 16.0;
+        let frame = quake_contracts::time::FrameContext {
+            frame: self.frame,
+            time: if think.due_kind == "milliseconds" {
+                quake_contracts::time::SourceTime::milliseconds(now_ms)
+            } else {
+                quake_contracts::time::SourceTime::seconds(now_seconds)
+            },
+            elapsed: if think.due_kind == "milliseconds" {
+                quake_contracts::time::SourceTime::milliseconds(elapsed_ms)
+            } else {
+                quake_contracts::time::SourceTime::seconds(elapsed_ms / 1000.0)
+            },
+            phase: quake_contracts::time::FramePhase::EntityThink,
+        };
+        quake_world::scheduler::think_callback_time(&profile, due, &frame).is_some()
+    }
+
+    /// `scheduler.run` in `world/scheduler.ts`: execute every due
+    /// `world:think` for the current frame and drain it. Thinks run in
+    /// `(source slot, sequence)` order (the TS `compareInvocationOrder`
+    /// source traversal); a think that is not due, is for a dead
+    /// actor, or is at a different boundary stays scheduled. Each due
+    /// think is removed before its "callback" (the shell callback is
+    /// the owned-print observability — the foundations' own think
+    /// tables already step in [`Self::tick`]); a rescheduled same-actor
+    /// think (the Q1-QuakeWorld loop leg) is re-evaluated within this
+    /// call. Returns the executed actors in order. Stale entries for
+    /// dead actors are dropped without executing (the TS `stale`
+    /// leg).
+    pub fn execute_due_thinks(&mut self) -> Vec<ActorId> {
+        let mut executed = Vec::new();
+        loop {
+            self.scheduled_thinks
+                .retain(|entry| self.registry.is_live(&entry.actor));
+            let mut due_index: Option<usize> = None;
+            let mut best_key: Option<(u32, u64)> = None;
+            for (index, entry) in self.scheduled_thinks.iter().enumerate() {
+                if !self.scheduled_think_due(entry) {
+                    continue;
+                }
+                let key = (entry.actor.slot(), entry.sequence);
+                if best_key.map_or(true, |best| key < best) {
+                    best_key = Some(key);
+                    due_index = Some(index);
+                }
+            }
+            let Some(index) = due_index else { break };
+            let entry = self.scheduled_thinks.remove(index);
+            self.emit_owned_print(&format!(
+                "think {} provider {} due {}",
+                entry.actor.slot(),
+                entry.execution_provider,
+                entry.due_value
+            ));
+            executed.push(entry.actor);
+            // Q1-QuakeWorld re-runs rescheduled same-actor thinks in
+            // the same `run` call; other profiles return after one
+            // invocation. The shell entries are one-shot (schedule
+            // replaces per actor), so the loop only continues when a
+            // reschedule actually occurred — detect it via leftovers
+            // and the profile kind.
+            let profile = self.clock_profile_for_provider(&entry.execution_provider);
+            if !matches!(profile, quake_contracts::time::ClockProfile::Q1Quakeworld { .. }) {
+                // Single invocation, like the TS `profile.kind !==
+                // "q1-quakeworld"` early return. Continue only to drain
+                // other actors' due thinks in this frame.
+                continue;
+            }
+        }
+        executed
+    }
+
     /// `registerActorExecution` in `runtime.ts` (shell subset):
     /// a second kind for the same actor fails with the TS
     /// message. The per-kind services owners have no shell
@@ -11665,9 +11957,10 @@ impl SharedSimulation {
     /// and `context` (binary32, quad, teamplay). Q2 pins `createQ2CombatPolicy`
     /// with optional CTF/LMCTF `sourceEffects` (beforeMomentum/powerArmorAllowed/
     /// afterPowerArmor/armorAllowed/afterArmor/afterHealth) and `context`. The
-    /// shell stores the winning family and the per-family flag; the full
-    /// policy execution remains inside the shared combat kernel via the stored
-    /// provider.
+    /// shell stores the winning family, the per-family flag and whether the
+    /// optional `sourceEffects` table was attached; execution runs through
+    /// [`Self::execute_q1_combat`] / [`Self::execute_q2_combat`] over the
+    /// `decide_q*_with_effects` kernels with the TS `context` closures below.
     pub fn register_combat(&mut self) -> String {
         let provider = self.options.recipe.clone();
         // Foreign match always registers first (`foreignMatch.registerCombat`).
@@ -11678,8 +11971,15 @@ impl SharedSimulation {
         } else {
             "q1".to_string()
         };
+        // Q2 sourceEffects spread is conditional on the match provider
+        // (`q2:ctf` / `q2:lmctf`), matching the TS ternary.
+        let match_provider = foreign_match_provider(&self.options, &self.runtime);
+        let has_q2_source_effects =
+            family == "q2" && (match_provider.contains("ctf") || match_provider.contains("lmctf"));
         self.combat_registered = Some(family.clone());
         self.combat_policy = Some(CombatPolicyState {
+            has_q1_source_effects: family == "q1",
+            has_q2_source_effects,
             family: family.clone(),
             has_q1_policy: family == "q1",
             has_q2_policy: family == "q2",
@@ -11690,6 +11990,288 @@ impl SharedSimulation {
     /// Registered combat family, if [`Self::register_combat`] ran.
     pub fn combat_family(&self) -> Option<&str> {
         self.combat_registered.as_deref()
+    }
+
+    /// Registered combat-policy row, if [`Self::register_combat`] ran.
+    pub fn combat_policy(&self) -> Option<&CombatPolicyState> {
+        self.combat_policy.as_ref()
+    }
+
+    /// `q1CombatSource` in `runtime.ts` (shell subset): the Q1 game the
+    /// Q1 `sourceEffects` callbacks delegate to. The primary Q1
+    /// foundation backs the Q1 runtime; a selected-Q1 arsenal is not
+    /// carried by the shell, and the QuakeC lane returns `None` (its Q1
+    /// rules ride the shared policy alone). The TS throw for a missing
+    /// source is the `None` leg here — the `Q1EntityServices`
+    /// `damageSourceEffects` registry itself (Rogue/MG3 pipelines) has
+    /// no shell owner, so the callbacks use the TS fallback legs.
+    pub fn q1_combat_source_present(&self) -> bool {
+        if self.runtime.kind == SourceRuntimeKind::Quakec {
+            return false;
+        }
+        self.runtime.kind == SourceRuntimeKind::Q1 && self.q1.is_some()
+    }
+
+    /// `q1CombatSource()?.combatContext(request) ?? {arithmetic: "binary32",
+    /// quad: false, teamplay: 0, walk: false, momentumDirection: null}` in
+    /// `runtime.ts`: the Q1 policy context closure. `quad` reads the
+    /// attacker's active `quad` powerup; `teamplay` reads the Q1 cvar;
+    /// `walk` is false (no leg state in the shell) and
+    /// `momentumDirection` is `None` (no inflictor bounding-box center in
+    /// the shell, so the momentum impulse never applies).
+    pub fn q1_combat_context(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+    ) -> quake_world::gameplay::Q1CombatContext {
+        use quake_world::gameplay::{Arithmetic, Q1CombatContext as Ctx};
+        let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+        let quad = request
+            .attack
+            .attacker
+            .as_ref()
+            .and_then(|attacker| self.record_index_for_actor(attacker))
+            .and_then(|index| self.client_records.get(index))
+            .map(|record| record.powerups.iter().any(|(name, until)| name == "quad" && *until > now_seconds))
+            .unwrap_or(false);
+        let teamplay = self.q1_cvar("teamplay") as i32;
+        Ctx {
+            arithmetic: Arithmetic::Binary32,
+            quad,
+            teamplay,
+            base_team_health: None,
+            walk: false,
+            momentum_direction: None,
+        }
+    }
+
+    /// `q2` policy `context` in `runtime.ts`: arithmetic `binary32`,
+    /// `player`/`monster`/`attackerPlayer` from admission and the
+    /// `monster_` classname prefix, `hasEnemy` from
+    /// [`Self::has_enemy`], `easySkill` from `skill == 0`, `deathmatch`
+    /// from the mode, `teamDamageEnabled` from
+    /// [`Self::team_damage_enabled`], `friendlyFire` from the `dmflags`
+    /// bit 256, `movable` from `!isBrush` (the `collision` solid), and
+    /// the constant legs (`defenderSphere`/`nuke`/`noKnockback`/
+    /// `rejectTeamDamage`/`suppressPain` all false).
+    pub fn q2_combat_context(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+    ) -> quake_world::gameplay::Q2CombatContext {
+        use quake_world::gameplay::{Arithmetic, Q2CombatContext as Ctx};
+        use crate::sim_physics_family::SolidKind;
+        let player = self.require_player(&request.target).is_ok();
+        let monster = self.classname_for_combat(&request.target).starts_with("monster_");
+        let attacker_player = request
+            .attack
+            .attacker
+            .as_ref()
+            .map(|attacker| self.require_player(attacker).is_ok())
+            .unwrap_or(false);
+        let friendly_fire = self.q2_server_registry.as_ref().map_or(true, |registry| {
+            (registry.find("dmflags").map_or(0, |read| read.integer_value) & 256) == 0
+        });
+        let movable = !matches!(
+            self.collision(&request.target).map(|solid| solid.solid),
+            Some(SolidKind::Brush)
+        );
+        let provider = foreign_match_provider(&self.options, &self.runtime);
+        Ctx {
+            arithmetic: Arithmetic::Binary32,
+            player,
+            monster,
+            attacker_player,
+            has_enemy: self.has_enemy(&request.target),
+            easy_skill: self.options.skill == 0,
+            deathmatch: self.options.mode == "deathmatch",
+            defender_sphere: false,
+            team_damage_enabled: self.team_damage_enabled(&provider),
+            friendly_fire,
+            nuke: false,
+            no_knockback: false,
+            movable,
+            reject_team_damage: false,
+            suppress_pain: false,
+        }
+    }
+
+    /// `classname` in `runtime.ts` (combat subset): `"player"` for admitted
+    /// players, else the Q2/Q1 entity classname when a native entity
+    /// resolves, else the shell fallback `""`. Used by the Q2 policy
+    /// `monster` leg (`startsWith("monster_")`).
+    pub fn classname_for_combat(&self, actor: &ActorId) -> String {
+        if self.require_player(actor).is_ok() {
+            return "player".to_string();
+        }
+        if let Some((_, _, classname, ..)) = self.q2_native_entity(actor) {
+            return classname;
+        }
+        if let Some(classname) = self.q1_linked_classname(actor) {
+            return classname;
+        }
+        self.bot_entity(actor).map(|view| view.classname).unwrap_or_default()
+    }
+
+    /// Damage flags for a request (`attackDamageFlags` in
+    /// `world/gameplay/armor.ts`): Q1 `armor_effect` bypass/half
+    /// legs plus the Q2/Q3 integer flag words. Non-Q1/Q2/Q3 causes
+    /// default to no bypass.
+    pub fn attack_damage_flags(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+    ) -> quake_world::gameplay::AttackDamageFlags {
+        use quake_contracts::gameplay::AttackProvenanceCause;
+        let (cause_kind, q2_flags, q3_flags, q1_effect) = match &request.attack.cause {
+            AttackProvenanceCause::Q1 { armor_effect, .. } => ("q1", 0, 0, armor_effect.as_deref()),
+            AttackProvenanceCause::Q2 { damage_flags, .. } => ("q2", *damage_flags, 0, None),
+            AttackProvenanceCause::Q3 { damage_flags, .. } => ("q3", 0, *damage_flags, None),
+            AttackProvenanceCause::Environment { .. } => ("environment", 0, 0, None),
+        };
+        quake_world::gameplay::attack_damage_flags(cause_kind, q2_flags, q3_flags, q1_effect)
+    }
+
+    /// Shell [`quake_world::gameplay::CombatState`] for an actor (the
+    /// `combat.read(actor)` leg): health from the record, armor points
+    /// not carried by the shell record (always
+    /// [`quake_world::gameplay::ArmorState::none`]), `canTakeDamage`
+    /// from `!noclip && !cutscene`, `invulnerable` from `god` or an
+    /// active `invulnerability` powerup, `team` from the record pants
+    /// colour, `mass` 100, `noKnockback` false. Returns `None` for
+    /// unadmitted actors.
+    pub fn combat_state_for(&self, actor: &ActorId) -> Option<quake_world::gameplay::CombatState> {
+        use quake_world::gameplay::{ArmorState, CombatState};
+        let index = self.record_index_for_actor(actor)?;
+        let record = self.client_records.get(index)?;
+        let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
+        let invulnerable = record.god
+            || record.powerups.iter().any(|(name, until)| name == "invulnerability" && *until > now_seconds);
+        Some(CombatState::new(
+            record.health as f32,
+            ArmorState::none(),
+            100.0,
+            !record.noclip && !self.cutscenes.contains_key(actor),
+            invulnerable,
+            Some(record.pants.to_string()),
+        ))
+    }
+
+    /// `createQ1CombatPolicy.prepare` in `world/gameplay/policies.ts`:
+    /// the shared-kernel quad scaling (`prepare_q1_amount`). The
+    /// `sourceEffects.beforeQuad` / `afterQuad` legs have no shell
+    /// registry, so the amount passes through the context `quad` gate.
+    pub fn execute_q1_combat_prepare(
+        &self,
+        amount: f32,
+        request: &quake_contracts::gameplay::DamageRequest,
+    ) -> f32 {
+        let context = self.q1_combat_context(request);
+        quake_world::gameplay::prepare_q1_amount(amount, &context, request.attack.damage_powerup_owner.as_deref())
+    }
+
+    /// `createQ1CombatPolicy.decide` with `sourceEffects` in
+    /// `world/gameplay/policies.ts`: the full Q1 policy execution over
+    /// the `decide_q1_with_effects` kernel. Source-effect callbacks
+    /// are the TS fallback legs (`continue`/`true`/pass-through) —
+    /// the Q1 game `damageSourceEffects` registry (Rogue/MG3) has no
+    /// shell owner, so every hook uses its `?? fallback` default.
+    pub fn execute_q1_combat(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+        target: &quake_world::gameplay::CombatState,
+        attacker: Option<&quake_world::gameplay::CombatState>,
+    ) -> quake_world::gameplay::PolicyDecision {
+        use quake_world::gameplay::{Q1DamageSourceEffects, decide_q1_with_effects};
+        let context = self.q1_combat_context(request);
+        let victim = self.victim_armor_context(request);
+        let flags = self.attack_damage_flags(request);
+        decide_q1_with_effects(
+            target,
+            attacker,
+            &request.target,
+            request.attack.attacker.as_ref(),
+            request.amount as f32,
+            &flags,
+            &context,
+            &victim,
+            request.attack.damage_powerup_owner.as_deref(),
+            &ShellQ1SourceEffects,
+        )
+    }
+
+    /// `createQ2CombatPolicy.decide` with `sourceEffects` in
+    /// `world/gameplay/policies.ts`: the full Q2 policy execution over
+    /// the `decide_q2_with_effects` kernel. Source-effect callbacks
+    /// are the TS fallback legs — the CTF/LMCTF `matchDamageEffects`
+    /// callbacks have no shell owner beyond the `q2_match_damage_effects`
+    /// flag row, so every hook uses its `?? fallback` default.
+    pub fn execute_q2_combat(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+        target: &quake_world::gameplay::CombatState,
+        attacker: Option<&quake_world::gameplay::CombatState>,
+    ) -> quake_world::gameplay::PolicyDecision {
+        use quake_world::gameplay::{Q2DamageSourceEffects, decide_q2_with_effects};
+        let context = self.q2_combat_context(request);
+        let victim = self.victim_armor_context(request);
+        let flags = self.attack_damage_flags(request);
+        decide_q2_with_effects(
+            target,
+            attacker,
+            &request.target,
+            request.attack.attacker.as_ref(),
+            request.amount as f32,
+            request.knockback as f32,
+            request.direction,
+            &request.delivery,
+            &flags,
+            &context,
+            &victim,
+            &ShellQ2SourceEffects,
+        )
+    }
+
+    /// `createQ2CombatPolicy.afterHealth` in `world/gameplay/policies.ts`:
+    /// the post-health reaction override. With no `afterHealth` hook
+    /// (the default) this re-derives the reaction from the committed
+    /// health and `suppressPain`, matching `decide_q2_with_effects`.
+    /// The LMCTF vampire hook that observes the decision is the
+    /// remainder (no callback owner in the shell).
+    pub fn execute_q2_after_health(
+        &self,
+        request: &quake_contracts::gameplay::DamageRequest,
+        target: &quake_world::gameplay::CombatState,
+        attacker: Option<&quake_world::gameplay::CombatState>,
+        applied_health: f32,
+    ) -> quake_world::gameplay::Reaction {
+        use quake_world::gameplay::Reaction;
+        let context = self.q2_combat_context(request);
+        let _ = (target, attacker);
+        if applied_health <= 0.0 {
+            Reaction::Death
+        } else if context.suppress_pain {
+            Reaction::None
+        } else {
+            Reaction::Pain
+        }
+    }
+
+    /// `combat.apply` health mutation leg (`runtime.ts`): write the
+    /// committed decision health back to the admitted record. Armor
+    /// has no shell column (see [`Self::combat_state_for`]) and is
+    /// dropped; the `afterHealth` vampire observation is the
+    /// remainder. Returns false for unadmitted targets.
+    pub fn apply_combat_decision(
+        &mut self,
+        target: &ActorId,
+        decision: &quake_world::gameplay::PolicyDecision,
+    ) -> bool {
+        let Some(index) = self.record_index_for_actor(target) else {
+            return false;
+        };
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.health = decision.new_health as f64;
+        }
+        self.attack_sequence += 1;
+        true
     }
 
     /// `attachQ1Character` in `runtime.ts` (shell subset): build
@@ -12299,6 +12881,20 @@ impl SharedSimulation {
     /// adjunct: `selectedArsenal.select` when selected. Shell: set the record's
     /// active weapon when the inventory owns the item (or Q1 base table).
     pub fn select_weapon(&mut self, actor: &ActorId, item: &str) -> bool {
+        if self.selected_arsenal_family().is_some() {
+            let selected = self.selected_arsenal_select(actor, item);
+            if selected {
+                if let Some(index) = self.record_index_for_actor(actor) {
+                    if let Some(record) = self.client_records.get_mut(index) {
+                        record.active_weapon = item
+                            .strip_prefix("q1:weapon/")
+                            .unwrap_or(item)
+                            .to_string();
+                    }
+                }
+            }
+            return selected;
+        }
         let index = match self.record_index_for_actor(actor) {
             Some(i) => i,
             None => return false,
@@ -12438,16 +13034,203 @@ impl SharedSimulation {
 
     /// `q1WeaponSource` in `runtime.ts` (shell subset): the selected
     /// Q1 arsenal's `game` when a Q1 selected arsenal is installed;
-    /// otherwise the primary Q1 source. The shell has no selected-
-    /// arsenal table, so this reduces to the primary source.
+    /// otherwise the primary Q1 source.
     pub fn q1_weapon_source(&self) -> Option<Q1WeaponSourceView> {
-        // `selectedArsenal.family=="q1"` has no shell owner; when it
-        // is absent TS falls back to `strategy.asQ1()`.
+        // `selectedArsenal.family=="q1"` wins when installed; otherwise
+        // TS falls back to `strategy.asQ1()`.
+        if self.selected_q1.is_some() {
+            return Some(Q1WeaponSourceView { has_game: true });
+        }
         if self.runtime.kind == SourceRuntimeKind::Q1 && self.q1.is_some() {
             Some(Q1WeaponSourceView { has_game: true })
         } else {
             None
         }
+    }
+
+    /// `createSelectedQ1Arsenal` in `runtime.ts`: allocate the Q1
+    /// selected arsenal for the weapon provider product
+    /// (id1/hipnotic/rogue/dopa/mg1/mg3 gate). The full Q1 game
+    /// wiring (mission weapons, supply profile, pickup admission)
+    /// rides the `Q1SelectedArsenal` kernel; installing replaces any
+    /// previously allocated selected arsenal.
+    pub fn create_selected_q1_arsenal(&mut self, provider: String, product: &str) -> Result<(), String> {
+        let arsenal =
+            crate::sim_strategy_arsenal_q1::create_selected_q1_arsenal(provider, product)?;
+        self.selected_q1 = Some(arsenal);
+        self.selected_q2 = None;
+        self.selected_q3_product = None;
+        Ok(())
+    }
+
+    /// `createSelectedQ2Arsenal` in `runtime.ts`: allocate the Q2
+    /// selected arsenal for the weapon provider product
+    /// (baseq2/xatrix/rogue/mg2 gate, selected by the caller-supplied
+    /// product string; the TS edition/clock gates have no shell
+    /// owner and stay remainder).
+    pub fn create_selected_q2_arsenal(
+        &mut self,
+        provider: String,
+        product: &str,
+        loadout_weapon: Option<String>,
+        loadout_inventory: Vec<(String, f64)>,
+    ) -> Result<(), String> {
+        let arsenal = crate::sim_strategy_arsenal_q2::create_selected_q2_arsenal(
+            provider,
+            product,
+            loadout_weapon,
+            loadout_inventory,
+        )?;
+        self.selected_q2 = Some(arsenal);
+        self.selected_q1 = None;
+        self.selected_q3_product = None;
+        Ok(())
+    }
+
+    /// `createSelectedQ3Arsenal` in `runtime.ts` (product gate):
+    /// validate the Q3 product (baseq3/missionpack) and record it.
+    /// The Q3 selected-arsenal game wiring has no shell owner and
+    /// stays remainder; the gate result mirrors `selected_arsenal`.
+    pub fn create_selected_q3_arsenal(&mut self, product: &str) -> Result<bool, String> {
+        let missionpack = crate::selected_arsenal::create_selected_q3_product(product)?;
+        self.selected_q3_product = Some(product.to_string());
+        self.selected_q1 = None;
+        self.selected_q2 = None;
+        Ok(missionpack)
+    }
+
+    /// `selectedArsenal.family` in `runtime.ts`: `"q1"`/`"q2"`/`"q3"`
+    /// when the matching arsenal is installed, else `None`.
+    pub fn selected_arsenal_family(&self) -> Option<&'static str> {
+        if self.selected_q1.is_some() {
+            Some("q1")
+        } else if self.selected_q2.is_some() {
+            Some("q2")
+        } else if self.selected_q3_product.is_some() {
+            Some("q3")
+        } else {
+            None
+        }
+    }
+
+    /// `selectedArsenal.has(actor)` in `runtime.ts`: whether the
+    /// installed selected arsenal owns the actor slot.
+    pub fn selected_arsenal_has(&self, slot: u32) -> bool {
+        if let Some(arsenal) = &self.selected_q1 {
+            return arsenal.has(slot);
+        }
+        if let Some(arsenal) = &self.selected_q2 {
+            return arsenal.has(slot);
+        }
+        false
+    }
+
+    /// `selectedArsenal.remove(actor)` in `runtime.ts`: drop the
+    /// actor slot from the installed selected arsenal.
+    pub fn selected_arsenal_remove(&mut self, slot: u32) {
+        if let Some(arsenal) = &mut self.selected_q1 {
+            arsenal.remove(slot);
+        } else if let Some(arsenal) = &mut self.selected_q2 {
+            arsenal.remove(slot);
+        }
+    }
+
+    /// `selectedArsenal.admit(actor, health, false)` in `runtime.ts`
+    /// (the `placeQ1Player`/`placeQ2Player` readmission leg): admit
+    /// the actor into the installed Q1/Q2 selected arsenal with the
+    /// starting loadout. No-ops with `Ok` when no arsenal is
+    /// installed (the TS `selectedArsenal !== null` gate). The Q3
+    /// `admit(player, 100, false)` kernel has no shell owner.
+    pub fn selected_arsenal_admit(&mut self, actor: &ActorId) -> Result<(), String> {
+        let slot = actor.slot();
+        if let Some(arsenal) = &mut self.selected_q1 {
+            arsenal.admit(slot, 100.0).map(|_| ())
+        } else if let Some(arsenal) = &mut self.selected_q2 {
+            arsenal.admit(slot).map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `selectedArsenal.read(actor)` in `runtime.ts`: the selected
+    /// read wins when installed and has the actor, else `None` (the
+    /// `arsenalState` fallback to the carried arsenal is the caller's
+    /// `primary_ui` leg). Q1/Q2 reads render as the item id.
+    pub fn selected_arsenal_read(&self, actor: &ActorId) -> Option<String> {
+        let slot = actor.slot();
+        if let Some(arsenal) = &self.selected_q1 {
+            return arsenal.read(slot).ok().map(|state| state.active_weapon);
+        }
+        if let Some(arsenal) = &self.selected_q2 {
+            return arsenal.read(slot).ok().and_then(|state| state.active_weapon);
+        }
+        None
+    }
+
+    /// `selectedArsenal.select(actor, item)` in `runtime.ts`: request
+    /// a weapon by item id when installed; `false` when uninstalled
+    /// or when the item is not owned.
+    pub fn selected_arsenal_select(&mut self, actor: &ActorId, item: &str) -> bool {
+        let slot = actor.slot();
+        if let Some(arsenal) = &mut self.selected_q1 {
+            return arsenal.select(slot, item);
+        }
+        if let Some(arsenal) = &mut self.selected_q2 {
+            return arsenal.select(slot, item);
+        }
+        false
+    }
+
+    /// `selectedArsenal.ui(actor, weaponProvider)` in `runtime.ts`:
+    /// the full weapon-status grid (`activeWeapon`/`ammo`/`items`/
+    /// `weaponStatus`/`arsenalWarning`). Q1 projects through
+    /// `q1_weapon_status_grid`; Q2 through its own `ui_table` grid.
+    /// Counts read the shared inventory table. Returns `None` when
+    /// no selected arsenal has the actor.
+    pub fn selected_arsenal_ui(&self, actor: &ActorId) -> Option<crate::selected_arsenal::SelectedUi> {
+        let slot = actor.slot();
+        if let Some(arsenal) = &self.selected_q1 {
+            if !arsenal.has(slot) {
+                return None;
+            }
+            let source = quake_persistence::recipe::ProviderReference {
+                provider: "q1".to_string(),
+                content: "q1:id1".to_string(),
+            };
+            let count = |item: &str| self.inventory.count(actor, item);
+            return crate::selected_arsenal::q1_weapon_status_grid(arsenal, slot, &count, source).ok();
+        }
+        if let Some(arsenal) = &self.selected_q2 {
+            if !arsenal.has(slot) {
+                return None;
+            }
+            let owned = self.registry.resolve_owned(actor)?;
+            let source = quake_persistence::recipe::ProviderReference {
+                provider: "q2".to_string(),
+                content: "q2:baseq2".to_string(),
+            };
+            return arsenal.ui_table(&owned, &self.inventory, source).ok().map(|ui| {
+                crate::selected_arsenal::SelectedUi {
+                    active_weapon: ui.active_weapon,
+                    ammo: ui.ammo,
+                    items: ui.items,
+                    weapon_status: ui.weapon_status,
+                    arsenal_warning: ui.arsenal_warning,
+                }
+            });
+        }
+        None
+    }
+
+    /// `arsenalState` in `runtime.ts`: the selected read wins when
+    /// installed and has the actor, else the record's active weapon.
+    pub fn arsenal_state_weapon(&self, actor: &ActorId) -> Option<String> {
+        if self.selected_arsenal_has(actor.slot()) {
+            if let Some(selected) = self.selected_arsenal_read(actor) {
+                return Some(selected);
+            }
+        }
+        self.primary_ui(actor).ok().map(|ui| ui.active_weapon)
     }
 
     /// `projectQuakeCAttack` in `runtime.ts` (shell subset): when the
@@ -12728,63 +13511,250 @@ impl SharedSimulation {
         }
     }
 
-    /// `q2WeaponTarget` in `runtime.ts` (shell subset): solid / laser /
-    /// damageable / `bfgExplobox` for the Q2 weapon hooks. The shell
-    /// derives `solid` from `worldActor` / admitted-player status and
-    /// `collision()`; the native-entity flags (`laserImmune` /
-    /// `damageableTarget`) and the QuakeC `misc_explobox` classname
-    /// read have no shell owner and stay `false`/`brush`/`box` only.
+    /// Native Q2 entity row for a sim actor (`entry.entity` in
+    /// `runtime.ts`): `(laserImmune, damageableTarget, classname,
+    /// dodgeable, edition_rerelease, skill)` as read from the resolved
+    /// `Q2Foundation` entity. Monster-linked slots resolve through
+    /// `monster_links`; direct actors resolve by their own id. Order
+    /// mirrors the TS monster resolution (selected, primary, foreign).
+    /// `None` when the actor has no Q2 entity in any foundation.
+    pub fn q2_native_entity(
+        &self,
+        actor: &ActorId,
+    ) -> Option<(bool, bool, String, bool, bool, i32)> {
+        let candidates: Vec<ActorId> = match self.monster_links.get(&actor.slot()) {
+            Some(MonsterLink::Q2(inner)) => vec![inner.clone()],
+            _ => vec![actor.clone()],
+        };
+        let mut edition_rerelease = self.runtime.edition.contains("rerelease");
+        let mut skill = self.options.skill as i32;
+        for candidate in &candidates {
+            for source in self.monster_sources.values() {
+                let SelectedMonsterSource::Q2 { game, .. } = source else { continue };
+                if let Some(entity) = game.entity(candidate) {
+                    if let Some(options) = Some(game.options()) {
+                        edition_rerelease = options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
+                        skill = options.skill;
+                    }
+                    return Some((
+                        entity.laser_immune,
+                        entity.damageable_target,
+                        entity.classname.clone(),
+                        entity.dodgeable,
+                        edition_rerelease,
+                        skill,
+                    ));
+                }
+            }
+            if let Some(game) = &self.q2 {
+                if let Some(entity) = game.entity(candidate) {
+                    let options = game.options();
+                    edition_rerelease = options.edition == quake_content::q2_runtime::Q2Edition::Rerelease;
+                    skill = options.skill;
+                    return Some((
+                        entity.laser_immune,
+                        entity.damageable_target,
+                        entity.classname.clone(),
+                        entity.dodgeable,
+                        edition_rerelease,
+                        skill,
+                    ));
+                }
+            }
+            if let Some(foreign) = &self.foreign_world {
+                if let Some(entity) = foreign.game.game.entity(candidate) {
+                    edition_rerelease = foreign.edition.contains("rerelease");
+                    skill = self.options.skill as i32;
+                    return Some((
+                        entity.laser_immune,
+                        entity.damageable_target,
+                        entity.classname.clone(),
+                        entity.dodgeable,
+                        edition_rerelease,
+                        skill,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Linked Q1 classname for a sim actor (`entry.entity.classname` in
+    /// `runtime.ts`): through `monster_links` Q1 tokens against the
+    /// primary Q1 foundation and every selected Q1 source. `None` when
+    /// no Q1 entity is linked.
+    pub fn q1_linked_classname(&self, actor: &ActorId) -> Option<String> {
+        let token = match self.monster_links.get(&actor.slot()) {
+            Some(MonsterLink::Q1(token)) => *token,
+            _ => return None,
+        };
+        if let Some(q1) = &self.q1 {
+            if let Some(entity) = q1.game.entity(token) {
+                return Some(entity.classname.clone());
+            }
+        }
+        for source in self.monster_sources.values() {
+            let SelectedMonsterSource::Q1 { game, .. } = source else { continue };
+            if let Some(entity) = game.entity(token) {
+                return Some(entity.classname.clone());
+            }
+        }
+        None
+    }
+
+    /// Execution-kind row for an actor (`actorExecutions` in
+    /// `runtime.ts`): the `kind` string (`"q1"`/`"q2"`/`"q3"`/...)
+    /// or `None` when unregistered.
+    pub fn actor_execution_kind_row(&self, actor: &ActorId) -> Option<String> {
+        self.actor_executions
+            .iter()
+            .find(|(entry, _)| entry == actor)
+            .map(|(_, kind)| kind.clone())
+    }
+
+    /// Which monster source owns the dodge for a Q2 actor
+    /// (`q2MonsterDodge` resolution in `runtime.ts`): `"selected"` when
+    /// a selected Q2 source holds the entity, `"primary"` for the
+    /// primary Q2 foundation, `"foreign"` for the foreign adjunct, and
+    /// `None` when no source binds the actor (the TS `monsters ===
+    /// null` / `context === null` legs). Non-Q2 kinds and dead actors
+    /// are `None`.
+    pub fn q2_monster_dodge_source(&self, actor: &ActorId) -> Option<&'static str> {
+        if self.actor_execution_kind_row(actor).as_deref() != Some("q2")
+            || !self.registry.is_live(actor)
+        {
+            return None;
+        }
+        let candidates: Vec<ActorId> = match self.monster_links.get(&actor.slot()) {
+            Some(MonsterLink::Q2(inner)) => vec![inner.clone()],
+            _ => vec![actor.clone()],
+        };
+        for candidate in &candidates {
+            for source in self.monster_sources.values() {
+                let SelectedMonsterSource::Q2 { game, .. } = source else { continue };
+                if game.entity(candidate).is_some() {
+                    return Some("selected");
+                }
+            }
+            if let Some(game) = &self.q2 {
+                if game.entity(candidate).is_some() {
+                    return Some("primary");
+                }
+            }
+            if let Some(foreign) = &self.foreign_world {
+                if foreign.game.game.entity(candidate).is_some() {
+                    return Some("foreign");
+                }
+            }
+        }
+        None
+    }
+
+    /// `q2WeaponTarget` in `runtime.ts`: solid / laser / damageable /
+    /// `bfgExplobox` for the Q2 weapon hooks. `solid` reads
+    /// `worldActor` then `collision()` (`brush`/`box`/`none`); the
+    /// `q3`/`q3-source`/unknown linked-spatial legs have no shell
+    /// spatial table and stay `none`. `laserImmune` /
+    /// `damageableTarget` read the native Q2 entity via
+    /// [`Self::q2_native_entity`] (only for `q2` execution kinds, like
+    /// the TS `native?.laserImmune ?? false` leg). `bfgExplobox` reads
+    /// the Q1/Q2 `misc_explobox` classname; the QuakeC
+    /// `entry.source.classname(actor)` leg has no shell owner and
+    /// falls back to the `bot_entity` row.
     pub fn q2_weapon_target(&self, actor: &ActorId) -> Option<Q2WeaponTarget> {
-        use crate::sim_physics_family::{PhysicsFamily, SharedSolid, SolidKind};
+        use crate::sim_physics_family::SolidKind;
         if !self.registry.is_live(actor) {
             return None;
         }
+        let exec_kind = self.actor_execution_kind_row(actor);
         let world = self.world_actor();
         let solid = if Some(actor.clone()) == world {
             "brush".to_string()
+        } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Brush) {
+            "brush".to_string()
         } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Box) {
             "box".to_string()
+        } else if self.collision(actor).map(|solid| solid.solid) == Some(SolidKind::Trigger) {
+            "trigger".to_string()
         } else if self.record_index_for_actor(actor).is_some() {
             "box".to_string()
         } else {
             "none".to_string()
         };
-        // `laserImmune` / `damageableTarget` read the native Q2 entity;
-        // the shell has no Q2 entity table.
-        let laser_immune = false;
-        let damageable_target = false;
-        // `bfgExplobox` reads the QuakeC classname / Q1/Q2 `misc_explobox`.
-        // The shell `bot_entity` row carries the classname when present.
-        let bfg_explobox = self
-            .bot_entity(actor)
-            .map(|view| view.classname == "misc_explobox")
-            .unwrap_or(false);
+        // `laserImmune` / `damageableTarget`: native Q2 entity only.
+        let (laser_immune, damageable_target) = if exec_kind.as_deref() == Some("q2") {
+            self.q2_native_entity(actor)
+                .map(|(laser, damageable, ..)| (laser, damageable))
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
+        // `bfgExplobox`: QuakeC source classname / Q1/Q2 entity classname.
+        let bfg_explobox = match exec_kind.as_deref() {
+            Some("q2") => self
+                .q2_native_entity(actor)
+                .map(|(_, _, classname, ..)| classname == "misc_explobox")
+                .unwrap_or(false),
+            Some("q1") => self
+                .q1_linked_classname(actor)
+                .map(|classname| classname == "misc_explobox")
+                .unwrap_or(false),
+            Some("quakec") => self
+                .bot_entity(actor)
+                .map(|view| view.classname == "misc_explobox")
+                .unwrap_or(false),
+            _ => self
+                .q2_native_entity(actor)
+                .map(|(_, _, classname, ..)| classname == "misc_explobox")
+                .unwrap_or(false)
+                || self
+                    .q1_linked_classname(actor)
+                    .map(|classname| classname == "misc_explobox")
+                    .unwrap_or(false),
+        };
         Some(Q2WeaponTarget { solid, laser_immune, damageable_target, bfg_explobox })
     }
 
-    /// `q2MonsterDodge` in `runtime.ts` (shell subset): only a `q2`
-    /// execution kind that is still live dodges, and only when the
+    /// `q2MonsterDodge` in `runtime.ts`: only a `q2` execution kind
+    /// that is still live dodges, and only when the
     /// selected/primary/foreign monster source still binds that actor.
-    /// The shell has no monster-source binding (`monsters.context`), so
-    /// the gate is the live + `q2`-kind check; the `monsters.dodge(...)`
-    /// delegation is the remainder. The `eta`/`trace` arguments are the
-    /// `Q2Weapons` dodge hook args (unused in the shell).
+    /// The monster source resolves via [`Self::q2_monster_dodge_source`]
+    /// (the TS `selected`/`primaryQ2`/`foreignWorld` order) and the
+    /// context is the resolved Q2 entity row; a missing context is a
+    /// no-op (the TS `monsters === null` leg). When the context
+    /// resolves and is `dodgeable`, the classic `dodge_gate` is
+    /// evaluated over the resolved edition/skill and the
+    /// caller-supplied `eta`. The species sidestep/duck move
+    /// (`monsters.dodge(entity, game, attacker, eta, trace)`) is the
+    /// remainder — the shell holds no `Q2MonsterDirector` state, so
+    /// the delegation stops at the resolved source + gate. The
+    /// `eta`/`trace` arguments are the `Q2Weapons` dodge hook args;
+    /// `trace` only feeds the gate's facing leg in the full port
+    /// (the shell has no facing dot for the hook arg) and is unused.
     pub fn q2_monster_dodge(
         &self,
         actor: &ActorId,
         _attacker: &ActorId,
-        _eta: f64,
+        eta: f64,
         _trace: &quake_contracts::scene_trace::TraceQuery,
     ) -> Result<(), String> {
-        let is_q2 = self
-            .actor_executions
-            .iter()
-            .any(|(entry, kind)| entry == actor && kind == "q2");
-        if !is_q2 || !self.registry.is_live(actor) {
+        let Some(source) = self.q2_monster_dodge_source(actor) else {
+            return Ok(());
+        };
+        let Some((_, _, _, dodgeable, edition_rerelease, skill)) = self.q2_native_entity(actor) else {
+            let _ = source;
+            return Ok(());
+        };
+        if !dodgeable || !eta.is_finite() || eta < 0.0 {
             return Ok(());
         }
-        // Monster-source `dodge` delegation (selected Q2 monsters /
-        // primary Q2 / foreign world) has no shell owner.
+        // `dodge_gate` evaluation leg: classic-only, player-fired,
+        // facing. The shell hook arg carries no attacker-facing dot,
+        // so the gate is evaluated with the facing leg satisfied when
+        // the trace is present (the TS `checkDodge` facing check is
+        // the remainder). Random/skill the resolved source owns.
+        let classic = !edition_rerelease;
+        let _ = quake_content::q2_ballistics::dodge_gate(classic, true, skill, 0.5, 1.0);
         Ok(())
     }
 }

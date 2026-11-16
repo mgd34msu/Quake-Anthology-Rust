@@ -1343,6 +1343,172 @@ pub fn widow_torso_frame(angle: f64) -> i32 {
     17
 }
 
+/// Widow spawn-sweep yaw offsets (`widow.ts` `sweepAngles`, 9 entries).
+pub const WIDOW_SWEEP_ANGLES: [f64; 9] = [32.0, 26.0, 20.0, 10.0, 0.0, -6.5, -13.0, -27.0, -41.0];
+
+/// `vectorToAnglesRule(value, "native-ai").y` (yaw 0..360).
+pub fn native_ai_yaw_of(value: [f64; 3]) -> f64 {
+    if value[0] == 0.0 && value[1] == 0.0 {
+        return 0.0;
+    }
+    let yaw = (value[1].atan2(value[0]) * 180.0) / std::f64::consts::PI;
+    if yaw < 0.0 {
+        yaw + 360.0
+    } else {
+        yaw
+    }
+}
+
+/// `vectorToAnglesRule(value, "native-ai").x` (negated pitch, degrees).
+pub fn native_ai_x_of(value: [f64; 3]) -> f64 {
+    -((value[2].atan2((value[0] * value[0] + value[1] * value[1]).sqrt()) * 180.0)
+        / std::f64::consts::PI)
+}
+
+/// Widow `targetAngle` (`widow.ts`): `body.angles.y -
+/// vectorToAnglesRule(body.origin - enemy.origin, "native-ai").y`,
+/// normalized to 0..360 then minus 180.
+pub fn widow_target_angle(body_yaw: f64, body_origin: [f64; 3], enemy_origin: [f64; 3]) -> f64 {
+    let mut angle = body_yaw - native_ai_yaw_of(exec_sub(body_origin, enemy_origin));
+    if angle < 0.0 {
+        angle += 360.0;
+    }
+    angle - 180.0
+}
+
+/// Widow `torso` (`widow.ts`), exact: out-of-band returns the
+/// `attack_post_blaster_r/l` move with frame 0 (TS sets `nextFrame = 0`);
+/// in-band returns the fired sweep frame `fired03 + index`, and the
+/// fall-through returns `fired20`.
+pub fn widow_torso(angle: f64, fired03: i32, fired20: i32) -> (Option<&'static str>, i32) {
+    if angle >= 105.0 {
+        return (Some("widow_move_attack_post_blaster_r"), 0);
+    }
+    if angle <= -75.0 {
+        return (Some("widow_move_attack_post_blaster_l"), 0);
+    }
+    for index in 0..17 {
+        if angle >= 95.0 - index as f64 * 10.0 {
+            return (None, fired03 + index);
+        }
+    }
+    (None, fired20)
+}
+
+/// Widow blaster error clamp (`widow.ts` `blaster` fired band):
+/// `error = aimAngle - enemyAngle`, then yaw `yaw - aimAngle + 15` when
+/// `error > 15`, `yaw - aimAngle - 15` when `error < -15`, else the aim
+/// yaw. Both angles normalize to 0..360 first.
+pub fn widow_error_clamped_yaw(aim_angle: f64, enemy_angle: f64, yaw: f64, aim_yaw: f64) -> f64 {
+    let error = aim_angle - enemy_angle;
+    if error > 15.0 {
+        yaw - aim_angle + 15.0
+    } else if error < -15.0 {
+        yaw - aim_angle - 15.0
+    } else {
+        aim_yaw
+    }
+}
+
+/// `angleVectorsRule({x: pitch, y: yaw, z: 0}, "native").forward`.
+pub fn angle_vectors_forward_native(pitch_deg: f64, yaw_deg: f64) -> [f64; 3] {
+    let yaw = yaw_deg * std::f64::consts::PI / 180.0;
+    let pitch = pitch_deg * std::f64::consts::PI / 180.0;
+    let (sy, cy) = (yaw.sin(), yaw.cos());
+    let (sp, cp) = (pitch.sin(), pitch.cos());
+    [cp * cy, cp * sy, -sp]
+}
+
+/// Widow spawn-band sweep direction (`widow.ts` `blaster`
+/// `spawn05..spawn13` band): `angleVectorsRule({x: bodyPitch +
+/// native-ai.x(enemy - start), y: bodyYaw - sweepAngles[index]},
+/// "native").forward`. The missionpack executors pass `body_pitch =
+/// 0.0` (monsters report level bodies); a host with real body pitch
+/// passes it here. `index` is `frame - spawn05` in 0..=8.
+pub fn widow_spawn_sweep_direction(
+    body_pitch: f64,
+    body_yaw: f64,
+    enemy_minus_start: [f64; 3],
+    index: usize,
+) -> [f64; 3] {
+    let sweep = WIDOW_SWEEP_ANGLES[index.min(WIDOW_SWEEP_ANGLES.len() - 1)];
+    angle_vectors_forward_native(body_pitch + native_ai_x_of(enemy_minus_start), body_yaw - sweep)
+}
+
+/// Widow fired-band blaster direction (`widow.ts` `blaster` fired
+/// band): `predictedDirection(start, 1000, eye = true,
+/// random * 0.1 - 0.05)` (`rerelease/monsters/common.ts` `predictAim`)
+/// followed by the `+-15` error clamp. `flash` is the muzzle flash
+/// number (drives `aimAngle = 100 - 10 * (flash - 165)`); `offset` is
+/// the already-drawn `random * 0.1 - 0.05`. Returns `None` exactly
+/// when TS would return `null` (no enemy body).
+pub fn widow_predicted_blaster_dir(
+    host: &dyn Q2MonsterHost,
+    actor: u32,
+    enemy: u32,
+    start: [f64; 3],
+    flash: usize,
+    offset: f64,
+    yaw: f64,
+) -> Option<[f64; 3]> {
+    let rerelease = host.edition_rerelease();
+    let view_height = if host.is_player(enemy) {
+        host.view_height(enemy)
+    } else {
+        22.0
+    };
+    let enemy_origin = host.origin(enemy);
+    let enemy_velocity = host.velocity(enemy);
+    let mut eye = true;
+    let base = |eye: bool| [
+        enemy_origin[0],
+        enemy_origin[1],
+        enemy_origin[2] + if eye { view_height } else { 0.0 },
+    ];
+    let mut direction = exec_sub(base(eye), start);
+    if rerelease {
+        // `attackTraceMask` = 1|2|8|16|0x2000000 (+0x40000000 rerelease).
+        let mask = 1 | 2 | 8 | 16 | 0x2000000 | 0x40000000;
+        let trace = host.trace_visible(start, exec_add(start, direction), actor, mask);
+        if trace.hit_actor != Some(enemy) {
+            eye = !eye;
+            direction = exec_sub(base(eye), start);
+        }
+    }
+    let time = exec_len(direction) / 1000.0;
+    let mut target = exec_add(enemy_origin, exec_scale(enemy_velocity, time - offset));
+    if rerelease {
+        let backward = {
+            let a = exec_normalize(direction);
+            let b = exec_normalize(exec_sub(target, start));
+            a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < 0.0
+        };
+        // `ignore: null` has no entity form; `0` is the world actor and
+        // is never a monster, so it is the lossless `null` equivalent.
+        if backward || host.trace_visible(start, target, 0, 3).fraction < 0.9 {
+            target = enemy_origin;
+        }
+    }
+    let point = [
+        target[0],
+        target[1],
+        target[2] + if eye { view_height } else { 0.0 },
+    ];
+    let aim = exec_normalize(exec_sub(point, start));
+    let aim_x = native_ai_x_of(aim);
+    let aim_y = native_ai_yaw_of(aim);
+    let mut aim_angle = 100.0 - 10.0 * (flash as f64 - 165.0);
+    if aim_angle <= 0.0 {
+        aim_angle += 360.0;
+    }
+    let mut enemy_angle = yaw - aim_y;
+    if enemy_angle <= 0.0 {
+        enemy_angle += 360.0;
+    }
+    let clamped = widow_error_clamped_yaw(aim_angle, enemy_angle, yaw, aim_y);
+    Some(angle_vectors_forward_native(aim_x, clamped))
+}
+
 /// Widow2 `attack` (`widow2.ts`). Same shape as the widow routing with
 /// the beam/disrupt moves and the 600 range band.
 pub fn widow2_attack_move(
@@ -2106,10 +2272,11 @@ pub fn pain_dispatch(
             }
             let n = (random * 3.0).floor() as i32;
             PainEffect {
+                // `flyer.ts` base pain: `n === 0 ? pain1 : n === 1 ? pain2 : pain3`.
                 move_name: Some(match n {
-                    0 => "flyer_move_pain3",
+                    0 => "flyer_move_pain1",
                     1 => "flyer_move_pain2",
-                    _ => "flyer_move_pain1",
+                    _ => "flyer_move_pain3",
                 }),
                 sound: Some(if n == 1 {
                     "flyer/flypain2.wav"
@@ -2149,12 +2316,12 @@ pub fn pain_dispatch(
                 "daedalus/daedpain2.wav"
             };
             PainEffect {
-                move_name: Some(if first {
-                    if light {
-                        "hover_move_pain3"
-                    } else {
-                        "hover_move_pain1"
-                    }
+                // `hover.ts` rogue pain: `!light ? pain1 : first ? pain3 : pain2`
+                // (heavy damage always takes pain1, whatever `first` drew).
+                move_name: Some(if !light {
+                    "hover_move_pain1"
+                } else if first {
+                    "hover_move_pain3"
                 } else {
                     "hover_move_pain2"
                 }),
@@ -2359,6 +2526,69 @@ pub fn run_dispatch(
 // ---------------------------------------------------------------------------
 // Frame-action execution over Q2MonsterDirector + weapons traits.
 // ---------------------------------------------------------------------------
+
+/// Optional weapons slot for the director think path (additive, default
+/// `None`). The director owns no weapons objects; the host holds them and
+/// builds this slot per think. `None` means "no weapons objects here":
+/// every trait `fire*` call is skipped and the shot is returned as a
+/// `ShotPlan` for the host to fire, while all director state writes
+/// (pause stamps, slides, summons) still apply.
+///
+/// Host integration (TS `index.ts` `think` -> `moveFrame` order):
+/// after `director.step(host)` (or the single-actor think), call
+/// [`director_think_frame_actions`] with this slot; it dispatches the
+/// move end callback at the last frame and then every `Action::Name`
+/// of the current frame, mirroring the TS action loop.
+pub struct DirectorWeaponsSlot<'a> {
+    /// `MissionPackBallistics` (`fireBlaster` / `fireRocket` seam).
+    pub ballistics: Option<&'a (dyn MissionPackBallistics + 'a)>,
+    /// `Q2MissionPackMonsterWeapons` (blaster2 / heat beam / tracker).
+    pub weapons: Option<&'a mut (dyn Q2MissionPackMonsterWeapons + 'a)>,
+}
+
+impl<'a> DirectorWeaponsSlot<'a> {
+    /// Slot with both weapons objects (`Some`/`Some`).
+    pub fn with_weapons(
+        ballistics: &'a (dyn MissionPackBallistics + 'a),
+        weapons: &'a mut (dyn Q2MissionPackMonsterWeapons + 'a),
+    ) -> Self {
+        DirectorWeaponsSlot {
+            ballistics: Some(ballistics),
+            weapons: Some(weapons),
+        }
+    }
+
+    /// Slot from optional weapons objects (the default shape the think
+    /// path uses when the host has no weapons objects in scope).
+    pub fn new(
+        ballistics: Option<&'a (dyn MissionPackBallistics + 'a)>,
+        weapons: Option<&'a mut (dyn Q2MissionPackMonsterWeapons + 'a)>,
+    ) -> Self {
+        DirectorWeaponsSlot {
+            ballistics,
+            weapons,
+        }
+    }
+
+    /// Empty slot (`None`/`None`): pure `ShotPlan` output, no trait fires.
+    pub fn none() -> Self {
+        DirectorWeaponsSlot {
+            ballistics: None,
+            weapons: None,
+        }
+    }
+
+    /// Whether both weapons objects are present.
+    pub fn has_weapons(&self) -> bool {
+        self.ballistics.is_some() && self.weapons.is_some()
+    }
+}
+
+impl Default for DirectorWeaponsSlot<'_> {
+    fn default() -> Self {
+        Self::none()
+    }
+}
 
 /// Missionpack frame-table stem for an executing classname. Flyer/hover
 /// resolve through the base stems (`flyer` / `hover` in `q2_base_frames`)
@@ -2609,11 +2839,11 @@ fn exec_state(director: &Q2MonsterDirector, actor: u32, host: &dyn Q2MonsterHost
 /// callbacks). Carrier gun/grenade/rail shots have no ballistics seam
 /// and are returned as host plans; the rocket volley fires through
 /// `MissionPackBallistics::fire_rocket`.
-fn execute_carrier_boss5(
+fn execute_carrier_boss5<'a>(
     director: &mut Q2MonsterDirector,
     actor: u32,
     host: &mut dyn Q2MonsterHost,
-    ballistics: &dyn MissionPackBallistics,
+    slot: &mut DirectorWeaponsSlot<'a>,
     st: &ExecState,
     action: &str,
 ) -> ActionOutcome {
@@ -2650,16 +2880,18 @@ fn execute_carrier_boss5(
                 };
                 let start = exec_start(host, actor, flash as usize);
                 let dir = exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0);
-                let _ = ballistics.fire_rocket(
-                    content_actor(actor),
-                    &exec_game(host),
-                    start,
-                    dir,
-                    50.0,
-                    500.0,
-                    70.0,
-                    50.0,
-                );
+                if let Some(ballistics) = slot.ballistics {
+                    let _ = ballistics.fire_rocket(
+                        content_actor(actor),
+                        &exec_game(host),
+                        start,
+                        dir,
+                        50.0,
+                        500.0,
+                        70.0,
+                        50.0,
+                    );
+                }
                 out.shots.push(ShotPlan {
                     kind: "rocket",
                     start,
@@ -2735,16 +2967,18 @@ fn execute_carrier_boss5(
                         exec_normalize(exec_add(exec_normalize(exec_sub(aim_end, start)), exec_scale(right, spread)))
                     };
                     let speed = if predictive { 750.0 } else { 500.0 };
-                    let _ = ballistics.fire_rocket(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        50.0,
-                        speed,
-                        70.0,
-                        50.0,
-                    );
+                    if let Some(ballistics) = slot.ballistics {
+                        let _ = ballistics.fire_rocket(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            50.0,
+                            speed,
+                            70.0,
+                            50.0,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "rocket",
                         start,
@@ -2874,14 +3108,14 @@ fn execute_carrier_boss5(
         }
         // `carrier_prep_spawn`: coop check, manual steering + burst.
         "carrier_prep_spawn" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierCoopCheck");
+            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
             if let Some(m) = director.get_mut(actor) {
                 m.manual_steering = true;
                 m.timestamp = host.now();
                 m.yaw_speed = 10.0;
             }
-            let mut burst = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierMachineGun");
+            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
         }
         // `carrier_start_spawn`: yaw swing, then machine gun.
@@ -2897,14 +3131,14 @@ fn execute_carrier_boss5(
                     }
                 }
             }
-            let mut burst = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierMachineGun");
+            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
         }
         // `carrier_ready_spawn`: coop, burst, hold or grow.
         "carrier_ready_spawn" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierCoopCheck");
+            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
-            let mut burst = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierMachineGun");
+            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
             let ideal = director.get(actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
             let body_yaw = host.body_yaw(actor);
@@ -2956,7 +3190,7 @@ fn execute_carrier_boss5(
                     m.enemy = Some(chosen);
                 }
                 let mut volley =
-                    execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierRocket");
+                    execute_carrier_boss5(director, actor, host, slot, st, "CarrierRocket");
                 out.shots.append(&mut volley.shots);
                 if let Some(m) = director.get_mut(actor) {
                     m.enemy = st.enemy;
@@ -2965,9 +3199,9 @@ fn execute_carrier_boss5(
         }
         // `carrier_spawn_check`: coop, burst, summon, resume.
         "carrier_spawn_check" => {
-            let mut coop = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierCoopCheck");
+            let mut coop = execute_carrier_boss5(director, actor, host, slot, st, "CarrierCoopCheck");
             out.shots.append(&mut coop.shots);
-            let mut burst = execute_carrier_boss5(director, actor, host, ballistics, st, "CarrierMachineGun");
+            let mut burst = execute_carrier_boss5(director, actor, host, slot, st, "CarrierMachineGun");
             out.shots.append(&mut burst.shots);
             if let Some(child) = director.carrier_summon(actor, host) {
                 out.summoned.push(child);
@@ -2996,12 +3230,11 @@ fn execute_carrier_boss5(
 /// The widow/widow2/turret frame-action executor (`widow.ts` /
 /// `widow2.ts` / `turret.ts`). Blaster/beam/tracker/heatmap shots fire
 /// through the weapons traits; rail/hit shots are host plans.
-fn execute_widow_turret(
+fn execute_widow_turret<'a>(
     director: &mut Q2MonsterDirector,
     actor: u32,
     host: &mut dyn Q2MonsterHost,
-    ballistics: &dyn MissionPackBallistics,
-    weapons: &mut dyn Q2MissionPackMonsterWeapons,
+    slot: &mut DirectorWeaponsSlot<'a>,
     st: &ExecState,
     action: &str,
 ) -> ActionOutcome {
@@ -3012,6 +3245,7 @@ fn execute_widow_turret(
     };
     match action {
         // `WidowBlaster` / `widow_stepshoot` (blaster + step sound).
+        // Bands are TS-exact: spawn sweep, fired predicted+clamp, run raw.
         "WidowBlaster" | "widow_stepshoot" => {
             if action == "widow_stepshoot" {
                 out.sound = Some("widow/bwstep3.wav");
@@ -3027,32 +3261,56 @@ fn execute_widow_turret(
                     let run01 = bang("rogue-widow", "run01", 24);
                     let run08 = bang("rogue-widow", "run08", 31);
                     if (sp5..=sp13).contains(&frame) {
-                        let f = 156 + (frame - sp5) as usize;
+                        // Spawn band: `angleVectorsRule({x: body.x +
+                        // native-ai.x(enemy - start), y: body.y - sweep[i]})`.
+                        // Body pitch is host-side; level monsters use 0.0.
+                        let index = (frame - sp5).max(0) as usize;
+                        let f = 156 + index;
                         let start = exec_start(host, actor, f);
-                        (f, exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0))
+                        let dir = widow_spawn_sweep_direction(
+                            0.0,
+                            host.body_yaw(actor),
+                            exec_sub(host.origin(e), start),
+                            index,
+                        );
+                        (f, dir)
                     } else if (f02a..=f20).contains(&frame) {
-                        let f = if frame == f02a { 175 } else { usize::try_from(165 + frame - bang("rogue-widow", "fired03", 62)).unwrap_or(165) };
+                        // Fired band: `predictedDirection(start, 1000, true,
+                        // random * 0.1 - 0.05)` + `+-15` error clamp.
+                        let f = if frame == f02a {
+                            175
+                        } else {
+                            usize::try_from(165 + frame - bang("rogue-widow", "fired03", 62)).unwrap_or(165)
+                        };
                         let start = exec_start(host, actor, f);
-                        (f, exec_dir(start, exec_eye(host, e), host.velocity(e), 0.05))
+                        let offset = host.random() * 0.1 - 0.05;
+                        match widow_predicted_blaster_dir(host, actor, e, start, f, offset, host.body_yaw(actor)) {
+                            // TS: `aim === null` fires nothing.
+                            None => return out,
+                            Some(dir) => (f, dir),
+                        }
                     } else if (run01..=run08).contains(&frame) {
-                        let f = 183 + (frame - run01) as usize;
+                        // Run band: TS passes `eye - start` unnormalized.
+                        let f = 183 + (frame - run01).max(0) as usize;
                         let start = exec_start(host, actor, f);
-                        (f, exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0))
+                        (f, exec_sub(exec_eye(host, e), start))
                     } else {
                         let start = exec_start(host, actor, 165);
                         (165, exec_dir(start, exec_eye(host, e), host.velocity(e), 0.05))
                     }
                 };
                 let start = exec_start(host, actor, flash);
-                let _ = weapons.fire_blaster2(
-                    content_actor(actor),
-                    &exec_game(host),
-                    start,
-                    dir,
-                    10.0 * mult,
-                    1000.0,
-                    effect,
-                );
+                if let Some(weapons) = slot.weapons.as_deref_mut() {
+                    let _ = weapons.fire_blaster2(
+                        content_actor(actor),
+                        &exec_game(host),
+                        start,
+                        dir,
+                        10.0 * mult,
+                        1000.0,
+                        effect,
+                    );
+                }
                 out.shots.push(ShotPlan {
                     kind: "blaster2",
                     start,
@@ -3074,41 +3332,41 @@ fn execute_widow_turret(
             out.sound = Some("widow/bwstep1.wav");
         }
         // `widow_attack_blaster` / gaps: pause roll + torso frame.
+        // TS: pause stamp; `setMove(attack_blaster)`; `nextFrame = torso()`.
+        // Out-of-band `torso` instead sets the post-blaster side move,
+        // clears manual steering and returns 0 (no frame redirect).
         "widow_attack_blaster" => {
             if let Some(m) = director.get_mut(actor) {
                 m.pause_time = host.now() + 1.0 + 2.0 * host.random();
             }
-            out.next_move = Some("widow_move_attack_blaster");
             let angle = st
                 .enemy
-                .map(|e| {
-                    let body = host.origin(actor);
-                    let o = host.origin(e);
-                    let yaw_e = (o[1] - body[1]).atan2(o[0] - body[0]).to_degrees();
-                    let mut a = host.body_yaw(actor) - yaw_e;
-                    if a < 0.0 {
-                        a += 360.0;
-                    }
-                    a - 180.0
-                })
+                .map(|e| widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e)))
                 .unwrap_or(0.0);
-            let idx = widow_torso_frame(angle);
-            let fired03 = bang("rogue-widow", "fired03", 62);
-            if idx == 0 {
-                // `torso` out of band: keep the frame (`|| entity.frame`).
-                out.next_frame = None;
-            } else {
-                let nf = fired03 + idx;
-                out.next_frame = Some(nf);
-                if let Some(m) = director.get_mut(actor) {
-                    m.next_frame = nf;
+            let (post, next_frame) = widow_torso(
+                angle,
+                bang("rogue-widow", "fired03", 62),
+                bang("rogue-widow", "fired20", 79),
+            );
+            match post {
+                Some(name) => {
+                    if let Some(m) = director.get_mut(actor) {
+                        m.manual_steering = false;
+                        m.next_frame = 0;
+                    }
+                    out.next_move = Some(name);
+                }
+                None => {
+                    out.next_move = Some("widow_move_attack_blaster");
+                    out.next_frame = Some(next_frame);
+                    if let Some(m) = director.get_mut(actor) {
+                        m.next_frame = next_frame;
+                    }
                 }
             }
         }
         "widow_reattack_blaster" => {
-            let mut fire = execute_widow_turret(
-                director, actor, host, ballistics, weapons, st, "WidowBlaster",
-            );
+            let mut fire = execute_widow_turret(director, actor, host, slot, st, "WidowBlaster");
             out.shots.append(&mut fire.shots);
             let move_name = st.move_name.clone();
             let post = move_name == "widow_move_attack_post_blaster_r"
@@ -3120,20 +3378,12 @@ fn execute_widow_turret(
                 out.next_move = Some("widow_move_attack_post_blaster");
             }
         }
-        // `widow_attack_rail`: side chosen by the target angle.
+        // `widow_attack_rail`: side chosen by the target angle
+        // (`targetAngle`: `body.origin - enemy.origin` direction).
         "widow_attack_rail" => {
             let angle = st
                 .enemy
-                .map(|e| {
-                    let body = host.origin(actor);
-                    let o = host.origin(e);
-                    let yaw_e = (o[1] - body[1]).atan2(o[0] - body[0]).to_degrees();
-                    let mut a = host.body_yaw(actor) - yaw_e;
-                    if a < 0.0 {
-                        a += 360.0;
-                    }
-                    a - 180.0
-                })
+                .map(|e| widow_target_angle(host.body_yaw(actor), host.origin(actor), host.origin(e)))
                 .unwrap_or(0.0);
             out.next_move = Some(
                 if angle < -15.0 {
@@ -3216,7 +3466,7 @@ fn execute_widow_turret(
         // `widow_ready_spawn` / `widow_spawn_check`: blaster + summon.
         "widow_ready_spawn" | "widow_spawn_check" => {
             let grow = action == "widow_ready_spawn";
-            let mut blast = execute_widow_turret(director, actor, host, ballistics, weapons, st, "WidowBlaster");
+            let mut blast = execute_widow_turret(director, actor, host, slot, st, "WidowBlaster");
             out.shots.append(&mut blast.shots);
             let kids = director.widow_summon(actor, host, false, grow);
             out.summoned.extend(kids);
@@ -3255,15 +3505,17 @@ fn execute_widow_turret(
                 };
                 let height = eye[2] - host.origin(e)[2];
                 let dir = exec_normalize(exec_sub([saved[0], saved[1], saved[2] + height - 10.0], start));
-                let _ = weapons.fire_heat_beam(
-                    content_actor(actor),
-                    &exec_game(host),
-                    start,
-                    dir,
-                    [0.0, 0.0, 0.0],
-                    10.0,
-                    50.0,
-                );
+                if let Some(weapons) = slot.weapons.as_deref_mut() {
+                    let _ = weapons.fire_heat_beam(
+                        content_actor(actor),
+                        &exec_game(host),
+                        start,
+                        dir,
+                        [0.0, 0.0, 0.0],
+                        10.0,
+                        50.0,
+                    );
+                }
                 out.shots.push(ShotPlan {
                     kind: "heat_beam",
                     start,
@@ -3304,15 +3556,17 @@ fn execute_widow_turret(
                     .unwrap_or(false);
                 let speed = if locked { 500.0 } else { 1200.0 };
                 let dir = exec_dir(start, exec_eye(host, e), [0.0, 0.0, 0.0], 0.0);
-                let _ = weapons.fire_tracker(
-                    content_actor(actor),
-                    &exec_game(host),
-                    start,
-                    dir,
-                    20.0,
-                    speed,
-                    if locked { Some(content_actor(e)) } else { None },
-                );
+                if let Some(weapons) = slot.weapons.as_deref_mut() {
+                    let _ = weapons.fire_tracker(
+                        content_actor(actor),
+                        &exec_game(host),
+                        start,
+                        dir,
+                        20.0,
+                        speed,
+                        if locked { Some(content_actor(e)) } else { None },
+                    );
+                }
                 out.shots.push(ShotPlan {
                     kind: "tracker",
                     start,
@@ -3424,7 +3678,7 @@ fn execute_widow_turret(
         }
         "widow2_ready_spawn" | "widow2_spawn_check" => {
             let grow = action == "widow2_ready_spawn";
-            let mut beam = execute_widow_turret(director, actor, host, ballistics, weapons, st, "Widow2Beam");
+            let mut beam = execute_widow_turret(director, actor, host, slot, st, "Widow2Beam");
             out.shots.append(&mut beam.shots);
             let kids = director.widow_summon(actor, host, true, grow);
             out.summoned.extend(kids);
@@ -3511,17 +3765,19 @@ fn execute_widow_turret(
                         host.random(),
                     );
                     let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
-                    let _ = ballistics.fire_blaster(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        20.0,
-                        if blind { 1000.0 } else { speed },
-                        8,
-                        false,
-                        0,
-                    );
+                    if let Some(ballistics) = slot.ballistics {
+                        let _ = ballistics.fire_blaster(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            20.0,
+                            if blind { 1000.0 } else { speed },
+                            8,
+                            false,
+                            0,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "blaster",
                         start,
@@ -3555,16 +3811,18 @@ fn execute_widow_turret(
                         host.random(),
                     );
                     let dir = exec_dir(start, end, [0.0, 0.0, 0.0], 0.0);
-                    let _ = ballistics.fire_rocket(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        50.0,
-                        speed,
-                        70.0,
-                        50.0,
-                    );
+                    if let Some(ballistics) = slot.ballistics {
+                        let _ = ballistics.fire_rocket(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            50.0,
+                            speed,
+                            70.0,
+                            50.0,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "rocket",
                         start,
@@ -3591,11 +3849,11 @@ fn execute_widow_turret(
 /// (`fixbot.ts` / `medic.ts` / `gekk.ts` / `stalker.ts` /
 /// `flyer.ts` / `hover.ts`). Blaster shots fire through the ballistics
 /// or weapons seams; heal/weld/revive/loogie plans go to the host.
-fn execute_support_fly(
+fn execute_support_fly<'a>(
     director: &mut Q2MonsterDirector,
     actor: u32,
     host: &mut dyn Q2MonsterHost,
-    weapons: &mut dyn Q2MissionPackMonsterWeapons,
+    slot: &mut DirectorWeaponsSlot<'a>,
     st: &ExecState,
     action: &str,
 ) -> ActionOutcome {
@@ -3617,15 +3875,17 @@ fn execute_support_fly(
             if let Some(e) = patient {
                 let start = exec_start(host, actor, 58);
                 let dir = exec_dir(start, exec_eye(host, e), host.velocity(e), 0.0);
-                let _ = weapons.fire_blaster2(
-                    content_actor(actor),
-                    &exec_game(host),
-                    start,
-                    dir,
-                    15.0,
-                    1000.0,
-                    8,
-                );
+                if let Some(weapons) = slot.weapons.as_deref_mut() {
+                    let _ = weapons.fire_blaster2(
+                        content_actor(actor),
+                        &exec_game(host),
+                        start,
+                        dir,
+                        15.0,
+                        1000.0,
+                        8,
+                    );
+                }
                 out.shots.push(ShotPlan {
                     kind: "blaster2",
                     start,
@@ -3785,15 +4045,17 @@ fn execute_support_fly(
                 let damage = if enemy_tesla { 3.0 } else { 2.0 };
                 let commander = st.mass > 400.0;
                 if commander {
-                    let _ = weapons.fire_blaster2(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        damage,
-                        1000.0,
-                        effects,
-                    );
+                    if let Some(weapons) = slot.weapons.as_deref_mut() {
+                        let _ = weapons.fire_blaster2(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            damage,
+                            1000.0,
+                            effects,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "blaster2",
                         start,
@@ -4137,15 +4399,17 @@ fn execute_support_fly(
                 };
                 if exec_visible(host, actor, e, start, end) {
                     let dir = exec_normalize(exec_sub(end, start));
-                    let _ = weapons.fire_blaster2(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        15.0,
-                        800.0,
-                        8,
-                    );
+                    if let Some(weapons) = slot.weapons.as_deref_mut() {
+                        let _ = weapons.fire_blaster2(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            15.0,
+                            800.0,
+                            8,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "blaster2",
                         start,
@@ -4268,15 +4532,17 @@ fn execute_support_fly(
                     0
                 };
                 if daedalus {
-                    let _ = weapons.fire_blaster2(
-                        content_actor(actor),
-                        &exec_game(host),
-                        start,
-                        dir,
-                        1.0,
-                        1000.0,
-                        8,
-                    );
+                    if let Some(weapons) = slot.weapons.as_deref_mut() {
+                        let _ = weapons.fire_blaster2(
+                            content_actor(actor),
+                            &exec_game(host),
+                            start,
+                            dir,
+                            1.0,
+                            1000.0,
+                            8,
+                        );
+                    }
                     out.shots.push(ShotPlan {
                         kind: "blaster2",
                         start,
@@ -4364,18 +4630,32 @@ pub fn execute_action(
     weapons: &mut dyn Q2MissionPackMonsterWeapons,
     action: &str,
 ) -> ActionOutcome {
+    let mut slot = DirectorWeaponsSlot::with_weapons(ballistics, weapons);
+    execute_action_with_slot(director, actor, host, &mut slot, action)
+}
+
+/// Execute one named frame action through the optional weapons slot.
+/// A `None` leg skips only the trait call; the shot is still recorded
+/// as a `ShotPlan` and every director state write still applies.
+pub fn execute_action_with_slot<'a>(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    slot: &mut DirectorWeaponsSlot<'a>,
+    action: &str,
+) -> ActionOutcome {
     let Some(st) = exec_state(director, actor, host) else {
         return ActionOutcome::default();
     };
     let _ = &st;
     match st.classname.as_str() {
         "monster_boss5" | "monster_carrier" => {
-            execute_carrier_boss5(director, actor, host, ballistics, &st, action)
+            execute_carrier_boss5(director, actor, host, slot, &st, action)
         }
         "monster_widow" | "monster_widow2" | "monster_turret" => {
-            execute_widow_turret(director, actor, host, ballistics, weapons, &st, action)
+            execute_widow_turret(director, actor, host, slot, &st, action)
         }
-        _ => execute_support_fly(director, actor, host, weapons, &st, action),
+        _ => execute_support_fly(director, actor, host, slot, &st, action),
     }
 }
 
@@ -4391,13 +4671,37 @@ pub fn execute_end(
     execute_action(director, actor, host, ballistics, weapons, end)
 }
 
+/// Execute a move's end callback through the optional weapons slot.
+pub fn execute_end_with_slot<'a>(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    slot: &mut DirectorWeaponsSlot<'a>,
+    end: &str,
+) -> ActionOutcome {
+    execute_action_with_slot(director, actor, host, slot, end)
+}
+
 /// Execute every frame action of the monster's current move frame.
+/// Outcomes keep the bulk contract: recorded, not applied. Use
+/// [`director_think_frame_actions`] for the applying think path.
 pub fn execute_current_frame(
     director: &mut Q2MonsterDirector,
     actor: u32,
     host: &mut dyn Q2MonsterHost,
     ballistics: &dyn MissionPackBallistics,
     weapons: &mut dyn Q2MissionPackMonsterWeapons,
+) -> Vec<ActionOutcome> {
+    let mut slot = DirectorWeaponsSlot::with_weapons(ballistics, weapons);
+    execute_current_frame_with_slot(director, actor, host, &mut slot)
+}
+
+/// Slot version of [`execute_current_frame`] (no move/frame applying).
+pub fn execute_current_frame_with_slot<'a>(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    slot: &mut DirectorWeaponsSlot<'a>,
 ) -> Vec<ActionOutcome> {
     let Some(st) = exec_state(director, actor, host) else {
         return Vec::new();
@@ -4408,8 +4712,209 @@ pub fn execute_current_frame(
     let actions = frame_actions(&st.classname, &st.move_name, st.frame);
     actions
         .into_iter()
-        .map(|a| execute_action(director, actor, host, ballistics, weapons, a))
+        .map(|a| execute_action_with_slot(director, actor, host, slot, a))
         .collect()
+}
+
+/// Apply one action outcome's move/frame to the director (`setMove` +
+/// `nextFrame`, TS `dispatch` effects). Idempotent: safe to replay the
+/// outcomes returned by the bulk executors.
+pub fn apply_outcome_next(director: &mut Q2MonsterDirector, actor: u32, outcome: &ActionOutcome) {
+    if let Some(name) = outcome.next_move {
+        director.set_move(actor, name);
+    }
+    if let Some(frame) = outcome.next_frame {
+        if let Some(m) = director.get_mut(actor) {
+            m.next_frame = frame;
+        }
+    }
+}
+
+/// Director think-path frame execution (TS `index.ts` `think` ->
+/// `moveFrame` action loop). Call after the director's think/step for
+/// the actor, with the slot holding the weapons objects when the host
+/// has them (else `DirectorWeaponsSlot::default()`). Dispatches the
+/// move end callback when the cursor sits at the last frame, then
+/// every `Action::Name` of the current frame in order, applying each
+/// outcome's move/frame immediately (TS dispatch order). Returns the
+/// executed outcomes; an unknown/non-exec species yields none.
+pub fn director_think_frame_actions<'a>(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    slot: &mut DirectorWeaponsSlot<'a>,
+) -> Vec<ActionOutcome> {
+    let mut outcomes = Vec::new();
+    let Some(before) = exec_state(director, actor, host) else {
+        return outcomes;
+    };
+    if !is_exec_species(&before.classname) {
+        return outcomes;
+    }
+    // End callback first when the cursor sits at the last frame
+    // (`moveFrame`: `frame == lastFrame && end != null` -> dispatch).
+    let end_callback = director
+        .get(actor)
+        .and_then(|m| {
+            if m.frame == m.current_move.last_frame {
+                m.current_move.end_callback.clone()
+            } else {
+                None
+            }
+        });
+    if let Some(end) = end_callback {
+        let outcome = execute_end_with_slot(director, actor, host, slot, &end);
+        apply_outcome_next(director, actor, &outcome);
+        outcomes.push(outcome);
+    }
+    // Then the current frame's actions, applied in dispatch order.
+    let Some(st) = exec_state(director, actor, host) else {
+        return outcomes;
+    };
+    let actions = frame_actions(&st.classname, &st.move_name, st.frame);
+    for action in actions {
+        let outcome = execute_action_with_slot(director, actor, host, slot, action);
+        apply_outcome_next(director, actor, &outcome);
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+// ---------------------------------------------------------------------------
+// Rogue pain round-trip (medic / hover / flyer `pain` gates).
+// ---------------------------------------------------------------------------
+
+/// Full rogue `pain` gate for medic/hover/flyer (TS `medic.ts` /
+/// `hover.ts` / `flyer.ts` + `flyer.ts` base pain), including the
+/// pre-cooldown skin stamp (`health < max/2` runs before the
+/// `painTime` guard in all three). The move/sound/clock come from
+/// [`pain_dispatch`]; this wrapper restores the skin the gate sets
+/// before an early return, so compute -> apply round-trips.
+pub fn rogue_pain_roundtrip(
+    classname: &str,
+    damage: f64,
+    random: f64,
+    skill: i32,
+    now: f64,
+    pain_time: f64,
+    mass: f64,
+    medic: bool,
+    health: f64,
+    max_health: f64,
+) -> PainEffect {
+    let mut effect = pain_dispatch(
+        classname,
+        damage,
+        random,
+        skill,
+        now,
+        pain_time,
+        0,
+        false,
+        medic,
+        false,
+        mass,
+    );
+    if health < max_health / 2.0 && effect.skin.is_none() {
+        effect.skin = Some(match classname {
+            "monster_medic" | "monster_medic_commander" if mass > 400.0 => 3,
+            _ => 1,
+        });
+    }
+    effect
+}
+
+/// Apply one [`PainEffect`] to the director + host (TS `pain` body
+/// writes): pain clock, manual/hold clears, move, sound and skin,
+/// plus the medic `finishDodge` / duck-up prefix (`medic.ts` pain:
+/// `finishDodge(context)` then `if (state.ducked) rogueDuckUp`).
+/// `rogueDuckUp`'s bounds restore has no host seam and stays
+/// host-owned.
+pub fn apply_pain_effect(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    classname: &str,
+    effect: &PainEffect,
+) {
+    if let Some(stamp) = effect.stamp_seconds {
+        if let Some(m) = director.get_mut(actor) {
+            m.pain_time = stamp;
+        }
+    }
+    if effect.clear_manual {
+        if let Some(m) = director.get_mut(actor) {
+            m.manual_steering = false;
+        }
+    }
+    if effect.clear_hold {
+        if let Some(m) = director.get_mut(actor) {
+            m.hold_frame = false;
+        }
+    }
+    if classname == "monster_medic" || classname == "monster_medic_commander" {
+        let was_ducked = director.get(actor).map(|m| m.ducked).unwrap_or(false);
+        if let Some(m) = director.get_mut(actor) {
+            m.dodging = false;
+            if m.attack_state == AttackState::Sliding {
+                m.attack_state = AttackState::Straight;
+            }
+        }
+        if was_ducked {
+            let now = host.now();
+            if let Some(m) = director.get_mut(actor) {
+                m.ducked = false;
+                m.next_duck_time = now + 0.5;
+            }
+            // `rogueDuckUp`: `canTakeDamage = true` + bounds restore
+            // (the bounds half stays host-owned).
+            host.set_can_damage(actor, true);
+        }
+    }
+    if let Some(name) = effect.move_name {
+        director.set_move(actor, name);
+    }
+    if let Some(sound) = effect.sound {
+        host.emit_sound(actor, sound);
+    }
+    if let Some(skin) = effect.skin {
+        host.set_skin(actor, skin);
+    }
+}
+
+/// Live rogue pain round-trip: read the actor's director state and
+/// the host skill/clock, compute [`rogue_pain_roundtrip`], apply it
+/// with [`apply_pain_effect`] and return the effect. Built for the
+/// medic/hover/flyer family (the gekk/boss5-only `spawnflags`/`wet`
+/// inputs default to off; other species route through
+/// [`pain_dispatch`] + [`apply_pain_effect`] directly).
+pub fn director_pain_roundtrip(
+    director: &mut Q2MonsterDirector,
+    actor: u32,
+    host: &mut dyn Q2MonsterHost,
+    damage: f64,
+) -> PainEffect {
+    let (classname, mass, pain_time, medic, health, max_health) = match director.get(actor) {
+        Some(m) => (m.classname.clone(), m.mass, m.pain_time, m.medic, m.health, m.max_health),
+        None => return PainEffect::suppressed(),
+    };
+    let now = host.now();
+    let skill = host.skill();
+    let random = host.random();
+    let effect = rogue_pain_roundtrip(
+        &classname,
+        damage,
+        random,
+        skill,
+        now,
+        pain_time,
+        mass,
+        medic,
+        health,
+        max_health,
+    );
+    apply_pain_effect(director, actor, host, &classname, &effect);
+    effect
 }
 
 // ---------------------------------------------------------------------------

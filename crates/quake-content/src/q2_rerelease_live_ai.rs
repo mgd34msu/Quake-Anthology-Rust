@@ -2,12 +2,13 @@
 //! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_live_ai;` to lib.rs (orchestrator step).
 //! Q2 rerelease monster AI + world-system live layer. Port of the think,
 //! checkAttack, attack, pain, die and enter/update state machines in
-//! `src/content/q2/rerelease/monsters/{medic,guncmdr,berserk,supertank,tank}.ts`,
+//! `src/content/q2/rerelease/monsters/{medic,guncmdr,berserk,supertank,tank,arachnid,gladiator,guardian,shambler,gunner}.ts`,
 //! `src/content/q2/rerelease/monsters/base-variants/medic.ts` and
 //! `src/content/q2/rerelease/{entities,players,triggers,goals,spawns}.ts`
 //! over the pure kernels in [`crate::q2_rerelease_berserk`],
 //! [`crate::q2_rerelease_guncmdr`], [`crate::q2_rerelease_supertank`],
-//! [`crate::q2_rerelease_tank`], [`crate::q2_rerelease_entities`],
+//! [`crate::q2_rerelease_tank`], [`crate::q2_rerelease_gunner`],
+//! [`crate::q2_rerelease_entities`],
 //! [`crate::q2_rerelease_triggers`], [`crate::q2_rerelease_spawns`],
 //! [`crate::q2_rerelease_players`], [`crate::q2_rerelease_campaign`],
 //! [`crate::q2_monster_ai`] and [`crate::q2_runtime::Q2Foundation`].
@@ -36,6 +37,10 @@ use crate::q2_rerelease_entities::{
 use crate::q2_rerelease_guncmdr::{
     CHAIN_RANGE, GUNCMDR_INITIAL_MOVE, GUNCMDR_MODEL, KICK_RANGE,
 };
+use crate::q2_rerelease_gunner::{
+    guardian_pain_ok, gunner_pain as rr_gunner_pain, shambler_pain_ok,
+    GUARDIAN_INITIAL_MOVE, GUNNER_INITIAL_MOVE, SHAMBLER_INITIAL_MOVE,
+};
 use crate::q2_rerelease_players::{
     cloak_alpha, initial_lives, COOP_RESPAWN_DELAY, COOP_RESTART_DELAY,
 };
@@ -44,7 +49,8 @@ use crate::q2_rerelease_spawns::{
     PLAYER_BOUNDS_MIN,
 };
 use crate::q2_rerelease_supertank::{
-    supertank_pain, SUPERTANK_ARMOR, SUPERTANK_CHAIN_RANGE, SUPERTANK_GRENADE_RANGE,
+    supertank_pain, ARACHNID_INITIAL_MOVE, ARACHNID_MELEE, ARACHNID_UP_ATTACK,
+    GLADIATOR_INITIAL_MOVE, SUPERTANK_ARMOR, SUPERTANK_CHAIN_RANGE, SUPERTANK_GRENADE_RANGE,
     SUPERTANK_INITIAL_MOVE,
 };
 use crate::q2_rerelease_tank::{
@@ -143,6 +149,79 @@ pub const TANK_THINK: &[&str] = &[
     "TankRocket",
     "TankMachineGun",
     "rerelease.tank_stand.Think_TankStand",
+];
+/// Arachnid named callbacks.
+pub const ARACHNID_THINK: &[&str] = &[
+    "arachnid_run",
+    "arachnid_dead",
+    "arachnid_footstep",
+    "arachnid_melee_charge",
+    "arachnid_melee_hit",
+    "arachnid_charge_rail",
+    "arachnid_rail",
+];
+/// Gladiator named callbacks (rerelease `...gladiatorDefinition.callbacks`
+/// plus rail/plasma/shrink overrides; shared by `monster_gladb`).
+pub const GLADIATOR_THINK: &[&str] = &[
+    "gladiator_run",
+    "gladiator_dead",
+    "gladiator_cleaver_swing",
+    "GaldiatorMelee",
+    "GladiatorGun",
+    "gladbGun",
+    "gladbGun_check",
+    "gladiator_shrink",
+];
+/// Guardian named callbacks (moves plus beam/boss source thinks).
+pub const GUARDIAN_THINK: &[&str] = &[
+    "guardian_run",
+    "guardian_footstep",
+    "BossExplode",
+    "guardian_atk1",
+    "guardian_atk1_charge",
+    "guardian_atk1_finish",
+    "guardian_atk2",
+    "guardian_atk2_out",
+    "guardian_fire_blaster",
+    "guardian_laser_fire",
+    "guardian_kick",
+    "guardian_dead",
+    "guardian_fire_update",
+    "beam_think",
+    "BossExplode_think",
+];
+/// Shambler named callbacks.
+pub const SHAMBLER_THINK: &[&str] = &[
+    "shambler_run",
+    "shambler_maybe_idle",
+    "shambler_windup",
+    "shambler_lightning_update",
+    "ShamblerSaveLoc",
+    "ShamblerCastLightning",
+    "shambler_melee1",
+    "shambler_melee2",
+    "sham_smash10",
+    "ShamClaw",
+    "sham_swingl9",
+    "sham_swingr9",
+    "shambler_shrink",
+    "shambler_dead",
+    "shambler_bolt_free",
+];
+/// Rerelease gunner named callbacks.
+pub const GUNNER_THINK: &[&str] = &[
+    "gunner_run",
+    "gunner_dead",
+    "GunnerGrenade",
+    "gunner_fidget",
+    "gunner_shrink",
+    "gunner_runandshoot",
+    "gunner_blind_check",
+    "GunnerFire",
+    "gunner_refire_chain",
+    "gunner_jump_now",
+    "gunner_jump2_now",
+    "gunner_jump_wait_land",
 ];
 
 /// World-system named callbacks (entities/triggers/players/goals/spawns).
@@ -562,7 +641,581 @@ pub fn tank_blind_ok(fraction: f64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Rerelease world systems: entities / triggers / players / goals / spawns.
+// Arachnid (`arachnid.ts`).
+// ---------------------------------------------------------------------------
+
+/// Arachnid `run`.
+pub fn arachnid_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "arachnid_move_stand"
+    } else {
+        "arachnid_move_run"
+    }
+}
+
+/// Arachnid `attack`: melee within 80, else up-attack when enemy 150+ above.
+pub fn arachnid_attack(distance: f64, melee_ready: bool, height_delta: f64) -> &'static str {
+    if melee_ready && distance < ARACHNID_MELEE {
+        "arachnid_melee"
+    } else if height_delta > ARACHNID_UP_ATTACK {
+        "arachnid_attack_up1"
+    } else {
+        "arachnid_attack1"
+    }
+}
+
+/// Arachnid `pain` move (coin flip). `now < painTime` gate stays host-side.
+pub fn arachnid_pain(random: f64) -> &'static str {
+    if random < 0.5 {
+        "arachnid_move_pain1"
+    } else {
+        "arachnid_move_pain2"
+    }
+}
+
+/// Arachnid `die`: gib or already dead yields no move.
+pub fn arachnid_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("arachnid_move_death")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gladiator (`gladiator.ts`) incl. gladb plasma variant.
+// ---------------------------------------------------------------------------
+
+/// Gladiator `run` (rerelease inherits base `run`).
+pub fn gladiator_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "gladiator_move_stand"
+    } else {
+        "gladiator_move_run"
+    }
+}
+
+/// Gladiator `attack`: gun only when clear shot and outside melee band.
+/// `None` defers to the melee path, mirroring the TS early return.
+pub fn gladiator_attack(
+    distance: f64,
+    melee_ready: bool,
+    clear_shot: bool,
+    is_gladb: bool,
+) -> Option<&'static str> {
+    if (distance <= 112.0 && melee_ready) || !clear_shot {
+        return None;
+    }
+    Some(if is_gladb {
+        "gladb_move_attack_gun"
+    } else {
+        "gladiator_move_attack_gun"
+    })
+}
+
+/// Gladiator `pain` move (airborne uses the air variant).
+pub fn gladiator_pain(airborne: bool) -> &'static str {
+    if airborne {
+        "gladiator_move_pain_air"
+    } else {
+        "gladiator_move_pain"
+    }
+}
+
+/// Gladiator `die`: gib or already dead yields no move.
+pub fn gladiator_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("gladiator_move_death")
+    }
+}
+
+/// Gladiator melee cooldown stamp: miss stamps `now + 1.5`, hit stamps nothing.
+pub fn gladiator_melee_stamp(hit: bool, now: f64) -> Option<f64> {
+    if hit {
+        None
+    } else {
+        Some(now + 1.5)
+    }
+}
+
+/// Gladb plasma `later` gate: frames past `attack3` fire weaker plasma.
+pub fn gladb_plasma_late(frame: i32, attack3: i32) -> bool {
+    frame > attack3
+}
+
+/// Gladb plasma damage/speed/spread: late shots are weaker.
+pub fn gladb_plasma_params(late: bool) -> (f64, f64, f64) {
+    if late {
+        (17.0, 725.0, 22.0)
+    } else {
+        (35.0, 725.0, 45.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guardian (`guardian.ts`).
+// ---------------------------------------------------------------------------
+
+/// Guardian `run`.
+pub fn guardian_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "guardian_move_stand"
+    } else {
+        "guardian_move_run"
+    }
+}
+
+/// Guardian `attack`: far laser, else kick in melee band, else spin.
+pub fn guardian_attack(distance: f64, melee_ready: bool) -> &'static str {
+    if distance > 500.0 {
+        "guardian_move_atk2_in"
+    } else if melee_ready && distance < 120.0 {
+        "guardian_move_kick"
+    } else {
+        "guardian_move_atk1_in"
+    }
+}
+
+/// Guardian `pain` gate (kernel `guardian_pain_ok` + frame window).
+pub fn guardian_pain_gate(chainfist: bool, damage: f64, random: f64) -> bool {
+    guardian_pain_ok(chainfist, damage, random)
+}
+
+/// Guardian pain frame block: spin, fire, or kick bands.
+pub fn guardian_pain_frame_blocked(
+    frame: i32,
+    spin_lo: i32,
+    spin_hi: i32,
+    fire_lo: i32,
+    fire_hi: i32,
+    kick_lo: i32,
+    kick_hi: i32,
+) -> bool {
+    (frame >= spin_lo && frame <= spin_hi)
+        || (frame >= fire_lo && frame <= fire_hi)
+        || (frame >= kick_lo && frame <= kick_hi)
+}
+
+/// Guardian `pain`: gated move or `None` when suppressed.
+pub fn guardian_pain(
+    chainfist: bool,
+    damage: f64,
+    random: f64,
+    in_window: bool,
+) -> Option<&'static str> {
+    if in_window || !guardian_pain_gate(chainfist, damage, random) {
+        return None;
+    }
+    Some("guardian_move_pain1")
+}
+
+/// Guardian `die` (unconditional death move, no gib branch).
+pub fn guardian_die_move() -> &'static str {
+    "guardian_move_death"
+}
+
+/// Guardian `atk1` timestamp: `now + 0.65 + random * 1.5`.
+pub fn guardian_atk1_timestamp(now: f64, random: f64) -> f64 {
+    now + 0.65 + random * 1.5
+}
+
+// ---------------------------------------------------------------------------
+// Shambler (`shambler.ts`).
+// ---------------------------------------------------------------------------
+
+/// Shambler `run` (`brutal` is set host-side by the caller).
+pub fn shambler_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "shambler_move_stand"
+    } else {
+        "shambler_move_run"
+    }
+}
+
+/// Shambler `brutal`: enemy is a player.
+pub fn shambler_brutal(has_enemy: bool, is_player: bool) -> bool {
+    has_enemy && is_player
+}
+
+/// Shambler ranged `attack` (lightning).
+pub fn shambler_ranged_move() -> &'static str {
+    "shambler_attack_magic"
+}
+
+/// Shambler `melee`: smash at full health or high roll, else swing hands.
+pub fn shambler_melee(random: f64, full_health: bool) -> &'static str {
+    if random > 0.6 || full_health {
+        "shambler_attack_smash"
+    } else if random > 0.3 {
+        "shambler_attack_swingl"
+    } else {
+        "shambler_attack_swingr"
+    }
+}
+
+/// Shambler `pain` gate (kernel `shambler_pain_ok` + melee frame window).
+pub fn shambler_pain_gate(chainfist: bool, damage: f64, random: f64) -> bool {
+    shambler_pain_ok(chainfist, damage, random)
+}
+
+/// Shambler pain frame block: smash/swing bands, skill-gated host-side
+/// (`skill >= 2`); host passes `in_window` already skill-gated.
+pub fn shambler_pain_frame_blocked(
+    frame: i32,
+    smash_lo: i32,
+    smash_hi: i32,
+    swingl_lo: i32,
+    swingl_hi: i32,
+    swingr_lo: i32,
+    swingr_hi: i32,
+) -> bool {
+    (frame >= smash_lo && frame <= smash_hi)
+        || (frame >= swingl_lo && frame <= swingl_hi)
+        || (frame >= swingr_lo && frame <= swingr_hi)
+}
+
+/// Shambler `pain`: gated move or `None` when suppressed.
+pub fn shambler_pain(
+    chainfist: bool,
+    damage: f64,
+    random: f64,
+    in_window: bool,
+) -> Option<&'static str> {
+    if in_window || !shambler_pain_gate(chainfist, damage, random) {
+        return None;
+    }
+    Some("shambler_move_pain")
+}
+
+/// Shambler `die`: gib or already dead yields no move.
+pub fn shambler_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("shambler_move_death")
+    }
+}
+
+/// Shambler swing follow-up: within 80 and coin flip chains the opposite hand.
+pub fn shambler_swing_chain(distance: f64, random: f64) -> bool {
+    distance < 80.0 && random < 0.5
+}
+
+// ---------------------------------------------------------------------------
+// Gunner (`gunner.ts` rerelease).
+// ---------------------------------------------------------------------------
+
+/// Rerelease gunner `run` (base `run` over the rerelease table).
+pub fn gunner_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "gunner_move_stand"
+    } else {
+        "gunner_move_run"
+    }
+}
+
+/// Rerelease gunner `pain` (kernel `rr_gunner_pain`).
+pub fn gunner_pain_move(damage: f64) -> &'static str {
+    rr_gunner_pain(damage)
+}
+
+/// Rerelease gunner `die`: gib or already dead yields no move.
+pub fn gunner_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("gunner_move_death")
+    }
+}
+
+/// Rerelease gunner `attack` (non-blind): chain on cooldown or close clear
+/// shot, else grenade when ready and coin passes, else chain on clear.
+pub fn gunner_attack(
+    distance: f64,
+    timestamp: f64,
+    now: f64,
+    clear_chain: bool,
+    grenade_ready: bool,
+    random: f64,
+    choose_grenade2: bool,
+) -> Option<&'static str> {
+    if timestamp > now || (distance <= 175.0 && clear_chain) {
+        return Some("gunner_move_attack_chain");
+    }
+    if timestamp <= now && random <= 0.5 && grenade_ready {
+        return Some(if choose_grenade2 {
+            "gunner_move_attack_grenade2"
+        } else {
+            "gunner_move_attack_grenade"
+        });
+    }
+    if clear_chain {
+        return Some("gunner_move_attack_chain");
+    }
+    None
+}
+
+/// Rerelease gunner blind `attack`: tiered chance, grenade-only on success.
+pub fn gunner_blind_attack(
+    blind_delay: f64,
+    choice: f64,
+    target_empty: bool,
+    grenade_ready: bool,
+    choose_grenade2: bool,
+) -> Option<&'static str> {
+    let chance = if blind_delay < 1.0 {
+        1.0
+    } else if blind_delay < 7.5 {
+        0.4
+    } else {
+        0.1
+    };
+    if target_empty || choice > chance {
+        return None;
+    }
+    if grenade_ready {
+        Some(if choose_grenade2 {
+            "gunner_move_attack_grenade2"
+        } else {
+            "gunner_move_attack_grenade"
+        })
+    } else {
+        None
+    }
+}
+
+/// Rerelease gunner blind chance tiers (shared with tank blind law).
+pub fn gunner_blind_chance(delay: f64) -> f64 {
+    blind_chance(delay)
+}
+
+/// Rerelease gunner `refire_chain`: alive, visible, coin flip continues.
+pub fn gunner_refire_chain(alive: bool, visible: bool, random: f64) -> &'static str {
+    if alive && visible && random <= 0.5 {
+        "gunner_move_fire_chain"
+    } else {
+        "gunner_move_endfire_chain"
+    }
+}
+
+/// Rerelease gunner `fidget`: only off stand ground and rare roll.
+pub fn gunner_fidget(stand_ground: bool, random: f64) -> bool {
+    !stand_ground && random <= 0.05
+}
+
+/// Rerelease gunner grenade flash id (frame banded).
+pub fn gunner_grenade_flash(frame: i32, attak105: i32, attak108: i32, attak111: i32) -> i32 {
+    if frame == attak105 {
+        53
+    } else if frame == attak108 {
+        54
+    } else if frame == attak111 {
+        55
+    } else {
+        56
+    }
+}
+
+/// Rerelease gunner jumping gate.
+pub fn gunner_jumping(move_name: &str) -> bool {
+    matches!(move_name, "gunner_move_jump" | "gunner_move_jump2")
+}
+
+/// Rerelease gunner shooting gate (duck/sidestep suppression).
+pub fn gunner_shooting(move_name: &str) -> bool {
+    matches!(
+        move_name,
+        "gunner_move_attack_chain"
+            | "gunner_move_fire_chain"
+            | "gunner_move_attack_grenade"
+            | "gunner_move_attack_grenade2"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tank (`tank.ts` rerelease) augment: run, blind, pain, die, reattack.
+// ---------------------------------------------------------------------------
+
+/// Tank `run` (rerelease inherits base `run` via `tank_run_move`).
+pub fn tank_run(stand_ground: bool, current_move: &str) -> &'static str {
+    crate::q2_base_monsters::tank_run_move(stand_ground, current_move)
+}
+
+/// Tank `brutal`: enemy is a player.
+pub fn tank_brutal(has_enemy: bool, is_player: bool) -> bool {
+    has_enemy && is_player
+}
+
+/// Tank counter-strike gate: target at or below zero health.
+pub fn tank_strike(enemy_health: f64) -> bool {
+    enemy_health <= 0.0
+}
+
+/// Tank blind `attack`: tiered chance, rocket/blaster pick on success.
+pub fn tank_blind_attack(
+    blind_delay: f64,
+    choice: f64,
+    target_empty: bool,
+    clear_rocket: bool,
+    clear_blaster: bool,
+    random: f64,
+) -> Option<&'static str> {
+    let chance = blind_chance(blind_delay);
+    if target_empty || choice > chance {
+        return None;
+    }
+    if !clear_rocket && !clear_blaster {
+        return None;
+    }
+    let use_rocket = if clear_rocket && clear_blaster {
+        random < 0.5
+    } else {
+        clear_rocket
+    };
+    Some(if use_rocket {
+        "tank_move_attack_fire_rocket"
+    } else {
+        "tank_move_attack_blast"
+    })
+}
+
+/// Tank `pain` gate (chainfist-aware, pre frame-window check).
+pub fn tank_pain_gate(chainfist: bool, damage: f64, random: f64) -> bool {
+    if !chainfist && damage <= 10.0 {
+        return false;
+    }
+    if !chainfist && damage <= 30.0 && random > 0.2 {
+        return false;
+    }
+    true
+}
+
+/// Tank `pain`: gated move or `None` when suppressed.
+pub fn tank_pain(
+    chainfist: bool,
+    damage: f64,
+    random: f64,
+    in_window: bool,
+) -> Option<&'static str> {
+    if in_window || !tank_pain_gate(chainfist, damage, random) {
+        return None;
+    }
+    let kind = pain_kind(chainfist, damage, false);
+    Some(match kind {
+        1 => "tank_move_pain1",
+        2 => "tank_move_pain2",
+        3 => "tank_move_pain3",
+        _ => return None,
+    })
+}
+
+/// Tank `die`: gib or already dead yields no move.
+pub fn tank_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("tank_move_death")
+    }
+}
+
+/// Tank `reattack_blaster` (rerelease: no skill gate, manual-steer flush).
+pub fn tank_reattack_blaster(
+    manual_steering: bool,
+    visible: bool,
+    alive: bool,
+    random: f64,
+) -> &'static str {
+    if manual_steering {
+        return "tank_move_attack_post_blast";
+    }
+    if visible && alive && random <= 0.6 {
+        "tank_move_reattack_blast"
+    } else {
+        "tank_move_attack_post_blast"
+    }
+}
+
+/// Tank `refire_rocket` (rerelease: no skill gate, manual-steer flush).
+pub fn tank_refire_rocket(
+    manual_steering: bool,
+    visible: bool,
+    alive: bool,
+    random: f64,
+) -> &'static str {
+    if manual_steering {
+        return "tank_move_attack_post_rocket";
+    }
+    if alive && visible && random <= 0.4 {
+        "tank_move_attack_fire_rocket"
+    } else {
+        "tank_move_attack_post_rocket"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Supertank (`supertank.ts` rerelease) augment: run, pain gate, die, reattack.
+// ---------------------------------------------------------------------------
+
+/// Supertank `run`.
+pub fn supertank_run(stand_ground: bool) -> &'static str {
+    if stand_ground {
+        "supertank_move_stand"
+    } else {
+        "supertank_move_run"
+    }
+}
+
+/// Supertank `pain` gate (chainfist-aware, pre frame-window check).
+pub fn supertank_pain_gate(chainfist: bool, damage: f64, random: f64) -> bool {
+    if !chainfist && damage <= 25.0 && random < 0.2 {
+        return false;
+    }
+    true
+}
+
+/// Supertank `pain` frame block: rocket band, host supplies frame indices.
+pub fn supertank_pain_frame_blocked(frame: i32, lo: i32, hi: i32) -> bool {
+    frame >= lo && frame <= hi
+}
+
+/// Supertank `die`: gib or already dead yields no move; boss flag keeps death.
+pub fn supertank_die_move(should_gib: bool, already_dead: bool) -> Option<&'static str> {
+    if should_gib || already_dead {
+        None
+    } else {
+        Some("supertank_move_death")
+    }
+}
+
+/// Supertank `reattack1`: timestamp or coin keeps the chain firing.
+pub fn supertank_reattack(
+    visible: bool,
+    timestamp: f64,
+    now: f64,
+    random: f64,
+) -> &'static str {
+    if visible && (timestamp >= now || random < 0.3) {
+        "supertank_move_attack1"
+    } else {
+        "supertank_move_end_attack1"
+    }
+}
+
+/// Supertank `BossLoop`: decrements count, then clears the N64 flag.
+pub fn supertank_boss_loop(spawnflags: i32, count: i32) -> (i32, i32) {
+    if (spawnflags & 16) == 0 {
+        return (spawnflags, count);
+    }
+    if count != 0 {
+        (spawnflags, count - 1)
+    } else {
+        (spawnflags & !16, count)
+    }
+}
+
+/// Rerelease world systems: entities / triggers / players / goals / spawns.
 // ---------------------------------------------------------------------------
 
 /// Entities enter: whether `Q2RereleaseEntities::spawn` handles a classname.
@@ -745,6 +1398,12 @@ pub fn live_registrations() -> Vec<(&'static str, &'static str, &'static str)> {
             "tank_reattack_blaster",
             "tank_move_stand",
         ),
+        ("monster_arachnid", "arachnid_run", ARACHNID_INITIAL_MOVE),
+        ("monster_gladiator", "gladiator_run", GLADIATOR_INITIAL_MOVE),
+        ("monster_gladb", "gladiator_run", GLADIATOR_INITIAL_MOVE),
+        ("monster_guardian", "guardian_run", GUARDIAN_INITIAL_MOVE),
+        ("monster_shambler", "shambler_run", SHAMBLER_INITIAL_MOVE),
+        ("monster_gunner", "gunner_run", GUNNER_INITIAL_MOVE),
     ]
 }
 
@@ -959,7 +1618,7 @@ mod live_ai_tests {
     #[test]
     fn registration() {
         let rows = live_registrations();
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), 14);
         assert!(is_live("monster_guncmdr"));
         assert!(is_live("misc_flare"));
         assert!(!is_live("nope"));

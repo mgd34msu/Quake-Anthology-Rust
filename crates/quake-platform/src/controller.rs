@@ -1565,6 +1565,45 @@ impl<H: ControllerHost> SdlControllers<H> {
         Ok(std::mem::take(&mut self.pending))
     }
 
+    /// Live polling loop over the host trait (`pollEvents` driven to idle).
+    ///
+    /// TS `InputRouter::pump` calls `pollEvents` once per frame; the
+    /// `collect` step already drains the `SDL_PeepEvents` queue for
+    /// `0x650..=0x66f` in one pass. This loop repeats that `collect`
+    /// step until the queue is idle so a `discover` (hotplug) that
+    /// enqueues further events within the same frame is fully drained
+    /// without the caller having to invoke `poll_events` again.
+    /// Behavior is bounded by the host: each `collect` round consumes
+    /// the host's current event batch, so the loop terminates when
+    /// the host has no more events.
+    pub fn poll_live(&mut self) -> Result<Vec<ControllerEvent>, String> {
+        self.require_open()?;
+        let mut all = Vec::new();
+        loop {
+            self.collect()?;
+            if self.pending.is_empty() {
+                break;
+            }
+            all.extend(std::mem::take(&mut self.pending));
+        }
+        Ok(all)
+    }
+
+    /// Bounded variant of [`poll_live`]: at most `max_rounds`
+    /// `collect` rounds, for callers that need a frame-budget cap.
+    pub fn poll_live_bounded(&mut self, max_rounds: usize) -> Result<Vec<ControllerEvent>, String> {
+        self.require_open()?;
+        let mut all = Vec::new();
+        for _ in 0..max_rounds {
+            self.collect()?;
+            if self.pending.is_empty() {
+                break;
+            }
+            all.extend(std::mem::take(&mut self.pending));
+        }
+        Ok(all)
+    }
+
     /// `addMapping` in `controller.ts`.
     pub fn add_mapping(&mut self, mapping: &str) -> Result<MappingOutcome, String> {
         self.require_open()?;

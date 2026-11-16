@@ -1709,6 +1709,9 @@ pub struct UnifiedServerPeer {
     last_submitted_input: f64,
     required_reliable: u32,
     closing: bool,
+    /// Declarations already queued for this peer (`Peer.resources`
+    /// in `unified-server.ts`): resources are announced once.
+    resources: HashSet<String>,
 }
 
 /// `poll` outcome: authoritative commands for the simulation step plus
@@ -1824,6 +1827,7 @@ impl UnifiedServerNetwork {
         max_clients: usize,
     ) -> Result<(), String> {
         peer.ready = false;
+        peer.resources.clear();
         peer.last_queued_input = -1.0;
         peer.last_submitted_input = -1.0;
         let control = UnifiedControl::Offer {
@@ -2120,6 +2124,7 @@ impl UnifiedServerNetwork {
                     last_submitted_input: -1.0,
                     required_reliable: 0,
                     closing: false,
+                    resources: HashSet::new(),
                 };
                 let epoch = self.epoch;
                 let digest = self.composition.digest.clone();
@@ -2243,6 +2248,71 @@ impl UnifiedServerNetwork {
         Ok(outgoing)
     }
 
+    /// `publish` with the resources leg (`unified-server.ts`):
+    /// resolves permitted sound events through the declared-content
+    /// lookup, queues `resources` controls for keys this peer has
+    /// not seen, then runs the frame leg behind the reliable prefix.
+    pub fn publish_with_resources(
+        &mut self,
+        frame: u64,
+        output_events: &[SimulationEvent],
+        presentations: &[SimulationPresentation],
+        now: u64,
+        resolve: &dyn Fn(&str) -> Option<UnifiedResourceKey>,
+    ) -> Result<Vec<(NetworkAddress, Vec<u8>)>, String> {
+        self.now = now;
+        let mut outgoing = Vec::new();
+        let tokens: Vec<String> = self.peers.keys().cloned().collect();
+        for token in tokens {
+            let (player, acknowledged) = match self.peers.get(&token) {
+                Some(peer) if peer.ready && !peer.closing => {
+                    match &peer.player {
+                        Some(player) => (player.clone(), peer.last_submitted_input),
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let fresh = self.host.resources(&player, output_events, resolve)?;
+            let mut fresh_ids = Vec::new();
+            let mut fresh_keys = Vec::new();
+            for key in fresh {
+                let id = resource_id(&key)?;
+                let seen = self
+                    .peers
+                    .get(&token)
+                    .map(|peer| peer.resources.contains(&id))
+                    .unwrap_or(true);
+                if !seen {
+                    fresh_ids.push(id);
+                    fresh_keys.push(key);
+                }
+            }
+            if !fresh_keys.is_empty() {
+                if let Some(peer) = self.peers.get_mut(&token) {
+                    for id in &fresh_ids {
+                        peer.resources.insert(id.clone());
+                    }
+                }
+                let control = UnifiedControl::Resources {
+                    epoch: self.epoch,
+                    resources: fresh_keys,
+                };
+                let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
+                Self::queue_control(peer, &control)?;
+            }
+            let host_frame = self.host.frame(&player, acknowledged, frame, output_events, presentations)?;
+            let payload = frame_payload(&host_frame, &player);
+            let encoded = encode_frame(&payload);
+            let peer = self.peers.get_mut(&token).ok_or("unknown peer")?;
+            peer.channel.queue_frame(&encoded, peer.required_reliable)?;
+            let address = peer.address.clone();
+            let flushed = Self::flush_peer(peer, now)?;
+            outgoing.extend(flushed.into_iter().map(|datagram| (address.clone(), datagram)));
+        }
+        Ok(outgoing)
+    }
+
     /// `disconnectClient` (`unified-server.ts`).
     pub fn disconnect_client(&mut self, client: &ClientId, reason: &str, now: u64) -> Vec<(NetworkAddress, Vec<u8>)> {
         let token = self
@@ -2327,6 +2397,105 @@ impl UnifiedServerNetwork {
 /// NetQuake burst collapse (`UnifiedServerNetwork.poll`): one command
 /// per server frame; a burst replays the frame's elapsed time, so only
 /// the latest survives (impulse/arsenal merged from the burst).
+/// Session composition over a live datagram transport: the host
+/// mirror of `remote_application::TransportSessionLoop`.
+/// `step` drains the transport into `poll` and sends every outgoing
+/// datagram back; `publish` runs the host frame legs over the same
+/// transport. The in-process `poll`/`publish` methods stay the wire
+/// seam for tests; this loop is the live-socket composition.
+/// SOCKS/DNS live legs come from
+/// [`crate::net_transports::LiveUdpTransport`] (which implements
+/// the same `DatagramTransport` seam).
+pub struct UnifiedServerSessionLoop<T: crate::net_transports::DatagramTransport> {
+    server: UnifiedServerNetwork,
+    transport: T,
+}
+
+impl<T: crate::net_transports::DatagramTransport> UnifiedServerSessionLoop<T> {
+    /// Wrap a server network in a transport loop.
+    pub fn new(server: UnifiedServerNetwork, transport: T) -> Self {
+        Self { server, transport }
+    }
+
+    /// Borrow the server network.
+    pub fn server(&self) -> &UnifiedServerNetwork {
+        &self.server
+    }
+
+    /// Mutable server network (admit/peer inspection).
+    pub fn server_mut(&mut self) -> &mut UnifiedServerNetwork {
+        &mut self.server
+    }
+
+    /// Mutable transport (SOCKS setup, heartbeat sends).
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// One session tick: drain the transport, drive the server,
+    /// deliver every outgoing datagram. Transport errors are logged
+    /// like `Unified transport: ...` in `unified-server.ts`;
+    /// oversize drops are never surfaced to the host.
+    pub fn step(&mut self, now: u64) -> UnifiedPollOutcome {
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut incoming = Vec::new();
+        loop {
+            let Some(event) = self.transport.poll() else {
+                break;
+            };
+            match event {
+                ReceiveEvent::Packet { from, payload, .. } => incoming.push((from, payload)),
+                ReceiveEvent::Error { message } => {
+                    self.server.logs.push(format!("Unified transport: {message}"));
+                }
+                ReceiveEvent::Dropped { .. } => {}
+            }
+        }
+        let outcome = self.server.poll(&incoming, now);
+        for (address, datagram) in &outcome.outgoing {
+            if let Err(error) = self.transport.send(address, datagram) {
+                self.server
+                    .logs
+                    .push(format!("Unified transport send failed: {error}"));
+            }
+        }
+        outcome
+    }
+
+    /// Publish leg over the transport (`unified-server.ts`
+    /// `publish`): build per-player frames and send them.
+    pub fn publish(
+        &mut self,
+        frame: u64,
+        output_events: &[SimulationEvent],
+        presentations: &[SimulationPresentation],
+        now: u64,
+    ) -> Result<(), String> {
+        let outgoing = self.server.publish(frame, output_events, presentations, now)?;
+        for (address, datagram) in &outgoing {
+            self.transport.send(address, datagram)?;
+        }
+        Ok(())
+    }
+
+    /// `disconnectClient` over the transport: queue the disconnect
+    /// and send it immediately.
+    pub fn disconnect_client(&mut self, client: &ClientId, reason: &str, now: u64) -> Result<(), String> {
+        let outgoing = self.server.disconnect_client(client, reason, now);
+        for (address, datagram) in &outgoing {
+            self.transport.send(address, datagram)?;
+        }
+        Ok(())
+    }
+
+    /// `close`: retire every peer, then close the transport.
+    pub fn close(&mut self) -> Result<(), String> {
+        let result = self.server.close();
+        self.transport.close();
+        result
+    }
+}
+
 fn collapse_commands(pending: Vec<ActorCommand>) -> Vec<ActorCommand> {
     let mut selected: Vec<ActorCommand> = Vec::new();
     let mut latest: HashMap<u32, usize> = HashMap::new();

@@ -29,7 +29,7 @@ use crate::q2_monster_ai::{
     step_backtracks, turret_aim_clamp, turret_lead_end, wet_corpse_contents,
     AttackChanceProfile, normal_attack_chances,
 };
-use crate::q2_rerelease_frames::{Ai, Q2Move as FrameMove};
+use crate::q2_rerelease_frames::{Action as FrameAction, Ai, Q2Move as FrameMove};
 use crate::q2_rerelease_live_ai as rr_ai;
 
 // ---------------------------------------------------------------------------
@@ -312,6 +312,65 @@ pub trait Q2MonsterHost {
         let _ = actor;
         false
     }
+    // Muzzle-flash seam (`infantry.ts` `machineGun` / `soldier.ts` `fire`
+    // `game.host.emit({ kind: "monster-muzzleflash", ... })`): the director
+    // reports flash/origin/direction; the host shows it. Default no-op so
+    // existing hosts keep compiling.
+    fn emit_muzzleflash(&mut self, actor: u32, flash: usize, origin: [f64; 3], direction: [f64; 3]) {
+        let _ = (actor, flash, origin, direction);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weapons/ballistics provider slot (TS `MonsterWeapons` / `Q2Ballistics`)
+// ---------------------------------------------------------------------------
+
+/// One shot decided or fired by a frame action (`fire*` callbacks in
+/// `infantry.ts` / `soldier.ts` and base `monsters/*.ts`). Mirrors the
+/// `ShotPlan` records in `q2_base_monster_live` / `q2_rerelease_variant_defs`
+/// / `q2_missionpack_live_ai`; `kind` records the TS fire call
+/// (`hit` / `bullet` / `blaster` / `shotgun` / `rocket` / `grenade` / `rail`
+/// / `bfg`, plus missionpack remainder kinds when routed here).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotPlan {
+    pub kind: &'static str,
+    pub start: [f64; 3],
+    pub direction: [f64; 3],
+    pub damage: f64,
+    pub speed: f64,
+    pub effects: i32,
+    pub radius: f64,
+    pub radius_damage: f64,
+    pub kick: f64,
+    pub enemy: Option<u32>,
+}
+
+impl ShotPlan {
+    pub fn plan(kind: &'static str, start: [f64; 3], direction: [f64; 3]) -> Self {
+        ShotPlan {
+            kind,
+            start,
+            direction,
+            damage: 0.0,
+            speed: 0.0,
+            effects: 0,
+            radius: 0.0,
+            radius_damage: 0.0,
+            kick: 0.0,
+            enemy: None,
+        }
+    }
+}
+
+/// Weapons/ballistics provider (`monsters/types.ts` `MonsterWeapons` =
+/// `Pick<Q2Ballistics, "fireBullet"|"fireShotgun"|"fireBlaster"|"fireHit"|
+/// "fireRocket"|"fireGrenade"|"fireRail"|"fireBfg">`). The director builds
+/// [`ShotPlan`] records from frame actions and executes them through this
+/// seam when installed; `fire_shot` dispatches on `shot.kind` to the matching
+/// `Q2Ballistics::fire_*` kernel. Default director slot is `None`, which
+/// preserves the current think behavior (frame actions are ignored).
+pub trait Q2MonsterWeaponsProvider {
+    fn fire_shot(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, shot: &ShotPlan);
 }
 
 // ---------------------------------------------------------------------------
@@ -348,19 +407,29 @@ pub struct MonsterMoveDef {
     pub ai_per_frame: Vec<String>,
     /// Per-frame `runAi` distance in first..=last order (`moves.ts` `distance`).
     pub distances_per_frame: Vec<f64>,
+    /// Per-frame `Action::Name` callbacks in first..=last order
+    /// (`moves.ts` `actions`; `fire*` dispatched by `think` when a weapons
+    /// provider is installed).
+    pub actions_per_frame: Vec<Vec<String>>,
+    /// Per-frame `Action::NextFrame` redirect in first..=last order
+    /// (`{ kind: "nextframe", frame }`), `None` when the frame has none.
+    pub next_frames_per_frame: Vec<Option<i32>>,
     /// Charge-slide `sidestepScale` (`moves.ts` `sidestepScale`).
     pub sidestep_scale: f64,
 }
 
 impl MonsterMoveDef {
     pub fn simple(name: &str, first: i32, last: i32, ai: &str) -> Self {
+        let frames = (last - first + 1).max(1) as usize;
         Self {
             name: name.to_string(),
             first_frame: first,
             last_frame: last,
             end_callback: None,
-            ai_per_frame: vec![ai.to_string(); (last - first + 1).max(1) as usize],
-            distances_per_frame: vec![0.0; (last - first + 1).max(1) as usize],
+            ai_per_frame: vec![ai.to_string(); frames],
+            distances_per_frame: vec![0.0; frames],
+            actions_per_frame: vec![Vec::new(); frames],
+            next_frames_per_frame: vec![None; frames],
             sidestep_scale: 0.0,
         }
     }
@@ -382,6 +451,14 @@ impl MonsterMoveDef {
     fn distance_for(&self, frame: i32) -> f64 {
         let idx = (frame - self.first_frame).clamp(0, (self.distances_per_frame.len().saturating_sub(1)) as i32) as usize;
         *self.distances_per_frame.get(idx).unwrap_or(&0.0)
+    }
+    pub fn actions_for(&self, frame: i32) -> Vec<String> {
+        let idx = (frame - self.first_frame).clamp(0, (self.actions_per_frame.len().saturating_sub(1)) as i32) as usize;
+        self.actions_per_frame.get(idx).cloned().unwrap_or_default()
+    }
+    pub fn next_frame_for(&self, frame: i32) -> Option<i32> {
+        let idx = (frame - self.first_frame).clamp(0, (self.next_frames_per_frame.len().saturating_sub(1)) as i32) as usize;
+        self.next_frames_per_frame.get(idx).copied().flatten()
     }
 }
 
@@ -531,6 +608,9 @@ pub struct StepOutcome {
     pub found_target: Option<u32>,
     pub moved_yaw: f64,
     pub scheduled_delay: f64,
+    /// Frame-action shots fired this tick (empty when no weapons provider
+    /// is installed; default `None` slot preserves the no-fire behavior).
+    pub shots: Vec<ShotPlan>,
 }
 
 // ---------------------------------------------------------------------------
@@ -610,7 +690,37 @@ fn move_def_from_frame_move(m: &FrameMove) -> MonsterMoveDef {
         })
         .collect();
     let distances: Vec<f64> = m.frames.iter().map(|f| f.distance).collect();
+    let actions: Vec<Vec<String>> = m
+        .frames
+        .iter()
+        .map(|f| {
+            f.actions
+                .iter()
+                .filter_map(|a| match a {
+                    FrameAction::Name(n) => Some((*n).to_string()),
+                    FrameAction::NextFrame(_) => None,
+                })
+                .collect()
+        })
+        .collect();
+    let next_frames: Vec<Option<i32>> = m
+        .frames
+        .iter()
+        .map(|f| {
+            f.actions
+                .iter()
+                .filter_map(|a| match a {
+                    FrameAction::NextFrame(n) => Some(*n),
+                    FrameAction::Name(_) => None,
+                })
+                .next()
+        })
+        .collect();
     let frames_len = (m.last - m.first + 1).max(1) as usize;
+    let mut actions = actions;
+    actions.resize(frames_len, Vec::new());
+    let mut next_frames = next_frames;
+    next_frames.resize(frames_len, None);
     MonsterMoveDef {
         name: m.name.to_string(),
         first_frame: m.first,
@@ -628,6 +738,8 @@ fn move_def_from_frame_move(m: &FrameMove) -> MonsterMoveDef {
             v.resize(frames_len, 0.0);
             v
         },
+        actions_per_frame: actions,
+        next_frames_per_frame: next_frames,
         sidestep_scale: m.sidestep,
     }
 }
@@ -688,6 +800,26 @@ pub fn resolve_move_def(
         }
     }
     if kind == "infantry" || kind == "soldier" {
+        // Foundation tables carry the real per-frame AI/distances/actions
+        // (`q2_foundation_moves`, from `moves.ts`); prefer them so `think`
+        // sees `fire*` callbacks. Fall back to the range-only tables when
+        // the name is absent there (keeps frame numbers for new moves).
+        let foundation_table = if rerelease {
+            if kind == "infantry" {
+                "rerelease_infantryMoves"
+            } else {
+                "rerelease_soldierMoves"
+            }
+        } else if kind == "infantry" {
+            "classic_infantryMoves"
+        } else {
+            "classic_soldierMoves"
+        };
+        if let Some(m) = crate::q2_foundation_moves::foundation_move(foundation_table, name) {
+            let mut def = move_def_from_frame_move(m);
+            def.end_callback = foundation_end_callback(name, rerelease);
+            return def;
+        }
         let moves = if rerelease {
             if kind == "infantry" {
                 crate::q2_monster_moves::RERELEASE_INFANTRY_MOVES
@@ -1772,6 +1904,10 @@ pub struct Q2MonsterDirector {
     pending_damage: HashMap<u32, (f64, f64)>,
     /// Power-armor stamp deadlines (`notePowerArmor`).
     power_armor_until: HashMap<u32, f64>,
+    /// Optional weapons/ballistics provider (`MonsterWeapons` =
+    /// `Pick<Q2Ballistics, ...>`). `None` (default) preserves the current
+    /// think behavior: frame actions are ignored and no shots fire.
+    weapons_provider: Option<Box<dyn Q2MonsterWeaponsProvider>>,
 }
 
 impl Q2MonsterDirector {
@@ -1787,6 +1923,7 @@ impl Q2MonsterDirector {
             player_origins: HashMap::new(),
             pending_damage: HashMap::new(),
             power_armor_until: HashMap::new(),
+            weapons_provider: None,
         };
         for def in q2_all_monster_definitions(rerelease) {
             dir.definitions.insert(def.classname.to_string(), def);
@@ -1797,6 +1934,49 @@ impl Q2MonsterDirector {
     pub fn with_profile(mut self, profile: AttackChanceProfile) -> Self {
         self.profile = profile;
         self
+    }
+
+    /// Install the weapons/ballistics provider (builder form,
+    /// `MonsterWeapons` ctor arg in TS `new Q2Monsters(weapons, ...)`).
+    pub fn with_weapons_provider(mut self, provider: Box<dyn Q2MonsterWeaponsProvider>) -> Self {
+        self.weapons_provider = Some(provider);
+        self
+    }
+
+    /// Install the weapons/ballistics provider (mut form).
+    pub fn install_weapons_provider(&mut self, provider: Box<dyn Q2MonsterWeaponsProvider>) {
+        self.weapons_provider = Some(provider);
+    }
+
+    /// Install the weapons/ballistics provider (setter form).
+    pub fn set_weapons_provider(&mut self, provider: Option<Box<dyn Q2MonsterWeaponsProvider>>) {
+        self.weapons_provider = provider;
+    }
+
+    /// Builder alias for [`Q2MonsterDirector::with_weapons_provider`].
+    pub fn with_weapons(mut self, provider: Box<dyn Q2MonsterWeaponsProvider>) -> Self {
+        self.weapons_provider = Some(provider);
+        self
+    }
+
+    /// Mut alias for [`Q2MonsterDirector::install_weapons_provider`].
+    pub fn install_weapons(&mut self, provider: Box<dyn Q2MonsterWeaponsProvider>) {
+        self.weapons_provider = Some(provider);
+    }
+
+    /// Setter alias for [`Q2MonsterDirector::set_weapons_provider`].
+    pub fn set_weapons(&mut self, provider: Option<Box<dyn Q2MonsterWeaponsProvider>>) {
+        self.weapons_provider = provider;
+    }
+
+    /// Whether a weapons/ballistics provider is installed.
+    pub fn has_weapons_provider(&self) -> bool {
+        self.weapons_provider.is_some()
+    }
+
+    /// Remove the weapons/ballistics provider (back to default `None`).
+    pub fn clear_weapons_provider(&mut self) {
+        self.weapons_provider = None;
     }
 
     /// Register a species definition (`Q2Monsters::register`).
@@ -2357,6 +2537,7 @@ impl Q2MonsterDirector {
                 found_target: outcome.4,
                 moved_yaw: outcome.5,
                 scheduled_delay: delay,
+                shots: outcome.6,
             });
         }
         outcomes
@@ -2368,14 +2549,14 @@ impl Q2MonsterDirector {
         &mut self,
         actor: u32,
         host: &mut dyn Q2MonsterHost,
-    ) -> (i32, String, String, Option<AttackState>, Option<u32>, f64) {
+    ) -> (i32, String, String, Option<AttackState>, Option<u32>, f64, Vec<ShotPlan>) {
         // Pain/die sync before the frame runner (TS `sourcePain`/`sourceDie`).
         self.sync_damage_and_death(actor, host);
         // Mission combat route (`index.ts` `think` before `moveFrame`).
         self.apply_combat_route(actor, host);
         // Advance the frame runner, then run the frame AI (`M_MoveFrame` +
         // `runAi`: stand/walk/run/charge/move/turn).
-        let (_frame0, _move0, ai, _moved, distance) = self.move_frame(actor, host);
+        let (_frame0, _move0, ai, moved, distance) = self.move_frame(actor, host);
         // Link-count ground check + per-think categorize (`index.ts` `think`).
         let links = host.linked_count(actor);
         let prev_links = self.monsters.get(&actor).map(|m| m.last_link_count).unwrap_or(links);
@@ -2391,6 +2572,22 @@ impl Q2MonsterDirector {
         self.categorize(actor, host);
         self.world_effects(actor, host);
         let (attacked, found) = self.run_ai(actor, &ai, distance, host);
+        // Frame actions (`moveFrame` dispatch after `runAi`): `fire*`
+        // executes through the installed weapons/ballistics provider.
+        // Default `None` preserves the current behavior (no actions run).
+        let shots = if self.has_weapons_provider() && moved && host.is_live(actor) {
+            self.execute_frame_actions(actor, host)
+        } else {
+            Vec::new()
+        };
+        if !shots.is_empty() {
+            if let Some(provider) = self.weapons_provider.as_mut() {
+                let host_ref: &mut dyn Q2MonsterHost = host;
+                for shot in &shots {
+                    provider.fire_shot(actor, host_ref, shot);
+                }
+            }
+        }
         // Emit a pending `$sight` sound through the host seam.
         if self.monsters.get(&actor).map(|m| m.sight_pending).unwrap_or(false) {
             let rand = host.random();
@@ -2442,7 +2639,320 @@ impl Q2MonsterDirector {
             .map(|m| (m.frame, m.current_move.name.clone()))
             .unwrap_or((0, String::new()));
         let yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
-        (frame, movename, ai, attacked, found, yaw)
+        (frame, movename, ai, attacked, found, yaw, shots)
+    }
+
+    /// Execute the current frame's actions (`moveFrame` dispatch after
+    /// `runAi`: string actions dispatch, `NextFrame` sets `nextFrame`).
+    /// Returns the [`ShotPlan`] records; `think` forwards them through the
+    /// installed weapons/ballistics provider. Only called when a provider
+    /// is installed, so the default `None` behavior is unchanged.
+    pub fn execute_frame_actions(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
+        let (frame, actions, next_frame) = match self.monsters.get(&actor) {
+            Some(m) => (m.frame, m.current_move.actions_for(m.frame), m.current_move.next_frame_for(m.frame)),
+            None => return Vec::new(),
+        };
+        if next_frame.is_some() {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                let nf = next_frame.unwrap_or(0);
+                m.next_frame = if nf == 0 { frame + 1 } else { nf };
+            }
+        }
+        let mut shots = Vec::new();
+        for action in &actions {
+            if action == "nextframe" || action == "next" {
+                continue;
+            }
+            let planned = self.execute_single_action(actor, host, action);
+            shots.extend(planned);
+        }
+        shots
+    }
+
+    fn execute_single_action(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, action: &str) -> Vec<ShotPlan> {
+        if let Some(planned) = self.foundation_fire_action(actor, host, action) {
+            return planned;
+        }
+        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
+        if mp_ai::is_live_ai(&classname) || mp_ai::is_exec_species(&classname) {
+            let ballistics = NoopBallistics;
+            let mut weapons = NoopMissionPackWeapons;
+            let outcome = crate::q2_missionpack_live_ai::execute_action(self, actor, host, &ballistics, &mut weapons, action);
+            if let Some(nf) = outcome.next_frame {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_frame = nf;
+                }
+            }
+            if let Some(sound) = outcome.sound {
+                host.emit_sound(actor, sound);
+            }
+            return outcome.shots.iter().map(|s| shot_from_missionpack(s)).collect();
+        }
+        if rr_ai::is_live(&classname) && self.edition_rerelease {
+            let outcome = crate::q2_rerelease_variant_defs::execute_action(self, actor, host, action);
+            if let Some(nf) = outcome.next_frame {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_frame = nf;
+                }
+            }
+            return outcome.shots.iter().map(|s| shot_from_rerelease(s)).collect();
+        }
+        let outcome = crate::q2_base_monster_live::execute_action(self, actor, host, action);
+        if let Some(nf) = outcome.next_frame {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.next_frame = nf;
+            }
+        }
+        outcome.shots.iter().map(|s| shot_from_base(s)).collect()
+    }
+
+    fn foundation_fire_action(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, action: &str) -> Option<Vec<ShotPlan>> {
+        let flash_number = soldier_fire_flash(action);
+        let is_soldier_fire = flash_number.is_some();
+        let is_hyper = action.starts_with("soldierh_hyperripper");
+        match action {
+            "soldier_fire1" | "soldier_fire2" | "soldier_fire3" | "soldier_fire4"
+            | "soldier_fire5" | "soldier_fire6" | "soldier_fire7" | "soldier_fire8" => {
+                let n = flash_number.unwrap_or(0);
+                let limited = n == 8 || n == 7;
+                Some(self.soldier_fire(actor, host, n, limited))
+            }
+            "soldierh_hyperripper1" | "soldierh_hyperripper2" | "soldierh_hyperripper3"
+            | "soldierh_hyperripper5" | "soldierh_hyperripper8" => {
+                let n = match action {
+                    "soldierh_hyperripper1" => 0,
+                    "soldierh_hyperripper2" => 1,
+                    "soldierh_hyperripper3" => 2,
+                    "soldierh_hyperripper5" => 8,
+                    _ => 7,
+                };
+                Some(self.soldier_fire(actor, host, n, n >= 7))
+            }
+            "InfantryMachineGun" => Some(self.infantry_machine_gun(actor, host)),
+            "infantry_fire" => Some(self.infantry_fire(actor, host)),
+            "infantry_smack" => Some(self.infantry_smack(actor, host)),
+            "infantry_swing" => {
+                host.emit_sound(actor, "infantry/infatck2.wav");
+                Some(Vec::new())
+            }
+            "infantry_cock_gun" => {
+                host.emit_sound(actor, "infantry/infatck3.wav");
+                if !self.edition_rerelease {
+                    let now = host.now();
+                    let pause = now + ((host.random() * 16.0).floor() + 10.0) * 0.1;
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.pause_time = pause;
+                    }
+                }
+                Some(Vec::new())
+            }
+            "soldier_cock" => {
+                host.emit_sound(actor, "infantry/infatck3.wav");
+                Some(Vec::new())
+            }
+            "infantry_set_firetime" => {
+                let now = host.now();
+                let wait = now + 0.7 + host.random() * 1.3;
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.fire_wait = wait;
+                }
+                Some(Vec::new())
+            }
+            "infantry_jump_now" => {
+                crate::q2_monster_director::infantry_jump_impulse(actor, host, false);
+                Some(Vec::new())
+            }
+            "infantry_jump2_now" => {
+                crate::q2_monster_director::infantry_jump_impulse(actor, host, true);
+                Some(Vec::new())
+            }
+            _ if is_soldier_fire || is_hyper => None,
+            _ => None,
+        }
+    }
+
+    /// Soldier `fire(context, flashNumber, angleLimited)` (`soldier.ts`):
+    /// blaster/shotgun/machinegun shot via muzzle flash + enemy eye aim.
+    /// `flashNumber` is the `soldier_fireN` index (0..=8).
+    #[allow(unreachable_code)]
+    fn soldier_fire(&mut self, actor: u32, host: &mut dyn Q2MonsterHost, flash_number: i32, angle_limited: bool) -> Vec<ShotPlan> {
+        let rerelease = self.edition_rerelease;
+        let (classname, attack_state, spawnflags, blind_target) = match self.monsters.get(&actor) {
+            Some(m) => (m.classname.clone(), m.attack_state, m.spawnflags, m.blind_target),
+            None => return Vec::new(),
+        };
+        let weapon = crate::q2_soldier_variants::soldier_variant(&classname)
+            .map(|v| v.weapon)
+            .unwrap_or("machinegun");
+        let flash = soldier_flash_for(weapon, flash_number);
+        let start = soldier_fire_start(actor, host, rerelease, flash);
+        let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+        if flash_number == 5 || flash_number == 6 {
+            if rerelease && (spawnflags & 65536) != 0 {
+                return Vec::new();
+            }
+            let rad = host.body_yaw(actor).to_radians();
+            let direction = [rad.cos(), rad.sin(), 0.0];
+            if weapon == "blaster" {
+                host.emit_muzzleflash(actor, flash, start, direction);
+                return vec![ShotPlan { kind: "blaster", start, direction, damage: 5.0, speed: 600.0, effects: 8, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy }];
+            } else if weapon == "shotgun" {
+                host.emit_muzzleflash(actor, flash, start, direction);
+                let count = if rerelease { 9 } else { 12 };
+                let mut out = Vec::new();
+                for _ in 0..count {
+                    out.push(ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 1.0, enemy });
+                }
+                return out;
+            } else {
+                let now = host.now();
+                let hold = self.monsters.get(&actor).map(|m| m.hold_frame).unwrap_or(false);
+                if !hold {
+                    if rerelease {
+                        let wait = now + 0.3 + host.random() * 0.8;
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.fire_wait = wait;
+                        }
+                    } else {
+                        let pause = now + (3.0 + (host.random() * 8.0).floor()) * 0.1;
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.pause_time = pause;
+                        }
+                    }
+                }
+                host.emit_muzzleflash(actor, flash, start, direction);
+                let (fw, pt) = self.monsters.get(&actor).map(|m| (m.fire_wait, m.pause_time)).unwrap_or((0.0, 0.0));
+                let w = if rerelease { fw } else { pt };
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.hold_frame = now < w;
+                }
+                return vec![ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy }];
+            }
+        } else {
+            let Some(e) = enemy else {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.hold_frame = false;
+                }
+                return Vec::new();
+            };
+            let eye = enemy_eye(host, e);
+            let end = if attack_state == AttackState::Blind {
+                [blind_target[0], blind_target[1], blind_target[2] + if host.is_player(e) { host.view_height(e) } else { 22.0 }]
+            } else {
+                eye
+            };
+            let direction = normalize3(sub3(end, start));
+            if rerelease && angle_limited {
+                let rad = host.body_yaw(actor).to_radians();
+                let aim = [rad.cos(), rad.sin(), 0.0];
+                let dot = direction[0] * aim[0] + direction[1] * aim[1] + direction[2] * aim[2];
+                if dot < 0.5 {
+                    let now = host.now();
+                    let wait = self.monsters.get(&actor).map(|m| m.fire_wait).unwrap_or(0.0);
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.hold_frame = now < wait;
+                    }
+                    return Vec::new();
+                }
+            }
+            if weapon == "blaster" {
+                host.emit_muzzleflash(actor, flash, start, direction);
+                return vec![ShotPlan { kind: "blaster", start, direction, damage: 5.0, speed: 600.0, effects: 8, radius: 0.0, radius_damage: 0.0, kick: 0.0, enemy: Some(e) }];
+            } else if weapon == "shotgun" {
+                host.emit_muzzleflash(actor, flash, start, direction);
+                let count = if rerelease { 9 } else { 12 };
+                let mut out = Vec::new();
+                for _ in 0..count {
+                    out.push(ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 1.0, enemy: Some(e) });
+                }
+                return out;
+            } else {
+                let now = host.now();
+                let hold = self.monsters.get(&actor).map(|m| m.hold_frame).unwrap_or(false);
+                if !hold {
+                    if rerelease {
+                        let wait = now + 0.3 + host.random() * 0.8;
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.fire_wait = wait;
+                        }
+                    } else {
+                        let pause = now + (3.0 + (host.random() * 8.0).floor()) * 0.1;
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.pause_time = pause;
+                        }
+                    }
+                }
+                host.emit_muzzleflash(actor, flash, start, direction);
+                let (wait_or_pause, hold_now) = {
+                    let (fw, pt) = self.monsters.get(&actor).map(|m| (m.fire_wait, m.pause_time)).unwrap_or((0.0, 0.0));
+                    let w = if rerelease { fw } else { pt };
+                    (w, now < w)
+                };
+                let _ = wait_or_pause;
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.hold_frame = hold_now;
+                }
+                return vec![ShotPlan { kind: "bullet", start, direction, damage: 2.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy: Some(e) }];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Infantry `machineGun` (`infantry.ts`): `fireBullet` 3/4 hitscan.
+    fn infantry_machine_gun(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
+        let rerelease = self.edition_rerelease;
+        let flash = 26usize;
+        let start = soldier_fire_start(actor, host, rerelease, flash);
+        let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+        let Some(e) = enemy else { return Vec::new(); };
+        let eye = enemy_eye(host, e);
+        let end = if rerelease {
+            eye
+        } else {
+            let origin = host.origin(e);
+            let velocity = host.velocity(e);
+            [origin[0] + velocity[0] * -0.2, origin[1] + velocity[1] * -0.2, origin[2] + velocity[2] * -0.2 + if host.is_player(e) { host.view_height(e) } else { 22.0 }]
+        };
+        let direction = normalize3(sub3(end, start));
+        host.emit_muzzleflash(actor, flash, start, direction);
+        vec![ShotPlan { kind: "bullet", start, direction, damage: 3.0, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 4.0, enemy: Some(e) }]
+    }
+
+    /// Infantry `fire` (`infantry.ts`): `machineGun` + hold-frame timing.
+    fn infantry_fire(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
+        let shots = self.infantry_machine_gun(actor, host);
+        let rerelease = self.edition_rerelease;
+        let now = host.now();
+        if !rerelease {
+            let pause = self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.hold_frame = now < pause;
+            }
+            return shots;
+        }
+        let (move_name, fire_wait) = match self.monsters.get(&actor) {
+            Some(m) => (m.current_move.name.clone(), m.fire_wait),
+            None => return shots,
+        };
+        if move_name != "infantry_move_attack4" {
+            let hold = now < fire_wait;
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.hold_frame = hold;
+            }
+        }
+        shots
+    }
+
+    /// Infantry `smack` (`infantry.ts`): melee `fireHit` 5+floor(rand*5)/50.
+    fn infantry_smack(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> Vec<ShotPlan> {
+        let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+        let Some(e) = enemy else { return Vec::new(); };
+        let start = host.origin(actor);
+        let eye = enemy_eye(host, e);
+        let direction = normalize3(sub3(eye, start));
+        let damage = 5.0 + (host.random() * 5.0).floor();
+        host.emit_sound(actor, "infantry/melee2.wav");
+        vec![ShotPlan { kind: "hit", start, direction, damage, speed: 0.0, effects: 0, radius: 0.0, radius_damage: 0.0, kick: 50.0, enemy: Some(e) }]
     }
 
     /// Mission `combatRoute` (`index.ts` `think`): with an enemy, a route
@@ -5588,6 +6098,177 @@ impl MonsterLive {
     fn is_boss_family(&self) -> bool {
         matches!(self.kind.as_str(), "boss2" | "jorg" | "makron")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Frame-action fire helpers (foundation `fire*` + sibling `ShotPlan` bridge)
+// ---------------------------------------------------------------------------
+
+fn soldier_fire_flash(action: &str) -> Option<i32> {
+    match action {
+        "soldier_fire1" => Some(0),
+        "soldier_fire2" => Some(1),
+        "soldier_fire3" => Some(2),
+        "soldier_fire4" => Some(3),
+        "soldier_fire5" => Some(8),
+        "soldier_fire6" => Some(5),
+        "soldier_fire7" => Some(6),
+        "soldier_fire8" => Some(7),
+        _ => None,
+    }
+}
+
+fn soldier_flash_for(weapon: &str, flash_number: i32) -> usize {
+    let table: &[usize] = match weapon {
+        "blaster" => &[39, 40, 83, 86, 89, 92, 95, 98, 251],
+        "shotgun" => &[41, 42, 84, 87, 90, 93, 96, 99, 252],
+        _ => &[43, 44, 85, 88, 91, 94, 97, 100, 253],
+    };
+    table.get(flash_number as usize).copied().unwrap_or(0)
+}
+
+fn soldier_fire_start(actor: u32, host: &dyn Q2MonsterHost, rerelease: bool, flash: usize) -> [f64; 3] {
+    let origin = host.origin(actor);
+    let yaw = host.body_yaw(actor);
+    let offset = crate::q2_foundation_muzzle::muzzle_offset(rerelease, flash)
+        .map(|m| [m.0, m.1, m.2])
+        .unwrap_or([0.0, 0.0, 0.0]);
+    project_flash(origin, yaw, offset)
+}
+
+fn enemy_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
+    let o = host.origin(enemy);
+    [o[0], o[1], o[2] + if host.is_player(enemy) { host.view_height(enemy) } else { 22.0 }]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len < 1e-9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+/// Infantry `jump` (`infantry.ts`): forward + up impulse along body yaw.
+pub fn infantry_jump_impulse(actor: u32, host: &mut dyn Q2MonsterHost, high: bool) {
+    let yaw = host.body_yaw(actor).to_radians();
+    let forward = [yaw.cos(), yaw.sin(), 0.0];
+    let velocity = host.velocity(actor);
+    let impulse = [
+        velocity[0] + forward[0] * if high { 150.0 } else { 100.0 },
+        velocity[1] + forward[1] * if high { 150.0 } else { 100.0 },
+        velocity[2] + if high { 400.0 } else { 300.0 },
+    ];
+    host.add_velocity(actor, impulse);
+}
+
+fn shot_from_base(s: &crate::q2_base_monster_live::ShotPlan) -> ShotPlan {
+    ShotPlan {
+        kind: s.kind,
+        start: s.start,
+        direction: s.direction,
+        damage: s.damage,
+        speed: s.speed,
+        effects: s.effects,
+        radius: s.radius,
+        radius_damage: s.radius_damage,
+        kick: s.kick,
+        enemy: s.enemy,
+    }
+}
+
+fn shot_from_rerelease(s: &crate::q2_rerelease_variant_defs::ShotPlan) -> ShotPlan {
+    ShotPlan {
+        kind: s.kind,
+        start: s.start,
+        direction: s.direction,
+        damage: s.damage,
+        speed: s.speed,
+        effects: s.effects,
+        radius: s.radius,
+        radius_damage: s.radius_damage,
+        kick: s.kick,
+        enemy: s.enemy,
+    }
+}
+
+fn shot_from_missionpack(s: &crate::q2_missionpack_live_ai::ShotPlan) -> ShotPlan {
+    ShotPlan {
+        kind: s.kind,
+        start: s.start,
+        direction: s.direction,
+        damage: s.damage,
+        speed: s.speed,
+        effects: s.effects,
+        radius: s.radius,
+        radius_damage: s.radius_damage,
+        kick: s.kick,
+        enemy: s.enemy,
+    }
+}
+
+struct NoopBallistics;
+
+impl crate::q2_missionpack_state::MissionPackBallistics for NoopBallistics {
+    fn fire_blaster(
+        &self,
+        _self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        _start: crate::q2_missionpack_state::Vec3,
+        _direction: crate::q2_missionpack_state::Vec3,
+        _damage: f64,
+        _speed: f64,
+        _effects: i32,
+        _hyper: bool,
+        _means_of_death: i32,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_rocket(
+        &self,
+        _self_actor: crate::q2_missionpack_state::ActorId,
+        _game: &crate::q2_missionpack_state::Q2GameServices,
+        _start: crate::q2_missionpack_state::Vec3,
+        _direction: crate::q2_missionpack_state::Vec3,
+        _damage: f64,
+        _speed: f64,
+        _radius: f64,
+        _radius_damage: f64,
+    ) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+}
+
+struct NoopMissionPackWeapons;
+
+impl crate::q2_missionpack_weapons::Q2MissionPackMonsterWeapons for NoopMissionPackWeapons {
+    fn fire_ion_ripper(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_blue_blaster(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_heat_rocket(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _r: f64, _rd: f64, _t: f64) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_plasma(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _r: f64, _rd: f64) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_blaster2(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: i32) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_tracker(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _e: Option<crate::q2_missionpack_state::ActorId>) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_flechette(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _dmg: f64, _sp: f64, _k: f64) -> crate::q2_missionpack_state::Q2Entity {
+        crate::q2_missionpack_state::Q2Entity { actor: (0, 0), classname: String::new() }
+    }
+    fn fire_heat_beam(&mut self, _a: crate::q2_missionpack_state::ActorId, _g: &crate::q2_missionpack_state::Q2GameServices, _s: crate::q2_missionpack_state::Vec3, _d: crate::q2_missionpack_state::Vec3, _o: crate::q2_missionpack_state::Vec3, _dmg: f64, _k: f64) {}
 }
 
 // ---------------------------------------------------------------------------

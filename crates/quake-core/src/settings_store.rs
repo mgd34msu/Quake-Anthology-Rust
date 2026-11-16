@@ -1263,7 +1263,12 @@ impl ConfigStore {
 
     fn quarantine(&self, name: &str) {
         if let Ok(path) = self.resolve(name) {
-            let bad = path.with_extension("bad");
+            // TS `ConfigStore.decoded` renames to `${path}.bad` (appended,
+            // extension preserved) so the next save does not erase the
+            // quarantined document's full name.
+            let mut bad = path.as_os_str().to_os_string();
+            bad.push(".bad");
+            let bad = std::path::PathBuf::from(bad);
             let _ = std::fs::rename(&path, &bad);
         }
     }

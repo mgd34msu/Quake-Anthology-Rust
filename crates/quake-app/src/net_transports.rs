@@ -150,6 +150,154 @@ impl DatagramTransport for UdpDatagramTransport {
     }
 }
 
+// ---------------------------------------------------------------- live UDP over quake-network
+
+/// Live UDP transport over `quake_network::transport::UdpTransport`
+/// (`network/common/transport.ts` `UdpTransport` plus the
+/// `app/bootstrap/network/transport.ts` `ApplicationTransport` udp
+/// leg): the bounded `PacketQueue` pump, `connectSocks` SOCKS5
+/// UDP relay legs, broadcast bind and the send-error retry loop
+/// live in `quake-network`; this adapter exposes them through
+/// the `DatagramTransport` seam and the SOCKS settings bridge
+/// (`ClientSocksSettings.connect` in `socks-settings.ts`).
+pub struct LiveUdpTransport {
+    inner: quake_network::transport::UdpTransport,
+    local: NetworkAddress,
+    limits: quake_network::transport::DatagramLimits,
+}
+
+impl LiveUdpTransport {
+    /// `UdpTransport.bind` (broadcast off).
+    pub fn bind(bind: &str, limits: quake_network::transport::DatagramLimits) -> Result<Self, String> {
+        let inner =
+            quake_network::transport::UdpTransport::bind(bind, limits.clone()).map_err(|e| e.to_string())?;
+        let local = inner
+            .local_network_address()
+            .ok_or_else(|| "UDP transport has no local address".to_string())?;
+        Ok(Self { inner, local, limits })
+    }
+
+    /// `UdpTransport.bind` with broadcast (`UdpBindOptions.broadcast`).
+    pub fn bind_broadcast(
+        bind: &str,
+        limits: quake_network::transport::DatagramLimits,
+    ) -> Result<Self, String> {
+        let inner = quake_network::transport::UdpTransport::bind_broadcast(bind, limits.clone())
+            .map_err(|e| e.to_string())?;
+        let local = inner
+            .local_network_address()
+            .ok_or_else(|| "UDP transport has no local address".to_string())?;
+        Ok(Self { inner, local, limits })
+    }
+
+    /// Inner `quake-network` transport (SOCKS/pump internals).
+    pub fn inner(&self) -> &quake_network::transport::UdpTransport {
+        &self.inner
+    }
+
+    /// Transport closed (`closed` getter).
+    pub fn closed(&self) -> bool {
+        self.inner.closed()
+    }
+
+    /// Packets dropped by queue rules (`droppedPackets`).
+    pub fn dropped_packets(&self) -> u64 {
+        self.inner.dropped_packets()
+    }
+
+    /// `connectSocks`: open the SOCKS5 UDP association for the local
+    /// data port; the relay rewrites sends/polls after this returns.
+    pub fn connect_socks(&self, options: &quake_network::socks::SocksOptions) -> Result<(), String> {
+        self.inner.connect_socks(options)
+    }
+
+    /// `ClientSocksSettings.connect` bridge: latched SOCKS cvars
+    /// assembled by `socks_settings::socks_connection` become a
+    /// `quake-network` SOCKS handshake on this transport.
+    pub fn connect_socks_settings(
+        &self,
+        connection: &crate::socks_settings::SocksConnection,
+    ) -> Result<(), String> {
+        let port = (connection.port & 0xffff) as u16;
+        self.connect_socks(&quake_network::socks::SocksOptions {
+            server: connection.server.clone(),
+            port,
+            username: connection.username.clone(),
+            password: connection.password.clone(),
+        })
+    }
+
+    /// `subscribeReadable`: returns the listener handle.
+    pub fn subscribe_readable(
+        &self,
+        listener: impl Fn() + Send + Sync + 'static,
+    ) -> Result<usize, String> {
+        self.inner.subscribe_readable(listener)
+    }
+
+    /// `unsubscribeReadable`.
+    pub fn unsubscribe_readable(&self, handle: usize) {
+        self.inner.unsubscribe_readable(handle);
+    }
+}
+
+impl DatagramTransport for LiveUdpTransport {
+    fn local_address(&self) -> NetworkAddress {
+        self.local.clone()
+    }
+    fn max_datagram_bytes(&self) -> usize {
+        self.limits.max_bytes
+    }
+    fn send(&self, to: &NetworkAddress, payload: &[u8]) -> Result<(), String> {
+        let destination = quake_network::transport::network_to_socket(to)
+            .ok_or_else(|| "Invalid network port".to_string())?;
+        self.inner.send(destination, payload).map(|_| ())
+    }
+    fn poll(&self) -> Option<ReceiveEvent> {
+        self.inner.poll()
+    }
+    fn close(&self) {
+        self.inner.close()
+    }
+}
+
+/// `resolveApplicationAddress` over the DNS-capable endpoint
+/// resolver (`transport.ts`): UDP resolves via
+/// `quake_network::endpoint::resolve_address` (Q3 prefers IPv4).
+pub fn resolve_application_remote(
+    text: &str,
+    default_port: u32,
+    family: crate::transport::ApplicationFamily,
+) -> Result<NetworkAddress, String> {
+    crate::transport::resolve_application_address(
+        text,
+        default_port,
+        &crate::transport::ApplicationTransportKind::Udp,
+        family,
+    )
+}
+
+/// `openApplicationTransport` udp leg: bind a live UDP transport on
+/// `host`/`port` with the given datagram limits (and broadcast when
+/// `broadcast` is set, as for listener sockets).
+pub fn open_live_udp(
+    host: &str,
+    port: u16,
+    limits: quake_network::transport::DatagramLimits,
+    broadcast: bool,
+) -> Result<LiveUdpTransport, String> {
+    let bind = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    if broadcast {
+        LiveUdpTransport::bind_broadcast(&bind, limits)
+    } else {
+        LiveUdpTransport::bind(&bind, limits)
+    }
+}
+
 // ---------------------------------------------------------------- shared
 
 /// Parsed Q1 text command (`quakeWorldCommandArguments` = handshake).

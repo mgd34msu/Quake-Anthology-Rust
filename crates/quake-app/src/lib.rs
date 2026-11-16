@@ -324,3 +324,7 @@ pub mod app_remote_application_live;
 pub mod app_server_browser_live;
 pub mod app_startup_menu_live;
 pub mod q1_monster_world_host;
+pub mod app_audio_engine_live;
+pub mod app_input_live;
+pub mod app_presentation_live;
+pub mod q1_live_wiring;
