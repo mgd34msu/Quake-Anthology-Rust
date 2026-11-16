@@ -626,6 +626,27 @@ depth + guest worlds (88); compat native-primary/qvm live
 binding classes (70); foundations FFI bodies (70); Q1 monster
 drivers (18).
 
+## Re-audit #13 (after closures batches 14–15, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,257 (58.8%), partial 878, stub 2,
+missing 1. Weighted completion 79.3%.
+Goal % = strict ported share = **59%**.
+
+Per cluster P/Pa/S/M: q1 47/162/0/0 · q2a 46/86/0/0 ·
+q2b 52/100/0/0 · q3+rest 123/95/0/0 · compat+guest 266/9/0/0 ·
+app-sim 54/155/0/0 · app-rest+ui 32/199/0/0 ·
+world/move/render/net/bots 388/28/1/0 · foundations 249/44/1/1.
+
+Missing fell to 1 (types/png.d.ts ambient declaration).
+Remaining partials are dominated by the live-class host-seam
+pattern: kernels + trait seams ported, TS live class bodies
+(think/touch/spawn/fire orchestration over a world) counted
+partial until wired into a live host loop. Known test-side
+failure: q2_monster_director::spawn_and_step_advances_frame
+expects Missile where TS perception.ts attackFinished gate
+returns Straight (diagnosed batch 15; code matches TS) — fix
+in the test phase after the port completes.
+
 ## Re-audit #12 (after closures batches 12–13, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,186 (55.5%), partial 946, stub 1,
