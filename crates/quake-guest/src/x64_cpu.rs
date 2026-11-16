@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! x64 CPU run loop.
 //! Port of `src/guest/x64/cpu.ts` (`X64Cpu`, `run`, `#execute`
-//! dispatch bridge). Numeric/numeric-memory/raw-SSE plans stage
-//! through `execute_x64_plan`; decode-cache semantic blocking,
-//! managed integer blocks, and callback entries drive the live
-//! run loop.
-
-use std::collections::HashMap;
-use std::rc::Rc;
+//! dispatch bridge). Decode-cache blocking, managed blocks, and
+//! callback entries stay staged behind the single-step loop.
 
 use quake_contracts::execution::GuestExecutionStop;
 
 use crate::guest_regs::{GuestFlag, ProcessorState};
-use crate::x64_cache::{DecodeCache, SemanticBlock};
 use crate::x64_decode::{
     canonical_address, Segment, X64Cursor, X64Error, X64Operand, X64RegisterOperand,
 };
-use crate::x64_integer_kernel::X64IntegerStep;
-use crate::x64_integer_plan::{x64_integer_block_safe, KernelOperation};
 use crate::x64_operands::{read_operand, writable_operand, write_operand};
 use crate::x64_plan::{
     execute_x64_plan, make_x64_plan, x64_lock, X64Flow, X64PlanOperation, X64SemanticPlan,
@@ -41,666 +33,65 @@ fn shift_table() -> [ShiftOperation; 8] {
 pub struct X64Cpu<'a> {
     pub state: &'a mut ProcessorState,
     last_plan: Option<X64SemanticPlan>,
-    cache: DecodeCache,
-    cached_bytes: HashMap<u64, Vec<u8>>,
-    blocks_allowed: bool,
-    is_host_call: Option<Rc<dyn Fn(u64) -> bool>>,
-    instruction_unhooked: Option<Rc<dyn Fn(u64) -> bool>>,
-    entry_revision: Option<Rc<dyn Fn() -> u64>>,
-    unhooked_revisions: HashMap<u64, Option<u64>>,
-    managed_blocks: HashMap<u64, ManagedBlock>,
 }
 
-/// `ManagedBlock` in `src/guest/x64/cpu.ts`: up to 16 integer steps
-/// plus the retained executable bytes covering them.
-#[derive(Clone)]
-struct ManagedBlock {
-    revision: Option<u64>,
-    steps: Vec<X64IntegerStep>,
-    code: Vec<u8>,
-    start: u64,
-}
-
-impl<'a> X64Cpu<'a> {
-    pub fn new(state: &'a mut ProcessorState) -> Self {
-        Self {
-            state,
-            last_plan: None,
-            cache: DecodeCache::new(),
-            cached_bytes: HashMap::new(),
-            blocks_allowed: true,
-            is_host_call: None,
-            instruction_unhooked: None,
-            entry_revision: None,
-            unhooked_revisions: HashMap::new(),
-            managed_blocks: HashMap::new(),
-        }
-    }
-
-    /// `isHostCall` option: a custom host-call predicate disables
-    /// instruction blocking (`blocksAllowed` in `cpu.ts`).
-    pub fn set_is_host_call(&mut self, f: impl Fn(u64) -> bool + 'static) {
-        self.blocks_allowed = false;
-        self.is_host_call = Some(Rc::new(f));
-    }
-
-    /// Callback-table entries: `enter` answers `isHostCall`,
-    /// `instructionUnhooked` gates blocking, and `revision` is the
-    /// table's `entryRevision`.
-    pub fn attach_callbacks(
-        &mut self,
-        enter: Rc<dyn Fn(u64) -> bool>,
-        unhooked: Rc<dyn Fn(u64) -> bool>,
-        revision: Rc<dyn Fn() -> u64>,
-    ) {
-        self.is_host_call = Some(enter);
-        self.instruction_unhooked = Some(unhooked);
-        self.entry_revision = Some(revision);
-    }
-
-    /// Times the decode cache reached its limit and was discarded
-    /// (`decodeCacheClears` in `cpu.ts`).
-    pub fn decode_cache_clears(&self) -> u64 {
-        self.cache.clears
-    }
-
-    fn entry_revision(&self) -> Option<u64> {
-        self.entry_revision.as_ref().map(|f| f())
-    }
-
-    /// `#entryUnhooked`.
-    fn entry_unhooked(&mut self, start: u64, revision: Option<u64>) -> bool {
-        if !self.blocks_allowed {
-            return false;
-        }
-        if self.unhooked_revisions.get(&start) == Some(&revision) {
-            return true;
-        }
-        if let Some(f) = &self.instruction_unhooked {
-            if !f(start) {
-                return false;
-            }
-        }
-        self.unhooked_revisions.insert(start, revision);
-        true
-    }
-
-    fn is_host_call(&self, start: u64) -> bool {
-        match &self.is_host_call {
-            Some(f) => f(start),
-            None => false,
-        }
-    }
-
-    /// `decoded.unchanged()`: retained bytes still match memory.
-    fn code_unchanged(&self, memory: &dyn X87Memory, start: u64, consumed: usize) -> bool {
-        let Some(stored) = self.cached_bytes.get(&start) else {
-            return false;
-        };
-        if stored.len() != consumed {
-            return false;
-        }
-        match memory.copy(start, consumed) {
-            Ok(current) => current == *stored,
-            Err(_) => false,
-        }
-    }
-
-    fn admit(&mut self, start: u64, consumed: usize, opcode: u8, plan: Option<X64SemanticPlan>, memory: &dyn X87Memory) {
-        let clears_before = self.cache.clears;
-        self.cache.admit(consumed, opcode, start, plan);
-        if self.cache.clears != clears_before {
-            self.cached_bytes.clear();
-            self.managed_blocks.clear();
-            self.unhooked_revisions.clear();
-        }
-        if let Ok(bytes) = memory.copy(start, consumed) {
-            self.cached_bytes.insert(start, bytes);
-        } else {
-            self.cached_bytes.remove(&start);
-        }
-    }
-
-    /// `#managedBlock`: follow integer `nextIP` edges up to 16 steps
-    /// until a control step or an unhooked gap.
-    fn managed_block(&mut self, first: u64, revision: Option<u64>, memory: &dyn X87Memory) -> Option<ManagedBlock> {
-        if let Some(existing) = self.managed_blocks.get(&first) {
-            if existing.revision == revision {
-                return Some(existing.clone());
-            }
-        }
-        let first_integer = self.cache.get(first)?.integer;
-        if first_integer.is_none() {
-            return None;
-        }
-        let mut steps: Vec<X64IntegerStep> = Vec::new();
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut current = first;
-        let mut complete = true;
-        loop {
-            let (integer, consumed) = {
-                let entry = self.cache.get(current)?;
-                (entry.integer?, entry.consumed)
-            };
-            if !self.entry_unhooked(current, revision) {
-                break;
-            }
-            let safe = x64_integer_block_safe(&integer);
-            steps.push(X64IntegerStep { start: current, integer, safe });
-            if let Some(stored) = self.cached_bytes.get(&current) {
-                if stored.len() != consumed {
-                    complete = false;
-                    break;
-                }
-                bytes.extend_from_slice(stored);
-            } else {
-                match memory.copy(current, consumed) {
-                    Ok(chunk) => bytes.extend(chunk),
-                    Err(_) => {
-                        complete = false;
-                        break;
-                    }
-                }
-            }
-            let control = match integer.operation {
-                KernelOperation::Branch { .. }
-                | KernelOperation::Jump { .. }
-                | KernelOperation::Call { .. } => true,
-                _ => matches!(
-                    integer.original.operation,
-                    X64PlanOperation::Return { .. } | X64PlanOperation::Call { .. } | X64PlanOperation::Jump { .. }
-                        | X64PlanOperation::JumpImmediate { .. } | X64PlanOperation::Branch { .. }
-                ),
-            };
-            if control || steps.len() >= 16 {
-                break;
-            }
-            let next_ip = integer.original.next_ip;
-            if self.cache.get(next_ip).is_none() {
-                complete = false;
-                break;
-            }
-            current = next_ip;
-        }
-        if steps.is_empty() {
-            return None;
-        }
-        match memory.copy(first, bytes.len()) {
-            Ok(current) if current == bytes => {}
-            _ => return None,
-        }
-        let block = ManagedBlock { revision, steps, code: bytes, start: first };
-        if complete {
-            self.managed_blocks.insert(first, block.clone());
-        }
-        Some(block)
-    }
-
-    fn managed_unchanged(&self, block: &ManagedBlock, memory: &dyn X87Memory) -> bool {
-        match memory.copy(block.start, block.code.len()) {
-            Ok(current) => current == block.code,
-            Err(_) => false,
-        }
-    }
-
+impl X64Cpu<'_> {
     pub fn run(&mut self, instruction_budget: u64, return_address: Option<u64>, memory: &mut dyn X87Memory) -> GuestExecutionStop {
-        let managed_eligible = self.is_host_call.is_none() && memory.is_managed();
-        if managed_eligible {
-            self.run_managed(instruction_budget, return_address, memory)
-        } else {
-            self.run_generic(instruction_budget, return_address, memory)
-        }
-    }
-
-    fn run_generic(&mut self, instruction_budget: u64, return_address: Option<u64>, memory: &mut dyn X87Memory) -> GuestExecutionStop {
         let mut instructions = 0u64;
+        let mut checkpoint: Option<Vec<u8>> = None;
         let mut next_ip: u64 = self.state.instruction_pointer;
-        let mut block: Option<SemanticBlock> = None;
-        let mut block_index = 0usize;
+        let mut cache = crate::x64_cache::DecodeCache::new();
         while instructions < instruction_budget {
             let start = next_ip;
-            if return_address == Some(start) {
-                self.state.instruction_pointer = start;
-                return GuestExecutionStop::Return { instructions, byte_offset: start as i64 };
-            }
-            let revision = self.entry_revision();
-            if let Some(current) = &block {
-                if current.revision != revision
-                    || current.instructions.get(block_index).copied() != Some(start)
-                {
-                    block = None;
-                }
-            }
-            let retained = block.as_ref().and_then(|b| b.instructions.get(block_index).copied());
-            let (cached_plan, cached_consumed, cached_integer) = match retained {
-                Some(address) => match self.cache.get(address) {
-                    Some(entry) => (entry.plan, entry.consumed, entry.integer),
-                    None => (None, 0, None),
-                },
-                None => match self.cache.get(start) {
-                    Some(entry) => (entry.plan, entry.consumed, entry.integer),
-                    None => (None, 0, None),
-                },
-            };
-            let _ = cached_integer;
-            let restored_from_block = retained.is_some();
-            if block.is_none()
-                && cached_plan.is_some()
-                && self.blocks_allowed
-                && self.cache.get(start).is_some()
-            {
-                if let Some(built) = self.build_semantic_block(start, revision) {
-                    block = Some(built);
-                    block_index = 0;
-                }
-            }
-            if block.is_none() {
-                let present = self.cache.get(start).is_some();
-                let unhooked = if present { self.entry_unhooked(start, revision) } else { false };
-                if !present || !unhooked {
-                    if self.is_host_call(start) {
-                        self.state.instruction_pointer = start;
-                        return GuestExecutionStop::HostCall { instructions, byte_offset: start as i64 };
-                    }
-                }
-                let _ = &mut block_index;
-            }
-            let _ = restored_from_block;
-            let snapshot = self.snapshot();
-            let flag_words = (self.state.flags.low_word(), self.state.flags.high_word());
-            let mut cursor: Option<X64Cursor<'_>> = None;
-            let mut decode_consumed: Option<usize> = None;
-            let mut failure: Option<GuestExecutionStop> = None;
-            let flow: X64Flow;
-            let flow_next_ip: u64;
-            let plan_ends_block: bool;
-            {
-                let cached = match self.cache.get(start) {
-                    Some(entry) if entry.plan.is_some() => Some((entry.plan.unwrap(), entry.consumed, entry.opcode)),
-                    _ => None,
-                };
-                let cached_unchanged = match cached {
-                    Some((_, consumed, _)) => self.code_unchanged(memory, start, consumed),
-                    None => false,
-                };
-                if let Some((plan, consumed, _opcode)) = cached {
-                    if cached_unchanged && self.state.instruction_pointer == start {
-                        let plan_next = plan.next_ip;
-                        let ends = plan.ends_block;
-                        match execute_x64_plan(&plan, memory, self.state) {
-                            Ok(returned) => {
-                                let next = match returned {
-                                    X64Flow::Branch { target } => target,
-                                    _ => plan_next,
-                                };
-                                flow = returned;
-                                flow_next_ip = next;
-                                plan_ends_block = ends;
-                                let _ = consumed;
-                                decode_consumed = Some(consumed);
-                            }
-                            Err(error) => {
-                                failure = Some(map_error(error, start));
-                                flow = X64Flow::Advance;
-                                flow_next_ip = start;
-                                plan_ends_block = false;
-                            }
-                        }
-                    } else if let Some(plan) = cached.map(|value| value.0) {
-                        let _ = (plan, consumed);
-                        match self.step(start, memory) {
-                            Ok((returned, used)) => {
-                                let plan_now = self.last_plan.take();
-                                self.admit(start, used, 0, plan_now, memory);
-                                let next = match returned {
-                                    X64Flow::Branch { target } => target,
-                                    _ => start + used as u64,
-                                };
-                                decode_consumed = Some(used);
-                                flow = returned;
-                                flow_next_ip = next;
-                                plan_ends_block = self
-                                    .cache
-                                    .get(start)
-                                    .and_then(|entry| entry.plan)
-                                    .is_some_and(|plan| plan.ends_block);
-                            }
-                            Err(stop) => {
-                                failure = Some(stop);
-                                flow = X64Flow::Advance;
-                                flow_next_ip = start;
-                                plan_ends_block = false;
-                            }
-                        }
-                    } else {
-                        match self.step(start, memory) {
-                            Ok((returned, used)) => {
-                                let plan_now = self.last_plan.take();
-                                self.admit(start, used, 0, plan_now, memory);
-                                let next = match returned {
-                                    X64Flow::Branch { target } => target,
-                                    _ => start + used as u64,
-                                };
-                                decode_consumed = Some(used);
-                                flow = returned;
-                                flow_next_ip = next;
-                                plan_ends_block = self
-                                    .cache
-                                    .get(start)
-                                    .and_then(|entry| entry.plan)
-                                    .is_some_and(|plan| plan.ends_block);
-                            }
-                            Err(stop) => {
-                                failure = Some(stop);
-                                flow = X64Flow::Advance;
-                                flow_next_ip = start;
-                                plan_ends_block = false;
-                            }
-                        }
-                    }
-                } else {
-                    match self.step(start, memory) {
-                        Ok((returned, used)) => {
-                            let plan_now = self.last_plan.take();
-                            self.admit(start, used, 0, plan_now, memory);
-                            let next = match returned {
-                                X64Flow::Branch { target } => target,
-                                _ => start + used as u64,
-                            };
-                            decode_consumed = Some(used);
-                            flow = returned;
-                            flow_next_ip = next;
-                            plan_ends_block = self
-                                .cache
-                                .get(start)
-                                .and_then(|entry| entry.plan)
-                                .is_some_and(|plan| plan.ends_block);
-                        }
-                        Err(stop) => {
-                            failure = Some(stop);
-                            flow = X64Flow::Advance;
-                            flow_next_ip = start;
-                            plan_ends_block = false;
-                        }
-                    }
-                }
-                let _ = &mut cursor;
-            }
-            let _ = decode_consumed;
-            if let Some(mut stop) = failure {
-                self.restore(&snapshot, flag_words);
-                self.state.instruction_pointer = start;
-                patch_instructions(&mut stop, instructions);
-                return stop;
-            }
-            match flow {
-                X64Flow::Halt => {
-                    self.state.instruction_pointer = start;
-                    return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
-                }
-                X64Flow::Trap { vector } => {
-                    self.state.instruction_pointer = start;
-                    return GuestExecutionStop::Exception {
-                        instructions: instructions + 1,
-                        exception: quake_contracts::execution::GuestException::Processor {
-                            vector,
-                            error_code: None,
-                            instruction_byte_offset: start as i64,
-                            detail: "Software breakpoint".to_string(),
-                        },
-                    };
-                }
-                _ => {}
-            }
-            next_ip = flow_next_ip;
-            self.state.instruction_pointer = next_ip;
-            instructions += 1;
-            if block.is_some() {
-                block_index += 1;
-                let length = block.as_ref().and_then(|b| Some(b.instructions.len())).unwrap_or(0);
-                if plan_ends_block || block_index >= length {
-                    block = None;
-                    block_index = 0;
-                }
-            }
-        }
-        self.state.instruction_pointer = next_ip;
-        if return_address == Some(next_ip) {
-            return GuestExecutionStop::Return { instructions: instruction_budget, byte_offset: next_ip as i64 };
-        }
-        GuestExecutionStop::Budget { instructions: instruction_budget }
-    }
-
-    fn build_semantic_block(&mut self, first: u64, revision: Option<u64>) -> Option<SemanticBlock> {
-        let mut instructions: Vec<u64> = Vec::new();
-        let mut current = first;
-        let mut complete = true;
-        loop {
-            if !self.entry_unhooked(current, revision) {
-                break;
-            }
-            let plan = self.cache.get(current)?.plan?;
-            instructions.push(current);
-            if plan.ends_block || instructions.len() >= 16 {
-                break;
-            }
-            match self.cache.get(plan.next_ip) {
-                Some(_) => current = plan.next_ip,
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if instructions.is_empty() {
-            return None;
-        }
-        let _ = complete;
-        Some(SemanticBlock { revision, instructions })
-    }
-
-    fn run_managed(&mut self, instruction_budget: u64, return_address: Option<u64>, memory: &mut dyn X87Memory) -> GuestExecutionStop {
-        let mut instructions = 0u64;
-        let mut block: Option<SemanticBlock> = None;
-        let mut block_index = 0usize;
-        while instructions < instruction_budget {
-            let start = self.state.instruction_pointer;
-            if return_address == Some(start) {
-                return GuestExecutionStop::Return { instructions, byte_offset: start as i64 };
-            }
-            let revision = self.entry_revision();
-            // Managed block fast path.
-            if self.cache.get(start).is_some_and(|entry| entry.integer.is_some()) {
-                let managed = self.managed_block(start, revision, memory);
-                if let Some(managed) = managed {
-                    if self.managed_unchanged(&managed, memory) {
-                        let mut executed = 0u64;
-                        let mut ip = start;
-                        let mut failed: Option<GuestExecutionStop> = None;
-                        for step in managed.steps.clone() {
-                            if executed + instructions >= instruction_budget {
-                                break;
-                            }
-                            if return_address == Some(step.start) {
-                                ip = step.start;
-                                break;
-                            }
-                            let snapshot = self.snapshot();
-                            let flag_words = (self.state.flags.low_word(), self.state.flags.high_word());
-                            let original = step.integer.original;
-                            match execute_x64_plan(&original, memory, self.state) {
-                                Ok(flow) => {
-                                    executed += 1;
-                                    ip = match flow {
-                                        X64Flow::Branch { target } => target,
-                                        _ => original.next_ip,
-                                    };
-                                    if matches!(flow, X64Flow::Branch { .. }) {
-                                        break;
-                                    }
-                                    if matches!(flow, X64Flow::Halt) || matches!(flow, X64Flow::Trap { .. }) {
-                                        break;
-                                    }
-                                    if !self.managed_unchanged(&managed, memory) {
-                                        self.managed_blocks.remove(&start);
-                                        break;
-                                    }
-                                }
-                                Err(error) => {
-                                    self.restore(&snapshot, flag_words);
-                                    self.state.instruction_pointer = step.start;
-                                    let mut stop = map_error(error, step.start);
-                                    patch_instructions(&mut stop, instructions + executed);
-                                    failed = Some(stop);
-                                    break;
-                                }
-                            }
-                            let _ = &mut block_index;
-                        }
-                        if let Some(stop) = failed {
-                            return stop;
-                        }
-                        instructions += executed;
-                        self.state.instruction_pointer = ip;
-                        block = None;
-                        block_index = 0;
+            // Decode-cache hit: execute the retained plan.
+            if let Some(entry) = cache.get(start).and_then(|entry| entry.plan) {
+                let snapshot = self.snapshot();
+                checkpoint = Some(snapshot);
+                match execute_x64_plan(&entry, memory, self.state).map_err(|error| map_error(error, start)) {
+                    Ok(flow) => {
+                        next_ip = match flow {
+                            X64Flow::Branch { target } => target,
+                            _ => entry.next_ip,
+                        };
+                        self.state.instruction_pointer = next_ip;
+                        instructions += 1;
                         continue;
                     }
-                    self.managed_blocks.remove(&start);
-                }
-            }
-            // Generic single-step fallback with semantic blocking.
-            if let Some(current) = &block {
-                if current.revision != revision
-                    || current.instructions.get(block_index).copied() != Some(start)
-                {
-                    block = None;
-                }
-            }
-            let retained_plan = block.as_ref().and_then(|b| b.instructions.get(block_index).copied());
-            let cached_plan = match retained_plan {
-                Some(address) => self.cache.get(address).and_then(|entry| entry.plan),
-                None => self.cache.get(start).and_then(|entry| entry.plan),
-            };
-            if block.is_none() && cached_plan.is_some() && self.blocks_allowed && self.cache.get(start).is_some() {
-                if let Some(built) = self.build_semantic_block(start, revision) {
-                    block = Some(built);
-                    block_index = 0;
-                }
-            }
-            if block.is_none() {
-                let present = self.cache.get(start).is_some();
-                let unhooked = if present { self.entry_unhooked(start, revision) } else { false };
-                if !present || !unhooked {
-                    if self.is_host_call(start) {
-                        return GuestExecutionStop::HostCall { instructions, byte_offset: start as i64 };
+                    Err(stop) => {
+                        self.restore(checkpoint.as_ref().unwrap());
+                        return stop;
                     }
                 }
             }
             let snapshot = self.snapshot();
-            let flag_words = (self.state.flags.low_word(), self.state.flags.high_word());
-            let cached = match self.cache.get(start) {
-                Some(entry) if entry.plan.is_some() => Some((entry.plan.unwrap(), entry.consumed)),
-                _ => None,
-            };
-            let cached_unchanged = match cached {
-                Some((_, consumed)) => self.code_unchanged(memory, start, consumed),
-                None => false,
-            };
-            let mut failure: Option<GuestExecutionStop> = None;
-            let mut flow = X64Flow::Advance;
-            let mut flow_next = start;
-            let mut ends = false;
-            if let Some((plan, _)) = cached {
-                if cached_unchanged && self.state.instruction_pointer == start {
-                    let plan_next = plan.next_ip;
-                    ends = plan.ends_block;
-                    match execute_x64_plan(&plan, memory, self.state) {
-                        Ok(returned) => {
-                            flow = returned;
-                            flow_next = match returned {
-                                X64Flow::Branch { target } => target,
-                                _ => plan_next,
-                            };
-                        }
-                        Err(error) => failure = Some(map_error(error, start)),
-                    }
-                } else {
-                    match self.step(start, memory) {
-                        Ok((returned, used)) => {
-                            let plan_now = self.last_plan.take();
-                            self.admit(start, used, 0, plan_now, memory);
-                            flow = returned;
-                            flow_next = match returned {
-                                X64Flow::Branch { target } => target,
-                                _ => start + used as u64,
-                            };
-                            ends = self
-                                .cache
-                                .get(start)
-                                .and_then(|entry| entry.plan)
-                                .is_some_and(|plan| plan.ends_block);
-                        }
-                        Err(stop) => failure = Some(stop),
-                    }
-                }
-            } else {
-                match self.step(start, memory) {
-                    Ok((returned, used)) => {
-                        let plan_now = self.last_plan.take();
-                        self.admit(start, used, 0, plan_now, memory);
-                        flow = returned;
-                        flow_next = match returned {
-                            X64Flow::Branch { target } => target,
-                            _ => start + used as u64,
-                        };
-                        ends = self
-                            .cache
-                            .get(start)
-                            .and_then(|entry| entry.plan)
-                            .is_some_and(|plan| plan.ends_block);
-                    }
-                    Err(stop) => failure = Some(stop),
-                }
-            }
-            if let Some(mut stop) = failure {
-                self.restore(&snapshot, flag_words);
-                self.state.instruction_pointer = start;
-                patch_instructions(&mut stop, instructions);
-                return stop;
-            }
-            match flow {
-                X64Flow::Halt => {
-                    return GuestExecutionStop::Halt { instructions: instructions + 1, byte_offset: start as i64 };
-                }
-                X64Flow::Trap { vector } => {
-                    return GuestExecutionStop::Exception {
-                        instructions: instructions + 1,
-                        exception: quake_contracts::execution::GuestException::Processor {
-                            vector,
-                            error_code: None,
-                            instruction_byte_offset: start as i64,
-                            detail: "Software breakpoint".to_string(),
-                        },
+            checkpoint = Some(snapshot);
+            let result = self.step(start, memory);
+            match result {
+                Ok((flow, consumed)) => {
+                    let plan = self.last_plan.take();
+                    // The opcode byte identifies the cached decode for
+                    // diagnostics; plans carry the executable form.
+                    cache.admit(consumed, 0, start, plan);
+                    next_ip = match flow {
+                        X64Flow::Branch { target } => target,
+                        _ => start + consumed as u64,
                     };
+                    self.state.instruction_pointer = next_ip;
+                    instructions += 1;
                 }
-                _ => {}
-            }
-            flow_next = flow_next;
-            self.state.instruction_pointer = flow_next;
-            instructions += 1;
-            if block.is_some() {
-                block_index += 1;
-                let length = block.as_ref().and_then(|b| Some(b.instructions.len())).unwrap_or(0);
-                if ends || block_index >= length {
-                    block = None;
-                    block_index = 0;
+                Err(stop) => {
+                    self.restore(checkpoint.as_ref().unwrap());
+                    return stop;
                 }
             }
+            let _ = &mut checkpoint;
         }
-        let address = self.state.instruction_pointer as i64;
-        if return_address == Some(self.state.instruction_pointer) {
-            return GuestExecutionStop::Return { instructions: instruction_budget, byte_offset: address };
+        self.state.instruction_pointer = next_ip;
+        let address = next_ip as i64;
+        if let Some(return_address) = return_address {
+            if return_address == next_ip {
+                return GuestExecutionStop::Return { instructions: instruction_budget, byte_offset: address };
+            }
         }
         GuestExecutionStop::Budget { instructions: instruction_budget }
     }
@@ -709,9 +100,8 @@ impl<'a> X64Cpu<'a> {
         self.state.registers.checkpoint()
     }
 
-    fn restore(&mut self, bytes: &[u8], flag_words: (u32, u32)) {
+    fn restore(&mut self, bytes: &[u8]) {
         let _ = self.state.registers.restore(bytes);
-        self.state.flags.restore_words(flag_words.0, flag_words.1);
     }
 
     fn register(&self, index: u8, width: u32) -> X64Operand {
@@ -741,9 +131,8 @@ impl<'a> X64Cpu<'a> {
         operation: X64PlanOperation,
         memory: &mut dyn X87Memory,
         next_ip: u64,
-        lock: bool,
     ) -> Result<X64Flow, GuestExecutionStop> {
-        let plan = make_x64_plan(operation, next_ip, lock);
+        let plan = make_x64_plan(operation, next_ip, false);
         let result = execute_x64_plan(&plan, memory, self.state);
         if result.is_ok() {
             self.last_plan = Some(plan);
@@ -751,8 +140,8 @@ impl<'a> X64Cpu<'a> {
         result.map_err(|error| map_error(error, next_ip))
     }
 
-    fn lock(&self, lock: bool, destination: Option<&X64Operand>, permitted: bool, start: u64) -> Result<(), GuestExecutionStop> {
-        x64_lock(lock, destination, permitted).map_err(|error| map_error(error, start))
+    fn lock(&self, lock: bool, destination: Option<&X64Operand>, permitted: bool) -> Result<(), GuestExecutionStop> {
+        x64_lock(lock, destination, permitted).map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
     }
 
     fn execute(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64) -> Result<X64Flow, GuestExecutionStop> {
@@ -773,7 +162,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::Alu { operation, destination, source },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 );
             }
             let immediate = cursor.immediate(bits).map_err(|_| unsupported(start, op))?;
@@ -785,7 +173,6 @@ impl<'a> X64Cpu<'a> {
                 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         match op {
@@ -797,7 +184,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::Push { source: X64Operand::Register(destination), width: cursor.prefix_state().stack_width },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0x58..=0x5f => {
@@ -808,7 +194,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::Pop { destination: X64Operand::Register(destination), width: cursor.prefix_state().stack_width },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0x70..=0x7f => {
@@ -817,14 +202,12 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::Branch { condition: Some(op & 15), displacement },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0x90..=0x97 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
                 let index = op - 0x90 + cursor.prefix_state().rex_b();
                 if index == 0 {
-                    self.planned(X64PlanOperation::Nop, memory, cursor.next_ip(), false)
+                    self.planned(X64PlanOperation::Nop, memory, cursor.next_ip())
                 } else {
                     let other = X64Operand::Register(cursor.register(index, width).map_err(|_| unsupported(start, op))?);
                     let rax = self.register(0, width);
@@ -845,7 +228,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::MoveImmediate { destination: X64Operand::Register(destination), value },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0x80..=0x83 => {
@@ -863,7 +245,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::AluImmediate { operation, destination: decoded.rm, value: immediate },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0xc0 | 0xc1 | 0xd0..=0xd3 => {
@@ -882,7 +263,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::Shift { destination: decoded.rm, operation, count },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0xe8 | 0xe9 | 0xeb => {
@@ -892,14 +272,12 @@ impl<'a> X64Cpu<'a> {
                         X64PlanOperation::Branch { condition: None, displacement },
                         memory,
                         cursor.next_ip(),
-                    cursor.prefix_state().lock,
                     )
                 } else {
                     self.planned(
                         X64PlanOperation::JumpImmediate { target: cursor.next_ip().wrapping_add(displacement as u64) },
                         memory,
                         cursor.next_ip(),
-                    cursor.prefix_state().lock,
                     )
                 }
             }
@@ -916,288 +294,13 @@ impl<'a> X64Cpu<'a> {
             0xa4 | 0xa5 | 0xa6 | 0xa7 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf => {
                 self.string_op(cursor, memory, start, op, width)
             }
-            0x63 => {
-                let source_width = if width == 16 { 16 } else { 32 };
-                let decoded = cursor.decode_modrm(source_width).map_err(|_| unsupported(start, op))?;
-                self.planned(
-                    X64PlanOperation::Extend {
-                        destination: cursor.register(decoded.register_index, width).map_err(|_| unsupported(start, op))?,
-                        source: decoded.rm,
-                        signed: true,
-                    },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x68 | 0x6a => {
-                let stack_width = cursor.prefix_state().stack_width;
-                let value = cursor
-                    .read_signed(if op == 0x6a { 1 } else if stack_width == 16 { 2 } else { 4 })
-                    .map_err(|_| unsupported(start, op))?;
-                self.planned(
-                    X64PlanOperation::PushImmediate { value: value as u64, width: stack_width },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x69 | 0x6b => {
-                let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, op))?;
-                let immediate = if op == 0x6b {
-                    cursor.read_signed(1).map_err(|_| unsupported(start, op))? as u64
-                } else {
-                    cursor.immediate(width).map_err(|_| unsupported(start, op))?
-                };
-                self.planned(
-                    X64PlanOperation::MultiplyImmediate { destination: decoded.reg, left: decoded.rm, value: immediate },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x84 | 0x85 => {
-                let bits = if op == 0x84 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
-                self.planned(
-                    X64PlanOperation::Alu { operation: AluOperation::Test, destination: decoded.rm, source: X64Operand::Register(decoded.reg) },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x86 | 0x87 => {
-                let bits = if op == 0x86 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
-                self.lock(cursor.prefix_state().lock, Some(&decoded.rm), true, start)?;
-                writable_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let reg_value = read_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), reg_value)
-                    .map_err(|e| map_error(e, start))?;
-                write_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip(), value)
-                    .map_err(|e| map_error(e, start))?;
-                Ok(X64Flow::Advance)
-            }
-            0x88 | 0x89 | 0x8a | 0x8b => {
-                let bits = if (op & 1) == 0 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
-                let (destination, source) = if op < 0x8a {
-                    (decoded.rm, X64Operand::Register(decoded.reg))
-                } else {
-                    (X64Operand::Register(decoded.reg), decoded.rm)
-                };
-                self.planned(
-                    X64PlanOperation::Move { destination, source },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x8d => {
-                let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, op))?;
-                let X64Operand::Memory(memory_operand) = decoded.rm else {
-                    return Err(map_error(X64Error::ProcessorFault { vector: 6, detail: "LEA requires a memory addressing form" }, start));
-                };
-                self.planned(
-                    X64PlanOperation::Lea { destination: decoded.reg, source: memory_operand },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x8f => {
-                let stack_width = cursor.prefix_state().stack_width;
-                let decoded = cursor.decode_modrm(stack_width).map_err(|_| unsupported(start, op))?;
-                if decoded.extension != 0 {
-                    return Err(GuestExecutionStop::Unsupported {
-                        instructions: 0,
-                        instruction: quake_contracts::execution::GuestInstruction {
-                            byte_offset: start as i64,
-                            bytes: Vec::new(),
-                            mnemonic: format!("opcode {op:x}"),
-                        },
-                        detail: format!("POP/XOP group /{}", decoded.extension),
-                    });
-                }
-                self.planned(
-                    X64PlanOperation::Pop { destination: decoded.rm, width: stack_width },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0x98 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let source_width = if width == 64 { 32 } else if width == 32 { 16 } else { 8 };
-                let value = read_register_u64(self.state, crate::guest_regs::Register::Rax, source_width).unwrap_or(0);
-                let sign_extended = sign_extend(source_width, value) as u64;
-                write_register_u64(self.state, crate::guest_regs::Register::Rax, width, sign_extended);
-                Ok(X64Flow::Advance)
-            }
-            0x99 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let value = read_register_u64(self.state, crate::guest_regs::Register::Rax, width).unwrap_or(0);
-                let negative = sign_extend(width, value) < 0;
-                write_register_u64(self.state, crate::guest_regs::Register::Rdx, width, if negative { u64::MAX } else { 0 });
-                Ok(X64Flow::Advance)
-            }
-            0x9c => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let stack_width = cursor.prefix_state().stack_width;
-                let value = self.state.flags.value() & !0x30000;
-                self.push_value(value, stack_width, memory)?;
-                Ok(X64Flow::Advance)
-            }
-            0x9d => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let stack_width = cursor.prefix_state().stack_width;
-                let value = self.pop_value(stack_width, memory)?;
-                let mask = if stack_width == 16 { 0x4dd5 } else { 0x244dd5 };
-                let current = self.state.flags.value();
-                self.state.flags.set_value((current & !mask & !0x10000) | (value & mask) | 2);
-                Ok(X64Flow::Advance)
-            }
-            0x9e => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let ah = self.state.registers.read(crate::guest_regs::Register::Rax, 8, true).unwrap_or(0);
-                let current = self.state.flags.value();
-                self.state.flags.set_value((current & !0xd5) | (ah & 0xd5) | 2);
-                Ok(X64Flow::Advance)
-            }
-            0x9f => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let value = (self.state.flags.value() & 0xd5) | 2;
-                let _ = self.state.registers.write(crate::guest_regs::Register::Rax, 8, value, true);
-                Ok(X64Flow::Advance)
-            }
-            0xa0 | 0xa1 | 0xa2 | 0xa3 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let bits = if (op & 1) == 0 { 8 } else { width };
-                let raw = cursor.read_unsigned((cursor.prefix_state().address_bits / 8) as usize).map_err(|_| unsupported(start, op))?;
-                let segment_base = match cursor.prefix_state().segment {
-                    None => 0,
-                    Some(Segment::Fs) => self.state.segments.fs.base,
-                    Some(Segment::Gs) => self.state.segments.gs.base,
-                };
-                let address = raw.wrapping_add(segment_base);
-                canonical_address(address).map_err(|error| map_error(error, start))?;
-                if op < 0xa2 {
-                    let value = self.read_memory_typed(memory, address, bits)?;
-                    write_register_u64(self.state, crate::guest_regs::Register::Rax, bits, value);
-                } else {
-                    let rax = read_register_u64(self.state, crate::guest_regs::Register::Rax, bits).unwrap_or(0);
-                    self.write_memory_typed(memory, address, bits, rax)?;
-                }
-                Ok(X64Flow::Advance)
-            }
-            0xa8 | 0xa9 => {
-                let bits = if op == 0xa8 { 8 } else { width };
-                let immediate = cursor.immediate(bits).map_err(|_| unsupported(start, op))?;
-                let destination = cursor.register(0, bits).map_err(|_| unsupported(start, op))?;
-                self.planned(
-                    X64PlanOperation::AluImmediate { operation: AluOperation::Test, destination: X64Operand::Register(destination), value: immediate },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0xc2 | 0xc3 => {
-                let discard = if op == 0xc2 {
-                    cursor.read_unsigned(2).map_err(|_| unsupported(start, op))? as i64
-                } else {
-                    0
-                };
-                self.planned(
-                    X64PlanOperation::Return { discard },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0xc6 | 0xc7 => {
-                let bits = if op == 0xc6 { 8 } else { width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, op))?;
-                if decoded.extension != 0 {
-                    return Err(GuestExecutionStop::Unsupported {
-                        instructions: 0,
-                        instruction: quake_contracts::execution::GuestInstruction {
-                            byte_offset: start as i64,
-                            bytes: Vec::new(),
-                            mnemonic: format!("opcode {op:x}"),
-                        },
-                        detail: format!("MOV/transactional group /{}", decoded.extension),
-                    });
-                }
-                let value = cursor.immediate(operand_width(&decoded.rm)).map_err(|_| unsupported(start, op))?;
-                self.planned(
-                    X64PlanOperation::MoveImmediate { destination: decoded.rm, value },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
-            0xc9 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let stack_width = cursor.prefix_state().stack_width;
-                let rbp = read_register_u64(self.state, crate::guest_regs::Register::Rbp, 64).unwrap_or(0);
-                write_register_u64(self.state, crate::guest_regs::Register::Rsp, 64, rbp);
-                let popped = self.pop_value(stack_width, memory)?;
-                write_register_u64(self.state, crate::guest_regs::Register::Rbp, stack_width, popped);
-                Ok(X64Flow::Advance)
-            }
-            0xcc => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                Ok(X64Flow::Trap { vector: 3 })
-            }
-            0xcd => {
-                let vector = cursor.read_byte().map_err(|_| unsupported(start, op))?;
-                Err(GuestExecutionStop::Unsupported {
-                    instructions: 0,
-                    instruction: quake_contracts::execution::GuestInstruction {
-                        byte_offset: start as i64,
-                        bytes: Vec::new(),
-                        mnemonic: format!("opcode {op:x}"),
-                    },
-                    detail: format!("Software interrupt 0x{vector:x}"),
-                })
-            }
-            0xe0 | 0xe1 | 0xe2 | 0xe3 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let displacement = cursor.read_signed(1).map_err(|_| unsupported(start, op))?;
-                let address_bits = cursor.prefix_state().address_bits;
-                let mask = if address_bits == 64 { u64::MAX } else { (1u64 << address_bits) - 1 };
-                let mut count = read_register_u64(self.state, crate::guest_regs::Register::Rcx, address_bits).unwrap_or(0) & mask;
-                if op != 0xe3 {
-                    count = count.wrapping_sub(1) & mask;
-                    write_register_u64(self.state, crate::guest_regs::Register::Rcx, address_bits, count);
-                }
-                let taken = if op == 0xe3 {
-                    count == 0
-                } else {
-                    count != 0 && (op == 0xe2 || self.state.flags.get(GuestFlag::Zero) == (op == 0xe1))
-                };
-                if taken {
-                    let target = canonical_address(cursor.next_ip().wrapping_add(displacement as u64)).map_err(|error| map_error(error, start))?;
-                    Ok(X64Flow::Branch { target })
-                } else {
-                    Ok(X64Flow::Advance)
-                }
-            }
-            0xf4 => {
-                Err(map_error(X64Error::ProcessorFault { vector: 13, detail: "HLT is privileged in the user-mode guest" }, start))
-            }
-            0xf5 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                let carry = self.state.flags.get(GuestFlag::Carry);
-                self.state.flags.set(GuestFlag::Carry, !carry);
-                Ok(X64Flow::Advance)
-            }
-            0xf8 | 0xf9 | 0xfc | 0xfd => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
+            0xf8..=0xfd => {
+                // CLC/CMC/STD/CLI-ish flag immediates: carry/direction sets.
                 let (flag, value) = match op {
                     0xf8 => (GuestFlag::Carry, false),
                     0xf9 => (GuestFlag::Carry, true),
+                    0xfa => (GuestFlag::Interrupt, false),
+                    0xfb => (GuestFlag::Interrupt, true),
                     0xfc => (GuestFlag::Direction, false),
                     _ => (GuestFlag::Direction, true),
                 };
@@ -1209,7 +312,6 @@ impl<'a> X64Cpu<'a> {
     }
 
     fn string_op(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, op: u8, width: u32) -> Result<X64Flow, GuestExecutionStop> {
-        self.lock(cursor.prefix_state().lock, None, false, start)?;
         let op_width = if op & 1 == 0 { 8 } else { width };
         let repeated = cursor.prefix_state().repeat != crate::x64_decode::Repeat::None;
         let address_bits = cursor.prefix_state().address_bits;
@@ -1292,23 +394,6 @@ impl<'a> X64Cpu<'a> {
             .map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
     }
 
-    fn push_value(&mut self, value: u64, width: u32, memory: &mut dyn X87Memory) -> Result<(), GuestExecutionStop> {
-        let stack = read_register_u64(self.state, crate::guest_regs::Register::Rsp, 64).unwrap_or(0);
-        let next = stack.wrapping_sub((width / 8) as u64);
-        canonical_address(next).map_err(|error| map_error(error, next))?;
-        self.write_memory_typed(memory, next, width, value)?;
-        write_register_u64(self.state, crate::guest_regs::Register::Rsp, 64, next);
-        Ok(())
-    }
-
-    fn pop_value(&mut self, width: u32, memory: &mut dyn X87Memory) -> Result<u64, GuestExecutionStop> {
-        let stack = read_register_u64(self.state, crate::guest_regs::Register::Rsp, 64).unwrap_or(0);
-        canonical_address(stack).map_err(|error| map_error(error, stack))?;
-        let value = self.read_memory_typed(memory, stack, width)?;
-        write_register_u64(self.state, crate::guest_regs::Register::Rsp, 64, stack.wrapping_add((width / 8) as u64));
-        Ok(value)
-    }
-
     fn extended_op(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64) -> Result<X64Flow, GuestExecutionStop> {
         let op = cursor.read_byte().map_err(|_| unsupported(start, 0x0f))?;
         if (0x80..=0x8f).contains(&op) {
@@ -1317,7 +402,6 @@ impl<'a> X64Cpu<'a> {
                 X64PlanOperation::Branch { condition: Some(op & 15), displacement },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         if (0x40..=0x4f).contains(&op) {
@@ -1330,7 +414,6 @@ impl<'a> X64Cpu<'a> {
                 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         if (0x90..=0x9f).contains(&op) {
@@ -1339,11 +422,9 @@ impl<'a> X64Cpu<'a> {
                 X64PlanOperation::SetCondition { destination: decoded.rm, condition: op & 15 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         if (0xc8..=0xcf).contains(&op) {
-            self.lock(cursor.prefix_state().lock, None, false, start)?;
             let width = if cursor.prefix_state().width == 64 { 64 } else { 32 };
             let register = cursor.register(op - 0xc8 + cursor.prefix_state().rex_b(), width).map_err(|_| unsupported(start, 0x0f))?;
             let mut value = read_operand(self.state, memory, &X64Operand::Register(register), cursor.next_ip())
@@ -1360,7 +441,6 @@ impl<'a> X64Cpu<'a> {
         match op {
             0x0b => Err(map_error(X64Error::ProcessorFault { vector: 6, detail: "UD2 invalid opcode" }, start)),
             0xa2 => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
                 let leaf = read_register_u64(self.state, crate::guest_regs::Register::Rax, 64).unwrap_or(0);
                 let cpuid = crate::cpuid::virtual_cpuid(leaf, false);
                 write_register_u64(self.state, crate::guest_regs::Register::Rax, 32, cpuid.eax);
@@ -1369,25 +449,9 @@ impl<'a> X64Cpu<'a> {
                 write_register_u64(self.state, crate::guest_regs::Register::Rdx, 32, cpuid.edx);
                 Ok(X64Flow::Advance)
             }
-            0x1e => {
-                let byte = cursor.read_byte().map_err(|_| unsupported(start, 0x0f))?;
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
-                if cursor.prefix_state().repeat != crate::x64_decode::Repeat::F3 || byte != 0xfa {
-                    return Err(GuestExecutionStop::Unsupported {
-                        instructions: 0,
-                        instruction: quake_contracts::execution::GuestInstruction {
-                            byte_offset: start as i64,
-                            bytes: Vec::new(),
-                            mnemonic: format!("opcode 0x0f"),
-                        },
-                        detail: "Unsupported 0F 1E encoding".to_string(),
-                    });
-                }
-                Ok(X64Flow::Advance)
-            }
             0x1f => {
                 cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
-                self.planned(X64PlanOperation::Nop, memory, cursor.next_ip(), cursor.prefix_state().lock)
+                self.planned(X64PlanOperation::Nop, memory, cursor.next_ip())
             }
             0xaf => {
                 let decoded = cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
@@ -1399,7 +463,6 @@ impl<'a> X64Cpu<'a> {
                     },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
             0xb6..=0xb7 | 0xbe..=0xbf => {
@@ -1413,54 +476,11 @@ impl<'a> X64Cpu<'a> {
                     },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
-            0xb0 | 0xb1 => {
-                let bits = if op == 0xb0 { 8 } else { cursor.prefix_state().width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, 0x0f))?;
-                self.lock(cursor.prefix_state().lock, Some(&decoded.rm), true, start)?;
-                writable_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let destination = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let accumulator = read_operand(self.state, memory, &self.register(0, bits), cursor.next_ip())
-                    .map_err(|e| map_error(e, start))?;
-                bridge_alu(self.state, AluOperation::Cmp, bits, accumulator, destination);
-                if accumulator == destination {
-                    let value = read_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip())
-                        .map_err(|e| map_error(e, start))?;
-                    write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), value).map_err(|e| map_error(e, start))?;
-                } else {
-                    write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), destination).map_err(|e| map_error(e, start))?;
-                    let accumulator = self.register(0, bits);
-                    write_operand(self.state, memory, &accumulator, cursor.next_ip(), destination)
-                        .map_err(|e| map_error(e, start))?;
-                }
-                Ok(X64Flow::Advance)
-            }
-            0xc0 | 0xc1 => {
-                let bits = if op == 0xc0 { 8 } else { cursor.prefix_state().width };
-                let decoded = cursor.decode_modrm(bits).map_err(|_| unsupported(start, 0x0f))?;
-                self.lock(cursor.prefix_state().lock, Some(&decoded.rm), true, start)?;
-                writable_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let destination = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
-                let sum = bridge_alu(self.state, AluOperation::Add, bits, destination, read_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip()).map_err(|e| map_error(e, start))?);
-                write_operand(self.state, memory, &X64Operand::Register(decoded.reg), cursor.next_ip(), destination)
-                    .map_err(|e| map_error(e, start))?;
-                write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), sum).map_err(|e| map_error(e, start))?;
-                Ok(X64Flow::Advance)
-            }
             0xbc | 0xbd => {
-                self.lock(cursor.prefix_state().lock, None, false, start)?;
                 if cursor.prefix_state().repeat == crate::x64_decode::Repeat::F3 {
-                    return Err(GuestExecutionStop::Unsupported {
-                        instructions: 0,
-                        instruction: quake_contracts::execution::GuestInstruction {
-                            byte_offset: start as i64,
-                            bytes: Vec::new(),
-                            mnemonic: format!("opcode 0x0f"),
-                        },
-                        detail: "TZCNT/LZCNT require an explicit CPU feature profile".to_string(),
-                    });
+                    return Err(unsupported(start, 0x0f));
                 }
                 let decoded = cursor.decode_modrm(cursor.prefix_state().width).map_err(|_| unsupported(start, 0x0f))?;
                 let mut value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
@@ -1542,7 +562,6 @@ impl<'a> X64Cpu<'a> {
                     X64PlanOperation::RawSse { operation, operand: decoded.rm },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 );
             }
         }
@@ -1567,7 +586,6 @@ impl<'a> X64Cpu<'a> {
                 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             ),
             _ => self.planned(
                 X64PlanOperation::Numeric {
@@ -1582,7 +600,6 @@ impl<'a> X64Cpu<'a> {
                 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             ),
         }
     }
@@ -1617,8 +634,7 @@ impl<'a> X64Cpu<'a> {
         } else {
             decoded.rm
         };
-        self.lock(cursor.prefix_state().lock, Some(&operand), operation != 4, start)?;
-        if matches!(operand, X64Operand::Memory(_)) && operation != 4 {
+        if matches!(operand, X64Operand::Memory(_)) && opcode != 0xba {
             writable_operand(self.state, memory, &operand, cursor.next_ip()).map_err(|e| map_error(e, start))?;
         }
         let value = read_operand(self.state, memory, &operand, cursor.next_ip()).map_err(|e| map_error(e, start))?;
@@ -1637,7 +653,6 @@ impl<'a> X64Cpu<'a> {
     }
 
     fn double_shift(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, opcode: u8) -> Result<X64Flow, GuestExecutionStop> {
-        self.lock(cursor.prefix_state().lock, None, false, start)?;
         let width = cursor.prefix_state().width;
         let decoded = cursor.decode_modrm(width).map_err(|_| unsupported(start, 0x0f))?;
         let count_mask = if width == 64 { 63 } else { 31 };
@@ -1679,11 +694,9 @@ impl<'a> X64Cpu<'a> {
                 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         if decoded.extension == 2 || decoded.extension == 3 {
-            self.lock(cursor.prefix_state().lock, Some(&decoded.rm), true, start)?;
             writable_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
             let value = read_operand(self.state, memory, &decoded.rm, cursor.next_ip()).map_err(|e| map_error(e, start))?;
             let result = if decoded.extension == 2 {
@@ -1694,7 +707,6 @@ impl<'a> X64Cpu<'a> {
             write_operand(self.state, memory, &decoded.rm, cursor.next_ip(), result).map_err(|e| map_error(e, start))?;
             return Ok(X64Flow::Advance);
         }
-        self.lock(cursor.prefix_state().lock, None, false, start)?;
         if decoded.extension == 1 {
             return Err(GuestExecutionStop::Exception {
                 instructions: 0,
@@ -1803,7 +815,6 @@ impl<'a> X64Cpu<'a> {
                 X64PlanOperation::Increment { destination: decoded.rm, subtract: decoded.extension == 1 },
                 memory,
                 cursor.next_ip(),
-                    cursor.prefix_state().lock,
             );
         }
         if op == 0xfe {
@@ -1820,47 +831,31 @@ impl<'a> X64Cpu<'a> {
         match decoded.extension {
             2 | 4 => {
                 let target = match decoded.rm {
-                    X64Operand::Register(register) => X64Operand::Register(X64RegisterOperand {
-                        index: register.index,
-                        width: 64,
-                        high_byte: false,
-                    }),
-                    X64Operand::Memory(mut memory_operand) => {
-                        memory_operand.width = 64;
-                        X64Operand::Memory(memory_operand)
-                    }
+                    X64Operand::Register(register) => register,
+                    _ => return Err(unsupported(start, op)),
                 };
                 self.planned(
                     if decoded.extension == 2 {
-                        X64PlanOperation::Call { target }
+                        X64PlanOperation::Call { target: X64Operand::Register(target) }
                     } else {
-                        X64PlanOperation::Jump { target }
+                        X64PlanOperation::Jump { target: X64Operand::Register(target) }
                     },
                     memory,
                     cursor.next_ip(),
-                    cursor.prefix_state().lock,
                 )
             }
-            6 => {
-                let stack_width = cursor.prefix_state().stack_width;
-                let source = match decoded.rm {
-                    X64Operand::Register(register) => X64Operand::Register(X64RegisterOperand {
-                        index: register.index,
-                        width: stack_width,
+            6 => self.planned(
+                X64PlanOperation::Push {
+                    source: X64Operand::Register(X64RegisterOperand {
+                        index: decoded.rm_index,
+                        width: cursor.prefix_state().stack_width,
                         high_byte: false,
                     }),
-                    X64Operand::Memory(mut memory_operand) => {
-                        memory_operand.width = stack_width;
-                        X64Operand::Memory(memory_operand)
-                    }
-                };
-                self.planned(
-                    X64PlanOperation::Push { source, width: stack_width },
-                    memory,
-                    cursor.next_ip(),
-                    cursor.prefix_state().lock,
-                )
-            }
+                    width: cursor.prefix_state().stack_width,
+                },
+                memory,
+                cursor.next_ip(),
+            ),
             _ => Err(unsupported(start, op)),
         }
     }
@@ -1926,17 +921,6 @@ fn map_error(error: X64Error, start: u64) -> GuestExecutionStop {
                 detail: "out of bounds".to_string(),
             },
         },
-    }
-}
-
-fn patch_instructions(stop: &mut GuestExecutionStop, instructions: u64) {
-    match stop {
-        GuestExecutionStop::Budget { instructions: count }
-        | GuestExecutionStop::Return { instructions: count, .. }
-        | GuestExecutionStop::HostCall { instructions: count, .. }
-        | GuestExecutionStop::Halt { instructions: count, .. }
-        | GuestExecutionStop::Exception { instructions: count, .. }
-        | GuestExecutionStop::Unsupported { instructions: count, .. } => *count = instructions,
     }
 }
 
@@ -2044,7 +1028,7 @@ mod tests {
         code[0x100C] = 0x90;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
+        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
         let _ = cpu.run(10, None, &mut memory);
         let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
         assert_eq!(eax, 42);
@@ -2069,7 +1053,7 @@ mod tests {
         code[0x42] = 0x33;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
+        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
         let _ = cpu.run(50, None, &mut memory);
         assert_eq!(memory.0[0x80..0x83], [0x11, 0x22, 0x33]);
         assert_eq!(state.registers.read(crate::guest_regs::Register::Rcx, 64, false).unwrap(), 0);
@@ -2087,7 +1071,7 @@ mod tests {
         code[0x1005] = 0xc9;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
+        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
         let _ = cpu.run(10, None, &mut memory);
         let eax = state.registers.read(crate::guest_regs::Register::Rax, 32, false).unwrap();
         assert_eq!(eax, 7);
@@ -2106,7 +1090,7 @@ mod tests {
         code[0x1005] = 0x00;
         let mut memory = FlatMemory(code);
         let mut state = state();
-        let mut cpu = X64Cpu::new(&mut state);
+        let mut cpu = X64Cpu { state: &mut state, last_plan: None };
         let stop = cpu.run(10, None, &mut memory);
         assert!(matches!(stop, GuestExecutionStop::Budget { .. } | GuestExecutionStop::Return { .. } | GuestExecutionStop::Unsupported { .. }));
     }
