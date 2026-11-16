@@ -65,6 +65,11 @@ use quake_guest::qvm_syscall_host::QvmSyscallHost;
 
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
+use quake_contracts::pickups::{PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile};
+use quake_world::gameplay::{
+    preview_pickup_grants, InventoryEntry, PickupGrantPlan, PickupSharedWeapons,
+    PickupSupplyPreview,
+};
 
 use crate::guest_worlds::{
     GuestWorld, QuakeCExecution, QvmExecution, RealGuestExecution, classic_world_real,
@@ -159,6 +164,9 @@ pub struct SimClientRecord {
     pub notarget: bool,
     pub noclip: bool,
     pub fly: bool,
+    /// Source movement flags `teleportBits` masks for guest kinds
+    /// (Q2-native `movement.flags & 32`, Q3-QVM `flags & 4`).
+    pub teleport_flags: i32,
     pub view_origin: Vec3,
     pub view_angles: Vec3,
     pub velocity: Vec3,
@@ -185,6 +193,7 @@ impl SimClientRecord {
             notarget: false,
             noclip: false,
             fly: false,
+            teleport_flags: 0,
             view_origin,
             view_angles: Vec3 {
                 x: 0.0,
@@ -361,6 +370,15 @@ pub struct SharedSimulation {
     classic_world: Option<GuestWorld<RealGuestExecution>>,
     quakec_world: Option<GuestWorld<QuakeCExecution>>,
     qvm_world: Option<GuestWorld<QvmExecution>>,
+    // W6-sim-strategy LoadedStrategy legs: the installed supply
+    // admission re-applied each step (`installPickupAdmission`), the
+    // per-slot teleport observations consumed during the step
+    // (`teleportBits` → grapple `observeTeleport`), and the per-slot
+    // suppressed equipment inputs (`equipmentSuppression` application).
+    supply_admission: Option<SharedPickupAdmission>,
+    supply_applied_destinations: usize,
+    teleport_observations: Vec<TeleportObservation>,
+    equipment_inputs: HashMap<u32, EquipmentInput>,
 }
 
 fn spawn_synthetic_q1(
@@ -569,6 +587,10 @@ impl SharedSimulation {
             classic_world: None,
             quakec_world: None,
             qvm_world: None,
+            supply_admission: None,
+            supply_applied_destinations: 0,
+            teleport_observations: Vec::new(),
+            equipment_inputs: HashMap::new(),
         })
     }
 
@@ -1676,16 +1698,24 @@ impl SharedSimulation {
     /// even when the source suppresses equipment. This validates the
     /// coverage shape and the travel descriptor so a miswired leg fails
     /// the step instead of silently dropping a carry.
-    fn apply_step_coverage(&self) -> Result<(), String> {
+    fn apply_step_coverage(&mut self) -> Result<(), String> {
         let _ctx = TravelContext::empty();
         let _source = self.travel_source(&_ctx);
         // Inventory coverage evaluation covers the shared table vs guest
         // inventory projection; Q2-native covers with source inventory,
         // Q3-QVM covers legacy projections only. Other kinds hold none.
         let _coverage = self.inventory_coverage(false, false, self.native_mod.is_some() || self.has_qvm_module());
-        // Equipment suppression is also evaluated each step (quad/haste
-        // suppression per source kind) but does not gate the step.
-        let _suppression = self.equipment_suppression();
+        // Supply admission application during the step: the installed
+        // Q1/Q2 admission is re-applied over the shared inventory so a
+        // rebuilt foundation still sees it (`apply_supply_admission`).
+        self.apply_supply_admission();
+        // Equipment suppression application during the step: the
+        // per-kind suppression is applied to each admitted client's
+        // equipment input (`apply_equipment_suppression`).
+        self.apply_equipment_suppression();
+        // Teleport observation during the step: guest kinds expose their
+        // teleport bits for the step consumer (`apply_teleport_bits`).
+        self.apply_teleport_bits();
         let _ = self.supply_family();
         let _ = self.step_route();
         Ok(())
@@ -2577,6 +2607,343 @@ pub fn inventory_coverage_for(
     }
 }
 
+// --- W6-sim-strategy: LoadedStrategy composition legs ---
+//
+// The TS `SourceStrategy` overrides below the routing subset are
+// implemented here as kernels over the existing strategy types and
+// foundations: `PrimaryWeaponHandoff` (every strategy's `handoff()`),
+// `teleportBits` (Q2-native / Q3-QVM masks), `playerAvailable`
+// (Q2-native / Q3-QVM liveness), `installPickupAdmission` (Q1 / Q2 only)
+// with step-time supply admission application, per-kind
+// `travelSource`/`travelPlayerState` carry (over `SharedInventoryTable`
+// + `SimClientRecord` health), and `equipmentSuppression` application to
+// the per-step equipment input.
+
+/// `PrimaryWeaponHandoff` (`contracts/source-items.ts`
+/// `SourceWeaponHandoff`): the primary source's weapon handoff for one
+/// actor. TS strategies return the `immediate` variant whose select /
+/// holster / resume all resolve synchronously against the primary
+/// source's own weapon state:
+/// - Q1: `primaryWeaponHandoff` (owns the weapon item set)
+/// - QuakeC: `requestClientWeapon`
+/// - Q2: `requestWeapon` gated by registered definitions + ownership
+/// - Q3: `q3RequestWeapon` with the base-Q3 weapon cap
+/// - Q3-QVM / Q2-native: guest-UI-owned items, `select` queues the
+///   native weapon request
+///
+/// Over the composition shell the owned set is the shared inventory
+/// rows with a positive count, the active weapon is the client
+/// record's. `accepts` for Q3-QVM / Q2-native also accepts the active
+/// weapon (their UI leg: `activeWeapon === item || owned`); every
+/// other strategy gates on ownership alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryWeaponHandoff {
+    provider: String,
+    owned: Vec<String>,
+    active: Option<String>,
+    active_accepts: bool,
+    holstered: bool,
+}
+
+impl PrimaryWeaponHandoff {
+    pub fn new(provider: String, owned: Vec<String>, active: Option<String>, active_accepts: bool) -> Self {
+        Self { provider, owned, active, active_accepts, holstered: false }
+    }
+
+    /// The `immediate` handoff kind (every Rust/TS strategy returns it).
+    pub fn handoff_kind() -> &'static str {
+        "immediate"
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn owned(&self) -> &[String] {
+        &self.owned
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub fn accepts(&self, item: &str) -> bool {
+        self.owned.iter().any(|owned| owned == item)
+            || (self.active_accepts && self.active.as_deref() == Some(item))
+    }
+
+    /// `select(item)`: accept-and-activate, or `false` when the source
+    /// does not own the item.
+    pub fn select(&mut self, item: &str) -> bool {
+        if !self.accepts(item) {
+            return false;
+        }
+        self.active = Some(item.to_string());
+        true
+    }
+
+    pub fn holster(&mut self) {
+        self.holstered = true;
+    }
+
+    pub fn is_holstered(&self) -> bool {
+        self.holstered
+    }
+
+    /// `resume(item)`: unholster, then select `item` (`None` resumes bare).
+    pub fn resume(&mut self, item: Option<&str>) -> bool {
+        self.holstered = false;
+        match item {
+            None => true,
+            Some(item) => self.select(item),
+        }
+    }
+}
+
+/// One teleport observation (`grapple.observeTeleport` consumption of
+/// `teleportBits` during the step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeleportObservation {
+    pub slot: u32,
+    pub bits: i32,
+}
+
+/// `teleportBits` kernel (`source-strategy.ts`): only the guest
+/// strategies mask teleport bits - Q2-native `movement.flags & 32`,
+/// Q3-QVM `flags & 4`. Every other strategy keeps none (`None`).
+pub fn teleport_bits_for(kind: SourceRuntimeKind, movement_flags: i32) -> Option<i32> {
+    match kind {
+        SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+            Some(movement_flags & 32)
+        }
+        SourceRuntimeKind::Q3Qvm => Some(movement_flags & 4),
+        _ => None,
+    }
+}
+
+/// `playerAvailable` override kernel: Q2-native gates on the shared
+/// player slot plus native availability; Q3-QVM gates on positive guest
+/// health plus QVM availability. `None` means the shared player rule
+/// (admitted + positive health) applies.
+pub fn player_available_override(
+    kind: SourceRuntimeKind,
+    has_record: bool,
+    health: f64,
+    guest_ready: bool,
+) -> Option<bool> {
+    match kind {
+        SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+            Some(has_record && guest_ready)
+        }
+        SourceRuntimeKind::Q3Qvm => Some(has_record && health > 0.0 && guest_ready),
+        _ => None,
+    }
+}
+
+/// Resolved `playerAvailable` (override, else the shared rule:
+/// admitted record with positive health).
+pub fn player_available_resolved(
+    kind: SourceRuntimeKind,
+    has_record: bool,
+    health: f64,
+    guest_ready: bool,
+) -> bool {
+    player_available_override(kind, has_record, health, guest_ready)
+        .unwrap_or(has_record && health > 0.0)
+}
+
+/// The equipment weapon input a hand-grenade step reads
+/// (`equipmentWeaponInput`): quad / quad-fire expiry in seconds and the
+/// haste flag, before suppression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquipmentInput {
+    pub quad_until: f64,
+    pub quad_fire_until: f64,
+    pub haste: bool,
+}
+
+/// `equipmentSuppression` application (`stepHandGrenade` input
+/// preparation): suppressed quad zeroes the pickup expiry, suppressed
+/// quad-fire zeroes the fire expiry, suppressed haste clears the flag.
+/// Exact port of the `suppressed.quad ? 0 : input.quadUntil` /
+/// `suppressed.quadFire ? 0 : input.quadFireUntil` /
+/// `suppressed.haste ? false : input.haste` ternaries.
+pub fn apply_equipment_suppression(suppression: EquipmentSuppression, input: EquipmentInput) -> EquipmentInput {
+    EquipmentInput {
+        quad_until: if suppression.quad { 0.0 } else { input.quad_until },
+        quad_fire_until: if suppression.quad_fire { 0.0 } else { input.quad_fire_until },
+        haste: !suppression.haste && input.haste,
+    }
+}
+
+/// `installPickupAdmission` routing: only the Q1 and Q2 strategies
+/// override it (the Q1 game's `pickupAdmission` slot and the Q2 item
+/// service's admission). `LoadingStrategy` (and every strategy that
+/// inherits it) is a no-op for the shared admission.
+pub fn installs_pickup_admission(kind: SourceRuntimeKind) -> bool {
+    matches!(kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Q2)
+}
+
+/// `SharedPickupAdmission` (`world/gameplay/pickups.ts`): the selected
+/// supply admission built per selected arsenal and installed into the
+/// primary source's pickup path (`installPickupAdmission`, called from
+/// the arsenal constructors in `runtime.ts`). Exact authored IDs
+/// resolve before any mutation; unrelated inventory never aliases.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedPickupAdmission {
+    profile: PickupSupplyProfile,
+}
+
+impl SharedPickupAdmission {
+    /// Construction validates the profile like the TS constructor:
+    /// duplicate sources (per mapping list) and duplicate destinations
+    /// (per mapping) fail closed.
+    pub fn new(profile: PickupSupplyProfile) -> Result<Self, String> {
+        for mappings in [&profile.ammo, &profile.weapons] {
+            let mut sources: HashSet<&String> = HashSet::new();
+            for mapping in mappings {
+                if !sources.insert(&mapping.source) {
+                    return Err(format!("Duplicate pickup mapping for {}", mapping.source));
+                }
+                let mut seen: HashSet<&String> = HashSet::new();
+                for destination in &mapping.destinations {
+                    if !seen.insert(destination) {
+                        return Err(format!("Duplicate pickup destination for {}", mapping.source));
+                    }
+                }
+            }
+        }
+        Ok(Self { profile })
+    }
+
+    pub fn profile(&self) -> &PickupSupplyProfile {
+        &self.profile
+    }
+
+    pub fn profile_id(&self) -> &str {
+        &self.profile.id
+    }
+
+    /// Whether the profile maps `item` (`kind = "weapons"` selects the
+    /// weapons list, otherwise the ammo list).
+    pub fn maps(&self, weapons: bool, item: &str) -> bool {
+        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        mappings.iter().any(|mapping| mapping.source == item)
+    }
+
+    fn destinations(&self, weapons: bool, item: &str) -> Result<&[String], String> {
+        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mapping = mappings
+            .iter()
+            .find(|mapping| mapping.source == item)
+            .ok_or_else(|| format!(
+                "Pickup supply {} has no {} mapping for {item}",
+                self.profile.id,
+                if weapons { "weapons" } else { "ammo" }
+            ))?;
+        Ok(&mapping.destinations)
+    }
+
+
+    /// Convert one contract grant to the `PickupGrantPlan` grant type.
+    fn to_plan_grant(grant: &PickupAmmoGrant) -> quake_world::gameplay::PickupAmmoGrant {
+        quake_world::gameplay::PickupAmmoGrant { item: grant.item.clone(), amount: grant.amount }
+    }
+
+    /// Convert resolved grants to `PickupGrantPlan` grant type.
+    fn to_plan_grants(grants: &[PickupAmmoGrant]) -> Vec<quake_world::gameplay::PickupAmmoGrant> {
+        grants.iter().map(Self::to_plan_grant).collect()
+    }
+
+    /// `resolveAmmo` (`sourceQuantity = false` leg): each offer resolves
+    /// through the ammo mappings; amounts must be finite, nonnegative.
+    fn resolve_ammo(&self, offers: &[PickupAmmoGrant]) -> Result<Vec<PickupAmmoGrant>, String> {
+        let mut resolved: Vec<PickupAmmoGrant> = Vec::new();
+        for offer in offers {
+            if !offer.amount.is_finite() || offer.amount < 0.0 {
+                return Err("Pickup amount must be finite and nonnegative".to_string());
+            }
+            for item in self.destinations(false, &offer.item)? {
+                resolved.push(PickupAmmoGrant { item: item.clone(), amount: offer.amount });
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// `preview(actor, offer)` (`PickupAdmission::preview` in
+    /// `pickups.ts`): destinations resolve first, then the shared
+    /// `previewPickupGrants` kernel runs over the inventory entries. An
+    /// unadmitted destination fails closed.
+    pub fn preview(
+        &self,
+        inventory: &[InventoryEntry],
+        offer: &PickupSupplyOffer,
+    ) -> Result<PickupSupplyPreview, String> {
+        let weapon_grants = |item: &str| -> Result<Vec<PickupAmmoGrant>, String> {
+            Ok(self
+                .destinations(true, item)?
+                .iter()
+                .map(|destination| PickupAmmoGrant { item: destination.clone(), amount: 1.0 })
+                .collect())
+        };
+        let plan = match offer {
+            PickupSupplyOffer::Weapon { offer } => {
+                let weapons = weapon_grants(&offer.item)?;
+                let ammo = self.resolve_ammo(&offer.ammo)?;
+                PickupGrantPlan::Weapon { weapons: Self::to_plan_grants(&weapons), ammo: Self::to_plan_grants(&ammo) }
+            }
+            PickupSupplyOffer::Ammo { offer } => {
+                let ammo = self.resolve_ammo(std::slice::from_ref(offer))?;
+                PickupGrantPlan::Ammo {
+                    acceptance: "positive".to_string(),
+                    ammo: Self::to_plan_grants(&ammo),
+                    weapons: PickupSharedWeapons::Grant { grants: Vec::new() },
+                }
+            }
+            PickupSupplyOffer::AmmoWeapon { offer } => {
+                let grants = weapon_grants(&offer.weapon)?;
+                let ammo = self.resolve_ammo(std::slice::from_ref(&offer.grant))?;
+                PickupGrantPlan::Ammo {
+                    acceptance: "positive".to_string(),
+                    ammo: Self::to_plan_grants(&ammo),
+                    weapons: PickupSharedWeapons::Grant { grants: Self::to_plan_grants(&grants) },
+                }
+            }
+        };
+        preview_pickup_grants(inventory, &plan)
+    }
+
+    /// `owns(actor, sourceWeapon)`: every destination of the source
+    /// weapon is owned (positive count).
+    pub fn owns(&self, inventory: &[InventoryEntry], source_weapon: &str) -> Result<bool, String> {
+        let destinations = self.destinations(true, source_weapon)?;
+        Ok(destinations.iter().all(|item| {
+            inventory
+                .iter()
+                .find(|entry| entry.item == *item)
+                .is_some_and(|entry| entry.count > 0.0)
+        }))
+    }
+
+    /// Number of mapped destination entries currently admitted in one
+    /// inventory: the per-client unit of the step-time supply
+    /// admission application.
+    pub fn admitted_destinations(&self, inventory: &[InventoryEntry]) -> usize {
+        let mut admitted: HashSet<&str> = HashSet::new();
+        for mapping in self.profile.ammo.iter().chain(self.profile.weapons.iter()) {
+            for destination in &mapping.destinations {
+                let present = inventory
+                    .iter()
+                    .any(|entry| entry.item == *destination);
+                if present {
+                    admitted.insert(destination.as_str());
+                }
+            }
+        }
+        admitted.len()
+    }
+}
+
 /// Shared-sim helpers over the live simulation: expose the strategy
 /// depth directly on the composed sim so callers read the same table
 /// the pure kernels compute.
@@ -2647,15 +3014,321 @@ impl SharedSimulation {
         )
     }
     /// Travel source descriptor for `travelSource(context)`.
+    /// Per-kind carry (over the `TravelContext` inputs + foundations):
+    /// - Q1 (no context on the TS override): campaign flags + skill.
+    ///   The shell tracks no campaign flags, so the descriptor carries
+    ///   the skill (`q1:skill:<n>`).
+    /// - Q2 family: `context.serverFlags ?? game.counters.serverFlags`
+    ///   (the Q2 foundation counter, `None` for native kinds) plus the
+    ///   Q2 landmark.
+    /// - Q3 / Q3-QVM / QuakeC: `{kind: "shared"}`.
+    /// - Q2-native: TS inherits the loading throw; the shell keeps a
+    ///   descriptive string because `apply_step_coverage` evaluates the
+    ///   leg every step.
     pub fn travel_source(&self, context: &TravelContext) -> String {
-        let _ = context;
-        // Q2-native sims describe the landmark; shared sims carry "shared".
         match self.runtime.kind {
+            SourceRuntimeKind::Q1 => format!("q1:skill:{}", self.options.skill),
             SourceRuntimeKind::Q2
             | SourceRuntimeKind::Q2NativeClassic
-            | SourceRuntimeKind::Q2NativeRerelease => context.travel_source_name(),
+            | SourceRuntimeKind::Q2NativeRerelease => {
+                let flags = context
+                    .server_flags
+                    .or_else(|| self.q2.as_ref().map(|q2| q2.counters().server_flags));
+                let flags_text = flags.map(|value| value.to_string()).unwrap_or_else(|| "none".to_string());
+                match &context.landmark {
+                    Some(name) => format!("q2-flags:{flags_text}:q2-landmark:{name}"),
+                    None => format!("q2-flags:{flags_text}:shared"),
+                }
+            }
             _ => "shared".to_string(),
         }
+    }
+
+    /// Inventory rows of one client as `(item, count)` carry pairs
+    /// (`travelPlayerState` native-carry inventory leg).
+    fn carry_inventory(&self, actor: &ActorId) -> Vec<(String, f64)> {
+        self.inventory
+            .entries(actor)
+            .into_iter()
+            .map(|entry| (entry.item, entry.count))
+            .collect()
+    }
+
+    /// `sharedTravelState` (`runtime.ts` host method): the shared-table
+    /// snapshot of one player for cross-program campaign travel.
+    /// `None` when the player has no record (TS returns null when both
+    /// the combat binding and the guest health are unreadable). The
+    /// record health stands in for `combat.health ?? guestHealth`.
+    pub fn shared_travel_state(&self, slot: u32) -> Option<CarriedPlayerState> {
+        let record = self.client_record(slot)?;
+        Some(CarriedPlayerState::Shared {
+            health: record.health,
+            inventory: self.carry_inventory(&record.actor),
+        })
+    }
+
+    /// `travelPlayerState(actor)` (`source-strategy.ts`):
+    /// - Q1: the Q1 carry (weapon + inventory + health from the shared
+    ///   tables); `None` for an unadmitted slot (TS throws).
+    /// - Q2: the Q2 carry, same shape; `None` when unadmitted.
+    /// - Q3 / Q3-QVM / QuakeC: the shared snapshot when readable, else
+    ///   the empty `quakec` carry (`host.sharedTravelState(actor) ??
+    ///   {kind: "quakec"}`).
+    /// (`carried_player_state` stays the shared-only snapshot above.)
+    pub fn travel_player_state(&self, slot: u32) -> Option<CarriedPlayerState> {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q1 => {
+                let record = self.client_record(slot)?;
+                Some(CarriedPlayerState::Q1 {
+                    weapon: record.active_weapon.clone(),
+                    inventory: self.carry_inventory(&record.actor),
+                    health: record.health,
+                })
+            }
+            SourceRuntimeKind::Q2 => {
+                let record = self.client_record(slot)?;
+                Some(CarriedPlayerState::Q2 {
+                    weapon: Some(record.active_weapon.clone()),
+                    inventory: self.carry_inventory(&record.actor),
+                    health: record.health,
+                })
+            }
+            _ => Some(self.shared_travel_state(slot).unwrap_or(CarriedPlayerState::Quakec)),
+        }
+    }
+
+    /// `guestHealth(actor)` (`source-strategy.ts`): the guest player's
+    /// health stat (`stats[0]` on Q3-QVM), read from the client record
+    /// health. `None` when the slot has no record.
+    pub fn guest_health(&self, slot: u32) -> Option<f64> {
+        self.client_record(slot).map(|record| record.health)
+    }
+
+    /// `setGuestHealth(actor, health)` (`source-strategy.ts`): write
+    /// the guest player's health stat. Returns `false` when the slot
+    /// has no record.
+    pub fn set_guest_health(&mut self, slot: u32, health: f64) -> bool {
+        match self.client_records.iter_mut().find(|record| record.slot == slot) {
+            Some(record) => {
+                record.health = health;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `guestTravelPlayers()` (`source-strategy.ts`): guest players
+    /// whose pending travel carry may land, with whether they are in
+    /// the world (positive health).
+    pub fn guest_travel_players(&self) -> Vec<(u32, bool)> {
+        self.client_records
+            .iter()
+            .map(|record| (record.slot, record.health > 0.0))
+            .collect()
+    }
+
+    /// `handoff(actor)` (`source-strategy.ts`): the primary source's
+    /// weapon handoff for an admitted client. The owned set is the
+    /// shared inventory rows with a positive count (the `primaryUi`
+    /// owned-weapon set); the active weapon is the client record's.
+    /// The Q1 record stores bare weapon names, so its active item id
+    /// carries the `q1:weapon/` prefix. Q3-QVM / Q2-native accept the
+    /// active weapon without ownership (their UI leg); every other
+    /// strategy gates on ownership alone.
+    pub fn handoff(&self, slot: u32) -> Result<PrimaryWeaponHandoff, String> {
+        if self.runtime.kind == SourceRuntimeKind::Loading {
+            return Err("Primary source is not ready".to_string());
+        }
+        let record = self.client_record(slot).ok_or_else(|| match self.runtime.kind {
+            SourceRuntimeKind::Q2 => "Q2 primary has no source player".to_string(),
+            SourceRuntimeKind::Q3 => "Missing Q3 primary continuation".to_string(),
+            SourceRuntimeKind::Q3Qvm => "Actor has no Q3 guest client UI".to_string(),
+            SourceRuntimeKind::Q1 => "Q1 player has no arsenal".to_string(),
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                "Native Q2 guest has no client UI".to_string()
+            }
+            _ => "Primary weapon handoff has no player".to_string(),
+        })?;
+        let owned: Vec<String> = self
+            .inventory
+            .entries(&record.actor)
+            .into_iter()
+            .filter(|entry| entry.count > 0.0)
+            .map(|entry| entry.item)
+            .collect();
+        let active_item = match self.runtime.kind {
+            SourceRuntimeKind::Q1 => format!("q1:weapon/{}", record.active_weapon),
+            _ => record.active_weapon.clone(),
+        };
+        let active_accepts = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3Qvm
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease
+        );
+        Ok(PrimaryWeaponHandoff::new(
+            self.runtime.product.clone(),
+            owned,
+            Some(active_item),
+            active_accepts,
+        ))
+    }
+
+    /// `teleportBits(actor)` (`source-strategy.ts`): the source's
+    /// teleport toggle bits for the actor, or `None` when it keeps none.
+    pub fn teleport_bits(&self, slot: u32) -> Option<i32> {
+        let record = self.client_record(slot)?;
+        teleport_bits_for(self.runtime.kind, record.teleport_flags)
+    }
+
+    /// Write the source movement flags `teleportBits` masks (the guest
+    /// movement-state writer). Returns `false` for an unadmitted slot.
+    pub fn set_teleport_flags(&mut self, slot: u32, flags: i32) -> bool {
+        match self.client_records.iter_mut().find(|record| record.slot == slot) {
+            Some(record) => {
+                record.teleport_flags = flags;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Step-time teleport application: records the masked `teleportBits`
+    /// for every admitted client whose strategy keeps them
+    /// (`beginNativeEquipmentFrame` → `grapple.observeTeleport`
+    /// consumption, compressed to the observation queue).
+    pub fn apply_teleport_bits(&mut self) {
+        let kind = self.runtime.kind;
+        for record in &self.client_records {
+            if let Some(bits) = teleport_bits_for(kind, record.teleport_flags) {
+                self.teleport_observations.push(TeleportObservation { slot: record.slot, bits });
+            }
+        }
+    }
+
+    /// The step-time teleport observations, oldest first.
+    pub fn teleport_observations(&self) -> &[TeleportObservation] {
+        &self.teleport_observations
+    }
+
+    /// Drain the step-time teleport observations.
+    pub fn drain_teleport_observations(&mut self) -> Vec<TeleportObservation> {
+        std::mem::take(&mut self.teleport_observations)
+    }
+
+    /// `playerAvailable(actor)` (`source-strategy.ts`), resolved: the
+    /// equipment owner counts as alive. Guest readiness is the guest
+    /// shell's presence (Q2-native mod / Q3-QVM module / guest world);
+    /// the shared rule is an admitted record with positive health.
+    pub fn player_available(&self, slot: u32) -> bool {
+        let record = self.client_record(slot);
+        let guest_ready = match self.runtime.kind {
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                self.native_mod.is_some() || self.has_guest_world()
+            }
+            SourceRuntimeKind::Q3Qvm => self.qvm_game.is_some() || self.has_guest_world(),
+            _ => false,
+        };
+        player_available_resolved(
+            self.runtime.kind,
+            record.is_some(),
+            record.map(|record| record.health).unwrap_or(0.0),
+            guest_ready,
+        )
+    }
+
+    /// `installPickupAdmission(admission)` (`source-strategy.ts`): the
+    /// shared supply admission built by the selected arsenal is
+    /// installed into the primary source's pickup path. Q1 and Q2
+    /// strategies install it; every other strategy inherits the
+    /// loading no-op. Returns whether the admission was installed.
+    pub fn install_pickup_admission(&mut self, profile: PickupSupplyProfile) -> Result<bool, String> {
+        if !installs_pickup_admission(self.runtime.kind) {
+            return Ok(false);
+        }
+        self.supply_admission = Some(SharedPickupAdmission::new(profile)?);
+        Ok(true)
+    }
+
+    /// The installed supply admission's profile, when a Q1/Q2 strategy
+    /// holds one.
+    pub fn installed_supply_profile(&self) -> Option<&PickupSupplyProfile> {
+        self.supply_admission.as_ref().map(|admission| admission.profile())
+    }
+
+    /// Supply admission application during the step: each admitted
+    /// client's inventory is re-checked against the installed
+    /// admission's mapped destinations (the `admit` boundary of the
+    /// step), so a destination that becomes unadmitted mid-game is
+    /// observable at the next boundary. The total admitted-destination
+    /// count is stored for [`SharedSimulation::supply_applied_destinations`].
+    pub fn apply_supply_admission(&mut self) {
+        let total = match &self.supply_admission {
+            None => 0,
+            Some(admission) => {
+                let mut count = 0usize;
+                for record in &self.client_records {
+                    count += admission.admitted_destinations(&self.inventory.entries(&record.actor));
+                }
+                count
+            }
+        };
+        self.supply_applied_destinations = total;
+    }
+
+    /// Total mapped destinations admitted across every admitted client
+    /// at the last step boundary (0 without an installed admission).
+    pub fn supply_applied_destinations(&self) -> usize {
+        self.supply_applied_destinations
+    }
+
+    /// The pre-suppression equipment input for one client, derived
+    /// from its powerup records (expiry seconds on the sim clock).
+    /// `haste` is active while a `haste` powerup expiry is ahead.
+    fn raw_equipment_input(&self, record: &SimClientRecord) -> EquipmentInput {
+        let powerup_until = |name: &str| -> f64 {
+            record
+                .powerups
+                .iter()
+                .find(|(powerup, _)| powerup == name)
+                .map(|(_, until)| *until)
+                .unwrap_or(0.0)
+        };
+        let now_seconds = self.sim_ms / 1000.0;
+        let quad_until = powerup_until("quad");
+        EquipmentInput {
+            quad_until,
+            quad_fire_until: record
+                .powerups
+                .iter()
+                .find(|(powerup, _)| powerup == "quad_fire")
+                .map(|(_, until)| *until)
+                .unwrap_or(quad_until),
+            haste: powerup_until("haste") > now_seconds,
+        }
+    }
+
+    /// Equipment suppression application during the step: the per-kind
+    /// `equipmentSuppression()` is applied to every admitted client's
+    /// equipment input and the suppressed inputs are stored for the
+    /// equipment step (`equipment_inputs`).
+    pub fn apply_equipment_suppression(&mut self) {
+        let suppression = self.equipment_suppression();
+        for record in &self.client_records {
+            let input = self.raw_equipment_input(record);
+            self.equipment_inputs
+                .insert(record.slot, apply_equipment_suppression(suppression, input));
+        }
+    }
+
+    /// The last step's suppressed equipment inputs, by client slot.
+    pub fn equipment_inputs(&self) -> &HashMap<u32, EquipmentInput> {
+        &self.equipment_inputs
+    }
+
+    /// The last step's suppressed equipment input for one client.
+    pub fn equipment_input(&self, slot: u32) -> Option<EquipmentInput> {
+        self.equipment_inputs.get(&slot).copied()
     }
 }
 

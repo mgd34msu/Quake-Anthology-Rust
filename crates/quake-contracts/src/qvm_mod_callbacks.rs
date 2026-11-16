@@ -43,6 +43,39 @@ pub fn qvm_damage_role_name(role: QvmDamageRole) -> &'static str {
     }
 }
 
+/// Parses a `QvmDamageRole` name (`src/contracts/qvm-combat.ts`).
+pub fn qvm_damage_role(role: &str) -> Option<QvmDamageRole> {
+    match role {
+        "target" => Some(QvmDamageRole::Target),
+        "inflictor" => Some(QvmDamageRole::Inflictor),
+        "attacker" => Some(QvmDamageRole::Attacker),
+        "direction" => Some(QvmDamageRole::Direction),
+        "point" => Some(QvmDamageRole::Point),
+        "amount" => Some(QvmDamageRole::Amount),
+        "flags" => Some(QvmDamageRole::Flags),
+        "method" => Some(QvmDamageRole::Method),
+        _ => None,
+    }
+}
+
+/// Whether a damage role is also an armor role (`QvmArmorRole` subset).
+pub fn is_qvm_armor_role(role: QvmDamageRole) -> bool {
+    matches!(
+        role,
+        QvmDamageRole::Target | QvmDamageRole::Amount | QvmDamageRole::Flags
+    )
+}
+
+/// Converts a damage role to an armor role when in the subset.
+pub fn qvm_damage_role_to_armor(role: QvmDamageRole) -> Option<QvmArmorRole> {
+    match role {
+        QvmDamageRole::Target => Some(QvmArmorRole::Target),
+        QvmDamageRole::Amount => Some(QvmArmorRole::Amount),
+        QvmDamageRole::Flags => Some(QvmArmorRole::Flags),
+        _ => None,
+    }
+}
+
 /// `QvmArmorRole` in `src/contracts/qvm-combat.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QvmArmorRole {
@@ -66,6 +99,19 @@ pub fn qvm_armor_role(role: &str) -> Option<QvmArmorRole> {
         "flags" => Some(QvmArmorRole::Flags),
         _ => None,
     }
+}
+
+/// Validates an armor-call role assignment (`QvmArmorCall` roles).
+pub fn validate_qvm_armor_call(call: &QvmArmorCall) -> Result<(), String> {
+    for (role, _value) in &call.roles {
+        if !matches!(
+            role,
+            QvmArmorRole::Target | QvmArmorRole::Amount | QvmArmorRole::Flags
+        ) {
+            return Err(format!("invalid armor role {:?}", role));
+        }
+    }
+    Ok(())
 }
 
 /// `QvmCombatCall` narrowed to the armor roles in `qvm-combat.ts`.

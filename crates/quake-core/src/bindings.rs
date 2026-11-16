@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Named-key binding helpers (console `bind`/`unbind` name mapping,
-//! wheel-command canonicalization, source key numbers, config archival).
-//! Port of `src/input/bindings.ts` (pure parts). `defaultBindings` needs the
-//! content weapon catalogs and `registerBindingCommands` /
-//! `registerWheelCommands` need the unported `CommandBuffer`; those are
-//! deferred.
+//! wheel-command canonicalization, source key numbers, config archival,
+//! and live command registration).
+//! Port of `src/input/bindings.ts` (pure parts plus live `register*`
+//! registration over the in-tree `CommandBuffer`).
 
 use quake_contracts::common::CommandDialect;
 use quake_contracts::ui::{
@@ -13,9 +12,13 @@ use quake_contracts::ui::{
 };
 
 use crate::binding_store::BindingStore;
+use crate::command_buffer::{CommandBuffer, CommandInvocation};
 use crate::input_keys::{keynum_to_string, string_to_keynum};
 use crate::key_codes::KeyCode;
 use crate::mouse_buttons::{physical_mouse_button, quake_mouse_button};
+use quake_contracts::identity::SeatId;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[path = "bd_goldens.rs"]
 mod bd_goldens;
@@ -323,6 +326,253 @@ pub fn archived_bindings(
         lines.push(format!("bind {} {}", quoted(&key)?, quoted(&command)?));
     }
     Ok(lines)
+}
+
+/// Wheel mode for `registerWheelCommands` (`"weapons" | "powerups"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelMode {
+    Weapons,
+    Powerups,
+}
+
+impl WheelMode {
+    /// `wheelCommands` mode strings in `src/input/bindings.ts`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WheelMode::Weapons => "weapons",
+            WheelMode::Powerups => "powerups",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<WheelMode> {
+        match value {
+            "weapons" => Some(WheelMode::Weapons),
+            "powerups" => Some(WheelMode::Powerups),
+            _ => None,
+        }
+    }
+}
+
+/// Live `registerBindingCommands` (`src/input/bindings.ts`).
+///
+/// `lookup` resolves the invoking seat's binding store; `print` emits
+/// console text; `console_bindings` is the dedicated-console store
+/// used when `lookup` yields no seat. Returns the engine command
+/// names that were registered on `commands`.
+pub fn register_binding_commands(
+    commands: &mut CommandBuffer,
+    lookup: Rc<dyn Fn(&CommandInvocation) -> Option<Rc<RefCell<BindingStore>>>>,
+    print: Rc<dyn Fn(&str)>,
+    console_bindings: Option<Rc<RefCell<BindingStore>>>,
+) -> Vec<String> {
+    let mut registered: Vec<String> = Vec::new();
+
+    let lookup_bind = Rc::clone(&lookup);
+    let print_bind = Rc::clone(&print);
+    let console_bind = console_bindings.clone();
+    if commands.register_engine(
+        "bind",
+        Box::new(move |invocation: &CommandInvocation| {
+            let store = lookup_bind(invocation).or_else(|| console_bind.clone());
+            let name = invocation.argv.get(1).cloned();
+            let store = match (store, name) {
+                (Some(store), Some(name)) => (store, name),
+                _ => {
+                    print_bind("bind <key> [command]\n");
+                    return Ok(());
+                }
+            };
+            let (store, name) = store;
+            let device = store
+                .borrow()
+                .bindings()
+                .iter()
+                .find_map(|binding| match &binding.input {
+                    PhysicalInput::ControllerButton { device, .. }
+                    | PhysicalInput::ControllerAxis { device, .. } => Some(*device),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let Some(input) = named_physical_input(&name, device) else {
+                print_bind(&format!("Unknown key {name}\n"));
+                return Ok(());
+            };
+            if invocation.argv.len() == 2 {
+                let message = match store.borrow().binding(&input) {
+                    None => format!("{} = Unbound\n", physical_input_name(&input)),
+                    Some(target) => match target {
+                        InputBindingTarget::Command { text } => {
+                            format!("{} = {text}\n", physical_input_name(&input))
+                        }
+                        InputBindingTarget::Action { action } => {
+                            format!("{} = {}\n", physical_input_name(&input), action.name())
+                        }
+                    },
+                };
+                print_bind(&message);
+                return Ok(());
+            }
+            let text = invocation.argv[2..].join(" ");
+            store.borrow_mut().bind(InputBinding {
+                input,
+                target: InputBindingTarget::Command { text },
+            });
+            Ok(())
+        }),
+    ) {
+        registered.push("bind".to_string());
+    }
+
+    let lookup_unbind = Rc::clone(&lookup);
+    let print_unbind = Rc::clone(&print);
+    let console_unbind = console_bindings.clone();
+    if commands.register_engine(
+        "unbind",
+        Box::new(move |invocation: &CommandInvocation| {
+            let name = invocation.argv.get(1).cloned();
+            if invocation.argv.len() != 2 || name.is_none() {
+                let name = name.unwrap_or_default();
+                let _ = name;
+                print_unbind("unbind <key> : remove commands from a key\n");
+                return Ok(());
+            }
+            let name = name.unwrap();
+            let store = lookup_unbind(invocation).or_else(|| console_unbind.clone());
+            let Some(store) = store else {
+                print_unbind("unbind requires a local binding owner.\n");
+                return Ok(());
+            };
+            let Some(input) = named_physical_input(&name, 0) else {
+                print_unbind(&format!("Unknown key {name}\n"));
+                return Ok(());
+            };
+            match &input {
+                PhysicalInput::ControllerButton { button, .. } => {
+                    let button = *button;
+                    let candidates: Vec<PhysicalInput> = store
+                        .borrow()
+                        .bindings()
+                        .iter()
+                        .map(|binding| binding.input.clone())
+                        .filter(|candidate| match candidate {
+                            PhysicalInput::ControllerButton { button: b, .. } => *b == button,
+                            _ => false,
+                        })
+                        .collect();
+                    for candidate in candidates {
+                        store.borrow_mut().unbind(&candidate);
+                    }
+                }
+                PhysicalInput::ControllerAxis { axis, direction, .. } => {
+                    let (axis, direction) = (*axis, *direction);
+                    let candidates: Vec<PhysicalInput> = store
+                        .borrow()
+                        .bindings()
+                        .iter()
+                        .map(|binding| binding.input.clone())
+                        .filter(|candidate| match candidate {
+                            PhysicalInput::ControllerAxis { axis: a, direction: d, .. } => {
+                                *a == axis && *d == direction
+                            }
+                            _ => false,
+                        })
+                        .collect();
+                    for candidate in candidates {
+                        store.borrow_mut().unbind(&candidate);
+                    }
+                }
+                _ => {
+                    store.borrow_mut().unbind(&input);
+                }
+            }
+            Ok(())
+        }),
+    ) {
+        registered.push("unbind".to_string());
+    }
+
+    let lookup_unbindall = Rc::clone(&lookup);
+    let console_unbindall = console_bindings.clone();
+    if commands.register_engine(
+        "unbindall",
+        Box::new(move |invocation: &CommandInvocation| {
+            if let Some(store) = lookup_unbindall(invocation).or_else(|| console_unbindall.clone()) {
+                store.borrow_mut().unbind_all();
+            }
+            Ok(())
+        }),
+    ) {
+        registered.push("unbindall".to_string());
+    }
+
+    let lookup_bindlist = Rc::clone(&lookup);
+    let print_bindlist = Rc::clone(&print);
+    let console_bindlist = console_bindings.clone();
+    if commands.register_engine(
+        "bindlist",
+        Box::new(move |invocation: &CommandInvocation| {
+            if let Some(store) = lookup_bindlist(invocation).or_else(|| console_bindlist.clone()) {
+                let lines: Vec<String> = store
+                    .borrow()
+                    .bindings()
+                    .iter()
+                    .map(|binding| {
+                        let name = physical_input_name(&binding.input);
+                        let text = match &binding.target {
+                            InputBindingTarget::Command { text } => text.clone(),
+                            InputBindingTarget::Action { action } => action.name().to_string(),
+                        };
+                        format!("{name} = {text}\n")
+                    })
+                    .collect();
+                for line in lines {
+                    print_bindlist(&line);
+                }
+            }
+            Ok(())
+        }),
+    ) {
+        registered.push("bindlist".to_string());
+    }
+
+    registered
+}
+
+/// Live `registerWheelCommands` (`src/input/bindings.ts`).
+///
+/// `wheel` receives `(seat, mode, down)` for the invoking seat;
+/// `seat_for` resolves the seat from the invocation.
+pub fn register_wheel_commands(
+    commands: &mut CommandBuffer,
+    wheel: Rc<dyn Fn(SeatId, WheelMode, bool)>,
+    seat_for: Rc<dyn Fn(&CommandInvocation) -> Option<SeatId>>,
+) -> Vec<String> {
+    let mut registered: Vec<String> = Vec::new();
+    let table: [(&str, WheelMode); 4] = [
+        ("weaponwheel", WheelMode::Weapons),
+        ("wheel", WheelMode::Weapons),
+        ("powerupwheel", WheelMode::Powerups),
+        ("wheel2", WheelMode::Powerups),
+    ];
+    for (name, mode) in table {
+        for down in [true, false] {
+            let command = format!("{}{}", if down { "+" } else { "-" }, name);
+            let wheel = Rc::clone(&wheel);
+            let seat_for = Rc::clone(&seat_for);
+            if commands.register_engine(
+                &command,
+                Box::new(move |invocation: &CommandInvocation| {
+                    if let Some(seat) = seat_for(invocation) {
+                        wheel(seat, mode, down);
+                    }
+                    Ok(())
+                }),
+            ) {
+                registered.push(command);
+            }
+        }
+    }
+    registered
 }
 
 #[cfg(test)]

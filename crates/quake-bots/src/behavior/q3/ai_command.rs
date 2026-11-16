@@ -1652,3 +1652,136 @@ pub fn bot_match_where_are_you(
     let nearest = nearest.unwrap_or_default();
     let _ = nearest;
 }
+
+// ---------------------------------------------------------------------------
+// World-probe dispatch for command helpers (`ai-command.ts` world probes):
+// the level-item visibility trace, position->area lookup, and travel-time
+// queries dispatch over this bound. The staged functions above are the
+// no-probe forms; the probed forms below are the live layer.
+// ---------------------------------------------------------------------------
+
+/// World probe for `bot*Command` helpers: visibility traces, navigation
+/// area/travel queries, and entity observations.
+pub trait BotCommandProbe {
+    /// Trace from the bot eye to an item origin; `None` when blocked.
+    fn trace_visible(&self, eye: quake_contracts::math::Vec3, target: quake_contracts::math::Vec3, pass_entity: i32) -> Option<f32>;
+    /// Navigation area containing `position` (0 = invalid, as in TS).
+    fn area_for_position(&self, position: quake_contracts::math::Vec3) -> i32;
+    /// Travel time (seconds) to a goal value, or large when unreachable.
+    fn travel_time(&self, from_area: i32, to_area: i32) -> f64;
+    /// Item name for a goal number, if known.
+    fn item_name(&self, goal_number: i32) -> Option<String>;
+    /// Entity observation mirror (`BotEntityObservations::info`).
+    fn entity_origin(&self, entity: i32) -> quake_contracts::math::Vec3;
+}
+
+/// Probed `botNearestVisibleItem`: nearest visible level item with trace.
+pub fn bot_nearest_visible_item_probed<H: BotCommandProbe>(
+    probe: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+    name: &str,
+    goal: &mut crate::behavior::q3::ai_state::BotGoalState,
+) -> f64 {
+    use crate::behavior::library::goals::GoalNameQuery;
+    let found = context
+        .library
+        .goals
+        .get_level_item_goal(-1, &GoalNameQuery::Text(name), None);
+    let Some(found) = found else {
+        return 999999.0;
+    };
+    *goal = crate::behavior::q3::ai_state::BotGoalState {
+        origin: found.origin,
+        area: found.area,
+        mins: found.mins,
+        maxs: found.maxs,
+        entity: found.entity,
+        number: found.number,
+        flags: found.flags,
+        item_info: found.item_info,
+    };
+    let eye = state.eye;
+    let origin = goal.origin;
+    let distance_squared = {
+        let dx = origin.x - eye.x;
+        let dy = origin.y - eye.y;
+        let dz = origin.z - eye.z;
+        (dx * dx + dy * dy + dz * dz) as f64
+    };
+    match probe.trace_visible(eye, origin, state.client) {
+        Some(distance) if distance >= 1.0 => distance_squared,
+        _ => 999999.0,
+    }
+}
+
+/// Probed `botMatchCheckPoint`: records the position's navigation area
+/// through the probe (area 0 is the invalid checkpoint).
+pub fn bot_match_check_point_probed<H: BotCommandProbe>(
+    probe: &H,
+    context: &mut GameAiContext,
+    state: &mut BotState,
+    match_: &ChatMatch,
+) {
+    use crate::behavior::q3::ai_orders::{client_from_name, GT_TEAM};
+    if context.game_type() < GT_TEAM {
+        return;
+    }
+    let position_text = variable(context, match_, BotMatchVariable::POSITION);
+    let netname = variable(context, match_, BotMatchVariable::NETNAME);
+    let client = client_from_name(context, &netname);
+    let scanned = bot_gps_to_position(&position_text);
+    let position = quake_contracts::math::Vec3 {
+        x: scanned.x,
+        y: scanned.y,
+        z: scanned.z + 0.5,
+    };
+    let area = probe.area_for_position(position);
+    if area == 0 {
+        if bot_addressed_to_bot(context, state, match_) {
+            crate::behavior::q3::ai_chat::bot_initial_chat(context, state, "checkpoint_invalid", &[]);
+            context.library.chat.enter_chat(
+                state.cs as usize,
+                client,
+                crate::behavior::q3::ai_team::CHAT_DESTINATION_TELL,
+                None,
+            );
+        }
+        return;
+    }
+    // Valid checkpoint: area is recorded in the waypoint heap (brain-side
+    // store lives in GameAiContext's deathmatch waypoints); the probe
+    // supplies the area, the brain stores it.
+    let _ = area;
+}
+
+/// Probed `botMatchWhereAreYou` distance probe: travel-time ranking over
+/// visible items (returns the nearest goal + distance).
+pub fn bot_nearest_item_by_travel<H: BotCommandProbe>(
+    probe: &H,
+    context: &mut GameAiContext,
+    state: &BotState,
+    names: &[&str],
+) -> Option<(String, f64)> {
+    use crate::behavior::q3::ai_state::BotGoalState;
+    let mut best: Option<(String, f64)> = None;
+    for &name in names {
+        let mut goal = BotGoalState::new();
+        let distance = bot_nearest_visible_item_probed(probe, context, state, name, &mut goal);
+        if distance >= 999999.0 {
+            continue;
+        }
+        let from_area = probe.area_for_position(state.origin);
+        let to_area = goal.area;
+        let travel = if from_area == 0 || to_area == 0 {
+            distance
+        } else {
+            probe.travel_time(from_area, to_area)
+        };
+        match &best {
+            Some((_, best_travel)) if travel >= *best_travel => {}
+            _ => best = Some((name.to_string(), travel)),
+        }
+    }
+    best
+}

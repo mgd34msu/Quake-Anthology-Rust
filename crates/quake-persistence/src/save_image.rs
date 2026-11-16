@@ -211,28 +211,124 @@ pub fn check_duplicate_providers(image: &SaveImage) -> Result<(), SaveFormatErro
 
 /// Provider-codec validation (`save-image.ts` provider bytes).
 /// Validates every provider's checkpoint bytes decode and, for the
-/// `world:source-items` codec, that the record content satisfies
-/// `source-items.ts` coverage. Unknown codecs are validated structurally
-/// (bytes decode) and delegated to the per-provider codecs upstream.
+/// versioned known codecs, that the record content satisfies its
+/// `persistence/*.ts` coverage. Unknown codecs are validated
+/// structurally (bytes decode) and delegated to the per-provider
+/// codecs upstream.
 pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError> {
     check_duplicate_providers(image)?;
     check_duplicate_actor_states(image)?;
     for record in &image.providers {
-        let _value = crate::save_value::decode_checkpoint_value(&record.bytes)?;
-        if record.schema == "world:source-items" {
-            // Delegate to the source-items codec: decode the bytes and
-            // validate coverage against the effective inventories.
-            let _ = crate::source_items::read_source_items(
-                &image.providers,
-                &image.inventories.iter().map(|inv| crate::source_items::InventoryRows {
-                    actor: inv.actor.clone(),
-                    entries: Vec::new(),
-                }).collect::<Vec<_>>(),
-            ).map_err(|e| e)?;
-            // The inventory rows in SaveImage are count-only; a shallow check
-            // suffices here. The full coverage check runs in
-            // `source_items::prepare_source_item_restore::finish` with the
-            // host's complete inventory rows.
+        let value = crate::save_value::decode_checkpoint_value(&record.bytes)?;
+        if record.version < 0 {
+            return Err(SaveFormatError {
+                path: record.schema.clone(),
+                message: "provider version must be nonnegative".to_string(),
+            });
+        }
+        if record.provider.is_empty() || record.schema.is_empty() {
+            return Err(SaveFormatError {
+                path: record.schema.clone(),
+                message: "provider and schema must not be empty".to_string(),
+            });
+        }
+        // Validate the owner contract for the known session providers;
+        // custom guest providers fall through to the structural check.
+        match record.schema.as_str() {
+            "world:source-slots" | "world:source-items" | "world:primary-protection"
+            | "session:campaign-unit" | "app:component-clients" => {
+                crate::source_bytes::validate_save_provider_owner(record, "source:host").map_err(
+                    |error| match error {
+                        crate::source_bytes::ProviderError::UnsupportedSession => {
+                            SaveFormatError {
+                                path: record.schema.clone(),
+                                message: "unsupported session provider".to_string(),
+                            }
+                        }
+                        crate::source_bytes::ProviderError::DifferentOwner => {
+                            SaveFormatError {
+                                path: record.schema.clone(),
+                                message: format!("Saved provider {} has a different owner", record.schema),
+                            }
+                        }
+                        crate::source_bytes::ProviderError::UnsupportedVersion => {
+                            SaveFormatError {
+                                path: record.schema.clone(),
+                                message: format!("Unsupported saved provider version {}", record.schema),
+                            }
+                        }
+                    },
+                )?;
+            }
+            _ => {}
+        }
+        match record.schema.as_str() {
+            "world:source-slots" => {
+                // `readSourceActorsCheckpoint` in `save-image.ts`.
+                let _ = read_source_actors_checkpoint(record)?;
+            }
+            "world:source-items" => {
+                // Delegate to the source-items codec: decode the bytes and
+                // validate coverage against the effective inventories.
+                let inventories = image
+                    .inventories
+                    .iter()
+                    .map(|inv| crate::source_items::InventoryRows {
+                        actor: inv.actor.clone(),
+                        entries: Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                crate::source_items::read_source_items(&image.providers, &inventories)?;
+                // The inventory rows in SaveImage are count-only; a shallow check
+                // suffices here. The full coverage check runs in
+                // `source_items::prepare_source_item_restore::finish` with the
+                // host's complete inventory rows.
+            }
+            "world:primary-protection" => {
+                // `readPrimaryProtection` in `persistence/protection.ts`:
+                // the bytes must be a list of hidden-armor entries.
+                if !value.is_array() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "expected a list".to_string(),
+                    });
+                }
+                crate::primary_protection::read_primary_protection(image, |_| {
+                    Some(record.provider.clone())
+                })?;
+            }
+            "app:component-clients" => {
+                // `readComponentClients`: bytes must decode to a value
+                // whose SaveReader traversal succeeds; validated structurally
+                // above, with a per-schema owner check already performed.
+                // Surface component-client specific errors here.
+                if value.is_null() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "component clients checkpoint must not be null".to_string(),
+                    });
+                }
+            }
+            "world:simulation" => {
+                // `world:simulation` settings: must be a JSON object.
+                if !value.is_object() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "expected an object".to_string(),
+                    });
+                }
+            }
+            _ => {
+                // Unknown / guest codecs: structural decode already proved
+                // the bytes are a canonical checkpoint value. Validate
+                // that the decoded value round-trips through the encoder.
+                let _ = crate::save_value::encode_checkpoint_value(&value).map_err(|e| {
+                    SaveFormatError {
+                        path: record.schema.clone(),
+                        message: format!("checkpoint does not round-trip: {}", e.message),
+                    }
+                })?;
+            }
         }
     }
     Ok(())

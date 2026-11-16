@@ -48,6 +48,9 @@ use crate::view::{
     portal_clip_plane, view_projection_matrix, ClipKind, SceneCamera, ViewModelTransform,
     ViewProjector,
 };
+use quake_contracts::scene::{
+    DecodedWorld, Q1WorldGeometryFull, Q2WorldGeometryFull, Q3WorldGeometryFull,
+};
 use crate::visibility::VisibleWorld;
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use crate::world::{
@@ -1391,6 +1394,459 @@ impl WorldScene {
             }
         })
     }
+
+    /// `WorldScene.fromDecoded` live layer: builds prepared surfaces from
+    /// the `DecodedWorld` contract (Q1/Q2 fan-triangulated brush faces,
+    /// Q3 shader surfaces with implicit compiled materials). Real geometry
+    /// from the codec map; texture/shader loading remains caller-supplied
+    /// via `raw_remap_bindings` / `publish_raw_remap`.
+    pub fn from_decoded(world: &DecodedWorld) -> WorldScene {
+        match world {
+            DecodedWorld::Q1(geometry) => Self::from_decoded_q1(geometry),
+            DecodedWorld::Q2(geometry) => Self::from_decoded_q2(geometry),
+            DecodedWorld::Q3(geometry) => Self::from_decoded_q3(geometry),
+        }
+    }
+
+    /// Q1 brush-face surfaces from `Q1WorldGeometryFull`.
+    pub fn from_decoded_q1(geometry: &Q1WorldGeometryFull) -> WorldScene {
+        let mut surfaces = Vec::new();
+        for (index, face) in geometry.faces.iter().enumerate() {
+            if let Ok(built) = q1_face_geometry(geometry, face, index) {
+                let material = crate::materials::legacy::create_q1_material(
+                    &format!("textures/face-{index}"),
+                    RendererImage { ordinal: 0 },
+                    SurfaceLighting::Unlit,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                let legacy = LegacyMaterial::Q1(material);
+                let plane = geometry
+                    .planes
+                    .get(face.plane as usize)
+                    .map(|plane| plane.plane);
+                surfaces.push(WorldSurface::legacy(
+                    index,
+                    format!("textures/face-{index}"),
+                    plane,
+                    built,
+                    legacy,
+                    None,
+                    None,
+                ));
+            }
+        }
+        let ranges = if geometry.models.is_empty() {
+            vec![ModelFaceRange {
+                first: 0,
+                count: surfaces.len(),
+            }]
+        } else {
+            geometry
+                .models
+                .iter()
+                .map(|model| ModelFaceRange {
+                    first: model.faces.first as usize,
+                    count: model.faces.count as usize,
+                })
+                .collect()
+        };
+        Self::with_surfaces(
+            surfaces,
+            ranges,
+            Vec::new(),
+            0,
+            RendererImage { ordinal: 0 },
+            RendererImage { ordinal: 0 },
+        )
+    }
+
+    /// Q2 brush-face surfaces from `Q2WorldGeometryFull`.
+    pub fn from_decoded_q2(geometry: &Q2WorldGeometryFull) -> WorldScene {
+        let mut surfaces = Vec::new();
+        for (index, face) in geometry.faces.iter().enumerate() {
+            if let Ok(built) = q2_face_geometry(geometry, face, index) {
+                let material = crate::materials::legacy::create_q2_material(
+                    &format!("textures/face-{index}"),
+                    vec![RendererImage { ordinal: 0 }],
+                    SurfaceLighting::Unlit,
+                    32.0,
+                    "",
+                );
+                let legacy = LegacyMaterial::Q2(material);
+                let plane = geometry
+                    .planes
+                    .get(face.plane as usize)
+                    .map(|plane| plane.plane);
+                surfaces.push(WorldSurface::legacy(
+                    index,
+                    format!("textures/face-{index}"),
+                    plane,
+                    built,
+                    legacy,
+                    None,
+                    None,
+                ));
+            }
+        }
+        let ranges = if geometry.models.is_empty() {
+            vec![ModelFaceRange {
+                first: 0,
+                count: surfaces.len(),
+            }]
+        } else {
+            geometry
+                .models
+                .iter()
+                .map(|model| ModelFaceRange {
+                    first: model.faces.first as usize,
+                    count: model.faces.count as usize,
+                })
+                .collect()
+        };
+        Self::with_surfaces(
+            surfaces,
+            ranges,
+            Vec::new(),
+            0,
+            RendererImage { ordinal: 0 },
+            RendererImage { ordinal: 0 },
+        )
+    }
+
+    /// Q3 shader surfaces from `Q3WorldGeometryFull` with implicit
+    /// compiled materials (white stage) so the established `prepare_*`
+    /// emission path drives real geometry.
+    pub fn from_decoded_q3(geometry: &Q3WorldGeometryFull) -> WorldScene {
+        let mut surfaces = Vec::new();
+        for (index, surface) in geometry.surfaces.iter().enumerate() {
+            let geometry_out = q3_surface_geometry(geometry, surface);
+            let shader_name = geometry
+                .shaders
+                .get(surface.shader as usize)
+                .map(|shader| shader.name.clone())
+                .unwrap_or_else(|| format!("textures/q3-{index}"));
+            // Sky surfaces keep the staged error path; the implicit
+            // material is a plain opaque stage.
+            let compiled = q3_implicit_material(&shader_name, index as u64);
+            let plane = if surface.vertices.count >= 3 && surface.indices.count >= 3 {
+                q3_surface_plane(geometry, surface)
+            } else {
+                None
+            };
+            let kind = match surface.kind {
+                quake_contracts::scene::Q3BspSurfaceKind::Flare => {
+                    Q3BspSurfaceKind::Flare
+                }
+                quake_contracts::scene::Q3BspSurfaceKind::Patch => {
+                    Q3BspSurfaceKind::Patch
+                }
+                quake_contracts::scene::Q3BspSurfaceKind::Triangles => {
+                    Q3BspSurfaceKind::Triangles
+                }
+                quake_contracts::scene::Q3BspSurfaceKind::Planar => {
+                    Q3BspSurfaceKind::Planar
+                }
+            };
+            let skip = kind == Q3BspSurfaceKind::Patch && false;
+            surfaces.push(WorldSurface::q3(
+                index,
+                shader_name,
+                plane,
+                geometry_out,
+                compiled,
+                None,
+                surface.fog,
+                kind,
+                false,
+                skip,
+            ));
+        }
+        let ranges = if geometry.models.is_empty() {
+            vec![ModelFaceRange {
+                first: 0,
+                count: surfaces.len(),
+            }]
+        } else {
+            geometry
+                .models
+                .iter()
+                .map(|model| ModelFaceRange {
+                    first: model.surfaces.first as usize,
+                    count: model.surfaces.count as usize,
+                })
+                .collect()
+        };
+        Self::with_surfaces(
+            surfaces,
+            ranges,
+            Vec::new(),
+            0,
+            RendererImage { ordinal: 0 },
+            RendererImage { ordinal: 0 },
+        )
+    }
+
+    /// Scene-entity prepare pipeline (`render/scene/models/prepare.ts`
+    /// -> `render/scene/models/renderer.ts` -> `SceneOperation`):
+    /// wires `SceneEntity`/`DecodedModel` through the existing
+    /// `prepare_scene_entity` + `draw_groups` kernels into world-view
+    /// emission. Real projection via the renderer's view projector.
+    pub fn prepare_entity_operations(
+        renderer: &crate::models_renderer::SceneModelRenderer,
+        entity: &crate::models_prepare::SceneEntity,
+        input: &crate::models_renderer::ModelViewInput,
+        options: &crate::models_prepare::ModelSourceOptions,
+    ) -> Result<Vec<SceneOperation>, String> {
+        let prepared = renderer.prepare(entity, input, options)?;
+        let groups = renderer.draw_groups(&prepared, input, options)?;
+        Ok(groups
+            .into_iter()
+            .map(SceneOperation::Group)
+            .collect())
+    }
+}
+
+/// Fan-triangulated geometry for one Q1 brush face.
+fn q1_face_geometry(
+    geometry: &Q1WorldGeometryFull,
+    face: &quake_contracts::scene::BspFace,
+    _index: usize,
+) -> Result<MaterialGeometry, String> {
+    let mut points: Vec<Vec3> = Vec::new();
+    for edge_index in 0..face.edges.count {
+        let signed = *geometry
+            .surface_edges
+            .get((face.edges.first + edge_index) as usize)
+            .ok_or_else(|| "Q1 face edge outside surface_edges".to_string())?;
+        let edge = geometry
+            .edges
+            .get(signed.unsigned_abs() as usize)
+            .ok_or_else(|| "Q1 face edge outside edges".to_string())?;
+        let vertex_index = edge.vertices[usize::from(signed < 0)];
+        let vertex = *geometry
+            .vertices
+            .get(vertex_index as usize)
+            .ok_or_else(|| "Q1 face vertex outside vertices".to_string())?;
+        points.push(vertex);
+    }
+    Ok(fan_geometry(&points))
+}
+
+/// Fan-triangulated geometry for one Q2 brush face.
+fn q2_face_geometry(
+    geometry: &Q2WorldGeometryFull,
+    face: &quake_contracts::scene::BspFace,
+    _index: usize,
+) -> Result<MaterialGeometry, String> {
+    let mut points: Vec<Vec3> = Vec::new();
+    for edge_index in 0..face.edges.count {
+        let signed = *geometry
+            .surface_edges
+            .get((face.edges.first + edge_index) as usize)
+            .ok_or_else(|| "Q2 face edge outside surface_edges".to_string())?;
+        let edge = geometry
+            .edges
+            .get(signed.unsigned_abs() as usize)
+            .ok_or_else(|| "Q2 face edge outside edges".to_string())?;
+        let vertex_index = edge.vertices[usize::from(signed < 0)];
+        let vertex = *geometry
+            .vertices
+            .get(vertex_index as usize)
+            .ok_or_else(|| "Q2 face vertex outside vertices".to_string())?;
+        points.push(vertex);
+    }
+    Ok(fan_geometry(&points))
+}
+
+fn fan_geometry(points: &[Vec3]) -> MaterialGeometry {
+    use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3, Vec4f64};
+    let normal = if points.len() >= 3 {
+        let a = points[0];
+        let b = points[1];
+        let c = points[2];
+        let ab = Vec3 {
+            x: b.x - a.x,
+            y: b.y - a.y,
+            z: b.z - a.z,
+        };
+        let ac = Vec3 {
+            x: c.x - a.x,
+            y: c.y - a.y,
+            z: c.z - a.z,
+        };
+        let cross = Vec3 {
+            x: ab.y * ac.z - ab.z * ac.y,
+            y: ab.z * ac.x - ab.x * ac.z,
+            z: ab.x * ac.y - ab.y * ac.x,
+        };
+        let length = (cross.x * cross.x + cross.y * cross.y + cross.z * cross.z).sqrt();
+        if length == 0.0 {
+            Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        } else {
+            Vec3 {
+                x: cross.x / length,
+                y: cross.y / length,
+                z: cross.z / length,
+            }
+        }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    };
+    let vertices = points
+        .iter()
+        .map(|point| MaterialVertex {
+            position: VMath3 {
+                x: f64::from(point.x),
+                y: f64::from(point.y),
+                z: f64::from(point.z),
+            },
+            normal: VMath3 {
+                x: f64::from(normal.x),
+                y: f64::from(normal.y),
+                z: f64::from(normal.z),
+            },
+            tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
+            lightmap_coord: Vec2f64 { x: 0.0, y: 0.0 },
+            color: Vec4f64 {
+                x: 255.0,
+                y: 255.0,
+                z: 255.0,
+                w: 255.0,
+            },
+        })
+        .collect();
+    let indices = if points.len() < 3 {
+        Vec::new()
+    } else {
+        let mut indices: Vec<i64> = Vec::new();
+        for index in 2..points.len() {
+            indices.extend([0, index as i64 - 1, index as i64]);
+        }
+        indices
+    };
+    MaterialGeometry { vertices, indices }
+}
+
+fn q3_surface_geometry(
+    geometry: &Q3WorldGeometryFull,
+    surface: &quake_contracts::scene::Q3BspSurfaceFull,
+) -> MaterialGeometry {
+    use crate::materials::geometry::{MaterialGeometry, MaterialVertex};
+    use crate::vmath::{Vec2f64, Vec3f64 as VMath3, Vec4f64};
+    let vertices: Vec<MaterialVertex> = geometry
+        .vertices
+        .iter()
+        .skip(surface.vertices.first as usize)
+        .take(surface.vertices.count as usize)
+        .map(|vertex| MaterialVertex {
+            position: VMath3 {
+                x: f64::from(vertex.position.x),
+                y: f64::from(vertex.position.y),
+                z: f64::from(vertex.position.z),
+            },
+            normal: VMath3 {
+                x: f64::from(vertex.normal.x),
+                y: f64::from(vertex.normal.y),
+                z: f64::from(vertex.normal.z),
+            },
+            tex_coord: Vec2f64 {
+                x: f64::from(vertex.tex_coord.x),
+                y: f64::from(vertex.tex_coord.y),
+            },
+            lightmap_coord: Vec2f64 {
+                x: f64::from(vertex.lightmap_coord.x),
+                y: f64::from(vertex.lightmap_coord.y),
+            },
+            color: Vec4f64 {
+                x: f64::from(vertex.color.x),
+                y: f64::from(vertex.color.y),
+                z: f64::from(vertex.color.z),
+                w: f64::from(vertex.color.w),
+            },
+        })
+        .collect();
+    let indices: Vec<i64> = geometry
+        .indices
+        .iter()
+        .skip(surface.indices.first as usize)
+        .take(surface.indices.count as usize)
+        .map(|index| i64::from(*index - surface.vertices.first))
+        .collect();
+    MaterialGeometry { vertices, indices }
+}
+
+fn q3_surface_plane(
+    geometry: &Q3WorldGeometryFull,
+    surface: &quake_contracts::scene::Q3BspSurfaceFull,
+) -> Option<Plane> {
+    let first = surface.indices.first;
+    if surface.indices.count < 3 || surface.vertices.count < 3 {
+        return None;
+    }
+    let a_index = geometry.indices.get(first as usize).copied()? - surface.vertices.first;
+    let b_index = geometry.indices.get((first + 1) as usize).copied()? - surface.vertices.first;
+    let c_index = geometry.indices.get((first + 2) as usize).copied()? - surface.vertices.first;
+    let a = geometry.vertices.get((surface.vertices.first + a_index) as usize)?;
+    let b = geometry.vertices.get((surface.vertices.first + b_index) as usize)?;
+    let c = geometry.vertices.get((surface.vertices.first + c_index) as usize)?;
+    let ab = Vec3 {
+        x: b.position.x - a.position.x,
+        y: b.position.y - a.position.y,
+        z: b.position.z - a.position.z,
+    };
+    let ac = Vec3 {
+        x: c.position.x - a.position.x,
+        y: c.position.y - a.position.y,
+        z: c.position.z - a.position.z,
+    };
+    // (c-a) x (b-a) as in `WorldScene.load` (R_PlaneForSurface).
+    let normal = Vec3 {
+        x: ac.y * ab.z - ac.z * ab.y,
+        y: ac.z * ab.x - ac.x * ab.z,
+        z: ac.x * ab.y - ac.y * ab.x,
+    };
+    let length = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if length == 0.0 {
+        return None;
+    }
+    let normal = Vec3 {
+        x: normal.x / length,
+        y: normal.y / length,
+        z: normal.z / length,
+    };
+    let distance = normal.x * a.position.x + normal.y * a.position.y + normal.z * a.position.z;
+    Some(Plane { normal, distance })
+}
+
+fn q3_implicit_material(name: &str, ordinal: u64) -> CompiledMaterial {
+    use crate::materials::compile::compile_implicit_material;
+    use crate::materials::material::{
+        FinishedImagePlayback, FinishedStageBinding, FinishedStageImage,
+        RegisteredShaderStage,
+    };
+    use crate::materials::material_finish::{
+        FinishImplicitShaderInput, ImplicitShaderKind,
+    };
+    let image = RegisteredShaderStage::Loaded {
+        tmu: 0,
+        binding: FinishedStageBinding::Images {
+            playback: FinishedImagePlayback::Single {
+                image: FinishedStageImage { ordinal },
+            },
+        },
+    };
+    compile_implicit_material(&FinishImplicitShaderInput {
+        kind: ImplicitShaderKind::Default,
+        name: name.to_string(),
+        base_image: image.clone(),
+        profile: crate::materials::compile::default_shader_profile(),
+        white_image: Some(image),
+        lightmap_index: None,
+        lightmap_image: None,
+    })
 }
 
 #[cfg(test)]

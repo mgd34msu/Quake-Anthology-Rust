@@ -302,6 +302,230 @@ pub struct VisibilityOptions {
     pub q3_lights: Vec<DynamicLight>,
 }
 
+/// DecodedWorld -> VisibilityWorld bridge (`DecodedWorld` in
+/// `contracts/scene.ts`): real conversion over the codec-full BSP types
+/// (quake-formats decoded shapes mirrored in contracts). The staged
+/// `VisibilityWorld` remains the traversal input; this adapter is the
+/// live layer that feeds it from the actual map.
+pub fn visibility_world_from_decoded(
+    world: &quake_contracts::scene::DecodedWorld,
+) -> VisibilityWorld {
+    use quake_contracts::scene::DecodedWorld;
+    match world {
+        DecodedWorld::Q1(geometry) => {
+            let planes = geometry
+                .planes
+                .iter()
+                .map(|plane| plane.plane)
+                .collect::<Vec<_>>();
+            let nodes = geometry
+                .nodes
+                .iter()
+                .map(|node| {
+                    let convert = |child: &quake_contracts::scene::BspChild| -> BspChild {
+                        match child {
+                            quake_contracts::scene::BspChild::Node { index } => {
+                                BspChild::Node(*index as usize)
+                            }
+                            quake_contracts::scene::BspChild::Leaf { index } => {
+                                BspChild::Leaf(*index as usize)
+                            }
+                        }
+                    };
+                    BspNode {
+                        plane: node.plane as usize,
+                        children: [convert(&node.children[0]), convert(&node.children[1])],
+                        bounds: node.bounds,
+                    }
+                })
+                .collect();
+            let leaves: Vec<BspLeaf> = geometry
+                .leaves
+                .iter()
+                .map(|leaf| BspLeaf {
+                    cluster: 0,
+                    area: 0,
+                    contents: i64::from(leaf.contents),
+                    bounds: leaf.bounds,
+                    faces: IndexRange {
+                        first: i64::from(leaf.faces.first),
+                        count: i64::from(leaf.faces.count),
+                    },
+                    vis_offset: leaf.visibility_offset.map(i64::from),
+                })
+                .collect();
+            let leaf_members: Vec<i64> = geometry
+                .leaf_faces
+                .iter()
+                .map(|value| i64::from(*value))
+                .collect();
+            let visible_leaves = geometry
+                .models
+                .first()
+                .map(|model| i64::from(model.visible_leaves))
+                .unwrap_or(leaves.len() as i64);
+            VisibilityWorld {
+                kind: WorldKind::Q1,
+                planes,
+                nodes,
+                leaves,
+                leaf_members,
+                surface_count: geometry.faces.len(),
+                visibility: WorldVisibilityData::Q1 {
+                    bytes: geometry.visibility.clone(),
+                    visible_leaves,
+                },
+            }
+        }
+        DecodedWorld::Q2(geometry) => {
+            let planes = geometry
+                .planes
+                .iter()
+                .map(|plane| plane.plane)
+                .collect::<Vec<_>>();
+            let nodes = geometry
+                .nodes
+                .iter()
+                .map(|node| {
+                    let convert = |child: &quake_contracts::scene::BspChild| -> BspChild {
+                        match child {
+                            quake_contracts::scene::BspChild::Node { index } => {
+                                BspChild::Node(*index as usize)
+                            }
+                            quake_contracts::scene::BspChild::Leaf { index } => {
+                                BspChild::Leaf(*index as usize)
+                            }
+                        }
+                    };
+                    BspNode {
+                        plane: node.plane as usize,
+                        children: [convert(&node.children[0]), convert(&node.children[1])],
+                        bounds: node.bounds,
+                    }
+                })
+                .collect();
+            let leaves = geometry
+                .leaves
+                .iter()
+                .map(|leaf| BspLeaf {
+                    cluster: i64::from(leaf.cluster),
+                    area: i64::from(leaf.area),
+                    contents: i64::from(leaf.contents),
+                    bounds: leaf.bounds,
+                    faces: IndexRange {
+                        first: i64::from(leaf.faces.first),
+                        count: i64::from(leaf.faces.count),
+                    },
+                    vis_offset: None,
+                })
+                .collect();
+            let leaf_members = geometry
+                .leaf_faces
+                .iter()
+                .map(|value| i64::from(*value))
+                .collect();
+            let visibility = geometry.visibility.as_ref().map(|visibility| Q2Visibility {
+                clusters: visibility
+                    .clusters
+                    .iter()
+                    .map(|(_, offset)| Q2Cluster {
+                        pvs_offset: i64::from(*offset),
+                    })
+                    .collect(),
+                compressed: visibility.compressed.clone(),
+            });
+            VisibilityWorld {
+                kind: WorldKind::Q2,
+                planes,
+                nodes,
+                leaves,
+                leaf_members,
+                surface_count: geometry.faces.len(),
+                visibility: WorldVisibilityData::Q2(visibility),
+            }
+        }
+        DecodedWorld::Q3(geometry) => {
+            let planes = geometry
+                .planes
+                .iter()
+                .map(|plane| plane.plane)
+                .collect::<Vec<_>>();
+            let nodes = geometry
+                .nodes
+                .iter()
+                .map(|node| {
+                    let convert = |child: &quake_contracts::scene::BspChild| -> BspChild {
+                        match child {
+                            quake_contracts::scene::BspChild::Node { index } => {
+                                BspChild::Node(*index as usize)
+                            }
+                            quake_contracts::scene::BspChild::Leaf { index } => {
+                                BspChild::Leaf(*index as usize)
+                            }
+                        }
+                    };
+                    BspNode {
+                        plane: node.plane as usize,
+                        children: [convert(&node.children[0]), convert(&node.children[1])],
+                        bounds: node.bounds,
+                    }
+                })
+                .collect();
+            let leaves = geometry
+                .leaves
+                .iter()
+                .map(|leaf| BspLeaf {
+                    cluster: i64::from(leaf.cluster),
+                    area: i64::from(leaf.area),
+                    contents: -1,
+                    bounds: leaf.bounds,
+                    faces: IndexRange {
+                        first: i64::from(leaf.surfaces.first),
+                        count: i64::from(leaf.surfaces.count),
+                    },
+                    vis_offset: None,
+                })
+                .collect();
+            let leaf_members = geometry
+                .leaf_surfaces
+                .iter()
+                .map(|value| i64::from(*value))
+                .collect();
+            let visibility = geometry.visibility.as_ref().map(|visibility| {
+                WorldVisibilityData::Q3 {
+                    cluster_count: i64::from(visibility.cluster_count),
+                    bytes_per_cluster: i64::from(visibility.bytes_per_cluster),
+                    bits: visibility.bits.clone(),
+                }
+            });
+            VisibilityWorld {
+                kind: WorldKind::Q3,
+                planes,
+                nodes,
+                leaves,
+                leaf_members,
+                surface_count: geometry.surfaces.len(),
+                visibility: visibility.unwrap_or(WorldVisibilityData::Q3 {
+                    cluster_count: 0,
+                    bytes_per_cluster: 0,
+                    bits: Vec::new(),
+                }),
+            }
+        }
+    }
+}
+
+/// `visibleWorld` over the full `DecodedWorld` contract (`contracts/scene.ts`):
+/// adapts the codec world to the staged slice then traverses.
+pub fn visible_world_decoded(
+    world: &quake_contracts::scene::DecodedWorld,
+    camera: &SceneCamera,
+    options: &VisibilityOptions,
+) -> Result<VisibleWorld, String> {
+    let staged = visibility_world_from_decoded(world);
+    visible_world(&staged, camera, options)
+}
+
 /// `VisibleWorld` in `render/scene/visibility.ts` (staged).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisibleWorld {

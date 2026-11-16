@@ -228,6 +228,11 @@ impl StartupApplication {
     /// the graphical shell without a world, matching the TS front end
     /// with no launch. The seat count comes from the plan options;
     /// the renderer size comes from the display overrides.
+    ///
+    /// The menu/world materialization loop polls the shared window
+    /// slice each frame, steps the live world when one is materialized,
+    /// and presents. A `quit` event on the window slice stops the loop;
+    /// the frame limit bounds the headless run.
     pub fn run_graphical<H: crate::app_host_slice::WindowHost>(
         &mut self,
         host: &mut H,
@@ -252,15 +257,122 @@ impl StartupApplication {
             renderer_height,
             host,
         )?;
-        let ran = if launches {
-            let mut application = Application::open(self.plan.options.clone())?;
-            application.run()?
+        // Materialize the world up front when the launch requires it;
+        // a bare menu runs the graphical shell without a world.
+        let mut application: Option<Application> = if launches {
+            Some(Application::open(self.plan.options.clone())?)
         } else {
-            0
+            None
         };
+        let frame_limit = self.plan.options.frame_limit.unwrap_or(1);
+        // Headless window id: the in-memory host assigns no native id, so
+        // the loop polls with id 0 and expects the host to deliver `quit`
+        // only for the opened window. Foreign ids are filtered by the
+        // slice.
+        const WINDOW_ID: u32 = 0;
+        let mut frames: u64 = 0;
+        loop {
+            if self.stopping || self.closed {
+                break;
+            }
+            if graphical.window_quit_requested() {
+                break;
+            }
+            if frames >= frame_limit {
+                break;
+            }
+            // Poll one window batch; surface quit to the caller.
+            let _events = graphical.poll_window(host, WINDOW_ID)?;
+            if graphical.window_quit_requested() {
+                break;
+            }
+            // Step the live world when one is materialized. The headless
+            // `Application::step` advances the simulation one tick; the
+            // graphical shell presents the result.
+            if let Some(app) = application.as_mut() {
+                if app.is_closed() || app.is_stopping() {
+                    // World finished or quit requested: retire it but keep
+                    // the menu shell alive until the frame limit or quit.
+                    application = None;
+                } else {
+                    app.step()?;
+                    frames = app.frames();
+                    // World-finished check: when the world reaches its own
+                    // limit the loop continues as a menu shell until the
+                    // outer frame limit; the application is retired after
+                    // the first frame when the limit is already reached.
+                    if frames >= frame_limit && self.pending.is_none() {
+                        break;
+                    }
+                }
+            } else if launches {
+                // World was launched but has not finished: never reached
+                // here (application is Some until it closes).
+            } else {
+                // Bare menu: present one menu frame per iteration.
+                frames += 1;
+                if frames >= frame_limit {
+                    break;
+                }
+            }
+            // Present the frame through the graphical context. For a live
+            // world the step above already advanced; the present publishes
+            // the surface for this tick.
+            if application.is_some() {
+                // World frame already counted via `Application::frames`;
+                // present the window surface for this tick.
+                let _ = graphical.present_frame(host)?;
+            } else if launches {
+                // World already retired but the outer loop still presents
+                // until the frame limit or quit.
+                frames = frames.max(0);
+                let _ = graphical.present_frame(host)?;
+                if frames >= frame_limit {
+                    break;
+                }
+                frames += 1;
+            } else {
+                let _ = graphical.present_frame(host)?;
+            }
+            if frames >= frame_limit {
+                break;
+            }
+        }
+        // Materialization loop complete: retire the graphical context and
+        // clear the staged action.
+        let ran = frames;
         self.frames = ran;
         self.pending.take();
         graphical.close();
+        Ok(self.frames)
+    }
+
+    /// One graphical tick without running the full loop: polls the
+    /// window, steps the world when materialized, and presents. Used by
+    /// the startup `step` headless leg (`StartupApplication.step` in
+    /// `startup.ts`).
+    pub fn run_graphical_step<H: crate::app_host_slice::WindowHost>(
+        &mut self,
+        graphical: &mut crate::bootstrap::GraphicalApplication,
+        application: Option<&mut Application>,
+        host: &mut H,
+    ) -> Result<u64, String> {
+        if self.closed || self.stopping {
+            return Ok(self.frames);
+        }
+        const WINDOW_ID: u32 = 0;
+        let _events = graphical.poll_window(host, WINDOW_ID)?;
+        if graphical.window_quit_requested() {
+            self.request_quit();
+            return Ok(self.frames);
+        }
+        if let Some(app) = application {
+            app.step()?;
+            self.frames = app.frames();
+        } else {
+            self.frames += 1;
+        }
+        let _ = graphical.present_frame(host)?;
         Ok(self.frames)
     }
 }

@@ -48,6 +48,12 @@ use serde_json::{json, Value};
 
 use crate::q3_engine::{Q3GameEngine, Q3GuestCheckpoint, Q3QvmEngine};
 use crate::q3_guest_spatial::{Q3GuestScene, Q3GuestSpatialEntity, Q3GuestSpatialEntityModel, Q3GuestVisibility};
+use crate::q3_source_events::{PlayerEventSequence, Q3SourceEntityEvent, Q3SourcePlayerEvent};
+use quake_guest::qvm_entity_record::QvmEntityState;
+use quake_guest::qvm_import::AbiProfile;
+use quake_guest::qvm_player_events::{prune_predictable, reset_cursor, PlayerEventCursor};
+use quake_guest::qvm_player_record::{qvm_player_state_bytes, QvmPlayerState};
+use quake_guest::qvm_user_command::QvmAbiProfile;
 use crate::q3_guest_spatial::Q3GuestRecords as GuestRecordsTrait;
 use crate::q3_server_game::{q3_session_carry_kind, q3_session_carry_slot, q3_source_options_valid, Q3SourceOptions};
 use crate::q3_server_state::Q3ServerState;
@@ -671,6 +677,267 @@ pub struct Q3SourceSessionCarry {
     pub clients: Vec<Q3SourceSessionClient>,
 }
 
+/// `ET_EVENTS` in `content/q3/base/shared/definitions.ts`: entity
+/// types at or above this base carry the event in `eType` itself.
+pub const Q3_ET_EVENTS: i32 = 13;
+
+/// `publishEvents()` event split in `q3/runtime.ts`: an entity type at
+/// or above `ET_EVENTS` carries the event as `eType - ET_EVENTS`,
+/// otherwise the explicit `event` word is the event.
+pub fn entity_event_number(e_type: i32, event: i32) -> i32 {
+    if e_type >= Q3_ET_EVENTS {
+        e_type - Q3_ET_EVENTS
+    } else {
+        event
+    }
+}
+
+/// The `sound` leg of `Q3SourceEvent` (`q3/host.ts`): a guest sound
+/// publication with the originating actor, position, velocity, the
+/// registered sound path, channel, volume and loop flag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3GuestSoundEvent {
+    pub actor_slot: u32,
+    pub actor_generation: u32,
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub path: String,
+    pub channel: i32,
+    pub volume: f64,
+    pub loop_sound: bool,
+}
+
+impl Q3GuestSoundEvent {
+    pub fn kind() -> &'static str {
+        "sound"
+    }
+}
+
+/// One guest publication for the Q3 source event stream: the
+/// `sound` / `entity-event` / `player-event` legs of `Q3SourceEvent`
+/// (`q3/host.ts`, populated by `publishEvents()` in `q3/runtime.ts`
+/// and `publish()` in `compat/qvm/mod-player-events.ts`). Each maps
+/// onto the matching `Q3SourceEvent` leg once the host enum carries
+/// those variants (Wire-step wiring).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q3GuestEvent {
+    Sound(Q3GuestSoundEvent),
+    Entity(Q3SourceEntityEvent),
+    Player(Q3SourcePlayerEvent),
+}
+
+impl Q3GuestEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Q3GuestEvent::Sound(_) => Q3GuestSoundEvent::kind(),
+            Q3GuestEvent::Entity(_) => Q3SourceEntityEvent::kind(),
+            Q3GuestEvent::Player(_) => Q3SourcePlayerEvent::kind(),
+        }
+    }
+}
+
+/// The guest publication queue: the sound / entity / player event
+/// legs of `Q3SourceEvent`, produced from bound guest states.
+/// `Q3SourceRuntime` delegates to this publisher; the sound-index
+/// registry is the runtime's (engine `S_REGISTER_SOUND` writes) and is
+/// passed in, as are the guest records actor bindings gate on.
+#[derive(Clone, Debug, Default)]
+pub struct Q3GuestPublisher {
+    guest_events: Vec<Q3GuestEvent>,
+    published_events: HashMap<i32, (i32, i32)>,
+    player_cursors: HashMap<i32, PlayerEventCursor>,
+    player_event_order: i64,
+}
+
+impl Q3GuestPublisher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The `sound` leg: queue one guest sound publication for a bound
+    /// entity slot. The sound index resolves through the sound-path
+    /// registry; an unregistered index publishes nothing. The actor
+    /// binds through the guest records (unbound slots publish
+    /// nothing).
+    pub fn note_sound_index(
+        &mut self,
+        records: &Q3GuestRecords,
+        sound_paths: &HashMap<i32, String>,
+        slot: i32,
+        index: i32,
+        origin: [f64; 3],
+        velocity: [f64; 3],
+        channel: i32,
+        volume: f64,
+        loop_sound: bool,
+    ) -> bool {
+        let path = match sound_paths.get(&index) {
+            Some(path) => path.clone(),
+            None => return false,
+        };
+        let actor = match GuestRecordsTrait::reference(records, slot) {
+            Some(actor) => actor,
+            None => return false,
+        };
+        self.guest_events.push(Q3GuestEvent::Sound(Q3GuestSoundEvent {
+            actor_slot: actor.slot(),
+            actor_generation: actor.generation(),
+            origin,
+            velocity,
+            path,
+            channel,
+            volume,
+            loop_sound,
+        }));
+        true
+    }
+
+    /// `publishEvents()` entity leg (`q3/runtime.ts`): queue the
+    /// `entity-event` for one guest entity state when its event split
+    /// is new. The split is `eType >= ET_EVENTS ? eType - ET_EVENTS :
+    /// event`; event 0 publishes nothing; an unchanged
+    /// `(event, time)` pair for the slot publishes nothing. The state
+    /// `time` word stands in for the TS `eventTime` dedup key (the
+    /// guest entity record carries `time` where the TS `GameEntity`
+    /// carries `eventTime`).
+    pub fn note_entity_state(
+        &mut self,
+        records: &Q3GuestRecords,
+        slot: i32,
+        state: &QvmEntityState,
+        time_ms: f64,
+    ) -> Option<Q3GuestEvent> {
+        let event = entity_event_number(state.e_type, state.event);
+        if event == 0 {
+            return None;
+        }
+        if self.published_events.get(&slot) == Some(&(event, state.time)) {
+            return None;
+        }
+        let actor = GuestRecordsTrait::reference(records, slot)?;
+        self.published_events.insert(slot, (event, state.time));
+        let published = Q3GuestEvent::Entity(Q3SourceEntityEvent {
+            actor_slot: actor.slot(),
+            actor_generation: actor.generation(),
+            entity_number: slot,
+            origin: [state.origin.x as f64, state.origin.y as f64, state.origin.z as f64],
+            time: time_ms,
+        });
+        self.guest_events.push(published.clone());
+        Some(published)
+    }
+
+    /// `publish()` player leg (`compat/qvm/mod-player-events.ts`):
+    /// queue one `player-event` per changed external event plus up to
+    /// two predictable events per player state, ordered by the
+    /// publication ordinals. A slot with no bound actor is not live
+    /// and publishes nothing. The `sequence` word moving backwards
+    /// resets the cursor (wraparound / restore), dropping its
+    /// predictable window; otherwise the window is pruned to 2 behind.
+    pub fn note_player_states(
+        &mut self,
+        records: &Q3GuestRecords,
+        states: &[(i32, QvmPlayerState)],
+        time_ms: f64,
+        abi_profile: &str,
+        player_state_bytes: usize,
+    ) -> Vec<Q3GuestEvent> {
+        let mut published: Vec<Q3GuestEvent> = Vec::new();
+        for (slot, ps) in states {
+            let actor = match GuestRecordsTrait::reference(records, *slot) {
+                Some(actor) => actor,
+                None => continue,
+            };
+            let cursor = self.player_cursors.entry(*slot).or_insert_with(|| PlayerEventCursor {
+                actor_slot: *slot as u32,
+                actor_generation: actor.generation(),
+                external: ps.external_event,
+                external_time: ps.external_event_time_milliseconds,
+                sequence: ps.event_sequence,
+                observed_sequence: ps.event_sequence,
+                external_order: None,
+                predictable: Vec::new(),
+            });
+            // The sequence delta drives the predictable window;
+            // `prune_predictable` advances the cursor, so it runs after
+            // the delta is captured (the `publish()` tail re-assigns
+            // the same sequence).
+            let delta = ps.event_sequence - cursor.sequence;
+            if delta < 0 {
+                reset_cursor(cursor, ps.event_sequence);
+            }
+            let external = ps.external_event != 0
+                && (ps.external_event != cursor.external
+                    || ps.external_event_time_milliseconds != cursor.external_time);
+            let count = 2.min(delta.max(0));
+            if delta > 0 {
+                prune_predictable(cursor, ps.event_sequence);
+            }
+            let mut pending: Vec<(i64, Q3GuestEvent)> = Vec::new();
+            let origin = [ps.origin.x as f64, ps.origin.y as f64, ps.origin.z as f64];
+            let base = |event: i32, parameter: i32, sequence: PlayerEventSequence| Q3GuestEvent::Player(Q3SourcePlayerEvent {
+                actor_slot: actor.slot(),
+                actor_generation: actor.generation(),
+                abi_profile: abi_profile.to_string(),
+                player_state_bytes,
+                event,
+                parameter,
+                sequence,
+                origin,
+                time: time_ms,
+            });
+            if external {
+                let order = self.player_event_order;
+                self.player_event_order = self.player_event_order.wrapping_add(1);
+                pending.push((order, base(ps.external_event, ps.external_event_parameter, PlayerEventSequence::External {
+                    time: ps.external_event_time_milliseconds as f64,
+                })));
+            }
+            for step in (1..=count).rev() {
+                let sequence = ps.event_sequence - step;
+                let index = (sequence & 1) as usize;
+                let event = ps.events[index];
+                if event == 0 {
+                    continue;
+                }
+                let order = match cursor
+                    .predictable
+                    .iter()
+                    .find(|entry| entry.sequence == sequence)
+                    .map(|entry| entry.order)
+                {
+                    Some(order) => order,
+                    None => {
+                        let order = self.player_event_order;
+                        self.player_event_order = self.player_event_order.wrapping_add(1);
+                        order
+                    }
+                };
+                pending.push((order, base(event, ps.event_parameters[index], PlayerEventSequence::Predictable { sequence: sequence as i64 })));
+            }
+            // End-of-publish cursor bookkeeping (`publish()` tail).
+            cursor.external = ps.external_event;
+            cursor.external_time = ps.external_event_time_milliseconds;
+            cursor.sequence = ps.event_sequence;
+            cursor.observed_sequence = ps.event_sequence;
+            cursor.external_order = None;
+            cursor.predictable.clear();
+            pending.sort_by_key(|(order, _)| *order);
+            for (_, event) in pending {
+                self.guest_events.push(event.clone());
+                published.push(event);
+            }
+        }
+        published
+    }
+
+    /// Drain the queued guest publications (sound / entity / player),
+    /// oldest first.
+    pub fn drain(&mut self) -> Vec<Q3GuestEvent> {
+        std::mem::take(&mut self.guest_events)
+    }
+}
+
 /// Q3 source runtime: the guest engine ([`crate::q3_engine`]), the
 /// [`Q3GuestRecords`] bindings and the [`Q3ServerState`] server state,
 /// composed with admission and the frame loop. The native content
@@ -697,6 +964,12 @@ pub struct Q3SourceRuntime<H: quake_guest::qvm_syscall_host::QvmSyscallHost> {
     session_keys: HashMap<i32, String>,
     session_world: String,
     log_lines: Vec<String>,
+    // Guest publication state for the sound/entity/player event legs
+    // of `Q3SourceEvent`: the delegated publisher (queue, entity-event
+    // dedup cursor, player-event cursors, publication ordinals) and
+    // the engine sound-index → path registry.
+    publisher: Q3GuestPublisher,
+    sound_paths: HashMap<i32, String>,
 }
 
 impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
@@ -747,6 +1020,8 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
             session_keys: HashMap::new(),
             session_world: String::new(),
             log_lines: Vec::new(),
+            publisher: Q3GuestPublisher::new(),
+            sound_paths: HashMap::new(),
         };
         if let Some(carry) = carry {
             if !q3_session_carry_kind(&carry.kind) {
@@ -887,6 +1162,29 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         self.check_client(client)
     }
 
+    /// Bind one guest entity slot to its shared actor
+    /// (`Q3GuestRecords::actor`, the `prepareClient` attachment leg the
+    /// event pipeline liveness-gates on). Returns the bound actor.
+    pub fn bind_entity(&mut self, slot: i32) -> Result<OwnedActor, String> {
+        let records = self
+            .records
+            .as_mut()
+            .ok_or_else(|| "Q3 guest engine is not installed".to_string())?;
+        let registry = &mut self.registry;
+        records.actor(registry, slot)
+    }
+
+    /// Release one guest entity slot binding
+    /// (`Q3GuestRecords::release_client`).
+    pub fn release_entity(&mut self, slot: i32) -> Result<(), String> {
+        let records = self
+            .records
+            .as_mut()
+            .ok_or_else(|| "Q3 guest engine is not installed".to_string())?;
+        let registry = &mut self.registry;
+        records.release_client(registry, slot)
+    }
+
     /// `admitPlayer(client)`: engine admission (connect + begin).
     /// Session-carry reconnect bookkeeping follows runtime.ts: only the
     /// first admission of a carried slot is a reconnect.
@@ -1015,6 +1313,114 @@ impl<H: quake_guest::qvm_syscall_host::QvmSyscallHost> Q3SourceRuntime<H> {
         }
         self.admitted.clear();
         self.carried_slots.clear();
+    }
+
+    /// Register one engine sound index → path mapping (the
+    /// `S_REGISTER_SOUND` leg the `sound` event resolves through).
+    pub fn register_sound_path(&mut self, index: i32, path: &str) {
+        self.sound_paths.insert(index, path.to_string());
+    }
+
+    /// The registered path for one sound index, if any.
+    pub fn sound_path(&self, index: i32) -> Option<&str> {
+        self.sound_paths.get(&index).map(String::as_str)
+    }
+
+    /// The player-state ABI profile of the installed engine
+    /// (`qvmAbiProfile`), defaulting to modern without an engine.
+    fn guest_abi_profile(&self) -> QvmAbiProfile {
+        match self.engine.as_ref().map(|engine| engine.game().module.abi_profile()) {
+            Some(AbiProfile::Q3Modern) => QvmAbiProfile::Modern,
+            Some(AbiProfile::Legacy) => QvmAbiProfile::LegacyBase,
+            None => QvmAbiProfile::Modern,
+        }
+    }
+
+    /// The `sound` leg of `Q3SourceEvent`: queue one guest sound
+    /// publication for a bound entity slot. The sound index resolves
+    /// through the registered paths; an unregistered index publishes
+    /// nothing. The actor binds through the guest records (unbound
+    /// slots publish nothing).
+    pub fn note_sound_index(
+        &mut self,
+        slot: i32,
+        index: i32,
+        origin: [f64; 3],
+        velocity: [f64; 3],
+        channel: i32,
+        volume: f64,
+        loop_sound: bool,
+    ) -> bool {
+        match self.records.as_ref() {
+            Some(records) => self.publisher.note_sound_index(
+                records,
+                &self.sound_paths,
+                slot,
+                index,
+                origin,
+                velocity,
+                channel,
+                volume,
+                loop_sound,
+            ),
+            None => false,
+        }
+    }
+
+    /// `publishEvents()` entity leg (`q3/runtime.ts`): queue the
+    /// `entity-event` for one guest entity state when its event split
+    /// is new. The split is `eType >= ET_EVENTS ? eType - ET_EVENTS :
+    /// event`; event 0 publishes nothing; an unchanged
+    /// `(event, time)` pair for the slot publishes nothing. The state
+    /// `time` word stands in for the TS `eventTime` dedup key (the
+    /// guest entity record carries `time` where the TS `GameEntity`
+    /// carries `eventTime`).
+    pub fn note_entity_state(
+        &mut self,
+        slot: i32,
+        state: &QvmEntityState,
+        time_ms: f64,
+    ) -> Option<Q3GuestEvent> {
+        match self.records.as_ref() {
+            Some(records) => self.publisher.note_entity_state(records, slot, state, time_ms),
+            None => None,
+        }
+    }
+
+    /// `publish()` player leg (`compat/qvm/mod-player-events.ts`):
+    /// queue one `player-event` per changed external event plus up to
+    /// two predictable events per player state, ordered by the
+    /// publication ordinals. A slot with no bound actor is not live and
+    /// publishes nothing. The `sequence` word moving backwards resets
+    /// the cursor (wraparound / restore), dropping its predictable
+    /// window; otherwise the window is pruned to 2 behind.
+    pub fn note_player_states(
+        &mut self,
+        states: &[(i32, QvmPlayerState)],
+        time_ms: f64,
+    ) -> Vec<Q3GuestEvent> {
+        let profile = self.guest_abi_profile();
+        let player_state_bytes = qvm_player_state_bytes(profile);
+        let abi_profile = match profile {
+            QvmAbiProfile::Modern => "q3-modern",
+            QvmAbiProfile::LegacyBase => "q3-1.16n-base",
+        };
+        match self.records.as_ref() {
+            Some(records) => self.publisher.note_player_states(
+                records,
+                states,
+                time_ms,
+                abi_profile,
+                player_state_bytes,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    /// Drain the queued guest publications (sound / entity / player),
+    /// oldest first.
+    pub fn drain_guest_events(&mut self) -> Vec<Q3GuestEvent> {
+        self.publisher.drain()
     }
 
     /// Seed from the construction options (content `GameRandom` input).

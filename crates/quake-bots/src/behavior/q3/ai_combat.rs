@@ -2354,3 +2354,49 @@ pub fn bot_aim_at_enemy<H: CombatHost>(
             .view(state.client as usize, state.viewangles);
     }
 }
+
+// ---------------------------------------------------------------------------
+// World-probe dispatch for combat (`ai-combat.ts` probes): unified
+// `CombatHost` + `EventHost` bound so combat decisions (enemy finding,
+// visibility, event/snapshot checks) dispatch over one host.
+// ---------------------------------------------------------------------------
+
+/// Unified combat world probe: combat + event/snapshot behavior kernels
+/// share one host surface.
+pub trait BotCombatProbe: CombatHost + EventHost {
+}
+
+impl<T> BotCombatProbe for T where T: CombatHost + EventHost {}
+
+/// Probed `botEntityVisible` convenience (trace dispatch already lives in
+/// `bot_entity_visible`; this is the named probe entry).
+pub fn bot_entity_visible_probed<H: BotCombatProbe>(
+    host: &H,
+    viewer: i32,
+    eye: Vec3,
+    viewangles: Vec3,
+    fov: f64,
+    entity: i32,
+) -> f64 {
+    bot_entity_visible(host, viewer, eye, viewangles, fov, entity)
+}
+
+/// Probed `botFindEnemy` convenience (dispatches over `BotCombatProbe`).
+pub fn bot_find_enemy_probed<H: BotCombatProbe>(
+    host: &H,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+    current_enemy: i32,
+) -> bool {
+    bot_find_enemy(host, state, current_enemy)
+}
+
+/// Observations dispatch: `BotEntityObservations` is the sensory history
+/// (`observations.ts`); combat probes read it via `bot_entity_info`, not
+/// the host, so capture/restore already lives in `observations.rs` and
+/// `ai_context.rs`. This re-export is the dispatch point for callers that
+/// want the observation table alongside the combat host.
+pub fn observations_of(
+    context: &crate::behavior::q3::ai_context::GameAiContext,
+) -> &crate::behavior::q3::observations::BotEntityObservations {
+    &context.observations
+}

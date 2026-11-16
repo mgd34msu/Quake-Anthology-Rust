@@ -180,20 +180,143 @@ pub trait SourceItemLease {
     fn close(&mut self);
 }
 
+/// Status of a deferred source weapon request (`SourceWeaponRequest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceWeaponRequestStatus {
+    Pending,
+    Accepted,
+    Refused,
+}
+
+impl SourceWeaponRequestStatus {
+    /// `SourceWeaponRequest.status()` string values in `contracts/source-items.ts`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceWeaponRequestStatus::Pending => "pending",
+            SourceWeaponRequestStatus::Accepted => "accepted",
+            SourceWeaponRequestStatus::Refused => "refused",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<SourceWeaponRequestStatus> {
+        match value {
+            "pending" => Some(SourceWeaponRequestStatus::Pending),
+            "accepted" => Some(SourceWeaponRequestStatus::Accepted),
+            "refused" => Some(SourceWeaponRequestStatus::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// `SourceWeaponRequest` in `contracts/source-items.ts`.
+pub trait SourceWeaponRequest {
+    fn request_id(&self) -> i64;
+    fn request_status(&self) -> SourceWeaponRequestStatus;
+    fn cancel(&mut self);
+}
+
+/// Discriminator for a source weapon handoff (`SourceWeaponHandoff.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceWeaponHandoffKind {
+    Immediate,
+    SourceInput,
+}
+
+impl SourceWeaponHandoffKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceWeaponHandoffKind::Immediate => "immediate",
+            SourceWeaponHandoffKind::SourceInput => "source-input",
+        }
+    }
+}
+
+/// `SourceWeaponHandoffBase` in `contracts/source-items.ts`: source
+/// traversal retains animation, deadlines, ammunition and committed attacks.
+pub trait SourceWeaponHandoffBase {
+    fn handoff_provider(&self) -> &ProviderId;
+    fn accepts(&self, item: &ItemId) -> bool;
+    fn select(&mut self, item: &ItemId) -> bool;
+    fn holster(&mut self);
+    fn is_holstered(&self) -> bool;
+}
+
+/// `SourceWeaponHandoff` in `contracts/source-items.ts`: either an
+/// immediate handoff that resumes synchronously or a source-input handoff
+/// that returns a deferred request and can restore it by id.
+pub trait SourceWeaponHandoff: SourceWeaponHandoffBase {
+    fn handoff_kind(&self) -> SourceWeaponHandoffKind;
+    /// `resume(item)` for `kind: "immediate"`.
+    fn resume_immediate(&mut self, item: Option<&ItemId>) -> bool {
+        let _ = item;
+        false
+    }
+    /// `resume(item)` for `kind: "source-input"`.
+    fn resume_request(&mut self, item: Option<&ItemId>) -> Option<Box<dyn SourceWeaponRequest>> {
+        let _ = item;
+        None
+    }
+    /// `restoreRequest(id, item)` for `kind: "source-input"`.
+    fn restore_request(
+        &mut self,
+        request: i64,
+        item: &ItemId,
+    ) -> Option<Box<dyn SourceWeaponRequest>> {
+        let _ = (request, item);
+        None
+    }
+}
+
+/// Model description for `SourceWeaponPresentation` (`model` field).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceWeaponModel {
+    None,
+    Resolved { resource_id: String, frame: i64 },
+    SourcePath { path: String, frame: i64 },
+}
+
 /// `SourceWeaponPresentation` in `contracts/source-items.ts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceWeaponPresentation {
-    pub source_provider: ProviderId,
-    pub source_content: String,
+    pub source: ProviderReferenceShim,
     pub active: Option<ItemId>,
     pub pending: Option<ItemId>,
-    pub model_path: Option<String>,
-    pub model_frame: i64,
+    pub model: SourceWeaponModel,
     pub items: Vec<SourceItemDefinition>,
+}
+
+impl SourceWeaponPresentation {
+    /// Backward-compatible accessors for the flattened model fields
+    /// previously exposed on this struct.
+    pub fn model_path(&self) -> Option<String> {
+        match &self.model {
+            SourceWeaponModel::None => None,
+            SourceWeaponModel::Resolved { resource_id, .. } => Some(resource_id.clone()),
+            SourceWeaponModel::SourcePath { path, .. } => Some(path.clone()),
+        }
+    }
+
+    pub fn model_frame(&self) -> i64 {
+        match &self.model {
+            SourceWeaponModel::None => 0,
+            SourceWeaponModel::Resolved { frame, .. } => *frame,
+            SourceWeaponModel::SourcePath { frame, .. } => *frame,
+        }
+    }
+
+    pub fn source_provider(&self) -> &ProviderId {
+        &self.source.provider
+    }
+
+    pub fn source_content(&self) -> &str {
+        &self.source.content
+    }
 }
 
 /// `SourceWeaponBinding` in `contracts/source-items.ts`.
 pub trait SourceWeaponBinding {
+    /// The owning handoff (`handoff` field in TS).
+    fn handoff(&self) -> Option<&dyn SourceWeaponHandoff>;
     fn current(&self) -> bool;
     fn read(&self) -> SourceWeaponPresentation;
 }

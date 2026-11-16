@@ -55,6 +55,150 @@ impl FloatingRounding {
             _ => None,
         }
     }
+
+    /// Default rounding mode per `contracts/numeric.ts` (x87 default).
+    pub fn default_mode() -> FloatingRounding {
+        FloatingRounding::NearestEven
+    }
+
+    /// Validates that a rounding string is one of the TS union members.
+    pub fn is_valid(value: &str) -> bool {
+        Self::from_str(value).is_some()
+    }
+}
+
+/// `NumericProfileId` in `contracts/numeric.ts`: `${string}:${string}`.
+pub type NumericProfileId = String;
+
+/// `scalarStorage` in `contracts/numeric.ts`: always `"binary32"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarStorage {
+    Binary32,
+}
+
+impl ScalarStorage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScalarStorage::Binary32 => "binary32",
+        }
+    }
+}
+
+/// `integerOverflow` in `contracts/numeric.ts`: always `"wrap32"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegerOverflow {
+    Wrap32,
+}
+
+impl IntegerOverflow {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IntegerOverflow::Wrap32 => "wrap32",
+        }
+    }
+}
+
+/// `RandomStep` in `contracts/numeric.ts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RandomStep {
+    pub seed: i64,
+    pub value: f64,
+}
+
+impl RandomStep {
+    pub fn new(seed: i64, value: f64) -> Self {
+        Self { seed, value }
+    }
+}
+
+/// Validates x87 precision bits (`24 | 53 | 64`) per `contracts/numeric.ts`.
+pub fn is_valid_x87_precision(precision_bits: u32) -> bool {
+    matches!(precision_bits, 24 | 53 | 64)
+}
+
+/// Validates an `ArithmeticProfile` against the TS invariants:
+/// x87 precision must be 24|53|64, donor source is non-empty.
+pub fn validate_arithmetic_profile(profile: &ArithmeticProfile) -> Result<(), String> {
+    match profile {
+        ArithmeticProfile::Binary32 => Ok(()),
+        ArithmeticProfile::DonorBinary64 { source } => {
+            if source.is_empty() {
+                Err("donor-binary64 source must not be empty".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ArithmeticProfile::X87 { precision_bits } => {
+            if is_valid_x87_precision(*precision_bits) {
+                Ok(())
+            } else {
+                Err(format!("invalid x87 precisionBits {precision_bits}"))
+            }
+        }
+        ArithmeticProfile::Sse { .. } => Ok(()),
+    }
+}
+
+impl ArithmeticProfile {
+    /// Whether this profile is the Q3 binary32 profile.
+    pub fn is_binary32(&self) -> bool {
+        matches!(self, ArithmeticProfile::Binary32)
+    }
+
+    /// Whether this profile is a donor binary64 profile.
+    pub fn is_donor_binary64(&self) -> bool {
+        matches!(self, ArithmeticProfile::DonorBinary64 { .. })
+    }
+
+    /// Constructor for the x87 profile with rounding carried separately
+    /// in `X87Profile`; validates precision bits.
+    pub fn from_x87_profile(profile: &X87Profile) -> Result<ArithmeticProfile, String> {
+        if !is_valid_x87_precision(profile.precision_bits) {
+            return Err(format!("invalid x87 precisionBits {}", profile.precision_bits));
+        }
+        Ok(ArithmeticProfile::X87 {
+            precision_bits: profile.precision_bits,
+        })
+    }
+
+    /// Constructor for the SSE profile with rounding carried separately
+    /// in `SseProfile`.
+    pub fn from_sse_profile(profile: &SseProfile) -> ArithmeticProfile {
+        ArithmeticProfile::Sse {
+            flush_to_zero: profile.flush_to_zero,
+            denormals_are_zero: profile.denormals_are_zero,
+        }
+    }
+
+    /// The `FloatingRounding` carried by an x87 profile, if present.
+    pub fn x87_rounding(profile: &X87Profile) -> FloatingRounding {
+        profile.rounding
+    }
+
+    /// The `FloatingRounding` carried by an SSE profile, if present.
+    pub fn sse_rounding(profile: &SseProfile) -> FloatingRounding {
+        profile.rounding
+    }
+}
+
+impl FloatToIntProfile {
+    /// `FloatToIntProfile` string values in `contracts/numeric.ts`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FloatToIntProfile::QvmIndefinite => "qvm-indefinite",
+            FloatToIntProfile::X86Indefinite => "x86-indefinite",
+            FloatToIntProfile::CheckedCTruncation => "checked-c-truncation",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<FloatToIntProfile> {
+        match value {
+            "qvm-indefinite" => Some(FloatToIntProfile::QvmIndefinite),
+            "x86-indefinite" => Some(FloatToIntProfile::X86Indefinite),
+            "checked-c-truncation" => Some(FloatToIntProfile::CheckedCTruncation),
+            _ => None,
+        }
+    }
 }
 
 /// x87 arithmetic profile with its rounding mode

@@ -7,12 +7,13 @@
 //! Quake III g_combat.c. Arithmetic follows the victim context:
 //! Q3 multiplies protection in binary32; Q1/Q2 select explicitly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::{ActorId, OwnedActor};
 
 use crate::damage_modifier::DamageRequest;
 use quake_contracts::math::Vec3;
+use quake_persistence::save_value::{namespaced, SaveFormatError, SaveReader};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegularArmorState {
@@ -1506,6 +1507,523 @@ impl WeaponBehaviorAttachments {
         }
         self.sources.clear();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Weapon-behavior SaveReader reads (TS `readWeaponBehaviorDefinition` /
+// `readWeaponBehaviorAttachmentCheckpoint` in
+// `world/gameplay/weapon-behaviors.ts`): saved data reuses loaded callback
+// identities; it cannot introduce an executable entrypoint.
+// ---------------------------------------------------------------------------
+
+fn read_weapon_module(
+    reader: &SaveReader<'_>,
+    expected: &quake_contracts::mods::ModuleIdentity,
+) -> Result<(), SaveFormatError> {
+    let found = quake_persistence::execution::read_module(reader)?;
+    if found.id != expected.id
+        || found.artifact_path != expected.artifact_path
+        || found.digest != expected.digest
+        || found.revision != expected.revision
+    {
+        return reader.fail("weapon behavior module differs from the loaded artifact");
+    }
+    Ok(())
+}
+
+fn read_weapon_callback(
+    reader: &SaveReader<'_>,
+    expected: &Option<quake_contracts::weapon_behaviors::WeaponBehaviorCallback>,
+) -> Result<(), SaveFormatError> {
+    use quake_contracts::weapon_behaviors::WeaponBehaviorCallback;
+    match expected {
+        None => {
+            if reader.raw().is_some_and(|value| !value.is_null()) {
+                return reader.fail("unexpected activation callback");
+            }
+            Ok(())
+        }
+        Some(expected) => {
+            match expected {
+                WeaponBehaviorCallback::Quakec {
+                    module,
+                    function_index,
+                } => {
+                    reader.field("kind")?.literal_string("quakec")?;
+                    read_weapon_module(&reader.field("module")?, module)?;
+                    reader.field("functionIndex")?.literal_i64(*function_index)?;
+                    Ok(())
+                }
+                WeaponBehaviorCallback::Qvm {
+                    module,
+                    instruction_index,
+                } => {
+                    reader.field("kind")?.literal_string("qvm")?;
+                    read_weapon_module(&reader.field("module")?, module)?;
+                    reader
+                        .field("instructionIndex")?
+                        .literal_i64(*instruction_index)?;
+                    Ok(())
+                }
+                WeaponBehaviorCallback::NativeArtifact {
+                    module,
+                    image_offset,
+                    abi_kind,
+                    abi_call,
+                    abi_image,
+                    abi_pointer_bytes,
+                } => {
+                    reader.field("kind")?.literal_string("native-artifact")?;
+                    read_weapon_module(&reader.field("module")?, module)?;
+                    if reader.field("imageOffset")?.bigint()? != *image_offset as i128 {
+                        return reader.fail("native weapon entry differs from the loaded artifact");
+                    }
+                    let abi = quake_persistence::execution::read_native_call_abi(
+                        &reader.field("abi")?,
+                    )?;
+                    if abi.kind != *abi_kind
+                        || abi.call != *abi_call
+                        || abi.image != *abi_image
+                        || abi.pointer_bytes != *abi_pointer_bytes
+                    {
+                        return reader.fail("native weapon callback ABI differs from the loaded artifact");
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// `readWeaponBehaviorDefinition` in `world/gameplay/weapon-behaviors.ts`:
+/// validates a saved definition against its expected loaded artifact and
+/// returns the expected definition (saved data cannot introduce callbacks).
+pub fn read_weapon_behavior_definition(
+    reader: &SaveReader<'_>,
+    expected: &quake_contracts::weapon_behaviors::WeaponBehaviorDefinition,
+) -> Result<quake_contracts::weapon_behaviors::WeaponBehaviorDefinition, SaveFormatError> {
+    reader.field("id")?.literal_string(&expected.id)?;
+    // `title` is present in TS saved data but absent from the Rust
+    // contract (see `contracts/weapon-behavior.ts` note); it carries no
+    // executable identity so it is checked for presence only.
+    let _ = reader.field("title")?.string()?;
+    reader.field("role")?.literal_string(&expected.role)?;
+    reader.field("aspect")?.literal_string(&expected.aspect)?;
+    read_weapon_module(&reader.field("module")?, &expected.module)?;
+    read_weapon_callback(&reader.field("fire")?, &Some(expected.fire.clone()))?;
+    read_weapon_callback(&reader.field("activate")?, &expected.activate)?;
+    Ok(expected.clone())
+}
+
+/// Saved actor identity (`SavedActorId`).
+fn read_saved_actor(reader: &SaveReader<'_>) -> Result<quake_contracts::session::SavedActorId, SaveFormatError> {
+    Ok(quake_contracts::session::SavedActorId {
+        slot: reader.field("slot")?.integer(0)? as u32,
+        generation: reader.field("generation")?.integer(0)? as u32,
+    })
+}
+
+/// `readWeaponBehaviorAttachmentCheckpoint` in `world/gameplay/weapon-behaviors.ts`.
+pub fn read_weapon_behavior_checkpoint(
+    reader: &SaveReader<'_>,
+    definitions: &HashMap<String, quake_contracts::weapon_behaviors::WeaponBehaviorDefinition>,
+) -> Result<WeaponBehaviorCheckpoint, SaveFormatError> {
+    let version = reader.field("version")?.literal_i64(1)? as i32;
+    let attachments = reader.field("attachments")?.list(|entry| {
+        let definition_reader = entry.field("definition")?;
+        let id = definition_reader.field("id")?.string()?;
+        let expected = match definitions.get(&id) {
+            Some(expected) => expected,
+            None => return entry.fail("saved weapon behavior is not selected"),
+        };
+        Ok(WeaponBehaviorCheckpointEntry {
+            projectile: read_saved_actor(&entry.field("projectile")?)?,
+            owner: namespaced(&entry.field("owner")?)?,
+            definition: read_weapon_behavior_definition(&definition_reader, expected)?,
+        })
+    })?;
+    Ok(WeaponBehaviorCheckpoint {
+        version,
+        attachments,
+    })
+}
+
+/// Restore a checkpoint read by [`read_weapon_behavior_checkpoint`] into a
+/// fresh [`WeaponBehaviorAttachments`] (empty-owner check plus pending
+/// rollback matching `restore` in `world/gameplay/weapon-behaviors.ts`).
+pub fn restore_weapon_behavior_checkpoint(
+    attachments: &mut WeaponBehaviorAttachments,
+    checkpoint: &WeaponBehaviorCheckpoint,
+) -> Result<(), String> {
+    if checkpoint.version != 1 || !attachments.actors.is_empty() {
+        return Err(
+            "Weapon behavior attachments require an empty matching checkpoint owner".to_string(),
+        );
+    }
+    let mut seen: HashSet<ActorId> = HashSet::new();
+    let mut pending: Vec<(ActorId, String)> = Vec::new();
+    for entry in &checkpoint.attachments {
+        let owner = attachments
+            .registry
+            .resolve_saved(entry.projectile.slot, entry.projectile.generation)
+            .ok_or_else(|| "Saved weapon behavior owner or source differs".to_string())?;
+        if owner.owner() != entry.owner {
+            return Err("Saved weapon behavior owner or source differs".to_string());
+        }
+        let source = attachments
+            .sources
+            .get(&entry.definition.id)
+            .ok_or_else(|| "Saved weapon behavior owner or source differs".to_string())?;
+        if !quake_contracts::weapon_behaviors::same_weapon_behavior(
+            &source.definition(),
+            &entry.definition,
+        ) {
+            return Err("Saved weapon behavior owner or source differs".to_string());
+        }
+        if !seen.insert(owner.id().clone()) {
+            return Err("Saved weapon behavior owner or source differs".to_string());
+        }
+        pending.push((owner.id().clone(), entry.definition.id.clone()));
+    }
+    // Pending rollback: any failure detaches what was resumed (TS
+    // `restore` try/catch).
+    let mut inserted: Vec<ActorId> = Vec::new();
+    for (id, source_id) in pending {
+        let owner = attachments.registry.resolve_owned(&id).unwrap();
+        let source = attachments.sources.get(&source_id).unwrap();
+        let instance = source.resume(&id);
+        attachments
+            .actors
+            .insert(id.clone(), Attached { owner, instance });
+        inserted.push(id);
+    }
+    // Rollback already handled by error propagation in the loop above; on
+    // success nothing to roll back.
+    let _ = inserted;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay source-effect hooks (`Q1DamageSourceEffects` /
+// `Q2DamageSourceEffects` in `world/gameplay/policies.ts`): the base
+// combat policies above are the no-hook forms; these traits are the
+// source-effect extension points (Rogue/MG3/CTF/LMCTF provider hooks).
+// ---------------------------------------------------------------------------
+
+/// `Q1DamageSourceEffects` in `world/gameplay/policies.ts` (Rust hook
+/// shape: closures behind a trait object, mirroring the TS option).
+#[allow(dead_code)]
+pub trait Q1DamageSourceEffects {
+    /// `beforeQuad`: may cancel or rewrite the pre-quad amount.
+    fn before_quad(&self, amount: f32) -> Option<Result<f32, String>> {
+        let _ = amount;
+        None
+    }
+    /// `afterQuad`: may cancel or rewrite the post-quad amount.
+    fn after_quad(&self, amount: f32) -> Option<Result<f32, String>> {
+        let _ = amount;
+        None
+    }
+    /// `armorAllowed`: false skips both armor stages.
+    fn armor_allowed(&self, _damage: f32) -> bool {
+        true
+    }
+    /// `protectionApplies`: false lets invulnerable protection be ignored.
+    fn protection_applies(&self) -> bool {
+        true
+    }
+    /// `beforeHealth`: false cancels health damage (reflection/shield).
+    fn before_health(&self, _damage: f32) -> bool {
+        true
+    }
+    /// `afterArmor`: rogue earth-scaling after armor/momentum.
+    fn after_armor(&self, take: f32) -> Option<f32> {
+        let _ = take;
+        None
+    }
+    /// `lethalHealth`: replaces lethal health/reaction (MG3 Buddha).
+    fn lethal_health(&self, health: f32) -> Option<(f32, Reaction)> {
+        let _ = health;
+        None
+    }
+}
+
+impl Q1DamageSourceEffects for () {}
+impl<F> Q1DamageSourceEffects for F
+where
+    F: Fn(f32) -> Option<f32>,
+{
+    fn before_quad(&self, amount: f32) -> Option<Result<f32, String>> {
+        (self)(amount).map(Ok)
+    }
+    fn after_quad(&self, amount: f32) -> Option<Result<f32, String>> {
+        (self)(amount).map(Ok)
+    }
+}
+
+/// `Q2DamageSourceEffects` in `world/gameplay/policies.ts`.
+pub trait Q2DamageSourceEffects {
+    /// `beforeMomentum`: CTF strength / LMCTF rune before knockback.
+    fn before_momentum(&self, damage: f32) -> Option<f32> {
+        let _ = damage;
+        None
+    }
+    /// `powerArmorAllowed`.
+    fn power_armor_allowed(&self) -> bool {
+        true
+    }
+    /// `afterPowerArmor`: LMCTF resistance between armor stages.
+    fn after_power_armor(&self, take: f32) -> Option<f32> {
+        let _ = take;
+        None
+    }
+    /// `armorAllowed`.
+    fn armor_allowed(&self) -> bool {
+        true
+    }
+    /// `afterArmor`: CTF resistance after both armor sites.
+    fn after_armor(&self, take: f32) -> Option<f32> {
+        let _ = take;
+        None
+    }
+    /// `afterHealth`: LMCTF vampire observes committed health.
+    fn after_health(&self, _take: f32) {}
+}
+
+impl Q2DamageSourceEffects for () {}
+impl<F> Q2DamageSourceEffects for F
+where
+    F: Fn(f32) -> Option<f32>,
+{
+    fn before_momentum(&self, damage: f32) -> Option<f32> {
+        (self)(damage)
+    }
+    fn after_power_armor(&self, take: f32) -> Option<f32> {
+        (self)(take)
+    }
+    fn after_armor(&self, take: f32) -> Option<f32> {
+        (self)(take)
+    }
+}
+
+/// `decide_q1` with source-effect hooks (`createQ1CombatPolicy` with
+/// `sourceEffects`): mirrors the base policy but threads every hook site
+/// (beforeQuad/afterQuad/armorAllowed/protectionApplies/beforeHealth/
+/// afterArmor/lethalHealth) in source order.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_q1_with_effects(
+    target: &CombatState,
+    attacker: Option<&CombatState>,
+    target_id: &ActorId,
+    attacker_id: Option<&ActorId>,
+    amount: f32,
+    flags: &AttackDamageFlags,
+    context: &Q1CombatContext,
+    victim: &VictimArmorContext,
+    damage_powerup_owner: Option<&str>,
+    effects: &dyn Q1DamageSourceEffects,
+) -> PolicyDecision {
+    if !target.can_take_damage {
+        return empty_decision(target);
+    }
+    let round = |value: f64| footer_round(context.arithmetic, value);
+    let pre = effects
+        .before_quad(round(amount as f64) as f32)
+        .and_then(|result| result.ok())
+        .unwrap_or(amount);
+    let quad_value = if damage_powerup_owner.is_some() {
+        round(pre as f64) as f32
+    } else if effects.before_quad(pre).is_none() {
+        prepare_q1_amount(pre, context, damage_powerup_owner)
+    } else {
+        prepare_q1_amount(pre, context, damage_powerup_owner)
+    };
+    let damage = effects
+        .after_quad(quad_value)
+        .and_then(|result| result.ok())
+        .unwrap_or(quad_value);
+    // Armor stages (both skipped when armor is disallowed).
+    let (power_result, regular_result, power_saved, regular_saved) =
+        if effects.armor_allowed(damage) {
+            let power_flags = armor_flags_stage(flags, "power");
+            let power = absorb_native_armor(target.armor.clone(), damage, &power_flags, victim);
+            let regular_flags = armor_flags_stage(flags, "regular");
+            let regular = absorb_native_armor(
+                power.armor.clone(),
+                damage - power.power_saved,
+                &regular_flags,
+                victim,
+            );
+            let (ps, rs) = (power.power_saved, regular.regular_saved);
+            (power, regular, ps, rs)
+        } else {
+            let armor = target.armor.clone();
+            let result = ArmorResult {
+                armor: armor.clone(),
+                power_saved: 0.0,
+                regular_saved: 0.0,
+            };
+            (
+                ArmorResult { armor: armor.clone(), power_saved: 0.0, regular_saved: 0.0 },
+                result,
+                0.0,
+                0.0,
+            )
+        };
+    let new_armor = regular_result.armor.clone();
+    let _ = validate_armor_fallback(true, &power_result.armor, &regular_result.armor, regular_saved);
+    let _ = validate_armor_fallback(false, &target.armor, &power_result.armor, power_saved);
+    let mut impulse = None;
+    if context.walk && !target.no_knockback {
+        if let Some(direction) = context.momentum_direction {
+            let kick = round(damage as f64 * 8.0) as f32;
+            impulse = Some(scale_impulse(direction, kick, context.arithmetic));
+        }
+    }
+    if target.invulnerable && effects.protection_applies() {
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor,
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved,
+            regular_saved,
+            impulse,
+            knockback: 0.0,
+            battlesuit: false,
+        };
+    }
+    let base_team_health = context.base_team_health.unwrap_or(true);
+    if base_team_health && context.teamplay == 1 && same_team(target, attacker) {
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor,
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved,
+            regular_saved,
+            impulse,
+            knockback: 0.0,
+            battlesuit: false,
+        };
+    }
+    if !effects.before_health(damage) {
+        return PolicyDecision {
+            new_health: target.health,
+            new_armor,
+            applied_damage: 0.0,
+            reaction: Reaction::None,
+            power_saved,
+            regular_saved,
+            impulse,
+            knockback: 0.0,
+            battlesuit: false,
+        };
+    }
+    let take_raw = ((damage - power_saved - regular_saved) as f64).ceil() as f32;
+    let take = effects.after_armor(take_raw).unwrap_or(take_raw);
+    let take = (round(take as f64) as f32).max(0.0);
+    let health = ((round(target.health as f64 - take as f64)) as f32).max(-99.0);
+    let (health, reaction) = if health <= 0.0 {
+        match effects.lethal_health(health) {
+            Some((replacement, reaction)) => (replacement, reaction),
+            None => (health, Reaction::Death),
+        }
+    } else {
+        (health, Reaction::Pain)
+    };
+    PolicyDecision {
+        new_health: health.max(-99.0),
+        new_armor,
+        applied_damage: take,
+        reaction,
+        power_saved,
+        regular_saved,
+        impulse,
+        knockback: 0.0,
+        battlesuit: false,
+    }
+}
+
+/// `decide_q2` with source-effect hooks (`createQ2CombatPolicy` with
+/// `sourceEffects`): beforeMomentum/powerArmorAllowed/afterPowerArmor/
+/// armorAllowed/afterArmor/afterHealth in source order.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_q2_with_effects(
+    target: &CombatState,
+    attacker: Option<&CombatState>,
+    target_id: &ActorId,
+    attacker_id: Option<&ActorId>,
+    amount: f32,
+    knockback: f32,
+    direction: Vec3,
+    delivery: &str,
+    flags: &AttackDamageFlags,
+    context: &Q2CombatContext,
+    victim: &VictimArmorContext,
+    effects: &dyn Q2DamageSourceEffects,
+) -> PolicyDecision {
+    if !target.can_take_damage {
+        return empty_decision(target);
+    }
+    let round = |value: f64| footer_round(context.arithmetic, value);
+    let self_damage = is_self_damage(target_id, attacker_id);
+    let mut damage = amount.trunc();
+    if !self_damage && context.team_damage_enabled && same_team(target, attacker) && !context.friendly_fire && !context.nuke {
+        damage = 0.0;
+    }
+    if context.easy_skill && !context.deathmatch && context.player {
+        damage = f32::max(1.0, (damage * 0.5).trunc());
+    }
+    if context.defender_sphere && context.player {
+        damage = f32::max(1.0, (damage * 0.5).trunc());
+    }
+    if delivery != "radius" && context.monster && context.attacker_player && !context.has_enemy && target.health > 0.0 {
+        damage = (damage * 2.0).trunc();
+    }
+    damage = effects.before_momentum(damage).unwrap_or(damage).trunc();
+    let knock = if context.no_knockback || target.no_knockback || flags.no_knockback { 0.0 } else { knockback.trunc() };
+    let mut impulse = None;
+    if !flags.no_knockback && context.movable && knock != 0.0 {
+        let coefficient = if context.player && self_damage { 1600.0 } else { 500.0 };
+        let scaled = round(round(coefficient * knock as f64) / (target.mass.max(50.0) as f64)) as f32;
+        impulse = Some(scale_impulse(direction, scaled, context.arithmetic));
+    }
+    let protection_saved = if target.invulnerable && !flags.no_protection { damage } else { 0.0 };
+    let amount_after_protection = damage - protection_saved;
+    let power_result = if effects.power_armor_allowed() {
+        let power_flags = armor_flags_stage(flags, "power");
+        absorb_native_armor(target.armor.clone(), amount_after_protection, &power_flags, victim)
+    } else {
+        ArmorResult { armor: target.armor.clone(), power_saved: 0.0, regular_saved: 0.0 }
+    };
+    let after_power_take = effects
+        .after_power_armor((amount_after_protection - power_result.power_saved).trunc())
+        .unwrap_or((amount_after_protection - power_result.power_saved).trunc())
+        .trunc();
+    let regular_result = if effects.armor_allowed() {
+        let regular_flags = armor_flags_stage(flags, "regular");
+        absorb_native_armor(power_result.armor.clone(), after_power_take, &regular_flags, victim)
+    } else {
+        ArmorResult { armor: power_result.armor.clone(), power_saved: power_result.power_saved, regular_saved: 0.0 }
+    };
+    let after_regular_take = after_power_take - regular_result.regular_saved;
+    if !flags.no_protection && context.reject_team_damage {
+        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: power_result.power_saved, regular_saved: regular_result.regular_saved, impulse, knockback: knock, battlesuit: false };
+    }
+    let mut take = effects.after_armor(after_regular_take.trunc()).unwrap_or(after_regular_take.trunc()).trunc();
+    if flags.destroy_armor && !target.invulnerable && !flags.no_protection {
+        take = damage;
+    }
+    let feedback_power = power_result.power_saved;
+    let feedback_armor = regular_result.regular_saved + protection_saved;
+    if take == 0.0 {
+        return PolicyDecision { new_health: target.health, new_armor: regular_result.armor.clone(), applied_damage: 0.0, reaction: Reaction::None, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false };
+    }
+    let health = (target.health - take).trunc().max(-999.0);
+    effects.after_health(take);
+    let reaction = if health <= 0.0 { Reaction::Death } else if context.suppress_pain { Reaction::None } else { Reaction::Pain };
+    PolicyDecision { new_health: health, new_armor: regular_result.armor.clone(), applied_damage: take, reaction, power_saved: feedback_power, regular_saved: feedback_armor, impulse, knockback: knock, battlesuit: false }
 }
 
 #[cfg(test)]

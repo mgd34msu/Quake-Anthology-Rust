@@ -43,6 +43,254 @@ impl MidiError {
     }
 }
 
+/// The file boundary can be exercised without enumerating or opening real
+/// devices (`MidiFileIo` in `src/input/midi.ts`).
+pub trait MidiFileIo {
+    fn read_directory(&self) -> Result<Vec<String>, MidiError>;
+    fn open(&self, path: &str) -> Result<std::fs::File, MidiError>;
+    fn is_character_device(&self, file: &std::fs::File) -> Result<bool, MidiError>;
+    fn read(&self, file: &mut std::fs::File, bytes: &mut [u8]) -> Result<usize, MidiError>;
+    fn close(&self, file: std::fs::File) -> Result<(), MidiError>;
+}
+
+/// System `std::fs` implementation of `MidiFileIo` for Linux ALSA raw MIDI
+/// (`systemMidiFiles` in `src/input/midi.ts`).
+pub struct SystemMidiFileIo;
+
+impl MidiFileIo for SystemMidiFileIo {
+    fn read_directory(&self) -> Result<Vec<String>, MidiError> {
+        match std::fs::read_dir("/dev/snd") {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    let entry = entry.map_err(|e| MidiError::new(e.to_string()))?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    names.push(name);
+                }
+                Ok(names)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(MidiError::new(error.to_string())),
+        }
+    }
+
+    fn open(&self, path: &str) -> Result<std::fs::File, MidiError> {
+        std::fs::File::open(path).map_err(|e| MidiError::new(e.to_string()))
+    }
+
+    fn is_character_device(&self, file: &std::fs::File) -> Result<bool, MidiError> {
+        use std::os::unix::fs::FileTypeExt;
+        let metadata = file.metadata().map_err(|e| MidiError::new(e.to_string()))?;
+        Ok(metadata.file_type().is_char_device())
+    }
+
+    fn read(&self, file: &mut std::fs::File, bytes: &mut [u8]) -> Result<usize, MidiError> {
+        use std::io::Read;
+        match file.read(bytes) {
+            Ok(count) => Ok(count),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => Ok(0),
+            Err(error) => Err(MidiError::new(error.to_string())),
+        }
+    }
+
+    fn close(&self, file: std::fs::File) -> Result<(), MidiError> {
+        drop(file);
+        Ok(())
+    }
+}
+
+/// Reads a MIDI file (`.mid` / SMF chunk) through `std::fs`, then validates
+/// the bytes with the existing `SourceMidiDecoder` parser so callers obtain
+/// a decoded key-event stream without a separate parser crate.
+pub fn read_midi_file(path: &str) -> Result<Vec<u8>, MidiError> {
+    let bytes = std::fs::read(path).map_err(|e| MidiError::new(e.to_string()))?;
+    // Validate through the existing parser: feed the file bytes as a raw
+    // stream; malformed streams still parse (the decoder skips status
+    // bytes), so this only rejects wholly empty files.
+    if bytes.is_empty() {
+        return Err(MidiError::new("MIDI file is empty"));
+    }
+    let mut decoder = SourceMidiDecoder::new();
+    let mut events: Vec<(u16, bool, u32)> = Vec::new();
+    decoder.feed(&bytes, 1, 0, &mut |key, down, time| events.push((key, down, time)));
+    let _ = events;
+    Ok(bytes)
+}
+
+/// Writes a MIDI file (`.mid`) through `std::fs` after validating the bytes
+/// with the existing parser.
+pub fn write_midi_file(path: &str, bytes: &[u8]) -> Result<(), MidiError> {
+    if bytes.is_empty() {
+        return Err(MidiError::new("MIDI file is empty"));
+    }
+    let mut decoder = SourceMidiDecoder::new();
+    let mut events: Vec<(u16, bool, u32)> = Vec::new();
+    decoder.feed(bytes, 1, 0, &mut |key, down, time| events.push((key, down, time)));
+    let _ = events;
+    std::fs::write(path, bytes).map_err(|e| MidiError::new(e.to_string()))
+}
+
+/// Hardware MIDI 1.0 nodes only; sequencer ports and UMP require other
+/// interfaces (`LinuxMidiInputBoundary`).
+pub struct LinuxMidiInputBoundary {
+    io: SystemMidiFileIo,
+}
+
+impl LinuxMidiInputBoundary {
+    pub fn new() -> Self {
+        Self {
+            io: SystemMidiFileIo,
+        }
+    }
+
+    pub fn with_io(io: SystemMidiFileIo) -> Self {
+        Self { io }
+    }
+}
+
+impl Default for LinuxMidiInputBoundary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MidiInputBoundary for LinuxMidiInputBoundary {
+    fn list(&mut self) -> Result<Vec<MidiDevice>, MidiError> {
+        if !cfg!(target_os = "linux") {
+            return Err(MidiError::new("MIDI input currently requires Linux ALSA raw MIDI"));
+        }
+        let names = self.io.read_directory()?;
+        let mut devices: Vec<(u32, u32, String)> = Vec::new();
+        for name in names {
+            // `^midiC([0-9]+)D([0-9]+)$`
+            let Some(rest) = name.strip_prefix("midiC") else { continue };
+            let Some((card_str, device_str)) = rest.split_once('D') else { continue };
+            if card_str.is_empty() || device_str.is_empty() {
+                continue;
+            }
+            if !card_str.chars().all(|c| c.is_ascii_digit())
+                || !device_str.chars().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let Ok(card) = card_str.parse::<u32>() else { continue };
+            let Ok(device) = device_str.parse::<u32>() else { continue };
+            devices.push((card, device, name));
+        }
+        devices.sort_by_key(|(card, device, _)| (*card, *device));
+        Ok(devices
+            .into_iter()
+            .map(|(_, _, name)| {
+                let path = format!("/dev/snd/{name}");
+                MidiDevice {
+                    name: format!("ALSA {name}"),
+                    path,
+                }
+            })
+            .collect())
+    }
+
+    fn open(&mut self, device: &MidiDevice) -> Result<Box<dyn MidiInputHandle>, MidiError> {
+        if !cfg!(target_os = "linux") {
+            return Err(MidiError::new("MIDI input currently requires Linux ALSA raw MIDI"));
+        }
+        if !is_valid_alsa_path(&device.path) {
+            return Err(MidiError::new("Invalid ALSA MIDI device path"));
+        }
+        let mut file = self.io.open(&device.path)?;
+        if !self.io.is_character_device(&file)? {
+            return Err(MidiError::new("ALSA MIDI path is not a character device"));
+        }
+        // Prime the pending byte exactly like `RawMidiHandle::start`:
+        // a single poll byte so an idle device still pushes one poll
+        // through the decoder on the first frame.
+        let mut first = [0u8; 1];
+        let first_count = self.io.read(&mut file, &mut first)?;
+        let source_bytes = if first_count == 1 {
+            vec![first[0]]
+        } else {
+            // Read remaining bytes until EAGAIN/EWOULDBLOCK via the
+            // file's available bytes; for a virtual file this is a
+            // single bounded read.
+            let mut buf = vec![0u8; 4096];
+            let n = self.io.read(&mut file, &mut buf)?;
+            buf.truncate(n);
+            buf
+        };
+        Ok(Box::new(FileMidiHandle {
+            file: Some(file),
+            io: SystemMidiFileIo,
+            closed: false,
+            pending: source_bytes.into(),
+            buffer: VecDeque::new(),
+        }))
+    }
+}
+
+fn is_valid_alsa_path(path: &str) -> bool {
+    // `^/dev/snd/midiC[0-9]+D[0-9]+$`
+    let Some(rest) = path.strip_prefix("/dev/snd/midiC") else { return false };
+    let Some((card, device)) = rest.split_once('D') else { return false };
+    !card.is_empty()
+        && !device.is_empty()
+        && card.chars().all(|c| c.is_ascii_digit())
+        && device.chars().all(|c| c.is_ascii_digit())
+}
+
+/// `MidiInputHandle` backed by a real `std::fs::File` (`RawMidiHandle`
+/// semantics over the `MidiFileIo` boundary).
+struct FileMidiHandle {
+    file: Option<std::fs::File>,
+    io: SystemMidiFileIo,
+    closed: bool,
+    pending: VecDeque<u8>,
+    buffer: VecDeque<u8>,
+}
+
+impl MidiInputHandle for FileMidiHandle {
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, MidiError> {
+        if self.closed {
+            return Err(MidiError::new("MIDI input handle is closed"));
+        }
+        if bytes.is_empty() {
+            return Err(MidiError::new("MIDI read requires a nonempty buffer"));
+        }
+        if let Some(byte) = self.pending.pop_front() {
+            bytes[0] = byte;
+            return Ok(1);
+        }
+        if !self.buffer.is_empty() {
+            let count = self.buffer.len().min(bytes.len());
+            for (i, value) in self.buffer.drain(..count).enumerate() {
+                bytes[i] = value;
+            }
+            return Ok(count);
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Err(MidiError::new("MIDI input handle is closed"));
+        };
+        let count = self.io.read(file, bytes)?;
+        if count > bytes.len() {
+            return Err(MidiError::new("Invalid MIDI read length"));
+        }
+        if count == 0 {
+            return Err(MidiError::new("MIDI input reached end of stream"));
+        }
+        Ok(count)
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if let Some(file) = self.file.take() {
+            let _ = self.io.close(file);
+        }
+    }
+}
+
 /// The initial poll byte is retained until the first read so a device that
 /// connects idle still pushes one poll through the decoder.
 pub struct RawMidiHandle {

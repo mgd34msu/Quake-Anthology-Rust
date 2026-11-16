@@ -864,6 +864,142 @@ impl UnifiedRemoteSession {
     }
 }
 
+/// Session loop over a live datagram transport
+/// (`openApplicationTransport` + `RemoteApplication.advance` in
+/// `remote-application.ts` headless leg): drains a
+/// [`crate::net_transports::DatagramTransport`] into the retained
+/// seat's [`UnifiedRemoteSession`], then sends the session's outgoing
+/// datagrams back through the transport to the server address.
+///
+/// The transport is the `UdpTransport` / `ApplicationTransport` seam
+/// (`app/bootstrap/network/transport.ts`); the session is the unified
+/// client lane (`unified-client.ts`) + read-only replica
+/// (`remote-unified.ts`). `step` is one `poll` tick: collect every
+/// packet the transport has queued, feed them to the session, then
+/// deliver every outgoing datagram the session produced. An outgoing
+/// send failure is surfaced; incoming deliveries are never silently
+/// dropped.
+pub struct TransportSessionLoop<T: crate::net_transports::DatagramTransport> {
+    session: UnifiedRemoteSession,
+    transport: T,
+    remote: quake_network::endpoint::NetworkAddress,
+}
+
+impl<T: crate::net_transports::DatagramTransport> TransportSessionLoop<T> {
+    /// Wrap a live session in a transport loop bound to `remote`.
+    pub fn new(
+        session: UnifiedRemoteSession,
+        transport: T,
+        remote: quake_network::endpoint::NetworkAddress,
+    ) -> Self {
+        Self {
+            session,
+            transport,
+            remote,
+        }
+    }
+
+    /// Bound server address.
+    pub fn remote(&self) -> &quake_network::endpoint::NetworkAddress {
+        &self.remote
+    }
+
+    /// Underlying wire lane.
+    pub fn session(&self) -> &UnifiedRemoteSession {
+        &self.session
+    }
+
+    /// Mutable wire lane (submit inputs through this).
+    pub fn session_mut(&mut self) -> &mut UnifiedRemoteSession {
+        &mut self.session
+    }
+
+    /// Mutable transport (for heartbeat/send control).
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// One session-loop tick: drain the transport, drive the session,
+    /// send every outgoing datagram.
+    ///
+    /// `now_millis` is the transport clock (`performance.now` in TS);
+    /// the session handshake retransmit, timeout and flush legs key on
+    /// it. Incoming packets whose address does not match the bound
+    /// server are dropped before reaching the session (the session
+    /// would reject them anyway, but the filter keeps the loop honest
+    /// when the socket is shared with other sources).
+    pub fn step(&mut self, now_millis: u64) -> Result<RemotePollOutcome, String> {
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut incoming: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let Some(event) = self.transport.poll() else {
+                break;
+            };
+            let ReceiveEvent::Packet { from, payload, .. } = event else {
+                continue;
+            };
+            // Filter by the bound server so a shared socket does not
+            // feed foreign datagrams into the admitted lane.
+            if !quake_network::endpoint::same_address(&from, &self.remote, true) {
+                continue;
+            }
+            incoming.push(payload);
+        }
+        let outcome = self.session.poll(&incoming, now_millis)?;
+        for datagram in &outcome.outgoing {
+            self.transport
+                .send(&self.remote, datagram)
+                .map_err(|cause| format!("Transport send failed: {cause}"))?;
+        }
+        Ok(outcome)
+    }
+
+    /// Drain the transport once without stepping the session (for the
+    /// startup `pollEvents` leg that only needs to observe quit).
+    pub fn drain_transport(&mut self) -> Vec<Vec<u8>> {
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut drained = Vec::new();
+        loop {
+            let Some(event) = self.transport.poll() else {
+                break;
+            };
+            let ReceiveEvent::Packet { payload, .. } = event else {
+                continue;
+            };
+            drained.push(payload);
+        }
+        drained
+    }
+
+    /// `close` (`RemoteApplication.close` transport leg): retire the
+    /// session lane first (best-effort disconnect), then the transport.
+    pub fn close(&mut self) {
+        self.session.close();
+        self.transport.close();
+    }
+}
+
+/// Drain one batch of datagrams from any [`crate::net_transports::DatagramTransport`]
+/// (`transport.poll` drain in `network/transport.ts` headless leg):
+/// collects every queued packet payload in order. Foreign-address
+/// filtering is the caller's job; this helper only orders the drain.
+pub fn drain_transport_batch<T: crate::net_transports::DatagramTransport>(
+    transport: &mut T,
+) -> Vec<Vec<u8>> {
+    use quake_network::packet_queue::ReceiveEvent;
+    let mut batch = Vec::new();
+    loop {
+        let Some(event) = transport.poll() else {
+            break;
+        };
+        let ReceiveEvent::Packet { payload, .. } = event else {
+            continue;
+        };
+        batch.push(payload);
+    }
+    batch
+}
+
 // ---------------------------------------------------------------------------
 // Remote application host (`remote-application.ts`): `RemoteApplicationHost`,
 // `RemoteWorldFrontend`, `RemoteSeatPeer` and `PeerDirectoryAdmission`.
@@ -1239,6 +1375,99 @@ impl RemoteApplicationHost {
             outcomes.push(peer.poll(incoming, now)?);
         }
         Ok(outcomes)
+    }
+
+    /// Session-loop completion over `net_transports` (`openApplicationTransport`
+    /// drain in `remote-application.ts`): drains one live
+    /// [`crate::net_transports::DatagramTransport`] and feeds the batch to
+    /// every admitted peer in seat order, then delivers each peer's
+    /// outgoing datagrams back through the same transport to `remote`.
+    ///
+    /// This is the headless equivalent of the `RemoteApplication.advance`
+    /// transport leg: when the application owns an `ApplicationTransport`
+    /// (UDP or IPX) it polls it once per frame and shares the drained
+    /// batch across the directory. Each peer's wire lane filters by its
+    /// admitted token and epoch, so a shared batch is safe.
+    pub fn poll_via_transport<T: crate::net_transports::DatagramTransport>(
+        &mut self,
+        transport: &mut T,
+        remote: &quake_network::endpoint::NetworkAddress,
+        now: u64,
+    ) -> Result<Vec<RemotePollOutcome>, String> {
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut incoming: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let Some(event) = transport.poll() else {
+                break;
+            };
+            let ReceiveEvent::Packet { from, payload, .. } = event else {
+                continue;
+            };
+            if !quake_network::endpoint::same_address(&from, remote, true) {
+                continue;
+            }
+            incoming.push(payload);
+        }
+        let mut outcomes = Vec::new();
+        for peer in &mut self.peers {
+            if peer.closed {
+                outcomes.push(RemotePollOutcome::default());
+                continue;
+            }
+            let outcome = peer.poll(&incoming, now)?;
+            for datagram in &outcome.outgoing {
+                transport
+                    .send(remote, datagram)
+                    .map_err(|cause| format!("Transport send failed: {cause}"))?;
+            }
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
+    }
+
+    /// Poll one peer through its own live transport
+    /// (`TransportSessionLoop` per-peer leg): drains the transport,
+    /// drives that peer's lane once, and sends its outgoing datagrams
+    /// back. Use this when each peer owns a distinct socket (the
+    /// `UnifiedChannel` per-peer relay in `network_hosts.rs`).
+    pub fn poll_peer_via_transport<T: crate::net_transports::DatagramTransport>(
+        &mut self,
+        peer_position: usize,
+        transport: &mut T,
+        remote: &quake_network::endpoint::NetworkAddress,
+        now: u64,
+    ) -> Result<RemotePollOutcome, String> {
+        if self.closed {
+            return Err("Remote application has retired".to_string());
+        }
+        let peer = self
+            .peers
+            .get_mut(peer_position)
+            .ok_or_else(|| "Remote seat is not in the directory".to_string())?;
+        if peer.closed {
+            return Ok(RemotePollOutcome::default());
+        }
+        use quake_network::packet_queue::ReceiveEvent;
+        let mut incoming: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let Some(event) = transport.poll() else {
+                break;
+            };
+            let ReceiveEvent::Packet { from, payload, .. } = event else {
+                continue;
+            };
+            if !quake_network::endpoint::same_address(&from, remote, true) {
+                continue;
+            }
+            incoming.push(payload);
+        }
+        let outcome = peer.poll(&incoming, now)?;
+        for datagram in &outcome.outgoing {
+            transport
+                .send(remote, datagram)
+                .map_err(|cause| format!("Transport send failed: {cause}"))?;
+        }
+        Ok(outcome)
     }
 
     /// Advance one remote frame boundary

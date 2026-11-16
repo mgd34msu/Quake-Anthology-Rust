@@ -224,6 +224,38 @@ impl WindowSlice {
         self.quit_requested = true;
     }
 
+    /// One frame-loop step: poll events then present, returning both
+    /// (`renderer.window.pollEvents` + `renderer.present` in
+    /// `application.ts` headless leg). The poll filters foreign window
+    /// ids; a `quit` event arms `quit_requested` but does not close.
+    /// A closed window fails before touching the host.
+    pub fn drain_frame<H: WindowHost>(
+        &mut self,
+        host: &mut H,
+        window_id: u32,
+    ) -> Result<(Vec<WindowEvent>, u64), String> {
+        if !self.opened {
+            return Err("SDL window is closed".to_string());
+        }
+        let events = self.poll(host, window_id);
+        if self.quit_requested {
+            return Ok((events, self.frames));
+        }
+        let frame = self.present(host)?;
+        Ok((events, frame))
+    }
+
+    /// Poll-only step for the startup menu loop: drains events without
+    /// presenting, so the menu can draw before presenting.
+    pub fn poll_events<H: WindowHost>(&mut self, host: &mut H, window_id: u32) -> Vec<WindowEvent> {
+        self.poll(host, window_id)
+    }
+
+    /// Whether the window is still open (frame-loop `alive` check).
+    pub fn alive(&self) -> bool {
+        self.opened && !self.quit_requested
+    }
+
     /// Closes the host window; idempotent.
     pub fn close<H: WindowHost>(&mut self, host: &mut H) {
         if self.opened {
@@ -231,6 +263,17 @@ impl WindowSlice {
             self.opened = false;
         }
     }
+}
+
+/// One frame-loop tick outcome (`WindowSlice` headless frame).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowFrameOutcome {
+    /// Polled events filtered by window id.
+    pub events: Vec<WindowEvent>,
+    /// Presented frame index (or the last frame when quit was requested).
+    pub presented: u64,
+    /// Whether quit was requested this frame.
+    pub quit_requested: bool,
 }
 
 // ---------------------------------------------------------------------------

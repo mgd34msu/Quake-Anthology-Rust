@@ -246,10 +246,169 @@ impl QcPusherHost {
     }
 }
 
-/// Physical pusher services (the `physical(...)` result in TS).
+/// Physical pusher services (the `physical(...)` result in TS,
+/// `Omit<Q1PusherServices, "think">`): the world-host sweep legs
+/// the pusher transaction drives (`candidates` in shared-registry
+/// order, `testPosition` as a `TraceHit` where `None` blocks,
+/// `push` returning the moved entity or `None` when the actor was
+/// removed mid-push).
 pub struct QcPhysicalServices {
     pub collision_enabled: Rc<dyn Fn(&OwnedActor, bool)>,
     pub think_physical: Rc<dyn Fn(&OwnedActor)>,
+    /// `candidates()` in `movement/q1/types.ts`.
+    pub candidates: Rc<dyn Fn() -> Vec<ActorId>>,
+    /// `testPosition(entity)`.
+    pub test_position: Rc<dyn Fn(&QcPusherEntity) -> TraceHit>,
+    /// `push(entity, displacement)` (`SV_PushEntity`).
+    pub push: Rc<dyn Fn(&QcPusherEntity, Vec3) -> Option<QcPusherEntity>>,
+}
+
+/// Transaction status (`Q1PusherResult` in `movement/q1/types.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PusherStatus {
+    Moved,
+    Blocked,
+    ActorRemoved,
+}
+
+/// Transaction outcome (`Q1PusherResult`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PusherResult {
+    pub actor: ActorId,
+    pub status: PusherStatus,
+    pub moved: Vec<ActorId>,
+}
+
+/// Transaction input (`Q1PushInput` in `movement/q1/pusher.ts`).
+#[derive(Clone, Debug)]
+pub struct PushInput {
+    pub actor: ActorId,
+    pub displacement: Vec3,
+    pub angular_displacement: Vec3,
+    pub elapsed_seconds: f32,
+}
+
+/// Velocity-driven input (`Q1PusherInput` in `movement/q1/pusher.ts`).
+#[derive(Clone, Debug)]
+pub struct MoveInput {
+    pub actor: ActorId,
+    pub elapsed_seconds: f32,
+    pub movement: PusherMoveKind,
+}
+
+/// Pusher movement kind (`translate` vs the `rotate` extension).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PusherMoveKind {
+    Translate,
+    Rotate,
+}
+
+/// `Q1_MOVE_*` ids in `movement/q1/types.ts`: NONE 0, WALK 3,
+/// PUSH 7, NOCLIP 8, `FL_ONGROUND` 512.
+const Q1_MOVE_NONE: f32 = 0.0;
+const Q1_MOVE_WALK: f32 = 3.0;
+const Q1_MOVE_PUSH: f32 = 7.0;
+const Q1_MOVE_NOCLIP: f32 = 8.0;
+const Q1_FLAG_ONGROUND: i32 = 512;
+
+/// `overlap` in `movement/q1/pusher.ts`.
+fn bounds_overlap(a: &Bounds, b: &Bounds) -> bool {
+    a.min.x < b.max.x
+        && a.min.y < b.max.y
+        && a.min.z < b.max.z
+        && a.max.x > b.min.x
+        && a.max.y > b.min.y
+        && a.max.z > b.min.z
+}
+
+/// `rider` in `movement/q1/pusher.ts`.
+fn is_rider(entity: &QcPusherEntity, pusher: &ActorId) -> bool {
+    entity.flags & Q1_FLAG_ONGROUND != 0
+        && matches!(&entity.ground, TraceHit::Actor { actor } if actor == pusher)
+}
+
+fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+        z: a.z + b.z,
+    }
+}
+
+fn vec_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+    }
+}
+
+fn vec_scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 {
+        x: v.x * s,
+        y: v.y * s,
+        z: v.z * s,
+    }
+}
+
+fn vec_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Collapsed bounds (`pushQ1Pusher` not/trigger/corpse leg):
+/// `min = max = (0, 0, bounds.min.z)`.
+fn collapse_bounds(bounds: &Bounds) -> Bounds {
+    let minimum = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: bounds.min.z,
+    };
+    Bounds {
+        min: minimum,
+        max: minimum,
+    }
+}
+
+/// Donor angle axes (`donor_angle_vectors` in `core/math.ts`,
+/// selected by the donor-binary64 numeric profile).
+fn pusher_axes(neg_angular: Vec3) -> (Vec3, Vec3, Vec3) {
+    let mut forward = quake_contracts::math::MutableVec3::default();
+    let mut right = quake_contracts::math::MutableVec3::default();
+    let mut up = quake_contracts::math::MutableVec3::default();
+    quake_core::math::donor_angle_vectors(
+        neg_angular,
+        Some(&mut forward),
+        Some(&mut right),
+        Some(&mut up),
+    );
+    (Vec3::from(forward), Vec3::from(right), Vec3::from(up))
+}
+
+/// Rotating-pusher displacement: delta plus the rotated offset
+/// difference (`pushQ1Pusher` rotating arm).
+fn rotating_displacement(
+    entity_origin: Vec3,
+    delta: Vec3,
+    pusher_origin: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+) -> Vec3 {
+    let offset = vec_sub(vec_add(entity_origin, delta), pusher_origin);
+    let rotated = Vec3 {
+        x: vec_dot(offset, forward),
+        y: -vec_dot(offset, right),
+        z: vec_dot(offset, up),
+    };
+    vec_add(delta, vec_sub(rotated, offset))
+}
+
+fn removed_result(actor: &ActorId, moved: Vec<ActorId>) -> PusherResult {
+    PusherResult {
+        actor: actor.clone(),
+        status: PusherStatus::ActorRemoved,
+        moved,
+    }
 }
 
 /// Projection read/write/invoke/link/blocked over QC words
@@ -517,6 +676,312 @@ impl QcPusherHost {
         actor: &OwnedActor,
     ) -> Result<(), QcFault> {
         self.invoke(machine, actor.id(), PusherCallback::Think, None)
+    }
+
+    /// `collisionEnabled` in `createQcPusherServices` (merged
+    /// leg): QC `solid` word write, then the physical toggle.
+    pub fn collision_enabled(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        enabled: bool,
+    ) -> Result<(), QcFault> {
+        self.collision_enabled_word(machine, actor, enabled)?;
+        (physical.collision_enabled)(actor, enabled);
+        Ok(())
+    }
+
+    /// `moveQ1Pusher` (`movement/q1/pusher.ts`): velocity-driven
+    /// entry; displacement callers share the transaction.
+    pub fn move_q1_pusher(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        input: &MoveInput,
+    ) -> Result<PusherResult, QcFault> {
+        let Some(pusher) = self.read_entity(machine, &input.actor)? else {
+            return Ok(removed_result(&input.actor, Vec::new()));
+        };
+        let motion = match input.movement {
+            PusherMoveKind::Rotate => pusher.angular_velocity,
+            PusherMoveKind::Translate => pusher.velocity,
+        };
+        let delta = vec_scale(motion, input.elapsed_seconds);
+        let zero = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        self.push_q1_pusher(
+            machine,
+            physical,
+            &PushInput {
+                actor: input.actor.clone(),
+                elapsed_seconds: input.elapsed_seconds,
+                displacement: if input.movement == PusherMoveKind::Translate {
+                    delta
+                } else {
+                    zero
+                },
+                angular_displacement: if input.movement == PusherMoveKind::Rotate {
+                    delta
+                } else {
+                    zero
+                },
+            },
+        )
+    }
+
+    /// `pushQ1Pusher` (`movement/q1/pusher.ts`): one source pusher
+    /// transaction with full blocked-rollback semantics.
+    pub fn push_q1_pusher(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        input: &PushInput,
+    ) -> Result<PusherResult, QcFault> {
+        let Some(mut pusher) = self.read_entity(machine, &input.actor)? else {
+            return Ok(removed_result(&input.actor, Vec::new()));
+        };
+        if !input.elapsed_seconds.is_finite() || input.elapsed_seconds < 0.0 {
+            return Err(machine.fail("Invalid pusher interval"));
+        }
+        let original_origin = pusher.origin;
+        let original_angles = pusher.angles;
+        let original_bounds = pusher.absolute_bounds;
+        let delta = input.displacement;
+        let angular = input.angular_displacement;
+        let rotating = angular.x != 0.0 || angular.y != 0.0 || angular.z != 0.0;
+        if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 && !rotating {
+            pusher.local_time += input.elapsed_seconds;
+            self.write_entity(machine, &pusher)?;
+            return Ok(PusherResult {
+                actor: input.actor.clone(),
+                status: PusherStatus::Moved,
+                moved: Vec::new(),
+            });
+        }
+        pusher.origin = vec_add(pusher.origin, delta);
+        pusher.angles = vec_add(pusher.angles, angular);
+        pusher.local_time += input.elapsed_seconds;
+        self.write_entity(machine, &pusher)?;
+        self.link_entity(&pusher.actor, false);
+        let Some(linked) = self.read_entity(machine, &input.actor)? else {
+            return Ok(removed_result(&input.actor, Vec::new()));
+        };
+        let pusher_bounds = if !rotating {
+            Bounds {
+                min: vec_add(original_bounds.min, delta),
+                max: vec_add(original_bounds.max, delta),
+            }
+        } else {
+            linked.absolute_bounds
+        };
+        let axes = pusher_axes(vec_scale(angular, -1.0));
+        let mut pushed: Vec<(ActorId, Vec3)> = Vec::new();
+        for candidate in (physical.candidates)() {
+            let Some(mut entity) = self.read_entity(machine, &candidate)? else {
+                continue;
+            };
+            if entity.actor.id() == &input.actor {
+                continue;
+            }
+            let move_type = entity.movetype;
+            if move_type == Q1_MOVE_PUSH
+                || move_type == Q1_MOVE_NONE
+                || move_type == Q1_MOVE_NOCLIP
+            {
+                continue;
+            }
+            if !is_rider(&entity, &input.actor) {
+                if !bounds_overlap(&entity.absolute_bounds, &pusher_bounds) {
+                    continue;
+                }
+                if matches!((physical.test_position)(&entity), TraceHit::None) {
+                    continue;
+                }
+            }
+            if move_type != Q1_MOVE_WALK {
+                entity.flags &= !Q1_FLAG_ONGROUND;
+            }
+            let original = entity.origin;
+            pushed.push((candidate.clone(), original));
+            let mut displacement = delta;
+            if rotating {
+                displacement = rotating_displacement(
+                    entity.origin, delta, pusher.origin, axes.0, axes.1, axes.2,
+                );
+            }
+            self.collision_enabled(machine, physical, &pusher.actor, false)?;
+            let pushed_entity = (physical.push)(&entity, displacement);
+            if self.read_entity(machine, &input.actor)?.is_some() {
+                self.collision_enabled(machine, physical, &pusher.actor, true)?;
+            }
+            let Some(live_pusher) = self.read_entity(machine, &input.actor)? else {
+                return Ok(removed_result(
+                    &input.actor,
+                    pushed.iter().map(|(actor, _)| actor.clone()).collect(),
+                ));
+            };
+            pusher = live_pusher;
+            let Some(mut entity) = pushed_entity else {
+                continue;
+            };
+            if matches!((physical.test_position)(&entity), TraceHit::None) {
+                if rotating {
+                    entity.angles = vec_add(entity.angles, angular);
+                    self.write_entity(machine, &entity)?;
+                }
+                continue;
+            }
+            if entity.bounds.min.x == entity.bounds.max.x {
+                continue;
+            }
+            if matches!(entity.solid, PusherSolid::Not | PusherSolid::Trigger) {
+                entity.bounds = collapse_bounds(&entity.bounds);
+                self.write_entity(machine, &entity)?;
+                continue;
+            }
+            entity.origin = original;
+            self.write_entity(machine, &entity)?;
+            self.link_entity(&entity.actor, true);
+            let Some(current_pusher) = self.read_entity(machine, &input.actor)? else {
+                return Ok(removed_result(
+                    &input.actor,
+                    pushed.iter().map(|(actor, _)| actor.clone()).collect(),
+                ));
+            };
+            let mut rolled = current_pusher;
+            rolled.origin = original_origin;
+            rolled.angles = original_angles;
+            rolled.local_time -= input.elapsed_seconds;
+            self.write_entity(machine, &rolled)?;
+            self.link_entity(&rolled.actor, false);
+            self.invoke(
+                machine,
+                &rolled.actor.id(),
+                PusherCallback::Blocked,
+                Some(&candidate),
+            )?;
+            for (actor_id, origin) in &pushed {
+                let Some(mut current_entity) = self.read_entity(machine, actor_id)? else {
+                    continue;
+                };
+                current_entity.origin = *origin;
+                if rotating {
+                    current_entity.angles = vec_sub(current_entity.angles, angular);
+                }
+                self.write_entity(machine, &current_entity)?;
+                self.link_entity(&current_entity.actor, false);
+            }
+            let status = if self.read_entity(machine, &input.actor)?.is_none() {
+                PusherStatus::ActorRemoved
+            } else {
+                PusherStatus::Blocked
+            };
+            return Ok(PusherResult {
+                actor: input.actor.clone(),
+                status,
+                moved: pushed.iter().map(|(actor, _)| actor.clone()).collect(),
+            });
+        }
+        Ok(PusherResult {
+            actor: input.actor.clone(),
+            status: PusherStatus::Moved,
+            moved: pushed.iter().map(|(actor, _)| actor.clone()).collect(),
+        })
+    }
+
+    /// `stepQ1Pusher` (`movement/q1/pusher.ts`): think-timed step
+    /// over the shared transaction.
+    pub fn step_q1_pusher(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        input: &MoveInput,
+    ) -> Result<PusherResult, QcFault> {
+        let Some(pusher) = self.read_entity(machine, &input.actor)? else {
+            return Ok(removed_result(&input.actor, Vec::new()));
+        };
+        let old_time = pusher.local_time;
+        let think_time = pusher.next_think;
+        let move_time = if think_time < old_time + input.elapsed_seconds {
+            (think_time - old_time).max(0.0)
+        } else {
+            input.elapsed_seconds
+        };
+        let result = if move_time == 0.0 {
+            PusherResult {
+                actor: input.actor.clone(),
+                status: PusherStatus::Moved,
+                moved: Vec::new(),
+            }
+        } else {
+            let mut step_input = input.clone();
+            step_input.elapsed_seconds = move_time;
+            self.move_q1_pusher(machine, physical, &step_input)?
+        };
+        let Some(mut current) = self.read_entity(machine, &input.actor)? else {
+            return Ok(removed_result(&input.actor, result.moved));
+        };
+        if think_time > old_time && think_time <= current.local_time {
+            current.next_think = 0.0;
+            self.write_entity(machine, &current)?;
+            self.think(machine, &current.actor)?;
+        }
+        if self.read_entity(machine, &input.actor)?.is_none() {
+            return Ok(removed_result(&input.actor, result.moved));
+        }
+        Ok(result)
+    }
+
+    /// `executeQuakeCPhysics` pusher path
+    /// (`actor-execution.ts`): `readMoveType` through the
+    /// projection's slot gate; movetype 7 steps the pusher in
+    /// `translate` mode. `Ok(None)` means the actor is foreign
+    /// (no source slot) or steps another leg; invalid movetypes
+    /// fail with the TS source message.
+    pub fn execute_quakec_physics_pusher(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+    ) -> Result<Option<PusherResult>, QcFault> {
+        let Some(slot) = self.slot_of(actor.id()) else {
+            return Ok(None);
+        };
+        let reference = machine.entity_reference(slot)? as i64;
+        let move_type = machine.entity_float(reference, "movetype")?;
+        if move_type == Q1_MOVE_PUSH {
+            let result = self.step_q1_pusher(
+                machine,
+                physical,
+                &MoveInput {
+                    actor: actor.id().clone(),
+                    elapsed_seconds,
+                    movement: PusherMoveKind::Translate,
+                },
+            )?;
+            Ok(Some(result))
+        } else if [
+            Q1_MOVE_NONE,
+            4.0,
+            5.0,
+            6.0,
+            Q1_MOVE_NOCLIP,
+            9.0,
+            10.0,
+        ]
+        .contains(&move_type)
+        {
+            Ok(None)
+        } else {
+            Err(machine.fail(&format!(
+                "Unsupported nonclient QuakeC movetype {move_type}"
+            )))
+        }
     }
 }
 

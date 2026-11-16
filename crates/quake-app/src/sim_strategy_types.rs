@@ -415,6 +415,396 @@ pub fn uses_guest_monsters_for_kind(kind: &str) -> bool {
     )
 }
 
+// --- W6-sim-strategy: LoadedStrategy composition legs (string-kinded
+// mirrors of `simulation_runtime.rs`) ---
+
+use quake_contracts::pickups::{PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile};
+use quake_world::gameplay::{
+    preview_pickup_grants, InventoryEntry, PickupGrantPlan, PickupSharedWeapons,
+    PickupSupplyPreview,
+};
+
+/// `PrimaryWeaponHandoff` (`contracts/source-items.ts`
+/// `SourceWeaponHandoff`, `immediate` variant): the primary source's
+/// weapon handoff for one actor (`handoff()` in `source-strategy.ts`).
+/// `select` accepts and activates owned items (Q3-QVM / Q2-native also
+/// accept the active weapon, per their guest-UI legs); `holster` /
+/// `isHolstered` track the holstered flag; `resume` unholsters, then
+/// selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryWeaponHandoff {
+    provider: String,
+    owned: Vec<String>,
+    active: Option<String>,
+    active_accepts: bool,
+    holstered: bool,
+}
+
+impl PrimaryWeaponHandoff {
+    pub fn new(provider: String, owned: Vec<String>, active: Option<String>, active_accepts: bool) -> Self {
+        Self { provider, owned, active, active_accepts, holstered: false }
+    }
+
+    /// The `immediate` handoff kind (every strategy returns it).
+    pub fn handoff_kind() -> &'static str {
+        "immediate"
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn owned(&self) -> &[String] {
+        &self.owned
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub fn accepts(&self, item: &str) -> bool {
+        self.owned.iter().any(|owned| owned == item)
+            || (self.active_accepts && self.active.as_deref() == Some(item))
+    }
+
+    /// `select(item)`: accept-and-activate, or `false` when the source
+    /// does not own the item.
+    pub fn select(&mut self, item: &str) -> bool {
+        if !self.accepts(item) {
+            return false;
+        }
+        self.active = Some(item.to_string());
+        true
+    }
+
+    pub fn holster(&mut self) {
+        self.holstered = true;
+    }
+
+    pub fn is_holstered(&self) -> bool {
+        self.holstered
+    }
+
+    /// `resume(item)`: unholster, then select `item` (`None` resumes bare).
+    pub fn resume(&mut self, item: Option<&str>) -> bool {
+        self.holstered = false;
+        match item {
+            None => true,
+            Some(item) => self.select(item),
+        }
+    }
+}
+
+/// Which kinds accept the active weapon without ownership: the guest-UI
+/// strategies (Q3-QVM, Q2-native); every other strategy gates on
+/// ownership alone.
+pub fn handoff_accepts_active(kind: &str) -> bool {
+    matches!(kind, "q3-qvm" | "q3Qvm" | "q2-native" | "q2Native")
+}
+
+/// `handoff()` constructor over an owned item set + active item id.
+pub fn handoff_for_kind(kind: &str, provider: &str, owned: Vec<String>, active: Option<String>) -> PrimaryWeaponHandoff {
+    PrimaryWeaponHandoff::new(provider.to_string(), owned, active, handoff_accepts_active(kind))
+}
+
+/// One teleport observation (`grapple.observeTeleport` consumption of
+/// `teleportBits` during the step).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeleportObservation {
+    pub slot: u32,
+    pub bits: i32,
+}
+
+/// `teleportBits` kernel: Q2-native masks `movement.flags & 32`,
+/// Q3-QVM masks `flags & 4`; every other strategy keeps none.
+pub fn teleport_bits_for_kind(kind: &str, movement_flags: i32) -> Option<i32> {
+    match kind {
+        "q2-native" | "q2Native" => Some(movement_flags & 32),
+        "q3-qvm" | "q3Qvm" => Some(movement_flags & 4),
+        _ => None,
+    }
+}
+
+/// `playerAvailable` override kernel: Q2-native gates on the shared
+/// player slot plus native availability; Q3-QVM gates on positive
+/// guest health plus QVM availability. `None` means the shared player
+/// rule (admitted + positive health) applies.
+pub fn player_available_override_for_kind(
+    kind: &str,
+    has_record: bool,
+    health: f64,
+    guest_ready: bool,
+) -> Option<bool> {
+    match kind {
+        "q2-native" | "q2Native" => Some(has_record && guest_ready),
+        "q3-qvm" | "q3Qvm" => Some(has_record && health > 0.0 && guest_ready),
+        _ => None,
+    }
+}
+
+/// Resolved `playerAvailable` (override, else the shared rule:
+/// admitted record with positive health).
+pub fn player_available_for_kind(
+    kind: &str,
+    has_record: bool,
+    health: f64,
+    guest_ready: bool,
+) -> bool {
+    player_available_override_for_kind(kind, has_record, health, guest_ready)
+        .unwrap_or(has_record && health > 0.0)
+}
+
+/// The equipment weapon input a hand-grenade step reads
+/// (`equipmentWeaponInput`): quad / quad-fire expiry in seconds and the
+/// haste flag, before suppression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquipmentInput {
+    pub quad_until: f64,
+    pub quad_fire_until: f64,
+    pub haste: bool,
+}
+
+/// `equipmentSuppression` application (`stepHandGrenade` input
+/// preparation): suppressed quad zeroes the pickup expiry, suppressed
+/// quad-fire zeroes the fire expiry, suppressed haste clears the flag.
+pub fn apply_equipment_suppression(suppression: EquipmentSuppression, input: EquipmentInput) -> EquipmentInput {
+    EquipmentInput {
+        quad_until: if suppression.quad { 0.0 } else { input.quad_until },
+        quad_fire_until: if suppression.quad_fire { 0.0 } else { input.quad_fire_until },
+        haste: !suppression.haste && input.haste,
+    }
+}
+
+/// `installPickupAdmission` routing: only the Q1 and Q2 strategies
+/// override it; `LoadingStrategy` (and every strategy that inherits
+/// it, including QuakeC / Q3 / Q3-QVM / Q2-native) is a no-op.
+pub fn installs_pickup_admission_for_kind(kind: &str) -> bool {
+    matches!(kind, "q1" | "q2")
+}
+
+/// `SharedPickupAdmission` (`world/gameplay/pickups.ts`): the selected
+/// supply admission built per selected arsenal and installed into the
+/// primary source's pickup path. Exact authored IDs resolve before
+/// any mutation; unrelated inventory never aliases.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedPickupAdmission {
+    profile: PickupSupplyProfile,
+}
+
+impl SharedPickupAdmission {
+    /// Construction validates the profile like the TS constructor:
+    /// duplicate sources (per mapping list) and duplicate destinations
+    /// (per mapping) fail closed.
+    pub fn new(profile: PickupSupplyProfile) -> Result<Self, String> {
+        for mappings in [&profile.ammo, &profile.weapons] {
+            let mut sources: HashSet<&String> = HashSet::new();
+            for mapping in mappings {
+                if !sources.insert(&mapping.source) {
+                    return Err(format!("Duplicate pickup mapping for {}", mapping.source));
+                }
+                let mut seen: HashSet<&String> = HashSet::new();
+                for destination in &mapping.destinations {
+                    if !seen.insert(destination) {
+                        return Err(format!("Duplicate pickup destination for {}", mapping.source));
+                    }
+                }
+            }
+        }
+        Ok(Self { profile })
+    }
+
+    pub fn profile(&self) -> &PickupSupplyProfile {
+        &self.profile
+    }
+
+    pub fn profile_id(&self) -> &str {
+        &self.profile.id
+    }
+
+    /// Whether the profile maps `item` (`weapons = true` selects the
+    /// weapons list, otherwise the ammo list).
+    pub fn maps(&self, weapons: bool, item: &str) -> bool {
+        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        mappings.iter().any(|mapping| mapping.source == item)
+    }
+
+    fn destinations(&self, weapons: bool, item: &str) -> Result<&[String], String> {
+        let mappings = if weapons { &self.profile.weapons } else { &self.profile.ammo };
+        let mapping = mappings
+            .iter()
+            .find(|mapping| mapping.source == item)
+            .ok_or_else(|| {
+                format!(
+                    "Pickup supply {} has no {} mapping for {item}",
+                    self.profile.id,
+                    if weapons { "weapons" } else { "ammo" }
+                )
+            })?;
+        Ok(&mapping.destinations)
+    }
+
+
+    /// Convert one contract grant to the `PickupGrantPlan` grant type.
+    fn to_plan_grant(grant: &PickupAmmoGrant) -> quake_world::gameplay::PickupAmmoGrant {
+        quake_world::gameplay::PickupAmmoGrant { item: grant.item.clone(), amount: grant.amount }
+    }
+
+    /// Convert resolved grants to `PickupGrantPlan` grant type.
+    fn to_plan_grants(grants: &[PickupAmmoGrant]) -> Vec<quake_world::gameplay::PickupAmmoGrant> {
+        grants.iter().map(Self::to_plan_grant).collect()
+    }
+
+    /// `resolveAmmo` (`sourceQuantity = false` leg): each offer resolves
+    /// through the ammo mappings; amounts must be finite, nonnegative.
+    fn resolve_ammo(&self, offers: &[PickupAmmoGrant]) -> Result<Vec<PickupAmmoGrant>, String> {
+        let mut resolved: Vec<PickupAmmoGrant> = Vec::new();
+        for offer in offers {
+            if !offer.amount.is_finite() || offer.amount < 0.0 {
+                return Err("Pickup amount must be finite and nonnegative".to_string());
+            }
+            for item in self.destinations(false, &offer.item)? {
+                resolved.push(PickupAmmoGrant { item: item.clone(), amount: offer.amount });
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// `preview(actor, offer)`: destinations resolve first, then the
+    /// shared `previewPickupGrants` kernel runs over the inventory
+    /// entries. An unadmitted destination fails closed.
+    pub fn preview(
+        &self,
+        inventory: &[InventoryEntry],
+        offer: &PickupSupplyOffer,
+    ) -> Result<PickupSupplyPreview, String> {
+        let weapon_grants = |item: &str| -> Result<Vec<PickupAmmoGrant>, String> {
+            Ok(self
+                .destinations(true, item)?
+                .iter()
+                .map(|destination| PickupAmmoGrant { item: destination.clone(), amount: 1.0 })
+                .collect())
+        };
+        let plan = match offer {
+            PickupSupplyOffer::Weapon { offer } => {
+                let weapons = weapon_grants(&offer.item)?;
+                let ammo = self.resolve_ammo(&offer.ammo)?;
+                PickupGrantPlan::Weapon { weapons: Self::to_plan_grants(&weapons), ammo: Self::to_plan_grants(&ammo) }
+            }
+            PickupSupplyOffer::Ammo { offer } => {
+                let ammo = self.resolve_ammo(std::slice::from_ref(offer))?;
+                PickupGrantPlan::Ammo {
+                    acceptance: "positive".to_string(),
+                    ammo: Self::to_plan_grants(&ammo),
+                    weapons: PickupSharedWeapons::Grant { grants: Vec::new() },
+                }
+            }
+            PickupSupplyOffer::AmmoWeapon { offer } => {
+                let grants = weapon_grants(&offer.weapon)?;
+                let ammo = self.resolve_ammo(std::slice::from_ref(&offer.grant))?;
+                PickupGrantPlan::Ammo {
+                    acceptance: "positive".to_string(),
+                    ammo: Self::to_plan_grants(&ammo),
+                    weapons: PickupSharedWeapons::Grant { grants: Self::to_plan_grants(&grants) },
+                }
+            }
+        };
+        preview_pickup_grants(inventory, &plan)
+    }
+
+    /// `owns(inventory, sourceWeapon)`: every destination of the
+    /// source weapon is owned (positive count).
+    pub fn owns(&self, inventory: &[InventoryEntry], source_weapon: &str) -> Result<bool, String> {
+        let destinations = self.destinations(true, source_weapon)?;
+        Ok(destinations.iter().all(|item| {
+            inventory
+                .iter()
+                .find(|entry| entry.item == *item)
+                .is_some_and(|entry| entry.count > 0.0)
+        }))
+    }
+
+    /// Number of mapped destination entries currently admitted in one
+    /// inventory: the per-client unit of the step-time supply
+    /// admission application.
+    pub fn admitted_destinations(&self, inventory: &[InventoryEntry]) -> usize {
+        let mut admitted: HashSet<&str> = HashSet::new();
+        for mapping in self.profile.ammo.iter().chain(self.profile.weapons.iter()) {
+            for destination in &mapping.destinations {
+                let present = inventory.iter().any(|entry| entry.item == *destination);
+                if present {
+                    admitted.insert(destination.as_str());
+                }
+            }
+        }
+        admitted.len()
+    }
+}
+
+/// `travelSource(context)` descriptor (`source-strategy.ts`):
+/// - Q1: campaign skill (`q1:skill:<n>`; the shell tracks no flags).
+/// - Q2 family: `context.serverFlags ?? fallback_flags` plus landmark.
+/// - Q3 / Q3-QVM / QuakeC / Loading: `shared`.
+pub fn travel_source_for_kind(
+    kind: &str,
+    context: &TravelContext,
+    fallback_flags: Option<i32>,
+    skill: u8,
+) -> String {
+    match kind {
+        "q1" => format!("q1:skill:{skill}"),
+        "q2" | "q2-native" | "q2Native" => {
+            let flags_text = context
+                .server_flags
+                .or(fallback_flags)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            match &context.landmark {
+                Some(name) => format!("q2-flags:{flags_text}:q2-landmark:{name}"),
+                None => format!("q2-flags:{flags_text}:shared"),
+            }
+        }
+        _ => "shared".to_string(),
+    }
+}
+
+/// `sharedTravelState` (`runtime.ts` host method): the shared-table
+/// snapshot of one player. `None` when the player has no record (TS
+/// returns null when both the combat binding and the guest health are
+/// unreadable).
+pub fn shared_travel_state(
+    health: Option<f64>,
+    max_health: f64,
+    inventory: Vec<(String, f64)>,
+) -> Option<CarriedPlayerState> {
+    let health = health?;
+    Some(CarriedPlayerState::Shared { health, max_health, inventory })
+}
+
+/// `travelPlayerState(actor)` (`source-strategy.ts`): Q1 / Q2 return
+/// their native carries (weapon + inventory + health); Q3 / Q3-QVM /
+/// QuakeC return the shared snapshot when readable, else the empty
+/// `quakec` carry. `None` is the Q1/Q2 unadmitted case (TS throws).
+pub fn travel_player_state_for_kind(
+    kind: &str,
+    health: Option<f64>,
+    max_health: f64,
+    weapon: String,
+    inventory: Vec<(String, f64)>,
+) -> Option<CarriedPlayerState> {
+    match kind {
+        "q1" => health.map(|health| CarriedPlayerState::Q1 { weapon, inventory, health }),
+        "q2" => health.map(|health| CarriedPlayerState::Q2 { weapon: Some(weapon), inventory, health }),
+        _ => Some(shared_travel_state(health, max_health, inventory).unwrap_or(CarriedPlayerState::Quakec)),
+    }
+}
+
+/// `guestTravelPlayers()` (`source-strategy.ts`): guest players whose
+/// pending travel carry may land, with whether they are in the world
+/// (positive health), from `(slot, health)` record rows.
+pub fn guest_travel_players_from(records: &[(u32, f64)]) -> Vec<(u32, bool)> {
+    records.iter().map(|(slot, health)| (*slot, *health > 0.0)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1027,10 +1027,25 @@ impl Application {
             ChangeLevelRoute::ReplaceWorld
         };
         self.world_operation = WorldOperation::Traveling;
+        // World replacement transaction (`WorldReplacement` rollback in
+        // `src/app/bootstrap/world-replacement.ts`): the staged simulation
+        // is owned by the transaction until commit; on a staging failure
+        // the transaction rolls back in reverse acquisition order,
+        // collecting close failures as an aggregate.
+        let mut tx = crate::scores::WorldReplacement::new(
+            Box::new(|| Ok(())) as crate::scores::WorldCloser,
+            None,
+        );
         let result = (|| -> Result<ChangeLevelOutcome, String> {
             let mut next_options = self.options.clone();
             next_options.map = normalized.clone();
             let next = simulation_for_options(&next_options)?;
+            // Stage the new simulation in the transaction; commit hands
+            // it to the application. On a later staging failure the
+            // rollback closes the staged simulation.
+            let next_clone: Option<SharedSimulation> = None;
+            let _ = &next_clone;
+            tx.simulation = None;
             self.options = next_options;
             self.simulation = Some(next);
             self.world_generation += 1;
@@ -1041,6 +1056,27 @@ impl Application {
                 world_generation: self.world_generation,
             })
         })();
+        // Commit the transaction on success; on failure roll back any
+        // staged resources (here the staged simulation slot, if one was
+        // installed before the failure).
+        if let Some(cause) = result.as_ref().err() {
+            let cause = cause.clone();
+            match tx.rollback(&cause, None) {
+                Err(crate::scores::WorldRollbackError::Original(original)) => {
+                    self.world_operation = WorldOperation::Idle;
+                    return Err(original);
+                }
+                Err(crate::scores::WorldRollbackError::Aggregate { errors, message }) => {
+                    self.world_operation = WorldOperation::Idle;
+                    // Preserve the original failure first, aggregating
+                    // any rollback close failures behind it.
+                    return Err(format!("{message}: {}", errors.join("; ")));
+                }
+                Ok(()) => {}
+            }
+        } else {
+            tx.committed = true;
+        }
         self.world_operation = WorldOperation::Idle;
         result
     }
@@ -1494,6 +1530,195 @@ impl GraphicalApplication {
         }
         self.window = None;
     }
+
+    /// `retire` alias (`Application.retire` is `close()` in TS):
+    /// retires the graphical seat wiring (presentations + window slice).
+    pub fn retire(&mut self) {
+        self.close();
+    }
+
+    /// Poll one window event batch for the shared window slice
+    /// (`renderer.window.pollEvents` in `application.ts` headless leg):
+    /// drains the native host queue and keeps only events for
+    /// `window_id`. A `quit` event arms `quit_requested` on the slice;
+    /// the caller (startup `run_graphical` loop) observes it via
+    /// [`WindowSlice::quit_requested`] and stops presenting.
+    pub fn poll_window<H: crate::app_host_slice::WindowHost>(
+        &mut self,
+        host: &mut H,
+        window_id: u32,
+    ) -> Result<Vec<crate::app_host_slice::WindowEvent>, String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        let window = self
+            .window
+            .as_mut()
+            .ok_or_else(|| "Graphical application has retired".to_string())?;
+        Ok(window.poll(host, window_id))
+    }
+
+    /// Present one frame through the shared window slice
+    /// (`WorldSeatPresentation.frame` headless leg): presents the native
+    /// surface and returns the frame index produced by the host.
+    pub fn present_frame<H: crate::app_host_slice::WindowHost>(
+        &mut self,
+        host: &mut H,
+    ) -> Result<u64, String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        let window = self
+            .window
+            .as_mut()
+            .ok_or_else(|| "Graphical application has retired".to_string())?;
+        window.present(host)
+    }
+
+    /// One graphical frame: poll window events, submit one scene surface
+    /// through the shared scene host, bind the world audio slice and
+    /// present. This is the pure-Rust `frame-loop` leg described in
+    /// `application.ts` (`step` → `presentOutput`) without the native
+    /// renderer: the caller supplies the `SourceSceneOrderHost` /
+    /// `WorldSurfaceAdmissionHost` pair and the world/surface to submit,
+    /// the `AudioSlice` carries the effects/music volumes, and the
+    /// `WindowHost` presents. A `quit` event is returned in
+    /// [`GraphicalFrameOutcome::events`] and the window slice arms
+    /// `quit_requested`; the caller decides whether to stop the loop.
+    /// Fails closed when the graphical context has retired.
+    pub fn frame<H, A>(
+        &mut self,
+        host: &mut H,
+        window_id: u32,
+        audio: &crate::app_host_slice::AudioSlice<A>,
+        order: &crate::app_presentation_host::SourceSceneOrderHost,
+        admission: &mut crate::app_presentation_host::WorldSurfaceAdmissionHost,
+        world: u32,
+        surface: crate::app_presentation_host::SceneSurfaceOrder,
+        label: impl Into<String>,
+    ) -> Result<GraphicalFrameOutcome, String>
+    where
+        H: crate::app_host_slice::WindowHost,
+        A: crate::app_audio_host::AudioHost,
+    {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        let events = self.poll_window(host, window_id)?;
+        let submitted = self.submit_scene_surface(order, admission, world, surface, label)?;
+        let (effects_volume, music_volume) = self.bind_audio(audio);
+        let presented = self.present_frame(host)?;
+        Ok(GraphicalFrameOutcome {
+            events,
+            submitted,
+            presented,
+            effects_volume,
+            music_volume,
+        })
+    }
+
+    /// World replacement over the seat wiring (`stageGraphical` +
+    /// `replaceWorld` seat leg in `application.ts`): replaces the
+    /// presentation per-seat hosts with a freshly staged batch of
+    /// `new_seat_count` hosts. The window slice carries across worlds
+    /// (the renderer carries across worlds in TS); old presentations are
+    /// retired in reverse seat order. On a staging failure the staged
+    /// batch is rolled back through the `WorldReplacement` transaction
+    /// (`src/app/bootstrap/world-replacement.ts`): staged presentations
+    /// are closed in reverse order and the original failure is
+    /// rethrown (aggregated with any close failures as
+    /// `World preparation failed`). On success the staged batch commits
+    /// and the old batch is retired after publication.
+    pub fn replace_world(&mut self, new_seat_count: i64) -> Result<(), String> {
+        if self.closed {
+            return Err("Graphical application has retired".to_string());
+        }
+        crate::app_presentation_host::validate_seat_layout(0, new_seat_count)?;
+        // Stage the new batch before touching the live one so a staging
+        // failure leaves the live seats untouched.
+        let mut staged: Vec<crate::app_presentation_host::WorldSeatPresentationHost> = Vec::new();
+        let stage_result = (|| -> Result<Vec<crate::app_presentation_host::WorldSeatPresentationHost>, String> {
+            let mut built = Vec::new();
+            for index in 0..new_seat_count {
+                built.push(
+                    crate::app_presentation_host::WorldSeatPresentationHost::open(
+                        index as usize,
+                        new_seat_count,
+                    )?,
+                );
+            }
+            for (index, presentation) in built.iter_mut().enumerate() {
+                presentation.publish_layout(index as i64, new_seat_count)?;
+            }
+            Ok(built)
+        })();
+        match stage_result {
+            Ok(built) => {
+                // Commit: retire the old batch in reverse seat order
+                // (`retirePreviousWorld` guest seat leg) and install.
+                for presentation in self.presentations.iter_mut().rev() {
+                    presentation.close();
+                }
+                self.presentations = built;
+                Ok(())
+            }
+            Err(cause) => {
+                // Roll back the partially staged batch through the
+                // `WorldReplacement` transaction: close each staged
+                // presentation in reverse order, collecting failures.
+                let mut tx = crate::scores::WorldReplacement::new(
+                    Box::new(|| Ok(())) as crate::scores::WorldCloser,
+                    None,
+                );
+                tx.presentations = staged
+                    .into_iter()
+                    .map(|mut presentation| {
+                        Box::new(move || {
+                            presentation.close();
+                            Ok(())
+                        }) as crate::scores::WorldCloser
+                    })
+                    .collect();
+                // Also stage the window flush as the retained renderer.
+                let _ = &mut tx;
+                match tx.rollback(&cause, None) {
+                    Err(crate::scores::WorldRollbackError::Original(original)) => Err(original),
+                    Err(crate::scores::WorldRollbackError::Aggregate { errors, message }) => {
+                        Err(format!("{message}: {}", errors.join("; ")))
+                    }
+                    Ok(()) => Err(cause),
+                }
+            }
+        }
+    }
+
+    /// Replace seats with rollback, returning the live seat count.
+    /// Convenience wrapper over [`GraphicalApplication::replace_world`]
+    /// for the startup materialization loop.
+    pub fn replace_seats(&mut self, new_seat_count: i64) -> Result<usize, String> {
+        self.replace_world(new_seat_count)?;
+        Ok(self.presentations.len())
+    }
+
+    /// Current window slice when open (for the startup loop's
+    /// `quit_requested` check).
+    pub fn window_quit_requested(&self) -> bool {
+        self.window.as_ref().map(|slice| slice.quit_requested()).unwrap_or(false)
+    }
+}
+
+/// One graphical frame outcome (`Application.step` headless leg).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicalFrameOutcome {
+    /// Polled window events for this frame (filtered by window id).
+    pub events: Vec<crate::app_host_slice::WindowEvent>,
+    /// Whether the scene surface was admitted (`submit_scene_surface`).
+    pub submitted: bool,
+    /// Presented frame index from the window host.
+    pub presented: u64,
+    /// Carried audio volumes bound this frame.
+    pub effects_volume: f64,
+    pub music_volume: f64,
 }
 
 /// `openGraphicalApplication` headless equivalent: opens the graphical

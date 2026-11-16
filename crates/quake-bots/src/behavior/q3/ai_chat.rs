@@ -1226,6 +1226,120 @@ pub fn bot_visible_enemies<H: crate::behavior::q3::ai_combat::CombatHost + ChatH
     false
 }
 
+/// `BotWorldProbe` dispatch marker: any host that can answer combat and
+/// movement probes is a chat world probe. The kernels
+/// (`bot_valid_chat_position`, `bot_visible_enemies`) dispatch over this
+/// bound, so `botChat*` wrappers below are the live chat layer.
+pub trait BotChatProbe:
+    crate::behavior::q3::ai_combat::CombatHost + ChatHost + crate::behavior::q3::ai_navigation::MovementHost
+{
+}
+
+impl<T> BotChatProbe for T where
+    T: crate::behavior::q3::ai_combat::CombatHost + ChatHost + crate::behavior::q3::ai_navigation::MovementHost
+{
+}
+
+// ---------------------------------------------------------------------------
+// Probed `botChat*` wrappers: the earlier `bot_chat_*` functions are the
+// gating-only forms (probes staged). These probed forms call the kernels
+// above, making chat decisions world-aware through the probe.
+// ---------------------------------------------------------------------------
+
+/// Probed `botChatEnterGame` (adds `botValidChatPosition`).
+pub fn bot_chat_enter_game_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{easy_client_name, GT_TEAM, GT_TOURNAMENT};
+    if bot_chat_unavailable(context, state)
+        || context.game_type() >= GT_TEAM
+        || context.game_type() == GT_TOURNAMENT
+    {
+        return false;
+    }
+    let roll = bot_characteristic(context, state, BotCharacteristic::CHAT_ENTEREXITGAME as i32);
+    if bot_chat_random_refused(context, roll) {
+        return false;
+    }
+    if bot_num_active_players(context) <= 1 || !bot_valid_chat_position(host, state) {
+        return false;
+    }
+    let name = easy_client_name(context, state.client, 32);
+    let opponent = bot_random_opponent_name(context, state);
+    let map = bot_map_title(context);
+    bot_initial_chat(
+        context,
+        state,
+        "game_enter",
+        &[
+            Some(&name),
+            Some(&opponent),
+            Some(INVALID_VARIABLE),
+            Some(INVALID_VARIABLE),
+            Some(&map),
+        ],
+    );
+    bot_chat_all(state, context.time) == crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL
+}
+
+/// Probed `botChatKill` (adds valid-position + visible-enemy probes).
+pub fn bot_chat_kill_probed<H: BotChatProbe>(
+    host: &H,
+    context: &mut crate::behavior::q3::ai_context::GameAiContext,
+    state: &mut crate::behavior::q3::ai_state::BotState,
+) -> bool {
+    use crate::behavior::library::chat_data::ChatTextSource;
+    use crate::behavior::q3::ai_definitions::BotCharacteristic;
+    use crate::behavior::q3::ai_orders::{bot_same_team_context, easy_client_name, GT_TEAM, GT_TOURNAMENT};
+    if bot_chat_unavailable(context, state) {
+        return false;
+    }
+    let chance = bot_characteristic(context, state, BotCharacteristic::CHAT_KILL as i32);
+    if context.game_type() == GT_TOURNAMENT
+        || bot_chat_random_refused(context, chance)
+        || state.last_killed_player == state.client
+        || bot_num_active_players(context) <= 1
+        || !bot_valid_chat_position(host, state)
+        || bot_visible_enemies(host, context, state)
+    {
+        return false;
+    }
+    let name = easy_client_name(context, state.last_killed_player, 32);
+    state.chat_to = crate::behavior::q3::ai_team::CHAT_DESTINATION_ALL;
+    if context.game_type() >= GT_TEAM && bot_same_team_context(context, state, state.last_killed_player) {
+        bot_initial_chat(context, state, "kill_teammate", &[Some(&name)]);
+        state.chat_to = crate::behavior::q3::ai_team::CHAT_DESTINATION_TEAM;
+    } else {
+        if context.game_type() >= GT_TEAM {
+            context.library.actions.command(state.client as usize, "vtaunt");
+            return false;
+        }
+        let method = state.enemy_death_type;
+        let type_ = if method == 2 {
+            "kill_gauntlet"
+        } else if method == 10 {
+            "kill_rail"
+        } else if method == 18 {
+            "kill_telefrag"
+        } else if state.product == "missionpack"
+            && state.bot_death_type == 26
+            && context.library.chat.num_initial_chats(state.cs as usize, Some(&ChatTextSource::Text("kill_kamikaze"))) != 0
+        {
+            "kill_kamikaze"
+        } else if context.random() < bot_characteristic(context, state, BotCharacteristic::CHAT_INSULT as i32) {
+            "kill_insult"
+        } else {
+            "kill_praise"
+        };
+        bot_initial_chat(context, state, type_, &[Some(&name)]);
+    }
+    state.last_chat_time = context.time;
+    true
+}
+
 /// `botValidChatPosition` port.
 pub fn bot_valid_chat_position<
     H: crate::behavior::q3::ai_navigation::MovementHost + crate::behavior::q3::ai_combat::CombatHost,

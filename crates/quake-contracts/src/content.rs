@@ -42,6 +42,25 @@ pub fn is_content_id(value: &str) -> bool {
     parts.len() == 4 && matches!(parts[0], "q1" | "q2" | "q3") && parts[1..].iter().all(|p| valid_identity_part(p))
 }
 
+/// Parses a `ContentId` into its `ContentIdentity` components
+/// (`createContentId` / `isContentId` inverse).
+pub fn parse_content_id(value: &str) -> Option<ContentIdentity> {
+    if !is_content_id(value) {
+        return None;
+    }
+    let mut parts = value.split(':');
+    let family = GameFamily::from_str(parts.next()?) ?;
+    let edition = parts.next()?.to_string();
+    let package = parts.next()?.to_string();
+    let revision = parts.next()?.to_string();
+    Some(ContentIdentity {
+        family,
+        edition,
+        package,
+        revision,
+    })
+}
+
 pub fn create_recipe_id(namespace: &str, revision: &str) -> String { format!("recipe:{}:{}", identity_part(namespace), identity_part(revision)) }
 pub fn create_resource_id_str(namespace: &str, name: &str) -> String { format!("resource:{namespace}") } // helper placeholder
 

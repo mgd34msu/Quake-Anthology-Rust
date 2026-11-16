@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use quake_contracts::execution::{GuestCallResult, GuestCallValue, GuestStorage, GuestValueLayout};
+use quake_contracts::identity::ActorId;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::abi_plan::{CallAbiKind, GuestCallSignature, I386Call};
@@ -1012,9 +1013,14 @@ pub fn decode_checkpoint_snapshot(record: &ProviderCheckpoint) -> Result<Option<
 /// Callback-boundary tracking (`frames` / `inputScopes` in TS) is
 /// driven by the host through `enter_callback` / `open_input_scope`
 /// so `checkpoint` and `restore` enforce the idle-boundary gates;
-/// `map` carries the provider map for the restore map gate. Projections,
-/// presentations, and pickup ids stay host-side behind
-/// `ModHostServices` and are not represented here.
+/// `map` carries the provider map for the restore map gate.
+/// Deferred release queueing (`pendingReleases` in TS) lives here
+/// as `pending_releases`; the per-actor drain runs the release
+/// call list through the dispatch leg and delegates the hosted
+/// teardown (presentation / projection / appearance / client
+/// forget) to a `cleanup` closure. Projections, presentations,
+/// and pickup ids stay host-side behind `ModHostServices` and are
+/// not represented here.
 pub struct ProviderLifecycle {
     provider: NativeModProvider,
     lists: ProviderCallLists,
@@ -1024,6 +1030,8 @@ pub struct ProviderLifecycle {
     map: String,
     frames: usize,
     input_scopes: usize,
+    lifecycle: bool,
+    pending_releases: Vec<ActorId>,
 }
 
 impl ProviderLifecycle {
@@ -1037,6 +1045,8 @@ impl ProviderLifecycle {
             map: String::new(),
             frames: 0,
             input_scopes: 0,
+            lifecycle: false,
+            pending_releases: Vec::new(),
         }
     }
 
@@ -1174,6 +1184,82 @@ impl ProviderLifecycle {
         )
     }
 
+    /// Queue one actor for the deferred release drain (`onRelease`
+    /// / `clients.release` legs of `NativeModProvider`): first-seen
+    /// order is kept and repeats are ignored, matching the TS
+    /// `pendingReleases` set.
+    pub fn queue_release(&mut self, actor: ActorId) {
+        if !self.pending_releases.contains(&actor) {
+            self.pending_releases.push(actor);
+        }
+    }
+
+    /// Actors still queued for the release drain.
+    pub fn pending_release_actors(&self) -> &[ActorId] {
+        &self.pending_releases
+    }
+
+    /// `releasePending` in `native-mod-provider.ts`: drain the
+    /// queued actors in first-queued order unless a callback frame
+    /// or a lifecycle is active or the provider is closed (the TS
+    /// gate; gated drains return no results and touch nothing).
+    /// Each actor that is not a destination client
+    /// (`has_client`) runs the declaration release calls through
+    /// the dispatch leg in order; `cleanup` then performs the
+    /// hosted teardown for that actor. The first dispatch failure
+    /// stops the drain and propagates, leaving the failing actor
+    /// queued; earlier actors stay drained.
+    pub fn release_pending(
+        &mut self,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        has_client: &dyn Fn(&ActorId) -> bool,
+        cleanup: &dyn Fn(&ActorId),
+        instruction_budget: u64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        if self.frames != 0 || self.lifecycle || self.provider.closed() {
+            return Ok(Vec::new());
+        }
+        self.lifecycle = true;
+        let pending = self.pending_releases.clone();
+        let release_calls = self.lists.release.clone();
+        let mut results = Vec::with_capacity(pending.len());
+        let mut failure: Option<String> = None;
+        for actor in &pending {
+            let mut actor_results = Vec::new();
+            if !has_client(actor) {
+                match self.provider.advance(
+                    runner,
+                    state,
+                    memory,
+                    run_slice,
+                    image_base,
+                    exports,
+                    &release_calls,
+                    instruction_budget,
+                ) {
+                    Ok(values) => actor_results = values,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            cleanup(actor);
+            results.push(actor_results);
+            self.pending_releases.retain(|queued| queued != actor);
+        }
+        self.lifecycle = false;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(results)
+    }
+
     /// `checkpoint`: owner-stamped snapshot of the ready provider.
     /// Fails closed when closed and at an active callback boundary
     /// (TS `checkpoint` gates on frames/inputScopes).
@@ -1263,6 +1349,8 @@ impl ProviderLifecycle {
         // table host-side, so this leg validates liveness shape
         // (slot < capacity) via `validate_checkpoint_snapshot` above
         // and marks the provider ready for dispatch.
+        // TS `restore` also clears `pendingReleases`.
+        self.pending_releases.clear();
         self.restoring = true;
         self.ready = true;
         Ok(snapshot)
@@ -1270,7 +1358,8 @@ impl ProviderLifecycle {
 
     /// `close`: drive `closing` then closed; double close is a
     /// no-op (TS `close` early-returns when closed/closing). Later
-    /// lifecycle legs fail closed.
+    /// lifecycle legs fail closed. TS `close` drops the pending
+    /// queue with the rest of the hosted bookkeeping.
     pub fn close(&mut self) {
         if self.provider.closed() || self.closing {
             self.provider.close();
@@ -1278,6 +1367,7 @@ impl ProviderLifecycle {
         }
         self.closing = true;
         self.provider.close();
+        self.pending_releases.clear();
     }
 
     pub fn closed(&self) -> bool {

@@ -14,7 +14,9 @@ use crate::x64_operands::{read_operand, writable_operand, write_operand};
 use crate::x64_plan::{
     execute_x64_plan, make_x64_plan, x64_lock, X64Flow, X64PlanOperation, X64SemanticPlan,
 };
+use crate::raw_sse::{prepare_raw_sse, SsePrefix};
 use crate::x86_alu::{AluOperation, ShiftOperation};
+use crate::x86_fast::NumericOperand;
 use crate::x87::X87Memory;
 
 fn arith_table() -> [AluOperation; 8] {
@@ -523,8 +525,72 @@ impl X64Cpu<'_> {
     /// stage into `numeric`/`numeric-memory`/`raw-sse` plans and
     /// execute through `execute_x64_plan`.
     fn numeric(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, secondary: Option<u8>) -> Result<X64Flow, GuestExecutionStop> {
-        let _ = (memory, start);
-        Err(unsupported(start, cursor.prefix_state().opcode))
+        let opcode = cursor.prefix_state().opcode;
+        let width = cursor.prefix_state().width;
+        let prefix: u8 = match cursor.prefix_state().repeat {
+            crate::x64_decode::Repeat::F2 => 0xf2,
+            crate::x64_decode::Repeat::F3 => 0xf3,
+            crate::x64_decode::Repeat::None => {
+                if cursor.prefix_state().operand_override { 0x66 } else { 0 }
+            }
+        };
+        let decoded = if opcode == 0x9b || secondary == Some(0x77) {
+            None
+        } else {
+            Some(cursor.decode_modrm(width).map_err(|_| unsupported(start, opcode))?)
+        };
+        if let (Some(secondary_opcode), Some(decoded)) = (secondary, &decoded) {
+            let sse_prefix = match prefix {
+                0x66 => SsePrefix::OperandSize,
+                0xf2 => SsePrefix::RepNe,
+                0xf3 => SsePrefix::Rep,
+                _ => SsePrefix::None,
+            };
+            if let Some(operation) = prepare_raw_sse(secondary_opcode, sse_prefix, decoded.register_index) {
+                return self.planned(
+                    X64PlanOperation::RawSse { operation, operand: decoded.rm },
+                    memory,
+                    cursor.next_ip(),
+                );
+            }
+        }
+        let immediate: Option<u8> = if matches!(secondary, Some(0x70 | 0x71 | 0x72 | 0x73 | 0xc2 | 0xc4 | 0xc5 | 0xc6)) {
+            Some(cursor.read_byte().map_err(|_| unsupported(start, opcode))?)
+        } else {
+            None
+        };
+        let modrm = decoded.as_ref().map(|decoded| decoded.byte);
+        let register_index = decoded.as_ref().map(|decoded| decoded.register_index).unwrap_or(0);
+        match decoded.as_ref().map(|decoded| &decoded.rm) {
+            Some(X64Operand::Memory(operand)) => self.planned(
+                X64PlanOperation::NumericMemory {
+                    opcode,
+                    secondary_opcode: secondary,
+                    modrm,
+                    register_index,
+                    prefix,
+                    operand_bits: width as u8,
+                    immediate,
+                    operand: *operand,
+                },
+                memory,
+                cursor.next_ip(),
+            ),
+            _ => self.planned(
+                X64PlanOperation::Numeric {
+                    opcode,
+                    secondary_opcode: secondary,
+                    modrm,
+                    register_index,
+                    operand: decoded.as_ref().map(|decoded| NumericOperand::Register(decoded.rm_index)),
+                    prefix,
+                    operand_bits: width as u8,
+                    immediate,
+                },
+                memory,
+                cursor.next_ip(),
+            ),
+        }
     }
 
     fn last_opcode(&self, cursor: &X64Cursor<'_>) -> u8 {
