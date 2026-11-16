@@ -15,9 +15,14 @@
 //! `WorldScene::load` half of TS (async texture/shader loading from
 //! `DecodedWorld` through `SceneTextureLoader`/`SceneShaderRegistry`).
 //! Q1 sky surfaces emit solid/overlay batches via `Q1SkyLayers`; Q2
-//! sky images and Q3 compiled-sky box/cloud paths return staged
-//! errors naming that cross-crate remainder instead of panicking or
-//! emitting canned batches.
+//! sky images (`q2_sky_sides`) and Q3 compiled-sky box/cloud geometry
+//! (`SkyBuilder` + outer images) run through `sky_operations`.
+//! Legacy per-face lightmap relight rebuilds with dynamic lights and
+//! per-frame lightstyles; rebuilt pixels are queued in
+//! `take_lightmap_uploads` for the image-owning caller because this
+//! scene holds no image registry. Q2 fragment lighting, portal
+//! `prepare_views`, and shadow `shadow_model`/`prepare_shadows` run
+//! over the existing `portal`/`shadows` kernels.
 
 use crate::geometry::geometry_bounds;
 use crate::materials::compile::CompiledMaterial;
@@ -29,24 +34,38 @@ use crate::materials::legacy::{
     LegacyMaterial, LegacyMaterialDrawContext, LegacyMultitextureVertex, LegacyRenderVertex,
     Q1SurfaceKind, SurfaceLighting,
 };
+use crate::materials::lighting::{
+    build_q1_lightmap, build_q2_lightmap, direct_lightmap_pixels, dynamic_light_reaches_face,
+    LightmapFace, Q2LightStyle, SurfaceDynamicLight,
+};
+use crate::materials::sky::SkyBuilder;
 use crate::materials::lighting::BuiltLightmapEncoding;
 use crate::materials::material_iterator::MaterialIteratorKind;
 use crate::materials::q3_lighting::DynamicLight;
 use crate::materials::material_name_key;
+use crate::portal::{portal_camera, portal_surface_offscreen, PortalEntity, PortalVertex};
 use crate::q1_fog::{fog_scene_operations, Q1SceneFog};
+use crate::q2_sky::{q2_sky_sides, Q2SkyView};
+use crate::resources::ImageLevel;
+use crate::shadow_geometry::{shadow_material_geometry, sky_face_name};
+use crate::shadows::{
+    shadow_caster, PreparedShadows, Q2ShadowScene, SceneLight, SceneLightProfile,
+    ShadowAtlasOptions, ShadowCaster, ShadowMesh, ShadowWorldInput, StaticShadowWorld,
+    Q2SceneShadow,
+};
 use crate::shader_registry::SceneShaderBinding;
 use crate::submissions::{
     compiled_draw_group, finish_scene_operations, merge_draw_operations, source_draw_group,
     sequence_draw_group, BatchFog, BatchLighting, BatchPrimitive, BatchSpace, BatchTexturing,
     BlendFactor, DrawBatch, MultitextureVertex, RegisteredSceneMaterial, RendererImage,
-    RenderOperation, RenderVertex, SceneCamera as SubmissionsCamera, SceneOperation, SceneQ2Fog,
-    SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder, SequencePhase, TextureBinding,
-    TextureBundle,
+    RenderOperation, RenderVertex, SceneCamera as SubmissionsCamera, SceneGroupOrder,
+    SceneOperation, SceneQ2Fog, SourceEntityOrder, SourceSurfaceOrder, SourceViewOrder,
+    SequencePhase, TextureBinding, TextureBundle,
 };
 use crate::view::{
-    bounds_in_frustum, camera_frustum, create_view_projector, local_point, model_scale,
-    portal_clip_plane, view_projection_matrix, ClipKind, SceneCamera, ViewModelTransform,
-    ViewProjector,
+    bounds_in_frustum, camera_frustum, create_view_projector, far_clip, local_point, model_scale,
+    portal_clip_plane, view_projection_matrix, world_point, world_vector, ClipKind, SceneCamera,
+    ViewModelTransform, ViewProjector,
 };
 use quake_contracts::scene::{
     DecodedWorld, Q1WorldGeometryFull, Q2WorldGeometryFull, Q3WorldGeometryFull,
@@ -54,14 +73,15 @@ use quake_contracts::scene::{
 use crate::visibility::VisibleWorld;
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use crate::world::{
-    admit_surface, frontend_light_mask, legacy_surface_order_rank, local_box_culled,
-    model_face_range, patch_sphere_culled, planar_culled, source_surface_order_fields,
-    split_translucent, worldspawn_range, ModelFaceRange, SurfaceLightKind,
-    WorldSurfaceAdmission,
+    admit_surface, create_world_surface_admission, frontend_light_mask, legacy_surface_order_rank,
+    local_box_culled, model_face_range, patch_sphere_culled, planar_culled,
+    source_surface_order_fields, split_translucent, worldspawn_range, ModelFaceRange,
+    SurfaceLightKind, WorldSurfaceAdmission,
 };
 use quake_contracts::math::{Axis, Bounds, Mat4, Plane, Vec2, Vec3, Vec4};
-use quake_core::math::dot3;
+use quake_core::math::{dot3, normalize3};
 use quake_contracts::scene::Q3BspSurfaceKind;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -85,6 +105,17 @@ pub struct Q1SkyLayers {
     pub overlay: RendererImage,
 }
 
+/// Legacy per-face lightmap data (`WorldSurface.lightmap` in
+/// `render/scene/world.ts`): the `LightmapFace` sample source plus the
+/// lightmap/direct image handles the relight rebuilds upload into.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegacyLightmapDef {
+    pub face: LightmapFace,
+    pub image: RendererImage,
+    pub direct: RendererImage,
+    pub encoding: BuiltLightmapEncoding,
+}
+
 /// Prepared surface material (`WorldSurface` kind variant).
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldSurfaceKind {
@@ -94,6 +125,7 @@ pub enum WorldSurfaceKind {
         shader: Option<RegisteredSceneMaterial>,
         fullbright: Option<RendererImage>,
         q1_sky: Option<Q1SkyLayers>,
+        lightmap: Option<LegacyLightmapDef>,
     },
     /// Q3 shader surface with its compiled material.
     Q3 {
@@ -129,8 +161,30 @@ impl WorldSurface {
                 shader,
                 fullbright,
                 q1_sky: None,
+                lightmap: None,
             },
         }
+    }
+
+    /// Attach legacy per-face lightmap data (`WorldSurface.lightmap` in
+    /// `render/scene/world.ts`); surfaces without lightmaps skip the
+    /// relight rebuild in `legacy_operations`.
+    pub fn with_lightmap(
+        mut self,
+        face: LightmapFace,
+        image: RendererImage,
+        direct: RendererImage,
+        encoding: BuiltLightmapEncoding,
+    ) -> WorldSurface {
+        if let WorldSurfaceKind::Legacy { lightmap, .. } = &mut self.kind {
+            *lightmap = Some(LegacyLightmapDef {
+                face,
+                image,
+                direct,
+                encoding,
+            });
+        }
+        self
     }
 
     /// Attach Q1 sky solid/overlay layers (`WorldSurface.q1Sky` in
@@ -195,6 +249,8 @@ pub struct InlineModel {
     pub animation_frame: f64,
     pub alternate_animation: bool,
     pub entity_rgba: Option<Vec4f64>,
+    /// `castsShadow !== false` in `prepareShadows` (`render/scene/world.ts`).
+    pub casts_shadow: bool,
 }
 
 /// `WorldViewInput` in `render/scene/world.ts` (prepared-input form).
@@ -226,6 +282,22 @@ pub struct WorldViewInput {
     pub world_space_batches: bool,
     pub identity_light: f64,
     pub render_text: Vec<String>,
+    /// Q2 sky images for sky-flagged surfaces (`WorldViewInput.q2Sky`).
+    /// `source_sky` is the remap-source override (`sourceSky`).
+    pub q2_sky: Option<Q2SkyView>,
+    pub source_sky: Option<Q2SkyView>,
+    /// Per-frame lightstyles for the relight rebuild (`q1Styles`/`q2Styles`).
+    /// Defaults are 256x256 / 256xwhite-3, matching `q1DefaultStyles` /
+    /// `q2DefaultStyles` in `render/scene/world.ts`.
+    pub q1_styles: Vec<f64>,
+    pub q2_styles: Vec<Q2LightStyle>,
+    /// Surface dynamic lights for the relight rebuild (`input.lights`).
+    pub surface_lights: Vec<SurfaceDynamicLight>,
+    /// Q2 fragment lighting (`input.q2FragmentLighting`): modulated,
+    /// shadow-filtered per surface kind in `legacy_batches`.
+    pub q2_fragment_lights: Vec<crate::submissions::Q2FragmentLight>,
+    pub q2_fragment_has_lights: bool,
+    pub q2_fragment_atlas: Option<Rc<crate::submissions::Q2ShadowAtlas>>,
 }
 
 impl WorldViewInput {
@@ -257,6 +329,20 @@ impl WorldViewInput {
             world_space_batches: false,
             identity_light: 1.0,
             render_text: Vec::new(),
+            q2_sky: None,
+            source_sky: None,
+            q1_styles: vec![256.0; 256],
+            q2_styles: vec![
+                Q2LightStyle {
+                    rgb: Vec3f64 { x: 1.0, y: 1.0, z: 1.0 },
+                    white: 3.0,
+                };
+                256
+            ],
+            surface_lights: Vec::new(),
+            q2_fragment_lights: Vec::new(),
+            q2_fragment_has_lights: false,
+            q2_fragment_atlas: None,
         }
     }
 }
@@ -282,6 +368,33 @@ pub struct WorldScene {
     dlight_image: RendererImage,
     noise: RendererNoise,
     raw_remaps: HashMap<usize, crate::material_registrations::SceneMaterialRemap>,
+    /// Q2 sky images (`WorldScene.q2Sky`); empty until `with_q2_sky_images`.
+    q2_sky_images: Vec<RendererImage>,
+    /// `WorldSceneOptions.q2LightModulate` (relight + fragment lighting).
+    q2_light_modulate: f64,
+    /// Q3 compiled-sky clip/build state (`SceneShaderRegistry.sky`).
+    sky_builder: RefCell<SkyBuilder>,
+    /// Static per-surface style snapshots (`staticLightStyles`).
+    static_light_styles: RefCell<HashMap<usize, Vec<f64>>>,
+    /// Queued relight uploads: (surface index, lightmap image level).
+    pending_lightmap_uploads: RefCell<Vec<(usize, ImageLevel)>>,
+    /// Q2 shadow atlas scene (`shadowScene`), created on first use.
+    shadow_scene: RefCell<Option<Q2ShadowScene>>,
+    /// Static shadow world cache (`staticShadowWorld` + revision).
+    static_shadow_world: RefCell<Option<StaticShadowCache>>,
+    /// Non-static shadow world meshes for the current frame (deformed
+    /// materials make the world non-cacheable; rebuilt every call).
+    shadow_meshes_vec: RefCell<Option<Vec<ShadowMesh>>>,
+    /// Material-changing generation for the shadow-world revision check.
+    remap_generation: Cell<u64>,
+}
+
+/// `WorldScene.staticShadowWorld` cache entry in `render/scene/world.ts`.
+struct StaticShadowCache {
+    first: usize,
+    count: usize,
+    generation: u64,
+    world: StaticShadowWorld,
 }
 
 impl WorldScene {
@@ -301,6 +414,15 @@ impl WorldScene {
             dlight_image: RendererImage { ordinal: 0 },
             noise: RendererNoise::new(),
             raw_remaps: HashMap::new(),
+            q2_sky_images: Vec::new(),
+            q2_light_modulate: 1.0,
+            sky_builder: RefCell::new(SkyBuilder::new()),
+            static_light_styles: RefCell::new(HashMap::new()),
+            pending_lightmap_uploads: RefCell::new(Vec::new()),
+            shadow_scene: RefCell::new(None),
+            static_shadow_world: RefCell::new(None),
+            shadow_meshes_vec: RefCell::new(None),
+            remap_generation: Cell::new(0),
         }
     }
 
@@ -326,7 +448,36 @@ impl WorldScene {
             dlight_image,
             noise: RendererNoise::new(),
             raw_remaps: HashMap::new(),
+            q2_sky_images: Vec::new(),
+            q2_light_modulate: 1.0,
+            sky_builder: RefCell::new(SkyBuilder::new()),
+            static_light_styles: RefCell::new(HashMap::new()),
+            pending_lightmap_uploads: RefCell::new(Vec::new()),
+            shadow_scene: RefCell::new(None),
+            static_shadow_world: RefCell::new(None),
+            shadow_meshes_vec: RefCell::new(None),
+            remap_generation: Cell::new(0),
         }
+    }
+
+    /// Q2 sky images in SKY_FACE_SUFFIXES order (`env/<skyname>rt/lf/bk/
+    /// ft/up/dn`, `WorldScene.load` Q2 half in `render/scene/world.ts`).
+    pub fn with_q2_sky_images(mut self, images: Vec<RendererImage>) -> WorldScene {
+        self.q2_sky_images = images;
+        self
+    }
+
+    /// `WorldSceneOptions.q2LightModulate` (fragment-light modulate).
+    pub fn with_q2_light_modulate(mut self, modulate: f64) -> WorldScene {
+        self.q2_light_modulate = modulate;
+        self
+    }
+
+    /// Drain queued relight uploads (TS `images.update` calls in
+    /// `surfaceOperations`, returned because this scene holds no image
+    /// registry): (surface index, lightmap image level).
+    pub fn take_lightmap_uploads(&self) -> Vec<(usize, ImageLevel)> {
+        std::mem::take(&mut *self.pending_lightmap_uploads.borrow_mut())
     }
 
     pub fn surfaces(&self) -> &[WorldSurface] {
@@ -393,6 +544,9 @@ impl WorldScene {
         source: u32,
         time_offset: f64,
     ) -> Result<(), String> {
+        self.remap_generation.set(self.remap_generation.get() + 1);
+        *self.static_shadow_world.borrow_mut() = None;
+        *self.static_light_styles.borrow_mut() = HashMap::new();
         let bindings = self.raw_remap_bindings(name);
         for (index, _) in &bindings {
             self.raw_remaps.remove(index);
@@ -645,6 +799,50 @@ fn legacy_phase(material: &LegacyMaterial, entity_rgba: &Vec4f64) -> SequencePha
         SequencePhase::Translucent
     } else {
         SequencePhase::Opaque
+    }
+}
+
+/// `WorldScene.worldArrays` in `render/scene/world.ts`: static world
+/// position/normal arrays for fragment lighting.
+fn world_arrays(
+    geometry: &MaterialGeometry,
+    model: Option<&ViewModelTransform>,
+) -> (Vec<Vec3>, Vec<Vec3>) {
+    match model {
+        None => (
+            geometry
+                .vertices
+                .iter()
+                .map(|vertex| f32_vec_of(vertex.position))
+                .collect(),
+            geometry
+                .vertices
+                .iter()
+                .map(|vertex| {
+                    normalize3(f32_vec_of(vertex.normal))
+                })
+                .collect(),
+        ),
+        Some(model) => (
+            geometry
+                .vertices
+                .iter()
+                .map(|vertex| {
+                    world_point(f32_vec_of(vertex.position), model)
+                        .unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+                })
+                .collect(),
+            geometry
+                .vertices
+                .iter()
+                .map(|vertex| {
+                    normalize3(
+                        world_vector(f32_vec_of(vertex.normal), model)
+                            .unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 1.0 }),
+                    )
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -950,8 +1148,18 @@ impl WorldScene {
                 material,
                 fullbright,
                 q1_sky,
+                lightmap,
                 ..
-            } => self.legacy_operations(surface, input, material, *fullbright, *q1_sky, model, order),
+            } => self.legacy_operations(
+                surface,
+                input,
+                material,
+                *fullbright,
+                *q1_sky,
+                lightmap.as_ref(),
+                model,
+                order,
+            ),
             WorldSurfaceKind::Q3 {
                 compiled,
                 fog_index: _,
@@ -980,26 +1188,54 @@ impl WorldScene {
         material: &LegacyMaterial,
         fullbright: Option<RendererImage>,
         q1_sky: Option<Q1SkyLayers>,
+        lightmap: Option<&LegacyLightmapDef>,
         model: Option<&ViewModelTransform>,
         _order: Option<SourceSurfaceOrder>,
     ) -> Result<Vec<SceneOperation>, String> {
-        if let Some(plane) = surface.plane {
-            let view_origin = match model {
-                None => input.camera.origin,
-                Some(model) => local_point(input.camera.origin, model)?,
-            };
-            if dot3(view_origin, plane.normal) - plane.distance < -0.01 {
+        if self.selected_material(surface).is_none() && !self.raw_remaps.contains_key(&surface.index) {
+            // Q2 warp surfaces without sky render nothing
+            // (`WorldScene.surfaceOperations` in `render/scene/world.ts`).
+            if material.is_q2() && (to_int32(material.q2_flags()) & 128) != 0 && (to_int32(material.q2_flags()) & 4) == 0 {
                 return Ok(Vec::new());
             }
+            if let Some(plane) = surface.plane {
+                let view_origin = match model {
+                    None => input.camera.origin,
+                    Some(model) => local_point(input.camera.origin, model)?,
+                };
+                if dot3(view_origin, plane.normal) - plane.distance < -0.01 {
+                    return Ok(Vec::new());
+                }
+            }
+            if q1_sky.is_some() && input.source_sky.is_some() {
+                return Ok(vec![SceneOperation::Group(
+                    crate::submissions::SceneGroup {
+                        order: SceneGroupOrder::Sequence {
+                            phase: SequencePhase::Sky,
+                        },
+                        operations: self.legacy_q2_sky_operations(surface, input, model)?,
+                    },
+                )]);
+            }
+            if legacy_sky(material) {
+                return match q1_sky {
+                    Some(layers) => self.q1_sky_operations(surface, layers, input, model),
+                    None if material.is_q2() => Ok(vec![SceneOperation::Group(
+                        crate::submissions::SceneGroup {
+                            order: SceneGroupOrder::Sequence {
+                                phase: SequencePhase::Sky,
+                            },
+                            operations: self.legacy_q2_sky_operations(surface, input, model)?,
+                        },
+                    )]),
+                    None => Err(
+                        "Sky surface requires Q1 sky solid/overlay layers".to_string(),
+                    ),
+                };
+            }
         }
-        if legacy_sky(material) {
-            return match q1_sky {
-                Some(layers) => self.q1_sky_operations(surface, layers, input, model),
-                None => Err(
-                    "Sky surface requires Q1 sky solid/overlay layers (staged; Q2 sky images remain cross-crate)"
-                        .to_string(),
-                ),
-            };
+        if let Some(lightmap) = lightmap {
+            self.relight_surface(surface, input, material, lightmap, model)?;
         }
         let scale = match model {
             None => 1.0,
@@ -1149,6 +1385,111 @@ impl WorldScene {
         ))])
     }
 
+    /// `WorldScene.surfaceOperations` relight half in
+    /// `render/scene/world.ts`: only lights that can reach the face force
+    /// a rebuild; the rest leave the cached static lightmap valid.
+    /// Rebuilt pixels are queued for the image-owning caller.
+    fn relight_surface(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        material: &LegacyMaterial,
+        lightmap: &LegacyLightmapDef,
+        model: Option<&ViewModelTransform>,
+    ) -> Result<(), String> {
+        // Q2 fragment lighting replaces surface lights on Q2 faces.
+        let source_lights: &[SurfaceDynamicLight] = if material.is_q2() && input.q2_fragment_has_lights {
+            &[]
+        } else {
+            &input.surface_lights
+        };
+        let local_lights: Vec<SurfaceDynamicLight> = match model {
+            None => source_lights.to_vec(),
+            Some(model) => {
+                let scale = model_scale(model)?.abs();
+                source_lights
+                    .iter()
+                    .map(|light| {
+                        Ok::<_, String>(SurfaceDynamicLight {
+                            origin: f64_vec_of(local_point(f32_vec_of(light.origin), model)?),
+                            radius: light.radius / f64::from(scale),
+                            minimum: light.minimum / f64::from(scale),
+                            color: Vec3f64 {
+                                x: light.color.x * f64::from(scale),
+                                y: light.color.y * f64::from(scale),
+                                z: light.color.z * f64::from(scale),
+                            },
+                        })
+                    })
+                    .collect::<Result<_, String>>()?
+            }
+        };
+        let lights: Vec<SurfaceDynamicLight> = if lightmap.face.lighting.is_none() {
+            Vec::new()
+        } else {
+            local_lights
+                .iter()
+                .filter(|light| dynamic_light_reaches_face(&lightmap.face, light))
+                .copied()
+                .collect()
+        };
+        let mut styles: Vec<f64> = vec![self.q2_light_modulate];
+        for index in &lightmap.face.styles {
+            if *index == 255 {
+                break;
+            }
+            if material.is_q1() {
+                let value = input
+                    .q1_styles
+                    .get(*index as usize)
+                    .copied()
+                    .ok_or_else(|| format!("Scene world style {index} outside {}", input.q1_styles.len()))?;
+                styles.push(value);
+            } else {
+                let rgb = input
+                    .q2_styles
+                    .get(*index as usize)
+                    .map(|style| style.rgb)
+                    .ok_or_else(|| format!("Scene world style {index} outside {}", input.q2_styles.len()))?;
+                styles.push(rgb.x);
+                styles.push(rgb.y);
+                styles.push(rgb.z);
+            }
+        }
+        let reusable = lights.is_empty();
+        let mut cache = self.static_light_styles.borrow_mut();
+        let cached_matches = cache.get(&surface.index).is_some_and(|cached: &Vec<f64>| {
+            cached.len() == styles.len()
+                && cached
+                    .iter()
+                    .zip(styles.iter())
+                    .all(|(current, next)| current == next)
+        });
+        if reusable && cached_matches {
+            // `images.require(image)` / `images.require(direct)`: the
+            // caller already owns these registered images.
+            return Ok(());
+        }
+        cache.remove(&surface.index);
+        if reusable {
+            cache.insert(surface.index, styles);
+        }
+        drop(cache);
+        let built = if material.is_q1() {
+            build_q1_lightmap(&lightmap.face, &input.q1_styles, Some(lightmap.encoding), false, &lights)
+        } else {
+            build_q2_lightmap(&lightmap.face, &input.q2_styles, self.q2_light_modulate, "0", &lights)
+        };
+        let direct = direct_lightmap_pixels(&built);
+        self.pending_lightmap_uploads
+            .borrow_mut()
+            .push((surface.index, built.image));
+        self.pending_lightmap_uploads
+            .borrow_mut()
+            .push((surface.index, direct));
+        Ok(())
+    }
+
     fn legacy_batches(
         &self,
         input: &WorldViewInput,
@@ -1159,7 +1500,11 @@ impl WorldScene {
         cull: crate::submissions::CullMode,
         project: &dyn Fn(Vec3f64) -> Vec4f64,
     ) -> Vec<LegacyDrawBatch> {
-        let _ = model;
+        let fragment_lighting = if input.q2_fragment_has_lights {
+            Some(self.fragment_batch_lighting(surface, material, input, model))
+        } else {
+            None
+        };
         let context = LegacyMaterialDrawContext {
             entity_rgba: Some(input.entity_rgba),
             time: input.time,
@@ -1169,13 +1514,520 @@ impl WorldScene {
             q1_fog_active: input.q1_fog.is_some_and(|fog| fog.density > 0.0),
             q1_lightmap_encoding: BuiltLightmapEncoding::Rgb,
             translucent_lightmap: None,
-            fragment_lighting: None,
+            fragment_lighting,
             cull,
             depth_range: input.depth_range,
             project,
         };
-        let _ = surface;
         prepare_legacy_material_batches(material, &surface.geometry, &context)
+    }
+
+    /// `WorldScene.fragmentLights` + `worldArrays` in
+    /// `render/scene/world.ts`: modulated, shadow-filtered fragment
+    /// lights with per-vertex world positions/normals, texture pass.
+    fn fragment_batch_lighting(
+        &self,
+        surface: &WorldSurface,
+        material: &LegacyMaterial,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> BatchLighting {
+        let modulate = self.q2_light_modulate;
+        let lights: Vec<crate::submissions::Q2FragmentLight> = input
+            .q2_fragment_lights
+            .iter()
+            .filter(|light| {
+                !material.is_q1()
+                    || light.cone.is_some()
+                    || light.shadow != crate::submissions::Q2ShadowProjection::None
+            })
+            .map(|light| crate::submissions::Q2FragmentLight {
+                scale: light.scale * modulate,
+                ..light.clone()
+            })
+            .collect();
+        let (positions, normals) = world_arrays(&surface.geometry, model);
+        BatchLighting::Q2World {
+            pass: crate::submissions::Q2WorldPass::Texture,
+            atlas: input.q2_fragment_atlas.clone(),
+            lights: Rc::new(lights),
+            world_positions: positions,
+            normals,
+            shade_scale: None,
+        }
+    }
+
+    /// `WorldScene.q2SkyOperations` in `render/scene/world.ts`: Q2 sky
+    /// image faces at depth range [1, 1].
+    fn legacy_q2_sky_operations(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> Result<Vec<RenderOperation>, String> {
+        let sky = match (&input.source_sky, &input.q2_sky) {
+            (Some(sky), _) => sky.clone(),
+            (None, Some(sky)) => sky.clone(),
+            (None, None) => Q2SkyView {
+                images: self.q2_sky_images.clone(),
+                rotation: 0.0,
+                auto_rotate: false,
+                axis: Vec3f64 { x: 0.0, y: 0.0, z: 1.0 },
+            },
+        };
+        let project = self.sky_project(input, model);
+        let mut operations = vec![RenderOperation::DepthRange { range: [1.0, 1.0] }];
+        operations.extend(q2_sky_sides(&surface.geometry, f64_vec_of(input.camera.origin), &sky, input.time, &project)?);
+        operations.push(RenderOperation::DepthRange { range: input.depth_range });
+        Ok(operations)
+    }
+
+    fn sky_project(
+        &self,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> Box<dyn Fn(Vec3f64) -> Vec4> {
+        if input.world_space_batches && matches!(input.camera.clip, ClipKind::None) {
+            let _ = model;
+            Box::new(|point: Vec3f64| {
+                let world = f32_vec_of(point);
+                Vec4 { x: world.x, y: world.y, z: world.z, w: 1.0 }
+            })
+        } else {
+            let projector = create_view_projector(&input.camera, model).expect("sky projector");
+            Box::new(move |point: Vec3f64| projector.point(f32_vec_of(point)))
+        }
+    }
+
+    /// `WorldScene.skyOperations` in `render/scene/world.ts`: Q3
+    /// compiled-sky box faces from the outer images plus the cloud
+    /// geometry passes at depth range [1, 1]. With a source sky the
+    /// Q2 image path runs instead.
+    fn sky_operations(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        compiled: &CompiledMaterial,
+        model: Option<&ViewModelTransform>,
+        order: Option<SourceSurfaceOrder>,
+    ) -> Result<Vec<SceneOperation>, String> {
+        let group_order = match order {
+            None => SceneGroupOrder::Compiled {
+                material: compiled_facet(compiled),
+            },
+            Some(order) => {
+                let Some(material) = self.selected_material(surface) else {
+                    return Err("Source world surface lost its shader".to_string());
+                };
+                SceneGroupOrder::Source {
+                    material: material.clone(),
+                    source: order,
+                }
+            }
+        };
+        let operations = if input.source_sky.is_some() || input.q2_sky.is_some() {
+            self.legacy_q2_sky_operations(surface, input, model)?
+        } else {
+            let origin = input.camera.origin;
+            let origin_f64 = f64_vec_of(origin);
+            let far = (2048.0f64).max(f64::from(far_clip(origin, &self.bounds)));
+            let built = {
+                let mut builder = self.sky_builder.borrow_mut();
+                builder.clip(std::slice::from_ref(&surface.geometry), origin_f64);
+                builder.build(origin_f64, far)
+            };
+            let project = self.sky_project(input, model);
+            let mut operations = vec![RenderOperation::DepthRange { range: [1.0, 1.0] }];
+            if let Some(sky) = &compiled.registered.sky {
+                if let Some(outer) = &sky.outer {
+                    for face in &built.r#box {
+                        let name = sky_face_name(face.face)
+                            .ok_or_else(|| "Sky face is outside the cube".to_string())?;
+                        let image = outer.image(name);
+                        let strips: Vec<Vec<crate::submissions::SkyStripVertex>> = face
+                            .strips
+                            .iter()
+                            .map(|strip| {
+                                strip
+                                    .iter()
+                                    .map(|index| {
+                                        let vertex = face
+                                            .geometry
+                                            .vertices
+                                            .get(*index as usize)
+                                            .ok_or_else(|| "Sky face vertex is outside its geometry".to_string())?;
+                                        Ok(crate::submissions::SkyStripVertex {
+                                            position: project(vertex.position),
+                                            tex_coord: Vec2 {
+                                                x: vertex.tex_coord.x as f32,
+                                                y: vertex.tex_coord.y as f32,
+                                            },
+                                        })
+                                    })
+                                    .collect::<Result<_, String>>()
+                            })
+                            .collect::<Result<_, String>>()?;
+                        operations.push(RenderOperation::SkySide {
+                            image: RendererImage { ordinal: image.ordinal as u32 },
+                            color: Vec4 {
+                                x: input.identity_light as f32,
+                                y: input.identity_light as f32,
+                                z: input.identity_light as f32,
+                                w: 1.0,
+                            },
+                            strips,
+                        });
+                    }
+                }
+            }
+            if !built.clouds.indices.is_empty() {
+                let batches = self.cloud_batches(surface, compiled, &built.clouds, input, model)?;
+                operations.push(RenderOperation::Draw { batches });
+            }
+            operations.push(RenderOperation::DepthRange { range: input.depth_range });
+            operations
+        };
+        Ok(vec![SceneOperation::Group(
+            crate::submissions::SceneGroup { order: group_order, operations },
+        )])
+    }
+
+    fn cloud_batches(
+        &self,
+        surface: &WorldSurface,
+        compiled: &CompiledMaterial,
+        clouds: &MaterialGeometry,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+    ) -> Result<Vec<DrawBatch>, String> {
+        let projector = create_view_projector(&input.camera, model)?;
+        let project = |point: Vec3f64| projector_point(&projector, point);
+        let context = self.q3_base_context(surface, input, model, [1.0, 1.0], &project)?;
+        Ok(prepare_material_batches(compiled, clouds, &context)
+            .into_iter()
+            .map(|batch| legacy_batch_to_draw_batch(batch, false))
+            .collect())
+    }
+
+    /// Shared `MaterialDrawContext` for Q3 shader passes and sky clouds
+    /// (`WorldScene.materialContext` + `shaderOperations` context in
+    /// `render/scene/world.ts`, without fog volumes / fragment lightmaps).
+    fn q3_base_context<'a>(
+        &'a self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        model: Option<&ViewModelTransform>,
+        depth_range: [f64; 2],
+        project: &'a dyn Fn(Vec3f64) -> Vec4f64,
+    ) -> Result<MaterialDrawContext<'a>, String> {
+        let mirror = matches!(&input.camera.clip, ClipKind::Portal { mirror: true, .. });
+        let source_origin = f64_vec_of(input.camera.origin);
+        let local_origin = match model {
+            None => source_origin,
+            Some(model) => f64_vec_of(local_point(input.camera.origin, model)?),
+        };
+        Ok(MaterialDrawContext {
+            time: input.time,
+            time_offset: self.remap(surface).map(|remap| remap.time_offset).unwrap_or(0.0),
+            refdef_time: (input.time * 1000.0).trunc(),
+            shader_tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
+            deform_view: DeformView {
+                axis: deform_axis_of(&input.camera.axis),
+                mirror,
+                entity_axis: model.map(|model| deform_axis_of(&model.axis)),
+                non_normalized_axis: None,
+            },
+            projection_shadow: None,
+            render_text: input.render_text.clone(),
+            noise: &self.noise,
+            identity_light: input.identity_light,
+            entity_rgba: input.entity_rgba,
+            lighting: None,
+            view_origin: source_origin,
+            local_view_origin: local_origin,
+            dynamic_lights: None,
+            dynamic_light_batches: None,
+            model_lighting: None,
+            lightmap_lighting: None,
+            depth_range,
+            polygon_offset: Some((-1.0, -2.0)),
+            q1_fog: None,
+            fog: None,
+            project,
+        })
+    }
+
+    /// `WorldScene.prepareViews` in `render/scene/world.ts`: source Q3
+    /// allows a single portal child. Every split seat starts its own search.
+    /// The child reuses the parent's visibility set (prepared-input
+    /// form); per-surface frustum culling still runs under the child camera.
+    pub fn prepare_views(
+        &self,
+        input: &WorldViewInput,
+        portals: &[PortalEntity],
+        admission: Option<&mut WorldSurfaceAdmission>,
+    ) -> Result<Vec<PreparedWorldView>, String> {
+        if input.no_world_model {
+            return Ok(vec![self.prepare_view(input, admission)?]);
+        }
+        let mut result: Vec<PreparedWorldView> = Vec::new();
+        if matches!(input.camera.clip, ClipKind::None) && !portals.is_empty() {
+            let visible: Vec<&WorldSurface> = input
+                .visible_surfaces
+                .iter()
+                .filter_map(|index| self.surfaces.iter().find(|surface| surface.index == *index))
+                .collect();
+            for surface in visible {
+                let portal = self.portal_candidate(surface, input, portals)?;
+                let Some(child) = portal else { continue };
+                let mut child_input = input.clone();
+                child_input.camera = child.camera;
+                child_input.trailing_operations = Vec::new();
+                let mut child_admission = if input.source_view.is_some() {
+                    Some(create_world_surface_admission())
+                } else {
+                    None
+                };
+                result.push(self.prepare_view(&child_input, child_admission.as_mut())?);
+                break;
+            }
+        }
+        result.push(self.prepare_view(input, admission)?);
+        Ok(result)
+    }
+
+    fn portal_candidate(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        portals: &[PortalEntity],
+    ) -> Result<Option<crate::portal::PortalCamera>, String> {
+        let Some(plane) = surface.plane else { return Ok(None) };
+        let (sort, portal_range) = match &surface.kind {
+            WorldSurfaceKind::Q3 { compiled, .. } => (compiled.finished.sort as f64, compiled.material.portal_range),
+            WorldSurfaceKind::Legacy { .. } => {
+                let Some(material) = self.selected_material(surface) else { return Ok(None) };
+                (material.finished_sort, 0.0)
+            }
+        };
+        if sort != 1.0 {
+            return Ok(None);
+        }
+        let milliseconds = (input.time * 1000.0) as f32;
+        let Some(child) = portal_camera(&plane, portals, &input.camera, milliseconds, None)? else {
+            return Ok(None);
+        };
+        let vertices: Vec<PortalVertex> = surface
+            .geometry
+            .vertices
+            .iter()
+            .map(|vertex| PortalVertex {
+                position: f32_vec_of(vertex.position),
+                normal: f32_vec_of(vertex.normal),
+            })
+            .collect();
+        let indices: Vec<usize> = surface
+            .geometry
+            .indices
+            .iter()
+            .map(|index| *index as usize)
+            .collect();
+        if portal_surface_offscreen(&vertices, &indices, &input.camera, portal_range as f32, child.mirror)? {
+            return Ok(None);
+        }
+        Ok(Some(child))
+    }
+
+    /// `WorldScene.shadowModel` in `render/scene/world.ts`: brush models
+    /// use their real transformed, deformed surfaces.
+    pub fn shadow_model(
+        &self,
+        model: usize,
+        transform: &ViewModelTransform,
+        input: &WorldViewInput,
+    ) -> Result<ShadowCaster, String> {
+        let range = model_face_range(&self.model_ranges, model)?;
+        let meshes = self.shadow_meshes(range, transform, input, true)?;
+        Ok(shadow_caster(transform.origin, meshes))
+    }
+
+    /// `WorldScene.prepareShadows` in `render/scene/world.ts`: world
+    /// meshes are prepared once before color/model submission; the
+    /// static world is cached across frames until the material
+    /// generation changes.
+    pub fn prepare_shadows(
+        &self,
+        images: &crate::resources::SceneImageRegistry,
+        lights: &[SceneLight],
+        input: &WorldViewInput,
+        casters: &[ShadowCaster],
+        options: &ShadowAtlasOptions,
+    ) -> Result<PreparedShadows, String> {
+        if self.remap_generation.get() != self.static_shadow_world.borrow().as_ref().map(|cache| cache.generation).unwrap_or(u64::MAX) {
+            *self.static_shadow_world.borrow_mut() = None;
+        }
+        let range = self.worldspawn_range();
+        let needs_world = options.enabled
+            && lights.iter().any(|light| match light.profile {
+                SceneLightProfile::Q2 { cone, shadow, .. } => {
+                    light.radius > 0.0 && (cone.is_some() || matches!(shadow, Q2SceneShadow::Cast { .. }))
+                }
+                _ => false,
+            });
+        *self.shadow_meshes_vec.borrow_mut() = None;
+        if needs_world {
+            let cached_ok = self.static_shadow_world.borrow().as_ref().is_some_and(|cache| {
+                cache.first == range.first
+                    && cache.count == range.count
+                    && cache.generation == self.remap_generation.get()
+            });
+            if !cached_ok {
+                *self.static_shadow_world.borrow_mut() = None;
+                let mut static_world = true;
+                let mut meshes: Vec<ShadowMesh> = Vec::new();
+                for offset in 0..range.count {
+                    let surface = self
+                        .surfaces
+                        .iter()
+                        .find(|surface| surface.index == range.first + offset);
+                    let Some(surface) = surface else { continue };
+                    if let WorldSurfaceKind::Q3 { compiled, .. } = &surface.kind {
+                        if !compiled.material.deformations.is_empty() {
+                            static_world = false;
+                        }
+                    }
+                    if let Some(geometry) = self.shadow_geometry(surface, input, false)? {
+                        meshes.push(ShadowMesh {
+                            positions: geometry
+                                .vertices
+                                .iter()
+                                .map(|vertex| f32_vec_of(vertex.position))
+                                .collect(),
+                            indices: geometry
+                                .indices
+                                .iter()
+                                .map(|index| *index as u32)
+                                .collect(),
+                        });
+                    }
+                }
+                if static_world {
+                    let world = StaticShadowWorld::new(meshes);
+                    *self.static_shadow_world.borrow_mut() = Some(StaticShadowCache {
+                        first: range.first,
+                        count: range.count,
+                        generation: self.remap_generation.get(),
+                        world,
+                    });
+                } else {
+                    *self.shadow_meshes_vec.borrow_mut() = Some(meshes);
+                }
+            }
+        }
+        let mut all_casters: Vec<ShadowCaster> = casters.to_vec();
+        for inline in &input.inline_models {
+            if inline.casts_shadow {
+                all_casters.push(self.shadow_model(inline.model, &inline.transform, input)?);
+            }
+        }
+        {
+            let mut scene = self.shadow_scene.borrow_mut();
+            if scene.is_none() {
+                *scene = Some(Q2ShadowScene::new(images));
+            }
+            let scene = scene.as_mut().expect("shadow scene");
+            let prepared = if needs_world {
+                let cache = self.static_shadow_world.borrow();
+                if let Some(cache) = cache.as_ref() {
+                    scene.prepare(images, lights, &ShadowWorldInput::World(&cache.world), &all_casters, options)?
+                } else if let Some(meshes) = self.shadow_meshes_vec.borrow().as_ref() {
+                    scene.prepare(images, lights, &ShadowWorldInput::Meshes(meshes), &all_casters, options)?
+                } else {
+                    scene.prepare(images, lights, &ShadowWorldInput::Meshes(&[]), &all_casters, options)?
+                }
+            } else {
+                scene.prepare(images, lights, &ShadowWorldInput::Meshes(&[]), &all_casters, options)?
+            };
+            Ok(prepared)
+        }
+    }
+
+    fn shadow_meshes(
+        &self,
+        range: crate::world::ModelFaceRange,
+        transform: &ViewModelTransform,
+        input: &WorldViewInput,
+        entity: bool,
+    ) -> Result<Vec<ShadowMesh>, String> {
+        let mut meshes: Vec<ShadowMesh> = Vec::new();
+        for offset in 0..range.count {
+            let surface = self
+                .surfaces
+                .iter()
+                .find(|surface| surface.index == range.first + offset);
+            let Some(surface) = surface else { continue };
+            if let Some(geometry) = self.shadow_geometry(surface, input, entity)? {
+                let positions: Vec<Vec3> = geometry
+                    .vertices
+                    .iter()
+                    .map(|vertex| world_point(f32_vec_of(vertex.position), transform).unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 }))
+                    .collect();
+                meshes.push(ShadowMesh {
+                    positions,
+                    indices: geometry.indices.iter().map(|index| *index as u32).collect(),
+                });
+            }
+        }
+        Ok(meshes)
+    }
+
+    fn shadow_geometry(
+        &self,
+        surface: &WorldSurface,
+        input: &WorldViewInput,
+        entity: bool,
+    ) -> Result<Option<MaterialGeometry>, String> {
+        if let WorldSurfaceKind::Q3 { compiled, flare, .. } = &surface.kind {
+            if *flare {
+                return Ok(None);
+            }
+            let mirror = matches!(&input.camera.clip, ClipKind::Portal { mirror: true, .. });
+            let deform_view = DeformView {
+                axis: deform_axis_of(&input.camera.axis),
+                mirror,
+                entity_axis: None,
+                non_normalized_axis: None,
+            };
+            let time_offset = self.remap(surface).map(|remap| remap.time_offset).unwrap_or(0.0);
+            return shadow_material_geometry(
+                compiled,
+                &surface.geometry,
+                &deform_view,
+                input.time,
+                time_offset,
+                (input.time * 1000.0).trunc(),
+                &input.render_text,
+                &self.noise,
+                None,
+            );
+        }
+        let WorldSurfaceKind::Legacy { material, .. } = &surface.kind else {
+            return Ok(None);
+        };
+        if material.is_q1() {
+            let surface_kind = material.q1_surface().unwrap_or(Q1SurfaceKind::Ordinary);
+            if (surface_kind != Q1SurfaceKind::Ordinary && surface_kind != Q1SurfaceKind::Fence)
+                || material.alpha() < 1.0
+            {
+                return Ok(None);
+            }
+            return Ok(Some(surface.geometry.clone()));
+        }
+        let flags = to_int32(material.q2_flags());
+        if (flags & (4 | 8 | 128)) != 0 || (entity && (flags & (16 | 32)) != 0) {
+            return Ok(None);
+        }
+        Ok(Some(surface.geometry.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1222,10 +2074,7 @@ impl WorldScene {
             };
         }
         if compiled.finished.iterator.kind == MaterialIteratorKind::Sky {
-            return Err(
-                "Sky material requires sky-box/cloud geometry preparation (staged; see unresolved)"
-                    .to_string(),
-            );
+            return self.sky_operations(surface, input, compiled, model, order);
         }
         let own_lights: Vec<DynamicLight> = match effective_lights {
             Some(lights) => lights.to_vec(),
@@ -1238,17 +2087,6 @@ impl WorldScene {
         };
         let projector = create_view_projector(&input.camera, model)?;
         let mirror = matches!(&input.camera.clip, ClipKind::Portal { mirror: true, .. });
-        let deform_view = DeformView {
-            axis: deform_axis_of(&input.camera.axis),
-            mirror,
-            entity_axis: model.map(|model| deform_axis_of(&model.axis)),
-            non_normalized_axis: None,
-        };
-        let source_origin = f64_vec_of(input.camera.origin);
-        let local_origin = match model {
-            None => source_origin,
-            Some(model) => f64_vec_of(local_point(input.camera.origin, model)?),
-        };
         let projector = Rc::new(projector);
         let project = {
             let projector = projector.clone();
@@ -1275,30 +2113,8 @@ impl WorldScene {
                 cull,
             )
         };
-        let context = MaterialDrawContext {
-            time: input.time,
-            time_offset: self.remap(surface).map(|remap| remap.time_offset).unwrap_or(0.0),
-            refdef_time: (input.time * 1000.0).trunc(),
-            shader_tex_coord: Vec2f64 { x: 0.0, y: 0.0 },
-            deform_view,
-            projection_shadow: None,
-            render_text: input.render_text.clone(),
-            noise: &self.noise,
-            identity_light: input.identity_light,
-            entity_rgba: input.entity_rgba,
-            lighting: None,
-            view_origin: source_origin,
-            local_view_origin: local_origin,
-            dynamic_lights: None,
-            dynamic_light_batches: Some(&dyn_lights),
-            model_lighting: None,
-            lightmap_lighting: None,
-            depth_range: input.depth_range,
-            polygon_offset: Some((-1.0, -2.0)),
-            q1_fog: None,
-            fog: None,
-            project: &project,
-        };
+        let mut context = self.q3_base_context(surface, input, model, input.depth_range, &project)?;
+        context.dynamic_light_batches = Some(&dyn_lights);
         let mut batches: Vec<DrawBatch> = prepare_material_batches(compiled, &surface.geometry, &context)
             .into_iter()
             .map(|batch| legacy_batch_to_draw_batch(batch, false))
@@ -1527,8 +2343,9 @@ impl WorldScene {
                 .get(surface.shader as usize)
                 .map(|shader| shader.name.clone())
                 .unwrap_or_else(|| format!("textures/q3-{index}"));
-            // Sky surfaces keep the staged error path; the implicit
-            // material is a plain opaque stage.
+            // Sky surfaces are compiled by the caller's shader scripts;
+            // the implicit material is a plain opaque stage and never a
+            // sky iterator, so they take the regular emission path.
             let compiled = q3_implicit_material(&shader_name, index as u64);
             let plane = if surface.vertices.count >= 3 && surface.indices.count >= 3 {
                 q3_surface_plane(geometry, surface)
@@ -2349,6 +3166,7 @@ mod tests {
                 z: 255.0,
                 w: 255.0,
             }),
+            casts_shadow: true,
         }];
         let view = scene.prepare_view(&input, None).expect("view");
         let batches = draw_batches(&view.operations);
@@ -2392,6 +3210,7 @@ mod tests {
                 z: 255.0,
                 w: 0.0,
             }),
+            casts_shadow: true,
         }];
         let view = scene.prepare_view(&input, None).expect("view");
         let batches = draw_batches(&view.operations);

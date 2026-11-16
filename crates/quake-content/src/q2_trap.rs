@@ -113,6 +113,35 @@ pub fn held_spawnflags(held: bool) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`trap.ts`): think/touch/die dispatch.
+// ---------------------------------------------------------------------------
+
+/// Trap think callbacks: classic, rerelease, gib orbit.
+pub const TRAP_THINK_NAMES: &[&str] = &["Trap_Think", "rerelease/Trap_Think", "Trap_Gib_Think"];
+/// Trap die (explode).
+pub const TRAP_DIE_NAMES: &[&str] = &["trap_die"];
+/// Trap spawn model + loop.
+pub const TRAP_MODEL: &str = "models/weapons/z_trap/tris.md2";
+pub const TRAP_LOOP: &str = "weapons/traploop.wav";
+/// Trap mass for the foodcube count.
+pub const TRAP_FOOD_OFFSET: f64 = 24.0;
+
+/// Classic suck: static 32, speed 250/256; rerelease suck 48, caps 290/150.
+pub fn trap_suck_distance(distance: f64, rerelease: bool) -> bool {
+    distance < if rerelease { 48.0 } else { 32.0 }
+}
+
+/// Trap frame 5 countdown: wait 64 -> 19 then finish at 8.
+pub fn trap_wait_done(wait: i32) -> bool {
+    wait < WAIT_FLOOR
+}
+
+/// Trap air check: airborne traps tick but do not suck.
+pub fn trap_grounded(ground_null: bool) -> bool {
+    !ground_null
+}
+
 /// Trap bounds.
 pub const TRAP_BOUNDS_MIN: [f64; 3] = [-4.0, -4.0, 0.0];
 pub const TRAP_BOUNDS_MAX: [f64; 3] = [4.0, 4.0, 8.0];

@@ -128,6 +128,60 @@ pub fn tesla_knockback(is_monster: bool, flags: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`mines.ts`): prox + tesla think/touch/die dispatch.
+// Decision kernels only; the host performs create/schedule/damage.
+// ---------------------------------------------------------------------------
+
+/// Prox callbacks: think flight/open/seek/explode, touch land/field, die.
+pub const PROX_THINK: &[&str] = &["Prox_Think", "prox_open", "prox_seek", "Prox_Explode"];
+/// Tesla callbacks: think open/activate/active, touch lava, die.
+pub const TESLA_THINK: &[&str] = &["tesla_think", "tesla_activate", "tesla_think_active"];
+pub const PROX_TOUCH: &[&str] = &["prox_land", "Prox_Field_Touch"];
+pub const TESLA_TOUCH: &[&str] = &["tesla_lava"];
+pub const PROX_DIE: &[&str] = &["prox_die"];
+pub const TESLA_DIE: &[&str] = &["tesla_die"];
+
+/// Prox wait deadline after opening (strong 45s, else table by multiplier).
+pub fn prox_open_wait(multiplier: i32, strong: bool) -> f64 {
+    if strong {
+        STRONG_MINE_LIFE as f64
+    } else {
+        mine_life(multiplier) as f64
+    }
+}
+
+/// Prox open: frame 9 reached -> scan and wait `safe` seconds.
+pub fn prox_open_ready(frame: i32) -> bool {
+    frame >= PROX_OPEN_FRAME
+}
+
+/// Tesla open schedule: 3s delay, frames 0..14, skin at 10/12/14.
+pub const TESLA_OPEN_WAIT: f64 = 3.0;
+/// Tesla active lifetime.
+pub const TESLA_ACTIVE_LIFE: f64 = 30.0;
+
+/// Tesla open advances to activate past frame 14.
+pub fn tesla_open_done(frame: i32) -> bool {
+    frame > TESLA_OPEN_FRAMES
+}
+
+/// Tesla die with lava/blow: damage * 50, radius 200; sound when > 150.
+pub fn tesla_blow(damage: i32) -> (i32, i32, bool) {
+    let blown = damage * TESLA_BLOW_MULTIPLIER;
+    (blown, TESLA_RADIUS, blown > 150)
+}
+
+/// Prox explode sound gate: damage > 90.
+pub fn prox_explode_sound(damage: f64) -> bool {
+    damage > 90.0
+}
+
+/// Prox target eligibility: monster/player/damageable, alive, can take damage.
+pub fn prox_target(is_monster: bool, is_player: bool, damageable: bool, health: f64, sight_clear: bool) -> bool {
+    (is_monster || is_player || damageable) && health > 0.0 && sight_clear
+}
+
 /// Grenade effect origin: origin - velocity * 0.02.
 pub fn grenade_effect_origin(origin: [f64; 3], velocity: [f64; 3]) -> [f64; 3] {
     [

@@ -8,6 +8,7 @@
 //! `UnifiedChannel`.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -998,6 +999,283 @@ pub fn drain_transport_batch<T: crate::net_transports::DatagramTransport>(
         batch.push(payload);
     }
     batch
+}
+
+// ---------------------------------------------------------------------------
+// Download filesystem completion (`DownloadSink` in
+// `src/network/services/downloads.ts`): staged bytes land on disk
+// under a content root via real `std::fs` writes. The sink validates
+// the download name as a contained path, creates parent directories,
+// stages to `<name>.part`, then renames into place so readers never
+// observe a partial file.
+// ---------------------------------------------------------------------------
+
+/// Filesystem completion sink for client package downloads. Owns a
+/// content root; every published byte goes through `std::fs`.
+pub struct FsDownloadSink {
+    root: PathBuf,
+}
+
+impl FsDownloadSink {
+    /// Open a sink rooted at `root`. The root is created lazily on
+    /// first publish (parents are made on demand).
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+        }
+    }
+
+    /// Content root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Validate `name` as a contained download path and resolve it
+    /// under the root. Rejects absolute paths, `..` segments and
+    /// empty names.
+    fn contained(&self, name: &str) -> Result<PathBuf, String> {
+        if name.is_empty() || name.starts_with('/') || name.contains('\\') {
+            return Err("Invalid download path".to_string());
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for part in name.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                return Err("Invalid download path".to_string());
+            }
+            parts.push(part);
+        }
+        if parts.is_empty() {
+            return Err("Invalid download path".to_string());
+        }
+        Ok(self.root.join(parts.join("/")))
+    }
+
+    /// Publish `bytes` as `name`: create parent directories, write
+    /// the `.part` staging file, then rename into the final path.
+    pub fn publish(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let target = self.contained(name)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|cause| format!("Download directory failed: {cause}"))?;
+        }
+        let staged = target.with_extension("part");
+        std::fs::write(&staged, bytes)
+            .map_err(|cause| format!("Download staging failed: {cause}"))?;
+        std::fs::rename(&staged, &target)
+            .map_err(|cause| format!("Download publish failed: {cause}"))?;
+        Ok(())
+    }
+
+    /// Stage `bytes` without publishing (interrupted transfer).
+    /// Returns the staging path.
+    pub fn stage(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        let target = self.contained(name)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|cause| format!("Download directory failed: {cause}"))?;
+        }
+        let staged = target.with_extension("part");
+        std::fs::write(&staged, bytes)
+            .map_err(|cause| format!("Download staging failed: {cause}"))?;
+        Ok(staged)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q2 native family loop variant (`q2.ts` `Q2ClientNetwork` over
+// `net_transports::DatagramTransport`, bridged through
+// `RemoteApplicationHost` admission/frontend lifecycle in
+// `remote-application.ts`): the Q2 wire lane lives in
+// `crate::net_transports::Q2ClientNetwork`; this loop is the
+// `RemoteApplicationHost` bridge that ties its handshake/channel
+// stepping to the host directory, primary promotion and frontend
+// binding instead of the unified lane.
+// ---------------------------------------------------------------------------
+
+/// Q2 native family loop: a [`crate::net_transports::Q2ClientNetwork`]
+/// wire lane plus the [`RemoteApplicationHost`] directory that admits
+/// the seat, binds the world frontend and retires peers in order.
+pub struct Q2FamilyLoop<T: crate::net_transports::DatagramTransport> {
+    client: crate::net_transports::Q2ClientNetwork<T>,
+    host: RemoteApplicationHost,
+    remote: quake_network::endpoint::NetworkAddress,
+}
+
+impl<T: crate::net_transports::DatagramTransport> Q2FamilyLoop<T> {
+    /// Wrap a live Q2 client in the host bridge bound to `remote`.
+    pub fn new(
+        client: crate::net_transports::Q2ClientNetwork<T>,
+        host: RemoteApplicationHost,
+        remote: quake_network::endpoint::NetworkAddress,
+    ) -> Self {
+        Self {
+            client,
+            host,
+            remote,
+        }
+    }
+
+    /// Bound server address.
+    pub fn remote(&self) -> &quake_network::endpoint::NetworkAddress {
+        &self.remote
+    }
+
+    /// Underlying Q2 wire lane.
+    pub fn client(&self) -> &crate::net_transports::Q2ClientNetwork<T> {
+        &self.client
+    }
+
+    /// Mutable wire lane (submit moves through this).
+    pub fn client_mut(&mut self) -> &mut crate::net_transports::Q2ClientNetwork<T> {
+        &mut self.client
+    }
+
+    /// Host directory (admission, seats, frontend, advance).
+    pub fn host(&self) -> &RemoteApplicationHost {
+        &self.host
+    }
+
+    /// Mutable host directory.
+    pub fn host_mut(&mut self) -> &mut RemoteApplicationHost {
+        &mut self.host
+    }
+
+    /// One Q2 loop tick: drive the handshake/channel once, then
+    /// cross the host frame boundary. Returns the wire commands the
+    /// client polled (normally empty; the Q2 lane carries moves on
+    /// submit, commands flow through the client host seam).
+    pub fn step(&mut self, now: i64) -> Vec<crate::net_transports::InputCommand> {
+        let commands = self.client.poll(now);
+        let _ = self.host.advance();
+        commands
+    }
+
+    /// Submit one local-seat move batch through the Q2 lane.
+    pub fn submit(
+        &mut self,
+        commands: &[crate::net_transports::InputCommand],
+        now: i64,
+    ) -> Result<(), String> {
+        self.client.submit(commands, now)
+    }
+
+    /// Retire the Q2 lane first, then the host directory.
+    pub fn close(&mut self) {
+        self.client.close();
+        self.host.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified live session (`unified-client.ts` `UnifiedClientNetwork` +
+// `remote-unified.ts` replica, with `unified-component-publication.ts`
+// / `unified-native-consumer.ts` component live state): one retained
+// session that drives the wire lane across polls while holding the
+// component publisher and native consumers live (revisions and frames
+// advance across ticks instead of single-shot projection calls).
+// ---------------------------------------------------------------------------
+
+/// Live unified session: the authenticated datagram lane plus the
+/// component publisher/consumer set held across polls.
+pub struct UnifiedLiveSession {
+    session: UnifiedRemoteSession,
+    publisher: crate::sim_remote_families::UnifiedComponentPublisher,
+    consumers: crate::sim_remote_families::UnifiedNativeConsumers,
+}
+
+impl UnifiedLiveSession {
+    /// Open a live session for `userinfo`.
+    pub fn new(userinfo: impl Into<String>) -> Self {
+        Self {
+            session: UnifiedRemoteSession::new(userinfo),
+            publisher: crate::sim_remote_families::UnifiedComponentPublisher::new(),
+            consumers: crate::sim_remote_families::UnifiedNativeConsumers::new(),
+        }
+    }
+
+    /// Wire lane.
+    pub fn session(&self) -> &UnifiedRemoteSession {
+        &self.session
+    }
+
+    /// Mutable wire lane.
+    pub fn session_mut(&mut self) -> &mut UnifiedRemoteSession {
+        &mut self.session
+    }
+
+    /// Component publisher (reliable cursor).
+    pub fn publisher(&self) -> &crate::sim_remote_families::UnifiedComponentPublisher {
+        &self.publisher
+    }
+
+    /// Component publisher, mutable.
+    pub fn publisher_mut(
+        &mut self,
+    ) -> &mut crate::sim_remote_families::UnifiedComponentPublisher {
+        &mut self.publisher
+    }
+
+    /// Native component consumers.
+    pub fn consumers(&self) -> &crate::sim_remote_families::UnifiedNativeConsumers {
+        &self.consumers
+    }
+
+    /// Native component consumers, mutable.
+    pub fn consumers_mut(
+        &mut self,
+    ) -> &mut crate::sim_remote_families::UnifiedNativeConsumers {
+        &mut self.consumers
+    }
+
+    /// Step the wire lane once over `incoming` datagrams.
+    pub fn poll(&mut self, incoming: &[Vec<u8>], now: u64) -> Result<RemotePollOutcome, String> {
+        self.session.poll(incoming, now)
+    }
+
+    /// Project component sources through the live publisher.
+    pub fn project(
+        &mut self,
+        sources: &[quake_persistence::unified_components::UnifiedComponentSource],
+        native_changed: bool,
+        native_frame_count: usize,
+    ) -> Result<crate::sim_remote_families::UnifiedComponentProjection, String> {
+        self.publisher
+            .project(sources, native_changed, native_frame_count)
+    }
+
+    /// Live admitted owners with a frame (consumer `sources`).
+    pub fn live_sources(&self) -> Result<Vec<quake_contracts::identity::ProviderId>, String> {
+        self.consumers.sources()
+    }
+
+    /// Admit a reliable native revision through the live consumers.
+    pub fn admit_update(
+        &mut self,
+        update: &quake_persistence::unified_components::UnifiedComponentUpdate,
+    ) -> Result<(), String> {
+        self.consumers.prepare_update(update)
+    }
+
+    /// Admit a volatile native frame through the live consumers.
+    pub fn admit_frame(
+        &mut self,
+        frames: &[quake_persistence::unified_components::UnifiedNativeFrame],
+        viewer: &quake_contracts::identity::ActorId,
+        frame_count: usize,
+        legacy_camera: Option<&crate::sim_remote_families::UnifiedNativeCamera>,
+    ) -> Result<bool, String> {
+        self.consumers
+            .prepare(frames, viewer, frame_count, legacy_camera)
+    }
+
+    /// Retire the session lane and the consumer set.
+    pub fn close(&mut self) {
+        self.session.close();
+        self.consumers.close();
+    }
 }
 
 // ---------------------------------------------------------------------------

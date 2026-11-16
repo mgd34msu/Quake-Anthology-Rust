@@ -1032,6 +1032,128 @@ impl QcMovementHost {
         }
         Ok(())
     }
+
+    /// `runThink` in `quakec-source.ts` (q1-netquake clock): due-gated
+    /// think invoke; `Ok(true)` means the think fired. The due gate
+    /// is `thinkCallbackTime` for `q1-netquake`: `due <= time +
+    /// elapsed` with callback time `max(due, time)`; due `<= 0` never
+    /// fires. The invoke saves `self`/`other` and restores them
+    /// after, with `other = 0` and `time` set to the callback time
+    /// (QuakeCSource `invoke` leaves `time` at the callback time).
+    pub fn run_think(
+        &self,
+        machine: &mut QcMachine,
+        actor: &OwnedActor,
+        frame_time: f32,
+        frame_elapsed: f32,
+    ) -> Result<bool, QcFault> {
+        let Some(slot) = self.slot_of(actor.id()) else {
+            return Ok(false);
+        };
+        let reference = machine.entity_reference(slot)? as i64;
+        let due = machine.entity_float(reference, "nextthink")?;
+        if due <= 0.0 || due > frame_time + frame_elapsed {
+            return Ok(false);
+        }
+        let callback_time = due.max(frame_time);
+        machine.set_entity_float(reference, "nextthink", 0.0)?;
+        let callback = machine.entity_int(reference, "think")?;
+        let self_word = machine.global_offset("self")?;
+        let other_word = machine.global_offset("other")?;
+        let time_word = machine.global_offset("time")?;
+        let saved_self = machine.get_int(self_word);
+        let saved_other = machine.get_int(other_word);
+        machine.set_int(self_word, reference as i32);
+        machine.set_int(other_word, 0);
+        machine.set_float(time_word, callback_time);
+        let result = machine.execute(callback as usize, 0);
+        machine.set_int(self_word, saved_self);
+        machine.set_int(other_word, saved_other);
+        result?;
+        Ok(true)
+    }
+
+    /// `checkWaterTransition` in `quakec-source.ts`:
+    /// `q1WaterTransition` (`movement/q1/water-transition.ts`) over
+    /// the origin contents, writing `watertype`/`waterlevel`. `splash`
+    /// runs when the `misc/h2ohit1.wav` event fires (the caller
+    /// passes the precache-checked sound leg; TS prints when the
+    /// sound is not precached).
+    pub fn check_water_transition(
+        &self,
+        machine: &mut QcMachine,
+        actor: &OwnedActor,
+        splash: &dyn Fn(&ActorId),
+    ) -> Result<(), QcFault> {
+        let Some(slot) = self.slot_of(actor.id()) else {
+            return Ok(());
+        };
+        let reference = machine.entity_reference(slot)? as i64;
+        let origin = machine.entity_vector(reference, "origin")?;
+        let contents = self.contents(
+            actor.id(),
+            Vec3 {
+                x: origin[0],
+                y: origin[1],
+                z: origin[2],
+            },
+        );
+        let previous = machine.entity_float(reference, "watertype")?;
+        let (water_type, water_level, is_splash) = if previous == 0.0 {
+            (contents, 1.0f32, false)
+        } else if contents <= -3 {
+            (contents, 1.0, previous == -1.0)
+        } else {
+            (-1, contents as f32, previous != -1.0)
+        };
+        if is_splash {
+            splash(actor.id());
+        }
+        machine.set_entity_float(reference, "watertype", water_type as f32)?;
+        machine.set_entity_float(reference, "waterlevel", water_level)?;
+        Ok(())
+    }
+
+    /// `moveQ1Noclip` in `actor-execution.ts`: origin/angles
+    /// integrate velocity/angular velocity over the elapsed time
+    /// through the entity words, then relink the slot.
+    pub fn move_q1_noclip(
+        &self,
+        machine: &mut QcMachine,
+        actor: &OwnedActor,
+        angular: Vec3,
+        elapsed_seconds: f32,
+    ) -> Result<(), QcFault> {
+        let Some(slot) = self.slot_of(actor.id()) else {
+            return Ok(());
+        };
+        let Some((origin, _bounds)) = (self.world.bodies_read)(actor.id()) else {
+            return Ok(());
+        };
+        let reference = machine.entity_reference(slot)? as i64;
+        let velocity = machine.entity_vector(reference, "velocity")?;
+        let angles = machine.entity_vector(reference, "angles")?;
+        machine.set_entity_vector(
+            reference,
+            "origin",
+            [
+                origin.x + velocity[0] * elapsed_seconds,
+                origin.y + velocity[1] * elapsed_seconds,
+                origin.z + velocity[2] * elapsed_seconds,
+            ],
+        )?;
+        machine.set_entity_vector(
+            reference,
+            "angles",
+            [
+                angles[0] + angular.x * elapsed_seconds,
+                angles[1] + angular.y * elapsed_seconds,
+                angles[2] + angular.z * elapsed_seconds,
+            ],
+        )?;
+        (self.world.link)(slot);
+        Ok(())
+    }
 }
 
 /// `createQcMovementBindings` in `movement-host.ts`:

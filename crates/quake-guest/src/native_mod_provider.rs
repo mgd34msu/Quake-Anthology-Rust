@@ -1032,6 +1032,9 @@ pub struct ProviderLifecycle {
     input_scopes: usize,
     lifecycle: bool,
     pending_releases: Vec<ActorId>,
+    /// Restored projection table (`projections` in TS): first-set
+    /// order, re-seeded from the checkpoint snapshot on restore.
+    projections: Vec<(ActorId, usize)>,
 }
 
 impl ProviderLifecycle {
@@ -1047,6 +1050,7 @@ impl ProviderLifecycle {
             input_scopes: 0,
             lifecycle: false,
             pending_releases: Vec::new(),
+            projections: Vec::new(),
         }
     }
 
@@ -1199,6 +1203,19 @@ impl ProviderLifecycle {
         &self.pending_releases
     }
 
+    /// Restored projections (`projections` in TS): slot per actor.
+    pub fn projections(&self) -> &[(ActorId, usize)] {
+        &self.projections
+    }
+
+    /// Projection slot for an actor, if projected.
+    pub fn projection_of(&self, actor: &ActorId) -> Option<usize> {
+        self.projections
+            .iter()
+            .find(|(entry, _)| entry == actor)
+            .map(|(_, slot)| *slot)
+    }
+
     /// `releasePending` in `native-mod-provider.ts`: drain the
     /// queued actors in first-queued order unless a callback frame
     /// or a lifecycle is active or the provider is closed (the TS
@@ -1258,6 +1275,38 @@ impl ProviderLifecycle {
             return Err(error);
         }
         Ok(results)
+    }
+
+    /// `releasePending` with the owned-actor head: TS runs
+    /// `this.owned?.drainReleases()` before the per-actor drain;
+    /// a drain failure propagates before any pending release
+    /// runs. Delegates to `release_pending` after draining.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_pending_with_owned(
+        &mut self,
+        owned: &mut crate::native_mod_actors::NativeModActors,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        has_client: &dyn Fn(&ActorId) -> bool,
+        cleanup: &dyn Fn(&ActorId),
+        instruction_budget: u64,
+    ) -> Result<Vec<Vec<f64>>, String> {
+        owned.drain_releases()?;
+        self.release_pending(
+            runner,
+            state,
+            memory,
+            run_slice,
+            image_base,
+            exports,
+            has_client,
+            cleanup,
+            instruction_budget,
+        )
     }
 
     /// `checkpoint`: owner-stamped snapshot of the ready provider.
@@ -1348,11 +1397,44 @@ impl ProviderLifecycle {
         // `seed(actor, slot, false)`; our dispatch stores the slot
         // table host-side, so this leg validates liveness shape
         // (slot < capacity) via `validate_checkpoint_snapshot` above
-        // and marks the provider ready for dispatch.
+        // and marks the provider ready for dispatch. The live
+        // projection table is seeded by `restore_seeded`.
         // TS `restore` also clears `pendingReleases`.
         self.pending_releases.clear();
         self.restoring = true;
         self.ready = true;
+        Ok(snapshot)
+    }
+
+    /// `restore(record)` with projection seeding (`restore`
+    /// tail in TS): after lifecycle validation, resolve every
+    /// saved projection actor first (all must be available), then
+    /// clear the projection table, bind each actor to its slot,
+    /// and run the hosted `seed(actor, slot, false)` leg per
+    /// entry. `resolve` is the `referenceSaved` leg (None = the
+    /// saved actor is unavailable).
+    pub fn restore_seeded(
+        &mut self,
+        record: &ProviderCheckpoint,
+        declaration: &NativeModDeclaration,
+        resolve: &dyn Fn(&SavedActorRef) -> Option<ActorId>,
+        seed: &dyn Fn(&ActorId, usize),
+    ) -> Result<NativeModCheckpointSnapshot, String> {
+        let snapshot = self.restore(record, declaration)?;
+        let mut resolved = Vec::with_capacity(snapshot.actors.len());
+        for entry in &snapshot.actors {
+            if entry.slot < 0 {
+                return Err("Invalid native mod actor checkpoint".to_string());
+            }
+            let actor = resolve(&entry.actor)
+                .ok_or("Saved native projection actor is unavailable".to_string())?;
+            resolved.push((actor, entry.slot as usize));
+        }
+        self.projections.clear();
+        for (actor, slot) in &resolved {
+            self.projections.push((actor.clone(), *slot));
+            seed(actor, *slot);
+        }
         Ok(snapshot)
     }
 

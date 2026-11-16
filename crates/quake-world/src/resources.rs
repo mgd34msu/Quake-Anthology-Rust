@@ -47,6 +47,10 @@ impl ResourceScope {
         self.closed
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn assert_open(&self) -> Result<(), String> {
         if self.closed {
             return Err(format!("{} is closed", self.name));

@@ -838,6 +838,92 @@ pub fn mover_wiring(classname: &str) -> Option<(Vec<&'static str>, Vec<&'static 
 /// Rogue killtarget damage kernel (100000, `KILL_DAMAGE`).
 pub const MOVER_KILL_DAMAGE: f64 = 100000.0;
 
+// ---------------------------------------------------------------------------
+// Weapon projectile specs missing from the bolt table above (player.ts fire).
+// ---------------------------------------------------------------------------
+
+/// Tracker bolt spec: speed 1000, live light request 0x4000000.
+pub fn tracker_spec(damage: f64) -> ProjectileSpec {
+    ProjectileSpec {
+        classname: "tracker",
+        damage,
+        radius: 0.0,
+        health: 0.0,
+    }
+}
+
+/// Heat beam: hitscan, no entity (host traces).
+pub const HEATBEAM_RANGE: f64 = 8192.0;
+
+/// Chainfist: melee trace, no projectile entity.
+pub const CHAINFIST_REACH: f64 = 64.0;
+
+/// Projectile entity classnames for `Q2Foundation` registration.
+pub const PROJECTILE_CLASSNAMES: &[&str] = &[
+    "ionripper",
+    "blaster2",
+    "plasma",
+    "flechette",
+    "tracker",
+    "prox",
+    "prox_mine",
+    "tesla",
+    "tesla_mine",
+    "nuke",
+    "food_cube_trap",
+    "htrap",
+    "trap",
+    "sphere",
+    "doppleganger",
+    "doppleganger_body",
+    "dm_dball_ball",
+    "dm_dball_goal",
+    "dm_dball_speed_change",
+    "dm_dball_ball_start",
+    "dm_dball_team1_start",
+    "dm_dball_team2_start",
+    "dm_tag_token",
+    "bad_area",
+    "prox_field",
+    "tesla trigger",
+];
+
+/// Live projectile registration rows: (classname, think seed, touch seed, die seed).
+pub fn live_projectile_registrations() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("ionripper", "ionSparks", "ionTouch", "tracker_explosion"),
+        ("plasma", "freeProjectile", "plasmaTouch", "tracker_explosion"),
+        ("flechette", "freeProjectile", "flechetteTouch", "tracker_explosion"),
+        ("blaster2", "freeProjectile", "greenTouch", "tracker_explosion"),
+        ("tracker", "trackerFly", "trackerTouch", "tracker_explosion"),
+        ("prox", "prox_open", "prox_land", "prox_die"),
+        ("tesla", "tesla_think", "tesla_lava", "tesla_die"),
+        ("nuke", "Nuke_Think", "nuke_bounce", "nuke_die"),
+        ("food_cube_trap", "rerelease/Trap_Think", "", "trap_die"),
+        ("htrap", "Trap_Think", "", "trap_die"),
+        ("sphere", "sphere_think_explode", "hunter_touch", "sphere_explode"),
+        ("doppleganger", "doppleganger_timeout", "", "doppleganger_die"),
+        ("dm_dball_ball", "DBall_BallRespawn", "DBall_BallTouch", "DBall_BallDie"),
+        ("dm_tag_token", "Tag_Respawn", "Tag_TouchItem", ""),
+    ]
+}
+
+/// Register projectile/mode classnames into a foundation.
+pub fn register_missionpack_projectiles<H: crate::q2_runtime::Q2Host>(
+    foundation: &mut crate::q2_runtime::Q2Foundation<H>,
+) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    let rows = live_projectile_registrations();
+    for (classname, _, _, _) in &rows {
+        foundation.register_classname(classname);
+    }
+    rows
+}
+
+/// Whether a classname is a live projectile/mode spawn.
+pub fn is_live_projectile(classname: &str) -> bool {
+    PROJECTILE_CLASSNAMES.contains(&classname)
+}
+
 /// Foundation registration: (classname, species-known, mover-known) so the
 /// host can split work between `q2_missionpack_species` / movers / fallback.
 pub fn foundation_registration(classname: &str) -> (bool, bool, bool) {

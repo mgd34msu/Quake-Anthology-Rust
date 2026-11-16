@@ -131,6 +131,38 @@ pub fn warn_interval(wait: f64, now: f64) -> f64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`nuke.ts`): think/touch/die dispatch.
+// ---------------------------------------------------------------------------
+
+/// Nuke think: `Nuke_Think` (warn/flash) then `Nuke_Quake` (rumble/push).
+pub const NUKE_THINK_NAMES: &[&str] = &["Nuke_Think", "Nuke_Quake"];
+/// Nuke touch/die.
+pub const NUKE_TOUCH_NAMES: &[&str] = &["nuke_bounce"];
+pub const NUKE_DIE_NAMES: &[&str] = &["nuke_die"];
+
+/// Nuke wait deadline.
+pub fn nuke_deadline(now: f64) -> f64 {
+    now + FUSE
+}
+
+/// Warn interval: 0.3 within 3s of the fuse, else 0.5 (mid) / 1 (far).
+pub fn nuke_warn_interval(wait: f64, now: f64) -> f64 {
+    let remaining = wait - now;
+    if remaining <= 3.0 {
+        WARN_NEAR
+    } else if remaining <= 6.0 {
+        WARN_MID
+    } else {
+        WARN_FAR
+    }
+}
+
+/// Blast applies to a target inside twice the radius.
+pub fn nuke_nearby(distance: f64, radius: f64) -> bool {
+    distance <= radius * NEARBY_FACTOR
+}
+
 /// Blast player flag.
 pub const BLIND_TARGET_FLAG: i32 = 0x10000;
 /// Blast radius multiplier for nearby scan.

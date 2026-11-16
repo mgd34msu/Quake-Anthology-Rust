@@ -303,6 +303,43 @@ pub enum PusherMoveKind {
     Rotate,
 }
 
+/// Non-pusher service legs for `executeQuakeCPhysics`
+/// (`actor-execution.ts`): the `QuakeCSource` think/water legs,
+/// the shared physics step, and the noclip motion. The caller
+/// binds these to the movement host (`run_think`,
+/// `check_water_transition`, `move_q1_noclip`) and the shared
+/// physics step; `None` from `motion_angular` means no body or
+/// no motion (the TS `body === null` / `motion === null` gate).
+pub struct QuakeCPhysicsLegs<'a> {
+    /// `source.runThink(actor, frame)`.
+    pub run_think: &'a dyn Fn(&OwnedActor) -> Result<(), QcFault>,
+    /// `source.checkWaterTransition(actor)`.
+    pub check_water: &'a dyn Fn(&OwnedActor) -> Result<(), QcFault>,
+    /// `context.physics.step(actor, elapsed)`.
+    pub physics_step: &'a dyn Fn(&OwnedActor, f32) -> Result<(), QcFault>,
+    /// `source.motion(actor, body)` angular velocity.
+    pub motion_angular: &'a dyn Fn(&OwnedActor) -> Option<Vec3>,
+    /// `moveQ1Noclip(actor, angularVelocity, elapsed)`.
+    pub noclip: &'a dyn Fn(&OwnedActor, Vec3, f32) -> Result<(), QcFault>,
+}
+
+/// Outcome of `executeQuakeCPhysics` (`actor-execution.ts`).
+/// `None` covers both the foreign-actor gate and the
+/// `executeQuakeCActor` skips (reserved client, think gate).
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuakeCPhysicsOutcome {
+    None,
+    Pusher(PusherResult),
+    /// Movetype 4 or 5/6/9/10 post-think physics step ran.
+    Step,
+    /// Movetype 0, or the actor died inside think.
+    ThinkOnly,
+    /// Movetype 8 noclip integration ran.
+    NoClip,
+    /// Movetype 8 with no body / no motion.
+    NoClipIdle,
+}
+
 /// `Q1_MOVE_*` ids in `movement/q1/types.ts`: NONE 0, WALK 3,
 /// PUSH 7, NOCLIP 8, `FL_ONGROUND` 512.
 const Q1_MOVE_NONE: f32 = 0.0;
@@ -934,6 +971,95 @@ impl QcPusherHost {
             return Ok(removed_result(&input.actor, result.moved));
         }
         Ok(result)
+    }
+
+    /// Full `executeQuakeCPhysics` movetype dispatch
+    /// (`actor-execution.ts`, non-pusher legs included): pusher
+    /// (7) steps through this host's `step_q1_pusher`; the other
+    /// movetypes dispatch through `legs` with the exact TS
+    /// ordering:
+    /// - 4 (`STEP`): physics step, then think when live, then
+    ///   water transition when live;
+    /// - 0/5/6/8/9/10: think first, early return when dead or
+    ///   movetype 0, then noclip (8, via `motion_angular`) or
+    ///   the physics step;
+    /// - anything else fails with the TS source message.
+    /// `Ok(QuakeCPhysicsOutcome::None)` means the actor is
+    /// foreign (no source slot, `readMoveType` null).
+    pub fn execute_quake_c_physics(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+        legs: &QuakeCPhysicsLegs,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        let Some(slot) = self.slot_of(actor.id()) else {
+            return Ok(QuakeCPhysicsOutcome::None);
+        };
+        let reference = machine.entity_reference(slot)? as i64;
+        let move_type = machine.entity_float(reference, "movetype")?;
+        if move_type == Q1_MOVE_PUSH {
+            let result = self.step_q1_pusher(
+                machine,
+                physical,
+                &MoveInput {
+                    actor: actor.id().clone(),
+                    elapsed_seconds,
+                    movement: PusherMoveKind::Translate,
+                },
+            )?;
+            return Ok(QuakeCPhysicsOutcome::Pusher(result));
+        }
+        if move_type == 4.0 {
+            (legs.physics_step)(actor, elapsed_seconds)?;
+            if (self.world.is_live)(actor.id()) {
+                (legs.run_think)(actor)?;
+            }
+            if (self.world.is_live)(actor.id()) {
+                (legs.check_water)(actor)?;
+            }
+            return Ok(QuakeCPhysicsOutcome::Step);
+        }
+        if [Q1_MOVE_NONE, 5.0, 6.0, Q1_MOVE_NOCLIP, 9.0, 10.0].contains(&move_type) {
+            (legs.run_think)(actor)?;
+            if !(self.world.is_live)(actor.id()) || move_type == Q1_MOVE_NONE {
+                return Ok(QuakeCPhysicsOutcome::ThinkOnly);
+            }
+            if move_type == Q1_MOVE_NOCLIP {
+                return Ok(match (legs.motion_angular)(actor) {
+                    Some(angular) => {
+                        (legs.noclip)(actor, angular, elapsed_seconds)?;
+                        QuakeCPhysicsOutcome::NoClip
+                    }
+                    None => QuakeCPhysicsOutcome::NoClipIdle,
+                });
+            }
+            (legs.physics_step)(actor, elapsed_seconds)?;
+            return Ok(QuakeCPhysicsOutcome::Step);
+        }
+        Err(machine.fail(&format!(
+            "Unsupported nonclient QuakeC movetype {move_type}"
+        )))
+    }
+
+    /// `executeQuakeCActor` (`actor-execution.ts`): reserved
+    /// clients skip, the actor think gate (`run_actor_once`)
+    /// runs, then movetype dispatch.
+    pub fn execute_quake_c_actor(
+        &self,
+        machine: &mut QcMachine,
+        physical: &QcPhysicalServices,
+        actor: &OwnedActor,
+        elapsed_seconds: f32,
+        reserved_client: &dyn Fn(&OwnedActor) -> bool,
+        run_actor_once: &dyn Fn(&OwnedActor) -> bool,
+        legs: &QuakeCPhysicsLegs,
+    ) -> Result<QuakeCPhysicsOutcome, QcFault> {
+        if reserved_client(actor) || !run_actor_once(actor) {
+            return Ok(QuakeCPhysicsOutcome::None);
+        }
+        self.execute_quake_c_physics(machine, physical, actor, elapsed_seconds, legs)
     }
 
     /// `executeQuakeCPhysics` pusher path

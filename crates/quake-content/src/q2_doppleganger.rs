@@ -91,6 +91,36 @@ pub fn body_spawn_point(start: [f64; 3]) -> [f64; 3] {
     [start[0], start[1], start[2] + BODY_Z_OFFSET]
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`doppleganger.ts`): think/touch/die + fire dispatch.
+// ---------------------------------------------------------------------------
+
+/// Doppler callbacks.
+pub const DOPPLE_THINK_NAMES: &[&str] = &["doppleganger_timeout", "body_think"];
+pub const DOPPLE_PAIN_NAMES: &[&str] = &["doppleganger_pain"];
+pub const DOPPLE_DIE_NAMES: &[&str] = &["doppleganger_die"];
+/// Doppler classnames.
+pub const DOPPLE_CLASSNAME: &str = "doppleganger";
+pub const DOPPLE_BODY_CLASSNAME: &str = "doppleganger_body";
+/// Spawn clearance radius (32) and ground clearance (64).
+pub const DOPPLE_CLEARANCE: i32 = 32;
+pub const DOPPLE_GROUND: i32 = 64;
+
+/// Doppler `use`: spawn point 48 forward then clearance checks; item consumed.
+pub fn dopple_spawn_ok(clearance: bool, ground: bool, inventory: bool) -> bool {
+    clearance && ground && inventory
+}
+
+/// Body jitter: random yaw below 0.1 once the timestamp is due.
+pub fn dopple_jitter(timestamp: f64, now: f64, random: f64) -> bool {
+    timestamp < now && random < JITTER_CHANCE
+}
+
+/// Retaliation sphere by distance (hunter past 768, else vengeance).
+pub fn dopple_retaliate(distance: f64) -> &'static str {
+    retaliation_kind(distance)
+}
+
 /// Jitter eligibility: timestamp due and random below 0.1.
 pub fn jitter_due(timestamp: f64, now: f64, random: f64) -> bool {
     timestamp < now && random < JITTER_CHANCE

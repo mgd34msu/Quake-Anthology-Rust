@@ -122,6 +122,74 @@ pub fn pad_velocity(velocity: [f64; 3], speed: f64) -> [f64; 3] {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`modes/deathball.ts`): ball/token state machine.
+// ---------------------------------------------------------------------------
+
+/// Deathball callbacks.
+pub const DEATHBALL_THINK: &[&str] = &["DBall_BallRespawn"];
+pub const DEATHBALL_TOUCH: &[&str] = &["DBall_BallTouch", "DBall_GoalTouch", "DBall_SpeedTouch"];
+pub const DEATHBALL_PAIN: &[&str] = &["DBall_BallPain"];
+pub const DEATHBALL_DIE: &[&str] = &["DBall_BallDie"];
+/// Deathball classnames.
+pub const BALL_CLASSNAME: &str = "dm_dball_ball";
+pub const GOAL_CLASSNAME: &str = "dm_dball_goal";
+pub const PAD_CLASSNAME: &str = "dm_dball_speed_change";
+pub const BALL_START_CLASSNAME: &str = "dm_dball_ball_start";
+pub const TEAM1_START_CLASSNAME: &str = "dm_dball_team1_start";
+pub const TEAM2_START_CLASSNAME: &str = "dm_dball_team2_start";
+/// Deathball model.
+pub const BALL_MODEL: &str = "models/objects/dball/tris.md2";
+
+/// Deathball match state (TS `Q2DeathBall` fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeathballState {
+    pub starts: i32,
+    pub team1_score: i32,
+    pub team2_score: i32,
+}
+
+/// Live scores row.
+impl DeathballState {
+    pub fn scores(&self) -> (i32, i32) {
+        (self.team1_score, self.team2_score)
+    }
+    /// Apply one goal: team 1/2 scoring + cap at limit.
+    pub fn add_goal(&mut self, team: i32, points: i32, limit: i32) -> Option<i32> {
+        if team == 1 {
+            self.team1_score += points;
+        } else {
+            self.team2_score += points;
+        }
+        goal_winner(self.team1_score, self.team2_score, limit)
+    }
+    /// Whether the rules gate restarts (deathmatch only, limit reached).
+    pub fn check_rules(&self, deathmatch: bool, limit: i32) -> Option<i32> {
+        if !deathmatch {
+            return None;
+        }
+        goal_winner(self.team1_score, self.team2_score, limit)
+    }
+}
+
+/// Ball destination pick: `ceil(random * starts) - 1` over the start entities.
+pub fn ball_respawn_index(random: f64, starts: i32) -> i32 {
+    ball_start_index(random, starts)
+}
+
+/// Whether a classname is a deathball spawn.
+pub fn deathball_spawn(classname: &str) -> bool {
+    matches!(
+        classname,
+        "dm_dball_ball"
+            | "dm_dball_goal"
+            | "dm_dball_speed_change"
+            | "dm_dball_ball_start"
+            | "dm_dball_team1_start"
+            | "dm_dball_team2_start"
+    )
+}
+
 /// Pad triggers need nonzero speed and alignment for team-1 pads.
 pub fn pad_aligned(dot_value: f64, team_one: bool) -> bool {
     !team_one || dot_value >= PAD_ALIGNMENT

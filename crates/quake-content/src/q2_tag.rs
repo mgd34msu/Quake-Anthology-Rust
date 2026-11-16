@@ -101,6 +101,67 @@ pub fn drop_origin(origin: [f64; 3], forward: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`modes/tag.ts`): token ownership state machine.
+// ---------------------------------------------------------------------------
+
+/// Tag callbacks.
+pub const TAG_THINK: &[&str] = &["Tag_Respawn", "Tag_MakeTouchable"];
+pub const TAG_TOUCH: &[&str] = &["Tag_TouchItem"];
+/// Tag classname + token model.
+pub const TAG_CLASSNAME: &str = "dm_tag_token";
+pub const TAG_TOKEN_MODEL: &str = "models/items/tagtoken/tris.md2";
+
+/// Tag token state (TS `Q2Tag` fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TagState {
+    pub owner: Option<i32>,
+    pub count: i32,
+}
+
+impl TagState {
+    /// Score one kill: holder kills bump the streak (quad at 5), holder death
+    /// transfers to the attacker or drops. Returns (score change, dropped, quad).
+    pub fn score_kill(&mut self, attacker: i32, victim: i32, change: i32, means: i32, attacker_healthy: bool) -> (i32, bool, bool) {
+        let attacker_owner = self.owner == Some(attacker);
+        let victim_owner = self.owner == Some(victim);
+        if !attacker_owner && !victim_owner {
+            return (change, false, false);
+        }
+        if attacker_owner {
+            self.count += 1;
+            let quad = self.count >= KILLS_PER_QUAD;
+            if quad {
+                self.count = 0;
+            }
+            return (OWNER_KILL_SCORE, false, quad);
+        }
+        if death_drops(means, attacker_healthy) {
+            self.owner = None;
+            self.count = 0;
+            return (OWNER_DEATH_SCORE, true, false);
+        }
+        self.owner = Some(attacker);
+        self.count = 0;
+        (OWNER_DEATH_SCORE, false, false)
+    }
+    /// Pick up the token.
+    pub fn pickup(&mut self, player: i32) {
+        self.owner = Some(player);
+        self.count = 0;
+    }
+}
+
+/// Tag drop on owner death: token spawns with effects + respawn timer.
+pub fn tag_drop(dead: bool, is_owner: bool) -> bool {
+    dead && is_owner
+}
+
+/// Token touchable delay (spike contents 3s, else 30s).
+pub fn tag_touchable(contents: i32) -> f64 {
+    touchable_delay(contents)
+}
+
 /// Drop velocity: forward*100, z 300.
 pub fn drop_velocity(forward: [f64; 3]) -> [f64; 3] {
     [

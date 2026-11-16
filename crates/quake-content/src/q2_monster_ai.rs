@@ -746,6 +746,267 @@ pub fn prone_shot_facing(forward: [f64; 3], difference: [f64; 2]) -> bool {
     dot >= 0.8
 }
 
+// ---------------------------------------------------------------------------
+// AI orchestration decisions (`ai.ts` `checkGround`/`categorizePosition`/
+// `walkMove`/`stepDirection`/`runAi`/`flyCheck` + `index.ts` `dodge`/`start`).
+// Pure kernels; trace/move/entity writes stay host-bound.
+// ---------------------------------------------------------------------------
+
+/// `categorizePosition` water level from the contents at the feet and at
+/// +26/+48 above the feet: 0 dry, 1 knee, 2 waist, 3 deep.
+pub fn categorize_water_level(feet: i32, at26: i32, at48: i32) -> u8 {
+    if (feet & MASK_WATER) == 0 {
+        0
+    } else if (at26 & MASK_WATER) == 0 {
+        1
+    } else if (at48 & MASK_WATER) == 0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// `categorizePosition` water type: the feet contents unless dry.
+pub fn categorize_water_type(water_level: u8, feet_contents: i32) -> i32 {
+    if water_level == 0 {
+        0
+    } else {
+        feet_contents
+    }
+}
+
+/// `checkGround` steep-slope test over the short ground trace: a non-plane
+/// contact, or a plane normal that is too flat against gravity, leaves the
+/// monster airborne. Caller handles the startSolid/allSolid gates.
+pub fn check_ground_steep(contact_is_plane: bool, normal_z: f64, gravity_z: f64) -> bool {
+    if !contact_is_plane {
+        return true;
+    }
+    if gravity_z < 0.0 {
+        normal_z < 0.7
+    } else {
+        normal_z > -0.7
+    }
+}
+
+/// `dropToFloor` start offset: classic always offsets by `-direction`;
+/// rerelease only when the unoffset origin starts solid.
+pub fn drop_to_floor_start(classic: bool, start_solid: bool) -> bool {
+    classic || start_solid
+}
+
+/// `dodge` classic refuse roll: refuse when `r > 0.25`.
+pub fn dodge_classic_refuse(random: f64) -> bool {
+    random > 0.25
+}
+
+/// `dodge` classic soldier move: skill 0 ducks; otherwise pause until
+/// `now + eta + 0.3` and duck when `roll > (skill==1 ? 0.33 : 0.66)`,
+/// else attack3. Returns the move name; the caller applies the pause.
+pub fn soldier_classic_dodge_move(skill: i32, roll: f64) -> &'static str {
+    if skill == 0 {
+        "soldier_move_duck"
+    } else if roll > if skill == 1 { 0.33 } else { 0.66 } {
+        "soldier_move_duck"
+    } else {
+        "soldier_move_attack3"
+    }
+}
+
+/// `dodge` rerelease eta/random refuse gate (after the ducker/dodger
+/// presence test): eta outside `[frameSeconds, 2.5]` or `r > 0.5` refuses.
+pub fn dodge_eta_refuse(eta: f64, frame_seconds: f64, random: f64) -> bool {
+    eta < frame_seconds || eta > 2.5 || random > 0.5
+}
+
+/// `dodge` rerelease sidestep skill gate: skill below 2 refuses (imposing
+/// the 0.8 + 0.6*rand dodge delay) when `roll >= (skill==0 ? 0.25 : 0.5)`.
+pub fn dodge_skill_refuse(skill: i32, roll: f64) -> bool {
+    skill < 2 && roll >= if skill == 0 { 0.25 } else { 0.5 }
+}
+
+/// `dodge` sidestep direction: with a trace, step away from the side the
+/// projectile's end point lies on (`right` dot `>= 0` is lefty); without a
+/// trace, coin flip `rand < 0.5`.
+pub fn dodge_lefty(trace_present: bool, right_dot: f64, rand: f64) -> bool {
+    if trace_present {
+        right_dot >= 0.0
+    } else {
+        rand < 0.5
+    }
+}
+
+/// `runAi("charge")` sliding sidestep side: tesla (rogue classic) and
+/// tesla_mine (rerelease) step straight (0), else `lefty ? 90 : -90`.
+pub fn charge_slide_side(enemy_class: &str, rogue_classic: bool, rerelease: bool, lefty: bool) -> f64 {
+    if (rogue_classic && enemy_class == "tesla") || (rerelease && enemy_class == "tesla_mine") {
+        0.0
+    } else if lefty {
+        90.0
+    } else {
+        -90.0
+    }
+}
+
+/// `runAi("charge")` sliding sidestep distance: classic steps the full
+/// distance; rerelease scales by the move's `sidestepScale`.
+pub fn charge_sidestep_distance(distance: f64, rerelease: bool, sidestep_scale: f64) -> f64 {
+    if rerelease {
+        distance * sidestep_scale
+    } else {
+        distance
+    }
+}
+
+/// `sidestepScale` for the foundation charge-slide moves with a non-zero
+/// scale in the source tables: soldier attack6 slide 0.65, infantry
+/// attack4 charge 0.5, else 0 (the table default).
+pub fn sidestep_scale_for(move_name: &str) -> f64 {
+    if move_name == "soldier_move_attack6" {
+        0.65
+    } else if move_name == "infantry_move_attack4" {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+/// Alternate-fly steering yaw: `yaw(normal(sub(target, body.origin)))`,
+/// wrapped into `[0, 360)`.
+pub fn fly_steer_yaw(delta: [f64; 2]) -> f64 {
+    delta[1].atan2(delta[0]).to_degrees().rem_euclid(360.0)
+}
+
+/// `flyCheck` retry test: wet corpse or `rand > 0.5` reschedules `M_FlyCheck`
+/// (retry) or returns; otherwise schedule `M_FliesOn` after `flies_delay`.
+pub fn fly_check_retry(wet_corpse: bool, random: f64) -> bool {
+    wet_corpse || random > 0.5
+}
+
+/// `flyCheck` flies-on delay: `5 + 10 * rand`.
+pub fn flies_delay(random: f64) -> f64 {
+    5.0 + 10.0 * random
+}
+
+/// `flyCheck` corpse status: water above the body base at `mins_z + 1`.
+pub fn wet_corpse_contents(contents: i32) -> bool {
+    (contents & MASK_WATER) != 0
+}
+
+/// Turret aim lead (`turret.ts` `fire`): within 512 and
+/// `random + (3 - skill) * 0.1 < 0.8`, lead by `distance / 1000` of the
+/// enemy velocity; spawnflags `& 80` disables the lead. Returns the led
+/// target origin when the lead applies.
+pub fn turret_lead_end(
+    enemy_origin: [f64; 3],
+    enemy_velocity: [f64; 3],
+    distance: f64,
+    spawnflags: i32,
+    random: f64,
+    skill: i32,
+) -> Option<[f64; 3]> {
+    if (spawnflags & 80) != 0 {
+        return None;
+    }
+    if !(distance < 512.0 && random + (3 - skill) as f64 * 0.1 < 0.8) {
+        return None;
+    }
+    let scale = distance / 1000.0;
+    Some([
+        enemy_origin[0] + enemy_velocity[0] * scale,
+        enemy_origin[1] + enemy_velocity[1] * scale,
+        enemy_origin[2] + enemy_velocity[2] * scale,
+    ])
+}
+
+/// Turret aim clamp (`turret.ts` `aim`): pitch/yaw windows per
+/// `turretOrientation` (-1/-2/0/90/180/270), passthrough otherwise.
+pub fn turret_aim_clamp(orientation: i32, pitch: f64, yaw: f64) -> (f64, f64) {
+    let clamp = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi);
+    match orientation {
+        -1 => {
+            let mut p = pitch;
+            if p < -90.0 {
+                p += 360.0;
+            }
+            (p.min(-5.0), yaw)
+        }
+        -2 => {
+            let mut p = pitch;
+            if p > -90.0 {
+                p -= 360.0;
+            }
+            (clamp(p, -355.0, -185.0), yaw)
+        }
+        0 => {
+            let mut p = pitch;
+            if p < -180.0 {
+                p += 360.0;
+            }
+            let mut y = yaw;
+            if y > 180.0 {
+                y -= 360.0;
+            }
+            (clamp(p, -85.0, 85.0), clamp(y, -85.0, 85.0))
+        }
+        90 => {
+            let mut p = pitch;
+            if p < -180.0 {
+                p += 360.0;
+            }
+            let mut y = yaw;
+            if y > 270.0 {
+                y -= 360.0;
+            }
+            (clamp(p, -85.0, 85.0), clamp(y, 5.0, 175.0))
+        }
+        180 => {
+            let mut p = pitch;
+            if p < -180.0 {
+                p += 360.0;
+            }
+            (clamp(p, -85.0, 85.0), clamp(yaw, 95.0, 265.0))
+        }
+        270 => {
+            let mut p = pitch;
+            if p < -180.0 {
+                p += 360.0;
+            }
+            let mut y = yaw;
+            if y < 90.0 {
+                y += 360.0;
+            }
+            (clamp(p, -85.0, 85.0), clamp(y, 185.0, 355.0))
+        }
+        _ => (pitch, yaw),
+    }
+}
+
+/// Stalker `blocked` jump-band test: horizontal visibility of the landing
+/// spot decides between the up and down jump (kernel reuse wrapper for the
+/// director's blocked decision; the trace itself stays host-side).
+pub fn stalker_blocked_jump_move(enemy_z: f64, self_z: f64) -> &'static str {
+    if enemy_z >= self_z {
+        "stalker_move_jump_up"
+    } else {
+        "stalker_move_jump_down"
+    }
+}
+
+/// Stalker pain jump (`stalker.ts` `pain`): damage `> 10` jumps straight up
+/// half the time when grounded, else pain. Returns the move name.
+pub fn stalker_pain_move(damage: f64, grounded: bool, random: f64) -> Option<&'static str> {
+    if damage > 10.0 {
+        Some(if grounded && random < 0.5 {
+            "stalker_move_jump_straightup"
+        } else {
+            "stalker_move_pain"
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod q2_monster_ai_tests {
     use super::*;

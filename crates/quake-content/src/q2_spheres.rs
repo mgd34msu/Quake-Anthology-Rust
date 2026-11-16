@@ -127,6 +127,47 @@ pub fn defender_fires(enemy_alive: bool, delay: f64, now: f64, sight: bool) -> b
     enemy_alive && delay <= now && sight
 }
 
+// ---------------------------------------------------------------------------
+// Live lifecycle (`spheres.ts`): think/touch/pain/die + launch dispatch.
+// ---------------------------------------------------------------------------
+
+/// Sphere callbacks.
+pub const SPHERE_THINK_NAMES: &[&str] = &[
+    "sphere_think_explode",
+    "defender_think",
+    "hunter_think",
+    "vengeance_think",
+];
+pub const SPHERE_PAIN_NAMES: &[&str] = &["defender_pain", "hunter_pain", "vengeance_pain"];
+pub const SPHERE_DIE_NAMES: &[&str] = &["sphere_explode", "sphere_if_idle_die"];
+pub const SPHERE_TOUCH_NAMES: &[&str] = &["hunter_touch", "vengeance_touch"];
+/// Sphere classnames + launch loops.
+pub const SPHERE_CLASSNAME: &str = "sphere";
+/// Launch lifetime (30s).
+pub const LAUNCH_LIFETIME: f64 = 30.0;
+/// Defender fire point z offset (+2) and blaster2 fire params (10 dmg, 1000 speed).
+pub const DEFENDER_FIRE_Z: f64 = 2.0;
+pub const DEFENDER_FIRE_DAMAGE: f64 = 10.0;
+pub const DEFENDER_FIRE_SPEED: f64 = 1000.0;
+/// Hunter camera range (192).
+pub const CAMERA_RANGE: f64 = 192.0;
+
+/// Sphere think name by kind.
+pub fn sphere_think(kind: &str) -> Option<&'static str> {
+    match kind {
+        "defender" => Some("defender_think"),
+        "hunter" => Some("hunter_think"),
+        "vengeance" => Some("vengeance_think"),
+        _ => None,
+    }
+}
+
+/// Sphere pain activation (hunter/vengeance): arm the chase unless the owner
+/// is alive and either is the attacker or is not the owner in a live sphere.
+pub fn pain_arms(dopple: bool, owner_health: f64, attacker_is_owner: bool) -> bool {
+    dopple || owner_health <= 0.0 || !attacker_is_owner
+}
+
 /// Fly altitude: owner max z + 4.
 pub fn fly_height(owner: f64) -> f64 {
     owner + 4.0

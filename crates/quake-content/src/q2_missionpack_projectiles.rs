@@ -9,6 +9,80 @@ pub const SHOT_MASK: i32 = 0x6000003;
 pub fn bolt_lifetime(speed: f64) -> f64 {
     8000.0 / speed
 }
+// ---------------------------------------------------------------------------
+// Live projectile lifecycle (`bolts.ts` + `common.ts`). Decision kernels the
+// host calls around `game.create` / `game.schedule` / `game.damage`; each
+// function mirrors one TS touch/think arm and never invents a trace result.
+// ---------------------------------------------------------------------------
+
+/// Bolt think callbacks by kind.
+pub const BOLT_THINK: &[&str] = &["ionSparks", "heatThink", "heatThinkRerelease", "trackerFly", "trackerPain"];
+/// Bolt touch callbacks by kind.
+pub const BOLT_TOUCH: &[&str] = &["ionTouch", "plasmaTouch", "flechetteTouch", "greenTouch", "trackerTouch"];
+/// Bolt die callbacks.
+pub const BOLT_DIE: &[&str] = &["tracker_explosion"];
+
+/// Tracker pain damage rate: `trunc(damage * (0.1 rerelease | frameSeconds)) / 0.5`.
+pub fn tracker_pain_damage(damage: f64, frame_seconds: f64, rerelease: bool) -> f64 {
+    (damage * if rerelease { 0.1 } else { frame_seconds } / 0.5).trunc()
+}
+
+/// Tracker touch: live creature pays 0 direct (pain daemon instead), dead pays
+/// `damage * 4`, non-creature pays `damage`; knock radius `damage * 3`.
+pub fn tracker_touch_damage(damage: f64, is_creature: bool, alive: bool) -> (f64, bool) {
+    if alive {
+        (0.0, true)
+    } else if is_creature {
+        (damage * 4.0, false)
+    } else {
+        (damage, false)
+    }
+}
+
+/// Tracker latched: fly while enemy lives, else explode.
+pub fn tracker_fly_ok(enemy_alive: bool) -> bool {
+    enemy_alive
+}
+
+/// Heat rocket homing dot gate (0.3): steer when the target is ahead.
+pub fn heat_hot(dot_value: f64) -> bool {
+    dot_value > HOMING_DOT
+}
+
+/// Heat think steering speed (500).
+pub const HEAT_SPEED: f64 = 500.0;
+/// Heat beam range (8192).
+pub const HEAT_BEAM_RANGE: f64 = 8192.0;
+/// Heat beam water mask (56).
+pub const WATER_MASK: i32 = 56;
+
+/// Heat beam damage in water (halved).
+pub fn heatbeam_water(damage: f64) -> f64 {
+    (damage / 2.0).trunc()
+}
+
+/// Plasma bolt: radius 120, effects `0x1000000 | 0x2000` (kernel alias).
+pub const PHALANX_RADIUS: f64 = 120.0;
+/// Phalanx second-shot radius damage (30).
+pub const PHALANX_SECOND_DAMAGE: f64 = 30.0;
+
+/// Ion ripper bolt: radius 100, render 8, loop `misc/lasfly.wav`.
+pub const ION_RADIUS: f64 = 100.0;
+/// Blaster2 bolt: radius 128, lifetime 2s.
+pub const BLASTER2_RADIUS: f64 = 128.0;
+
+/// Bolt entity fields the host stamps: (classname, model, motion).
+pub fn bolt_model(kind: &str) -> Option<&'static str> {
+    match kind {
+        "ion" => Some("models/objects/boomrang/tris.md2"),
+        "plasma" => Some("sprites/s_photon.sp2"),
+        "flechette" => Some("models/proj/flechette/tris.md2"),
+        "bolt" => Some("models/proj/laser2/tris.md2"),
+        "tracker" => Some("models/proj/disintegrator/tris.md2"),
+        _ => None,
+    }
+}
+
 /// Ion ripper damage radius (100) and render flag (8).
 pub const RIPPER_RADIUS: f64 = 100.0;
 pub const BOLT_RENDER_FLAGS: i32 = 8;

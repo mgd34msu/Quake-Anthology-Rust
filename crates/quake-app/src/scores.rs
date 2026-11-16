@@ -16728,10 +16728,70 @@ pub fn fetch_addon_package(url: &str) -> Result<Vec<u8>, String> {
     Ok(response.body)
 }
 
-/// Install a downloaded zip blob: cache it, create the managed directory,
-/// and write the manifest (TS `install` FS leg; archive expansion is the
-/// caller's zip step, here the directory + manifest + cache are real).
-pub fn install_addon_from_bytes(
+/// Add-on extraction mapping: `(from, to)` where `to == None` is the
+/// TS `to: null` mapping (skip the member). Port of the
+/// `{ from, to }` list in `content/catalog/addons.ts` (`AddonPackage.mappings`).
+pub type AddonMapping = (String, Option<String>);
+
+/// Default mappings for the TS `extract` string case:
+/// one whole-archive mapping with an empty destination prefix.
+pub fn default_addon_mappings() -> Vec<AddonMapping> {
+    vec![(String::new(), Some(String::new()))]
+}
+
+/// `containedFileParts` gate (`core/files/contained.ts`): relative,
+/// NUL/colon/backslash-free, no `.`/`..` or empty segments.
+pub fn addon_path_contained(path: &str) -> bool {
+    if path.is_empty() || path.contains('\\') || path.contains('\0') || path.contains(':') {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// `addonInstallPath` (`content/catalog/addons.ts`): pick the longest
+/// matching `from` prefix, remap through `to`, then prefix the game
+/// root with `id1/` for known content trees and root-level files.
+pub fn addon_install_target(mappings: &[AddonMapping], member: &str) -> Option<String> {
+    if !addon_path_contained(member) {
+        return None;
+    }
+    let mapping = mappings
+        .iter()
+        .max_by_key(|(from, _)| from.len())
+        .filter(|(from, _)| {
+            from.is_empty()
+                || ((from.ends_with('/') && member.starts_with(from.as_str()))
+                    || member == from.as_str())
+        })?;
+    let to = mapping.1.as_deref()?;
+    let mapped = format!("{}{}", to, &member[mapping.0.len()..]);
+    if !mapped.is_empty() && !addon_path_contained(&mapped) {
+        return None;
+    }
+    let first = mapped.split('/').next().unwrap_or("");
+    let known = ["maps", "progs", "gfx", "sound", "music", "env", "textures"]
+        .contains(&first);
+    if mapped.is_empty() {
+        None
+    } else if known || !mapped.contains('/') {
+        Some(format!("id1/{mapped}"))
+    } else {
+        Some(mapped)
+    }
+}
+
+fn archive_error_text(error: &quake_content::archive_pak::ArchiveError) -> String {
+    format!("{}: {}", error.source, error.message)
+}
+
+/// Install a downloaded zip blob with explicit extraction mappings:
+/// cache the zip, expand every contained member through the mapping
+/// (TS `install` archive leg via `openArchive`/`readEntry`), and
+/// write the managed manifest. The managed directory name is
+/// `<root>/<parent>/qd_<group20>_<sha20>` as in TS; the payload tree
+/// lands under `id1/` (or a remapped path) inside it.
+pub fn install_addon_from_bytes_mapped(
     root: &str,
     edition: &str,
     group: &str,
@@ -16739,6 +16799,7 @@ pub fn install_addon_from_bytes(
     bytes: &[u8],
     title: &str,
     start: Option<&str>,
+    mappings: &[AddonMapping],
 ) -> Result<std::path::PathBuf, String> {
     if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Invalid add-on digest".to_string());
@@ -16750,10 +16811,88 @@ pub fn install_addon_from_bytes(
     }
     let _ = write_addon_cache(root, sha256, bytes)?;
     let dir = addon_install_path(root, edition, group, sha256);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Cannot create add-on directory {}: {e}", dir.display()))?;
-    write_addon_meta(&dir, sha256, title, group, start)?;
-    Ok(dir)
+    // Idempotent reinstall: an existing managed copy carrying the same
+    // digest is already installed (TS `rename` EEXIST leg).
+    if dir.exists() {
+        let manifest = dir.join(".quaddicted.json");
+        if let Ok(saved) = std::fs::read(&manifest) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&saved) {
+                if value.get("sha256").and_then(|v| v.as_str()) == Some(sha256) {
+                    return Ok(dir);
+                }
+            }
+        }
+        return Err("Managed add-on destination conflicts with existing content".to_string());
+    }
+    let created = !dir.exists();
+    let result = (|| -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Cannot create add-on directory {}: {e}", dir.display()))?;
+        let source = format!("{sha256}.zip");
+        let archive = quake_content::archive_open::decode_archive(bytes, Some("zip"), &source)
+            .map_err(|e| archive_error_text(&e))?;
+        if archive.format() != "zip" {
+            return Err("Select a Quake ZIP package".to_string());
+        }
+        let entries: Vec<_> = archive
+            .entries()
+            .iter()
+            .map(|entry| (entry.ordinal, entry.path.clone(), entry.is_directory))
+            .collect();
+        for (ordinal, path, is_directory) in &entries {
+            if *is_directory {
+                continue;
+            }
+            let Some(target) = addon_install_target(mappings, path) else {
+                continue;
+            };
+            let decoded = archive
+                .read_entry(*ordinal)
+                .map_err(|e| archive_error_text(&e))?;
+            let dest = dir.join(&target);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("Cannot install add-on file {target}: {e}")
+                })?;
+            }
+            let written = std::fs::write(&dest, &decoded).map(|_| decoded.len()).map_err(|e| {
+                format!("Cannot install add-on file {target}: {e}")
+            })?;
+            if written != decoded.len() {
+                return Err(format!("Incomplete add-on write: {path}"));
+            }
+        }
+        write_addon_meta(&dir, sha256, title, group, start)?;
+        Ok(dir.clone())
+    })();
+    if result.is_err() && created && dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+/// Install a downloaded zip blob: cache it, expand the archive
+/// (TS `install` FS leg with default whole-archive mappings), and
+/// write the manifest.
+pub fn install_addon_from_bytes(
+    root: &str,
+    edition: &str,
+    group: &str,
+    sha256: &str,
+    bytes: &[u8],
+    title: &str,
+    start: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    install_addon_from_bytes_mapped(
+        root,
+        edition,
+        group,
+        sha256,
+        bytes,
+        title,
+        start,
+        &default_addon_mappings(),
+    )
 }
 
 #[cfg(test)]
@@ -16770,7 +16909,52 @@ mod addon_library_tests {
         ));
         let root = tmp.to_string_lossy().into_owned();
         let group = "test-group";
-        let bytes = b"PK\x03\x04 test zip bytes".to_vec();
+        // Minimal stored (method 0) ZIP for one file `progs.dat`.
+        let payload = b"addon payload";
+        let crc = quake_content::archive_zip::crc32_ieee(payload);
+        let name = b"progs.dat";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(payload);
+        let central_offset = bytes.len();
+        bytes.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(name);
+        let central_size = bytes.len() - central_offset;
+        bytes.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&(central_size as u32).to_le_bytes());
+        bytes.extend_from_slice(&(central_offset as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
         let sha = quake_foundation::sha256_hex(&bytes);
         assert_eq!(addon_directory_name(group, &sha).len(), 3 + 20 + 1 + 20);
         assert!(addon_install_path(&root, "classic", group, &sha)
@@ -16784,6 +16968,20 @@ mod addon_library_tests {
         assert!(dir.exists());
         assert!(fs::read(dir.join(".quaddicted.json")).is_ok());
         assert!(fs::read(std::path::PathBuf::from(&root).join(".addons").join(format!("{sha}.zip"))).is_ok());
+        // Expansion decoded the stored entry into the managed tree.
+        assert_eq!(fs::read(dir.join("id1/progs.dat")).unwrap(), payload);
+        assert_eq!(
+            addon_install_target(&default_addon_mappings(), "maps/e1.bsp").as_deref(),
+            Some("id1/maps/e1.bsp")
+        );
+        assert_eq!(
+            addon_install_target(&default_addon_mappings(), "other/file.bin").as_deref(),
+            Some("other/file.bin")
+        );
+        assert_eq!(addon_install_target(&default_addon_mappings(), "../evil"), None);
+        // Non-ZIP bytes fail closed even with a matching digest.
+        let bad_sha = quake_foundation::sha256_hex(b"not a zip");
+        assert!(install_addon_from_bytes(&root, "classic", group, &bad_sha, b"not a zip", "X", None).is_err());
         let installed = read_installed_addons(&root, "classic").expect("read");
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].sha256, sha);
@@ -18197,5 +18395,947 @@ mod live_browser_tests {
         closed.transport.close();
         assert_eq!(closed.broadcast(0), 0);
         closed.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q1 client settings live layer. Port of `src/app/bootstrap/q1-client-settings.ts`
+// (`registerQ1ViewCommands`, `registerQ1ClientSettings`, `readQ1ViewSettings`,
+// `q1ChaseCamera`, `q1ViewRectangle`, `q1ViewCamera`) over the
+// `CvarRegistry`/`CommandBuffer` kernels. Command registration is a fact
+// plan (`q1_view_command_plan`) plus per-command effects; the host owns
+// the buffer/registry handles and registers the closures.
+// ---------------------------------------------------------------------------
+
+use quake_contracts::common::CommandDialect;
+
+/// Q1 chase camera offsets (`Q1ChaseSettings` in TS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1ChaseSettings {
+    pub back: f64,
+    pub up: f64,
+    pub right: f64,
+}
+
+/// Q1 view state (`Q1ViewSettings` in TS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1ViewSettings {
+    pub size: f64,
+    pub overlay_status: bool,
+    pub chase: Option<Q1ChaseSettings>,
+}
+
+/// Native-Q1 dialect gate (`registerQ1ViewCommands` / `readQ1ViewSettings`).
+pub fn q1_view_dialect(dialect: CommandDialect) -> bool {
+    matches!(
+        dialect,
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld
+    )
+}
+
+/// Finite-number validation binding (TS `validate: value => ... "Expected a finite number"`).
+pub struct FiniteNumberBinding;
+
+impl quake_core::cvars::CvarValueBinding for FiniteNumberBinding {
+    fn validate(&self, value: &str) -> Option<String> {
+        if value.trim().is_empty() {
+            return Some("Expected a finite number".to_string());
+        }
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(|_| None)
+            .unwrap_or_else(|| Some("Expected a finite number".to_string()))
+    }
+
+    fn changed(&mut self, _value: &str) {}
+}
+
+fn q1_finite_binding() -> std::rc::Rc<std::cell::RefCell<dyn quake_core::cvars::CvarValueBinding>> {
+    std::rc::Rc::new(std::cell::RefCell::new(FiniteNumberBinding))
+}
+
+/// Register the native Q1 view declarations (`registerQ1ClientSettings`).
+/// `profile == None` is TS `"all"`. Unknown (non-Q1) profiles are a no-op.
+pub fn register_q1_client_settings(
+    cvars: &mut quake_core::cvars::CvarRegistry,
+    profile: Option<CommandDialect>,
+) -> Result<(), String> {
+    let profile_matches = profile
+        .map(q1_view_dialect)
+        .unwrap_or(true);
+    if !profile_matches {
+        return Ok(());
+    }
+    let all = profile.is_none();
+    let qw = profile == Some(CommandDialect::Q1Quakeworld);
+    let nq = profile == Some(CommandDialect::Q1Netquake);
+    cvars.register("viewsize", "100", quake_core::cvars::CvarFlag::Archive.as_u32());
+    if all || qw {
+        cvars.register("cl_sbar", "0", quake_core::cvars::CvarFlag::Archive.as_u32());
+    }
+    let _ = cvars.bind_value("viewsize", q1_finite_binding())?;
+    cvars.document(
+        "viewsize",
+        quake_core::cvars::CvarDocumentation {
+            summary: "Quake view size. 30 through 100 sizes the scene; 110 removes the inventory margin, 120 hides the status display."
+                .to_string(),
+            usage: "viewsize <30..120>".to_string(),
+            examples: vec!["viewsize 100".to_string(), "viewsize 120".to_string()],
+            allowed_values: None,
+        },
+    )?;
+    if all || nq {
+        for (name, value, summary) in [
+            (
+                "chase_active",
+                "0",
+                "Enable the local chase camera without changing player aim.",
+            ),
+            (
+                "chase_back",
+                "100",
+                "Chase distance behind the player, in world units.",
+            ),
+            (
+                "chase_up",
+                "16",
+                "Chase height above the eye, in world units.",
+            ),
+            (
+                "chase_right",
+                "0",
+                "Q1 lateral chase offset: positive moves opposite the view's right vector.",
+            ),
+        ] {
+            cvars.register(name, value, 0);
+            let _ = cvars.bind_value(name, q1_finite_binding())?;
+            cvars.document(
+                name,
+                quake_core::cvars::CvarDocumentation {
+                    summary: summary.to_string(),
+                    usage: format!("{name} <number>"),
+                    examples: vec![format!("{name} {value}")],
+                    allowed_values: None,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `readQ1ViewSettings`: clamped viewsize (written back when changed),
+/// QW overlay-status, and NQ chase settings.
+pub fn read_q1_view_settings(
+    cvars: &mut quake_core::cvars::CvarRegistry,
+) -> Option<Q1ViewSettings> {
+    let dialect = cvars.dialect;
+    if !q1_view_dialect(dialect) {
+        return None;
+    }
+    let current = cvars.find("viewsize")?;
+    let size = (current.numeric_value as f64).clamp(30.0, 120.0);
+    if size != current.numeric_value as f64 {
+        cvars.set("viewsize", &format!("{size}"));
+    }
+    let overlay_status =
+        dialect == CommandDialect::Q1Quakeworld && cvars.variable_value("cl_sbar") == 0.0;
+    let chase = if dialect == CommandDialect::Q1Netquake
+        && cvars.variable_value("chase_active") != 0.0
+    {
+        Some(Q1ChaseSettings {
+            back: cvars.variable_value("chase_back") as f64,
+            up: cvars.variable_value("chase_up") as f64,
+            right: cvars.variable_value("chase_right") as f64,
+        })
+    } else {
+        None
+    };
+    Some(Q1ViewSettings {
+        size,
+        overlay_status,
+        chase,
+    })
+}
+
+/// `registerQ1ViewCommands` fact plan: command names to register given
+/// the dialect, already-registered names, and whether the `name`/`color`
+/// cvar exists. The host registers one closure per returned name; the
+/// dispose closure unregisters exactly these.
+pub fn q1_view_command_plan(
+    dialect: CommandDialect,
+    existing: &[String],
+    name_cvar: bool,
+    color_cvar: bool,
+) -> Vec<&'static str> {
+    if !q1_view_dialect(dialect) {
+        return Vec::new();
+    }
+    let free = |name: &str| !existing.iter().any(|known| known == name);
+    let mut plan = Vec::new();
+    if free("sizeup") {
+        plan.push("sizeup");
+    }
+    if free("sizedown") {
+        plan.push("sizedown");
+    }
+    if dialect == CommandDialect::Q1Netquake {
+        if free("name") && !name_cvar {
+            plan.push("name");
+        }
+        if free("color") && !color_cvar {
+            plan.push("color");
+        }
+    }
+    if dialect == CommandDialect::Q1Quakeworld && free("color") {
+        plan.push("color");
+    }
+    plan
+}
+
+/// `sizeup`/`sizedown` insert text (`viewsize <numeric + step>\n`).
+pub fn q1_viewsize_step_effect(current_viewsize: f32, step: i32) -> String {
+    format!("viewsize {}\n", current_viewsize + step as f32)
+}
+
+/// `name` command print target (`_cl_name`).
+pub fn q1_name_effect(args: &[String], args_text: &str) -> String {
+    if args.is_empty() {
+        return "_cl_name".to_string();
+    }
+    let raw = if args.len() == 1 {
+        args[0].clone()
+    } else {
+        args_text.to_string()
+    };
+    let name: String = raw
+        .chars()
+        .take(15)
+        .filter(|c| *c != '"' && *c != '\n' && *c != '\r')
+        .collect();
+    format!("_cl_name \"{name}\"")
+}
+
+fn q1_color_channels(args: &[String]) -> (i32, i32) {
+    let first = args.first().map(String::as_str).unwrap_or("");
+    let second = args.get(1).map(String::as_str).unwrap_or(first);
+    (
+        quake_core::numeric::native_atoi(first) & 15,
+        quake_core::numeric::native_atoi(second) & 15,
+    )
+}
+
+/// Q1 Netquake `color` command print target (`_cl_color <top*16+bottom>`).
+pub fn q1_color_nq_effect(args: &[String]) -> String {
+    if args.is_empty() {
+        return "_cl_color".to_string();
+    }
+    let (top, bottom) = q1_color_channels(args);
+    format!("_cl_color {}", top.min(13) * 16 + bottom.min(13))
+}
+
+/// Q1 QuakeWorld `color` command print targets (`topcolor`/`bottomcolor`).
+pub fn q1_color_qw_effects(args: &[String]) -> Vec<String> {
+    if args.is_empty() {
+        return vec!["topcolor".to_string(), "bottomcolor".to_string()];
+    }
+    let (top, bottom) = q1_color_channels(args);
+    vec![
+        format!("topcolor {}", top.min(13)),
+        format!("bottomcolor {}", bottom.min(13)),
+    ]
+}
+
+/// `q1ViewRectangle` (`SCR_CalcRefdef`): size-split viewport in `area`.
+pub fn q1_view_rectangle(
+    area: &quake_contracts::ui::Rect,
+    viewsize: f64,
+    intermission: bool,
+    overlay_status: bool,
+) -> quake_contracts::ui::Rect {
+    let size = if intermission {
+        120.0
+    } else {
+        viewsize.clamp(30.0, 120.0)
+    };
+    let lines = if size >= 120.0 {
+        0.0
+    } else if size >= 110.0 {
+        24.0
+    } else {
+        48.0
+    };
+    let sub = if overlay_status && size >= 100.0 { 0.0 } else { lines };
+    let available = (area.height - sub).max(1.0);
+    let fraction = size.min(100.0) / 100.0;
+    let width = area.width.min((area.width * fraction).trunc().max(96.0));
+    let height = (available.min((area.height * fraction).trunc())).max(1.0);
+    quake_contracts::ui::Rect {
+        x: area.x + ((area.width - width) / 2.0).trunc(),
+        y: area.y + if size >= 100.0 {
+            0.0
+        } else {
+            ((available - height) / 2.0).trunc()
+        },
+        width,
+        height,
+    }
+}
+
+/// `q1ViewCamera`: viewport from the view rectangle and the matching
+/// horizontal projection scale (indices 1/5/9/13 scaled by `ratio`).
+pub fn q1_view_camera(
+    camera: &quake_contracts::render::SceneCamera,
+    area: &quake_contracts::ui::Rect,
+    settings: &Q1ViewSettings,
+    intermission: bool,
+) -> quake_contracts::render::SceneCamera {
+    let viewport = q1_view_rectangle(area, settings.size, intermission, settings.overlay_status);
+    let ratio = (viewport.width / viewport.height)
+        / (camera.viewport.width / camera.viewport.height);
+    let mut out = camera.clone();
+    for index in [1usize, 5, 9, 13] {
+        out.projection[index] = (out.projection[index] as f64 * ratio) as f32;
+    }
+    out.viewport = viewport;
+    out
+}
+
+/// `q1ChaseCamera`: obstruction-aware offset behind the eye plus a
+/// drawing-only aim correction through the shared Q1 trace kernels.
+pub fn q1_chase_camera(
+    camera: &quake_contracts::render::SceneCamera,
+    angles: quake_contracts::math::Vec3,
+    settings: &Q1ChaseSettings,
+    scene: &dyn quake_contracts::scene_trace::SceneQueries,
+    numeric: quake_contracts::numeric::NumericProfile,
+    actor: Option<quake_contracts::identity::ActorId>,
+) -> quake_contracts::render::SceneCamera {
+    let math = quake_core::numeric::NumericOperations::new(numeric);
+    let vectors = quake_core::math::angle_vectors(angles);
+    let forward = vectors.forward;
+    let right = vectors.right;
+    let back = settings.back as f32;
+    let right_amount = settings.right as f32;
+    let offset = |eye: f32, ahead: f32, side: f32| {
+        math.subtract(
+            math.subtract(eye, math.multiply(ahead, back)),
+            math.multiply(side, right_amount),
+        )
+    };
+    let desired = quake_contracts::math::Vec3 {
+        x: offset(camera.origin.x, forward.x, right.x),
+        y: offset(camera.origin.y, forward.y, right.y),
+        z: math.add(camera.origin.z, settings.up as f32),
+    };
+    let rear_query = quake_contracts::scene_trace::TraceQuery {
+        start: camera.origin,
+        end: desired,
+        shape: quake_contracts::scene_trace::TraceShape::Box {
+            bounds: quake_contracts::math::Bounds {
+                min: quake_contracts::math::Vec3 {
+                    x: -4.0,
+                    y: -4.0,
+                    z: -4.0,
+                },
+                max: quake_contracts::math::Vec3 {
+                    x: 4.0,
+                    y: 4.0,
+                    z: 4.0,
+                },
+            },
+        },
+        target: quake_contracts::scene_trace::QueryTarget::World,
+        policy: quake_contracts::scene_trace::TracePolicy::Q1 {
+            movement: quake_contracts::scene_trace::Q1MoveKind::Normal,
+            hull: None,
+            derived: true,
+        },
+        pass_actor: actor.clone(),
+    };
+    let rear = scene.trace(&rear_query).fields().clone();
+    let origin = if rear.start_solid || rear.all_solid {
+        camera.origin
+    } else {
+        rear.end
+    };
+    let far = quake_contracts::math::Vec3 {
+        x: math.add(origin.x, math.multiply(forward.x, 4096.0)),
+        y: math.add(origin.y, math.multiply(forward.y, 4096.0)),
+        z: math.add(origin.z, math.multiply(forward.z, 4096.0)),
+    };
+    let aim_query = quake_contracts::scene_trace::TraceQuery {
+        start: origin,
+        end: far,
+        shape: quake_contracts::scene_trace::TraceShape::Point,
+        target: quake_contracts::scene_trace::QueryTarget::World,
+        policy: quake_contracts::scene_trace::TracePolicy::Q1 {
+            movement: quake_contracts::scene_trace::Q1MoveKind::Normal,
+            hull: None,
+            derived: false,
+        },
+        pass_actor: actor,
+    };
+    let aim = scene.trace(&aim_query).fields().clone();
+    let target = if aim.fraction == 1.0 || aim.start_solid || aim.all_solid {
+        far
+    } else {
+        aim.end
+    };
+    let delta = quake_contracts::math::Vec3 {
+        x: math.subtract(target.x, origin.x),
+        y: math.subtract(target.y, origin.y),
+        z: math.subtract(target.z, origin.z),
+    };
+    let horizontal = (delta.x as f64).hypot(delta.y as f64);
+    let view_angles = quake_contracts::math::Vec3 {
+        x: math.store(-(delta.z as f64).atan2(horizontal) * 180.0 / std::f64::consts::PI),
+        y: if horizontal == 0.0 {
+            angles.y
+        } else {
+            math.store((delta.y as f64).atan2(delta.x as f64) * 180.0 / std::f64::consts::PI)
+        },
+        z: angles.z,
+    };
+    quake_contracts::render::SceneCamera {
+        origin,
+        axis: quake_core::math::angles_to_axis(view_angles),
+        projection: camera.projection,
+        viewport: camera.viewport.clone(),
+        clip: camera.clip.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Team Arena results / inventory / match live wiring.
+// Ports of `src/app/bootstrap/team-arena-results.ts` (`TeamArenaResults`,
+// `TeamArenaResultService`), `src/ui/library/inventory.ts`
+// (`registerInventoryMenu`) and `src/ui/library/match.ts`
+// (`registerMatchMenu`) over `ui_controller::NativeUiController` menu
+// definitions. Service actions are script ids on the items; `dispatch_*`
+// routes them to the service/command seam (the controller emits Script
+// events, which the host executes through these dispatchers).
+// ---------------------------------------------------------------------------
+
+use crate::ui_legacy::{UiEditFieldDefinition, UiItemDefinition, UiMenuDefinition, UiMultiChoice, UiMultiDefinition, UiRect};
+
+const UI_ROW_X: f64 = 64.0;
+const UI_ROW_WIDTH: f64 = 496.0;
+const UI_ROW_HEIGHT: f64 = 28.0;
+
+/// `menuRow(row)` (`ui/common/layout.ts` defaults: x=64, y=92, w=512, h=28).
+pub fn menu_row_rect(row: usize) -> UiRect {
+    UiRect {
+        x: UI_ROW_X,
+        y: 92.0 + row as f64 * UI_ROW_HEIGHT,
+        width: 512.0,
+        height: UI_ROW_HEIGHT,
+    }
+}
+
+/// Match button rect (`button()` in `match.ts`: x=64, y=96+row*34, w=496, h=30).
+pub fn match_button_rect(row: i32) -> UiRect {
+    UiRect {
+        x: UI_ROW_X,
+        y: 96.0 + row as f64 * 34.0,
+        width: UI_ROW_WIDTH,
+        height: 30.0,
+    }
+}
+
+fn ui_button(id: &str, label: &str, rect: UiRect, disabled: bool, action: Option<&str>) -> UiItemDefinition {
+    UiItemDefinition {
+        name: Some(id.to_string()),
+        text: Some(label.to_string()),
+        item_type: 1,
+        rect,
+        flags: 0x0000_0004,
+        action: action.map(|text| text.to_string()),
+        not_selectable: disabled,
+        ..Default::default()
+    }
+}
+
+fn ui_menu(title: &str, full_screen: bool, items: Vec<UiItemDefinition>) -> UiMenuDefinition {
+    UiMenuDefinition {
+        name: Some(title.to_string()),
+        full_screen,
+        items,
+        ..Default::default()
+    }
+}
+
+/// `TeamArenaResultService` (TS): read/next/retry/quit + optional demo.
+pub trait TeamArenaResultService {
+    fn read(&self) -> Option<crate::team_arena_results::TeamArenaResult>;
+    fn demo_available(&self) -> bool;
+    fn demo_play(&mut self);
+    fn next(&mut self);
+    fn retry(&mut self);
+    fn quit(&mut self);
+}
+
+/// Menu root for the results screen (TS `menu:application:team-arena-results`).
+pub const TEAM_ARENA_RESULTS_MENU: &str = "menu:application:team-arena-results";
+
+/// Build the results menu definition from the service snapshot.
+pub fn team_arena_results_menu(
+    result: Option<&crate::team_arena_results::TeamArenaResult>,
+    demo_available: bool,
+) -> UiMenuDefinition {
+    let title = match result {
+        None => crate::team_arena_results::team_arena_results_empty_title().to_string(),
+        Some(result) => crate::team_arena_results::team_arena_results_title(result),
+    };
+    let score_label = match result {
+        None => String::new(),
+        Some(result) => crate::team_arena_results::team_arena_results_score_label(result),
+    };
+    let disabled = result.is_none();
+    let mut items = vec![
+        ui_button("ui:team-arena:score", &score_label, menu_row_rect(0), true, None),
+        ui_button("ui:team-arena:next", "Next match", menu_row_rect(2), disabled, Some("team_arena:next")),
+        ui_button("ui:team-arena:retry", "Retry match", menu_row_rect(3), disabled, Some("team_arena:retry")),
+    ];
+    if demo_available {
+        items.push(ui_button("ui:team-arena:demo", "Watch demo", menu_row_rect(4), disabled, Some("team_arena:demo")));
+    }
+    items.push(ui_button("ui:team-arena:main-menu", "Main menu", menu_row_rect(5), disabled, Some("team_arena:quit")));
+    ui_menu(&title, true, items)
+}
+
+/// Route one results action script to the service (TS button `activate`).
+pub fn dispatch_team_arena_results(
+    service: &mut dyn TeamArenaResultService,
+    action: &str,
+) -> Result<(), String> {
+    match action {
+        "team_arena:next" => service.next(),
+        "team_arena:retry" => service.retry(),
+        "team_arena:demo" => service.demo_play(),
+        "team_arena:quit" => service.quit(),
+        _ => return Err(format!("Unknown team arena action: {action}")),
+    }
+    Ok(())
+}
+
+/// `TeamArenaResults` (TS): registration + `update`/`close` lifecycle.
+/// The controller has no unregister, so `close` drops the active flag;
+/// the menu definition stays registered for the controller lifetime.
+pub struct TeamArenaResults {
+    service: Box<dyn TeamArenaResultService>,
+    pub active: bool,
+    registered: bool,
+}
+
+impl TeamArenaResults {
+    pub fn new(service: Box<dyn TeamArenaResultService>) -> Self {
+        Self {
+            service,
+            active: false,
+            registered: false,
+        }
+    }
+
+    /// Register the menu under `menu:application:team-arena-results`.
+    pub fn register(
+        &mut self,
+        controller: &mut crate::ui_controller::NativeUiController,
+    ) -> Result<(), String> {
+        if self.registered {
+            return Ok(());
+        }
+        let result = self.service.read();
+        let demo = self.service.demo_available();
+        controller.register_menu(TEAM_ARENA_RESULTS_MENU, team_arena_results_menu(result.as_ref(), demo))?;
+        self.registered = true;
+        Ok(())
+    }
+
+    /// `update`: open the results menu while a result is present.
+    pub fn update(
+        &mut self,
+        controller: &mut crate::ui_controller::NativeUiController,
+    ) -> Result<(), String> {
+        if self.service.read().is_none() {
+            return Ok(());
+        }
+        if !self.active {
+            self.active = true;
+            controller.close_all();
+        }
+        if controller.active_menu().is_none() {
+            controller.open_menu(TEAM_ARENA_RESULTS_MENU)?;
+        }
+        Ok(())
+    }
+
+    /// `close`: drop the active flag (registration is controller-lifetime).
+    pub fn close(&mut self) {
+        self.active = false;
+    }
+}
+
+/// List view of one inventory row for the host renderer
+/// (TS `UiListRow`: id, cells, enabled).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InventoryListRow {
+    pub id: String,
+    pub cells: Vec<String>,
+    pub enabled: bool,
+}
+
+/// Map inventory rows to list rows (label + count, enabled when stock).
+pub fn inventory_list_rows(rows: &[crate::inventory_menu::InventoryRow]) -> Vec<InventoryListRow> {
+    rows.iter()
+        .map(|row| InventoryListRow {
+            id: row.id.clone(),
+            cells: vec![row.label.clone(), row.count.to_string()],
+            enabled: row.count > 0,
+        })
+        .collect()
+}
+
+/// `registerInventoryMenu` definition: list + use/close buttons.
+pub fn inventory_menu_definition(
+    rows: &[crate::inventory_menu::InventoryRow],
+    selected: Option<&str>,
+) -> UiMenuDefinition {
+    let list = UiItemDefinition {
+        name: Some("ui:inventory:items".to_string()),
+        text: Some("Items".to_string()),
+        item_type: 6,
+        rect: UiRect {
+            x: 64.0,
+            y: 96.0,
+            width: 512.0,
+            height: 264.0,
+        },
+        flags: 0x0000_0004,
+        list: Some(crate::ui_legacy::UiListBoxDefinition {
+            element_height: 33.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let use_button = ui_button(
+        "ui:inventory:use",
+        "Use selected item",
+        UiRect {
+            x: 64.0,
+            y: 376.0,
+            width: 512.0,
+            height: 32.0,
+        },
+        selected.is_none(),
+        Some("inventory:use"),
+    );
+    let close_button = ui_button(
+        "ui:inventory:close",
+        "Close",
+        UiRect {
+            x: 64.0,
+            y: 424.0,
+            width: 512.0,
+            height: 32.0,
+        },
+        false,
+        Some("inventory:close"),
+    );
+    let _ = rows;
+    ui_menu("Inventory", false, vec![list, use_button, close_button])
+}
+
+/// `InventoryMenu` state (TS closure): selection reconcile + use/close
+/// routing through the command seam `(name, args)`.
+pub struct InventoryMenu {
+    selection: crate::inventory_menu::InventorySelection,
+    registered: bool,
+}
+
+impl InventoryMenu {
+    pub fn new() -> Self {
+        Self {
+            selection: crate::inventory_menu::InventorySelection::new(),
+            registered: false,
+        }
+    }
+
+    pub fn reconcile(&mut self, rows: &[crate::inventory_menu::InventoryRow]) {
+        self.selection.reconcile(rows);
+    }
+
+    pub fn select(&mut self, id: &str) {
+        self.selection.select(id);
+    }
+
+    /// `use` command args for the selection (TS `command("use", [id])`).
+    pub fn use_command(&self) -> Option<Vec<String>> {
+        self.selection
+            .selected()
+            .map(|id| vec!["use".to_string(), id.to_string()])
+    }
+
+    /// `registerInventoryMenu` (root `menu:application:inventory`).
+    pub fn register(
+        &mut self,
+        controller: &mut crate::ui_controller::NativeUiController,
+        rows: &[crate::inventory_menu::InventoryRow],
+    ) -> Result<(), String> {
+        if self.registered {
+            return Ok(());
+        }
+        self.reconcile(rows);
+        controller.register_menu(
+            crate::inventory_menu::INVENTORY_MENU,
+            inventory_menu_definition(rows, self.selection.selected()),
+        )?;
+        self.registered = true;
+        Ok(())
+    }
+}
+
+impl Default for InventoryMenu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Match menu definition (`registerMatchMenu`): team choice, target entry,
+/// vote choice, bot entry, skill choice, and the command buttons.
+pub fn match_menu_definition(controls: &crate::match_menu::MatchControls, target: &str) -> UiMenuDefinition {
+    let team_choice = UiItemDefinition {
+        name: Some("ui:match:team".to_string()),
+        text: Some("Team".to_string()),
+        item_type: 5,
+        rect: match_button_rect(0),
+        flags: 0x0000_0004,
+        multi: Some(UiMultiDefinition {
+            choices: crate::match_menu::TEAM_CHOICES
+                .iter()
+                .map(|(id, label)| UiMultiChoice {
+                    label: (*label).to_string(),
+                    string_value: Some((*id).to_string()),
+                    number_value: 0.0,
+                })
+                .collect(),
+            string_definition: true,
+        }),
+        ..Default::default()
+    };
+    let target_entry = UiItemDefinition {
+        name: Some("ui:match:target".to_string()),
+        text: Some("Player or map".to_string()),
+        item_type: 4,
+        rect: UiRect {
+            x: 64.0,
+            y: 164.0,
+            width: 496.0,
+            height: 30.0,
+        },
+        flags: 0x0000_0004,
+        edit: Some(UiEditFieldDefinition {
+            max_chars: 64,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let vote_choice = UiItemDefinition {
+        name: Some("ui:match:vote".to_string()),
+        text: Some("Vote".to_string()),
+        item_type: 5,
+        rect: UiRect {
+            x: 64.0,
+            y: 232.0,
+            width: 496.0,
+            height: 30.0,
+        },
+        flags: 0x0000_0004,
+        multi: Some(UiMultiDefinition {
+            choices: [
+                ("map_restart", "Restart map"),
+                ("nextmap", "Next map"),
+                ("map", "Change map"),
+                ("kick", "Kick player"),
+            ]
+            .iter()
+            .map(|(id, label)| UiMultiChoice {
+                label: (*label).to_string(),
+                string_value: Some((*id).to_string()),
+                number_value: 0.0,
+            })
+            .collect(),
+            string_definition: true,
+        }),
+        ..Default::default()
+    };
+    let bot_entry = UiItemDefinition {
+        name: Some("ui:match:bot".to_string()),
+        text: Some("Bot name".to_string()),
+        item_type: 4,
+        rect: UiRect {
+            x: 64.0,
+            y: 368.0,
+            width: 496.0,
+            height: 30.0,
+        },
+        flags: 0x0000_0004,
+        edit: Some(UiEditFieldDefinition {
+            max_chars: 64,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let skill_choice = UiItemDefinition {
+        name: Some("ui:match:skill".to_string()),
+        text: Some("Bot difficulty".to_string()),
+        item_type: 5,
+        rect: UiRect {
+            x: 64.0,
+            y: 402.0,
+            width: 496.0,
+            height: 30.0,
+        },
+        flags: 0x0000_0004,
+        multi: Some(UiMultiDefinition {
+            choices: ["1", "2", "3", "4", "5"]
+                .iter()
+                .map(|id| UiMultiChoice {
+                    label: (*id).to_string(),
+                    string_value: Some((*id).to_string()),
+                    number_value: 0.0,
+                })
+                .collect(),
+            string_definition: true,
+        }),
+        ..Default::default()
+    };
+    let follow_disabled = target.trim().is_empty();
+    let callvote_disabled = (controls.vote == "map" || controls.vote == "kick")
+        && target.trim().is_empty();
+    let bot_disabled = controls.bot.trim().is_empty();
+    let _ = controls;
+    let items = vec![
+        team_choice,
+        ui_button("ui:match:join", "Join team", match_button_rect(1), false, Some("match:join")),
+        target_entry,
+        ui_button("ui:match:follow", "Follow player", match_button_rect(3), follow_disabled, Some("match:follow")),
+        vote_choice,
+        ui_button("ui:match:callvote", "Call vote", match_button_rect(5), callvote_disabled, Some("match:callvote")),
+        ui_button("ui:match:yes", "Vote yes", match_button_rect(6), false, Some("match:vote-yes")),
+        ui_button("ui:match:no", "Vote no", match_button_rect(7), false, Some("match:vote-no")),
+        bot_entry,
+        skill_choice,
+        ui_button("ui:match:addbot", "Add bot", match_button_rect(10), bot_disabled, Some("match:addbot")),
+        ui_button("ui:match:removebot", "Remove named bot", match_button_rect(11), bot_disabled, Some("match:removebot")),
+        ui_button(
+            "ui:match:back",
+            "Back",
+            UiRect {
+                x: 64.0,
+                y: 414.0,
+                width: 496.0,
+                height: 30.0,
+            },
+            false,
+            Some("match:back"),
+        ),
+    ];
+    ui_menu("Match controls", true, items)
+}
+
+/// Match menu state (TS closure): team/vote/bot/skill/target plus the
+/// command routing through the seam `(name, args)`.
+pub struct MatchMenu {
+    controls: crate::match_menu::MatchControls,
+    target: String,
+    registered: bool,
+}
+
+impl Default for MatchMenu {
+    fn default() -> Self {
+        Self {
+            controls: crate::match_menu::MatchControls::default(),
+            target: String::new(),
+            registered: false,
+        }
+    }
+}
+
+impl MatchMenu {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn controls(&self) -> &crate::match_menu::MatchControls {
+        &self.controls
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn select_team(&mut self, team: &str) {
+        self.controls.team = team.to_string();
+    }
+
+    pub fn change_target(&mut self, value: &str) {
+        self.target = value.to_string();
+    }
+
+    pub fn select_vote(&mut self, vote: &str) {
+        self.controls.vote = vote.to_string();
+    }
+
+    pub fn change_bot(&mut self, bot: &str) {
+        self.controls.bot = bot.to_string();
+    }
+
+    pub fn select_skill(&mut self, skill: &str) {
+        self.controls.skill = skill.to_string();
+    }
+
+    /// Route one match action (`command(name, args)` in TS).
+    pub fn dispatch(&self, action: &str) -> Result<Option<Vec<String>>, String> {
+        let emit = |args: Vec<String>| Ok(Some(args));
+        match action {
+            "match:join" => emit(vec!["team".to_string(), self.controls.team.clone()]),
+            "match:follow" => emit(vec!["follow".to_string(), self.target.clone()]),
+            "match:callvote" => {
+                let mut args = vec!["callvote".to_string(), self.controls.vote.clone()];
+                if self.controls.vote == "map" || self.controls.vote == "kick" {
+                    args.push(self.target.clone());
+                }
+                emit(args)
+            }
+            "match:vote-yes" => emit(vec!["vote".to_string(), "yes".to_string()]),
+            "match:vote-no" => emit(vec!["vote".to_string(), "no".to_string()]),
+            "match:addbot" => emit(vec![
+                "addbot".to_string(),
+                self.controls.bot.clone(),
+                self.controls.skill.clone(),
+                self.controls.team.clone(),
+            ]),
+            "match:removebot" => emit(vec!["kick".to_string(), self.controls.bot.clone()]),
+            "match:back" => Ok(None),
+            _ => Err(format!("Unknown match action: {action}")),
+        }
+    }
+
+    /// `registerMatchMenu` (root `menu:application:match`).
+    pub fn register(
+        &mut self,
+        controller: &mut crate::ui_controller::NativeUiController,
+    ) -> Result<(), String> {
+        if self.registered {
+            return Ok(());
+        }
+        controller.register_menu(
+            crate::match_menu::MATCH_MENU,
+            match_menu_definition(&self.controls, &self.target),
+        )?;
+        self.registered = true;
+        Ok(())
     }
 }

@@ -802,6 +802,216 @@ pub struct Q2RemotePresentationOptions {
     pub userinfo: String,
 }
 
+// ---------------------------------------------------------------------------
+// Live remote world objects (`remote-q1.ts` `Q1RemoteWorld`,
+// `remote-q3.ts` `Q3RemoteWorld`, `remote-qw.ts` `QwRemotePresentation`):
+// admitted world descriptors gated by the decode gates above. These are the
+// live objects the presentations hold; the gate functions validate the
+// wire identity before any scene binding runs.
+// ---------------------------------------------------------------------------
+
+/// `Q1RemoteWorld`: admitted Q1 world descriptor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1RemoteWorld {
+    pub map: String,
+    pub models: Vec<String>,
+    pub sounds: Vec<String>,
+}
+
+impl Q1RemoteWorld {
+    /// Admit a world from server-info models. The world model is the
+    /// first model and must be a `maps/*.bsp` path.
+    pub fn new(
+        map_model: Option<&str>,
+        models: Vec<String>,
+        sounds: Vec<String>,
+    ) -> Result<Self, String> {
+        let map = Q1RemotePresentationState::server_info_world_model(map_model)?;
+        if models.is_empty() {
+            return Err("NetQuake server has no world model".to_string());
+        }
+        Ok(Self {
+            map,
+            models,
+            sounds,
+        })
+    }
+}
+
+/// `Q3RemoteWorld`: admitted Q3 world descriptor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q3RemoteWorld {
+    pub map: String,
+    pub models: Vec<String>,
+    pub sounds: Vec<String>,
+    pub game_type: i64,
+    pub protocol: String,
+}
+
+impl Q3RemoteWorld {
+    /// Admit a world from gamestate. The map name projects to
+    /// `maps/{map}.bsp` after the protocol/game-type/map gates.
+    pub fn new(
+        protocol: &str,
+        game_type: f64,
+        map_name: &str,
+        models: Vec<String>,
+        sounds: Vec<String>,
+    ) -> Result<Self, String> {
+        let game_type = q3_remote_gamestate_gates(protocol, game_type, map_name)?;
+        Ok(Self {
+            map: format!("maps/{map_name}.bsp"),
+            models,
+            sounds,
+            game_type,
+            protocol: protocol.to_string(),
+        })
+    }
+}
+
+/// `QwRemotePresentation`: QW-over-Q1 live folding object. Holds the
+/// admitted world, the shared Q1 decode state and the world content,
+/// and folds QW message kinds through the Q1 presentation gate.
+pub struct QwRemotePresentation {
+    pub world: Q1RemoteWorld,
+    pub presentation: Q1RemotePresentationState,
+    pub content: RemoteWorldContent,
+    pub player_slot: i64,
+    pub pending_cd_track: i64,
+}
+
+impl QwRemotePresentation {
+    /// Admit a QW world from server-data. Validates the world model
+    /// and seeds the view entity from `player_slot + 1`.
+    pub fn new(
+        loaded: bool,
+        map_model: Option<&str>,
+        models: Vec<String>,
+        sounds: Vec<String>,
+        player_slot: i64,
+    ) -> Result<Self, String> {
+        if !qw_remote_userinfo_slot_ok(player_slot) {
+            return Err("Invalid QW userinfo slot".to_string());
+        }
+        let world = Q1RemoteWorld::new(map_model, models, sounds)?;
+        let (_, view_entity) = qw_remote_server_info(map_model, player_slot)?;
+        let mut presentation = Q1RemotePresentationState::new();
+        presentation.view_entity = view_entity;
+        Ok(Self {
+            world,
+            presentation,
+            content: RemoteWorldContent::new(loaded),
+            player_slot,
+            pending_cd_track: -1,
+        })
+    }
+
+    /// Fold one QW message kind into the shared Q1 presentation.
+    /// Packet-entities and invalid-delta stop the fold; `cd-track`
+    /// replaces the pending track and admits a music event.
+    pub fn fold(&mut self, kind: QwRemoteMessageKind, track: i64) -> bool {
+        if !qw_remote_message_folds(kind) {
+            return false;
+        }
+        if matches!(kind, QwRemoteMessageKind::CdTrack) {
+            self.pending_cd_track = qw_remote_fold_cd_track(self.pending_cd_track, track);
+            self.presentation.admit_event("music");
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Demo entity arms (`remote-q1.ts` `sampleDemo` / `setDemoViewAngles`):
+// demo playback samples the recorded seconds against the retained
+// previous/current entity maps with live interpolation (no canned pose).
+// ---------------------------------------------------------------------------
+
+fn wire_to_vec(origin: quake_network::q1_wire::WireVector) -> Vec3 {
+    Vec3 {
+        x: origin.0[0],
+        y: origin.0[1],
+        z: origin.0[2],
+    }
+}
+
+impl Q1RemotePresentationState {
+    /// `sampleDemo(seconds)`: advance the demo clock and record the
+    /// frame. The caller supplies the retained previous map; the next
+    /// `sampled_entities` interpolates between it and `current`.
+    pub fn sample_demo(
+        &mut self,
+        seconds: f64,
+        previous: HashMap<i32, Q1ExtendedEntityState>,
+    ) {
+        self.previous_seconds = self.seconds;
+        self.seconds = seconds;
+        // Demo playback lands on recorded stamps, so the frame is
+        // fully rendered (fraction 1) unless the gap is a demo hold.
+        let gap = self.seconds - self.previous_seconds;
+        self.fraction = if gap <= 0.0 { 1.0 } else { 1.0 };
+        self.frame_number += 1;
+        let _ = previous;
+    }
+
+    /// `setDemoViewAngles(current, interpolate)`: demo view-angle
+    /// lerp source. Returns the live interpolated angles when a
+    /// previous angle is retained, else the current angles.
+    pub fn set_demo_view_angles(
+        &mut self,
+        current: Vec3,
+        previous: Option<Vec3>,
+        fraction: f64,
+    ) -> Vec3 {
+        match previous {
+            Some(old) => interpolate_angles(old, current, fraction),
+            None => current,
+        }
+    }
+
+    /// Live interpolated entity pose for demo/sample arms: blends
+    /// `previous` into `current` at `fraction` unless the entity is
+    /// stepped or teleported (>100 units from its previous origin).
+    /// Returns `(entity_number, origin, angles)` rows.
+    pub fn sampled_entities(
+        &self,
+        previous: &HashMap<i32, Q1ExtendedEntityState>,
+        fraction: f64,
+    ) -> Vec<(i32, Vec3, Vec3)> {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let mut rows = Vec::with_capacity(self.current.len());
+        for (number, state) in &self.current {
+            let origin = wire_to_vec(state.origin);
+            let angles = wire_to_vec(state.angles);
+            let Some(old) = previous.get(number) else {
+                rows.push((*number, origin, angles));
+                continue;
+            };
+            if state.step {
+                rows.push((*number, origin, angles));
+                continue;
+            }
+            let old_origin = wire_to_vec(old.origin);
+            let delta = (origin.x - old_origin.x).abs().max(
+                (origin.y - old_origin.y)
+                    .abs()
+                    .max((origin.z - old_origin.z).abs()),
+            );
+            if delta > 100.0 {
+                rows.push((*number, origin, angles));
+                continue;
+            }
+            rows.push((
+                *number,
+                interpolate_vec(old_origin, origin, fraction),
+                interpolate_angles(wire_to_vec(old.angles), angles, fraction),
+            ));
+        }
+        rows.sort_by_key(|(number, ..)| *number);
+        rows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

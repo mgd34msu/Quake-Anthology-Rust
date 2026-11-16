@@ -525,6 +525,17 @@ impl X64Cpu<'_> {
     /// stage into `numeric`/`numeric-memory`/`raw-sse` plans and
     /// execute through `execute_x64_plan`.
     fn numeric(&mut self, cursor: &mut X64Cursor<'_>, memory: &mut dyn X87Memory, start: u64, secondary: Option<u8>) -> Result<X64Flow, GuestExecutionStop> {
+        // TS `#lock(cursor, null, false)`: LOCK before a numeric
+        // plan faults (no memory read-modify-write destination).
+        if cursor.prefix_state().lock {
+            return Err(map_error(
+                X64Error::ProcessorFault {
+                    vector: 6,
+                    detail: "LOCK requires a supported memory read-modify-write operand",
+                },
+                start,
+            ));
+        }
         let opcode = cursor.prefix_state().opcode;
         let width = cursor.prefix_state().width;
         let prefix: u8 = match cursor.prefix_state().repeat {

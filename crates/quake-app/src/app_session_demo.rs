@@ -1507,3 +1507,235 @@ mod tests_demo {
         assert!(!local.has_sink());
     }
 }
+
+// ---------------------------------------------------------------------------
+// demo-playback.ts: openDemoResource async read state machine.
+// The TS function awaits one candidate read at a time; this machine
+// exposes the same sequence as stepped states so the host (or the sync
+// driver) feeds each `read()` result back in order.
+// ---------------------------------------------------------------------------
+
+/// A resolved demo resource (`DemoResource` in TS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DemoResource {
+    Q1 {
+        path: String,
+        bytes: Vec<u8>,
+    },
+    Qw {
+        path: String,
+        bytes: Vec<u8>,
+    },
+    Q2 {
+        path: String,
+        bytes: Vec<u8>,
+    },
+    Q3 {
+        path: String,
+        bytes: Vec<u8>,
+        protocol: u8,
+    },
+}
+
+impl DemoResource {
+    pub fn path(&self) -> &str {
+        match self {
+            DemoResource::Q1 { path, .. } => path,
+            DemoResource::Qw { path, .. } => path,
+            DemoResource::Q2 { path, .. } => path,
+            DemoResource::Q3 { path, .. } => path,
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            DemoResource::Q1 { bytes, .. } => bytes,
+            DemoResource::Qw { bytes, .. } => bytes,
+            DemoResource::Q2 { bytes, .. } => bytes,
+            DemoResource::Q3 { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// One machine step (`DemoReadEvent`): either the next candidate to
+/// read, a resolved resource, or the failure closing the open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DemoReadEvent {
+    ReadNext { path: String },
+    Resolved(DemoResource),
+    Failed(String),
+}
+
+/// State of the pending candidate loop.
+#[derive(Clone, Debug, PartialEq)]
+enum DemoReadState {
+    Idle,
+    Reading {
+        request: DemoRequest,
+        plan: crate::demo_playback::DemoOpenPlan,
+        next: usize,
+    },
+    Done,
+}
+
+/// `openDemoResource` as a stepped async read machine over the
+/// `demo_playback` planning kernels. `feed` delivers the outcome of
+/// the awaited `read(path)` call (`None` = missing file).
+pub struct DemoReadMachine {
+    state: DemoReadState,
+    /// Accumulated console prints (`Protocol ... not supported`,
+    /// `Not found: ...`).
+    prints: Vec<String>,
+}
+
+impl DemoReadMachine {
+    pub fn new() -> Self {
+        Self {
+            state: DemoReadState::Idle,
+            prints: Vec::new(),
+        }
+    }
+
+    /// Take the accumulated prints.
+    pub fn take_prints(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.prints)
+    }
+
+    fn candidate_event(
+        &mut self,
+        request: &DemoRequest,
+        plan: crate::demo_playback::DemoOpenPlan,
+        next: usize,
+    ) -> DemoReadEvent {
+        if next >= plan.candidates.len() {
+            self.state = DemoReadState::Done;
+            // TS: Q3 exhausts report the request name; other families
+            // report the candidate path (`Couldn't open demo ${path}`).
+            let tail = if request.family == DemoFamily::Q3 {
+                request.name.clone()
+            } else {
+                plan.candidates
+                    .last()
+                    .map(|candidate| candidate.path.clone())
+                    .unwrap_or_else(|| request.name.clone())
+            };
+            return DemoReadEvent::Failed(format!("Couldn't open demo {tail}"));
+        }
+        let candidate = plan.candidates[next].clone();
+        self.state = DemoReadState::Reading {
+            request: request.clone(),
+            plan,
+            next,
+        };
+        DemoReadEvent::ReadNext {
+            path: candidate.path,
+        }
+    }
+
+    /// Begin an open (`openDemoResource` start): plan the candidates
+    /// and emit the first read (plus the unsupported-protocol print).
+    pub fn begin(&mut self, request: DemoRequest) -> Result<DemoReadEvent, String> {
+        self.prints.clear();
+        let plan = crate::demo_playback::plan_demo_resource(&request.name, request.family)?;
+        if let Some(protocol) = plan.unsupported_protocol {
+            self.prints
+                .push(format!("Protocol {protocol} not supported for demos\n"));
+        }
+        Ok(self.candidate_event(&request, plan, 0))
+    }
+
+    /// Feed the result of the pending read (`None` = file missing).
+    pub fn feed(&mut self, bytes: Option<Vec<u8>>) -> DemoReadEvent {
+        let DemoReadState::Reading { request, plan, next } = std::mem::replace(
+            &mut self.state,
+            DemoReadState::Idle,
+        ) else {
+            self.state = DemoReadState::Done;
+            return DemoReadEvent::Failed("Demo read without a pending candidate".to_string());
+        };
+        let candidate = plan.candidates[next].clone();
+        match bytes {
+            Some(bytes) => {
+                self.state = DemoReadState::Done;
+                let resource = match request.family {
+                    DemoFamily::Q1 => DemoResource::Q1 {
+                        path: candidate.path,
+                        bytes,
+                    },
+                    DemoFamily::Qw => DemoResource::Qw {
+                        path: candidate.path,
+                        bytes,
+                    },
+                    DemoFamily::Q2 => DemoResource::Q2 {
+                        path: candidate.path,
+                        bytes,
+                    },
+                    DemoFamily::Q3 => {
+                        let protocol = candidate.protocol.unwrap_or(0);
+                        if !(66..=68).contains(&protocol) {
+                            return DemoReadEvent::Failed(
+                                "Invalid Quake III demo protocol selection".to_string(),
+                            );
+                        }
+                        DemoResource::Q3 {
+                            path: candidate.path,
+                            bytes,
+                            protocol,
+                        }
+                    }
+                };
+                DemoReadEvent::Resolved(resource)
+            }
+            None => {
+                // TS prints `Not found:` on each Q3 miss except a
+                // supported-suffix single candidate (silent until the
+                // final error); non-Q3 misses throw without printing.
+                let silent = request.family == DemoFamily::Q3
+                    && plan.candidates.len() == 1
+                    && plan.unsupported_protocol.is_none();
+                if request.family == DemoFamily::Q3 && !silent {
+                    self.prints.push(format!("Not found: {}\n", candidate.path));
+                }
+                self.candidate_event(&request, plan, next + 1)
+            }
+        }
+    }
+}
+
+impl Default for DemoReadMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Drive the machine to completion with a synchronous `read` closure
+/// (`(path: string) => Promise<Uint8Array | undefined>` in TS) and a
+/// `print` sink. Resolves exactly like `openDemoResource`.
+pub fn open_demo_resource_sync(
+    request: DemoRequest,
+    read: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    print: &mut dyn FnMut(&str),
+) -> Result<DemoResource, String> {
+    let mut machine = DemoReadMachine::new();
+    let mut event = machine.begin(request)?;
+    loop {
+        match event {
+            DemoReadEvent::ReadNext { path } => {
+                let bytes = read(&path);
+                event = machine.feed(bytes);
+            }
+            DemoReadEvent::Resolved(resource) => {
+                for line in machine.take_prints() {
+                    print(&line);
+                }
+                return Ok(resource);
+            }
+            DemoReadEvent::Failed(message) => {
+                for line in machine.take_prints() {
+                    print(&line);
+                }
+                return Err(message);
+            }
+        }
+    }
+}

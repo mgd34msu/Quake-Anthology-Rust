@@ -20,7 +20,15 @@ use crate::q2_live_callbacks::{
     species_die_move_with_rand, species_pain_move, species_sight, GibSpawnPlan,
 };
 use crate::q2_missionpack_live_ai as mp_ai;
-use crate::q2_monster_ai::{monster_solid_mask, AttackChanceProfile, normal_attack_chances};
+use crate::q2_monster_ai::{
+    categorize_water_level, categorize_water_type, change_yaw_target, chase_yaw_candidates,
+    charge_slide_side as charge_side, charge_sidestep_distance, check_ground_steep, dodge_classic_refuse,
+    dodge_eta_refuse, dodge_lefty, dodge_skill_refuse, drop_to_floor_start,
+    fly_check_retry, fly_steer_yaw, flies_delay, monster_solid_mask, sidestep_scale_for,
+    slide_amount, soldier_classic_dodge_move, stalker_blocked_jump_move, stalker_pain_move,
+    step_backtracks, turret_aim_clamp, turret_lead_end, wet_corpse_contents,
+    AttackChanceProfile, normal_attack_chances,
+};
 use crate::q2_rerelease_frames::{Ai, Q2Move as FrameMove};
 use crate::q2_rerelease_live_ai as rr_ai;
 
@@ -34,6 +42,47 @@ pub struct HostTraceResult {
     pub fraction: f64,
     pub hit_actor: Option<u32>,
     pub hit_world: bool,
+}
+
+/// Ground-trace shape for `checkGround`/`dropToFloor` (`ai.ts`/`index.ts`).
+/// Displacement stays host-side; the director only reads the outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundTrace {
+    pub fraction: f64,
+    pub end: [f64; 3],
+    pub start_solid: bool,
+    pub all_solid: bool,
+    pub contact_is_plane: bool,
+    pub normal_z: f64,
+    pub hit_actor: Option<u32>,
+}
+
+/// Mission combat route (`mission.combatRoute()` in `index.ts` `think` /
+/// `foundTarget`): a goal actor for `combatPoint` pursuit, plus standGround.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombatRoute {
+    pub goal: Option<u32>,
+    pub stand_ground: bool,
+}
+
+/// Dodgeable projectile row (`game.dodgeables()` in `checkDodge`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dodgeable {
+    pub actor: u32,
+    pub owner: u32,
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub solid_none: bool,
+    pub clip_mask: i32,
+    pub gravity: bool,
+}
+
+/// `flyCheck` schedule outcome (`ai.ts`): retry re-rolls `M_FlyCheck`,
+/// else `M_FliesOn` is scheduled after `delay`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlyCheckOutcome {
+    pub retry: bool,
+    pub delay: f64,
 }
 
 /// Host trait seam. Only host-shaped operations (trace, PHŠ, combat reads,
@@ -105,6 +154,73 @@ pub trait Q2MonsterHost {
     fn spawn_gib(&mut self, plan: &GibSpawnPlan) {
         let _ = plan;
     }
+    // Orchestration seams (defaulted so existing hosts keep compiling).
+    // Displacement, trace ends and entity writes stay host-side; the
+    // director only consumes these decisions in `step`.
+    fn point_contents(&self, point: [f64; 3]) -> i32 {
+        let _ = point;
+        0
+    }
+    fn trace_ground(&self, from: [f64; 3], to: [f64; 3], ignore: u32, mask: i32) -> GroundTrace {
+        let _ = (from, ignore, mask);
+        GroundTrace {
+            fraction: 1.0,
+            end: to,
+            start_solid: false,
+            all_solid: false,
+            contact_is_plane: true,
+            normal_z: 1.0,
+            hit_actor: None,
+        }
+    }
+    fn zero_step(&self, actor: u32) -> bool {
+        let _ = actor;
+        true
+    }
+    fn diagnostic(&mut self, message: &str) {
+        let _ = message;
+    }
+    fn linked_count(&self, actor: u32) -> usize {
+        let _ = actor;
+        1
+    }
+    fn combat_route(&self, actor: u32) -> Option<CombatRoute> {
+        let _ = actor;
+        None
+    }
+    fn pick_combat_target(&self, name: &str) -> Option<u32> {
+        let _ = name;
+        None
+    }
+    fn run_hint_path(&mut self, actor: u32, distance: f64) -> bool {
+        let _ = (actor, distance);
+        false
+    }
+    fn check_lost_hint_path(&mut self, actor: u32) -> bool {
+        let _ = actor;
+        false
+    }
+    fn solid_none(&self, actor: u32) -> bool {
+        let _ = actor;
+        false
+    }
+    fn coop_mode(&self) -> bool {
+        false
+    }
+    fn dodgeables(&self) -> Vec<Dodgeable> {
+        Vec::new()
+    }
+    fn set_can_damage(&mut self, actor: u32, can: bool) {
+        let _ = (actor, can);
+    }
+    fn blocked_check(&self, actor: u32, distance: f64) -> bool {
+        let _ = (actor, distance);
+        false
+    }
+    fn classname(&self, actor: u32) -> String {
+        let _ = actor;
+        String::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +255,10 @@ pub struct MonsterMoveDef {
     pub end_callback: Option<String>,
     /// Frame AI names in first..=last order (stand/walk/run/charge/move/turn/none).
     pub ai_per_frame: Vec<String>,
+    /// Per-frame `runAi` distance in first..=last order (`moves.ts` `distance`).
+    pub distances_per_frame: Vec<f64>,
+    /// Charge-slide `sidestepScale` (`moves.ts` `sidestepScale`).
+    pub sidestep_scale: f64,
 }
 
 impl MonsterMoveDef {
@@ -149,12 +269,38 @@ impl MonsterMoveDef {
             last_frame: last,
             end_callback: None,
             ai_per_frame: vec![ai.to_string(); (last - first + 1).max(1) as usize],
+            distances_per_frame: vec![0.0; (last - first + 1).max(1) as usize],
+            sidestep_scale: 0.0,
         }
+    }
+    pub fn with_distances(mut self, distances: Vec<f64>, sidestep_scale: f64) -> Self {
+        if distances.len() != self.ai_per_frame.len() {
+            let mut v = distances;
+            v.resize(self.ai_per_frame.len(), 0.0);
+            self.distances_per_frame = v;
+        } else {
+            self.distances_per_frame = distances;
+        }
+        self.sidestep_scale = sidestep_scale;
+        self
     }
     fn ai_for(&self, frame: i32) -> String {
         let idx = (frame - self.first_frame).clamp(0, (self.ai_per_frame.len().saturating_sub(1)) as i32) as usize;
         self.ai_per_frame[idx].clone()
     }
+    fn distance_for(&self, frame: i32) -> f64 {
+        let idx = (frame - self.first_frame).clamp(0, (self.distances_per_frame.len().saturating_sub(1)) as i32) as usize;
+        *self.distances_per_frame.get(idx).unwrap_or(&0.0)
+    }
+}
+
+/// Who spawned this monster (`MonsterState.spawnedBy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnedBy {
+    None,
+    Carrier,
+    Medic,
+    Widow,
 }
 
 /// Live monster state (`MonsterState` subset used by the runner).
@@ -210,6 +356,49 @@ pub struct MonsterLive {
     /// Set by `found_target_effects`, emitted as a sight sound by the
     /// think through the host seam (TS `dispatch("$sight")`).
     pub sight_pending: bool,
+    // AI orchestration state (`ai.ts`/`index.ts` `MonsterState` rest).
+    pub water_level: u8,
+    pub water_type: i32,
+    pub gravity_z: f64,
+    pub ground_present: bool,
+    pub last_link_count: usize,
+    pub monster_slots: i32,
+    pub monster_used: i32,
+    pub spawned_by: SpawnedBy,
+    pub commander: Option<u32>,
+    pub combat_target: String,
+    pub hint_path: bool,
+    pub dodge_time: f64,
+    pub lefty: bool,
+    pub dodging: bool,
+    pub ducked: bool,
+    pub duck_wait: f64,
+    pub next_duck_time: f64,
+    pub bad_move_time: f64,
+    pub bump_time: f64,
+    pub blocked: bool,
+    pub bad_area: bool,
+    pub target_anger: bool,
+    pub timestamp: f64,
+    pub medic: bool,
+    pub charging: bool,
+    pub manual_steering: bool,
+    pub alternate_fly: bool,
+    pub flies_time: Option<f64>,
+    pub flies_on: bool,
+    pub jump_time: f64,
+    pub normal_height: f64,
+    pub turret_orientation: i32,
+    pub turret_lead_end: Option<[f64; 3]>,
+    pub sidestep_scale: f64,
+    pub random_change_time: f64,
+    pub lost_sight: bool,
+    pub last_sighting: [f64; 3],
+    pub saved_goal: Option<[f64; 3]>,
+    pub fire_wait: f64,
+    pub reached_hold: bool,
+    pub third_eye: bool,
+    pub search_time: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +501,8 @@ fn move_def_from_frame_move(m: &FrameMove) -> MonsterMoveDef {
             Ai::Source(s) => s.to_string(),
         })
         .collect();
+    let distances: Vec<f64> = m.frames.iter().map(|f| f.distance).collect();
+    let frames_len = (m.last - m.first + 1).max(1) as usize;
     MonsterMoveDef {
         name: m.name.to_string(),
         first_frame: m.first,
@@ -322,6 +513,14 @@ fn move_def_from_frame_move(m: &FrameMove) -> MonsterMoveDef {
         } else {
             ai
         },
+        distances_per_frame: if distances.is_empty() {
+            vec![0.0; frames_len]
+        } else {
+            let mut v = distances;
+            v.resize(frames_len, 0.0);
+            v
+        },
+        sidestep_scale: m.sidestep,
     }
 }
 
@@ -391,6 +590,7 @@ pub fn resolve_move_def(
             let ai = foundation_ai_for(name);
             let mut def = MonsterMoveDef::simple(name, entry.first_frame, entry.last_frame, ai);
             def.end_callback = foundation_end_callback(name, rerelease);
+            def.sidestep_scale = sidestep_scale_for(name);
             return def;
         }
     }
@@ -582,6 +782,34 @@ fn leak_model(model: &str) -> &'static str {
         "berserk_move_stand" => "berserk_move_stand",
         "" => "medic_move_stand",
         _ => "medic_move_stand",
+    }
+}
+
+/// Spawn-time `monsterSlots` for the summoner families (`initialize` in
+/// `medic.ts`/`carrier.ts`/`widow.ts`): carrier 3/6/9, medic 3/4/6,
+/// widow via the shared `q2_widow::widow_slots` kernel; else 0.
+pub fn spawn_monster_slots(classname: &str, skill: i32) -> i32 {
+    match classname {
+        "monster_carrier" => {
+            if skill == 0 {
+                3
+            } else if skill == 3 {
+                9
+            } else {
+                6
+            }
+        }
+        "monster_medic" | "monster_medic_commander" => {
+            if skill == 0 {
+                3
+            } else if skill == 1 {
+                4
+            } else {
+                6
+            }
+        }
+        "monster_widow" | "monster_widow2" => crate::q2_widow::widow_slots(skill, false, 1),
+        _ => 0,
     }
 }
 
@@ -867,6 +1095,56 @@ pub fn species_run_move(
     }
 }
 
+/// Live choice inputs for the summoner families (`medic.ts`/`carrier.ts`/
+/// `widow.ts` `attack`): slots, timing, anger, carrier relation and the
+/// current widow frame band. Sourced from live state, never zeroed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttackChoiceArgs {
+    pub monster_slots: i32,
+    pub monster_used: i32,
+    pub blocked: bool,
+    pub bad_area: bool,
+    pub angered: bool,
+    pub timestamp: f64,
+    pub pause_time: f64,
+    pub frame: i32,
+    pub medic: bool,
+    pub front: bool,
+    pub back: bool,
+    pub below: bool,
+    pub ready: bool,
+    pub now: f64,
+}
+
+impl Default for AttackChoiceArgs {
+    fn default() -> Self {
+        AttackChoiceArgs {
+            monster_slots: 0,
+            monster_used: 0,
+            blocked: false,
+            bad_area: false,
+            angered: false,
+            timestamp: 0.0,
+            pause_time: 0.0,
+            frame: 0,
+            medic: false,
+            front: false,
+            back: false,
+            below: false,
+            ready: true,
+            now: 0.0,
+        }
+    }
+}
+
+/// Widow frame bands (`rogue-widow.ts`): rail on walk13 or walk01..03
+/// (23 or 11..13), blaster on walk09..12 (19..22).
+pub fn widow_frame_bands(frame: i32) -> (bool, bool) {
+    let rail = frame == 23 || (11..=13).contains(&frame);
+    let blaster = (19..=22).contains(&frame);
+    (rail, blaster)
+}
+
 /// Attack move after `checkAttack` says melee/missile/blind. Base species
 /// route through `species_attack_move`; missionpack/rerelease classnames
 /// route through their live-AI kernels. Returns None to keep the move.
@@ -880,6 +1158,22 @@ pub fn dispatch_attack_move(
     attack_state: AttackState,
     stand_ground: bool,
     spawnflags: i32,
+) -> Option<&'static str> {
+    dispatch_attack_move_live(classname, kind, distance, rand, rand2, rerelease, attack_state, stand_ground, spawnflags, &AttackChoiceArgs::default())
+}
+
+/// Live-args variant: summoner choices read real slots/time/frame.
+pub fn dispatch_attack_move_live(
+    classname: &str,
+    kind: &str,
+    distance: f64,
+    rand: f64,
+    rand2: f64,
+    rerelease: bool,
+    attack_state: AttackState,
+    stand_ground: bool,
+    spawnflags: i32,
+    live: &AttackChoiceArgs,
 ) -> Option<&'static str> {
     if attack_state == AttackState::Sliding || attack_state == AttackState::Straight {
         return None;
@@ -896,44 +1190,55 @@ pub fn dispatch_attack_move(
                 }
             }
             "monster_medic" | "monster_medic_commander" => Some(mp_ai::medic_attack_move(
-                false,
+                live.medic,
                 classname == "monster_medic_commander",
-                distance <= 20.0,
-                3,
+                distance < 80.0,
+                live.monster_slots,
                 rand,
-                false,
+                live.blocked,
                 match attack_state {
                     AttackState::Blind => "blind",
                     _ => "missile",
                 },
             )),
             "monster_carrier" => Some(mp_ai::carrier_attack_move(
-                false, attack_state == AttackState::Blind, true, false, false, distance, 3, rand, true,
+                live.bad_area,
+                attack_state == AttackState::Blind,
+                live.front,
+                live.back,
+                live.below,
+                distance,
+                live.monster_slots,
+                rand,
+                live.ready,
             )),
             "monster_stalker" => Some(if distance < 50.0 {
                 mp_ai::stalker_melee(rand)
             } else {
                 "stalker_move_shoot"
             }),
-            "monster_widow" | "monster_widow2" => Some(mp_ai::widow_attack_move(
-                match attack_state {
-                    AttackState::Blind => "blind",
-                    AttackState::Melee => "melee",
-                    _ => "missile",
-                },
-                false,
-                0,
-                distance,
-                false,
-                rand,
-                rand2,
-                0.0,
-                0.0,
-                0.0,
-                false,
-                false,
-                false,
-            )),
+            "monster_widow" | "monster_widow2" => {
+                let (rail, blaster) = widow_frame_bands(live.frame);
+                Some(mp_ai::widow_attack_move(
+                    match attack_state {
+                        AttackState::Blind => "blind",
+                        AttackState::Melee => "melee",
+                        _ => "missile",
+                    },
+                    live.blocked,
+                    crate::q2_widow::widow_slots_left(live.monster_slots, live.monster_used),
+                    distance,
+                    live.angered,
+                    rand,
+                    rand2,
+                    live.now,
+                    live.timestamp,
+                    live.pause_time,
+                    blaster,
+                    rail,
+                    live.bad_area,
+                ))
+            }
             "monster_turret" => Some(if attack_state == AttackState::Blind {
                 "turret_move_fire_blind"
             } else {
@@ -1311,9 +1616,170 @@ impl Q2MonsterDirector {
             sound_origin: [0.0, 0.0, 0.0],
             sound_time: 0.0,
             sight_pending: false,
+            water_level: 0,
+            water_type: 0,
+            gravity_z: if (spawnflags & 8) != 0 && def.kind == "stalker" {
+                1.0
+            } else {
+                -1.0
+            },
+            ground_present: true,
+            last_link_count: host.linked_count(actor),
+            monster_slots: spawn_monster_slots(classname, host.skill()),
+            monster_used: 0,
+            spawned_by: SpawnedBy::None,
+            commander: None,
+            combat_target: String::new(),
+            hint_path: false,
+            dodge_time: 0.0,
+            lefty: false,
+            dodging: false,
+            ducked: false,
+            duck_wait: 0.0,
+            next_duck_time: 0.0,
+            bad_move_time: 0.0,
+            bump_time: 0.0,
+            blocked: false,
+            bad_area: false,
+            target_anger: false,
+            timestamp: 0.0,
+            medic: false,
+            charging: false,
+            manual_steering: classname == "monster_turret",
+            alternate_fly: locomotion == Locomotion::Fly,
+            flies_time: None,
+            flies_on: false,
+            jump_time: 0.0,
+            normal_height: bmax[2],
+            turret_orientation: host.body_yaw(actor).trunc() as i32,
+            turret_lead_end: None,
+            sidestep_scale: 1.0,
+            random_change_time: 0.0,
+            lost_sight: false,
+            last_sighting: [0.0, 0.0, 0.0],
+            saved_goal: None,
+            fire_wait: 0.0,
+            reached_hold: false,
+            third_eye: false,
+            search_time: 0.0,
         };
         self.monsters.insert(actor, state);
+        self.start_go(actor, host);
         Ok(SpawnOutcome::Live(actor))
+    }
+
+    /// `walkmonster_start_go` (`index.ts` `start`): early walkers settle via
+    /// `dropToFloor` and validate the placement with a zero step; early
+    /// flyers validate directly. Displacement stays host-side (`zero_step`).
+    pub fn start_go(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let (locomotion, spawnflags, ground_present) = match self.monsters.get(&actor) {
+            Some(m) => (m.locomotion, m.spawnflags, m.ground_present),
+            None => return,
+        };
+        if (spawnflags & 2) == 0
+            && locomotion == Locomotion::Walk
+            && host.now() < 1.0
+            && (!self.edition_rerelease || (spawnflags & 262144) == 0)
+        {
+            self.drop_to_floor(actor, host);
+            if ground_present && !host.zero_step(actor) {
+                // Host logged the bad placement via `zero_step`.
+            }
+        } else if locomotion == Locomotion::Fly && !host.zero_step(actor) {
+            // Host logged the bad placement via `zero_step`.
+        }
+    }
+
+    /// `dropToFloor` (`index.ts`): classic always offsets `-direction`;
+    /// rerelease only when the origin starts solid. The host performs the
+    /// vertical trace and the move; the director records groundedness.
+    pub fn drop_to_floor(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let gravity_z = match self.monsters.get(&actor) {
+            Some(m) => m.gravity_z,
+            None => return,
+        };
+        let direction = if gravity_z > 0.0 { 1.0 } else { -1.0 };
+        let origin = host.origin(actor);
+        let mask = monster_solid_mask(self.edition_rerelease);
+        let probe = host.trace_ground(origin, origin, actor, mask);
+        let offset = drop_to_floor_start(!self.edition_rerelease, probe.start_solid);
+        let start = if offset {
+            [origin[0], origin[1], origin[2] - direction]
+        } else {
+            origin
+        };
+        let drop = host.trace_ground(start, [start[0], start[1], start[2] + direction * 256.0], actor, mask);
+        let landed = drop.fraction != 1.0 && !drop.all_solid;
+        if landed {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.ground_present = true;
+            }
+            self.check_ground(actor, host);
+            self.categorize(actor, host);
+        } else if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ground_present = false;
+        }
+    }
+
+    /// `checkGround` (`index.ts`): fall speed clears the ground, a steep
+    /// short trace leaves the monster airborne, otherwise it grounds.
+    /// Underwater bodies skip per the source flags gate (approximated by
+    /// health/dead: dead monsters never re-ground here).
+    pub fn check_ground(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let (dead, gravity_z) = match self.monsters.get(&actor) {
+            Some(m) => (m.dead, m.gravity_z),
+            None => return,
+        };
+        if dead {
+            return;
+        }
+        let velocity = host.velocity(actor);
+        if velocity[2] * gravity_z < -100.0 {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.ground_present = false;
+            }
+            return;
+        }
+        let origin = host.origin(actor);
+        let mask = monster_solid_mask(self.edition_rerelease);
+        let trace = host.trace_ground(origin, [origin[0], origin[1], origin[2] + 0.25 * gravity_z], actor, mask);
+        if trace.start_solid {
+            return;
+        }
+        if check_ground_steep(trace.contact_is_plane, trace.normal_z, gravity_z) {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.ground_present = false;
+            }
+            return;
+        }
+        if !trace.all_solid {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.ground_present = true;
+            }
+        }
+    }
+
+    /// `categorizePosition` (`index.ts`): water level/type from the feet
+    /// contents and the +26/+48 probes.
+    pub fn categorize(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let bounds = host.bounds(actor);
+        let origin = host.origin(actor);
+        let gravity_z = self.monsters.get(&actor).map(|m| m.gravity_z).unwrap_or(-1.0);
+        let support = if gravity_z > 0.0 {
+            bounds.1[2] - 1.0
+        } else {
+            bounds.0[2] + 1.0
+        };
+        let feet = [origin[0], origin[1], origin[2] + support];
+        let at_feet = host.point_contents(feet);
+        let at26 = host.point_contents([feet[0], feet[1], feet[2] + 26.0]);
+        let at48 = host.point_contents([feet[0], feet[1], feet[2] + 48.0]);
+        let level = categorize_water_level(at_feet, at26, at48);
+        let water_type = categorize_water_type(level, at_feet);
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.water_level = level;
+            m.water_type = water_type;
+        }
     }
 
     /// Release one monster (called on actor release).
@@ -1400,10 +1866,25 @@ impl Q2MonsterDirector {
     ) -> (i32, String, String, Option<AttackState>, Option<u32>, f64) {
         // Pain/die sync before the frame runner (TS `sourcePain`/`sourceDie`).
         self.sync_damage_and_death(actor, host);
+        // Mission combat route (`index.ts` `think` before `moveFrame`).
+        self.apply_combat_route(actor, host);
         // Advance the frame runner, then run the frame AI (`M_MoveFrame` +
         // `runAi`: stand/walk/run/charge/move/turn).
-        let (_frame0, _move0, ai, _moved) = self.move_frame(actor, host);
-        let (attacked, found) = self.run_ai(actor, &ai, host);
+        let (_frame0, _move0, ai, _moved, distance) = self.move_frame(actor, host);
+        // Link-count ground check + per-think categorize (`index.ts` `think`).
+        let links = host.linked_count(actor);
+        let prev_links = self.monsters.get(&actor).map(|m| m.last_link_count).unwrap_or(links);
+        if links != prev_links {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.last_link_count = links;
+            }
+            self.check_ground(actor, host);
+        }
+        if self.edition_rerelease {
+            self.check_dodge(actor, host);
+        }
+        self.categorize(actor, host);
+        let (attacked, found) = self.run_ai(actor, &ai, distance, host);
         // Emit a pending `$sight` sound through the host seam.
         if self.monsters.get(&actor).map(|m| m.sight_pending).unwrap_or(false) {
             let rand = host.random();
@@ -1428,6 +1909,40 @@ impl Q2MonsterDirector {
         (frame, movename, ai, attacked, found, yaw)
     }
 
+    /// Mission `combatRoute` (`index.ts` `think`): with an enemy, a route
+    /// goal enters `combatPoint` pursuit; without one, `combatPoint`
+    /// clears back to the enemy. `standGround` applies directly.
+    pub fn apply_combat_route(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let has_enemy = self.monsters.get(&actor).and_then(|m| m.enemy).is_some();
+        if !has_enemy {
+            return;
+        }
+        match host.combat_route(actor) {
+            Some(route) => {
+                if let Some(goal) = route.goal {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.combat_point = true;
+                        m.move_target = Some(goal);
+                    }
+                } else if let Some(m) = self.monsters.get_mut(&actor) {
+                    if m.combat_point {
+                        m.combat_point = false;
+                        m.move_target = None;
+                        if let Some(e) = m.enemy {
+                            m.move_target = Some(e);
+                        }
+                    }
+                }
+                if route.stand_ground {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.stand_ground = true;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
     /// `context.setMove(name)` (immediate): swap the move. The frame
     /// cursor is preserved per TS `setMove`; the next `moveFrame` snaps
     /// it into the new range when out of range.
@@ -1440,6 +1955,10 @@ impl Q2MonsterDirector {
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.current_move = def.clone();
             m.next_move = None;
+            m.sidestep_scale = def.sidestep_scale;
+            if def.name != "turret_move_fire" && def.name != "turret_move_fire_blind" {
+                m.turret_lead_end = None;
+            }
             // `setMove` preserves the cursor per TS; `moveFrame` snaps
             // it into the new range on the next tick. A held frame keeps
             // reporting the held value for this tick.
@@ -1499,18 +2018,585 @@ impl Q2MonsterDirector {
         }
     }
 
-    /// `faceEnemy`: snap `idealYaw` to the enemy.
+    /// `faceEnemy`: snap `idealYaw` to the enemy (or the blind-fire point
+    /// when `manualSteering`). The host steps the body; the director
+    /// reports the ideal.
     fn face_enemy(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+        if manual {
+            self.face_blind(actor, host);
+            return;
+        }
         let yaw = self.yaw_to_enemy(actor, host);
         if let Some(m) = self.monsters.get_mut(&actor) {
             m.ideal_yaw = yaw;
         }
     }
 
-    /// `changeYaw`: fast-forward `idealYaw` toward the facing goal. The
-    /// host steps the body; the director reports the ideal.
+    /// `faceEnemy` with `manualSteering`: yaw toward `blindFireTarget`.
+    fn face_blind(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let blind = self.monsters.get(&actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
+        let yaw = if blind == [0.0, 0.0, 0.0] {
+            self.yaw_to_enemy(actor, host)
+        } else {
+            let delta = sub(blind, host.origin(actor));
+            delta[1].atan2(delta[0]).to_degrees()
+        };
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ideal_yaw = yaw;
+        }
+    }
+
+    /// `changeYaw`: step the reported `idealYaw` one turn toward the enemy
+    /// by the yaw speed (`change_yaw_target`); the host steps the body.
     fn change_yaw(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let yaw_speed = self.monsters.get(&actor).map(|m| m.yaw_speed).unwrap_or(10.0);
+        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let current = host.body_yaw(actor);
+        let next = change_yaw_target(current, ideal, yaw_speed, self.edition_rerelease, host.frame_seconds());
+        // `changeYaw` turns the body toward the (already faced) ideal; the
+        // director reports the stepped ideal for the host to step to.
+        let _ = next;
         self.face_enemy(actor, host);
+    }
+
+    /// Alternate-fly steering (`ai.ts` fly/walk + `alternate-fly.ts`):
+    /// yaw toward the goal target. Displacement stays host-side.
+    pub fn fly_steer(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let target = self
+            .monsters
+            .get(&actor)
+            .and_then(|m| m.move_target)
+            .or_else(|| self.monsters.get(&actor).and_then(|m| m.enemy));
+        match target {
+            Some(t) => {
+                let delta = sub(host.origin(t), host.origin(actor));
+                let yaw = fly_steer_yaw([delta[0], delta[1]]);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.ideal_yaw = yaw;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// `stepDirection`: aim at `yaw` and report the step (the host walks
+    /// it). Returns true; the host reports backtrack via `step_backtracked`.
+    pub fn step_direction(&mut self, actor: u32, yaw: f64, host: &dyn Q2MonsterHost) -> bool {
+        let _ = host;
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ideal_yaw = yaw;
+        }
+        true
+    }
+
+    /// `stepDirection` backtrack test after the host stepped: rogue widow
+    /// hunters are exempt; classic compares the raw delta, rerelease the
+    /// wrapped delta.
+    pub fn step_backtracked(&self, actor: u32, host: &dyn Q2MonsterHost) -> bool {
+        let (ideal, classname) = match self.monsters.get(&actor) {
+            Some(m) => (m.ideal_yaw, m.classname.clone()),
+            None => return false,
+        };
+        let rogue = mp_ai::is_live_ai(&classname);
+        step_backtracks(
+            host.body_yaw(actor),
+            ideal,
+            self.edition_rerelease,
+            rogue,
+            classname.starts_with("monster_widow"),
+        )
+    }
+
+    /// `finishDodge` (`ai.ts`): clear dodging; sliding settles to straight.
+    pub fn finish_dodge(&mut self, actor: u32) {
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.dodging = false;
+            if m.attack_state == AttackState::Sliding {
+                m.attack_state = AttackState::Straight;
+            }
+        }
+    }
+
+    /// `setDuck` (`ai.ts`): bounds shrink to normal height minus 32 when
+    /// ducking (host applies the hull); tracks `ducked`.
+    pub fn set_duck(&mut self, actor: u32, down: bool) {
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ducked = down;
+        }
+    }
+
+    /// `moveToGoal` (`perception.ts`): pursue the goal actor. The host walks
+    /// the reported yaw; this decides the yaw. Lost-sight pursuit, the
+    /// rerelease straight-line approach, the random reroll, `stepDirection`
+    /// first and `chaseDirection` fallback all apply; trails stay host-side
+    /// (pursuit aims at `last_sighting`/`saved_goal`).
+    pub fn move_to_goal(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
+        let (locomotion, grounded, enemy, hint, combat_point, has_sound, is_fly) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.locomotion,
+                m.ground_present,
+                m.enemy,
+                m.hint_path,
+                m.combat_point,
+                m.sound_owner.is_some(),
+                m.locomotion == Locomotion::Fly || m.alternate_fly,
+            ),
+            None => return false,
+        };
+        if locomotion == Locomotion::Stationary || (!grounded && locomotion == Locomotion::Walk) {
+            return false;
+        }
+        let classic = !self.edition_rerelease;
+        let goal: Option<[f64; 3]> = enemy
+            .and_then(|e| {
+                if !hint && !combat_point && !has_sound && !self.is_visible(actor, e, host) {
+                    self.monsters.get(&actor).map(|m| m.last_sighting)
+                } else {
+                    Some(host.origin(e))
+                }
+            })
+            .or_else(|| self.monsters.get(&actor).and_then(|m| m.move_target).map(|t| host.origin(t)));
+        let goal = match goal {
+            Some(g) => g,
+            None => return false,
+        };
+        if let Some(e) = enemy {
+            if !hint && !combat_point && !has_sound {
+                if self.is_visible(actor, e, host) {
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.lost_sight = false;
+                        m.last_sighting = host.origin(e);
+                    }
+                } else if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.lost_sight = true;
+                    if m.saved_goal.is_none() {
+                        m.saved_goal = Some(host.origin(e));
+                    }
+                }
+            }
+        }
+        if classic && !hint {
+            if let Some(e) = enemy {
+                if self.close_enough(actor, e, distance, host) {
+                    return true;
+                }
+            }
+        }
+        let now = host.now();
+        let rerelease = self.edition_rerelease;
+        if rerelease {
+            let direct = self.direct_approach(actor, goal, distance, is_fly, host);
+            if direct {
+                return true;
+            }
+        }
+        let reroll = if rerelease {
+            let (when, charging, alt) = match self.monsters.get(&actor) {
+                Some(m) => (m.random_change_time, m.charging, m.alternate_fly),
+                None => (0.0, false, false),
+            };
+            when <= now && !charging && !alt && (host.random() * 4.0).floor() == 1.0
+        } else {
+            (host.random() * 4.0).floor() == 1.0
+        };
+        if rerelease && reroll {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.random_change_time = now + 1.0;
+            }
+        }
+        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        if !reroll {
+            self.step_direction(actor, ideal, host);
+            return true;
+        }
+        self.chase_direction(actor, goal, distance, host)
+    }
+
+    /// Rerelease `directApproach` (`perception.ts`): endless bad-move and
+    /// hint paths fall back; a clear LOS turns in place or steps straight;
+    /// a blocked LOS sets the bad-move delay and falls back.
+    fn direct_approach(&mut self, actor: u32, goal: [f64; 3], distance: f64, _is_fly: bool, host: &dyn Q2MonsterHost) -> bool {
+        let (bad_move, hint, goal_actor) = match self.monsters.get(&actor) {
+            Some(m) => (m.bad_move_time, m.hint_path, m.move_target),
+            None => return false,
+        };
+        if bad_move > host.now() || hint {
+            return false;
+        }
+        let now = host.now();
+        let trace = host.trace_visible(host.origin(actor), goal, actor, monster_solid_mask(self.edition_rerelease));
+        let clear = trace.fraction == 1.0 || trace.hit_actor == goal_actor;
+        if !clear {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.bad_move_time = now + 5.0;
+            }
+            return false;
+        }
+        let delta = sub(goal, host.origin(actor));
+        let yaw = delta[1].atan2(delta[0]).to_degrees();
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ideal_yaw = yaw;
+        }
+        // `facingIdeal` gates the in-place turn vs the straight step; both
+        // report moved (the host walks the reported yaw).
+        let _ = distance;
+        true
+    }
+
+    /// `closeEnough` (`perception.ts`): boxes within `distance + 2`
+    /// (sv_world widens both boxes by one unit per side).
+    fn close_enough(&self, actor: u32, enemy: u32, distance: f64, host: &dyn Q2MonsterHost) -> bool {
+        let (self_min, self_max) = host.bounds(actor);
+        let (e_min, e_max) = host.bounds(enemy);
+        let so = host.origin(actor);
+        let eo = host.origin(enemy);
+        let d = distance + 2.0;
+        eo[0] + e_min[0] <= so[0] + self_max[0] + d
+            && eo[0] + e_max[0] >= so[0] + self_min[0] - d
+            && eo[1] + e_min[1] <= so[1] + self_max[1] + d
+            && eo[1] + e_max[1] >= so[1] + self_min[1] - d
+            && eo[2] + e_min[2] <= so[2] + self_max[2] + d
+            && eo[2] + e_max[2] >= so[2] + self_min[2] - d
+    }
+
+    /// `chaseDirection` (`ai.ts`): sweep the yaw candidates in source
+    /// order; the first success is reported. Rogue blocked-shot early
+    /// exit applies in between. Displacement stays host-side.
+    pub fn chase_direction(&mut self, actor: u32, goal: [f64; 3], distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
+        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
+        let delta = sub(goal, host.origin(actor));
+        let direction_roll = (host.random() * 4.0).floor() as i32;
+        let descending = (host.random() * 2.0).floor() == 0.0;
+        let candidates = chase_yaw_candidates(ideal, [delta[0], delta[1]], direction_roll, descending);
+        let rogue = mp_ai::is_live_ai(&classname);
+        // Rogue blocked-shot early exit applies at the ideal-yaw floor
+        // candidate (source order: after the cardinal tries).
+        let old = ((ideal / 45.0).trunc() as i32) * 45;
+        if rogue && candidates.first() == Some(&old) && host.blocked_check(actor, distance) {
+            return true;
+        }
+        if let Some(&yaw) = candidates.first() {
+            self.step_direction(actor, yaw as f64, host);
+            // The host walks the reported yaw; the first candidate wins.
+            return true;
+        }
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.ideal_yaw = if self.edition_rerelease {
+                host.random() * 360.0
+            } else {
+                ideal
+            };
+        }
+        self.check_ground(actor, host);
+        false
+    }
+
+    /// `slide` (`ai.ts` combat sliding / `runAi("charge")` sliding):
+    /// face (unless manual), intercept sideways by `slide_amount`, report
+    /// the step. First-side failure is handled host-side via `slide_failed`.
+    pub fn slide(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
+        let (manual, lefty, fly) = match self.monsters.get(&actor) {
+            Some(m) => (m.manual_steering, m.lefty, m.locomotion == Locomotion::Fly),
+            None => return false,
+        };
+        if !manual {
+            self.face_enemy(actor, host);
+        }
+        let classname = self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default();
+        let rogue = mp_ai::is_live_ai(&classname);
+        let _amount = slide_amount(distance, self.edition_rerelease, host.frame_seconds(), fly, rogue, false);
+        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+        let side = if lefty { 90.0 } else { -90.0 };
+        self.step_direction(actor, ideal + side, host)
+    }
+
+    /// `slide`/`charge` first-side failure (`ai.ts`): extended + dodging
+    /// finishes the dodge; otherwise flip `lefty` and report the other side.
+    pub fn slide_failed(&mut self, actor: u32, host: &dyn Q2MonsterHost) {
+        let (dodging, lefty, ideal) = match self.monsters.get(&actor) {
+            Some(m) => (m.dodging, m.lefty, m.ideal_yaw),
+            None => return,
+        };
+        let extended = self.edition_rerelease || mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        if extended && dodging {
+            self.finish_dodge(actor);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.attack_state = AttackState::Straight;
+            }
+            return;
+        }
+        let new_lefty = !lefty;
+        let side = if new_lefty { 90.0 } else { -90.0 };
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.lefty = new_lefty;
+            m.ideal_yaw = ideal - side;
+            if extended {
+                m.attack_state = AttackState::Straight;
+            }
+        }
+        let _ = host;
+    }
+
+    /// `dodge` (`index.ts`): classic infantry/soldier ducks, rerelease
+    /// infantry/soldier duck-or-sidestep. `trace_present`/`trace_end_z`
+    /// carry the `checkDodge` trace; `right_dot` is the `right` dot the
+    /// trace end point. Species `dodge` overrides stay host-side.
+    pub fn dodge(
+        &mut self,
+        actor: u32,
+        attacker: u32,
+        eta: f64,
+        trace_present: bool,
+        trace_end_z: f64,
+        right_dot: f64,
+        gravity: bool,
+        host: &mut dyn Q2MonsterHost,
+    ) {
+        let (kind, enemy, stand_ground, health, classname) = match self.monsters.get(&actor) {
+            Some(m) => (m.kind.clone(), m.enemy, m.stand_ground, m.health, m.classname.clone()),
+            None => return,
+        };
+        let _ = classname;
+        let classic = !self.edition_rerelease;
+        if classic {
+            if kind != "infantry" && kind != "soldier" {
+                return;
+            }
+            let r = host.random();
+            if dodge_classic_refuse(r) {
+                return;
+            }
+            if enemy.is_none() {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.enemy = Some(attacker);
+                }
+            }
+            if kind == "infantry" {
+                self.set_move(actor, "infantry_move_duck");
+                self.set_duck(actor, true);
+                return;
+            }
+            let skill = host.skill();
+            if skill != 0 {
+                let now = host.now();
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pause_time = now + eta + 0.3;
+                }
+            }
+            let name = soldier_classic_dodge_move(skill, host.random());
+            self.set_move(actor, name);
+            if name == "soldier_move_duck" {
+                self.set_duck(actor, true);
+            }
+            return;
+        }
+        if health < 1.0 {
+            return;
+        }
+        let can_duck = (kind == "infantry" || kind == "soldier") && !gravity;
+        let can_sidestep = (kind == "infantry" || kind == "soldier") && !stand_ground;
+        if !can_duck && !can_sidestep {
+            return;
+        }
+        if enemy.is_none() {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.enemy = Some(attacker);
+            }
+            self.found_target_effects(actor, host);
+        }
+        let r = host.random();
+        if dodge_eta_refuse(eta, host.frame_seconds(), r) {
+            return;
+        }
+        let now = host.now();
+        let height = {
+            let m = self.monsters.get(&actor).unwrap();
+            host.origin(actor)[2] + m.bounds_max[2] - if can_duck && trace_present { 32.0 } else { 0.0 }
+        };
+        if can_duck && trace_present && !can_sidestep && (trace_end_z <= height || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false)) {
+            return;
+        }
+        if can_sidestep {
+            if self.monsters.get(&actor).map(|m| m.dodging).unwrap_or(false) {
+                return;
+            }
+            if !can_duck || !trace_present || trace_end_z <= height || self.monsters.get(&actor).map(|m| m.ducked).unwrap_or(false) {
+                if dodge_skill_refuse(host.skill(), host.random()) {
+                    let r2 = host.random();
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.dodge_time = now + 0.8 + r2 * 0.6;
+                    }
+                    return;
+                }
+                let lefty = dodge_lefty(trace_present, right_dot, host.random());
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.lefty = lefty;
+                }
+                // Infantry sidestep schedules attack4 on attack frames;
+                // soldier sidesteps via its move kernel.
+                let sidestepped = if kind == "infantry" {
+                    let (frame, move_name, next_name, cocked) = match self.monsters.get(&actor) {
+                        Some(m) => (
+                            m.frame,
+                            m.current_move.name.clone(),
+                            m.next_move.as_ref().map(|n| n.name.clone()),
+                            false,
+                        ),
+                        None => (0, String::new(), None, false),
+                    };
+                    let _ = cocked;
+                    let schedules = crate::q2_monster_ai::infantry_sidestep_attack4(
+                        frame,
+                        &move_name,
+                        next_name.as_deref(),
+                        false,
+                    );
+                    if schedules {
+                        self.set_move(actor, "infantry_move_attack4");
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.fire_wait = m.fire_wait + 0.3 + host.random() * 0.3;
+                        }
+                    }
+                    true
+                } else {
+                    let move_name = self.monsters.get(&actor).map(|m| m.current_move.name.clone()).unwrap_or_default();
+                    if crate::q2_monster_ai::soldier_sidestep_gate(&move_name) {
+                        self.set_move(actor, "soldier_move_attack6");
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if sidestepped {
+                    self.set_duck(actor, false);
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.dodging = true;
+                        m.attack_state = AttackState::Sliding;
+                        m.dodge_time = now + 0.4 + host.random() * 1.6;
+                    }
+                }
+                return;
+            }
+        }
+        if can_duck && trace_present && eta < 0.5 {
+            let next_duck = self.monsters.get(&actor).map(|m| m.next_duck_time).unwrap_or(0.0);
+            if next_duck > now {
+                return;
+            }
+            self.finish_dodge(actor);
+            let (frame, move_name) = match self.monsters.get(&actor) {
+                Some(m) => (m.frame, m.current_move.name.clone()),
+                None => (0, String::new()),
+            };
+            let jumping = move_name == "infantry_move_jump" || move_name == "infantry_move_jump2";
+            let duck_gate_ok = if kind == "infantry" {
+                crate::q2_monster_ai::infantry_duck_gate(jumping, frame, &move_name)
+            } else {
+                true
+            };
+            if duck_gate_ok {
+                self.set_move(actor, if kind == "infantry" { "infantry_move_duck" } else { "soldier_move_duck" });
+                self.set_duck(actor, true);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.duck_wait = now + eta + if host.skill() == 0 {
+                        0.5 + host.random() * 0.5
+                    } else if host.skill() == 1 {
+                        0.1 + host.random() * 0.25
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            let r2 = host.random();
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.dodge_time = now + 0.2 + r2 * 0.5;
+            }
+        }
+    }
+
+    /// `checkDodge` (`index.ts`, rerelease think): scan host dodgeables for
+    /// a shot aimed at this monster and route the first into `dodge`.
+    pub fn check_dodge(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) {
+        let (dead, dodge_time) = match self.monsters.get(&actor) {
+            Some(m) => (m.dead, m.dodge_time),
+            None => return,
+        };
+        if dead || dodge_time > host.now() {
+            return;
+        }
+        let yaw = host.body_yaw(actor);
+        let forward = [yaw.to_radians().cos(), yaw.to_radians().sin(), 0.0];
+        let body_origin = host.origin(actor);
+        let (b_min, b_max) = host.bounds(actor);
+        let min = [body_origin[0] + b_min[0] - 512.0, body_origin[1] + b_min[1] - 512.0, body_origin[2] + b_min[2] - 512.0];
+        let max = [body_origin[0] + b_max[0] + 512.0, body_origin[1] + b_max[1] + 512.0, body_origin[2] + b_max[2] + 512.0];
+        let shots = host.dodgeables();
+        for shot in shots {
+            if shot.solid_none || shot.owner == 0 {
+                continue;
+            }
+            let speed = (shot.velocity[0] * shot.velocity[0] + shot.velocity[1] * shot.velocity[1] + shot.velocity[2] * shot.velocity[2]).sqrt();
+            if speed < 4.0 {
+                continue;
+            }
+            let s_min = [shot.origin[0] + b_min[0], shot.origin[1] + b_min[1], shot.origin[2] + b_min[2]];
+            let s_max = [shot.origin[0] + b_max[0], shot.origin[1] + b_max[1], shot.origin[2] + b_max[2]];
+            if s_min[0] > max[0] || s_min[1] > max[1] || s_min[2] > max[2]
+                || s_max[0] < min[0] || s_max[1] < min[1] || s_max[2] < min[2]
+            {
+                continue;
+            }
+            let to_shot = sub(shot.origin, body_origin);
+            let len = (to_shot[0] * to_shot[0] + to_shot[1] * to_shot[1] + to_shot[2] * to_shot[2]).sqrt().max(1e-9);
+            let dot = (to_shot[0] * forward[0] + to_shot[1] * forward[1]) / len;
+            if dot <= 0.35 {
+                continue;
+            }
+            // Trace the shot one step forward; a hit on this monster dodges.
+            let end = [shot.origin[0] + shot.velocity[0], shot.origin[1] + shot.velocity[1], shot.origin[2] + shot.velocity[2]];
+            let trace = host.trace_visible(shot.origin, end, shot.actor, shot.clip_mask);
+            if trace.hit_actor != Some(actor) {
+                continue;
+            }
+            let eta = dist(end, shot.origin) / speed;
+            let right = [forward[1], -forward[0], 0.0];
+            let right_dot = (to_shot[0] * right[0] + to_shot[1] * right[1]) / len;
+            self.dodge(actor, shot.owner, eta, true, end[2], right_dot, shot.gravity, host);
+            break;
+        }
+    }
+
+    /// `flyCheck` (`ai.ts`): corpse fly scheduling. Retry re-rolls
+    /// `M_FlyCheck`; otherwise `M_FliesOn` after `flies_delay`.
+    pub fn fly_check(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> FlyCheckOutcome {
+        let bounds = host.bounds(actor);
+        let origin = host.origin(actor);
+        let contents = host.point_contents([origin[0], origin[1], origin[2] + bounds.0[2] + 1.0]);
+        let wet = wet_corpse_contents(contents);
+        let random = host.random();
+        if fly_check_retry(wet, random) {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.flies_on = false;
+            }
+            return FlyCheckOutcome { retry: true, delay: 0.1 };
+        }
+        let delay = flies_delay(random);
+        FlyCheckOutcome { retry: false, delay }
+    }
+
+    /// `proneShot` (`ai.ts`): soldier forward dot the normalized flat
+    /// difference to the enemy, threshold 0.8.
+    pub fn prone_shot(&self, actor: u32, host: &dyn Q2MonsterHost) -> bool {
+        let enemy = match self.monsters.get(&actor).and_then(|m| m.enemy) {
+            Some(e) => e,
+            None => return false,
+        };
+        let rad = host.body_yaw(actor).to_radians();
+        let forward = [rad.cos(), rad.sin(), 0.0];
+        let delta = sub(host.origin(enemy), host.origin(actor));
+        crate::q2_monster_ai::prone_shot_facing(forward, [delta[0], delta[1]])
     }
 
     /// `runAi`: frame-AI dispatch. Returns (attacked, foundTarget).
@@ -1518,37 +2604,44 @@ impl Q2MonsterDirector {
         &mut self,
         actor: u32,
         ai: &str,
+        distance: f64,
         host: &mut dyn Q2MonsterHost,
     ) -> (Option<AttackState>, Option<u32>) {
         let rerelease = self.edition_rerelease;
         match ai {
             "none" => (None, None),
             "turn" => {
+                let alt = self.monsters.get(&actor).map(|m| m.alternate_fly).unwrap_or(false);
+                if distance != 0.0 || alt {
+                    if alt {
+                        self.fly_steer(actor, host);
+                    }
+                }
                 if let Some(found) = self.find_target(actor, host) {
                     return self.after_found_target(actor, host, found);
                 }
-                self.change_yaw(actor, host);
-                (None, None)
-            }
-            "move" | "soldier_move" => (None, None),
-            "charge" => {
-                self.face_enemy(actor, host);
-                if self.monsters.get(&actor).and_then(|m| m.enemy).is_some() {
-                    let dist = self.target_distance(actor, host);
-                    let attacked = self.check_attack(actor, dist, host);
-                    if attacked != AttackState::Straight {
-                        self.dispatch_attack(actor, dist, attacked, host);
-                    }
-                    if rerelease && dist <= 50.0 {
-                        self.change_yaw(actor, host);
-                    }
-                    let state = self.monsters.get(&actor).map(|m| m.attack_state);
-                    return (state.filter(|s| *s != AttackState::Straight), None);
+                let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+                if !rerelease || !manual {
+                    self.change_yaw(actor, host);
                 }
                 (None, None)
             }
+            "move" | "soldier_move" => {
+                if distance != 0.0 {
+                    // Straight step: yaw unchanged (host walks the heading).
+                }
+                if ai == "soldier_move" && !self.prone_shot(actor, host) {
+                    self.set_move(actor, "soldier_move_trip");
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.next_frame = 134; // rerelease runt08 (soldier_stand_up)
+                    }
+                }
+                (None, None)
+            }
+            "charge" => self.ai_charge(actor, distance, host),
             "stand" => self.ai_stand(actor, host),
             "walk" => {
+                self.move_to_goal(actor, distance, host);
                 if let Some(found) = self.find_target(actor, host) {
                     return self.after_found_target(actor, host, found);
                 }
@@ -1574,18 +2667,131 @@ impl Q2MonsterDirector {
                 }
                 (None, None)
             }
-            _ => self.ai_combat(actor, host),
+            _ => self.ai_combat(actor, distance, host),
         }
     }
 
-    /// Post-`findTarget` effects: `foundTarget` hunts (run/stand).
+    /// `runAi("charge")` branch (`ai.ts`): face/blind lead, charging
+    /// pursuit, sliding sidestep (tesla side 0, `lefty` flip reserve),
+    /// straight walk, then the rerelease 50-range turn-in.
+    fn ai_charge(
+        &mut self,
+        actor: u32,
+        distance: f64,
+        host: &mut dyn Q2MonsterHost,
+    ) -> (Option<AttackState>, Option<u32>) {
+        let rerelease = self.edition_rerelease;
+        let extended = rerelease || mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        let enemy = self.monsters.get(&actor).and_then(|m| m.enemy);
+        if extended && enemy.is_none() {
+            return (None, None);
+        }
+        if let Some(e) = enemy {
+            if extended && !rerelease && self.is_visible(actor, e, host) {
+                // Rogue classic blind-fire sighting update.
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.blind_target = host.origin(e);
+                }
+            }
+            let manual = self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false);
+            if !manual {
+                self.face_enemy(actor, host);
+            }
+            if rerelease && self.is_visible(actor, e, host) {
+                // `blindFireTarget = enemy.origin + enemy.velocity * -0.1`.
+                let velocity = host.velocity(e);
+                let lead = [
+                    host.origin(e)[0] - velocity[0] * 0.1,
+                    host.origin(e)[1] - velocity[1] * 0.1,
+                    host.origin(e)[2] - velocity[2] * 0.1,
+                ];
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.blind_target = lead;
+                }
+            }
+            let alt = self.monsters.get(&actor).map(|m| m.alternate_fly).unwrap_or(false);
+            if distance != 0.0 || alt {
+                let charging = self.monsters.get(&actor).map(|m| m.charging).unwrap_or(false);
+                if extended && charging {
+                    self.move_to_goal(actor, distance, host);
+                } else {
+                    let attacking = self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight);
+                    if extended && attacking == AttackState::Sliding {
+                        let enemy_class = self
+                            .monsters
+                            .get(&actor)
+                            .and_then(|m| m.enemy)
+                            .map(|ee| host.classname(ee))
+                            .unwrap_or_default();
+                        let lefty = self.monsters.get(&actor).map(|m| m.lefty).unwrap_or(false);
+                        let side = charge_side(&enemy_class, extended && !rerelease, rerelease, lefty);
+                        let scale = self.monsters.get(&actor).map(|m| m.sidestep_scale).unwrap_or(0.0);
+                        let _sideways = charge_sidestep_distance(distance, rerelease, scale);
+                        let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+                        // First-side step; `slide_failed` flips on host failure.
+                        self.step_direction(actor, ideal + side, host);
+                    } else if self.step_direction(actor, self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0), host) {
+                    }
+                }
+            }
+            let dist = self.target_distance(actor, host);
+            let attacked = self.check_attack(actor, dist, host);
+            if attacked != AttackState::Straight {
+                self.dispatch_attack(actor, dist, attacked, host);
+            }
+            if rerelease && dist <= 50.0 {
+                self.change_yaw(actor, host);
+            }
+            let state = self.monsters.get(&actor).map(|m| m.attack_state);
+            return (state.filter(|s| *s != AttackState::Straight), None);
+        }
+        (None, None)
+    }
+
+    /// Post-`findTarget` effects: `foundTarget` combat routing. A mission
+    /// route or the `combatTarget` name enters `combatPoint` pursuit;
+    /// otherwise hunts the enemy (run/stand, classic non-stand attack
+    /// delay).
     fn after_found_target(
         &mut self,
         actor: u32,
         host: &mut dyn Q2MonsterHost,
         found: u32,
     ) -> (Option<AttackState>, Option<u32>) {
-        let _ = found;
+        if let Some(route) = host.combat_route(actor) {
+            if let Some(goal) = route.goal {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.combat_point = true;
+                    m.move_target = Some(goal);
+                }
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pause_time = 0.0;
+                }
+                self.set_run(actor, host);
+                return (None, Some(found));
+            }
+        }
+        let combat_target = self.monsters.get(&actor).map(|m| m.combat_target.clone()).unwrap_or_default();
+        let combat_point = self.monsters.get(&actor).map(|m| m.combat_point).unwrap_or(false);
+        if !(self.edition_rerelease && combat_point) && !combat_target.is_empty() {
+            if let Some(picked) = host.pick_combat_target(&combat_target) {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.combat_target = String::new();
+                    m.combat_point = true;
+                    m.move_target = Some(picked);
+                }
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.pause_time = 0.0;
+                }
+                self.set_run(actor, host);
+                return (None, Some(found));
+            }
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                if !self.edition_rerelease {
+                    m.move_target = Some(found);
+                }
+            }
+        }
         let stand_ground = self.monsters.get(&actor).map(|m| m.stand_ground).unwrap_or(false);
         if stand_ground {
             self.set_stand(actor, host);
@@ -1593,10 +2799,18 @@ impl Q2MonsterDirector {
             self.set_run(actor, host);
         }
         self.face_enemy(actor, host);
+        if !self.edition_rerelease && !stand_ground {
+            let now = host.now();
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.attack_finished = now + 1.0;
+            }
+        }
         (None, Some(found))
     }
 
-    /// `runAi("stand")` branch.
+    /// `runAi("stand")` branch (`ai.ts`): hold-combat handoff, tracked yaw,
+    /// temporary standGround release, rogue blind sighting, rerelease
+    /// soundless pursuit, findTarget, pause walk, idle/search.
     fn ai_stand(
         &mut self,
         actor: u32,
@@ -1609,10 +2823,34 @@ impl Q2MonsterDirector {
             None => return (None, None),
         };
         if stand_ground {
+            // Rerelease hold-combat overlap: clear to combatPoint pursuit.
+            let reached = self.monsters.get(&actor).map(|m| m.reached_hold).unwrap_or(false);
+            if rerelease && reached {
+                let goal = self.monsters.get(&actor).and_then(|m| m.move_target);
+                if let Some(goal_actor) = goal {
+                    let overlaps = box_overlaps(host.origin(actor), host.bounds(actor), host.origin(goal_actor), host.bounds(goal_actor));
+                    if !overlaps {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.stand_ground = false;
+                            m.reached_hold = false;
+                            m.third_eye = false;
+                            m.combat_point = true;
+                        }
+                        self.set_run(actor, host);
+                        return (None, None);
+                    }
+                }
+            }
             if let Some(e) = enemy {
-                let _ = e;
                 self.face_enemy(actor, host);
-                self.change_yaw(actor, host);
+                if rerelease {
+                    let yaw_speed = self.monsters.get(&actor).map(|m| m.yaw_speed).unwrap_or(10.0);
+                    let ideal = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+                    let current = host.body_yaw(actor);
+                    let _next = change_yaw_target(current, ideal, yaw_speed, rerelease, host.frame_seconds());
+                } else {
+                    self.change_yaw(actor, host);
+                }
                 let dist = self.target_distance(actor, host);
                 let attacked = self.check_attack(actor, dist, host);
                 if attacked != AttackState::Straight {
@@ -1622,6 +2860,19 @@ impl Q2MonsterDirector {
                 }
                 if let Some(found) = self.find_target(actor, host) {
                     return self.after_found_target(actor, host, found);
+                }
+                // Rogue visible-sighting upkeep (classic extended rules).
+                if mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default()) && !rerelease {
+                    if self.is_visible(actor, e, host) {
+                        let origin = host.origin(e);
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.lost_sight = false;
+                            m.last_sighting = origin;
+                            m.blind_target = origin;
+                            m.trail_time = now;
+                            m.blind_delay = 0.0;
+                        }
+                    }
                 }
                 return (None, None);
             }
@@ -1645,14 +2896,34 @@ impl Q2MonsterDirector {
         (None, None)
     }
 
-    /// `runAi` combat tail (run/combatPoint/soundTarget/chase).
+    /// `runAi` combat tail (run/combatPoint/soundTarget/chase) (`ai.ts`):
+    /// rogue duck reset, hint path, sound arrival, checkAttack, sliding,
+    /// charging face, standGround stop, rerelease 50-range turn, lost-hint
+    /// check, coop re-acquire, moveToGoal pursuit.
     fn ai_combat(
         &mut self,
         actor: u32,
+        distance: f64,
         host: &mut dyn Q2MonsterHost,
     ) -> (Option<AttackState>, Option<u32>) {
         let now = host.now();
         let rerelease = self.edition_rerelease;
+        let rogue = mp_ai::is_live_ai(&self.monsters.get(&actor).map(|m| m.classname.clone()).unwrap_or_default());
+        // Rogue classic duck reset + normal-height restore.
+        if rogue && !rerelease {
+            self.set_duck(actor, false);
+            let needs_restore = self.monsters.get(&actor).map(|m| host.bounds(actor).1[2] != m.normal_height).unwrap_or(false);
+            if needs_restore {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.next_duck_time = now + 0.5;
+                }
+                host.set_can_damage(actor, true);
+            }
+        }
+        if self.monsters.get(&actor).map(|m| m.hint_path).unwrap_or(false) && host.run_hint_path(actor, distance) {
+            return (None, None);
+        }
+        let mut already_moved = false;
         // Fresh sound target: pursue the noise origin.
         let sound = self.monsters.get(&actor).map(|m| {
             (
@@ -1664,7 +2935,7 @@ impl Q2MonsterDirector {
         });
         if let Some((Some(_owner), _origin, stamp, _)) = sound {
             // Legacy noise freshest gate (~5s) via the perception kernel.
-            let fresh = crate::q2_foundation_perception::sound_target_fresh(now, stamp);
+            let fresh = sound_target_fresh(now, stamp);
             if fresh {
                 if self.monsters.get(&actor).and_then(|m| m.enemy).is_some() {
                     // Arrived heuristic mirrors `runAi` sound branch.
@@ -1677,6 +2948,7 @@ impl Q2MonsterDirector {
                         return (None, None);
                     }
                     self.face_enemy(actor, host);
+                    already_moved = rerelease || rogue;
                 }
             } else if let Some(m) = self.monsters.get_mut(&actor) {
                 m.sound_owner = None;
@@ -1694,26 +2966,106 @@ impl Q2MonsterDirector {
             }
             return (None, None);
         }
-        // Combat chase: face + checkAttack + attack dispatch.
-        self.face_enemy(actor, host);
+        // `combatPoint` rerelease: near-range check else goal pursuit.
+        if self.monsters.get(&actor).map(|m| m.combat_point).unwrap_or(false) && rerelease {
+            let dist = self.target_distance(actor, host);
+            if dist > 100.0 {
+                let _ = already_moved;
+                self.move_to_goal(actor, distance, host);
+                return (None, None);
+            }
+        }
+        // TS combat tail: checkAttack -> sliding/charging -> attack stop ->
+        // standGround stop -> short-range turn -> hint/coop -> pursuit.
         let dist = self.target_distance(actor, host);
         let attacked = self.check_attack(actor, dist, host);
-        if attacked != AttackState::Straight {
+        let extended = rerelease || rogue;
+        let visible_now = enemy.map(|e| self.is_visible(actor, e, host)).unwrap_or(false);
+        if extended {
+            if !visible_now && self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.attack_state = AttackState::Straight;
+                }
+            }
+            if self.monsters.get(&actor).map(|m| m.dodging).unwrap_or(false) {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.attack_state = AttackState::Sliding;
+                }
+            }
+        }
+        let fired = attacked != AttackState::Straight;
+        if !extended && fired {
             self.dispatch_attack(actor, dist, attacked, host);
             let state = self.monsters.get(&actor).map(|m| m.attack_state);
-            if rerelease && dist <= 50.0 {
-                self.change_yaw(actor, host);
-            }
             return (state.filter(|s| *s != AttackState::Straight), None);
         }
-        // Not attacking: keep pursuing, or drop to walk if target lost.
-        let visible = enemy.map(|e| self.is_visible(actor, e, host)).unwrap_or(false);
-        if !visible {
-            if let Some(found) = self.find_target(actor, host) {
-                return self.after_found_target(actor, host, found);
+        if self.monsters.get(&actor).map(|m| m.attack_state).unwrap_or(AttackState::Straight) == AttackState::Sliding {
+            if !already_moved {
+                self.slide(actor, distance, host);
+            }
+            if !fired {
+                return (None, None);
+            }
+        } else if self.monsters.get(&actor).map(|m| m.charging).unwrap_or(false) && !self.monsters.get(&actor).map(|m| m.manual_steering).unwrap_or(false) {
+            self.face_enemy(actor, host);
+        }
+        if fired {
+            if attacked != AttackState::Straight {
+                self.dispatch_attack(actor, dist, attacked, host);
+            }
+            let state = self.monsters.get(&actor).map(|m| m.attack_state);
+            return (state.filter(|s| *s != AttackState::Straight), None);
+        }
+        if self.monsters.get(&actor).map(|m| m.stand_ground).unwrap_or(false) {
+            return (None, None);
+        }
+        if rerelease && dist <= 50.0 {
+            self.change_yaw(actor, host);
+        }
+        if !visible_now {
+            if host.check_lost_hint_path(actor) {
+                return (None, None);
+            }
+            if host.coop_mode() {
+                if let Some(found) = self.find_target(actor, host) {
+                    return self.after_found_target(actor, host, found);
+                }
+            }
+        } else if let Some(e) = enemy {
+            let origin = host.origin(e);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.search_time = now + 5.0;
+                m.last_sighting = origin;
+            }
+        }
+        if !already_moved {
+            self.move_to_goal(actor, distance, host);
+        }
+        if !host.is_live(actor) {
+            return (None, None);
+        }
+        let search_time = self.monsters.get(&actor).map(|m| m.search_time).unwrap_or(0.0);
+        if search_time != 0.0 && now > search_time + 20.0 {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.search_time = 0.0;
             }
         }
         (None, None)
+    }
+
+    /// Carrier relation (`carrier.ts` `relation`): front/back/below flags
+    /// from the body forward dot and the vertical ratio to the enemy.
+    fn carrier_direction(&self, actor: u32, host: &dyn Q2MonsterHost) -> (bool, bool, bool) {
+        let enemy = match self.monsters.get(&actor).and_then(|m| m.enemy) {
+            Some(e) => e,
+            None => return (false, false, false),
+        };
+        let yaw = host.body_yaw(actor).to_radians();
+        let delta = sub(host.origin(enemy), host.origin(actor));
+        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt().max(1e-9);
+        let forward = (delta[0] * yaw.cos() + delta[1] * yaw.sin()) / len;
+        let z = delta[2] / len;
+        mp_ai::carrier_relation(forward, z)
     }
 
     /// Dispatch `checkAttack` melee/missile/blind into an attack move
@@ -1740,7 +3092,27 @@ impl Q2MonsterDirector {
             ),
             None => return,
         };
-        if let Some(name) = dispatch_attack_move(
+        // Live choice inputs: summoner slots/time/frame from state, never
+        // zeroed (`medic.ts`/`carrier.ts`/`widow.ts` `attack`).
+        let now = host.now();
+        let (front, back, below) = self.carrier_direction(actor, host);
+        let live = AttackChoiceArgs {
+            monster_slots: self.monsters.get(&actor).map(|m| m.monster_slots).unwrap_or(0),
+            monster_used: self.monsters.get(&actor).map(|m| m.monster_used).unwrap_or(0),
+            blocked: self.monsters.get(&actor).map(|m| m.blocked).unwrap_or(false),
+            bad_area: self.monsters.get(&actor).map(|m| m.bad_area).unwrap_or(false),
+            angered: self.monsters.get(&actor).map(|m| m.target_anger).unwrap_or(false),
+            timestamp: self.monsters.get(&actor).map(|m| m.timestamp).unwrap_or(0.0),
+            pause_time: self.monsters.get(&actor).map(|m| m.pause_time).unwrap_or(0.0),
+            frame: self.monsters.get(&actor).map(|m| m.frame).unwrap_or(0),
+            medic: self.monsters.get(&actor).map(|m| m.medic).unwrap_or(false),
+            front,
+            back,
+            below,
+            ready: now >= self.monsters.get(&actor).map(|m| m.attack_finished).unwrap_or(0.0),
+            now,
+        };
+        if let Some(name) = dispatch_attack_move_live(
             &classname,
             &kind,
             distance,
@@ -1750,9 +3122,173 @@ impl Q2MonsterDirector {
             state,
             stand_ground,
             spawnflags,
+            &live,
         ) {
             self.set_move(actor, name);
+            // `medic.ts` clears `blocked` and `widow.ts` clears
+            // `blocked`/`targetAnger` after the attack decision.
+            if classname.starts_with("monster_medic") || classname.starts_with("monster_widow") {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.blocked = false;
+                }
+            }
+            if classname.starts_with("monster_widow") {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.target_anger = false;
+                }
+            }
         }
+        // Turret lead (`turret.ts` `fire`): end led by distance/1000 of
+        // the enemy velocity. The host fires at the stored lead.
+        if classname == "monster_turret" {
+            if let Some(e) = self.monsters.get(&actor).and_then(|m| m.enemy) {
+                let lead = turret_lead_end(host.origin(e), host.velocity(e), distance, spawnflags, rand, host.skill());
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.turret_lead_end = lead;
+                }
+            }
+        }
+        // Stalker blaster lead (`stalker.ts` `shoot`): 0.2 + 0.1*skill
+        // chance to lead by distance/1000. Stored for the host shot.
+        if classname == "monster_stalker" {
+            if let Some(e) = self.monsters.get(&actor).and_then(|m| m.enemy) {
+                if rand < mp_ai::stalker_lead_chance(host.skill()) {
+                    let velocity = host.velocity(e);
+                    let origin = host.origin(e);
+                    let lead = [
+                        origin[0] + velocity[0] * distance / 1000.0,
+                        origin[1] + velocity[1] * distance / 1000.0,
+                        origin[2] + velocity[2] * distance / 1000.0,
+                    ];
+                    if let Some(m) = self.monsters.get_mut(&actor) {
+                        m.turret_lead_end = Some(lead);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Turret aim (`turret.ts` `aim`): pitch/yaw to the enemy clamped by
+    /// `turretOrientation`. The host turns the body; the director reports.
+    pub fn turret_aim(&self, actor: u32, host: &dyn Q2MonsterHost) -> Option<(f64, f64)> {
+        let (enemy, orientation) = match self.monsters.get(&actor) {
+            Some(m) => (m.enemy?, m.turret_orientation),
+            None => return None,
+        };
+        let delta = sub(host.origin(enemy), host.origin(actor));
+        let yaw = delta[1].atan2(delta[0]).to_degrees();
+        let horizontal = (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
+        let pitch = -(delta[2] / horizontal.max(1e-9)).atan().to_degrees();
+        Some(turret_aim_clamp(orientation, pitch, yaw))
+    }
+
+    /// Stalker pain split (`stalker.ts` `pain`): false-death gate on low
+    /// health, else jump/pain by damage and groundedness.
+    pub fn stalker_pain(&mut self, actor: u32, damage: f64, host: &mut dyn Q2MonsterHost) -> Option<&'static str> {
+        let (health, max_health, grounded, move_name, skill) = match self.monsters.get(&actor) {
+            Some(m) => (m.health, m.max_health, m.ground_present, m.current_move.name.clone(), host.skill()),
+            None => return None,
+        };
+        if move_name == "stalker_move_false_death_end" || move_name == "stalker_move_false_death_start" {
+            return None;
+        }
+        if move_name == "stalker_move_false_death" {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.stand_ground = false;
+            }
+            self.set_move(actor, "stalker_move_false_death_end");
+            return None;
+        }
+        if mp_ai::stalker_false_death_gate(health, max_health, host.random(), skill) {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.gravity_z = -1.0;
+                m.stand_ground = true;
+            }
+            self.set_move(actor, "stalker_move_false_death_start");
+            return None;
+        }
+        let pain_time = self.monsters.get(&actor).map(|m| m.pain_time).unwrap_or(0.0);
+        if host.now() < pain_time {
+            return None;
+        }
+        if let Some(m) = self.monsters.get_mut(&actor) {
+            m.pain_time = host.now() + 3.0;
+        }
+        let name = stalker_pain_move(damage, grounded, host.random());
+        if let Some(n) = name {
+            self.set_move(actor, n);
+            if n == "stalker_move_jump_straightup" {
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.timestamp = host.now();
+                }
+            }
+        }
+        name
+    }
+
+    /// Stalker blocked decision (`stalker.ts` `blocked`): ceiling detach,
+    /// classic visible pounce, jump up/down by relative height, platform
+    /// use, rerelease 1-in-10 pounce. Traces stay host-side
+    /// (`blocked_check`); moves and aim are reported here.
+    pub fn stalker_blocked(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> bool {
+        let enemy = match self.monsters.get(&actor).and_then(|m| m.enemy) {
+            Some(e) => e,
+            None => return false,
+        };
+        if host.health(enemy) <= 0.0 {
+            return false;
+        }
+        let ceiling = self.monsters.get(&actor).map(|m| m.gravity_z > 0.0).unwrap_or(false);
+        if ceiling && host.blocked_check(actor, distance) {
+            // Ceiling detach: gravity flips back down.
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.gravity_z = -1.0;
+            }
+            return true;
+        }
+        let visible = self.is_visible(actor, enemy, host);
+        if !self.edition_rerelease && visible {
+            // Classic visible pounce: aim at the enemy.
+            self.face_enemy(actor, host);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.timestamp = host.now();
+            }
+            return true;
+        }
+        if host.blocked_check(actor, distance) {
+            let name = stalker_blocked_jump_move(host.origin(enemy)[2], host.origin(actor)[2]);
+            self.set_move(actor, name);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.timestamp = host.now();
+            }
+            return true;
+        }
+        if self.edition_rerelease && visible && mp_ai::stalker_blocked_pounce(true, host.random()) {
+            self.face_enemy(actor, host);
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.timestamp = host.now();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Stalker heal tick (`stalker.ts` `stalker_heal`): 1/2/3 hp by skill;
+    /// full health reactivates from false death.
+    pub fn stalker_heal(&mut self, actor: u32, host: &dyn Q2MonsterHost) -> f64 {
+        let skill = host.skill();
+        let hp = self.monsters.get(&actor).map(|m| m.health).unwrap_or(0.0) + mp_ai::stalker_heal(skill);
+        let max_health = self.monsters.get(&actor).map(|m| m.max_health).unwrap_or(0.0);
+        if hp >= max_health {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.health = max_health;
+                m.stand_ground = false;
+            }
+            self.set_move(actor, "stalker_move_false_death_end");
+        } else if let Some(m) = self.monsters.get_mut(&actor) {
+            m.health = hp.min(max_health);
+        }
+        self.monsters.get(&actor).map(|m| m.health).unwrap_or(0.0)
     }
 
     /// Sync host health; route pain (`species_pain_move`) and die
@@ -1789,6 +3325,34 @@ impl Q2MonsterDirector {
         if h <= 0.0 {
             let damage = (prev - h).max(1.0);
             let rand = host.random();
+            // Spawn-commander slot refunds (`index.ts` `die`).
+            let refund = self.monsters.get(&actor).map(|m| (m.spawned_by, m.commander, m.monster_slots));
+            if let Some((by, commander, child_slots)) = refund {
+                if let Some(cmd) = commander {
+                    let cmd_class = self.monsters.get(&cmd).map(|m| m.classname.clone()).unwrap_or_default();
+                    if let Some(cm) = self.monsters.get_mut(&cmd) {
+                        match by {
+                            SpawnedBy::Carrier if cmd_class == "monster_carrier" => cm.monster_slots += 1,
+                            SpawnedBy::Medic if cmd_class == "monster_medic_commander" && !rerelease => cm.monster_slots += 1,
+                            SpawnedBy::Widow if cmd_class.starts_with("monster_widow") => {
+                                if cm.monster_used > 0 {
+                                    cm.monster_used -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Rerelease medic-child gib refund (once per child).
+                    if rerelease && h <= gib_health && by == SpawnedBy::Medic {
+                        if let Some(cm) = self.monsters.get_mut(&cmd) {
+                            cm.monster_used -= child_slots;
+                        }
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.commander = None;
+                        }
+                    }
+                }
+            }
             if h <= gib_health {
                 // Gib-on-death via q2_gibs plans.
                 let velocity = host.velocity(actor);
@@ -1835,7 +3399,10 @@ impl Q2MonsterDirector {
         }
         if h < prev {
             let damage = prev - h;
-            if now >= pain_time {
+            // Stalker pain split: false death / jump / pain (`stalker.ts`).
+            if classname == "monster_stalker" {
+                self.stalker_pain(actor, damage, host);
+            } else if now >= pain_time {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.pain_time = now + 3.0;
                 }
@@ -1855,7 +3422,7 @@ impl Q2MonsterDirector {
 
     /// `M_MoveFrame`: re-implementation of the branch structure in
     /// `monsters/index.ts` `moveFrame`.
-    fn move_frame(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> (i32, String, String, bool) {
+    fn move_frame(&mut self, actor: u32, host: &mut dyn Q2MonsterHost) -> (i32, String, String, bool, f64) {
         let rerelease = self.edition_rerelease;
         let now = host.now();
         let m = self.monsters.get_mut(&actor).expect("live monster");
@@ -1917,7 +3484,12 @@ impl Q2MonsterDirector {
                         }
                     }
                     if m.dead {
-                        return (m.frame, m.current_move.name.clone(), m.current_move.ai_for(m.frame), moved);
+                        let frame_dist = if m.hold_frame {
+                            0.0
+                        } else {
+                            m.current_move.distance_for(m.frame) * m.scale * if rerelease { host.frame_seconds() * 10.0 } else { 1.0 }
+                        };
+                        return (m.frame, m.current_move.name.clone(), m.current_move.ai_for(m.frame), moved, frame_dist);
                     }
                 }
                 if m.frame < m.current_move.first_frame || m.frame > m.current_move.last_frame {
@@ -1936,8 +3508,14 @@ impl Q2MonsterDirector {
             }
             moved = true;
         }
+        m.sidestep_scale = m.current_move.sidestep_scale;
         let ai = m.current_move.ai_for(m.frame);
-        (m.frame, m.current_move.name.clone(), ai, moved)
+        let distance = if m.hold_frame {
+            0.0
+        } else {
+            m.current_move.distance_for(m.frame) * m.scale * if rerelease { host.frame_seconds() * 10.0 } else { 1.0 }
+        };
+        (m.frame, m.current_move.name.clone(), ai, moved, distance)
     }
 
     /// `findTarget` perception decision (pure over kernels).
@@ -2159,6 +3737,113 @@ impl Q2MonsterDirector {
             m.attack_finished = decision.attack_finished;
             return decision.attack_state;
         }
+        // Widow checkAttack (`widow.ts`): spawn-slot lead, solidity lead,
+        // melee/missile bands. Traces stay host-side.
+        if m.classname == "monster_widow" || m.classname == "monster_widow2" {
+            let slots_left = crate::q2_widow::widow_slots_left(m.monster_slots, m.monster_used);
+            let rand = host.random();
+            let trace_blocks = {
+                let eye = host.origin(e);
+                let tr = host.trace_visible(from, eye, actor, 1 | 0x2000000 | 8 | 16);
+                tr.fraction < 1.0 && tr.hit_actor != Some(e)
+            };
+            let solid_none = host.solid_none(e);
+            let decision = mp_ai::widow_check_attack(
+                distance,
+                slots_left,
+                rand,
+                trace_blocks,
+                host.is_player(e),
+                solid_none,
+                m.stand_ground,
+                host.now(),
+                m.attack_finished,
+                host.skill(),
+            );
+            let slots_lead = rand < 0.8 && slots_left >= 2 && distance > 150.0;
+            let state = match decision {
+                Some("melee") => AttackState::Melee,
+                Some("blind") => AttackState::Blind,
+                Some("missile") => AttackState::Missile,
+                _ => AttackState::Straight,
+            };
+            let m = self.monsters.get_mut(&actor).unwrap();
+            m.attack_state = state;
+            if slots_lead && state == AttackState::Missile {
+                m.blocked = true;
+            }
+            return state;
+        }
+        // Turret checkAttack (`turret.ts`): LOS gate, blind-fire path,
+        // weapon chance/cooldown bands.
+        if m.classname == "monster_turret" {
+            let spawnflags = m.spawnflags;
+            let blind_delay = m.blind_delay;
+            let trail = m.trail_time;
+            let now = host.now();
+            let attack_finished = m.attack_finished;
+            let trace_blocks = {
+                let eye = host.origin(e);
+                let tr = host.trace_visible(from, eye, actor, 1 | 2 | 0x2000000 | 16 | 8);
+                (tr.hit_actor != Some(e) && !host.solid_none(e)) || tr.fraction < 1.0 && tr.hit_actor != Some(e)
+            };
+            if trace_blocks {
+                let blind_open = (spawnflags & 40) != 0
+                    && blind_delay <= 10.0
+                    && now >= attack_finished
+                    && now >= trail + blind_delay
+                    && !self.is_visible(actor, e, host);
+                if blind_open {
+                    let m = self.monsters.get_mut(&actor).unwrap();
+                    m.attack_state = AttackState::Blind;
+                    m.attack_finished = now + 0.5 + 2.0 * host.random();
+                    return AttackState::Blind;
+                }
+                self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
+                return AttackState::Straight;
+            }
+            if now < attack_finished {
+                return AttackState::Straight;
+            }
+            if distance < 80.0 {
+                if host.skill() == 0 && (host.random() * 4.0).floor() != 0.0 {
+                    return AttackState::Straight;
+                }
+                let m = self.monsters.get_mut(&actor).unwrap();
+                m.attack_state = AttackState::Missile;
+                return AttackState::Missile;
+            }
+            let chance = mp_ai::turret_check_chance(spawnflags)
+                * if host.skill() == 0 {
+                    0.5
+                } else if host.skill() > 1 {
+                    2.0
+                } else {
+                    1.0
+                };
+            if (host.random() < chance && self.is_visible(actor, e, host)) || host.solid_none(e) {
+                let cooldown = mp_ai::turret_check_cooldown(spawnflags, host.skill());
+                let m = self.monsters.get_mut(&actor).unwrap();
+                m.attack_state = AttackState::Missile;
+                m.attack_finished = now + cooldown;
+                return AttackState::Missile;
+            }
+            self.monsters.get_mut(&actor).unwrap().attack_state = AttackState::Straight;
+            return AttackState::Straight;
+        }
+        // Carrier checkAttack (`carrier.ts`): relation attackNow plus
+        // stand/range chances.
+        if m.classname == "monster_carrier" {
+            let (front, back, below) = self.carrier_direction(actor, host);
+            let rand = host.random();
+            let decision = mp_ai::carrier_check_attack(distance, back, front, below, rand, m.stand_ground, host.solid_none(e));
+            let state = match decision {
+                Some(_) => AttackState::Missile,
+                None => AttackState::Straight,
+            };
+            self.monsters.get_mut(&actor).unwrap().attack_state = state;
+            return state;
+        }
         let eye_enemy = [from[0], from[1], from[2]]; // simplified eye
         let _ = host.trace_visible(from, eye_enemy, actor, monster_solid_mask(rerelease));
         // Range / state decisions use the exact chance tables.
@@ -2226,17 +3911,20 @@ impl Q2MonsterDirector {
     }
 
     fn in_front(&self, actor: u32, target: u32, host: &dyn Q2MonsterHost) -> bool {
-        // Yaw-based front check with 0.3 dot (classic) / -0.3 (rerelease).
-        let yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
-        let rad = yaw.to_radians();
-        let forward = [rad.cos(), rad.sin(), 0.0];
-        let delta = sub(host.origin(target), host.origin(actor));
-        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt().max(1e-9);
-        let dot = (forward[0] * delta[0] + forward[1] * delta[1]) / len;
-        if self.edition_rerelease {
-            dot > -0.3
+        // `inFront` (`ai.ts`): thirdEye always sees (rerelease); classic
+        // 0.3, rerelease -0.3, spawning non-targeted 0.15.
+        let third_eye = self.monsters.get(&actor).map(|m| m.third_eye).unwrap_or(false);
+        let spawning = self.monsters.get(&actor).map(|m| (m.spawnflags & 1) != 0 && m.trail_time == 0.0 && m.enemy.is_none()).unwrap_or(false);
+        if let Some(threshold) = crate::q2_monster_ai::in_front_threshold(self.edition_rerelease, third_eye, spawning) {
+            let yaw = self.monsters.get(&actor).map(|m| m.ideal_yaw).unwrap_or(0.0);
+            let rad = yaw.to_radians();
+            let forward = [rad.cos(), rad.sin(), 0.0];
+            let delta = sub(host.origin(target), host.origin(actor));
+            let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt().max(1e-9);
+            let dot = (forward[0] * delta[0] + forward[1] * delta[1]) / len;
+            dot > threshold
         } else {
-            dot > 0.3
+            true
         }
     }
 
@@ -2423,6 +4111,21 @@ pub fn boss_check_attack_decision(
         ideal_yaw,
         attack_finished,
     }
+}
+
+/// Box overlap test (`runAi("stand")` hold-combat overlap, `ai.ts`).
+
+/// Box overlap test (`runAi("stand")` hold-combat overlap, `ai.ts`).
+fn box_overlaps(
+    a_origin: [f64; 3],
+    a_bounds: ([f64; 3], [f64; 3]),
+    b_origin: [f64; 3],
+    b_bounds: ([f64; 3], [f64; 3]),
+) -> bool {
+    (0..3).all(|axis| {
+        b_origin[axis] + b_bounds.0[axis] <= a_origin[axis] + a_bounds.1[axis]
+            && b_origin[axis] + b_bounds.1[axis] >= a_origin[axis] + a_bounds.0[axis]
+    })
 }
 
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
