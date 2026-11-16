@@ -66,6 +66,45 @@ pub fn angular_final_velocity(delta: [f64; 3], frame: f64) -> [f64; 3] {
     [delta[0] / frame, delta[1] / frame, delta[2] / frame]
 }
 
+// ---------------------------------------------------------------------------
+// Angular motion checkpoint (`foundation/angular-motion.ts`
+// `Q2AngularMotionCheckpoint`).
+// ---------------------------------------------------------------------------
+
+use crate::q2_checkpoint::SavedActor as CheckpointSavedActor;
+
+/// One saved angular move (`Q2AngularMotionCheckpoint` entry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AngularMotionCheckpoint {
+    pub actor: CheckpointSavedActor,
+    pub destination: [f64; 3],
+    pub speed: f64,
+    pub done: String,
+}
+
+/// Checkpoint array (`Q2AngularMotionCheckpoint`).
+pub type Q2AngularMotionCheckpoint = Vec<AngularMotionCheckpoint>;
+
+/// Capture angular motion: deep clone over `game.entities.values()`.
+pub fn capture_angular_motion(moves: &[AngularMotionCheckpoint]) -> Q2AngularMotionCheckpoint {
+    moves.to_vec()
+}
+
+/// Restore guard: every saved actor + end function must resolve.
+/// Mirrors `Q2 angular move checkpoint has no actor or end function`.
+pub fn restore_angular_motion(
+    checkpoint: &Q2AngularMotionCheckpoint,
+    resolve_actor: &impl Fn(&CheckpointSavedActor) -> bool,
+    resolve_done: &impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    for entry in checkpoint {
+        if !resolve_actor(&entry.actor) || !resolve_done(&entry.done) {
+            return Err("Q2 angular move checkpoint has no actor or end function".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Q2 transient effect models (CL_RegisterTEntModels).
 pub const Q2_TRANSIENT_MODELS: [(&str, &str); 8] = [
     ("cable", "models/ctf/segment/tris.md2"),
@@ -156,6 +195,22 @@ mod foundation_tests {
         assert_eq!(transient_model("nope"), None);
         assert_eq!(Q2_TRANSIENT_SOUNDS.len(), 14);
         assert_eq!(Q2_ROGUE_TRANSIENT_SOUNDS.len(), 2);
+    }
+
+    #[test]
+    fn angular_checkpoint_round_trip() {
+        use crate::q2_checkpoint::SavedActor;
+        let entry = AngularMotionCheckpoint {
+            actor: SavedActor { slot: 1, generation: 0 },
+            destination: [90.0, 0.0, 0.0],
+            speed: 100.0,
+            done: "q2:angular/AngleMove_Done".to_string(),
+        };
+        let cp = capture_angular_motion(&[entry.clone()]);
+        assert_eq!(cp.len(), 1);
+        assert!(restore_angular_motion(&cp, &|_| true, &|_| true).is_ok());
+        assert!(restore_angular_motion(&cp, &|_| false, &|_| true).is_err());
+        assert!(restore_angular_motion(&cp, &|_| true, &|_| false).is_err());
     }
 }
 

@@ -307,6 +307,58 @@ impl<H: Q3RecordHost> Q3EntityRecords<H> {
         Ok(())
     }
 
+    /// Think scheduling (`entity.nextthink` on the records).
+    ///
+    /// Mirrors `EntityPool::schedule_think` / `G_RunThink`: writes go
+    /// through the registry so a stepper over `Q3EntityRecords` and a
+    /// stepper over `EntityPool` see the same schedule. When the
+    /// record carries an actor the host `schedule` seam is notified
+    /// with the due time; the authoritative clear lives here.
+    pub fn schedule_think(&mut self, slot: usize, time: i32) -> Result<(), String> {
+        let actor = self.record(slot)?.actor;
+        self.next_think[slot] = time;
+        if let Some(actor) = actor {
+            self.host.schedule(actor, Some(time));
+        }
+        Ok(())
+    }
+
+    /// Due think slots (`nextthink` in (0, time]) with each schedule
+    /// cleared before return (`G_RunThink` clears before the callback
+    /// that may reschedule).
+    pub fn due_thinks(&mut self, time: i32) -> Vec<usize> {
+        let mut due = Vec::new();
+        for (slot, think) in self.next_think.iter_mut().enumerate() {
+            let think_time = (*think as f32) as i32;
+            if think_time > 0 && think_time <= time {
+                *think = 0;
+                due.push(slot);
+            }
+        }
+        due
+    }
+
+    /// `runThink` dispatch over the records: due slots clear first,
+    /// then `host.run_think(actor, time)` fires per actor. Records
+    /// without an actor still clear (their think is a no-op).
+    pub fn run_due_thinks(&mut self, time: i32) {
+        let due = self.due_thinks(time);
+        for slot in due {
+            let actor = self.record(slot).ok().and_then(|rec| rec.actor);
+            if let Some(actor) = actor {
+                self.host.run_think(actor, time);
+            }
+        }
+    }
+
+    /// Current `nextthink` mirror for one slot.
+    pub fn next_think(&self, slot: usize) -> Result<i32, String> {
+        self.next_think
+            .get(slot)
+            .copied()
+            .ok_or_else(|| format!("Q3 entity {} outside 0..1023", slot))
+    }
+
     /// `nativeByActor`.
     pub fn native_by_actor(&self, actor: Option<ActorId>) -> Option<usize> {
         let actor = actor?;
@@ -668,6 +720,8 @@ mod q3_records_tests {
     struct NullHost {
         next_id: u32,
         live: HashMap<ActorId, bool>,
+        scheduled: Vec<(ActorId, Option<i32>)>,
+        ran: Vec<(ActorId, i32)>,
     }
     impl Q3RecordHost for NullHost {
         fn assert_owned(&self, _actor: &OwnedActor) -> Result<(), String> {
@@ -694,8 +748,12 @@ mod q3_records_tests {
             false
         }
         fn ammo_timer_stored(&mut self, _actor: ActorId, _weapon: i32, _value: i32) {}
-        fn schedule(&mut self, _actor: OwnedActor, _due: Option<i32>) {}
-        fn run_think(&mut self, _actor: OwnedActor, _time: i32) {}
+        fn schedule(&mut self, actor: OwnedActor, due: Option<i32>) {
+            self.scheduled.push((actor.id, due));
+        }
+        fn run_think(&mut self, actor: OwnedActor, time: i32) {
+            self.ran.push((actor.id, time));
+        }
         fn damage_call_method(&self) -> Option<i32> {
             None
         }
@@ -705,6 +763,8 @@ mod q3_records_tests {
         let host = NullHost {
             next_id: 1,
             live: HashMap::new(),
+            scheduled: Vec::new(),
+            ran: Vec::new(),
         };
         Q3EntityRecords::new(host, ProviderId(7), false)
     }
@@ -723,6 +783,8 @@ mod q3_records_tests {
         let host2 = NullHost {
             next_id: 100,
             live: HashMap::new(),
+            scheduled: Vec::new(),
+            ran: Vec::new(),
         };
         // Snapshot actors carry provider 7; host2 asserts ok.
         let mut rec3 = Q3EntityRecords::new(host2, ProviderId(7), false);
@@ -843,5 +905,25 @@ mod q3_records_tests {
         let mut bad = graph.clone();
         bad.entities.pop();
         assert!(validate_graph_shape(&bad).is_err());
+    }
+
+    #[test]
+    fn think_scheduling() {
+        let mut rec = setup();
+        rec.activate(70).unwrap();
+        let actor = rec.has_actor(70).unwrap().id;
+        rec.schedule_think(70, 500).unwrap();
+        assert_eq!(rec.next_think(70).unwrap(), 500);
+        assert_eq!(rec.host().scheduled, vec![(actor, Some(500))]);
+        rec.run_due_thinks(400);
+        assert!(rec.host().ran.is_empty());
+        assert_eq!(rec.next_think(70).unwrap(), 500);
+        rec.run_due_thinks(500);
+        assert_eq!(rec.host().ran, vec![(actor, 500)]);
+        assert_eq!(rec.next_think(70).unwrap(), 0);
+        // Slots without actors still clear.
+        rec.schedule_think(80, 100).unwrap();
+        assert_eq!(rec.due_thinks(100), vec![80]);
+        assert!(rec.next_think(5000).is_err());
     }
 }

@@ -371,6 +371,259 @@ pub fn character_version_valid(version: i32) -> bool {
     version == PLAYER_CHECKPOINT_VERSION
 }
 
+// ---------------------------------------------------------------------------
+// Q2EntityCheckpoint / Q2FoundationCheckpoint (`foundation/checkpoint.ts`).
+// Capture/restore round-trips over plain data; the host owns the live
+// entity table and resolves saved actors via `restoreQ2Actor`.
+// ---------------------------------------------------------------------------
+
+/// `Q2Entity` value fields (omit actor/spawn/flare/links/callbacks/etc).
+/// Matches `Omit<Q2Entity, "flare"|"actor"|"spawn"|...|"blocked">` in
+/// `foundation/checkpoint.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2EntityValues {
+    pub classname: String,
+    pub target: String,
+    pub targetname: String,
+    pub killtarget: String,
+    pub combat_target: String,
+    pub death_target: String,
+    pub health_target: String,
+    pub item_target: String,
+    pub message: String,
+    pub model: String,
+    pub model2: String,
+    pub model3: String,
+    pub model4: String,
+    pub spawnflags: i32,
+    pub delay: f64,
+    pub wait: f64,
+    pub speed: f64,
+    pub accel: f64,
+    pub decel: f64,
+    pub damage: f64,
+    pub damage_radius: f64,
+    pub radius_damage: f64,
+    pub count: i32,
+    pub max_health: f64,
+    pub view_height: f64,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub scale: f64,
+    pub alpha: f64,
+    pub skin: i32,
+    pub effects: i32,
+    pub render_flags: i32,
+    pub flags: i32,
+    pub server_flags: i32,
+    pub light_level: f64,
+    pub power_cubes: i32,
+    pub timestamp: f64,
+    pub noise: String,
+    pub sound: String,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub random: f64,
+    pub map: String,
+    pub style: i32,
+    pub transition_started: bool,
+    pub item_dropped: bool,
+    pub clip_mask: i32,
+    pub projectile: bool,
+    pub dodgeable: bool,
+    pub laser_immune: bool,
+    pub damageable_target: bool,
+    pub visible: bool,
+    pub solid: String,
+    pub motion: String,
+    pub gravity: f64,
+    pub gravity_vector: [f64; 3],
+    pub angular_velocity: [f64; 3],
+    pub movedir: [f64; 3],
+    pub pos1: [f64; 3],
+    pub pos2: [f64; 3],
+    pub next_think: Option<f64>,
+}
+
+impl Default for Q2EntityValues {
+    fn default() -> Self {
+        Self {
+            classname: String::new(),
+            target: String::new(),
+            targetname: String::new(),
+            killtarget: String::new(),
+            combat_target: String::new(),
+            death_target: String::new(),
+            health_target: String::new(),
+            item_target: String::new(),
+            message: String::new(),
+            model: String::new(),
+            model2: String::new(),
+            model3: String::new(),
+            model4: String::new(),
+            spawnflags: 0,
+            delay: 0.0,
+            wait: 0.0,
+            speed: 0.0,
+            accel: 0.0,
+            decel: 0.0,
+            damage: 0.0,
+            damage_radius: 0.0,
+            radius_damage: 0.0,
+            count: 0,
+            max_health: 0.0,
+            view_height: 0.0,
+            frame: 0,
+            old_frame: -1,
+            scale: 1.0,
+            alpha: 1.0,
+            skin: 0,
+            effects: 0,
+            render_flags: 0,
+            flags: 0,
+            server_flags: 0,
+            light_level: 128.0,
+            power_cubes: 0,
+            timestamp: 0.0,
+            noise: String::new(),
+            sound: String::new(),
+            volume: 0.0,
+            attenuation: 0.0,
+            random: 0.0,
+            map: String::new(),
+            style: 0,
+            transition_started: false,
+            item_dropped: false,
+            clip_mask: 0x6000003,
+            projectile: false,
+            dodgeable: false,
+            laser_immune: false,
+            damageable_target: false,
+            visible: true,
+            solid: "none".to_string(),
+            motion: "stationary".to_string(),
+            gravity: 1.0,
+            gravity_vector: [0.0, 0.0, -1.0],
+            angular_velocity: [0.0, 0.0, 0.0],
+            movedir: [0.0, 0.0, 0.0],
+            pos1: [0.0, 0.0, 0.0],
+            pos2: [0.0, 0.0, 0.0],
+            next_think: None,
+        }
+    }
+}
+
+/// Saved actor links (`Q2EntityCheckpoint.links`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2EntityLinks {
+    pub activator: Option<SavedActor>,
+    pub enemy: Option<SavedActor>,
+    pub owner: Option<SavedActor>,
+    pub goal: Option<SavedActor>,
+    pub team_master: Option<SavedActor>,
+    pub team_chain: Option<SavedActor>,
+    pub chain: Option<SavedActor>,
+    pub beam: Option<SavedActor>,
+    pub beam2: Option<SavedActor>,
+    pub proboscus: Option<SavedActor>,
+}
+
+/// Named callbacks (`Q2EntityCheckpoint.callbacks`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2EntityCallbacks {
+    pub think: Option<String>,
+    pub prethink: Option<String>,
+    pub postthink: Option<String>,
+    pub use_: Option<String>,
+    pub touch: Option<String>,
+    pub pain: Option<String>,
+    pub die: Option<String>,
+    pub blocked: Option<String>,
+}
+
+impl Default for Q2EntityCallbacks {
+    fn default() -> Self {
+        Self {
+            think: None,
+            prethink: None,
+            postthink: None,
+            use_: None,
+            touch: None,
+            pain: None,
+            die: None,
+            blocked: None,
+        }
+    }
+}
+
+/// Spawn capture (`Q2EntityCheckpoint.spawn`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2EntitySpawn {
+    pub classname: String,
+    pub ordinal: i32,
+    pub values: Vec<(String, String)>,
+}
+
+/// `Q2EntityCheckpoint` (`foundation/checkpoint.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2EntityCheckpoint {
+    pub actor: SavedActor,
+    pub source_slot: Option<i32>,
+    pub spawn: Q2EntitySpawn,
+    pub values: Q2EntityValues,
+    pub links: Q2EntityLinks,
+    pub last_attack: Option<SavedAttack>,
+    pub callbacks: Q2EntityCallbacks,
+}
+
+/// `Q2FoundationCheckpoint` (`foundation/checkpoint.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2FoundationCheckpoint {
+    pub version: i32,
+    pub next_source_slot: i32,
+    pub sequence: i64,
+    pub freed_slots: Vec<(i32, f64)>,
+    pub counters: Vec<(String, i64)>,
+    pub entities: Vec<Q2EntityCheckpoint>,
+}
+
+/// Foundation checkpoint version valid: only 1.
+pub fn foundation_version_valid(version: i32) -> bool {
+    version == 1
+}
+
+/// Capture an entity checkpoint. The host supplies the live value/link/callback
+/// snapshots; this is the pure clone the save path stores.
+pub fn capture_entity_checkpoint(
+    actor: SavedActor,
+    source_slot: Option<i32>,
+    spawn: Q2EntitySpawn,
+    values: Q2EntityValues,
+    links: Q2EntityLinks,
+    last_attack: Option<SavedAttack>,
+    callbacks: Q2EntityCallbacks,
+) -> Q2EntityCheckpoint {
+    Q2EntityCheckpoint {
+        actor,
+        source_slot,
+        spawn,
+        values,
+        links,
+        last_attack,
+        callbacks,
+    }
+}
+
+/// Resolve a saved actor for restore (host seam). Pure lookup mirrors
+/// `restoreQ2Actor`: missing actor yields `None` so the caller can raise
+/// `Q2 checkpoint references missing actor {slot}:{generation}`.
+pub fn restore_entity_actor(
+    checkpoint: &Q2EntityCheckpoint,
+    resolve: &impl Fn(&SavedActor) -> Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    resolve(&checkpoint.actor)
+}
+
 #[cfg(test)]
 mod q2_checkpoint_tests {
     use super::*;
@@ -623,5 +876,71 @@ mod q2_checkpoint_tests {
         assert_eq!(cp.version, 1);
         assert_eq!(cp.entity.view_height, 22.0);
         assert_eq!(cp.last_attack, None);
+    }
+
+    #[test]
+    fn entity_foundation_round_trip() {
+        assert!(foundation_version_valid(1));
+        assert!(!foundation_version_valid(2));
+        let mut vals = Q2EntityValues::default();
+        vals.classname = "monster_berserk".to_string();
+        vals.model = "models/monsters/berserk/tris.md2".to_string();
+        vals.frame = 42;
+        vals.max_health = 240.0;
+        vals.view_height = 22.0;
+        let links = Q2EntityLinks {
+            activator: Some(SavedActor { slot: 1, generation: 0 }),
+            enemy: Some(SavedActor { slot: 2, generation: 1 }),
+            owner: None,
+            goal: None,
+            team_master: None,
+            team_chain: None,
+            chain: None,
+            beam: None,
+            beam2: None,
+            proboscus: None,
+        };
+        let callbacks = Q2EntityCallbacks {
+            think: Some("berserk_stand".to_string()),
+            pain: Some("berserk_pain".to_string()),
+            die: Some("berserk_die".to_string()),
+            ..Default::default()
+        };
+        let cp = capture_entity_checkpoint(
+            SavedActor { slot: 5, generation: 0 },
+            Some(12),
+            Q2EntitySpawn {
+                classname: "monster_berserk".to_string(),
+                ordinal: 3,
+                values: vec![("spawnflags".to_string(), "0".to_string())],
+            },
+            vals.clone(),
+            links.clone(),
+            None,
+            callbacks.clone(),
+        );
+        assert_eq!(cp.actor, SavedActor { slot: 5, generation: 0 });
+        assert_eq!(cp.source_slot, Some(12));
+        assert_eq!(cp.spawn.ordinal, 3);
+        assert_eq!(cp.values.frame, 42);
+        assert_eq!(cp.links.enemy, Some(SavedActor { slot: 2, generation: 1 }));
+        assert_eq!(cp.callbacks.think, Some("berserk_stand".to_string()));
+        // restore resolves the saved actor
+        let resolved = restore_entity_actor(&cp, &|s| Some((s.slot, s.generation)));
+        assert_eq!(resolved, Some((5, 0)));
+        let missing = restore_entity_actor(&cp, &|_| None::<(i32, i32)>);
+        assert_eq!(missing, None);
+        // Foundation aggregates the entity
+        let foundation = Q2FoundationCheckpoint {
+            version: 1,
+            next_source_slot: 99,
+            sequence: 7,
+            freed_slots: vec![(3, 1.5)],
+            counters: vec![("monsters".to_string(), 5)],
+            entities: vec![cp.clone()],
+        };
+        assert_eq!(foundation.entities.len(), 1);
+        assert_eq!(foundation.next_source_slot, 99);
+        assert_eq!(foundation.counters[0].0, "monsters");
     }
 }

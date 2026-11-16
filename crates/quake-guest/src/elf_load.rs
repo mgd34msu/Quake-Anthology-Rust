@@ -237,6 +237,145 @@ pub trait TlsBindings {
     }
 }
 
+/// Guest resolver execution seam for IRELATIVE/IFUNC
+/// (`ElfRelocationContext.resolveIndirect`). The load itself
+/// must not execute guest code with a stub; the caller
+/// supplies a resolver that runs the indirect function
+/// through the CPU runner (`GuestCallRunner::invoke`).
+/// Host-shaped: the resolver address is a guest pointer,
+/// the result is a guest pointer that must be executable.
+pub trait GuestIndirectResolver {
+    /// Execute the indirect resolver at `resolver_address` and
+    /// return the resolved guest address.
+    fn resolve(&mut self, resolver_address: u64) -> Result<u64, String>;
+}
+
+/// Function-closure resolver (synthetic / test host).
+pub struct ClosureIndirectResolver<F: FnMut(u64) -> Result<u64, String>> {
+    pub function: F,
+}
+
+impl<F: FnMut(u64) -> Result<u64, String>> GuestIndirectResolver for ClosureIndirectResolver<F> {
+    fn resolve(&mut self, resolver_address: u64) -> Result<u64, String> {
+        (self.function)(resolver_address)
+    }
+}
+
+/// Map-backed resolver for tests and offline loads.
+pub struct MapIndirectResolver {
+    pub map: HashMap<u64, u64>,
+}
+
+impl GuestIndirectResolver for MapIndirectResolver {
+    fn resolve(&mut self, resolver_address: u64) -> Result<u64, String> {
+        self.map
+            .get(&resolver_address)
+            .copied()
+            .ok_or_else(|| format!("ELF: IRELATIVE resolver 0x{resolver_address:x} has no mapping"))
+    }
+}
+
+/// Runner-backed resolver that dispatches the indirect
+/// function through `GuestCallRunner::invoke` (the CPU runner
+/// seam). The resolver function takes no arguments and
+/// returns a guest pointer; execution is bounded by
+/// `instruction_budget`.
+pub struct RunnerIndirectResolver {
+    pub module: String,
+    pub pointer_bytes: u8,
+    pub instruction_budget: u64,
+}
+
+impl RunnerIndirectResolver {
+    pub fn new(module: String, pointer_bytes: u8) -> Self {
+        Self { module, pointer_bytes, instruction_budget: 8192 }
+    }
+}
+
+impl GuestIndirectResolver for RunnerIndirectResolver {
+    fn resolve(&mut self, resolver_address: u64) -> Result<u64, String> {
+        // The caller must provide a runner-driven execution:
+        // this marker keeps the seam honest by failing closed
+        // when no runner is attached. The concrete runner
+        // resolver is `GuestRunnerIndirectResolver` below,
+        // which holds the live `GuestCallRunner` state.
+        let _ = (resolver_address, self.pointer_bytes, self.instruction_budget);
+        Err("ELF: IRELATIVE resolver requires a GuestCallRunner binding".to_string())
+    }
+}
+
+/// Live runner resolver: holds the actual runner, processor
+/// state and CPU drive so `resolve` dispatches through
+/// `GuestCallRunner::invoke` exactly like a native call.
+pub struct GuestRunnerIndirectResolver<'a> {
+    pub runner: &'a mut crate::guest_runner::GuestCallRunner,
+    pub state: &'a mut crate::guest_regs::ProcessorState,
+    pub memory: &'a mut dyn crate::x87::X87Memory,
+    pub run_slice: &'a mut dyn crate::guest_runner::GuestCpuDrive,
+    pub module: String,
+    pub pointer_bytes: u8,
+    pub instruction_budget: u64,
+}
+
+impl GuestRunnerIndirectResolver<'_> {
+    fn pointer_signature(pointer_bytes: u8) -> crate::abi_plan::GuestCallSignature {
+        let abi = if pointer_bytes == 8 {
+            crate::abi_plan::CallAbiKind::LinuxX8664
+        } else {
+            crate::abi_plan::CallAbiKind::LinuxI386
+        };
+        crate::abi_plan::GuestCallSignature {
+            abi,
+            parameters: vec![],
+            result: Some(quake_contracts::execution::GuestValueLayout::Scalar {
+                storage: quake_contracts::execution::GuestStorage::Pointer,
+            }),
+            variadic: false,
+        }
+    }
+
+    pub fn resolve_via_runner(&mut self, resolver_address: u64) -> Result<u64, String> {
+        let signature = Self::pointer_signature(self.pointer_bytes);
+        let request = crate::guest_runner::GuestCallRequest {
+            module: self.module.clone(),
+            target: resolver_address,
+            signature,
+            arguments: vec![],
+            instruction_budget: self.instruction_budget,
+        };
+        let result = self
+            .runner
+            .invoke(self.state, self.memory, self.run_slice, request)?;
+        match result {
+            quake_contracts::execution::GuestCallResult::Void => Err("ELF: IRELATIVE resolver returned void".to_string()),
+            quake_contracts::execution::GuestCallResult::Value(quake_contracts::execution::GuestCallValue::Pointer(addr)) => {
+                match addr {
+                    Some(address) => Ok(address.byte_offset as u64),
+                    None => Err("ELF: IRELATIVE resolver returned null".to_string()),
+                }
+            }
+            quake_contracts::execution::GuestCallResult::Value(_) => Err("ELF: IRELATIVE resolver returned a non-pointer".to_string()),
+        }
+    }
+}
+
+impl GuestIndirectResolver for GuestRunnerIndirectResolver<'_> {
+    fn resolve(&mut self, resolver_address: u64) -> Result<u64, String> {
+        self.resolve_via_runner(resolver_address)
+    }
+}
+
+/// Unavailable resolver: fails closed with the TS error text when
+/// no guest execution seam was supplied. Used so `relocate_elf`
+/// can take a mandatory `&mut dyn` without an `Option` reborrow.
+pub struct UnavailableIndirectResolver;
+
+impl GuestIndirectResolver for UnavailableIndirectResolver {
+    fn resolve(&mut self, _resolver_address: u64) -> Result<u64, String> {
+        Err("ELF: IRELATIVE requires explicit guest resolver execution".to_string())
+    }
+}
+
 /// Options for one `loadElf` call (`ElfLoadOptions` subset).
 /// `dependencies` names already-provided guest images/runtime services;
 /// GNU-unique symbols share `unique` across all loads in a process.
@@ -460,6 +599,51 @@ fn defined_address(symbol: &ParsedElfSymbol, load_bias: u64) -> Result<u64, Stri
     defined_symbol_address(load_bias, &adapter_symbol(symbol))
 }
 
+/// `definedSymbolAddress` with the IFUNC resolver seam
+/// (`ElfRelocationContext.resolveIndirect`). When the symbol
+/// is a GNU IFUNC (`STT_GNU_IFUNC` == 10) the resolver runs the
+/// indirect function through the CPU runner; otherwise the
+/// static address is used.
+fn defined_address_with_resolver(
+    symbol: &ParsedElfSymbol,
+    load_bias: u64,
+    indirect: &mut dyn GuestIndirectResolver,
+    is_executable: &dyn Fn(u64) -> bool,
+) -> Result<u64, String> {
+    if symbol.section == 0xfff2 {
+        return Err(format!("ELF: unallocated COMMON symbol {}", symbol.name));
+    }
+    if (0xff00..0xffff).contains(&symbol.section) && symbol.section != 0xfff1 {
+        return Err(format!(
+            "ELF: unsupported reserved symbol section for {}",
+            symbol.name
+        ));
+    }
+    if symbol.typ == 6 {
+        return Err(format!(
+            "ELF: TLS symbol {} is an offset, not an image address",
+            symbol.name
+        ));
+    }
+    let raw = if symbol.section == 0xfff1 {
+        symbol.value
+    } else {
+        load_bias + symbol.value
+    };
+    if symbol.typ != 10 {
+        return Ok(raw);
+    }
+    // GNU IFUNC: execute the resolver at `raw`.
+    let resolved = indirect.resolve(raw)?;
+    if !is_executable(resolved) {
+        return Err(format!(
+            "ELF: IFUNC {} resolver returned a non-executable address",
+            symbol.name
+        ));
+    }
+    Ok(resolved)
+}
+
 /// `resolveSymbol` in `guest/elf/relocate.ts` (flat-image subset).
 /// Returns the provider guest address and records the import.
 #[allow(clippy::too_many_arguments)]
@@ -472,6 +656,9 @@ fn resolve_symbol(
     resolver: Option<&dyn ElfImportResolver>,
     unique: &mut HashMap<String, u64>,
     imports: &mut Vec<ElfImport>,
+    indirect: &mut dyn GuestIndirectResolver,
+    has_indirect: bool,
+    is_executable: &dyn Fn(u64) -> bool,
 ) -> Result<u64, String> {
     if symbol.index == 0 {
         return Ok(0);
@@ -493,7 +680,17 @@ fn resolve_symbol(
         }
     }
     if !copy && own && (symbol.binding == 0 || symbol.visibility != 0 || symbolic_binding(elf)) {
-        let address = defined_address(symbol, load_bias)?;
+        let address = if symbol.typ == 10 {
+            if !has_indirect {
+                return Err(format!(
+                    "ELF: GNU IFUNC {} requires guest resolver execution",
+                    symbol.name
+                ));
+            }
+            defined_address_with_resolver(symbol, load_bias, indirect, is_executable)?
+        } else {
+            defined_address(symbol, load_bias)?
+        };
         if unique_binding {
             unique.insert(symbol.name.clone(), address);
         }
@@ -514,7 +711,17 @@ fn resolve_symbol(
         return Ok(address);
     }
     if !copy && own {
-        let address = defined_address(symbol, load_bias)?;
+        let address = if symbol.typ == 10 {
+            if !has_indirect {
+                return Err(format!(
+                    "ELF: GNU IFUNC {} requires guest resolver execution",
+                    symbol.name
+                ));
+            }
+            defined_address_with_resolver(symbol, load_bias, indirect, is_executable)?
+        } else {
+            defined_address(symbol, load_bias)?
+        };
         if unique_binding {
             unique.insert(symbol.name.clone(), address);
         }
@@ -534,7 +741,7 @@ fn resolve_symbol(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_relocation(
+fn apply_relocation<'a>(
     elf: &ElfInspection,
     image: &mut Vec<u8>,
     first: u64,
@@ -544,6 +751,9 @@ fn apply_relocation(
     unique: &mut HashMap<String, u64>,
     imports: &mut Vec<ElfImport>,
     relocation_index: usize,
+    indirect: &mut dyn GuestIndirectResolver,
+    has_indirect: bool,
+    is_executable: &dyn Fn(u64) -> bool,
 ) -> Result<(), String> {
     let relocation = &elf.relocations[relocation_index];
     let wide = elf.abi.pointer_bytes == 8;
@@ -586,7 +796,7 @@ fn apply_relocation(
             return Err(format!("ELF: relocation {typ} lacks symbol"));
         };
         let symbol_address = resolve_symbol(
-            elf, symbol, slot, true, load_bias, resolver, unique, imports,
+            elf, symbol, slot, true, load_bias, resolver, unique, imports, indirect, has_indirect, is_executable,
         )?;
         if symbol_address == 0 {
             if symbol.binding == 2 {
@@ -618,9 +828,17 @@ fn apply_relocation(
         }
         result = load_bias as i128 + addend as i128;
     } else if typ == if wide { 37 } else { 42 } {
-        return Err(
-            "ELF: IRELATIVE requires explicit guest resolver execution".to_string(),
-        );
+        if !has_indirect {
+            return Err(
+                "ELF: IRELATIVE requires explicit guest resolver execution".to_string(),
+            );
+        }
+        let resolver_address = load_bias + addend as u64;
+        let resolved = indirect.resolve(resolver_address)?;
+        if !is_executable(resolved) {
+            return Err("ELF: IRELATIVE resolver returned a non-executable address".to_string());
+        }
+        result = resolved as i128;
     } else if (wide && [16, 17, 18, 23].contains(&typ))
         || (!wide && [14, 17, 34, 35, 36, 37].contains(&typ))
     {
@@ -693,7 +911,7 @@ fn apply_relocation(
             return Err(format!("ELF: relocation {typ} lacks symbol"));
         };
         let symbol_address = resolve_symbol(
-            elf, symbol, slot, false, load_bias, resolver, unique, imports,
+            elf, symbol, slot, false, load_bias, resolver, unique, imports, indirect, has_indirect, is_executable,
         )? as i128;
         match typ {
             1 => result = symbol_address + addend as i128,
@@ -803,23 +1021,26 @@ fn relocate_elf(
     tls: Option<&dyn TlsBindings>,
     unique: &mut HashMap<String, u64>,
     imports: &mut Vec<ElfImport>,
+    indirect: &mut dyn GuestIndirectResolver,
+    has_indirect: bool,
+    is_executable: &dyn Fn(u64) -> bool,
 ) -> Result<(), String> {
     let wide = elf.abi.pointer_bytes == 8;
     let mut deferred: Vec<usize> = Vec::new();
     for (index, relocation) in elf.relocations.iter().enumerate() {
-        let indirect = relocation.typ == if wide { 37 } else { 42 };
+        let is_indirect = relocation.typ == if wide { 37 } else { 42 };
         let symbol = elf.symbols.get(relocation.symbol_index as usize);
-        if indirect || (symbol.is_some_and(|symbol| symbol.typ == 10 && symbol.section != 0)) {
+        if is_indirect || (symbol.is_some_and(|symbol| symbol.typ == 10 && symbol.section != 0)) {
             deferred.push(index);
         } else {
             apply_relocation(
-                elf, image, first, load_bias, resolver, tls, unique, imports, index,
+                elf, image, first, load_bias, resolver, tls, unique, imports, index, indirect, has_indirect, is_executable,
             )?;
         }
     }
     for index in deferred {
         apply_relocation(
-            elf, image, first, load_bias, resolver, tls, unique, imports, index,
+            elf, image, first, load_bias, resolver, tls, unique, imports, index, indirect, has_indirect, is_executable,
         )?;
     }
     Ok(())
@@ -880,12 +1101,26 @@ pub fn load_elf(
     options: &ElfLoadOptions<'_>,
     unique: Option<&mut HashMap<String, u64>>,
 ) -> Result<ElfLoadedImage, String> {
-    load_elf_full(bytes, options, unique, true)
+    load_elf_with_indirect(bytes, options, None, unique)
+}
+
+/// `loadElf` with an explicit guest indirect-resolver seam for
+/// IRELATIVE/IFUNC relocations. The resolver executes the
+/// indirect function through the CPU runner (`GuestCallRunner`);
+/// without it those relocations fail closed with the TS error.
+pub fn load_elf_with_indirect(
+    bytes: &[u8],
+    options: &ElfLoadOptions<'_>,
+    indirect: Option<&mut dyn GuestIndirectResolver>,
+    unique: Option<&mut HashMap<String, u64>>,
+) -> Result<ElfLoadedImage, String> {
+    load_elf_full(bytes, options, indirect, unique, true)
 }
 
 fn load_elf_full(
     bytes: &[u8],
     options: &ElfLoadOptions<'_>,
+    indirect: Option<&mut dyn GuestIndirectResolver>,
     unique: Option<&mut HashMap<String, u64>>,
     _track_unique: bool,
 ) -> Result<ElfLoadedImage, String> {
@@ -899,7 +1134,7 @@ fn load_elf_full(
         }
     };
     let prior_unique: HashSet<String> = unique.keys().cloned().collect();
-    let result = load_elf_inner(bytes, options, unique, provided);
+    let result = load_elf_inner(bytes, options, indirect, unique, provided);
     if result.is_err() {
         unique.retain(|key, _| prior_unique.contains(key));
     }
@@ -909,6 +1144,7 @@ fn load_elf_full(
 fn load_elf_inner(
     bytes: &[u8],
     options: &ElfLoadOptions<'_>,
+    mut indirect: Option<&mut dyn GuestIndirectResolver>,
     unique: &mut HashMap<String, u64>,
     unique_provided: bool,
 ) -> Result<ElfLoadedImage, String> {
@@ -1077,6 +1313,18 @@ fn load_elf_inner(
         append_export(&mut exports, symbol, address);
     }
     let mut imports: Vec<ElfImport> = Vec::new();
+    // The executability gate for indirect resolvers is the planned
+    // mappings (`is_executable` in TS `memory.check(.., execute)`).
+    let exec_pred = |address: u64| is_executable(&planned, address);
+    // Provide a mandatory `&mut dyn` resolver so `relocate_elf`
+    // never needs an `Option` reborrow: the unavailable dummy
+    // fails closed with the same TS text.
+    let mut unavailable = UnavailableIndirectResolver;
+    let has_indirect = indirect.is_some();
+    let resolver: &mut dyn GuestIndirectResolver = match indirect.as_mut() {
+        Some(r) => &mut **r,
+        None => &mut unavailable,
+    };
     relocate_elf(
         &elf,
         &mut image,
@@ -1086,7 +1334,19 @@ fn load_elf_inner(
         options.tls,
         unique,
         &mut imports,
+        resolver,
+        has_indirect,
+        &exec_pred,
     )?;
+    // Remaining loops reuse the same resolver for IFUNC exports.
+    // `resolver` was reborrowed and is still the same reference.
+    let exec_pred_ref = |address: u64| is_executable(&planned, address);
+    // Need the resolver reference again for the export loops.
+    // Re-derive it from `indirect` + `unavailable` without moving.
+    let mut resolver2: &mut dyn GuestIndirectResolver = match indirect.as_mut() {
+        Some(r) => &mut **r,
+        None => &mut unavailable,
+    };
     for symbol in &exported {
         if symbol.binding == 10 {
             if symbol.typ != 0 && symbol.typ != 1 {
@@ -1101,13 +1361,22 @@ fn load_elf_inner(
                 options.resolver,
                 unique,
                 &mut imports,
+                &mut *resolver2,
+                has_indirect,
+                &exec_pred_ref,
             )?;
             append_export(&mut exports, symbol, address);
         }
     }
     for symbol in &exported {
         if symbol.typ == 10 {
-            let address = defined_address(symbol, load_bias)?;
+            // IFUNC exports route through the same resolver seam;
+            // without a live resolver they error as in TS.
+            let address = if has_indirect {
+                defined_address_with_resolver(symbol, load_bias, &mut *resolver2, &exec_pred_ref)?
+            } else {
+                defined_address(symbol, load_bias)?
+            };
             append_export(&mut exports, symbol, address);
         }
     }
@@ -1369,6 +1638,184 @@ mod tests {
         let image = load_elf(&bytes, &options, None).unwrap();
         assert!(image.imports.is_empty());
         let _ = test_resolver(HashMap::new());
+    }
+
+    fn make_elf64_with_rela(rela_entry: (u64, u64, i64), resolver_vaddr: u64) -> Vec<u8> {
+        // Minimal ELF64 ET_DYN with a RELATIVE slot at 0x80 and a
+        // second segment providing a resolver function at
+        // `resolver_vaddr`. The dynamic table is at file 768
+        // (vaddr 0x300).
+        let mut bytes = make_elf64(3, 0, 1024);
+        let rela_at = 512u64;
+        let (r_offset, r_info, r_addend) = rela_entry;
+        bytes[512..520].copy_from_slice(&r_offset.to_le_bytes());
+        bytes[520..528].copy_from_slice(&r_info.to_le_bytes());
+        bytes[528..536].copy_from_slice(&r_addend.to_le_bytes());
+        let dyn_at = 768usize;
+        let mut write_tag = |index: usize, tag: u64, value: u64| {
+            bytes[dyn_at + index * 16..dyn_at + index * 16 + 8].copy_from_slice(&tag.to_le_bytes());
+            bytes[dyn_at + index * 16 + 8..dyn_at + index * 16 + 16]
+                .copy_from_slice(&value.to_le_bytes());
+        };
+        write_tag(0, 7, rela_at);
+        write_tag(1, 8, 24);
+        write_tag(2, 9, 24);
+        write_tag(3, 5, 0x380);
+        write_tag(4, 10, 8);
+        write_tag(5, 0, 0);
+        let ph = 64 + 56;
+        bytes[ph..ph + 4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes());
+        bytes[ph + 8..ph + 16].copy_from_slice(&(dyn_at as u64).to_le_bytes());
+        bytes[ph + 16..ph + 24].copy_from_slice(&(dyn_at as u64).to_le_bytes());
+        bytes[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes());
+        bytes[ph + 32..ph + 40].copy_from_slice(&96u64.to_le_bytes());
+        bytes[ph + 40..ph + 48].copy_from_slice(&96u64.to_le_bytes());
+        bytes[ph + 48..ph + 56].copy_from_slice(&8u64.to_le_bytes());
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let _ = resolver_vaddr;
+        bytes
+    }
+
+    #[test]
+    fn irelative_fails_closed_without_resolver() {
+        // Type 37 IRELATIVE at 0x80 with no resolver seam must
+        // mirror the TS error.
+        let bytes = make_elf64_with_rela((0x80, 37, 0x40), 0x200);
+        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
+        let err = load_elf(&bytes, &options, None).unwrap_err();
+        assert!(err.contains("IRELATIVE requires explicit guest resolver execution"));
+    }
+
+    #[test]
+    fn irelative_dispatches_through_runner_seam() {
+        // The resolver at image vaddr 0x200 (guest 0x10000200)
+        // is resolved to the real code at 0x1000_0040 which
+        // sits inside the executable mapping.
+        let bytes = make_elf64_with_rela((0x80, 37, 0x200), 0x200);
+        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
+        let mut map = HashMap::new();
+        map.insert(0x1000_0000u64 + 0x200, 0x1000_0000u64 + 0x40);
+        let mut resolver = MapIndirectResolver { map };
+        let image = load_elf_with_indirect(&bytes, &options, Some(&mut resolver as &mut dyn GuestIndirectResolver), None).unwrap();
+        let slot = image.read_guest_pointer(0x1000_0000 + 0x80, 8).unwrap();
+        assert_eq!(slot, 0x1000_0000 + 0x40);
+    }
+
+    #[test]
+    fn irelative_rejects_non_executable_result() {
+        let bytes = make_elf64_with_rela((0x80, 37, 0x200), 0x200);
+        let options = ElfLoadOptions::new("test", 0x1000_0000, 8);
+        // Resolver returns an address outside any executable mapping.
+        let mut map = HashMap::new();
+        map.insert(0x1000_0000u64 + 0x200, 0x90000000u64);
+        let mut resolver = MapIndirectResolver { map };
+        let err = load_elf_with_indirect(&bytes, &options, Some(&mut resolver as &mut dyn GuestIndirectResolver), None).unwrap_err();
+        assert!(err.contains("non-executable"));
+    }
+
+    #[test]
+    fn runner_resolver_invokes_guest_code() {
+        use crate::guest_regs::{create_guest_processor_state, Architecture, ProcessorInitialState};
+        use crate::guest_runner::GuestCallbackTable;
+        use crate::memory::GuestMemory;
+        let table = GuestCallbackTable::new(4, 0x30_000);
+        let mut runner = crate::guest_runner::GuestCallRunner::new(
+            "test".to_string(),
+            4,
+            0x31_000,
+            table,
+            None,
+        )
+        .unwrap();
+        let mut state = create_guest_processor_state(ProcessorInitialState {
+            architecture: Architecture::I386,
+            instruction_pointer: 0x1000,
+            stack_pointer: 0x8000,
+            flags: 0x202,
+            x87_control_word: 0x37f,
+            mxcsr: 0x1f80,
+            mxcsr_mask: 0xffff,
+        })
+        .unwrap();
+        let mut memory = GuestMemory::new(0x100_000);
+        let mut run = |state: &mut crate::guest_regs::ProcessorState,
+                       _budget: u64,
+                       return_address: u64,
+                       _memory: &mut dyn crate::x87::X87Memory|
+         -> quake_contracts::execution::GuestExecutionStop {
+            // Resolver returns pointer 0x2000 via eax.
+            state
+                .registers
+                .write(crate::guest_regs::Register::Rax, 32, 0x2000, false)
+                .unwrap();
+            let rsp = state
+                .registers
+                .read(crate::guest_regs::Register::Rsp, 32, false)
+                .unwrap();
+            state
+                .registers
+                .write(crate::guest_regs::Register::Rsp, 32, rsp + 4, false)
+                .unwrap();
+            state.instruction_pointer = return_address;
+            quake_contracts::execution::GuestExecutionStop::Return {
+                instructions: 1,
+                byte_offset: return_address as i64,
+            }
+        };
+        {
+            let mut resolver = GuestRunnerIndirectResolver {
+                runner: &mut runner,
+                state: &mut state,
+                memory: &mut memory,
+                run_slice: &mut run,
+                module: "test".to_string(),
+                pointer_bytes: 4,
+                instruction_budget: 1000,
+            };
+            let resolved = resolver.resolve(0x1000).unwrap();
+            assert_eq!(resolved, 0x2000);
+        }
+    }
+
+    #[test]
+    fn defined_ifunc_requires_resolver() {
+        // Symbol `f` is STT_GNU_IFUNC (10) at value 0x200, and the
+        // IRELATIVE slot references it through R_X86_64_64 (type 1).
+        // Without a resolver the load fails closed like TS.
+        let mut bytes = make_elf64(3, 0, 1024);
+        // Symbol table: 0 null, 1 `f` IFUNC at 0x200.
+        // We do not easily encode symbol tables in the minimal
+        // header, so exercise the `defined_address_with_resolver`
+        // seam directly.
+        let symbol = ParsedElfSymbol {
+            index: 1,
+            name: "f".to_string(),
+            value: 0x200,
+            size: 0,
+            binding: 1,
+            typ: 10,
+            visibility: 0,
+            section: 1,
+            version: None,
+        };
+        // Without a resolver-equivalent address, `defined_address`
+        // on the plain path still errors for IFUNC (needs resolver).
+        let err = defined_address(&symbol, 0x1000_0000).unwrap_err();
+        assert!(err.contains("IFUNC"));
+        // With a map resolver it returns the resolved address.
+        let mut map = HashMap::new();
+        map.insert(0x1000_0000u64 + 0x200, 0x1000_0040u64);
+        let mut resolver = MapIndirectResolver { map };
+        let is_exec = |addr: u64| addr == 0x1000_0040u64;
+        let resolved = defined_address_with_resolver(
+            &symbol,
+            0x1000_0000,
+            &mut resolver,
+            &is_exec,
+        )
+        .unwrap();
+        assert_eq!(resolved, 0x1000_0040u64);
     }
 }
 

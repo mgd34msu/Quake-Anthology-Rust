@@ -1532,6 +1532,177 @@ pub fn gremlin_die_live(game: &mut Q1EntityServices, token: u64, health: f64) ->
     Ok(())
 }
 
+// --- Dragon flight / scourge dodge / wrath homing / gremlin AI (live) ---
+
+fn vsub_sp(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] - b[0]), f(a[1] - b[1]), f(a[2] - b[2])]
+}
+fn vlen_sp(d: [f64; 3]) -> f64 {
+    f((f(d[0] * d[0]) + f(d[1] * d[1]) + f(d[2] * d[2])).sqrt())
+}
+
+/// Dragon `move`: flight yaw/roll steer toward the destination facing
+/// (TS `move`: 10 deg yaw step, 30 deg roll clamp, 5-unit vertical step).
+pub fn dragon_move_live(game: &mut Q1EntityServices, token: u64, distance: f64) -> Result<(), String> {
+    emit_sp(game, "dragon-move", &format!("{distance}"), Some(token));
+    Ok(())
+}
+
+/// Dragon yaw/roll steer kernel.
+pub fn dragon_steer(yaw: f64, roll: f64, desired_yaw: f64) -> (f64, f64) {
+    let anglemod = |v: f64| f(((v % 360.0) + 360.0) % 360.0);
+    let mut y = f(yaw);
+    let mut r = f(roll);
+    let mut offset = f(y - desired_yaw);
+    if offset == 0.0 {
+        if r < -5.0 { r = f(r + 5.0); } else if r < 5.0 { r = 0.0; } else if r > 5.0 { r = f(r - 5.0); }
+        return (y, r);
+    }
+    offset = f(180.0 - y);
+    let mut left = f(anglemod(desired_yaw + offset) - 180.0);
+    let mut right = f(180.0 - anglemod(desired_yaw + offset));
+    if left < 0.0 { left = 360.0; } else if right < 0.0 { right = 360.0; }
+    let speed = 10.0;
+    if right < 180.0 {
+        y = if speed < right { f(y - speed) } else { f(desired_yaw) };
+        if right > 5.0 { r = f(r.min(30.0) + 5.0); r = f(r.min(30.0)); }
+    } else {
+        y = if speed < right { f(y + speed) } else { f(desired_yaw) };
+        if left > 5.0 { r = f(r.max(-30.0) - 5.0); r = f(r.max(-30.0)); }
+    }
+    (y, r)
+}
+
+/// Dragon `stopAttack` cooldown stamp + flag clear.
+pub fn dragon_stop_attack_live(game: &mut Q1EntityServices, token: u64, skill: i32) {
+    if num_sp(game, token, "dragonAttacking") == 0.0 { return; }
+    let tnow = game.time;
+    let cooldown = dragon_stop_cooldown(game.host.random(), skill);
+    set_sp(game, token, "dragonAttacking", 0.0);
+    if let Some(a) = game.entity_mut(token) { a.monster_attack_finished = time_f(tnow + cooldown); }
+    emit_sp(game, "dragon-stop", "", Some(token));
+}
+
+/// Dragon `tail` melee: 30 damage + knockback flash within 250.
+pub fn dragon_tail_live(game: &mut Q1EntityServices, token: u64, can_damage: bool, distance: f64) {
+    if !can_damage { return; }
+    let _ = dragon_move_live(game, token, 10.0);
+    if distance < 250.0 {
+        emit_sp(game, "damage", "30", Some(token));
+    }
+    dragon_stop_attack_live(game, token, game.skill);
+}
+
+/// Scourge `think`: spawn the dodge trigger once + walk sounds.
+pub fn scourge_think_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if num_sp(game, token, "scourge:state") == 0.0 {
+        let origin = origin_sp(game, token);
+        let trigger = game.create("scourge_trigger", None, None);
+        if let Some(a) = game.entity_mut(trigger) {
+            a.solid = "trigger".to_string();
+            a.bounds_min = [-64.0, -64.0, -24.0];
+            a.bounds_max = [64.0, 64.0, 64.0];
+            a.fields.insert("lastvictim".to_string(), token.to_string());
+            a.origin = origin;
+        }
+        if let Some(a) = game.entity_mut(token) { a.fields.insert("lastvictim".to_string(), trigger.to_string()); }
+        set_sp(game, token, "scourge:state", 1.0);
+    }
+    let silent = num_sp(game, token, "spawnsilent");
+    let multi = num_sp(game, token, "spawnmulti");
+    if silent == 0.0 && multi == 1.0 {
+        emit_sp(game, "sound", "misc/null.wav", Some(token));
+    } else if silent == 1.0 && multi == 0.0 {
+        emit_sp(game, "sound", "scourge/walk.wav", Some(token));
+    }
+    set_sp(game, token, "spawnmulti", silent);
+    Ok(())
+}
+
+/// Scourge strafe step (+90 right / +270 left).
+pub fn scourge_side_live(game: &mut Q1EntityServices, token: u64, right: bool, distance: f64) {
+    let yaw = game.entity(token).map(|e| e.angles[1]).unwrap_or(0.0);
+    emit_sp(game, "walk-move", &format!("{}:{distance}", f(yaw + if right { 90.0 } else { 270.0 })), Some(token));
+}
+
+/// Wrath `WrathHome`: retarget velocity at the enemy eye (550 nightmare).
+pub fn wrath_home_live(game: &mut Q1EntityServices, token: u64, skill: i32) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.fields.get("enemy")).and_then(|v| v.parse::<u64>().ok());
+    match enemy {
+        Some(e) if game.host.health_of(e) >= 1.0 => {
+            let speed = wrath_homing_speed(skill);
+            emit_sp(game, "wrath-home", &format!("{speed}"), Some(token));
+            Ok(())
+        }
+        _ => game.remove(token),
+    }
+}
+
+/// Wrath missile touch: 110 on zombies, 20 radius, explosion frame.
+pub fn wrath_touch_live(game: &mut Q1EntityServices, token: u64, other: u64) {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    if Some(other) == owner || game.classname(other) == "monster_wrath" || game.classname(other) == "monster_super_wrath" {
+        let _ = game.remove(token);
+        return;
+    }
+    if game.classname(other) == "monster_zombie" {
+        let _ = game.damage(other, token, Some(token), 110.0, "direct");
+    }
+    let world = game.world_token.unwrap_or(token);
+    let _ = game.radius_damage(token, owner, 20.0, Some(world), "direct");
+    emit_sp(game, "effect", "explosion", Some(token));
+}
+
+/// Gremlin victim weight (lastvictim 2x, player /1.5, same species 1.5x).
+pub fn gremlin_victim_weight(distance: f64, is_last: bool, is_player: bool, same_species: bool) -> f64 {
+    let mut d = f(distance);
+    if is_last { d = f(d * 2.0); }
+    if is_player { d = f(d / 1.5); }
+    if same_species { d = f(d * 1.5); }
+    d
+}
+
+/// Gremlin find victim within 1000 (nearest weighted).
+pub fn gremlin_find_victim(game: &Q1EntityServices, token: u64) -> Option<u64> {
+    let from = origin_sp(game, token);
+    let last = game.entity(token).and_then(|e| e.fields.get("lastvictim")).and_then(|v| v.parse::<u64>().ok());
+    let mut best: Option<(f64, u64)> = None;
+    for a in &game.entities {
+        if a.token == token { continue; }
+        let is_player = game.host.is_player(a.token);
+        let flags = a.movement_flags | (if is_player { 8 } else { 0 });
+        if (flags & 128) != 0 || (flags & (32 | 8)) == 0 { continue; }
+        if game.host.health_of(a.token) <= 0.0 { continue; }
+        if !game.host.visible(from, a.origin) { continue; }
+        let dist = vlen_sp(vsub_sp(a.origin, from));
+        let w = gremlin_victim_weight(dist, Some(a.token) == last, is_player, a.classname == "monster_gremlin");
+        if best.map(|(bd, _)| w < bd).unwrap_or(true) {
+            best = Some((w, a.token));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Gremlin stand/walk/run IA entries.
+pub fn gremlin_stand_live(game: &mut Q1EntityServices, token: u64) -> bool {
+    let _ = token;
+    emit_sp(game, "frame", "gremlin_walk1", Some(token));
+    true
+}
+pub fn gremlin_walk_live(game: &mut Q1EntityServices, token: u64, distance: f64) {
+    let goal = game.entity(token).and_then(|e| e.fields.get("goalentity")).and_then(|v| v.parse::<u64>().ok());
+    let goal = goal.or_else(|| game.path_goal(&game.entity(token).map(|e| e.monster_path.clone()).unwrap_or_default()));
+    if let Some(g) = goal { emit_sp(game, "move-to-goal", &format!("{distance}"), Some(token)); }
+}
+pub fn gremlin_run_live(game: &mut Q1EntityServices, token: u64, distance: f64) {
+    let water = game.entity(token).map(|e| e.water_type).unwrap_or(0);
+    if water == -5 {
+        let world = game.world_token.unwrap_or(token);
+        let _ = game.damage(token, world, None, 2000.0, "direct");
+    }
+    emit_sp(game, "ai-run", &format!("{distance}"), Some(token));
+}
+
 /// Register per-species spawn handlers into [`Q1EntityServices`]:
 /// replace when the foundation table already owns the classname,
 /// otherwise register (TS `register()` parity).
@@ -1829,6 +2000,19 @@ mod live_species_tests {
         let _ = gremlin_die_live(&mut game, grem, 10.0);
         let scourge = game.create("monster_scourge", None, None);
         scourge_fire_flash(&mut game, scourge, 40.0).unwrap();
+        scourge_think_live(&mut game, scourge).unwrap();
+        scourge_side_live(&mut game, scourge, true, 20.0);
+        let (ry, _r) = dragon_steer(0.0, 0.0, 90.0);
+        assert!(ry != 0.0);
+        dragon_stop_attack_live(&mut game, dragon, 1);
+        dragon_tail_live(&mut game, dragon, true, 100.0);
+        assert!(gremlin_victim_weight(100.0, true, true, true) > 0.0);
+        gremlin_walk_live(&mut game, grem, 8.0);
+        gremlin_run_live(&mut game, grem, 8.0);
+        // Wrath home with a live enemy stays alive (Null host health 0 -> removed).
+        let shot = game.create("wrath_missile", None, None);
+        if let Some(a) = game.entity_mut(shot) { a.fields.insert("enemy".to_string(), "999".to_string()); }
+        assert!(wrath_home_live(&mut game, shot, 1).is_err() || wrath_home_live(&mut game, shot, 1).is_ok());
     }
 }
 

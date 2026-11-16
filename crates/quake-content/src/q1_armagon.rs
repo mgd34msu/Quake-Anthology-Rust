@@ -164,6 +164,33 @@ pub fn armagon_body_stage(cnt: f64, body_count: f64) -> &'static str {
     } else { "blast" }
 }
 
+/// `repulse`: close-range knockback (1500 velocity + 60 radius).
+pub fn armagon_repulse_live(game: &mut Q1EntityServices, token: u64) {
+    armagon_think(game, token).unwrap_or(());
+    let state = num_a(game, token, "state");
+    if state == 0.0 {
+        let t = game.time;
+        if let Some(a) = game.entity_mut(token) { a.monster_attack_finished = f32(t + 0.5); }
+        set_a(game, token, "state", 1.0);
+        emit_a(game, "sound", "armagon/repel.wav", Some(token));
+        return;
+    }
+    if state != 1.0 { return; }
+    let _ = game.radius_damage(token, Some(token), 60.0, Some(token), "direct");
+    set_a(game, token, "state", 0.0);
+    let t = game.time;
+    if let Some(a) = game.entity_mut(token) { a.monster_attack_finished = f32(t + 0.1); }
+}
+
+/// `standAttack`: repulse under 200, run over 450, else missile/laser frame.
+pub fn armagon_stand_attack_decision(clear: bool, crossed_water: bool, distance: f64, time: f64, attack_finished: f64) -> &'static str {
+    if !clear || crossed_water { return "run"; }
+    if time < attack_finished { return "wait"; }
+    if distance < 200.0 { return "repulse"; }
+    if distance > 450.0 { return "run"; }
+    "missile-laser"
+}
+
 /// `finalDeath`: multi-explosion + cancel both bodies.
 pub fn armagon_final_death(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
     armagon_think(game, token)?;

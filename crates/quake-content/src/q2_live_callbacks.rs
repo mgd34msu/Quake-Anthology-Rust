@@ -336,8 +336,10 @@ pub fn gib_animate_tick(frame: i32, rand: f64) -> (i32, f64, &'static str) {
 // ---------------------------------------------------------------------------
 
 /// Pain move for one species tick (`context.setMove` plan). Returns
-/// `None` when the pain is swallowed (cooldown, skill-3 gate, or the
-/// species-specific frame block) and the host keeps the current move.
+/// `None` when the pain is swallowed (damage blocked by the species gate,
+/// skill-3, or frame block) and the host keeps the current move.
+/// Covers the full 20-species base roster plus infantry/soldier variants
+/// for director full-roster registration (23+ with soldier family).
 pub fn species_pain_move(classname: &str, damage: f64, rand: f64) -> Option<&'static str> {
     match classname {
         "monster_berserk" => Some(if base_monsters::berserk_pain(damage, rand) {
@@ -355,26 +357,42 @@ pub fn species_pain_move(classname: &str, damage: f64, rand: f64) -> Option<&'st
             2 => "chick_move_pain2",
             _ => "chick_move_pain3",
         }),
+        "monster_flipper" => Some(if base_monsters::flipper_pain_first(rand) {
+            "flipper_move_pain1"
+        } else {
+            "flipper_move_pain2"
+        }),
+        "monster_floater" => Some(if base_monsters::floater_pain_first(rand) {
+            "floater_move_pain1"
+        } else {
+            "floater_move_pain2"
+        }),
+        "monster_flyer" => Some(match base_monsters::flyer_pain_tier(rand) {
+            1 => "flyer_move_pain1",
+            2 => "flyer_move_pain2",
+            _ => "flyer_move_pain3",
+        }),
+        "monster_gladiator" => {
+            // Ground variant; airborne variant is selected via
+            // `gladiator_pain_air(velocity_z)` when `velocity.z > 100`.
+            Some("gladiator_move_pain")
+        }
         "monster_gunner" => Some(match base_monsters::gunner_pain(damage) {
             3 => "gunner_move_pain3",
             2 => "gunner_move_pain2",
             _ => "gunner_move_pain1",
         }),
-        "monster_tank" | "monster_tank_commander" => Some(match base_monsters::tank_pain(damage) {
-            1 => "tank_move_pain1",
-            2 => "tank_move_pain2",
-            _ => "tank_move_pain3",
-        }),
-        "monster_supertank" => Some(match base_monsters::supertank_pain(damage) {
-            1 => "supertank_move_pain1",
-            2 => "supertank_move_pain2",
-            _ => "supertank_move_pain3",
-        }),
-        "monster_jorg" => Some(match base_monsters::jorg_pain(damage) {
-            1 => "jorg_move_pain1",
-            2 => "jorg_move_pain2",
-            _ => "jorg_move_pain3",
-        }),
+        "monster_hover" => {
+            let light = base_monsters::hover_light(damage);
+            let first = base_monsters::hover_pain_first(light, rand);
+            Some(if !light {
+                "hover_move_pain1"
+            } else if first {
+                "hover_move_pain3"
+            } else {
+                "hover_move_pain2"
+            })
+        }
         "monster_medic" => Some(if base_monsters::medic_pain_first(rand) {
             "medic_move_pain1"
         } else {
@@ -385,31 +403,124 @@ pub fn species_pain_move(classname: &str, damage: f64, rand: f64) -> Option<&'st
             2 => "mutant_move_pain2",
             _ => "mutant_move_pain3",
         }),
+        "monster_parasite" => Some("parasite_move_pain1"),
+        "monster_supertank" => {
+            if base_monsters::supertank_pain_blocked(damage, rand) {
+                None
+            } else {
+                Some(match base_monsters::supertank_pain(damage) {
+                    1 => "supertank_move_pain1",
+                    2 => "supertank_move_pain2",
+                    _ => "supertank_move_pain3",
+                })
+            }
+        }
+        "monster_tank" | "monster_tank_commander" => {
+            if base_monsters::tank_pain_blocked(damage, rand) {
+                None
+            } else {
+                Some(match base_monsters::tank_pain(damage) {
+                    1 => "tank_move_pain1",
+                    2 => "tank_move_pain2",
+                    _ => "tank_move_pain3",
+                })
+            }
+        }
+        "monster_boss2" => Some(crate::q2_monster_ai::boss2_pain_move(damage)),
+        "monster_jorg" => {
+            if base_monsters::jorg_pain_small_blocked(damage, rand) {
+                None
+            } else if base_monsters::jorg_pain_big_blocked(damage, rand) {
+                None
+            } else {
+                Some(match base_monsters::jorg_pain(damage) {
+                    1 => "jorg_move_pain1",
+                    2 => "jorg_move_pain2",
+                    _ => "jorg_move_pain3",
+                })
+            }
+        }
+        "monster_makron" => {
+            if base_monsters::makron_pain_small_blocked(damage, rand) {
+                None
+            } else {
+                crate::q2_monster_ai::makron_pain_move(damage)
+            }
+        }
+        "misc_actor" => {
+            let n = (rand * 3.0).floor() as i32;
+            Some(match n {
+                0 => "actor_move_pain1",
+                1 => "actor_move_pain2",
+                _ => "actor_move_pain3",
+            })
+        }
         "misc_insane" => Some(base_monsters::insane_pain_move(false, false)),
+        // Infantry / soldier are foundation providers but are registered
+        // in the director as part of the full roster; dispatch them
+        // through their dedicated kernels.
+        "monster_infantry" => Some(infantry_pain_move(rand)),
+        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
+        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        | "monster_soldier_lasergun" => Some(soldier_pain_move(rand)),
         _ => None,
     }
 }
 
-/// Die move for one death tick. `None` when already dead (host keeps
-/// the corpse) or when standardGib already ran.
+/// Die move for one death tick, damage-only entry point (preserved for
+/// existing callers). For random death variants use
+/// `species_die_move_with_rand` with the host random draw.
 pub fn species_die_move(classname: &str, damage: f64) -> Option<&'static str> {
+    species_die_move_with_rand(classname, damage, 0.0)
+}
+
+/// Die move with an explicit random draw for the random deaths
+/// (brain/chick/mutant/actor/infantry). `None` when already dead,
+/// gibbed, or when the species explodes (floater/flyer).
+pub fn species_die_move_with_rand(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+) -> Option<&'static str> {
     match classname {
         "monster_berserk" => Some(if base_monsters::berserk_death1_move(damage) {
             "berserk_move_death1"
         } else {
             "berserk_move_death2"
         }),
+        "monster_brain" => Some(if base_monsters::brain_death_first(rand) {
+            "brain_move_death1"
+        } else {
+            "brain_move_death2"
+        }),
+        "monster_chick" => Some(if rand < 0.5 { "chick_move_death1" } else { "chick_move_death2" }),
+        "monster_flipper" => Some("flipper_move_death"),
+        "monster_floater" => None, // explode
+        "monster_flyer" => None,   // explode
+        "monster_gladiator" => Some("gladiator_move_death"),
+        "monster_gunner" => Some("gunner_move_death"),
+        "monster_hover" => Some("hover_move_death1"),
+        "monster_medic" => Some("medic_move_death"),
+        "monster_mutant" => Some(if rand < 0.5 { "mutant_move_death1" } else { "mutant_move_death2" }),
+        "monster_parasite" => Some("parasite_move_death"),
         "monster_tank" | "monster_tank_commander" => Some("tank_move_death"),
         "monster_supertank" => Some("supertank_move_death"),
+        "monster_boss2" => Some("boss2_move_death"),
         "monster_jorg" => Some("jorg_move_death"),
         "monster_makron" => Some("makron_move_death"),
-        "monster_medic" => Some("medic_move_death"),
-        "monster_mutant" => Some("mutant_move_death"),
+        "misc_actor" => Some(if rand < 0.5 { "actor_move_death1" } else { "actor_move_death2" }),
+        "misc_insane" => Some("insane_move_stand_death"),
+        "monster_infantry" => Some(infantry_die_move(rand)),
+        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
+        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        | "monster_soldier_lasergun" => Some("soldier_move_death1"),
         _ => None,
     }
 }
 
 /// Attack move for one attack tick. Distances/rands are host-supplied.
+/// Covers the full base roster (gladiator/melee variants return the
+/// weaponless `start`/`melee` moves where the TS uses them).
 pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<&'static str> {
     match classname {
         "monster_berserk" => Some(if base_monsters::berserk_melee_spike(rand) {
@@ -422,6 +533,26 @@ pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<
         } else {
             "brain_move_attack2"
         }),
+        "monster_chick" => Some("chick_move_start_attack1"),
+        "monster_flipper" => Some("flipper_move_attack"),
+        "monster_floater" => Some("floater_move_attack1"),
+        "monster_flyer" => Some("flyer_move_attack2"),
+        "monster_gladiator" => {
+            if base_monsters::gladiator_rail(distance) {
+                Some("gladiator_move_attack_gun")
+            } else {
+                Some("gladiator_move_attack_melee")
+            }
+        }
+        "monster_gunner" => Some(if base_monsters::gunner_attack_grenade(distance, rand) {
+            "gunner_move_attack_grenade"
+        } else {
+            "gunner_move_attack_chain"
+        }),
+        "monster_hover" => Some("hover_move_start_attack"),
+        "monster_medic" => Some("medic_move_attackBlaster"),
+        "monster_mutant" => Some("mutant_move_jump"),
+        "monster_parasite" => Some("parasite_move_drain"),
         "monster_tank" | "monster_tank_commander" => {
             Some(base_monsters::tank_attack_move(distance, rand))
         }
@@ -430,16 +561,23 @@ pub fn species_attack_move(classname: &str, distance: f64, rand: f64) -> Option<
         } else {
             "supertank_move_attack2"
         }),
+        "monster_boss2" => Some(if crate::q2_monster_ai::boss2_attack_mg(distance, rand) {
+            "boss2_move_attack_pre_mg"
+        } else {
+            "boss2_move_attack_rocket"
+        }),
         "monster_jorg" => Some(if base_monsters::jorg_attack_first(rand) {
             "jorg_move_attack1"
         } else {
             "jorg_move_attack2"
         }),
-        "monster_gunner" => Some(if base_monsters::gunner_attack_grenade(distance, rand) {
-            "gunner_move_attack_grenade"
-        } else {
-            "gunner_move_attack_chain"
-        }),
+        "monster_makron" => Some(crate::q2_monster_ai::makron_attack_move(rand)),
+        "misc_actor" => Some("actor_move_attack"),
+        "misc_insane" => Some("insane_move_stand_normal"),
+        "monster_infantry" => Some(infantry_attack_move(distance, 80.0)),
+        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss"
+        | "monster_soldier_ripper" | "monster_soldier_hypergun"
+        | "monster_soldier_lasergun" => Some("soldier_move_attack1"),
         _ => None,
     }
 }
@@ -867,6 +1005,94 @@ mod live_callbacks_tests {
         assert_eq!(soldier_sight_sound(0.2), "soldier/solsght1.wav");
         assert!(soldier_refire(true, 3, 0.4, false, false, false));
         assert!(!soldier_refire(true, 0, 0.9, false, false, false));
+    }
+
+    #[test]
+    fn species_full_roster_pain_die() {
+        // Every classic 20-species row must have a pain and die dispatch
+        // (23+ with soldier family dispatch in the director).
+        let roster = crate::q2_base_monsters::SPECIES_LIVE;
+        assert_eq!(roster.len(), 20);
+        for row in roster {
+            // At moderate damage (50) with a neutral roll, every species
+            // dispatches a pain move; small-damage gates that return `None`
+            // are intentional swallowed cases, not missing dispatch.
+            assert!(
+                species_pain_move(row.classname, 50.0, 0.7).is_some(),
+                "{} missing pain dispatch",
+                row.classname
+            );
+        }
+        // Representative pain moves
+        assert_eq!(
+            species_pain_move("monster_flipper", 5.0, 0.9),
+            Some("flipper_move_pain1")
+        );
+        assert_eq!(
+            species_pain_move("monster_floater", 5.0, 0.1),
+            Some("floater_move_pain2")
+        );
+        assert_eq!(
+            species_pain_move("monster_flyer", 5.0, 0.9),
+            Some("flyer_move_pain3")
+        );
+        assert_eq!(
+            species_pain_move("monster_hover", 10.0, 0.2),
+            Some("hover_move_pain3")
+        );
+        assert_eq!(
+            species_pain_move("monster_hover", 50.0, 0.9),
+            Some("hover_move_pain1")
+        );
+        assert_eq!(
+            species_pain_move("monster_parasite", 10.0, 0.0),
+            Some("parasite_move_pain1")
+        );
+        assert_eq!(
+            species_pain_move("monster_boss2", 10.0, 0.0),
+            Some("boss2_move_pain_light")
+        );
+        assert_eq!(
+            species_pain_move("monster_boss2", 50.0, 0.0),
+            Some("boss2_move_pain_heavy")
+        );
+        // Die: random variants via with_rand
+        assert_eq!(
+            species_die_move_with_rand("monster_brain", 10.0, 0.2),
+            Some("brain_move_death1")
+        );
+        assert_eq!(
+            species_die_move_with_rand("monster_brain", 10.0, 0.8),
+            Some("brain_move_death2")
+        );
+        assert_eq!(
+            species_die_move_with_rand("monster_chick", 10.0, 0.2),
+            Some("chick_move_death1")
+        );
+        assert_eq!(
+            species_die_move_with_rand("monster_chick", 10.0, 0.8),
+            Some("chick_move_death2")
+        );
+        assert_eq!(
+            species_die_move_with_rand("monster_flipper", 10.0, 0.0),
+            Some("flipper_move_death")
+        );
+        assert_eq!(species_die_move_with_rand("monster_floater", 10.0, 0.0), None);
+        assert_eq!(species_die_move_with_rand("monster_flyer", 10.0, 0.0), None);
+        assert_eq!(
+            species_die_move_with_rand("monster_parasite", 10.0, 0.0),
+            Some("parasite_move_death")
+        );
+        // Attack: full roster dispatch
+        assert!(species_attack_move("monster_berserk", 10.0, 0.1).is_some());
+        assert!(species_attack_move("monster_chick", 100.0, 0.5).is_some());
+        assert!(species_attack_move("monster_flipper", 100.0, 0.5).is_some());
+        assert!(species_attack_move("monster_gladiator", 200.0, 0.5).is_some());
+        assert!(species_attack_move("monster_parasite", 100.0, 0.5).is_some());
+        assert!(species_attack_move("monster_boss2", 100.0, 0.2).is_some());
+        assert!(species_attack_move("monster_makron", 100.0, 0.2).is_some());
+        assert!(species_attack_move("monster_infantry", 100.0, 0.5).is_some());
+        assert!(species_attack_move("monster_soldier", 100.0, 0.5).is_some());
     }
 
     #[test]

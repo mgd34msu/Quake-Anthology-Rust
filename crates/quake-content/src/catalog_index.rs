@@ -8,6 +8,11 @@
 //! `archiveFormat`, `orderGameArchives`, `remoteContentSelection`,
 //! `gameWriteRedirect`) and the `InstalledCatalog` integer validation
 //! (`product`/`require` identity) so the sync core can be tested without FS.
+//!
+//! The sync FS-walk core (`walk_root_sync`, `discover_products_sync`,
+//! `discover_mods_sync`) mirrors `discoverInstalledContent` /
+//! `discoverMods` / `inspectModDirectory` over `std::fs` beside the
+//! pure functions.
 
 /// Native Q3 module library names `Sys_LoadDll` searches for: Windows x86 first, then Linux i386.
 pub const Q3_NATIVE_MODULES: [&str; 2] = ["qagamex86.dll", "qagamei386.so"];
@@ -232,6 +237,276 @@ pub fn installed_catalog_identity_check(ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Sync FS-walk core (`content/catalog/index.ts` discovery)
+// ---------------------------------------------------------------------------
+//
+// Synchronous mirror of `discoverInstalledContent`'s filesystem
+// reads over `std::fs`: recursive walks, per-product archive
+// ordering, and mod-directory sniffing. Digest inspection of
+// archive bytes (`inspect`) stays host-bound; the walk only needs
+// filenames, so no archive decoding happens here.
+
+/// Maximum walk depth (`walk` in `discoverAddonMods` walks a fixed
+/// maps tree; the sync core bounds every walk the same way).
+pub const WALK_DEPTH_MAX: usize = 8;
+
+/// One filesystem walk: archive paths and loose directories found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncRootScan {
+    pub archives: Vec<String>,
+    pub loose_dirs: Vec<String>,
+}
+
+/// Recursive sync walk of `root`: archives (`archive_format`
+/// matches) and loose directories, sorted for determinism.
+/// Symlinked directories are not followed (only files), unreadable
+/// subdirectories are skipped, and depth is capped at
+/// [`WALK_DEPTH_MAX`]. A missing root is an empty scan (a missing
+/// install has no archives), not an error.
+pub fn walk_root_sync(root: &str) -> Result<SyncRootScan, String> {
+    let mut archives = Vec::new();
+    let mut loose_dirs = Vec::new();
+    let base = std::path::Path::new(root);
+    if !base.exists() {
+        return Ok(SyncRootScan {
+            archives,
+            loose_dirs,
+        });
+    }
+    fn walk(
+        dir: &std::path::Path,
+        depth: usize,
+        archives: &mut Vec<String>,
+        loose_dirs: &mut Vec<String>,
+    ) {
+        if depth > WALK_DEPTH_MAX {
+            return;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_dir() {
+                loose_dirs.push(path.to_string_lossy().into_owned());
+                walk(&path, depth + 1, archives, loose_dirs);
+            } else if file_type.is_file() && archive_format(&name).is_some() {
+                archives.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    walk(base, 0, &mut archives, &mut loose_dirs);
+    archives.sort();
+    loose_dirs.sort();
+    Ok(SyncRootScan {
+        archives,
+        loose_dirs,
+    })
+}
+
+/// One product's ordered archives from the sync walk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncProductArchives {
+    pub id: String,
+    pub archives: Vec<String>,
+}
+
+/// Archive files directly under `dir`, ordered by
+/// [`order_game_archives`] (priority order).
+fn ordered_archives_in(family: &str, dir: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return found,
+    };
+    for entry in entries.flatten() {
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path().to_string_lossy().into_owned();
+        if archive_format(&entry.file_name().to_string_lossy()).is_some() {
+            found.push(path);
+        }
+    }
+    found.sort();
+    let order = order_game_archives(family, &found);
+    order
+        .into_iter()
+        .map(|index| found[index].clone())
+        .collect()
+}
+
+/// `discoverInstalledContent` sync core: for each expectation, the
+/// archives under `corpus_root/<content_directory>` in game priority
+/// order. A user root, when present, fronts its archives ahead of
+/// the corpus ones (home before base, as in `modDescription`).
+pub fn discover_products_sync(
+    corpus_root: &str,
+    user_root: Option<&str>,
+    expectations: &[crate::catalog_products::ProductExpectation],
+) -> Result<Vec<SyncProductArchives>, String> {
+    let corpus = resolve_path(corpus_root);
+    let mut products = Vec::new();
+    for expectation in expectations {
+        let mut archives = Vec::new();
+        if let Some(user) = user_root {
+            let dir = std::path::Path::new(&resolve_path(user)).join(expectation.content_directory);
+            archives.extend(ordered_archives_in(expectation.family, &dir));
+        }
+        let dir = std::path::Path::new(&corpus).join(expectation.content_directory);
+        archives.extend(ordered_archives_in(expectation.family, &dir));
+        products.push(SyncProductArchives {
+            id: expectation.id.to_string(),
+            archives,
+        });
+    }
+    Ok(products)
+}
+
+/// One mod candidate from the sync walk (`discoverMods` +
+/// `inspectModDirectory`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncModCandidate {
+    pub name: String,
+    pub content_directory: String,
+    pub archives: Vec<String>,
+    pub program_names: Vec<String>,
+    pub description: Option<String>,
+}
+
+/// `modDescription` in `catalog/index.ts`: the first 48 bytes of
+/// `description.txt`, NUL-terminated, Latin-1. `None` when absent
+/// or empty.
+pub fn read_mod_description_sync(dir: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join("description.txt")).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut end = bytes.len().min(48);
+    if let Some(nul) = bytes[..end].iter().position(|byte| *byte == 0) {
+        end = nul;
+    }
+    let text: String = bytes[..end].iter().map(|byte| *byte as char).collect();
+    let text = text.trim_end_matches(['\r', '\n']).to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Mod-name gate from `discoverMods`: a folder name must look like
+/// a package id, or it is not a mod.
+pub fn mod_name_valid(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+}
+
+/// `discoverMods` + `inspectModDirectory` sync core: sibling
+/// subdirectories of `root/<base_directory>` that hold playable
+/// content (archives, maps/models/vm dirs, or a progs/dat/QVM
+/// program), filtered by name validity.
+pub fn discover_mods_sync(root: &str, base_directory: &str) -> Result<Vec<SyncModCandidate>, String> {
+    let installed = std::path::Path::new(&resolve_path(root)).join(base_directory);
+    if !installed.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = match std::fs::read_dir(&installed) {
+        Ok(entries) => entries,
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.to_ascii_lowercase() == "rerelease" || !mod_name_valid(&name) {
+            continue;
+        }
+        let physical = entry.path();
+        let inspected = match inspect_mod_dir(&physical, &name) {
+            Some(inspected) => inspected,
+            None => continue,
+        };
+        let content_directory = format!("{base_directory}/{name}");
+        found.push(SyncModCandidate {
+            name,
+            content_directory,
+            archives: inspected.0,
+            program_names: inspected.1,
+            description: read_mod_description_sync(&physical),
+        });
+    }
+    found.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(found)
+}
+
+/// Content sniff for one candidate mod directory; `None` when it
+/// holds nothing playable (`inspectModDirectory`).
+fn inspect_mod_dir(physical: &std::path::Path, _name: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let entries: Vec<_> = std::fs::read_dir(physical).ok()?.flatten().collect();
+    let mut archives = Vec::new();
+    let mut has_content = false;
+    let mut program_names = Vec::new();
+    for entry in &entries {
+        let file_type = entry.file_type().ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if file_type.is_file() {
+            program_names.push(name.to_ascii_lowercase());
+            if archive_format(&name).is_some() {
+                archives.push(entry.path().to_string_lossy().into_owned());
+            }
+        } else if file_type.is_dir() {
+            let lower = name.to_ascii_lowercase();
+            if lower == "maps" || lower == "models" || lower == "vm" {
+                has_content = true;
+            }
+        }
+    }
+    if archives.is_empty() && !has_content {
+        let lowers: Vec<String> = program_names
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let has_program = lowers.iter().any(|name| {
+            name == "qwprogs.dat"
+                || name == "progs.dat"
+                || ((name.ends_with(".dll") || name.ends_with(".so"))
+                    && (name.starts_with("qagame") || name.starts_with("game")))
+        });
+        if !has_program {
+            return None;
+        }
+    }
+    archives.sort();
+    program_names.sort();
+    Some((archives, program_names))
+}
+
 #[cfg(test)]
 mod catalog_index_tests {
     use super::*;
@@ -309,5 +584,84 @@ mod catalog_index_tests {
         assert!(remote_content_selection("q1-quakeworld", ".").is_err());
         assert!(installed_catalog_identity_check(&["a".into(), "b".into()]).is_ok());
         assert!(installed_catalog_identity_check(&["a".into(), "a".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod catalog_walk_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "quake-catalog-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn walk_and_product_order() {
+        let root = scratch("walk");
+        let base_dir = root.join("q3").join("baseq3");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("pak2.pk3"), b"2").unwrap();
+        fs::write(base_dir.join("pak3.pk3"), b"3").unwrap();
+        fs::write(base_dir.join("notes.txt"), b"n").unwrap();
+        fs::create_dir_all(root.join("q3").join("baseq3").join("maps")).unwrap();
+        fs::write(root.join("q3").join("baseq3").join("maps").join("q3dm1.mp3"), b"m").unwrap();
+        let scan = walk_root_sync(root.to_str().unwrap()).unwrap();
+        assert_eq!(scan.archives.len(), 2);
+        assert!(scan.loose_dirs.iter().any(|dir| dir.ends_with("maps")));
+        // Missing roots scan empty.
+        let empty = walk_root_sync(root.join("missing").to_str().unwrap()).unwrap();
+        assert!(empty.archives.is_empty());
+        // Product discovery orders archives by game priority.
+        let expectations = [crate::catalog_products::ProductExpectation {
+            id: "q3-baseq3",
+            family: "q3",
+            edition: "classic",
+            campaign: "baseq3",
+            title: "Quake III",
+            content_directory: "q3/baseq3",
+            base_product: None,
+            required_programs: &[],
+            native_programs: &[],
+        }];
+        let products = discover_products_sync(root.to_str().unwrap(), None, &expectations).unwrap();
+        assert_eq!(products.len(), 1);
+        assert_eq!(products[0].archives.len(), 2);
+        assert!(products[0].archives[0].ends_with("pak3.pk3"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mods_and_descriptions() {
+        let root = scratch("mods");
+        let base = root.join("q3").join("baseq3");
+        fs::create_dir_all(base.join("mymod")).unwrap();
+        fs::write(base.join("mymod").join("cosmo.pk3"), b"x").unwrap();
+        fs::write(base.join("mymod").join("description.txt"), b"Cosmo mod\x00ignored").unwrap();
+        fs::create_dir_all(base.join("empty")).unwrap();
+        fs::create_dir_all(base.join("rerelease")).unwrap();
+        fs::write(base.join("rerelease").join("x.pk3"), b"x").unwrap();
+        let mods = discover_mods_sync(root.to_str().unwrap(), "q3/baseq3").unwrap();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].name, "mymod");
+        assert_eq!(mods[0].description.as_deref(), Some("Cosmo mod"));
+        assert_eq!(mods[0].archives.len(), 1);
+        assert!(mod_name_valid("mymod"));
+        assert!(!mod_name_valid("-bad"));
+        assert!(!mod_name_valid("has/slash"));
+        let missing = discover_mods_sync(root.join("missing").to_str().unwrap(), "q3/baseq3").unwrap();
+        assert!(missing.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

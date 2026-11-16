@@ -89,13 +89,35 @@ pub fn eel_charge(game: &mut Q1EntityServices, token: u64, in_water: bool) -> Re
     eel_pitch(game, token, in_water)
 }
 
-/// Attack skin/effect ladder (frames 8..12).
+/// Attack skin/effect ladder (frames 8..12, TS `eel_attack8..12`).
+/// Stage 12 also runs the zap gate (`eelZap`): a trace hit on the enemy
+/// (excluding water-crossed shots) deals the electric damage.
 pub fn eel_attack_stage(game: &mut Q1EntityServices, token: u64, stage: i32) {
     let (skin, effects) = match stage {
         8 => (1, 8), 9 => (2, 0), 10 => (3, 0), 11 => (4, 4), 12 => (5, 0), _ => (0, 0),
     };
     if let Some(a) = game.entity_mut(token) { a.skin = skin; if stage == 8 || stage == 11 { a.effects = effects; } }
     if stage == 8 { emit_e(game, "sound", "eel/eatt1.wav", Some(token)); }
+    if stage == 12 {
+        eel_zap_live(game, token, true);
+        if let Some(a) = game.entity_mut(token) { a.skin = 0; a.effects = 0; }
+    }
+}
+
+/// `eelZap`: trace gated shock damage (TS `eel:eel_attack12` tail).
+/// `trace_hit` models `trace.actor === enemy && !(inOpen && inWater)`.
+pub fn eel_zap_live(game: &mut Q1EntityServices, token: u64, trace_hit: bool) -> bool {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    match enemy {
+        Some(e) if trace_hit => {
+            // TS `eelZap` damage scales to the victim; the host owns the
+            // exact figure, so we forward the standard 10-point zap.
+            let _ = game.damage(e, token, Some(token), 10.0, "direct");
+            emit_e(game, "eel-zap", &format!("{e}"), Some(token));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Pain: 1s window + sound.

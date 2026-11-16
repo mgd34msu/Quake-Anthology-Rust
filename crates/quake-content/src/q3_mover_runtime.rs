@@ -420,3 +420,182 @@ pub fn run_team_blocked_advance(prev_pos_time: i32, time: i32, previous: i32) ->
 pub fn run_is_stationary_entry(pos_stationary: bool, apos_stationary: bool) -> bool {
     MoverRuntime::run_is_stationary(pos_stationary, apos_stationary)
 }
+
+// ---------------------------------------------------------------------------
+// Live layer: mover position step over EntityPool.
+// Ports `MoverRuntime.testEntityPosition` + the single-entity
+// `tryPushing` move/restore/relink sequence in
+// `src/content/q3/base/game/mover.ts`. Spatial queries go through
+// [`Q3SpatialHost`] (the `ActorSpatialQueries.traceActor` seam);
+// the multi-entity push stack and rotation terms stay host-bound.
+// ---------------------------------------------------------------------------
+
+use quake_contracts::math::Vec3;
+
+/// Spatial trace seam for live mover steps
+/// (`ActorSpatialQueries.traceActor` in TS).
+///
+/// `trace_clear` answers whether the box `[mins, maxs]` placed at
+/// the query point is free of solid linked geometry, ignoring the
+/// `pass` slot. The default [`PoolSpatialHost`] tests the box
+/// against the origins of linked pool entities; a production
+/// implementation plugs in the world BSP trace.
+pub trait Q3SpatialHost {
+    fn trace_clear(
+        &self,
+        pool: &crate::game_state::EntityPool,
+        mins: Vec3,
+        maxs: Vec3,
+        pass: Option<usize>,
+    ) -> bool;
+}
+
+/// Default spatial host: point-vs-linked-origin AABB sweep.
+///
+/// The mover's box `[mins, maxs]` is tested against every linked
+/// pool entity's origin expanded by the box half-extents (uniform
+/// extents — the pool records origins, not bounds). `pass` skips
+/// the pusher itself. Returns `true` when no linked origin lies
+/// inside the box.
+pub struct PoolSpatialHost;
+
+impl Q3SpatialHost for PoolSpatialHost {
+    fn trace_clear(
+        &self,
+        pool: &crate::game_state::EntityPool,
+        mins: Vec3,
+        maxs: Vec3,
+        pass: Option<usize>,
+    ) -> bool {
+        let half_x = ((maxs.x - mins.x) / 2.0).abs();
+        let half_y = ((maxs.y - mins.y) / 2.0).abs();
+        let half_z = ((maxs.z - mins.z) / 2.0).abs();
+        let overlaps = |origin: f32, low: f32, high: f32, half: f32| -> bool {
+            origin - half <= high && origin + half >= low
+        };
+        for slot in pool.linked_slots() {
+            if Some(slot) == pass {
+                continue;
+            }
+            let other = match pool.get(slot as i32) {
+                Some(entity) => entity.origin,
+                None => continue,
+            };
+            if overlaps(other.x, mins.x, maxs.x, half_x)
+                && overlaps(other.y, mins.y, maxs.y, half_y)
+                && overlaps(other.z, mins.z, maxs.z, half_z)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Outcome of one `tryPushing`-style mover step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoverStep {
+    /// Destination clear: origin moved and relinked.
+    Moved,
+    /// Destination blocked: origin restored, still linked.
+    Blocked,
+}
+
+/// Single-entity mover step: translate `slot` by `move`, position-
+/// test the destination box through `host`, relink on success and
+/// restore on failure (`tryPushing` without the rotation term).
+pub fn step_mover(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    mins: Vec3,
+    maxs: Vec3,
+    translation: Vec3,
+    host: &impl Q3SpatialHost,
+) -> Result<MoverStep, String> {
+    let saved = match pool.get(slot as i32) {
+        Some(entity) if entity.inuse => entity.origin,
+        _ => return Err("Mover entity does not belong to this pool".to_string()),
+    };
+    let destination = Vec3 {
+        x: saved.x + translation.x,
+        y: saved.y + translation.y,
+        z: saved.z + translation.z,
+    };
+    let test_mins = Vec3 {
+        x: destination.x + mins.x,
+        y: destination.y + mins.y,
+        z: destination.z + mins.z,
+    };
+    let test_maxs = Vec3 {
+        x: destination.x + maxs.x,
+        y: destination.y + maxs.y,
+        z: destination.z + maxs.z,
+    };
+    if host.trace_clear(pool, test_mins, test_maxs, Some(slot)) {
+        crate::game_state::set_origin(&mut pool.entities[slot], destination);
+        pool.link(slot)?;
+        Ok(MoverStep::Moved)
+    } else {
+        crate::game_state::set_origin(&mut pool.entities[slot], saved);
+        Ok(MoverStep::Blocked)
+    }
+}
+
+#[cfg(test)]
+mod q3_mover_live_tests {
+    use super::*;
+
+    struct AlwaysBlocked;
+    impl Q3SpatialHost for AlwaysBlocked {
+        fn trace_clear(
+            &self,
+            _: &crate::game_state::EntityPool,
+            _: Vec3,
+            _: Vec3,
+            _: Option<usize>,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn step_moves_and_restores() {
+        use quake_contracts::math::Vec3;
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let slot = pool.spawn(0, 100);
+        crate::game_state::set_origin(
+            &mut pool.entities[slot],
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        );
+        pool.link(slot).unwrap();
+        let mins = Vec3 { x: -8.0, y: -8.0, z: -8.0 };
+        let maxs = Vec3 { x: 8.0, y: 8.0, z: 8.0 };
+        // Unobstructed: empty space, destination relinked.
+        assert_eq!(
+            step_mover(&mut pool, slot, mins, maxs, Vec3 { x: 100.0, y: 0.0, z: 0.0 }, &PoolSpatialHost),
+            Ok(MoverStep::Moved)
+        );
+        assert_eq!(pool.get(slot as i32).unwrap().origin.x, 100.0);
+        // Obstructed: plant a linked blocker at the destination.
+        let blocker = pool.spawn(0, 100);
+        crate::game_state::set_origin(
+            &mut pool.entities[blocker],
+            Vec3 { x: 110.0, y: 0.0, z: 0.0 },
+        );
+        pool.link(blocker).unwrap();
+        assert_eq!(
+            step_mover(&mut pool, slot, mins, maxs, Vec3 { x: 10.0, y: 0.0, z: 0.0 }, &PoolSpatialHost),
+            Ok(MoverStep::Blocked)
+        );
+        assert_eq!(pool.get(slot as i32).unwrap().origin.x, 100.0);
+        // A hostile host blocks everywhere; bad slots fail.
+        assert_eq!(
+            step_mover(&mut pool, slot, mins, maxs, Vec3 { x: 1.0, y: 0.0, z: 0.0 }, &AlwaysBlocked),
+            Ok(MoverStep::Blocked)
+        );
+        assert_eq!(
+            step_mover(&mut pool, 500, mins, maxs, Vec3::default(), &PoolSpatialHost),
+            Err("Mover entity does not belong to this pool".to_string())
+        );
+    }
+}

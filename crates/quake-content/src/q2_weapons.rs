@@ -1105,6 +1105,122 @@ pub fn checkpoint_compatible(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Q2WeaponsCheckpoint (`foundation/weapons/checkpoint.ts` format 3).
+// Capture/restore round-trips over plain data; the ballistics/weapon host
+// owns the live tables and resolves actors via the session.
+// ---------------------------------------------------------------------------
+
+use crate::q2_checkpoint::SavedActor as SavedWeaponActor;
+
+/// `Q2WeaponInput` snapshot (`weapons/types.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2WeaponInputLive {
+    pub attack: bool,
+    pub latched_attack: bool,
+    pub holster: bool,
+    pub angles: [f64; 3],
+    pub ducked: bool,
+    pub spectator: bool,
+    pub notarget: bool,
+    pub hand: String,
+    pub animate_player: bool,
+    pub quad_until: f64,
+    pub double_until: f64,
+    pub quad_fire_until: f64,
+    pub haste: bool,
+    pub no_stack_double: bool,
+    pub instant_switch: bool,
+    pub quick_switch: bool,
+    pub infinite_ammo: bool,
+    pub players_collide: bool,
+    pub gravity: f64,
+    pub weapon_thunk: bool,
+}
+
+impl Default for Q2WeaponInputLive {
+    fn default() -> Self {
+        Self {
+            attack: false,
+            latched_attack: false,
+            holster: false,
+            angles: [0.0, 0.0, 0.0],
+            ducked: false,
+            spectator: false,
+            notarget: false,
+            hand: "right".to_string(),
+            animate_player: true,
+            quad_until: 0.0,
+            double_until: 0.0,
+            quad_fire_until: 0.0,
+            haste: false,
+            no_stack_double: false,
+            instant_switch: false,
+            quick_switch: false,
+            infinite_ammo: false,
+            players_collide: true,
+            gravity: 800.0,
+            weapon_thunk: false,
+        }
+    }
+}
+
+/// `Q2WeaponsCheckpoint` (`weapons/checkpoint.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2WeaponsCheckpoint {
+    pub format_version: i32,
+    pub silencer_charges: Vec<(SavedWeaponActor, i32)>,
+    pub source_rules: String,
+    pub registered: Vec<String>,
+    pub fallback_order: Option<Vec<String>>,
+    pub states: Vec<(SavedWeaponActor, Q2WeaponStateLive)>,
+    pub inputs: Vec<(SavedWeaponActor, Q2WeaponInputLive)>,
+    pub blaster_causes: Vec<(SavedWeaponActor, i32)>,
+}
+
+/// Capture a weapons checkpoint. The host supplies the live silencer
+/// charges, weapon states/inputs and blaster causes; this clones them
+/// into the save payload (`structuredClone` in TS).
+pub fn capture_weapons_checkpoint(
+    silencer_charges: Vec<(SavedWeaponActor, i32)>,
+    source_rules: &str,
+    registered: Vec<String>,
+    fallback_order: Option<Vec<String>>,
+    states: Vec<(SavedWeaponActor, Q2WeaponStateLive)>,
+    inputs: Vec<(SavedWeaponActor, Q2WeaponInputLive)>,
+    blaster_causes: Vec<(SavedWeaponActor, i32)>,
+) -> Q2WeaponsCheckpoint {
+    Q2WeaponsCheckpoint {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        silencer_charges,
+        source_rules: source_rules.to_string(),
+        registered,
+        fallback_order,
+        states,
+        inputs,
+        blaster_causes,
+    }
+}
+
+/// Restore guard plus `formatVersion` check. Mirrors the ballistics
+/// `restoreProjectiles` / `Q2Weapons` restore: mismatched edition or
+/// arsenal fails closed before any table is overwritten.
+pub fn restore_weapons_checkpoint(
+    checkpoint: &Q2WeaponsCheckpoint,
+    current_rules: &str,
+    current_registered: &[String],
+) -> Result<(), String> {
+    if checkpoint.format_version != CHECKPOINT_FORMAT_VERSION {
+        return Err("Q2 weapon checkpoint format differs".to_string());
+    }
+    checkpoint_compatible(
+        &checkpoint.source_rules,
+        current_rules,
+        &checkpoint.registered,
+        current_registered,
+    )
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;
@@ -1280,6 +1396,39 @@ mod live_tests {
         .is_ok());
         assert!(checkpoint_compatible("ctf", "base", &[], &[]).is_err());
         assert!(checkpoint_compatible("base", "base", &["blaster".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn weapons_checkpoint_round_trip() {
+        use crate::q2_checkpoint::SavedActor;
+        let actor = SavedActor { slot: 2, generation: 1 };
+        let mut st = Q2WeaponStateLive::default();
+        st.weapon = Some("shotgun".to_string());
+        st.frame = 5;
+        let input = Q2WeaponInputLive {
+            attack: true,
+            ..Default::default()
+        };
+        let cp = capture_weapons_checkpoint(
+            vec![(actor, 3)],
+            "base",
+            vec!["blaster".to_string(), "shotgun".to_string()],
+            Some(vec!["railgun".to_string()]),
+            vec![(actor, st.clone())],
+            vec![(actor, input.clone())],
+            vec![(actor, 11)],
+        );
+        assert_eq!(cp.format_version, 3);
+        assert_eq!(cp.silencer_charges[0].1, 3);
+        assert_eq!(cp.source_rules, "base");
+        assert_eq!(cp.states.len(), 1);
+        assert_eq!(cp.inputs.len(), 1);
+        assert_eq!(cp.blaster_causes[0].1, 11);
+        assert!(restore_weapons_checkpoint(&cp, "base", &cp.registered).is_ok());
+        assert!(restore_weapons_checkpoint(&cp, "ctf", &cp.registered).is_err());
+        let mut bad = cp.clone();
+        bad.format_version = 99;
+        assert!(restore_weapons_checkpoint(&bad, "base", &cp.registered).is_err());
     }
 
     #[test]

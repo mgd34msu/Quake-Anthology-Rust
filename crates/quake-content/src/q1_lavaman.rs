@@ -110,6 +110,47 @@ pub fn lavaman_check_attack_live(game: &mut Q1EntityServices, token: u64, clear:
     true
 }
 
+/// `locomotion`: stand/walk/run with the hunt + check-attack front door.
+pub fn lavaman_locomotion_live(game: &mut Q1EntityServices, token: u64, mode: &str, distance: f64) {
+    let has_enemy = game.entity(token).map(|e| e.monster_enemy.is_some()).unwrap_or(false);
+    if has_enemy {
+        let _ = lavaman_check_attack_live(game, token, true);
+    }
+    match mode {
+        "walk" if has_enemy => {
+            emit_l(game, "move-to-goal", &format!("{distance}"), Some(token));
+        }
+        _ => {
+            emit_l(game, "ai", &format!("{mode}:{distance}"), Some(token));
+        }
+    }
+}
+
+/// `awake`: triggered emergence (solid/step/bounds/health) + rise frame.
+pub fn lavaman_awake_live(game: &mut Q1EntityServices, token: u64, skill: i32) {
+    if let Some(a) = game.entity_mut(token) {
+        a.solid = "slidebox".to_string();
+        a.movement = "step".to_string();
+        a.max_health = lavaman_awake_health(skill);
+        a.model = "progs/lavaman.mdl".to_string();
+        a.bounds_min = LAVAMAN_BOUNDS.0;
+        a.bounds_max = LAVAMAN_BOUNDS.1;
+        a.fields.insert("view_ofs".to_string(), "0 0 48".to_string());
+    }
+    emit_l(game, "effect", "lava-splash", Some(token));
+    emit_l(game, "frame", "lavaman_rise1", Some(token));
+}
+
+/// Ball touch: 40 direct (20 on shamblers) + 40 radius + splash.
+pub fn lavaman_touch_live(game: &mut Q1EntityServices, token: u64, other: u64) {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    if Some(other) == owner { return; }
+    let direct = if game.classname(other) == "monster_shambler" { LAVAMAN_SHAMBLER_DAMAGE } else { LAVAMAN_ROCK_DAMAGE };
+    let _ = game.damage(other, token, owner, direct, "direct");
+    let _ = game.radius_damage(token, owner, 40.0, Some(other), "direct");
+    emit_l(game, "effect", "lava-splash", Some(token));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

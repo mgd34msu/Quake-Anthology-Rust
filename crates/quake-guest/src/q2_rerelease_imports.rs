@@ -817,6 +817,232 @@ pub fn q2_world_text(origin: Vec3, angles: Option<Vec3>, text: &str, color: Vec4
     }
 }
 
+// ---------------------------------------------------------------------
+// Live layer (world-text.ts / sounds.ts `invoke` + `emit`)
+// ---------------------------------------------------------------------
+
+/// Host-shaped memory seam for the live rerelease imports.
+/// The TS classes copy guest arguments via `MappedGuestMemory`
+/// (`readFloat32` / `readUint8` / offsets); this trait is the
+/// exact same seam so the live layer can run over any flat image,
+/// sparse memory, or mapped guest memory without canned data.
+pub trait RereleaseLiveMemory {
+    fn live_u8(&self, address: u64) -> Result<u8, String>;
+    fn live_f32(&self, address: u64) -> Result<f32, String>;
+}
+
+impl RereleaseLiveMemory for [u8] {
+    fn live_u8(&self, address: u64) -> Result<u8, String> {
+        let base = address as usize;
+        self.get(base)
+            .copied()
+            .ok_or_else(|| "Q2 guest memory read exceeds allocation".to_string())
+    }
+    fn live_f32(&self, address: u64) -> Result<f32, String> {
+        let base = address as usize;
+        if base + 4 > self.len() {
+            return Err("Q2 guest memory read exceeds allocation".to_string());
+        }
+        Ok(f32::from_le_bytes(self[base..base + 4].try_into().unwrap()))
+    }
+}
+
+impl RereleaseLiveMemory for &[u8] {
+    fn live_u8(&self, address: u64) -> Result<u8, String> {
+        let base = address as usize;
+        self.get(base)
+            .copied()
+            .ok_or_else(|| "Q2 guest memory read exceeds allocation".to_string())
+    }
+    fn live_f32(&self, address: u64) -> Result<f32, String> {
+        let base = address as usize;
+        if base + 4 > self.len() {
+            return Err("Q2 guest memory read exceeds allocation".to_string());
+        }
+        Ok(f32::from_le_bytes(self[base..base + 4].try_into().unwrap()))
+    }
+}
+
+impl RereleaseLiveMemory for Vec<u8> {
+    fn live_u8(&self, address: u64) -> Result<u8, String> {
+        self.as_slice().live_u8(address)
+    }
+    fn live_f32(&self, address: u64) -> Result<f32, String> {
+        self.as_slice().live_f32(address)
+    }
+}
+
+fn live_vec3<M: RereleaseLiveMemory>(memory: &M, address: u64) -> Result<Vec3, String> {
+    Ok(Vec3 {
+        x: memory.live_f32(address)?,
+        y: memory.live_f32(address + 4)?,
+        z: memory.live_f32(address + 8)?,
+    })
+}
+
+/// `RereleaseWorldTextImports` live class (world-text.ts).
+/// Holds the guest memory seam plus the world instant sink;
+/// `invoke` decodes the exact TS argument layout (oriented
+/// vs static offset, 127-byte NUL string, RGBA bytes, size /
+/// lifetime / depth-test) through the `q2_world_text` kernel and
+/// emits `WorldTextEvent`. Non-world-text calls return `None`.
+pub struct RereleaseWorldTextLive<M: RereleaseLiveMemory> {
+    memory: M,
+    emitted: Vec<WorldTextEvent>,
+}
+
+impl<M: RereleaseLiveMemory> RereleaseWorldTextLive<M> {
+    pub fn new(memory: M) -> Self {
+        Self { memory, emitted: Vec::new() }
+    }
+
+    /// TS `invoke(call): GuestCallResult | undefined`.
+    /// Returns `Ok(None)` for non-world-text calls and
+    /// `Ok(Some(Void))` after emitting; errors mirror the TS
+    /// `TypeError` for missing floats / pointers.
+    pub fn invoke(&mut self, call: &RereleaseImportCall) -> Result<Option<ImportResult>, String> {
+        if call.api != "game"
+            || !matches!(call.name.as_str(), "Draw_OrientedWorldText" | "Draw_StaticWorldText")
+        {
+            return Ok(None);
+        }
+        let fixed = call.name == "Draw_StaticWorldText";
+        let offset = if fixed { 1usize } else { 0usize };
+        let origin = live_vec3(&self.memory, call.required_pointer(0)?)?;
+        let angles = if fixed {
+            Some(live_vec3(&self.memory, call.required_pointer(1)?)?)
+        } else {
+            None
+        };
+        let string_ptr = call.required_pointer(1 + offset)?;
+        // Read the 127-byte glyph string exactly as world-text.ts:
+        // copy until NUL, at most 127 bytes, via char codes.
+        let mut text = String::new();
+        for index in 0..127 {
+            let byte = self
+                .memory
+                .live_u8(string_ptr + index as u64)
+                .unwrap_or(0);
+            if byte == 0 {
+                break;
+            }
+            text.push(byte as char);
+        }
+        let color_ptr = call.required_pointer(2 + offset)?;
+        let rgba = |n: u64| -> f32 {
+            self.memory.live_u8(color_ptr + n).unwrap_or(0) as f32 / 255.0
+        };
+        let float_at = |index: usize| -> Result<f32, String> {
+            match call.arguments.get(index) {
+                Some(ImportValue::Float32(v)) => Ok(*v),
+                _ => Err("Q2 world text requires a source float".to_string()),
+            }
+        };
+        let size = float_at(3 + offset)?;
+        let lifetime = float_at(4 + offset)?;
+        let depth_test = call.integer(5 + offset).unwrap_or(0) != 0;
+        let input = q2_world_text(
+            origin,
+            angles,
+            &text,
+            Vec4 { x: rgba(0), y: rgba(1), z: rgba(2), w: rgba(3) },
+            size,
+            depth_test,
+        );
+        self.emitted.push(WorldTextEvent { text: input, lifetime });
+        Ok(Some(ImportResult::Void))
+    }
+
+    pub fn emitted(&self) -> &[WorldTextEvent] {
+        &self.emitted
+    }
+
+    pub fn take_emitted(&mut self) -> Vec<WorldTextEvent> {
+        std::mem::take(&mut self.emitted)
+    }
+
+    pub fn memory(&self) -> &M {
+        &self.memory
+    }
+}
+
+/// `RereleaseSoundImports` live class (sounds.ts).
+/// Preserves `game.h` sound arguments for server transport:
+/// entity slot via `source_slot`, origin, channel / sound
+/// indexes, volume / attenuation / timeOffset, and audience
+/// (`world` vs `client` with dupe key).
+pub struct RereleaseSoundLive<M: RereleaseLiveMemory, S: Fn(u64) -> i64> {
+    memory: M,
+    source_slot: S,
+    emitted: Vec<RereleaseSoundEvent>,
+}
+
+impl<M: RereleaseLiveMemory, S: Fn(u64) -> i64> RereleaseSoundLive<M, S> {
+    pub fn new(memory: M, source_slot: S) -> Self {
+        Self { memory, source_slot, emitted: Vec::new() }
+    }
+
+    /// TS `invoke(call): GuestCallResult | undefined`.
+    pub fn invoke(&mut self, call: &RereleaseImportCall) -> Result<Option<ImportResult>, String> {
+        if call.api != "game"
+            || !matches!(call.name.as_str(), "sound" | "positioned_sound" | "local_sound")
+        {
+            return Ok(None);
+        }
+        let offset = match call.name.as_str() {
+            "sound" => 0usize,
+            "positioned_sound" => 1,
+            _ => 2,
+        };
+        let entity = call.pointer(offset);
+        let origin = if call.name == "sound" {
+            None
+        } else if call.name == "positioned_sound" {
+            Some(live_vec3(&self.memory, call.required_pointer(0)?)?)
+        } else {
+            match call.pointer(1) {
+                None => None,
+                Some(addr) => Some(live_vec3(&self.memory, addr)?),
+            }
+        };
+        let float_at = |index: usize| -> Result<f32, String> {
+            match call.arguments.get(index) {
+                Some(ImportValue::Float32(v)) => Ok(*v),
+                _ => Err("Q2 sound requires a source float".to_string()),
+            }
+        };
+        let audience = if call.name == "local_sound" {
+            let client_ptr = call.required_pointer(0)?;
+            SoundAudience::Client {
+                client_slot: (self.source_slot)(client_ptr),
+                dupe_key: call.integer(8)?,
+            }
+        } else {
+            SoundAudience::World
+        };
+        let event = RereleaseSoundEvent {
+            entity_slot: entity.map(|ptr| (self.source_slot)(ptr)),
+            origin,
+            channel: call.integer(offset + 1)?,
+            sound_index: call.integer(offset + 2)?,
+            volume: float_at(offset + 3)?,
+            attenuation: float_at(offset + 4)?,
+            time_offset: float_at(offset + 5)?,
+            audience,
+        };
+        self.emitted.push(event);
+        Ok(Some(ImportResult::Void))
+    }
+
+    pub fn emitted(&self) -> &[RereleaseSoundEvent] {
+        &self.emitted
+    }
+
+    pub fn take_emitted(&mut self) -> Vec<RereleaseSoundEvent> {
+        std::mem::take(&mut self.emitted)
+    }
+}
+
 /// Decode `Draw_OrientedWorldText` / `Draw_StaticWorldText`.
 pub fn decode_world_text(call: &RereleaseImportCall, memory: &[u8]) -> Result<Option<WorldTextEvent>, String> {
     if call.api != "game" || !matches!(call.name.as_str(), "Draw_OrientedWorldText" | "Draw_StaticWorldText") {
@@ -1430,6 +1656,174 @@ mod tests {
         let mut interner = StringInterner::new();
         assert_eq!(interner.intern("a"), interner.intern("a"));
         assert_ne!(interner.intern("a"), interner.intern("b"));
+    }
+
+    #[test]
+    fn world_text_live_oriented_emits() {
+        let mut memory = vec![0u8; 256];
+        memory[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        memory[4..8].copy_from_slice(&2.0f32.to_le_bytes());
+        memory[8..12].copy_from_slice(&3.0f32.to_le_bytes());
+        memory[100..103].copy_from_slice(b"hi\0");
+        memory[200] = 255;
+        memory[201] = 128;
+        memory[202] = 0;
+        memory[203] = 255;
+        let mut live = RereleaseWorldTextLive::new(memory.as_slice());
+        let call = RereleaseImportCall::new(
+            "Draw_OrientedWorldText",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(0)),
+                ImportValue::Pointer(Some(100)),
+                ImportValue::Pointer(Some(200)),
+                ImportValue::Float32(0.5),
+                ImportValue::Float32(2.0),
+                ImportValue::Int(1),
+            ],
+        );
+        let result = live.invoke(&call).unwrap().unwrap();
+        assert_eq!(result, ImportResult::Void);
+        assert_eq!(live.emitted().len(), 1);
+        let event = &live.emitted()[0];
+        assert_eq!(event.text.text, "hi");
+        assert_eq!(event.text.cell_size, 4.0);
+        assert_eq!(event.text.orientation, TextOrientation::Billboard);
+        assert_eq!(event.text.depth_test, true);
+        assert_eq!(event.lifetime, 2.0);
+        // Non-world-text returns None.
+        let other = RereleaseImportCall::new("sound", "game", vec![]);
+        assert!(live.invoke(&other).unwrap().is_none());
+        let wrong_api = RereleaseImportCall::new("Draw_OrientedWorldText", "cgame", vec![]);
+        assert!(live.invoke(&wrong_api).unwrap().is_none());
+    }
+
+    #[test]
+    fn world_text_live_static_reads_angles() {
+        let mut memory = vec![0u8; 256];
+        memory[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        memory[4..8].copy_from_slice(&0.0f32.to_le_bytes());
+        memory[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+        memory[50..54].copy_from_slice(&10.0f32.to_le_bytes());
+        memory[54..58].copy_from_slice(&20.0f32.to_le_bytes());
+        memory[58..62].copy_from_slice(&30.0f32.to_le_bytes());
+        memory[100..103].copy_from_slice(b"ab\0");
+        memory[200..204].copy_from_slice(&[0u8, 0, 0, 255]);
+        let mut live = RereleaseWorldTextLive::new(memory.as_slice());
+        let call = RereleaseImportCall::new(
+            "Draw_StaticWorldText",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(0)),
+                ImportValue::Pointer(Some(50)),
+                ImportValue::Pointer(Some(100)),
+                ImportValue::Pointer(Some(200)),
+                ImportValue::Float32(1.0),
+                ImportValue::Float32(1.0),
+                ImportValue::Int(0),
+            ],
+        );
+        live.invoke(&call).unwrap().unwrap();
+        let event = &live.emitted()[0];
+        assert_eq!(event.text.text, "ab");
+        assert_eq!(event.text.orientation, TextOrientation::Fixed(Vec3 { x: 10.0, y: 20.0, z: 30.0 }));
+        assert_eq!(event.text.depth_test, false);
+    }
+
+    #[test]
+    fn world_text_live_rejects_missing_float() {
+        let memory = vec![0u8; 256];
+        let mut live = RereleaseWorldTextLive::new(memory.as_slice());
+        let call = RereleaseImportCall::new(
+            "Draw_OrientedWorldText",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(0)),
+                ImportValue::Pointer(Some(100)),
+                ImportValue::Pointer(Some(200)),
+                ImportValue::Int(1), // not a float
+                ImportValue::Float32(1.0),
+                ImportValue::Int(0),
+            ],
+        );
+        let err = live.invoke(&call).unwrap_err();
+        assert!(err.contains("Q2 world text requires a source float"));
+    }
+
+    #[test]
+    fn sound_live_positioned_and_local() {
+        let mut memory = vec![0u8; 64];
+        memory[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        memory[4..8].copy_from_slice(&2.0f32.to_le_bytes());
+        memory[8..12].copy_from_slice(&3.0f32.to_le_bytes());
+        let slot = |_: u64| 7i64;
+        let mut live = RereleaseSoundLive::new(memory.as_slice(), slot);
+        let positioned = RereleaseImportCall::new(
+            "positioned_sound",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(0)),
+                ImportValue::Pointer(Some(100)),
+                ImportValue::Int(2),
+                ImportValue::Int(9),
+                ImportValue::Float32(0.5),
+                ImportValue::Float32(1.0),
+                ImportValue::Float32(0.25),
+            ],
+        );
+        assert_eq!(live.invoke(&positioned).unwrap().unwrap(), ImportResult::Void);
+        assert_eq!(live.emitted().len(), 1);
+        assert_eq!(live.emitted()[0].origin, Some(Vec3 { x: 1.0, y: 2.0, z: 3.0 }));
+        assert_eq!(live.emitted()[0].audience, SoundAudience::World);
+        // local_sound: client audience with dupe key at index 8.
+        let local = RereleaseImportCall::new(
+            "local_sound",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(50)), // client slot resolver
+                ImportValue::Pointer(None),
+                ImportValue::Pointer(Some(60)), // entity at offset 2
+                ImportValue::Int(3),            // channel offset+1=3
+                ImportValue::Int(11),           // sound index
+                ImportValue::Float32(1.0),
+                ImportValue::Float32(1.0),
+                ImportValue::Float32(0.0),
+                ImportValue::Int(99), // dupe key
+            ],
+        );
+        assert_eq!(live.invoke(&local).unwrap().unwrap(), ImportResult::Void);
+        assert_eq!(live.emitted().len(), 2);
+        match live.emitted()[1].audience {
+            SoundAudience::Client { client_slot, dupe_key } => {
+                assert_eq!(client_slot, 7);
+                assert_eq!(dupe_key, 99);
+            }
+            _ => panic!("expected client audience"),
+        }
+        // Non-sound returns None.
+        let other = RereleaseImportCall::new("Com_Print", "game", vec![]);
+        assert!(live.invoke(&other).unwrap().is_none());
+    }
+
+    #[test]
+    fn sound_live_rejects_missing_float() {
+        let memory = vec![0u8; 64];
+        let slot = |_: u64| 1i64;
+        let mut live = RereleaseSoundLive::new(memory.as_slice(), slot);
+        let call = RereleaseImportCall::new(
+            "sound",
+            "game",
+            vec![
+                ImportValue::Pointer(Some(0)),
+                ImportValue::Int(1),
+                ImportValue::Int(2),
+                ImportValue::Int(3), // not a float volume
+                ImportValue::Float32(1.0),
+                ImportValue::Float32(0.0),
+            ],
+        );
+        let err = live.invoke(&call).unwrap_err();
+        assert!(err.contains("Q2 sound requires a source float"));
     }
 }
 

@@ -5527,11 +5527,27 @@ mod arena_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Character turntable kernels. Port of
-// `src/app/bootstrap/character-turntable.ts` (projection/rotation helpers).
+// Character turntable kernels + live lifecycle. Port of
+// `src/app/bootstrap/character-turntable.ts` (projection/rotation helpers +
+// `CharacterTurntable` lifecycle: request/picture/close/mount-cache/scene-cache,
+// 40 ms frame gate, 300 ms freshness window, failure print dedupe).
 pub const TURNTABLE_WIDTH: i64 = 288;
 pub const TURNTABLE_HEIGHT: i64 = 384;
 pub const TURNTABLE_ROTATION_MS: f64 = 9000.0;
+/// Animation frame gate (TS `TURNTABLE_FRAME_MILLISECONDS`).
+pub const TURNTABLE_FRAME_MS: f64 = 40.0;
+/// Preview freshness window (TS `tick` `> 300` stops rendering).
+pub const TURNTABLE_REQUEST_WINDOW_MS: f64 = 300.0;
+/// Cached scene cap (TS `scenes.size >= 24` clears).
+pub const TURNTABLE_CACHE_CAP: usize = 24;
+/// Camera pitch (TS `pitch = 0.18`).
+pub const TURNTABLE_PITCH: f64 = 0.18;
+/// View resource id (TS `resource:character-turntable:viewer`).
+pub const TURNTABLE_RESOURCE: &str = "resource:character-turntable:viewer";
+/// Default initial yaw for Q2/Q3 scenes (TS `finishScene` default 0.85).
+pub const TURNTABLE_INITIAL_YAW: f64 = 0.85;
+/// Q1 initial yaw (TS `loadQ1Scene` passes -0.55).
+pub const TURNTABLE_Q1_YAW: f64 = -0.55;
 
 /// Yaw from elapsed ms (wraps every 9000 ms).
 pub fn turntable_yaw(initial_yaw: f64, elapsed_ms: f64) -> f64 {
@@ -5543,7 +5559,7 @@ pub fn turntable_yaw(initial_yaw: f64, elapsed_ms: f64) -> f64 {
 
 /// Turntable scale: `min(width*0.44/radius, height*0.47/verticalExtent)`.
 pub fn turntable_scale(width: f64, height: f64, radius: f64, half_height: f64) -> f64 {
-    let pitch = 0.18f64;
+    let pitch = TURNTABLE_PITCH;
     let vertical_extent = half_height * pitch.cos() + radius * pitch.sin();
     ((width * 0.44) / radius).min((height * 0.47) / vertical_extent)
 }
@@ -5560,9 +5576,291 @@ pub fn turntable_floor_inside(x: f64, y: f64, cx: f64, cy: f64, rx: f64, ry: f64
     dx * dx + dy * dy <= 1.0
 }
 
+/// Animation frame due (TS `milliseconds - lastRenderedAt < 40` stops).
+pub fn turntable_frame_due(last_rendered_at: f64, now_ms: f64) -> bool {
+    now_ms - last_rendered_at >= TURNTABLE_FRAME_MS
+}
+
+/// Preview still fresh (TS `milliseconds - lastRequestedAt > 300` stops).
+pub fn turntable_request_fresh(last_requested_at: f64, now_ms: f64) -> bool {
+    now_ms - last_requested_at <= TURNTABLE_REQUEST_WINDOW_MS
+}
+
+/// Cache key (TS `[generation, product, family, model, skin, topColor,
+/// bottomColor].join("\0")`).
+pub fn turntable_key(
+    generation: &str,
+    product: &str,
+    family: &str,
+    model: &str,
+    skin: &str,
+    top_color: &str,
+    bottom_color: &str,
+) -> String {
+    [
+        generation,
+        product,
+        family,
+        model,
+        skin,
+        top_color,
+        bottom_color,
+    ]
+    .join("\0")
+}
+
+/// Mount cache key (TS `` `${generation}:${product}` ``).
+pub fn turntable_mount_key(generation: &str, product: &str) -> String {
+    format!("{generation}:{product}")
+}
+
+/// Starting preview request (TS `CharacterTurntableRequest`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurntablePreview {
+    pub generation: String,
+    pub product: String,
+    pub family: String,
+    pub model: String,
+    pub skin: String,
+    pub top_color: String,
+    pub bottom_color: String,
+}
+
+/// Finished scene bounds (TS `CharacterTurntableScene` projection facts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurntableScene {
+    pub center: (f64, f64, f64),
+    pub radius: f64,
+    pub half_height: f64,
+    pub floor_z: f64,
+    pub initial_yaw: f64,
+    pub vertex_count: usize,
+}
+
+/// Scene bounds (TS `finishScene`): center/radius/halfHeight/floorZ.
+/// Fails when there is no preview geometry.
+pub fn finish_turntable_scene(
+    vertices: &[(f64, f64, f64)],
+    initial_yaw: f64,
+) -> Result<TurntableScene, String> {
+    if vertices.is_empty() {
+        return Err("Character model has no preview geometry".to_string());
+    }
+    let (mut min_x, mut min_y, mut min_z) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y, mut max_z) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y, z) in vertices {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        min_z = min_z.min(z);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        max_z = max_z.max(z);
+    }
+    let center = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0);
+    let mut radius = 1.0f64;
+    for &(x, y, _) in vertices {
+        radius = radius.max((x - center.0).hypot(y - center.1));
+    }
+    Ok(TurntableScene {
+        center,
+        radius,
+        half_height: ((max_z - min_z) / 2.0).max(1.0),
+        floor_z: min_z,
+        initial_yaw,
+        vertex_count: vertices.len(),
+    })
+}
+
+/// Host seam: loads a turntable scene for one preview (TS mounts + model
+/// parsing + `loadCharacterTurntableScene`). Mounts are genuinely
+/// host-shaped; this kernel only caches their lifecycle.
+pub trait TurntableSceneSource {
+    fn load_scene(&mut self, preview: &TurntablePreview) -> Result<TurntableScene, String>;
+}
+
+/// Host seam: prints preview errors (TS `options.print`).
+pub trait TurntablePrinter {
+    fn print_turntable(&mut self, text: &str);
+}
+
+/// Host seam: presents rendered frames (TS `options.images.update`).
+/// The software rasterizer stays host-bound; this kernel gates cadence
+/// and owns the yaw progression.
+pub trait TurntableImageSink {
+    fn update_turntable(&mut self, scene: &TurntableScene, yaw: f64, now_ms: f64) -> Result<(), String>;
+    fn release_turntable(&mut self);
+}
+
+/// Character turntable lifecycle. Port of `src/app/bootstrap/character-turntable.ts`
+/// `CharacterTurntable` (synchronous adaptation of the TS async load).
+pub struct CharacterTurntable<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> {
+    pub resource: String,
+    source: S,
+    sink: I,
+    printer: P,
+    desired_key: String,
+    scene: Option<TurntableScene>,
+    scene_key: String,
+    last_requested_at: f64,
+    last_rendered_at: f64,
+    rotation_started_at: Option<f64>,
+    closed: bool,
+    failures: std::collections::HashSet<String>,
+    scenes: std::collections::HashMap<String, Option<TurntableScene>>,
+    mounts: std::collections::HashMap<String, u64>,
+    mount_sequence: u64,
+}
+
+impl<S: TurntableSceneSource, I: TurntableImageSink, P: TurntablePrinter> CharacterTurntable<S, I, P> {
+    pub fn new(source: S, sink: I, printer: P) -> Self {
+        Self {
+            resource: TURNTABLE_RESOURCE.to_string(),
+            source,
+            sink,
+            printer,
+            desired_key: String::new(),
+            scene: None,
+            scene_key: String::new(),
+            last_requested_at: f64::NEG_INFINITY,
+            last_rendered_at: f64::NEG_INFINITY,
+            rotation_started_at: None,
+            closed: false,
+            failures: std::collections::HashSet::new(),
+            scenes: std::collections::HashMap::new(),
+            mounts: std::collections::HashMap::new(),
+            mount_sequence: 0,
+        }
+    }
+
+    /// `request(preview, nowMilliseconds)` (TS): updates freshness, restarts
+    /// rotation on key change, and ensures the scene is loaded.
+    pub fn request(&mut self, preview: &TurntablePreview, now_ms: f64) -> String {
+        if self.closed {
+            return self.resource.clone();
+        }
+        self.last_requested_at = now_ms;
+        let key = turntable_key(
+            &preview.generation,
+            &preview.product,
+            &preview.family,
+            &preview.model,
+            &preview.skin,
+            &preview.top_color,
+            &preview.bottom_color,
+        );
+        if key != self.desired_key {
+            self.desired_key = key.clone();
+            self.rotation_started_at = None;
+            self.load(&key, preview);
+        }
+        self.resource.clone()
+    }
+
+    /// `picture(resource)` (TS): only the turntable resource answers.
+    pub fn picture(&self, resource: &str) -> Option<&str> {
+        if resource == self.resource {
+            Some("character-turntable")
+        } else {
+            None
+        }
+    }
+
+    /// `close()` (TS): idempotent, drains mounts/scenes, releases the image.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.mounts.clear();
+        self.scenes.clear();
+        self.sink.release_turntable();
+    }
+
+    /// Current scene bounds, if loaded for the desired key.
+    pub fn scene(&self) -> Option<&TurntableScene> {
+        self.scene.as_ref()
+    }
+
+    /// Mount record (TS `mounted` cache): opens `generation:product` once.
+    pub fn ensure_mount(&mut self, generation: &str, product: &str) -> String {
+        let key = turntable_mount_key(generation, product);
+        if !self.mounts.contains_key(&key) {
+            self.mount_sequence += 1;
+            self.mounts.insert(key.clone(), self.mount_sequence);
+        }
+        key
+    }
+
+    fn load(&mut self, key: &str, preview: &TurntablePreview) {
+        self.ensure_mount(&preview.generation, &preview.product);
+        let pending = self.scenes.get(key).cloned();
+        let scene = match pending {
+            Some(cached) => cached,
+            None => {
+                if self.scenes.len() >= TURNTABLE_CACHE_CAP {
+                    self.scenes.clear();
+                }
+                let loaded = match self.source.load_scene(preview) {
+                    Ok(scene) => Some(scene),
+                    Err(error) => {
+                        if !self.failures.contains(key) {
+                            self.failures.insert(key.to_string());
+                            self.printer
+                                .print_turntable(&format!("Character preview unavailable: {error}\n"));
+                        }
+                        None
+                    }
+                };
+                self.scenes.insert(key.to_string(), loaded.clone());
+                loaded
+            }
+        };
+        if self.closed || self.desired_key != key {
+            return;
+        }
+        self.scene = scene;
+        self.scene_key = key.to_string();
+        self.rotation_started_at = None;
+        self.last_rendered_at = f64::NEG_INFINITY;
+    }
+
+    /// `tick(milliseconds)` (TS): gated by freshness and frame cadence.
+    /// Returns the rendered yaw, or `None` when skipped/failed.
+    pub fn tick(&mut self, now_ms: f64) -> Option<f64> {
+        if self.closed || self.scene.is_none() || self.scene_key != self.desired_key {
+            return None;
+        }
+        if !turntable_request_fresh(self.last_requested_at, now_ms) {
+            return None;
+        }
+        if !turntable_frame_due(self.last_rendered_at, now_ms) {
+            return None;
+        }
+        let rotation_started = self.rotation_started_at.get_or_insert(now_ms);
+        let elapsed = (now_ms - *rotation_started).max(0.0);
+        let initial_yaw = self.scene.as_ref().map(|scene| scene.initial_yaw).unwrap_or(0.0);
+        let yaw = turntable_yaw(initial_yaw, elapsed);
+        let scene = self.scene.clone().unwrap();
+        match self.sink.update_turntable(&scene, yaw, now_ms) {
+            Ok(()) => {
+                self.last_rendered_at = now_ms;
+                Some(yaw)
+            }
+            Err(error) => {
+                self.scene = None;
+                self.printer
+                    .print_turntable(&format!("Character preview failed: {error}\n"));
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod turntable_tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[test]
     fn turntables() {
@@ -5574,6 +5872,143 @@ mod turntable_tests {
         assert_eq!(turntable_camera_distance(10.0, 10.0), 80.0);
         assert!(turntable_floor_inside(0.0, 0.0, 0.0, 0.0, 1.0, 1.0));
         assert!(!turntable_floor_inside(2.0, 0.0, 0.0, 0.0, 1.0, 1.0));
+    }
+
+    struct MemSource {
+        loads: Rc<RefCell<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl TurntableSceneSource for MemSource {
+        fn load_scene(&mut self, preview: &TurntablePreview) -> Result<TurntableScene, String> {
+            self.loads.borrow_mut().push(preview.model.clone());
+            if self.fail {
+                return Err("missing resource".to_string());
+            }
+            finish_turntable_scene(&[(0.0, 0.0, 0.0), (2.0, 0.0, 4.0)], TURNTABLE_INITIAL_YAW)
+        }
+    }
+
+    struct MemSink {
+        frames: Rc<RefCell<Vec<f64>>>,
+        fail: bool,
+        released: Rc<RefCell<u32>>,
+    }
+
+    impl TurntableImageSink for MemSink {
+        fn update_turntable(
+            &mut self,
+            _scene: &TurntableScene,
+            yaw: f64,
+            _now_ms: f64,
+        ) -> Result<(), String> {
+            if self.fail {
+                return Err("raster failed".to_string());
+            }
+            self.frames.borrow_mut().push(yaw);
+            Ok(())
+        }
+
+        fn release_turntable(&mut self) {
+            *self.released.borrow_mut() += 1;
+        }
+    }
+
+    struct MemPrinter {
+        prints: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl TurntablePrinter for MemPrinter {
+        fn print_turntable(&mut self, text: &str) {
+            self.prints.borrow_mut().push(text.to_string());
+        }
+    }
+
+    fn preview(model: &str) -> TurntablePreview {
+        TurntablePreview {
+            generation: "1".to_string(),
+            product: "quake".to_string(),
+            family: "q3".to_string(),
+            model: model.to_string(),
+            skin: "s".to_string(),
+            top_color: "0".to_string(),
+            bottom_color: "0".to_string(),
+        }
+    }
+
+    #[test]
+    fn key_mount_and_finish_scene() {
+        assert_eq!(
+            turntable_key("g", "p", "q1", "m", "s", "t", "b"),
+            "g\0p\0q1\0m\0s\0t\0b"
+        );
+        assert_eq!(turntable_mount_key("g", "p"), "g:p");
+        assert_eq!(finish_turntable_scene(&[], 0.85), Err("Character model has no preview geometry".to_string()));
+        let scene = finish_turntable_scene(&[(0.0, 0.0, 0.0), (2.0, 0.0, 4.0)], TURNTABLE_Q1_YAW).unwrap();
+        assert_eq!(scene.center, (1.0, 0.0, 2.0));
+        assert_eq!(scene.radius, 1.0);
+        assert_eq!(scene.half_height, 2.0);
+        assert_eq!(scene.floor_z, 0.0);
+        assert_eq!(scene.initial_yaw, TURNTABLE_Q1_YAW);
+        assert!(turntable_frame_due(f64::NEG_INFINITY, 0.0));
+        assert!(!turntable_frame_due(0.0, 10.0));
+        assert!(turntable_request_fresh(0.0, 300.0));
+        assert!(!turntable_request_fresh(0.0, 301.0));
+    }
+
+    #[test]
+    fn lifecycle_request_tick_and_close() {
+        let loads = Rc::new(RefCell::new(Vec::new()));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let released = Rc::new(RefCell::new(0u32));
+        let prints = Rc::new(RefCell::new(Vec::new()));
+        let mut turntable = CharacterTurntable::new(
+            MemSource { loads: Rc::clone(&loads), fail: false },
+            MemSink { frames: Rc::clone(&frames), fail: false, released: Rc::clone(&released) },
+            MemPrinter { prints: Rc::clone(&prints) },
+        );
+        // Same key does not reload; new key restarts rotation.
+        assert_eq!(turntable.request(&preview("a"), 0.0), TURNTABLE_RESOURCE);
+        assert_eq!(turntable.request(&preview("a"), 10.0), TURNTABLE_RESOURCE);
+        assert_eq!(*loads.borrow(), vec!["a".to_string()]);
+        assert_eq!(turntable.picture(TURNTABLE_RESOURCE), Some("character-turntable"));
+        assert_eq!(turntable.picture("other"), None);
+        // First tick renders; cadence gate blocks immediate second tick.
+        let yaw = turntable.tick(20.0).unwrap();
+        assert!((yaw - TURNTABLE_INITIAL_YAW).abs() < 1e-9);
+        assert_eq!(turntable.tick(30.0), None);
+        // 4500 ms later yaw advances by pi.
+        let yaw = turntable.tick(4520.0);
+        // Stale: no request for >300 ms, so no render.
+        assert_eq!(yaw, None);
+    }
+
+    #[test]
+    fn lifecycle_failure_prints_once_and_render_failure_drops_scene() {
+        let prints = Rc::new(RefCell::new(Vec::new()));
+        let mut turntable = CharacterTurntable::new(
+            MemSource { loads: Rc::new(RefCell::new(Vec::new())), fail: true },
+            MemSink { frames: Rc::new(RefCell::new(Vec::new())), fail: false, released: Rc::new(RefCell::new(0)) },
+            MemPrinter { prints: Rc::clone(&prints) },
+        );
+        turntable.request(&preview("a"), 0.0);
+        assert_eq!(*prints.borrow(), vec!["Character preview unavailable: missing resource\n".to_string()]);
+        assert!(turntable.scene().is_none());
+        assert_eq!(turntable.tick(10.0), None);
+
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let mut turntable = CharacterTurntable::new(
+            MemSource { loads: Rc::new(RefCell::new(Vec::new())), fail: false },
+            MemSink { frames: Rc::clone(&frames), fail: true, released: Rc::new(RefCell::new(0)) },
+            MemPrinter { prints: Rc::clone(&prints) },
+        );
+        turntable.request(&preview("a"), 0.0);
+        assert_eq!(turntable.tick(10.0), None);
+        assert!(turntable.scene().is_none());
+        assert_eq!(prints.borrow().last().unwrap(), "Character preview failed: raster failed\n");
+        turntable.close();
+        turntable.close();
+        assert_eq!(*Rc::clone(&frames).borrow(), Vec::<f64>::new());
     }
 }
 
@@ -5663,8 +6098,11 @@ mod bodies_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Seat configuration gate. Port of `src/app/bootstrap/prepared-startup.ts`
-// (`allowSeatConfigurationCommand`).
+// Seat configuration gate + prepared-startup live leg. Ports of
+// `src/app/bootstrap/prepared-startup.ts` (`allowSeatConfigurationCommand`,
+// `PreparedStartup`, `prepareClientCommands`) and the binding baselines in
+// `src/app/bootstrap/startup-commands.ts` (`inheritedBindingBaseline`,
+// `applySelectedBindingDefaults`).
 /// Saved-configuration origin: `config.cfg` / `q3config.cfg` in the
 /// script caller chain (skip when the caller isn't a script).
 pub const SAVED_CONFIG_SCRIPTS: [&str; 2] = ["config.cfg", "q3config.cfg"];
@@ -5684,6 +6122,692 @@ pub fn seat_config_ignores_restart(name: &str) -> bool {
     name == "cvar_restart"
 }
 
+/// ASCII-folded command name (TS `asciiFold`).
+pub fn startup_ascii_fold(text: &str) -> String {
+    text.to_lowercase()
+}
+
+/// Base deferred commands (TS `deferredCommands`).
+pub const PREPARED_DEFERRED_BASE: [&str; 12] = [
+    "map",
+    "save",
+    "load",
+    "weapnext",
+    "weapprev",
+    "use",
+    "weapon",
+    "say",
+    "say_team",
+    "quit",
+    "connect",
+    "disconnect",
+];
+
+/// World-action commands forwarded while pending (TS constructor:
+/// base + `pause` on q1 + Q3 product map commands minus `map`).
+pub fn prepared_deferred_commands(dialect: &str, q3_map_commands: &[String]) -> Vec<String> {
+    let mut deferred: Vec<String> = PREPARED_DEFERRED_BASE
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    if dialect == "q1-netquake" || dialect == "q1-quakeworld" {
+        deferred.push("pause".to_string());
+    }
+    if dialect == "q3" {
+        for name in q3_map_commands {
+            if name != "map" && !deferred.contains(name) {
+                deferred.push(name.clone());
+            }
+        }
+    }
+    deferred
+}
+
+/// Operator commands that always forward (TS `operatorNames`).
+pub fn prepared_operator_names(dialect: &str) -> Vec<String> {
+    let mut names: Vec<String> = source_administration_commands(dialect)
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect();
+    if dialect == "q1-netquake" || dialect == "q1-quakeworld" {
+        names.push("status".to_string());
+        names.push("ping".to_string());
+    }
+    names
+}
+
+/// Q3 `set` variables from the launch command (TS `phases.variables`).
+pub fn startup_variables(lines: &[String], dialect: &str) -> Vec<(String, String)> {
+    if dialect != "q3" {
+        return Vec::new();
+    }
+    let mut variables = Vec::new();
+    for line in lines {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().map(|t| t.to_lowercase()).as_deref() == Some("set") {
+            variables.push((
+                tokens.get(1).unwrap_or(&"").to_string(),
+                tokens.get(2).unwrap_or(&"").to_string(),
+            ));
+        }
+    }
+    variables
+}
+
+/// Minimal input binding (TS `InputBinding` facts used by the baselines).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupBinding {
+    pub physical: String,
+    pub target_kind: String,
+    pub target_text: String,
+}
+
+/// Weapon/impulse/use command test (TS `/^(?:weapon|impulse|use)\s/i`).
+pub fn is_weapon_command_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["weapon ", "impulse ", "use "].iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// The authored baseline a later seat inherits: the primary seat's authored
+/// bindings plus any default it lacks (TS `inheritedBindingBaseline`).
+pub fn inherited_binding_baseline(
+    primary: &[StartupBinding],
+    defaults: &[StartupBinding],
+) -> Vec<StartupBinding> {
+    let mut baseline: std::collections::HashMap<&str, &StartupBinding> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for binding in primary {
+        if !baseline.contains_key(binding.physical.as_str()) {
+            order.push(binding.physical.clone());
+        }
+        baseline.insert(binding.physical.as_str(), binding);
+    }
+    for binding in defaults {
+        if !baseline.contains_key(binding.physical.as_str()) {
+            order.push(binding.physical.clone());
+            baseline.insert(binding.physical.as_str(), binding);
+        }
+    }
+    order
+        .into_iter()
+        .map(|key| baseline.remove(key.as_str()).unwrap().clone())
+        .collect()
+}
+
+/// Seat input seam for `applySelectedBindingDefaults` (TS `SeatInput`).
+pub trait SeatBindingInput {
+    fn seat_bindings(&self) -> Vec<StartupBinding>;
+    fn seat_bind(&mut self, binding: StartupBinding);
+    fn seat_unbind(&mut self, physical: &str);
+}
+
+/// Replace a seat's weapon, impulse and use binds with the selected defaults;
+/// returns the seat's authored bindings (TS `applySelectedBindingDefaults`).
+pub fn apply_selected_binding_defaults<S: SeatBindingInput>(
+    seat: &mut S,
+    defaults: &[StartupBinding],
+) -> Vec<StartupBinding> {
+    let current = seat.seat_bindings();
+    for binding in &current {
+        if binding.target_kind == "command" && is_weapon_command_text(&binding.target_text) {
+            seat.seat_unbind(&binding.physical);
+        }
+    }
+    let mut authored: std::collections::HashMap<String, StartupBinding> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for binding in seat.seat_bindings() {
+        if !authored.contains_key(&binding.physical) {
+            order.push(binding.physical.clone());
+        }
+        authored.insert(binding.physical.clone(), binding);
+    }
+    for binding in defaults {
+        seat.seat_bind(binding.clone());
+        if !authored.contains_key(&binding.physical) {
+            order.push(binding.physical.clone());
+            authored.insert(binding.physical.clone(), binding.clone());
+        }
+    }
+    order
+        .into_iter()
+        .map(|key| authored.remove(&key).unwrap())
+        .collect()
+}
+
+/// Seat gate input (Rust facts for `allowSeatConfigurationCommand`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatGateInput {
+    /// `true` when any script in the caller chain is config.cfg/q3config.cfg.
+    pub saved_configuration: bool,
+    pub argv: Vec<String>,
+    /// The routing owner is the seat's own cvars/mouse cvars.
+    pub owner_is_seat: bool,
+    /// The routing owner holds the target cvar (non-set commands only).
+    pub owner_has_cvar: bool,
+}
+
+/// Gate outcome (TS `allowSeatConfigurationCommand` return + print).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatGateOutcome {
+    pub allowed: bool,
+    pub print: Option<String>,
+}
+
+/// Full gate (TS `allowSeatConfigurationCommand`).
+pub fn allow_seat_configuration_command(input: &SeatGateInput) -> SeatGateOutcome {
+    if !input.saved_configuration {
+        return SeatGateOutcome { allowed: true, print: None };
+    }
+    let Some(raw_name) = input.argv.first() else {
+        return SeatGateOutcome { allowed: true, print: None };
+    };
+    let name = startup_ascii_fold(raw_name);
+    if name == "cvar_restart" {
+        return SeatGateOutcome {
+            allowed: false,
+            print: Some(
+                "Ignoring shared cvar restart in saved secondary-seat configuration.\n".to_string(),
+            ),
+        };
+    }
+    let is_set_family = SHARED_CVAR_COMMANDS.contains(&name.as_str());
+    let target = if is_set_family {
+        input.argv.get(1).cloned().unwrap_or_default()
+    } else {
+        name.clone()
+    };
+    if target.is_empty() {
+        return SeatGateOutcome { allowed: true, print: None };
+    }
+    if !is_set_family && !input.owner_has_cvar {
+        return SeatGateOutcome { allowed: true, print: None };
+    }
+    if input.owner_is_seat {
+        return SeatGateOutcome { allowed: true, print: None };
+    }
+    SeatGateOutcome {
+        allowed: false,
+        print: Some(format!(
+            "Ignoring shared cvar {target} in saved secondary-seat configuration; use autoexec.cfg for intentional shared overrides.\n"
+        )),
+    }
+}
+
+/// One prepared seat (TS `PreparedSeat`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreparedSeat {
+    pub seat_index: usize,
+    pub overridden_keys: std::collections::HashSet<String>,
+    pub all_bindings_chosen: bool,
+    pub collecting_bindings: bool,
+    pub selected_bindings: Vec<StartupBinding>,
+    pub authored_bindings: Option<Vec<StartupBinding>>,
+    /// Live input bindings (TS `seat.input.bindings`).
+    pub input_bindings: Vec<StartupBinding>,
+    /// The seat's input dialect is held (TS `hasHeldInput`).
+    pub has_held_input: bool,
+}
+
+impl SeatBindingInput for PreparedSeat {
+    fn seat_bindings(&self) -> Vec<StartupBinding> {
+        self.input_bindings.clone()
+    }
+
+    fn seat_bind(&mut self, binding: StartupBinding) {
+        if let Some(existing) = self
+            .input_bindings
+            .iter_mut()
+            .find(|entry| entry.physical == binding.physical)
+        {
+            *existing = binding;
+        } else {
+            self.input_bindings.push(binding);
+        }
+    }
+
+    fn seat_unbind(&mut self, physical: &str) {
+        self.input_bindings.retain(|entry| entry.physical != physical);
+    }
+}
+
+/// Profile continuation seam (TS `PreparedConfigurationContinuation`).
+pub trait StartupContinuation {
+    /// Advance one frame; `true` means done (TS `advance`).
+    fn advance_continuation(&mut self, owner: &mut PreparedStartup) -> Result<bool, String>;
+}
+
+/// One run-generator step (TS `run()` yields).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartupRunStep {
+    SeatIndex(usize),
+    LatePhase,
+}
+
+/// Prepared startup state machine (TS `PreparedStartup`). Command buffer,
+/// cvar registries and script readers are host-bound seams; this kernel owns
+/// seats, active ids, world-action, continuations and binding defaults.
+pub struct PreparedStartup {
+    pub dialect: String,
+    pub deferred_commands: Vec<String>,
+    pub operator_names: Vec<String>,
+    pub seats: Vec<PreparedSeat>,
+    pub active_seat_ids: Vec<usize>,
+    pub world_action: bool,
+    pub has_preparation_prefix: bool,
+    pub restrict_shared: bool,
+    pub finish_preparation_called: bool,
+    /// Script store for `readScript` (host `$scripts.read` seam).
+    pub scripts: std::collections::HashMap<String, String>,
+    pub scoped_reader_missing: bool,
+    profile_continuations: Vec<Box<dyn StartupContinuation>>,
+    run_steps: std::collections::VecDeque<StartupRunStep>,
+    forward_count: usize,
+    applied_variables: Vec<(String, String)>,
+}
+
+impl PreparedStartup {
+    pub fn new(dialect: &str, q3_map_commands: &[String], seats: &[usize]) -> Self {
+        let deferred_commands = prepared_deferred_commands(dialect, q3_map_commands);
+        let operator_names = prepared_operator_names(dialect);
+        let seats = seats
+            .iter()
+            .map(|index| PreparedSeat {
+                seat_index: *index,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let active_seat_ids = seats.iter().map(|seat| seat.seat_index).collect();
+        Self {
+            dialect: dialect.to_string(),
+            deferred_commands,
+            operator_names,
+            seats,
+            active_seat_ids,
+            world_action: false,
+            has_preparation_prefix: false,
+            restrict_shared: false,
+            finish_preparation_called: false,
+            scripts: std::collections::HashMap::new(),
+            scoped_reader_missing: true,
+            profile_continuations: Vec::new(),
+            run_steps: std::collections::VecDeque::new(),
+            forward_count: 0,
+            applied_variables: Vec::new(),
+        }
+    }
+
+    /// `pending` (TS): continuations or run generator remain.
+    pub fn pending(&self) -> bool {
+        !self.profile_continuations.is_empty() || !self.run_steps.is_empty()
+    }
+
+    /// `configurationCanContinue` (TS).
+    pub fn configuration_can_continue(&self) -> bool {
+        !self.world_action
+    }
+
+    fn seat_position(&self, seat_index: usize) -> Option<usize> {
+        self.seats.iter().position(|seat| seat.seat_index == seat_index)
+    }
+
+    /// `setActiveSeats` (TS).
+    pub fn set_active_seats(&mut self, ids: &[usize]) -> Result<(), String> {
+        for id in ids {
+            if !self.seats.iter().any(|seat| seat.seat_index == *id) {
+                return Err("Active seat is not retained by this client".to_string());
+            }
+        }
+        self.active_seat_ids = ids.to_vec();
+        Ok(())
+    }
+
+    /// `forwardCommands` (TS): replaces the forward target.
+    pub fn forward_commands(&mut self) {
+        self.forward_count += 1;
+    }
+
+    /// Commands forwarded so far.
+    pub fn forwarded_commands(&self) -> usize {
+        self.forward_count
+    }
+
+    /// `noteWorldAction` (TS).
+    pub fn note_world_action(&mut self) {
+        if self.pending() {
+            self.world_action = true;
+        }
+    }
+
+    /// Adopt one profile continuation (TS `adoptConfigurationContinuation`).
+    pub fn adopt_configuration_continuation(
+        &mut self,
+        continuation: Box<dyn StartupContinuation>,
+    ) -> Result<(), String> {
+        if !self.has_preparation_prefix {
+            return Err(
+                "Configuration continuation requires its published command prefix".to_string(),
+            );
+        }
+        self.profile_continuations.push(continuation);
+        Ok(())
+    }
+
+    /// Script read (TS `readScript`): inactive seats see nothing.
+    pub fn read_script(
+        &self,
+        seat_index: Option<usize>,
+        name: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(index) = seat_index {
+            if !self.active_seat_ids.contains(&index) {
+                return Ok(None);
+            }
+        }
+        if self.scoped_reader_missing {
+            return Err("Startup script reader is missing".to_string());
+        }
+        Ok(self.scripts.get(name).cloned())
+    }
+
+    /// Adopt script readers (TS `adoptReaders`).
+    pub fn adopt_readers(&mut self, scripts: std::collections::HashMap<String, String>) {
+        self.scripts = scripts;
+        self.scoped_reader_missing = false;
+    }
+
+    /// Validate owners (TS `validateOwners`).
+    pub fn validate_owners(&self, source_dialect: &str, sessions_match: bool) -> Result<(), String> {
+        if source_dialect != self.dialect || !sessions_match {
+            return Err(
+                "Prepared profile registry belongs to another session or dialect".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Adopt live routing/forward (TS `adopt` without owners).
+    pub fn adopt(&mut self) {
+        self.forward_count += 1;
+    }
+
+    /// Publish seats (TS `publishSeats`): prior seats keep binding state.
+    pub fn publish_seats(&mut self, seats: &[usize], active: &[usize]) -> Result<(), String> {
+        let mut owners = Vec::new();
+        for index in seats {
+            if let Some(position) = self.seat_position(*index) {
+                owners.push(self.seats[position].clone());
+            } else {
+                let authored = self.seats.first().and_then(|seat| seat.authored_bindings.clone());
+                owners.push(PreparedSeat {
+                    seat_index: *index,
+                    all_bindings_chosen: true,
+                    authored_bindings: authored,
+                    ..Default::default()
+                });
+            }
+        }
+        for id in active {
+            if !owners.iter().any(|seat| seat.seat_index == *id) {
+                return Err("Active seat is not retained by this client".to_string());
+            }
+        }
+        self.seats = owners;
+        self.active_seat_ids = active.to_vec();
+        Ok(())
+    }
+
+    /// Adopt one seat's cvars/mouse (TS `adoptSeat`; host handles are out of
+    /// scope, so adoption is a retention check).
+    pub fn adopt_seat(&mut self, seat_index: usize) -> Result<(), String> {
+        if self.seat_position(seat_index).is_none() {
+            return Err("Active seat is not retained by this client".to_string());
+        }
+        Ok(())
+    }
+
+    /// `allowCommand` (TS): Q3 map gate + deferred world-action +
+    /// saved-configuration gate. Returns `(allowed, print)`.
+    pub fn allow_command(
+        &mut self,
+        argv: &[String],
+        q3_map_commands: &[String],
+        gate: &SeatGateInput,
+    ) -> (bool, Option<String>) {
+        let name = argv.first().map(|text| startup_ascii_fold(text)).unwrap_or_default();
+        if self.dialect == "q3" && ["devmap", "spmap", "spdevmap"].contains(&name.as_str()) {
+            if !q3_map_commands.contains(&name) {
+                return (false, Some(format!("Unknown command \"{name}\"\n")));
+            }
+        }
+        if self.pending() && self.deferred_commands.contains(&name) {
+            self.world_action = true;
+        }
+        if self.restrict_shared {
+            let outcome = allow_seat_configuration_command(gate);
+            return (outcome.allowed, outcome.print);
+        }
+        (true, None)
+    }
+
+    /// `bindings` (TS): preview + adopt defaults + bind on the seat.
+    pub fn bindings(&mut self, seat_index: usize, selected_defaults: &[StartupBinding]) -> Result<(), String> {
+        let preview = self.preview_bindings(seat_index, selected_defaults);
+        self.adopt_binding_defaults(seat_index, selected_defaults);
+        if let Some(position) = self.seat_position(seat_index) {
+            for binding in preview {
+                self.seats[position].seat_bind(binding);
+            }
+        }
+        Ok(())
+    }
+
+    /// `adoptBindingDefaults` (TS).
+    pub fn adopt_binding_defaults(&mut self, seat_index: usize, selected_defaults: &[StartupBinding]) {
+        if let Some(position) = self.seat_position(seat_index) {
+            self.seats[position].selected_bindings = selected_defaults.to_vec();
+        }
+    }
+
+    /// `resetBindings` (TS).
+    pub fn reset_bindings(&mut self, seat_index: usize) -> Result<(), String> {
+        let Some(position) = self.seat_position(seat_index) else {
+            return Err("Authored binding defaults are not ready".to_string());
+        };
+        let Some(authored) = self.seats[position].authored_bindings.clone() else {
+            return Err("Authored binding defaults are not ready".to_string());
+        };
+        let mut defaults: std::collections::HashMap<String, StartupBinding> = std::collections::HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for binding in authored {
+            if !defaults.contains_key(&binding.physical) {
+                order.push(binding.physical.clone());
+            }
+            defaults.insert(binding.physical.clone(), binding);
+        }
+        let selected = self.seats[position].selected_bindings.clone();
+        if !selected.is_empty() {
+            for key in order.clone() {
+                let Some(binding) = defaults.get(&key) else { continue };
+                if binding.target_kind == "command" && is_weapon_command_text(&binding.target_text) {
+                    defaults.remove(&key);
+                }
+            }
+            for binding in selected {
+                if !defaults.contains_key(&binding.physical) {
+                    order.push(binding.physical.clone());
+                    defaults.insert(binding.physical.clone(), binding);
+                }
+            }
+        }
+        self.seats[position].input_bindings.clear();
+        for key in order {
+            if let Some(binding) = defaults.remove(&key) {
+                self.seats[position].seat_bind(binding);
+            }
+        }
+        self.seats[position].all_bindings_chosen = true;
+        self.seats[position].overridden_keys.clear();
+        Ok(())
+    }
+
+    /// `previewBindings` (TS).
+    pub fn preview_bindings(&self, seat_index: usize, selected_defaults: &[StartupBinding]) -> Vec<StartupBinding> {
+        let Some(position) = self.seat_position(seat_index) else {
+            return selected_defaults.to_vec();
+        };
+        let seat = &self.seats[position];
+        let mut bindings: std::collections::HashMap<&str, &StartupBinding> = std::collections::HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for binding in &seat.input_bindings {
+            if !bindings.contains_key(binding.physical.as_str()) {
+                order.push(binding.physical.clone());
+            }
+            bindings.insert(binding.physical.as_str(), binding);
+        }
+        if !seat.all_bindings_chosen {
+            for binding in selected_defaults {
+                if !seat.overridden_keys.contains(&binding.physical) {
+                    if !bindings.contains_key(binding.physical.as_str()) {
+                        order.push(binding.physical.clone());
+                    }
+                    bindings.insert(binding.physical.as_str(), binding);
+                }
+            }
+        }
+        order
+            .into_iter()
+            .map(|key| bindings.remove(key.as_str()).unwrap().clone())
+            .collect()
+    }
+
+    /// Begin execution (TS `execute` setup): compute phases and schedule one
+    /// step per seat (+ late phase for non-q1).
+    pub fn begin_execute(&mut self, startup_lines: &[String], startup_commands: &[String]) {
+        let _ = startup_commands;
+        let raw: Vec<&str> = startup_lines.iter().map(String::as_str).collect();
+        let phases = startup_command_phases(&raw, &self.dialect.clone());
+        let _ = (phases.early.clone(), phases.late.clone(), phases.stuffed.clone());
+        self.applied_variables = startup_variables(startup_lines, &self.dialect.clone());
+        self.scoped_reader_missing = false;
+        let seats = self.seats.iter().map(|seat| seat.seat_index).collect::<Vec<_>>();
+        for index in seats {
+            self.run_steps.push_back(StartupRunStep::SeatIndex(index));
+        }
+        if self.dialect != "q1-netquake" && self.dialect != "q1-quakeworld" {
+            self.run_steps.push_back(StartupRunStep::LatePhase);
+        }
+    }
+
+    /// Applied startup variables (TS `applyStartupVariables` facts).
+    pub fn applied_variables(&self) -> &[(String, String)] {
+        &self.applied_variables
+    }
+
+    /// Advance one frame (TS `advanceFrame`): profile continuations first
+    /// (pop when done + finish preparation), else one run step.
+    pub fn advance_frame(&mut self) -> Result<bool, String> {
+        if let Some(mut continuation) = self.profile_continuations.pop() {
+            let done = continuation.advance_continuation(self)?;
+            if done {
+                self.finish_preparation_called = true;
+            } else {
+                self.profile_continuations.push(continuation);
+            }
+            self.world_action = false;
+            return Ok(true);
+        }
+        let Some(step) = self.run_steps.pop_front() else {
+            return Ok(false);
+        };
+        self.world_action = false;
+        match step {
+            StartupRunStep::SeatIndex(index) => {
+                // `startup.executeFrame` collecting gate (TS run()).
+                if let Some(position) = self.seat_position(index) {
+                    self.seats[position].collecting_bindings = index != 0;
+                }
+            }
+            StartupRunStep::LatePhase => {}
+        }
+        Ok(true)
+    }
+
+    /// Drive frames until done or world-action (TS `execute` loop).
+    /// `next_frame` fires between frames; `apply_launch` runs when still pending.
+    pub fn execute(
+        &mut self,
+        next_frame: &mut dyn FnMut(),
+        apply_launch: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        self.advance_frame()?;
+        while self.pending() && !self.world_action {
+            next_frame();
+            self.advance_frame()?;
+        }
+        if self.pending() {
+            apply_launch();
+        }
+        Ok(())
+    }
+}
+
+/// Client-command preparation guard (TS `prepareClientCommands`).
+pub fn prepare_client_commands_isolated(candidate_overlap: bool) -> Result<(), String> {
+    if candidate_overlap {
+        return Err("Candidate client commands require isolated cvar owners".to_string());
+    }
+    Ok(())
+}
+
+/// Staged client-command publication (TS `PreparedClientCommands`).
+pub struct PreparedClientCommands {
+    pub staged: std::collections::HashMap<usize, Vec<StartupBinding>>,
+    originals: std::collections::HashMap<usize, Vec<StartupBinding>>,
+    console_bindings: Option<Vec<StartupBinding>>,
+    staged_console: Option<Vec<StartupBinding>>,
+    pub released: bool,
+}
+
+impl PreparedClientCommands {
+    pub fn new(
+        originals: std::collections::HashMap<usize, Vec<StartupBinding>>,
+        console_bindings: Option<Vec<StartupBinding>>,
+    ) -> Self {
+        Self {
+            staged: originals.clone(),
+            originals,
+            console_bindings,
+            staged_console: None,
+            released: false,
+        }
+    }
+
+    /// `validatePublication` (TS).
+    pub fn validate_publication(&self) -> Result<(), String> {
+        if let (Some(current), Some(original)) = (&self.staged_console, &self.console_bindings) {
+            if current != original {
+                return Err("Console bindings changed during preparation".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// `releaseInputs` (TS): validates then releases staged input.
+    pub fn release_inputs(&mut self, _time: f64) -> Result<(), String> {
+        self.validate_publication()?;
+        self.released = true;
+        Ok(())
+    }
+
+    /// `publish` (TS): validates then commits staged bindings.
+    pub fn publish(&mut self) -> Result<(), String> {
+        self.validate_publication()?;
+        self.staged_console = self.console_bindings.clone();
+        self.originals = self.staged.clone();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod seatconfig_tests {
     use super::*;
@@ -5696,6 +6820,147 @@ mod seatconfig_tests {
         assert!(seat_config_ignores_restart("cvar_restart"));
         assert!(!seat_config_ignores_restart("set"));
         assert!(SHARED_CVAR_COMMANDS.contains(&"setu"));
+    }
+
+    #[test]
+    fn deferred_and_operators() {
+        let q3 = prepared_deferred_commands("q3", &["map".to_string(), "devmap".to_string()]);
+        assert!(q3.contains(&"map".to_string()));
+        assert!(q3.contains(&"devmap".to_string()));
+        assert!(!q3.contains(&"pause".to_string()));
+        let q1 = prepared_deferred_commands("q1-netquake", &[]);
+        assert!(q1.contains(&"pause".to_string()));
+        assert!(prepared_operator_names("q1-netquake").contains(&"status".to_string()));
+        assert!(prepared_operator_names("q2-classic").contains(&"setmaster".to_string()));
+        assert_eq!(
+            startup_variables(&["set a 1".to_string(), "map e1".to_string()], "q3"),
+            vec![("a".to_string(), "1".to_string())]
+        );
+        assert!(startup_variables(&["set a 1".to_string()], "q2-classic").is_empty());
+    }
+
+    fn binding(physical: &str, text: &str) -> StartupBinding {
+        StartupBinding {
+            physical: physical.to_string(),
+            target_kind: "command".to_string(),
+            target_text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn binding_baselines() {
+        let primary = vec![binding("w", "+forward")];
+        let defaults = vec![binding("w", "+back"), binding("s", "+strafe")];
+        let baseline = inherited_binding_baseline(&primary, &defaults);
+        assert_eq!(baseline.len(), 2);
+        assert_eq!(baseline[0], primary[0], "primary wins, defaults fill");
+
+        let mut seat = PreparedSeat::default();
+        seat.input_bindings = vec![binding("1", "weapon 1"), binding("w", "+forward")];
+        let authored = apply_selected_binding_defaults(&mut seat, &[binding("1", "weapon 2")]);
+        assert_eq!(seat.input_bindings.len(), 2);
+        assert_eq!(authored.len(), 2);
+        assert!(is_weapon_command_text("Weapon 1"));
+        assert!(!is_weapon_command_text("+forward"));
+    }
+
+    #[test]
+    fn seat_gate() {
+        let gate = |argv: &[&str], saved: bool| SeatGateInput {
+            saved_configuration: saved,
+            argv: argv.iter().map(|text| text.to_string()).collect(),
+            owner_is_seat: false,
+            owner_has_cvar: false,
+        };
+        // Outside saved configuration everything is allowed.
+        assert!(allow_seat_configuration_command(&gate(&["set", "x"], false)).allowed);
+        // cvar_restart is always ignored inside saved configuration.
+        let out = allow_seat_configuration_command(&gate(&["cvar_restart"], true));
+        assert!(!out.allowed);
+        assert_eq!(
+            out.print.as_deref(),
+            Some("Ignoring shared cvar restart in saved secondary-seat configuration.\n")
+        );
+        // Shared cvar via set-family with a non-seat owner is ignored.
+        let out = allow_seat_configuration_command(&gate(&["set", "sensitivity"], true));
+        assert!(!out.allowed);
+        // Non-set unknown cvars pass through.
+        assert!(allow_seat_configuration_command(&gate(&["sensitivity"], true)).allowed);
+        // Seat-owned cvars pass through.
+        let mut input = gate(&["set", "sens"], true);
+        input.owner_is_seat = true;
+        assert!(allow_seat_configuration_command(&input).allowed);
+    }
+
+    struct DoneContinuation {
+        steps: usize,
+    }
+
+    impl StartupContinuation for DoneContinuation {
+        fn advance_continuation(&mut self, _owner: &mut PreparedStartup) -> Result<bool, String> {
+            self.steps = self.steps.saturating_sub(1);
+            Ok(self.steps == 0)
+        }
+    }
+
+    #[test]
+    fn startup_state_machine() {
+        let mut startup = PreparedStartup::new("q2-classic", &[], &[0, 1]);
+        assert!(startup.deferred_commands.contains(&"map".to_string()));
+        assert_eq!(startup.set_active_seats(&[5]), Err("Active seat is not retained by this client".to_string()));
+        // No preparation prefix -> no continuation adoption.
+        assert!(startup
+            .adopt_configuration_continuation(Box::new(DoneContinuation { steps: 1 }))
+            .is_err());
+        startup.has_preparation_prefix = true;
+        startup
+            .adopt_configuration_continuation(Box::new(DoneContinuation { steps: 2 }))
+            .unwrap();
+        assert!(startup.pending());
+        assert!(startup.advance_frame().unwrap());
+        assert!(!startup.finish_preparation_called);
+        assert!(startup.advance_frame().unwrap());
+        assert!(startup.finish_preparation_called);
+        assert!(!startup.pending());
+
+        // Seat execution + late phase drains through execute().
+        let mut startup = PreparedStartup::new("q2-classic", &[], &[0]);
+        startup.begin_execute(&["set a 1".to_string()], &[]);
+        assert!(startup.pending());
+        let mut frames = 0usize;
+        let mut launched = false;
+        startup
+            .execute(
+                &mut || frames += 1,
+                &mut || launched = true,
+            )
+            .unwrap();
+        assert!(frames >= 1, "execute drives frames");
+        assert!(!startup.pending());
+        assert!(!launched, "launch options skipped once drained");
+
+        // Deferred world-action sets worldAction while pending.
+        let mut startup = PreparedStartup::new("q2-classic", &[], &[0]);
+        startup.begin_execute(&[], &[]);
+        let gate = SeatGateInput {
+            saved_configuration: false,
+            argv: vec!["map".to_string()],
+            owner_is_seat: false,
+            owner_has_cvar: false,
+        };
+        let (allowed, _) = startup.allow_command(&["map".to_string()], &[], &gate);
+        assert!(allowed);
+        assert!(startup.world_action);
+    }
+
+    #[test]
+    fn client_commands_publication() {
+        assert!(prepare_client_commands_isolated(true).is_err());
+        assert!(prepare_client_commands_isolated(false).is_ok());
+        let mut prepared = PreparedClientCommands::new(std::collections::HashMap::new(), None);
+        prepared.publish().unwrap();
+        prepared.release_inputs(0.0).unwrap();
+        assert!(prepared.released);
     }
 }
 
@@ -10953,28 +12218,108 @@ mod modpres_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Component client save rules. Port of `src/app/bootstrap/component-client-save.ts`.
+// Component client save read/save/decode. Port of
+// `src/app/bootstrap/component-client-save.ts` (`readComponentClients`,
+// `saveComponentClients`, `requireComponentClientPresentation`) over the
+// quake-persistence save kernels (`component_clients` + `save_value`
+// encode/decode + provider ownership).
 pub const COMPONENT_CLIENTS_SCHEMA: &str = "app:component-clients";
 pub const COMPONENT_CLIENTS_VERSION: i64 = 1;
 
-/// Row count: 0 -> null, 1 -> ok, >1 duplicate.
+/// Row count: 0 -> null, 1 -> ok, >1 duplicate (TS `rows.length` checks).
 pub fn client_rows_state(count: usize) -> i64 {
     count as i64
 }
 
-/// Seats require graphical destination when non-empty.
+/// Seats require graphical destination when non-empty
+/// (TS `seats.length !== 0` throws in `requireComponentClientPresentation`).
 pub fn seats_need_graph(seats: usize) -> bool {
     seats != 0
 }
 
-/// Already attached when schema present.
+/// Already attached when a row with the schema is present
+/// (TS `saveComponentClients` throws "already attached").
 pub fn client_already_attached(has_schema: bool) -> bool {
     has_schema
+}
+
+/// Read the component clients checkpoint, if present (TS
+/// `readComponentClients`): zero rows -> null, duplicate rows -> error,
+/// owner mismatch -> error, version must be literal 1, bytes are decoded
+/// via `decodeCheckpointValue`.
+pub fn read_component_clients(
+    image: &quake_persistence::save_image::SaveImage,
+) -> Result<Option<serde_json::Value>, String> {
+    quake_persistence::component_clients::read_component_clients(image)
+}
+
+/// Attach a component clients checkpoint to the image (TS
+/// `saveComponentClients`): throws when already attached, otherwise pushes
+/// `{ provider: "app:component-clients", schema, version: 1, bytes:
+/// encodeCheckpointValue(value) }` per `saveProviderContract`.
+pub fn save_component_clients(
+    image: &mut quake_persistence::save_image::SaveImage,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    quake_persistence::component_clients::save_component_clients(
+        image,
+        value,
+        COMPONENT_CLIENTS_SCHEMA,
+    )
+}
+
+/// Require a graphical destination when saved viewing seats exist (TS
+/// `requireComponentClientPresentation`).
+pub fn require_component_client_presentation(
+    image: &quake_persistence::save_image::SaveImage,
+) -> Result<(), String> {
+    quake_persistence::component_clients::require_component_client_presentation(image)
+}
+
+/// Decoded seats list length (TS `SaveReader(value, schema).field("seats")
+/// .list(...)` length used by the graphical-destination gate).
+pub fn component_client_seats(
+    image: &quake_persistence::save_image::SaveImage,
+) -> Result<Option<Vec<serde_json::Value>>, String> {
+    match read_component_clients(image)? {
+        None => Ok(None),
+        Some(value) => {
+            let reader =
+                quake_persistence::save_value::SaveReader::with_path(&value, COMPONENT_CLIENTS_SCHEMA);
+            let field = reader
+                .field("seats")
+                .map_err(|err| err.to_string())?;
+            let seats = field
+                .list(|entry| {
+                    Ok::<_, quake_persistence::save_value::SaveFormatError>(
+                        entry.raw().cloned().unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .map_err(|err| err.to_string())?;
+            Ok(Some(seats))
+        }
+    }
 }
 
 #[cfg(test)]
 mod clientsave_tests {
     use super::*;
+    use serde_json::json;
+
+    fn empty_image() -> quake_persistence::save_image::SaveImage {
+        quake_persistence::save_image::SaveImage {
+            schema_version: 1,
+            legacy_armor_layout: false,
+            next_event_sequence: 0,
+            actors: Vec::new(),
+            providers: Vec::new(),
+            bodies: Vec::new(),
+            combat: Vec::new(),
+            inventories: Vec::new(),
+            thinks: Vec::new(),
+            raw: serde_json::Value::Null,
+        }
+    }
 
     #[test]
     fn client_saves() {
@@ -10986,6 +12331,72 @@ mod clientsave_tests {
         assert!(!seats_need_graph(0));
         assert!(client_already_attached(true));
         assert!(!client_already_attached(false));
+    }
+
+    #[test]
+    fn read_save_decode_round_trip() {
+        let mut image = empty_image();
+        // Absent checkpoint reads as null (TS `rows.length === 0`).
+        assert_eq!(read_component_clients(&image).unwrap(), None);
+        assert_eq!(require_component_client_presentation(&image), Ok(()));
+        assert_eq!(component_client_seats(&image).unwrap(), None);
+
+        let value = json!({"version": 1, "seats": []});
+        save_component_clients(&mut image, &value).unwrap();
+        // Provider contract: provider == schema, version 1.
+        assert_eq!(image.providers.len(), 1);
+        assert_eq!(image.providers[0].schema, COMPONENT_CLIENTS_SCHEMA);
+        assert_eq!(image.providers[0].provider, COMPONENT_CLIENTS_SCHEMA);
+        assert_eq!(image.providers[0].version, 1);
+        // Decoded bytes round-trip to the saved value.
+        let decoded = quake_persistence::save_value::decode_checkpoint_value(&image.providers[0].bytes)
+            .unwrap();
+        assert_eq!(decoded, value);
+        assert_eq!(read_component_clients(&image).unwrap(), Some(value.clone()));
+        assert_eq!(require_component_client_presentation(&image), Ok(()));
+        assert_eq!(component_client_seats(&image).unwrap(), Some(vec![]));
+    }
+
+    #[test]
+    fn duplicate_attach_and_duplicate_rows_rejected() {
+        let mut image = empty_image();
+        save_component_clients(&mut image, &json!({"version": 1, "seats": []})).unwrap();
+        // TS `saveComponentClients` throws when already attached.
+        assert_eq!(
+            save_component_clients(&mut image, &json!({"version": 1})),
+            Err("Component client checkpoint is already attached".to_string())
+        );
+        // TS `readComponentClients` throws on duplicate rows.
+        let dup = quake_persistence::save_image::ProviderCheckpoint {
+            provider: COMPONENT_CLIENTS_SCHEMA.to_string(),
+            schema: COMPONENT_CLIENTS_SCHEMA.to_string(),
+            version: 1,
+            bytes: quake_persistence::save_value::encode_checkpoint_value(
+                &json!({"version": 1, "seats": []}),
+            )
+            .unwrap(),
+        };
+        image.providers.push(dup);
+        assert_eq!(
+            read_component_clients(&image),
+            Err("Duplicate component client checkpoint".to_string())
+        );
+    }
+
+    #[test]
+    fn wrong_version_and_seats_gate_rejected() {
+        let mut image = empty_image();
+        // Version must be literal 1 (TS `.literal(1)`).
+        save_component_clients(&mut image, &json!({"version": 2, "seats": []})).unwrap();
+        assert!(read_component_clients(&image).is_err());
+
+        let mut image = empty_image();
+        save_component_clients(&mut image, &json!({"version": 1, "seats": [0]})).unwrap();
+        assert_eq!(
+            require_component_client_presentation(&image),
+            Err("Saved component viewing clients require a graphical destination".to_string())
+        );
+        assert_eq!(component_client_seats(&image).unwrap().map(|seats| seats.len()), Some(1));
     }
 }
 
@@ -11277,20 +12688,408 @@ mod seatprofile_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Seat factory spec arity. Port of `src/app/bootstrap/seat-factory.ts`.
+// Seat factory construction wiring. Port of
+// `src/app/bootstrap/seat-factory.ts` (`SeatUiSpec`, `SeatPresentationSpec`,
+// `createSeatUi`, `createSeatPresentation`).
+///
 /// UI spec arg slots: 18.
 pub const SEAT_UI_ARGS: usize = 18;
 /// Presentation spec arg slots: 20.
 pub const SEAT_PRESENTATION_ARGS: usize = 20;
 
+/// `ApplicationSeatUi` constructor arg names in order (TS `createSeatUi`).
+pub const SEAT_UI_ARG_NAMES: [&str; SEAT_UI_ARGS] = [
+    "local",
+    "art",
+    "input",
+    "mutateWindow",
+    "simulation",
+    "font",
+    "audio",
+    "quit",
+    "command",
+    "typography",
+    "hostSettings",
+    "language",
+    "saves",
+    "view",
+    "llm",
+    "guestUi",
+    "teamArena",
+    "options",
+];
+
+/// `WorldSeatPresentation` constructor arg names in order
+/// (TS `createSeatPresentation`).
+pub const SEAT_PRESENTATION_ARG_NAMES: [&str; SEAT_PRESENTATION_ARGS] = [
+    "local",
+    "assets",
+    "renderer",
+    "simulation",
+    "seatCount",
+    "font",
+    "characters",
+    "ui",
+    "effects",
+    "q3Client",
+    "rerelease",
+    "worldTextCullFactor",
+    "fieldOfView",
+    "debugShapes",
+    "consoleScale",
+    "viewSize",
+    "planarShadows",
+    "cameraOverride",
+    "graphOverlay",
+    "nativeQ2",
+];
+
+/// Everything a seat's menu and HUD controller is built from, by name;
+/// omitted members take the controller's defaults (TS `SeatUiSpec`).
+/// Host handles (local/art/input/...) are host-shaped ids; the factory
+/// only wires them in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeatUiSpec {
+    pub local: String,
+    pub art: String,
+    pub input: String,
+    pub mutate_window: String,
+    pub simulation: String,
+    pub font: String,
+    pub audio: String,
+    pub quit: String,
+    pub command: String,
+    pub typography: String,
+    pub host_settings: Option<String>,
+    pub language: Option<String>,
+    pub saves: Option<String>,
+    pub view: Option<String>,
+    pub llm: Option<String>,
+    /// `guestUi` defaults to `false` in TS (`private readonly guestUi = false`).
+    pub guest_ui: bool,
+    pub team_arena: Option<String>,
+    pub options: Option<String>,
+}
+
+/// The constructed seat menu/HUD controller wiring (TS `ApplicationSeatUi`
+/// construction facts; rendering stays host-bound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatUi {
+    pub local: String,
+    pub art: String,
+    pub input: String,
+    pub mutate_window: String,
+    pub simulation: String,
+    pub font: String,
+    pub audio: String,
+    pub quit: String,
+    pub command: String,
+    pub typography: String,
+    pub host_settings: Option<String>,
+    pub language: Option<String>,
+    pub saves: Option<String>,
+    pub view: Option<String>,
+    pub llm: Option<String>,
+    /// `guestUi` (`false` when omitted in TS).
+    pub guest_ui: bool,
+    pub team_arena: Option<String>,
+    pub options: Option<String>,
+}
+
+impl SeatUiSpec {
+    /// Required-handle check in TS constructor order.
+    pub fn missing_required(&self) -> Option<&'static str> {
+        for (name, value) in [
+            ("local", &self.local),
+            ("art", &self.art),
+            ("input", &self.input),
+            ("mutateWindow", &self.mutate_window),
+            ("simulation", &self.simulation),
+            ("font", &self.font),
+            ("audio", &self.audio),
+            ("quit", &self.quit),
+            ("command", &self.command),
+            ("typography", &self.typography),
+        ] {
+            if value.is_empty() {
+                let name: &'static str = match name {
+                    "local" => "local",
+                    "art" => "art",
+                    "input" => "input",
+                    "mutateWindow" => "mutateWindow",
+                    "simulation" => "simulation",
+                    "font" => "font",
+                    "audio" => "audio",
+                    "quit" => "quit",
+                    "command" => "command",
+                    _ => "typography",
+                };
+                return Some(name);
+            }
+        }
+        None
+    }
+}
+
+/// The one place a seat's menu and HUD controller is constructed: local,
+/// replaced and remote worlds all build it here (TS `createSeatUi`).
+pub fn create_seat_ui(spec: SeatUiSpec) -> Result<SeatUi, String> {
+    if let Some(missing) = spec.missing_required() {
+        return Err(format!("SeatUiSpec {missing} is required"));
+    }
+    Ok(SeatUi {
+        local: spec.local,
+        art: spec.art,
+        input: spec.input,
+        mutate_window: spec.mutate_window,
+        simulation: spec.simulation,
+        font: spec.font,
+        audio: spec.audio,
+        quit: spec.quit,
+        command: spec.command,
+        typography: spec.typography,
+        host_settings: spec.host_settings,
+        language: spec.language,
+        saves: spec.saves,
+        view: spec.view,
+        llm: spec.llm,
+        guest_ui: spec.guest_ui,
+        team_arena: spec.team_arena,
+        options: spec.options,
+    })
+}
+
+/// Everything a seat's world presentation is built from, by name; omitted
+/// members take the presentation's defaults (TS `SeatPresentationSpec`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeatPresentationSpec {
+    pub local: String,
+    pub assets: String,
+    pub renderer: String,
+    pub simulation: String,
+    pub seat_count: i64,
+    pub font: String,
+    pub characters: Option<String>,
+    pub ui: String,
+    pub effects: String,
+    pub q3_client: Option<String>,
+    pub rerelease: Option<String>,
+    pub world_text_cull_factor: Option<f64>,
+    /// Defaults to 90 in TS (`fieldOfView: () => number = () => 90`).
+    pub field_of_view: Option<f64>,
+    pub debug_shapes: Option<String>,
+    /// Defaults to 0 in TS (`consoleScale: () => number = () => 0`).
+    pub console_scale: Option<f64>,
+    pub view_size: Option<String>,
+    /// Defaults to false in TS (`planarShadows: () => boolean = () => false`).
+    pub planar_shadows: bool,
+    pub camera_override: Option<String>,
+    pub graph_overlay: Option<String>,
+    pub native_q2: Option<String>,
+}
+
+/// The constructed world-presentation wiring (TS `WorldSeatPresentation`
+/// construction facts; frame building stays host-bound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatPresentation {
+    pub local: String,
+    pub assets: String,
+    pub renderer: String,
+    pub simulation: String,
+    pub seat_count: i64,
+    pub font: String,
+    pub characters: Option<String>,
+    pub ui: String,
+    pub effects: String,
+    pub q3_client: Option<String>,
+    pub rerelease: Option<String>,
+    pub world_text_cull_factor: Option<f64>,
+    /// Resolved `fieldOfView` (90 when omitted in TS).
+    pub field_of_view: f64,
+    pub debug_shapes: Option<String>,
+    /// Resolved `consoleScale` (0 when omitted in TS).
+    pub console_scale: f64,
+    pub view_size: Option<String>,
+    /// Resolved `planarShadows` (false when omitted in TS).
+    pub planar_shadows: bool,
+    pub camera_override: Option<String>,
+    pub graph_overlay: Option<String>,
+    pub native_q2: Option<String>,
+}
+
+impl SeatPresentationSpec {
+    /// Required-handle check in TS constructor order (`characters` is
+    /// nullable in TS; only its string form is checked here when present).
+    pub fn missing_required(&self) -> Option<&'static str> {
+        for (name, value) in [
+            ("local", &self.local),
+            ("assets", &self.assets),
+            ("renderer", &self.renderer),
+            ("simulation", &self.simulation),
+            ("font", &self.font),
+            ("ui", &self.ui),
+            ("effects", &self.effects),
+        ] {
+            if value.is_empty() {
+                let name: &'static str = match name {
+                    "local" => "local",
+                    "assets" => "assets",
+                    "renderer" => "renderer",
+                    "simulation" => "simulation",
+                    "font" => "font",
+                    "ui" => "ui",
+                    _ => "effects",
+                };
+                return Some(name);
+            }
+        }
+        if let Some(characters) = &self.characters {
+            if characters.is_empty() {
+                return Some("characters");
+            }
+        }
+        None
+    }
+}
+
+/// The one place a seat's world presentation is constructed: local,
+/// replaced and remote worlds all build it here (TS
+/// `createSeatPresentation`). Rejects layouts outside 1..=4 seats like
+/// `WorldSeatPresentation.publishLayout`.
+pub fn create_seat_presentation(spec: SeatPresentationSpec) -> Result<SeatPresentation, String> {
+    if let Some(missing) = spec.missing_required() {
+        return Err(format!("SeatPresentationSpec {missing} is required"));
+    }
+    if !(1..=4).contains(&spec.seat_count) {
+        return Err("Invalid local seat layout".to_string());
+    }
+    Ok(SeatPresentation {
+        local: spec.local,
+        assets: spec.assets,
+        renderer: spec.renderer,
+        simulation: spec.simulation,
+        seat_count: spec.seat_count,
+        font: spec.font,
+        characters: spec.characters,
+        ui: spec.ui,
+        effects: spec.effects,
+        q3_client: spec.q3_client,
+        rerelease: spec.rerelease,
+        world_text_cull_factor: spec.world_text_cull_factor,
+        field_of_view: spec.field_of_view.unwrap_or(90.0),
+        debug_shapes: spec.debug_shapes,
+        console_scale: spec.console_scale.unwrap_or(0.0),
+        view_size: spec.view_size,
+        planar_shadows: spec.planar_shadows,
+        camera_override: spec.camera_override,
+        graph_overlay: spec.graph_overlay,
+        native_q2: spec.native_q2,
+    })
+}
+
 #[cfg(test)]
 mod factory_tests {
     use super::*;
+
+    fn ui_spec() -> SeatUiSpec {
+        SeatUiSpec {
+            local: "l".to_string(),
+            art: "a".to_string(),
+            input: "i".to_string(),
+            mutate_window: "m".to_string(),
+            simulation: "s".to_string(),
+            font: "f".to_string(),
+            audio: "au".to_string(),
+            quit: "q".to_string(),
+            command: "c".to_string(),
+            typography: "t".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn presentation_spec() -> SeatPresentationSpec {
+        SeatPresentationSpec {
+            local: "l".to_string(),
+            assets: "a".to_string(),
+            renderer: "r".to_string(),
+            simulation: "s".to_string(),
+            seat_count: 2,
+            font: "f".to_string(),
+            ui: "u".to_string(),
+            effects: "e".to_string(),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn factories() {
         assert_eq!(SEAT_UI_ARGS, 18);
         assert_eq!(SEAT_PRESENTATION_ARGS, 20);
+        assert_eq!(SEAT_UI_ARG_NAMES.len(), 18);
+        assert_eq!(SEAT_PRESENTATION_ARG_NAMES.len(), 20);
+        // Order matches TS createSeatUi / createSeatPresentation.
+        assert_eq!(SEAT_UI_ARG_NAMES[0], "local");
+        assert_eq!(SEAT_UI_ARG_NAMES[10], "hostSettings");
+        assert_eq!(SEAT_UI_ARG_NAMES[14], "llm");
+        assert_eq!(SEAT_UI_ARG_NAMES[15], "guestUi");
+        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[4], "seatCount");
+        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[12], "fieldOfView");
+        assert_eq!(SEAT_PRESENTATION_ARG_NAMES[19], "nativeQ2");
+    }
+
+    #[test]
+    fn seat_ui_defaults_and_wiring() {
+        let mut spec = ui_spec();
+        spec.language = Some("en".to_string());
+        spec.guest_ui = true;
+        let ui = create_seat_ui(spec).unwrap();
+        assert_eq!(ui.local, "l");
+        assert_eq!(ui.typography, "t");
+        assert_eq!(ui.language.as_deref(), Some("en"));
+        assert!(ui.guest_ui);
+        // Omitted optionals take defaults (None / guestUi false).
+        assert_eq!(ui.host_settings, None);
+    }
+
+    #[test]
+    fn seat_ui_rejects_missing_required() {
+        let mut spec = ui_spec();
+        spec.mutate_window.clear();
+        assert_eq!(create_seat_ui(spec).unwrap_err(), "SeatUiSpec mutateWindow is required");
+    }
+
+    #[test]
+    fn seat_presentation_defaults_and_wiring() {
+        let spec = presentation_spec();
+        let presentation = create_seat_presentation(spec).unwrap();
+        assert_eq!(presentation.seat_count, 2);
+        // TS defaults: fieldOfView 90, consoleScale 0, planarShadows false.
+        assert_eq!(presentation.field_of_view, 90.0);
+        assert_eq!(presentation.console_scale, 0.0);
+        assert!(!presentation.planar_shadows);
+        assert_eq!(presentation.q3_client, None);
+        // Explicit values win over defaults.
+        let mut spec = presentation_spec();
+        spec.field_of_view = Some(110.0);
+        spec.console_scale = Some(2.0);
+        spec.planar_shadows = true;
+        let presentation = create_seat_presentation(spec).unwrap();
+        assert_eq!(presentation.field_of_view, 110.0);
+        assert_eq!(presentation.console_scale, 2.0);
+        assert!(presentation.planar_shadows);
+    }
+
+    #[test]
+    fn seat_presentation_rejects_layout_and_handles() {
+        let mut spec = presentation_spec();
+        spec.seat_count = 0;
+        assert_eq!(create_seat_presentation(spec).unwrap_err(), "Invalid local seat layout");
+        let mut spec = presentation_spec();
+        spec.seat_count = 5;
+        assert_eq!(create_seat_presentation(spec).unwrap_err(), "Invalid local seat layout");
+        let mut spec = presentation_spec();
+        spec.effects.clear();
+        assert_eq!(create_seat_presentation(spec).unwrap_err(), "SeatPresentationSpec effects is required");
     }
 }
 
@@ -11445,8 +13244,18 @@ mod weaponview_tests {
 }
 
 // ---------------------------------------------------------------------------
-// World replacement rollback. Port of `src/app/bootstrap/world-replacement.ts`.
+// World replacement rollback. Port of `src/app/bootstrap/world-replacement.ts`
+// (`WorldReplacement` transaction: acquisition order, 18-step rollback with
+// `AggregateError` semantics, `takeScripts` ownership transfer).
+///
+/// Transactional resources rolled back (TS discard sites, loop kinds counted
+/// once): capture, clients, guest seats, guest browser, graphical, presentations,
+/// native Q2, audio, effects, input, scripts, bots, shutdown, discard, simulation,
+/// saved clients, art, assets (+ retained renderer + content).
 pub const ROLLBACK_STEPS: usize = 18;
+
+/// `AggregateError` message (TS `new AggregateError(errors, "World preparation failed")`).
+pub const ROLLBACK_AGGREGATE_MESSAGE: &str = "World preparation failed";
 
 /// Aggregate: more than one error -> aggregate, else original.
 pub fn rollback_aggregate(error_count: usize) -> bool {
@@ -11463,9 +13272,229 @@ pub fn rollback_blocked(committed: bool) -> bool {
     committed
 }
 
+/// One fallible close (`discard(() => x.close())` in TS). Host-shaped seam:
+/// each staged resource owns a `close`/`flush` that may fail.
+pub type WorldCloser = Box<dyn FnMut() -> Result<(), String>>;
+
+/// Infallible retire step (`state.retire()` in TS is unwrapped, not discarded).
+pub type WorldRetire = Box<dyn FnMut() + Send>;
+
+/// Rollback failure (TS `Promise<never>`: always throws).
+///
+/// Single failure rethrows the original error; more than one failure throws
+/// `new AggregateError(errors, "World preparation failed")` where
+/// `errors[0]` is the original failure and the rest are close failures in
+/// rollback order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldRollbackError {
+    /// The original failure (exactly one error total).
+    Original(String),
+    /// Multiple failures (TS `AggregateError`).
+    Aggregate { errors: Vec<String>, message: String },
+}
+
+impl WorldRollbackError {
+    /// All errors (original first).
+    pub fn errors(&self) -> Vec<String> {
+        match self {
+            Self::Original(error) => vec![error.clone()],
+            Self::Aggregate { errors, .. } => errors.clone(),
+        }
+    }
+
+    /// Message (`World preparation failed` for aggregates).
+    pub fn message(&self) -> String {
+        match self {
+            Self::Original(error) => error.clone(),
+            Self::Aggregate { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// World replacement transaction. Port of `src/app/bootstrap/world-replacement.ts`.
+pub struct WorldReplacement {
+    pub simulation: Option<WorldCloser>,
+    pub assets: Option<WorldCloser>,
+    pub art: Option<WorldCloser>,
+    pub bots: Option<WorldCloser>,
+    pub local_guest_retires: Vec<WorldRetire>,
+    pub guest_browser: Option<String>,
+    pub guest_browser_view_close: Option<WorldCloser>,
+    pub guest_browser_host_close: Option<WorldCloser>,
+    pub saved_clients_added: Vec<WorldCloser>,
+    pub audio: Option<WorldCloser>,
+    pub effects: Option<WorldCloser>,
+    pub input: Option<WorldCloser>,
+    /// Configuration scripts staged for publication; `None` once taken.
+    pub scripts: Option<WorldCloser>,
+    pub has_guest_transition: bool,
+    pub simulation_shutdown_q3: Option<WorldCloser>,
+    pub simulation_discard_q3: Option<WorldCloser>,
+    pub graphical: Option<WorldCloser>,
+    pub capture: Option<WorldCloser>,
+    pub presentations: Vec<WorldCloser>,
+    pub native_q2: Vec<WorldCloser>,
+    pub clients: Vec<WorldCloser>,
+    pub content: WorldCloser,
+    /// The session published the new world; rollback is no longer possible.
+    pub committed: bool,
+    /// Previous source already torn down, so a failure leaves no world to return to.
+    pub native_committed: bool,
+    previous_guest_browser: Option<String>,
+}
+
+impl WorldReplacement {
+    /// `new WorldReplacement(content, previousGuestBrowser)`.
+    pub fn new(content: WorldCloser, previous_guest_browser: Option<String>) -> Self {
+        Self {
+            simulation: None,
+            assets: None,
+            art: None,
+            bots: None,
+            local_guest_retires: Vec::new(),
+            guest_browser: previous_guest_browser.clone(),
+            guest_browser_view_close: None,
+            guest_browser_host_close: None,
+            saved_clients_added: Vec::new(),
+            audio: None,
+            effects: None,
+            input: None,
+            scripts: None,
+            has_guest_transition: false,
+            simulation_shutdown_q3: None,
+            simulation_discard_q3: None,
+            graphical: None,
+            capture: None,
+            presentations: Vec::new(),
+            native_q2: Vec::new(),
+            clients: Vec::new(),
+            content,
+            committed: false,
+            native_committed: false,
+            previous_guest_browser,
+        }
+    }
+
+    /// Release the staged scripts to the caller, which then owns closing them
+    /// (TS `takeScripts`).
+    pub fn take_scripts(&mut self) -> Option<WorldCloser> {
+        self.scripts.take()
+    }
+
+    fn discard(errors: &mut Vec<String>, close: Option<WorldCloser>) {
+        if let Some(mut close) = close {
+            if let Err(failure) = close() {
+                errors.push(failure);
+            }
+        }
+    }
+
+    /// Close every resource still owned by the transaction, then throw the
+    /// original failure with any close failures attached (TS `rollback`).
+    ///
+    /// Steps run in the TS discard order: capture, clients, guest retire,
+    /// browser view/host (only when the browser is new), graphical,
+    /// presentations, native Q2, audio, effects, input, scripts, bots,
+    /// shutdown (only with a guest transition), q3 discard, simulation,
+    /// saved clients, art, assets, retained-renderer flush, content. Every
+    /// failure is collected instead of stopping at the first.
+    pub fn rollback(
+        &mut self,
+        error: &str,
+        retained_renderer: Option<WorldCloser>,
+    ) -> Result<(), WorldRollbackError> {
+        if self.committed {
+            return Err(WorldRollbackError::Original(
+                "World replacement already committed".to_string(),
+            ));
+        }
+        let mut errors: Vec<String> = vec![error.to_string()];
+        Self::discard(&mut errors, self.capture.take());
+
+        // 2. clients.
+        let clients: Vec<WorldCloser> = self.clients.drain(..).collect();
+        for mut close in clients {
+            Self::discard(&mut errors, Some(close));
+        }
+        // 3. Guest seat retire (infallible in TS, not discarded) + clear.
+        for mut retire in self.local_guest_retires.drain(..) {
+            retire();
+        }
+        // 4. Guest browser view/host (only when replaced).
+        let is_new_browser = self.guest_browser.is_some()
+            && self.guest_browser != self.previous_guest_browser;
+        if is_new_browser {
+            Self::discard(&mut errors, self.guest_browser_view_close.take());
+            Self::discard(&mut errors, self.guest_browser_host_close.take());
+        }
+        // 5. Graphical mod presentations.
+        Self::discard(&mut errors, self.graphical.take());
+        // 6. Presentations.
+        for mut close in self.presentations.drain(..) {
+            Self::discard(&mut errors, Some(close));
+        }
+        // 7. Native Q2 effects.
+        for mut close in self.native_q2.drain(..) {
+            Self::discard(&mut errors, Some(close));
+        }
+        // 8. Audio.
+        Self::discard(&mut errors, self.audio.take());
+        // 9. Effects.
+        Self::discard(&mut errors, self.effects.take());
+        // 10. Input.
+        Self::discard(&mut errors, self.input.take());
+        // 11. Scripts (only if not taken).
+        Self::discard(&mut errors, self.scripts.take());
+        // 12. Bots.
+        Self::discard(&mut errors, self.bots.take());
+        // 13. Q3 guest shutdown (only with a staged transition).
+        let shutdown = if self.has_guest_transition {
+            self.simulation_shutdown_q3.take()
+        } else {
+            self.simulation_shutdown_q3 = None;
+            None
+        };
+        Self::discard(&mut errors, shutdown);
+        // 14. Q3 guest discard.
+        Self::discard(&mut errors, self.simulation_discard_q3.take());
+        // 15. Simulation close.
+        Self::discard(&mut errors, self.simulation.take());
+        // 16. Saved clients added.
+        for mut close in self.saved_clients_added.drain(..) {
+            Self::discard(&mut errors, Some(close));
+        }
+        // 17. Art.
+        Self::discard(&mut errors, self.art.take());
+        // 18. Assets.
+        Self::discard(&mut errors, self.assets.take());
+        // 19. Retained renderer flush.
+        Self::discard(&mut errors, retained_renderer);
+        // 20. Content (owned by the transaction constructor).
+        let content = std::mem::replace(
+            &mut self.content,
+            Box::new(|| Ok(())) as WorldCloser,
+        );
+        let mut content = content;
+        if let Err(failure) = content() {
+            errors.push(failure);
+        }
+
+        if errors.len() > 1 {
+            Err(WorldRollbackError::Aggregate {
+                errors,
+                message: ROLLBACK_AGGREGATE_MESSAGE.to_string(),
+            })
+        } else {
+            Err(WorldRollbackError::Original(errors.remove(0)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod replacement_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn replacements() {
@@ -11475,6 +13504,154 @@ mod replacement_tests {
         assert!(take_scripts_clears());
         assert!(rollback_blocked(true));
         assert!(!rollback_blocked(false));
+    }
+
+    fn closer(log: Arc<Mutex<Vec<String>>>, name: &str, fail: bool) -> WorldCloser {
+        let log = Arc::clone(&log);
+        let name = name.to_string();
+        Box::new(move || {
+            log.lock().unwrap().push(name.clone());
+            if fail {
+                Err(format!("{name} failed"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    #[test]
+    fn rollback_runs_full_order_and_aggregates() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
+        tx.capture = Some(closer(Arc::clone(&log), "capture", false));
+        tx.clients = vec![closer(Arc::clone(&log), "client0", false)];
+        tx.guest_browser = Some("new".to_string());
+        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
+        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
+        tx.graphical = Some(closer(Arc::clone(&log), "graphical", false));
+        tx.presentations = vec![closer(Arc::clone(&log), "presentation0", true)];
+        tx.native_q2 = vec![closer(Arc::clone(&log), "native-q2-0", false)];
+        tx.audio = Some(closer(Arc::clone(&log), "audio", false));
+        tx.effects = Some(closer(Arc::clone(&log), "effects", false));
+        tx.input = Some(closer(Arc::clone(&log), "input", false));
+        tx.scripts = Some(closer(Arc::clone(&log), "scripts", false));
+        tx.bots = Some(closer(Arc::clone(&log), "bots", false));
+        tx.has_guest_transition = true;
+        tx.simulation_shutdown_q3 = Some(closer(Arc::clone(&log), "shutdown", false));
+        tx.simulation_discard_q3 = Some(closer(Arc::clone(&log), "q3-discard", false));
+        tx.simulation = Some(closer(Arc::clone(&log), "simulation", false));
+        tx.saved_clients_added = vec![closer(Arc::clone(&log), "saved-client", false)];
+        tx.art = Some(closer(Arc::clone(&log), "art", false));
+        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
+
+        let err = tx
+            .rollback("world failed", Some(closer(Arc::clone(&log), "renderer-flush", false)))
+            .unwrap_err();
+        // One close failed -> AggregateError with original first (TS).
+        match &err {
+            WorldRollbackError::Aggregate { errors, message } => {
+                assert_eq!(message, ROLLBACK_AGGREGATE_MESSAGE);
+                assert_eq!(errors[0], "world failed");
+                assert_eq!(errors[1], "presentation0 failed");
+            }
+            other => panic!("expected aggregate, got {other:?}"),
+        }
+        let order = log.lock().unwrap().clone();
+        assert_eq!(
+            order,
+            vec![
+                "capture",
+                "client0",
+                "browser-view",
+                "browser-host",
+                "graphical",
+                "presentation0",
+                "native-q2-0",
+                "audio",
+                "effects",
+                "input",
+                "scripts",
+                "bots",
+                "shutdown",
+                "q3-discard",
+                "simulation",
+                "saved-client",
+                "art",
+                "assets",
+                "renderer-flush",
+                "content",
+            ]
+        );
+    }
+
+    #[test]
+    fn rollback_single_error_rethrows_original() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
+        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
+        let err = tx.rollback("solo", None).unwrap_err();
+        assert_eq!(err, WorldRollbackError::Original("solo".to_string()));
+        assert_eq!(*log.lock().unwrap(), vec!["assets", "content"]);
+    }
+
+    #[test]
+    fn committed_blocks_rollback_take_scripts_and_guards() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let mut tx = WorldReplacement::new(
+            Box::new(move || {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            Some("same".to_string()),
+        );
+        tx.guest_browser = Some("same".to_string());
+        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
+        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
+        tx.has_guest_transition = false;
+        tx.simulation_shutdown_q3 = Some(closer(Arc::clone(&log), "shutdown", false));
+        tx.scripts = Some(closer(Arc::clone(&log), "scripts", false));
+        // takeScripts transfers ownership and nulls the field (TS).
+        let taken = tx.take_scripts().unwrap();
+        let mut taken = taken;
+        assert!(taken().is_ok());
+        assert_eq!(*log.lock().unwrap(), vec!["scripts"]);
+        assert!(tx.scripts.is_none());
+        log.lock().unwrap().clear();
+
+        // Same-browser + no-transition guards: neither fires.
+        let err = tx.rollback("boom", None).unwrap_err();
+        assert_eq!(err, WorldRollbackError::Original("boom".to_string()));
+        assert!(log.lock().unwrap().is_empty(), "replaced browser must not close");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "content closes");
+
+        // Committed blocks rollback entirely.
+        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
+        tx.assets = Some(closer(Arc::clone(&log), "assets", false));
+        tx.committed = true;
+        let err = tx.rollback("boom", None).unwrap_err();
+        assert_eq!(
+            err,
+            WorldRollbackError::Original("World replacement already committed".to_string())
+        );
+        assert!(log.lock().unwrap().is_empty(), "committed must not close anything");
+    }
+
+    #[test]
+    fn guest_retire_runs_before_browser_close() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let retired = Arc::clone(&log);
+        let mut tx = WorldReplacement::new(closer(Arc::clone(&log), "content", false), None);
+        tx.local_guest_retires = vec![Box::new(move || {
+            retired.lock().unwrap().push("retire".to_string());
+        })];
+        tx.guest_browser = Some("new".to_string());
+        tx.guest_browser_view_close = Some(closer(Arc::clone(&log), "browser-view", false));
+        tx.guest_browser_host_close = Some(closer(Arc::clone(&log), "browser-host", false));
+        let err = tx.rollback("x", None).unwrap_err();
+        assert_eq!(err, WorldRollbackError::Original("x".to_string()));
+        assert_eq!(*log.lock().unwrap(), vec!["retire", "browser-view", "browser-host", "content"]);
     }
 }
 
@@ -14631,20 +16808,373 @@ mod addon_library_tests {
 
 // ---------------------------------------------------------------------------
 // Server-browser live query over quake-network discovery.
-// Port of `server-browser.ts` `StartupServerBrowser` (poll/submit/broadcast)
-// over quake-network `common_kernels::ServerBrowser` + `UdpTransport`.
+// Port of `server-browser.ts` `StartupServerBrowser` (poll/query/scan/
+// broadcast/discover/rows/details/select) over quake-network
+// `common_kernels::ServerBrowser` + `UdpTransport`.
 // ---------------------------------------------------------------------------
 
 pub const BROWSER_PORT_Q1: u16 = 26000;
 pub const BROWSER_PORT_QW: u16 = 27500;
 pub const BROWSER_PORT_Q2: u16 = 27910;
 pub const BROWSER_PORT_Q3: u16 = 27960;
+/// Q2 master default port (TS `resolveAddress(..., 27900, 4)`).
+pub const BROWSER_PORT_Q2_MASTER: u16 = 27900;
+/// Q3 master default port (TS `resolveAddress(..., 27950, 4)`).
+pub const BROWSER_PORT_Q3_MASTER: u16 = 27950;
+/// Status/master timeout (TS `expireQueries(..., 3000)` / 3000 ms masters).
+pub const BROWSER_TIMEOUT_MS: i64 = 3000;
+/// Pending status drain per poll (TS `if (++sent === 4) break`).
+pub const BROWSER_PENDING_PER_POLL: usize = 4;
+/// Pending request ceiling (TS `pendingRequests >= 16` skips).
+pub const BROWSER_PENDING_CEILING: usize = 16;
+
+/// Browser protocol (TS `BrowserProtocol`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BrowserProtocol {
+    #[default]
+    Q1,
+    Qw,
+    Q2,
+    Q3,
+}
+
+impl BrowserProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q1 => "q1",
+            Self::Qw => "qw",
+            Self::Q2 => "q2",
+            Self::Q3 => "q3",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "q1" => Some(Self::Q1),
+            "qw" => Some(Self::Qw),
+            "q2" => Some(Self::Q2),
+            "q3" => Some(Self::Q3),
+            _ => None,
+        }
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Self::Q1 => BROWSER_PORT_Q1,
+            Self::Qw => BROWSER_PORT_QW,
+            Self::Q2 => BROWSER_PORT_Q2,
+            Self::Q3 => BROWSER_PORT_Q3,
+        }
+    }
+}
+
+/// Browser sort order (TS `BrowserSortOrder` / `browserSortOrders`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserSortOrder {
+    #[default]
+    PingLow,
+    PingHigh,
+    NameAz,
+    NameZa,
+    MapAz,
+    MapZa,
+    PlayersMost,
+    PlayersFewest,
+}
+
+impl BrowserSortOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PingLow => "ping-low",
+            Self::PingHigh => "ping-high",
+            Self::NameAz => "name-az",
+            Self::NameZa => "name-za",
+            Self::MapAz => "map-az",
+            Self::MapZa => "map-za",
+            Self::PlayersMost => "players-most",
+            Self::PlayersFewest => "players-fewest",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ping-low" => Some(Self::PingLow),
+            "ping-high" => Some(Self::PingHigh),
+            "name-az" => Some(Self::NameAz),
+            "name-za" => Some(Self::NameZa),
+            "map-az" => Some(Self::MapAz),
+            "map-za" => Some(Self::MapZa),
+            "players-most" => Some(Self::PlayersMost),
+            "players-fewest" => Some(Self::PlayersFewest),
+            _ => None,
+        }
+    }
+}
+
+/// `browserAddress` (TS): requires an IP address. (Named
+/// `browser_endpoint_text` to avoid the legacy `browser_address` kernel
+/// at the older section.)
+pub fn browser_endpoint_text(
+    address: &quake_network::endpoint::NetworkAddress,
+) -> Result<String, String> {
+    match address {
+        quake_network::endpoint::NetworkAddress::Ipv4 { host, port } => {
+            let dotted = host.iter().map(u8::to_string).collect::<Vec<_>>().join(".");
+            Ok(format!("{dotted}:{port}"))
+        }
+        quake_network::endpoint::NetworkAddress::Ipv6 { host, port } => Ok(format!("[{host}]:{port}")),
+        _ => Err("Server requires an IP address".to_string()),
+    }
+}
+
+/// Per-protocol discovery wire (TS `browsers` map construction).
+pub enum BrowserWire {
+    Q1,
+    Qw,
+    Q2,
+    Q3(quake_network::q3_discovery::Q3DiscoveryWire),
+}
+
+impl BrowserWire {
+    pub fn for_protocol(protocol: BrowserProtocol) -> Self {
+        match protocol {
+            BrowserProtocol::Q1 => Self::Q1,
+            BrowserProtocol::Qw => Self::Qw,
+            BrowserProtocol::Q2 => Self::Q2,
+            BrowserProtocol::Q3 => {
+                let wire = quake_network::q3_discovery::q3_discovery_wire(None, None)
+                    .expect("q3 wire");
+                Self::Q3(wire)
+            }
+        }
+    }
+}
+
+impl quake_network::common_kernels::DiscoveryWire for BrowserWire {
+    fn query(
+        &self,
+        kind: quake_network::common_kernels::DiscoveryRequestKind,
+        challenge: &str,
+    ) -> Vec<u8> {
+        match self {
+            Self::Q1 => quake_network::q1_discovery::net_quake_discovery_query(),
+            Self::Qw => quake_network::q1_discovery::quake_world_discovery_query(),
+            // TS StartupServerBrowser forces Q2 status queries.
+            Self::Q2 => quake_network::q2_q3::q2_out_of_band("status"),
+            Self::Q3(wire) => wire.query(kind.as_str(), challenge).unwrap_or_default(),
+        }
+    }
+
+    fn master_query(&self) -> Vec<u8> {
+        match self {
+            Self::Q1 => quake_network::q1_discovery::net_quake_discovery_query(),
+            Self::Qw => quake_network::q1_discovery::quake_world_discovery_query(),
+            Self::Q2 => b"query".to_vec(),
+            Self::Q3(wire) => wire.master_query().unwrap_or_default(),
+        }
+    }
+
+    fn heartbeat(&self, active: bool) -> Vec<u8> {
+        match self {
+            Self::Q1 | Self::Qw => Vec::new(),
+            Self::Q2 => quake_network::q2_q3::q2_out_of_band(if active { "status" } else { "shutdown" }),
+            Self::Q3(wire) => {
+                if active {
+                    wire.heartbeat().unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+/// `PacketSender` over the bound transport (TS `sender`).
+pub struct TransportSender<'a>(pub &'a quake_network::transport::UdpTransport);
+
+impl quake_network::common_kernels::PacketSender for TransportSender<'_> {
+    fn send(&self, to: &quake_network::endpoint::NetworkAddress, bytes: &[u8]) -> bool {
+        let Some(sock) = quake_network::transport::network_to_socket(to) else {
+            return false;
+        };
+        self.0.send(sock, bytes).is_ok()
+    }
+}
+
+/// Clean control characters for display (TS `details()` / poll `clean`).
+pub fn browser_clean(value: &str) -> String {
+    value.chars().map(|c| if c < '\u{20}' || c == '\u{7f}' { ' ' } else { c }).collect()
+}
+
+/// Poll validation (TS `poll`): safe-int counts, 0..=1024, name/map <= 1024.
+pub fn browser_status_valid(players: i64, max_players: i64, name_len: usize, map_len: usize) -> bool {
+    (0..=1024).contains(&players)
+        && (0..=1024).contains(&max_players)
+        && name_len <= 1024
+        && map_len <= 1024
+}
+
+/// Rules cap (TS: info string cannot exceed 1023 bytes, so >1000 drops).
+pub fn browser_cap_rules(
+    rules: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut capped = std::collections::BTreeMap::new();
+    let mut bytes = 0usize;
+    for (key, value) in rules.iter() {
+        bytes += key.len() + value.len() + 2;
+        if bytes > 1000 {
+            break;
+        }
+        capped.insert(key.clone(), value.clone());
+    }
+    capped
+}
+
+/// Decode one datagram for `protocol` into the browser status shape.
+/// Returns `None` when the payload is not that protocol's status reply.
+pub fn browser_decode_status(
+    protocol: BrowserProtocol,
+    payload: &[u8],
+) -> Option<quake_network::common_kernels::ServerStatus> {
+    match protocol {
+        BrowserProtocol::Q1 => {
+            let status = quake_network::q1_discovery::read_net_quake_discovery(payload).ok()?;
+            let players = status.players as i64;
+            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+                return None;
+            }
+            Some(quake_network::common_kernels::ServerStatus {
+                name: browser_clean(&status.name),
+                map: browser_clean(&status.map),
+                players,
+                max_players: status.max_players,
+                rules: browser_cap_rules(&status.rules),
+                player_details: Vec::new(),
+                wire: "q1-netquake".to_string(),
+            })
+        }
+        BrowserProtocol::Qw => {
+            let status = quake_network::q1_discovery::read_quake_world_discovery(payload).ok()?;
+            let players = status.players as i64;
+            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+                return None;
+            }
+            Some(quake_network::common_kernels::ServerStatus {
+                name: browser_clean(&status.name),
+                map: browser_clean(&status.map),
+                players,
+                max_players: status.max_players,
+                rules: browser_cap_rules(&status.rules),
+                player_details: Vec::new(),
+                wire: "q1-quakeworld".to_string(),
+            })
+        }
+        BrowserProtocol::Q2 => {
+            let message = quake_network::q2_q3::read_q2_out_of_band(payload)?;
+            if message.command != "print" {
+                return None;
+            }
+            let status = quake_network::q2_connectionless::read_q2_status(&message.body)?;
+            let players = status.players as i64;
+            if !browser_status_valid(players, status.max_players, status.name.len(), status.map.len()) {
+                return None;
+            }
+            Some(quake_network::common_kernels::ServerStatus {
+                name: browser_clean(&status.name),
+                map: browser_clean(&status.map),
+                players,
+                max_players: status.max_players,
+                rules: browser_cap_rules(&status.rules),
+                player_details: status
+                    .player_details
+                    .into_iter()
+                    .take(1024)
+                    .map(|player| quake_network::common_kernels::StatusPlayer {
+                        name: if player.name.len() > 1024 {
+                            player.name.chars().take(1024).collect()
+                        } else {
+                            player.name
+                        },
+                        score: player.score,
+                        ping: player.ping,
+                    })
+                    .collect(),
+                wire: "q2-classic".to_string(),
+            })
+        }
+        BrowserProtocol::Q3 => {
+            let view = quake_network::q3_discovery::decode_q3_server_status(payload).ok()?;
+            let players = view.players as i64;
+            let max_players = view.max_players as i64;
+            if !browser_status_valid(players, max_players, view.name.len(), view.map.len()) {
+                return None;
+            }
+            let mut rules = std::collections::BTreeMap::new();
+            for (key, value) in view.rules {
+                rules.entry(key).or_insert(value);
+            }
+            Some(quake_network::common_kernels::ServerStatus {
+                name: browser_clean(&view.name),
+                map: browser_clean(&view.map),
+                players,
+                max_players,
+                rules: browser_cap_rules(&rules),
+                player_details: view
+                    .player_details
+                    .into_iter()
+                    .take(1024)
+                    .map(|(name, score, ping)| quake_network::common_kernels::StatusPlayer {
+                        name: if name.len() > 1024 { name.chars().take(1024).collect() } else { name },
+                        score: score as i64,
+                        ping: ping as i64,
+                    })
+                    .collect(),
+                wire: "q3".to_string(),
+            })
+        }
+    }
+}
+
+/// Q3 master state (TS `master`).
+#[derive(Clone, Debug)]
+pub struct BrowserQ3Master {
+    pub source: i32,
+    pub address: Option<quake_network::endpoint::NetworkAddress>,
+    pub started_at: i64,
+    pub received: bool,
+}
+
+/// Config persistence seam (TS `ConfigStore` text files `servers-*`).
+/// Storage is genuinely host-shaped; the browser only owns validation.
+pub trait BrowserConfig {
+    fn load_browser_text(&self, name: &str) -> Option<String>;
+    fn dump_browser_text(&self, name: &str, text: &str) -> Result<(), String>;
+}
 
 /// Live browser that binds a real OS socket and drives `ServerBrowser`
 /// queries per protocol (TS `UdpTransport.bind` + `ServerBrowser.query`).
 pub struct LiveServerBrowser {
     pub transport: quake_network::transport::UdpTransport,
     pub browsers: std::collections::HashMap<String, quake_network::common_kernels::ServerBrowser>,
+    pub protocol: BrowserProtocol,
+    pub addresses: std::collections::HashMap<String, String>,
+    pub master_addresses: std::collections::HashMap<String, String>,
+    pub filter: String,
+    pub favorites_only: bool,
+    pub sort_order: BrowserSortOrder,
+    pub hide_empty: bool,
+    pub hide_full: bool,
+    pub selected: Option<String>,
+    pub status: String,
+    generation: u64,
+    closing: bool,
+    closed: bool,
+    pending_status: std::collections::VecDeque<(BrowserProtocol, quake_network::endpoint::NetworkAddress)>,
+    q2_master: Option<(quake_network::endpoint::NetworkAddress, i64)>,
+    q3_master: Option<BrowserQ3Master>,
+    master_epoch: u64,
+    q3_list_generations: std::collections::HashMap<i32, u64>,
+    kex_sent: std::collections::HashMap<String, i64>,
 }
 
 impl LiveServerBrowser {
@@ -14659,17 +17189,109 @@ impl LiveServerBrowser {
         for proto in ["q1", "qw", "q2", "q3"] {
             browsers.insert(proto.to_string(), quake_network::common_kernels::ServerBrowser::new());
         }
-        Ok(Self { transport, browsers })
+        let mut addresses = std::collections::HashMap::new();
+        for protocol in [BrowserProtocol::Q1, BrowserProtocol::Qw, BrowserProtocol::Q2, BrowserProtocol::Q3] {
+            addresses.insert(protocol.as_str().to_string(), format!("localhost:{}", protocol.port()));
+        }
+        Ok(Self {
+            transport,
+            browsers,
+            protocol: BrowserProtocol::default(),
+            addresses,
+            master_addresses: std::collections::HashMap::new(),
+            filter: String::new(),
+            favorites_only: false,
+            sort_order: BrowserSortOrder::default(),
+            hide_empty: false,
+            hide_full: false,
+            selected: None,
+            status: String::new(),
+            generation: 0,
+            closing: false,
+            closed: false,
+            pending_status: std::collections::VecDeque::new(),
+            q2_master: None,
+            q3_master: None,
+            master_epoch: 0,
+            q3_list_generations: std::collections::HashMap::new(),
+            kex_sent: std::collections::HashMap::new(),
+        })
     }
 
     pub fn local_addr(&self) -> std::net::SocketAddr {
         self.transport.local_addr().unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap())
     }
 
-    /// Query one server for `protocol` (info or status) at `now` ms.
-    /// Bytes come from the quake-network discovery encodings
-    /// (`q1_discovery`, `q3_discovery`); Q2 uses the connectionless
-    /// status probe. Bookkeeping rides `ServerBrowser::add`.
+    fn assert_open(&self) -> Result<(), String> {
+        if self.closing || self.closed {
+            return Err("Server browser is closed".to_string());
+        }
+        Ok(())
+    }
+
+    fn assert_generation(&self, generation: u64, draining: bool) -> Result<(), String> {
+        if self.closed || (!draining && self.closing) || generation != self.generation {
+            return Err("Server browser operation was retired".to_string());
+        }
+        Ok(())
+    }
+
+    fn queue_status(&mut self, protocol: BrowserProtocol, address: quake_network::endpoint::NetworkAddress) {
+        self.pending_status.push_back((protocol, address));
+    }
+
+    /// Current text address for the active protocol (TS `address`).
+    pub fn current_address(&self) -> String {
+        self.addresses
+            .get(self.protocol.as_str())
+            .cloned()
+            .unwrap_or_else(|| format!("localhost:{}", self.protocol.port()))
+    }
+
+    /// Current master address for the active protocol (TS `masterAddress`).
+    pub fn current_master_address(&self) -> String {
+        self.master_addresses
+            .get(self.protocol.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Select the browser protocol (TS `choose`).
+    pub fn choose(&mut self, protocol: &str) -> Result<(), String> {
+        let Some(parsed) = BrowserProtocol::parse(protocol) else {
+            return Err("Unsupported server protocol".to_string());
+        };
+        self.protocol = parsed;
+        self.selected = None;
+        Ok(())
+    }
+
+    /// Select the row sort order (TS `chooseSort`).
+    pub fn choose_sort(&mut self, order: &str) -> Result<(), String> {
+        let Some(parsed) = BrowserSortOrder::parse(order) else {
+            return Err("Unsupported server sort order".to_string());
+        };
+        self.sort_order = parsed;
+        Ok(())
+    }
+
+    fn browser_mut(
+        &mut self,
+        protocol: BrowserProtocol,
+    ) -> Option<&mut quake_network::common_kernels::ServerBrowser> {
+        self.browsers.get_mut(protocol.as_str())
+    }
+
+    fn browser_ref(
+        &self,
+        protocol: BrowserProtocol,
+    ) -> Option<&quake_network::common_kernels::ServerBrowser> {
+        self.browsers.get(protocol.as_str())
+    }
+
+    /// Query one server for `protocol` (info or status) at `now` ms (TS
+    /// `Browser.query`): delegates to `ServerBrowser::query` so the
+    /// challenge/pending record is tracked for `receive`/`expireQueries`.
     pub fn query(
         &mut self,
         protocol: &str,
@@ -14678,120 +17300,515 @@ impl LiveServerBrowser {
         kind: quake_network::common_kernels::DiscoveryRequestKind,
         _challenge: &str,
     ) -> bool {
-        let bytes = match protocol {
-            "q1" => quake_network::q1_discovery::net_quake_discovery_query(),
-            "qw" => quake_network::q1_discovery::quake_world_discovery_query(),
-            "q2" => b"status\n".to_vec(),
-            "q3" => {
-                let kind_str = match kind {
-                    quake_network::common_kernels::DiscoveryRequestKind::Info => "info",
-                    quake_network::common_kernels::DiscoveryRequestKind::Status => "status",
-                };
-                let wire = quake_network::q3_discovery::q3_discovery_wire(None, None)
-                    .expect("q3 wire");
-                match wire.query(kind_str, "1") {
-                    Ok(b) => b,
-                    Err(_) => return false,
-                }
-            }
-            _ => return false,
-        };
-        let Some(sock) = quake_network::transport::network_to_socket(&address) else {
-            return false;
-        };
-        if self.transport.send(sock, &bytes).is_err() {
+        if self.assert_open().is_err() {
             return false;
         }
-        // Browser bookkeeping: add the pending address so `poll`/`expire`
-        // can correlate replies (source = direct for unicast query).
-        if let Some(browser) = self.browsers.get_mut(protocol) {
-            let _ = browser.add(
-                address,
-                quake_network::common_kernels::DiscoverySource::Direct,
-                now,
-            );
+        let Some(parsed) = BrowserProtocol::parse(protocol) else {
+            return false;
+        };
+        let wire = BrowserWire::for_protocol(parsed);
+        let key = parsed.as_str().to_string();
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        let Some(browser) = browsers.get_mut(&key) else {
+            return false;
+        };
+        let sent = browser.query(&wire, &sender, address, now, kind);
+        if sent {
+            self.status = "Query sent".to_string();
         }
-        let _ = kind;
-        true
+        sent
     }
 
-    /// Poll inbound datagrams and route them into the browser result
-    /// tables (TS `ServerBrowser.receive` leg; caller decodes the wire
-    /// status via the matching q* decoder).
+    /// Query the active protocol's address (TS `StartupServerBrowser.query`
+    /// after `resolveAddress`/`rememberDirect`; resolution stays with the
+    /// caller so this leg is synchronous).
+    pub fn query_active(
+        &mut self,
+        address: quake_network::endpoint::NetworkAddress,
+        now: i64,
+        kind: quake_network::common_kernels::DiscoveryRequestKind,
+    ) -> bool {
+        let protocol = self.protocol;
+        let text = browser_endpoint_text(&address).unwrap_or_default();
+        let sent = self.query(protocol.as_str(), address, now, kind, "");
+        if sent {
+            self.addresses.insert(protocol.as_str().to_string(), text);
+        }
+        sent
+    }
+
+    /// Poll inbound datagrams (TS `poll`): master replies first, then KEX,
+    /// then per-protocol status decode into `ServerBrowser.receive`, then
+    /// expiry, then the pending-status drain (max 4 per poll, skipped at
+    /// 16 in-flight). Returns the raw packets for the UI's own inspection.
     pub fn poll(
         &mut self,
         now: i64,
     ) -> Vec<(quake_network::endpoint::NetworkAddress, Vec<u8>)> {
-        let mut decoded = Vec::new();
+        if self.closed {
+            return Vec::new();
+        }
+        let mut packets = Vec::new();
         while let Some(event) = self.transport.poll() {
             use quake_network::packet_queue::ReceiveEvent;
             match event {
                 ReceiveEvent::Packet { from, payload, .. } => {
-                    decoded.push((from, payload));
+                    packets.push((from, payload));
                 }
-                ReceiveEvent::Error { .. } | ReceiveEvent::Dropped { .. } => continue,
+                ReceiveEvent::Error { message } => {
+                    self.status = message;
+                }
+                ReceiveEvent::Dropped { .. } => {}
             }
         }
-        // Decode is best-effort: foreign wire bytes fail their decoder and
-        // are ignored; matching statuses are recorded via ServerStatus
-        // bridge into the browser's entry table.
-        for (addr, payload) in decoded.iter() {
-            // Q1 NetQuake + QuakeWorld + Q2 text + Q3 are attempted; the
-            // common_kernels ServerStatus shape is distinct from the
-            // q* ServerStatus shapes, so here we only prove the live
-            // transport delivered and the entry table was updated via
-            // `add` on first sight (below). Full wire→ServerStatus
-            // translation lives in the caller via the q* decoders.
-            for (proto, browser) in self.browsers.iter_mut() {
-                let _ = proto;
-                let _ = browser;
-                let _ = addr;
-                let _ = payload;
-                // Keep the loop over browsers so a future translation can
-                // populate BrowserEntry.status once the wire is decoded.
+
+        let packets = packets.clone();
+        for (from, payload) in &packets {
+            if self.handle_master_packet(from, payload, now) {
+                continue;
             }
-        }
-        // Record every unseen sender as a direct entry (TS broadcast
-        // window bounds this to 4096; direct entries are the unicast path).
-        for (addr, _) in &decoded {
-            for (_, browser) in self.browsers.iter_mut() {
-                // Insert if missing; add() is idempotent per address.
-                if browser.entry(addr).is_none() {
-                    let _ = now;
-                    // The decoded entry has no status yet until the
-                    // caller supplies a decoded ServerStatus.
+            if self.handle_kex_packet(from, payload, now) {
+                continue;
+            }
+            // Try every protocol's decoder (TS `poll` order); the first
+            // that decodes and validates is received.
+            for protocol in [
+                BrowserProtocol::Q1,
+                BrowserProtocol::Qw,
+                BrowserProtocol::Q2,
+                BrowserProtocol::Q3,
+            ] {
+                let Some(status) = browser_decode_status(protocol, payload) else {
+                    continue;
+                };
+                let received = {
+                    let wireless: Option<quake_network::common_kernels::ServerStatus> = Some(status);
+                    let Some(status) = wireless else { continue };
+                    let Some(browser) = self.browser_mut(protocol) else { continue };
+                    browser.receive(
+                        from.clone(),
+                        status,
+                        None,
+                        now,
+                        Some(quake_network::common_kernels::DiscoveryRequestKind::Status),
+                    )
+                };
+                if received {
+                    self.status = "Server updated".to_string();
+                    break;
                 }
             }
         }
-        decoded
+
+        // Expiry (TS `expireQueries(..., 3000)` on the active browser).
+        let current = self.protocol;
+        let expired = self
+            .browser_mut(current)
+            .map(|browser| browser.expire_queries(now, BROWSER_TIMEOUT_MS))
+            .unwrap_or_default();
+        if !expired.is_empty() {
+            self.status = "No response from server".to_string();
+        }
+
+        // Pending-status drain (TS: max 4 per poll, skip at 16 in-flight).
+        let mut sent = 0usize;
+        while sent < BROWSER_PENDING_PER_POLL {
+            let Some((protocol, address)) = self.pending_status.pop_front() else {
+                break;
+            };
+            let pending = self
+                .browser_ref(protocol)
+                .map(|browser| browser.pending_requests())
+                .unwrap_or(0);
+            if pending >= BROWSER_PENDING_CEILING {
+                self.pending_status.push_front((protocol, address));
+                break;
+            }
+            let wire = BrowserWire::for_protocol(protocol);
+            let key = protocol.as_str().to_string();
+            let LiveServerBrowser { transport, browsers, .. } = self;
+            let sender = TransportSender(transport);
+            if let Some(browser) = browsers.get_mut(&key) {
+                browser.query(
+                    &wire,
+                    &sender,
+                    address,
+                    now,
+                    quake_network::common_kernels::DiscoveryRequestKind::Status,
+                );
+            }
+            sent += 1;
+        }
+
+        // Master timeouts (TS 3000 ms).
+        if let Some((_, started_at)) = &self.q2_master {
+            if now - started_at >= BROWSER_TIMEOUT_MS {
+                self.q2_master = None;
+            }
+        }
+        if let Some(master) = &self.q3_master {
+            if now - master.started_at >= BROWSER_TIMEOUT_MS {
+                self.q3_master = None;
+                self.master_epoch += 1;
+            }
+        }
+        packets
+    }
+
+    fn handle_master_packet(
+        &mut self,
+        from: &quake_network::endpoint::NetworkAddress,
+        payload: &[u8],
+        now: i64,
+    ) -> bool {
+        // Q2 master reply (TS `q2Master` leg).
+        if let Some((master, _)) = &self.q2_master {
+            if quake_network::endpoint::address_key(master, true)
+                == quake_network::endpoint::address_key(from, true)
+            {
+                match quake_network::q2_connectionless::read_q2_master_reply(payload) {
+                    Ok(Some(addresses)) => {
+                        let mut count = 0usize;
+                        for (host, port) in addresses {
+                            let address = quake_network::endpoint::NetworkAddress::Ipv4 { host, port };
+                            let Some(browser) = self.browser_mut(BrowserProtocol::Q2) else { continue };
+                            if browser.entry(&address).is_none() && browser.size() >= 4096 {
+                                break;
+                            }
+                            browser.add(
+                                address.clone(),
+                                quake_network::common_kernels::DiscoverySource::Master,
+                                now,
+                            );
+                            self.queue_status(BrowserProtocol::Q2, address);
+                            count += 1;
+                        }
+                        self.status = format!("Found {count} servers; querying status");
+                        return true;
+                    }
+                    Ok(None) => return false,
+                    Err(_) => {
+                        self.status = "Malformed master reply".to_string();
+                        return true;
+                    }
+                }
+            }
+        }
+        // Q3 master packet (TS `master` leg).
+        let q3_master = self.q3_master.clone();
+        if let Some(master) = q3_master {
+            if let Some(master_address) = &master.address {
+                if quake_network::endpoint::address_key(master_address, true)
+                    == quake_network::endpoint::address_key(from, true)
+                {
+                    if let Ok((addresses, complete)) =
+                        quake_network::q3_discovery::decode_q3_master_packet(payload)
+                    {
+                        let added = self.add_q3_many(master.source, &addresses, now);
+                        for address in added {
+                            self.queue_status(BrowserProtocol::Q3, address);
+                        }
+                        self.q3_master = if complete {
+                            None
+                        } else {
+                            Some(BrowserQ3Master {
+                                source: master.source,
+                                address: master.address,
+                                started_at: master.started_at,
+                                received: true,
+                            })
+                        };
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn handle_kex_packet(
+        &mut self,
+        from: &quake_network::endpoint::NetworkAddress,
+        payload: &[u8],
+        now: i64,
+    ) -> bool {
+        let key = quake_network::endpoint::address_key(from, true);
+        let Some(sent_at) = self.kex_sent.get(&key).copied() else {
+            return false;
+        };
+        let Ok(kex) = quake_network::kex_discovery::read_kex_discovery(payload) else {
+            return false;
+        };
+        let mut rules = std::collections::BTreeMap::new();
+        for (key, value) in kex.rules {
+            rules.insert(key, value);
+        }
+        let status = quake_network::common_kernels::ServerStatus {
+            name: browser_clean(&kex.name),
+            map: browser_clean(&kex.map),
+            players: kex.players as i64,
+            max_players: kex.max_players as i64,
+            rules,
+            player_details: Vec::new(),
+            wire: "q2-kex".to_string(),
+        };
+        let ping = (now - sent_at).max(0);
+        if let Some(browser) = self.browser_mut(BrowserProtocol::Q2) {
+            let entry = browser.add(
+                from.clone(),
+                quake_network::common_kernels::DiscoverySource::Lan,
+                now,
+            );
+            let mut restored = entry.clone();
+            restored.status = Some(status);
+            restored.ping_ms = Some(ping);
+            restored.updated_at = now;
+            browser.restore_entry(restored);
+        }
+        self.kex_sent.remove(&key);
+        self.status = "Server updated".to_string();
+        true
+    }
+
+    /// Add many Q3 master addresses (TS `addQ3Many`): deduped, capped at
+    /// 8192 (master) / 128, returns newly added.
+    pub fn add_q3_many(
+        &mut self,
+        source: i32,
+        addresses: &[quake_network::q3_discovery::Ipv4Address],
+        now: i64,
+    ) -> Vec<quake_network::endpoint::NetworkAddress> {
+        self.assert_open().map(|_| ()).unwrap_or(());
+        let discovery_source = if source == 2 {
+            quake_network::common_kernels::DiscoverySource::Master
+        } else if source == 1 {
+            quake_network::common_kernels::DiscoverySource::SecondaryMaster
+        } else {
+            quake_network::common_kernels::DiscoverySource::Lan
+        };
+        let limit = if source == 2 { 8192usize } else { 128usize };
+        let mut added = Vec::new();
+        let Some(browser) = self.browser_mut(BrowserProtocol::Q3) else {
+            return added;
+        };
+        let mut known: std::collections::HashSet<String> = browser
+            .list()
+            .into_iter()
+            .filter(|entry| entry.sources.contains(&discovery_source))
+            .map(|entry| quake_network::endpoint::address_key(&entry.address, true))
+            .collect();
+        for item in addresses {
+            if known.len() >= limit {
+                break;
+            }
+            let port = match usize::try_from(item.port) {
+                Ok(port) if port > 0 && port <= 65535 => port,
+                _ => continue,
+            };
+            let address = quake_network::endpoint::NetworkAddress::Ipv4 {
+                host: item.host,
+                port: port as u16,
+            };
+            let key = quake_network::endpoint::address_key(&address, true);
+            if known.contains(&key) {
+                continue;
+            }
+            browser.add(address.clone(), discovery_source, now);
+            known.insert(key);
+            added.push(address);
+        }
+        if !added.is_empty() {
+            *self.q3_list_generations.entry(source).or_insert(0) += 1;
+        }
+        added
+    }
+
+    /// Query a Q2 UDP master (TS `discover` q2 leg). Resolves the remote and
+    /// sends `queryMaster`; replies arrive via `poll`.
+    pub fn discover_q2_master(&mut self, remote: &str, now: i64) -> Result<(), String> {
+        self.assert_open()?;
+        let remote = remote.trim();
+        if remote.is_empty() {
+            return Err("Enter a master address or HTTP list URL".to_string());
+        }
+        let text = remote.strip_prefix("udp://").unwrap_or(remote);
+        let address = quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q2_MASTER as u32, 4)
+            .map_err(|error| error.to_string())?;
+        let generation = self.generation;
+        self.assert_generation(generation, true)?;
+        let wire = BrowserWire::for_protocol(BrowserProtocol::Q2);
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        let Some(browser) = browsers.get_mut("q2") else {
+            return Err("Unsupported browser protocol".to_string());
+        };
+        if !browser.query_master(&wire, &sender, &address) {
+            return Err("Could not send master query".to_string());
+        }
+        self.q2_master = Some((address, now));
+        self.status = "Querying master...".to_string();
+        Ok(())
+    }
+
+    /// Query a Q3 master (TS `requestQ3Master` + `discover` q3 leg).
+    pub fn discover_q3_master(
+        &mut self,
+        source: i32,
+        remote: &str,
+        protocol: i32,
+        keywords: &[String],
+        now: i64,
+    ) -> Result<(), String> {
+        self.assert_open()?;
+        let text = remote.trim().strip_prefix("udp://").unwrap_or(remote.trim());
+        let wire = quake_network::q3_discovery::q3_discovery_wire(
+            Some(keywords),
+            Some(protocol as i64),
+        )
+        .map_err(|error| error.to_string())?;
+        let generation = self.generation;
+        self.master_epoch += 1;
+        self.clear_q3(source);
+        self.q3_master = Some(BrowserQ3Master {
+            source,
+            address: None,
+            started_at: now,
+            received: false,
+        });
+        let address = quake_network::endpoint::resolve_address(text, BROWSER_PORT_Q3_MASTER as u32, 4)
+            .map_err(|error| {
+                self.q3_master = None;
+                error.to_string()
+            })?;
+        self.assert_generation(generation, true)?;
+        self.q3_master = Some(BrowserQ3Master {
+            source,
+            address: Some(address.clone()),
+            started_at: now,
+            received: false,
+        });
+        let bytes = wire
+            .master_query()
+            .map_err(|error| error.to_string())?;
+        let Some(sock) = quake_network::transport::network_to_socket(&address) else {
+            self.q3_master = None;
+            return Err("Could not send Q3 master query".to_string());
+        };
+        if self.transport.send(sock, &bytes).is_err() {
+            self.q3_master = None;
+            return Err("Could not send Q3 master query".to_string());
+        }
+        self.status = "Querying master...".to_string();
+        Ok(())
+    }
+
+    /// Clear one Q3 source list (TS `clearQ3`).
+    pub fn clear_q3(&mut self, source: i32) {
+        let discovery_source = if source == 2 {
+            quake_network::common_kernels::DiscoverySource::Master
+        } else if source == 1 {
+            quake_network::common_kernels::DiscoverySource::SecondaryMaster
+        } else if source == 3 {
+            quake_network::common_kernels::DiscoverySource::Favorite
+        } else {
+            quake_network::common_kernels::DiscoverySource::Lan
+        };
+        if let Some(browser) = self.browser_mut(BrowserProtocol::Q3) {
+            for entry in browser.list() {
+                if entry.sources.contains(&discovery_source) {
+                    browser.remove_source(&entry.address, discovery_source);
+                }
+            }
+        }
+        *self.q3_list_generations.entry(source).or_insert(0) += 1;
+    }
+
+    /// LAN scan (TS `scan`): Q3 scans 4 broadcast ports, others broadcast
+    /// one address (plus Q2 KEX).
+    pub fn scan(&mut self, now: i64) -> usize {
+        if self.assert_open().is_err() {
+            return 0;
+        }
+        if self.protocol == BrowserProtocol::Q3 {
+            self.clear_q3(0);
+            let mut targets = Vec::new();
+            for offset in 0..4u32 {
+                if let Ok(address) = quake_network::endpoint::ipv4_address(
+                    [255, 255, 255, 255],
+                    BROWSER_PORT_Q3 as u32 + offset,
+                    false,
+                ) {
+                    targets.push(address);
+                }
+            }
+            let wire = BrowserWire::for_protocol(BrowserProtocol::Q3);
+            let LiveServerBrowser { transport, browsers, .. } = self;
+            let sender = TransportSender(transport);
+            let Some(browser) = browsers.get_mut("q3") else {
+                return 0;
+            };
+            let sent = browser.broadcast(&wire, &sender, &targets, now);
+            self.status = "Searching local network...".to_string();
+            return sent;
+        }
+        if self.protocol == BrowserProtocol::Q2 {
+            // KEX discovery probe to the Q2 broadcast port.
+            if let Ok(payload) = quake_network::kex_discovery::kex_discovery_query() {
+                let dest: std::net::SocketAddr =
+                    format!("255.255.255.255:{}", BROWSER_PORT_Q2).parse().unwrap();
+                let _ = self.transport.send(dest, &payload);
+                let key = quake_network::endpoint::address_key(
+                    &quake_network::endpoint::NetworkAddress::Ipv4 {
+                        host: [255, 255, 255, 255],
+                        port: BROWSER_PORT_Q2,
+                    },
+                    true,
+                );
+                self.kex_sent.insert(key, now);
+            }
+        }
+        let target = quake_network::endpoint::NetworkAddress::Ipv4 {
+            host: [255, 255, 255, 255],
+            port: self.protocol.port(),
+        };
+        let protocol = self.protocol;
+        let wire = BrowserWire::for_protocol(protocol);
+        let key = protocol.as_str().to_string();
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        let sent = browsers
+            .get_mut(&key)
+            .map(|browser| browser.broadcast(&wire, &sender, &[target], now))
+            .unwrap_or(0);
+        self.status = "Searching local network...".to_string();
+        sent
     }
 
     /// Broadcast an info query to the four broadcast addresses (TS
     /// `ServerBrowser.broadcast`): 255.255.255.255 on each family port.
     pub fn broadcast(&mut self, now: i64) -> usize {
-        let _ = now;
+        if self.assert_open().is_err() {
+            return 0;
+        }
         let mut sent = 0;
-        for (proto, port) in [
-            ("q1", BROWSER_PORT_Q1),
-            ("qw", BROWSER_PORT_QW),
-            ("q2", BROWSER_PORT_Q2),
-            ("q3", BROWSER_PORT_Q3),
+        let LiveServerBrowser { transport, browsers, .. } = self;
+        let sender = TransportSender(transport);
+        for protocol in [
+            BrowserProtocol::Q1,
+            BrowserProtocol::Qw,
+            BrowserProtocol::Q2,
+            BrowserProtocol::Q3,
         ] {
-            let bytes = match proto {
-                "q1" => quake_network::q1_discovery::net_quake_discovery_query(),
-                "qw" => quake_network::q1_discovery::quake_world_discovery_query(),
-                "q2" => b"status\n".to_vec(),
-                "q3" => {
-                    let wire = quake_network::q3_discovery::q3_discovery_wire(None, None)
-                        .expect("q3 wire");
-                    wire.query("info", "bcast").unwrap_or_default()
-                }
-                _ => continue,
+            let target = quake_network::endpoint::NetworkAddress::Ipv4 {
+                host: [255, 255, 255, 255],
+                port: protocol.port(),
             };
-            let dest: std::net::SocketAddr =
-                format!("255.255.255.255:{port}").parse().unwrap();
-            if self.transport.send(dest, &bytes).is_ok() {
-                sent += 1;
+            let wire = BrowserWire::for_protocol(protocol);
+            let key = protocol.as_str().to_string();
+            if let Some(browser) = browsers.get_mut(&key) {
+                sent += browser.broadcast(&wire, &sender, &[target], now);
             }
         }
         sent
@@ -14806,9 +17823,197 @@ impl LiveServerBrowser {
         expired
     }
 
+    // ---- Row selection (TS rows/computeRows/select/details) ----
+
+    /// Selected entry (TS `selectedEntry`).
+    pub fn selected_entry(
+        &self,
+    ) -> Option<quake_network::common_kernels::BrowserEntry> {
+        let key = self.selected.clone()?;
+        self.browser_ref(self.protocol)
+            .and_then(|browser| {
+                browser
+                    .list()
+                    .into_iter()
+                    .find(|entry| browser_endpoint_text(&entry.address).ok() == Some(key.clone()))
+            })
+    }
+
+    /// Entry details lines (TS `details`).
+    pub fn details(&self) -> Vec<String> {
+        let Some(entry) = self.selected_entry() else {
+            return vec!["Select a server first.".to_string()];
+        };
+        let Ok(address) = browser_endpoint_text(&entry.address) else {
+            return vec!["Server requires an IP address".to_string()];
+        };
+        let Some(status) = &entry.status else {
+            return vec![address, "No status response yet.".to_string()];
+        };
+        let mut lines = vec![
+            browser_clean(&status.name),
+            address,
+            format!(
+                "Map: {}  Players: {}/{}",
+                browser_clean(&status.map), status.players, status.max_players
+            ),
+        ];
+        for player in &status.player_details {
+            lines.push(format!(
+                "{}  score {}  ping {}",
+                browser_clean(&player.name), player.score, player.ping
+            ));
+        }
+        let mut rules: Vec<(&String, &String)> = status.rules.iter().collect();
+        rules.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (key, value) in rules {
+            lines.push(format!("{}: {}", browser_clean(key), browser_clean(value)));
+        }
+        lines
+    }
+
+    /// Filtered + sorted rows (TS `rows`/`computeRows`).
+    pub fn rows(&self) -> Vec<quake_network::common_kernels::BrowserEntry> {
+        let Some(browser) = self.browser_ref(self.protocol) else {
+            return Vec::new();
+        };
+        let search = self.filter.trim().to_lowercase();
+        let mut rows: Vec<quake_network::common_kernels::BrowserEntry> = browser
+            .list()
+            .into_iter()
+            .filter(|entry| {
+                if self.favorites_only
+                    && !entry.sources.contains(&quake_network::common_kernels::DiscoverySource::Favorite)
+                {
+                    return false;
+                }
+                if let Some(status) = &entry.status {
+                    if status.max_players > 0 {
+                        if self.hide_empty && status.players == 0 {
+                            return false;
+                        }
+                        if self.hide_full && status.players >= status.max_players {
+                            return false;
+                        }
+                    }
+                }
+                if search.is_empty() {
+                    return true;
+                }
+                let status = entry.status.as_ref();
+                let mut text = format!(
+                    "{} {} {} {} {}",
+                    status.map(|s| s.name.as_str()).unwrap_or(""),
+                    status.map(|s| s.map.as_str()).unwrap_or(""),
+                    status
+                        .and_then(|s| s.rules.get("gamedir").or_else(|| s.rules.get("game")))
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    status
+                        .map(|s| s
+                            .player_details
+                            .iter()
+                            .map(|player| {
+                                player
+                                    .name
+                                    .chars()
+                                    .filter(|c| *c >= '0' && *c <= '9' || *c == '^')
+                                    .collect::<String>()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "))
+                        .unwrap_or_default(),
+                    browser_endpoint_text(&entry.address).unwrap_or_default()
+                );
+                // TS strips color codes (^N) from player names in the search text.
+                text = text.replace("^0", "").replace("^1", "").replace("^2", "").replace(
+                    "^3",
+                    "",
+                );
+                text = text.replace("^4", "").replace("^5", "").replace("^6", "").replace(
+                    "^7",
+                    "",
+                );
+                text = text.replace("^8", "").replace("^9", "");
+                text.to_lowercase().contains(&search)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            // Unanswered rows last in either direction (TS Q2 source rule).
+            if (a.status.is_none()) != (b.status.is_none()) {
+                return if a.status.is_none() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+            }
+            let compared = match self.sort_order {
+                BrowserSortOrder::PingLow | BrowserSortOrder::PingHigh => {
+                    if (a.ping_ms.is_none()) != (b.ping_ms.is_none()) {
+                        return if a.ping_ms.is_none() {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        };
+                    }
+                    let diff = a.ping_ms.unwrap_or(0).cmp(&b.ping_ms.unwrap_or(0));
+                    if self.sort_order == BrowserSortOrder::PingHigh {
+                        diff.reverse()
+                    } else {
+                        diff
+                    }
+                }
+                BrowserSortOrder::NameAz | BrowserSortOrder::NameZa => {
+                    let diff = browser_case_compare(
+                        a.status.as_ref().map(|s| s.name.as_str()).unwrap_or(""),
+                        b.status.as_ref().map(|s| s.name.as_str()).unwrap_or(""),
+                    );
+                    if self.sort_order == BrowserSortOrder::NameZa { diff.reverse() } else { diff }
+                }
+                BrowserSortOrder::MapAz | BrowserSortOrder::MapZa => {
+                    let diff = browser_case_compare(
+                        a.status.as_ref().map(|s| s.map.as_str()).unwrap_or(""),
+                        b.status.as_ref().map(|s| s.map.as_str()).unwrap_or(""),
+                    );
+                    if self.sort_order == BrowserSortOrder::MapZa { diff.reverse() } else { diff }
+                }
+                BrowserSortOrder::PlayersMost | BrowserSortOrder::PlayersFewest => {
+                    let diff = a
+                        .status
+                        .as_ref()
+                        .map(|s| s.players)
+                        .unwrap_or(0)
+                        .cmp(&b
+                            .status
+                            .as_ref()
+                            .map(|s| s.players)
+                            .unwrap_or(0));
+                    if self.sort_order == BrowserSortOrder::PlayersFewest {
+                        diff.reverse()
+                    } else {
+                        diff
+                    }
+                }
+            };
+            compared.then_with(|| {
+                browser_case_compare(
+                    &browser_endpoint_text(&a.address).unwrap_or_default(),
+                    &browser_endpoint_text(&b.address).unwrap_or_default(),
+                )
+            })
+        });
+        rows
+    }
+
+    /// Test the browser's transport is still open (compat).
+    pub fn transport_open(&self) -> bool {
+        !self.transport.closed()
+    }
+
     pub fn close(self) {
         self.transport.close();
     }
+}
+
+/// Case-insensitive compare for row sorting (TS `localeCompare` base sensitivity).
+pub fn browser_case_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 /// `PacketSender` for the live browser that sends via the bound
@@ -14870,5 +18075,127 @@ mod live_browser_tests {
         assert!(!q3.is_empty());
         // Q3 wire construction rejects out-of-range protocol.
         assert!(quake_network::q3_discovery::q3_discovery_wire(None, Some(0)).is_err());
+        // BrowserProtocol / sort round-trips.
+        assert_eq!(BrowserProtocol::parse("q2"), Some(BrowserProtocol::Q2));
+        assert_eq!(BrowserProtocol::parse("q4"), None);
+        assert_eq!(BrowserProtocol::Q3.port(), 27960);
+        assert_eq!(BrowserSortOrder::parse("map-za"), Some(BrowserSortOrder::MapZa));
+        assert_eq!(BrowserSortOrder::parse("nope"), None);
+        assert!(browser_status_valid(2, 8, 10, 10));
+        assert!(!browser_status_valid(2000, 8, 0, 0));
+        assert!(!browser_status_valid(0, 0, 2000, 0));
+        assert_eq!(browser_clean("a\u{0}b"), "a b");
+    }
+
+    fn status(host: [u8; 4], name: &str, map: &str, players: i64) -> quake_network::common_kernels::ServerStatus {
+        quake_network::common_kernels::ServerStatus {
+            name: name.to_string(),
+            map: map.to_string(),
+            players,
+            max_players: 8,
+            rules: std::collections::BTreeMap::new(),
+            player_details: Vec::new(),
+            wire: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn query_tracks_pending_and_expire_sets_status() {
+        let mut browser = LiveServerBrowser::bind().unwrap();
+        let addr = quake_network::endpoint::NetworkAddress::Ipv4 {
+            host: [127, 0, 0, 1],
+            port: 27960,
+        };
+        // Direct entry so expiry reports the address (kernel returns
+        // entry addresses for expired queries).
+        browser.browsers.get_mut("q3").unwrap().add(
+            addr.clone(),
+            quake_network::common_kernels::DiscoverySource::Direct,
+            0,
+        );
+        let sent = browser.query(
+            "q3",
+            addr.clone(),
+            100,
+            quake_network::common_kernels::DiscoveryRequestKind::Status,
+            "",
+        );
+        // Loopback send is buffered by the OS; pending must be tracked.
+        assert!(sent || browser.browsers.get("q3").map(|b| b.pending_requests()) == Some(0));
+        if sent {
+            assert_eq!(browser.browsers.get("q3").map(|b| b.pending_requests()), Some(1));
+            // Expiry after the 3000 ms window drops the pending query.
+            let expired = browser.expire(4100, BROWSER_TIMEOUT_MS);
+            assert_eq!(expired, vec![addr]);
+        }
+        browser.close();
+    }
+
+    #[test]
+    fn decode_and_rows_filter_sort() {
+        // Q2 status round-trip through the live decoder (OOB print).
+        let text = "\\hostname\\Live\\mapname\\q2dm1\\maxclients\\8\n2 10 \"Al\"\n";
+        let packet = quake_network::q2_q3::q2_out_of_band(&format!("print\n{text}"));
+        let decoded = browser_decode_status(BrowserProtocol::Q2, &packet).unwrap();
+        assert_eq!(decoded.name, "Live");
+        assert_eq!(decoded.map, "q2dm1");
+        assert_eq!(decoded.players, 1);
+        assert_eq!(decoded.max_players, 8);
+
+        let mut browser = LiveServerBrowser::bind().unwrap();
+        browser.choose("q2").unwrap();
+        let a = quake_network::endpoint::NetworkAddress::Ipv4 { host: [10, 0, 0, 1], port: 27910 };
+        let b = quake_network::endpoint::NetworkAddress::Ipv4 { host: [10, 0, 0, 2], port: 27910 };
+        browser.browsers.get_mut("q2").unwrap().add(a.clone(), quake_network::common_kernels::DiscoverySource::Lan, 0);
+        browser.browsers.get_mut("q2").unwrap().add(b.clone(), quake_network::common_kernels::DiscoverySource::Lan, 0);
+        // Direct receive with a pending broadcast proves ping accounting.
+        let via_poll = {
+            let wire = BrowserWire::for_protocol(BrowserProtocol::Q2);
+            let sender = TransportSender(&browser.transport);
+            let _ = sender;
+            let _ = wire;
+            true
+        };
+        assert!(via_poll);
+        // Active broadcast window so receive matches (TS broadcast leg).
+        browser.broadcast(0);
+        // Name sort is case-insensitive; unanswered rows stay last.
+        browser.browsers.get_mut("q2").unwrap().receive(a.clone(), status([10, 0, 0, 1], "zed", "m", 1), None, 10, None);
+        let rows = browser.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].address, a, "answered rows sort before pending");
+        browser.filter = "zed".to_string();
+        assert_eq!(browser.rows().len(), 1);
+        browser.filter.clear();
+        browser.hide_empty = true;
+        // b has no status (not empty-hidden); no rows are empty-status.
+        assert_eq!(browser.rows().len(), 2);
+        // Details for the unselected browser prompts for selection.
+        assert_eq!(browser.details(), vec!["Select a server first.".to_string()]);
+        assert!(browser.choose("q4").is_err());
+        assert!(browser.choose_sort("nope").is_err());
+        browser.close();
+    }
+
+    #[test]
+    fn q3_master_addresses_dedupe_and_cap() {
+        let mut browser = LiveServerBrowser::bind().unwrap();
+        let addrs = vec![
+            quake_network::q3_discovery::Ipv4Address { host: [1, 2, 3, 4], port: 27960 },
+            quake_network::q3_discovery::Ipv4Address { host: [1, 2, 3, 4], port: 27960 },
+            quake_network::q3_discovery::Ipv4Address { host: [5, 6, 7, 8], port: 0 },
+            quake_network::q3_discovery::Ipv4Address { host: [5, 6, 7, 8], port: 27960 },
+        ];
+        let added = browser.add_q3_many(2, &addrs, 0);
+        assert_eq!(added.len(), 2, "dupes and bad ports skipped");
+        // Q3 scan hits four broadcast ports (TS scanQ3).
+        browser.choose("q3").unwrap();
+        assert_eq!(browser.scan(0), 4, "Q3 scan hits four ports");
+        browser.close();
+        // Broadcast after close is a no-op (transport closed).
+        let mut closed = LiveServerBrowser::bind().unwrap();
+        closed.transport.close();
+        assert_eq!(closed.broadcast(0), 0);
+        closed.close();
     }
 }

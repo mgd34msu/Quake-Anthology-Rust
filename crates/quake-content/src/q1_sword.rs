@@ -34,12 +34,99 @@ pub fn sword_die_pick(r: f64) -> &'static str {
     if r < 0.5 { "sword_die1" } else { "sword_dieb1" }
 }
 
+/// Real `tables/invis_sw.ts` frame name for a frame index (0-39).
+/// Names are the generated-map keys; index 0 is stand, 1-8 run,
+/// 9-18 attack, 19-28 die A, 29-39 die B (TS `frames` map).
 #[inline]
 pub fn sword_frame_name(frame: usize) -> Option<&'static str> {
     match frame {
         0 => Some("sword_stand1"),
         1 => Some("sword_run1"),
-        2..=8 => Some("sword_run"), // placeholders never returned as full names
+        2 => Some("sword_run2"),
+        3 => Some("sword_run3"),
+        4 => Some("sword_run4"),
+        5 => Some("sword_run5"),
+        6 => Some("sword_run6"),
+        7 => Some("sword_run7"),
+        8 => Some("sword_run8"),
+        9 => Some("sword_atk1"),
+        10 => Some("sword_atk2"),
+        11 => Some("sword_atk3"),
+        12 => Some("sword_atk4"),
+        13 => Some("sword_atk5"),
+        14 => Some("sword_atk6"),
+        15 => Some("sword_atk7"),
+        16 => Some("sword_atk8"),
+        17 => Some("sword_atk9"),
+        18 => Some("sword_atk10"),
+        19 => Some("sword_die1"),
+        20 => Some("sword_die2"),
+        21 => Some("sword_die3"),
+        22 => Some("sword_die4"),
+        23 => Some("sword_die5"),
+        24 => Some("sword_die6"),
+        25 => Some("sword_die7"),
+        26 => Some("sword_die8"),
+        27 => Some("sword_die9"),
+        28 => Some("sword_die10"),
+        29 => Some("sword_dieb1"),
+        30 => Some("sword_dieb2"),
+        31 => Some("sword_dieb3"),
+        32 => Some("sword_dieb4"),
+        33 => Some("sword_dieb5"),
+        34 => Some("sword_dieb6"),
+        35 => Some("sword_dieb7"),
+        36 => Some("sword_dieb8"),
+        37 => Some("sword_dieb9"),
+        38 => Some("sword_dieb10"),
+        39 => Some("sword_dieb11"),
+        _ => None,
+    }
+}
+
+/// Frame-to-next map from `invis_sw.ts` (loop ends unwind to run/stand).
+pub fn sword_frame_next(name: &str) -> Option<&'static str> {
+    match name {
+        "sword_stand1" => Some("sword_stand1"),
+        "sword_run1" => Some("sword_run2"),
+        "sword_run2" => Some("sword_run3"),
+        "sword_run3" => Some("sword_run4"),
+        "sword_run4" => Some("sword_run5"),
+        "sword_run5" => Some("sword_run6"),
+        "sword_run6" => Some("sword_run7"),
+        "sword_run7" => Some("sword_run8"),
+        "sword_run8" => Some("sword_run1"),
+        "sword_atk1" => Some("sword_atk2"),
+        "sword_atk2" => Some("sword_atk3"),
+        "sword_atk3" => Some("sword_atk4"),
+        "sword_atk4" => Some("sword_atk5"),
+        "sword_atk5" => Some("sword_atk6"),
+        "sword_atk6" => Some("sword_atk7"),
+        "sword_atk7" => Some("sword_atk8"),
+        "sword_atk8" => Some("sword_atk9"),
+        "sword_atk9" => Some("sword_atk10"),
+        "sword_atk10" => Some("sword_run1"),
+        "sword_die1" => Some("sword_die2"),
+        "sword_die2" => Some("sword_die3"),
+        "sword_die3" => Some("sword_die4"),
+        "sword_die4" => Some("sword_die5"),
+        "sword_die5" => Some("sword_die6"),
+        "sword_die6" => Some("sword_die7"),
+        "sword_die7" => Some("sword_die8"),
+        "sword_die8" => Some("sword_die9"),
+        "sword_die9" => Some("sword_die10"),
+        "sword_die10" => Some("sword_die10"),
+        "sword_dieb1" => Some("sword_dieb2"),
+        "sword_dieb2" => Some("sword_dieb3"),
+        "sword_dieb3" => Some("sword_dieb4"),
+        "sword_dieb4" => Some("sword_dieb5"),
+        "sword_dieb5" => Some("sword_dieb6"),
+        "sword_dieb6" => Some("sword_dieb7"),
+        "sword_dieb7" => Some("sword_dieb8"),
+        "sword_dieb8" => Some("sword_dieb9"),
+        "sword_dieb9" => Some("sword_dieb10"),
+        "sword_dieb10" => Some("sword_dieb11"),
+        "sword_dieb11" => Some("sword_dieb11"),
         _ => None,
     }
 }
@@ -119,7 +206,21 @@ mod tests {
         assert_eq!(SWORD_SPEC.health, 150);
         assert!(SWORD_SPEC.melee);
         assert_eq!(SWORD_FRAME_COUNT, 40);
+        assert_eq!(sword_frame_name(0), Some("sword_stand1"));
         assert_eq!(sword_frame_name(1), Some("sword_run1"));
+        assert_eq!(sword_frame_name(8), Some("sword_run8"));
+        assert_eq!(sword_frame_name(9), Some("sword_atk1"));
+        assert_eq!(sword_frame_name(18), Some("sword_atk10"));
+        assert_eq!(sword_frame_name(19), Some("sword_die1"));
+        assert_eq!(sword_frame_name(25), Some("sword_die7"));
+        assert_eq!(sword_frame_name(29), Some("sword_dieb1"));
+        assert_eq!(sword_frame_name(35), Some("sword_dieb7"));
+        assert_eq!(sword_frame_name(39), Some("sword_dieb11"));
+        assert_eq!(sword_frame_name(40), None);
+        assert_eq!(sword_frame_next("sword_run8"), Some("sword_run1"));
+        assert_eq!(sword_frame_next("sword_die10"), Some("sword_die10"));
+        assert_eq!(sword_frame_next("sword_atk10"), Some("sword_run1"));
+        assert!(sword_frame_name(2).map(|n| n.len() > 9).unwrap_or(false)); // real names, no placeholder
         assert_eq!(sword_die_pick(0.7), "sword_dieb1");
         assert_eq!(SWORD_SPAWN_DELAY, 10.0);
     }

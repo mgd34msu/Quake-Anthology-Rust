@@ -384,6 +384,81 @@ pub fn miss_event(surface_flags: i32) -> MissileEvent {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live layer: MissileRuntime fire/launch over EntityPool.
+// Ports `MissileRuntime.fire*` + `launch` in
+// `src/content/q3/base/game/missile.ts`: direction normalization,
+// parameter lookup, spawn, and field assignment. Body/behavior
+// mirrors (`bodies.write`, `weaponBehavior.launch`) stay host-bound.
+// ---------------------------------------------------------------------------
+
+/// `MissileRuntime.launch` schedule/fields mirrored onto a pool slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaunchedMissile {
+    pub slot: usize,
+    pub classname: &'static str,
+    pub expires: i32,
+    pub delta: [f64; 3],
+}
+
+/// Classname for the four projectile weapons (`fireRocket` etc.).
+pub fn missile_classname(weapon: i32) -> Option<&'static str> {
+    match weapon {
+        WP_GRENADE_LAUNCHER => Some("grenade"),
+        WP_ROCKET_LAUNCHER => Some("rocket"),
+        WP_PLASMAGUN => Some("plasma"),
+        WP_BFG => Some("bfg"),
+        _ => None,
+    }
+}
+
+/// `fire*` launch over `EntityPool`: normalize the direction in the
+/// source's sense, assemble the bundle, spawn the bolt, and assign
+/// classname / damage / expiry / movedir. Unknown weapons fail
+/// (the source `q3MissileParameters` throw). Grenades carry
+/// `EF_BOUNCE_HALF` like `fireGrenade`.
+pub fn launch_missile(
+    pool: &mut crate::game_state::EntityPool,
+    map_start_time: i32,
+    now: i32,
+    weapon: i32,
+    origin: quake_contracts::math::Vec3,
+    direction: [f64; 3],
+) -> Result<LaunchedMissile, String> {
+    let mut normalized = direction;
+    normalize_direction(&mut normalized);
+    let bundle = launch_bundle(weapon, now, normalized)
+        .ok_or_else(|| format!("Unknown projectile weapon: {weapon}"))?;
+    let classname =
+        missile_classname(weapon).ok_or_else(|| format!("Unknown projectile weapon: {weapon}"))?;
+    let slot = pool.spawn(map_start_time, now as i64);
+    {
+        let bolt = &mut pool.entities[slot];
+        bolt.classname = Some(classname.to_string());
+        bolt.damage = bundle.direct;
+        bolt.splash_damage = bundle.splash;
+        bolt.splash_radius = bundle.radius as i32;
+        bolt.method_of_death = bundle.method;
+        bolt.splash_method_of_death = bundle.splash_method;
+        bolt.movedir = quake_contracts::math::Vec3 {
+            x: bundle.delta[0] as f32,
+            y: bundle.delta[1] as f32,
+            z: bundle.delta[2] as f32,
+        };
+        crate::game_state::set_origin(bolt, origin);
+        bolt.nextthink = bundle.expires;
+        if weapon == WP_GRENADE_LAUNCHER {
+            bolt.flags = EF_BOUNCE_HALF;
+        }
+    }
+    Ok(LaunchedMissile {
+        slot,
+        classname,
+        expires: bundle.expires,
+        delta: bundle.delta,
+    })
+}
+
 #[cfg(test)]
 mod live_missile_tests {
     use super::*;
@@ -409,5 +484,33 @@ mod live_missile_tests {
             missionpack: false,
         };
         assert_eq!(host.time, 1000);
+    }
+
+    #[test]
+    fn launch_mutates_pool() {
+        use quake_contracts::math::Vec3;
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let origin = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
+        let launched = launch_missile(&mut pool, 0, 1000, WP_ROCKET_LAUNCHER, origin, [10.0, 0.0, 0.0]).unwrap();
+        assert_eq!(launched.classname, "rocket");
+        assert_eq!(launched.expires, 16000);
+        let bolt = pool.get(launched.slot as i32).unwrap();
+        assert!(bolt.inuse);
+        assert_eq!(bolt.classname.as_deref(), Some("rocket"));
+        assert_eq!(bolt.damage, 100);
+        assert_eq!(bolt.splash_damage, 100);
+        assert_eq!(bolt.splash_radius, 120);
+        assert_eq!(bolt.nextthink, 16000);
+        // Direction was normalized before delta computation.
+        assert!((bolt.movedir.x - 900.0).abs() < 0.01);
+        assert_eq!(bolt.origin.x, 1.0);
+        let grenade = launch_missile(&mut pool, 0, 1000, WP_GRENADE_LAUNCHER, origin, [0.0, 0.0, 5.0]).unwrap();
+        assert_eq!(grenade.classname, "grenade");
+        let grenade = pool.get(grenade.slot as i32).unwrap();
+        assert_eq!(grenade.flags, EF_BOUNCE_HALF);
+        assert!((grenade.movedir.z - 700.0).abs() < 0.01);
+        assert!(launch_missile(&mut pool, 0, 1000, WP_NAILGUN, origin, [1.0, 0.0, 0.0]).is_err());
+        assert_eq!(missile_classname(WP_PLASMAGUN), Some("plasma"));
+        assert_eq!(missile_classname(WP_BFG), Some("bfg"));
     }
 }

@@ -592,7 +592,10 @@ impl Q2MonsterDirector {
         }
     }
 
-    /// `defaultCheckAttack`: returns the resulting attack state.
+    /// `defaultCheckAttack` / `bossCheckAttack`: returns the resulting
+    /// attack state. Boss family (`boss2` hover, `jorg`/`makron`) uses the
+    /// boss trace mask and `boss_chance` kernel; others use the standard
+    /// rerelease/classic chance tables.
     pub fn check_attack(&mut self, actor: u32, distance: f64, host: &mut dyn Q2MonsterHost) -> AttackState {
         let rerelease = self.edition_rerelease;
         let profile = self.profile;
@@ -607,7 +610,53 @@ impl Q2MonsterDirector {
         }
         // LOS via trace (host seam).
         let from_body = host.origin(actor);
-        let (from, _to) = ([from_body[0], from_body[1], from_body[2] + m.bounds_max[2] * 0.5], host.origin(e));
+        let view_height = host.view_height(actor);
+        let (from, _to) = (
+            [from_body[0], from_body[1], from_body[2] + view_height],
+            host.origin(e),
+        );
+        // Boss family uses the boss trace mask; others use the solid mask.
+        let is_boss = m.is_boss_family();
+        let hover = m.kind.as_str() == "boss2";
+        if is_boss {
+            let mask = crate::q2_base_monsters::BOSS_ATTACK_MASK;
+            let from_trace = [from_body[0], from_body[1], from_body[2] + view_height];
+            let eye = host.origin(e);
+            let trace = host.trace_visible(from_trace, eye, actor, mask);
+            let los_blocked = trace.fraction < 1.0 && trace.hit_actor != Some(e);
+            // Yaw to enemy: `vectorToAnglesRule(subtract(enemy.origin, body.origin), "native-ai").y`
+            let delta = sub(host.origin(e), host.origin(actor));
+            let yaw = (delta[1] / delta[0].max(1e-9)).atan().to_degrees();
+            let stand_ground = self.monsters.get(&actor).map(|mm| mm.stand_ground).unwrap_or(false);
+            let has_melee = true; // boss family: definition has_melee = true for boss2/jorg/makron
+            let has_ranged = true;
+            let now = host.now();
+            let attack_finished = self.monsters.get(&actor).map(|mm| mm.attack_finished).unwrap_or(0.0);
+            let fly = self.monsters.get(&actor).map(|mm| mm.locomotion == Locomotion::Fly).unwrap_or(false);
+            let r_chance = host.random();
+            let r_delay = host.random();
+            let r_fly = host.random();
+            let decision = boss_check_attack_decision(
+                stand_ground,
+                hover,
+                has_melee,
+                has_ranged,
+                distance,
+                now,
+                attack_finished,
+                fly,
+                los_blocked,
+                r_chance,
+                r_delay,
+                r_fly,
+                yaw,
+            );
+            let m = self.monsters.get_mut(&actor).unwrap();
+            m.ideal_yaw = decision.ideal_yaw;
+            m.attack_state = decision.attack_state;
+            m.attack_finished = decision.attack_finished;
+            return decision.attack_state;
+        }
         let eye_enemy = [from[0], from[1], from[2]]; // simplified eye
         let _ = host.trace_visible(from, eye_enemy, actor, monster_solid_mask(rerelease));
         // Range / state decisions use the exact chance tables.
@@ -719,6 +768,158 @@ impl MonsterLive {
             "berserk" | "brain" | "flipper" | "parasite" | "mutant" => false,
             _ => true,
         }
+    }
+
+    /// Whether this kind is a `boss-common` family species that uses
+    /// `bossCheckAttack` instead of `defaultCheckAttack`.
+    fn is_boss_family(&self) -> bool {
+        matches!(self.kind.as_str(), "boss2" | "jorg" | "makron")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boss-common trace attack + boss3 stand spawn (`base/monsters/boss-common.ts`,
+// `boss3-stand.ts`). Pure kernels behind the host trace seam; the think/use
+// schedule stays with the host.
+// ---------------------------------------------------------------------------
+
+/// Boss3 stand spawn plan (`q2Boss3StandModule.spawn`). The `model`/`frame`/
+/// bounds/motion/solid/use/think are the exact source values; the host places
+/// the body and schedules the think.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boss3StandSpawn {
+    pub model: &'static str,
+    pub frame: i32,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+    pub motion: &'static str,
+    pub solid: &'static str,
+    pub use_callback: &'static str,
+    pub think_callback: &'static str,
+    pub think_delay: f64,
+}
+
+/// Deathmatch gate: `monster_boss3_stand` is inhibited in deathmatch.
+pub fn boss3_stand_spawn_plan(classname: &str, deathmatch: bool) -> Result<Option<Boss3StandSpawn>, String> {
+    if classname != "monster_boss3_stand" {
+        return Ok(None);
+    }
+    if deathmatch {
+        return Ok(None);
+    }
+    use crate::q2_base_monsters::{BOSS3_STAND_BOUNDS, boss3_stand_next_frame};
+    // stand201/stand260 are in `tables/boss32.ts`; the live frame cycle is
+    // `boss3_stand_next_frame` (260 wraps to 201).
+    let _ = boss3_stand_next_frame(0, 201, 260);
+    let (bmin, bmax) = BOSS3_STAND_BOUNDS;
+    Ok(Some(Boss3StandSpawn {
+        model: "models/monsters/boss3/rider/tris.md2",
+        frame: 201,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        motion: "step",
+        solid: "box",
+        use_callback: "q2:base/Use_Boss3",
+        think_callback: "q2:base/Think_Boss3Stand",
+        think_delay: 0.1,
+    }))
+}
+
+/// Boss3 stand think frame advance (`think` in `boss3-stand.ts`).
+pub fn boss3_stand_think(frame: i32) -> i32 {
+    crate::q2_base_monsters::boss3_stand_next_frame(frame, 201, 260)
+}
+
+/// `bossCheckAttack` outcome: attack or not, plus the yaw the boss turns to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BossCheckAttackOutcome {
+    pub attacked: bool,
+    pub attack_state: AttackState,
+    pub ideal_yaw: f64,
+    pub attack_finished: f64,
+}
+
+/// Pure `bossCheckAttack` decision over host trace/kernels. Mirrors
+/// `boss-common.ts` exactly:
+/// - LOS trace `mask = 1|0x2000000|16|8` from `origin+viewHeight` to `eye`
+/// - `<80` melee/missile, `>=1000` refuses, chance `boss_chance`
+///   (`stand 0.4`, `hover 0.8`, `<500 0.4`, else `0.2`), `now+2*rand` delay,
+///   fly `sliding/straight` at `0.3`.
+pub fn boss_check_attack_decision(
+    stand_ground: bool,
+    hover: bool,
+    has_melee: bool,
+    has_ranged: bool,
+    distance: f64,
+    now: f64,
+    attack_finished: f64,
+    locomotion_fly: bool,
+    los_blocked: bool,
+    rand_chance: f64,
+    rand_delay: f64,
+    rand_fly: f64,
+    ideal_yaw: f64,
+) -> BossCheckAttackOutcome {
+    use crate::q2_base_monsters::{boss_chance, boss_missile_delay};
+    if los_blocked {
+        return BossCheckAttackOutcome {
+            attacked: false,
+            attack_state: AttackState::Straight,
+            ideal_yaw,
+            attack_finished,
+        };
+    }
+    if distance < 80.0 {
+        let state = if has_melee {
+            AttackState::Melee
+        } else {
+            AttackState::Missile
+        };
+        return BossCheckAttackOutcome {
+            attacked: true,
+            attack_state: state,
+            ideal_yaw,
+            attack_finished,
+        };
+    }
+    if !has_ranged || now < attack_finished || distance >= 1000.0 {
+        return BossCheckAttackOutcome {
+            attacked: false,
+            attack_state: if locomotion_fly {
+                if rand_fly < 0.3 {
+                    AttackState::Sliding
+                } else {
+                    AttackState::Straight
+                }
+            } else {
+                AttackState::Straight
+            },
+            ideal_yaw,
+            attack_finished,
+        };
+    }
+    let chance = boss_chance(stand_ground, hover, distance);
+    if rand_chance < chance {
+        return BossCheckAttackOutcome {
+            attacked: true,
+            attack_state: AttackState::Missile,
+            ideal_yaw,
+            attack_finished: boss_missile_delay(now, rand_delay),
+        };
+    }
+    BossCheckAttackOutcome {
+        attacked: false,
+        attack_state: if locomotion_fly {
+            if rand_fly < 0.3 {
+                AttackState::Sliding
+            } else {
+                AttackState::Straight
+            }
+        } else {
+            AttackState::Straight
+        },
+        ideal_yaw,
+        attack_finished,
     }
 }
 
@@ -899,5 +1100,52 @@ mod tests {
         assert_eq!(solid, monster_solid_mask(true));
         let profile = normal_attack_chances();
         assert_eq!(profile.stand_ground, 0.7);
+    }
+
+    #[test]
+    fn boss_common_and_boss3() {
+        // boss3 stand spawn: deathmatch inhibits, classname gate
+        assert!(boss3_stand_spawn_plan("monster_jorg", false).unwrap().is_none());
+        let plan = boss3_stand_spawn_plan("monster_boss3_stand", false).unwrap().unwrap();
+        assert_eq!(plan.model, "models/monsters/boss3/rider/tris.md2");
+        assert_eq!(plan.frame, 201);
+        assert_eq!(plan.think_delay, 0.1);
+        assert!(boss3_stand_spawn_plan("monster_boss3_stand", true).unwrap().is_none());
+        assert_eq!(boss3_stand_think(260), 201);
+        assert_eq!(boss3_stand_think(201), 202);
+        // bossCheckAttack decisions mirror boss-common.ts
+        // melee <80 always attacks
+        let d = boss_check_attack_decision(true, false, true, true, 50.0, 0.0, 0.0, false, false, 0.99, 0.5, 0.5, 0.0);
+        assert!(d.attacked && d.attack_state == AttackState::Melee);
+        // >=1000 refuses
+        let d = boss_check_attack_decision(false, false, true, true, 1100.0, 0.0, 0.0, false, false, 0.0, 0.5, 0.5, 0.0);
+        assert!(!d.attacked);
+        // LOS blocked refuses
+        let d = boss_check_attack_decision(true, false, true, true, 200.0, 0.0, 0.0, false, true, 0.0, 0.5, 0.5, 0.0);
+        assert!(!d.attacked);
+        // chance success sets missile + delay now+2*rand
+        let d = boss_check_attack_decision(true, false, true, true, 200.0, 1.0, 0.0, false, false, 0.1, 0.5, 0.5, 90.0);
+        assert!(d.attacked && d.attack_state == AttackState::Missile && (d.attack_finished - 2.0).abs() < 1e-9);
+        // boss2 hover chance 0.8 always hits at rand 0.7
+        let d = boss_check_attack_decision(false, true, true, true, 200.0, 0.0, 0.0, false, false, 0.7, 0.5, 0.5, 0.0);
+        assert!(d.attacked);
+        // fly strafe: rand<0.3 sliding else straight (not an attack)
+        let d = boss_check_attack_decision(false, false, true, true, 200.0, 0.0, 0.0, true, false, 0.99, 0.5, 0.1, 0.0);
+        assert!(!d.attacked && d.attack_state == AttackState::Sliding);
+        // director routes boss family through boss path
+        let mut host = DummyHost::new();
+        let mut dir = Q2MonsterDirector::new(false);
+        assert!(dir.definition("monster_boss2").is_some());
+        assert!(dir.definition("monster_jorg").is_some());
+        assert!(dir.definition("monster_makron").is_some());
+        host.healths.insert(500, 100.0);
+        host.origins.insert(500, [0.0, 0.0, 0.0]);
+        host.origins.insert(1, [100.0, 0.0, 0.0]);
+        dir.spawn(&host, 500, "monster_boss2", [0.0, 0.0, 0.0], 0, false).unwrap();
+        dir.get_mut(500).unwrap().enemy = Some(1);
+        host.random_val = 0.1;
+        let st = dir.check_attack(500, 200.0, &mut host);
+        // boss2 hover chance 0.8 at 0.1 -> missile
+        assert_eq!(st, AttackState::Missile);
     }
 }

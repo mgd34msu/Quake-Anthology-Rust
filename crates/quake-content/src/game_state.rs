@@ -438,6 +438,10 @@ pub struct EntityPool {
     pub clients: Vec<GameClient>,
     num_entities: i32,
     max_clients: i32,
+    /// Live link set (`SV_LinkEntity`): slots whose bounds are visible
+    /// to spatial queries. Link/unlink mutate only this set; the
+    /// world-trace remainder stays host-bound.
+    linked: std::collections::HashSet<usize>,
 }
 
 impl EntityPool {
@@ -459,6 +463,7 @@ impl EntityPool {
             clients,
             num_entities: MAX_CLIENTS as i32,
             max_clients: max_clients as i32,
+            linked: std::collections::HashSet::new(),
         };
         for index in 0..max_clients {
             pool.entities[index].inuse = true;
@@ -536,17 +541,98 @@ impl EntityPool {
             .any(|entity| !entity.inuse)
     }
 
-    /// `G_FreeEntity` (unlink/print staged: returns the freed slot).
+    /// `G_FreeEntity` (unlinks, then releases; returns the freed slot).
     pub fn free(&mut self, slot: usize, now: i64) -> i32 {
         let now = check_time(now);
         let entity = &mut self.entities[slot];
         if entity.never_free {
             return 0;
         }
+        self.linked.remove(&slot);
         entity.inuse = false;
         entity.classname = Some("freed".to_string());
         entity.freetime = now;
         1
+    }
+
+    /// `SV_LinkEntity`: add an in-use pool slot to the link set.
+    /// `owned()` in `entities.ts` rejects foreign slots; the slot
+    /// index is the identity here, so out-of-range or unused slots
+    /// fail with the same message.
+    pub fn link(&mut self, slot: usize) -> Result<(), String> {
+        match self.entities.get(slot) {
+            Some(entity) if entity.inuse => {
+                self.linked.insert(slot);
+                Ok(())
+            }
+            _ => Err("Game entity does not belong to this pool".to_string()),
+        }
+    }
+
+    /// `SV_UnlinkEntity`: remove a slot from the link set. Unlinking
+    /// an out-of-range slot fails; unlinking an unlinked slot is an
+    /// idempotent no-op (as with `SV_UnlinkEntity` on the world).
+    pub fn unlink(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.entities.len() {
+            return Err("Game entity does not belong to this pool".to_string());
+        }
+        self.linked.remove(&slot);
+        Ok(())
+    }
+
+    /// Whether the slot is currently linked.
+    pub fn is_linked(&self, slot: usize) -> bool {
+        self.linked.contains(&slot)
+    }
+
+    /// Linked slots in ascending order (deterministic spatial scans).
+    pub fn linked_slots(&self) -> Vec<usize> {
+        let mut slots: Vec<usize> = self.linked.iter().copied().collect();
+        slots.sort_unstable();
+        slots
+    }
+
+    /// Schedule a think (`entity.nextthink`): write-gated to in-use
+    /// slots so dead slots cannot accumulate stale schedules.
+    pub fn schedule_think(&mut self, slot: usize, time: i32) -> Result<(), String> {
+        match self.entities.get_mut(slot) {
+            Some(entity) if entity.inuse => {
+                entity.nextthink = time;
+                Ok(())
+            }
+            _ => Err("Game entity does not belong to this pool".to_string()),
+        }
+    }
+
+    /// `G_RunThink` collection: due slots (`nextthink` in (0, time])
+    /// with each schedule cleared before the caller dispatches, so a
+    /// callback may reschedule itself without re-triggering this
+    /// round. Free slots are skipped (`!inuse`).
+    pub fn take_due_thinks(&mut self, time: i32) -> Vec<usize> {
+        let mut due = Vec::new();
+        for (slot, entity) in self.entities.iter_mut().enumerate() {
+            if !entity.inuse {
+                continue;
+            }
+            let think_time = (entity.nextthink as f32) as i32;
+            if think_time > 0 && think_time <= time {
+                entity.nextthink = 0;
+                due.push(slot);
+            }
+        }
+        due
+    }
+
+    /// `G_RunThink` dispatch: clear each due schedule, then invoke
+    /// `handler(pool, slot)` in slot order. The handler receives
+    /// `&mut EntityPool` so it may reschedule (`schedule_think`) or
+    /// free/link its slot, mirroring callbacks that reschedule in
+    /// `entities.ts`.
+    pub fn run_thinks(&mut self, time: i32, handler: &mut impl FnMut(&mut EntityPool, usize)) {
+        let due = self.take_due_thinks(time);
+        for slot in due {
+            handler(self, slot);
+        }
     }
 
     /// `restoreCounts` (`entities.ts`): numEntities in [64,1022], maxClients in [1,64].
@@ -559,7 +645,7 @@ impl EntityPool {
         Ok(())
     }
 
-    /// `clearEntities` — free every inuse slot (link/print staged in host).
+    /// `clearEntities` — free every inuse slot (free unlinks).
     pub fn clear_entities(&mut self, now: i64) {
         let now = check_time(now);
         for slot in 0..MAX_GENTITIES {
@@ -592,6 +678,8 @@ impl EntityPool {
                 z: (origin.z as f32).trunc(),
             },
         );
+        // `tempEntity` links immediately (`entities.ts`).
+        let _ = self.link(slot);
         slot
     }
 
@@ -653,6 +741,7 @@ impl EntityPool {
             }
             if entity_mut.unlink_after_event {
                 entity_mut.unlink_after_event = false;
+                self.linked.remove(&slot);
             }
         }
         let status = if self.entities[slot].free_after_event { 2 } else { 1 };
@@ -735,6 +824,51 @@ mod tests_pool {
         let _ = pool3.spawn(0, 100);
         pool3.clear_entities(500);
         assert!(!pool3.entities[64].inuse);
+    }
+
+    #[test]
+    fn link_unlink_think() {
+        let mut pool = EntityPool::new("baseq3", 4);
+        let slot = pool.spawn(0, 100);
+        assert!(!pool.is_linked(slot));
+        pool.link(slot).unwrap();
+        assert!(pool.is_linked(slot));
+        assert_eq!(pool.linked_slots(), vec![slot]);
+        // Unknown/unused slots fail with the `owned()` message.
+        assert!(pool.link(500).is_err());
+        assert!(pool.unlink(5000).is_err());
+        pool.unlink(slot).unwrap();
+        assert!(!pool.is_linked(slot));
+        pool.unlink(slot).unwrap(); // idempotent
+        // Think scheduling: due clears before dispatch; reschedule works.
+        pool.schedule_think(slot, 500).unwrap();
+        assert!(pool.schedule_think(500, 500).is_err());
+        let mut ran = Vec::new();
+        pool.run_thinks(400, &mut |_, _| ran.push(1usize));
+        assert!(ran.is_empty());
+        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 500);
+        pool.run_thinks(500, &mut |pool, s| {
+            // Cleared already: rescheduling must not re-run this round.
+            assert_eq!(s, slot);
+            assert_eq!(pool.get(s as i32).unwrap().nextthink, 0);
+            pool.schedule_think(s, 900).unwrap();
+            ran.push(s);
+        });
+        assert_eq!(ran, vec![slot]);
+        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 900);
+        // Free unlinks; a stale schedule on a freed slot never runs.
+        pool.link(slot).unwrap();
+        pool.schedule_think(slot, 1000).unwrap();
+        pool.free(slot, 950);
+        assert!(!pool.is_linked(slot));
+        let mut ran2 = Vec::new();
+        pool.run_thinks(2000, &mut |_, s| ran2.push(s));
+        assert!(!ran2.contains(&slot));
+        // tempEntity links immediately.
+        let temp = pool.temp_entity(0, 100, quake_contracts::math::Vec3::default(), 7);
+        pool.restore_counts(64, 4).unwrap();
+        // (restore_counts only moves counts; the spawned temp stays.)
+        assert!(pool.is_linked(temp));
     }
 }
 

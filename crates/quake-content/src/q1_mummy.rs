@@ -113,6 +113,36 @@ pub fn mummy_wake_live(game: &mut Q1EntityServices, token: u64) {
     emit_m(game, "frame", "mummy_paine12", Some(token));
 }
 
+/// `fire(offset)`: spawn the bounce grenade projectile entity.
+pub fn mummy_fire_spawn(game: &mut Q1EntityServices, token: u64, offset: [f64; 3]) -> u64 {
+    let grenade = game.create("mummy_grenade", None, None);
+    if let Some(a) = game.entity_mut(grenade) {
+        a.owner = Some(token);
+        a.movement = "bounce".to_string();
+        a.solid = "bbox".to_string();
+        a.model = "progs/zom_gib.mdl".to_string();
+        a.origin = offset;
+    }
+    game.schedule(grenade, GRENADE_FUSE, "SUB_Remove");
+    emit_m(game, "sound", "zombie/z_shot1.wav", Some(token));
+    grenade
+}
+
+/// Grenade touch: damage the victim or settle and arm the remove touch.
+pub fn mummy_grenade_touch(game: &mut Q1EntityServices, token: u64, other: u64) {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    if Some(other) == owner { return; }
+    let can = game.entity(other).map(|e| e.damageable).unwrap_or(false);
+    if can {
+        let r = game.host.random();
+        let _ = game.damage(other, token, owner, mummy_grenade_damage(r), "direct");
+        emit_m(game, "sound", "zombie/z_hit.wav", Some(token));
+        let _ = game.remove(token);
+    } else {
+        emit_m(game, "sound", "zombie/z_miss.wav", Some(token));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

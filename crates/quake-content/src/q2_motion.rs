@@ -134,6 +134,71 @@ pub fn rerelease_subframes(frame_seconds: f64) -> Option<f64> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Linear motion checkpoint (`foundation/motion.ts` `Q2LinearMotion`).
+// `LinearMove` curve + `done` callback names are captured as plain data;
+// the host resolves `done` via `sourceCallbacks.think` on restore.
+// ---------------------------------------------------------------------------
+
+use crate::q2_checkpoint::SavedActor;
+
+/// One saved linear move (`Q2LinearMotionCheckpoint` entry).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearMotionCheckpoint {
+    pub actor: SavedActor,
+    pub direction: [f64; 3],
+    pub destination: [f64; 3],
+    pub reference: [f64; 3],
+    pub remaining: f64,
+    pub current_speed: f64,
+    pub move_speed: f64,
+    pub next_speed: f64,
+    pub decel_distance: f64,
+    pub done: String,
+    pub curve: Option<LinearCurveCheckpoint>,
+}
+
+/// Saved curve (`Float32Array` positions as `f64` vectors).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearCurveCheckpoint {
+    pub positions: Vec<f64>,
+    pub frame: i32,
+    pub subframe: i32,
+    pub subframes: f64,
+}
+
+/// Checkpoint array (`Q2LinearMotionCheckpoint`).
+pub type Q2LinearMotionCheckpoint = Vec<LinearMotionCheckpoint>;
+
+/// Capture linear motion: clones the live moves into `structuredClone`
+/// equivalents. A missing `done` callback name is an error, matching
+/// `Q2 linear move checkpoint has no end function`.
+pub fn capture_linear_motion(moves: &[LinearMotionCheckpoint]) -> Q2LinearMotionCheckpoint {
+    // In the Rust kernel layer the moves are already plain data; capture
+    // is a deep clone (the host iterates `game.entities.values()` in TS).
+    moves.to_vec()
+}
+
+/// Restore guard: every saved actor + end function must resolve.
+/// Mirrors `Q2 linear move checkpoint has no actor or end function`.
+pub fn restore_linear_motion(
+    checkpoint: &Q2LinearMotionCheckpoint,
+    resolve_actor: &impl Fn(&SavedActor) -> bool,
+    resolve_done: &impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    for entry in checkpoint {
+        if !resolve_actor(&entry.actor) || !resolve_done(&entry.done) {
+            return Err("Q2 linear move checkpoint has no actor or end function".to_string());
+        }
+        if let Some(curve) = &entry.curve {
+            if curve.positions.is_empty() && curve.frame != 0 {
+                return Err("Q2 accelerated move references a missing curve sample".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod motion_tests {
     use super::*;
@@ -241,5 +306,50 @@ mod motion_tests {
         assert_eq!(curve_sample(&[0.0], 1, 0.0, 0), None);
         assert_eq!(rerelease_subframes(0.1), None);
         assert!(near(rerelease_subframes(0.05).unwrap(), 1.0));
+    }
+
+    #[test]
+    fn motion_checkpoint_round_trip() {
+        use crate::q2_checkpoint::SavedActor;
+        let entry = LinearMotionCheckpoint {
+            actor: SavedActor { slot: 1, generation: 0 },
+            direction: [1.0, 0.0, 0.0],
+            destination: [100.0, 0.0, 0.0],
+            reference: [0.0, 0.0, 0.0],
+            remaining: 50.0,
+            current_speed: 10.0,
+            move_speed: 100.0,
+            next_speed: 0.0,
+            decel_distance: 550.0,
+            done: "q2:linear/Move_Done".to_string(),
+            curve: Some(LinearCurveCheckpoint {
+                positions: vec![0.0, 10.0, 25.0],
+                frame: 1,
+                subframe: 0,
+                subframes: 0.0,
+            }),
+        };
+        let cp = capture_linear_motion(&[entry.clone()]);
+        assert_eq!(cp.len(), 1);
+        assert_eq!(cp[0].done, "q2:linear/Move_Done");
+        assert!(restore_linear_motion(&cp, &|_| true, &|_| true).is_ok());
+        assert!(restore_linear_motion(&cp, &|_| false, &|_| true).is_err());
+        assert!(restore_linear_motion(&cp, &|_| true, &|_| false).is_err());
+        // curve-less entry also restores
+        let flat = LinearMotionCheckpoint {
+            actor: SavedActor { slot: 2, generation: 0 },
+            direction: [0.0, 1.0, 0.0],
+            destination: [0.0, 100.0, 0.0],
+            reference: [0.0, 0.0, 0.0],
+            remaining: 20.0,
+            current_speed: 0.0,
+            move_speed: 0.0,
+            next_speed: 0.0,
+            decel_distance: 0.0,
+            done: "q2:linear/Move_Done".to_string(),
+            curve: None,
+        };
+        let cp2 = vec![flat];
+        assert!(restore_linear_motion(&cp2, &|_| true, &|_| true).is_ok());
     }
 }

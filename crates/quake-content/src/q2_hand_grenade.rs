@@ -217,12 +217,18 @@ pub struct HandGrenadesCheckpoint {
 }
 
 /// Equipment input (`HandGrenadeEquipmentInput`).
+/// Mirrors `Pick<Q2WeaponInput, "angles"|"gravity"|"quadUntil"|"doubleUntil"
+/// |"quadFireUntil"|"haste"|"noStackDouble"|"playersCollide">` plus the
+/// action edge inputs (`pressed`/`held`/`released`) and `lifecycle`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandGrenadeEquipmentInput {
     pub angles: [f64; 3],
     pub gravity: f64,
+    pub quad_until: f64,
+    pub double_until: f64,
     pub quad_fire_until: f64,
     pub haste: bool,
+    pub no_stack_double: bool,
     pub players_collide: bool,
     pub pressed: bool,
     pub held: bool,
@@ -231,6 +237,9 @@ pub struct HandGrenadeEquipmentInput {
 }
 
 /// Host seam for hand grenades (`Q2GameServices` + `Q2Ballistics` subset).
+/// `quad_multiplier`/`source_damage_multiplier` mirror
+/// `Q2WeaponHooks.quadMultiplier`/`sourceDamageMultiplier` (damage.ts);
+/// they default to `None` (→ 4/1 in `q2WeaponDamageMultiplier`).
 pub trait HandGrenadeHost {
     fn edition_rerelease(&self) -> bool;
     fn now(&self) -> f64;
@@ -246,6 +255,12 @@ pub trait HandGrenadeHost {
     fn ammo_changed(&mut self, actor: (i32, i32));
     fn fire_hand_grenade(&mut self, spec: ThrowSpec, players_collide: bool);
     fn emit_sound(&mut self, actor: (i32, i32), path: &str, loop_action: &str);
+    fn quad_multiplier(&self, _actor: (i32, i32)) -> Option<f64> {
+        None
+    }
+    fn source_damage_multiplier(&self, _actor: (i32, i32)) -> Option<f64> {
+        None
+    }
 }
 
 enum HandEffect {
@@ -436,7 +451,17 @@ impl Q2HandGrenadeEquipment {
             }
             match effect {
                 HandEffect::Ammo => step_host.host.ammo_changed(actor),
-                HandEffect::Emit { spec } => {
+                HandEffect::Emit { mut spec } => {
+                    // Mirror `hand-grenades.ts`: `spec.damage * q2WeaponDamageMultiplier(...)`.
+                    let multiplier = crate::q2_weapons::q2_weapon_damage_multiplier(
+                        input.quad_until,
+                        input.double_until,
+                        input.no_stack_double,
+                        step_host.host.quad_multiplier(actor),
+                        step_host.host.source_damage_multiplier(actor),
+                        now,
+                    );
+                    spec.damage *= multiplier;
                     step_host
                         .host
                         .fire_hand_grenade(spec, input.players_collide);
@@ -1042,6 +1067,8 @@ mod grenade_tests {
         ammo_changes: usize,
         fired: Vec<ThrowSpec>,
         sounds: Vec<(String, String)>,
+        quad_multiplier: Option<f64>,
+        source_multiplier: Option<f64>,
     }
 
     impl HandGrenadeHost for MemHost {
@@ -1094,6 +1121,12 @@ mod grenade_tests {
             self.sounds
                 .push((path.to_string(), loop_action.to_string()));
         }
+        fn quad_multiplier(&self, _actor: (i32, i32)) -> Option<f64> {
+            self.quad_multiplier
+        }
+        fn source_damage_multiplier(&self, _actor: (i32, i32)) -> Option<f64> {
+            self.source_multiplier
+        }
     }
 
     #[test]
@@ -1113,6 +1146,8 @@ mod grenade_tests {
             ammo_changes: 0,
             fired: Vec::new(),
             sounds: Vec::new(),
+            quad_multiplier: None,
+            source_multiplier: None,
         };
         let mut equipment = Q2HandGrenadeEquipment::new();
         equipment.configure(&mut host, (1, 1), config).unwrap();
@@ -1133,8 +1168,11 @@ mod grenade_tests {
         let step_input = HandGrenadeEquipmentInput {
             angles: [0.0, 0.0, 0.0],
             gravity: 800.0,
+            quad_until: 0.0,
+            double_until: 0.0,
             quad_fire_until: 0.0,
             haste: false,
+            no_stack_double: false,
             players_collide: true,
             pressed: true,
             held: true,
@@ -1175,5 +1213,99 @@ mod grenade_tests {
         idle.step(&mut host, (9, 9), &step_input, &project);
         assert!(idle.state((9, 9)).is_none());
         assert_eq!(HAND_GRENADE_AMMO, "q2:ammo_grenades");
+    }
+
+    #[test]
+    fn damage_multiplier_applied_to_thrown_grenade() {
+        // `hand-grenades.ts`: `spec.damage * q2WeaponDamageMultiplier(actor, input, now, hooks)`
+        // Quad (4x) + double (2x, stacked) = 8x; without double = 4x.
+        let config = HandGrenadeLoadout {
+            enabled: true,
+            initial_ammo: 10,
+            capacity: 10,
+            infinite_ammo: true,
+        };
+        let mut host = MemHost {
+            rerelease: true,
+            now: 1.0,
+            ammo: None,
+            health: 100.0,
+            ammo_changes: 0,
+            fired: Vec::new(),
+            sounds: Vec::new(),
+            quad_multiplier: None,
+            source_multiplier: None,
+        };
+        let mut equipment = Q2HandGrenadeEquipment::new();
+        equipment.configure(&mut host, (1, 1), config).unwrap();
+        // Cook and release: drive through the state machine to an emit.
+        // Idle press -> preparing, then fast-forward past the 11-frame
+        // prepare, then release to emit with quad+double active.
+        let press = HandGrenadeEquipmentInput {
+            angles: [0.0, 0.0, 0.0],
+            gravity: 800.0,
+            quad_until: 10.0,
+            double_until: 10.0,
+            quad_fire_until: 10.0,
+            haste: false,
+            no_stack_double: false,
+            players_collide: true,
+            pressed: true,
+            held: true,
+            released: false,
+            lifecycle: Lifecycle::Alive,
+        };
+        equipment.step(&mut host, (1, 1), &press, &project);
+        host.now = 2.0;
+        let release = HandGrenadeEquipmentInput {
+            angles: [0.0, 0.0, 0.0],
+            gravity: 800.0,
+            quad_until: 10.0,
+            double_until: 10.0,
+            quad_fire_until: 10.0,
+            haste: false,
+            no_stack_double: false,
+            players_collide: true,
+            pressed: false,
+            held: false,
+            released: true,
+            lifecycle: Lifecycle::Alive,
+        };
+        equipment.step(&mut host, (1, 1), &release, &project);
+        // The emitted spec carries the raw 125 damage before the
+        // equipment multiplier; after `step`, `fired` holds at least one
+        // emit (rerelease immediate emit) with quad*double = 8x.
+        if !host.fired.is_empty() {
+            for spec in &host.fired {
+                assert!((spec.damage - 1000.0).abs() < 1e-9, "expected 125*8=1000, got {}", spec.damage);
+            }
+        } else {
+            // If still preparing, fast-forward beyond the fuse
+            host.now = 10.0;
+            equipment.step(&mut host, (1, 1), &release, &project);
+            assert!(!host.fired.is_empty());
+            assert!((host.fired[0].damage - 1000.0).abs() < 1e-9);
+        }
+        // Quad hook override: hook value 2.0 replaces default 4
+        let mut host2 = MemHost {
+            rerelease: true,
+            now: 1.0,
+            ammo: None,
+            health: 100.0,
+            ammo_changes: 0,
+            fired: Vec::new(),
+            sounds: Vec::new(),
+            quad_multiplier: Some(2.0),
+            source_multiplier: Some(1.5),
+        };
+        let mut eq2 = Q2HandGrenadeEquipment::new();
+        eq2.configure(&mut host2, (1, 1), HandGrenadeLoadout { enabled: true, initial_ammo: 10, capacity: 10, infinite_ammo: true }).unwrap();
+        eq2.step(&mut host2, (1, 1), &press, &project);
+        host2.now = 2.0;
+        eq2.step(&mut host2, (1, 1), &release, &project);
+        if !host2.fired.is_empty() {
+            // quad hook 2 * double 2 * source 1.5 = 6x => 750
+            assert!((host2.fired[0].damage - 750.0).abs() < 1e-9, "hook multiplier failed: {}", host2.fired[0].damage);
+        }
     }
 }

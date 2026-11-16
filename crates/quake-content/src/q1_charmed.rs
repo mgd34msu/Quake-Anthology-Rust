@@ -177,6 +177,195 @@ pub fn walk_with_charmer_live(game: &mut Q1EntityServices, token: u64, distance:
     true
 }
 
+/// `stopHunting`: tear down the charmed goal and resume stand.
+pub fn stop_hunting_live(game: &mut Q1EntityServices, token: u64) {
+    let goal = game.entity(token).and_then(|e| e.fields.get("trigger_field")).and_then(|v| v.parse::<u64>().ok()).filter(|t| game.contains(*t));
+    if num_c(game, token, "huntingcharmer") > 1.0 {
+        if let Some(g) = goal {
+            let _ = game.remove(g);
+        }
+    }
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("goalentity".to_string(), "null".to_string());
+    }
+    set_c(game, token, "huntingcharmer", 0.0);
+    emit_charm(game, "frame", "stand", Some(token));
+}
+
+/// `findCharmedTarget` return code (TS `boolean | null`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharmedTargetResult {
+    /// No charmer: TS returns null.
+    NoCharmer,
+    /// A target was found and `found()` was invoked.
+    Found,
+    /// Searching continues without a target.
+    Searching,
+    /// The hunt is close enough to stop.
+    Stopped,
+}
+
+fn range_distance_c(game: &Q1EntityServices, from: u64, to: u64) -> f64 {
+    let a = origin_c(game, from);
+    let b = origin_c(game, to);
+    vlen_c([f32(b[0] - a[0]), f32(b[1] - a[1]), f32(b[2] - a[2])])
+}
+
+/// `findCharmedTarget`: chase/flee the charmer or pick the nearest
+/// visible rival within 1500 (adopted only under 1000, invisible exempt).
+pub fn find_charmed_target_live(game: &mut Q1EntityServices, token: u64) -> CharmedTargetResult {
+    let owner = match charmer_live(game, token) {
+        Some(o) => o,
+        None => return CharmedTargetResult::NoCharmer,
+    };
+    if let Some(a) = game.entity_mut(token) { a.effects |= 8; }
+    if num_c(game, token, "huntingcharmer") > 0.0 {
+        let goal = update_goal_live(game, token);
+        let distance = match goal {
+            Some(g) => range_distance_c(game, token, g),
+            None => f64::INFINITY,
+        };
+        if distance < 150.0 {
+            if num_c(game, token, "huntingcharmer") == 3.0 && distance > 120.0 {
+                return CharmedTargetResult::Searching;
+            }
+            stop_hunting_live(game, token);
+            return CharmedTargetResult::Stopped;
+        }
+    } else {
+        let d = range_distance_c(game, token, owner);
+        match charmed_band(d) {
+            CharmedBand::HuntFlee => {
+                hunt_charmer_live(game, token, true);
+                return CharmedTargetResult::Searching;
+            }
+            CharmedBand::Hunt => {
+                hunt_charmer_live(game, token, false);
+                return CharmedTargetResult::Searching;
+            }
+            CharmedBand::Search => {}
+        }
+    }
+    let mut selected: Option<u64> = None;
+    let mut best = 1500.0;
+    let from = origin_c(game, token);
+    let tokens: Vec<u64> = game.entities.iter().map(|e| e.token).collect();
+    for actor in tokens {
+        if actor == token || actor == owner {
+            continue;
+        }
+        let candidate = match game.entity(actor) {
+            Some(c) => c,
+            None => continue,
+        };
+        if (candidate.movement_flags & 128) != 0 || (candidate.movement_flags & 32) == 0 {
+            continue;
+        }
+        if candidate.fields.get("charmer").and_then(|v| v.parse::<u64>().ok()) == Some(owner) {
+            continue;
+        }
+        if game.host.health_of(actor) <= 0.0 {
+            continue;
+        }
+        // `monster.visible` is a host LOS + range gate; the Null host keeps
+        // this false so pure-kernel tests exercise the band logic only.
+        if !game.host.visible(from, candidate.origin) {
+            continue;
+        }
+        let r = range_distance_c(game, token, actor);
+        if r < best {
+            best = r;
+            selected = Some(actor);
+        }
+    }
+    let Some(pick) = selected else { return CharmedTargetResult::Searching };
+    if Some(pick) == game.entity(token).and_then(|e| e.monster_enemy) || best >= 1000.0 {
+        return CharmedTargetResult::Searching;
+    }
+    let invisible_until = game.entity(pick).map(|e| e.number("powerup:invisibility")).unwrap_or(0.0);
+    if invisible_until > game.time {
+        return CharmedTargetResult::Searching;
+    }
+    if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(pick); }
+    emit_charm(game, "found", &format!("{pick}"), Some(token));
+    CharmedTargetResult::Found
+}
+
+/// `findHipnoticTarget`: sight-cache / checkClient with the 1000/120/500
+/// range and 0.3 forward-cone gates, deferring non-players to their enemy.
+pub fn find_hipnotic_target_live(game: &mut Q1EntityServices, token: u64) -> bool {
+    let flags = game.entity(token).map(|e| e.spawnflags as i64).unwrap_or(0);
+    let sight_time = num_c(game, token, "sight_time");
+    let mut candidate: Option<u64> = None;
+    if sight_time >= game.time - 0.1 && (flags & 3) == 0 {
+        let sight = game.entity(token).and_then(|e| e.fields.get("sight_entity")).and_then(|v| v.parse::<u64>().ok());
+        if let Some(s) = sight {
+            if game.entity(s).and_then(|e| e.monster_enemy) == game.entity(token).and_then(|e| e.monster_enemy) {
+                return false;
+            }
+        }
+        candidate = sight;
+    } else {
+        let from = origin_c(game, token);
+        let mut best: Option<(f64, u64)> = None;
+        for a in &game.entities {
+            if !game.host.is_player(a.token) {
+                continue;
+            }
+            let d = vlen_c([f32(a.origin[0] - from[0]), f32(a.origin[1] - from[1]), f32(a.origin[2] - from[2])]);
+            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, a.token));
+            }
+        }
+        candidate = best.map(|(_, t)| t);
+    }
+    let cand = match candidate {
+        Some(c) if Some(c) != game.entity(token).and_then(|e| e.monster_enemy) => c,
+        _ => return false,
+    };
+    let flags_of = game.entity(cand).map(|e| e.movement_flags).unwrap_or(0);
+    if (flags_of & 128) != 0 {
+        return false;
+    }
+    if game.entity(cand).map(|e| e.number("powerup:invisibility")).unwrap_or(0.0) > game.time {
+        return false;
+    }
+    let distance = range_distance_c(game, token, cand);
+    if distance >= 1000.0 {
+        return false;
+    }
+    if !game.host.visible(origin_c(game, token), origin_c(game, cand)) {
+        return false;
+    }
+    if distance >= 120.0 {
+        let hostile = game.entity(cand).map(|e| e.number("show_hostile")).unwrap_or(0.0);
+        let hostile_active = hostile > game.time;
+        // Forward dot against body yaw.
+        let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+        let yaw = f32(angles[1].to_radians());
+        let forward = [f32(yaw.cos()), f32(yaw.sin()), 0.0];
+        let d = [f32(origin_c(game, cand)[0] - origin_c(game, token)[0]), f32(origin_c(game, cand)[1] - origin_c(game, token)[1]), f32(origin_c(game, cand)[2] - origin_c(game, token)[2])];
+        let l = vlen_c(d);
+        let dot = if l == 0.0 { 0.0 } else { f32(f32(d[0] / l) * forward[0] + f32(d[1] / l) * forward[1]) };
+        if hipnotic_fov_reject(distance, dot as f64, hostile_active) {
+            return false;
+        }
+    }
+    if game.entity(cand).map(|e| e.number("charmed")).unwrap_or(0.0) == 0.0 && !game.host.is_player(cand) {
+        match game.entity(cand).and_then(|e| e.monster_enemy) {
+            Some(s) if game.host.is_player(s) => {
+                if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(s); }
+                emit_charm(game, "found", &format!("{s}"), Some(token));
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(cand); }
+    emit_charm(game, "found", &format!("{cand}"), Some(token));
+    true
+}
+
 #[cfg(test)]
 mod q1_charmed_tests {
     use super::*;
@@ -248,6 +437,19 @@ mod live_charm_tests {
         hunt_charmer_live(&mut game, m, false);
         assert!(update_goal_live(&mut game, m).is_some());
         assert!(walk_with_charmer_live(&mut game, m, 5.0));
+        stop_hunting_live(&mut game, m);
+        // Band-driven: too close -> flee hunt; too far -> hunt.
+        let m2 = game.create("monster_army", None, None);
+        if let Some(a) = game.entity_mut(m2) { a.fields.insert("charmer".to_string(), charmer.to_string()); a.fields.insert("charmed".to_string(), "1".to_string()); a.origin = [100.0,0.0,0.0]; }
+        if let Some(a) = game.entity_mut(charmer) { a.origin = [0.0,0.0,0.0]; }
+        let r = find_charmed_target_live(&mut game, m2);
+        assert_eq!(r, CharmedTargetResult::Searching);
+        assert_eq!(num_c(&game, m2, "huntingcharmer"), 3.0); // flee under 120
+        // No charmer -> null.
+        let m3 = game.create("monster_army", None, None);
+        assert_eq!(find_charmed_target_live(&mut game, m3), CharmedTargetResult::NoCharmer);
+        // Hipnotic target with no players -> false.
+        assert!(!find_hipnotic_target_live(&mut game, m3));
     }
 }
 

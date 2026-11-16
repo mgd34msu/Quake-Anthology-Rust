@@ -589,3 +589,266 @@ mod q3_targets_tests {
         assert_eq!(WINDFLY_SOUND, "sound/misc/windfly.wav");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live layer: TargetRuntime use dispatch over EntityPool.
+// Ports `useTargets` routing + the pool-local half of the `use*`
+// handlers in `src/content/q3/base/game/targets.ts`: target-give
+// unlinking, delay scheduling, score counts, laser toggles, and the
+// kill damage value. Player/teleport/aim/sound remainders
+// (`useTargetTeleporter`, `useTargetPush`, `useTargetSpeaker`,
+// `useTargetRemovePowerups`, `useTargetRelay`, `useTargetPrint`,
+// `useTargetPosition`, `linkTargetLocations`) stay host-bound and
+// are reported as [`TargetEffect::HostBound`].
+// ---------------------------------------------------------------------------
+
+/// Result of one `use_target` dispatch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetEffect {
+    /// `useTargetGive`: target items unlinked (slots listed).
+    Gave { stolen: Vec<usize> },
+    /// `useTargetDelay`: nextthink scheduled.
+    Scheduled { nextthink: i32 },
+    /// `useTargetScore`: count defaulted.
+    ScoreCount { count: i32 },
+    /// `useTargetLaser`: laser think toggled.
+    LaserToggled { nextthink: i32 },
+    /// `useTargetKill`: damage value assigned.
+    KillDamage { damage: i32 },
+    /// Handlers whose remaining steps are host-bound.
+    HostBound { kind: String },
+}
+
+/// `targetSpawnHandlers` classname table.
+pub fn target_kind_known(kind: &str) -> bool {
+    matches!(
+        kind,
+        "target_give"
+            | "target_remove_powerups"
+            | "target_delay"
+            | "target_score"
+            | "target_print"
+            | "target_speaker"
+            | "target_laser"
+            | "target_teleporter"
+            | "target_relay"
+            | "target_position"
+            | "target_push"
+            | "target_kill"
+            | "target_location"
+    )
+}
+
+/// Human names for host-bound `use*` handlers.
+fn target_host_kind(kind: &str) -> String {
+    match kind {
+        "target_remove_powerups" => "useTargetRemovePowerups: player powerups are host-bound".to_string(),
+        "target_print" => "useTargetPrint: print text is host-bound".to_string(),
+        "target_speaker" => "useTargetSpeaker: sound emit is host-bound".to_string(),
+        "target_teleporter" => "useTargetTeleporter: player teleport is host-bound".to_string(),
+        "target_relay" => "useTargetRelay: relayed use dispatch is host-bound".to_string(),
+        "target_position" => "useTargetPosition: player position write is host-bound".to_string(),
+        "target_push" => "useTargetPush: aim scheduling is host-bound".to_string(),
+        "target_location" => "linkTargetLocations: location linking is host-bound".to_string(),
+        other => format!("{other}: unknown target handler"),
+    }
+}
+
+/// `dispatchTargets` query: one entity's `target` occupants —
+/// every in-use slot whose `targetname` matches (`useTargets` in
+/// `utilities.ts`). The actual per-occupant `use` invocation stays
+/// host-bound (callbacks); this is the routing query.
+pub fn dispatch_targets(pool: &crate::game_state::EntityPool, slot: usize) -> Result<Vec<usize>, String> {
+    let target = match pool.get(slot as i32) {
+        Some(entity) if entity.inuse => entity.target.clone(),
+        _ => return Err("Target entity does not belong to this pool".to_string()),
+    };
+    let Some(target) = target.filter(|name| !name.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    Ok(pool
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            if entity.inuse && entity.targetname.as_deref() == Some(target.as_str()) {
+                Some(index)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+/// Target `use` dispatch: resolve `kind` against the
+/// `targetSpawnHandlers` table and apply the pool-local effect.
+/// Unknown kinds fail with the spawn-handler lookup error.
+pub fn use_target(
+    pool: &mut crate::game_state::EntityPool,
+    kind: &str,
+    slot: usize,
+    time: i32,
+    crandom: f64,
+) -> Result<TargetEffect, String> {
+    if !target_kind_known(kind) {
+        return Err(format!("Unknown target handler: {kind}"));
+    }
+    match pool.get(slot as i32) {
+        Some(entity) if entity.inuse => {}
+        _ => return Err("Target entity does not belong to this pool".to_string()),
+    }
+    match kind {
+        "target_give" => {
+            // `useTargetGive`: every item whose targetname matches
+            // `entity.target` loses its think and unlinks.
+            let target = pool.get(slot as i32).unwrap().target.clone();
+            let mut stolen = Vec::new();
+            if let Some(target) = target.filter(|name| !name.is_empty()) {
+                let candidates: Vec<usize> = pool
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entity)| {
+                        if index != slot
+                            && entity.inuse
+                            && entity.targetname.as_deref() == Some(target.as_str())
+                            && entity.item.is_some()
+                        {
+                            Some(index)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for candidate in candidates {
+                    pool.entities[candidate].nextthink = 0;
+                    pool.unlink(candidate)?;
+                    stolen.push(candidate);
+                }
+            }
+            Ok(TargetEffect::Gave { stolen })
+        }
+        "target_delay" => {
+            let (wait, random) = {
+                let entity = pool.get(slot as i32).unwrap();
+                (entity.wait as f64, entity.random as f64)
+            };
+            let runtime = TargetRuntime::new(time, false, 0);
+            let checked = TargetRuntime::crandom_checked(crandom)?;
+            let nextthink = runtime.use_target_delay(wait, random, checked);
+            pool.entities[slot].nextthink = nextthink;
+            Ok(TargetEffect::Scheduled { nextthink })
+        }
+        "target_score" => {
+            let count = {
+                let entity = &mut pool.entities[slot];
+                let count = target_score_count(entity.count);
+                entity.count = count;
+                count
+            };
+            Ok(TargetEffect::ScoreCount { count })
+        }
+        "target_laser" => {
+            let nextthink = {
+                let entity = &mut pool.entities[slot];
+                let next = TargetRuntime::use_target_laser_nextthink(entity.nextthink, time);
+                entity.nextthink = next;
+                next
+            };
+            Ok(TargetEffect::LaserToggled { nextthink })
+        }
+        "target_kill" => {
+            let damage = TargetRuntime::use_target_kill_damage();
+            pool.entities[slot].damage = damage;
+            Ok(TargetEffect::KillDamage { damage })
+        }
+        host => Ok(TargetEffect::HostBound {
+            kind: target_host_kind(host),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod q3_targets_use_tests {
+    use super::*;
+
+    #[test]
+    fn use_dispatch_local_effects() {
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let slot = pool.spawn(0, 1000);
+        {
+            let entity = &mut pool.entities[slot];
+            entity.classname = Some("target_delay".to_string());
+            entity.wait = 2;
+            entity.random = 1;
+        }
+        let effect = use_target(&mut pool, "target_delay", slot, 1000, 1.0).unwrap();
+        assert_eq!(effect, TargetEffect::Scheduled { nextthink: 4000 });
+        assert_eq!(pool.get(slot as i32).unwrap().nextthink, 4000);
+        assert!(use_target(&mut pool, "target_delay", slot, 1000, 5.0).is_err());
+
+        let score = pool.spawn(0, 1000);
+        assert_eq!(
+            use_target(&mut pool, "target_score", score, 1000, 0.0).unwrap(),
+            TargetEffect::ScoreCount { count: 1 }
+        );
+        assert_eq!(pool.get(score as i32).unwrap().count, 1);
+
+        let laser = pool.spawn(0, 1000);
+        assert_eq!(
+            use_target(&mut pool, "target_laser", laser, 1000, 0.0).unwrap(),
+            TargetEffect::LaserToggled { nextthink: 1100 }
+        );
+        assert_eq!(
+            use_target(&mut pool, "target_laser", laser, 1000, 0.0).unwrap(),
+            TargetEffect::LaserToggled { nextthink: 0 }
+        );
+
+        let kill = pool.spawn(0, 1000);
+        assert_eq!(
+            use_target(&mut pool, "target_kill", kill, 1000, 0.0).unwrap(),
+            TargetEffect::KillDamage { damage: KILL_DAMAGE }
+        );
+        assert_eq!(pool.get(kill as i32).unwrap().damage, KILL_DAMAGE);
+
+        assert!(matches!(
+            use_target(&mut pool, "target_teleporter", kill, 1000, 0.0).unwrap(),
+            TargetEffect::HostBound { .. }
+        ));
+        assert!(use_target(&mut pool, "target_nope", kill, 1000, 0.0).is_err());
+        assert!(use_target(&mut pool, "target_kill", 500, 1000, 0.0).is_err());
+    }
+
+    #[test]
+    fn give_unlinks_and_dispatch_query() {
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let giver = pool.spawn(0, 1000);
+        let item = pool.spawn(0, 1000);
+        let decoy = pool.spawn(0, 1000);
+        pool.entities[item].targetname = Some("loot".to_string());
+        pool.entities[item].item = Some(crate::ItemDefinition {
+            class_name: Some("item_armor_shard"),
+            pickup_sound: None,
+            world_models: [None, None, None, None],
+            icon: None,
+            pickup_name: None,
+            quantity: 5,
+            item_type: crate::ItemType::Armor,
+            tag: 0,
+            precaches: "",
+            sounds: "",
+        });
+        pool.entities[item].nextthink = 5000;
+        pool.link(item).unwrap();
+        pool.entities[decoy].targetname = Some("other".to_string());
+        pool.entities[decoy].item = pool.entities[item].item.clone();
+        pool.entities[giver].target = Some("loot".to_string());
+        // dispatchTargets finds named occupants.
+        assert_eq!(dispatch_targets(&pool, giver).unwrap(), vec![item]);
+        let effect = use_target(&mut pool, "target_give", giver, 1000, 0.0).unwrap();
+        assert_eq!(effect, TargetEffect::Gave { stolen: vec![item] });
+        assert_eq!(pool.get(item as i32).unwrap().nextthink, 0);
+        assert!(!pool.is_linked(item));
+        assert!(pool.get(decoy as i32).unwrap().inuse);
+    }
+}

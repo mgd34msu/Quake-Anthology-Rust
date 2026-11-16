@@ -27,6 +27,7 @@ use quake_contracts::content::{
     create_content_digest, create_resource_id, MountIdentity, ResourceProvenance, ResourceResolution,
 };
 
+use crate::archive_open::{open_archive_file, OpenArchive};
 use crate::paths::{find_content_path, is_missing_file, normalize_resource_path};
 
 /// `digestBytes` in `mounts/index.ts`: SHA-256 hex as a content digest.
@@ -885,6 +886,812 @@ impl MountedContent {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Digest cache (`content/mounts/index.ts` `digestFile`)
+// ---------------------------------------------------------------------------
+//
+// Archive digests are cached by stat fingerprint (size, mtime,
+// ctime, inode): rehashing gigabytes of retail archives on every
+// launch dominated startup. A rewritten archive changes its
+// fingerprint and is hashed again. The disk cache is best-effort;
+// `QTS_NO_DIGEST_CACHE=1` forces full hashing everywhere.
+
+/// `DigestFingerprint` in `mounts/index.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DigestFingerprint {
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub ctime_ms: i64,
+    pub ino: u64,
+    pub digest: String,
+}
+
+/// Digest cache with a JSON disk sibling (`archive-digests.json`).
+pub struct DigestCache {
+    memory: std::collections::HashMap<String, DigestFingerprint>,
+    disk: std::collections::HashMap<String, DigestFingerprint>,
+    disk_loaded: bool,
+    cache_file: std::path::PathBuf,
+    enabled: bool,
+}
+
+impl DigestCache {
+    /// Cache rooted at `cache_file`; `QTS_NO_DIGEST_CACHE` disables it.
+    pub fn new(cache_file: std::path::PathBuf) -> Self {
+        let enabled = std::env::var("QTS_NO_DIGEST_CACHE").is_err();
+        Self::new_with(cache_file, enabled)
+    }
+
+    /// Test seam: explicit enabled flag.
+    pub fn new_with(cache_file: std::path::PathBuf, enabled: bool) -> Self {
+        Self {
+            memory: std::collections::HashMap::new(),
+            disk: std::collections::HashMap::new(),
+            disk_loaded: false,
+            cache_file,
+            enabled,
+        }
+    }
+
+    fn fingerprint(path: &str) -> Result<(DigestFingerprint, u64), String> {
+        let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let (ino, ctime_ms) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                metadata.ino(),
+                (metadata.ctime() * 1000 + metadata.ctime_nsec() / 1_000_000) as i64,
+            )
+        };
+        #[cfg(not(unix))]
+        let (ino, ctime_ms) = (0, 0);
+        let mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_millis() as i64)
+            .unwrap_or(0);
+        let size = metadata.len();
+        Ok((
+            DigestFingerprint {
+                size,
+                mtime_ms,
+                ctime_ms,
+                ino,
+                digest: String::new(),
+            },
+            size,
+        ))
+    }
+
+    fn matches(entry: &DigestFingerprint, fingerprint: &DigestFingerprint) -> bool {
+        entry.size == fingerprint.size
+            && entry.mtime_ms == fingerprint.mtime_ms
+            && entry.ctime_ms == fingerprint.ctime_ms
+            && entry.ino == fingerprint.ino
+    }
+
+    fn load_disk(&mut self) {
+        if self.disk_loaded {
+            return;
+        }
+        self.disk_loaded = true;
+        let raw = match std::fs::read_to_string(&self.cache_file) {
+            Ok(raw) => raw,
+            Err(_) => return,
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => return,
+        };
+        let Some(object) = parsed.as_object() else {
+            return;
+        };
+        for (path, value) in object {
+            let Some(entry) = value.as_object() else {
+                continue;
+            };
+            let num = |key: &str| -> Option<i64> {
+                entry.get(key).and_then(serde_json::Value::as_i64)
+            };
+            let Some(size) = num("size") else {
+                continue;
+            };
+            let Some(mtime_ms) = num("mtimeMs") else {
+                continue;
+            };
+            let Some(ctime_ms) = num("ctimeMs") else {
+                continue;
+            };
+            let Some(ino) = num("ino") else {
+                continue;
+            };
+            let Some(hex) = entry.get("digest").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if hex.len() != 64
+                || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || size < 0
+                || ino < 0
+            {
+                continue;
+            }
+            self.disk.insert(
+                path.clone(),
+                DigestFingerprint {
+                    size: size as u64,
+                    mtime_ms,
+                    ctime_ms,
+                    ino: ino as u64,
+                    digest: create_content_digest(hex),
+                },
+            );
+        }
+    }
+
+    /// `digestFile` in `mounts/index.ts`.
+    pub fn digest_file(&mut self, path: &str) -> Result<String, String> {
+        let (fingerprint, _size) = Self::fingerprint(path)?;
+        if self.enabled {
+            if let Some(cached) = self.memory.get(path) {
+                if Self::matches(cached, &fingerprint) {
+                    return Ok(cached.digest.clone());
+                }
+            }
+            self.load_disk();
+            if let Some(cached) = self.disk.get(path) {
+                if Self::matches(cached, &fingerprint) {
+                    let entry = cached.clone();
+                    self.memory.insert(path.to_string(), entry.clone());
+                    return Ok(entry.digest);
+                }
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let digest = digest_bytes(&bytes);
+        if self.enabled {
+            self.memory.insert(
+                path.to_string(),
+                DigestFingerprint {
+                    digest: digest.clone(),
+                    ..fingerprint
+                },
+            );
+        }
+        Ok(digest)
+    }
+
+    /// Flush memory entries to the disk cache (pruning vanished
+    /// files). Best-effort callers may ignore the error; the cache
+    /// is an optimization only.
+    pub fn save(&mut self) -> Result<(), String> {
+        for (path, fingerprint) in &self.memory {
+            self.disk.insert(path.clone(), fingerprint.clone());
+        }
+        let vanished: Vec<String> = self
+            .disk
+            .keys()
+            .filter(|path| std::fs::metadata(path.as_str()).is_err())
+            .cloned()
+            .collect();
+        for path in vanished {
+            self.disk.remove(&path);
+        }
+        if let Some(parent) = self.cache_file.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut object = serde_json::Map::new();
+        for (path, fingerprint) in &self.disk {
+            let hex = fingerprint.digest.trim_start_matches("sha256:");
+            object.insert(
+                path.clone(),
+                serde_json::json!({
+                    "size": fingerprint.size,
+                    "mtimeMs": fingerprint.mtime_ms,
+                    "ctimeMs": fingerprint.ctime_ms,
+                    "ino": fingerprint.ino,
+                    "digest": hex,
+                }),
+            );
+        }
+        let file = self.cache_file.to_string_lossy().into_owned();
+        let temporary = std::path::PathBuf::from(format!("{file}.tmp"));
+        std::fs::write(&temporary, serde_json::to_string(&serde_json::Value::Object(object)).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, &self.cache_file).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File-backed mounted reader (`content/mounts/index.ts` `openMountPlan`,
+// `MountedContentReader`)
+// ---------------------------------------------------------------------------
+//
+// Sibling of the sync in-memory core above: archive mounts are
+// digest-verified against the cache and opened with `archive_open`
+// instead of held as bytes. Resolution keeps the same priority
+// (user overlays, links, prefix/default order) and the same
+// pure/demo gates; `read` re-verifies bytes against the
+// resolution digest.
+
+/// File-backed mounted content.
+pub struct MountedFileReader {
+    plan_id: String,
+    mounts: Vec<Mount>,
+    default_order: Vec<String>,
+    prefix_orders: Vec<PrefixOrder>,
+    links: Vec<ResourceLink>,
+    archives: Vec<(usize, OpenArchive)>,
+    pure_archives: Vec<String>,
+    q3_demo: bool,
+    loose_case_insensitive: bool,
+    opened: Vec<ResolvedResource>,
+}
+
+impl MountedFileReader {
+    /// `openMountPlan` for file-backed mounts: verify each archive's
+    /// bytes against its expected digest, then open it.
+    pub fn open_plan(
+        plan: MountPlan,
+        options: MountOptions,
+        cache: &mut DigestCache,
+    ) -> Result<Self, String> {
+        let resolved = resolve_mount_plan(&plan, &options)?;
+        let mut archives = Vec::new();
+        for (index, mount) in resolved.mounts.iter().enumerate() {
+            match &mount.kind {
+                MountKind::Archive {
+                    archive_path,
+                    archive_digest,
+                    format,
+                } => {
+                    let actual = cache.digest_file(archive_path)?;
+                    if actual != *archive_digest {
+                        return Err(format!("Archive bytes changed before mount: {archive_path}"));
+                    }
+                    let opened = open_archive_file(archive_path, Some(format))
+                        .map_err(|error| format!("{error:?}"))?;
+                    archives.push((index, opened));
+                }
+                MountKind::Loose { .. } => {}
+            }
+        }
+        Ok(Self {
+            plan_id: resolved.id.clone(),
+            mounts: resolved.mounts,
+            default_order: resolved.default_order,
+            prefix_orders: resolved.prefix_orders,
+            links: options.links.clone(),
+            archives,
+            pure_archives: options.pure_archives.clone(),
+            q3_demo: options.q3_demo,
+            loose_case_insensitive: options.loose_case_insensitive,
+            opened: Vec::new(),
+        })
+    }
+
+    pub fn opened_resources(&self) -> &[ResolvedResource] {
+        &self.opened
+    }
+
+    fn mount_index(&self, mount_id: &str) -> Option<usize> {
+        self.mounts.iter().position(|mount| mount.identity.id == mount_id)
+    }
+
+    fn archive_for(&self, mount_index: usize) -> Option<&OpenArchive> {
+        self.archives
+            .iter()
+            .find(|(index, _)| *index == mount_index)
+            .map(|(_, archive)| archive)
+    }
+
+    fn prefix_order(&self, requested: &str) -> Option<(String, Vec<String>)> {
+        let lowered = requested.to_ascii_lowercase();
+        self.prefix_orders
+            .iter()
+            .find(|order| lowered.starts_with(&order.prefix.to_ascii_lowercase()))
+            .map(|order| (order.prefix.clone(), order.mounts.clone()))
+    }
+
+    fn allowed(&self, mount_index: usize, member_path: &str) -> bool {
+        let mount = &self.mounts[mount_index];
+        if mount.user {
+            return true;
+        }
+        if matches!(mount.kind, MountKind::Loose { .. }) && self.q3_demo && !pure_loose_path(member_path) {
+            return false;
+        }
+        if self.pure_archives.is_empty() {
+            return true;
+        }
+        match &mount.kind {
+            MountKind::Archive { archive_digest, .. } => self.pure_archives.iter().any(|pure| pure == archive_digest),
+            MountKind::Loose { .. } => pure_loose_path(member_path),
+        }
+    }
+
+    fn read_archive_member(
+        &self,
+        mount_index: usize,
+        member_path: &str,
+    ) -> Result<Option<ReadOutput>, String> {
+        if !self.allowed(mount_index, member_path) {
+            return Ok(None);
+        }
+        let format = match &self.mounts[mount_index].kind {
+            MountKind::Archive { format, .. } => format.clone(),
+            MountKind::Loose { .. } => return Ok(None),
+        };
+        let Some(archive) = self.archive_for(mount_index) else {
+            return Ok(None);
+        };
+        let entries = archive
+            .find_entries(member_path, "case-insensitive")
+            .map_err(|error| error.to_string())?;
+        let files: Vec<&crate::archive_open::ArchiveEntry> =
+            entries.into_iter().filter(|entry| !entry.is_directory).collect();
+        // PACK walks directory records forward; the Q3 ZIP index
+        // replaces duplicate names.
+        let entry = if format == "pak" {
+            files.first()
+        } else {
+            files.last()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let bytes = archive
+            .read_entry(entry.ordinal)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(Some(ReadOutput {
+            bytes,
+            member_path: entry.path.clone(),
+            member_index: Some(entry.ordinal),
+        }))
+    }
+
+    fn read_loose_member(
+        &self,
+        mount_index: usize,
+        member_path: &str,
+    ) -> Result<Option<ReadOutput>, String> {
+        if !self.allowed(mount_index, member_path) {
+            return Ok(None);
+        }
+        let root = match &self.mounts[mount_index].kind {
+            MountKind::Loose { root_path } => root_path.clone(),
+            MountKind::Archive { .. } => return Ok(None),
+        };
+        let Some(path) = find_content_path(&root, member_path, self.loose_case_insensitive)? else {
+            return Ok(None);
+        };
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if is_missing_file(&error) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let actual = path
+            .strip_prefix(std::path::Path::new(&root))
+            .map(|relative| {
+                relative
+                    .to_str()
+                    .unwrap_or(member_path)
+                    .replace('\\', "/")
+            })
+            .unwrap_or_else(|_| member_path.to_string());
+        Ok(Some(ReadOutput {
+            bytes,
+            member_path: actual,
+            member_index: None,
+        }))
+    }
+
+    fn read_source(
+        &self,
+        mount_index: usize,
+        member_path: &str,
+    ) -> Result<Option<ReadOutput>, String> {
+        match &self.mounts[mount_index].kind {
+            MountKind::Archive { .. } => self.read_archive_member(mount_index, member_path),
+            MountKind::Loose { .. } => self.read_loose_member(mount_index, member_path),
+        }
+    }
+
+    fn provenance_for(
+        &self,
+        mount_index: usize,
+        member_index: Option<usize>,
+        member_path: &str,
+    ) -> ResourceProvenance {
+        let mount = &self.mounts[mount_index];
+        match &mount.kind {
+            MountKind::Archive {
+                archive_path,
+                archive_digest,
+                ..
+            } => ResourceProvenance::Archive {
+                mount: mount.identity.clone(),
+                archive_path: archive_path.clone(),
+                archive_digest: archive_digest.clone(),
+                member_index: member_index.unwrap_or(0) as i64,
+                member_path: member_path.to_string(),
+            },
+            MountKind::Loose { root_path } => ResourceProvenance::Loose {
+                mount: mount.identity.clone(),
+                root_path: root_path.clone(),
+                member_path: member_path.to_string(),
+            },
+        }
+    }
+
+    fn register(&mut self, resource: ResolvedResource) {
+        let mount_id = match &resource.provenance {
+            ResourceProvenance::Archive { mount, .. } => mount.id.clone(),
+            ResourceProvenance::Loose { mount, .. } => mount.id.clone(),
+        };
+        let requested = resource.requested_path.clone();
+        if let Some(existing) = self.opened.iter_mut().find(|entry| {
+            let existing_id = match &entry.provenance {
+                ResourceProvenance::Archive { mount, .. } => mount.id.clone(),
+                ResourceProvenance::Loose { mount, .. } => mount.id.clone(),
+            };
+            existing_id == mount_id && entry.requested_path == requested
+        }) {
+            *existing = resource;
+        } else {
+            self.opened.push(resource);
+        }
+    }
+
+    fn opened_resource(
+        &mut self,
+        requested: &str,
+        read: ReadOutput,
+        provenance: ResourceProvenance,
+        resolution: ResourceResolution,
+    ) -> OpenedResource {
+        let digest = digest_bytes(&read.bytes);
+        let byte_length = read.bytes.len() as i64;
+        let id = create_resource_id(requested, &provenance, &digest, byte_length, &resolution);
+        let reference = ResolvedResource {
+            id,
+            requested_path: requested.to_string(),
+            provenance,
+            digest,
+            byte_length,
+            resolution,
+        };
+        self.register(reference.clone());
+        OpenedResource {
+            reference,
+            bytes: read.bytes,
+        }
+    }
+
+    /// `open`: user overlays first, then links, then prefix/default
+    /// order. Unresolvable names are a miss (`None`).
+    pub fn open(&mut self, path: &str) -> Result<Option<OpenedResource>, String> {
+        let requested = match normalize_resource_path(path) {
+            Ok(requested) => requested,
+            Err(_) => return Ok(None),
+        };
+        for (rank, id) in self.default_order.iter().enumerate() {
+            let Some(mount_index) = self.mount_index(id) else {
+                continue;
+            };
+            if !self.mounts[mount_index].user {
+                continue;
+            }
+            if let Some(read) = self.read_source(mount_index, &requested)? {
+                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = ResourceResolution::DefaultOrder {
+                    plan: self.plan_id.clone(),
+                    rank: rank as i64,
+                };
+                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+            }
+        }
+        for link in self.links.clone() {
+            if !requested.starts_with(&link.source_prefix) {
+                continue;
+            }
+            let Some(mount_index) = self.mount_index(&link.mount) else {
+                return Err(format!("Unknown link mount: {}", link.mount));
+            };
+            let target = normalize_resource_path(&format!(
+                "{}{}",
+                link.target_prefix,
+                &requested[link.source_prefix.len()..]
+            ))?;
+            return Ok(self.read_source(mount_index, &target)?.map(|read| {
+                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = ResourceResolution::Link {
+                    plan: self.plan_id.clone(),
+                    source_prefix: link.source_prefix.clone(),
+                    target_path: target.clone(),
+                };
+                self.opened_resource(&requested, read, provenance, resolution)
+            }));
+        }
+        let prefix = self.prefix_order(&requested);
+        let order = match &prefix {
+            Some((_, mounts)) => mounts.clone(),
+            None => self.default_order.clone(),
+        };
+        for (rank, id) in order.iter().enumerate() {
+            let Some(mount_index) = self.mount_index(id) else {
+                return Err(format!("Unknown mounted source: {id}"));
+            };
+            if self.mounts[mount_index].user {
+                continue;
+            }
+            if let Some(read) = self.read_source(mount_index, &requested)? {
+                let provenance = self.provenance_for(mount_index, read.member_index, &read.member_path);
+                let resolution = match &prefix {
+                    Some((prefix, _)) => ResourceResolution::PrefixOrder {
+                        plan: self.plan_id.clone(),
+                        rank: rank as i64,
+                        prefix: prefix.clone(),
+                    },
+                    None => ResourceResolution::DefaultOrder {
+                        plan: self.plan_id.clone(),
+                        rank: rank as i64,
+                    },
+                };
+                return Ok(Some(self.opened_resource(&requested, read, provenance, resolution)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `resolve` in `mounts/index.ts`.
+    pub fn resolve(&mut self, path: &str) -> Result<Option<ResolvedResource>, String> {
+        Ok(self.open(path)?.map(|opened| opened.reference))
+    }
+
+    /// `read` by path in `mounts/index.ts`.
+    pub fn read_path(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        match self.open(path)? {
+            Some(opened) => Ok(opened.bytes),
+            None => Err(format!("Resource not found: {path}")),
+        }
+    }
+
+    /// `read` by reference: re-reads by provenance and verifies the
+    /// bytes still match the resolution digest.
+    pub fn read(&mut self, resource: &ResolvedResource) -> Result<Vec<u8>, String> {
+        let mount_id = match &resource.provenance {
+            ResourceProvenance::Archive { mount, .. } => mount.id.clone(),
+            ResourceProvenance::Loose { mount, .. } => mount.id.clone(),
+        };
+        let Some(mount_index) = self.mount_index(&mount_id) else {
+            return Err(format!("Stale resource mount: {}", resource.id));
+        };
+        let bytes: Vec<u8> = match &resource.provenance {
+            ResourceProvenance::Archive {
+                member_index,
+                member_path,
+                archive_digest,
+                ..
+            } => {
+                match &self.mounts[mount_index].kind {
+                    MountKind::Archive {
+                        archive_digest: current,
+                        ..
+                    } if current == archive_digest => {}
+                    _ => return Err(format!("Archive identity changed: {}", resource.id)),
+                }
+                let Some(archive) = self.archive_for(mount_index) else {
+                    return Err(format!("Stale resource mount: {}", resource.id));
+                };
+                let ordinal = usize::try_from(*member_index).unwrap_or(usize::MAX);
+                let entry = archive
+                    .entries()
+                    .iter()
+                    .find(|candidate| candidate.ordinal == ordinal)
+                    .filter(|candidate| &candidate.path == member_path)
+                    .ok_or_else(|| format!("Archive member identity changed: {}", resource.id))?;
+                if !self.allowed(mount_index, &entry.path) {
+                    return Err(format!("Resource excluded by pure policy: {}", resource.requested_path));
+                }
+                archive
+                    .read_entry(entry.ordinal)
+                    .map_err(|error| format!("{error:?}"))?
+            }
+            ResourceProvenance::Loose {
+                member_path,
+                root_path,
+                ..
+            } => {
+                match &self.mounts[mount_index].kind {
+                    MountKind::Loose { root_path: current } if current == root_path => {}
+                    _ => return Err(format!("Loose root identity changed: {}", resource.id)),
+                }
+                self.read_source(mount_index, member_path)?
+                    .map(|read| read.bytes)
+                    .ok_or_else(|| format!("Resource is no longer available: {}", resource.requested_path))?
+            }
+        };
+        if bytes.len() as i64 != resource.byte_length || digest_bytes(&bytes) != resource.digest {
+            return Err(format!("Resource bytes changed since resolution: {}", resource.requested_path));
+        }
+        self.register(resource.clone());
+        Ok(bytes)
+    }
+
+    /// `exists` in `mounts/index.ts`: mount-order existence without
+    /// reading or digesting bytes.
+    pub fn exists(&self, path: &str) -> Result<bool, String> {
+        let requested = normalize_resource_path(path)?;
+        for id in &self.default_order {
+            let Some(mount_index) = self.mount_index(id) else {
+                continue;
+            };
+            if !self.mounts[mount_index].user {
+                continue;
+            }
+            if self.probe(mount_index, &requested)? {
+                return Ok(true);
+            }
+        }
+        for link in &self.links {
+            if !requested.starts_with(&link.source_prefix) {
+                continue;
+            }
+            let Some(mount_index) = self.mount_index(&link.mount) else {
+                return Err(format!("Unknown link mount: {}", link.mount));
+            };
+            let target = normalize_resource_path(&format!(
+                "{}{}",
+                link.target_prefix,
+                &requested[link.source_prefix.len()..]
+            ))?;
+            return self.probe(mount_index, &target);
+        }
+        let prefix = self.prefix_order(&requested).map(|(_, mounts)| mounts);
+        let order = prefix.unwrap_or_else(|| self.default_order.clone());
+        for id in &order {
+            let Some(mount_index) = self.mount_index(id) else {
+                return Err(format!("Unknown mounted source: {id}"));
+            };
+            if self.mounts[mount_index].user {
+                continue;
+            }
+            if self.probe(mount_index, &requested)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn probe(&self, mount_index: usize, member_path: &str) -> Result<bool, String> {
+        if !self.allowed(mount_index, member_path) {
+            return Ok(false);
+        }
+        match &self.mounts[mount_index].kind {
+            MountKind::Archive { .. } => {
+                let Some(archive) = self.archive_for(mount_index) else {
+                    return Ok(false);
+                };
+                Ok(archive
+                    .find_entries(member_path, "case-insensitive")
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| !entry.is_directory)
+                    })
+                    .map_err(|error| error.to_string())?)
+            }
+            MountKind::Loose { root_path } => {
+                match find_content_path(root_path, member_path, self.loose_case_insensitive)? {
+                    Some(path) => Ok(std::fs::metadata(&path)
+                        .map(|metadata| metadata.is_file())
+                        .unwrap_or(false)),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
+
+    /// `listFiles` in `mounts/index.ts` over file-backed archives.
+    pub fn list_files(&self, path: &str, extension: &str) -> Result<Vec<String>, String> {
+        if path.len() >= 256
+            || path
+                .chars()
+                .any(|character| character as u32 > 255 || character == '\0')
+        {
+            return Err("Q3 file listing exceeds source path representation".to_string());
+        }
+        let directory = path.trim_end_matches(|character| character == '/' || character == '\\');
+        if !directory.is_empty() {
+            normalize_resource_path(directory)?;
+        }
+        let depth = |value: &str| value.chars().filter(|character| *character == '/' || *character == '\\').count();
+        let suffix = |name: &str| name.to_ascii_lowercase().ends_with(&extension.to_ascii_lowercase());
+        let prefix = self
+            .prefix_orders
+            .iter()
+            .find(|order| format!("{directory}/").to_ascii_lowercase().starts_with(&order.prefix.to_ascii_lowercase()))
+            .map(|order| order.mounts.clone());
+        let order = prefix.unwrap_or_else(|| self.default_order.clone());
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in &order {
+            let Some(mount_index) = self.mount_index(id) else {
+                return Err(format!("Unknown mounted source: {id}"));
+            };
+            match &self.mounts[mount_index].kind {
+                MountKind::Archive { .. } => {
+                    let Some(archive) = self.archive_for(mount_index) else {
+                        continue;
+                    };
+                    for member in archive.entries() {
+                        let name = &member.path;
+                        if !self.allowed(mount_index, name)
+                            || depth(name).saturating_sub(depth(path)) > 2
+                            || directory.len() > name.rfind(|character| character == '/' || character == '\\').unwrap_or(0)
+                            || !name
+                                .get(..directory.len())
+                                .map(|head| head.eq_ignore_ascii_case(directory))
+                                .unwrap_or(false)
+                            || !suffix(name)
+                        {
+                            continue;
+                        }
+                        let child = if directory.is_empty() {
+                            name.clone()
+                        } else {
+                            name.get(directory.len() + 1..).unwrap_or("").to_string()
+                        };
+                        if names.len() < 4095 && seen.insert(child.to_ascii_lowercase()) {
+                            names.push(child);
+                        }
+                    }
+                }
+                MountKind::Loose { root_path } => {
+                    let user = self.mounts[mount_index].user;
+                    if !user && (self.q3_demo || !self.pure_archives.is_empty()) {
+                        continue;
+                    }
+                    let location = if directory.is_empty() {
+                        std::path::PathBuf::from(root_path)
+                    } else {
+                        match find_content_path(root_path, directory, self.loose_case_insensitive)? {
+                            Some(location) => location,
+                            None => continue,
+                        }
+                    };
+                    let entries = match std::fs::read_dir(&location) {
+                        Ok(entries) => entries,
+                        Err(error) if is_missing_file(&error) => continue,
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    for entry in entries {
+                        let entry = entry.map_err(|error| error.to_string())?;
+                        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+                        if file_type.is_symlink() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if (extension == "/") != file_type.is_dir() || (extension != "/" && !suffix(&name)) {
+                            continue;
+                        }
+                        if names.len() < 4095 && seen.insert(name.to_ascii_lowercase()) {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
 #[cfg(test)]
 mod tests_cdl {
     use super::*;
@@ -1177,6 +1984,153 @@ mod tests_mounted {
         .unwrap();
         assert_eq!(content.read_path("linked/x.txt").unwrap(), b"linked");
         assert_eq!(content.read_path("maps/y.txt").unwrap(), b"arch-y");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tests_file_backed {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "quake-mount-file-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn identity(id: &str) -> MountIdentity {
+        MountIdentity {
+            id: id.to_string(),
+            content: "q3:base:demo:1".to_string(),
+            generation: 1,
+        }
+    }
+
+    /// Minimal PAK: header + data blob + directory.
+    fn write_pak(path: &PathBuf, members: &[(&str, &[u8])]) {
+        let header_len = 12u32;
+        let mut offset = header_len;
+        let mut data: Vec<u8> = Vec::new();
+        let mut directory: Vec<u8> = Vec::new();
+        for (name, bytes) in members {
+            data.extend_from_slice(bytes);
+            let mut entry = vec![0u8; 64];
+            let raw = name.as_bytes();
+            entry[..raw.len().min(56)].copy_from_slice(&raw[..raw.len().min(56)]);
+            entry[56..60].copy_from_slice(&(offset as i32).to_le_bytes());
+            entry[60..64].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            directory.extend_from_slice(&entry);
+            offset += bytes.len() as u32;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PACK");
+        out.extend_from_slice(&(offset as i32).to_le_bytes());
+        out.extend_from_slice(&(directory.len() as i32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&directory);
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn digest_cache_roundtrip() {
+        let root = scratch("digest");
+        let target = root.join("a.pk3");
+        fs::write(&target, b"hello world").unwrap();
+        let cache_file = root.join("cache").join("archive-digests.json");
+        let mut cache = DigestCache::new_with(cache_file.clone(), true);
+        let path = target.to_str().unwrap();
+        let first = cache.digest_file(path).unwrap();
+        assert_eq!(first, digest_bytes(b"hello world"));
+        assert_eq!(cache.digest_file(path).unwrap(), first);
+        cache.save().unwrap();
+        assert!(cache_file.is_file());
+        // A fresh cache serves the digest from disk.
+        let mut warm = DigestCache::new_with(cache_file.clone(), true);
+        assert_eq!(warm.digest_file(path).unwrap(), first);
+        // Disabled cache still hashes correctly.
+        let mut off = DigestCache::new_with(root.join("off.json"), false);
+        assert_eq!(off.digest_file(path).unwrap(), first);
+        // Rewriting with a different size busts the fingerprint.
+        fs::write(&target, b"hello world!").unwrap();
+        assert_eq!(cache.digest_file(path).unwrap(), digest_bytes(b"hello world!"));
+        eprintln!("digest file: {first} -> {}", digest_bytes(b"hello world!"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_backed_reader_orders_and_verifies() {
+        let root = scratch("reader");
+        let pak_path = root.join("base.pk3");
+        write_pak(&pak_path, &[("maps/base.txt", b"arch-base"), ("shared.txt", b"arch-shared")]);
+        let loose_root = root.join("loose");
+        fs::create_dir_all(&loose_root).unwrap();
+        fs::write(loose_root.join("shared.txt"), b"loose-shared").unwrap();
+        fs::write(loose_root.join("only-loose.txt"), b"loose-only").unwrap();
+        let mut cache = DigestCache::new_with(root.join("digests.json"), true);
+        let digest = cache.digest_file(pak_path.to_str().unwrap()).unwrap();
+        let plan = MountPlan {
+            id: "plan-file".to_string(),
+            mounts: vec![
+                Mount {
+                    identity: identity("loose"),
+                    kind: MountKind::Loose {
+                        root_path: loose_root.to_str().unwrap().to_string(),
+                    },
+                    user: false,
+                },
+                Mount {
+                    identity: identity("arch"),
+                    kind: MountKind::Archive {
+                        archive_path: pak_path.to_str().unwrap().to_string(),
+                        archive_digest: digest,
+                        format: "pak".to_string(),
+                    },
+                    user: false,
+                },
+            ],
+            default_order: vec!["loose".to_string(), "arch".to_string()],
+            prefix_orders: vec![],
+        };
+        let mut reader = MountedFileReader::open_plan(plan, MountOptions::default(), &mut cache).unwrap();
+        // Loose shadows the archive member in default order.
+        assert_eq!(reader.read_path("shared.txt").unwrap(), b"loose-shared");
+        assert_eq!(reader.read_path("maps/base.txt").unwrap(), b"arch-base");
+        assert_eq!(reader.read_path("only-loose.txt").unwrap(), b"loose-only");
+        assert!(reader.exists("maps/base.txt").unwrap());
+        assert!(!reader.exists("missing.txt").unwrap());
+        assert!(reader.read_path("missing.txt").is_err());
+        let ref_value = reader.resolve("maps/base.txt").unwrap().unwrap();
+        let bytes = reader.read(&ref_value).unwrap();
+        assert_eq!(bytes, b"arch-base");
+        assert!(!reader.opened_resources().is_empty());
+        cache.save().unwrap();
+        // Tampered archive fails verification on the next open.
+        fs::write(&pak_path, b"junk").unwrap();
+        let tampered = MountPlan {
+            id: "plan-tampered".to_string(),
+            mounts: vec![Mount {
+                identity: identity("arch"),
+                kind: MountKind::Archive {
+                    archive_path: pak_path.to_str().unwrap().to_string(),
+                    archive_digest: digest_bytes(b"anything"),
+                    format: "pak".to_string(),
+                },
+                user: false,
+            }],
+            default_order: vec!["arch".to_string()],
+            prefix_orders: vec![],
+        };
+        assert!(MountedFileReader::open_plan(tampered, MountOptions::default(), &mut cache).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

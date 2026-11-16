@@ -161,7 +161,7 @@ impl QvmExec {
             .ok_or_else(|| "QVM operand stack underflow".to_string())
     }
 
-    fn push(&mut self, value: i32) {
+    pub fn push(&mut self, value: i32) {
         self.stack.push(value);
     }
 
@@ -364,6 +364,26 @@ impl QvmExec {
     /// Trap number dispatch (syscall gate).
     pub fn trap(&self, number: i32, args: Vec<i32>) -> Result<i32, String> {
         dispatch_trap(&TrapCall { number, args })
+    }
+
+    /// Advance the program counter past the current OP_CALL.
+    pub fn set_pc(&mut self, pc: usize) {
+        self.pc = pc;
+    }
+
+    /// Current pc for continuation inspection.
+    pub fn pc_value(&self) -> usize {
+        self.pc
+    }
+
+    /// Halt flag for continuation completion check.
+    pub fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Borrow the code image for a continuation peek (trap gate).
+    pub fn code_bytes_for_continuation(&self) -> Option<&[u8]> {
+        Some(&self.code)
     }
 }
 

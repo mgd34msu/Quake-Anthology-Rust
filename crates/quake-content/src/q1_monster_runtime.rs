@@ -822,6 +822,182 @@ pub fn mg3_move_to_enemy(game: &mut crate::q1_entity_services::Q1EntityServices,
     1
 }
 
+/// `findTarget`: acquire a visible hostile candidate.
+/// Spawnflag 32 pre-targets via `target`; otherwise the sight cache (0.1s
+/// window, huntable only when the finder shares the sighting) or
+/// `host.checkClient`. Range-3, invisible, and off-cone candidates are
+/// rejected; a non-player candidate defers to its monster's own enemy.
+pub fn mg3_find_target(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64) -> bool {
+    let flags = game.entity(token).map(|e| e.spawnflags as i64).unwrap_or(0);
+    if (flags & 32) != 0 {
+        let target_name = game.entity(token).map(|e| e.target.clone()).unwrap_or_default();
+        if !target_name.is_empty() {
+            let named: Vec<u64> = game.entities.iter().filter(|e| e.targetname == target_name).map(|e| e.token).collect();
+            let damageable: Vec<u64> = named.iter().copied().filter(|t| game.entity(*t).map(|e| e.damageable).unwrap_or(false)).collect();
+            if !damageable.is_empty() {
+                let idx = ((damageable.len() as f64) * game.host.random()).floor() as usize;
+                let pick = damageable.get(idx).copied().unwrap_or(damageable[0]);
+                if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(pick); }
+                let _ = mg3_found(game, token, pick);
+                return true;
+            }
+        }
+    }
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    // Sight-cache candidate gated by the 0.1s window and spawnflags 3.
+    let sight_time = num_of(game, token, "sight_time");
+    let mut candidate: Option<u64> = None;
+    if sight_time >= game.time - 0.1 && (flags & 3) == 0 {
+        let sight = game.entity(token).and_then(|e| e.fields.get("sight_entity")).and_then(|v| v.parse::<u64>().ok());
+        let sight_enemy = sight.and_then(|s| game.entity(s)).and_then(|e| e.monster_enemy);
+        if sight_enemy == enemy {
+            // TS returns false when the sighting already hunts our enemy.
+            return false;
+        }
+        candidate = sight;
+    } else {
+        // TS `host.checkClient`: the nearest player seen by the monster.
+        let from = origin_of(game, token);
+        let mut best: Option<(f64, u64)> = None;
+        for a in &game.entities {
+            if !game.host.is_player(a.token) {
+                continue;
+            }
+            let to = a.origin;
+            let dx = f(to[0] - from[0]);
+            let dy = f(to[1] - from[1]);
+            let dz = f(to[2] - from[2]);
+            let d = f((dx * dx + dy * dy + dz * dz).sqrt());
+            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, a.token));
+            }
+        }
+        candidate = best.map(|(_, t)| t);
+    }
+    let cand = match candidate {
+        Some(c) if Some(c) != enemy => c,
+        _ => return false,
+    };
+    let flags_of = game.entity(cand).map(|e| e.movement_flags).unwrap_or(0);
+    if (flags_of & 128) != 0 {
+        return false;
+    }
+    // Invisibility is tracked as a powerup field on the player row.
+    let invisible_until = game.entity(cand).map(|e| e.number("powerup:invisibility")).unwrap_or(0.0);
+    if invisible_until > game.time {
+        return false;
+    }
+    let range = mg3_range_category(game, token, Some(cand));
+    if range == RangeCategory::Far {
+        return false;
+    }
+    if !game.host.visible(origin_of(game, token), origin_of(game, cand)) {
+        return false;
+    }
+    let hostile = game.entity(cand).map(|e| e.number("show_hostile")).unwrap_or(0.0);
+    if (range == RangeCategory::Near && hostile < game.time && !mg3_in_front(game, token, cand))
+        || (range == RangeCategory::Mid && !mg3_in_front(game, token, cand))
+    {
+        return false;
+    }
+    if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(cand); }
+    if !game.host.is_player(cand) {
+        let sub = game.entity(cand).and_then(|e| e.monster_enemy);
+        match sub {
+            Some(s) if game.host.is_player(s) => {
+                if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(s); }
+                let _ = mg3_found(game, token, s);
+                return true;
+            }
+            _ => {
+                if let Some(a) = game.entity_mut(token) { a.monster_enemy = None; }
+                return false;
+            }
+        }
+    }
+    let _ = mg3_found(game, token, cand);
+    true
+}
+
+/// `run(distance)`: hunt the enemy (dead-enemy fallback, missile/melee
+/// facing, sliding sidestep, Horde path vs direct pursuit).
+pub fn mg3_run(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, distance: f64, nav: &mut Mg3Navigation) -> Result<(), String> {
+    if mg3_contents_damage(game, token)? {
+        return Ok(());
+    }
+    mg3_source_word(game, token, "movedist", distance);
+    let enemy_alive = game.entity(token).and_then(|e| e.monster_enemy).map(|e| game.host.health_of(e) > 0.0).unwrap_or(false);
+    if !enemy_alive {
+        let old = game.entity(token).map(|e| e.number("old_enemy")).and_then(|v| if v == 0.0 { None } else { Some(v as u64) });
+        if let Some(o) = old.filter(|o| game.host.health_of(*o) > 0.0) {
+            if let Some(a) = game.entity_mut(token) { a.monster_enemy = Some(o); }
+            mg3_hunt_target(game, token)?;
+            return Ok(());
+        }
+        let path = game.entity(token).map(|e| e.monster_path.clone()).unwrap_or_default();
+        emit(game, "frame", if path.is_empty() { "stand" } else { "walk" }, Some(token), origin_of(game, token));
+        return Ok(());
+    }
+    set_num(game, token, "show_hostile", f(game.time + 1.0));
+    let seen = {
+        let enemy = game.entity(token).and_then(|e| e.monster_enemy).unwrap_or(token);
+        game.host.visible(origin_of(game, token), origin_of(game, enemy))
+    };
+    mg3_source_word(game, token, "enemy_visible", seen as u8 as f64);
+    if seen {
+        set_num(game, token, "search_until", f(game.time + 5.0));
+    }
+    mg3_update_run_knowledge(game, token);
+    let attack_state = game.entity(token).map(|e| e.attack_state.clone()).unwrap_or_default();
+    if attack_state == "missile" || attack_state == "melee" {
+        let enemy_yaw = mg3_word(game, token, "enemy_yaw");
+        if let Some(a) = game.entity_mut(token) { a.ideal_yaw = enemy_yaw; }
+        emit(game, "change-yaw", "", Some(token), origin_of(game, token));
+        let current = game.entity(token).map(|e| e.angles[1]).unwrap_or(0.0);
+        let mut delta = f(current - enemy_yaw);
+        delta = f(((delta % 360.0) + 360.0) % 360.0);
+        if delta <= 45.0 || delta >= 315.0 {
+            if attack_state == "melee" {
+                emit(game, "melee-attack", "", Some(token), origin_of(game, token));
+            } else {
+                emit(game, "missile-attack", "", Some(token), origin_of(game, token));
+            }
+            if let Some(a) = game.entity_mut(token) { a.attack_state = "straight".to_string(); }
+        }
+        return Ok(());
+    }
+    if seen {
+        // `tryAttack` runs through the check-attack ladder.
+        let enemy = game.entity(token).and_then(|e| e.monster_enemy).unwrap_or(token);
+        let trace_hit = game.host.visible(origin_of(game, token), origin_of(game, enemy));
+        let range = mg3_word(game, token, "enemy_range");
+        let melee = game.entity(token).map(|e| e.number("melee") != 0.0).unwrap_or(false);
+        let missile = game.entity(token).map(|e| e.number("missile") != 0.0).unwrap_or(false);
+        let finished = game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
+        let outcome = mg3_check_attack(match range as i32 { 0 => RangeCategory::Melee, 1 => RangeCategory::Near, 2 => RangeCategory::Mid, _ => RangeCategory::Far }, melee, missile, finished, game.time, trace_hit, false, game.host.random());
+        if outcome != Mg3AttackOutcome::None {
+            emit(game, "attack", &format!("{:?}", outcome), Some(token), origin_of(game, token));
+            return Ok(());
+        }
+    }
+    let sliding = game.entity(token).map(|e| e.number("sliding") != 0.0).unwrap_or(false);
+    if sliding {
+        let enemy_yaw = mg3_word(game, token, "enemy_yaw");
+        if let Some(a) = game.entity_mut(token) { a.ideal_yaw = enemy_yaw; }
+        emit(game, "change-yaw", "", Some(token), origin_of(game, token));
+        let lefty = game.entity(token).map(|e| e.number("lefty") != 0.0).unwrap_or(false);
+        let offset = if lefty { 90.0 } else { -90.0 };
+        emit(game, "walk-move", &format!("{}:{}", f(enemy_yaw + offset), distance), Some(token), origin_of(game, token));
+        return Ok(());
+    }
+    if mg3_word(game, token, "isHordeMode") != 0.0 {
+        let _ = mg3_path_to_goal(game, token, distance, nav, false)?;
+    } else {
+        let _ = mg3_move_to_enemy(game, token, distance);
+    }
+    Ok(())
+}
+
 // --- Mg3MonsterNavigation registry + checkpoint (ai/path.ts) ---
 
 /// Registration guard mirroring the TS WeakMap (duplicate register errors).
@@ -1175,6 +1351,24 @@ mod live_driver_tests {
         assert!(!cap.is_empty());
         let _ = mg3_update_run_knowledge(&mut game, m);
         assert!(num_of(&game, m, "enemy_range") >= 0.0);
+    }
+    #[test]
+    fn mg3_find_target_and_run() {
+        // Spawnflag 32 pre-target picks a damageable named target.
+        let mut game = Q1EntityServices::default();
+        let m = game.create("monster_army", None, None);
+        let prey = game.create("player", None, None);
+        if let Some(a) = game.entity_mut(m) { a.spawnflags = 32.0; a.target = "prey1".to_string(); a.origin = [0.0, 0.0, 0.0]; }
+        if let Some(a) = game.entity_mut(prey) { a.set_targetname("prey1".to_string()); a.damageable = true; a.origin = [50.0, 0.0, 0.0]; }
+        assert!(mg3_find_target(&mut game, m));
+        assert_eq!(game.entity(m).unwrap().monster_enemy, Some(prey));
+        // Run with no enemy falls back to stand/walk frame.
+        let mut game2 = Q1EntityServices::default();
+        let m2 = game2.create("monster_army", None, None);
+        let mut nav = Mg3Navigation::new();
+        mg3_run(&mut game2, m2, 5.0, &mut nav).unwrap();
+        // Contents damage gates: dry monster is unaffected.
+        assert!(!mg3_contents_damage(&mut game2, m2).unwrap());
     }
     #[test]
     fn mg3_targets_live() {

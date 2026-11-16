@@ -475,3 +475,203 @@ pub fn launch_item_entry(index: i32, time: i32, missionpack: bool, game_type: i3
 pub fn drop_item_entry(forward: [f64; 3], unit: f64) -> [f64; 3] {
     drop_item(forward, unit)
 }
+
+// ---------------------------------------------------------------------------
+// Live layer: ItemRegistry registration over EntityPool.
+// Ports `spawnItem` + the `touchItem` hide/schedule tail of
+// `src/content/q3/base/game/item-lifecycle.ts`: spawn keys, live
+// registration, third-frame placement, and the respawn schedule.
+// Pickup dispatch (`pickupItem` effects on the player) stays
+// host-bound; this layer schedules and registers.
+// ---------------------------------------------------------------------------
+
+/// `spawnItem` summary over a pool slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnedItem {
+    pub slot: usize,
+    pub index: usize,
+    pub nextthink: i32,
+}
+
+/// Convert one `q3_items::ItemDef` row to the pool's
+/// `crate::ItemDefinition` (string tag/type bridge).
+fn item_definition(def: &items::ItemDef) -> crate::ItemDefinition {
+    use crate::ItemType;
+    let item_type = match def.item_type {
+        "IT_WEAPON" => ItemType::Weapon,
+        "IT_AMMO" => ItemType::Ammo,
+        "IT_ARMOR" => ItemType::Armor,
+        "IT_HEALTH" => ItemType::Health,
+        "IT_POWERUP" => ItemType::Powerup,
+        "IT_HOLDABLE" => ItemType::Holdable,
+        "IT_PERSISTANT_POWERUP" => ItemType::PersistantPowerup,
+        "IT_TEAM" => ItemType::Team,
+        _ => ItemType::Bad,
+    };
+    crate::ItemDefinition {
+        class_name: def.classname,
+        pickup_sound: def.pickup_sound,
+        world_models: def.world_models,
+        icon: def.icon,
+        pickup_name: def.pickup_name,
+        quantity: def.quantity.unwrap_or(0),
+        item_type,
+        tag: def.tag.parse::<i32>().unwrap_or(0),
+        precaches: def.precaches,
+        sounds: def.sounds,
+    }
+}
+
+/// `spawnItem`: look the item up by classname, register it live,
+/// spawn the entity, and schedule third-frame placement
+/// (`time + 200`). `wait`/`random` are the source float seconds,
+/// truncated into the pool's integer fields.
+pub fn spawn_item_entity(
+    pool: &mut crate::game_state::EntityPool,
+    registry: &mut ItemRegistry,
+    map_start_time: i32,
+    now: i32,
+    classname: &str,
+    origin: quake_contracts::math::Vec3,
+    time: i32,
+    wait_seconds: f64,
+    random_seconds: f64,
+) -> Result<SpawnedItem, String> {
+    let index = items::ITEMS
+        .iter()
+        .position(|item| item.classname == Some(classname))
+        .ok_or_else(|| format!("Unknown item classname: {classname}"))?;
+    registry.register_index(index);
+    let slot = pool.spawn(map_start_time, now as i64);
+    let nextthink = spawn_item_nextthink(time);
+    {
+        let entity = &mut pool.entities[slot];
+        entity.classname = Some(classname.to_string());
+        entity.item = Some(item_definition(&items::ITEMS[index]));
+        crate::game_state::set_origin(entity, origin);
+        entity.nextthink = nextthink;
+        entity.wait = wait_seconds as i32;
+        entity.random = random_seconds as i32;
+    }
+    Ok(SpawnedItem {
+        slot,
+        index,
+        nextthink,
+    })
+}
+
+/// `touchItem` hide/schedule tail: apply the touch plan's respawn
+/// schedule and lifetime flags to the pool entity. `None` (zero
+/// respawn) leaves the entity untouched, matching the source early
+/// return.
+pub fn touch_item_entity(
+    pool: &mut crate::game_state::EntityPool,
+    slot: usize,
+    base_respawn: i32,
+    time: i32,
+    wait: f64,
+    random: f64,
+    unit: f64,
+    dropped: bool,
+    wait_minus_one: bool,
+    predict: bool,
+    powerup: bool,
+) -> Result<Option<TouchPlan>, String> {
+    match pool.get(slot as i32) {
+        Some(entity) if entity.inuse => {}
+        _ => return Err("Item entity does not belong to this pool".to_string()),
+    }
+    let plan = touch_item_plan(
+        base_respawn, time, wait, random, unit, dropped, wait_minus_one, predict, powerup,
+    );
+    let plan = match plan {
+        Some(plan) => plan,
+        None => return Ok(None),
+    };
+    let entity = &mut pool.entities[slot];
+    entity.nextthink = plan.nextthink;
+    entity.free_after_event = plan.free_after_event;
+    entity.unlink_after_event = plan.unlink_after_event;
+    Ok(Some(plan))
+}
+
+#[cfg(test)]
+mod q3_item_live_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_registers_and_schedules() {
+        use quake_contracts::math::Vec3;
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let mut reg = ItemRegistry::new(false);
+        assert!(!reg.is_registered_classname("item_armor_shard"));
+        let spawned = spawn_item_entity(
+            &mut pool,
+            &mut reg,
+            0,
+            1000,
+            "item_armor_shard",
+            Vec3 { x: 1.0, y: 2.0, z: 3.0 },
+            1000,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        assert!(reg.is_registered_classname("item_armor_shard"));
+        assert_eq!(spawned.nextthink, 1200);
+        let entity = pool.get(spawned.slot as i32).unwrap();
+        assert!(entity.inuse);
+        assert_eq!(entity.classname.as_deref(), Some("item_armor_shard"));
+        assert_eq!(entity.origin.x, 1.0);
+        assert!(entity.item.is_some());
+        assert!(spawn_item_entity(
+            &mut pool,
+            &mut reg,
+            0,
+            1000,
+            "nope",
+            Vec3::default(),
+            1000,
+            0.0,
+            0.0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn touch_applies_schedule() {
+        use quake_contracts::math::Vec3;
+        let mut pool = crate::game_state::EntityPool::new("baseq3", 4);
+        let mut reg = ItemRegistry::new(false);
+        let spawned = spawn_item_entity(
+            &mut pool,
+            &mut reg,
+            0,
+            1000,
+            "item_armor_shard",
+            Vec3::default(),
+            1000,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        let plan = touch_item_entity(&mut pool, spawned.slot, 20, 1000, 0.0, 0.0, 0.5, false, false, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.nextthink, 21000);
+        let entity = pool.get(spawned.slot as i32).unwrap();
+        assert_eq!(entity.nextthink, 21000);
+        assert!(!entity.free_after_event);
+        // wait=-1 unlinks instead; zero respawn is a no-op.
+        let plan = touch_item_entity(&mut pool, spawned.slot, 20, 1000, 0.0, 0.0, 0.5, false, true, true, false)
+            .unwrap()
+            .unwrap();
+        assert!(plan.unlink_after_event);
+        assert!(pool.get(spawned.slot as i32).unwrap().unlink_after_event);
+        assert_eq!(
+            touch_item_entity(&mut pool, spawned.slot, 0, 1000, 0.0, 0.0, 0.5, false, false, true, false).unwrap(),
+            None
+        );
+        assert!(touch_item_entity(&mut pool, 500, 20, 1000, 0.0, 0.0, 0.5, false, false, true, false).is_err());
+    }
+}

@@ -256,6 +256,17 @@ pub fn infected_transform(game: &mut Q1EntityServices, token: u64, species_next:
     Ok(())
 }
 
+/// `start`: stand-frame entry via the shared MG3 start lifecycle.
+pub fn infected_start_live(game: &mut Q1EntityServices, token: u64) {
+    if let Some(a) = game.entity_mut(token) { a.monster_mode = "stand".to_string(); }
+    emit_inf(game, "monster-start", "", Some(token));
+}
+
+/// `infected_corpse_hold`: long 9999s delay for the corpse frame.
+pub fn infected_corpse_hold_live(game: &mut Q1EntityServices, token: u64) {
+    emit_inf(game, "delay", "9999", Some(token));
+}
+
 /// `retarget`: rival points at self -> point at a healthy player.
 pub fn infected_retarget(game: &mut Q1EntityServices, token: u64) {
     let enemy = game.entity(token).and_then(|e| e.monster_enemy);
