@@ -458,6 +458,12 @@ impl UiRuntime {
 
     /// Draw the focused menu as contracts commands (640x480 space, then
     /// fitted to the seat safe area via `render_ui_commands`).
+    /// Dispatches per item type (`UiItemTypeCode` in `menu.ts`):
+    /// buttons/text keep the label fill, sliders add a track + thumb,
+    /// checkboxes a state box, list boxes a cursor row, and edit
+    /// fields a cursor caret — the legacy draw leg from
+    /// `runtime.ts` that [`crate::app_host_slice::legacy_draw`]
+    /// drains through this method.
     pub fn draw(&self, context: &UiDrawContext, skin_font: &str, skin_font_scale: f64, colors: (Vec4, Vec4, Vec4)) -> Result<Vec<UiDrawCommand>, String> {
         let menu = match self.focused_menu() {
             Some(m) => m,
@@ -482,25 +488,148 @@ impl UiRuntime {
                 continue;
             }
             let focused = self.focused_item() == Some(index);
-            commands.push(UiDrawCommand::Fill {
-                rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
-                color: if focused { accent } else { text_color },
-            });
-            if let Some(text) = item.text.clone() {
-                commands.push(UiDrawCommand::Text {
-                    origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
-                    text,
-                    font: skin_font.to_string(),
-                    scale: skin_font_scale,
-                    color: text_color,
-                    align: "left".to_string(),
-                    shadow: true,
-                });
+            let row_color = if focused { accent } else { text_color };
+            match item.type_code() {
+                Some(UiItemTypeCode::Slider) => {
+                    // Track + thumb at the stored value fraction
+                    // (`special` carries the slider value in legacy
+                    // sources; 0.5 when unset).
+                    let fraction = if item.special.is_finite() { item.special.clamp(0.0, 1.0) } else { 0.5 };
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        color: row_color,
+                    });
+                    let track_y = item.rect.y + item.rect.height / 2.0 - 3.0;
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x + 4.0, y: track_y, width: (item.rect.width - 8.0).max(0.0), height: 6.0 },
+                        color: panel,
+                    });
+                    let thumb_x = item.rect.x + 4.0 + ((item.rect.width - 8.0) * fraction).max(0.0);
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: thumb_x, y: item.rect.y + 2.0, width: 12.0, height: (item.rect.height - 4.0).max(0.0) },
+                        color: accent,
+                    });
+                    if let Some(text) = item.text.clone() {
+                        commands.push(UiDrawCommand::Text {
+                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            text,
+                            font: skin_font.to_string(),
+                            scale: skin_font_scale,
+                            color: text_color,
+                            align: "left".to_string(),
+                            shadow: true,
+                        });
+                    }
+                }
+                Some(UiItemTypeCode::CheckBox) => {
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        color: row_color,
+                    });
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x + 4.0, y: item.rect.y + 4.0, width: 14.0, height: 14.0 },
+                        color: panel,
+                    });
+                    if (item.special as i32) != 0 {
+                        commands.push(UiDrawCommand::Fill {
+                            rect: Rect { x: item.rect.x + 6.0, y: item.rect.y + 6.0, width: 10.0, height: 10.0 },
+                            color: accent,
+                        });
+                    }
+                    if let Some(text) = item.text.clone() {
+                        commands.push(UiDrawCommand::Text {
+                            origin: Vec2 { x: (item.rect.x + 24.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            text,
+                            font: skin_font.to_string(),
+                            scale: skin_font_scale,
+                            color: text_color,
+                            align: "left".to_string(),
+                            shadow: true,
+                        });
+                    }
+                }
+                Some(UiItemTypeCode::ListBox) => {
+                    // Cursor row highlight inside the list rect.
+                    let row_height = item.list.as_ref().map(|list| list.element_height).filter(|h| *h > 0.0).unwrap_or(18.0);
+                    let cursor = item.cursor_position.max(0) as f64;
+                    let cursor_y = item.rect.y + (cursor * row_height).min((item.rect.height - row_height).max(0.0));
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        color: row_color,
+                    });
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: cursor_y, width: item.rect.width, height: row_height },
+                        color: accent,
+                    });
+                    if let Some(text) = item.text.clone() {
+                        commands.push(UiDrawCommand::Text {
+                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            text,
+                            font: skin_font.to_string(),
+                            scale: skin_font_scale,
+                            color: text_color,
+                            align: "left".to_string(),
+                            shadow: true,
+                        });
+                    }
+                }
+                Some(UiItemTypeCode::EditField) => {
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        color: row_color,
+                    });
+                    let caret_x = item.rect.x + 10.0 + (item.cursor_position.max(0) as f64) * 8.0;
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: caret_x, y: item.rect.y + 4.0, width: 2.0, height: (item.rect.height - 8.0).max(0.0) },
+                        color: accent,
+                    });
+                    if let Some(text) = item.text.clone() {
+                        commands.push(UiDrawCommand::Text {
+                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            text,
+                            font: skin_font.to_string(),
+                            scale: skin_font_scale,
+                            color: text_color,
+                            align: "left".to_string(),
+                            shadow: true,
+                        });
+                    }
+                }
+                _ => {
+                    commands.push(UiDrawCommand::Fill {
+                        rect: Rect { x: item.rect.x, y: item.rect.y, width: item.rect.width, height: (item.rect.height - 2.0).max(0.0) },
+                        color: row_color,
+                    });
+                    if let Some(text) = item.text.clone() {
+                        commands.push(UiDrawCommand::Text {
+                            origin: Vec2 { x: (item.rect.x + 10.0) as f32, y: (item.rect.y + 4.0) as f32 },
+                            text,
+                            font: skin_font.to_string(),
+                            scale: skin_font_scale,
+                            color: text_color,
+                            align: "left".to_string(),
+                            shadow: true,
+                        });
+                    }
+                }
             }
         }
         let _ = context;
         Ok(commands)
     }
+}
+
+/// Legacy draw dispatch (`legacy_draw` in `app_host_slice`): draws the
+/// focused legacy menu through the runtime's per-type dispatch with the
+/// host's skin font and colors. Errors propagate (never canned output).
+pub fn dispatch_legacy_draw(
+    runtime: &UiRuntime,
+    context: &UiDrawContext,
+    font: &str,
+    font_scale: f64,
+    colors: (Vec4, Vec4, Vec4),
+) -> Result<Vec<UiDrawCommand>, String> {
+    runtime.draw(context, font, font_scale, colors)
 }
 
 /// Exclusive-upper-bound point test (`layout.ts` `contains`).

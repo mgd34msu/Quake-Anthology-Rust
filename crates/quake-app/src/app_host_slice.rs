@@ -37,11 +37,11 @@ use crate::app_audio_host::{
     open_output_device, ApplicationAudioKernel, AudioHost, DEFAULT_EFFECTS_VOLUME,
 };
 use crate::app_capture::application_capture_root;
-use crate::app_ui_settings::{plan_settings_pages, SettingBinding, SettingsPage, SETTINGS_ROOT_MENU};
+use crate::app_ui_settings::{SettingBinding, SettingsPage};
 use crate::menu_art::{is_menu_art, MenuArtRegistry, MENU_ART_MANIFEST};
 use crate::ui_controller::NativeUiController;
 use crate::ui_skin::UiSkin;
-use crate::ui_legacy::{UiItemDefinition, UiMenuDefinition, UiRect, UiWindowFlag};
+use crate::ui_legacy::UiMenuDefinition;
 use crate::ui_runtime::{UiRuntime, UiRuntimeEvent};
 
 // ---------------------------------------------------------------------------
@@ -632,90 +632,95 @@ pub fn capture_root(user_content_root: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 
 /// Builds the `UiMenuDefinition` for one planned settings page.
+/// Delegates to the settings-planner implementation so the controller
+/// wiring and the plan share one definition builder.
 pub fn settings_page_definition(page: &SettingsPage) -> UiMenuDefinition {
-    let items = page
-        .bindings
-        .iter()
-        .enumerate()
-        .map(|(index, binding)| {
-            let rect = UiRect {
-                x: 64.0,
-                y: 92.0 + index as f64 * 28.0,
-                width: 496.0,
-                height: 28.0,
-            };
-            UiItemDefinition {
-                name: Some(binding.id.clone()),
-                text: Some(binding.label.clone()),
-                item_type: 1,
-                rect,
-                flags: UiWindowFlag::Visible.value(),
-                ..UiItemDefinition::default()
-            }
-        })
-        .collect();
-    UiMenuDefinition {
-        name: Some(page.title.clone()),
-        full_screen: false,
-        rect: UiRect {
-            x: 64.0,
-            y: 92.0,
-            width: 512.0,
-            height: 308.0,
-        },
-        items,
-        ..UiMenuDefinition::default()
-    }
+    crate::app_ui_settings::settings_page_menu_definition(page)
 }
 
 /// Registers every planned settings page plus the `Options` root menu on a
 /// live [`NativeUiController`] (`registerSettingsMenus` in TS).
-/// Returns the registered menu ids (pages first, root last).
+/// Returns the registered menu ids (pages first, root last). The live
+/// implementation lives in [`crate::app_ui_settings::register_settings_pages_on_controller`]
+/// (the page planner owns the plan; this slice delegates so window/audio/
+/// art/capture hosts and the controller wiring share one registration).
 pub fn register_settings_pages(
     controller: &mut NativeUiController,
     bindings: &[SettingBinding],
 ) -> Result<Vec<String>, String> {
-    let pages = plan_settings_pages(bindings);
-    let mut ids = Vec::new();
-    for page in &pages {
-        controller.register_menu(&page.menu_id, settings_page_definition(page))?;
-        ids.push(page.menu_id.clone());
+    crate::app_ui_settings::register_settings_pages_on_controller(controller, bindings)
+}
+
+// ---------------------------------------------------------------------------
+// Graphical seat wiring (`createSeatUi` + `createSeatPresentation` in
+// `seat-factory.ts` / `presentation.ts`: one controller + one world
+// presentation per local seat, built from the window/audio/art/capture
+// slices above; the renderer/audio/art hosts stay shared across seats
+// as in `GraphicalApplication`).
+// ---------------------------------------------------------------------------
+
+/// One seat's graphical wiring: the live menu controller plus the world
+/// presentation host (`createSeatUi` + `createSeatPresentation` in TS,
+/// headless): the controller owns the `NativeUiController` menus, the
+/// presentation owns the viewport/layout for this seat index.
+pub struct GraphicalSeat {
+    /// Seat index in the local layout.
+    pub seat_index: usize,
+    /// Live menu controller for the seat.
+    pub controller: NativeUiController,
+    /// World presentation host for the seat.
+    pub presentation: crate::app_presentation_host::WorldSeatPresentationHost,
+}
+
+impl GraphicalSeat {
+    /// Build one seat (`createSeatUi` + `createSeatPresentation`
+    /// headless): the controller is created for `seat` with `skin` and
+    /// `bindings`, the presentation for `seat_index` of `seat_count`.
+    pub fn create(
+        seat_index: usize,
+        seat_count: i64,
+        seat: SeatId,
+        skin: UiSkin,
+        bindings: Vec<quake_contracts::ui::InputBinding>,
+    ) -> Result<Self, String> {
+        let controller = NativeUiController::new(seat, skin, bindings);
+        let presentation =
+            crate::app_presentation_host::WorldSeatPresentationHost::open(seat_index, seat_count)?;
+        Ok(Self { seat_index, controller, presentation })
     }
-    let root_entries = crate::app_ui_settings::settings_root_entries(bindings);
-    let items = root_entries
-        .iter()
-        .enumerate()
-        .map(|(index, (control_id, label, _menu_id))| UiItemDefinition {
-            name: Some(control_id.clone()),
-            text: Some(label.clone()),
-            item_type: 1,
-            rect: UiRect {
-                x: 64.0,
-                y: 92.0 + index as f64 * 28.0,
-                width: 512.0,
-                height: 28.0,
-            },
-            flags: UiWindowFlag::Visible.value(),
-            ..UiItemDefinition::default()
-        })
-        .collect();
-    controller.register_menu(
-        SETTINGS_ROOT_MENU,
-        UiMenuDefinition {
-            name: Some("Options".to_string()),
-            full_screen: false,
-            rect: UiRect {
-                x: 64.0,
-                y: 92.0,
-                width: 512.0,
-                height: 308.0,
-            },
-            items,
-            ..UiMenuDefinition::default()
-        },
-    )?;
-    ids.push(SETTINGS_ROOT_MENU.to_string());
-    Ok(ids)
+
+    /// Seat viewport for the renderer size (`seatViewport`).
+    pub fn viewport(&self, width: f64, height: f64) -> Result<crate::app_presentation_host::SeatViewport, String> {
+        self.presentation.viewport(width, height)
+    }
+
+    /// Publish a new layout for this seat (`publishLayout`).
+    pub fn publish_layout(&mut self, index: i64, count: i64) -> Result<(), String> {
+        self.presentation.publish_layout(index, count)
+    }
+}
+
+/// Create one graphical seat per local seat (`stageGraphical` seat
+/// loop in `application.ts`): seats `0..seat_count` in order. Fails
+/// closed on an invalid layout before building any seat.
+pub fn create_graphical_seats(
+    seat_count: i64,
+    seats: &[SeatId],
+    skin: &UiSkin,
+    bindings: Vec<quake_contracts::ui::InputBinding>,
+) -> Result<Vec<GraphicalSeat>, String> {
+    crate::app_presentation_host::validate_seat_layout(0, seat_count)?;
+    if seats.len() != seat_count as usize {
+        return Err(format!(
+            "Seat count mismatch: expected {seat_count}, got {}",
+            seats.len()
+        ));
+    }
+    let mut created = Vec::new();
+    for (index, seat) in seats.iter().enumerate() {
+        created.push(GraphicalSeat::create(index, seat_count, seat.clone(), skin.clone(), bindings.clone())?);
+    }
+    Ok(created)
 }
 
 // ---------------------------------------------------------------------------

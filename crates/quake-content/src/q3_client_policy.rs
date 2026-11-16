@@ -60,6 +60,191 @@ pub fn is_activity(forward: i32, right: i32, up: i32, buttons: i32) -> bool {
     forward != 0 || right != 0 || up != 0 || (buttons & 1) != 0
 }
 
+// --- Live layer: ClientPolicyContext ---
+// Port of `ClientPolicyContext` in `src/content/q3/team-arena/client-policy.ts`
+// (g_active.c): spectator think/follow, inactivity timers, intermission
+// ready edges.
+
+/// Spectator state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpectatorState {
+    #[default]
+    Following,
+    Free,
+}
+
+/// Policy client state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClientPolicyState {
+    pub pm_type: i32,
+    pub speed: i32,
+    pub buttons: i32,
+    pub old_buttons: i32,
+    pub spectator_state: SpectatorState,
+    pub spectator_client: i32,
+    pub follow1: i32,
+    pub follow2: i32,
+    pub inactivity_time: i32,
+    pub inactivity_seconds: i32,
+    pub inactivity_warning: bool,
+    pub local_client: bool,
+    pub eflags: i32,
+    pub pm_flags: i32,
+    pub ready_to_exit: bool,
+}
+
+/// `ClientPolicyContext` seam (extends `ClientMovementHost`).
+pub trait ClientPolicyHost {
+    fn move_client(&mut self, forward: i32, right: i32, up: i32, buttons: i32, mask: i32, debug_level: i32);
+    fn touch_triggers(&mut self);
+    fn follow_cycle(&mut self, direction: i32);
+    fn client_begin(&mut self, client_num: i32);
+    fn drop_client(&mut self, client_num: i32, reason: &str);
+    fn send_server_command(&mut self, client_num: i32, text: &str);
+    fn time(&self) -> i32;
+}
+
+/// `ClientPolicyContext` live dispatcher.
+pub struct ClientPolicyContext {
+    pub time: i32,
+    pub inactivity_seconds: i32,
+    pub follow1: i32,
+    pub follow2: i32,
+}
+
+impl ClientPolicyContext {
+    pub fn new(time: i32, inactivity_seconds: i32, follow1: i32, follow2: i32) -> Self {
+        Self {
+            time,
+            inactivity_seconds,
+            follow1,
+            follow2,
+        }
+    }
+
+    /// `spectatorThink` — free spectators move; followers keep the body.
+    pub fn spectator_think<H: ClientPolicyHost>(
+        &mut self,
+        host: &mut H,
+        state: &mut ClientPolicyState,
+        command: &CommandMove,
+        client_num: i32,
+    ) {
+        if state.spectator_state != SpectatorState::Following {
+            state.pm_type = 2; // PM_SPECTATOR
+            state.speed = SPECTATOR_SPEED;
+            host.move_client(
+                command.forward,
+                command.right,
+                command.up,
+                command.buttons,
+                MASK_SPECTATOR,
+                0,
+            );
+            host.touch_triggers();
+            let _ = client_num;
+        }
+        state.old_buttons = state.buttons;
+        state.buttons = command.buttons;
+        if (state.buttons & BUTTON_ATTACK) != 0 && (state.old_buttons & BUTTON_ATTACK) == 0 {
+            host.follow_cycle(1);
+        }
+    }
+
+    /// `snapshotViewSource` — FOLLOW flag selects the followed state.
+    pub fn view_source(&self, own: &ClientPolicyState, followed: &ClientPolicyState) -> ClientPolicyState {
+        const FOLLOW: i32 = 1;
+        if (own.pm_flags & FOLLOW) == 0 {
+            own.clone()
+        } else {
+            followed.clone()
+        }
+    }
+
+    /// `spectatorClientEndFrame` scoreboard flag.
+    pub fn scoreboard_flag(&self, state: &mut ClientPolicyState, scoreboard: bool) {
+        const SCOREBOARD: i32 = 2;
+        if scoreboard {
+            state.pm_flags |= SCOREBOARD;
+        } else {
+            state.pm_flags &= !SCOREBOARD;
+        }
+    }
+
+    /// Follow target resolution.
+    pub fn follow_target(&self, spectator_client: i32) -> i32 {
+        follow_slot(spectator_client, self.follow1, self.follow2)
+    }
+
+    /// `clientInactivityTimer` step — disabled/active resets first,
+    /// then (non-local) drop and one-shot warning.
+    pub fn inactivity_step<H: ClientPolicyHost>(
+        &mut self,
+        host: &mut H,
+        state: &mut ClientPolicyState,
+        command: &CommandMove,
+        client_num: i32,
+    ) -> InactivityAction {
+        self.time = host.time();
+        if self.inactivity_seconds == 0 {
+            state.inactivity_time = inactivity_disabled(self.time);
+            state.inactivity_warning = false;
+            return InactivityAction::Active;
+        }
+        if is_activity(command.forward, command.right, command.up, command.buttons) {
+            state.inactivity_time = inactivity_active(self.time, self.inactivity_seconds);
+            state.inactivity_warning = false;
+            return InactivityAction::Active;
+        }
+        if state.local_client {
+            return InactivityAction::Idle;
+        }
+        if inactivity_drop_due(self.time, state.inactivity_time) {
+            host.drop_client(client_num, "Dropped due to inactivity");
+            return InactivityAction::Dropped;
+        }
+        if inactivity_warning_due(self.time, state.inactivity_time) && !state.inactivity_warning {
+            state.inactivity_warning = true;
+            host.send_server_command(client_num, "cp \"Ten seconds until inactivity drop!\n\"");
+            return InactivityAction::Warned;
+        }
+        InactivityAction::Idle
+    }
+
+    /// `clientIntermissionThink` — clears talk/firing flags and sets
+    /// the ready-to-exit edge on attack/use-holdable.
+    pub fn intermission_ready(buttons: i32, old_buttons: i32) -> bool {
+        ready_edge(buttons, old_buttons)
+    }
+
+    pub fn intermission_think(&mut self, state: &mut ClientPolicyState, buttons: i32) {
+        state.eflags &= !(EF_TALK | EF_FIRING);
+        state.old_buttons = state.buttons;
+        state.buttons = buttons;
+        if ready_edge(state.buttons, state.old_buttons) {
+            state.ready_to_exit = true;
+        }
+    }
+}
+
+/// Movement command mirror (`UserCommand` movement fields).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CommandMove {
+    pub forward: i32,
+    pub right: i32,
+    pub up: i32,
+    pub buttons: i32,
+}
+
+/// Inactivity outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InactivityAction {
+    Active,
+    Idle,
+    Warned,
+    Dropped,
+}
+
 #[cfg(test)]
 mod q3_client_policy_tests {
     use super::*;

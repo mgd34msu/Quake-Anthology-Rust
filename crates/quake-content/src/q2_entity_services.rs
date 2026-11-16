@@ -368,3 +368,174 @@ mod q2_entity_services_live_tests {
         assert_eq!(MASK_SOLID, 3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live composition (`Q2EntityServices` in
+// `src/content/q2/foundation/entity-services.ts`). Host trace/combat/entity
+// writes stay as trait seams; all sequencing is live over the kernels above.
+// ---------------------------------------------------------------------------
+
+/// Host seam for entity services (trace, bodies, scheduling).
+pub trait Q2EntityServicesHost {
+    fn now(&self) -> f64;
+    fn random(&mut self) -> f64;
+    fn trace_fraction(&self, start: [f64; 3], end: [f64; 3], ignore: Option<u32>, mask: i32) -> f64;
+    fn trace_hits_target(&self, start: [f64; 3], end: [f64; 3], target: u32, ignore: u32, mask: i32) -> bool {
+        let _ = (start, end, target, ignore, mask);
+        false
+    }
+    fn is_live(&self, actor: u32) -> bool;
+    fn source_slot(&self, actor: u32) -> Option<i32>;
+    fn entity_motion(&self, actor: u32) -> &'static str;
+    fn entity_origin(&self, actor: u32) -> Option<[f64; 3]>;
+    fn entity_bounds(&self, actor: u32) -> Option<([f64; 3], [f64; 3])>;
+    fn max_clients(&self) -> i32 {
+        8
+    }
+    fn rerelease(&self) -> bool {
+        false
+    }
+}
+
+/// Live entity-services state (allocation, sequence, spawnflags).
+#[derive(Clone, Debug)]
+pub struct Q2EntityServicesLive {
+    pub next_source_slot: i32,
+    pub sequence: i32,
+    pub freed_slots: Vec<(i32, f64)>,
+    pub max_clients: i32,
+    pub rerelease: bool,
+}
+
+impl Q2EntityServicesLive {
+    pub fn new(max_clients: i32, rerelease: bool) -> Self {
+        Self {
+            next_source_slot: max_clients + 1,
+            sequence: 0,
+            freed_slots: Vec::new(),
+            max_clients,
+            rerelease,
+        }
+    }
+
+    /// `allocateActor`: worldspawn slot 0, else smallest reusable or next.
+    pub fn allocate(&mut self, classname: &str, now: f64) -> i32 {
+        let freed: Vec<i32> = self.freed_slots.iter().map(|(s, _)| *s).collect();
+        let times: Vec<f64> = self.freed_slots.iter().map(|(_, t)| *t).collect();
+        let reusable = reusable_slot(&freed, &times, now);
+        let slot = if classname == "worldspawn" {
+            WORLDSPAWN_SLOT
+        } else if let Some(r) = reusable {
+            r
+        } else {
+            let slot = self.next_source_slot;
+            self.next_source_slot += 1;
+            slot
+        };
+        self.freed_slots.retain(|(s, _)| *s != slot);
+        slot
+    }
+
+    /// `attach` spawnflags masking.
+    pub fn masked_spawnflags(&self, raw: i32) -> i32 {
+        masked_spawnflags(raw, self.rerelease)
+    }
+
+    /// Release a slot (host calls on actor release; `<= maxClients` and
+    /// `bodyque` are never released, see `remove_releases`).
+    pub fn note_free(&mut self, classname: &str, source_slot: Option<i32>, now: f64) {
+        if !remove_releases(classname, source_slot, self.max_clients) {
+            return;
+        }
+        if let Some(slot) = source_slot {
+            if slot > self.max_clients {
+                self.freed_slots.push((slot, now));
+            }
+        }
+    }
+
+    /// `pickTarget` index over the first-8 matches.
+    pub fn pick_target(&self, count: usize, random: f64) -> Option<usize> {
+        pick_target_index(count, random)
+    }
+
+    /// `attack` sequence post-increment.
+    pub fn attack_sequence(&mut self) -> i32 {
+        let value = self.sequence;
+        self.sequence += 1;
+        value
+    }
+
+    /// `schedule` time (rerelease millisecond rounding).
+    pub fn schedule_time(&self, now: f64, delay: f64) -> f64 {
+        crate::q2_entity_services::schedule_time(now, delay, self.rerelease)
+    }
+
+    /// `useTargets` delay routing.
+    pub fn use_targets_delayed(&self, delay: f64, ignore: bool) -> bool {
+        use_targets_delayed(delay, ignore)
+    }
+
+    /// `monsterTarget` notarget gate.
+    pub fn monster_notarget(&self, flags: i32) -> bool {
+        monster_notarget(flags, self.rerelease)
+    }
+
+    /// `canDamage` sequencing: primary trace, then corner fallback.
+    /// `trace` returns fraction; 1.0 means unblocked. `hits_target` reports
+    /// whether the primary trace hit the target actor.
+    pub fn can_damage(
+        &self,
+        host: &dyn Q2EntityServicesHost,
+        target: u32,
+        inflictor: u32,
+        source: [f64; 3],
+        target_origin: [f64; 3],
+        target_bounds: ([f64; 3], [f64; 3]),
+        push_motion: bool,
+    ) -> bool {
+        let destination = can_damage_destination(target_origin, target_bounds.0, target_bounds.1, push_motion);
+        let fraction = host.trace_fraction(source, destination, Some(inflictor), MASK_SOLID);
+        if fraction >= 1.0 {
+            return true;
+        }
+        if host.trace_hits_target(source, destination, target, inflictor, MASK_SOLID) {
+            return true;
+        }
+        if !can_damage_needs_corners(push_motion) {
+            return false;
+        }
+        for corner in CAN_DAMAGE_CORNERS {
+            let end = [
+                destination[0] + corner.0,
+                destination[1] + corner.1,
+                destination[2] + corner.2,
+            ];
+            if host.trace_fraction(source, end, Some(inflictor), MASK_SOLID) >= 1.0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `radiusDamage` point computation (center-distance).
+    pub fn radius_points_for(
+        &self,
+        damage: f64,
+        inflictor_origin: [f64; 3],
+        target_origin: [f64; 3],
+        target_bounds: ([f64; 3], [f64; 3]),
+        is_attacker_self: bool,
+    ) -> i32 {
+        let center = [
+            target_origin[0] + (target_bounds.0[0] + target_bounds.1[0]) * 0.5,
+            target_origin[1] + (target_bounds.0[1] + target_bounds.1[1]) * 0.5,
+            target_origin[2] + (target_bounds.0[2] + target_bounds.1[2]) * 0.5,
+        ];
+        let distance = ((center[0] - inflictor_origin[0]).powi(2)
+            + (center[1] - inflictor_origin[1]).powi(2)
+            + (center[2] - inflictor_origin[2]).powi(2))
+        .sqrt();
+        radius_points(damage, distance, is_attacker_self)
+    }
+}

@@ -749,3 +749,400 @@ mod view_tests {
         assert_eq!(q2_loop_sound(0, 0, None, ""), "");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live composition (`q2BuildView` / `q2DamageFeedback` / `q2ClientEffects`
+// in `src/content/q2/base/player/view.ts`). Kernels above are reused;
+// this layer sequences state decay and loop sounds. Host emits stay seams.
+// ---------------------------------------------------------------------------
+
+/// Mutable damage state (`Q2PlayerState` damage fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageFeedbackState {
+    pub damage_blood: f64,
+    pub damage_armor: f64,
+    pub damage_power_armor: f64,
+    pub damage_knockback: f64,
+    pub damage_from: [f64; 3],
+    pub damage_alpha: f64,
+    pub damage_blend: [f64; 3],
+    pub damage_pitch: f64,
+    pub damage_roll: f64,
+    pub damage_time: f64,
+    pub pain_debounce: f64,
+    pub animation_priority: i32,
+    pub animation_end: i32,
+    pub god: bool,
+    pub invulnerability_until: f64,
+}
+
+impl Default for DamageFeedbackState {
+    fn default() -> Self {
+        Self {
+            damage_blood: 0.0,
+            damage_armor: 0.0,
+            damage_power_armor: 0.0,
+            damage_knockback: 0.0,
+            damage_from: [0.0, 0.0, 0.0],
+            damage_alpha: 0.0,
+            damage_blend: [0.0, 0.0, 0.0],
+            damage_pitch: 0.0,
+            damage_roll: 0.0,
+            damage_time: 0.0,
+            pain_debounce: 0.0,
+            animation_priority: 0,
+            animation_end: 39,
+            god: false,
+            invulnerability_until: 0.0,
+        }
+    }
+}
+
+/// `q2DamageFeedback` outcome: flashes, next pain index, optional pain sound
+/// severity, animation frame (if re-targeted).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DamageFeedbackOutcome {
+    pub flashes: i32,
+    pub pain_index: i32,
+    pub pain_sound_severity: Option<i32>,
+    pub pain_frame: Option<(i32, i32)>,
+}
+
+/// Port of `q2DamageFeedback`. The host supplies `now`, `health`, `random`
+/// (0..1 for pain variant) and the player origin/view for the knockback kick.
+/// The sound path is `*pain{severity}_{1|2}.wav` on channel 2.
+#[allow(clippy::too_many_arguments)]
+pub fn q2_damage_feedback(
+    state: &mut DamageFeedbackState,
+    pain_index: i32,
+    animate_q2: bool,
+    ducked: bool,
+    health: f64,
+    origin: [f64; 3],
+    view_angles: [f64; 3],
+    now: f64,
+    random: f64,
+) -> DamageFeedbackOutcome {
+    let blood_i = if state.damage_blood != 0.0 { 1 } else { 0 };
+    let armor_i = if state.damage_armor != 0.0 { 1 } else { 0 };
+    let flashes = damage_flashes(blood_i, armor_i * 2, state.god, state.invulnerability_until, now);
+    let total = state.damage_blood + state.damage_armor + state.damage_power_armor;
+    if total == 0.0 {
+        return DamageFeedbackOutcome {
+            flashes,
+            pain_index,
+            pain_sound_severity: None,
+            pain_frame: None,
+        };
+    }
+    let mut next_pain = pain_index;
+    let mut pain_frame = None;
+    if animate_q2 && state.animation_priority < 3 {
+        state.animation_priority = 3;
+        if !ducked {
+            next_pain = (pain_index + 1) % 3;
+        }
+        pain_frame = Some(q2_pain_animation_frames(ducked, next_pain));
+        state.animation_end = pain_frame.unwrap().1;
+    }
+    let count = total.max(10.0);
+    let mut pain_sound_severity = None;
+    if now > state.pain_debounce && !state.god && state.invulnerability_until <= now {
+        let severity = pain_severity(health);
+        pain_sound_severity = Some(severity);
+        state.pain_debounce = now + 0.7;
+        let _ = random; // variant (`floor(rand*2)+1`) is host-side
+    }
+    state.damage_alpha = damage_alpha(state.damage_alpha.max(0.0), count);
+    state.damage_blend = damage_blend(state.damage_blood, state.damage_armor, state.damage_power_armor, total);
+    if state.damage_knockback != 0.0 && health > 0.0 {
+        let kick = damage_kick(count, state.damage_knockback, health);
+        let dir = subtract_norm(state.damage_from, origin);
+        let (roll, pitch) = damage_roll_pitch(kick, dir, view_angles);
+        state.damage_roll = roll;
+        state.damage_pitch = pitch;
+        state.damage_time = now + 0.5;
+    }
+    state.damage_blood = 0.0;
+    state.damage_armor = 0.0;
+    state.damage_power_armor = 0.0;
+    state.damage_knockback = 0.0;
+    DamageFeedbackOutcome {
+        flashes,
+        pain_index: next_pain,
+        pain_sound_severity,
+        pain_frame,
+    }
+}
+
+fn subtract_norm(from: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
+    let dx = from[0] - origin[0];
+    let dy = from[1] - origin[1];
+    let dz = from[2] - origin[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len < 1e-9 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [dx / len, dy / len, dz / len]
+    }
+}
+
+/// State for `q2BuildView` composition (TS `Q2CharacterContext` subset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildViewState {
+    pub bob_time: f64,
+    pub damage_time: f64,
+    pub damage_pitch: f64,
+    pub damage_roll: f64,
+    pub fall_time: f64,
+    pub fall_value: f64,
+    pub old_view_angles: [f64; 3],
+    pub damage_alpha: f64,
+    pub bonus_alpha: f64,
+    pub damage_blend: [f64; 3],
+    pub fov: f64,
+    pub score: i32,
+    pub selected_item: Option<String>,
+    pub spectator: bool,
+    pub show_scores: bool,
+    pub show_help: bool,
+    pub show_inventory: bool,
+    pub killer_yaw: f64,
+    pub dead: bool,
+}
+
+impl Default for BuildViewState {
+    fn default() -> Self {
+        Self {
+            bob_time: 0.0,
+            damage_time: 0.0,
+            damage_pitch: 0.0,
+            damage_roll: 0.0,
+            fall_time: 0.0,
+            fall_value: 0.0,
+            old_view_angles: [0.0, 0.0, 0.0],
+            damage_alpha: 0.0,
+            bonus_alpha: 0.0,
+            damage_blend: [0.0, 0.0, 0.0],
+            fov: 90.0,
+            score: 0,
+            selected_item: None,
+            spectator: false,
+            show_scores: false,
+            show_help: false,
+            show_inventory: false,
+            killer_yaw: 0.0,
+            dead: false,
+        }
+    }
+}
+
+/// Inputs for `q2BuildView` beyond the state (host-supplied pure parts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildViewInputs {
+    pub view_angles: [f64; 3],
+    pub body_origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub ducked: bool,
+    pub contents: i32,
+    pub recoil: [f64; 3],
+    pub view_height: f64,
+    pub kick_angles: [f64; 3],
+    pub health: f64,
+    pub armor_regular_points: i64,
+    pub armor_powered_cells: i64,
+    pub armor_has_powered: bool,
+    pub ammo_count: i64,
+    pub quad_until: f64,
+    pub invuln_until: f64,
+    pub enviro_until: f64,
+    pub breather_until: f64,
+    pub now: f64,
+    pub intermission: bool,
+}
+
+/// `q2BuildView` output (TS `Q2PlayerView` subset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildViewOutput {
+    pub angles: [f64; 3],
+    pub offset: [f64; 3],
+    pub kick_angles: [f64; 3],
+    pub gun_angles: [f64; 3],
+    pub gun_offset: [f64; 3],
+    pub blend: [f64; 4],
+    pub fov: f64,
+    pub underwater: bool,
+    pub health: f64,
+    pub armor: i64,
+    pub ammo: i64,
+    pub score: i32,
+    pub selected_item: Option<String>,
+    pub timer: Option<(&'static str, i64)>,
+    pub spectator: bool,
+    pub layouts: i32,
+    pub power_sound: Option<&'static str>,
+    pub next_damage_alpha: f64,
+    pub next_bonus_alpha: f64,
+    pub next_damage_pitch: f64,
+    pub next_damage_roll: f64,
+}
+
+/// Port of `q2BuildView`. Sequences bob/kicks/eye/gun/blends/decay exactly as TS.
+pub fn q2_build_view(
+    state: &mut BuildViewState,
+    inputs: &BuildViewInputs,
+    rules: ViewRules,
+) -> BuildViewOutput {
+    let bt = bob_time(inputs.ducked, state.bob_time);
+    let bob = bob_amplitude(bt);
+    let cycle = bob_cycle(bt);
+    let speed = (inputs.velocity[0] * inputs.velocity[0] + inputs.velocity[1] * inputs.velocity[1]).sqrt();
+    let angles = if state.dead {
+        [-15.0, state.killer_yaw, 40.0]
+    } else {
+        inputs.view_angles
+    };
+    let damage_ratio = ((state.damage_time - inputs.now) / 0.5).max(0.0);
+    let fall_ratio = ((state.fall_time - inputs.now) / 0.3).max(0.0);
+    if damage_ratio == 0.0 {
+        state.damage_pitch = 0.0;
+        state.damage_roll = 0.0;
+    }
+    let kicks = if state.dead {
+        [0.0, 0.0, 0.0]
+    } else {
+        view_kick_angles(
+            inputs.kick_angles,
+            inputs.view_angles,
+            inputs.velocity,
+            damage_ratio,
+            state.damage_pitch,
+            state.damage_roll,
+            fall_ratio,
+            state.fall_value,
+            bob,
+            cycle,
+            speed,
+            if inputs.ducked { 6.0 } else { 1.0 },
+            rules,
+        )
+    };
+    let offset = eye_offset(
+        EyeOffsetInput {
+            recoil: inputs.recoil,
+            view_height: inputs.view_height,
+            fall_time: state.fall_time,
+            fall_value: state.fall_value,
+            bob,
+            speed,
+            bob_up: rules.bob_up,
+        },
+        inputs.now,
+    );
+    let yaw_delta = angle_difference(state.old_view_angles[1], angles[1]);
+    let gun_a = gun_angles(speed, bob, cycle, state.old_view_angles, angles, yaw_delta);
+    let gun_o = gun_offset(inputs.view_angles, rules);
+    let mut blend = [0.0, 0.0, 0.0, 0.0];
+    if let Some((color, alpha)) = contents_blend(inputs.contents) {
+        blend = add_q2_blend(blend, color, alpha);
+    }
+    let power = active_power(
+        inputs.quad_until,
+        inputs.invuln_until,
+        inputs.enviro_until,
+        inputs.breather_until,
+        inputs.now,
+    );
+    let mut power_sound = None;
+    if let Some(p) = &power {
+        let (beep, chain) = power_warning(p.until, inputs.now);
+        if beep {
+            power_sound = Some(p.sound);
+        }
+        if chain {
+            blend = add_q2_blend(blend, p.color, p.alpha);
+        }
+    }
+    blend = add_q2_blend(blend, state.damage_blend, state.damage_alpha);
+    blend = add_q2_blend(blend, [0.85, 0.7, 0.3], state.bonus_alpha);
+    let next_damage_alpha = (state.damage_alpha - 0.06).max(0.0);
+    let next_bonus_alpha = (state.bonus_alpha - 0.1).max(0.0);
+    state.damage_alpha = next_damage_alpha;
+    state.bonus_alpha = next_bonus_alpha;
+    let armor = armor_display(inputs.armor_has_powered, inputs.armor_powered_cells, inputs.armor_regular_points, inputs.now);
+    let timer = power_timer(power, inputs.now);
+    let layouts = layout_bits(
+        false,
+        state.show_scores,
+        inputs.health,
+        inputs.intermission,
+        state.show_help,
+        state.show_inventory,
+    );
+    let (out_offset, out_kicks, out_blend, out_fov) = if inputs.intermission {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], 90.0)
+    } else {
+        (offset, kicks, blend, state.fov)
+    };
+    BuildViewOutput {
+        angles,
+        offset: out_offset,
+        kick_angles: out_kicks,
+        gun_angles: gun_a,
+        gun_offset: gun_o,
+        blend: out_blend,
+        fov: out_fov,
+        underwater: !inputs.intermission && (inputs.contents & 56) != 0,
+        health: inputs.health,
+        armor,
+        ammo: inputs.ammo_count,
+        score: state.score,
+        selected_item: state.selected_item.clone(),
+        timer,
+        spectator: state.spectator,
+        layouts,
+        power_sound,
+        next_damage_alpha,
+        next_bonus_alpha,
+        next_damage_pitch: state.damage_pitch,
+        next_damage_roll: state.damage_roll,
+    }
+}
+
+/// Loop-sound ownership (`q2ClientEffects` loop handling).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopSoundChange {
+    pub stop: Option<String>,
+    pub loop_sound: String,
+    pub start: Option<String>,
+}
+
+/// Port of the loop-sound part of `q2ClientEffects`.
+pub fn q2_client_loop(
+    previous: &str,
+    desired: &str,
+) -> LoopSoundChange {
+    if desired == previous {
+        LoopSoundChange {
+            stop: None,
+            loop_sound: desired.to_string(),
+            start: None,
+        }
+    } else {
+        let stop = if !previous.is_empty() {
+            Some(previous.to_string())
+        } else {
+            None
+        };
+        let start = if !desired.is_empty() {
+            Some(desired.to_string())
+        } else {
+            None
+        };
+        LoopSoundChange {
+            stop,
+            loop_sound: desired.to_string(),
+            start,
+        }
+    }
+}

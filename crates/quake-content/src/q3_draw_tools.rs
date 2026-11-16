@@ -181,6 +181,132 @@ pub fn get_color_for_health(health: i32, armor: i32) -> Vec4 {
     }
 }
 
+// --- Live layer: ClientDrawTools (draw-2D) ---
+// Port of `ClientDrawTools` in `src/content/q3/presentation/draw-tools.ts`.
+// The stretch-640 space gate, side/top-bottom thickness scaling, and the
+// tile-clear box split are real layout math over the `Draw2D` seam.
+
+fn f(x: f64) -> f64 {
+    (x as f32) as f64 as f32 as f64
+}
+
+/// Draw-2D seam (`Draw2D` in TS).
+pub trait Draw2dHost {
+    fn scale_x(&self) -> f64;
+    fn scale_y(&self) -> f64;
+    fn adjust_from_640(&self, rect: [i32; 4]) -> [i32; 4];
+    fn set_color(&mut self, color: Option<[f64; 4]>);
+    fn stretch_pic(&mut self, rect: [i32; 4], shader: Option<&str>);
+    fn stretch_pixels(&mut self, rect: [i32; 4]);
+    fn draw_pic(&mut self, rect: [i32; 4], shader: Option<&str>);
+    fn draw_char(&mut self, x: i32, y: i32, w: i32, h: i32, code: i32);
+    fn draw_string(&mut self, x: i32, y: i32, text: &str, char_w: i32, char_h: i32, shadow: bool);
+}
+
+/// Stretch-640 space label.
+pub const DRAW_SPACE: &str = "stretch-640";
+
+/// `ClientDrawTools` live recorder.
+#[derive(Debug, Default)]
+pub struct ClientDrawTools {
+    pub space: String,
+}
+
+impl ClientDrawTools {
+    pub fn new(space: &str) -> Result<Self, String> {
+        if space != DRAW_SPACE {
+            return Err("Cgame drawing requires stretch-640 coordinates".to_string());
+        }
+        Ok(Self {
+            space: space.to_string(),
+        })
+    }
+
+    /// `fillRect` — white-picture fill outlined by color set/reset.
+    pub fn fill_rect<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], color: Option<[f64; 4]>) {
+        draw.set_color(color);
+        draw.stretch_pic(rect, None);
+        draw.set_color(None);
+    }
+
+    /// `drawSides` — scaled side thickness over the adjusted rect.
+    pub fn draw_sides<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], size: f64) {
+        let r = draw.adjust_from_640(rect);
+        let width = f(f(size) * draw.scale_x()) as i32;
+        draw.stretch_pixels([r[0], r[1], width, r[3]]);
+        draw.stretch_pixels([r[0] + r[2] - width, r[1], width, r[3]]);
+    }
+
+    /// `drawTopBottom`.
+    pub fn draw_top_bottom<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], size: f64) {
+        let r = draw.adjust_from_640(rect);
+        let height = f(f(size) * draw.scale_y()) as i32;
+        draw.stretch_pixels([r[0], r[1], r[2], height]);
+        draw.stretch_pixels([r[0], r[1] + r[3] - height, r[2], height]);
+    }
+
+    /// `drawRect` — top/bottom then sides.
+    pub fn draw_rect<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], size: f64, color: Option<[f64; 4]>) {
+        draw.set_color(color);
+        self.draw_top_bottom(draw, rect, size);
+        self.draw_sides(draw, rect, size);
+        draw.set_color(None);
+    }
+
+    /// `drawPic`.
+    pub fn draw_pic<D: Draw2dHost>(&self, draw: &mut D, rect: [i32; 4], shader: Option<&str>) {
+        draw.draw_pic(rect, shader);
+    }
+
+    /// `drawChar` — space code points are skipped.
+    pub fn draw_char<D: Draw2dHost>(&self, draw: &mut D, x: i32, y: i32, w: i32, h: i32, code: i32) {
+        if (code & 255) == 32 {
+            return;
+        }
+        draw.draw_char(x, y, w, h, code);
+    }
+
+    /// `drawBigString` — 16x16 shadowed text.
+    pub fn draw_big_string<D: Draw2dHost>(&self, draw: &mut D, x: i32, y: i32, text: &str) {
+        draw.draw_string(x, y, text, 16, 16, true);
+    }
+
+    /// `drawSmallString` — 8x16 unshadowed text.
+    pub fn draw_small_string<D: Draw2dHost>(&self, draw: &mut D, x: i32, y: i32, text: &str) {
+        draw.draw_string(x, y, text, 8, 16, false);
+    }
+
+    /// `tileClear` boxes — top, bottom, left, right strips around the
+    /// refdef window (full-screen views need no clearing).
+    pub fn tile_clear_boxes(
+        rect: [i32; 4],
+        view: [i32; 4],
+        width: i32,
+        height: i32,
+    ) -> Vec<[i32; 4]> {
+        let _ = rect;
+        let (x, y, w, h) = (view[0], view[1], view[2], view[3]);
+        if x == 0 && y == 0 && w == width && h == height {
+            return Vec::new();
+        }
+        let top = y;
+        let bottom = top + h - 1;
+        let left = x;
+        let right = left + w - 1;
+        vec![
+            [0, 0, width, top],
+            [0, bottom, width, height - bottom],
+            [0, top, left, bottom - top + 1],
+            [right, top, width - right, bottom - top + 1],
+        ]
+    }
+
+    /// Health color for the status bar.
+    pub fn health_color(health: i32, armor: i32) -> Vec4 {
+        get_color_for_health(health, armor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

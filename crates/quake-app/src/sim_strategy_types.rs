@@ -344,6 +344,77 @@ pub fn admits_guest_monsters(kind: &str) -> bool {
     )
 }
 
+/// Human-readable strategy kind for a source kind string
+/// (`SourceStrategy.kind` in `source-strategy.ts`).
+pub fn strategy_kind(kind: &str) -> &'static str {
+    match kind {
+        "loading" => "loading",
+        "quakec" => "quakec",
+        "q1" => "q1",
+        "q2" => "q2",
+        "q3" => "q3",
+        "q3-qvm" | "q3Qvm" => "q3-qvm",
+        "q2-native" | "q2Native" => "q2-native",
+        _ => "loading",
+    }
+}
+
+/// `stepRoute()` leg (`source-strategy.ts`): `native` only for
+/// `Q2NativeStrategy`, `awaited` only for `Q3QvmStrategy`, `shared`
+/// for the base and all other strategies.
+pub fn step_route_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "q2-native" | "q2Native" => "native",
+        "q3-qvm" | "q3Qvm" => "awaited",
+        _ => "shared",
+    }
+}
+
+/// `settles(game)` leg: only the native `Q3Strategy` settles its own
+/// `Q3Game` (`return this.source.game === game`); every other strategy
+/// returns `false`.
+pub fn settles_for_kind(kind: &str) -> bool {
+    kind == "q3"
+}
+
+/// `syncGravity()` leg: only `Q2Strategy` pulls the server registry
+/// `sv_gravity` into the shared world; the base and all other
+/// strategies are no-ops.
+pub fn sync_gravity_for_kind(kind: &str) -> bool {
+    kind == "q2"
+}
+
+/// `guestEdition()` leg: `Q2NativeStrategy` returns its native
+/// edition; every other strategy returns `null`.
+pub fn guest_edition_for_kind(kind: &str, edition: &str) -> Option<&'static str> {
+    if !matches!(kind, "q2-native" | "q2Native") {
+        return None;
+    }
+    match edition {
+        "classic" => Some("classic"),
+        "rerelease" => Some("rerelease"),
+        _ => None,
+    }
+}
+
+/// `supplies` engine owner gate (`ownsSupply`/`identitySupply`
+/// overrides): native `Q3Strategy` and `Q2NativeStrategy` own supply,
+/// Q1/QuakeC/Q2 own via their foundations, the loading strategy owns
+/// none. Here we expose the explicit owner override: Q3 native and
+/// Q2-native own supply directly.
+pub fn owns_supply_directly(kind: &str) -> bool {
+    matches!(kind, "q3" | "q2-native" | "q2Native")
+}
+
+/// `usesGuestMonsters()` leg: QuakeC, Q2, Q3, Q3-QVM and Q2-native
+/// project guest monsters; Q1 and Loading do not.
+pub fn uses_guest_monsters_for_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "quakec" | "q2" | "q3" | "q3-qvm" | "q3Qvm" | "q2-native" | "q2Native"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

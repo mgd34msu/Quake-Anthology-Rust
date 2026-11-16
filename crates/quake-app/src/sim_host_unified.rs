@@ -19,6 +19,11 @@
 //! native component projection diff, component frame/update
 //! writers and validation, the prediction projection codec, and
 //! the event envelope with its non-finite drop accounting.
+//! It also owns the `unified-frame-codec.ts` wire layer: the full
+//! `encodeUnifiedFrame` / `readUnifiedFrame` envelope (schema
+//! `qts-unified-frame`, version 10, DEFLATE over checkpoint value)
+//! with scene/entity/light/particle/style, model, character,
+//! world-text and player legs.
 
 use serde_json::{json, Value};
 
@@ -1680,6 +1685,610 @@ pub fn decode_unified_presentation_events_host(
     std::str::from_utf8(bytes).map_err(|error| format!("invalid unified events utf8: {error}"))?;
     quake_world::unified_events::decode_unified_presentation_events(bytes, owner)
         .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// unified-frame-codec.ts: full frame envelope (scene/entities/events/models/characters)
+// ---------------------------------------------------------------------------
+
+/// `UNIFIED_FRAME_SCHEMA` / version and byte limits from
+/// `unified-frame-codec.ts`.
+pub const UNIFIED_FRAME_SCHEMA: &str = "qts-unified-frame";
+pub const UNIFIED_FRAME_VERSION: i64 = 10;
+pub const UNIFIED_FRAME_MAX_VALUE: usize = 32 * 1024 * 1024;
+pub const UNIFIED_FRAME_MAX_CHANNEL: usize = 4 * 1024 * 1024;
+/// Scene attachment recursion limit (`readEntity` depth > 32).
+pub const UNIFIED_FRAME_MAX_DEPTH: usize = 32;
+
+/// Resource key for a resolved resource (`UnifiedResourceKey`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedResourceKey {
+    pub content: String,
+    pub path: String,
+    pub digest: String,
+    pub byte_length: i64,
+}
+
+/// Path gate from `readKey` in `unified-frame-codec.ts`.
+pub fn valid_unified_resource_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Resource key construction with path validation.
+pub fn unified_resource_key(
+    content: impl Into<String>,
+    path: impl Into<String>,
+    digest: impl Into<String>,
+    byte_length: i64,
+) -> Result<UnifiedResourceKey, String> {
+    let key = UnifiedResourceKey {
+        content: content.into(),
+        path: path.into(),
+        digest: digest.into(),
+        byte_length,
+    };
+    if valid_unified_resource_path(&key.path) {
+        Ok(key)
+    } else {
+        Err("invalid relative resource path".to_string())
+    }
+}
+
+/// `matchResource`: wire key vs locally resolved resource.
+pub fn match_unified_resource(key: &UnifiedResourceKey, other: &UnifiedResourceKey) -> Result<(), String> {
+    if key.content != other.content
+        || key.path != other.path
+        || key.digest != other.digest
+        || key.byte_length != other.byte_length
+    {
+        Err("Unified resource differs from locally resolved content".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_resource_key_value(key: &UnifiedResourceKey) -> Value {
+    json!({
+        "content": key.content,
+        "path": key.path,
+        "digest": key.digest,
+        "byteLength": key.byte_length,
+    })
+}
+
+fn read_resource_key(reader: &SaveReader<'_>) -> Result<UnifiedResourceKey, SaveFormatError> {
+    let path = reader.field("path")?.string()?;
+    if !valid_unified_resource_path(&path) {
+        return reader.fail("invalid relative resource path");
+    }
+    Ok(UnifiedResourceKey {
+        content: reader.field("content")?.string()?,
+        path,
+        digest: reader.field("digest")?.string()?,
+        byte_length: reader.field("byteLength")?.integer(0)?,
+    })
+}
+
+/// Brush-model gate from `readEntity`: a non-null brush model must
+/// resolve to a brush model with the same index.
+pub fn check_brush_model(
+    brush_model: Option<i64>,
+    is_brush: bool,
+    resolved: Option<i64>,
+) -> Result<(), String> {
+    match brush_model {
+        Some(expected) => {
+            if !is_brush || resolved != Some(expected) {
+                return Err("brush model differs from local world".to_string());
+            }
+            Ok(())
+        }
+        None => {
+            if is_brush {
+                Err("unexpected brush model".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Encode one scene entity (`encodeEntity` in `unified-frame-codec.ts`)
+/// as a checkpoint `Value`. `actor` is the wire `{slot, generation}`.
+pub fn encode_scene_entity_value(
+    actor: Option<&ActorId>,
+    resource: &UnifiedResourceKey,
+    brush_model: Option<i64>,
+    transform: &Value,
+    previous_origin: &Value,
+    pose: &Value,
+    skin: i64,
+    color: &Value,
+    shader_time_ms: f64,
+    flags_kind: &str,
+    flags_bits: i64,
+    lighting_origin: &Value,
+    shadow_plane: f64,
+    opacity: Option<f64>,
+    attachments: &[(String, Value)],
+) -> Value {
+    let mut value = json!({
+        "actor": actor.map(|a| json!({"slot": a.slot(), "generation": a.generation()})),
+        "resource": write_resource_key_value(resource),
+        "brushModel": brush_model,
+        "transform": transform,
+        "previousOrigin": previous_origin,
+        "pose": pose,
+        "skin": skin,
+        "color": color,
+        "shaderTime": shader_time_ms,
+        "flags": {"kind": flags_kind, "bits": flags_bits},
+        "lightingOrigin": lighting_origin,
+        "shadowPlane": shadow_plane,
+        "attachments": attachments.iter().map(|(tag, entity)| json!({"tag": tag, "entity": entity})).collect::<Vec<_>>(),
+    });
+    if let Some(opacity) = opacity {
+        value["opacity"] = json!(opacity);
+    }
+    value
+}
+
+/// Validate one scene entity `Value` (`readEntity` gates without
+/// resolving the resource bytes: the resolver is the host seam).
+/// Returns the brush model when present.
+pub fn validate_scene_entity_value(
+    value: &Value,
+    owner: &IdentityOwner,
+    depth: usize,
+) -> Result<Option<i64>, String> {
+    if depth > UNIFIED_FRAME_MAX_DEPTH {
+        return Err("scene attachment nesting exceeds limit".to_string());
+    }
+    let reader = SaveReader::new(value);
+    let resource_reader = reader.field("resource").map_err(|e| e.message.clone())?;
+    let _key = read_resource_key(&resource_reader).map_err(|e| e.message.clone())?;
+    let brush_model = match value.get("brushModel") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| "expected brush model integer".to_string())?,
+        ),
+    };
+    let _transform = value
+        .get("transform")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let flags = value.get("flags");
+    if let Some(flags) = flags {
+        let kind = flags
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or_default();
+        if !["q1", "q2", "q3"].contains(&kind) {
+            return Err("invalid scene flags kind".to_string());
+        }
+    }
+    if let Some(actor) = value.get("actor") {
+        if !actor.is_null() {
+            let a_reader = SaveReader::new(actor);
+            let _ = read_actor(&a_reader, owner).map_err(|e| e.message.clone())?;
+        }
+    }
+    if let Some(attachments) = value.get("attachments").and_then(|a| a.as_array()) {
+        for attachment in attachments {
+            if let Some(entity) = attachment.get("entity") {
+                validate_scene_entity_value(entity, owner, depth + 1)?;
+            }
+        }
+    }
+    Ok(brush_model)
+}
+
+/// Encode one scene light (`readLight` inverse shape).
+pub fn encode_scene_light_value(
+    origin: &Value,
+    color: &Value,
+    radius: f64,
+    additive: bool,
+    profile_kind: &str,
+) -> Value {
+    json!({
+        "origin": origin,
+        "color": color,
+        "radius": radius,
+        "additive": additive,
+        "profile": {"kind": profile_kind},
+    })
+}
+
+/// Validate a scene light `Value` (`readLight`).
+pub fn validate_scene_light_value(value: &Value) -> Result<(), String> {
+    let kind = value
+        .get("profile")
+        .and_then(|p| p.get("kind"))
+        .and_then(|k| k.as_str())
+        .unwrap_or_default();
+    if !["q1", "q2", "q3"].contains(&kind) {
+        return Err("invalid scene light profile".to_string());
+    }
+    Ok(())
+}
+
+/// Encode one scene particle (`readParticle` inverse shape).
+pub fn encode_scene_particle_value(
+    origin: &Value,
+    size: f64,
+    kind: &str,
+    palette_index: Option<i64>,
+    alpha: Option<f64>,
+    color: Option<&Value>,
+    rotation: Option<f64>,
+) -> Value {
+    let mut value = json!({"origin": origin, "size": size, "kind": kind});
+    if let Some(palette_index) = palette_index {
+        value["paletteIndex"] = json!(palette_index);
+    }
+    if let Some(alpha) = alpha {
+        value["alpha"] = json!(alpha);
+    }
+    if let Some(color) = color {
+        value["color"] = json!(color);
+    }
+    if let Some(rotation) = rotation {
+        value["rotation"] = json!(rotation);
+    }
+    value
+}
+
+/// Validate a scene particle `Value` (`readParticle`).
+pub fn validate_scene_particle_value(value: &Value) -> Result<(), String> {
+    let kind = value
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .unwrap_or_default();
+    if !["indexed", "rgba"].contains(&kind) {
+        return Err("invalid scene particle kind".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a scene light style `Value` (`readStyle`).
+pub fn validate_scene_light_style_value(value: &Value) -> Result<(), String> {
+    let kind = value
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .unwrap_or_default();
+    if !["q1", "q2"].contains(&kind) {
+        return Err("invalid scene light style kind".to_string());
+    }
+    Ok(())
+}
+
+fn deflate_raw_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 5 + (data.len() / 65535 + 1) * 5);
+    let mut offset = 0usize;
+    loop {
+        let remaining = data.len() - offset;
+        let chunk = remaining.min(65535) as u16;
+        let last = offset + chunk as usize >= data.len();
+        out.push(if last { 1 } else { 0 });
+        out.extend_from_slice(&chunk.to_le_bytes());
+        out.extend_from_slice(&(!chunk).to_le_bytes());
+        out.extend_from_slice(&data[offset..offset + chunk as usize]);
+        offset += chunk as usize;
+        if last || data.is_empty() {
+            break;
+        }
+    }
+    if data.is_empty() {
+        out.clear();
+        out.push(1);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    }
+    out
+}
+
+fn inflate_raw_stored(bytes: &[u8], max_output: usize) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos >= bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        let header = bytes[pos];
+        let bfinal = header & 1;
+        let btype = (header >> 1) & 0b11;
+        pos += 1;
+        if btype != 0 {
+            return Err("unsupported deflate block type".to_string());
+        }
+        if pos + 4 > bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        let len = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        let nlen = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        pos += 4;
+        if len != (!nlen & 0xffff) {
+            return Err("invalid deflate block length".to_string());
+        }
+        if pos + len > bytes.len() {
+            return Err("truncated deflate stream".to_string());
+        }
+        if output.len() + len > max_output {
+            return Err("Unified frame exceeds byte limit".to_string());
+        }
+        output.extend_from_slice(&bytes[pos..pos + len]);
+        pos += len;
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(output)
+}
+
+/// Full frame payload for the wire: scene, events, models, characters,
+/// world text and player legs. Models/characters/world text travel as
+/// already-encoded `Value` rows (persistence owns their readers);
+/// events travel as `SimulationEvent` rows.
+#[derive(Clone, Debug)]
+pub struct UnifiedFramePayloadFull {
+    pub epoch: i64,
+    pub acknowledged_input: i64,
+    pub scene_time_ms: f64,
+    pub world_resource: Option<UnifiedResourceKey>,
+    pub entities: Vec<Value>,
+    pub lights: Vec<Value>,
+    pub particles: Vec<Value>,
+    pub light_styles: Vec<Value>,
+    pub area_bits: Option<Vec<u8>>,
+    pub events: Vec<quake_contracts::session::SimulationEvent>,
+    pub models: Vec<Value>,
+    pub characters: Vec<Value>,
+    pub world_text: Vec<Value>,
+    pub player_actor: ActorId,
+    pub player_view: Value,
+    pub player_ui: Value,
+    pub components: Value,
+    pub prediction_bytes: Vec<u8>,
+}
+
+/// `encodeUnifiedFrame` (`unified-frame-codec.ts`): checkpoint value
+/// (`qts-unified-frame`, version 10) over stored-block DEFLATE.
+pub fn encode_unified_frame_full(payload: &UnifiedFramePayloadFull) -> Result<Vec<u8>, String> {
+    use quake_persistence::save_value::encode_checkpoint_value;
+    let event_values: Vec<Value> = payload
+        .events
+        .iter()
+        .map(write_unified_simulation_event_host)
+        .collect();
+    let value = json!({
+        "schema": UNIFIED_FRAME_SCHEMA,
+        "version": UNIFIED_FRAME_VERSION,
+        "epoch": payload.epoch,
+        "acknowledgedInput": payload.acknowledged_input,
+        "prediction": payload.prediction_bytes.clone(),
+        "components": payload.components,
+        "output": {
+            "snapshot": {
+                "scene": {
+                    "time": payload.scene_time_ms,
+                    "world": payload.world_resource.as_ref().map(write_resource_key_value),
+                    "entities": payload.entities,
+                    "lights": payload.lights,
+                    "particles": payload.particles,
+                    "lightStyles": payload.light_styles,
+                    "areaBits": payload.area_bits.clone(),
+                },
+            },
+            "events": event_values,
+        },
+        "models": payload.models,
+        "characters": payload.characters,
+        "worldText": payload.world_text,
+        "player": {
+            "actor": wire_actor(&payload.player_actor),
+            "view": payload.player_view,
+            "ui": payload.player_ui,
+        },
+    });
+    let bytes = encode_checkpoint_value(&value).map_err(|e| e.message.clone())?;
+    if bytes.len() > UNIFIED_FRAME_MAX_VALUE {
+        return Err("Unified frame exceeds byte limit".to_string());
+    }
+    Ok(deflate_raw_stored(&bytes))
+}
+
+/// `readUnifiedFrame` epoch gate: returns the epoch before any
+/// resource resolution so stale epochs discard cheaply.
+pub fn read_unified_frame_epoch(bytes: &[u8]) -> Result<i64, String> {
+    use quake_persistence::save_value::decode_checkpoint_value;
+    if bytes.len() > UNIFIED_FRAME_MAX_CHANNEL {
+        return Err("Unified frame exceeds channel byte limit".to_string());
+    }
+    let inflated = inflate_raw_stored(bytes, UNIFIED_FRAME_MAX_VALUE)?;
+    let value = decode_checkpoint_value(&inflated).map_err(|e| e.message.clone())?;
+    let reader = SaveReader::with_path(&value, "unified-frame");
+    let schema_reader = reader.field("schema").map_err(|e| e.message.clone())?;
+    schema_reader.literal_string(UNIFIED_FRAME_SCHEMA).map_err(|e| e.message.clone())?;
+    let version_reader = reader.field("version").map_err(|e| e.message.clone())?;
+    let version = version_reader.integer(0).map_err(|e| e.message.clone())?;
+    if !(2..=10).contains(&version) {
+        return Err("unsupported unified frame version".to_string());
+    }
+    reader
+        .field("epoch")
+        .map_err(|e| e.message.clone())?
+        .integer(1)
+        .map_err(|e| e.to_string())
+}
+
+/// `decodeUnifiedFrame` (`unified-frame-codec.ts`): channel/inflate
+/// limits, schema/version/epoch, world gate, entity validation,
+/// event/model/character/world-text/player legs.
+pub fn decode_unified_frame_full(
+    bytes: &[u8],
+    owner: &IdentityOwner,
+    world_resource: Option<&UnifiedResourceKey>,
+) -> Result<UnifiedFramePayloadFull, String> {
+    use quake_persistence::save_value::decode_checkpoint_value;
+    if bytes.len() > UNIFIED_FRAME_MAX_CHANNEL {
+        return Err("Unified frame exceeds channel byte limit".to_string());
+    }
+    let inflated = inflate_raw_stored(bytes, UNIFIED_FRAME_MAX_VALUE)?;
+    let value = decode_checkpoint_value(&inflated).map_err(|e| e.message.clone())?;
+    let reader = SaveReader::with_path(&value, "unified-frame");
+    let schema_reader = reader.field("schema").map_err(|e| e.message.clone())?;
+    schema_reader.literal_string(UNIFIED_FRAME_SCHEMA).map_err(|e| e.message.clone())?;
+    let version_reader = reader.field("version").map_err(|e| e.message.clone())?;
+    let version = version_reader.integer(0).map_err(|e| e.message.clone())?;
+    if !(2..=10).contains(&version) {
+        return Err("unsupported unified frame version".to_string());
+    }
+    let epoch = reader.field("epoch").map_err(|e| e.message.clone())?.integer(0).map_err(|e| e.message.clone())?;
+    let acknowledged_input = reader.field("acknowledgedInput").map_err(|e| e.message.clone())?.integer(-1).map_err(|e| e.message.clone())?;
+    let prediction_bytes = reader
+        .field("prediction")
+        .map_err(|e| e.message.clone())?
+        .bytes()
+        .map_err(|e| e.to_string())?;
+    let components = value
+        .get("components")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let output = value.get("output").ok_or_else(|| "missing unified frame output".to_string())?;
+    let snapshot = output
+        .get("snapshot")
+        .ok_or_else(|| "missing unified frame snapshot".to_string())?;
+    let scene = snapshot
+        .get("scene")
+        .ok_or_else(|| "missing unified frame scene".to_string())?;
+    let scene_time_ms = scene
+        .get("time")
+        .and_then(|t| t.as_f64())
+        .unwrap_or(0.0);
+    let wire_world = scene.get("world");
+    match (wire_world, world_resource) {
+        (Some(Value::Null) | None, None) => {}
+        (Some(Value::Null) | None, Some(_)) => {
+            return Err("missing negotiated world".to_string());
+        }
+        (Some(w), Some(expected)) => {
+            let key = read_resource_key(&SaveReader::new(w)).map_err(|e| e.message.clone())?;
+            match_unified_resource(&key, expected)?;
+        }
+        (Some(_), None) => {
+            return Err("world is not locally loaded".to_string());
+        }
+        (None, None) => {}
+        (None, Some(_)) => {
+            return Err("missing negotiated world".to_string());
+        }
+    }
+    let mut entities = Vec::new();
+    if let Some(list) = scene.get("entities").and_then(|e| e.as_array()) {
+        for entity in list {
+            validate_scene_entity_value(entity, owner, 0)?;
+            entities.push(entity.clone());
+        }
+    }
+    let lights = scene
+        .get("lights")
+        .and_then(|l| l.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for light in &lights {
+        validate_scene_light_value(light)?;
+    }
+    let particles = scene
+        .get("particles")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for particle in &particles {
+        validate_scene_particle_value(particle)?;
+    }
+    let light_styles = scene
+        .get("lightStyles")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for style in &light_styles {
+        validate_scene_light_style_value(style)?;
+    }
+    let area_bits = scene
+        .get("areaBits")
+        .and_then(|a| match a {
+            Value::Null | Value::Array(_) => None,
+            _ => None,
+        })
+        .or_else(|| {
+            scene
+                .get("areaBits")
+                .and_then(|a| a.as_array())
+                .map(|bytes| bytes.iter().map(|b| b.as_u64().unwrap_or(0) as u8).collect())
+        });
+    let mut events = Vec::new();
+    if let Some(list) = output.get("events").and_then(|e| e.as_array()) {
+        for event_value in list {
+            events.push(read_unified_simulation_event_host(event_value, owner).map_err(|e| e.message.clone())?);
+        }
+    }
+    let models = value
+        .get("models")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for model in &models {
+        let _ = read_model_host(&SaveReader::new(model)).map_err(|e| e.message.clone())?;
+    }
+    let characters = value
+        .get("characters")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let world_text = value
+        .get("worldText")
+        .and_then(|w| w.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let player = value
+        .get("player")
+        .ok_or_else(|| "missing unified frame player".to_string())?;
+    let player_actor = read_actor(&SaveReader::new(player.get("actor").unwrap_or(&Value::Null)), owner)
+        .map_err(|e| e.message.clone())?;
+    let player_view = player.get("view").cloned().unwrap_or(Value::Null);
+    let _ = read_player_view_host(&SaveReader::new(&player_view)).map_err(|e| e.message.clone())?;
+    let player_ui = player.get("ui").cloned().unwrap_or(Value::Null);
+    let _ = read_player_ui_host(&SaveReader::new(&player_ui)).map_err(|e| e.message.clone())?;
+    Ok(UnifiedFramePayloadFull {
+        epoch,
+        acknowledged_input,
+        scene_time_ms,
+        world_resource: world_resource.cloned(),
+        entities,
+        lights,
+        particles,
+        light_styles,
+        area_bits,
+        events,
+        models,
+        characters,
+        world_text,
+        player_actor,
+        player_view,
+        player_ui,
+        components,
+        prediction_bytes,
+    })
 }
 
 #[cfg(test)]

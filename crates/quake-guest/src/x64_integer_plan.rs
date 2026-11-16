@@ -351,6 +351,9 @@ pub fn prepare_x64_integer_plan(plan: &X64SemanticPlan) -> Option<X64IntegerPlan
                 },
             }
         }
+        X64PlanOperation::Numeric { .. }
+        | X64PlanOperation::NumericMemory { .. }
+        | X64PlanOperation::RawSse { .. } => return None,
     };
     Some(X64IntegerPlan { operation, original: *plan })
 }

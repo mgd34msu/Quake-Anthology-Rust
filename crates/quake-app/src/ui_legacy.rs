@@ -653,6 +653,51 @@ pub fn parse_menu_set(text: &str) -> Result<Vec<String>, String> {
     MenuParser::new("ui/hud.txt").parse_menu_set(text)
 }
 
+// ---------------------------------------------------------------------------
+// Menu catalog IO (`loadmenu` + HUD-set loading in `menu.ts` over the
+// filesystem): read a HUD set file, follow its `loadmenu` members, and
+// parse each member source. All paths resolve under `base_dir`.
+// ---------------------------------------------------------------------------
+
+/// Read one menu source file; fails closed with the path in the message.
+pub fn load_menu_source_file(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| format!("Menu source read failed for {path}: {error}"))
+}
+
+/// Load every menu under a HUD set file (`ui/hud.txt` + `loadmenu`
+/// members): reads `set_path` (bounded by `MAX_HUD_MENU_SET_BYTES` via
+/// [`MenuParser::parse_menu_set`]), follows each member path under the
+/// set file's directory, and concatenates the parsed menus/assets/
+/// diagnostics in member order. The set file itself contributes no menus.
+pub fn load_menus_from_set(set_path: &str) -> Result<UiParsedMenus, String> {
+    let set_text = load_menu_source_file(set_path)?;
+    let set_parser = MenuParser::new(set_path);
+    let members = set_parser.parse_menu_set(&set_text)?;
+    let base = std::path::Path::new(set_path)
+        .parent()
+        .map(|dir| dir.to_path_buf())
+        .unwrap_or_default();
+    let mut merged = UiParsedMenus::default();
+    merged.loaded_files.push(set_path.to_string());
+    for member in members {
+        let member_path = base.join(&member);
+        let member_str = member_path.to_string_lossy().into_owned();
+        let text = load_menu_source_file(&member_str)?;
+        let parsed = MenuParser::new(&member_str).parse_source(&text)?;
+        merged.menus.extend(parsed.menus);
+        merged.loaded_files.extend(parsed.loaded_files);
+        merged.diagnostics.extend(parsed.diagnostics);
+        merged.assets = parsed.assets;
+    }
+    Ok(merged)
+}
+
+/// Load one menu source file and parse it (`parse_source` over IO).
+pub fn load_menu_source(path: &str) -> Result<UiParsedMenus, String> {
+    let text = load_menu_source_file(path)?;
+    MenuParser::new(path).parse_source(&text)
+}
+
 /// `loadmenu` block: `{ "a.menu" "b.menu" }`.
 fn parse_loadmenu(cursor: &mut Cursor, _diagnostics: &mut Vec<String>) -> Result<Vec<String>, ParseFault> {
     let mut files = Vec::new();

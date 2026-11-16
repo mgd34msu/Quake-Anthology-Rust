@@ -97,6 +97,148 @@ pub fn cube_spawnflags(session_team: i32) -> i32 {
     }
 }
 
+// --- Live layer: ClientEventsContext ---
+// Port of `clientEvents` + `useQ3Holdable` in
+// `src/content/q3/team-arena/client-events.ts` (g_active.c): the
+// two-slot predictable-event ring walk without consumption.
+
+/// Client event state (two-slot ring mirrors).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClientEventState {
+    pub event_sequence: i32,
+    pub events: [i32; EVENT_RING_SLOTS],
+    pub event_parms: [i32; EVENT_RING_SLOTS],
+    pub e_type: i32,
+    pub pain_debounce: i32,
+    pub health: i32,
+    pub max_health: i32,
+    pub armor: i32,
+    pub powerups: [i32; 16],
+}
+
+/// `ClientEventsContext` seam.
+pub trait ClientEventsHost {
+    fn time(&self) -> i32;
+    fn dmflags(&self) -> i32;
+    fn damage(&mut self, amount: i32, means: i32);
+    fn fire_weapon(&mut self);
+    fn primary_attack_allowed(&self) -> bool;
+    fn record_holdable(&mut self, item: i32);
+    fn teleport(&mut self);
+    fn start_kamikaze(&mut self);
+    fn drop_portal(&mut self);
+    fn set_invulnerability(&mut self, deadline: i32);
+}
+
+/// Holdable-use outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldableOutcome {
+    Teleport,
+    Heal,
+    Kamikaze,
+    Portal,
+    Invulnerable,
+    NoOp,
+}
+
+/// `ClientEventsContext` live dispatcher.
+pub struct ClientEventsContext {
+    pub missionpack: bool,
+}
+
+impl ClientEventsContext {
+    pub fn new(missionpack: bool) -> Self {
+        Self { missionpack }
+    }
+
+    /// `clientEvents` — walks the ring from `old_sequence` (clamped)
+    /// without consuming it.
+    pub fn client_events<H: ClientEventsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEventState,
+        old_sequence: i32,
+    ) {
+        let oldest = oldest_event(state.event_sequence, old_sequence);
+        let mut index = oldest;
+        while index < state.event_sequence {
+            let event = state.events[event_slot(index)];
+            match event {
+                11 | 12 => {
+                    // EV_FALL_MEDIUM / EV_FALL_FAR
+                    if state.e_type == 1 && fall_applies(true, host.dmflags()) {
+                        state.pain_debounce = host.time().wrapping_add(FALL_PAIN_DEBOUNCE);
+                        host.damage(fall_damage(event == 12), MOD_FALLING);
+                    }
+                }
+                23 => {
+                    // EV_FIRE_WEAPON
+                    if host.primary_attack_allowed() {
+                        host.fire_weapon();
+                    }
+                }
+                25..=29 => {
+                    // EV_USE_ITEM1..5
+                    let holdable = (event - 24) as i32;
+                    self.use_holdable(host, state, holdable);
+                }
+                _ => {}
+            }
+            index = index.wrapping_add(1);
+        }
+    }
+
+    /// `useQ3Holdable` — teleporter / medkit / kamikaze / portal /
+    /// invulnerability (missionpack gates for 3..5).
+    pub fn use_holdable<H: ClientEventsHost>(
+        &self,
+        host: &mut H,
+        state: &mut ClientEventState,
+        holdable: i32,
+    ) -> HoldableOutcome {
+        match holdable {
+            1 => {
+                // HI_TELEPORTER
+                host.record_holdable(1);
+                host.teleport();
+                HoldableOutcome::Teleport
+            }
+            2 => {
+                // HI_MEDKIT
+                host.record_holdable(2);
+                state.health = holdable_health(state.max_health);
+                HoldableOutcome::Heal
+            }
+            3 if self.missionpack => {
+                // HI_KAMIKAZE
+                host.start_kamikaze();
+                HoldableOutcome::Kamikaze
+            }
+            4 if self.missionpack => {
+                // HI_PORTAL
+                host.drop_portal();
+                HoldableOutcome::Portal
+            }
+            5 if self.missionpack => {
+                // HI_INVULNERABILITY
+                host.set_invulnerability(invulnerability_deadline(host.time()));
+                HoldableOutcome::Invulnerable
+            }
+            _ => HoldableOutcome::NoOp,
+        }
+    }
+
+    /// Flag-drop count for a teleport (remaining seconds, min 1).
+    pub fn flag_drop(powerup_time: i32, time: i32) -> i32 {
+        flag_drop_count(powerup_time, time)
+    }
+
+    /// Harvester cube spawnflags from the session team.
+    pub fn harvester_cube(session_team: i32) -> i32 {
+        cube_spawnflags(session_team)
+    }
+}
+
 #[cfg(test)]
 mod q3_client_events_tests {
     use super::*;

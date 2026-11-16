@@ -700,6 +700,66 @@ pub fn suppresses_profile_bindings(format: &str, loaded_files: usize, bound: boo
     }
 }
 
+/// `NativeConfig` live layer (`settings/native-config.ts` class).
+/// Stateful wrapper over the free kernels; file IO stays caller-provided
+/// via `file_texts` aligned with `layout.files` (`None` = missing).
+pub struct NativeConfig {
+    pub layout: NativeConfigLayout,
+    pub layers: Option<GameLayers>,
+    pub loaded_files: usize,
+    pub names: HashSet<String>,
+    pub bound: bool,
+}
+
+impl NativeConfig {
+    pub fn new(layout: NativeConfigLayout, layers: Option<GameLayers>) -> Self {
+        Self { layout, layers, loaded_files: 0, names: HashSet::new(), bound: false }
+    }
+    /// `loaded` in `settings/native-config.ts`.
+    pub fn loaded(&self) -> bool { self.loaded_files > 0 }
+    /// `hasBindings` in `settings/native-config.ts`.
+    pub fn has_bindings(&self) -> bool { self.bound }
+    /// `snapshot()` in `settings/native-config.ts`.
+    pub fn snapshot(&self, file_texts: &[Option<String>]) -> LayerSnapshot {
+        native_snapshot(&self.layout, file_texts)
+    }
+    /// `readScript()` in `settings/native-config.ts` (stateful gate update).
+    pub fn read_script(&mut self, file_texts: &[Option<String>], effective: Option<&EffectiveSet>) -> NativeReadScript {
+        let read = native_read_script(&self.layout, file_texts, effective);
+        self.loaded_files = read.loaded_files;
+        self.names = read.names.clone();
+        self.bound = read.bound;
+        read
+    }
+    /// `readBindings()` in `settings/native-config.ts`.
+    pub fn read_bindings(&mut self, file_texts: &[Option<String>], effective: Option<&EffectiveSet>) -> Option<NativeBindings> {
+        let read = self.read_script(file_texts, effective);
+        let script = read.script?;
+        if !read.bound { return None; }
+        let mut pairs: NativeBindings = Vec::new();
+        for line in quake_core::native_config_lines::config_lines(&script) {
+            if let Some(bind) = bind_line(&line) { pairs.push(bind); }
+        }
+        Some(pairs)
+    }
+    /// `filterArchive<T>` in `settings/native-config.ts`.
+    pub fn filter_archive<'a, T>(&self, entries: &'a [T], name_of: impl Fn(&T) -> &str) -> Vec<&'a T> {
+        filter_archive_names(entries, self.loaded_files, &self.layout.format.clone(), &self.names, name_of)
+    }
+    /// `suppressesProfileBindings()` in `settings/native-config.ts`.
+    pub fn suppresses_profile_bindings(&self) -> bool {
+        suppresses_profile_bindings(&self.layout.format, self.loaded_files, self.bound)
+    }
+    /// `translateBind` helper (kex-quake only).
+    pub fn translate_bind(&self, bind: (String, String)) -> Option<(String, String)> {
+        translate_bind(&self.layout.format, bind)
+    }
+    /// `writtenBind` helper.
+    pub fn written_bind(&self, key: &str, command: &str) -> String {
+        written_bind(&self.layout.format, key, command)
+    }
+}
+
 /// `filterArchive()` in `settings/native-config.ts`: classic games
 /// answer everything from their own files; rerelease games leave
 /// unknown names to the user store.

@@ -2,17 +2,40 @@
 //! Seat routing over the platform event loop. The seat/controller route
 //! should own the host's physical inputs: today it borrows platform event
 //! ownership and a seat may delegate.
-//! Port of `src/input/router.ts` (routing core + controller dispatch).
-//! SDL platform event handling (`handlePlatform`) needs the unported
-//! platform `SdlEvent` types and is deferred.
+//! Port of `src/input/router.ts` (routing core + controller dispatch +
+//! SDL platform `handlePlatform` over the platform event seam).
 
 use std::collections::{HashMap, HashSet};
 
 use quake_contracts::identity::SeatId;
 
 use crate::gamepad::{GamepadInput, GyroCalibrationState};
-use crate::sdl_keys::sdl_event_time;
+use crate::sdl_keys::{sdl_event_time, sdl_game_key};
 use crate::seat::{SeatInput, SeatInputEvent, SeatInputFocus};
+
+/// `SdlEvent` slice handled by `handlePlatform` (`platform/sdl.ts` subset).
+/// Joystick events are handled as `ControllerEvent` instead; the host
+/// decodes `SdlEvent` bytes into this enum once.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlatformEvent {
+    Quit { timestamp: u32 },
+    Window { timestamp: u32, event: u8 },
+    Key { timestamp: u32, down: bool, repeat: bool, scancode: i32, keycode: i32, modifiers: u16 },
+    Text { timestamp: u32, text: String },
+    MouseMotion { timestamp: u32, x: i32, y: i32, dx: i32, dy: i32 },
+    MouseButton { timestamp: u32, down: bool, button: u8, x: i32, y: i32 },
+    MouseWheel { timestamp: u32, x: i32, y: i32, precise_x: f32, precise_y: f32, flipped: bool },
+    Unsupported { timestamp: u32, event_type: u32 },
+}
+
+/// Window size for `pointerPosition` (`InputWindow`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowSize {
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub drawable_width: f64,
+    pub drawable_height: f64,
+}
 
 #[path = "router_goldens.rs"]
 mod router_goldens;
@@ -151,6 +174,7 @@ pub struct InputRouter {
     now: Box<dyn Fn() -> f64>,
     ticks: Box<dyn Fn() -> i64>,
     subframe: bool,
+    window_size: Option<WindowSize>,
     unhandled: Vec<String>,
     operations: Vec<(SeatId, ControllerOperationResult)>,
 }
@@ -190,6 +214,7 @@ impl InputRouter {
             now,
             ticks,
             subframe,
+            window_size: None,
             unhandled: Vec::new(),
             operations: Vec::new(),
         };
@@ -548,6 +573,104 @@ impl InputRouter {
         if id.is_some() && self.keyboard.is_none() {
             return Err(RouterError::KeyboardSeat);
         }
+        Ok(())
+    }
+
+    pub fn set_window_size(&mut self, size: Option<WindowSize>) {
+        self.window_size = size;
+    }
+
+    fn pointer_position(&self, x: i32, y: i32) -> (f64, f64) {
+        let Some(size) = self.window_size else {
+            return (x as f64, y as f64);
+        };
+        if size.logical_width == 0.0 || size.logical_height == 0.0 {
+            return (x as f64, y as f64);
+        }
+        (
+            x as f64 * size.drawable_width / size.logical_width,
+            y as f64 * size.drawable_height / size.logical_height,
+        )
+    }
+
+    /// `handlePlatform` in `input/router.ts` over the platform event seam.
+    pub fn handle_platform(&mut self, event: &PlatformEvent) -> Result<(), RouterError> {
+        if self.closed {
+            return Err(RouterError::Closed);
+        }
+        let timestamp: u32 = match event {
+            PlatformEvent::Quit { timestamp } => *timestamp,
+            PlatformEvent::Window { timestamp, .. } => *timestamp,
+            PlatformEvent::Key { timestamp, .. } => *timestamp,
+            PlatformEvent::Text { timestamp, .. } => *timestamp,
+            PlatformEvent::MouseMotion { timestamp, .. } => *timestamp,
+            PlatformEvent::MouseButton { timestamp, .. } => *timestamp,
+            PlatformEvent::MouseWheel { timestamp, .. } => *timestamp,
+            PlatformEvent::Unsupported { timestamp, .. } => *timestamp,
+        };
+        let time_ms = sdl_event_time(timestamp as i64, (self.ticks)(), (self.now)() as i64, self.subframe) as f64;
+        if let PlatformEvent::Window { event, .. } = event {
+            if *event == 12 || *event == 13 {
+                let focused = *event == 12;
+                for route in &mut self.routes {
+                    let seat = route.input.seat_id();
+                    let _ = route.input.input(&SeatInputEvent::Focus { seat, time_ms, focused }, &mut |_, _| false);
+                }
+                if *event == 13 {
+                    self.keyboard_keys.clear();
+                }
+                self.finish_gyro_calibration();
+                return Ok(());
+            }
+        }
+        let Some(keyboard_index) = self.keyboard else {
+            self.unhandled.push(format!("platform:{:?}", event));
+            return Ok(());
+        };
+        let seat_id = self.routes[keyboard_index].input.seat_id();
+        match event {
+            PlatformEvent::Key { scancode, keycode, modifiers, down, repeat, .. } => {
+                let code = self.keyboard_keys.get(&(*scancode as i64)).copied().unwrap_or_else(|| sdl_game_key(*keycode as i64, *modifiers as i64));
+                if code == 0 {
+                    return Ok(());
+                }
+                if *down {
+                    self.keyboard_keys.insert(*scancode as i64, code);
+                } else {
+                    self.keyboard_keys.remove(&((*scancode as i64)));
+                }
+                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::Key { seat: seat_id.clone(), time_ms, code: code as u32, down: *down }, &mut |_, _| false);
+                // `repeat` is part of `SeatInputEvent::Key` in TS but the Rust
+                // `SeatInputEvent::Key` carries only code/down; repeat is host
+                // telemetry and ignored here like the original decoder.
+                let _ = repeat;
+            }
+            PlatformEvent::Text { text, .. } => {
+                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::Text { seat: seat_id.clone(), time_ms, text: text.clone() }, &mut |_, _| false);
+            }
+            PlatformEvent::MouseMotion { x, y, dx, dy, .. } => {
+                let focus = self.routes[keyboard_index].input.focus();
+                let (px, py) = if focus == SeatInputFocus::Game { (*x as f64, *y as f64) } else { self.pointer_position(*x, *y) };
+                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseMotion { seat: seat_id.clone(), time_ms, position: (px, py), delta: (*dx as f64, *dy as f64) }, &mut |_, _| false);
+                return Ok(());
+            }
+            PlatformEvent::MouseButton { down, button, x, y, .. } => {
+                if self.routes[keyboard_index].input.focus() != SeatInputFocus::Game {
+                    let (px, py) = self.pointer_position(*x, *y);
+                    let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseMotion { seat: seat_id.clone(), time_ms, position: (px, py), delta: (0.0, 0.0) }, &mut |_, _| false);
+                }
+                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseButton { seat: seat_id.clone(), time_ms, button: *button as u32, down: *down }, &mut |_, _| false);
+            }
+            PlatformEvent::MouseWheel { precise_x, precise_y, flipped, .. } => {
+                let sign = if *flipped { -1.0 } else { 1.0 };
+                let _ = self.routes[keyboard_index].input.input(&SeatInputEvent::MouseWheel { seat: seat_id.clone(), time_ms, delta: (*precise_x as f64 * sign, *precise_y as f64 * sign) }, &mut |_, _| false);
+            }
+            _ => {
+                self.unhandled.push(format!("platform:{:?}", event));
+                return Ok(());
+            }
+        }
+        self.finish_gyro_calibration();
         Ok(())
     }
 

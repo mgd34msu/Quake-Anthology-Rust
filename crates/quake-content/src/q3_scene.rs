@@ -108,6 +108,152 @@ pub fn q3_procedural_fog(origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> 
         .cloned()
 }
 
+// --- Live layer: Q3SceneRecorder ---
+// Port of `Q3SceneRecorder` in `src/content/q3/presentation/scene.ts`:
+// per-seat admission lists with reject-once warnings, fog attachment,
+// and the captured scene snapshot.
+
+/// `Q3SceneTarget` seam.
+pub trait SceneTarget {
+    fn fog_selections(&self) -> Vec<Q3FogSelection>;
+    fn print(&mut self, text: &str);
+}
+
+/// Admitted ref-entity kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Model(String),
+    Sprite,
+    Beam,
+    Portal,
+    Other,
+}
+
+/// One dynamic light.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicLight {
+    pub origin: [f64; 3],
+    pub radius: f64,
+    pub color: [f64; 3],
+}
+
+/// Captured scene content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneContent {
+    pub models: Vec<String>,
+    pub special: Vec<RefKind>,
+    pub entity_count: usize,
+    pub polygon_count: usize,
+    pub light_count: usize,
+}
+
+/// `Q3SceneRecorder` live state.
+pub struct Q3SceneRecorder {
+    entities: Vec<RefKind>,
+    polygons: Vec<Q3AdmittedPoly>,
+    lights: Vec<DynamicLight>,
+    rejected: bool,
+}
+
+impl Q3SceneRecorder {
+    pub fn new() -> Self {
+        Self {
+            entities: Vec::new(),
+            polygons: Vec::new(),
+            lights: Vec::new(),
+            rejected: false,
+        }
+    }
+
+    pub fn clear_scene(&mut self) {
+        self.entities.clear();
+        self.polygons.clear();
+        self.lights.clear();
+    }
+
+    fn reject<T: SceneTarget>(&mut self, target: &mut T, what: &str, message: &str) {
+        if self.rejected {
+            return;
+        }
+        self.rejected = true;
+        let _ = (what, message);
+        target.print("^3WARNING: non-finite or out-of-range coordinates, dropped\n");
+    }
+
+    /// `addRefEntity` — admissible records are copied.
+    pub fn add_ref_entity<T: SceneTarget>(&mut self, target: &mut T, kind: RefKind, admissible: bool) {
+        if !admissible {
+            self.reject(target, "RE_AddRefEntityToScene", "non-finite or out-of-range coordinates, dropped");
+            return;
+        }
+        self.entities.push(kind);
+    }
+
+    /// `addPoly` — null shader warns, others are fog-admitted.
+    pub fn add_poly<T: SceneTarget>(&mut self, target: &mut T, poly: RefPoly) {
+        if poly.shader.is_none() {
+            target.print("^3WARNING: RE_AddPolyToScene: NULL poly shader\n");
+            return;
+        }
+        let fogs = target.fog_selections();
+        match admit_q3_poly(&poly, &fogs) {
+            Ok(admitted) => self.polygons.push(admitted),
+            Err(_) => {
+                self.reject(target, "RE_AddPolyToScene", "non-finite or out-of-range coordinates, dropped");
+            }
+        }
+    }
+
+    /// `addLight` — finite guard.
+    pub fn add_light<T: SceneTarget>(&mut self, target: &mut T, light: DynamicLight) {
+        let sum = light.origin.iter().sum::<f64>()
+            + light.radius
+            + light.color.iter().sum::<f64>();
+        if !sum.is_finite() {
+            self.reject(target, "RE_AddLightToScene", "non-finite or out-of-range coordinates, dropped");
+            return;
+        }
+        self.lights.push(light);
+    }
+
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    pub fn polygon_count(&self) -> usize {
+        self.polygons.len()
+    }
+
+    pub fn light_count(&self) -> usize {
+        self.lights.len()
+    }
+
+    /// `capture` — splits admitted records by kind.
+    pub fn capture(&self) -> SceneContent {
+        let mut models = Vec::new();
+        let mut special = Vec::new();
+        for entity in &self.entities {
+            match entity {
+                RefKind::Model(name) => models.push(name.clone()),
+                RefKind::Beam | RefKind::Portal | RefKind::Other => special.push(entity.clone()),
+                RefKind::Sprite => {}
+            }
+        }
+        SceneContent {
+            models,
+            special,
+            entity_count: self.entities.len(),
+            polygon_count: self.polygons.len(),
+            light_count: self.lights.len(),
+        }
+    }
+
+    /// Procedural fog probe over registered selections.
+    pub fn procedural_fog(&self, origin: Vec3, radius: f32, fogs: &[Q3FogSelection]) -> Option<Q3FogSelection> {
+        q3_procedural_fog(origin, radius, fogs)
+    }
+}
+
 #[cfg(test)]
 mod q3_scene_tests {
     use super::*;

@@ -218,6 +218,51 @@ impl StartupApplication {
         self.pending.take();
         Ok(self.frames)
     }
+
+    /// Live graphical leg (`StartupApplication.openGraphics` +
+    /// `run` in `startup.ts` over the startup plan): opens the
+    /// [`crate::bootstrap::GraphicalApplication`] seat wiring over the
+    /// plan's options, materializes the world when a play-like action
+    /// is staged (or the entry is `run`), steps it to the frame
+    /// limit, then retires the graphical context. A bare menu opens
+    /// the graphical shell without a world, matching the TS front end
+    /// with no launch. The seat count comes from the plan options;
+    /// the renderer size comes from the display overrides.
+    pub fn run_graphical<H: crate::app_host_slice::WindowHost>(
+        &mut self,
+        host: &mut H,
+    ) -> Result<u64, String> {
+        if self.closed || self.stopping {
+            return Ok(self.frames);
+        }
+        let launches = self.entry == StartupEntry::Run
+            || self.pending.is_some_and(|action| action.launches_world());
+        let seat_count = self.plan.options.seats.max(1);
+        let (renderer_width, renderer_height) = match (
+            self.plan.options.display_overrides.width,
+            self.plan.options.display_overrides.height,
+        ) {
+            (Some(width), Some(height)) => (width as f64, height as f64),
+            _ => (960.0, 600.0),
+        };
+        let mut graphical = crate::bootstrap::GraphicalApplication::open(
+            self.plan.options.clone(),
+            seat_count,
+            renderer_width,
+            renderer_height,
+            host,
+        )?;
+        let ran = if launches {
+            let mut application = Application::open(self.plan.options.clone())?;
+            application.run()?
+        } else {
+            0
+        };
+        self.frames = ran;
+        self.pending.take();
+        graphical.close();
+        Ok(self.frames)
+    }
 }
 
 pub fn plan_from_args_with_dedicated(args: &[String]) -> Result<(StartupPlan, bool), String> {
@@ -240,6 +285,99 @@ pub fn plan_from_args_with_dedicated(args: &[String]) -> Result<(StartupPlan, bo
             Err("Weapon behavior tool requires its own command".to_string())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Startup-selection / menu catalog IO (`discoverInstalledContent` +
+// `createStartupSelection` in `content/catalog/index.ts` /
+// `startup-selection.ts` over the `quake-content` catalog kernels;
+// the frontend draft in `app_ui_frontend` validates against these
+// tables).
+// ---------------------------------------------------------------------------
+
+/// One discovered catalog product (the installed-products table
+/// `StartupSelectionModel` selects from).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredProduct {
+    /// Product id (`q1-classic-id1`, ...).
+    pub id: String,
+    /// Whether archive files were found under the corpus/user roots.
+    pub installed: bool,
+    /// Archive file names in game priority order.
+    pub archives: Vec<String>,
+}
+
+/// The installed-products table over the catalog kernels
+/// (`discoverInstalledContent` sync core): for each expectation, the
+/// archives under `corpus_root/<content_directory>` in game priority
+/// order, with the optional user root fronted ahead of the corpus
+/// ones. Over [`quake_content::catalog_index::discover_products_sync`]
+/// and [`quake_content::catalog_products::EXPECTED_PRODUCTS`].
+pub fn discover_selection_catalog(
+    corpus_root: &str,
+    user_root: Option<&str>,
+) -> Result<Vec<DiscoveredProduct>, String> {
+    let discovered = quake_content::catalog_index::discover_products_sync(
+        corpus_root,
+        user_root,
+        quake_content::catalog_products::EXPECTED_PRODUCTS,
+    )?;
+    Ok(discovered
+        .into_iter()
+        .map(|archives| {
+            let installed = !archives.archives.is_empty();
+            DiscoveredProduct { id: archives.id, installed, archives: archives.archives }
+        })
+        .collect())
+}
+
+/// Build the installed-products table as an [`quake_content::catalog_products::InstalledCatalog`]
+/// (`createStartupSelection` catalog step): products with archives are
+/// installed, the rest are not; family/edition/campaign come from the
+/// expectation table.
+pub fn selection_catalog_as_installed(
+    discovered: &[DiscoveredProduct],
+) -> quake_content::catalog_products::InstalledCatalog {
+    let expectations = quake_content::catalog_products::EXPECTED_PRODUCTS;
+    let mut products = Vec::new();
+    for entry in discovered {
+        let Some(expectation) = expectations.iter().find(|e| e.id == entry.id) else {
+            continue;
+        };
+        products.push(quake_content::catalog_products::CatalogProduct {
+            id: entry.id.clone(),
+            family: expectation.family.to_string(),
+            edition: expectation.edition.to_string(),
+            campaign: expectation.campaign.to_string(),
+            base_product: expectation.base_product.map(|value| value.to_string()),
+            required_programs: expectation.required_programs.iter().map(|value| value.to_string()).collect(),
+            native_programs: expectation.native_programs.iter().map(|value| value.to_string()).collect(),
+            installed: entry.installed,
+        });
+    }
+    quake_content::catalog_products::InstalledCatalog { products }
+}
+
+/// Selection choice table for the installed-products step
+/// (`productChoice` in `startup-selection.ts`): installed products are
+/// selectable, missing ones carry the unavailable reason naming the
+/// content directory.
+pub fn product_choice_table(discovered: &[DiscoveredProduct]) -> Vec<(String, String, Option<String>)> {
+    let mut choices = Vec::new();
+    for entry in discovered {
+        if entry.installed {
+            choices.push((entry.id.clone(), entry.id.clone(), None));
+        } else {
+            let expectation = quake_content::catalog_products::EXPECTED_PRODUCTS
+                .iter()
+                .find(|e| e.id == entry.id);
+            let reason = expectation
+                .map(|e| format!("Install {}.{} (missing game data)", e.title, e.content_directory))
+                .unwrap_or_else(|| "Install game data".to_string());
+            choices.push((entry.id.clone(), entry.id.clone(), Some(reason)));
+        }
+    }
+    choices
 }
 
 #[cfg(test)]

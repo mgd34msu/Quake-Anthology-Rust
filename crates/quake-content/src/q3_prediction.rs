@@ -66,6 +66,224 @@ pub fn bob_cycle(b_previous: i32, b_next: i32) -> i32 {
     }
 }
 
+// --- Live layer: ClientCommandHistory + PredictionRuntime ---
+// Port of `ClientCommandHistory` / `PredictionRuntime` in
+// `src/content/q3/presentation/prediction.ts`: the 64-slot command ring,
+// box-model cache, and prediction gating over `PredictionHost`.
+
+use std::collections::HashMap;
+
+/// One predicted user command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PredCommand {
+    pub server_time: i32,
+    pub angles: [f64; 3],
+    pub buttons: i32,
+    pub weapon: i32,
+    pub forward: i32,
+    pub right: i32,
+    pub up: i32,
+}
+
+impl Default for PredCommand {
+    fn default() -> Self {
+        Self {
+            server_time: 0,
+            angles: [0.0, 0.0, 0.0],
+            buttons: 0,
+            weapon: 0,
+            forward: 0,
+            right: 0,
+            up: 0,
+        }
+    }
+}
+
+/// Prediction settings snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictionSettings {
+    pub game_type: i32,
+    pub dm_flags: i32,
+    pub demo_playback: bool,
+    pub no_predict: bool,
+    pub synchronous_clients: bool,
+    pub predict_items: bool,
+    pub pmove_fixed: bool,
+    pub pmove_msec: i32,
+    pub ladders: bool,
+    pub show_miss: i32,
+}
+
+/// `PredictionHost` seam (movement + item prediction + transition).
+pub trait PredictionHost {
+    fn move_player(
+        &mut self,
+        forward: i32,
+        right: i32,
+        up: i32,
+        buttons: i32,
+        mask: i32,
+        msec: Option<i32>,
+        no_footsteps: bool,
+        ladders: bool,
+        gauntlet_hit: bool,
+    ) -> (i32, i32, i32);
+    fn update_view_angles(&mut self, yaw: f64);
+    fn predict_item(&mut self, entity_number: i32);
+    fn transition_player_state(&mut self, pm_flags: i32) -> bool;
+    fn warn(&mut self, text: &str);
+    fn set_pmove_msec(&mut self, msec: i32);
+}
+
+/// `ClientCommandHistory` — the owned 64-slot CMD_BACKUP ring.
+#[derive(Debug)]
+pub struct ClientCommandHistory {
+    ring: [PredCommand; CMD_RING as usize],
+    number: i32,
+}
+
+impl Default for ClientCommandHistory {
+    fn default() -> Self {
+        Self {
+            ring: std::array::from_fn(|_| PredCommand::default()),
+            number: 0,
+        }
+    }
+}
+
+impl ClientCommandHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current_number(&self) -> i32 {
+        self.number
+    }
+
+    /// `append` — advance and store.
+    pub fn append(&mut self, command: PredCommand) -> i32 {
+        self.number = self.number.wrapping_add(1);
+        self.ring[command_slot(self.number)] = command;
+        self.number
+    }
+
+    /// `read` — bounds-checked copy.
+    pub fn read(&self, number: i32) -> Result<Option<PredCommand>, String> {
+        if number > self.number {
+            return Err(format!("CL_GetUserCmd: {} >= {}", number, self.number));
+        }
+        if number <= oldest_command(self.number) {
+            return Ok(None);
+        }
+        Ok(Some(self.ring[command_slot(number)].clone()))
+    }
+
+    /// Slot lookup for prediction (`requiredCommand` source).
+    pub fn peek(&self, number: i32) -> Option<PredCommand> {
+        if !command_readable(self.number, number) {
+            return None;
+        }
+        Some(self.ring[command_slot(number)].clone())
+    }
+}
+
+/// `PredictionRuntime` live state.
+#[derive(Debug, Default)]
+pub struct PredictionRuntime {
+    pub time: i32,
+    pub physics_time: i32,
+    pub command: PredCommand,
+    box_models: HashMap<i32, (i32, i32, i32)>,
+    pub command_history: ClientCommandHistory,
+}
+
+impl PredictionRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `boxModel` cache — cleared once 256 solids are held.
+    pub fn box_model(&mut self, solid: i32) -> (i32, i32, i32) {
+        if let Some(&cached) = self.box_models.get(&solid) {
+            return cached;
+        }
+        if clear_box_cache(self.box_models.len()) {
+            self.box_models.clear();
+        }
+        let extents = (solid_x(solid), solid_zd(solid), solid_zu(solid));
+        self.box_models.insert(solid, extents);
+        extents
+    }
+
+    /// Box-model cache occupancy.
+    pub fn box_model_count(&self) -> usize {
+        self.box_models.len()
+    }
+
+    /// Whether prediction runs for these settings.
+    pub fn should_predict(settings: &PredictionSettings) -> bool {
+        !settings.demo_playback && !settings.no_predict && !settings.synchronous_clients
+    }
+
+    /// `interpolatePlayerState` teleport gate.
+    pub fn teleport_gate(next_teleport: bool, next_available: bool, next_time: i32, prev_time: i32) -> bool {
+        next_teleport || !next_available || next_time <= prev_time
+    }
+
+    /// Interpolation fraction between snapshots.
+    pub fn fraction(&self, time: i32, from: i32, to: i32) -> f64 {
+        interpolation_fraction(time, from, to)
+    }
+
+    /// Bob-cycle interpolation wrap.
+    pub fn bob_interpolated(previous: i32, next: i32, fraction: f64) -> i32 {
+        let cycle = bob_cycle(previous, next);
+        (f(f(previous as f64) + f(fraction * f((cycle - previous) as f64)))) as i32
+    }
+
+    /// Item prediction gate (`touchItem` source).
+    pub fn touch_item_allowed(
+        settings: &PredictionSettings,
+        touches: bool,
+        already_touched: bool,
+        grabbable: bool,
+        missionpack: bool,
+        game_type: i32,
+        item_tag: i32,
+        team: i32,
+    ) -> bool {
+        if !settings.predict_items || !touches || already_touched || !grabbable {
+            return false;
+        }
+        const GT_CTF: i32 = 4;
+        const GT_1FCTF: i32 = 5;
+        const GT_HARVESTER: i32 = 7;
+        const PW_NEUTRALFLAG: i32 = 9;
+        const PW_REDFLAG: i32 = 7;
+        const PW_BLUEFLAG: i32 = 8;
+        const TEAM_RED: i32 = 1;
+        const TEAM_BLUE: i32 = 2;
+        if missionpack && game_type == GT_1FCTF && item_tag != PW_NEUTRALFLAG {
+            return false;
+        }
+        if game_type == GT_CTF || (missionpack && game_type == GT_HARVESTER) {
+            if (team == TEAM_RED && item_tag == PW_REDFLAG) || (team == TEAM_BLUE && item_tag == PW_BLUEFLAG) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pmove msec setting step (fixed override vs cvar value).
+    pub fn pmove_msec(settings: &PredictionSettings) -> i32 {
+        if settings.pmove_fixed {
+            8
+        } else {
+            settings.pmove_msec
+        }
+    }
+}
+
 #[cfg(test)]
 mod q3_prediction_tests {
     use super::*;

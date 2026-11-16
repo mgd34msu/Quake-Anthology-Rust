@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Per-seat binding and CL_KeyState flow derived from Quake I/II/III
 //! cl_input.c.
-//! Port of `src/input/seat.ts` (state machine + sampling). Command-target
-//! execution (`runBinding`'s `commands.append`) and `registerInputCommands`
-//! need the unported `CommandBuffer` and are deferred; action targets drive
-//! `InputButton` as in the source.
+//! Port of `src/input/seat.ts` (state machine + sampling + command execution).
+//! Action targets drive `InputButton`; command targets split via
+//! `command_separator_offset` and dispatch `+`/`-` lines plus plain lines
+//! through the injected `CommandBuffer` sink (host seam `CommandAppender`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
 use quake_contracts::identity::SeatId;
@@ -15,11 +16,33 @@ use quake_contracts::ui::{
 };
 
 use crate::binding_store::physical_input_key;
+use crate::command_buffer::CommandBuffer;
+use crate::command_text::{command_separator_offset, source_command_text};
 use crate::gamepad::GamepadInput;
 use crate::input_buttons::{ButtonTiming, InputButton};
 use crate::key_codes::KeyCode;
 use crate::mouse_buttons::quake_mouse_button;
 use crate::user_command::{ButtonSample, SeatInputSample, SourceAction};
+
+/// Host seam for `CommandBuffer::append` (`Pick<CommandBuffer,"append">`).
+/// `None` means no command sink (action-only seats).
+pub trait CommandAppender {
+    fn append(&mut self, text: &str);
+}
+
+impl CommandAppender for CommandBuffer {
+    fn append(&mut self, text: &str) {
+        CommandBuffer::append(self, text);
+    }
+}
+
+/// Adapter for closures.
+pub struct ClosureAppender<F: FnMut(&str)>(pub F);
+impl<F: FnMut(&str)> CommandAppender for ClosureAppender<F> {
+    fn append(&mut self, text: &str) {
+        (self.0)(text);
+    }
+}
 
 #[path = "seat_goldens.rs"]
 mod seat_goldens;
@@ -169,6 +192,8 @@ pub struct SeatInput {
     pending_impulse: u32,
     ui_bindings: Vec<UiBinding>,
     ui_top: Option<usize>,
+    commands: Option<Rc<std::cell::RefCell<dyn CommandAppender>>>,
+    session: quake_contracts::identity::SessionId,
 }
 
 impl SeatInput {
@@ -197,6 +222,8 @@ impl SeatInput {
             pending_impulse: 0,
             ui_bindings: Vec::new(),
             ui_top: None,
+            commands: None,
+            session: context.session.clone(),
         })
     }
 
@@ -206,6 +233,16 @@ impl SeatInput {
 
     pub fn seat_id(&self) -> SeatId {
         self.seat.clone()
+    }
+
+    pub fn set_commands(&mut self, commands: Option<Rc<std::cell::RefCell<dyn CommandAppender>>>) {
+        self.commands = commands;
+    }
+
+    pub fn set_command_buffer(&mut self, commands: Rc<CommandBuffer>) {
+        self.commands = Some(Rc::new(std::cell::RefCell::new(ClosureAppender(move |text: &str| {
+            commands.append(text);
+        }))));
     }
 
     pub fn gamepad_clear_calibration(&mut self) {
@@ -477,9 +514,42 @@ impl SeatInput {
         down: bool,
         time: f64,
     ) {
-        if let InputBindingTarget::Action { action } = target {
-            let key = physical_input_key(input);
-            self.command_button(SourceAction::Input(*action), &key, down, time);
+        match target {
+            InputBindingTarget::Action { action } => {
+                let key = physical_input_key(input);
+                self.command_button(SourceAction::Input(*action), &key, down, time);
+            }
+            InputBindingTarget::Command { text } => {
+                let key = command_key(input);
+                let mut had_button = false;
+                let mut remaining = source_command_text(text);
+                while !remaining.is_empty() {
+                    let offset = command_separator_offset(&remaining, self.dialect);
+                    let segment_raw = remaining[..offset.min(remaining.len())].to_string();
+                    remaining = if offset < remaining.len() {
+                        remaining[offset + 1..].to_string()
+                    } else {
+                        String::new()
+                    };
+                    let segment = segment_raw.trim().to_string();
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    if let Some(stripped) = segment.strip_prefix('+') {
+                        if let Some(commands) = &self.commands {
+                            let sign = if down { "+" } else { "-" };
+                            let line = format!("{}{} {} {}\n", sign, stripped, key, time.trunc() as i64);
+                            commands.borrow_mut().append(&line);
+                        }
+                        had_button = true;
+                    } else if down || had_button {
+                        if let Some(commands) = &self.commands {
+                            let line = format!("{}\n", segment);
+                            commands.borrow_mut().append(&line);
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -613,6 +613,23 @@ fn scalar_input(input: ModCallbackInput) -> Option<ModClientScalarInput> {
 // QcModProvider live legs (mod-provider.ts)
 // ---------------------------------------------------------------------
 
+/// Actor/body/combat world seam (`services.actors`, `services.bodies`,
+/// `services.combat` in TS). Genuinely host-shaped: the destination
+/// world owns actors, bodies and combat revisions.
+pub trait ModActorWorld {
+    fn is_live(&self, actor: &ActorId) -> bool;
+    fn resolve_owned(&self, actor: &ActorId) -> Option<ActorId>;
+    fn link_body(&mut self, actor: &ActorId);
+    fn unlink_body(&mut self, actor: &ActorId);
+    /// Body bounds `(min, max)`; `None` is a missing body.
+    fn read_body(&self, actor: &ActorId) -> Option<([f32; 3], [f32; 3])>;
+    fn write_body(&mut self, actor: &ActorId, bounds: ([f32; 3], [f32; 3]));
+    /// `combat.admit` plus the source-physics bind for one actor.
+    fn admitted(&mut self, actor: &ActorId);
+    fn pain(&mut self, actor: &ActorId);
+    fn die(&mut self, actor: &ActorId);
+}
+
 /// Live `QcModProvider`: owns the machine, entity store,
 /// projection table, input scope, and depth guard. Host services
 /// answer through the seam closures, as in TS.
@@ -657,6 +674,8 @@ pub struct QcModProvider {
     pub resolve_saved: Rc<dyn Fn(u64, u32, u32) -> Option<ActorId>>,
     /// Resource existence for restore (`lookup` in TS).
     pub resource_exists: Rc<dyn Fn(&str, &str) -> bool>,
+    /// Actor/body/combat world seam (`services` in TS).
+    pub world: Rc<RefCell<dyn ModActorWorld>>,
 }
 
 impl QcModProvider {
@@ -677,6 +696,7 @@ impl QcModProvider {
         is_live: Rc<dyn Fn(&ActorId) -> bool>,
         resolve_saved: Rc<dyn Fn(u64, u32, u32) -> Option<ActorId>>,
         resource_exists: Rc<dyn Fn(&str, &str) -> bool>,
+        world: Rc<RefCell<dyn ModActorWorld>>,
     ) -> Result<Self, String> {
         let fields: Vec<FieldBinding> = actor_fields
             .iter()
@@ -828,6 +848,7 @@ impl QcModProvider {
             random: Rc::new(RefCell::new(Vec::new())),
             resolve_saved,
             resource_exists,
+            world,
         })
     }
 }
@@ -902,6 +923,86 @@ impl QcModProvider {
                 ),
             }
         }
+    }
+
+    /// `actors.resolveOwned(this.actor(reference))` (movement leg).
+    pub fn owned_actor(&self, reference: usize) -> Option<ActorId> {
+        let actor = self.actor(reference).ok()?;
+        self.world.borrow().resolve_owned(&actor)
+    }
+
+    /// Movement `link` leg: resolve the slot reference to its
+    /// owned actor and link its body (`services.bodies.link`).
+    /// A released actor fails with the TS movement message.
+    pub fn link_slot(&mut self, slot: usize) -> Result<ActorId, QcFault> {
+        let reference = self.machine.entity_reference(slot)?;
+        let actor = self
+            .owned_actor(reference)
+            .ok_or_else(|| self.machine.fail("Movement references a released mod actor"))?;
+        self.world.borrow_mut().link_body(&actor);
+        Ok(actor)
+    }
+
+    /// `admitted` in TS: combat admit plus the source-physics bind
+    /// for one actor (delegated to the world seam).
+    pub fn admit_actor(&mut self, actor: &ActorId) {
+        self.world.borrow_mut().admitted(actor);
+    }
+
+    /// `touch`/`use`/`think` reactions: run the actor field's
+    /// function when set, else no-op (TS legs check the field).
+    /// Unprojected actors are no-ops as in TS (`sourceOf` null).
+    pub fn invoke_field_reaction(
+        &mut self,
+        actor: &ActorId,
+        other: Option<&ActorId>,
+        field: &str,
+        time: f32,
+    ) -> Result<(), QcFault> {
+        let slot = self.projections.borrow().projections().get(actor).copied();
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        let reference = self.machine.entity_reference(slot)?;
+        let index = self.machine.entity_int(reference as i64, field)?;
+        if index != 0 {
+            self.invoke_owned(index as usize, actor, other, time)?;
+        }
+        Ok(())
+    }
+
+    /// `pain` reaction: source callback, then the combat world leg.
+    pub fn combat_pain(
+        &mut self,
+        actor: &ActorId,
+        other: Option<&ActorId>,
+        time: f32,
+    ) -> Result<(), QcFault> {
+        self.invoke_field_reaction(actor, other, "pain", time)?;
+        self.world.borrow_mut().pain(actor);
+        Ok(())
+    }
+
+    /// `die` reaction: source callback, then the combat world leg.
+    pub fn combat_die(
+        &mut self,
+        actor: &ActorId,
+        other: Option<&ActorId>,
+        time: f32,
+    ) -> Result<(), QcFault> {
+        self.invoke_field_reaction(actor, other, "die", time)?;
+        self.world.borrow_mut().die(actor);
+        Ok(())
+    }
+
+    /// Body bounds read (`services.bodies.read`).
+    pub fn read_body(&self, actor: &ActorId) -> Option<([f32; 3], [f32; 3])> {
+        self.world.borrow().read_body(actor)
+    }
+
+    /// Body bounds write (`services.bodies.write`).
+    pub fn write_body(&mut self, actor: &ActorId, bounds: ([f32; 3], [f32; 3])) {
+        self.world.borrow_mut().write_body(actor, bounds);
     }
 
     /// `invoke` in `mod-provider.ts`: guarded source callback.

@@ -1008,11 +1008,22 @@ pub fn decode_checkpoint_snapshot(record: &ProviderCheckpoint) -> Result<Option<
 /// calls (TS `initialize(restoring)`). `project` runs the project
 /// calls for one actor; `release` drains releases in declaration
 /// order and forwards the release to host presentation.
+///
+/// Callback-boundary tracking (`frames` / `inputScopes` in TS) is
+/// driven by the host through `enter_callback` / `open_input_scope`
+/// so `checkpoint` and `restore` enforce the idle-boundary gates;
+/// `map` carries the provider map for the restore map gate. Projections,
+/// presentations, and pickup ids stay host-side behind
+/// `ModHostServices` and are not represented here.
 pub struct ProviderLifecycle {
     provider: NativeModProvider,
     lists: ProviderCallLists,
     ready: bool,
     restoring: bool,
+    closing: bool,
+    map: String,
+    frames: usize,
+    input_scopes: usize,
 }
 
 impl ProviderLifecycle {
@@ -1022,12 +1033,60 @@ impl ProviderLifecycle {
             lists,
             ready: false,
             restoring: false,
+            closing: false,
+            map: String::new(),
+            frames: 0,
+            input_scopes: 0,
         }
+    }
+
+    /// Bind the provider map (`this.map` in TS) that `restore`
+    /// gates the decoded snapshot against.
+    pub fn set_map(&mut self, map: &str) {
+        self.map = map.to_string();
+    }
+
+    pub fn map(&self) -> &str {
+        &self.map
+    }
+
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Enter one source-callback frame (`frames` in TS).
+    pub fn enter_callback(&mut self) {
+        self.frames = self.frames.saturating_add(1);
+    }
+
+    /// Leave one source-callback frame.
+    pub fn exit_callback(&mut self) {
+        self.frames = self.frames.saturating_sub(1);
+    }
+
+    /// Open one client-input scope (`inputScopes` in TS).
+    pub fn open_input_scope(&mut self) {
+        self.input_scopes = self.input_scopes.saturating_add(1);
+    }
+
+    /// Close one client-input scope.
+    pub fn close_input_scope(&mut self) {
+        self.input_scopes = self.input_scopes.saturating_sub(1);
+    }
+
+    pub fn callback_depth(&self) -> usize {
+        self.frames
+    }
+
+    pub fn input_scope_depth(&self) -> usize {
+        self.input_scopes
     }
 
     pub fn phase(&self) -> ProviderPhase {
         if self.provider.closed() {
             ProviderPhase::Closed
+        } else if self.closing {
+            ProviderPhase::Closing
         } else if self.ready {
             ProviderPhase::Ready
         } else {
@@ -1116,9 +1175,14 @@ impl ProviderLifecycle {
     }
 
     /// `checkpoint`: owner-stamped snapshot of the ready provider.
+    /// Fails closed when closed and at an active callback boundary
+    /// (TS `checkpoint` gates on frames/inputScopes).
     pub fn checkpoint(&self, bytes: Vec<u8>) -> Result<ProviderCheckpoint, String> {
         if self.provider.closed() {
             return Err("Native mod provider is closed".to_string());
+        }
+        if self.frames != 0 || self.input_scopes != 0 {
+            return Err("Cannot save an active native mod callback".to_string());
         }
         if !self.ready {
             return Err("Cannot save an uninitialized native mod provider".to_string());
@@ -1143,6 +1207,9 @@ impl ProviderLifecycle {
     ) -> Result<ProviderCheckpoint, String> {
         if self.provider.closed() {
             return Err("Native mod provider is closed".to_string());
+        }
+        if self.frames != 0 || self.input_scopes != 0 {
+            return Err("Cannot save an active native mod callback".to_string());
         }
         if !self.ready {
             return Err("Cannot save an uninitialized native mod provider".to_string());
@@ -1177,12 +1244,20 @@ impl ProviderLifecycle {
         if self.provider.closed() {
             return Err("Native mod provider is closed".to_string());
         }
+        if self.frames != 0 || self.input_scopes != 0 {
+            return Err("Cannot restore an active native callback".to_string());
+        }
         // TS `readCheckpoint` gates: owner + module + snapshot.
         validate_native_mod_checkpoint(record, self.provider.module(), declaration)?;
         let snapshot = match decode_checkpoint_snapshot(record)? {
             Some(s) => s,
             None => NativeModCheckpointSnapshot::default(),
         };
+        // TS restore map gate (opaque synthetic bytes carry no map
+        // and skip it, as in `validate_native_mod_checkpoint`).
+        if !self.map.is_empty() && !snapshot.map.is_empty() && snapshot.map != self.map {
+            return Err("Native mod source save belongs to another map".to_string());
+        }
         // Seed projections: TS re-seeds each projection with
         // `seed(actor, slot, false)`; our dispatch stores the slot
         // table host-side, so this leg validates liveness shape
@@ -1193,8 +1268,15 @@ impl ProviderLifecycle {
         Ok(snapshot)
     }
 
-    /// `close`: mark closed; later lifecycle legs fail closed.
+    /// `close`: drive `closing` then closed; double close is a
+    /// no-op (TS `close` early-returns when closed/closing). Later
+    /// lifecycle legs fail closed.
     pub fn close(&mut self) {
+        if self.provider.closed() || self.closing {
+            self.provider.close();
+            return;
+        }
+        self.closing = true;
         self.provider.close();
     }
 

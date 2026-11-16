@@ -86,6 +86,130 @@ pub fn holdable_item(event: i32, event_bits: i32, use_item0: i32) -> i32 {
     item
 }
 
+// --- Live layer: ClientEventRuntime ---
+// Port of `ClientEventRuntime` in `src/content/q3/presentation/events.ts`:
+// pain debouncing, item-pickup autoswitch, holdable dispatch, and the
+// obituary placement strings.
+
+/// `ClientEventHost` seam.
+pub trait ClientEventHost {
+    fn start_sound(&mut self, number: i32, channel: i32, sound: &str);
+    fn center_print(&mut self, text: &str, y: i32);
+    fn print(&mut self, text: &str);
+    fn autoswitch(&self) -> bool;
+    fn client_info_name(&self, client: i32) -> String;
+    fn medkit_time(&mut self, client: i32, time: i32);
+    fn holdable_pickup_name(&self, item: i32) -> String;
+}
+
+/// Holdable-use outcome (`useItem`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UseItemOutcome {
+    Teleporter,
+    Medkit,
+    MissionpackNoOp,
+    Nothing,
+}
+
+/// `ClientEventRuntime` live state.
+#[derive(Debug, Clone)]
+pub struct ClientEventRuntime {
+    pub missionpack: bool,
+    pub time: i32,
+    pub pain_time: i32,
+    pub pain_direction: bool,
+    pub item_pickup: i32,
+    pub item_pickup_time: i32,
+    pub item_pickup_blend_time: i32,
+    pub weapon_select: i32,
+    pub weapon_select_time: i32,
+}
+
+impl ClientEventRuntime {
+    pub fn new(missionpack: bool, time: i32) -> Self {
+        Self {
+            missionpack,
+            time,
+            pain_time: i32::MIN,
+            pain_direction: false,
+            item_pickup: 0,
+            item_pickup_time: 0,
+            item_pickup_blend_time: 0,
+            weapon_select: 0,
+            weapon_select_time: 0,
+        }
+    }
+
+    /// `painEvent` — 500 ms debounce, health-band sound, direction toggle.
+    pub fn pain_event<H: ClientEventHost>(&mut self, host: &mut H, number: i32, health: i32) {
+        if !pain_due(self.time, self.pain_time) {
+            return;
+        }
+        let sound = format!("*pain{}_1.wav", pain_level(health));
+        host.start_sound(number, CHANNEL_VOICE, &sound);
+        self.pain_time = self.time;
+        self.pain_direction = !self.pain_direction;
+    }
+
+    /// `itemPickup` — autoswitch bookkeeping for weapons.
+    pub fn item_pickup<H: ClientEventHost>(
+        &mut self,
+        host: &H,
+        index: i32,
+        is_weapon: bool,
+        tag_is_machinegun: bool,
+        weapon_tag: i32,
+    ) {
+        self.item_pickup = index;
+        self.item_pickup_time = self.time;
+        self.item_pickup_blend_time = self.time;
+        if is_weapon && host.autoswitch() && !tag_is_machinegun {
+            self.weapon_select_time = self.time;
+            self.weapon_select = weapon_tag;
+        }
+    }
+
+    /// `useItem` — holdable word → outcome + local text.
+    pub fn use_item<H: ClientEventHost>(
+        &mut self,
+        host: &mut H,
+        event: i32,
+        is_local_player: bool,
+        use_item0: i32,
+    ) -> UseItemOutcome {
+        let item = holdable_item(event, crate::q3_definitions::EV_EVENT_BITS, use_item0);
+        if is_local_player {
+            let text = if item == 0 {
+                "No item to use".to_string()
+            } else {
+                format!("Use {}", host.holdable_pickup_name(item))
+            };
+            let y = center_y(self.missionpack);
+            host.center_print(&text, y);
+        }
+        match item {
+            HI_TELEPORTER => UseItemOutcome::Teleporter,
+            HI_MEDKIT => UseItemOutcome::Medkit,
+            HI_KAMIKAZE | HI_PORTAL | HI_INVULNERABILITY if self.missionpack => {
+                UseItemOutcome::MissionpackNoOp
+            }
+            _ => UseItemOutcome::Nothing,
+        }
+    }
+
+    /// Placement print for a frag (`CG_Obituary` rank line).
+    pub fn placement_print(&self, rank: i32, score: i32, game_type: i32, target_name: &str) -> String {
+        let mut text = format!("You fragged {}", target_name);
+        if game_type < 3 {
+            text.push_str(&format!("\n{} place with {}", place_string(rank + 1), score));
+        }
+        text
+    }
+}
+
+// Event-words mask for `useItem` (`EV_EVENT_BITS = 0x300`) is shared via
+// `crate::q3_definitions::EV_EVENT_BITS`.
+
 #[cfg(test)]
 mod q3_events_tests {
     use super::*;

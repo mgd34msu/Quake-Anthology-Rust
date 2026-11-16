@@ -378,6 +378,64 @@ impl HostState {
     }
     pub fn is_retired(&self, slot: usize) -> bool { self.retired_clients.contains(&slot) }
     pub fn is_reserved(&self, slot: usize) -> bool { self.reserved_clients.contains(&slot) }
+    /// `init` in TS: closed hosts cannot init; success marks the
+    /// host initialized (the caller then reconciles).
+    pub fn initialize(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("Q2 guest host is closed".to_string());
+        }
+        self.initialized = true;
+        Ok(())
+    }
+    /// `init` failure teardown (TS catch calls `shutdown`).
+    pub fn init_failure(&mut self) {
+        self.shutdown();
+    }
+    /// `callLoading` gate in TS.
+    pub fn check_call_loading(&self) -> Result<(), String> {
+        if self.closed {
+            return Err("Q2 guest host is closed".to_string());
+        }
+        Ok(())
+    }
+    /// `initLoading` guard: Init must not already have completed.
+    pub fn check_init_loading(&self) -> Result<(), String> {
+        if self.initialized {
+            return Err("API 2023 Init already completed".to_string());
+        }
+        Ok(())
+    }
+    /// `initLoading` completion (PreInit/Init loaded).
+    pub fn finish_init_loading(&mut self) {
+        self.initialized = true;
+    }
+    /// `shutdown` in TS: idempotent; releases lifetime actors and
+    /// clears host tables (the guest `Shutdown` call and engine
+    /// releases stay host-side).
+    pub fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.lifetimes.clear();
+        self.reserved_clients.clear();
+        self.surfaces.clear();
+        self.bot_entities.clear();
+        self.filter_depth = 0;
+    }
+    /// `rebindWorld` state clearing (after `check_rebind`).
+    pub fn rebind_world_state(&mut self) {
+        self.reserved_clients.clear();
+        self.lifetimes.clear();
+        self.surfaces.clear();
+        self.bot_entities.clear();
+    }
+    /// `readSaveLoading` head gate: idle host plus the save
+    /// preconditions (NUL terminator, foreign binding).
+    pub fn begin_read_save(&self, saved: &SourceSave, has_foreign_binding: bool) -> Result<(), String> {
+        self.assert_idle()?;
+        saved.check_read(has_foreign_binding)
+    }
     /// Reconcile lifetimes against a slot count (host.ts `reconcile` prefix check).
     pub fn reconcile_prefix(&mut self, table_count: usize) {
         let dead: Vec<usize> = self.lifetimes.keys().filter(|slot| **slot >= table_count).copied().collect();
@@ -407,6 +465,119 @@ impl HostState {
     pub fn assert_idle(&self) -> Result<(), String> {
         if self.filter_depth != 0 { return Err("Q2 save requires an idle host".to_string()); }
         Ok(())
+    }
+}
+
+/// Engine actor seam (`options.engine.actors` in TS): liveness,
+/// release, source allocation and body/combat/callback binding.
+pub trait ActorEngine {
+    fn is_live(&self, actor: u64) -> bool;
+    fn release(&mut self, actor: u64);
+    fn at_source(&self, slot: usize) -> Option<u64>;
+    fn allocate_at_source(&mut self, slot: usize) -> u64;
+    fn bind_body(&mut self, actor: u64, slot: usize);
+    fn bind_combat(&mut self, actor: u64, slot: usize);
+    fn bind_power_armor(&mut self, actor: u64, slot: usize);
+    fn bind_inventory(&mut self, actor: u64, slot: usize);
+    fn bind_callbacks(&mut self, actor: u64, slot: usize);
+    fn bound(&mut self, slot: usize, actor: u64);
+}
+
+/// `actor` in TS: resolve one entity slot to its live actor,
+/// retargeting lifetimes on generation/address changes. Retired
+/// slots stay dead; `project` (semantics projection) wins when
+/// present, then foreign actors, then source allocation+bind.
+pub fn resolve_actor(
+    state: &mut HostState,
+    slot: usize,
+    inuse_byte: u8,
+    address: u64,
+    generation: Option<i64>,
+    foreign: Option<&ForeignActors>,
+    project: Option<&dyn Fn(usize, u64) -> Option<u64>>,
+    engine: &mut dyn ActorEngine,
+) -> Option<u64> {
+    if state.is_retired(slot) {
+        return None;
+    }
+    if let Some(project) = project {
+        return project(slot, address);
+    }
+    if let Some(foreign) = foreign {
+        let projected = foreign.lookup(slot, address, generation.map(|value| value as i32).unwrap_or(0));
+        if let Some(entry) = projected {
+            return Some(entry.actor);
+        }
+    }
+    let live = inuse_byte != 0 || state.is_reserved(slot);
+    if let Some((previous_actor, previous_generation, previous_address)) = state.lifetime(slot) {
+        let stale = !live
+            || previous_generation != generation
+            || previous_address != address
+            || !engine.is_live(previous_actor);
+        if stale {
+            state.lifetimes.remove(&slot);
+            if engine.is_live(previous_actor) {
+                engine.release(previous_actor);
+            }
+        }
+    }
+    if !live {
+        return None;
+    }
+    if let Some((actor, _, _)) = state.lifetime(slot) {
+        return Some(actor);
+    }
+    let actor = match engine.at_source(slot) {
+        Some(actor) => actor,
+        None => engine.allocate_at_source(slot),
+    };
+    engine.bind_body(actor, slot);
+    engine.bind_combat(actor, slot);
+    engine.bind_power_armor(actor, slot);
+    engine.bind_inventory(actor, slot);
+    engine.bind_callbacks(actor, slot);
+    state.insert_lifetime(slot, actor, generation, address);
+    engine.bound(slot, actor);
+    Some(actor)
+}
+
+/// `addressForActor` in TS: a source-bound actor addresses its
+/// entity row; otherwise the foreign/semantic address wins.
+pub fn address_for_actor(source_slot: Option<usize>, entity_address: u64, foreign_address: u64) -> u64 {
+    if source_slot.is_some() {
+        entity_address
+    } else {
+        foreign_address
+    }
+}
+
+/// `reconcile` in TS: expire lifetimes past the table, releasing
+/// their actors, then re-resolve every live slot.
+pub fn reconcile_all(
+    state: &mut HostState,
+    table_count: usize,
+    inuse: &[u8],
+    addresses: &[u64],
+    generations: &[Option<i64>],
+    foreign: Option<&ForeignActors>,
+    project: Option<&dyn Fn(usize, u64) -> Option<u64>>,
+    engine: &mut dyn ActorEngine,
+) {
+    let dead: Vec<usize> = state.lifetimes.keys().filter(|slot| **slot >= table_count).copied().collect();
+    for slot in dead {
+        if let Some((actor, _, _)) = state.lifetime(slot) {
+            state.lifetimes.remove(&slot);
+            if engine.is_live(actor) {
+                engine.release(actor);
+            }
+        }
+    }
+    for slot in 0..table_count {
+        let inuse_byte = inuse.get(slot).copied().unwrap_or(0);
+        let address = addresses.get(slot).copied().unwrap_or(0);
+        let generation = generations.get(slot).copied().unwrap_or(None);
+        let _ = resolve_actor(state, slot, inuse_byte, address, generation, foreign, project, engine);
     }
 }
 

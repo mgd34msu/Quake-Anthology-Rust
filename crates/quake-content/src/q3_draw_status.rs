@@ -96,6 +96,180 @@ pub fn lag_color(frame_value: f64, snapshot_flag: i32) -> i32 {
     }
 }
 
+// --- Live layer: ClientDrawStatus ---
+// Port of `ClientDrawStatus` in `src/content/q3/presentation/draw-status.ts`:
+// center-print state, lagometer ring buffers, disconnect/lagometer gates.
+
+/// `ClientDrawStatusHost` seam.
+pub trait DrawStatusHost {
+    fn centertime_numeric(&self) -> f64;
+    fn lagometer_int(&self) -> i32;
+    fn local_server(&self) -> i32;
+    fn command_number(&self) -> i32;
+    fn command_time(&self, number: i32) -> Option<i32>;
+}
+
+/// Center-print line with its draw position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CenterLine {
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub height: i32,
+}
+
+/// `ClientDrawStatus` live state machine.
+#[derive(Debug, Clone)]
+pub struct ClientDrawStatus {
+    pub missionpack: bool,
+    pub center_print: String,
+    pub center_time: i32,
+    pub center_y: i32,
+    pub center_char_width: i32,
+    pub center_lines: i32,
+    pub frame_samples: [i32; LAG_SAMPLES],
+    pub snapshot_flags: [i32; LAG_SAMPLES],
+    pub snapshot_samples: [i32; LAG_SAMPLES],
+    pub frame_count: i32,
+    pub snapshot_count: i32,
+    pub time: i32,
+    pub latest_snapshot_time: i32,
+}
+
+impl ClientDrawStatus {
+    pub fn new(missionpack: bool) -> Self {
+        Self {
+            missionpack,
+            center_print: String::new(),
+            center_time: 0,
+            center_y: 0,
+            center_char_width: 0,
+            center_lines: 1,
+            frame_samples: [0; LAG_SAMPLES],
+            snapshot_flags: [0; LAG_SAMPLES],
+            snapshot_samples: [0; LAG_SAMPLES],
+            frame_count: 0,
+            snapshot_count: 0,
+            time: 0,
+            latest_snapshot_time: 0,
+        }
+    }
+
+    /// `centerPrint` — stores source text and counts newlines.
+    pub fn center_print(&mut self, text: &str, y: i32, char_width: i32) {
+        self.center_print = text.to_string();
+        self.center_time = self.time;
+        self.center_y = y;
+        self.center_char_width = char_width;
+        self.center_lines = 1 + text.matches('\n').count() as i32;
+    }
+
+    /// `drawCenterString` line split — 50-char lines, centered.
+    pub fn center_lines(&self) -> Vec<CenterLine> {
+        if self.center_time == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut y = center_start_y(self.center_y, self.center_lines);
+        let height = line_height(self.center_char_width);
+        for raw in self.center_print.split('\n') {
+            let line = truncate_line(raw);
+            let width = self.center_char_width * visible_len(line) as i32;
+            out.push(CenterLine {
+                text: line.to_string(),
+                x: 320 - width / 2,
+                y,
+                height,
+            });
+            y += height;
+        }
+        out
+    }
+
+    /// Fade alpha for the current center print, if still visible.
+    pub fn center_fade<H: DrawStatusHost>(&self, host: &H) -> Option<f64> {
+        let duration = f(1000.0 * host.centertime_numeric());
+        let elapsed = self.time.wrapping_sub(self.center_time);
+        if self.center_time == 0 || (elapsed as f64) >= duration {
+            return None;
+        }
+        let remaining = duration - elapsed as f64;
+        Some(if remaining < 200.0 {
+            remaining / 200.0
+        } else {
+            1.0
+        })
+    }
+
+    /// `addLagometerFrameInfo`.
+    pub fn add_frame_info(&mut self) {
+        let slot = (self.frame_count as usize) & (LAG_SAMPLES - 1);
+        self.frame_samples[slot] = frame_sample(self.time, self.latest_snapshot_time);
+        self.frame_count = self.frame_count.wrapping_add(1);
+    }
+
+    /// `addLagometerSnapshotInfo` — null samples read -1.
+    pub fn add_snapshot_info(&mut self, sample: Option<(i32, i32)>) {
+        let slot = (self.snapshot_count as usize) & (LAG_SAMPLES - 1);
+        match sample {
+            None => self.snapshot_samples[slot] = -1,
+            Some((ping, flags)) => {
+                self.snapshot_samples[slot] = ping;
+                self.snapshot_flags[slot] = flags;
+            }
+        }
+        self.snapshot_count = self.snapshot_count.wrapping_add(1);
+    }
+
+    /// Lagometer Y by product.
+    pub fn lagometer_y(&self) -> i32 {
+        lagometer_y(self.missionpack)
+    }
+
+    /// `drawDisconnect` gate — draws unless the command is newer.
+    pub fn disconnect_draws<H: DrawStatusHost>(&self, host: &H, command_time: i32) -> Result<bool, String> {
+        let current = disconnect_command(host.command_number());
+        let time = match host.command_time(current) {
+            Some(t) => t,
+            None => return Err("CG_DrawDisconnect command fell outside CMD_BACKUP".to_string()),
+        };
+        if time <= command_time || time > self.time {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Lagometer visibility — off while a local server runs.
+    pub fn lagometer_shows<H: DrawStatusHost>(&self, host: &H) -> bool {
+        host.lagometer_int() != 0 && host.local_server() == 0
+    }
+
+    /// Column color for sample `column`.
+    pub fn column_color(&self, column: i32) -> i32 {
+        let slot = sample_index(self.frame_count, column);
+        let value = self.frame_samples[slot] as f64;
+        let flags = self.snapshot_flags[slot];
+        lag_color(value, flags)
+    }
+}
+
+fn visible_len(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            if let Some(next) = chars.peek() {
+                if next.len_utf8() == 1 && *next as u32 != 0 && *next != '^' {
+                    let _ = chars.next();
+                    continue;
+                }
+            }
+        }
+        count += 1;
+    }
+    count
+}
+
 #[cfg(test)]
 mod q3_draw_status_tests {
     use super::*;

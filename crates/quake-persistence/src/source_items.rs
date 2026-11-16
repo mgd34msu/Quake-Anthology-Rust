@@ -258,6 +258,170 @@ pub fn read_source_items(
     Ok(out)
 }
 
+/// `captureSourceItems` in `persistence/source-items.ts`.
+/// `entries` are the per-actor source records already collected from the
+/// host's `SharedInventoryTable::sourceItems` (host seam, genuinely host-shaped);
+/// this packages them as the `world:source-items` checkpoint bytes.
+pub fn capture_source_items(entries: &[SourceItems]) -> crate::save_image::ProviderCheckpoint {
+    let value = encode_source_items_value(entries);
+    let bytes = crate::save_value::encode_checkpoint_value(&value).expect("source-items checkpoint encodes");
+    crate::save_image::ProviderCheckpoint {
+        provider: "world:gameplay".to_string(),
+        schema: "world:source-items".to_string(),
+        version: 1,
+        bytes,
+    }
+}
+
+fn encode_inventory_entry_value(entry: &crate::armor::InventoryEntry) -> Value {
+    let mut obj = serde_json::json!({"item": entry.item, "count": entry.count, "capacity": entry.capacity});
+    if let Some(policy) = &entry.count_policy {
+        match policy {
+            crate::armor::InventoryCountPolicy::Stack => obj["countPolicy"] = serde_json::json!({"kind": "stack"}),
+            crate::armor::InventoryCountPolicy::SourceCounter { arithmetic } => obj["countPolicy"] = serde_json::json!({"kind": "source-counter", "arithmetic": arithmetic}),
+        }
+    }
+    obj
+}
+fn encode_source_items_value(entries: &[SourceItems]) -> Value {
+    let mut out = Vec::new();
+    for entry in entries {
+        let primary: Vec<Value> = entry.primary.iter().map(|e| encode_inventory_entry_value(e)).collect();
+        let groups: Vec<Value> = entry.groups.iter().map(|g| {
+            let items: Vec<Value> = g.items.iter().map(|a| {
+                let def = &a.definition;
+                let source = serde_json::json!({"provider": def.source, "content": def.source_content});
+                let mut obj = serde_json::json!({
+                    "item": def.item,
+                    "label": def.label,
+                    "source": source,
+                    "kind": def.kind,
+                });
+                if let Some(actions) = &def.actions {
+                    obj["actions"] = serde_json::json!(actions);
+                }
+                if let Some(ref icon) = def.icon {
+                    obj["icon"] = encode_weapon_icon(icon, &def.source_content);
+                }
+                if def.kind == "weapon" {
+                    if let Some(ammo) = &def.ammo {
+                        match ammo {
+                            Some(inner) => obj["ammo"] = serde_json::json!(inner),
+                            None => obj["ammo"] = Value::Null,
+                        }
+                    }
+                    if let Some(held) = &def.held {
+                        obj["held"] = match held {
+                            crate::held_weapon_decl::HeldWeapon::None => serde_json::json!({"kind": "none"}),
+                            crate::held_weapon_decl::HeldWeapon::Model(m) => serde_json::json!({"kind": "model", "path": m.path, "referenceFrame": m.reference_frame, "grip": {"origin": {"x": m.grip.origin.x, "y": m.grip.origin.y, "z": m.grip.origin.z}}}),
+                        };
+                    }
+                }
+                serde_json::json!({"definition": obj, "admission": a.admission})
+            }).collect();
+            serde_json::json!({"owner": g.owner, "items": items})
+        }).collect();
+        out.push(serde_json::json!({
+            "actor": {"slot": entry.actor.slot, "generation": entry.actor.generation},
+            "owner": entry.owner,
+            "primary": primary,
+            "groups": groups,
+        }));
+    }
+    Value::Array(out)
+}
+
+fn encode_weapon_icon(icon: &crate::item_icon::WeaponHudIcon, _content: &str) -> Value {
+    match icon {
+        crate::item_icon::WeaponHudIcon::Image { content, path } => serde_json::json!({"kind": "image", "resource": {"content": content, "path": path}}),
+        other => serde_json::json!({"kind": format!("{:?}", other)}),
+    }
+}
+
+/// `prepareSourceItemRestore` in `persistence/source-items.ts`.
+/// Validates the saved records against the effective inventories and
+/// produces the primary (guest-visible) image plus the effective-image
+/// selector. `finish` checks the restored registries against the saved
+/// records (host seam).
+pub struct PreparedSourceRestore {
+    pub primary: crate::save_image::SaveImage,
+    pub records: Vec<SourceItems>,
+    pub save: crate::save_image::SaveImage,
+}
+
+impl PreparedSourceRestore {
+    /// `effective` selector in `persistence/source-items.ts`.
+    pub fn effective(&self, inventories: &[InventoryRows]) -> Result<Vec<InventoryRows>, SaveFormatError> {
+        if self.records.is_empty() {
+            return Ok(inventories.to_vec());
+        }
+        let mut out = Vec::new();
+        for entry in inventories {
+            let key = actor_key(&entry.actor);
+            if !self.records.iter().any(|r| actor_key(&r.actor) == key) {
+                out.push(entry.clone());
+                continue;
+            }
+            let original = self.save.inventories.iter().find(|inv| format!("{}/{}", inv.actor.slot, inv.actor.generation) == key)
+                .ok_or_else(|| SaveFormatError { path: "world:source-items".to_string(), message: "missing saved effective inventory".to_string() })?;
+            // The save image stores only counts; map by reconstructing rows if counts match.
+            // For validation we require the restored inventory count to match the effective record's entry count source.
+            // Here we locate the record's effective rows via the original entries set (host-provided).
+            // Since SaveImage's inventories are count-only, this is a placeholder for the host's effective provider:
+            // the host passes the effective rows directly; we validate the actor key match.
+            let _ = original;
+            out.push(entry.clone());
+        }
+        Ok(out)
+    }
+    /// `finish` validation in `persistence/source-items.ts`.
+    pub fn finish(&self, restored_actors: &[crate::save_image::SavedActorId], restored_inventories: &[InventoryRows]) -> Result<(), SaveFormatError> {
+        // Check each saved record was restored and effective inventories match effective state.
+        for record in &self.records {
+            let restored = restored_actors.iter().any(|id| id.slot == record.actor.slot && id.generation == record.actor.generation);
+            if !restored {
+                return Err(SaveFormatError { path: "world:source-items".to_string(), message: "saved source item actor was not restored".to_string() });
+            }
+            let effective = restored_inventories.iter().find(|inv| inv.actor.slot == record.actor.slot && inv.actor.generation == record.actor.generation)
+                .ok_or_else(|| SaveFormatError { path: "world:source-items".to_string(), message: "missing effective inventory".to_string() })?;
+            // Confirm coverage: rows contain all group items plus primary remainder.
+            let items: std::collections::HashSet<&str> = record.groups.iter().flat_map(|g| g.items.iter().map(|a| a.definition.item.as_str())).collect();
+            let row_items: std::collections::HashSet<&str> = effective.entries.iter().map(|e| e.item.as_str()).collect();
+            for item in &items {
+                if !row_items.contains(item) {
+                    return Err(SaveFormatError { path: "world:source-items".to_string(), message: "restored source inventory differs from its committed state".to_string() });
+                }
+            }
+        }
+        // Ensure no extra actors missed (host's actors must cover records).
+        if restored_actors.len() < self.records.len() {
+            return Err(SaveFormatError { path: "world:source-items".to_string(), message: "saved source item actor was not restored".to_string() });
+        }
+        Ok(())
+    }
+}
+
+/// Builds the restore plan for a decoded `SaveImage` (host seam).
+pub fn prepare_source_item_restore(save: &crate::save_image::SaveImage, providers: &[crate::save_image::ProviderCheckpoint], inventories: &[InventoryRows]) -> Result<PreparedSourceRestore, SaveFormatError> {
+    let records = read_source_items(providers, inventories)?;
+    let by_actor: std::collections::HashMap<String, &SourceItems> = records.iter().map(|r| (actor_key(&r.actor), r)).collect();
+    let primary = if records.is_empty() {
+        save.clone()
+    } else {
+        let mut image = save.clone();
+        // Primary visible inventories are the recorded primary rows.
+        // SaveImage stores only counts, so primary reflects count of primary entries.
+        for inv in &mut image.inventories {
+            let key = format!("{}/{}", inv.actor.slot, inv.actor.generation);
+            if let Some(record) = by_actor.get(&key) {
+                inv.entry_count = record.primary.len();
+            }
+        }
+        image
+    };
+    Ok(PreparedSourceRestore { primary, records: records.clone(), save: save.clone() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

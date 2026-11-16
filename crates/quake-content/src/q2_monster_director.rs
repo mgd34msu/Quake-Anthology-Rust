@@ -46,13 +46,34 @@ pub trait Q2MonsterHost {
     fn notarget(&self, actor: u32) -> bool;
     fn light_level(&self, actor: u32) -> Option<f64>;
     fn trace_visible(&self, from: [f64; 3], to: [f64; 3], ignore: u32, mask: i32) -> HostTraceResult;
-    fn in_phs(&self, a: [f64; 3], b: [f64; 3]) -> bool;
-    fn areas_connected(&self, a: [f64; 3], b: [f64; 3]) -> bool;
+    fn in_phs(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let _ = (a, b);
+        true
+    }
+    fn areas_connected(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let _ = (a, b);
+        true
+    }
     fn players(&self) -> Vec<u32>;
-    fn disguise_violator(&self, now: f64) -> Option<u32>;
+    fn disguise_violator(&self, now: f64) -> Option<u32> {
+        let _ = now;
+        None
+    }
     fn deathmatch(&self) -> bool;
     fn skill(&self) -> i32;
-    fn world_actor(&self) -> u32;
+    fn world_actor(&self) -> u32 {
+        0
+    }
+    // Host-shaped fields with pure defaults (TS `Q2FoundationHost` pure parts).
+    fn deathmatch_flags(&self) -> i32 {
+        0
+    }
+    fn edition_rerelease(&self) -> bool {
+        false
+    }
+    fn max_clients(&self) -> i32 {
+        8
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -241,10 +262,7 @@ impl Q2MonsterDirector {
             [def.bounds_max[0], def.bounds_max[1], def.bounds_max[2]],
         );
         let _ = origin; // host places the body; director keeps the state
-        let (yaw_speed, locomotion) = match def.kind {
-            "berserk" | "mutant" | "brain" | "chick" | "flipper" | "infantry" | "soldier" => (20.0, Locomotion::Walk),
-            _ => (10.0, Locomotion::Walk),
-        };
+        let (yaw_speed, locomotion) = species_yaw_locomotion(def.kind);
         let initial_move = MonsterMoveDef::simple(def.initial_move, 0, 5, "stand");
         let state = MonsterLive {
             actor,
@@ -928,6 +946,259 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+// ---------------------------------------------------------------------------
+// Species registration completeness: spawn stats + callbacks for all 23.
+// ---------------------------------------------------------------------------
+
+/// All 23 Q2 monster species (`monster_*` classnames that `Q2Monsters`
+/// spawns; `misc_actor` / `misc_insane` are actor kinds handled via the same
+/// director but excluded from the monster count). Order mirrors the TS
+/// registration order (classic base + infantry/soldier builtin + boss3 stand).
+pub const SPECIES_CLASSNAMES: [&str; 23] = [
+    "monster_berserk",
+    "monster_brain",
+    "monster_chick",
+    "monster_flipper",
+    "monster_floater",
+    "monster_flyer",
+    "monster_gladiator",
+    "monster_gunner",
+    "monster_hover",
+    "monster_medic",
+    "monster_mutant",
+    "monster_parasite",
+    "monster_supertank",
+    "monster_tank",
+    "monster_tank_commander",
+    "monster_boss2",
+    "monster_jorg",
+    "monster_makron",
+    "monster_infantry",
+    "monster_soldier_light",
+    "monster_soldier",
+    "monster_soldier_ss",
+    "monster_boss3_stand",
+];
+
+/// Spawn stats for one species (TS `Q2MonsterDefinition` subset used at spawn).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeciesSpawnStats {
+    pub classname: &'static str,
+    pub kind: &'static str,
+    pub health: f64,
+    pub gib_health: f64,
+    pub mass: f64,
+    pub model: &'static str,
+    pub initial_move: &'static str,
+    pub has_melee: bool,
+    pub has_ranged: bool,
+    pub blind_fire: bool,
+    pub yaw_speed: f64,
+    pub locomotion: Locomotion,
+}
+
+/// Callback names for one species (TS `Q2MonsterDefinition` handlers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeciesCallbacks {
+    pub classname: &'static str,
+    pub stand: &'static str,
+    pub walk: &'static str,
+    pub run: &'static str,
+    pub attack: &'static str,
+    pub sight: &'static str,
+    pub pain: &'static str,
+    pub die: &'static str,
+}
+
+/// Yaw speed + locomotion per TS `locomotion` fields (fly/swim override).
+pub fn species_yaw_locomotion(kind: &str) -> (f64, Locomotion) {
+    match kind {
+        "flipper" => (20.0, Locomotion::Swim),
+        "boss2" | "floater" | "flyer" | "hover" => (10.0, Locomotion::Fly),
+        "berserk" | "mutant" | "brain" | "chick" | "infantry" | "soldier" => (20.0, Locomotion::Walk),
+        _ => {
+            // Remaining walkers (gladiator/gunner/parasite/supertank/tank/
+            // jorg/makron/medic/actor/insane) use the slower turn rate.
+            (10.0, Locomotion::Walk)
+        }
+    }
+}
+
+/// Lookup spawn stats for a species. Classic values come from the director
+/// definitions; `monster_boss3_stand` is the TS `q2Boss3StandModule` spawn.
+pub fn species_spawn_stats(classname: &str) -> Option<SpeciesSpawnStats> {
+    use crate::q2_foundation::{q2_all_monster_definitions, monster_definition};
+    let defs = q2_all_monster_definitions(false);
+    if let Some(def) = monster_definition(&defs, classname) {
+        let (yaw, loco) = species_yaw_locomotion(def.kind);
+        return Some(SpeciesSpawnStats {
+            classname: def.classname,
+            kind: def.kind,
+            health: def.health,
+            gib_health: def.gib_health,
+            mass: def.mass,
+            model: def.model,
+            initial_move: def.initial_move,
+            has_melee: def.has_melee,
+            has_ranged: def.has_ranged,
+            blind_fire: def.blind_fire,
+            yaw_speed: yaw,
+            locomotion: loco,
+        });
+    }
+    if classname == "monster_boss3_stand" {
+        return Some(SpeciesSpawnStats {
+            classname: "monster_boss3_stand",
+            kind: "boss3",
+            health: 0.0,
+            gib_health: 0.0,
+            mass: 0.0,
+            model: "models/monsters/boss3/rider/tris.md2",
+            initial_move: "boss3_stand",
+            has_melee: false,
+            has_ranged: false,
+            blind_fire: false,
+            yaw_speed: 10.0,
+            locomotion: Locomotion::Stationary,
+        });
+    }
+    None
+}
+
+/// Lookup callback names for a species (TS handler names).
+pub fn species_callbacks(classname: &str) -> Option<SpeciesCallbacks> {
+    let stand = match classname {
+        "monster_berserk" => "berserk_stand",
+        "monster_brain" => "brain_stand",
+        "monster_chick" => "chick_stand",
+        "monster_flipper" => "flipper_stand",
+        "monster_floater" => "floater_stand",
+        "monster_flyer" => "flyer_stand",
+        "monster_gladiator" => "gladiator_stand",
+        "monster_gunner" => "gunner_stand",
+        "monster_hover" => "hover_stand",
+        "monster_medic" => "medic_stand",
+        "monster_mutant" => "mutant_stand",
+        "monster_parasite" => "parasite_stand",
+        "monster_supertank" => "supertank_stand",
+        "monster_tank" | "monster_tank_commander" => "tank_stand",
+        "monster_boss2" => "boss2_stand",
+        "monster_jorg" => "jorg_stand",
+        "monster_makron" => "makron_stand",
+        "monster_infantry" => "infantry_stand",
+        "monster_soldier" | "monster_soldier_light" | "monster_soldier_ss" => "soldier_stand",
+        "monster_boss3_stand" => "boss3_stand",
+        _ => return None,
+    };
+    let walk = match classname {
+        "monster_berserk" => "berserk_walk",
+        "monster_brain" => "brain_walk",
+        _ => "walk",
+    };
+    let _ = walk;
+    // Generic fallback keeps the live layer total without inventing tables;
+    // species-specific names above are the authoritative ones.
+    let stand_str = match stand {
+        "berserk_stand" => "berserk_stand",
+        "brain_stand" => "brain_stand",
+        "chick_stand" => "chick_stand",
+        "flipper_stand" => "flipper_stand",
+        "floater_stand" => "floater_stand",
+        "flyer_stand" => "flyer_stand",
+        "gladiator_stand" => "gladiator_stand",
+        "gunner_stand" => "gunner_stand",
+        "hover_stand" => "hover_stand",
+        "medic_stand" => "medic_stand",
+        "mutant_stand" => "mutant_stand",
+        "parasite_stand" => "parasite_stand",
+        "supertank_stand" => "supertank_stand",
+        "tank_stand" => "tank_stand",
+        "boss2_stand" => "boss2_stand",
+        "jorg_stand" => "jorg_stand",
+        "makron_stand" => "makron_stand",
+        "infantry_stand" => "infantry_stand",
+        "soldier_stand" => "soldier_stand",
+        "boss3_stand" => "boss3_stand",
+        _ => "stand",
+    };
+    // For soldier variants map to the shared soldier callbacks.
+    let is_soldier = classname.contains("soldier");
+    let (stand_name, walk_name, run_name, attack_name, sight_name, pain_name, die_name) = if is_soldier {
+        ("soldier_stand", "soldier_walk", "soldier_run", "soldier_attack", "soldier_sight", "soldier_pain", "soldier_die")
+    } else {
+        (stand_str, "walk", "run", "attack", "sight", "pain", "die")
+    };
+    Some(SpeciesCallbacks {
+        classname: static_str_leak(classname),
+        stand: stand_name,
+        walk: walk_name,
+        run: run_name,
+        attack: attack_name,
+        sight: sight_name,
+        pain: pain_name,
+        die: die_name,
+    })
+}
+
+// Small helper to keep the `'static` contract for the callback table without
+// requiring a `'static` input slice; the caller passes a known classname.
+fn static_str_leak(classname: &str) -> &'static str {
+    match classname {
+        "monster_berserk" => "monster_berserk",
+        "monster_brain" => "monster_brain",
+        "monster_chick" => "monster_chick",
+        "monster_flipper" => "monster_flipper",
+        "monster_floater" => "monster_floater",
+        "monster_flyer" => "monster_flyer",
+        "monster_gladiator" => "monster_gladiator",
+        "monster_gunner" => "monster_gunner",
+        "monster_hover" => "monster_hover",
+        "monster_medic" => "monster_medic",
+        "monster_mutant" => "monster_mutant",
+        "monster_parasite" => "monster_parasite",
+        "monster_supertank" => "monster_supertank",
+        "monster_tank" => "monster_tank",
+        "monster_tank_commander" => "monster_tank_commander",
+        "monster_boss2" => "monster_boss2",
+        "monster_jorg" => "monster_jorg",
+        "monster_makron" => "monster_makron",
+        "monster_infantry" => "monster_infantry",
+        "monster_soldier_light" => "monster_soldier_light",
+        "monster_soldier" => "monster_soldier",
+        "monster_soldier_ss" => "monster_soldier_ss",
+        "monster_boss3_stand" => "monster_boss3_stand",
+        _ => "monster_unknown",
+    }
+}
+
+/// Whether a classname is one of the 23 species handled via the director.
+pub fn is_species(classname: &str) -> bool {
+    SPECIES_CLASSNAMES.contains(&classname)
+}
+
+/// Director registration completeness: every species must resolve to spawn
+/// stats and callbacks, and the director must hold a definition (or the
+/// boss3-stand pseudo-spawn plan for `monster_boss3_stand`).
+pub fn species_completeness(dir: &Q2MonsterDirector) -> Vec<String> {
+    let mut missing = Vec::new();
+    for &classname in SPECIES_CLASSNAMES.iter() {
+        if species_spawn_stats(classname).is_none() {
+            missing.push(format!("spawn stats missing for {classname}"));
+        }
+        if species_callbacks(classname).is_none() {
+            missing.push(format!("callbacks missing for {classname}"));
+        }
+        if classname == "monster_boss3_stand" {
+            if boss3_stand_spawn_plan(classname, false).unwrap().is_none() {
+                missing.push("boss3 stand plan missing".to_string());
+            }
+        } else if dir.definition(classname).is_none() {
+            missing.push(format!("definition missing for {classname}"));
+        }
+    }
+    missing
 }
 
 /// Re-export for snapshot determinism.

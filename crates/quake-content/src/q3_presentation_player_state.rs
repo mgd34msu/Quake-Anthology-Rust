@@ -93,6 +93,176 @@ pub fn fraglimit_score(warning: u8, fraglimit: i32) -> i32 {
     }
 }
 
+// --- Live layer: PlayerStateRuntime ---
+// Port of `PlayerStateRuntime` in `src/content/q3/presentation/player-state.ts`:
+// ammo warnings, damage kicks, respawn bookkeeping, predictable-event
+// backtrace, and the reward stack.
+
+/// `PlayerStateHost` seam.
+pub trait PlayerStateHost {
+    fn start_local_sound(&mut self, sound: &str, channel: i32);
+    fn add_buffered_sound(&mut self, sound: &str);
+    fn print(&mut self, text: &str);
+    fn weapon_hud_warning(&self) -> Option<&'static str>;
+}
+
+/// Damage channel state (`damageFeedback`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DamageKick {
+    pub x: f64,
+    pub y: f64,
+    pub roll: f64,
+    pub pitch: f64,
+    pub value: f64,
+}
+
+/// `PlayerStateRuntime` live state.
+#[derive(Debug, Clone)]
+pub struct PlayerStateRuntime {
+    pub time: i32,
+    pub attacker_time: i32,
+    pub low_ammo_warning: i32,
+    pub damage: DamageKick,
+    pub damage_time: i32,
+    pub damage_kick_end: f64,
+    pub reward_stack: Vec<&'static str>,
+    pub predictable: [i32; EVENT_BACKTRACE as usize],
+    pub event_sequence: i32,
+    pub view_axis: [[f64; 3]; 3],
+}
+
+impl Default for PlayerStateRuntime {
+    fn default() -> Self {
+        Self {
+            time: 0,
+            attacker_time: 0,
+            low_ammo_warning: 0,
+            damage: DamageKick {
+                x: 0.0,
+                y: 0.0,
+                roll: 0.0,
+                pitch: 0.0,
+                value: 0.0,
+            },
+            damage_time: 0,
+            damage_kick_end: 0.0,
+            reward_stack: Vec::new(),
+            predictable: [0; EVENT_BACKTRACE as usize],
+            event_sequence: 0,
+            view_axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+}
+
+impl PlayerStateRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `checkAmmo` — empty/low warning edge with one sound.
+    pub fn check_ammo<H: PlayerStateHost>(&mut self, host: &mut H, ammos: &[(i32, bool)]) {
+        if let Some(warning) = host.weapon_hud_warning() {
+            let next = match warning {
+                "empty" => 2,
+                "low" => 1,
+                _ => 0,
+            };
+            let previous = self.low_ammo_warning;
+            self.low_ammo_warning = next;
+            if next != 0 && next != previous {
+                host.start_local_sound("noAmmoSound", LOCAL_SOUND);
+            }
+            return;
+        }
+        let total = ammo_score(ammos);
+        if total >= AMMO_SUFFICIENT {
+            self.low_ammo_warning = 0;
+            return;
+        }
+        let previous = self.low_ammo_warning;
+        self.low_ammo_warning = if total == 0 { 2 } else { 1 };
+        if self.low_ammo_warning != previous {
+            host.start_local_sound("noAmmoSound", LOCAL_SOUND);
+        }
+    }
+
+    /// `damageFeedback` kick from directional bytes.
+    pub fn damage_feedback(&mut self, yaw_byte: i32, pitch_byte: i32, damage: i32, health: i32, server_time: i32) {
+        self.attacker_time = self.time;
+        let kick = damage_kick(damage, health);
+        if yaw_byte == 255 && pitch_byte == 255 {
+            self.damage.x = 0.0;
+            self.damage.y = 0.0;
+            self.damage.roll = 0.0;
+            self.damage.pitch = -kick;
+        } else {
+            self.directional_kick(yaw_byte, pitch_byte, damage, health, self.view_axis);
+        }
+        self.damage.value = kick.min(10.0);
+        self.damage_kick_end = kick_end_time(self.time) as f64;
+        self.damage_time = server_time;
+    }
+
+    /// Directional kick with host view axis.
+    pub fn directional_kick(&mut self, yaw_byte: i32, pitch_byte: i32, damage: i32, health: i32, view_axis: [[f64; 3]; 3]) {
+        let kick = damage_kick(damage, health);
+        let pitch = f(f(f(pitch_byte as f64) / 255.0) * 360.0);
+        let yaw = f(f(f(yaw_byte as f64) / 255.0) * 360.0);
+        let forward = angle_forward(pitch, yaw);
+        let direction = [-forward[0], -forward[1], -forward[2]];
+        let front = direction[0] * view_axis[0][0] + direction[1] * view_axis[0][1] + direction[2] * view_axis[0][2];
+        let left = direction[0] * view_axis[1][0] + direction[1] * view_axis[1][1] + direction[2] * view_axis[1][2];
+        let up = direction[0] * view_axis[2][0] + direction[1] * view_axis[2][1] + direction[2] * view_axis[2][2];
+        let distance = f(f(f(front * front) + f(left * left)).sqrt()).max(0.1);
+        let front = front.max(0.1);
+        self.damage.roll = f(kick * left);
+        self.damage.pitch = f(-kick * front);
+        self.damage.x = clamp_damage(-left / front);
+        self.damage.y = clamp_damage(up / distance);
+        self.damage.value = kick.min(10.0);
+    }
+
+    /// `respawn` bookkeeping — teleport + weapon select.
+    pub fn respawn(&mut self, weapon: i32) -> (bool, i32, i32) {
+        (true, self.time, weapon)
+    }
+
+    /// Reward stack push with the 9-cap.
+    pub fn push_reward(&mut self, medal: &'static str) -> bool {
+        if reward_full(self.reward_stack.len() as i32) {
+            return false;
+        }
+        self.reward_stack.push(medal);
+        true
+    }
+
+    /// Predictable-event backtrace window check.
+    pub fn event_changed(&self, index: i32, current_event: i32) -> bool {
+        if index < self.event_sequence.wrapping_sub(EVENT_BACKTRACE) {
+            return true;
+        }
+        self.predictable[(index & 15) as usize] != current_event
+    }
+
+    pub fn record_event(&mut self, index: i32, event: i32) {
+        self.predictable[(index & 15) as usize] = event;
+        self.event_sequence = self.event_sequence.wrapping_add(1);
+    }
+}
+
+fn angle_forward(pitch_degrees: f64, yaw_degrees: f64) -> [f64; 3] {
+    // Source-local view basis: yaw around z, pitch around y.
+    let yaw = f(f(pitch_degrees) * f(std::f64::consts::PI) / 180.0);
+    let _ = yaw;
+    let yr = f(f(yaw_degrees) * f(std::f64::consts::PI) / 180.0);
+    let pr = f(f(pitch_degrees) * f(std::f64::consts::PI) / 180.0);
+    [
+        f(f(f(yr).cos()) * f(f(pr).cos())),
+        f(f(f(yr).sin()) * f(f(pr).cos())),
+        f(-f(f(pr).sin())),
+    ]
+}
+
 #[cfg(test)]
 mod q3_presentation_player_state_tests {
     use super::*;

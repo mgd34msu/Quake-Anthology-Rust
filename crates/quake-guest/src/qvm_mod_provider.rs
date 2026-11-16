@@ -11,12 +11,13 @@
 //! surface sync-modelled (`proceed`/`storeEffect` as synchronous
 //! equivalents over `QvmModule`'s hook surface).
 //!
-//! World-backed effects (bodies, combat revision, event buses,
-//! physics, scene) stay behind catalogued seams: allocation,
-//! slot appearance and checkpoint restart are real; entity
-//! inuse, defaults, projection slots, configstrings, cvars,
-//! entity tokens and files are real. Traps needing those
-//! services fault as unbound until a host implements them.
+//! World-backed effects bind through host traits where TS binds
+//! world effects: entity links/brush models/portal topology via
+//! [`LinkServices`], physics/spatial queries via [`SpatialHost`].
+//! Allocation, slot appearance and checkpoint restart are real;
+//! entity inuse, defaults, projection slots, configstrings,
+//! cvars, entity tokens and files are real. Combat revisions,
+//! event buses and scene command queues stay host-side.
 
 use crate::qvm_combat_words::{
     qvm_canonical_damage_flags, qvm_combat_words, QvmCombatCall, QvmDamageFlags,
@@ -102,9 +103,20 @@ pub const G_GET_USERINFO: i32 = 20;
 pub const G_SET_USERINFO: i32 = 21;
 /// `G_GET_USERCMD` trap number.
 pub const G_GET_USERCMD: i32 = 36;
-/// `G_LINKENTITY` / `G_UNLINKENTITY` / brush-model numbers stay
-/// world-backed and fault unbound from this provider.
+/// `G_LOCATE_GAME_DATA` trap number (located inside `QvmModule`;
+/// the provider validates it against the declaration through
+/// `validate_locate_game_data`).
 pub const G_LOCATE_GAME_DATA: i32 = 15;
+/// `G_SET_BRUSH_MODEL` trap number (world-backed bind).
+pub const G_SET_BRUSH_MODEL: i32 = 23;
+/// `G_ADJUST_AREA_PORTAL_STATE` trap number (topology bind).
+pub const G_ADJUST_AREA_PORTAL_STATE: i32 = 28;
+/// `G_AREAS_CONNECTED` trap number (topology bind).
+pub const G_AREAS_CONNECTED: i32 = 29;
+/// `G_LINKENTITY` trap number (collision bind).
+pub const G_LINKENTITY: i32 = 30;
+/// `G_UNLINKENTITY` trap number (collision bind).
+pub const G_UNLINKENTITY: i32 = 31;
 /// `G_TRACE` trap number (spatial family).
 pub const G_TRACE_TRAP: i32 = 24;
 /// `G_POINT_CONTENTS` trap number (spatial family).
@@ -121,6 +133,43 @@ pub const G_ENTITY_CONTACTCAPSULE_TRAP: i32 = 44;
 const SCRATCH_GUARD: usize = 65536;
 /// Maximum callback recursion depth (`frames.length >= 64`).
 const MAX_CALLBACK_DEPTH: usize = 64;
+
+/// One linked-entity world view (`bodies.linked` result).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkFacts {
+    pub linked: bool,
+    pub linkcount: i32,
+    pub absmin: [f32; 3],
+    pub absmax: [f32; 3],
+}
+
+/// Collision view handed to `setCollision` (`collision(slot)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkCollision {
+    pub solid: u32,
+    pub contents: i32,
+    pub owner: Option<u64>,
+    pub inline_model: Option<i32>,
+    pub capsule: bool,
+}
+
+/// World effects bound by `engine()` in TS (`services.engine.physics`,
+/// `services.bodies`, scene topology). Genuinely host-shaped:
+/// the destination world owns collision, bodies and topology.
+pub trait LinkServices {
+    fn physics_available(&self) -> bool;
+    fn resolve_owned(&self, actor: u64) -> Option<u64>;
+    fn unlink_body(&mut self, owner: u64);
+    fn link_body(&mut self, owner: u64) -> LinkFacts;
+    fn set_collision(&mut self, actor: u64, collision: LinkCollision);
+    fn inline_bounds(&self, index: i32) -> Option<([f32; 3], [f32; 3])>;
+    fn read_body(&self, owner: u64) -> Option<([f32; 3], [f32; 3])>;
+    fn write_body(&mut self, owner: u64, bounds: ([f32; 3], [f32; 3]));
+    fn linked_bounds(&self, actor: u64) -> Option<([f32; 3], [f32; 3])>;
+    fn leaf_areas(&self, min: [f32; 3], max: [f32; 3]) -> Option<Vec<i64>>;
+    fn adjust_area_portal_state(&mut self, first: i64, second: i64, open: bool);
+    fn areas_connected(&self, first: i64, second: i64) -> Option<bool>;
+}
 
 /// One runtime callback value (`ModRuntimeValue`).
 #[derive(Clone, Debug, PartialEq)]
@@ -789,6 +838,8 @@ struct ProviderShared {
     spatial_trace: Option<Rc<dyn Fn(quake_contracts::math::Vec3, quake_contracts::math::Vec3, &SpatialBox, bool, i32) -> Option<TraceFacts>>>,
     point_contents_cb: Option<Rc<dyn Fn(quake_contracts::math::Vec3) -> Option<i32>>>,
     spatial_slot_of: Option<Rc<dyn Fn(u64) -> Option<usize>>>,
+    entity_mirror: Option<(usize, usize, usize)>,
+    link_services: Option<Rc<RefCell<dyn LinkServices>>>,
 }
 
 /// Located game-data mirror shared with `QvmProviderSyscalls` so the
@@ -800,6 +851,61 @@ struct ProviderGameDataMirror {
     entity_stride: i64,
     clients_word: i32,
     client_stride: i64,
+}
+
+/// `r`-tail offset in the shared-entity record (`qvm_shared_entity`
+/// `offset` mirror: legacy shifts 8 below 428, else 12).
+fn entity_field_offset(profile: QvmAbiProfile, modern: usize) -> usize {
+    match profile {
+        QvmAbiProfile::Modern => modern,
+        QvmAbiProfile::LegacyBase => {
+            if modern < 428 {
+                modern - 8
+            } else {
+                modern - 12
+            }
+        }
+    }
+}
+
+/// `link()` solid encoding in TS: inline models pin the solid,
+/// other contents use the min/max byte packing, else zero.
+fn link_solid(entity: &crate::qvm_shared_entity::QvmSharedEntity) -> u32 {
+    match entity.r.model {
+        crate::qvm_shared_entity::QvmEntityCollisionModel::Inline { .. } => 0xffffff,
+        _ => {
+            if (entity.r.contents & (1 | 0x2000000)) == 0 {
+                0
+            } else {
+                let byte = |value: f32| (value.trunc() as i64).clamp(1, 255) as u32;
+                (byte(entity.r.maxs.z + 32.0) << 16)
+                    | (byte(-entity.r.mins.z) << 8)
+                    | byte(entity.r.maxs.x)
+            }
+        }
+    }
+}
+
+/// C `atoi` (`nativeAtoi` in TS).
+fn native_atoi(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let mut negative = false;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        negative = bytes[index] == b'-';
+        index += 1;
+    }
+    let mut value: i64 = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[index] - b'0') as i64);
+        index += 1;
+    }
+    (if negative { -value } else { value }) as i32
 }
 
 impl Default for ProviderShared {
@@ -844,6 +950,8 @@ impl Default for ProviderShared {
             spatial_trace: None,
             point_contents_cb: None,
             spatial_slot_of: None,
+            entity_mirror: None,
+            link_services: None,
         }
     }
 }
@@ -1217,6 +1325,9 @@ impl QvmSyscallHost for QvmProviderSyscalls {
         if matches!(trap, G_GET_USERINFO | G_SET_USERINFO | G_GET_USERCMD | G_DROP_CLIENT | G_SEND_SERVER_COMMAND) {
             return self.client_syscall(trap, words, memory);
         }
+        if matches!(trap, G_LINKENTITY | G_UNLINKENTITY | G_SET_BRUSH_MODEL | G_ADJUST_AREA_PORTAL_STATE | G_AREAS_CONNECTED) {
+            return self.engine_syscall(trap, words, memory);
+        }
         {
             let mut shared = self.shared.borrow_mut();
             if let Some(files) = shared.files.as_mut() {
@@ -1356,6 +1467,263 @@ impl QvmProviderSyscalls {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Engine dispatch (`engine()` in TS): world-backed entity
+    /// links, brush models and portal topology. `G_LOCATE_GAME_DATA`
+    /// stays located inside `QvmModule` and validated through
+    /// `validate_locate_game_data`. Without a [`LinkServices`]
+    /// binding the world legs fail closed with the TS messages.
+    fn engine_syscall(
+        &mut self,
+        trap: i32,
+        words: &[u8],
+        memory: &mut QvmMemory,
+    ) -> Result<Option<i32>, String> {
+        match trap {
+            G_LINKENTITY => {
+                let slot = self.engine_slot(word_at(words, 1))?;
+                self.link_entity(slot, memory)?;
+                Ok(Some(0))
+            }
+            G_UNLINKENTITY => {
+                let slot = self.engine_slot(word_at(words, 1))?;
+                let address = self.entity_address_of(slot)?;
+                let actor = self.shared.borrow().projections.actor_at(slot);
+                if let Some(actor) = actor {
+                    let services = self.link_services()?;
+                    let owner = services.borrow().resolve_owned(actor);
+                    if let Some(owner) = owner {
+                        services.borrow_mut().unlink_body(owner);
+                    }
+                }
+                self.write_entity_word(memory, address, 416, 0)?;
+                Ok(Some(0))
+            }
+            G_SET_BRUSH_MODEL => {
+                if word_at(words, 2) == 0 {
+                    return Err("SV_SetBrushModel: NULL".to_string());
+                }
+                let name = memory.read_string(word_at(words, 2))?;
+                if !name.starts_with('*') {
+                    return Err(format!("SV_SetBrushModel: {name} is not a brush model"));
+                }
+                let slot = self.engine_slot(word_at(words, 1))?;
+                let address = self.entity_address_of(slot)?;
+                let index = native_atoi(name.get(1..).unwrap_or(""));
+                let services = self.link_services()?;
+                let bounds = services.borrow().inline_bounds(index)
+                    .ok_or_else(|| "QVM inline models require destination map model services".to_string())?;
+                let (min, max) = bounds;
+                let actor = self.shared.borrow().projections.actor_at(slot);
+                let owner = actor.and_then(|actor| services.borrow().resolve_owned(actor));
+                let Some(owner) = owner else {
+                    return Err("QVM brush model has no live actor".to_string());
+                };
+                let owned = self.shared.borrow().owned.contains(&actor.unwrap_or(0));
+                if !owned {
+                    let body = services.borrow().read_body(owner)
+                        .ok_or_else(|| "QVM brush model requires an existing body".to_string())?;
+                    let _ = body;
+                    if !services.borrow().physics_available() {
+                        return Err("QVM brush models require destination collision services".to_string());
+                    }
+                    services.borrow_mut().write_body(owner, (min, max));
+                }
+                // entity.r.model = inline, bounds, contents -1 (writeback).
+                self.write_entity_word(memory, address, 432, 1)?;
+                self.write_entity_word(memory, address, 160, index)?;
+                self.write_entity_vec(memory, address, 436, min)?;
+                self.write_entity_vec(memory, address, 448, max)?;
+                self.write_entity_word(memory, address, 460, -1)?;
+                self.link_entity(slot, memory)?;
+                Ok(Some(0))
+            }
+            G_ADJUST_AREA_PORTAL_STATE => {
+                let slot = self.engine_slot(word_at(words, 1))?;
+                let actor = self.shared.borrow().projections.actor_at(slot);
+                let services = self.link_services()?;
+                let Some(actor) = actor else {
+                    return Ok(Some(0));
+                };
+                let Some(bounds) = services.borrow().linked_bounds(actor) else {
+                    return Ok(Some(0));
+                };
+                let Some(areas) = services.borrow().leaf_areas(bounds.0, bounds.1) else {
+                    return Err("QVM portal state requires destination topology services".to_string());
+                };
+                let first = areas.first().copied();
+                let second = areas.get(1).copied();
+                if let (Some(first), Some(second)) = (first, second) {
+                    services.borrow_mut().adjust_area_portal_state(first, second, word_at(words, 2) != 0);
+                }
+                Ok(Some(0))
+            }
+            G_AREAS_CONNECTED => {
+                let services = self.link_services()?;
+                let connected = services.borrow().areas_connected(word_at(words, 1) as i64, word_at(words, 2) as i64)
+                    .ok_or_else(|| "QVM area connectivity requires destination topology services".to_string())?;
+                Ok(Some(if connected { 1 } else { 0 }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn link_services(&self) -> Result<Rc<RefCell<dyn LinkServices>>, String> {
+        self.shared
+            .borrow()
+            .link_services
+            .clone()
+            .ok_or_else(|| "QVM entity links require destination collision services".to_string())
+    }
+
+    /// `pointerSlot` over the entity mirror (`entityRecord`).
+    fn engine_slot(&self, pointer: i32) -> Result<usize, String> {
+        let (address, stride, capacity) = self
+            .shared
+            .borrow()
+            .entity_mirror
+            .ok_or_else(|| "QVM engine service requires its declared sharedEntity_t array".to_string())?;
+        if stride == 0 {
+            return Err("QVM entity exceeds its declared source array".to_string());
+        }
+        let offset = pointer as i64 - address as i64;
+        if offset < 0 || offset % stride as i64 != 0 {
+            return Err("QVM entity exceeds its declared source array".to_string());
+        }
+        let slot = (offset / stride as i64) as usize;
+        if slot >= capacity {
+            return Err("QVM entity exceeds its declared source array".to_string());
+        }
+        Ok(slot)
+    }
+
+    fn entity_address_of(&self, slot: usize) -> Result<usize, String> {
+        let (address, stride, capacity) = self
+            .shared
+            .borrow()
+            .entity_mirror
+            .ok_or_else(|| "QVM engine service requires its declared sharedEntity_t array".to_string())?;
+        if slot >= capacity {
+            return Err("QVM entity exceeds its declared source array".to_string());
+        }
+        Ok(address + slot * stride)
+    }
+
+    fn read_entity_view(
+        &self,
+        address: usize,
+        memory: &QvmMemory,
+    ) -> Result<(crate::qvm_shared_entity::QvmSharedEntity, QvmAbiProfile), String> {
+        let stride = self
+            .shared
+            .borrow()
+            .entity_mirror
+            .map(|(_, stride, _)| stride)
+            .unwrap_or(0);
+        let bytes = memory.bytes();
+        if address + stride > bytes.len() {
+            return Err("QVM entity exceeds its declared source array".to_string());
+        }
+        let view = bytes[address..address + stride].to_vec();
+        let profile = self.shared.borrow().abi_profile;
+        let entity = crate::qvm_shared_entity::read_qvm_shared_entity(&view, profile)?;
+        Ok((entity, profile))
+    }
+
+    fn write_entity_word(
+        &self,
+        memory: &mut QvmMemory,
+        address: usize,
+        modern_offset: usize,
+        value: i32,
+    ) -> Result<(), String> {
+        let profile = self.shared.borrow().abi_profile;
+        // `s` prefix offsets are profile-stable; only the `r`
+        // tail (>= 416) shifts in the legacy layout.
+        let offset = if modern_offset < 416 {
+            modern_offset
+        } else {
+            entity_field_offset(profile, modern_offset)
+        };
+        memory.write_i32_le(address + offset, value)?;
+        Ok(())
+    }
+
+    fn write_entity_vec(
+        &self,
+        memory: &mut QvmMemory,
+        address: usize,
+        modern_offset: usize,
+        value: [f32; 3],
+    ) -> Result<(), String> {
+        let profile = self.shared.borrow().abi_profile;
+        let offset = entity_field_offset(profile, modern_offset);
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&value[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&value[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&value[2].to_le_bytes());
+        memory.write_bytes(address + offset, &bytes)?;
+        Ok(())
+    }
+
+    /// `link(slot)` in TS: validate the inline model, write the
+    /// solid, unlink, set collision when owned, link, write back
+    /// the linked facts.
+    fn link_entity(&mut self, slot: usize, memory: &mut QvmMemory) -> Result<(), String> {
+        let address = self.entity_address_of(slot)?;
+        let (entity, _) = self.read_entity_view(address, memory)?;
+        let actor = self.shared.borrow().projections.actor_at(slot);
+        let Some(actor) = actor else {
+            return Err("QVM linked an entity without its authored allocation".to_string());
+        };
+        let services = self.link_services()?;
+        let Some(owner) = services.borrow().resolve_owned(actor) else {
+            return Err("QVM linked a stale entity".to_string());
+        };
+        if let crate::qvm_shared_entity::QvmEntityCollisionModel::Inline { index } = entity.r.model {
+            services.borrow().inline_bounds(index)
+                .ok_or_else(|| "QVM inline models require destination map model services".to_string())?;
+        }
+        if !services.borrow().physics_available() {
+            return Err("QVM entity links require destination collision services".to_string());
+        }
+        let solid = link_solid(&entity);
+        self.write_entity_word(memory, address, 176, solid as i32)?;
+        services.borrow_mut().unlink_body(owner);
+        self.write_entity_word(memory, address, 416, 0)?;
+        let owned = self.shared.borrow().owned.contains(&actor);
+        if owned {
+            let inline_model = match entity.r.model {
+                crate::qvm_shared_entity::QvmEntityCollisionModel::Inline { index } => Some(index),
+                _ => None,
+            };
+            let capsule = entity.r.model == crate::qvm_shared_entity::QvmEntityCollisionModel::Capsule;
+            let owner_slot = entity.r.owner_num;
+            let collision_owner = if owner_slot >= 0 {
+                self.shared.borrow().projections.actor_at(owner_slot as usize)
+            } else {
+                None
+            };
+            services.borrow_mut().set_collision(
+                actor,
+                LinkCollision {
+                    solid,
+                    contents: entity.r.contents,
+                    owner: collision_owner,
+                    inline_model,
+                    capsule,
+                },
+            );
+        }
+        let facts = services.borrow_mut().link_body(owner);
+        if facts.linked {
+            self.write_entity_word(memory, address, 416, 1)?;
+            self.write_entity_word(memory, address, 420, facts.linkcount)?;
+            self.write_entity_vec(memory, address, 464, facts.absmin)?;
+            self.write_entity_vec(memory, address, 476, facts.absmax)?;
+        }
+        Ok(())
     }
 
     /// Spatial dispatch through a `GameDataView` snapshot over
@@ -2420,6 +2788,11 @@ impl QvmModProvider {
                 .clients
                 .as_ref()
                 .map(|clients| ModClientBindings::new(clients.maximum)),
+            entity_mirror: declaration
+                .entity_record
+                .as_deref()
+                .and_then(|id| declaration.records.iter().find(|record| record.id == id))
+                .map(|record| (record.address as usize, record.stride as usize, record.capacity as usize)),
             ..Default::default()
         }));
         let host = QvmProviderSyscalls {
@@ -5527,6 +5900,13 @@ impl QvmModProvider {
     /// Record the located game data after `G_LOCATE_GAME_DATA`.
     pub fn record_game_data(&mut self, entities_word: i32, num_entities: i64, entity_stride: i64, clients_word: i32, client_stride: i64) {
         self.shared.borrow_mut().game_data = Some(ProviderGameDataMirror { entities_word, num_entities, entity_stride, clients_word, client_stride });
+    }
+
+    /// Bind the world-effects services (`services.engine.physics` /
+    /// `services.bodies` / topology in TS) used by the engine
+    /// dispatch (`G_LINKENTITY` / `G_SET_BRUSH_MODEL` / portals).
+    pub fn bind_link_services(&mut self, services: Rc<RefCell<dyn LinkServices>>) {
+        self.shared.borrow_mut().link_services = Some(services);
     }
 
     /// Full `G_LOCATE_GAME_DATA` validation (authored arrays +

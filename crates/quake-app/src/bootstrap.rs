@@ -1265,6 +1265,249 @@ pub fn open_application(options: ApplicationOptions) -> Result<Application, Stri
     Application::open(options)
 }
 
+// ---------------------------------------------------------------------------
+// Graphical application seat wiring (`GraphicalApplication` +
+// `stageGraphical` in `application.ts` over `app_host_slice` +
+// `app_presentation_host`; `quake-platform` / `quake-render` /
+// `quake-audio` stay behind the slice seam traits).
+// ---------------------------------------------------------------------------
+
+/// Headless `GraphicalApplication` (the `GraphicalApplication`
+/// interface in `application.ts`): owns the shared window slice, one
+/// presentation host per local seat, the shared world-scene host and
+/// the presentation-state host. Audio/art/capture slices stay with the
+/// world host and are bound through the `bind_*` methods below (TS
+/// carries `renderer` across worlds while audio/art are rebuilt per
+/// world; the headless slices mirror that split).
+pub struct GraphicalApplication {
+    pub options: ApplicationOptions,
+    window: Option<crate::app_host_slice::WindowSlice>,
+    presentations: Vec<crate::app_presentation_host::WorldSeatPresentationHost>,
+    scene: crate::app_presentation_host::ApplicationWorldSceneHost,
+    presentation_state: crate::app_presentation_host::PresentationStateHost,
+    renderer_width: f64,
+    renderer_height: f64,
+    closed: bool,
+}
+
+impl GraphicalApplication {
+    /// `stageGraphical` headless equivalent: validates the seat layout,
+    /// opens the window slice, creates one presentation host per seat
+    /// (`presentations` in `GraphicalApplication`) and publishes the
+    /// (index, count) layout to each, mirroring the TS seat loop.
+    pub fn open<H: crate::app_host_slice::WindowHost>(
+        options: ApplicationOptions,
+        seat_count: i64,
+        renderer_width: f64,
+        renderer_height: f64,
+        host: &mut H,
+    ) -> Result<Self, String> {
+        crate::app_presentation_host::validate_seat_layout(0, seat_count)?;
+        if !(renderer_width.is_finite() && renderer_height.is_finite())
+            || renderer_width < 1.0
+            || renderer_height < 1.0
+        {
+            return Err("Renderer dimensions must be finite and at least 1".to_string());
+        }
+        let request = crate::app_host_slice::WindowRequest {
+            title: "Quake Anthology".to_string(),
+            width: renderer_width as i64,
+            height: renderer_height as i64,
+            backend: match options.renderer {
+                crate::app_options::ApplicationRenderer::Cpu => {
+                    crate::app_host_slice::WindowBackend::Cpu
+                }
+                crate::app_options::ApplicationRenderer::Gl => {
+                    crate::app_host_slice::WindowBackend::Gl
+                }
+            },
+            hidden: options.hidden,
+            fullscreen: false,
+            display_index: -1,
+            gamma: options.gamma,
+        };
+        let window = crate::app_host_slice::WindowSlice::open(request, host)?;
+        let mut presentations = Vec::new();
+        for index in 0..seat_count {
+            presentations.push(
+                crate::app_presentation_host::WorldSeatPresentationHost::open(
+                    index as usize,
+                    seat_count,
+                )?,
+            );
+        }
+        for (index, presentation) in presentations.iter_mut().enumerate() {
+            presentation.publish_layout(index as i64, seat_count)?;
+        }
+        Ok(Self {
+            options,
+            window: Some(window),
+            presentations,
+            scene: crate::app_presentation_host::ApplicationWorldSceneHost::new(),
+            presentation_state: crate::app_presentation_host::PresentationStateHost::new(),
+            renderer_width,
+            renderer_height,
+            closed: false,
+        })
+    }
+
+    /// Local seat count (`presentations.len()` in TS).
+    pub fn seat_count(&self) -> usize {
+        self.presentations.len()
+    }
+
+    /// Renderer size.
+    pub fn renderer_size(&self) -> (f64, f64) {
+        (self.renderer_width, self.renderer_height)
+    }
+
+    /// Shared window slice, when open.
+    pub fn window(&self) -> Option<&crate::app_host_slice::WindowSlice> {
+        self.window.as_ref()
+    }
+
+    /// Shared window slice mutably, when open.
+    pub fn window_mut(&mut self) -> Option<&mut crate::app_host_slice::WindowSlice> {
+        self.window.as_mut()
+    }
+
+    /// Per-seat presentation hosts in seat order.
+    pub fn presentations(&self) -> &[crate::app_presentation_host::WorldSeatPresentationHost] {
+        &self.presentations
+    }
+
+    /// Per-seat presentation hosts mutably in seat order.
+    pub fn presentations_mut(
+        &mut self,
+    ) -> &mut [crate::app_presentation_host::WorldSeatPresentationHost] {
+        &mut self.presentations
+    }
+
+    /// Shared world-scene host (`ApplicationWorldScene`).
+    pub fn scene(&self) -> &crate::app_presentation_host::ApplicationWorldSceneHost {
+        &self.scene
+    }
+
+    /// Shared world-scene host mutably.
+    pub fn scene_mut(&mut self) -> &mut crate::app_presentation_host::ApplicationWorldSceneHost {
+        &mut self.scene
+    }
+
+    /// Shared presentation-state host (`PresentationState`).
+    pub fn presentation_state(&self) -> &crate::app_presentation_host::PresentationStateHost {
+        &self.presentation_state
+    }
+
+    /// Shared presentation-state host mutably.
+    pub fn presentation_state_mut(
+        &mut self,
+    ) -> &mut crate::app_presentation_host::PresentationStateHost {
+        &mut self.presentation_state
+    }
+
+    /// Publish a new seat layout to every presentation
+    /// (`presentations.forEach(publishLayout)` after a seat join/drop
+    /// in `application.ts`).
+    pub fn publish_layouts(&mut self, count: i64) -> Result<(), String> {
+        if count < 1 || count > 4 || count as usize != self.presentations.len() {
+            return Err("Invalid local seat layout".to_string());
+        }
+        for (index, presentation) in self.presentations.iter_mut().enumerate() {
+            presentation.publish_layout(index as i64, count)?;
+        }
+        Ok(())
+    }
+
+    /// Viewport for one seat (`seatViewport` over the renderer size).
+    pub fn seat_viewport(
+        &self,
+        seat: usize,
+    ) -> Result<crate::app_presentation_host::SeatViewport, String> {
+        self.presentations
+            .get(seat)
+            .ok_or_else(|| "Invalid local seat layout".to_string())?
+            .viewport(self.renderer_width, self.renderer_height)
+    }
+
+    /// Bind the world audio slice: carries the world volumes into the
+    /// shared graphical context (`audio.effectsVolume` /
+    /// `audio.musicVolume` carry in `stageGraphical`). Returns the
+    /// carried (effects, music) volumes.
+    pub fn bind_audio<H: crate::app_audio_host::AudioHost>(
+        &self,
+        audio: &crate::app_host_slice::AudioSlice<H>,
+    ) -> (f64, f64) {
+        (audio.effects_volume(), audio.music_volume())
+    }
+
+    /// Bind the menu-art slice: ensures one embedded asset is decoded
+    /// for the shared graphical context (`loadNativeUiArt` in
+    /// `stageGraphical`). Returns the decoded count.
+    pub fn bind_art<L: crate::app_host_slice::ArtLoader>(
+        &mut self,
+        art: &mut crate::app_host_slice::ArtSlice<L>,
+        path: &str,
+    ) -> Result<usize, String> {
+        art.ensure_decoded(path)?;
+        Ok(art.decoded_count())
+    }
+
+    /// Bind the capture slice: names the next screenshot for the
+    /// shared graphical context (`ApplicationCapture` in `stageGraphical`).
+    pub fn bind_capture<S: crate::app_host_slice::FrameSource>(
+        &self,
+        capture: &crate::app_host_slice::CaptureSlice<S>,
+    ) -> String {
+        capture.next_shot_name()
+    }
+
+    /// Submit one scene surface through the shared scene host
+    /// (`WorldSeatPresentation.frame` headless leg via
+    /// `WorldSurfaceAdmissionHost` + `SourceSceneOrderHost`).
+    pub fn submit_scene_surface(
+        &mut self,
+        order: &crate::app_presentation_host::SourceSceneOrderHost,
+        admission: &mut crate::app_presentation_host::WorldSurfaceAdmissionHost,
+        world: u32,
+        surface: crate::app_presentation_host::SceneSurfaceOrder,
+        label: impl Into<String>,
+    ) -> Result<bool, String> {
+        crate::app_presentation_host::submit_scene_surface(order, admission, world, surface, label)
+    }
+
+    /// Whether the graphical application has retired.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Retire the graphical context (`Application.close` graphical leg):
+    /// retires every presentation and drops the window slice. The
+    /// renderer-side flight stays host-bound; the headless retire is
+    /// idempotent.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        for presentation in &mut self.presentations {
+            presentation.close();
+        }
+        self.window = None;
+    }
+}
+
+/// `openGraphicalApplication` headless equivalent: opens the graphical
+/// seat wiring over a startup plan's options.
+pub fn open_graphical_application<H: crate::app_host_slice::WindowHost>(
+    options: ApplicationOptions,
+    seat_count: i64,
+    renderer_width: f64,
+    renderer_height: f64,
+    host: &mut H,
+) -> Result<GraphicalApplication, String> {
+    GraphicalApplication::open(options, seat_count, renderer_width, renderer_height, host)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartupPlan {
     pub product: Option<String>,

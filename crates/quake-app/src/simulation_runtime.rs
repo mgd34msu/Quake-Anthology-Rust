@@ -66,6 +66,10 @@ use quake_guest::qvm_syscall_host::QvmSyscallHost;
 use quake_contracts::identity::ActorId;
 use quake_contracts::math::Vec3;
 
+use crate::guest_worlds::{
+    GuestWorld, QuakeCExecution, QvmExecution, RealGuestExecution, classic_world_real,
+    rerelease_world_real,
+};
 use crate::native_mod_shell::{native_mod_tick, prepare_native_mod_with_bytes, PreparedMod};
 use crate::network_family_hosts::{q1_visual, Q1EntityState, Q1SimulationSeam};
 use crate::network_hosts::PendingCommand;
@@ -350,6 +354,13 @@ pub struct SharedSimulation {
     selected_q3_next: f64,
     settlement: RoundSettlement,
     last_snapshot: Option<LiveSnapshot>,
+    // W5-sim-depth2 guest-world composition via `guest_worlds` real
+    // backends (`classic_world_real`, `QuakeCExecution`, `QvmExecution`).
+    // When present these worlds, not the `Budget`/`QvmGame` slots, drive
+    // native/QVM frames; the legacy runner slots remain for compat.
+    classic_world: Option<GuestWorld<RealGuestExecution>>,
+    quakec_world: Option<GuestWorld<QuakeCExecution>>,
+    qvm_world: Option<GuestWorld<QvmExecution>>,
 }
 
 fn spawn_synthetic_q1(
@@ -555,6 +566,9 @@ impl SharedSimulation {
             selected_q3_next: 0.0,
             settlement: RoundSettlement::None,
             last_snapshot: None,
+            classic_world: None,
+            quakec_world: None,
+            qvm_world: None,
         })
     }
 
@@ -759,6 +773,184 @@ impl SharedSimulation {
     /// Convenience alias for `install_qvm_artifact` (byte-slice spelling).
     pub fn install_qvm_bytes(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
         self.install_qvm_artifact(qvm_bytes)
+    }
+
+    /// Install a classic Q2-native world through the real backend
+    /// (`guest_worlds::classic_world_real`, PE → `GuestCallRunner`).
+    /// Native-route ticks (`stepRoute() == native`) advance this world
+    /// per frame alongside the legacy `guest`/`native_mod` slots.
+    pub fn install_classic_world(
+        &mut self,
+        module: &str,
+        pe_bytes: &[u8],
+        instruction_budget: u64,
+    ) -> Result<(), String> {
+        if !matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+        ) {
+            return Err("Classic world requires a Q2-native runtime".to_string());
+        }
+        let world = classic_world_real(
+            module,
+            pe_bytes,
+            self.options.max_clients as i32,
+            instruction_budget,
+        )?;
+        self.classic_world = Some(world);
+        self.classic_world.as_mut().unwrap().init()?;
+        Ok(())
+    }
+
+    /// Install a rerelease (x86-64) world through the real backend
+    /// (`rerelease_world_real`). Execution stays gated on the 64-bit
+    /// drive remainder inside `guest_worlds`; install validates + maps.
+    pub fn install_rerelease_world(
+        &mut self,
+        module: &str,
+        pe_bytes: &[u8],
+        instruction_budget: u64,
+    ) -> Result<(), String> {
+        if self.runtime.kind != SourceRuntimeKind::Q2NativeRerelease {
+            return Err("Rerelease world requires the rerelease runtime".to_string());
+        }
+        let world = rerelease_world_real(
+            module,
+            pe_bytes,
+            self.options.max_clients as i32,
+            instruction_budget,
+        )?;
+        self.classic_world = Some(world);
+        self.classic_world.as_mut().unwrap().init()?;
+        Ok(())
+    }
+
+    /// Install the QuakeC world (`GuestWorld<QuakeCExecution>`,
+    /// real `QcMachine` via `guest_worlds`).
+    pub fn install_quakec_world(&mut self, progs_dat: &[u8]) -> Result<(), String> {
+        if !matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Quakec | SourceRuntimeKind::Q1
+        ) {
+            return Err("QuakeC world requires a Quakec runtime".to_string());
+        }
+        let execution = QuakeCExecution::new(progs_dat)?;
+        let world =
+            GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
+        self.quakec_world = Some(world);
+        self.quakec_world.as_mut().unwrap().init()?;
+        Ok(())
+    }
+
+    /// Install the QVM world (`GuestWorld<QvmExecution>`, real
+    /// `QvmGame` via `guest_worlds`). `awaited`-route ticks
+    /// (`Q3QvmStrategy.stepRoute`) advance this world per frame.
+    pub fn install_qvm_world(&mut self, qvm_bytes: &[u8]) -> Result<(), String> {
+        if !matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        ) {
+            return Err("QVM world requires a Q3 or Q3Qvm runtime".to_string());
+        }
+        let execution = QvmExecution::new(qvm_bytes)?;
+        let world =
+            GuestWorld::new("classic", self.options.max_clients as i32, execution)?;
+        self.qvm_world = Some(world);
+        self.qvm_world.as_mut().unwrap().init()?;
+        Ok(())
+    }
+
+    /// Whether any real `guest_worlds` backend is installed.
+    pub fn has_guest_world(&self) -> bool {
+        self.classic_world.is_some() || self.quakec_world.is_some() || self.qvm_world.is_some()
+    }
+
+    /// Step every installed real backend one 16 ms frame
+    /// (`GuestWorld::frame_step`). Called from `tick` on the
+    /// `native`/`awaited` routes before the legacy runner advances.
+    pub fn step_guest_worlds(&mut self, milliseconds: u32) -> Result<(), String> {
+        let mut stepped = false;
+        if let Some(world) = &mut self.classic_world {
+            if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
+                let map = crate::guest_worlds::GuestMap {
+                    map: self.options.map.clone(),
+                    entities: self.map_entities.clone().unwrap_or_default(),
+                    spawn_point: "info_player_start".to_string(),
+                };
+                world.spawn(&map)?;
+            }
+            world.frame_step(milliseconds, 16)?;
+            stepped = true;
+        }
+        if let Some(world) = &mut self.quakec_world {
+            if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
+                let map = crate::guest_worlds::GuestMap {
+                    map: self.options.map.clone(),
+                    entities: self.map_entities.clone().unwrap_or_default(),
+                    spawn_point: "info_player_start".to_string(),
+                };
+                world.spawn(&map)?;
+            }
+            world.frame_step(milliseconds, 16)?;
+            stepped = true;
+        }
+        if let Some(world) = &mut self.qvm_world {
+            if world.phase() == crate::guest_worlds::GuestPhase::Initialized {
+                let map = crate::guest_worlds::GuestMap {
+                    map: self.options.map.clone(),
+                    entities: self.map_entities.clone().unwrap_or_default(),
+                    spawn_point: "info_player_start".to_string(),
+                };
+                world.spawn(&map)?;
+            }
+            world.frame_step(milliseconds, 16)?;
+            stepped = true;
+        }
+        if !stepped {
+            return Err("No guest world is installed".to_string());
+        }
+        Ok(())
+    }
+
+    /// Q3 composition helpers (`Q3Strategy` vs `Q3QvmStrategy`).
+    /// `settles` is true only for the native Q3 shell; the QVM world
+    /// is the composition backend for the `q3-qvm` leg.
+    pub fn q3_settles(&self) -> bool {
+        self.runtime.kind == SourceRuntimeKind::Q3
+    }
+
+    /// Q3 engine family name (`Q3EngineKind`): `qvm` when a QVM module
+    /// or world is installed, `native` for the bare server shell.
+    pub fn q3_engine_kind(&self) -> &'static str {
+        if self.qvm_game.is_some() || self.qvm_world.is_some() || self.has_qvm_module() {
+            "qvm"
+        } else {
+            "native"
+        }
+    }
+
+    /// Install the Q3 server shell with real VM bytes
+    /// (`Q3ServerGame::with_vm_bytes`), composing the native Q3
+    /// shell + QVM module the same way `install_qvm_artifact` does
+    /// for the standalone slot.
+    pub fn install_q3_shell(&mut self, vm_bytes: &[u8]) -> Result<(), String> {
+        if self.runtime.kind != SourceRuntimeKind::Q3 {
+            return Err("Q3 shell requires the Q3 runtime".to_string());
+        }
+        let session = self.registry.session.clone();
+        let module = Q3GuestModule::Qvm {
+            artifact: "qagame.qvm".to_string(),
+        };
+        let mut game = Q3ServerGame::with_vm_bytes(
+            &session,
+            self.options.max_clients as i64,
+            &self.options.map,
+            module,
+            vm_bytes.to_vec(),
+        );
+        game.initialize(&Q3GuestInit::New)?;
+        self.q3 = Some(game);
+        Ok(())
     }
 
     /// Install a mounted map entity source (`loadSimulation` depth): parse
@@ -1516,16 +1708,17 @@ impl SharedSimulation {
         let route = self.step_route();
         match route {
             StepRoute::Native => {
-                // Q2-native route: native_mod_shell drives the frame; guest
-                // runners (if any) also advance. Fail closed without either.
-                if self.guest.is_none() && self.native_mod.is_none() {
+                // Q2-native route: native_mod_shell + real `guest_worlds`
+                // backends drive the frame; guest runners (if any) also
+                // advance. Fail closed without either.
+                if self.guest.is_none() && self.native_mod.is_none() && !self.has_guest_world() {
                     // Fall through to kind dispatch for error messaging; but
                     // native route without wiring is the bare-kind error.
                 }
             }
             StepRoute::Awaited => {
-                // Q3-QVM awaited route: guest runner is required; bare kind
-                // errors via the guest-kind match below.
+                // Q3-QVM awaited route: guest runner or QVM world is
+                // required; bare kind errors via the guest-kind match below.
             }
             StepRoute::Shared => {}
         }
@@ -1536,13 +1729,17 @@ impl SharedSimulation {
             | SourceRuntimeKind::Q2NativeClassic
             | SourceRuntimeKind::Q2NativeRerelease => {
                 // Guest atomicity: no runner and no native mod => fail
-                // closed; with either installed the tick drives the guest
-                // VM/callback accounting and/or the native mod shell.
+                // closed; with either installed (or a real `guest_worlds`
+                // backend) the tick drives the guest VM/callback
+                // accounting and/or the native mod shell.
                 if self.guest.is_some() {
                     // fall through to the stepped loop below
                 } else if self.native_mod.is_some() {
                     // Native-route ticks advance through `native_mod_shell`
                     // alone (Q2-native with no budget/QVM runner).
+                } else if self.has_guest_world() {
+                    // Real backend ticks advance through `guest_worlds`
+                    // (`step_guest_worlds`) alone.
                 } else {
                     // Auto-install a stub runner for Q3Qvm/Q2Native only when
                     // the test explicitly calls `install_guest_runner`; the
@@ -1559,6 +1756,9 @@ impl SharedSimulation {
                     self.sim_ms += 16.0;
                     if self.guest.is_some() {
                         self.advance_guest_frame()?;
+                    }
+                    if self.has_guest_world() {
+                        self.step_guest_worlds(16)?;
                     }
                     if let Some(mod_shell) = &mut self.native_mod {
                         native_mod_tick(mod_shell)?;
@@ -1661,6 +1861,12 @@ impl SharedSimulation {
                             },
                         );
                         let _ = q3.tick();
+                    }
+                    // W5-sim-depth2 Q3 composition: the `QvmExecution`
+                    // world steps alongside the standalone `qvm_game` /
+                    // `Q3ServerGame` shell when installed.
+                    if self.qvm_world.is_some() {
+                        self.step_guest_worlds(16)?;
                     }
                     self.step_client_physics(0.016);
                     self.emit_owned_print(&format!(

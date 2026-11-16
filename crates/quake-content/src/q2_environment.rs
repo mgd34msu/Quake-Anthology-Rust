@@ -323,3 +323,297 @@ mod env_tests {
         assert_eq!(STUCK_SIDES.len(), 6);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live sequencing (`q2WorldEffects` / `q2FallingDamage` in
+// `src/content/q2/base/player/environment.ts`). Kernels above are the pure
+// decisions; this layer preserves the source order of sound/noise/damage.
+// ---------------------------------------------------------------------------
+
+/// Ordered environment event (TS emits in source order).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnvEvent {
+    Sound { path: &'static str, channel: u8 },
+    Noise,
+    Damage { amount: i32, means: i32, flags: i32 },
+    FlagWet(bool),
+    Event(&'static str),
+}
+
+/// Mutable world-effects state (`Q2PlayerState` water fields).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEffectsState {
+    pub old_water_level: i32,
+    pub air_finished: f64,
+    pub next_drown_time: f64,
+    pub drown_damage: i32,
+    pub pain_debounce: f64,
+    pub breather_sound: i32,
+    pub noclip: bool,
+    pub spectator: bool,
+}
+
+impl Default for WorldEffectsState {
+    fn default() -> Self {
+        Self {
+            old_water_level: 0,
+            air_finished: 0.0,
+            next_drown_time: 0.0,
+            drown_damage: 2,
+            pain_debounce: 0.0,
+            breather_sound: 0,
+            noclip: false,
+            spectator: false,
+        }
+    }
+}
+
+/// World-effects inputs (host-supplied, TS `Q2CharacterContext`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEffectsInputs {
+    pub water_level: i32,
+    pub water_type: i32,
+    pub now: f64,
+    pub health: f64,
+    pub breather_until: f64,
+    pub enviro_until: f64,
+    pub invulnerability_until: f64,
+}
+
+/// `q2WorldEffects` sequencing. Returns events in source order and the next
+/// state. The noclip/spectator early-out writes `air_finished = now+12` only.
+pub fn q2_world_effects(state: &mut WorldEffectsState, inputs: &WorldEffectsInputs) -> Vec<EnvEvent> {
+    let now = inputs.now;
+    if state.noclip || state.spectator {
+        state.air_finished = now + 12.0;
+        return Vec::new();
+    }
+    let level = inputs.water_level;
+    let old = state.old_water_level;
+    let mut events: Vec<EnvEvent> = Vec::new();
+    let breather = inputs.breather_until > now;
+    let suit = inputs.enviro_until > now;
+    state.old_water_level = level;
+    // Enter water: noise then lava/water sound, set wet flag.
+    if old == 0 && level != 0 {
+        events.push(EnvEvent::Noise);
+        events.push(EnvEvent::Sound {
+            path: if inputs.water_type & 8 != 0 {
+                "player/lava_in.wav"
+            } else {
+                "player/watr_in.wav"
+            },
+            channel: 4,
+        });
+        events.push(EnvEvent::FlagWet(true));
+    }
+    if old != 0 && level == 0 {
+        events.push(EnvEvent::Noise);
+        events.push(EnvEvent::Sound {
+            path: "player/watr_out.wav",
+            channel: 4,
+        });
+        events.push(EnvEvent::FlagWet(false));
+    }
+    if old != 3 && level == 3 {
+        events.push(EnvEvent::Sound {
+            path: "player/watr_un.wav",
+            channel: 4,
+        });
+    }
+    if old == 3 && level != 3 {
+        if state.air_finished < now {
+            events.push(EnvEvent::Sound {
+                path: "player/gasp1.wav",
+                channel: 2,
+            });
+            events.push(EnvEvent::Noise);
+        } else if state.air_finished < now + 11.0 {
+            events.push(EnvEvent::Sound {
+                path: "player/gasp2.wav",
+                channel: 2,
+            });
+        }
+    }
+    if level == 3 {
+        if breather || suit {
+            state.air_finished = now + 10.0;
+            let remaining = ((inputs.breather_until - now) * 10.0).round() as i64;
+            if remaining % 25 == 0 {
+                events.push(EnvEvent::Sound {
+                    path: if state.breather_sound == 0 {
+                        "player/u_breath1.wav"
+                    } else {
+                        "player/u_breath2.wav"
+                    },
+                    channel: 0,
+                });
+                state.breather_sound ^= 1;
+                events.push(EnvEvent::Noise);
+            }
+        }
+        if let Some(new_damage) = drown_tick(state.air_finished, state.next_drown_time, now, inputs.health, state.drown_damage) {
+            state.next_drown_time = now + 1.0;
+            state.drown_damage = new_damage;
+            events.push(EnvEvent::Sound {
+                path: if inputs.health <= state.drown_damage as f64 {
+                    "player/drown1.wav"
+                } else {
+                    "*gurp2.wav"
+                },
+                channel: 2,
+            });
+            state.pain_debounce = now;
+            events.push(EnvEvent::Damage {
+                amount: state.drown_damage,
+                means: 17,
+                flags: 2,
+            });
+        }
+    } else {
+        state.air_finished = now + 12.0;
+        state.drown_damage = 2;
+    }
+    if level != 0 && (inputs.water_type & (8 | 16)) != 0 {
+        if inputs.water_type & 8 != 0 {
+            if inputs.health > 0.0 && state.pain_debounce <= now && inputs.invulnerability_until < now {
+                events.push(EnvEvent::Sound {
+                    path: "player/burn2.wav",
+                    channel: 2,
+                });
+                state.pain_debounce = now + 1.0;
+            }
+            let amount = (if suit { 1 } else { 3 }) * level;
+            events.push(EnvEvent::Damage {
+                amount,
+                means: 19,
+                flags: 0,
+            });
+        }
+        if (inputs.water_type & 16) != 0 && !suit {
+            events.push(EnvEvent::Damage {
+                amount: level,
+                means: 18,
+                flags: 0,
+            });
+        }
+    }
+    events
+}
+
+/// Falling-damage inputs (`q2FallingDamage`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallingInputs {
+    pub old_velocity_z: f64,
+    pub velocity_z: f64,
+    pub grounded: bool,
+    pub water_level: i32,
+    pub animate_q2: bool,
+    pub landmark_free_fall: bool,
+    pub now: f64,
+    pub in_deathmatch_noflag: bool,
+    pub health: f64,
+}
+
+/// `q2FallingDamage` sequencing: delta, landmark cap, footstep / short /
+/// heavy fall with damage and events.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallingOutcome {
+    pub delta: Option<f64>,
+    pub event: Option<&'static str>,
+    pub fall_value: f64,
+    pub fall_time: f64,
+    pub damage: Option<(i32, i32)>,
+    pub landmark_noise_time: Option<f64>,
+    pub landmark_free_fall: bool,
+}
+
+/// Port of `q2FallingDamage` (pure sequencing over kernels).
+pub fn q2_falling_damage(inputs: &FallingInputs) -> FallingOutcome {
+    if !inputs.animate_q2 {
+        return FallingOutcome {
+            delta: None,
+            event: None,
+            fall_value: 0.0,
+            fall_time: 0.0,
+            damage: None,
+            landmark_noise_time: None,
+            landmark_free_fall: inputs.landmark_free_fall,
+        };
+    }
+    let delta = fall_delta(inputs.old_velocity_z, inputs.velocity_z, inputs.grounded, inputs.water_level);
+    let delta = match delta {
+        None => {
+            return FallingOutcome {
+                delta: None,
+                event: None,
+                fall_value: 0.0,
+                fall_time: 0.0,
+                damage: None,
+                landmark_noise_time: None,
+                landmark_free_fall: inputs.landmark_free_fall,
+            };
+        }
+        Some(d) => d,
+    };
+    let (capped, landmark_free_fall, landmark_noise_time) = if inputs.landmark_free_fall {
+        (landmark_fall_cap(delta), false, Some(inputs.now + 0.1))
+    } else {
+        (delta, true, None)
+    };
+    let outcome = fall_outcome(capped, inputs.in_deathmatch_noflag);
+    match outcome {
+        Some(FallOutcome::Footstep) => FallingOutcome {
+            delta: Some(capped),
+            event: Some("q2:footstep"),
+            fall_value: 0.0,
+            fall_time: 0.0,
+            damage: None,
+            landmark_noise_time,
+            landmark_free_fall,
+        },
+        Some(FallOutcome::ShortFall { value }) => FallingOutcome {
+            delta: Some(capped),
+            event: Some("q2:fall-short"),
+            fall_value: value,
+            fall_time: inputs.now + 0.3,
+            damage: None,
+            landmark_noise_time,
+            landmark_free_fall,
+        },
+        Some(FallOutcome::HeavyFall { value, damage, far }) => {
+            let event = if inputs.health > 0.0 {
+                if far {
+                    "q2:fall-far"
+                } else {
+                    "q2:fall"
+                }
+            } else {
+                ""
+            };
+            let dmg = if damage != 0 {
+                Some((damage, 22))
+            } else {
+                None
+            };
+            FallingOutcome {
+                delta: Some(capped),
+                event: if event.is_empty() { None } else { Some(event) },
+                fall_value: value,
+                fall_time: inputs.now + 0.3,
+                damage: dmg,
+                landmark_noise_time,
+                landmark_free_fall,
+            }
+        }
+        None => FallingOutcome {
+            delta: Some(capped),
+            event: None,
+            fall_value: 0.0,
+            fall_time: 0.0,
+            damage: None,
+            landmark_noise_time,
+            landmark_free_fall,
+        },
+    }
+}

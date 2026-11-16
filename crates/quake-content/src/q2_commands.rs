@@ -341,3 +341,252 @@ mod q2_commands_tests {
         assert_eq!(select_next(&ids, 0, 1, &unusable, ItemFilter::All), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live dispatch (`runQ2ClientCommand` in `src/content/q2/base/player/commands.ts`).
+// ---------------------------------------------------------------------------
+
+/// Host hook override seam (TS `context.hooks.command`).
+pub trait Q2CommandHost {
+    fn hook_command(&self, command: &str, args: &[String]) -> bool {
+        let _ = (command, args);
+        false
+    }
+}
+
+/// Client command lookup (lowercased in TS).
+pub fn find_client_command(command: &str) -> Option<(&'static str, bool)> {
+    let lower = command.to_lowercase();
+    CLIENT_COMMANDS
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .copied()
+}
+
+/// Intermission gate: non-intermission commands are swallowed in intermission.
+pub fn intermission_allows(definition: Option<(&str, bool)>, intermission_playing: bool) -> bool {
+    if intermission_playing {
+        return true;
+    }
+    matches!(definition, Some((_, true)))
+}
+
+/// Dispatch outcome from `runQ2ClientCommand`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommandDispatch {
+    HookHandled,
+    IntermissionBlocked,
+    SayFallback { words: String },
+    Handled { name: &'static str, intermission: bool },
+}
+
+/// Port of `runQ2ClientCommand` control flow (pure part).
+pub fn run_q2_client_command(
+    source_command: &str,
+    args: &[String],
+    intermission_playing: bool,
+    hook_handled: bool,
+) -> CommandDispatch {
+    let command = source_command.to_lowercase();
+    if hook_handled {
+        return CommandDispatch::HookHandled;
+    }
+    let definition = CLIENT_COMMANDS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .copied();
+    if !intermission_playing && !matches!(definition, Some((_, true))) {
+        return CommandDispatch::IntermissionBlocked;
+    }
+    if definition.is_none() {
+        let mut words = vec![source_command.to_string()];
+        words.extend(args.iter().cloned());
+        let words = say_words(&words);
+        return CommandDispatch::SayFallback { words };
+    }
+    let (name, intermission) = definition.unwrap();
+    CommandDispatch::Handled { name, intermission }
+}
+
+/// Stateful chat flood state (`Q2PlayerState` flood fields).
+#[derive(Clone, Debug, Default)]
+pub struct ChatState {
+    pub flood_times: Vec<f64>,
+    pub flood_lock_until: f64,
+}
+
+/// Outcome of `q2ChatAllowed` (stateful, TS `q2ChatAllowed`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatOutcome {
+    Allowed,
+    Locked { seconds: f64, message: String },
+    Flooded { message: String },
+}
+
+/// Port of `q2ChatAllowed` (stateful mutation).
+pub fn q2_chat_allowed(
+    state: &mut ChatState,
+    flood_messages: i32,
+    flood_seconds: f64,
+    flood_wait_seconds: f64,
+    now: f64,
+) -> ChatOutcome {
+    if flood_messages == 0 {
+        return ChatOutcome::Allowed;
+    }
+    if now < state.flood_lock_until {
+        let seconds = (state.flood_lock_until - now).trunc();
+        return ChatOutcome::Locked {
+            seconds,
+            message: format!("You can't talk for {seconds} more seconds\n"),
+        };
+    }
+    if state.flood_times.len() >= flood_messages as usize {
+        let window = flood_messages.min(FLOOD_WINDOW as i32) as usize;
+        let idx = state.flood_times.len().saturating_sub(window);
+        if let Some(previous) = state.flood_times.get(idx) {
+            if now - previous < flood_seconds {
+                state.flood_lock_until = now + flood_wait_seconds;
+                return ChatOutcome::Flooded {
+                    message: format!(
+                        "Flood protection:  You can't talk for {} seconds.\n",
+                        flood_wait_seconds.trunc()
+                    ),
+                };
+            }
+        }
+    }
+    state.flood_times.push(now);
+    if state.flood_times.len() > FLOOD_WINDOW {
+        state.flood_times.remove(0);
+    }
+    ChatOutcome::Allowed
+}
+
+/// Player list row for `listPlayers`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerListRow {
+    pub slot: i32,
+    pub score: i32,
+    pub name: String,
+    pub entered_at: f64,
+    pub ping: i32,
+    pub spectator: bool,
+}
+
+/// `listPlayers` sort order: players by score, playerlist by slot.
+pub fn sort_list_rows(rows: &mut [PlayerListRow], by_score: bool) {
+    if by_score {
+        rows.sort_by(|a, b| a.score.cmp(&b.score).then(a.slot.cmp(&b.slot)));
+    } else {
+        rows.sort_by(|a, b| a.slot.cmp(&b.slot));
+    }
+}
+
+/// `listPlayers` message assembly with the 1280-char cap.
+pub fn format_player_list(rows: &[PlayerListRow], by_score: bool, now: f64) -> String {
+    let mut sorted = rows.to_vec();
+    // sort without mutating caller slice order expectation is via helper above;
+    // this helper sorts a copy.
+    if by_score {
+        sorted.sort_by(|a, b| a.score.cmp(&b.score).then(a.slot.cmp(&b.slot)));
+    } else {
+        sorted.sort_by(|a, b| a.slot.cmp(&b.slot));
+    }
+    let mut message = String::new();
+    for row in &sorted {
+        let seconds = (now - row.entered_at).trunc() as i64;
+        let line = if by_score {
+            players_line(row.score, &row.name)
+        } else {
+            playerlist_line(seconds, row.ping, row.score, &row.name, row.spectator)
+        };
+        if message.len() + line.len() > PLAYER_LIST_CAP {
+            message.push_str("...\n");
+            break;
+        }
+        message.push_str(&line);
+    }
+    if by_score {
+        message.push_str(&format!("\n{} players\n", sorted.len()));
+    }
+    message
+}
+
+/// Scoreboard row (`scoreboard` in `index.ts`, top 12).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreboardRow {
+    pub slot: i32,
+    pub name: String,
+    pub score: i32,
+    pub ping: i32,
+    pub minutes: i64,
+    pub spectator: bool,
+}
+
+/// `scoreboard` rows: connected non-spectators by score desc, slot asc, top 12.
+pub fn scoreboard_rows(rows: &[PlayerListRow], now: f64) -> Vec<ScoreboardRow> {
+    let mut candidates: Vec<&PlayerListRow> = rows
+        .iter()
+        .filter(|r| !r.spectator)
+        .collect();
+    candidates.sort_by(|a, b| b.score.cmp(&a.score).then(a.slot.cmp(&b.slot)));
+    candidates.truncate(12);
+    candidates
+        .into_iter()
+        .map(|r| ScoreboardRow {
+            slot: r.slot,
+            name: r.name.clone(),
+            score: r.score,
+            ping: r.ping.min(999),
+            minutes: ((now - r.entered_at) / 60.0).trunc() as i64,
+            spectator: r.spectator,
+        })
+        .collect()
+}
+
+/// `give` classification (TS `give` first-pass routing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GivePlan {
+    HealthOnly { amount: Option<i64> },
+    Weapons,
+    Ammo,
+    Armor,
+    PowerShield,
+    All,
+    SingleItem { name: String },
+}
+
+/// Classify a `give` request per TS routing (host execution stays a seam).
+pub fn classify_give(args: &[String], rerelease: bool) -> GivePlan {
+    if args.is_empty() {
+        return GivePlan::SingleItem { name: String::new() };
+    }
+    let requested = args.join(" ").to_lowercase();
+    if requested == "all" {
+        return GivePlan::All;
+    }
+    if args[0].to_lowercase() == "health" {
+        let amount = if args.len() == 2 {
+            args[1].parse::<i64>().unwrap_or(0)
+        } else {
+            0
+        };
+        return GivePlan::HealthOnly {
+            amount: if args.len() == 2 { Some(amount) } else { None },
+        };
+    }
+    if requested == "weapons" {
+        return GivePlan::Weapons;
+    }
+    if requested == "ammo" {
+        return GivePlan::Ammo;
+    }
+    if requested == "armor" {
+        return GivePlan::Armor;
+    }
+    if !rerelease && requested == "power shield" {
+        return GivePlan::PowerShield;
+    }
+    GivePlan::SingleItem { name: requested }
+}

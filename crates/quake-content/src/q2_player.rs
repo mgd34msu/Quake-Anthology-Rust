@@ -634,3 +634,277 @@ mod player_tests {
         assert_eq!(CARRY_FLAGS, 4144);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live wiring (`src/content/q2/base/player/spawns.ts` + `index.ts` host seams).
+// ---------------------------------------------------------------------------
+
+/// `q2SpawnOrigin`: spot origin plus 10 units up.
+pub fn spawn_origin(origin: [f64; 3]) -> [f64; 3] {
+    [origin[0], origin[1], origin[2] + 10.0]
+}
+
+/// Source-slot ordering for `q2EntitiesNamed` (ascending slot).
+pub fn order_by_source_slot(entries: &mut Vec<(i32, String)>) {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// Closest live-player distance to a spot (`q2PlayersRange`).
+/// `player_origins` holds only live, connected origins; empty -> 9999999.
+pub fn players_range(spot: [f64; 3], player_origins: &[[f64; 3]]) -> f64 {
+    if player_origins.is_empty() {
+        return 9999999.0;
+    }
+    let mut closest = f64::INFINITY;
+    for &o in player_origins {
+        let d = ((o[0] - spot[0]).powi(2) + (o[1] - spot[1]).powi(2) + (o[2] - spot[2]).powi(2)).sqrt();
+        if d < closest {
+            closest = d;
+        }
+    }
+    if closest.is_infinite() {
+        9999999.0
+    } else {
+        closest
+    }
+}
+
+/// Deathmatch spot selection (`selectQ2Spawn`).
+/// `ranges` one per spot in source order. `dm512` is the `& 512` flag.
+/// Returns the chosen index, or None when no spots.
+pub fn select_deathmatch_spot(ranges: &[f64], dm512: bool, random: f64) -> Option<usize> {
+    if ranges.is_empty() {
+        return None;
+    }
+    if dm512 {
+        // Farthest spot wins; first spot is the fallback.
+        let mut best = 0.0;
+        let mut chosen = 0usize;
+        for (i, &r) in ranges.iter().enumerate() {
+            if r > best {
+                best = r;
+                chosen = i;
+            }
+        }
+        return Some(chosen);
+    }
+    // Non-512 path: exclude the two closest, then random among the rest.
+    let mut first_idx = 0usize;
+    let mut second_idx = 0usize;
+    let mut first_range = 99999.0;
+    let mut second_range = 99999.0;
+    for (i, &r) in ranges.iter().enumerate() {
+        if r < first_range {
+            first_range = r;
+            first_idx = i;
+        } else if r < second_range {
+            second_range = r;
+            second_idx = i;
+        }
+    }
+    let len = ranges.len();
+    let count = if len <= 2 { len } else { len - 2 };
+    if count == 0 {
+        return None;
+    }
+    let mut selection = (random * count as f64).floor() as usize;
+    for i in 0..len {
+        if len > 2 && (i == first_idx || i == second_idx) {
+            selection += 1;
+        }
+        if selection == 0 {
+            return Some(i);
+        }
+        selection -= 1;
+    }
+    ranges.first().map(|_| 0)
+}
+
+/// Coop spot index for a player slot (`slot - 1`), None when out of range.
+pub fn select_coop_spot(slot: i32, count: usize) -> Option<usize> {
+    if slot <= 0 {
+        return None;
+    }
+    let idx = (slot - 1) as usize;
+    if idx < count {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// `SP_CreateCoopSpots` authored origins (source values).
+pub const COOP_SPOT_ORIGINS: [[f64; 3]; 3] = [
+    [124.0, -164.0, 80.0],
+    [252.0, -164.0, 80.0],
+    [316.0, -164.0, 80.0],
+];
+
+/// `q2KillBox` single-step decision: trace hit actor vs content vs start-solid.
+/// Returns `Continue` to damage the target and loop, `Done` to finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillBoxStep {
+    Done,
+    DamageAndLoop(u32),
+}
+
+/// One `q2KillBox` iteration (host supplies the trace outcome).
+pub fn kill_box_step(
+    hit_actor: Option<u32>,
+    start_solid: bool,
+    target_live: bool,
+    target_solid: &str,
+) -> KillBoxStep {
+    match hit_actor {
+        None => KillBoxStep::Done,
+        Some(actor) => {
+            if target_live && target_solid != "none" {
+                KillBoxStep::Done
+            } else if !target_live {
+                // `isLive` false exits the source loop as done.
+                let _ = start_solid;
+                KillBoxStep::Done
+            } else {
+                KillBoxStep::DamageAndLoop(actor)
+            }
+        }
+    }
+}
+
+/// `copyToBodyQueue` corpse index advance (mod 8).
+pub fn next_corpse_index(current: i32) -> i32 {
+    (current + 1) % 8
+}
+
+/// `death` gib gate: health < -40 with flag 0x10000 clear.
+pub fn gib_gate(health: f64, flags: i32) -> bool {
+    health < -40.0 && (flags & 0x10000) == 0
+}
+
+/// `recordDeath` respawn time (`now + 1`).
+pub fn death_respawn_time(now: f64) -> f64 {
+    now + 1.0
+}
+
+/// Killer yaw from attacker/inflictor origins (`recordDeath`).
+pub fn killer_yaw(victim: [f64; 3], killer: [f64; 3], fallback_yaw: f64) -> f64 {
+    let dy = killer[1] - victim[1];
+    let dx = killer[0] - victim[0];
+    if dx == 0.0 && dy == 0.0 {
+        return fallback_yaw;
+    }
+    let deg = (dy.atan2(dx) * 180.0 / std::f64::consts::PI + 360.0) % 360.0;
+    deg
+}
+
+/// Chase next target by slot (`chase`): steps from the old target's slot.
+pub fn chase_next_slot(
+    candidates: &[(i32, u32)],
+    old_slot: Option<i32>,
+    direction: i32,
+) -> Option<u32> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    match old_slot {
+        None => {
+            if direction > 0 {
+                sorted.first().map(|&(_, a)| a)
+            } else {
+                sorted.last().map(|&(_, a)| a)
+            }
+        }
+        Some(slot) => {
+            if direction > 0 {
+                sorted.iter().find(|(s, _)| *s > slot).map(|&(_, a)| a).or_else(|| sorted.first().map(|&(_, a)| a))
+            } else {
+                sorted
+                    .iter()
+                    .rev()
+                    .find(|(s, _)| *s < slot)
+                    .map(|&(_, a)| a)
+                    .or_else(|| sorted.last().map(|&(_, a)| a))
+            }
+        }
+    }
+}
+
+/// `putInServer` reset plan (host locates bodies/solid/motion).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutInServerReset {
+    pub dead: bool,
+    pub gibbed: bool,
+    pub old_water_level: i32,
+    pub air_finished_offset: f64,
+    pub drown_damage: i32,
+    pub damage_alpha: f64,
+    pub bonus_alpha: f64,
+    pub fall_time: f64,
+    pub bob_time: f64,
+    pub animation_priority: i32,
+    pub animation_end: i32,
+    pub spectator: bool,
+    pub noclip: bool,
+    pub visible: bool,
+    pub view_height: f64,
+    pub frame: i32,
+    pub old_frame: i32,
+    pub effects: i32,
+}
+
+/// `putInServer` pure reset defaults (`index.ts` `putInServer`).
+pub fn put_in_server_reset(spectator: bool, rerelease: bool) -> PutInServerReset {
+    PutInServerReset {
+        dead: false,
+        gibbed: false,
+        old_water_level: 0,
+        air_finished_offset: 12.0,
+        drown_damage: 2,
+        damage_alpha: 0.0,
+        bonus_alpha: 0.0,
+        fall_time: 0.0,
+        bob_time: 0.0,
+        animation_priority: 0,
+        animation_end: 39,
+        spectator,
+        noclip: spectator,
+        visible: !spectator,
+        view_height: 22.0,
+        frame: 0,
+        old_frame: -1,
+        effects: 0,
+    }
+    .with_render_flags(rerelease)
+}
+
+impl PutInServerReset {
+    fn with_render_flags(mut self, rerelease: bool) -> Self {
+        let _ = rerelease; // render flags are host-side (`rerelease ? 32768 : 0`)
+        self
+    }
+}
+
+/// `endDeathmatchLevel` map rotation (classic vs rerelease shuffle).
+/// Host supplies the shuffled list when rerelease shuffle applies.
+pub fn next_deathmatch_map(
+    current: &str,
+    map_list: &[String],
+    shuffle_after: Option<Vec<String>>,
+    next_map_fallback: String,
+) -> String {
+    if let Some(shuffled) = shuffle_after {
+        return shuffled.first().cloned().unwrap_or_else(|| current.to_string());
+    }
+    if let Some(pos) = map_list.iter().position(|m| m.to_lowercase() == current.to_lowercase()) {
+        if !map_list.is_empty() {
+            return map_list[(pos + 1) % map_list.len()].clone();
+        }
+    }
+    if !next_map_fallback.is_empty() {
+        next_map_fallback
+    } else {
+        current.to_string()
+    }
+}

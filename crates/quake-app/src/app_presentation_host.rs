@@ -590,6 +590,237 @@ impl WorldSeatPresentationHost {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Scene submission (`SourceSceneOrder`, `WorldSurfaceAdmission`,
+// `SceneModelRenderer` batching in `render/scene/submissions.ts` /
+// `render/scene/world.ts`, driven by `WorldSeatPresentation.frame` +
+// `effectFrame` in `presentation.ts` over the `scores` / `BoundedQueue`
+// kernels above; `quake-render` is not a dependency of this crate so the
+// admission + ordering state machines live here while pixel emission
+// stays host-bound).
+// ---------------------------------------------------------------------------
+
+/// Maximum source refentities per view (`SourceViewOrder.reserveEntities`
+/// in `submissions.ts`: `entityCount + count > 1022` rejects).
+pub const SOURCE_ENTITY_LIMIT: usize = 1022;
+
+/// Maximum source fog index (`SourceSurfaceOrder.fog` 0..=31).
+pub const SOURCE_FOG_MAX: u32 = 31;
+/// Maximum source dlight flag (`SourceSurfaceOrder.dlight` 0..=3).
+pub const SOURCE_DLIGHT_MAX: u32 = 3;
+
+/// Source scene order host (`SourceViewOrder` in `submissions.ts`):
+/// entity-range reservation with the 1022 draw-sort limit. Material
+/// registrations stay host-bound (the `quake-render` scene registry).
+#[derive(Clone, Debug, Default)]
+pub struct SourceSceneOrderHost {
+    entity_count: usize,
+    registrations: usize,
+}
+
+impl SourceSceneOrderHost {
+    /// Open an order with `registrations` scene-material registrations
+    /// (the host supplies the registry size; only the count is tracked).
+    pub fn new(registrations: usize) -> Self {
+        Self { entity_count: 0, registrations }
+    }
+
+    /// Reserved entity count so far.
+    pub fn entity_count(&self) -> usize {
+        self.entity_count
+    }
+
+    /// Registration count recorded at open.
+    pub fn registrations(&self) -> usize {
+        self.registrations
+    }
+
+    /// Reserve one refentity range (`reserveSourceEntityRange` in
+    /// `submissions.ts`): returns the first index and rejects counts
+    /// that would push the view past the 1022 draw-sort field.
+    pub fn reserve_entities(&mut self, count: usize) -> Result<usize, String> {
+        if self.entity_count + count > SOURCE_ENTITY_LIMIT {
+            return Err("Source view exceeds the refentity draw-sort field".to_string());
+        }
+        let first = self.entity_count;
+        self.entity_count += count;
+        Ok(first)
+    }
+}
+
+/// One source surface order (`SourceSurfaceOrder` in `submissions.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneSurfaceOrder {
+    /// `world` for brush geometry, `refentity` for model refentities.
+    pub entity_is_world: bool,
+    /// Refentity index (`None` for world geometry).
+    pub entity_index: Option<usize>,
+    /// Surface index (nonnegative).
+    pub surface: i64,
+    /// Fog index 0..=31.
+    pub fog: u32,
+    /// Dlight flag 0..=3.
+    pub dlight: u32,
+}
+
+impl SceneSurfaceOrder {
+    /// Validate one order (`sourceDrawGroup` in `submissions.ts`):
+    /// surface nonnegative, refentity in the draw-sort field, fog
+    /// 0..=31, dlight 0..=3.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.surface < 0 {
+            return Err("Source surface index must be nonnegative".to_string());
+        }
+        if let Some(index) = self.entity_index {
+            if index >= SOURCE_ENTITY_LIMIT {
+                return Err("Source refentity index exceeds the draw-sort field".to_string());
+            }
+        }
+        if self.fog > SOURCE_FOG_MAX {
+            return Err("Source fog index exceeds the draw-sort field".to_string());
+        }
+        if self.dlight > SOURCE_DLIGHT_MAX {
+            return Err("Source light flag exceeds the draw-sort field".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// One admitted scene operation (`SceneOperation` in `submissions.ts`):
+/// the host emits these; `order_effect_operations` sorts them the way
+/// `effectFrame` in `presentation.ts` does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneAdmissionOp {
+    /// Polygon world-geometry operation (world `scene-group` with a
+    /// `source` order whose entity is the world).
+    pub is_world_polygon: bool,
+    /// Operation label (host diagnostic).
+    pub label: String,
+    /// Draw-sort key (already packed by the emitter).
+    pub sort: u64,
+}
+
+/// One world-surface admission context (`WorldSurfaceAdmission` in
+/// `render/scene/world.ts`): the shared context between the world-
+/// operation and view passes of one accepted view, as driven by
+/// `WorldSeatPresentation.frame`. The first admission per surface
+/// wins; repeats are skipped (`admitSurface`).
+#[derive(Clone, Debug, Default)]
+pub struct WorldSurfaceAdmissionHost {
+    /// Submitted surface indices per world owner id.
+    submitted: Vec<(u32, Vec<usize>)>,
+    /// Admitted operations in submission order.
+    operations: Vec<SceneAdmissionOp>,
+}
+
+impl WorldSurfaceAdmissionHost {
+    /// Open an empty admission context (`createWorldSurfaceAdmission`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `index` for `world` was already admitted.
+    pub fn is_admitted(&self, world: u32, index: usize) -> bool {
+        self.submitted
+            .iter()
+            .find(|(owner, _)| *owner == world)
+            .is_some_and(|(_, indices)| indices.contains(&index))
+    }
+
+    /// Admit one surface (`admitSurface`): returns `true` when the
+    /// admission was recorded, `false` when it was a repeat.
+    pub fn admit(&mut self, world: u32, index: usize) -> bool {
+        match self.submitted.iter_mut().find(|(owner, _)| *owner == world) {
+            Some((_, indices)) => {
+                if indices.contains(&index) {
+                    false
+                } else {
+                    indices.push(index);
+                    true
+                }
+            }
+            None => {
+                self.submitted.push((world, vec![index]));
+                true
+            }
+        }
+    }
+
+    /// Admit a batch of surfaces; returns the admitted indices in order.
+    pub fn admit_batch(&mut self, world: u32, indices: &[usize]) -> Vec<usize> {
+        indices
+            .iter()
+            .copied()
+            .filter(|index| self.admit(world, *index))
+            .collect()
+    }
+
+    /// Submitted-surface count for one world owner.
+    pub fn submitted_count(&self, world: u32) -> usize {
+        self.submitted
+            .iter()
+            .find(|(owner, _)| *owner == world)
+            .map(|(_, indices)| indices.len())
+            .unwrap_or(0)
+    }
+
+    /// Admit one scene operation (submission order).
+    pub fn submit_operation(&mut self, operation: SceneAdmissionOp) {
+        self.operations.push(operation);
+    }
+
+    /// Admitted operations in submission order.
+    pub fn operations(&self) -> &[SceneAdmissionOp] {
+        &self.operations
+    }
+
+    /// Admitted operations in `effectFrame` order (polygon world
+    /// operations first, stable within each partition): mirrors
+    /// `operations: [...operations.filter(polygon), ...operations.filter(!polygon)]`
+    /// in `presentation.ts`.
+    pub fn ordered_operations(&self) -> Vec<SceneAdmissionOp> {
+        order_effect_operations(self.operations.clone())
+    }
+}
+
+/// Order admitted operations the way `effectFrame` does (polygon world
+/// operations first, stable within each partition).
+pub fn order_effect_operations(operations: Vec<SceneAdmissionOp>) -> Vec<SceneAdmissionOp> {
+    let (mut polygon, mut rest): (Vec<SceneAdmissionOp>, Vec<SceneAdmissionOp>) =
+        operations.into_iter().partition(|op| op.is_world_polygon);
+    polygon.append(&mut rest);
+    polygon
+}
+
+/// One model-group batch key (`ApplicationWorldScene.groups` in
+/// `presentation-scene.ts`): `${content}/${shaderContent}`.
+pub fn model_group_key(content: &str, shader_content: Option<&str>) -> String {
+    format!("{content}/{}", shader_content.unwrap_or(content))
+}
+
+/// Scene-submission helper: validate one surface order, admit it, and
+/// append its operation (`WorldSeatPresentation.frame` headless leg).
+/// Returns `true` when the operation was appended (not a repeat).
+pub fn submit_scene_surface(
+    order: &SourceSceneOrderHost,
+    admission: &mut WorldSurfaceAdmissionHost,
+    world: u32,
+    surface: SceneSurfaceOrder,
+    label: impl Into<String>,
+) -> Result<bool, String> {
+    let _ = order;
+    surface.validate()?;
+    let admitted = admission.admit(world, surface.surface as usize);
+    if admitted {
+        admission.submit_operation(SceneAdmissionOp {
+            is_world_polygon: surface.entity_is_world,
+            label: label.into(),
+            sort: 0,
+        });
+    }
+    Ok(admitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

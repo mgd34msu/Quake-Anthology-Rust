@@ -662,6 +662,352 @@ pub const CLIENT_HUD_CORNER_CVARS: &[&str] = &[
     "cg_teamChatTime",
 ];
 
+// --- Live layer: ClientConfiguration ---
+// Port of `ClientConfiguration` in `src/content/q3/presentation/config.ts`
+// (`CG_RegisterCvars` / `CG_UpdateCvars` / `CG_ForceModelChange` + vmCvar_t
+// copy). The engine cvar registry is the host seam; this layer owns the
+// symbol table, the vmCvar cache, and the reload edges.
+
+use std::collections::HashMap;
+
+/// Engine cvar snapshot supplied by the host (`CvarSnapshot` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineCvar {
+    pub value: String,
+    pub numeric: f64,
+    pub integer: i32,
+    pub modification_count: i32,
+}
+
+/// `ClientConfigurationHost` seam.
+pub trait ClientConfigurationHost {
+    fn register_cvar(&mut self, name: &str, default: &str, flags: &str) -> bool;
+    fn get_cvar(&self, name: &str) -> Option<EngineCvar>;
+    fn set_cvar(&mut self, name: &str, value: &str);
+    fn config_string(&self, index: i32) -> String;
+    fn reload_client(&mut self, client: i32, config: &str);
+    fn status_visible(&self) -> bool;
+}
+
+/// Cached vmCvar entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VmCvar {
+    pub numeric: f64,
+    pub integer: i32,
+    pub modification_count: i32,
+}
+
+fn ff(x: f64) -> f64 {
+    (x as f32) as f64 as f32 as f64
+}
+
+/// `sourceString` — NUL-terminated source-byte string, bounded.
+pub fn source_string(value: &str, capacity: usize) -> Result<String, String> {
+    if capacity < 1 {
+        return Err("Source string capacity must be positive".to_string());
+    }
+    let mut end = value.len();
+    for (index, ch) in value.char_indices() {
+        let byte = ch as u32;
+        if byte == 0 {
+            end = index;
+            break;
+        }
+        if byte > 255 {
+            return Err("Cvar VM strings require source byte characters".to_string());
+        }
+    }
+    let text = &value[..end];
+    if text.len() > capacity - 1 {
+        return Ok(text[..capacity - 1].to_string());
+    }
+    Ok(text.to_string())
+}
+
+/// `changedSnapshot` — width guard on the engine value.
+pub fn changed_snapshot_value(value: &str) -> Result<String, String> {
+    let text = source_string(value, MAX_CVAR_VALUE_STRING)?;
+    if text.len() != value.len() {
+        return Err(format!(
+            "Cvar_Update: src {} length {} exceeds MAX_CVAR_VALUE_STRING",
+            value,
+            value.len()
+        ));
+    }
+    Ok(text)
+}
+
+/// `ClientConfiguration` live state machine.
+pub struct ClientConfiguration {
+    missionpack: bool,
+    cache: HashMap<String, VmCvar>,
+    names: HashMap<String, String>,
+    registered: bool,
+    updating: bool,
+    force_model_count: i32,
+    overlay_count: i32,
+}
+
+impl ClientConfiguration {
+    pub fn new(missionpack: bool) -> Self {
+        let mut cache = HashMap::new();
+        let mut names = HashMap::new();
+        let table = cvar_table(missionpack);
+        for def in &table {
+            names.insert(def.name.to_ascii_lowercase(), def.symbol.to_string());
+            cache.insert(
+                def.symbol.to_string(),
+                VmCvar {
+                    numeric: 0.0,
+                    integer: 0,
+                    modification_count: 0,
+                },
+            );
+        }
+        Self {
+            missionpack,
+            cache,
+            names,
+            registered: false,
+            updating: false,
+            force_model_count: 0,
+            overlay_count: -1,
+        }
+    }
+
+    pub fn is_missionpack(&self) -> bool {
+        self.missionpack
+    }
+
+    fn copy_definition(&mut self, def: &CvarDef, engine: &EngineCvar, forced: bool) -> Result<(), String> {
+        let cached = self.cache.get(def.symbol).copied();
+        if !forced {
+            if let Some(previous) = cached {
+                if previous.modification_count == engine.modification_count {
+                    return Ok(());
+                }
+            }
+        }
+        let retained = cached.unwrap_or(VmCvar {
+            numeric: 0.0,
+            integer: 0,
+            modification_count: 0,
+        });
+        let _pending = VmCvar {
+            numeric: retained.numeric,
+            integer: retained.integer,
+            modification_count: engine.modification_count,
+        };
+        let _ = changed_snapshot_value(&engine.value)?;
+        self.cache.insert(
+            def.symbol.to_string(),
+            VmCvar {
+                numeric: ff(engine.numeric),
+                integer: engine.integer,
+                modification_count: engine.modification_count,
+            },
+        );
+        Ok(())
+    }
+
+    /// `registerCvars` — registers every table row and latches
+    /// `localServer` + the force-model modification count.
+    pub fn register_cvars<H: ClientConfigurationHost>(&mut self, host: &mut H) -> Result<i32, String> {
+        if self.updating {
+            return Err("Cannot register cvars during a configuration update".to_string());
+        }
+        self.names.clear();
+        let table = cvar_table(self.missionpack);
+        for def in &table {
+            if !host.register_cvar(def.name, def.default, def.flags) {
+                return Err(format!("Cgame cvar registration failed: {}", def.name));
+            }
+            let engine = match host.get_cvar(def.name) {
+                Some(e) => e,
+                None => return Err(format!("Cgame cvar registration failed: {}", def.name)),
+            };
+            self.copy_definition(def, &engine, true)?;
+            self.names.insert(def.name.to_ascii_lowercase(), def.symbol.to_string());
+            self.cache.entry(def.symbol.to_string()).or_insert(VmCvar {
+                numeric: 0.0,
+                integer: 0,
+                modification_count: 0,
+            });
+        }
+        let running = host.get_cvar("sv_running").map(|c| c.value).unwrap_or_default();
+        let local_server = game_atoi(&source_string(&running, MAX_TOKEN_CHARS).unwrap_or_default());
+        self.force_model_count = self
+            .read_vm_symbol("cg_forceModel")
+            .map(|c| c.modification_count)
+            .unwrap_or(0);
+        let team_model = if self.missionpack { "james" } else { "sarge" };
+        let team_head = if self.missionpack { "*james" } else { "sarge" };
+        host.register_cvar("model", "sarge", "U|A");
+        host.register_cvar("headmodel", "sarge", "U|A");
+        host.register_cvar("team_model", team_model, "U|A");
+        host.register_cvar("team_headmodel", team_head, "U|A");
+        self.registered = true;
+        Ok(local_server)
+    }
+
+    /// `readVmSymbol` with the `cg_drawStatus` visibility gate applied
+    /// from the host's `status_visible()` result.
+    pub fn read_vm_symbol_gated(&self, symbol: &str, status_visible: bool) -> Result<VmCvar, String> {
+        match self.cache.get(symbol) {
+            Some(value) => {
+                if symbol == "cg_drawStatus" && !status_visible {
+                    Ok(VmCvar {
+                        numeric: 0.0,
+                        integer: 0,
+                        modification_count: value.modification_count,
+                    })
+                } else {
+                    Ok(*value)
+                }
+            }
+            None => Err(format!("VM cvar {} is not registered for this product", symbol)),
+        }
+    }
+
+    /// Ungated cache read (status bar visible).
+    pub fn read_vm_symbol(&self, symbol: &str) -> Result<VmCvar, String> {
+        self.read_vm_symbol_gated(symbol, true)
+    }
+
+    pub fn set_vm_numeric(&mut self, symbol: &str, value: f64) -> Result<(), String> {
+        let previous = self.read_vm_symbol(symbol)?;
+        self.cache.insert(
+            symbol.to_string(),
+            VmCvar {
+                numeric: ff(value),
+                integer: previous.integer,
+                modification_count: previous.modification_count,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn set_vm_integer(&mut self, symbol: &str, value: i32) -> Result<(), String> {
+        let previous = self.read_vm_symbol(symbol)?;
+        self.cache.insert(
+            symbol.to_string(),
+            VmCvar {
+                numeric: previous.numeric,
+                integer: value,
+                modification_count: previous.modification_count,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn read_vm_cvar(&self, name: &str) -> Result<VmCvar, String> {
+        let symbol = self
+            .names
+            .get(&name.to_ascii_lowercase())
+            .ok_or_else(|| format!("Cgame VM cvar {} is not registered for this product", name))?;
+        self.read_vm_symbol(symbol)
+    }
+
+    /// Reload edge used by force-model and update: `newClientInfo`
+    /// for every non-empty client configstring.
+    pub fn reload_client_info<H: ClientConfigurationHost>(&mut self, host: &mut H) {
+        for index in 0..MAX_CLIENTS {
+            let config = host.config_string(CS_PLAYERS + index);
+            if !config.is_empty() {
+                let config = config.clone();
+                host.reload_client(index, &config);
+            }
+        }
+    }
+
+    /// `forceModelChange` — guarded reload.
+    pub fn force_model_change<H: ClientConfigurationHost>(&mut self, host: &mut H) -> Result<(), String> {
+        if !self.registered {
+            return Err("Client cvars must be registered before forcing models".to_string());
+        }
+        if self.updating {
+            return Err("Client configuration update is already active".to_string());
+        }
+        self.updating = true;
+        self.reload_client_info(host);
+        self.updating = false;
+        Ok(())
+    }
+
+    /// `updateCvars` — refresh changed rows, latch teamoverlay, and
+    /// reload when the force-model counter moved.
+    pub fn update_cvars<H: ClientConfigurationHost>(&mut self, host: &mut H) -> Result<(), String> {
+        if !self.registered {
+            return Err("Client cvars must be registered before updating".to_string());
+        }
+        if self.updating {
+            return Err("Client configuration update is already active".to_string());
+        }
+        self.updating = true;
+        let table = cvar_table(self.missionpack);
+        for def in &table {
+            if let Some(engine) = host.get_cvar(def.name) {
+                self.copy_definition(def, &engine, false)?;
+            }
+        }
+        let overlay = self.read_vm_symbol("cg_drawTeamOverlay").unwrap_or(VmCvar {
+            numeric: 0.0,
+            integer: 0,
+            modification_count: 0,
+        });
+        if self.overlay_count != overlay.modification_count {
+            self.overlay_count = overlay.modification_count;
+            host.set_cvar("teamoverlay", if overlay.integer > 0 { "1" } else { "0" });
+            host.set_cvar("teamoverlay", "1");
+        }
+        let force_model = self.read_vm_symbol("cg_forceModel").unwrap_or(VmCvar {
+            numeric: 0.0,
+            integer: 0,
+            modification_count: 0,
+        });
+        if self.force_model_count != force_model.modification_count {
+            self.force_model_count = force_model.modification_count;
+            self.reload_client_info(host);
+        }
+        self.updating = false;
+        Ok(())
+    }
+}
+
+/// Table for a product: shared base rows plus missionpack rows.
+pub fn cvar_table(missionpack: bool) -> Vec<CvarDef> {
+    let mut table: Vec<CvarDef> = BASE_CVARS.to_vec();
+    if missionpack {
+        table.extend_from_slice(MISSIONPACK_CVARS);
+    }
+    table
+}
+
+/// `gameAtoi` — leading signed integer parse, 0 on failure.
+pub fn game_atoi(text: &str) -> i32 {
+    let mut value: i32 = 0;
+    let mut seen = false;
+    let mut negative = false;
+    for ch in text.trim_start().chars() {
+        if ch == '-' && !seen {
+            negative = true;
+            seen = true;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            seen = true;
+            value = value.saturating_mul(10).saturating_add(ch.to_digit(10).unwrap_or(0) as i32);
+        } else if seen {
+            break;
+        }
+    }
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod q3_config_tests {
     use super::*;

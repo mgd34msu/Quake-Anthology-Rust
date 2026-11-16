@@ -27,6 +27,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_foundation::{EventCursor, EventRing};
+
 // ---------------------------------------------------------------------------
 // Classic (API 3) configstrings (classic-guest-services.ts)
 // ---------------------------------------------------------------------------
@@ -593,6 +595,244 @@ pub trait GuestServicesSeam {
     fn max_clients(&self) -> usize;
     fn map_path(&self) -> String;
     fn model_count(&self) -> usize;
+}
+
+// ---------------------------------------------------------------------------
+// Guest message EventRing queues (classic-guest-services.ts / rerelease-guest-services.ts)
+// ---------------------------------------------------------------------------
+
+/// `ClassicGuestAudience` (`classic-guest-services.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassicGuestAudience {
+    Unicast { slot: i32 },
+    Multicast { origin: [f64; 3], scope: String },
+}
+
+/// `ClassicGuestMessage` (`classic-guest-services.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassicGuestMessage {
+    pub audience: ClassicGuestAudience,
+    pub reliable: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// `RereleaseGuestMessage` extends `ClassicGuestMessage` with the
+/// transport dialect and de-duplication key
+/// (`rerelease-guest-services-contract.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RereleaseGuestMessage {
+    pub audience: ClassicGuestAudience,
+    pub reliable: bool,
+    pub bytes: Vec<u8>,
+    pub source_dialect: String,
+    pub dupe_key: i64,
+}
+
+/// Queue capacity from both TS services (`new EventRing(8192)`).
+pub const GUEST_MESSAGE_CAPACITY: usize = 8192;
+
+/// Live message queue: `EventRing` + owned cursor, `admit`/`drain`/`retire`/`reset`
+/// mirroring `#messages.admit`, `drainMessages` (take + retire), and
+/// `rebindWorld` reset.
+pub struct GuestMessageQueue {
+    ring: EventRing<ClassicGuestMessage>,
+    cursor: EventCursor,
+}
+
+impl GuestMessageQueue {
+    pub fn new() -> Self {
+        Self::with_capacity(GUEST_MESSAGE_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut ring = EventRing::new(capacity);
+        let cursor = ring.open_cursor(false);
+        Self { ring, cursor }
+    }
+
+    pub fn admit(&mut self, message: ClassicGuestMessage) -> u64 {
+        self.ring.admit(message)
+    }
+
+    pub fn drain_messages(&mut self) -> Vec<ClassicGuestMessage> {
+        let taken = self.ring.take(&mut self.cursor);
+        self.ring.retire();
+        taken
+    }
+
+    pub fn reset(&mut self) {
+        let capacity = self.ring.capacity();
+        self.ring = EventRing::new(capacity);
+        self.cursor = self.ring.open_cursor(false);
+    }
+
+    pub fn live(&self) -> u64 {
+        self.ring.live()
+    }
+
+    pub fn stats(&self) -> quake_foundation::EventRingStats {
+        self.ring.stats()
+    }
+
+    pub fn ring(&self) -> &EventRing<ClassicGuestMessage> {
+        &self.ring
+    }
+}
+
+impl Default for GuestMessageQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Rerelease queue: same ring shape, dialect-tagged records.
+pub struct RereleaseMessageQueue {
+    ring: EventRing<RereleaseGuestMessage>,
+    cursor: EventCursor,
+}
+
+impl RereleaseMessageQueue {
+    pub fn new() -> Self {
+        Self::with_capacity(GUEST_MESSAGE_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut ring = EventRing::new(capacity);
+        let cursor = ring.open_cursor(false);
+        Self { ring, cursor }
+    }
+
+    pub fn admit(&mut self, message: RereleaseGuestMessage) -> u64 {
+        self.ring.admit(message)
+    }
+
+    pub fn drain_messages(&mut self) -> Vec<RereleaseGuestMessage> {
+        let taken = self.ring.take(&mut self.cursor);
+        self.ring.retire();
+        taken
+    }
+
+    pub fn reset(&mut self) {
+        let capacity = self.ring.capacity();
+        self.ring = EventRing::new(capacity);
+        self.cursor = self.ring.open_cursor(false);
+    }
+
+    pub fn live(&self) -> u64 {
+        self.ring.live()
+    }
+}
+
+impl Default for RereleaseMessageQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Live services state behind the pure tables: configstring store,
+/// resource index windows, message queue, and the size buffer.
+/// Mirrors `ClassicGuestServices` fields `#configstrings`,
+/// `#messages`, `#buffer`, `#resourceNames` (guest host itself stays
+/// behind `GuestServicesSeam`).
+pub struct ClassicGuestServicesState {
+    pub configstrings: HashMap<i32, String>,
+    pub queue: GuestMessageQueue,
+    pub buffer: ByteWriter,
+    pub resource_names: HashMap<String, HashMap<i32, String>>,
+}
+
+impl ClassicGuestServicesState {
+    pub fn new() -> Self {
+        Self {
+            configstrings: HashMap::new(),
+            queue: GuestMessageQueue::new(),
+            buffer: ByteWriter::new(),
+            resource_names: HashMap::new(),
+        }
+    }
+
+    pub fn store_configstring(&mut self, index: i32, value: &str) {
+        self.configstrings.insert(index, value.to_string());
+        for kind in ["model", "sound", "image"] {
+            let base = classic_resource_base(kind).unwrap_or(0) as i32;
+            let slot = index - base;
+            if slot > 0 && slot < 256 {
+                self.resource_names
+                    .entry(kind.to_string())
+                    .or_default()
+                    .insert(slot, value.to_string());
+                break;
+            }
+        }
+    }
+
+    pub fn configstring(&self, index: i32) -> Option<&str> {
+        self.configstrings.get(&index).map(String::as_str)
+    }
+
+    pub fn resource(&self, kind: &str, index: i32) -> String {
+        let base = classic_resource_base(kind).unwrap_or(0) as i32;
+        self.configstrings
+            .get(&(base + index))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn resource_index(&mut self, kind: &str, name: &str) -> Option<i32> {
+        let table = self.resource_names.entry(kind.to_string()).or_default();
+        if let Some((slot, _)) = table.iter().find(|(_, v)| v.as_str() == name) {
+            return Some(*slot);
+        }
+        let base = classic_resource_base(kind)? as i32;
+        let existing = table
+            .keys()
+            .copied()
+            .filter(|slot| *slot > 0 && *slot < 256)
+            .max()
+            .unwrap_or(0);
+        let slot = existing + 1;
+        if slot >= 256 {
+            return None;
+        }
+        table.insert(slot, name.to_string());
+        self.store_configstring(base + slot, name);
+        Some(slot)
+    }
+
+    pub fn admit_message(&mut self, audience: ClassicGuestAudience, reliable: bool) {
+        let bytes = self.buffer.finish();
+        self.queue.admit(ClassicGuestMessage {
+            audience,
+            reliable,
+            bytes,
+        });
+        self.buffer.bytes.clear();
+    }
+
+    pub fn drain_messages(&mut self) -> Vec<ClassicGuestMessage> {
+        self.queue.drain_messages()
+    }
+
+    pub fn reset(&mut self) {
+        self.configstrings.clear();
+        for table in self.resource_names.values_mut() {
+            table.clear();
+        }
+        self.queue.reset();
+        self.buffer.bytes.clear();
+    }
+
+    pub fn seed_map(&mut self, map_path: &str, model_count: usize) {
+        for (index, value) in classic_seed_map(map_path, model_count) {
+            self.store_configstring(index as i32, &value);
+        }
+    }
+}
+
+impl Default for ClassicGuestServicesState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Q3 server-game seam for `Q3ApplicationServerHost`.

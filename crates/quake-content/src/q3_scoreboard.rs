@@ -125,6 +125,7 @@ pub struct BaseScoreboard {
     pub time: i32,
     pub deferred_loading: i32,
     pub request_time: i32,
+    pub local_client: bool,
 }
 
 impl BaseScoreboard {
@@ -145,6 +146,7 @@ impl BaseScoreboard {
             time: 0,
             deferred_loading: 0,
             request_time: 0,
+            local_client: false,
         }
     }
 
@@ -192,6 +194,37 @@ impl BaseScoreboard {
     pub fn tick_deferred(&mut self) -> bool {
         self.deferred_loading += 1;
         deferred_load_due(self.deferred_loading)
+    }
+
+    /// `draw` walk — emits rows inside the layout budget, largest first.
+    /// Returns the number of rows emitted.
+    pub fn emit_frame<H: ScoreboardHost>(&mut self, host: &mut H) -> i32 {
+        let budget = row_budget(self.num_scores);
+        let height = line_height(self.num_scores);
+        let large = !compact_layout(self.num_scores);
+        let mut emitted = 0i32;
+        let mut y = TOP;
+        for rank in 0..budget {
+            if emitted >= self.num_scores {
+                break;
+            }
+            let index = rank as usize;
+            if index >= self.scores.len() {
+                let message = format!("Bad score->client: {}\n", index);
+                host.draw_header(message);
+                break;
+            }
+            let score = self.scores[index].clone();
+            host.draw_row(y, &score, large);
+            y += height;
+            emitted += 1;
+        }
+        emitted
+    }
+
+    /// Row Y for a rank.
+    pub fn row_y(&self, rank: i32) -> i32 {
+        TOP + rank * line_height(self.num_scores)
     }
 }
 

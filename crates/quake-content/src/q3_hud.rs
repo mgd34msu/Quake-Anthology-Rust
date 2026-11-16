@@ -364,6 +364,129 @@ impl ClientHudCorners {
     }
 }
 
+// --- Live layer: ClientHud ---
+// Port of `ClientHud` in `src/content/q3/presentation/hud.ts`
+// (status-bar head/flag/ammo/health + crosshair + rewards). The corners
+// sub-layer above already covers `ClientHudCorners`; this owns the
+// status-bar state machine.
+
+/// `ClientHudHost` seam (icons + corners + draw).
+pub trait HudDrawHost {
+    fn draw_head(&mut self, x: f64, yaw: f64, pitch: f64, size: f64);
+    fn draw_flag(&mut self, x: f64, team: i32);
+    fn draw_field(&mut self, x: i32, y: i32, width: i32, value: i32);
+    fn draw_pic(&mut self, x: i32, y: i32, shader: &str);
+    fn set_color(&mut self, color: Option<[f64; 4]>);
+    fn random_unit(&mut self) -> f64;
+    fn random_signed(&mut self) -> f64;
+    /// Status enabled (cg_drawStatus).
+    fn status_enabled(&self) -> bool;
+}
+
+/// Head animation angles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadAngles {
+    pub pitch: f64,
+    pub yaw: f64,
+}
+
+/// `ClientHud` live state machine.
+#[derive(Debug, Clone)]
+pub struct ClientHud {
+    pub missionpack: bool,
+    pub time: i32,
+    pub damage_time: i32,
+    pub damage_x: f64,
+    pub head_start_yaw: f64,
+    pub head_start_pitch: f64,
+    pub head_start_time: i32,
+    pub head_end_yaw: f64,
+    pub head_end_pitch: f64,
+    pub head_end_time: i32,
+    pub prox_time: i32,
+    pub prox_counter: i32,
+    pub prox_tick: i32,
+}
+
+impl ClientHud {
+    pub fn new(missionpack: bool, time: i32) -> Self {
+        Self {
+            missionpack,
+            time,
+            damage_time: 0,
+            damage_x: 0.0,
+            head_start_yaw: 180.0,
+            head_start_pitch: 0.0,
+            head_start_time: 0,
+            head_end_yaw: 180.0,
+            head_end_pitch: 0.0,
+            head_end_time: 0,
+            prox_time: 0,
+            prox_counter: 0,
+            prox_tick: 0,
+        }
+    }
+
+    /// `drawStatusBarHead` size + head angles for the frame.
+    pub fn head_step<H: HudDrawHost>(&mut self, host: &mut H, base_x: f64) -> (f64, HeadAngles) {
+        if self.damage_time != 0 {
+            let elapsed = f(f(self.time as f64) - self.damage_time as f64);
+            if elapsed < DAMAGE_TIME as f64 {
+                let size = damage_head_size(elapsed as i32);
+                let stretch = f(size - 60.0);
+                let x = f(base_x - f(f(stretch * 0.5) + f(f(self.damage_x * stretch) * 0.5)));
+                self.head_start_yaw = f(180.0 + f(self.damage_x * 45.0));
+                self.head_end_yaw = f(180.0 + f(20.0 * f(f(host.random_signed() * f(std::f64::consts::PI)).cos())));
+                self.head_end_pitch = f(5.0 * f(f(host.random_signed() * f(std::f64::consts::PI)).cos()));
+                self.head_start_time = self.time;
+                self.head_end_time = (f(f((self.time + 100) as f64) + f(host.random_unit() * 2000.0))) as i32;
+                let angles = self.head_angles();
+                return (x, angles);
+            }
+        }
+        if self.time >= self.head_end_time {
+            self.head_start_yaw = self.head_end_yaw;
+            self.head_start_pitch = self.head_end_pitch;
+            self.head_start_time = self.head_end_time;
+            self.head_end_time = (f(f((self.time + 100) as f64) + f(host.random_unit() * 2000.0))) as i32;
+            self.head_end_yaw = f(180.0 + f(20.0 * f(f(host.random_signed() * f(std::f64::consts::PI)).cos())));
+            self.head_end_pitch = f(5.0 * f(f(host.random_signed() * f(std::f64::consts::PI)).cos()));
+        }
+        if self.head_start_time > self.time {
+            self.head_start_time = self.time;
+        }
+        (base_x, self.head_angles())
+    }
+
+    fn head_angles(&self) -> HeadAngles {
+        let frac = head_fraction(self.time, self.head_start_time, self.head_end_time);
+        HeadAngles {
+            pitch: f(self.head_start_pitch + f(f(self.head_end_pitch - self.head_start_pitch) * frac)),
+            yaw: f(self.head_start_yaw + f(f(self.head_end_yaw - self.head_start_yaw) * frac)),
+        }
+    }
+
+    /// Health status color gate.
+    pub fn health_color(&self, health: i32) -> Option<[f64; 4]> {
+        match health_color_index(health) {
+            0 => Some(WHITE_COLOR),
+            1 => Some(NORMAL_COLOR),
+            2 => Some(if health_blinks(self.time) { LOW_COLOR } else { NORMAL_COLOR }),
+            _ => Some(LOW_COLOR),
+        }
+    }
+
+    /// Crosshair pulse scale for the frame.
+    pub fn crosshair_pulse(&self, crosshair_time: i32) -> Option<f64> {
+        crosshair_scale(self.time.wrapping_sub(crosshair_time))
+    }
+
+    /// Reward row single-pic gate.
+    pub fn reward_single_pic(count: i32) -> bool {
+        reward_single(count)
+    }
+}
+
 #[cfg(test)]
 mod q3_hud_tests {
     use super::*;

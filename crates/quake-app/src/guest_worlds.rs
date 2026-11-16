@@ -40,6 +40,11 @@ use quake_guest::x86_cpu::I386Cpu;
 use quake_guest::x86_fast::{NumericInstruction, NumericOutcome, NumericTransport};
 use quake_guest::x87::X87Memory;
 
+use crate::sim_guest_services::{
+    ClassicGuestAudience, ClassicGuestMessage, ClassicGuestServicesState, GuestMessageQueue,
+    RereleaseGuestMessage, RereleaseMessageQueue,
+};
+
 /// World lifecycle phase (`classic-guest-world.ts` `#phase`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestPhase {
@@ -245,6 +250,8 @@ pub struct GuestWorld<E: GuestExecutionSeam> {
     clients: HashMap<i32, GuestClient>,
     pub max_clients: i32,
     frame: u64,
+    services: ClassicGuestServicesState,
+    rerelease_queue: RereleaseMessageQueue,
 }
 
 impl<E: GuestExecutionSeam> GuestWorld<E> {
@@ -264,7 +271,70 @@ impl<E: GuestExecutionSeam> GuestWorld<E> {
             clients: HashMap::new(),
             max_clients,
             frame: 0,
+            services: ClassicGuestServicesState::new(),
+            rerelease_queue: RereleaseMessageQueue::new(),
         })
+    }
+
+    /// Classic `drainMessages`: take + retire through the world-owned
+    /// `EventRing` queue (`ClassicGuestServices.drainMessages`).
+    pub fn drain_messages(&mut self) -> Vec<ClassicGuestMessage> {
+        self.services.drain_messages()
+    }
+
+    /// Rerelease `drainMessages` over the dialect-tagged queue.
+    pub fn drain_rerelease_messages(&mut self) -> Vec<RereleaseGuestMessage> {
+        self.rerelease_queue.drain_messages()
+    }
+
+    /// Admit one classic message through the world's queue.
+    pub fn admit_message(
+        &mut self,
+        audience: ClassicGuestAudience,
+        reliable: bool,
+        bytes: Vec<u8>,
+    ) -> u64 {
+        self.services.queue.admit(ClassicGuestMessage {
+            audience,
+            reliable,
+            bytes,
+        })
+    }
+
+    /// Admit one rerelease message with its dialect and dupe key.
+    pub fn admit_rerelease_message(
+        &mut self,
+        audience: ClassicGuestAudience,
+        reliable: bool,
+        bytes: Vec<u8>,
+        dupe_key: i64,
+    ) -> u64 {
+        self.rerelease_queue.admit(RereleaseGuestMessage {
+            audience,
+            reliable,
+            bytes,
+            source_dialect: "q2-multicast-float".to_string(),
+            dupe_key,
+        })
+    }
+
+    /// `rebindWorld` reset leg: clear configstrings, resource
+    /// indexes, message queues, and the size buffer.
+    pub fn reset_services(&mut self) {
+        self.services.reset();
+        self.rerelease_queue.reset();
+    }
+
+    pub fn services(&self) -> &ClassicGuestServicesState {
+        &self.services
+    }
+
+    pub fn services_mut(&mut self) -> &mut ClassicGuestServicesState {
+        &mut self.services
+    }
+
+    pub fn message_live(&self) -> u64 {
+        self.services.queue.live()
     }
 
     pub fn phase(&self) -> GuestPhase {

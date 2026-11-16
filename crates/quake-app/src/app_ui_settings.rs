@@ -1027,3 +1027,260 @@ mod tests {
         assert!(!mask_has(30, 0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Menu catalog IO (`menuCatalogs` in `app/bootstrap/ui.ts` +
+// `createMenuLocalizer` in `ui/common/localization.ts`, over the
+// [`crate::localization::MenuCatalogs`] kernel): per-language string
+// maps with atomic file IO and the english/literal fallback.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+
+/// Menu catalog store: the live `menuCatalogs` map behind the
+/// [`NativeUiController`] localizer (TS `menuCatalogs` global + the
+/// `localize` closure in `ApplicationSeatUi`). The store owns the maps;
+/// file IO reads/writes one `<language>.json` object per language.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuCatalogStore {
+    catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+impl MenuCatalogStore {
+    /// Open an empty store (english-only until catalogs register).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registered languages.
+    pub fn languages(&self) -> Vec<String> {
+        let mut languages: Vec<String> = self.catalogs.keys().cloned().collect();
+        languages.sort();
+        languages
+    }
+
+    /// One catalog, if registered.
+    pub fn catalog(&self, language: &str) -> Option<&HashMap<String, String>> {
+        self.catalogs.get(language)
+    }
+
+    /// Register (or replace) one language catalog.
+    pub fn register(&mut self, language: String, entries: HashMap<String, String>) {
+        self.catalogs.insert(language, entries);
+    }
+
+    /// `createMenuLocalizer` in `localization.ts`: english returns the
+    /// literal, unknown languages and missing strings fall back to the
+    /// source literal.
+    pub fn localize(&self, language: &str, text: &str) -> String {
+        if language == "english" {
+            return text.to_string();
+        }
+        self.catalogs
+            .get(language)
+            .and_then(|catalog| catalog.get(text))
+            .cloned()
+            .unwrap_or_else(|| text.to_string())
+    }
+
+    /// Catalog file name for a language (`<language>.json`).
+    pub fn file_name(language: &str) -> String {
+        format!("{language}.json")
+    }
+
+    /// Load every `<language>.json` object under `dir`; returns the
+    /// number of languages registered. Missing files are ignored; a
+    /// malformed file fails closed with its path in the message.
+    pub fn load_from_dir(&mut self, dir: &str) -> Result<usize, String> {
+        let dir = std::path::Path::new(dir);
+        let mut loaded = 0;
+        let entries = std::fs::read_dir(dir).map_err(|error| format!("Menu catalog read failed: {error}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("Menu catalog read failed: {error}"))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(language) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if language.is_empty() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("Menu catalog read failed: {error}"))?;
+            let catalog = parse_menu_catalog_json(&text)
+                .map_err(|detail| format!("Menu catalog parse failed for {}: {detail}", path.display()))?;
+            self.catalogs.insert(language.to_string(), catalog);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Save every registered catalog under `dir` as `<language>.json`
+    /// (atomic temp-file + rename, like the capture drain). Creates the
+    /// directory when missing.
+    pub fn save_to_dir(&self, dir: &str) -> Result<(), String> {
+        let dir = std::path::Path::new(dir);
+        std::fs::create_dir_all(dir).map_err(|error| format!("Menu catalog write failed: {error}"))?;
+        for (language, entries) in &self.catalogs {
+            let text = menu_catalog_json(entries);
+            let target = dir.join(Self::file_name(language));
+            write_menu_catalog_file(&target, &text)?;
+        }
+        Ok(())
+    }
+}
+
+/// Serialize one catalog as a sorted JSON string object.
+pub fn menu_catalog_json(entries: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut out = String::from("{");
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(key));
+        out.push(':');
+        out.push_str(&json_string(&entries[*key]));
+    }
+    out.push('}');
+    out
+}
+
+/// Parse one catalog JSON string object.
+pub fn parse_menu_catalog_json(text: &str) -> Result<HashMap<String, String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let object = value.as_object().ok_or_else(|| "menu catalog must be a JSON object".to_string())?;
+    let mut catalog = HashMap::new();
+    for (key, entry) in object {
+        let Some(entry) = entry.as_str() else {
+            return Err(format!("menu catalog entry {key} must be a string"));
+        };
+        catalog.insert(key.clone(), entry.to_string());
+    }
+    Ok(catalog)
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_menu_catalog_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+    let mut temp = path.to_path_buf();
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "catalog.tmp".to_string());
+    temp.set_file_name(format!(".{name}.tmp"));
+    std::fs::write(&temp, text).map_err(|error| format!("Menu catalog write failed: {error}"))?;
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!("Menu catalog write failed: {error}")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live settings registration (`registerSettingsMenus` over
+// `NativeUiController` in `ui/common/controller.ts`): page-plan ->
+// menu-definition conversion owned by the settings planner; the host
+// slice delegates here so the controller wiring and the plan share one
+// implementation.
+// ---------------------------------------------------------------------------
+
+/// Build the `UiMenuDefinition` for one planned settings page (the
+/// page-plan -> definition conversion `registerSettingsMenus` drives).
+pub fn settings_page_menu_definition(
+    page: &SettingsPage,
+) -> crate::ui_legacy::UiMenuDefinition {
+    use crate::ui_legacy::{UiItemDefinition, UiRect, UiWindowFlag};
+    let items = page
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| {
+            let rect = UiRect {
+                x: 64.0,
+                y: 92.0 + index as f64 * 28.0,
+                width: 496.0,
+                height: 28.0,
+            };
+            UiItemDefinition {
+                name: Some(binding.id.clone()),
+                text: Some(binding.label.clone()),
+                item_type: 1,
+                rect,
+                flags: UiWindowFlag::Visible.value(),
+                ..UiItemDefinition::default()
+            }
+        })
+        .collect();
+    crate::ui_legacy::UiMenuDefinition {
+        name: Some(page.title.clone()),
+        full_screen: false,
+        rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+        items,
+        ..crate::ui_legacy::UiMenuDefinition::default()
+    }
+}
+
+/// Register every planned settings page plus the `Options` root menu on
+/// a live [`crate::ui_controller::NativeUiController`]
+/// (`registerSettingsMenus` in TS). Returns the registered menu ids
+/// (pages first, root last). The LLM and reset-confirm entries are
+/// appended by the caller when present, as in TS.
+pub fn register_settings_pages_on_controller(
+    controller: &mut crate::ui_controller::NativeUiController,
+    bindings: &[SettingBinding],
+) -> Result<Vec<String>, String> {
+    use crate::ui_legacy::{UiItemDefinition, UiMenuDefinition, UiRect, UiWindowFlag};
+    let pages = plan_settings_pages(bindings);
+    let mut ids = Vec::new();
+    for page in &pages {
+        controller.register_menu(&page.menu_id, settings_page_menu_definition(page))?;
+        ids.push(page.menu_id.clone());
+    }
+    let root_entries = settings_root_entries(bindings);
+    let items = root_entries
+        .iter()
+        .enumerate()
+        .map(|(index, (control_id, label, _menu_id))| UiItemDefinition {
+            name: Some(control_id.clone()),
+            text: Some(label.clone()),
+            item_type: 1,
+            rect: UiRect {
+                x: 64.0,
+                y: 92.0 + index as f64 * 28.0,
+                width: 512.0,
+                height: 28.0,
+            },
+            flags: UiWindowFlag::Visible.value(),
+            ..UiItemDefinition::default()
+        })
+        .collect();
+    controller.register_menu(
+        SETTINGS_ROOT_MENU,
+        UiMenuDefinition {
+            name: Some("Options".to_string()),
+            full_screen: false,
+            rect: UiRect { x: 64.0, y: 92.0, width: 512.0, height: 308.0 },
+            items,
+            ..UiMenuDefinition::default()
+        },
+    )?;
+    ids.push(SETTINGS_ROOT_MENU.to_string());
+    Ok(ids)
+}
