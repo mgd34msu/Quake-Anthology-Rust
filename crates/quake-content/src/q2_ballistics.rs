@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 ballistics kernels. Port of
+//! Q2 ballistics kernels + live fire execution. Port of
 //! `src/content/q2/foundation/weapons/ballistics.ts` (Q2Ballistics class,
-//! adapted from id Software g_weapon.c / g_weapon.cpp). Host trace/combat/
-//! entity wiring stays out; the pure spread, noise, dodge, projectile and
-//! explosion kernels that the live class delegates to are exact.
+//! adapted from id Software g_weapon.c / g_weapon.cpp). The pure spread,
+//! noise, dodge, projectile and explosion kernels are exact, and
+//! `Q2BallisticsLive` executes the class body (hitscan/rail/melee,
+//! projectile spawns, touches and thinks) over `Q2BallisticsHost`.
 
 use crate::q2_weapons::{PLAYER_CONTENTS, WATER_MASK, q2_actor_shot_mask};
 
@@ -37,6 +38,49 @@ fn angle_vectors_native(angles: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
     let len = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
     if len == 0.0 { v } else { [v[0]/len, v[1]/len, v[2]/len] }
+}
+
+/// `contents(trace)`: Q1 traces carry no Q2 contents word.
+fn trace_contents(trace: &BallisticsTraceResult) -> i32 {
+    if trace.is_q1 { 0 } else { trace.contents }
+}
+
+/// `normal(trace)`: only a plane contact has a normal, else zero.
+fn trace_normal(trace: &BallisticsTraceResult) -> [f64; 3] {
+    if trace.is_plane { trace.normal } else { [0.0, 0.0, 0.0] }
+}
+
+/// Touch sky test: `(contact.surface?.nativeFlags ?? 0) & 4`, with the
+/// host-precomputed `is_sky` as the same signal when flags are unset.
+fn contact_sky(contact: &Q2ProjectileContact) -> bool {
+    (contact.surface_native_flags & 4) != 0 || contact.is_sky
+}
+
+/// `centroid(game, actor)`: body origin plus half the bounds span.
+fn centroid(host: &dyn Q2BallisticsHost, actor: u32) -> Option<[f64; 3]> {
+    if !host.has_body(actor) {
+        return None;
+    }
+    let origin = host.body_origin(actor);
+    let (min, max) = host.body_bounds(actor);
+    Some([
+        origin[0] + (min[0] + max[0]) * 0.5,
+        origin[1] + (min[1] + max[1]) * 0.5,
+        origin[2] + (min[2] + max[2]) * 0.5,
+    ])
+}
+
+/// `lerpAngleRule(from, to, fraction, "delta")` (`core/math.ts`).
+fn lerp_angle_delta(from: f64, to: f64, fraction: f64) -> f64 {
+    let delta = to - from;
+    let wrapped = if delta > 180.0 {
+        delta - 360.0
+    } else if delta < -180.0 {
+        delta + 360.0
+    } else {
+        delta
+    };
+    from + wrapped * fraction
 }
 
 fn spread_endpoint_from(
@@ -126,6 +170,25 @@ impl BallisticsTraceResult {
             is_q1: false,
         }
     }
+}
+
+/// `Q2WeaponTarget` view (`foundation/host.ts`): solid/laser/damageable
+/// flags the rail and BFG pierce/acquire gates read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BallisticsWeaponTarget {
+    pub solid: String,
+    pub laser_immune: bool,
+    pub damageable_target: bool,
+    pub bfg_explobox: bool,
+}
+
+/// `WeaponTrajectoryUpdate` (`contracts/weapon-behavior.ts`): replacement
+/// body a weapon-behavior launch hands back for a fresh projectile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallisticsTrajectoryUpdate {
+    pub origin: [f64; 3],
+    pub velocity: [f64; 3],
+    pub angles: [f64; 3],
 }
 
 /// Director/world seam for Q2 ballistics live fire execution.
@@ -264,6 +327,75 @@ pub trait Q2BallisticsHost {
     }
     fn monster_notarget(&self, _actor: u32) -> bool {
         false
+    }
+    /// `inputs[owner].notarget` (`playerNoiseForActor` first gate), distinct
+    /// from the monster-target observation above.
+    fn input_notarget(&self, _actor: u32) -> bool {
+        false
+    }
+    /// `options.mode === "singleplayer"` (rocket debris gate).
+    fn singleplayer(&self) -> bool {
+        !self.deathmatch()
+    }
+    /// `bodies.read(actor) !== null`: a shared body exists for the actor.
+    fn has_body(&self, _actor: u32) -> bool {
+        true
+    }
+    /// `body.ground !== null` (grenade explosion effect choice).
+    fn has_ground(&self, _actor: u32) -> bool {
+        true
+    }
+    /// `entity.skin` (BFG laser-sparks color).
+    fn projectile_skin(&self, _actor: u32) -> i32 {
+        0
+    }
+    /// `game.weaponTarget(actor)` (`Q2WeaponTarget` view, or `None`).
+    fn weapon_target(&self, _actor: u32) -> Option<BallisticsWeaponTarget> {
+        None
+    }
+    /// `hooks.canTarget(attacker, target)` (CTF BFG acquisition gate).
+    fn can_target(&self, _attacker: Option<u32>, _target: u32) -> bool {
+        true
+    }
+    /// `hooks.emit({kind: "invisibility-reveal", actor, until})`.
+    fn reveal_invisibility(&mut self, _actor: u32, _until: f64) {}
+    /// `game.disguiseViolation = {actor, until}` (disguised weapon shot).
+    fn disguise_violation(&mut self, _actor: u32, _until: f64) {}
+    /// `entity.angularVelocity = ...` (grenade tumble, debris spin).
+    fn set_angular_velocity(&mut self, _actor: u32, _velocity: [f64; 3]) {}
+    /// `entity.model = ...` after spawn (BFG blast sprite swap).
+    fn set_model(&mut self, _actor: u32, _model: &str) {}
+    /// `entity.effects &= ~mask` (BFG blast clears the glow bit).
+    fn clear_effects(&mut self, _actor: u32, _mask: i32) {}
+    /// `entity.renderFlags |= flag` (rerelease launcher grenade lock-on).
+    fn set_render_flag(&mut self, _actor: u32, _flag: i32) {}
+    /// `entity.dodgeable = false` after spawn (BFG blast).
+    fn set_dodgeable(&mut self, _actor: u32, _dodgeable: bool) {}
+    /// `entity.touch = null` (spent BFG blast stops touching).
+    fn clear_touch(&mut self, _actor: u32) {}
+    /// `combat.create(...)` with `canTakeDamage` (rocket debris gib piece).
+    fn make_damageable(&mut self, _actor: u32) {}
+    /// `bodies.write(owned, {...body, velocity, ground})` (`fireHit` kick).
+    /// The default preserves origin/angles through `move_entity`.
+    fn write_velocity(&mut self, actor: u32, velocity: [f64; 3], _clear_ground: bool) {
+        let origin = self.body_origin(actor);
+        let angles = self.body_angles(actor);
+        self.move_entity(actor, origin, velocity, angles);
+    }
+    /// `host.weaponBehavior.launch(...)` + `projectTrajectory`: returns the
+    /// replacement body for a player projectile, or `None` to keep the
+    /// ballistic spawn body untouched.
+    fn launch_behavior(
+        &mut self,
+        _projectile: u32,
+        _shooter: u32,
+        _weapon: &str,
+        _role: &str,
+        _origin: [f64; 3],
+        _velocity: [f64; 3],
+        _angles: [f64; 3],
+    ) -> Option<BallisticsTrajectoryUpdate> {
+        None
     }
 }
 
@@ -704,11 +836,46 @@ pub enum BallisticsFire {
     Bfg { damage: f64 },
 }
 
+/// Per-projectile private fields TS keeps on the `Q2Entity` (`owner`/
+/// `damage`/`damageRadius`/`radiusDamage`/`speed`/`spawnflags`/`enemy`/
+/// `timestamp`/`frame`/`touch`). Read by the touch/think arms below.
+#[derive(Clone, Debug)]
+struct ProjectileState {
+    owner: Option<u32>,
+    damage: f64,
+    damage_radius: f64,
+    radius_damage: f64,
+    speed: f64,
+    spawnflags: i32,
+    enemy: Option<u32>,
+    timestamp: f64,
+    frame: i32,
+    touch_enabled: bool,
+}
+
+impl Default for ProjectileState {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            damage: 0.0,
+            damage_radius: 0.0,
+            radius_damage: 0.0,
+            speed: 0.0,
+            spawnflags: 0,
+            enemy: None,
+            timestamp: 0.0,
+            frame: 0,
+            touch_enabled: true,
+        }
+    }
+}
+
 /// Live ballistics state: silencer charges + blaster causes.
 #[derive(Clone, Debug, Default)]
 pub struct Q2BallisticsLive {
     silencer: HashMap<u32, i32>,
     blaster_causes: HashMap<u32, i32>,
+    projectiles: HashMap<u32, ProjectileState>,
 }
 
 impl Q2BallisticsLive {
@@ -725,6 +892,45 @@ impl Q2BallisticsLive {
 
     pub fn silencer_shots(&self, actor: u32) -> i32 {
         *self.silencer.get(&actor).unwrap_or(&0)
+    }
+
+    /// `resetSilencer`.
+    pub fn reset_silencer(&mut self, actor: u32) {
+        self.silencer.remove(&actor);
+    }
+
+    /// Actor-release cleanup (`trackActors` `onRelease` leg for the tables
+    /// this live owns; weapon states/inputs live in `q2_weapons`).
+    pub fn release_actor(&mut self, actor: u32) {
+        self.silencer.remove(&actor);
+        self.blaster_causes.remove(&actor);
+        self.projectiles.remove(&actor);
+    }
+
+    /// `captureProjectiles` (caller remaps actor ids into save ids).
+    pub fn capture_blaster_causes(&self) -> Vec<(u32, i32)> {
+        self.blaster_causes.iter().map(|(actor, means)| (*actor, *means)).collect()
+    }
+
+    /// `restoreProjectiles` table leg (caller remaps save ids back first).
+    pub fn restore_blaster_causes(&mut self, saved: Vec<(u32, i32)>) {
+        self.blaster_causes.clear();
+        for (actor, means) in saved {
+            self.blaster_causes.insert(actor, means);
+        }
+    }
+
+    /// Silencer table for the weapons checkpoint (caller remaps ids).
+    pub fn capture_silencer(&self) -> Vec<(u32, i32)> {
+        self.silencer.iter().map(|(actor, charges)| (*actor, *charges)).collect()
+    }
+
+    /// Restore the silencer table (caller remaps save ids back first).
+    pub fn restore_silencer(&mut self, saved: Vec<(u32, i32)>) {
+        self.silencer.clear();
+        for (actor, charges) in saved {
+            self.silencer.insert(actor, charges);
+        }
     }
 
     /// `playerNoise` gate plus silencer debit.
@@ -801,16 +1007,19 @@ impl Q2BallisticsLive {
         q2_actor_shot_mask(host.edition_rerelease(), host.players_collide(owner)) as i32
     }
 
-    /// `playerNoise` live execution over the host noise seam.
+    /// `playerNoiseForActor` live execution over the host noise seam:
+    /// rerelease weapon shots reveal (0.4 s silenced, 2 s loud) and debit
+    /// the silencer before the deathmatch/notarget gates; a disguised
+    /// weapon shot records the violation, then still makes noise.
     pub fn player_noise(&mut self, host: &mut dyn Q2BallisticsHost, owner: u32, origin: [f64; 3], kind: &str) {
         if !host.is_live(owner) || !host.is_player(owner) {
             return;
         }
         let charges = self.silencer_shots(owner);
-        let rerelease = host.edition_rerelease();
         if kind == "weapon" {
-            if rerelease {
-                let _ = self.silencer_shots(owner);
+            if host.edition_rerelease() {
+                let until = host.now() + if charges > 0 { SILENCER_REVEAL_QUIET } else { SILENCER_REVEAL_LOUD };
+                host.reveal_invisibility(owner, until);
             }
             if charges > 0 {
                 if let Some(v) = self.silencer.get_mut(&owner) {
@@ -819,7 +1028,7 @@ impl Q2BallisticsLive {
                 return;
             }
         }
-        if host.deathmatch() || host.monster_notarget(owner) {
+        if host.deathmatch() || host.input_notarget(owner) {
             return;
         }
         let disguised = (host.entity_flags(owner) & FL_DISGUISED) != 0;
@@ -827,10 +1036,20 @@ impl Q2BallisticsLive {
             if kind != "weapon" {
                 return;
             }
+            host.disguise_violation(owner, host.now() + DISGUISE_TARGET_WINDOW);
         } else if host.monster_notarget(owner) {
             return;
         }
         host.noise(owner, origin, kind == "impact");
+    }
+
+    /// `impactNoise`: an ownerless projectile is silent.
+    fn impact_noise_for(&mut self, host: &mut dyn Q2BallisticsHost, projectile: u32) {
+        let Some(owner) = self.projectiles.get(&projectile).and_then(|state| state.owner) else {
+            return;
+        };
+        let origin = host.body_origin(projectile);
+        self.player_noise(host, owner, origin, "impact");
     }
 
     /// `checkDodge` live execution: classic-only, facing dot, trace miss distance.
@@ -849,7 +1068,7 @@ impl Q2BallisticsLive {
         ];
         let trace = host.trace(start, end, Some(owner), mask, &[]);
         let Some(target) = trace.hit_actor else { return };
-        if !host.is_monster(target) || host.health(target) <= 0.0 {
+        if !host.is_monster(target) || host.health(target) <= 0.0 || !host.has_body(target) {
             return;
         }
         let body_origin = host.body_origin(owner);
@@ -868,7 +1087,7 @@ impl Q2BallisticsLive {
         }
         let traced = ((trace.end[0] - start[0]).powi(2) + (trace.end[1] - start[1]).powi(2) + (trace.end[2] - start[2]).powi(2)).sqrt();
         let (_, max) = host.body_bounds(target);
-        let eta = check_dodge_eta(traced, max[0].abs(), speed);
+        let eta = check_dodge_eta(traced, max[0], speed);
         host.dodge(target, owner, eta, &trace);
     }
 
@@ -912,14 +1131,14 @@ impl Q2BallisticsLive {
             if trace.fraction == 1.0 {
                 break;
             }
-            if ((trace.contents & WATER_MASK as i32) != 0) && ((mask & WATER_MASK as i32) != 0) {
+            if ((trace_contents(&trace) & WATER_MASK as i32) != 0) && ((mask & WATER_MASK as i32) != 0) {
                 water_start = Some(trace.end);
                 let dist = ((start[0] - trace.end[0]).powi(2) + (start[1] - trace.end[1]).powi(2) + (start[2] - trace.end[2]).powi(2)).sqrt();
                 if dist != 0.0 {
-                    let c = trace.contents;
+                    let c = trace_contents(&trace);
                     let brown_name = if rerelease { trace.surface_name == "brwater" } else { trace.surface_name == "*brwater" };
                     let color = water_color(c as i64, brown_name, true);
-                    host.emit_effect("splash", trace.end, trace.normal, 8, color);
+                    host.emit_effect("splash", trace.end, trace_normal(&trace), 8, color);
                     let dir_vec = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
                     end = spread_endpoint_from(host, trace.end, dir_vec, 2.0, h_spread, v_spread);
                 }
@@ -935,8 +1154,8 @@ impl Q2BallisticsLive {
             if (rerelease || !sky_hit) && can_hurt {
                 let target = actor.unwrap();
                 let weapon = weapon_for_mod(modu);
-                host.deal_damage(target, owner, owner, damage, kick, direction, trace.end, trace.normal, modu, 16, weapon);
-                if rerelease && ((trace.contents & 0x4000000) != 0 || (host.is_monster(target) && host.health(target) <= 0.0)) {
+                host.deal_damage(target, owner, owner, damage, kick, direction, trace.end, trace_normal(&trace), modu, 16, weapon);
+                if rerelease && ((trace_contents(&trace) & 0x4000000) != 0 || (host.is_monster(target) && host.health(target) <= 0.0)) {
                     if !excluded.contains(&target) {
                         if excluded.len() >= PIERCE_CAP {
                             break;
@@ -946,7 +1165,7 @@ impl Q2BallisticsLive {
                     }
                 }
             } else if !sky_hit {
-                host.emit_effect(impact, trace.end, trace.normal, 0, 0);
+                host.emit_effect(impact, trace.end, trace_normal(&trace), 0, 0);
                 self.player_noise(host, owner, trace.end, "impact");
             }
             break;
@@ -1021,21 +1240,25 @@ impl Q2BallisticsLive {
             if trace.fraction == 1.0 {
                 break;
             }
-            if ((trace.contents as i32) & mask & (8 | 16)) != 0 {
+            if (trace_contents(&trace) & mask & (8 | 16)) != 0 {
                 mask &= !(8 | 16);
                 water = true;
             } else {
                 let Some(actor) = trace.hit_actor else { break };
-                let pierce = host.is_monster(actor) || host.is_player(actor) || {
-                    // host seam for solid: default box check via entity flags fallback.
-                    // Real host overrides with solid/weaponTarget reads; here fall back to flags.
-                    false
-                };
-                // Rerelease extended pierce uses host helpers where available.
-                let pierce = pierce || (host.edition_rerelease() && (false));
                 if actor != owner && host.can_take_damage(actor) {
-                    host.deal_damage(actor, owner, owner, damage, kick, direction, trace.end, trace.normal, crate::q2_weapons::mod_value("railgun").unwrap_or(11), 0, Some("q2:weapon_railgun"));
+                    host.deal_damage(actor, owner, owner, damage, kick, direction, trace.end, trace_normal(&trace), crate::q2_weapons::mod_value("railgun").unwrap_or(11), 0, Some("q2:weapon_railgun"));
                 }
+                let target_view = host.weapon_target(actor);
+                let pierce = rail_pierces(
+                    host.is_monster(actor),
+                    host.is_player(actor),
+                    target_view.as_ref().map(|view| view.solid == "box").unwrap_or(false),
+                    host.edition_rerelease(),
+                    target_view.as_ref().map(|view| view.damageable_target).unwrap_or(false),
+                    target_view.as_ref().map(|view| view.solid == "none").unwrap_or(false),
+                    target_view.as_ref().map(|view| view.solid == "trigger").unwrap_or(false),
+                    !host.is_live(actor),
+                );
                 if !pierce || excluded.contains(&actor) {
                     break;
                 }
@@ -1061,7 +1284,10 @@ impl Q2BallisticsLive {
     /// `fireHit`: monster melee/hit. Returns true when a hurt target was hit.
     pub fn fire_hit(&self, host: &mut dyn Q2BallisticsHost, self_actor: u32, enemy: Option<u32>, aim: [f64; 3], damage: f64, kick: f64) -> bool {
         let Some(enemy) = enemy else { panic!("Q2 fireHit requires an enemy"); };
-        let Some(target_body) = Some(host.body_origin(enemy)) else { return false; };
+        if !host.has_body(enemy) {
+            return false;
+        }
+        let target_body = host.body_origin(enemy);
         let body_origin = host.body_origin(self_actor);
         let (bmin, bmax) = host.body_bounds(enemy);
         let delta = [target_body[0] - body_origin[0], target_body[1] - body_origin[1], target_body[2] - body_origin[2]];
@@ -1082,10 +1308,12 @@ impl Q2BallisticsLive {
         if range > aim[0] {
             return false;
         }
-        let inside = side > bmin[0] && side < bmax[0];
-        if inside {
+        // TS tests the aim side against the attacker's own x-extent, then
+        // clamps/trims against the target's extent.
+        let (self_bounds_min, self_bounds_max) = host.body_bounds(self_actor);
+        if side > self_bounds_min[0] && side < self_bounds_max[0] {
             if !rerelease {
-                range -= bmax[0].abs();
+                range -= bmax[0];
             }
         } else if side < 0.0 {
             side = bmin[0];
@@ -1099,8 +1327,9 @@ impl Q2BallisticsLive {
                 min[2].max(max[2].min(body_origin[2])),
             ]
         } else {
-            let t = if (delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2]).sqrt() == 0.0 { 0.0 } else { range / ((delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2]).sqrt()) };
-            [body_origin[0] + delta[0]*t, body_origin[1] + delta[1]*t, body_origin[2] + delta[2]*t]
+            // TS: `add(body.origin, scale(delta, range))` with the raw
+            // (unnormalized) origin delta.
+            [body_origin[0] + delta[0] * range, body_origin[1] + delta[1] * range, body_origin[2] + delta[2] * range]
         };
         let mut target = enemy;
         let mask = self.shot_mask_dyn(host, self_actor);
@@ -1134,11 +1363,15 @@ impl Q2BallisticsLive {
         if !host.is_monster(target) && !host.is_player(target) {
             return false;
         }
-        // velocity nudge on the enemy (host seam).
-        let kicked = hit_kick(host.body_velocity(enemy), [impact[0]-target_body[0], impact[1]-target_body[1], impact[2]-target_body[2]], kick);
-        // host seam for velocity write: no direct API; director owns it, so we surface via
-        // a best-effort effect that hosts can observe. The velocity itself stays in the host.
-        let _ = kicked;
+        // Push the enemy away from the impact around its current centroid.
+        if let Some(center) = centroid(host, enemy) {
+            let kicked = hit_kick(
+                host.body_velocity(enemy),
+                [center[0] - impact[0], center[1] - impact[1], center[2] - impact[2]],
+                kick,
+            );
+            host.write_velocity(enemy, kicked, kicked[2] > 0.0);
+        }
         true
     }
 
@@ -1155,6 +1388,7 @@ impl Q2BallisticsLive {
         clip_mask: i32,
     ) -> u32 {
         let actor = host.create_projectile(classname, owner, start, direction, speed, model, effects, clip_mask);
+        self.projectiles.insert(actor, ProjectileState { owner: Some(owner), speed, ..ProjectileState::default() });
         if host.edition_rerelease() {
             host.mark_dodgeable(actor);
         }
@@ -1166,6 +1400,72 @@ impl Q2BallisticsLive {
     fn loop_sound(&self, host: &mut dyn Q2BallisticsHost, projectile: u32, path: &str, start: bool) {
         let origin = host.body_origin(projectile);
         host.emit_sound(projectile, origin, path, if start { "start" } else { "stop" });
+    }
+
+    /// `game.move(entity, changes)`: apply only the given body fields,
+    /// preserving the rest through the host body reads.
+    fn move_partial(
+        &self,
+        host: &mut dyn Q2BallisticsHost,
+        actor: u32,
+        origin: Option<[f64; 3]>,
+        velocity: Option<[f64; 3]>,
+        angles: Option<[f64; 3]>,
+    ) {
+        let origin = origin.unwrap_or_else(|| host.body_origin(actor));
+        let velocity = velocity.unwrap_or_else(|| host.body_velocity(actor));
+        let angles = angles.unwrap_or_else(|| host.body_angles(actor));
+        host.move_entity(actor, origin, velocity, angles);
+    }
+
+    /// `launchBehavior`: player projectiles may be re-aimed by the host
+    /// weapon-behavior port; a returned body replaces the spawn body.
+    fn launch_behavior(
+        &self,
+        host: &mut dyn Q2BallisticsHost,
+        projectile: u32,
+        weapon: &str,
+        role: &str,
+    ) -> Option<BallisticsTrajectoryUpdate> {
+        let owner = self.projectiles.get(&projectile).and_then(|state| state.owner)?;
+        if !host.is_player(owner) {
+            return None;
+        }
+        let origin = host.body_origin(projectile);
+        let velocity = host.body_velocity(projectile);
+        let angles = host.body_angles(projectile);
+        let update = host.launch_behavior(projectile, owner, weapon, role, origin, velocity, angles)?;
+        host.move_entity(projectile, update.origin, update.velocity, update.angles);
+        Some(update)
+    }
+
+    /// `bfgTarget`: monsters/players always; exploboxes always; plain
+    /// damageable targets only in the rerelease.
+    fn bfg_target(&self, host: &dyn Q2BallisticsHost, actor: u32) -> bool {
+        if host.is_monster(actor) || host.is_player(actor) {
+            return true;
+        }
+        let Some(view) = host.weapon_target(actor) else {
+            return false;
+        };
+        view.bfg_explobox || (host.edition_rerelease() && view.damageable_target)
+    }
+
+    /// `bfgAmbient`: a random short lightning arc off the blast (rerelease).
+    fn bfg_ambient(&self, host: &mut dyn Q2BallisticsHost, actor: u32) {
+        let theta = host.random() * 2.0 * std::f64::consts::PI;
+        let phi = (host.random() * 2.0 - 1.0).acos();
+        let direction = [phi.sin() * theta.cos(), phi.sin() * theta.sin(), phi.cos()];
+        let start = host.body_origin(actor);
+        let end = [
+            start[0] + direction[0] * BFG_AMBIENT_RANGE,
+            start[1] + direction[1] * BFG_AMBIENT_RANGE,
+            start[2] + direction[2] * BFG_AMBIENT_RANGE,
+        ];
+        let trace = host.trace(start, end, Some(actor), 1 | 16 | 8, &[]);
+        if trace.fraction < 1.0 {
+            host.emit_beam("bfg-lightning", Some(actor), start, trace.end, BFG_LIGHTNING_DURATION);
+        }
     }
 
     /// `fireBlaster` live execution.
@@ -1184,11 +1484,16 @@ impl Q2BallisticsLive {
         let dir = if !host.edition_rerelease() { normalize3(direction) } else { direction };
         let clip = self.shot_mask_dyn(host, owner);
         let bolt = self.projectile_for_actor(host, owner, "bolt", start, dir, speed, BLASTER_MODEL, effects, clip);
+        if let Some(state) = self.projectiles.get_mut(&bolt) {
+            state.damage = damage;
+        }
         self.blaster_causes.insert(bolt, means);
         host.schedule(bolt, BLASTER_LIFETIME, "free");
         host.solid(bolt, "box");
         host.motion(bolt, "fly-missile");
+        let trajectory = self.launch_behavior(host, bolt, if hyper { "q2:weapon_hyperblaster" } else { "q2:weapon_blaster" }, "bolt");
         let launch_origin = host.body_origin(bolt);
+        let launch_direction = trajectory.map(|update| normalize3(update.velocity)).unwrap_or(dir);
         host.show(bolt);
         self.loop_sound(host, bolt, BLASTER_LOOP, true);
         self.check_dodge(host, owner, start, dir, speed);
@@ -1196,12 +1501,12 @@ impl Q2BallisticsLive {
         let trace = host.trace(owner_origin, launch_origin, Some(bolt), clip, &[]);
         let rerelease = host.edition_rerelease();
         if trace.fraction < 1.0 {
-            let push = bolt_pushback(!rerelease, launch_origin, dir, trace.end, trace.normal);
-            host.move_entity(bolt, push, [0.0,0.0,0.0], [0.0,0.0,0.0]);
-            let plane = if !rerelease { Some([0.0,0.0,0.0]) } else { Some(trace.normal) };
+            let push = bolt_pushback(!rerelease, launch_origin, launch_direction, trace.end, trace_normal(&trace));
+            self.move_partial(host, bolt, Some(push), None, None);
+            let plane = if !rerelease { [0.0, 0.0, 0.0] } else { trace_normal(&trace) };
             let hit_actor = trace.hit_actor;
-            let sky = trace.is_sky;
-            self.blaster_impact(host, bolt, hit_actor, plane.unwrap_or([0.0,0.0,0.0]), !rerelease && sky);
+            let sky = rerelease && trace.is_sky;
+            self.blaster_impact(host, bolt, hit_actor, plane, sky);
         }
         bolt
     }
@@ -1255,21 +1560,46 @@ impl Q2BallisticsLive {
         let classname = grenade_classname(rerelease, hand);
         let effects = grenade_effects(rerelease, monster, hand) as i32;
         let grenade = self.projectile_for_actor(host, owner, classname, start, direction, speed, model, effects, clip_mask);
+        if let Some(state) = self.projectiles.get_mut(&grenade) {
+            state.damage = damage;
+            state.damage_radius = radius as f64;
+            state.spawnflags = grenade_spawnflags(hand, held);
+        }
         // velocity bias
         let angles = vector_to_angles_native(direction);
         let (_fwd, right, up) = angle_vectors_native(angles);
         let up = up;
         let right = right;
         let gravity_scale = grenade_gravity(rerelease, owner_gravity);
-        let up_bias = adjustment.map(|a| a.up).unwrap_or_else(|| (200.0 + (host.random()*2.0-1.0)*10.0) * gravity_scale);
-        let right_bias = adjustment.map(|a| a.right).unwrap_or((host.random()*2.0-1.0)*10.0);
+        let up_bias = adjustment.map(|a| a.up).unwrap_or_else(|| 200.0 + (host.random() * 2.0 - 1.0) * 10.0) * gravity_scale;
+        let right_bias = adjustment.map(|a| a.right).unwrap_or((host.random() * 2.0 - 1.0) * 10.0);
         let vel = [
             direction[0]*speed + up[0]*up_bias + right[0]*right_bias,
             direction[1]*speed + up[1]*up_bias + right[1]*right_bias,
             direction[2]*speed + up[2]*up_bias + right[2]*right_bias,
         ];
-        host.move_entity(grenade, start, vel, [0.0,0.0,0.0]);
+        self.move_partial(host, grenade, None, Some(vel), None);
+        let angular = if rerelease {
+            if hand || monster {
+                [
+                    (host.random() * 2.0 - 1.0) * 360.0,
+                    (host.random() * 2.0 - 1.0) * 360.0,
+                    (host.random() * 2.0 - 1.0) * 360.0,
+                ]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        } else {
+            [300.0, 300.0, 300.0]
+        };
+        host.set_angular_velocity(grenade, angular);
         if rerelease && !hand && !monster {
+            if let Some(state) = self.projectiles.get_mut(&grenade) {
+                state.timestamp = host.now() + timer;
+            }
+            host.set_render_flag(grenade, 1);
+            let velocity_angles = vector_to_angles_native(host.body_velocity(grenade));
+            self.move_partial(host, grenade, None, None, Some(velocity_angles));
             host.schedule(grenade, host.frame_seconds(), "grenade_update");
         } else {
             host.schedule(grenade, timer.max(0.0), "grenade_explode");
@@ -1285,6 +1615,7 @@ impl Q2BallisticsLive {
         }
         host.solid(grenade, "box");
         host.motion(grenade, "bounce");
+        let _ = self.launch_behavior(host, grenade, if hand { "q2:ammo_grenades" } else { "q2:weapon_grenadelauncher" }, "grenade");
         host.show(grenade);
         grenade
     }
@@ -1303,9 +1634,15 @@ impl Q2BallisticsLive {
     ) -> u32 {
         let clip = self.shot_mask_dyn(host, owner);
         let rocket = self.projectile_for_actor(host, owner, "rocket", start, direction, speed, ROCKET_MODEL, ROCKET_EFFECTS, clip);
+        if let Some(state) = self.projectiles.get_mut(&rocket) {
+            state.damage = damage;
+            state.damage_radius = radius as f64;
+            state.radius_damage = radius_damage;
+        }
         host.schedule(rocket, ROCKET_LIFETIME / speed, "free");
         host.solid(rocket, "box");
         host.motion(rocket, "fly-missile");
+        let _ = self.launch_behavior(host, rocket, "q2:weapon_rocketlauncher", "rocket");
         host.show(rocket);
         self.loop_sound(host, rocket, ROCKET_LOOP, true);
         self.check_dodge(host, owner, start, direction, speed);
@@ -1325,103 +1662,427 @@ impl Q2BallisticsLive {
     ) -> u32 {
         let clip = self.shot_mask_dyn(host, owner);
         let bfg = self.projectile_for_actor(host, owner, "bfg blast", start, direction, speed, BFG_MODEL, BFG_EFFECTS, clip);
+        host.set_dodgeable(bfg, false);
+        if let Some(state) = self.projectiles.get_mut(&bfg) {
+            state.damage = damage;
+            state.damage_radius = radius as f64;
+        }
+        self.check_dodge(host, owner, start, direction, speed);
         host.schedule(bfg, host.frame_seconds(), "bfg_think");
         host.solid(bfg, "box");
         host.motion(bfg, "fly-missile");
+        let _ = self.launch_behavior(host, bfg, "q2:weapon_bfg", "energy");
         host.show(bfg);
         self.loop_sound(host, bfg, BFG_LOOP, true);
-        self.check_dodge(host, owner, start, direction, speed);
         bfg
     }
 
-    fn impact_noise(&self, host: &mut dyn Q2BallisticsHost, projectile: u32) {
-        // Direct noise by owner origin.
-        // Host owns owner mapping; we approximate via direct owner id if available.
-        // Callers pass projectile owner via host helper where available.
+    /// `debris`: one timed gib piece burst from a rocket wall hit.
+    fn debris(&self, host: &mut dyn Q2BallisticsHost, source: u32) {
+        let piece = host.create("debris");
+        host.set_model(piece, DEBRIS_MODEL);
+        let origin = host.body_origin(source);
+        let source_velocity = host.body_velocity(source);
+        let rx = host.random() * 2.0 - 1.0;
+        let ry = host.random() * 2.0 - 1.0;
+        let rz = host.random() * 2.0 - 1.0;
+        let velocity = debris_kick(source_velocity, rx, ry, rz);
+        host.move_entity(piece, origin, velocity, [0.0, 0.0, 0.0]);
+        let angular = [host.random() * 600.0, host.random() * 600.0, host.random() * 600.0];
+        host.set_angular_velocity(piece, angular);
+        host.make_damageable(piece);
+        host.motion(piece, "bounce");
+        host.solid(piece, "none");
+        host.show(piece);
+        let lifetime = debris_lifetime(host.random());
+        host.schedule(piece, lifetime, "free");
     }
 
-    /// `grenadeExplode` think.
+    /// `Grenade_Explode` think. The `owner` argument is a fallback for
+    /// host-spawned grenades; state from `fire_grenade` wins when present.
     pub fn grenade_explode(&mut self, host: &mut dyn Q2BallisticsHost, projectile: u32, owner: u32) {
+        let state = self.projectiles.get(&projectile).cloned().unwrap_or_default();
+        let hand = grenade_hand(state.spawnflags);
+        let held = grenade_held(state.spawnflags);
+        let attacker = state.owner.or(Some(owner));
+        self.impact_noise_for(host, projectile);
         let origin = host.body_origin(projectile);
         let velocity = host.body_velocity(projectile);
+        let weapon = if hand { "q2:ammo_grenades" } else { "q2:weapon_grenadelauncher" };
+        if let Some(direct) = state.enemy {
+            if let Some(center) = centroid(host, direct) {
+                let target_origin = host.body_origin(direct);
+                let distance = ((origin[0] - center[0]).powi(2) + (origin[1] - center[1]).powi(2) + (origin[2] - center[2]).powi(2)).sqrt();
+                let points = grenade_direct_points(state.damage, distance) as f64;
+                let direction = [target_origin[0] - origin[0], target_origin[1] - origin[1], target_origin[2] - origin[2]];
+                let direct_mod = if hand {
+                    crate::q2_weapons::mod_value("handGrenade").unwrap_or(15)
+                } else {
+                    crate::q2_weapons::mod_value("grenade").unwrap_or(6)
+                };
+                host.deal_damage(direct, attacker.unwrap_or(projectile), projectile, points, points, direction, origin, [0.0, 0.0, 0.0], direct_mod, 1, Some(weapon));
+            }
+        }
+        host.deal_radius_damage(projectile, attacker, state.damage, state.enemy, state.damage_radius, grenade_explode_mod(hand, held), 0, Some(weapon));
         let wet = (host.point_contents(origin) & WATER_MASK as i32) != 0;
-        let effect_name = if host.body_velocity(projectile) != [0.0,0.0,0.0] && false { "rocket-explosion" } else { "grenade-explosion" };
-        let _ = effect_name;
-        let _ = wet;
-        // Radius damage leg (damage/radius stored host-side; we surface through host seam).
-        // Direct damage uses grenade_direct_points where host provides enemy/center.
-        // Minimal seam call: host owns per-entity damage/radius; we route through radius.
-        host.deal_radius_damage(projectile, Some(owner), 0.0, None, 0.0, 7, 0, None);
+        let base = if host.has_ground(projectile) { "grenade" } else { "rocket" };
+        let effect_name = format!("{base}-explosion{}", if wet { "-water" } else { "" });
+        let effect_origin = [origin[0] + velocity[0] * -0.02, origin[1] + velocity[1] * -0.02, origin[2] + velocity[2] * -0.02];
+        host.emit_effect(&effect_name, effect_origin, [0.0, 0.0, 0.0], 0, 0);
         host.remove(projectile);
+        self.projectiles.remove(&projectile);
     }
 
     /// `blasterImpact` / `blaster_touch`.
     pub fn blaster_impact(&mut self, host: &mut dyn Q2BallisticsHost, projectile: u32, other: Option<u32>, plane: [f64; 3], sky_hit: bool) {
         let Some(means) = self.blaster_causes.get(&projectile).copied() else { panic!("Q2 blaster projectile lost its source cause"); };
-        if Some(other.unwrap_or(0)) == Some(0) && other.is_none() {
-            // no hit actor: treat as world hit
+        let state = self.projectiles.get(&projectile).cloned().unwrap_or_default();
+        if other.is_some() && other == state.owner {
+            return;
         }
         if sky_hit {
             host.remove(projectile);
+            self.blaster_causes.remove(&projectile);
+            self.projectiles.remove(&projectile);
             return;
         }
-        if let Some(other_id) = other {
-            if host.can_take_damage(other_id) {
-                let vel = host.body_velocity(projectile);
-                let point = host.body_origin(projectile);
-                let weapon = if means == crate::q2_weapons::mod_value("hyperblaster").unwrap_or(10) { Some("q2:weapon_hyperblaster") } else { Some("q2:weapon_blaster") };
-                host.deal_damage(other_id, projectile, projectile, host.body_velocity(projectile)[0], 1.0, vel, point, plane, means, 4, weapon);
+        self.impact_noise_for(host, projectile);
+        let hurt = other.filter(|other_id| host.can_take_damage(*other_id));
+        if let Some(other_id) = hurt {
+            let velocity = host.body_velocity(projectile);
+            let origin = host.body_origin(projectile);
+            let weapon = if means == crate::q2_weapons::mod_value("hyperblaster").unwrap_or(10) {
+                Some("q2:weapon_hyperblaster")
+            } else if means == crate::q2_weapons::mod_value("blaster").unwrap_or(1) {
+                Some("q2:weapon_blaster")
             } else {
-                host.emit_effect("blaster", host.body_origin(projectile), plane, 0, 0);
-            }
+                None
+            };
+            host.deal_damage(other_id, state.owner.unwrap_or(projectile), projectile, state.damage, 1.0, velocity, origin, plane, means, 4, weapon);
         } else {
             host.emit_effect("blaster", host.body_origin(projectile), plane, 0, 0);
         }
         host.remove(projectile);
+        self.blaster_causes.remove(&projectile);
+        self.projectiles.remove(&projectile);
     }
 
     pub fn blaster_touch(&mut self, host: &mut dyn Q2BallisticsHost, contact: &Q2ProjectileContact) {
-        self.blaster_impact(host, contact.self_actor, Some(contact.other), contact.plane_normal.unwrap_or([0.0,0.0,0.0]), contact.is_sky);
+        self.blaster_impact(host, contact.self_actor, Some(contact.other), contact.plane_normal.unwrap_or([0.0, 0.0, 0.0]), contact_sky(contact));
     }
 
+    /// `Grenade_Touch`: owner passes through, sky deletes, hard surfaces
+    /// bounce (hand grenades pick a bounce sound at random), hurt targets
+    /// become the direct-hit enemy and detonate the grenade.
     pub fn grenade_touch(&mut self, host: &mut dyn Q2BallisticsHost, contact: &Q2ProjectileContact) {
-        let other = contact.other;
-        let self_id = contact.self_actor;
-        if !host.can_take_damage(other) {
-            let r = host.random();
-            host.sound(self_id, if r > 0.5 { "weapons/hgrenb1a.wav" } else { "weapons/hgrenb2a.wav" });
+        let state = self.projectiles.get(&contact.self_actor).cloned().unwrap_or_default();
+        if Some(contact.other) == state.owner {
             return;
         }
-        self.grenade_explode(host, contact.self_actor, contact.other);
+        if contact_sky(contact) {
+            host.remove(contact.self_actor);
+            self.projectiles.remove(&contact.self_actor);
+            return;
+        }
+        if !host.can_take_damage(contact.other) {
+            let hand = grenade_hand(state.spawnflags);
+            if hand {
+                let path = if host.random() > 0.5 { "weapons/hgrenb1a.wav" } else { "weapons/hgrenb2a.wav" };
+                host.sound(contact.self_actor, path);
+            } else {
+                host.sound(contact.self_actor, "weapons/grenlb1b.wav");
+            }
+            return;
+        }
+        if let Some(entry) = self.projectiles.get_mut(&contact.self_actor) {
+            entry.enemy = Some(contact.other);
+        }
+        self.grenade_explode(host, contact.self_actor, state.owner.unwrap_or(contact.self_actor));
     }
 
+    /// `rocket_touch`: direct damage, single-player wall debris, splash.
     pub fn rocket_touch(&mut self, host: &mut dyn Q2BallisticsHost, contact: &Q2ProjectileContact) {
-        if contact.is_sky {
-            host.remove(contact.self_actor);
+        let state = self.projectiles.get(&contact.self_actor).cloned().unwrap_or_default();
+        if Some(contact.other) == state.owner {
             return;
         }
+        if contact_sky(contact) {
+            host.remove(contact.self_actor);
+            self.projectiles.remove(&contact.self_actor);
+            return;
+        }
+        self.impact_noise_for(host, contact.self_actor);
+        let origin = host.body_origin(contact.self_actor);
+        let velocity = host.body_velocity(contact.self_actor);
+        let plane = contact.plane_normal.unwrap_or([0.0, 0.0, 0.0]);
         if host.can_take_damage(contact.other) {
-            let vel = host.body_velocity(contact.self_actor);
-            let origin = host.body_origin(contact.self_actor);
-            host.deal_damage(contact.other, contact.self_actor, contact.self_actor, 100.0, 0.0, vel, origin, contact.plane_normal.unwrap_or([0.0,0.0,0.0]), crate::q2_weapons::mod_value("rocket").unwrap_or(8), 0, Some("q2:weapon_rocketlauncher"));
+            host.deal_damage(
+                contact.other,
+                state.owner.unwrap_or(contact.self_actor),
+                contact.self_actor,
+                state.damage,
+                0.0,
+                velocity,
+                origin,
+                plane,
+                crate::q2_weapons::mod_value("rocket").unwrap_or(8),
+                0,
+                Some("q2:weapon_rocketlauncher"),
+            );
+        } else if host.singleplayer() && contact.surface_name.is_some() && (contact.surface_native_flags & (8 | 16 | 32 | 64)) == 0 {
+            let count = (host.random() * 5.0).floor() as i32;
+            for _ in 0..count {
+                self.debris(host, contact.self_actor);
+            }
         }
+        host.deal_radius_damage(
+            contact.self_actor,
+            state.owner,
+            state.radius_damage,
+            Some(contact.other),
+            state.damage_radius,
+            crate::q2_weapons::mod_value("rocketSplash").unwrap_or(9),
+            0,
+            Some("q2:weapon_rocketlauncher"),
+        );
+        let wet = (host.point_contents(origin) & WATER_MASK as i32) != 0;
+        let effect_origin = if !host.edition_rerelease() {
+            [origin[0] + velocity[0] * -0.02, origin[1] + velocity[1] * -0.02, origin[2] + velocity[2] * -0.02]
+        } else {
+            [origin[0] + plane[0], origin[1] + plane[1], origin[2] + plane[2]]
+        };
+        host.emit_effect(if wet { "rocket-explosion-water" } else { "rocket-explosion" }, effect_origin, [0.0, 0.0, 0.0], 0, 0);
         host.remove(contact.self_actor);
+        self.projectiles.remove(&contact.self_actor);
     }
 
+    /// `bfg_touch`: blast damage, then the projectile parks as the
+    /// stationary big-explosion that `bfg_explode` pulses.
     pub fn bfg_touch(&mut self, host: &mut dyn Q2BallisticsHost, contact: &Q2ProjectileContact) {
-        if contact.is_sky {
-            host.remove(contact.self_actor);
+        let state = self.projectiles.entry(contact.self_actor).or_default().clone();
+        if !state.touch_enabled {
             return;
         }
-        host.remove(contact.self_actor);
+        if Some(contact.other) == state.owner {
+            return;
+        }
+        if contact_sky(contact) {
+            host.remove(contact.self_actor);
+            self.projectiles.remove(&contact.self_actor);
+            return;
+        }
+        self.impact_noise_for(host, contact.self_actor);
+        let origin = host.body_origin(contact.self_actor);
+        let velocity = host.body_velocity(contact.self_actor);
+        let energy = if host.edition_rerelease() { 4 } else { 0 };
+        if host.can_take_damage(contact.other) {
+            host.deal_damage(
+                contact.other,
+                state.owner.unwrap_or(contact.self_actor),
+                contact.self_actor,
+                BFG_TOUCH_DAMAGE,
+                0.0,
+                velocity,
+                origin,
+                contact.plane_normal.unwrap_or([0.0, 0.0, 0.0]),
+                crate::q2_weapons::mod_value("bfgBlast").unwrap_or(13),
+                energy,
+                Some("q2:weapon_bfg"),
+            );
+        }
+        host.deal_radius_damage(
+            contact.self_actor,
+            state.owner,
+            BFG_TOUCH_DAMAGE,
+            Some(contact.other),
+            BFG_TOUCH_RADIUS,
+            crate::q2_weapons::mod_value("bfgBlast").unwrap_or(13),
+            energy,
+            Some("q2:weapon_bfg"),
+        );
+        host.sound(contact.self_actor, BFG_SOUND);
+        self.loop_sound(host, contact.self_actor, BFG_LOOP, false);
+        if let Some(entry) = self.projectiles.get_mut(&contact.self_actor) {
+            entry.touch_enabled = false;
+            entry.enemy = Some(contact.other);
+            entry.frame = 0;
+        }
+        host.clear_touch(contact.self_actor);
+        host.set_model(contact.self_actor, BFG_BLAST_MODEL);
+        host.clear_effects(contact.self_actor, 8192);
+        let frame_seconds = host.frame_seconds();
+        let parked = [origin[0] + velocity[0] * -frame_seconds, origin[1] + velocity[1] * -frame_seconds, origin[2] + velocity[2] * -frame_seconds];
+        self.move_partial(host, contact.self_actor, Some(parked), Some([0.0, 0.0, 0.0]), None);
+        host.solid(contact.self_actor, "none");
+        host.motion(contact.self_actor, "stationary");
+        host.show(contact.self_actor);
+        host.emit_effect("bfg-bigexplosion", host.body_origin(contact.self_actor), [0.0, 0.0, 0.0], 0, 0);
+        host.schedule(contact.self_actor, BFG_TICK, "bfg_explode");
     }
 
-    pub fn grenade_update(&mut self, _host: &mut dyn Q2BallisticsHost, _actor: u32) {}
+    /// `grenade_think` (`grenadeUpdate`): rerelease launcher grenades fly
+    /// nose-first with roll until the fuse timestamp, then explode.
+    pub fn grenade_update(&mut self, host: &mut dyn Q2BallisticsHost, actor: u32) {
+        let state = self.projectiles.get(&actor).cloned().unwrap_or_default();
+        if host.now() >= state.timestamp {
+            self.grenade_explode(host, actor, state.owner.unwrap_or(actor));
+            return;
+        }
+        let velocity = host.body_velocity(actor);
+        let velocity_squared = velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2];
+        if velocity_squared != 0.0 {
+            let fraction = (velocity_squared / (state.speed * state.speed)).min(1.0);
+            let target = vector_to_angles_native(velocity);
+            let angles = host.body_angles(actor);
+            let next = [
+                lerp_angle_delta(angles[0], target[0], fraction),
+                target[1],
+                angles[2] + host.frame_seconds() * 360.0 * fraction,
+            ];
+            self.move_partial(host, actor, None, None, Some(next));
+        }
+        host.schedule(actor, host.frame_seconds(), "grenade_update");
+    }
+
+    /// `bfg_think`: proximity laser scan, one piercing beam per acquired
+    /// target within 256 units, every 0.1 s.
     pub fn bfg_think(&mut self, host: &mut dyn Q2BallisticsHost, actor: u32) {
+        let state = self.projectiles.get(&actor).cloned().unwrap_or_default();
+        let rerelease = host.edition_rerelease();
+        if rerelease {
+            self.bfg_ambient(host, actor);
+        }
+        let origin = host.body_origin(actor);
+        for target in host.nearby(origin, BFG_NEARBY) {
+            if target == actor || Some(target) == state.owner || !host.can_take_damage(target) || !self.bfg_target(host, target) {
+                continue;
+            }
+            if rerelease && !host.can_target(state.owner, target) {
+                continue;
+            }
+            let Some(center) = centroid(host, target) else { continue };
+            if rerelease && host.trace(origin, center, None, 3, &[]).fraction < 1.0 {
+                continue;
+            }
+            let direction = normalize3([center[0] - origin[0], center[1] - origin[1], center[2] - origin[2]]);
+            let end = [origin[0] + direction[0] * BFG_SCAN_RANGE, origin[1] + direction[1] * BFG_SCAN_RANGE, origin[2] + direction[2] * BFG_SCAN_RANGE];
+            let mut excluded: Vec<u32> = Vec::new();
+            let mut from = origin;
+            let mut ignore: Option<u32> = Some(actor);
+            let mask = bfg_laser_mask(rerelease) as i32;
+            let mut trace: BallisticsTraceResult;
+            loop {
+                trace = host.trace(from, end, ignore, mask, &excluded);
+                if trace.fraction == 1.0 {
+                    break;
+                }
+                let hit = trace.hit_actor;
+                if let Some(hit_id) = hit {
+                    if Some(hit_id) != state.owner && host.can_take_damage(hit_id) {
+                        let laser_immune = host.weapon_target(hit_id).map(|view| view.laser_immune).unwrap_or(false);
+                        if !laser_immune {
+                            host.deal_damage(
+                                hit_id,
+                                state.owner.unwrap_or(actor),
+                                actor,
+                                bfg_laser_damage(host.deathmatch()) as f64,
+                                1.0,
+                                direction,
+                                trace.end,
+                                [0.0, 0.0, 0.0],
+                                crate::q2_weapons::mod_value("bfgLaser").unwrap_or(12),
+                                4,
+                                Some("q2:weapon_bfg"),
+                            );
+                        }
+                    }
+                }
+                let pierces = match hit {
+                    Some(hit_id) => {
+                        host.is_monster(hit_id)
+                            || host.is_player(hit_id)
+                            || (rerelease && host.weapon_target(hit_id).map(|view| view.damageable_target).unwrap_or(false))
+                    }
+                    None => false,
+                };
+                if !pierces {
+                    host.emit_effect("laser-sparks", trace.end, trace_normal(&trace), 4, host.projectile_skin(actor));
+                    break;
+                }
+                let hit_id = hit.unwrap();
+                if excluded.contains(&hit_id) || bfg_pierce_capped(excluded.len(), rerelease) {
+                    break;
+                }
+                excluded.push(hit_id);
+                if !rerelease {
+                    from = trace.end;
+                    ignore = Some(hit_id);
+                }
+            }
+            host.emit_beam("bfg-laser", Some(actor), origin, if rerelease { center } else { trace.end }, 0.0);
+        }
         host.schedule(actor, BFG_TICK, "bfg_think");
     }
+
+    /// `bfg_explode`: frame-0 falloff zap over the blast radius, then four
+    /// inert pulses before the free.
     pub fn bfg_explode(&mut self, host: &mut dyn Q2BallisticsHost, actor: u32) {
-        host.remove(actor);
+        let state = self.projectiles.entry(actor).or_default().clone();
+        let rerelease = host.edition_rerelease();
+        if rerelease {
+            self.bfg_ambient(host, actor);
+        }
+        if state.frame == 0 {
+            let origin = host.body_origin(actor);
+            let velocity = host.body_velocity(actor);
+            for target in host.nearby(origin, state.damage_radius) {
+                if Some(target) == state.owner || !host.can_take_damage(target) || !host.can_damage(target, actor) {
+                    continue;
+                }
+                if let Some(owner) = state.owner {
+                    if host.has_body(owner) && !host.can_damage(target, owner) {
+                        continue;
+                    }
+                }
+                if rerelease && (!self.bfg_target(host, target) || !host.can_target(state.owner, target)) {
+                    continue;
+                }
+                let Some(center) = centroid(host, target) else { continue };
+                let target_origin = host.body_origin(target);
+                let distance = ((origin[0] - center[0]).powi(2) + (origin[1] - center[1]).powi(2) + (origin[2] - center[2]).powi(2)).sqrt();
+                let points = bfg_points(state.damage, distance, state.damage_radius) as f64;
+                if !rerelease {
+                    host.emit_effect("bfg-explosion", target_origin, [0.0, 0.0, 0.0], 0, 0);
+                }
+                host.deal_damage(
+                    target,
+                    state.owner.unwrap_or(actor),
+                    actor,
+                    points,
+                    0.0,
+                    velocity,
+                    if rerelease { center } else { target_origin },
+                    [0.0, 0.0, 0.0],
+                    crate::q2_weapons::mod_value("bfgEffect").unwrap_or(14),
+                    4,
+                    Some("q2:weapon_bfg"),
+                );
+                if rerelease {
+                    host.emit_beam("bfg-zap", Some(actor), origin, center, 0.0);
+                }
+            }
+        }
+        let next_frame = state.frame + 1;
+        if let Some(entry) = self.projectiles.get_mut(&actor) {
+            entry.frame = next_frame;
+        }
+        host.show(actor);
+        if next_frame == 5 {
+            host.schedule(actor, BFG_TICK, "free");
+            self.projectiles.remove(&actor);
+        } else {
+            host.schedule(actor, BFG_TICK, "bfg_explode");
+        }
     }
 }
 
