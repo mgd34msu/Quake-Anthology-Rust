@@ -1244,13 +1244,25 @@ impl SoftwareRenderer {
         Ok(())
     }
 
-    /// `fragmentLighting` in `render/cpu/rasterizer.ts`. Depth resolution
-    /// needs the atlas image carrier; the staged `Q2ShadowAtlas` is
-    /// identity-only, so depth stays None until it grows.
+    /// `fragmentLighting` in `render/cpu/rasterizer.ts`. Resolves the
+    /// depth-atlas carrier (`Q2ShadowAtlas.id` holds the image ordinal)
+    /// through [`CpuImages::depth_image_ordinal`] so shadow visibility
+    /// samples the same pixels `draw_depth_atlas` wrote back via
+    /// `store_depth_pixels_ordinal`.
     pub fn fragment_lighting(&self, batch: &DrawBatch) -> CpuLighting {
+        let depth = match &batch.lighting {
+            BatchLighting::Vertex => None,
+            BatchLighting::Q2World { atlas, .. } => atlas
+                .as_ref()
+                .and_then(|atlas| self.images.depth_image_ordinal(atlas.id as u64).ok()),
+            BatchLighting::Q2ModelShadow { atlas, .. } => self
+                .images
+                .depth_image_ordinal(atlas.id as u64)
+                .ok(),
+        };
         CpuLighting {
             parameters: batch.lighting.clone(),
-            depth: None,
+            depth,
         }
     }
 

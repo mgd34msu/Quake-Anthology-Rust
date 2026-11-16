@@ -14,6 +14,10 @@ use crate::q2_missionpack_bosses::{arsenal_pain, boss5_pain, BOSS5_CLASSNAME};
 use crate::q2_missionpack_frames::missionpack_move;
 use crate::q2_missionpack_species::{species, Species};
 use crate::q2_missionpack_support::{fixbot_pain, FIXBOT_CLASSNAME};
+use crate::q2_overlay_moves::OwnedMove;
+use crate::q2_rerelease_frames::Action;
+use crate::q2_rerelease_module::missionpack_move as rerelease_missionpack_move;
+use crate::q2_rerelease_module::missionpack_moves as rerelease_missionpack_moves;
 
 /// Missionpack selector (`Q2MonsterMissionPack`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,9 +331,11 @@ pub struct MonsterModule {
     pub hints: bool,
 }
 
-/// Assemble the module: register definitions; under rerelease the
-/// fallback definitions switch to `rereleaseMissionPackMoves` (wiring
-/// remainder — the move transform itself is a host concern).
+/// Assemble the module: register definitions. The `edition` is carried
+/// so the rerelease fallback move transform can be applied on demand
+/// through [`MonsterModule::missionpack_move`] /
+/// [`MonsterModule::missionpack_moves`], which call the
+/// `rereleaseMissionPackMoves` overlay in [`crate::q2_rerelease_module`].
 pub fn assemble_monsters(pack: MonsterPack, edition: MonsterEdition) -> MonsterModule {
     let definitions = definitions_for(pack);
     let original_fallbacks = fallback_classnames(&definitions);
@@ -343,16 +349,93 @@ pub fn assemble_monsters(pack: MonsterPack, edition: MonsterEdition) -> MonsterM
     }
 }
 
+/// Hint-path classname claimed by the rogue hints leg of spawn
+/// (`Q2RogueHints::spawn`).
+pub const HINT_PATH_CLASSNAME: &str = "hint_path";
+
+/// Which leg of [`MonsterModule::spawn_execution`] claimed a classname,
+/// in TS dispatch order: hints first, then the base roster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnLeg {
+    /// `Q2RogueHints::spawn` (`hint_path` entities, rogue packs only).
+    Hints,
+    /// The roster spawn (`monsters.spawn`, resolved against the species table).
+    Base,
+}
+
+/// Outcome of [`MonsterModule::spawn_execution`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpawnOutcome {
+    /// Hint-path entity handled by the hints leg; `removed` reports the
+    /// deathmatch leg of `Q2RogueHints::spawn` (entity removed, claim kept).
+    HintPath { removed: bool },
+    /// Monster handled by the base leg.
+    Monster(MonsterInstance),
+}
+
 impl MonsterModule {
     /// Spawn by classname (`Q2MissionPackMonsters::spawn`: hints first,
-    /// then base monsters — here the roster lookup covers both).
+    /// then base monsters).
     pub fn spawn(&self, classname: &str) -> Option<MonsterInstance> {
-        MonsterInstance::spawn(classname).filter(|i| self.definitions.iter().any(|d| d.classname == i.classname))
+        match self.spawn_execution(classname, false) {
+            Some(SpawnOutcome::Monster(instance)) => Some(instance),
+            _ => None,
+        }
     }
 
-    /// Whether the rerelease move transform applies to this classname.
-    pub fn rerelease_moves_apply(&self, classname: &str) -> bool {
+    /// Which leg claims a classname in the `Q2MissionPackMonsters::spawn`
+    /// dispatch (hints first, then the base roster).
+    pub fn spawn_leg(&self, classname: &str) -> Option<SpawnLeg> {
+        if self.hints && classname == HINT_PATH_CLASSNAME {
+            return Some(SpawnLeg::Hints);
+        }
+        if self.definitions.iter().any(|d| d.classname == classname) {
+            return Some(SpawnLeg::Base);
+        }
+        None
+    }
+
+    /// Execute the `Q2MissionPackMonsters::spawn` dispatch: the hints
+    /// leg claims `hint_path` under rogue packs (deathmatch removes the
+    /// entity there), then the base leg spawns the roster definition.
+    /// `deathmatch` is the `game.options.mode` leg of the hints spawn.
+    pub fn spawn_execution(&self, classname: &str, deathmatch: bool) -> Option<SpawnOutcome> {
+        match self.spawn_leg(classname)? {
+            SpawnLeg::Hints => Some(SpawnOutcome::HintPath { removed: deathmatch }),
+            SpawnLeg::Base => MonsterInstance::spawn(classname).map(SpawnOutcome::Monster),
+        }
+    }
+
+    /// Whether the rerelease `rereleaseMissionPackMoves` transform is
+    /// available for this classname: under the rerelease edition only
+    /// the original-source fallback definitions are registered with the
+    /// transformed moves, mirroring the TS registration loop.
+    fn rerelease_transform_applies(&self, classname: &str) -> bool {
         self.edition == MonsterEdition::Rerelease && self.original_fallbacks.contains(&classname)
+    }
+
+    /// Single transformed missionpack move for a classname: the
+    /// `rereleaseMissionPackMoves` overlay (via
+    /// `q2_rerelease_module::missionpack_move`) applied under the
+    /// rerelease edition to fallback classnames. Returns `None` under
+    /// classic, for non-fallback classnames, and when the classic table
+    /// has no row for the move.
+    pub fn missionpack_move(&self, classname: &str, move_name: &str) -> Option<OwnedMove> {
+        if !self.rerelease_transform_applies(classname) {
+            return None;
+        }
+        rerelease_missionpack_move(classname, move_name)
+    }
+
+    /// The full transformed move list for a classname (TS
+    /// `rereleaseMissionPackMoves(definition.classname, definition.moves)`),
+    /// under the same rerelease/fallback gate as
+    /// [`MonsterModule::missionpack_move`].
+    pub fn missionpack_moves(&self, classname: &str) -> Option<Vec<OwnedMove>> {
+        if !self.rerelease_transform_applies(classname) {
+            return None;
+        }
+        rerelease_missionpack_moves(classname)
     }
 
     /// Merged think callback names: roster stand/walk/run/attack + dabeam.
@@ -409,9 +492,27 @@ mod runtime_tests {
         assert!(rogue.hints);
         assert!(rogue.original_fallbacks.contains(&"monster_stalker"));
         assert!(rogue.original_fallbacks.contains(&"monster_widow2"));
-        assert!(rogue.rerelease_moves_apply("monster_stalker"));
-        assert!(!rogue.rerelease_moves_apply("monster_medic"));
-        assert!(!assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic).rerelease_moves_apply("monster_stalker"));
+        // Rerelease edition: fallback classnames expose the transformed
+        // missionpack moves (stalker footsteps, gekk swim range), other
+        // classnames and the classic edition resolve to no overlay.
+        let stalker = rogue.missionpack_move("monster_stalker", "stalker_move_run").unwrap();
+        assert_eq!(stalker.first, 49);
+        assert_eq!(stalker.last, 52);
+        assert_eq!(stalker.frames.len(), 4);
+        assert_eq!(stalker.frames[0].actions, [Action::Name("monster_footstep")]);
+        assert!(stalker.frames[1].actions.is_empty());
+        assert!(rogue.missionpack_move("monster_medic", "medic_move_stand").is_none());
+        assert!(rogue.missionpack_moves("monster_medic").is_none());
+        assert!(rogue.missionpack_moves("monster_stalker").is_some());
+        assert!(assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic)
+            .missionpack_move("monster_stalker", "stalker_move_run")
+            .is_none());
+        let xatrix = assemble_monsters(MonsterPack::Xatrix, MonsterEdition::Rerelease);
+        let swim = xatrix.missionpack_move("monster_gekk", "gekk_move_swim_loop").unwrap();
+        assert_eq!(swim.first, 291);
+        assert_eq!(swim.last, 322);
+        assert_eq!(swim.end, Some("gekk_swim_loop"));
+        assert!(xatrix.missionpack_move("monster_infantry", "infantry_move_stand").is_none());
     }
 
     #[test]
@@ -429,6 +530,20 @@ mod runtime_tests {
         let rogue = assemble_monsters(MonsterPack::Rogue, MonsterEdition::Classic);
         assert!(!rogue.touch_names().is_empty());
         assert_eq!(rogue.combat_rules(), "rogue");
+        // Spawn dispatch executes hints first, then the roster.
+        assert_eq!(rogue.spawn_leg(HINT_PATH_CLASSNAME), Some(SpawnLeg::Hints));
+        assert_eq!(rogue.spawn_leg("monster_stalker"), Some(SpawnLeg::Base));
+        assert_eq!(rogue.spawn_leg("monster_nope"), None);
+        assert_eq!(module.spawn_leg(HINT_PATH_CLASSNAME), None);
+        assert_eq!(
+            rogue.spawn_execution(HINT_PATH_CLASSNAME, true),
+            Some(SpawnOutcome::HintPath { removed: true })
+        );
+        assert!(matches!(
+            rogue.spawn_execution(HINT_PATH_CLASSNAME, false),
+            Some(SpawnOutcome::HintPath { removed: false })
+        ));
+        assert_eq!(rogue.spawn_execution("monster_nope", false), None);
     }
 
     fn spawn_definition_len(module: &MonsterModule) -> usize {

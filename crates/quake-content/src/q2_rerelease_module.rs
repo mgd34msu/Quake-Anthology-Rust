@@ -9,8 +9,10 @@
 //! tables (`q2_rerelease_species`) and frame tables
 //! (`q2_rerelease_frames`). The live player/goal/trigger authorities
 //! are host-owned; this module implements the complete in-crate
-//! definition assembly and spawn dispatch against minimal traits.
+//! definition assembly, spawn dispatch, live pickup policy and spawn
+//! order execution, and the flashlight/compass item legs.
 
+use crate::q2_rerelease_entities::{flashlight_sound, toggle_flashlight_flags, toggle_flashlight_noop};
 use crate::q2_rerelease_frames::rerelease_move;
 use crate::q2_rerelease_species::{species, Species};
 
@@ -190,10 +192,34 @@ pub fn spawn_order(classname: &str) -> SpawnOrder {
 
 /// Whether module spawn handles a classname (species + stand + target).
 pub fn module_spawn(classname: &str, deathmatch: bool) -> bool {
+    execute_spawn(classname, deathmatch).is_some()
+}
+
+/// Outcome of [`execute_spawn`]: which leg of the
+/// `registerQ2RereleaseMonsters` spawn closure
+/// (`rereleaseTankStandModule.spawn || actor.targets.spawn ||
+/// monsters.spawn`) claimed the classname, in dispatch order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpawnExecution {
+    /// `rereleaseTankStandModule::spawn` claimed the classname.
+    TankStand(TankStandOutcome),
+    /// `actor.targets::spawn` claimed the classname (`target_actor`).
+    ActorTarget,
+    /// `monsters.spawn` claimed the classname against the full roster.
+    Base(&'static Species),
+}
+
+/// Execute the rerelease monster spawn dispatch: tank stand first,
+/// then actor targets, then the base monster definition (first
+/// claimant wins, mirroring the TS `||` chain). `deathmatch` is the
+/// `game.options.mode` leg of the tank-stand spawn (entity removed).
+/// The base leg resolves against the full roster
+/// ([`full_definitions`]), including the chick/boss5 fallbacks.
+pub fn execute_spawn(classname: &str, deathmatch: bool) -> Option<SpawnExecution> {
     match spawn_order(classname) {
-        SpawnOrder::TankStand => tank_stand_spawn(classname, deathmatch).is_some(),
-        SpawnOrder::ActorTarget => true,
-        SpawnOrder::Base => species(classname).is_some(),
+        SpawnOrder::TankStand => tank_stand_spawn(classname, deathmatch).map(SpawnExecution::TankStand),
+        SpawnOrder::ActorTarget => Some(SpawnExecution::ActorTarget),
+        SpawnOrder::Base => species_or_fallback(classname).map(SpawnExecution::Base),
     }
 }
 
@@ -393,6 +419,103 @@ pub fn keep_after_pickup(instanced: bool, spawnflags: i32) -> bool {
     instanced && (spawnflags & 0x20000) == 0
 }
 
+// ---------------------------------------------------------------------------
+// Pickup-policy execution (`Q2RereleaseModule: Q2PickupPolicy`):
+// `canPickup` / `beforePickup` / `afterPickup` / `beforeTargets` /
+// `keepAfterPickup` over the module's `pickedUpBy` / `pickupMessages`
+// maps. Pure state machine keyed by item actor slot (ints, matching the
+// existing [`can_pickup`] slot kernels); the host owns emission and
+// entity mutation.
+// ---------------------------------------------------------------------------
+
+/// Stateful pickup policy (`pickedUpBy`, `pickupMessages`).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct PickupPolicyState {
+    /// Item actor slot -> player slots that already picked it up.
+    pub picked_up_by: Vec<(i32, Vec<i32>)>,
+    /// Item actor slot -> stashed pickup message (`beforePickup`).
+    pub pickup_messages: Vec<(i32, String)>,
+}
+
+/// Outcome of [`PickupPolicyState::before_targets`]: the bonus alpha
+/// applied to the picker plus the instanced centerprint text, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BeforeTargetsOutcome {
+    pub bonus_alpha: f64,
+    pub centerprint: Option<String>,
+}
+
+impl PickupPolicyState {
+    fn picked_slots(&self, actor: i32) -> &[i32] {
+        self.picked_up_by
+            .iter()
+            .find(|(a, _)| *a == actor)
+            .map(|(_, slots)| slots.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// `canPickup`: instanced picks are per-player-slot after the first.
+    pub fn can_pickup(&self, instanced: bool, actor: i32, slot: i32) -> bool {
+        can_pickup(instanced, self.picked_slots(actor), slot)
+    }
+
+    /// `beforePickup`: reject non-pickable entities; otherwise stash
+    /// the message under instanced/deathmatch so `afterPickup` can
+    /// restore it. Returns whether the pickup proceeds.
+    pub fn before_pickup(&mut self, instanced: bool, deathmatch: bool, actor: i32, slot: i32, message: &str) -> bool {
+        if !self.can_pickup(instanced, actor, slot) {
+            return false;
+        }
+        if stash_pickup_message(instanced, deathmatch) {
+            self.pickup_messages.push((actor, message.to_string()));
+        }
+        true
+    }
+
+    /// `afterPickup`: restore and clear the stashed message, if any.
+    pub fn after_pickup(&mut self, actor: i32) -> Option<String> {
+        let entry = self.pickup_messages.iter().position(|(a, _)| *a == actor)?;
+        Some(self.pickup_messages.remove(entry).1)
+    }
+
+    /// `beforeTargets`: record the instanced pickup and produce the
+    /// picker outcome (bonus alpha always; centerprint text under
+    /// instanced when the entity carries a message).
+    pub fn before_targets(&mut self, instanced: bool, actor: i32, slot: i32, message: &str) -> BeforeTargetsOutcome {
+        let centerprint = if instanced {
+            let entry = self.picked_up_by.iter_mut().find(|(a, _)| *a == actor);
+            let slots = match entry {
+                Some((_, slots)) => slots,
+                None => {
+                    self.picked_up_by.push((actor, Vec::new()));
+                    &mut self.picked_up_by.last_mut().expect("pushed").1
+                }
+            };
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+            if message.is_empty() { None } else { Some(message.to_string()) }
+        } else {
+            None
+        };
+        BeforeTargetsOutcome { bonus_alpha: PICKUP_BONUS_ALPHA, centerprint }
+    }
+
+    /// `keepAfterPickup`: instanced without the `0x20000` spawnflag.
+    pub fn keep_after_pickup(&self, instanced: bool, spawnflags: i32) -> bool {
+        keep_after_pickup(instanced, spawnflags)
+    }
+
+    /// `publishItemVisibility`: actors whose items are hidden from `slot`.
+    pub fn visibility_hidden_actors(&self, slot: i32) -> Vec<i32> {
+        self.picked_up_by
+            .iter()
+            .filter(|(_, slots)| slots.contains(&slot))
+            .map(|(actor, _)| *actor)
+            .collect()
+    }
+}
+
 /// Merged think callbacks: base roster moves + tank stand.
 pub fn think_callbacks() -> Vec<&'static str> {
     vec!["stand", "walk", "run", "attack", TANK_STAND_THINK]
@@ -537,6 +660,76 @@ pub fn compass_given(use_q2_inventory: bool, deathmatch: bool) -> bool {
     use_q2_inventory && !deathmatch
 }
 
+// ---------------------------------------------------------------------------
+// Special-item legs (`item_flashlight` / `item_compass` registration rows
+// in `createQ2RereleaseModule`): pickup gates and use toggles. The
+// flashlight flag/sound writes delegate to the engine seams in
+// `q2_rerelease_entities` (`toggle_flashlight_flags`,
+// `flashlight_sound`); the compass use decision delegates to the
+// compass path kernels above ([`compass_advance`], [`compass_redraw_ok`]).
+// ---------------------------------------------------------------------------
+
+/// `item_flashlight` pickup gate: only when the player owns none and
+/// the inventory give succeeds (`count == 0 && give > 0`).
+pub fn flashlight_pickup(has_count: i32, give_result: i32) -> bool {
+    has_count == 0 && give_result > 0
+}
+
+/// `item_flashlight` use: toggle the stored state (`!current`).
+pub fn flashlight_use(current: bool) -> bool {
+    !current
+}
+
+/// Apply a flashlight toggle to the entity flags (engine seam).
+pub fn flashlight_flags(flags: i32, enabled: bool) -> i32 {
+    toggle_flashlight_flags(flags, enabled)
+}
+
+/// Whether a flashlight toggle is a no-op (state already matches).
+pub fn flashlight_noop(current: bool, enabled: bool) -> bool {
+    toggle_flashlight_noop(current, enabled)
+}
+
+/// Flashlight toggle sound path (engine seam).
+pub fn flashlight_toggle_sound(enabled: bool) -> &'static str {
+    flashlight_sound(enabled)
+}
+
+/// `item_compass` pickup gate: never picked up as a world item.
+pub fn compass_pickup() -> bool {
+    COMPASS_PICKUP
+}
+
+/// Compass use leg (`useCompass`): which branch executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompassUse {
+    /// No POI: print `$no_valid_poi`.
+    NoPoi,
+    /// Navigation path found: draw the compass path.
+    Path,
+    /// No path: send the POI marker with the help-marker sound.
+    MarkerOnly,
+}
+
+/// Resolve the `useCompass` branch from POI presence and path
+/// availability (`poi === null` / `path.kind === "path"` non-empty).
+pub fn compass_use(poi_present: bool, path_point_count: usize) -> CompassUse {
+    if !poi_present {
+        return CompassUse::NoPoi;
+    }
+    if path_point_count == 0 {
+        return CompassUse::MarkerOnly;
+    }
+    CompassUse::Path
+}
+
+/// Compass path start index after capping at [`COMPASS_PATH_CAP`] and
+/// advancing while points stay within [`COMPASS_ADVANCE_RANGE`]
+/// (`useCompass` index walk).
+pub fn compass_path_index(points: usize, within_range: impl Fn(usize) -> bool) -> usize {
+    compass_advance(points.min(COMPASS_PATH_CAP), 0, within_range)
+}
+
 /// `afterPlayerFrames` level-time advance gate: host (slot 0) connected
 /// while playing.
 pub fn advance_level_time(playing: bool, host_connected: bool) -> bool {
@@ -654,6 +847,59 @@ pub fn assemble_rerelease_module() -> RereleaseModule {
     }
 }
 
+impl RereleaseModule {
+    /// Live spawn dispatch (`Q2RereleaseModule::spawn` via the
+    /// `registerQ2RereleaseMonsters` closure): executes the
+    /// tank-stand / actor-target / base order. The module's own
+    /// `spawn` override chains q64/lights/goals/triggers/entities
+    /// first (see [`SPAWN_DISPATCH_ORDER`]); this entry executes the
+    /// monster leg after them. `deathmatch` is the tank-stand
+    /// removal leg of `game.options.mode`.
+    pub fn execute_spawn(&self, classname: &str, deathmatch: bool) -> Option<SpawnExecution> {
+        execute_spawn(classname, deathmatch)
+    }
+
+    /// Live pickup policy (`Q2RereleaseModule: Q2PickupPolicy`) over
+    /// an explicit [`PickupPolicyState`]: `canPickup`.
+    pub fn can_pickup(&self, policy: &PickupPolicyState, instanced: bool, actor: i32, slot: i32) -> bool {
+        policy.can_pickup(instanced, actor, slot)
+    }
+
+    /// Live `beforePickup` execution: rejects non-pickable entities,
+    /// otherwise stashes the message. Returns whether it proceeds.
+    pub fn before_pickup(&self, policy: &mut PickupPolicyState, instanced: bool, deathmatch: bool, actor: i32, slot: i32, message: &str) -> bool {
+        policy.before_pickup(instanced, deathmatch, actor, slot, message)
+    }
+
+    /// Live `afterPickup` execution: restores the stashed message.
+    pub fn after_pickup(&self, policy: &mut PickupPolicyState, actor: i32) -> Option<String> {
+        policy.after_pickup(actor)
+    }
+
+    /// Live `beforeTargets` execution: records the instanced pickup
+    /// and returns the picker outcome.
+    pub fn before_targets(&self, policy: &mut PickupPolicyState, instanced: bool, actor: i32, slot: i32, message: &str) -> BeforeTargetsOutcome {
+        policy.before_targets(instanced, actor, slot, message)
+    }
+
+    /// Live `keepAfterPickup` execution.
+    pub fn keep_after_pickup(&self, policy: &PickupPolicyState, instanced: bool, spawnflags: i32) -> bool {
+        policy.keep_after_pickup(instanced, spawnflags)
+    }
+
+    /// Flashlight item leg: pickup gate (`flashlight_pickup`) and use
+    /// toggle (`flashlight_use`) through the engine flag/sound seams.
+    pub fn flashlight_pickup(&self, has_count: i32, give_result: i32) -> bool {
+        flashlight_pickup(has_count, give_result)
+    }
+
+    /// Compass item leg: the `useCompass` branch taken for a POI /
+    /// path combination.
+    pub fn compass_use(&self, poi_present: bool, path_point_count: usize) -> CompassUse {
+        compass_use(poi_present, path_point_count)
+    }
+}
+
 impl SpawnModule for RereleaseModule {
     fn spawn_definition(&self, classname: &str) -> Option<&'static Species> {
         self.definitions.iter().find(|d| d.classname == classname).copied()
@@ -699,6 +945,22 @@ mod module_tests {
         assert!(module_spawn(ACTOR_TARGET_CLASSNAME, false));
         assert!(module_spawn("monster_berserk", false));
         assert!(!module_spawn("monster_nope", false));
+        // Spawn execution claims classnames in dispatch order.
+        assert_eq!(
+            execute_spawn(TANK_STAND_CLASSNAME, true),
+            Some(SpawnExecution::TankStand(TankStandOutcome::Removed))
+        );
+        assert_eq!(
+            execute_spawn(TANK_STAND_CLASSNAME, false),
+            Some(SpawnExecution::TankStand(TankStandOutcome::Spawned))
+        );
+        assert_eq!(execute_spawn(ACTOR_TARGET_CLASSNAME, false), Some(SpawnExecution::ActorTarget));
+        assert!(matches!(execute_spawn("monster_berserk", false), Some(SpawnExecution::Base(_))));
+        assert_eq!(execute_spawn("monster_nope", false), None);
+        assert!(matches!(
+            assemble_rerelease_module().execute_spawn("monster_berserk", false),
+            Some(SpawnExecution::Base(_))
+        ));
         let module = assemble_rerelease_module();
         assert!(module.spawn_definition("monster_berserk").is_some());
         assert_eq!(module.spawn_order("monster_berserk"), SpawnOrder::Base);
@@ -746,6 +1008,35 @@ mod module_tests {
         assert_eq!(TANK_STAND_SCALE, 1.5);
         assert_eq!(TANK_STAND_MODEL, "models/monsters/tank/tris.md2");
         assert_eq!(TANK_STAND_SKIN, 2);
+        // Live pickup-policy execution over state.
+        let module = assemble_rerelease_module();
+        let mut policy = PickupPolicyState::default();
+        assert!(policy.can_pickup(true, 7, 1));
+        assert!(module.before_pickup(&mut policy, true, false, 7, 1, "Suit"));
+        assert_eq!(policy.after_pickup(7).as_deref(), Some("Suit"));
+        assert_eq!(policy.after_pickup(7), None);
+        let outcome = module.before_targets(&mut policy, true, 7, 1, "Suit");
+        assert_eq!(outcome.bonus_alpha, PICKUP_BONUS_ALPHA);
+        assert_eq!(outcome.centerprint.as_deref(), Some("Suit"));
+        assert!(!module.can_pickup(&policy, true, 7, 1));
+        assert!(module.can_pickup(&policy, true, 7, 2));
+        assert_eq!(module.keep_after_pickup(&policy, true, 0), keep_after_pickup_full(true, 0));
+        assert_eq!(policy.visibility_hidden_actors(1), vec![7]);
+        // Flashlight/compass legs.
+        assert!(flashlight_pickup(0, 1));
+        assert!(!flashlight_pickup(1, 1));
+        assert!(!flashlight_pickup(0, 0));
+        assert!(module.flashlight_pickup(0, 1));
+        assert_eq!(flashlight_use(false), true);
+        assert_eq!(flashlight_flags(0, true), 0x400000);
+        assert!(flashlight_noop(true, true));
+        assert_eq!(flashlight_toggle_sound(true), "items/flashlight_on.wav");
+        assert!(!compass_pickup());
+        assert_eq!(compass_use(false, 5), CompassUse::NoPoi);
+        assert_eq!(compass_use(true, 0), CompassUse::MarkerOnly);
+        assert_eq!(compass_use(true, 3), CompassUse::Path);
+        assert_eq!(module.compass_use(true, 3), CompassUse::Path);
+        assert_eq!(compass_path_index(300, |_| true), COMPASS_PATH_CAP - 1);
     }
 
     #[test]

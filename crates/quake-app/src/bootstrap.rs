@@ -15,7 +15,9 @@ use quake_contracts::mods::{mod_selection_key, ModSelection};
 use quake_contracts::session::{
     Q1Fog, Q1FogEvent, Q1FogTransition, SimulationPresentation, SimulationPresentationEvent,
 };
+use quake_content::catalog_products::EXPECTED_PRODUCTS;
 use quake_content::mount_gate::MountedContent;
+use quake_content::user_data;
 use quake_foundation::BoundedQueue;
 use quake_network::q1_discovery::Q1Protocol;
 
@@ -244,20 +246,216 @@ fn now_milliseconds() -> u64 {
         .unwrap_or(0)
 }
 
-fn runtime_for_product(product: &str) -> (SourceRuntimeKind, String) {
+/// Product-to-runtime-kind routing (`src/app/bootstrap/content.ts`
+/// `selectedApplicationPreset` / `execution` + `sourceProgramProduct`).
+/// Builtin expectations are looked up in `EXPECTED_PRODUCTS`; custom
+/// products fall back to family prefix heuristics.
+pub fn runtime_for_product(product: &str) -> (SourceRuntimeKind, String) {
+    let expectation = EXPECTED_PRODUCTS.iter().find(|expected| expected.id == product);
+    if let Some(expected) = expectation {
+        let edition = expected.edition.to_string();
+        let kind = match expected.family {
+            "q1" => {
+                if expected.edition == "quakeworld" {
+                    SourceRuntimeKind::Quakec
+                } else {
+                    SourceRuntimeKind::Q1
+                }
+            }
+            "q2" => SourceRuntimeKind::Q2,
+            "q3" => SourceRuntimeKind::Q3,
+            _ => SourceRuntimeKind::Q1,
+        };
+        return (kind, edition);
+    }
     let edition = if product.contains("rerelease") {
         "rerelease".to_string()
+    } else if product.contains("quakeworld") {
+        "quakeworld".to_string()
+    } else if product.contains("demo") {
+        "demo".to_string()
     } else {
         "classic".to_string()
     };
-    let kind = if product.starts_with("q2-") || product == "q2-classic-baseq2" {
-        SourceRuntimeKind::Q2
-    } else if product.starts_with("q3-") {
-        SourceRuntimeKind::Q3
-    } else {
-        SourceRuntimeKind::Q1
+    let family = product.split('-').next().unwrap_or("q1");
+    let kind = match family {
+        "q1" => {
+            if edition == "quakeworld" {
+                SourceRuntimeKind::Quakec
+            } else {
+                SourceRuntimeKind::Q1
+            }
+        }
+        "q2" => SourceRuntimeKind::Q2,
+        "q3" => SourceRuntimeKind::Q3Qvm,
+        _ => SourceRuntimeKind::Q1,
     };
     (kind, edition)
+}
+
+/// Full `SourceRuntime` selection over `ApplicationOptions`
+/// (`selectedQ2GameLibrary` / `selectedQuakeCProgram` / `selectedQ3NativeGame`
+/// + `applicationPreset` guest selection in `content.ts`).
+/// Guest artifacts override the builtin typescript kind.
+pub fn runtime_for_options(options: &ApplicationOptions) -> SourceRuntime {
+    let expectation = EXPECTED_PRODUCTS
+        .iter()
+        .find(|expected| expected.id == options.product);
+    let is_builtin = expectation.is_some();
+    let family = expectation
+        .map(|expected| expected.family)
+        .unwrap_or_else(|| options.product.split('-').next().unwrap_or("q1"));
+    let edition = expectation
+        .map(|expected| expected.edition.to_string())
+        .unwrap_or_else(|| {
+            if options.product.contains("rerelease") {
+                "rerelease".to_string()
+            } else if options.product.contains("quakeworld") {
+                "quakeworld".to_string()
+            } else if options.product.contains("demo") {
+                "demo".to_string()
+            } else {
+                "classic".to_string()
+            }
+        });
+    // `--q2-game` native DLL: edition is carried in the artifact
+    // (`game_x64.dll` for rerelease, `gamex86.dll` for classic).
+    if let Some(library) = options.q2_game_library.as_ref() {
+        let lower = library.to_ascii_lowercase();
+        let rerelease = lower.contains("x64") || edition == "rerelease" || options.product.contains("rerelease");
+        let kind = if rerelease {
+            SourceRuntimeKind::Q2NativeRerelease
+        } else {
+            SourceRuntimeKind::Q2NativeClassic
+        };
+        return SourceRuntime {
+            kind,
+            product: options.product.clone(),
+            edition,
+        };
+    }
+    // `--progs` authenticated QuakeC artifact: Q1 guest.
+    if let Some(_program) = options.quake_c_program.as_ref() {
+        if family == "q1" {
+            return SourceRuntime {
+                kind: SourceRuntimeKind::Quakec,
+                product: options.product.clone(),
+                edition,
+            };
+        }
+    }
+    let kind = match family {
+        "q1" => {
+            if edition == "quakeworld" {
+                SourceRuntimeKind::Quakec
+            } else {
+                SourceRuntimeKind::Q1
+            }
+        }
+        "q2" => SourceRuntimeKind::Q2,
+        "q3" => {
+            if is_builtin {
+                SourceRuntimeKind::Q3
+            } else {
+                SourceRuntimeKind::Q3Qvm
+            }
+        },
+        _ => SourceRuntimeKind::Q1,
+    };
+    SourceRuntime {
+        kind,
+        product: options.product.clone(),
+        edition,
+    }
+}
+
+/// `llmSettingsDirectory` in `src/main.ts`: parent of the default user
+/// content root, plus `settings`.
+pub fn llm_settings_directory() -> PathBuf {
+    let home = user_data::home_directory().unwrap_or_default();
+    let default_root = user_data::default_user_content_root(&home);
+    match default_root.parent() {
+        Some(parent) => parent.join("settings"),
+        None => PathBuf::from("settings"),
+    }
+}
+
+/// Whether the process runs as the compiled executable
+/// (`Bun.main` `/$bunfs/` or `B:/~BUN/` in `main.ts`).
+fn is_compiled_executable() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        let text = exe.to_string_lossy();
+        if text.contains("/$bunfs/") || text.contains("\\$bunfs\\") || text.starts_with("B:/~BUN/") || text.contains("B:/~BUN/") {
+            return true;
+        }
+    }
+    // Rust compiled binaries have no `$bunfs` marker; treat every
+    // release executable as compiled for migration purposes.
+    cfg!(not(debug_assertions))
+}
+
+/// Legacy directory beside the executable (`dirname(process.execPath)` in
+/// `main.ts`, only when compiled).
+pub fn legacy_llm_directory() -> Option<PathBuf> {
+    if !is_compiled_executable() {
+        return None;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+}
+
+/// One-time LLM settings migration (`main.ts` legacy block): copies
+/// `llm.json`, `chatgpt.key`, `other.key`, `other.service` from the
+/// executable folder into `llmSettingsDirectory()` with `COPYFILE_EXCL`,
+/// `0600` perms and source unlink, guarded by `.legacy-migrated`.
+/// Best-effort: all errors are swallowed like TS.
+pub fn migrate_legacy_llm_settings() {
+    let llm_directory = llm_settings_directory();
+    let Some(legacy) = legacy_llm_directory() else {
+        return;
+    };
+    if legacy == llm_directory {
+        return;
+    }
+    let marker = llm_directory.join(".legacy-migrated");
+    if marker.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&llm_directory);
+    for name in ["llm.json", "chatgpt.key", "other.key", "other.service"] {
+        let source = legacy.join(name);
+        let destination = llm_directory.join(name);
+        if destination.exists() {
+            continue;
+        }
+        if std::fs::copy(&source, &destination).is_err() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_file(&source);
+    }
+    let _ = std::fs::write(&marker, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Crash-log directory (`dirname(defaultUserContentRoot())` default in
+/// `writeCrashLog`).
+pub fn crash_log_directory() -> PathBuf {
+    let home = user_data::home_directory().unwrap_or_default();
+    let default_root = user_data::default_user_content_root(&home);
+    match default_root.parent() {
+        Some(parent) => parent.to_path_buf(),
+        None => PathBuf::from("."),
+    }
 }
 
 /// Bind host/port recorded for a server network config (`--bind` is folded
@@ -275,11 +473,16 @@ fn network_bind_of(network: &NetworkConfig) -> Option<(&str, i64)> {
 /// `--q2-protocol` / `--q1-protocol` source-family gates
 /// (`application.ts`: "requires a Quake II/ I source game").
 fn validate_protocol_gates(options: &ApplicationOptions) -> Result<(), String> {
-    let (kind, _) = runtime_for_product(&options.product);
-    if options.q2_protocol.is_some() && kind != SourceRuntimeKind::Q2 {
+    let runtime = runtime_for_options(options);
+    let is_q2 = matches!(
+        runtime.kind,
+        SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+    );
+    let is_q1 = matches!(runtime.kind, SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec);
+    if options.q2_protocol.is_some() && !is_q2 {
         return Err("--q2-protocol requires a Quake II source game".to_string());
     }
-    if options.q1_protocol.is_some() && kind != SourceRuntimeKind::Q1 {
+    if options.q1_protocol.is_some() && !is_q1 {
         return Err("--q1-protocol requires a Quake I source game".to_string());
     }
     if options.q1_protocol.is_some() && options.product == "q1-quakeworld" {
@@ -359,12 +562,7 @@ fn simulation_for_options(options: &ApplicationOptions) -> Result<SharedSimulati
     validate_protocol_gates(options)?;
     validate_mods(options)?;
     validate_network_bind(options)?;
-    let (kind, edition) = runtime_for_product(&options.product);
-    let runtime = SourceRuntime {
-        kind,
-        product: options.product.clone(),
-        edition,
-    };
+    let runtime = runtime_for_options(options);
     // The world admits up to four locals (see `LOCAL_SEATS_MAX`): the
     // `-seats` seed is the initial count, not the `local_join` ceiling.
     let max_clients = (options.seats.max(1) as usize).max(LOCAL_SEATS_MAX);
@@ -919,7 +1117,7 @@ impl Application {
     /// Simulation authority for bot-asset selection from the product family.
     pub fn bot_authority(&self) -> crate::monster_sources_app::SimulationAuthority {
         use crate::monster_sources_app::SimulationAuthority;
-        let (kind, _) = runtime_for_product(&self.options.product);
+        let kind = runtime_for_options(&self.options).kind;
         match kind {
             SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => SimulationAuthority::Q1,
             SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => SimulationAuthority::Q3,
@@ -1414,9 +1612,11 @@ impl Application {
         let _carried_bots = self.migrate_bots();
         let _ = &mut next_capture;
         let normalized = crate::app_options::map_resource_path(map)?;
-        let (kind, _) = runtime_for_product(&self.options.product);
-        let route = if kind == SourceRuntimeKind::Q2
-            && (self.options.network.is_offline()
+        let kind = runtime_for_options(&self.options).kind;
+        let route = if matches!(
+            kind,
+            SourceRuntimeKind::Q2 | SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease
+        ) && (self.options.network.is_offline()
                 && matches!(
                     self.options.mode,
                     crate::app_options::GameMode::Singleplayer | crate::app_options::GameMode::Coop

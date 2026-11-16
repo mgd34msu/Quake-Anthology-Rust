@@ -3073,3 +3073,4 @@ pub mod q2_missionpack_entities_live;
 pub mod q2_rerelease_variant_defs;
 pub mod q2_missionpack_hover;
 pub mod q2_port_absences;
+pub mod q1_frame_tables_extra;

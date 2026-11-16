@@ -669,11 +669,21 @@ fn rerelease_table_for(classname: &str, kind: &str) -> Option<&'static str> {
         "monster_supertank" => Some("supertank"),
         "monster_tank" | "monster_tank_commander" => Some("tank"),
         "monster_medic" | "monster_medic_commander" => Some("medic"),
+        "monster_arachnid" => Some("arachnid"),
+        "monster_gladiator" | "monster_gladb" => Some("gladiator"),
+        "monster_guardian" => Some("guardian"),
+        "monster_shambler" => Some("shambler"),
+        "monster_gunner" => Some("gunner"),
         _ => base_table_for(kind).or(match kind {
             "berserk" => Some("berserk"),
             "supertank" | "boss5" => Some("supertank"),
             "tank" => Some("tank"),
             "medic" => Some("medic"),
+            "arachnid" => Some("arachnid"),
+            "gladiator" | "gladb" => Some("gladiator"),
+            "guardian" => Some("guardian"),
+            "shambler" => Some("shambler"),
+            "gunner" => Some("gunner"),
             _ => None,
         }),
     }
@@ -938,10 +948,37 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
     if rr_ai::is_live(classname) {
         let rows = rr_ai::live_registrations();
         let row = rows.iter().find(|(c, _, _)| *c == classname)?;
-        let s = crate::q2_missionpack_species::species(classname);
-        let (health, gib, mass, model, initial) = match s {
-            Some(sp) => (sp.health, sp.gib, sp.mass, sp.model, sp.initial_move),
-            None => (300.0, -130.0, 400.0, "models/monsters/medic/tris.md2", row.2),
+        // Prefer the rerelease species stats (new variants live only there);
+        // fall back to missionpack rows, then the generic row. Empty
+        // initials/models (gladb) defer to the live THINK initial.
+        let rr_sp = crate::q2_rerelease_species::species(classname);
+        let mp_sp = crate::q2_missionpack_species::species(classname);
+        let (health, gib, mass, model, initial) = match rr_sp {
+            Some(sp) if !sp.initial_move.is_empty() => {
+                (sp.health, sp.gib, sp.mass, sp.model, sp.initial_move)
+            }
+            Some(sp) => {
+                let mdl = if sp.model.is_empty() {
+                    // Gladb shares the gladiator mesh (gladiator.ts spread).
+                    "models/monsters/gladiatr/tris.md2"
+                } else {
+                    sp.model
+                };
+                (sp.health, sp.gib, sp.mass, mdl, row.2)
+            }
+            None => match mp_sp {
+                Some(sp) if !sp.initial_move.is_empty() => {
+                    // Missionpack gladb initial predates the rerelease
+                    // gladiator table; the live THINK initial wins.
+                    let init = if classname == "monster_gladb" {
+                        row.2
+                    } else {
+                        sp.initial_move
+                    };
+                    (sp.health, sp.gib, sp.mass, sp.model, init)
+                }
+                _ => (300.0, -130.0, 400.0, "models/monsters/medic/tris.md2", row.2),
+            },
         };
         let kind = match classname {
             "monster_guncmdr" => "guncmdr",
@@ -951,6 +988,12 @@ pub fn missionpack_or_rerelease_definition(classname: &str) -> Option<Q2MonsterD
             other if other == "monster_medic" => "medic",
             other if other == "monster_berserk" => "berserk",
             other if other == "monster_supertank" => "supertank",
+            "monster_arachnid" => "arachnid",
+            "monster_gladiator" => "gladiator",
+            "monster_gladb" => "gladiator",
+            "monster_guardian" => "guardian",
+            "monster_shambler" => "shambler",
+            "monster_gunner" => "gunner",
             _ => "medic",
         };
         let (bmin, bmax) = if kind == "tank" || kind == "boss5" || kind == "supertank" {
@@ -999,6 +1042,12 @@ fn leak_classname(classname: &str) -> &'static str {
         "monster_tank" => "monster_tank",
         "monster_berserk" => "monster_berserk",
         "monster_supertank" => "monster_supertank",
+        "monster_arachnid" => "monster_arachnid",
+        "monster_gladiator" => "monster_gladiator",
+        "monster_gladb" => "monster_gladb",
+        "monster_guardian" => "monster_guardian",
+        "monster_shambler" => "monster_shambler",
+        "monster_gunner" => "monster_gunner",
         _ => "monster_medic",
     }
 }
@@ -1012,6 +1061,11 @@ fn leak_model(model: &str) -> &'static str {
         "models/monsters/gladb/tris.md2" => "models/monsters/gladb/tris.md2",
         "models/monsters/medic/tris.md2" => "models/monsters/medic/tris.md2",
         "models/monsters/tank/tris.md2" => "models/monsters/tank/tris.md2",
+        "models/monsters/arachnid/tris.md2" => "models/monsters/arachnid/tris.md2",
+        "models/monsters/gladiatr/tris.md2" => "models/monsters/gladiatr/tris.md2",
+        "models/monsters/guardian/tris.md2" => "models/monsters/guardian/tris.md2",
+        "models/monsters/shambler/tris.md2" => "models/monsters/shambler/tris.md2",
+        "models/monsters/gunner/tris.md2" => "models/monsters/gunner/tris.md2",
         "gekk_move_stand" => "gekk_move_stand",
         "medic_move_stand" => "medic_move_stand",
         "carrier_move_stand" => "carrier_move_stand",
@@ -1025,6 +1079,12 @@ fn leak_model(model: &str) -> &'static str {
         "tank_move_stand" => "tank_move_stand",
         "supertank_move_stand" => "supertank_move_stand",
         "berserk_move_stand" => "berserk_move_stand",
+        "arachnid_move_stand" => "arachnid_move_stand",
+        "gladiator_move_stand" => "gladiator_move_stand",
+        "guardian_move_stand" => "guardian_move_stand",
+        "shambler_move_stand" => "shambler_move_stand",
+        "gunner_move_stand" => "gunner_move_stand",
+        "gladb_move_stand" => "gladiator_move_stand",
         "" => "medic_move_stand",
         _ => "medic_move_stand",
     }
@@ -1095,6 +1155,11 @@ pub fn species_stand_move(
             "monster_supertank" => "supertank_move_stand",
             "monster_tank" | "monster_tank_commander" => "tank_move_stand",
             "monster_medic" | "monster_medic_commander" => "medic_move_stand",
+            "monster_arachnid" => "arachnid_move_stand",
+            "monster_gladiator" | "monster_gladb" => "gladiator_move_stand",
+            "monster_guardian" => "guardian_move_stand",
+            "monster_shambler" => "shambler_move_stand",
+            "monster_gunner" => "gunner_move_stand",
             _ => "medic_move_stand",
         };
     }
@@ -1116,7 +1181,11 @@ pub fn species_stand_move(
         }
         "flyer" => "flyer_move_stand",
         "gladiator" => "gladiator_move_stand",
+        "gladb" => "gladiator_move_stand",
         "gunner" => "gunner_move_stand",
+        "arachnid" => "arachnid_move_stand",
+        "guardian" => "guardian_move_stand",
+        "shambler" => "shambler_move_stand",
         "hover" => "hover_move_stand",
         "medic" => "medic_move_stand",
         "mutant" => "mutant_move_stand",
@@ -1165,6 +1234,11 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
             "monster_supertank" => "supertank_move_walk",
             "monster_tank" | "monster_tank_commander" => "tank_move_walk",
             "monster_medic" | "monster_medic_commander" => "medic_move_walk",
+            "monster_arachnid" => "arachnid_move_walk",
+            "monster_gladiator" | "monster_gladb" => "gladiator_move_walk",
+            "monster_guardian" => "guardian_move_walk",
+            "monster_shambler" => "shambler_move_walk",
+            "monster_gunner" => "gunner_move_walk",
             _ => "medic_move_walk",
         };
     }
@@ -1179,7 +1253,11 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
         "floater" => "floater_move_walk",
         "flyer" => "flyer_move_walk",
         "gladiator" => "gladiator_move_walk",
+        "gladb" => "gladiator_move_walk",
         "gunner" => "gunner_move_walk",
+        "arachnid" => "arachnid_move_walk",
+        "guardian" => "guardian_move_walk",
+        "shambler" => "shambler_move_walk",
         "hover" => "hover_move_walk",
         "medic" => "medic_move_walk",
         "mutant" => "mutant_move_start_walk",
@@ -1249,6 +1327,11 @@ pub fn species_run_move(
             "monster_supertank" | "monster_boss5" => "supertank_move_run",
             "monster_tank" | "monster_tank_commander" => "tank_move_run",
             "monster_medic" | "monster_medic_commander" => "medic_move_run",
+            "monster_arachnid" => rr_ai::arachnid_run(stand_ground),
+            "monster_gladiator" | "monster_gladb" => rr_ai::gladiator_run(stand_ground),
+            "monster_guardian" => rr_ai::guardian_run(stand_ground),
+            "monster_shambler" => rr_ai::shambler_run(stand_ground),
+            "monster_gunner" => rr_ai::gunner_run(stand_ground),
             _ => "medic_move_run",
         };
     }
@@ -1290,20 +1373,11 @@ pub fn species_run_move(
                 "flyer_move_run"
             }
         }
-        "gladiator" => {
-            if stand_ground {
-                "gladiator_move_stand"
-            } else {
-                "gladiator_move_run"
-            }
-        }
-        "gunner" => {
-            if stand_ground {
-                "gunner_move_stand"
-            } else {
-                "gunner_move_run"
-            }
-        }
+        "gladiator" | "gladb" => rr_ai::gladiator_run(stand_ground),
+        "gunner" => rr_ai::gunner_run(stand_ground),
+        "arachnid" => rr_ai::arachnid_run(stand_ground),
+        "guardian" => rr_ai::guardian_run(stand_ground),
+        "shambler" => rr_ai::shambler_run(stand_ground),
         "hover" => {
             if stand_ground {
                 "hover_move_stand"
@@ -1432,10 +1506,9 @@ pub fn species_run_move_live(
             stand_ground,
         ),
         "insane" => crate::q2_base_monsters::insane_walk_move(spawnflags, frame, true, rand),
-        "flipper" | "floater" | "flyer" | "gladiator" | "gunner" | "hover" | "mutant"
-        | "supertank" | "boss2" | "jorg" | "makron" | "berserk" | "brain" => {
-            species_run_move(classname, kind, stand_ground, current_move)
-        }
+        "flipper" | "floater" | "flyer" | "gladiator" | "gladb" | "gunner" | "hover" | "mutant"
+        | "supertank" | "boss2" | "jorg" | "makron" | "berserk" | "brain" | "arachnid" | "guardian"
+        | "shambler" => species_run_move(classname, kind, stand_ground, current_move),
         _ => species_run_move(classname, kind, stand_ground, current_move),
     }
 }
@@ -1632,6 +1705,49 @@ pub fn dispatch_attack_move_live(
                     _ => "missile",
                 },
             )),
+            "monster_arachnid" => Some(rr_ai::arachnid_attack(
+                distance,
+                attack_state == AttackState::Melee || live.ready,
+                0.0,
+            )),
+            "monster_gladiator" => rr_ai::gladiator_attack(
+                distance,
+                attack_state == AttackState::Melee || live.ready,
+                live.visible,
+                false,
+            ),
+            "monster_gladb" => rr_ai::gladiator_attack(
+                distance,
+                attack_state == AttackState::Melee || live.ready,
+                live.visible,
+                true,
+            ),
+            "monster_guardian" => Some(rr_ai::guardian_attack(
+                distance,
+                attack_state == AttackState::Melee || live.ready,
+            )),
+            "monster_shambler" => {
+                if attack_state == AttackState::Melee {
+                    Some(rr_ai::shambler_melee(rand, false))
+                } else {
+                    Some(rr_ai::shambler_ranged_move())
+                }
+            }
+            "monster_gunner" => {
+                if attack_state == AttackState::Blind {
+                    rr_ai::gunner_blind_attack(live.blind_delay, rand, false, true, rand2 < 0.5)
+                } else {
+                    rr_ai::gunner_attack(
+                        distance,
+                        live.timestamp,
+                        live.now,
+                        live.visible,
+                        true,
+                        rand,
+                        rand2 < 0.5,
+                    )
+                }
+            }
             _ => species_attack_move(classname, distance, rand),
         };
     }
@@ -1708,6 +1824,11 @@ pub fn dispatch_pain_move(
                 }
             }
             "monster_supertank" | "monster_boss5" => Some(rr_ai::supertank_pain_move(damage)),
+            "monster_arachnid" => Some(rr_ai::arachnid_pain(rand)),
+            "monster_gladiator" | "monster_gladb" => Some(rr_ai::gladiator_pain(false)),
+            "monster_guardian" => rr_ai::guardian_pain(false, damage, rand, false),
+            "monster_shambler" => rr_ai::shambler_pain(false, damage, rand, false),
+            "monster_gunner" => Some(rr_ai::gunner_pain_move(damage)),
             _ => species_pain_move(classname, damage, rand),
         };
     }
@@ -1736,6 +1857,11 @@ pub fn dispatch_die_move(classname: &str, damage: f64, rand: f64, rerelease: boo
         return match classname {
             "monster_guncmdr" => Some("guncmdr_move_death1"),
             "monster_boss5" => Some("supertank_move_death"),
+            "monster_arachnid" => rr_ai::arachnid_die_move(false, false),
+            "monster_gladiator" | "monster_gladb" => rr_ai::gladiator_die_move(false, false),
+            "monster_guardian" => Some(rr_ai::guardian_die_move()),
+            "monster_shambler" => rr_ai::shambler_die_move(false, false),
+            "monster_gunner" => rr_ai::gunner_die_move(false, false),
             _ => species_die_move_with_rand(classname, damage, rand),
         };
     }
@@ -2572,11 +2698,65 @@ impl Q2MonsterDirector {
         self.categorize(actor, host);
         self.world_effects(actor, host);
         let (attacked, found) = self.run_ai(actor, &ai, distance, host);
-        // Frame actions (`moveFrame` dispatch after `runAi`): `fire*`
-        // executes through the installed weapons/ballistics provider.
-        // Default `None` preserves the current behavior (no actions run).
+        // Frame actions via the batch-22 applying slot (`moveFrame`
+        // dispatch after `runAi`): `fire*` executes through the
+        // installed weapons/ballistics provider. Exec species and the
+        // rerelease variants run through the missionpack applying path
+        // (end callback + frame actions); others keep the director-local
+        // executor. Default `None` preserves the current behavior (no
+        // actions run).
         let shots = if self.has_weapons_provider() && moved && host.is_live(actor) {
-            self.execute_frame_actions(actor, host)
+            let classname = self
+                .monsters
+                .get(&actor)
+                .map(|m| m.classname.clone())
+                .unwrap_or_default();
+            let is_rerelease_variant = matches!(
+                classname.as_str(),
+                "monster_arachnid"
+                    | "monster_gladiator"
+                    | "monster_gladb"
+                    | "monster_guardian"
+                    | "monster_shambler"
+                    | "monster_gunner"
+            );
+            if mp_ai::is_exec_species(&classname) || is_rerelease_variant {
+                // Pure `NextFrame` redirects predate the applying slot;
+                // apply the current frame's redirect here so the slot
+                // path keeps the same cursor law.
+                if let Some(nf) = self
+                    .monsters
+                    .get(&actor)
+                    .map(|m| (m.frame, m.current_move.next_frame_for(m.frame)))
+                {
+                    if let Some(target) = nf.1 {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.next_frame = if target == 0 { nf.0 + 1 } else { target };
+                        }
+                    }
+                }
+                let mut slot = mp_ai::DirectorWeaponsSlot::none();
+                let outcomes = mp_ai::director_think_frame_actions(self, actor, host, &mut slot);
+                if outcomes.is_empty() {
+                    // Idle frame or pre-expansion variant: the applying
+                    // path had nothing to dispatch; the director-local
+                    // executor covers the director-owned tables.
+                    self.execute_frame_actions(actor, host)
+                } else {
+                    let mut collected = Vec::new();
+                    for outcome in &outcomes {
+                        if let Some(sound) = outcome.sound {
+                            host.emit_sound(actor, sound);
+                        }
+                        for shot in &outcome.shots {
+                            collected.push(shot_from_missionpack(shot));
+                        }
+                    }
+                    collected
+                }
+            } else {
+                self.execute_frame_actions(actor, host)
+            }
         } else {
             Vec::new()
         };

@@ -7,7 +7,10 @@ mod redact;
 mod weapon_tool;
 
 use quake_app::app_options::{ApplicationOptions, ApplicationRenderer, GameMode, RendererSelection};
+use quake_app::bootstrap;
+use quake_app::splash;
 use quake_contracts::content::GameFamily;
+use quake_foundation::BoundedQueue;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -185,6 +188,49 @@ impl Default for CliOptions {
             movement_product: None,
             is_menu: true,
         }
+    }
+}
+
+/// Headless LLM transport for `LlmSettingsService::open` in the CLI.
+/// The file-backed half is what `main.ts` needs; network dispatch
+/// stays on the host seam and fails closed here.
+struct HeadlessLlmTransport;
+impl quake_core::llm_session::LlmSettingsTransport for HeadlessLlmTransport {
+    fn request_direct(
+        &self,
+        _provider: quake_core::llm_session::LlmProvider,
+        _model: &str,
+        _base_url: Option<&str>,
+        _effort: Option<&str>,
+        _input: &quake_core::llm_client::LlmRequestInput,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, quake_core::llm_client::LlmError> {
+        Err(quake_core::llm_client::LlmError::message("LLM transport is not available in headless CLI"))
+    }
+    fn discover_models(
+        &self,
+        _provider: quake_core::llm_session::LlmProvider,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<quake_core::llm_session::LlmModel>, quake_core::llm_client::LlmError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Headless subscription auth for `LlmSettingsService::open`.
+struct HeadlessSubscriptionAuth;
+impl quake_core::llm_session::SubscriptionAuth for HeadlessSubscriptionAuth {
+    fn login(
+        &self,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<quake_core::llm_session::ChatgptCredentials, quake_core::llm_client::LlmError> {
+        Err(quake_core::llm_client::LlmError::message("Subscription auth is not available in headless CLI"))
+    }
+    fn refresh(
+        &self,
+        _credentials: &quake_core::llm_session::ChatgptCredentials,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<quake_core::llm_session::ChatgptCredentials, quake_core::llm_client::LlmError> {
+        Err(quake_core::llm_client::LlmError::message("Subscription auth is not available in headless CLI"))
     }
 }
 
@@ -1047,19 +1093,137 @@ fn run_list_content(corpus_root: &str) {
     }
 }
 
+fn timestamp_iso() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (year, month, day): (i64, u64, u64) = {
+        let z: i64 = days as i64 + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (y + i64::from(m <= 2), m, d)
+    };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, month, day, hour, minute, second, 0)
+}
+
+/// Fold CLI-local guest flags into the effective `ApplicationOptions`
+/// for `runtime_for_options` (`selected*` in `content.ts`).
+fn effective_app_options(options: &CliOptions) -> ApplicationOptions {
+    let mut app = options.app.clone();
+    if app.quake_c_program.is_none() {
+        app.quake_c_program = options.quake_c_program.clone();
+    }
+    if app.q2_game_library.is_none() {
+        app.q2_game_library = options.q2_game_library.clone();
+    }
+    if app.vm_game.is_none() {
+        app.vm_game = options.vm_game;
+    }
+    if app.user_content_root.is_none() {
+        app.user_content_root = options.user_content_root.clone();
+    }
+    if app.mods.is_empty() && !options.mods.is_empty() {
+        app.mods = options
+            .mods
+            .iter()
+            .map(|sel| quake_contracts::mods::ModSelection {
+                product: sel.product.clone(),
+                id: sel.id.clone(),
+            })
+            .collect();
+    }
+    if let Some(path) = &options.server_profile_path {
+        if app.server_profile_path.is_none() {
+            app.server_profile_path = Some(path.clone());
+        }
+    }
+    if let Some(map_product) = &options.map_product {
+        if app.map_product.is_none() {
+            app.map_product = Some(map_product.clone());
+        }
+    }
+    app
+}
+
+/// Headless splash child (`--splash-child <width> <height>` in `main.ts`
+/// via `runSplashChild` in `splash.ts`): presents `ready`, ticks, and
+/// exits on parent EOF or a quit event. Without SDL the headless host
+/// reports `ready` and exits promptly so CLI smoke does not block.
+fn run_splash_child(args: &[String]) -> i32 {
+    match splash::parse_splash_child_args(args) {
+        Ok(spec) => {
+            let mut child = splash::SplashChild::new(spec);
+            println!("{}", child.present_ready().trim_end());
+            // Headless pump: a single tick proves the `tick {now}` shape
+            // without blocking on stdin. Real SDL presentation rides the
+            // platform crate; `should_exit` would observe `Quit`/EOF next.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            // Drain thirty polls to emit one tick line like TS `ticks % 30`.
+            for _ in 0..30 {
+                let _ = child.tick_line(now_ms);
+            }
+            if let Some(line) = child.tick_line(now_ms) {
+                println!("{}", line.trim_end());
+            }
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
 fn run_application(options: CliOptions) -> i32 {
-    use quake_app::simulation_runtime::{
-        create_simulation, SimulationOptions, SourceRuntime, SourceRuntimeKind,
-    };
+    use quake_app::simulation_runtime::{create_simulation, SimulationOptions};
     let cap = serving_frame_cap(&options);
-    // Product-to-runtime-kind routing is not ported yet; Q1 serves as the
-    // live-runtime stand-in for every CLI smoke (see unresolved).
-    let runtime = SourceRuntime {
-        kind: SourceRuntimeKind::Q1,
-        product: options.app.product.clone(),
-        edition: "classic".to_string(),
+    // Splash / startup timing (`main.ts`: openSplash + startupStamp).
+    let mut timer = splash::StartupTimer::new();
+    let mut recent = BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY);
+    let mut splash_handle: Option<splash::SplashScreenHandle> = if bootstrap::splash_required(&options.app) && !splash::is_splash_child() {
+        Some(splash::SplashScreenHandle::new())
+    } else {
+        None
     };
-    let simulation = SimulationOptions {
+    if let Some(line) = timer.stamp("splash") {
+        recent.push(line.clone());
+        eprintln!("{}", line);
+    }
+    // LLM legacy migration is one-time and best-effort (`main.ts`).
+    bootstrap::migrate_legacy_llm_settings();
+    // LLM settings service (`LlmSettingsService.open`, skipped for
+    // dedicated non-menu runs: `command.kind !== "menu" && dedicated`).
+    let want_llm = !( !options.is_menu && options.app.dedicated );
+    let _llm_service = if want_llm {
+        let base = bootstrap::llm_settings_directory();
+        Some(quake_core::llm_session::LlmSettingsService::open(
+            base,
+            Box::new(HeadlessLlmTransport),
+            Box::new(HeadlessSubscriptionAuth),
+        ))
+    } else {
+        None
+    };
+    if let Some(line) = timer.stamp("llm-settings") {
+        recent.push(line.clone());
+        eprintln!("{}", line);
+    }
+    // Product-to-runtime-kind routing over existing kinds
+    // (`content.ts`: builtin typescript vs guest quakec / qvm / native).
+    let effective = effective_app_options(&options);
+    let runtime = bootstrap::runtime_for_options(&effective);
+    let simulation_options = SimulationOptions {
         recipe: options.app.product.clone(),
         map: options.app.map.clone(),
         mode: options.app.mode.as_str().to_string(),
@@ -1068,46 +1232,127 @@ fn run_application(options: CliOptions) -> i32 {
         max_clients: options.app.seats as usize,
         dedicated: options.app.dedicated,
     };
-    let mut sim = match create_simulation(simulation, runtime) {
+    let argv: Vec<String> = std::env::args().collect();
+    let entry = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "quake-anthology".to_string());
+    let timestamp = timestamp_iso();
+    let write_crash = |message: &str, recent: &BoundedQueue<String>| {
+        let _ = bootstrap::write_crash_log(
+            &bootstrap::crash_log_directory(),
+            VERSION,
+            &timestamp,
+            &entry,
+            &argv,
+            &bootstrap::describe_failure(message),
+            recent,
+        );
+    };
+    let mut sim = match create_simulation(simulation_options, runtime) {
         Ok(sim) => sim,
         Err(err) => {
+            write_crash(&err, &recent);
             eprintln!("{}", err);
+            if let Some(mut handle) = splash_handle.take() {
+                let _ = handle.close();
+            }
             return 1;
         }
     };
     if let Err(err) = sim.add_client("player".to_string()) {
+        write_crash(&err, &recent);
         eprintln!("{}", err);
+        if let Some(mut handle) = splash_handle.take() {
+            let _ = handle.close();
+        }
         return 1;
     }
-    match run_serving_loop(&mut sim, cap) {
-        Ok(frame) => {
-            if options.app.dedicated {
-                println!(
-                    "Quake Anthology {} (dedicated server frame {})",
-                    VERSION, frame
-                );
+    let result = run_serving_loop(&mut sim, cap);
+    let close: Result<(), String> = Ok(());
+    // Preserve the close-error precedence (`lifecycle_result` APP-006):
+    // a run failure outranks a close failure; a close failure after a
+    // clean run becomes the result.
+    let _combined = bootstrap::lifecycle_result(result.clone(), close.clone());
+    let outcome = match (result, close) {
+        (Ok(frame), Ok(())) => {
+            let text = if options.app.dedicated {
+                format!("Quake Anthology {} (dedicated server frame {})", VERSION, frame)
             } else if options.is_menu {
-                println!(
+                format!(
                     "Quake Anthology {} (menu {} map {} frame {})",
                     VERSION, options.app.product, options.app.map, frame
-                );
+                )
             } else {
-                println!(
+                format!(
                     "Quake Anthology {} ({} map {} frame {})",
                     VERSION, options.app.product, options.app.map, frame
-                );
+                )
+            };
+            recent.push(format!("{text}\n"));
+            println!("{}", text);
+            if let Some(mut handle) = splash_handle.take() {
+                handle.close();
             }
+            drop(_llm_service);
             0
         }
-        Err(err) => {
+        (Err(err), _) => {
+            write_crash(&err, &recent);
             eprintln!("{}", err);
+            if let Some(mut handle) = splash_handle.take() {
+                handle.close();
+            }
+            drop(_llm_service);
             1
         }
-    }
+        (Ok(_), Err(error)) => {
+            write_crash(&error, &recent);
+            eprintln!("{}", error);
+            if let Some(mut handle) = splash_handle.take() {
+                handle.close();
+            }
+            drop(_llm_service);
+            1
+        }
+    };
+    let _ = _combined;
+    outcome
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--splash-child` runs in its own process so its SDL pump stays
+    // responsive (`main.ts` first branch, `splash.ts` `runSplashChild`).
+    if args.first().map(String::as_str) == Some("--splash-child") {
+        std::process::exit(run_splash_child(&args));
+    }
+    // Unhandled panic crash log (`unhandledRejection`/`uncaughtException`
+    // in `main.ts`): redacted argv, described failure, recent output tail.
+    std::panic::set_hook(Box::new(|info| {
+        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            format!("Panic: {:?}", info)
+        };
+        let recent = BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY);
+        let argv: Vec<String> = std::env::args().collect();
+        let entry = std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "quake-anthology".to_string());
+        let timestamp = timestamp_iso();
+        let _ = bootstrap::write_crash_log(
+            &bootstrap::crash_log_directory(),
+            VERSION,
+            &timestamp,
+            &entry,
+            &argv,
+            &bootstrap::describe_failure(&message),
+            &recent,
+        );
+        eprintln!("{}", message);
+    }));
     let command = match parse_args(&args) {
         Ok(command) => command,
         Err(message) => {
@@ -1129,9 +1374,27 @@ fn main() {
             0
         }
         Command::WeaponBehavior(tool) => {
-            match weapon_tool::run_weapon_behavior_tool(tool, |text| println!("{}", text)) {
+            let recent_ref = std::cell::RefCell::new(BoundedQueue::new(bootstrap::RECENT_OUTPUT_CAPACITY));
+            let argv: Vec<String> = std::env::args().collect();
+            let entry = std::env::current_exe()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "quake-anthology".to_string());
+            let result = weapon_tool::run_weapon_behavior_tool(tool, |text| {
+                recent_ref.borrow_mut().push(text.to_string());
+                println!("{}", text)
+            });
+            match result {
                 Ok(()) => 0,
                 Err(message) => {
+                    let _ = bootstrap::write_crash_log(
+                        &bootstrap::crash_log_directory(),
+                        VERSION,
+                        &timestamp_iso(),
+                        &entry,
+                        &argv,
+                        &bootstrap::describe_failure(&message),
+                        &recent_ref.into_inner(),
+                    );
                     eprintln!("{}", message);
                     1
                 }

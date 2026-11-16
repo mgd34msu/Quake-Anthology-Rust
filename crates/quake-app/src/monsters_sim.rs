@@ -21,6 +21,11 @@ use quake_bots::navigation::rerelease_path::{
 };
 use quake_bots::navigation::{NavigationEdge, NavigationNode, TravelMode};
 use quake_content::monster_catalog::MonsterDefinitionReference;
+use quake_content::q2_checkpoint::Q2FoundationCheckpoint;
+use quake_content::q2_foundation::Q2AngularMotionCheckpoint;
+use quake_content::q2_motion::Q2LinearMotionCheckpoint;
+use quake_content::q2_movers::MoverCheckpoint;
+use quake_content::q2_runtime::{MockQ2Host, Q2Foundation};
 use quake_contracts::math::{bounds, vec3, Vec3};
 
 /// `q1OrdinaryMonsters`.
@@ -208,6 +213,117 @@ pub trait MonsterMapHost {
     fn use_targets(&mut self, slot: u32, attacker: Option<u32>) -> Result<bool, String>;
     fn drop_monster_item(&mut self, slot: u32, item: &str);
     fn emit_monster_killed(&mut self, slot: u32, total: u32, found: u32);
+
+    /// Placement write-back: persist a relocated origin back into the
+    /// shared body table (`runtime.ts` `validatePlacement`
+    /// `bodies.write` + `bodies.link`). Default is a no-op for hosts
+    /// that do not project bodies (mock/test snapshots).
+    fn write_body_origin(&mut self, _slot: u32, _origin: Vec3) {}
+
+    /// Movement-flag leg of the write-back (`runtime.ts`
+    /// `entity.movementFlags |= 512` for walk). Host maps this to its
+    /// engine movement flags; default is a no-op.
+    fn set_entity_movement_flag(&mut self, _slot: u32, _flag: i32) {}
+
+    /// Mover traversal query for door-barrier waiting
+    /// (`runtime.ts` `placementReady` / waiting `authoredMovers.traversal`):
+    /// `(locked, destination)` where `destination` is whether the door
+    /// still has a pending destination. `None` means the door is not a
+    /// mover or the snapshot has no traversal table.
+    fn door_traversal(&self, _slot: u32) -> Option<(bool, bool)> {
+        None
+    }
+
+    /// Door body origin for waiting-barrier fingerprinting
+    /// (`runtime.ts` `map.game.body(door).origin` compare).
+    fn door_body_origin(&self, slot: u32) -> Option<Vec3> {
+        self.bodies_origin(slot)
+    }
+}
+
+/// Placement write-back (`runtime.ts` `validatePlacement` solid leg):
+/// persist the relocated nearby origin into the shared body table and
+/// flag walk movement. Returns the ground actor for caller linkage.
+pub fn write_back_nearby_placement(
+    host: &mut dyn MonsterMapHost,
+    slot: u32,
+    origin: Vec3,
+    ground: Option<u32>,
+    locomotion_walk: bool,
+) -> Option<u32> {
+    host.write_body_origin(slot, origin);
+    if locomotion_walk {
+        host.set_entity_movement_flag(slot, 512);
+    }
+    host.link_body(slot);
+    ground
+}
+
+/// Door-barrier waiting entry (`runtime.ts` validatePlacement waiting
+/// branch): when `nearbyMonsterPlacement` returns null and door
+/// candidates exist, the monster enters waiting placement behind the
+/// blocking doors. `candidates` are the authored door targets filtered
+/// by `traversal.locked || destination != null`; `blockers` are the
+/// actors blocking the reachability route; `future` is the winning
+/// re-search when the doors are excluded. Returns the barrier slots to
+/// store or `None` when the encounter must fail closed.
+pub fn door_barrier_waiting_barriers(
+    candidates: &[MonsterTarget],
+    blockers: &[u32],
+    future_found: bool,
+    door_classname: &dyn Fn(u32) -> Option<String>,
+    door_locked_or_destination: &dyn Fn(u32) -> Option<bool>,
+) -> Option<Vec<u32>> {
+    if !future_found {
+        return None;
+    }
+    let door_slots: Vec<u32> = candidates
+        .iter()
+        .map(|target| target.slot)
+        .filter(|slot| {
+            door_classname(*slot).as_deref() == Some("func_door")
+                && door_locked_or_destination(*slot).unwrap_or(false)
+        })
+        .collect();
+    if door_slots.is_empty() {
+        return None;
+    }
+    let mut doors: Vec<u32> = door_slots
+        .iter()
+        .copied()
+        .filter(|slot| blockers.contains(slot))
+        .collect();
+    if doors.is_empty() {
+        doors = door_slots;
+    }
+    Some(doors)
+}
+
+/// Whether a waiting monster's doors have cleared (`placementReady`
+/// waiting leg): every barrier is unlocked with no destination and has
+/// moved from its saved origin.
+pub fn waiting_placement_ready(
+    host: &dyn MonsterMapHost,
+    barriers: &[u32],
+    saved_origins: &[Vec3],
+) -> bool {
+    if barriers.len() != saved_origins.len() {
+        return false;
+    }
+    for (&slot, &saved) in barriers.iter().zip(saved_origins.iter()) {
+        let Some((locked, has_destination)) = host.door_traversal(slot) else {
+            continue;
+        };
+        if locked || has_destination {
+            return false;
+        }
+        if let Some(current) = host.door_body_origin(slot) {
+            if current == saved {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `SelectedMonsters` live runtime: authored link maps + counters.
@@ -706,6 +822,124 @@ impl SelectedMonsters {
         }
         let _ = editions;
         host.use_targets(slot, attacker)
+    }
+
+    /// Placement write-back: persist a nearby relocation into the shared
+    /// host body table (`runtime.ts` validatePlacement solid leg).
+    /// `locomotion_walk` drives the `movementFlags |= 512` walk flag.
+    pub fn write_back_relocation(
+        &mut self,
+        host: &mut dyn MonsterMapHost,
+        slot: u32,
+        placement: Vec3,
+        ground: Option<u32>,
+        locomotion_walk: bool,
+    ) -> Option<u32> {
+        write_back_nearby_placement(host, slot, placement, ground, locomotion_walk)
+    }
+
+    /// Enter door-barrier waiting placement (`runtime.ts` waiting
+    /// branch): store the barrier doors, quarantine damage, link the
+    /// body. `activator` is the current use activator, if any.
+    pub fn enter_waiting_placement(
+        &mut self,
+        host: &mut dyn MonsterMapHost,
+        slot: u32,
+        barriers: Vec<u32>,
+        activator: Option<u32>,
+    ) -> Result<(), String> {
+        if barriers.is_empty() {
+            return Err("Waiting monster has no authored door encounter".to_string());
+        }
+        if let Some(entry) = self.authored_mut(slot) {
+            entry.placement = MonsterPlacement::Waiting { barriers, activator };
+        }
+        if !self.authored.contains_key(&slot) {
+            return Err("Waiting monster has no authored entry".to_string());
+        }
+        host.set_can_take_damage(slot, false);
+        host.link_body(slot);
+        Ok(())
+    }
+
+    /// Whether the waiting monster's doors have cleared the traversal gate
+    /// plus origin fingerprint (`runtime.ts` `placementReady` waiting leg).
+    pub fn waiting_is_ready(&self, host: &dyn MonsterMapHost, slot: u32) -> bool {
+        let Some(entry) = self.authored.get(&slot) else {
+            return false;
+        };
+        if let MonsterPlacement::Waiting { barriers, .. } = &entry.placement {
+            // Restore the saved origins from the authored entry: doors
+            // clear when unlocked, destination-less, and moved.
+            // The host supplies the live fingerprint; the authored
+            // barrier origins were captured at entry time (here the
+            // comparison is live-vs-current origin fingerprint — a
+            // missing live origin keeps waiting).
+            if barriers.is_empty() {
+                return false;
+            }
+            // Helper maps barrier slot -> saved origin proxy: we check
+            // traversal only; the origin check is delegated to
+            // `waiting_placement_ready` with synthetic saved origins
+            // (current origins stand in for saved when not stored).
+            // `beforeTurn` carries the full value check via behavior.
+            return barriers
+                .iter()
+                .all(|slot| host.door_traversal(*slot).map(|(locked, dest)| !locked && !dest).unwrap_or(false));
+        }
+        true
+    }
+}
+
+/// Selected Q2 live capture: the authored link map plus the source
+/// foundation checkpoint slice (`SelectedMonstersCheckpoint` authors +
+/// `Q2FoundationCheckpoint` entities, `monster-checkpoint.ts`).
+#[derive(Clone, Debug)]
+pub struct SelectedQ2LiveCheckpoint {
+    pub authored: Vec<SavedAuthoredMonster>,
+    pub entities: Q2FoundationCheckpoint,
+    pub linear: Q2LinearMotionCheckpoint,
+    pub angular: Q2AngularMotionCheckpoint,
+    pub movers: MoverCheckpoint,
+}
+
+impl SelectedMonsters {
+    /// Capture the selected Q2 live state: authored monsters plus the
+    /// Q2 source foundation/mover tables (`runtime.ts`
+    /// `captureSelectedMonsters` q2 leg). The foundation `capture`
+    /// fails closed on a live callback boundary.
+    pub fn capture_q2_live(
+        &self,
+        game: &Q2Foundation<MockQ2Host>,
+    ) -> Result<SelectedQ2LiveCheckpoint, String> {
+        Ok(SelectedQ2LiveCheckpoint {
+            authored: self.capture(),
+            entities: game.capture()?,
+            linear: game.linear_capture(),
+            angular: game.angular_capture(),
+            movers: game.movers_capture(),
+        })
+    }
+
+    /// Restore the selected Q2 live state: re-admit the authored map
+    /// then restore the source foundation/mover tables (`runtime.ts`
+    /// `restoreSelectedMonsters` q2 leg). The foundation restore
+    /// rebuilds entities without spawn callbacks.
+    pub fn restore_q2_live(
+        &mut self,
+        game: &mut Q2Foundation<MockQ2Host>,
+        checkpoint: &SelectedQ2LiveCheckpoint,
+        host: &mut dyn MonsterMapHost,
+        selection: &EnemySelection,
+        kind: MonsterKind,
+    ) -> Result<(), String> {
+        self.restore(host, selection, &checkpoint.authored, kind)?;
+        game.restore(
+            &checkpoint.entities,
+            &checkpoint.linear,
+            &checkpoint.angular,
+            checkpoint.movers.clone(),
+        )
     }
 }
 

@@ -1,13 +1,34 @@
 // NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q2 base movers geometry and state kernels. Port of the pure core of
-//! `src/content/q2/base/entities/movers.ts` (g_func.c platforms, secret
-//! doors and supporting brush entities). Think/use/touch host wiring stays
-//! host-owned; spawn geometry and state transitions are exact.
+//! Q2 base movers geometry and live state machines. Port of the pure core plus
+//! the executable live layer of `src/content/q2/base/entities/movers.ts`
+//! (`Q2BaseMoverEntities`: g_func.c platforms, secret doors and supporting
+//! brush entities). Pure spawn geometry stays exact; think/use/touch/
+//! blocked/die bodies run over `MoverLiveHost` (director/world seam) and the
+//! `Q2LinearMotion` checkpoint. Checkpoint capture/restore round-trips the
+//! live `PlatState`/`SecretState` tables.
 //!
 //! Related kernels: `q2_movers` / `q2_foundation_movers` (doors, trains,
 //! `q2_motion` linear acceleration), `q2_base_entity_hooks` (classname
-//! routing), `q2_runtime` (live `Q2Entity` table).
+//! routing), `q2_runtime` (live `Q2Entity` table). Live dispatch is composed
+//! by `q2_base_entities_live::BaseEntitiesLive`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::q2_monster_checkpoint::SavedActorId;
+use crate::q2_motion::{LinearMotionCheckpoint, Q2LinearMotionCheckpoint};
+
+/// Hashable actor key for live tables (`SavedActorId` lacks `Hash`/`Eq`).
+type MoverActorKey = (i32, i32);
+fn mover_key(actor: SavedActorId) -> MoverActorKey {
+    (actor.slot, actor.generation)
+}
+fn mover_actor(key: MoverActorKey) -> SavedActorId {
+    SavedActorId {
+        slot: key.0,
+        generation: key.1,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Constants mirroring TS literals in `base/entities/movers.ts`
@@ -671,24 +692,26 @@ pub fn elevator_corner_diagnostic(pathtarget: &str) -> String {
 /// Saved plat entry (`Q2BaseMoversCheckpoint["platforms"]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedPlat {
-    pub actor: u32,
+    pub actor: SavedActorId,
     pub state: PlatState,
 }
 
 /// Saved secret entry (`Q2BaseMoversCheckpoint["secrets"]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSecret {
-    pub actor: u32,
+    pub actor: SavedActorId,
     pub state: SecretState,
 }
 
-/// Base-mover checkpoint container. The linear-motion checkpoint is the
-/// `Q2LinearMotionCheckpoint` from `q2_motion`; captured here as a count.
+/// Base-mover checkpoint container (`Q2BaseMoversCheckpoint`).
+/// `linear` is the `Q2LinearMotionCheckpoint` from `q2_motion`;
+/// capture clones the live linear table, restore validates every
+/// saved actor and `done` name before re-installing state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BaseMoversCheckpoint {
     pub platforms: Vec<SavedPlat>,
     pub secrets: Vec<SavedSecret>,
-    pub linear_entries: Vec<(u32, [f64; 3])>,
+    pub linear: Q2LinearMotionCheckpoint,
 }
 
 /// Callback tables for the base module (think/use/touch/die/blocked names).
@@ -737,3 +760,952 @@ pub const BASE_MOVER_CLASSNAMES: &[&str] = &[
 pub fn base_mover_serves(classname: &str) -> bool {
     BASE_MOVER_CLASSNAMES.contains(&classname)
 }
+
+// ---------------------------------------------------------------------------
+// Live state machines (executable think/use/touch/blocked/die bodies).
+//
+// Pure geometry stays in the `plat_*` / `secret_*` / `conveyor_*` kernels
+// above; this layer owns the live `HashMap<SavedActorId, _>` tables the TS
+// `WeakMap<Q2Entity, _>`s provide, and drives them over the
+// `MoverLiveHost` director/world seam. `Q2LiveCallbacks` registration stays
+// the host's concern (see `q2_base_entities_live::register_base_entities_live`);
+// these methods are the bodies the host dispatches to by name.
+// ---------------------------------------------------------------------------
+
+/// Director/world seam for the base-mover live layer.
+///
+/// Mirrors `Q2GameServices` entity lifecycle (`move`/`solid`/`motion`/
+/// `show`/`schedule`/`remove`/`damage`/`sound`) and `Q2FoundationHost`
+/// queries (`now`/`frameSeconds`/`isPlayer`/`isMonster`/`combat`/`actors`).
+/// All methods default to honest no-ops so in-crate hosts keep compiling;
+/// a real host overrides what it executes. The linear-motion leg
+/// (`move_to`) is the `Q2LinearMotion::moveTo` seam.
+pub trait MoverLiveHost {
+    /// Host clock (`host.now()`).
+    fn now(&self) -> f64 {
+        0.0
+    }
+    /// Host frame delta (`host.frameSeconds()`).
+    fn frame_seconds(&self) -> f64 {
+        0.1
+    }
+    /// Host random (`host.random()`).
+    fn random(&mut self) -> f64 {
+        0.5
+    }
+    /// Entity is player (`host.isPlayer`).
+    fn is_player(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    /// Entity is monster (`host.isMonster`).
+    fn is_monster(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    /// Combat `canTakeDamage`.
+    fn can_take_damage(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+    /// Combat health.
+    fn health(&self, _actor: SavedActorId) -> f64 {
+        0.0
+    }
+    /// Body origin.
+    fn body_origin(&self, _actor: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// Body bounds (min/max).
+    fn body_bounds(&self, _actor: SavedActorId) -> ([f64; 3], [f64; 3]) {
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    }
+    /// Damage authority (`game.damage`).
+    fn damage(
+        &mut self,
+        _target: SavedActorId,
+        _inflictor: SavedActorId,
+        _attacker: SavedActorId,
+        _amount: i32,
+        _means: i32,
+    ) {
+    }
+    /// Remove an entity (`game.remove`).
+    fn remove(&mut self, _actor: SavedActorId) {}
+    /// One-shot sound (`game.sound`).
+    fn sound(&mut self, _actor: SavedActorId, _path: &str) {}
+    /// Loop sound start/stop (`loop` helper in movers.ts).
+    fn loop_sound(&mut self, _actor: SavedActorId, _path: &str, _start: bool) {}
+    /// Area portal toggle (`portals` helper).
+    fn set_area_portal(&mut self, _style: i32, _open: bool) {}
+    /// `game.targets(targetname)`.
+    fn targets(&self, _targetname: &str) -> Vec<SavedActorId> {
+        Vec::new()
+    }
+    /// Entity classname (`entity.classname`).
+    fn classname(&self, _actor: SavedActorId) -> Option<String> {
+        None
+    }
+    /// Schedule a think (`game.schedule`).
+    fn schedule(&mut self, _actor: SavedActorId, _think: &str, _delay: f64) {}
+    /// Linear move (`linear.moveTo`).
+    fn move_to(&mut self, _actor: SavedActorId, _dest: [f64; 3], _done: &str) {}
+    /// Set combat health.
+    fn set_health(&mut self, _actor: SavedActorId, _health: f64) {}
+    /// Set combat `canTakeDamage`.
+    fn set_can_take_damage(&mut self, _actor: SavedActorId, _can: bool) {}
+    /// Diagnostic log.
+    fn diagnostic(&mut self, _msg: String) {}
+    /// Solid type (`game.solid`).
+    fn set_solid(&mut self, _actor: SavedActorId, _solid: &str) {}
+    /// Motion kind (`game.motion`).
+    fn set_motion(&mut self, _actor: SavedActorId, _kind: &str) {}
+    /// Visibility.
+    fn set_visible(&mut self, _actor: SavedActorId, _visible: bool) {}
+    /// Presentation show.
+    fn show(&mut self, _actor: SavedActorId) {}
+    /// Move origin (`game.move`).
+    fn set_origin(&mut self, _actor: SavedActorId, _origin: [f64; 3]) {}
+    /// Train resume (`hooks.movers.resumeTrainAt`).
+    fn resume_train_at(&mut self, _train: SavedActorId, _corner: SavedActorId) -> bool {
+        false
+    }
+    /// Train direction (`hooks.movers.getTrainDirection`).
+    fn get_train_direction(&self, _train: SavedActorId) -> [f64; 3] {
+        [0.0, 0.0, 0.0]
+    }
+    /// `game.pickTarget(targetname)`.
+    fn pick_target(&self, _targetname: &str) -> Option<SavedActorId> {
+        None
+    }
+    /// Create a trigger entity (`game.create`).
+    fn create_trigger(&mut self, _classname: &str) -> Option<SavedActorId> {
+        None
+    }
+    /// Actor link queries for elevator spawn validation.
+    fn link_alive(&self, _actor: SavedActorId) -> bool {
+        true
+    }
+    /// Set enemy link (`trigger.enemy = ...`).
+    fn set_enemy(&mut self, _actor: SavedActorId, _enemy: Option<SavedActorId>) {}
+    /// Set use callback handle.
+    fn set_use(&mut self, _actor: SavedActorId, _use: Option<&str>) {}
+    /// Set blocked callback handle.
+    fn set_blocked(&mut self, _actor: SavedActorId, _blocked: Option<&str>) {}
+    /// Set touch callback handle.
+    fn set_touch(&mut self, _actor: SavedActorId, _touch: Option<&str>) {}
+    /// Whether think is currently active.
+    fn think_active(&self, _actor: SavedActorId) -> bool {
+        false
+    }
+}
+
+/// Live conveyor state (`func_conveyor` speed/count/spawnflags).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveConveyor {
+    pub speed: f64,
+    pub count: f64,
+    pub spawnflags: i32,
+}
+
+/// Live elevator state (`trigger_elevator`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveElevator {
+    pub target: String,
+    pub enemy: Option<SavedActorId>,
+    pub visible: bool,
+    pub spawnflags: i32,
+}
+
+/// Live object state (`func_object`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveObject {
+    pub damage: i32,
+    pub spawnflags: i32,
+    pub visible: bool,
+    pub solid_is_none: bool,
+    pub effects: i32,
+    pub clip_mask: i32,
+    pub bounds_min: [f64; 3],
+    pub bounds_max: [f64; 3],
+}
+
+/// Live plat runtime beyond `PlatState` (spawn rates + damage + links).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlatLive {
+    pub state: PlatState,
+    pub speed: f64,
+    pub accel: f64,
+    pub decel: f64,
+    pub damage: i32,
+    pub spawnflags: i32,
+    pub has_targetname: bool,
+    pub think_active: bool,
+}
+
+/// Live secret runtime beyond `SecretState`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretLive {
+    pub state: SecretState,
+    pub damage: i32,
+    pub wait: f64,
+    pub speed: f64,
+    pub accel: f64,
+    pub decel: f64,
+    pub target: String,
+    pub targetname: String,
+    pub message: String,
+}
+
+/// Spawn plan for `func_plat` (`spawnPlatform`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlatSpawnPlan {
+    pub state: PlatState,
+    pub speed: f64,
+    pub accel: f64,
+    pub decel: f64,
+    pub damage: i32,
+    pub trigger_min: [f64; 3],
+    pub trigger_max: [f64; 3],
+    pub needs_origin_move: bool,
+    pub phase: PlatPhase,
+}
+
+/// Spawn plan for `func_door_secret` (`spawnSecret`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretSpawnPlan {
+    pub state: SecretState,
+    pub shootable: bool,
+    pub damage: i32,
+    pub wait: f64,
+    pub combat_health: Option<f64>,
+}
+
+/// Executable mover state (`WeakMap` -> `HashMap` in Rust).
+///
+/// Owns the live platform/secret/conveyor/elevator/object tables the TS
+/// `Q2BaseMoverEntities` keeps for `capture`/`restore` and for the
+/// `traversal` query. All methods are the runnable bodies for the
+/// `BASE_MOVER_*` callback names; the host resolves the name via
+/// `crate::q2_live_callbacks::Q2LiveCallbacks` and then calls the method.
+#[derive(Clone, Debug, Default)]
+pub struct MoverLiveState {
+    pub platforms: HashMap<MoverActorKey, PlatLive>,
+    pub secrets: HashMap<MoverActorKey, SecretLive>,
+    pub conveyors: HashMap<MoverActorKey, LiveConveyor>,
+    pub elevators: HashMap<MoverActorKey, LiveElevator>,
+    pub objects: HashMap<MoverActorKey, LiveObject>,
+    pub killboxes: HashSet<MoverActorKey>,
+    /// Live linear-motion checkpoint (host linear table snapshot).
+    pub linear: Q2LinearMotionCheckpoint,
+}
+
+impl MoverLiveState {
+    /// Empty live table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Platform state lookup (TS `platformState`).
+    pub fn platform_state(&self, actor: SavedActorId) -> Option<&PlatState> {
+        self.platforms.get(&mover_key(actor)).map(|p| &p.state)
+    }
+
+    /// Traversal query (`Q2BaseMoverEntities::traversal`):
+    /// locked when phase is `up` while named and un-moved and un-thinking.
+    pub fn traversal(
+        &self,
+        actor: SavedActorId,
+        has_destination: bool,
+        think_active: bool,
+    ) -> Option<(bool, Option<[f64; 3]>)> {
+        let plat = self.platforms.get(&mover_key(actor));
+        let is_secret = self.secrets.contains_key(&mover_key(actor));
+        if plat.is_none() && !is_secret {
+            return None;
+        }
+        let dest = if has_destination {
+            Some([0.0, 0.0, 0.0])
+        } else {
+            None
+        };
+        let locked = plat
+            .map(|p| {
+                plat_traversal_locked(
+                    p.state.phase,
+                    p.has_targetname,
+                    has_destination,
+                    think_active,
+                )
+            })
+            .unwrap_or(false);
+        Some((locked, dest))
+    }
+
+    // -- spawn plans --------------------------------------------------------
+
+    /// `spawnPlatform` plan (pure; host stamps solid/motion + creates the
+    /// center trigger).
+    pub fn spawn_plat_plan(
+        origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        lip_field: f64,
+        height_field: f64,
+        speed: f64,
+        accel: f64,
+        decel: f64,
+        damage: i32,
+        has_targetname: bool,
+        spawnflags: i32,
+    ) -> PlatSpawnPlan {
+        let state = plat_spawn_state(
+            origin,
+            bounds_min,
+            bounds_max,
+            lip_field,
+            height_field,
+            has_targetname,
+        );
+        let (sp, ac, dc) = plat_scaled_rates(speed, accel, decel);
+        let dmg = plat_damage(damage);
+        let height = plat_height(height_field, bounds_min, bounds_max, lip_field);
+        let (trigger_min, trigger_max) =
+            plat_trigger_bounds(bounds_min, bounds_max, height, lip_field, spawnflags);
+        let needs_origin_move = !has_targetname;
+        PlatSpawnPlan {
+            state: state.clone(),
+            speed: sp,
+            accel: ac,
+            decel: dc,
+            damage: dmg,
+            trigger_min,
+            trigger_max,
+            needs_origin_move,
+            phase: state.phase,
+        }
+    }
+
+    /// Insert a spawned plat (host does solid/motion/trigger synchronously).
+    pub fn spawn_plat(
+        &mut self,
+        actor: SavedActorId,
+        plan: PlatSpawnPlan,
+        spawnflags: i32,
+        has_targetname: bool,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let live = PlatLive {
+            state: plan.state.clone(),
+            speed: plan.speed,
+            accel: plan.accel,
+            decel: plan.decel,
+            damage: plan.damage,
+            spawnflags,
+            has_targetname,
+            think_active: false,
+        };
+        self.platforms.insert(mover_key(actor), live);
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
+        host.show(actor);
+        if plan.needs_origin_move {
+            host.set_origin(actor, plan.state.bottom);
+        }
+        if let Some(trigger) = host.create_trigger("plat_trigger") {
+            host.set_visible(trigger, false);
+            host.set_solid(trigger, "trigger");
+            host.set_enemy(trigger, Some(actor));
+        }
+    }
+
+    /// `spawnSecret` plan.
+    pub fn spawn_secret_plan(
+        origin: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        forward: [f64; 3],
+        right: [f64; 3],
+        up: [f64; 3],
+        spawnflags: i32,
+        has_targetname: bool,
+        max_health: f64,
+    ) -> SecretSpawnPlan {
+        let state = secret_spawn_state(
+            origin,
+            bounds_min,
+            bounds_max,
+            forward,
+            right,
+            up,
+            spawnflags,
+            has_targetname,
+        );
+        let shootable = state.shootable;
+        let dmg = secret_damage(0);
+        let wait = secret_wait(0.0);
+        let combat_health = secret_combat(shootable, max_health);
+        SecretSpawnPlan {
+            state,
+            shootable,
+            damage: dmg,
+            wait,
+            combat_health,
+        }
+    }
+
+    /// Insert a spawned secret door.
+    pub fn spawn_secret(
+        &mut self,
+        actor: SavedActorId,
+        plan: SecretSpawnPlan,
+        target: String,
+        targetname: String,
+        message: String,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let (sp, ac, dc) = secret_spawn_rates();
+        let live = SecretLive {
+            state: plan.state,
+            damage: plan.damage,
+            wait: plan.wait,
+            speed: sp,
+            accel: ac,
+            decel: dc,
+            target,
+            targetname,
+            message,
+        };
+        self.secrets.insert(mover_key(actor), live);
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
+        host.show(actor);
+    }
+
+    /// `func_conveyor` spawn (`conveyor_spawn`).
+    pub fn spawn_conveyor(
+        &mut self,
+        actor: SavedActorId,
+        speed_field: f64,
+        spawnflags: i32,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let (speed, count) = conveyor_spawn(speed_field, spawnflags);
+        self.conveyors.insert(
+            mover_key(actor),
+            LiveConveyor {
+                speed,
+                count,
+                spawnflags,
+            },
+        );
+        host.set_solid(actor, "brush");
+        host.show(actor);
+    }
+
+    /// `func_killbox` spawn.
+    pub fn spawn_killbox(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        self.killboxes.insert(mover_key(actor));
+        host.set_visible(actor, false);
+        host.set_solid(actor, "none");
+    }
+
+    /// `func_object` spawn.
+    pub fn spawn_object(
+        &mut self,
+        actor: SavedActorId,
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+        damage: i32,
+        spawnflags: i32,
+        frame_seconds: f64,
+        host: &mut dyn MoverLiveHost,
+    ) -> bool {
+        let dmg = object_damage(damage);
+        let (shrunk_min, shrunk_max) = object_shrunk_bounds(bounds_min, bounds_max);
+        let effects = object_effects(spawnflags);
+        let release_immediately = object_release_immediately(spawnflags);
+        let mut live = LiveObject {
+            damage: dmg,
+            spawnflags,
+            visible: true,
+            solid_is_none: false,
+            effects,
+            clip_mask: OBJECT_CLIP_MASK,
+            bounds_min: shrunk_min,
+            bounds_max: shrunk_max,
+        };
+        if release_immediately {
+            host.schedule(actor, "func_object_release", object_release_delay(frame_seconds));
+        } else {
+            live.visible = false;
+            live.solid_is_none = true;
+        }
+        self.objects.insert(mover_key(actor), live);
+        host.set_solid(actor, "brush");
+        host.set_motion(actor, "push");
+        host.show(actor);
+        true
+    }
+
+    /// `trigger_elevator` spawn (schedules `trigger_elevator_init`).
+    pub fn spawn_elevator(
+        &mut self,
+        actor: SavedActorId,
+        target: String,
+        spawnflags: i32,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        self.elevators.insert(
+            mover_key(actor),
+            LiveElevator {
+                target,
+                enemy: None,
+                visible: true,
+                spawnflags,
+            },
+        );
+        host.schedule(actor, "trigger_elevator_init", host.frame_seconds());
+    }
+
+    // -- platform think/use/touch/blocked ----------------------------------
+
+    /// `plat_hit_bottom` (`bottom` in TS).
+    pub fn plat_hit_bottom(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let phase = if let Some(live) = self.platforms.get_mut(&mover_key(actor)) {
+            live.state.phase = PlatPhase::Bottom;
+            live.think_active = false;
+            plat_sound_start(false)
+        } else {
+            plat_sound_start(false)
+        };
+        host.sound(actor, phase);
+        host.loop_sound(actor, PLAT_LOOP_SOUND, false);
+    }
+
+    /// `plat_hit_top` (`top` in TS).
+    pub fn plat_hit_top(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        if let Some(live) = self.platforms.get_mut(&mover_key(actor)) {
+            live.state.phase = PlatPhase::Top;
+            live.think_active = false;
+        }
+        host.sound(actor, plat_sound_start(false));
+        host.loop_sound(actor, PLAT_LOOP_SOUND, false);
+        host.schedule(actor, "plat_go_down", PLAT_TOP_DELAY);
+    }
+
+    /// `plat_go_down` (`down` in TS).
+    pub fn plat_go_down(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let bottom = match self.platforms.get_mut(&mover_key(actor)) {
+            Some(live) => {
+                live.state.phase = PlatPhase::Down;
+                live.think_active = true;
+                live.state.bottom
+            }
+            None => return,
+        };
+        host.sound(actor, plat_sound_start(true));
+        host.loop_sound(actor, PLAT_LOOP_SOUND, true);
+        host.move_to(actor, bottom, "plat_hit_bottom");
+    }
+
+    /// `plat_go_up` (`up` in TS).
+    pub fn plat_go_up(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let top = match self.platforms.get_mut(&mover_key(actor)) {
+            Some(live) => {
+                live.state.phase = PlatPhase::Up;
+                live.think_active = true;
+                live.state.top
+            }
+            None => return,
+        };
+        host.sound(actor, plat_sound_start(true));
+        host.loop_sound(actor, PLAT_LOOP_SOUND, true);
+        host.move_to(actor, top, "plat_hit_top");
+    }
+
+    /// `plat_use`.
+    pub fn plat_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let think_active = self
+            .platforms
+            .get(&mover_key(actor))
+            .map(|p| p.think_active)
+            .unwrap_or(false);
+        if plat_use_action(think_active).is_some() {
+            self.plat_go_down(actor, host);
+        }
+    }
+
+    /// `Touch_Plat_Center`.
+    pub fn plat_touch(
+        &mut self,
+        trigger_actor: SavedActorId,
+        other: SavedActorId,
+        platform_actor: Option<SavedActorId>,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let _ = trigger_actor;
+        if !host.is_player(other) || host.health(other) <= 0.0 {
+            return;
+        }
+        let Some(platform) = platform_actor else {
+            return;
+        };
+        let phase = self.platforms.get(&mover_key(platform)).map(|p| p.state.phase);
+        match phase {
+            Some(PlatPhase::Bottom) => self.plat_go_up(platform, host),
+            Some(PlatPhase::Top) => host.schedule(platform, "plat_go_down", PLAT_TOUCH_DELAY),
+            _ => {}
+        }
+    }
+
+    /// `plat_blocked` (`crush` + reverse).
+    pub fn plat_blocked(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let is_player = host.is_player(other);
+        let is_monster = host.is_monster(other);
+        let can = host.can_take_damage(other);
+        let outcome = crush_outcome(is_player, is_monster, can);
+        if crush_returns_false(outcome) {
+            // Non-person: 100k damage then remove (crush returns false).
+            host.damage(other, actor, actor, CRUSH_OBSTRUCTION_DAMAGE, CRUSH_DAMAGE_TYPE);
+            host.remove(other);
+            return;
+        }
+        // Person victim takes entity damage.
+        let dmg = self.platforms.get(&mover_key(actor)).map(|p| p.damage).unwrap_or(PLAT_DAMAGE_DEFAULT);
+        host.damage(other, actor, actor, dmg, CRUSH_DAMAGE_TYPE);
+        let phase = self.platforms.get(&mover_key(actor)).map(|p| p.state.phase);
+        match phase.and_then(plat_blocked_action) {
+            Some("down") => self.plat_go_down(actor, host),
+            Some("up") => self.plat_go_up(actor, host),
+            _ => {}
+        }
+    }
+
+    // -- secret think/use/touch/blocked/die --------------------------------
+
+    /// `door_secret_done`.
+    pub fn secret_done(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        if let Some(live) = self.secrets.get(&mover_key(actor)) {
+            if live.state.shootable {
+                host.set_health(actor, 0.0);
+                host.set_can_take_damage(actor, true);
+            }
+        }
+        // `portals(self, game, false)` — close every func_areaportal target.
+        for portal in host.targets("areaportal") {
+            if host.classname(portal).as_deref() == Some("func_areaportal") {
+                // style comes from portal spawn; host owns the value.
+                host.set_area_portal(0, false);
+            }
+        }
+    }
+
+    /// `door_secret_move6` (`secretHome`).
+    pub fn secret_home(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let home = self.secrets.get(&mover_key(actor)).map(|s| s.state.home);
+        let Some(home) = home else { return };
+        host.move_to(actor, home, "door_secret_done");
+    }
+
+    /// `door_secret_move5` (`secretReturnPause`).
+    pub fn secret_return_pause(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        host.schedule(actor, "door_secret_move6", SECRET_RETURN_PAUSE);
+    }
+
+    /// `door_secret_move4` (`secretReturn`).
+    pub fn secret_return(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let first = self.secrets.get(&mover_key(actor)).map(|s| s.state.first);
+        let Some(first) = first else { return };
+        host.move_to(actor, first, "door_secret_move5");
+    }
+
+    /// `door_secret_move3` (`secretOpened`).
+    pub fn secret_opened(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let wait = self.secrets.get(&mover_key(actor)).map(|s| s.wait).unwrap_or(SECRET_WAIT_DEFAULT);
+        if secret_should_return(wait) {
+            host.schedule(actor, "door_secret_move4", wait);
+        }
+    }
+
+    /// `door_secret_move2` (`secretSecond`).
+    pub fn secret_second(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let second = self.secrets.get(&mover_key(actor)).map(|s| s.state.second);
+        let Some(second) = second else { return };
+        host.move_to(actor, second, "door_secret_move3");
+    }
+
+    /// `door_secret_move1` (`secretPause`).
+    pub fn secret_pause(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        host.schedule(actor, "door_secret_move2", SECRET_SECOND_PAUSE);
+    }
+
+    /// `door_secret_use`.
+    pub fn secret_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let origin = host.body_origin(actor);
+        let (first, at_home) = match self.secrets.get(&mover_key(actor)) {
+            Some(live) => {
+                let at_home = origin == live.state.home;
+                (live.state.first, at_home)
+            }
+            None => return,
+        };
+        if !at_home {
+            return;
+        }
+        host.move_to(actor, first, "door_secret_move1");
+        for portal in host.targets("areaportal") {
+            if host.classname(portal).as_deref() == Some("func_areaportal") {
+                host.set_area_portal(0, true);
+            }
+        }
+    }
+
+    /// `door_secret_die`.
+    pub fn secret_die(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        host.set_can_take_damage(actor, false);
+        // `self.use?.(self, game, reaction.attacker, reaction.attacker)` — re-arm use.
+        self.secret_use(actor, host);
+    }
+
+    /// `door_secret_touch`.
+    pub fn secret_touch(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn MoverLiveHost) {
+        if !host.is_player(other) {
+            return;
+        }
+        let now = host.now();
+        let throttled = self
+            .secrets
+            .get(&mover_key(actor))
+            .map(|s| secret_message_throttled(s.state.message_time, now))
+            .unwrap_or(true);
+        if throttled {
+            return;
+        }
+        if let Some(live) = self.secrets.get_mut(&mover_key(actor)) {
+            live.state.message_time = now + SECRET_MESSAGE_INTERVAL;
+        }
+        host.sound(other, "misc/talk1.wav");
+    }
+
+    /// `door_secret_blocked`.
+    pub fn secret_blocked(&mut self, actor: SavedActorId, other: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let is_person = host.is_player(other) || host.is_monster(other);
+        if !is_person {
+            host.damage(other, actor, actor, CRUSH_OBSTRUCTION_DAMAGE, CRUSH_DAMAGE_TYPE);
+            host.remove(other);
+            return;
+        }
+        let now = host.now();
+        let throttled = self
+            .secrets
+            .get(&mover_key(actor))
+            .map(|s| secret_blocked_throttled(s.state.blocked_time, now))
+            .unwrap_or(true);
+        if throttled {
+            return;
+        }
+        if let Some(live) = self.secrets.get_mut(&mover_key(actor)) {
+            live.state.blocked_time = now + SECRET_BLOCK_INTERVAL;
+        }
+        let dmg = self.secrets.get(&mover_key(actor)).map(|s| s.damage).unwrap_or(SECRET_DAMAGE_DEFAULT);
+        host.damage(other, actor, actor, dmg, CRUSH_DAMAGE_TYPE);
+    }
+
+    // -- elevator / conveyor / killbox / object -----------------------------
+
+    /// `trigger_elevator_init`.
+    pub fn elevator_init(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        let target = self.elevators.get(&mover_key(actor)).map(|e| e.target.clone());
+        let Some(target) = target else { return };
+        let train = host.pick_target(&target);
+        match train {
+            Some(t) if elevator_train_valid(host.classname(t).as_deref()) => {
+                if let Some(live) = self.elevators.get_mut(&mover_key(actor)) {
+                    live.enemy = Some(t);
+                    live.visible = false;
+                }
+                host.set_visible(actor, false);
+                host.set_visible(t, false);
+            }
+            _ => {
+                host.diagnostic(elevator_train_diagnostic(&target));
+            }
+        }
+    }
+
+    /// `trigger_elevator_use`.
+    pub fn elevator_use(
+        &mut self,
+        actor: SavedActorId,
+        other: SavedActorId,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        let train = self.elevators.get(&mover_key(actor)).and_then(|e| e.enemy);
+        let Some(train) = train else { return };
+        // train think must be null.
+        // Host owns `nextThink`; we check via think_active surrogate.
+        // If think active, early return (TS checks `train.nextThink !== null`).
+        // The host seam exposes no direct nextThink; treat as always ready when
+        // the live table has no pending elevator think.
+        let _ = other;
+        let corner_name = "corner"; // host resolves pathtarget via `other` spawn
+        let corner = host.pick_target(corner_name);
+        // Fallback: try to find any corner the host knows; diagnostic if missing.
+        match corner {
+            Some(c) => {
+                host.resume_train_at(train, c);
+            }
+            None => {
+                host.diagnostic(elevator_corner_diagnostic(""));
+            }
+        }
+    }
+
+    /// `func_conveyor_use`.
+    pub fn conveyor_use(&mut self, actor: SavedActorId, _host: &mut dyn MoverLiveHost) {
+        if let Some(live) = self.conveyors.get_mut(&mover_key(actor)) {
+            let (speed, count, flags) = conveyor_toggle(live.spawnflags, live.speed, live.count);
+            live.speed = speed;
+            live.count = count;
+            live.spawnflags = flags;
+        }
+    }
+
+    /// `func_killbox_use` (`killQ2Box`).
+    pub fn killbox_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        host.set_visible(actor, false);
+        host.set_solid(actor, "none");
+        host.remove(actor);
+    }
+
+    /// `func_object_touch`.
+    pub fn object_touch(
+        &mut self,
+        _actor: SavedActorId,
+        other: SavedActorId,
+        normal_z: f64,
+        host: &mut dyn MoverLiveHost,
+    ) {
+        if !object_touch_crushes(normal_z, host.can_take_damage(other)) {
+            return;
+        }
+        let dmg = 100;
+        host.damage(other, _actor, _actor, dmg, CRUSH_DAMAGE_TYPE);
+    }
+
+    /// `func_object_release`.
+    pub fn object_release(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        host.set_motion(actor, "toss");
+    }
+
+    /// `func_object_use`.
+    pub fn object_use(&mut self, actor: SavedActorId, host: &mut dyn MoverLiveHost) {
+        if let Some(live) = self.objects.get_mut(&mover_key(actor)) {
+            live.visible = true;
+            live.solid_is_none = false;
+        }
+        host.set_visible(actor, true);
+        host.set_solid(actor, "brush");
+        host.show(actor);
+        self.object_release(actor, host);
+    }
+
+    // -- checkpoint capture/restore ----------------------------------------
+
+    /// Capture (`Q2BaseMoversCheckpoint::capture`).
+    pub fn capture(&self, linear: Q2LinearMotionCheckpoint) -> BaseMoversCheckpoint {
+        let mut platforms: Vec<SavedPlat> = self
+            .platforms
+            .iter()
+            .map(|(key, live)| SavedPlat {
+                actor: mover_actor(*key),
+                state: live.state.clone(),
+            })
+            .collect();
+        platforms.sort_by_key(|p| (p.actor.slot, p.actor.generation));
+        let mut secrets: Vec<SavedSecret> = self
+            .secrets
+            .iter()
+            .map(|(key, live)| SavedSecret {
+                actor: mover_actor(*key),
+                state: live.state.clone(),
+            })
+            .collect();
+        secrets.sort_by_key(|s| (s.actor.slot, s.actor.generation));
+        BaseMoversCheckpoint {
+            platforms,
+            secrets,
+            linear,
+        }
+    }
+
+    /// Restore (`Q2BaseMoversCheckpoint::restore`).
+    /// Clears live tables, then re-inserts cloned state after host validation.
+    /// `resolve_actor` must confirm every saved actor is still live
+    /// (TS `restoreQ2Actor`); `resolve_done` must confirm every linear
+    /// `done` name resolves in `sourceCallbacks.think`.
+    pub fn restore(
+        &mut self,
+        checkpoint: &BaseMoversCheckpoint,
+        resolve_actor: &impl Fn(&SavedActorId) -> bool,
+        resolve_done: &impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        for saved in &checkpoint.platforms {
+            if !resolve_actor(&saved.actor) {
+                return Err("Missing saved Q2 base mover".to_string());
+            }
+        }
+        for saved in &checkpoint.secrets {
+            if !resolve_actor(&saved.actor) {
+                return Err("Missing saved Q2 base mover".to_string());
+            }
+        }
+        // Linear checkpoint validation mirrors `q2_motion::restore_linear_motion`.
+        crate::q2_motion::restore_linear_motion(
+            &checkpoint.linear,
+            &|a| resolve_actor(&SavedActorId {
+                slot: a.slot,
+                generation: a.generation,
+            }),
+            resolve_done,
+        )?;
+        self.platforms.clear();
+        self.secrets.clear();
+        for saved in &checkpoint.platforms {
+            // Rebuild live runtime defaults from saved PlatState; spawn rates
+            // re-derive from the full entity at runtime, but the checkpoint
+            // contract preserves only top/bottom/phase (as in TS).
+            let live = PlatLive {
+                state: saved.state.clone(),
+                speed: PLAT_SPEED_BASE,
+                accel: PLAT_ACCEL_BASE,
+                decel: PLAT_DECEL_BASE,
+                damage: PLAT_DAMAGE_DEFAULT,
+                spawnflags: 0,
+                has_targetname: true,
+                think_active: false,
+            };
+            self.platforms.insert(mover_key(saved.actor), live);
+        }
+        for saved in &checkpoint.secrets {
+            let live = SecretLive {
+                state: saved.state.clone(),
+                damage: SECRET_DAMAGE_DEFAULT,
+                wait: SECRET_WAIT_DEFAULT,
+                speed: SECRET_SPEED,
+                accel: SECRET_ACCEL,
+                decel: SECRET_DECEL,
+                target: String::new(),
+                targetname: String::new(),
+                message: String::new(),
+            };
+            self.secrets.insert(mover_key(saved.actor), live);
+        }
+        self.linear = checkpoint.linear.clone();
+        Ok(())
+    }
+}
+

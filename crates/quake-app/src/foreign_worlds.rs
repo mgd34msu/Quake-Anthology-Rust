@@ -14,9 +14,16 @@
 
 use std::collections::HashMap;
 
+use quake_content::q1_addon_monsters::register_addon_monsters;
+use quake_content::q1_checkpoint::{capture_foundation, restore_foundation, FoundationCheckpoint};
 use quake_content::q1_entity_services::Q1EntityServices;
+use quake_content::q1_missionpack_registers::register_missionpack_registers;
 use quake_content::q1_registration::register_foundation_callbacks;
 use quake_content::q1_runtime::Q1Foundation;
+use quake_content::q2_checkpoint::Q2FoundationCheckpoint;
+use quake_content::q2_foundation::Q2AngularMotionCheckpoint;
+use quake_content::q2_motion::Q2LinearMotionCheckpoint;
+use quake_content::q2_movers::MoverCheckpoint;
 use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions};
 
 /// Q1 adjunct program selection (`Q1SourceProgram` subset).
@@ -69,18 +76,30 @@ pub struct ForeignQ1World {
 
 impl ForeignQ1World {
     /// Build the adjunct: entity services default, foundation callbacks
-    /// registered, no clients admitted (primary owns players).
+    /// registered, expansion/addon monsters registered into the Q1 game,
+    /// no clients admitted (primary owns players). Ports `createForeignQ1WorldModules`
+    /// (`foreign-q1-world.ts`) via `createQ1SourceComposition` plus
+    /// `registerSelectedQ1Expansion` (`monster-sources.ts`) into the adjunct game.
     pub fn new(program: ForeignQ1Program, skill: i32, max_clients: u32, official_campaign: bool) -> Result<Self, String> {
         let mut services = Q1EntityServices::default();
         services.skill = skill;
         services.max_clients = max_clients;
         register_foundation_callbacks(&mut services)?;
-        let game = Q1Foundation::new(services);
-        let game = ForeignQ1World { game, program };
-        // Official-campaign flag is recorded, not enforced: the adjunct
-        // never owns player-facing services.
+        // Q1 addon monster expansion registration into Q1 game:
+        // mission packs go through the pack register path, addon
+        // programs register ordinary + mg3 specials through the addon path.
+        match program {
+            ForeignQ1Program::Hipnotic | ForeignQ1Program::Rogue => {
+                register_missionpack_registers(&mut services, program.name())?;
+            }
+            ForeignQ1Program::Dopa | ForeignQ1Program::Mg1 | ForeignQ1Program::Mg3 => {
+                register_addon_monsters(&mut services, program.name())?;
+            }
+            ForeignQ1Program::Id1 => {}
+        }
         let _ = official_campaign;
-        Ok(game)
+        let game = Q1Foundation::new(services);
+        Ok(ForeignQ1World { game, program })
     }
 
     pub fn entity_count(&self) -> usize {
@@ -89,6 +108,21 @@ impl ForeignQ1World {
 
     pub fn is_adjunct(&self) -> bool {
         true
+    }
+
+    /// Live Q1 foundation capture (`Q1EntityServices::capture` via
+    /// `captureFoundation`, `q1_checkpoint.rs`). The adjunct owns the
+    /// checkpoint slice; primary host round-trips it with the save image.
+    pub fn capture_foundation(&self) -> FoundationCheckpoint {
+        capture_foundation(&self.game.game)
+    }
+
+    /// Live Q1 foundation restore (`restoreFoundation`). Restores
+    /// precaches, actors, and source state over the existing entity
+    /// table (spawn callbacks do not re-run; think scheduling is off
+    /// per `ForeignQ1WorldCheckpoint` semantics).
+    pub fn restore_foundation(&mut self, checkpoint: &FoundationCheckpoint) -> Result<(), String> {
+        restore_foundation(&mut self.game.game, checkpoint)
     }
 }
 
@@ -177,6 +211,17 @@ impl ForeignQ2Host for MockForeignQ2Host {
     }
 }
 
+/// Q2 live capture for a foreign adjunct: the foundation checkpoint plus
+/// the live linear/angular/mover tables (`ForeignQ2WorldCheckpoint`
+/// entities slice, `q2_runtime.rs` `Q2Foundation::capture`/`restore`).
+#[derive(Clone, Debug)]
+pub struct ForeignQ2LiveCheckpoint {
+    pub entities: Q2FoundationCheckpoint,
+    pub linear: Q2LinearMotionCheckpoint,
+    pub angular: Q2AngularMotionCheckpoint,
+    pub movers: MoverCheckpoint,
+}
+
 /// A hosted Q2 adjunct (`ForeignQ2WorldModules` subset). The foundation
 /// already registers base monsters plus pack monsters; `packs` records
 /// the selected set and `base_registered` proves the base module.
@@ -259,6 +304,31 @@ impl ForeignQ2World {
             return Err("Rerelease monster registration requires its Rogue state".to_string());
         }
         Ok(())
+    }
+
+    /// Live Q2 foundation capture (`Q2EntityServices::capture`):
+    /// entity checkpoints plus the motion/mover tables. Fails closed
+    /// when a callback boundary is active (matches the foundation's
+    /// `currentActor` gate).
+    pub fn capture_live(&self) -> Result<ForeignQ2LiveCheckpoint, String> {
+        Ok(ForeignQ2LiveCheckpoint {
+            entities: self.game.capture()?,
+            linear: self.game.linear_capture(),
+            angular: self.game.angular_capture(),
+            movers: self.game.movers_capture(),
+        })
+    }
+
+    /// Live Q2 foundation restore (`Q2EntityServices::restore`):
+    /// rebuild entities without spawn callbacks, re-resolve callbacks,
+    /// then wire the saved linear/angular/mover motion.
+    pub fn restore_live(&mut self, checkpoint: &ForeignQ2LiveCheckpoint) -> Result<(), String> {
+        self.game.restore(
+            &checkpoint.entities,
+            &checkpoint.linear,
+            &checkpoint.angular,
+            checkpoint.movers.clone(),
+        )
     }
 }
 
