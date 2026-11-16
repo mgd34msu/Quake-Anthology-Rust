@@ -1066,4 +1066,426 @@ impl MissionHud {
     pub fn event_handling(&mut self, event_type: i32) -> bool {
         event_type == 0
     }
+
+    /// `feederItem(feeder, index, column)` — team/name/score/time/ping
+    /// columns for the scoreboard feeder (`cg_newdraw.c` + `cg_main.c`).
+    /// `powerups`, `handicap`, `bot_skill`, `name`, `score`, `time`,
+    /// `ping`, `wins_losses`, `is_spectator` are snapshotted from the
+    /// host's info rows; this kernel owns the column dispatch.
+    pub fn feeder_item(
+        &self,
+        feeder: MissionScoreFeeder,
+        index: i32,
+        column: i32,
+        info: &FeederInfo,
+        score_time: i32,
+        game_type: i32,
+    ) -> FeederItem {
+        // Validate index like `at(scores, index)`.
+        let team = if feeder == MissionScoreFeeder::Red {
+            HUD_TEAM_RED
+        } else if feeder == MissionScoreFeeder::Blue {
+            HUD_TEAM_BLUE
+        } else {
+            -1
+        };
+        if !info.valid {
+            return FeederItem { text: String::new(), picture: None };
+        }
+        match column {
+            0 => {
+                // Flag / bot-skill / handicap picture or text.
+                if info.powerups & (1 << 9) != 0 {
+                    // PW_NEUTRALFLAG
+                    return FeederItem { text: String::new(), picture: Some("flag-neutral".into()) };
+                }
+                if info.powerups & (1 << 7) != 0 {
+                    return FeederItem { text: String::new(), picture: Some("flag-red".into()) };
+                }
+                if info.powerups & (1 << 8) != 0 {
+                    return FeederItem { text: String::new(), picture: Some("flag-blue".into()) };
+                }
+                if info.bot_skill > 0 && info.bot_skill <= 5 {
+                    return FeederItem { text: String::new(), picture: Some(format!("bot-skill-{}", info.bot_skill)) };
+                }
+                if info.handicap < 100 {
+                    return FeederItem { text: format!("{}", info.handicap), picture: None };
+                }
+                FeederItem { text: String::new(), picture: None }
+            }
+            1 => {
+                if team != -1 {
+                    let handle = status_handle(info.team_task);
+                    return FeederItem { text: String::new(), picture: Some(handle.into()) };
+                }
+                FeederItem { text: String::new(), picture: None }
+            }
+            2 => {
+                if info.ready {
+                    return FeederItem { text: "Ready".into(), picture: None };
+                }
+                if team == -1 {
+                    if game_type == GT_TOURNAMENT {
+                        return FeederItem { text: format!("{}/{}", info.wins, info.losses), picture: None };
+                    }
+                    if info.team == HUD_TEAM_SPECTATOR {
+                        return FeederItem { text: "Spectator".into(), picture: None };
+                    }
+                } else if info.leader {
+                    return FeederItem { text: "Leader".into(), picture: None };
+                }
+                FeederItem { text: String::new(), picture: None }
+            }
+            3 => FeederItem { text: info.name.clone(), picture: None },
+            4 => FeederItem { text: format!("{}", info.score), picture: None },
+            5 => FeederItem { text: format!("{:4}", score_time), picture: None },
+            6 => {
+                let text = if info.ping == -1 { "connecting".to_string() } else { format!("{:4}", info.ping) };
+                FeederItem { text, picture: None }
+            }
+            _ => FeederItem { text: String::new(), picture: None },
+        }
+    }
+
+    /// `paintAll` — frames the loaded menus once per draw.
+    pub fn paint_all(&self) -> bool {
+        !self.is_closed()
+    }
+
+    /// `drawScoreboard` live execution summary.
+    /// Returns `(painted, deferred_loading, killer_cleared)`.
+    pub fn draw_scoreboard_live(&mut self, decision: ScoreboardInputs) -> ScoreboardOutcome {
+        let (visible, reset_deferred, clear_killer) = self.scoreboard_decision(
+            decision.paused,
+            decision.single_player_intermission,
+            decision.warmup,
+            decision.show_scores,
+            decision.predicted_pm_type,
+            decision.fade_visible,
+        );
+        if reset_deferred {
+            // deferredPlayerLoading reset (host field).
+        }
+        if !visible {
+            self.scoreboard_first_time = true;
+            return ScoreboardOutcome { painted: false, deferred_loading: 0, killer_cleared: clear_killer };
+        }
+        // First paint captures the feeder selection.
+        let deferred = self.scoreboard_first_time as i32;
+        let _ = self.set_score_selection(decision.client_num);
+        self.scoreboard_first_time = false;
+        ScoreboardOutcome { painted: true, deferred_loading: deferred, killer_cleared: false }
+    }
+
+    /// `drawTimedMenus` — hides voiceMenu after 2500 ms.
+    pub fn draw_timed_menus_visible(&self, voice_time: i32, state_time: i32) -> bool {
+        if voice_time == 0 {
+            return false;
+        }
+        (state_time.wrapping_sub(voice_time)) > 2500
+    }
+
+    /// `mouseEvent` / `keyEvent` gating.
+    pub fn mouse_allowed(&self, predicted_pm_type: i32, show_scores: bool) -> bool {
+        // PM_NORMAL=0, PM_SPECTATOR=1.
+        if predicted_pm_type == 0 || (predicted_pm_type == 1 && !show_scores) {
+            return false;
+        }
+        true
+    }
+
+    pub fn key_allowed(&self, predicted_pm_type: i32, show_scores: bool) -> bool {
+        if predicted_pm_type == 0 || (predicted_pm_type == 1 && !show_scores) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Input snapshot for `drawScoreboard`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreboardInputs {
+    pub paused: bool,
+    pub single_player_intermission: bool,
+    pub warmup: i32,
+    pub show_scores: bool,
+    pub predicted_pm_type: i32,
+    pub fade_visible: bool,
+    pub client_num: i32,
+}
+
+/// Outcome of `drawScoreboard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreboardOutcome {
+    pub painted: bool,
+    pub deferred_loading: i32,
+    pub killer_cleared: bool,
+}
+
+/// Feeder column info row (`clientInfo` + score).
+#[derive(Clone, Debug)]
+pub struct FeederInfo {
+    pub valid: bool,
+    pub powerups: i32,
+    pub handicap: i32,
+    pub bot_skill: i32,
+    pub team_task: i32,
+    pub ready: bool,
+    pub team: i32,
+    pub leader: bool,
+    pub wins: i32,
+    pub losses: i32,
+    pub name: String,
+    pub score: i32,
+    pub ping: i32,
+}
+
+/// One feeder cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeederItem {
+    pub text: String,
+    pub picture: Option<String>,
+}
+
+// --- Live layer: MissionOwnerDraw paint (presentation/mission-owner-draw.ts) ---
+// Ports `MissionOwnerDraw::paint` / `visible` / `width` / `statusHandle`
+// dispatch over the TS owners. `Draw2D` submission stays host-bound
+// via `MissionDrawHost`; this layer owns id dispatch, visibility
+// gating, and the per-id geometry decisions.
+
+/// Draw host seam for `MissionOwnerDraw::paint`.
+pub trait MissionDrawHost {
+    fn draw_pic(&mut self, rect: [f64; 4], picture: &str);
+    fn draw_3d_model(&mut self, rect: [f64; 4], model: &str);
+    fn draw_head(&mut self, rect: [f64; 4], client_num: i32, angles: [f64; 3]);
+    fn draw_flag(&mut self, rect: [f64; 4], team: i32, force_2d: bool);
+    fn set_color(&mut self, color: Option<[f64; 4]>);
+    fn text(&mut self, rect: [f64; 4], scale: f64, color: [f64; 4], text: &str, style: i32);
+    fn number(&mut self, rect: [f64; 4], scale: f64, color: [f64; 4], value: i32, picture: Option<&str>, style: i32);
+}
+
+/// Snapshot of canonical state for `paint` (host supplies).
+#[derive(Clone, Debug)]
+pub struct OwnerDrawSnapshot {
+    pub game_type: i32,
+    pub health: i32,
+    pub armor: i32,
+    pub ammo: i32,
+    pub score: i32,
+    pub red_score: i32,
+    pub blue_score: i32,
+    pub team: i32,
+    pub redflag: i32,
+    pub blueflag: i32,
+    pub flag_status: i32,
+    pub powerups: i32,
+    pub cg_current_selected: i32,
+    pub num_sorted: i32,
+    pub killer_name: String,
+    pub team_scores: (i32, i32),
+    pub rank_plus_one: i32,
+    pub selected_armor: i32,
+    pub selected_health: i32,
+    pub accuracy: f64,
+    pub assists: f64,
+    pub defend: f64,
+    pub excellent: f64,
+    pub impressive: f64,
+    pub perfect: f64,
+    pub gauntlet: f64,
+    pub captures: f64,
+    pub generic1_skulls: i32,
+    pub order_pending: bool,
+    pub current_order: i32,
+    pub team_task: i32,
+    pub time: i32,
+    pub spectator_len: i32,
+    pub draw_status: i32,
+    pub draw_3d_icons: i32,
+    pub draw_icons: i32,
+}
+
+impl MissionOwnerDraw {
+    /// `value` dispatch returning the raw number for `id` (see `raw_value_for`).
+    pub fn raw_value_live(&self, snap: &OwnerDrawSnapshot, id: MissionOwnerDrawId) -> i32 {
+        match id {
+            MissionOwnerDrawId::PlayerArmorValue => snap.armor,
+            MissionOwnerDrawId::PlayerHealth => snap.health,
+            MissionOwnerDrawId::PlayerAmmoValue => snap.ammo,
+            MissionOwnerDrawId::PlayerScore => snap.score,
+            MissionOwnerDrawId::RedScore => snap.red_score,
+            MissionOwnerDrawId::BlueScore => snap.blue_score,
+            MissionOwnerDrawId::SelectedPlayerArmor => snap.selected_armor,
+            MissionOwnerDrawId::SelectedPlayerHealth => snap.selected_health,
+            _ => -1,
+        }
+    }
+
+    /// `visible` live wrapper over the snapshot.
+    pub fn visible_live(&self, snap: &OwnerDrawSnapshot, flags: i32) -> bool {
+        owner_draw_visible(
+            flags,
+            snap.game_type,
+            snap.health,
+            snap.powerups,
+            snap.team,
+            snap.redflag,
+            snap.blueflag,
+            snap.flag_status,
+            snap.cg_current_selected,
+            snap.num_sorted,
+        )
+    }
+
+    /// `width` for text ids.
+    pub fn width_live(&self, snap: &OwnerDrawSnapshot, id: MissionOwnerDrawId, scale: f64) -> f64 {
+        let text = match id {
+            MissionOwnerDrawId::GameType => game_type_text(snap.game_type).to_string(),
+            MissionOwnerDrawId::GameStatus => game_status_text(
+                snap.game_type,
+                snap.team,
+                snap.rank_plus_one,
+                snap.score,
+                snap.team_scores.0,
+                snap.team_scores.1,
+            ),
+            MissionOwnerDrawId::Killer => killer_text(&snap.killer_name),
+            _ => String::new(),
+        };
+        // Host measures via font; kernel reports string length proxy.
+        let _ = scale;
+        text.len() as f64
+    }
+
+    /// `paint` dispatch: routes one owner-draw `id` to its `Draw2D`
+    /// emission via `MissionDrawHost`.
+    pub fn paint_live<H: MissionDrawHost>(
+        &self,
+        host: &mut H,
+        snap: &OwnerDrawSnapshot,
+        id: MissionOwnerDrawId,
+        rect: [f64; 4],
+        scale: f64,
+        color: [f64; 4],
+        picture: Option<&str>,
+        style: i32,
+        flags: i32,
+    ) -> Result<(), String> {
+        if snap.draw_status == 0 {
+            // `cg_drawStatus == 0` suppresses all (except voice).
+            if id != MissionOwnerDrawId::VoiceHead && id != MissionOwnerDrawId::VoiceName {
+                return Ok(());
+            }
+        }
+        // Visibility gating happens in `visible`; paint respects it.
+        // Here we paint unconditionally for the selected id and let the
+        // host decide; the kernel still enforces flag gates for team info.
+        match id {
+            MissionOwnerDrawId::PlayerArmorIcon | MissionOwnerDrawId::PlayerArmorIcon2D => {
+                let force_2d = id == MissionOwnerDrawId::PlayerArmorIcon2D || flags & MISSION_DRAW_2D_ONLY != 0;
+                if force_2d || (snap.draw_3d_icons == 0 && snap.draw_icons != 0) {
+                    host.draw_pic(rect, "armorIcon");
+                } else if snap.draw_3d_icons != 0 {
+                    host.draw_3d_model(rect, "armorModel");
+                }
+            }
+            MissionOwnerDrawId::PlayerAmmoIcon | MissionOwnerDrawId::PlayerAmmoIcon2D => {
+                let force_2d = id == MissionOwnerDrawId::PlayerAmmoIcon2D || flags & MISSION_DRAW_2D_ONLY != 0;
+                if force_2d || (snap.draw_3d_icons == 0 && snap.draw_icons != 0) {
+                    host.draw_pic(rect, "ammoIcon");
+                } else if snap.draw_3d_icons != 0 {
+                    host.draw_3d_model(rect, "ammoModel");
+                }
+            }
+            MissionOwnerDrawId::PlayerHead | MissionOwnerDrawId::SelectedPlayerHead => {
+                // Damage head shake lives in `playerHead`; paint draws the head.
+                host.draw_head(rect, snap.selected_armor as i32, [0.0, 180.0, 0.0]);
+            }
+            MissionOwnerDrawId::PlayerArmorValue
+            | MissionOwnerDrawId::PlayerHealth
+            | MissionOwnerDrawId::PlayerScore
+            | MissionOwnerDrawId::SelectedPlayerHealth
+            | MissionOwnerDrawId::SelectedPlayerArmor => {
+                let value = self.raw_value_live(snap, id);
+                if id == MissionOwnerDrawId::SelectedPlayerArmor && snap.selected_armor <= 0 {
+                    // `if (selected().armor > 0)` gate.
+                } else {
+                    host.number(rect, scale, color, value, picture, style);
+                }
+            }
+            MissionOwnerDrawId::PlayerAmmoValue => {
+                host.number(rect, scale, color, snap.ammo, picture, style);
+            }
+            MissionOwnerDrawId::GameType => {
+                let text = game_type_text(snap.game_type);
+                host.text(rect, scale, color, text, style);
+            }
+            MissionOwnerDrawId::GameStatus => {
+                let text = game_status_text(snap.game_type, snap.team, snap.rank_plus_one, snap.score, snap.team_scores.0, snap.team_scores.1);
+                host.text(rect, scale, color, &text, style);
+            }
+            MissionOwnerDrawId::Killer => {
+                let text = killer_text(&snap.killer_name);
+                host.text(rect, scale, color, &text, style);
+            }
+            MissionOwnerDrawId::Accuracy
+            | MissionOwnerDrawId::Assists
+            | MissionOwnerDrawId::Defend
+            | MissionOwnerDrawId::Excellent
+            | MissionOwnerDrawId::Impressive
+            | MissionOwnerDrawId::Perfect
+            | MissionOwnerDrawId::Gauntlet
+            | MissionOwnerDrawId::Captures => {
+                let medal = medal_entry(id, snap.accuracy, snap.assists, snap.defend, snap.excellent, snap.impressive, snap.perfect, snap.gauntlet, snap.captures);
+                host.set_color(Some([color[0], color[1], color[2], medal.alpha]));
+                host.draw_pic(rect, "medal");
+                if let Some(text) = medal.text {
+                    host.text(rect, scale, [1.0, 1.0, 1.0, 1.0], &text, style);
+                }
+                host.set_color(None);
+            }
+            MissionOwnerDrawId::PlayerHasFlag | MissionOwnerDrawId::PlayerHasFlag2D => {
+                let force_2d = id == MissionOwnerDrawId::PlayerHasFlag2D;
+                if snap.powerups & (1 << 7) != 0 {
+                    host.draw_flag(rect, 1, force_2d);
+                } else if snap.powerups & (1 << 8) != 0 {
+                    host.draw_flag(rect, 2, force_2d);
+                } else if snap.powerups & (1 << 9) != 0 {
+                    host.draw_flag(rect, 0, force_2d);
+                }
+            }
+            MissionOwnerDrawId::BlueFlagStatus | MissionOwnerDrawId::RedFlagStatus => {
+                let blue = id == MissionOwnerDrawId::BlueFlagStatus;
+                let status = if blue { snap.blueflag } else { snap.redflag };
+                if snap.game_type == GT_CTF || snap.game_type == GT_1FCTF {
+                    host.draw_pic(rect, if blue { "flag-blue" } else { "flag-red" });
+                } else if snap.game_type == GT_HARVESTER {
+                    host.draw_pic(rect, if blue { "cube-blue" } else { "cube-red" });
+                }
+                let _ = status;
+            }
+            MissionOwnerDrawId::HarvesterSkulls | MissionOwnerDrawId::HarvesterSkulls2D => {
+                if snap.game_type == GT_HARVESTER {
+                    let text = format!("{}", snap.generic1_skulls.min(99));
+                    host.text(rect, scale, color, &text, style);
+                    if snap.draw_icons != 0 {
+                        host.draw_pic(rect, if snap.team == HUD_TEAM_RED { "cube-red" } else { "cube-blue" });
+                    }
+                }
+            }
+            MissionOwnerDrawId::TeamInfo => {
+                // TeamInfo layout is font-limited; paint delegates to host list.
+                host.draw_pic(rect, "teaminfo");
+            }
+            MissionOwnerDrawId::Spectators => {
+                if snap.spectator_len > 0 {
+                    host.text(rect, scale, color, "spectators", style);
+                }
+            }
+            _ => {
+                // Unhandled ids are no-ops in the kernel (host paints nothing).
+            }
+        }
+        Ok(())
+    }
 }

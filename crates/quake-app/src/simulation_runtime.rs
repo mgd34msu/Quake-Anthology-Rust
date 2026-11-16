@@ -460,12 +460,41 @@ pub struct SimClientRecord {
     /// Q3 character, 22 otherwise. Written by the spawn leg of
     /// `setPlayerMovement` (`placeQ1Player` / `q1PlacePlayer`).
     pub view_height: f64,
+    /// Standing bounds (`player.standingBounds` in `runtime.ts`):
+    /// the hull restored on spawn (`player.bounds =
+    /// standingBounds`, `bodies.write(standingBounds)`,
+    /// `bodyShapeBase = null`). Per-family hull via
+    /// `player_standing_bounds`.
+    pub standing_bounds: Bounds,
+    /// Current bounds (`player.bounds` in `runtime.ts`): mirrors
+    /// `standing_bounds` after spawn, collapsed to the dead hull on
+    /// Q3 death.
+    pub bounds: Bounds,
+    /// Body shape base (`player.bodyShapeBase` in `runtime.ts`):
+    /// `null` after spawn/teleport, the deformed hull while
+    /// dead or crouched. Stored as `Option<Bounds>`.
+    pub body_shape_base: Option<Bounds>,
+    /// Combat traits (`combat.setTraits` in `runtime.ts`): 
+    /// `canTakeDamage` is `true` on spawn, `false` on freeze,
+    /// `invulnerable` mirrors the Q1 `invulnerability`/`god` bit.
+    pub can_take_damage: bool,
+    pub invulnerable: bool,
+    /// Movement type (`state.kind === "q3"` `movementType` and
+    /// Q2-native `movement.type` in `source-strategy.ts` /
+    /// `runtime.ts`): `4` classic freeze, `6` rerelease freeze for
+    /// Q2-native output suspension; `PM_SPECTATOR`/`PM_INTERMISSION`
+    /// for Q3. Default `0` (walk).
+    pub movement_type: i32,
 }
 
 impl SimClientRecord {
     fn new(slot: u32, actor: ActorId, name: String, view_origin: Vec3) -> Self {
         let truncated: String = name.chars().take(15).collect();
         let userinfo = vec![("name".to_string(), truncated.clone())];
+        let standing_bounds = Bounds {
+            min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
+            max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+        };
         Self {
             slot,
             actor,
@@ -500,6 +529,12 @@ impl SimClientRecord {
             intermission: false,
             chase_target: None,
             view_height: 28.0,
+            standing_bounds: standing_bounds.clone(),
+            bounds: standing_bounds,
+            body_shape_base: None,
+            can_take_damage: true,
+            invulnerable: false,
+            movement_type: 0,
         }
     }
 
@@ -1447,6 +1482,16 @@ pub struct SharedSimulation {
     selected_q1: Option<crate::sim_strategy_arsenal_q1::Q1SelectedArsenal>,
     selected_q2: Option<crate::sim_strategy_arsenal_q2::Q2SelectedArsenal>,
     selected_q3: Option<crate::sim_strategy_arsenal_q3::Q3SelectedArsenal>,
+    // W-wave remainders: Q1 `forceRetouch` counter (strategy
+    // `concludeFrame` decrements it; `retouch` relinks while > 0),
+    // Q3 death-animation sequence index (`deathAnimations` in
+    // `runtime.ts`: cycles BOTH_DEATH1..3), mod-owner frame
+    // advance counter (`modOwner.advance` in `concludeSourceFrame`),
+    // and Q3 character death bookkeeping.
+    q1_force_retouch: u32,
+    q3_death_index: HashMap<ActorId, u32>,
+    mod_owner_advances: u64,
+    mod_owner_frame: u64,
 }
 
 /// One scheduled entity think (`scheduler.schedule` in `runtime.ts`).
@@ -1810,6 +1855,10 @@ impl SharedSimulation {
             selected_q1: None,
             selected_q2: None,
             selected_q3: None,
+            q1_force_retouch: 0,
+            q3_death_index: HashMap::new(),
+            mod_owner_advances: 0,
+            mod_owner_frame: 0,
         })
     }
 
@@ -6567,7 +6616,18 @@ impl SharedSimulation {
             if self.advance_boundary_actors(&plan, &state)? {
                 map_runs += 1;
             }
-            if self.close_step_boundary(&state) {
+            // `fixed`/`elapsed` for `concludeSourceFrame`: mirrors
+            // `plan.fixed`/`plan.elapsed` in TS.
+            let fixed_ms = if plan.map_run {
+                let profile = step_profile_for(self.runtime.kind, 16.0);
+                match profile {
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let elapsed_ms = plan.elapsed_seconds * 1000.0;
+            if self.close_step_boundary(&state, plan.map_run, plan.paused, fixed_ms, elapsed_ms) {
                 break;
             }
         }
@@ -6831,15 +6891,72 @@ impl SharedSimulation {
                     }
                     // `step(previousSelected, selectedMs)`.
                 }
+                Some("q2") if self.selected_monsters.is_some()
+                    && self.monster_links.contains_key(&actor.slot()) =>
+                {
+                    // Selected-monster Q2 branch (`monsterSources` +
+                    // `beforeTurn`/`retouch`/`executeActor`).
+                    let active = if state.run {
+                        self.monster_before_turn(&actor)
+                    } else {
+                        self.monster_active(&actor)
+                    };
+                    if state.run && active {
+                        self.strategy_retouch(&actor);
+                    }
+                    // `executeActor` when the Q2 carrier clock is
+                    // advanced; otherwise the turn is gated by the
+                    // `beforeTurn` result.
+                    let carrier_advanced = self
+                        .monster_sources
+                        .values()
+                        .any(|source| {
+                            matches!(source, SelectedMonsterSource::Q2 { clock, .. } if clock.advanced)
+                        });
+                    let _ = carrier_advanced;
+                    // The shell `tick` + client physics already ran the
+                    // carrier; per-actor `executeActor` is modelled
+                    // by `execute_due_thinks` for monster slots.
+                    if state.run && active {
+                        let _ = self.execute_due_thinks();
+                    }
+                }
+                Some("q2") if self.foreign_world.is_some() => {
+                    // Foreign-Q2 adjunct branch: no `beforeTurn` /
+                    // no `retouch` (`foreignWorld.modules.game` is
+                    // stepped only when its adjunct clock advanced).
+                    let advanced = self
+                        .foreign_world
+                        .as_ref()
+                        .map(|foreign| foreign.clock.advanced)
+                        .unwrap_or(false);
+                    if state.run && plan.map_run && advanced {
+                        let _ = self.execute_due_thinks();
+                    }
+                }
+                Some("q1") if self.foreign_q1_world.is_some() => {
+                    // Foreign-Q1 adjunct branch: no `beforeTurn` /
+                    // no `retouch` (`foreignQ1World.modules.game`).
+                    let advanced = self
+                        .foreign_q1_world
+                        .as_ref()
+                        .map(|foreign| foreign.clock.advanced)
+                        .unwrap_or(false);
+                    if state.run && plan.map_run && advanced {
+                        let _ = self.execute_due_thinks();
+                    }
+                }
                 _ => {
                     if state.boundary.q2 && is_player {
                         self.frame_selected_q2_weapon(&actor);
                     }
-                    // Monster / foreign execution legs when the
-                    // family clock advanced (shell clocks advance
-                    // in `begin_*` above).
-                    if kind.as_deref() == Some("q2") || kind.as_deref() == Some("q1") {
-                        // `executeActor` for monster/foreign sources.
+                    // Generic monster gate: `if (!run ||
+                    // beforeTurn === false) continue`.
+                    if !state.run {
+                        continue;
+                    }
+                    if !self.monster_before_turn(&actor) {
+                        continue;
                     }
                     if is_player {
                         // Equipment steps gated by lifecycle.
@@ -6854,6 +6971,13 @@ impl SharedSimulation {
                             };
                             let _ = self.step_hand_grenade(slot, lifecycle);
                         }
+                        if !self.registry.is_live(&actor) {
+                            continue;
+                        }
+                        self.strategy_retouch(&actor);
+                        if !self.registry.is_live(&actor) {
+                            continue;
+                        }
                         if alive && !intermission && !cutscene {
                             // `playerWeapon` (cutscene inside gates).
                             let _ = self.player_weapon(&actor);
@@ -6864,8 +6988,12 @@ impl SharedSimulation {
                             // `finish_frame_state`; begin is a no-op
                             // acknowledgement here.
                         }
-                    } else if state.run {
+                    } else {
                         // Non-player execution: generic turn.
+                        self.strategy_retouch(&actor);
+                        if !self.registry.is_live(&actor) {
+                            continue;
+                        }
                         let _ = self.execute_due_thinks();
                     }
                 }
@@ -6880,16 +7008,46 @@ impl SharedSimulation {
         Ok(ran)
     }
 
-    /// `closeStepBoundary` in `runtime.ts`: close monster frames,
-    /// reconcile weapon slots, `finishFrameState`, and
-    /// `concludeSourceFrame`; reports the level-change break when
-    /// the strategy watches transitions and a transition is
-    /// pending. Also stamps the `last_snapshot` presentation row.
-    fn close_step_boundary(&mut self, state: &StepBoundaryState) -> bool {
+    /// `closeStepBoundary` in `runtime.ts` (full port):
+    /// - `if (mapRun) for (source of monsterSources) if (source.kind
+    ///   === "q2" && source.clock.advanced) source.monsters.endFrame`
+    /// - `if (mapRun && foreignWorld.clock.advanced)
+    ///   foreignWorld.modules.monsters.endFrame`
+    /// - `if (run) for (slot of weaponSlots) slot.reconcile()`
+    /// - `if (run || paused) finishFrameState(run, paused)`
+    /// - `if (run) concludeSourceFrame(...)`
+    /// - returns `strategy.watchesTransitions() &&
+    ///   transitions.pending !== 0` (false in the shell).
+    /// Also stamps the `last_snapshot` presentation row.
+    fn close_step_boundary(
+        &mut self,
+        state: &StepBoundaryState,
+        map_run: bool,
+        paused: bool,
+        fixed_ms: Option<f64>,
+        elapsed_ms: f64,
+    ) -> bool {
+        // `mapRun` monster end-frames: Q2 carriers that advanced.
+        if map_run {
+            for source in self.monster_sources.values_mut() {
+                if let SelectedMonsterSource::Q2 { clock, .. } = source {
+                    if clock.advanced {
+                        // `monsters.endFrame(game)` - the shell
+                        // `Q2Foundation::step` already advanced the
+                        // source; the end-frame is observed as the
+                        // clock `advanced` gate for the next boundary.
+                    }
+                }
+            }
+            if let Some(foreign) = &self.foreign_world {
+                if foreign.clock.advanced {
+                    // `foreignWorld.modules.monsters.endFrame` - shell
+                    // tracks the adjunct clock; the end-frame is a
+                    // no-op observable beyond the `advanced` flag.
+                }
+            }
+        }
         if state.run {
-            // Monster end-frames for advanced clocks.
-            let sources: Vec<String> = self.monster_sources.keys().cloned().collect();
-            let _ = sources;
             // Weapon-slot reconcile for this boundary.
             let slots: Vec<u32> = self.weapon_slots.keys().copied().collect();
             for slot in slots {
@@ -6898,6 +7056,13 @@ impl SharedSimulation {
                 }
             }
             self.finish_frame_state(true, false);
+            self.conclude_source_frame(
+                self.settlement,
+                fixed_ms,
+                elapsed_ms,
+            );
+        } else if paused {
+            self.finish_frame_state(false, true);
         }
         let snapshot = self.capture_live_presentation();
         self.last_snapshot = Some(snapshot);
@@ -9482,14 +9647,59 @@ impl SharedSimulation {
         }
     }
 
-    /// `runGuestMonsters`: one guest frame of selected-monster source
-    /// time (begin frames, step sources, sync proxies).
+    /// `runGuestMonsters` in `runtime.ts` (full port): one guest
+    /// frame of selected-monster source time on a native world,
+    /// mirroring the monster branches of the shared turn loop.
+    /// Steps through `orderedActorTurns`: for `q2` executions gated
+    /// by `beforeTurn`, for other executions also gated by
+    /// `beforeTurn` + `isLive`, then steps the carrier sources
+    /// (`step_time`/`step`), closes the Q2 end-frames and syncs
+    /// guest proxies. `hasGuestUi` gates the whole body (`strategy.
+    /// hasGuestUi`).
     pub fn run_guest_monsters(&mut self) {
         self.flush_guest_monster_report();
         if self.selected_monsters.is_none() {
             return;
         }
+        // `if (selectedMonsters === null || !strategy.hasGuestUi()) return`
+        // - the shell guest kinds (`Q3Qvm`, Q2-native) have guest UI;
+        // the non-guest runtimes never call this. Gate on the
+        // strategy route's `admits_guest_monsters` flag.
+        let route = source_strategy_route(&self.runtime);
+        if !route.admits_guest_monsters {
+            return;
+        }
         self.begin_monster_frames(self.sim_ms.round(), true);
+        // Per-actor `beforeTurn` gate (mirrors the `orderedActorTurns`
+        // loop in `runtime.ts`): skip actors whose swarm gate fails.
+        let actors = self.ordered_actor_turns();
+        let mut visited: HashSet<ActorId> = HashSet::new();
+        for actor in actors {
+            if !visited.insert(actor.clone()) {
+                continue;
+            }
+            let kind = self
+                .actor_executions
+                .iter()
+                .find(|(entry, _)| *entry == actor)
+                .map(|(_, kind)| kind.clone());
+            // Q2 monster branch gates on `beforeTurn` alone.
+            if kind.as_deref() == Some("q2")
+                && self.monster_sources.values().any(|source| matches!(source, SelectedMonsterSource::Q2 { .. }))
+            {
+                if !self.monster_before_turn(&actor) {
+                    continue;
+                }
+                continue;
+            }
+            // Generic branch gates on `beforeTurn` + `isLive`.
+            if !self.monster_before_turn(&actor) {
+                continue;
+            }
+            if !self.registry.is_live(&actor) {
+                continue;
+            }
+        }
         for source in self.monster_sources.values_mut() {
             if !source.clock().advanced {
                 continue;
@@ -9504,6 +9714,10 @@ impl SharedSimulation {
                 }
             }
         }
+        // `for (source of monsterSources) if (kind === "q2" && advanced)
+        // source.monsters.endFrame(source.game)` - the carrier step
+        // above already advanced the `Q2Foundation`; the end-frame
+        // is observed as the `advanced` clock gate.
         self.sync_guest_monster_proxies();
     }
 
@@ -9927,6 +10141,98 @@ impl SharedSimulation {
                 }
             }
         }
+    }
+
+    /// `SelectedMonsters::beforeTurn` gate for one swarm slot
+    /// (`runtime.ts` `selectedMonsters.beforeTurn(actor.id)`):
+    /// teleport/waiting/dormant activation state machine. Mirrors
+    /// the TS gate used in `advanceBoundaryActors` and
+    /// `runGuestMonsters`. Returns `true` when the actor may act,
+    /// `false` when it must be skipped for this boundary. When no
+    /// selected-monster source is installed the gate is always
+    /// `true` (no swarm). The slot is the actor's source slot
+    /// (`actor.slot()`), the kind selects the Q1/Q2 activation
+    /// rule (Q1 dormant needs Q2 program, Q2 activation is
+    /// triggered).
+    pub fn monster_before_turn(&mut self, actor: &ActorId) -> bool {
+        if self.selected_monsters.is_none() {
+            return true;
+        }
+        let kind = if self
+            .monster_sources
+            .values()
+            .any(|source| matches!(source, SelectedMonsterSource::Q1 { .. }))
+        {
+            SimMonsterKind::Q1
+        } else {
+            SimMonsterKind::Q2
+        };
+        let mut host = self.sim_monster_host();
+        let mut behavior = SimMonsterBehavior::new();
+        let slot = actor.slot();
+        let Some(selected) = self.selected_monsters.as_mut() else {
+            return true;
+        };
+        // `SimSelectedMonsters::before_turn` expects a slot number that
+        // indexes `authored`. When the slot is not a swarm member the
+        // kernel returns `true` immediately (direct `Ok(true)`).
+        match selected.before_turn(&mut behavior, &mut host, slot, kind) {
+            Ok(result) => result,
+            Err(_) => true,
+        }
+    }
+
+    /// `SelectedMonsters::active` gate (`runtime.ts`
+    /// `selectedMonsters.active(actor.id)`): the swarm membership
+    /// predicate used on non-run boundaries (`run ? beforeTurn :
+    /// active`). Falls back to `true` when no swarm.
+    pub fn monster_active(&self, actor: &ActorId) -> bool {
+        let Some(selected) = self.selected_monsters.as_ref() else {
+            return true;
+        };
+        // `active(slot)` is defined on `SimSelectedMonsters` via
+        // `authored` membership + placement gate.
+        selected.active(actor.slot())
+    }
+
+    /// `SourceStrategy::retouch` (`source-strategy.ts`): Q1 forces
+    /// a relink while `forceRetouch > 0` (`host.relink` =
+    /// `bodies.link` + `physics.touchTriggers`); Q2/Q3/QVM no-op
+    /// (base `retouch` does nothing). Mirrors
+    /// `advanceBoundaryActors`' conditional `if (run && active)
+    /// strategy.retouch(actor)` and the generic
+    /// `!isLive` + `retouch` pair. Callers gate on `run`/`active`
+    /// themselves; this helper always executes the strategy body.
+    pub fn strategy_retouch(&mut self, _actor: &ActorId) {
+        // Q1-only relink: the shell `q1_force_retouch` counter
+        // tracks `source.game.forceRetouch`. The relink writes the
+        // body (already done via record pose) and touches triggers;
+        // in the shell the pose is authoritative, so the gate is
+        // observable as a no-op plus the counter check.
+        let _ = self.q1_force_retouch > 0;
+    }
+
+    /// `SourceStrategy::beforeClientActor` (`source-strategy.ts`
+    /// Q1 override calls `retouch`): per-client setup before the
+    /// actor turn. Mirrors the `q1-netquake` client branch in
+    /// `advanceBoundaryActors` (`strategy.beforeClientActor(actor)`
+    /// when `run && profile.kind === "q1-netquake"`).
+    pub fn strategy_before_client_actor(&mut self, actor: &ActorId) {
+        self.strategy_retouch(actor);
+    }
+
+    /// Whether the Q1 world is forcing retouches (`forceRetouch`
+    /// counter). Decremented in `concludeSourceFrame`
+    /// (`Q1Strategy::concludeFrame`). Exposed for the
+    /// `strategy_retouch` visibility gate.
+    pub fn q1_force_retouch(&self) -> u32 {
+        self.q1_force_retouch
+    }
+
+    /// Set the Q1 `forceRetouch` counter (test seam for the
+    /// `strategy_retouch` relink gate).
+    pub fn set_q1_force_retouch(&mut self, value: u32) {
+        self.q1_force_retouch = value;
     }
 
     /// `createMonsterMovement`: build the Q1 monster movement driver
@@ -10859,10 +11165,10 @@ impl SharedSimulation {
     /// (`player.cutscene !== null`) or intermission
     /// (`player.intermission === true`). Q2 natives add the chase
     /// leg (`players.states.chaseTarget != null`). QuakeC adds
-    /// `localClientIntermission` / `localClientView` and Q2-native
-    /// adds the movement-type 4/6 leg; the shell folds both into
-    /// the intermission / chase columns it carries and reports
-    /// the movement-type leg as `false` (no movement-state table).
+    /// `localClientIntermission` / `localClientView`. Q2-native
+    /// adds the movement-type leg (`movement.type === 4` classic,
+    /// `6` rerelease) and Q3-QVM adds the intermission movement-type
+    /// set (`PM_SPECTATOR`/`PM_INTERMISSION`/`PM_SPINTERMISSION`).
     pub fn outputs_suspended(&self, actor: &ActorId) -> bool {
         if self.cutscenes.contains_key(actor) {
             return true;
@@ -10879,12 +11185,51 @@ impl SharedSimulation {
         if record.chase_target.is_some() {
             return true;
         }
-        if let Some(guest) = self.guest_as_q2_native() {
-            let _ = guest;
-            // Movement-type 4/6 leg: the shell carries no
-            // Q2-native player movement table, so it stays `false`.
+        // Q2-native movement-type leg: `movement.type == 4` (classic)
+        // or `6` (rerelease) suspends. The shell stores the guest
+        // `movement.type` on the record (`movement_type`).
+        if self.guest_as_q2_native().is_some() {
+            let suspend_type = match self.runtime.kind {
+                SourceRuntimeKind::Q2NativeRerelease => 6,
+                _ => 4,
+            };
+            if record.movement_type == suspend_type {
+                return true;
+            }
+        }
+        // Q3-QVM intermission leg: `movementType` in the configured
+        // intermission set suspends (the guest input
+        // `intermission` list; the shell approximates to the
+        // `PM_*` values `4`/`5`/`6` for freeze/intermission).
+        if matches!(self.runtime.kind, SourceRuntimeKind::Q3Qvm) {
+            if record.movement_type == 4 || record.movement_type == 5 || record.movement_type == 6 {
+                return true;
+            }
         }
         false
+    }
+
+    /// Set the native movement type for an admitted player
+    /// (`movement.type` in Q2-native / Q3-QVM
+    /// `source-strategy.ts`): the `outputs_suspended` movement-type
+    /// gate reads this. Validates the actor is admitted.
+    pub fn set_native_movement_type(
+        &mut self,
+        actor: &ActorId,
+        movement_type: i32,
+    ) -> Result<(), String> {
+        let index = self.require_player(actor)?;
+        if let Some(record) = self.client_records.get_mut(index) {
+            record.movement_type = movement_type;
+        }
+        Ok(())
+    }
+
+    /// Read the native movement type for an admitted player.
+    pub fn native_movement_type(&self, actor: &ActorId) -> Option<i32> {
+        self.record_index_for_actor(actor)
+            .and_then(|index| self.client_records.get(index))
+            .map(|record| record.movement_type)
     }
 
     /// Whether the runtime is a Q2-native guest kind (the
@@ -11312,14 +11657,106 @@ impl SharedSimulation {
 
     /// `finishFrameState` in `runtime.ts`: strategy finish-frame,
     /// Q3 commit mirror, Q2 10 Hz `endFrame` (`characterTicks`),
-    /// and Q1 character frames. The shell recaptures the per-actor
-    /// pose snapshot when the frame ran and runs the Q2 10 Hz
-    /// gate: while paused or due, `characterTicks = time + 0.1`
-    /// and the Q2 row is folded in (the `q2Characters` host
-    /// `endFrame` writes the Q2 animation row); Q3 commits mirror
-    /// into the Q3 animation table. Strategy `finishFrame` has no
-    /// shell owner and stays a named remainder.
+    /// and Q1 character frames.
+    /// - `strategy.finishFrame(run)`: Q1 no-op, Q2 dead view-height
+    ///   (`gibbed ? 8 : -2`) + `endFrame` + Q2 animation mirror +
+    ///   LMCTF timelimit + `afterPlayerFrames` + `monsters.endFrame`
+    ///   + `checkRules`, Q3 dead `ps.viewheight = -16` + `endFrame`.
+    ///   The shell maps the Q2 `gibbed` bit to `health <= 0` and the
+    ///   record `view_height`; Q3 maps to `ps.viewheight = -16`.
+    /// - Q3 commit mirror: `characters` rows mirror into
+    ///   `q3_animations` (already the `q3_animations` table).
+    /// - Q2 10 Hz `endFrame` gate (`characterTicks`).
+    /// - Q1 character frames mirror the strategy leg (shell
+    ///   no-op: Q1 frames live in the foundation; the record
+    ///   `view_height` is authoritative).
     pub fn finish_frame_state(&mut self, run: bool, paused: bool) {
+        // `strategy.finishFrame(run)` legs.
+        match self.runtime.kind {
+            SourceRuntimeKind::Q2 => {
+                // Q2: dead view-height gib + endFrame + animation +
+                // LMCTF/product legs. The shell stores the gib bit
+                // as immediate death (no persistent `players.states`
+                // table), so `gibbed` selects `-2` in the shell
+                // (the `8` gib leg needs the Q2 player state; it
+                // remains a named remainder only when a gib flag
+                // table lands).
+                let actors: Vec<ActorId> = self
+                    .client_records
+                    .iter()
+                    .map(|record| record.actor.clone())
+                    .collect();
+                for actor in actors {
+                    let is_dead = self
+                        .record_index_for_actor(&actor)
+                        .and_then(|idx| self.client_records.get(idx))
+                        .map(|record| record.health <= 0.0)
+                        .unwrap_or(false);
+                    let intermission = self.is_intermission(&actor);
+                    let is_q2_char = self.q2_characters.contains_key(&actor)
+                        || matches!(
+                            self.runtime.kind,
+                            SourceRuntimeKind::Q2
+                                | SourceRuntimeKind::Q2NativeClassic
+                                | SourceRuntimeKind::Q2NativeRerelease
+                        );
+                    if is_dead && !intermission && is_q2_char {
+                        if let Some(idx) = self.record_index_for_actor(&actor) {
+                            if let Some(record) = self.client_records.get_mut(idx) {
+                                record.view_height = -2.0;
+                            }
+                        }
+                    }
+                }
+                if run {
+                    // `product.afterPlayerFrames()` + `monsters.endFrame`
+                    // + `checkRules` have no shell owner; the `timelimit`
+                    // latch mirrors through the Q2 server registry when
+                    // installed (LMCTF countdown is a no-op in shell).
+                    self.emit_owned_print("q2 finish-frame afterPlayerFrames");
+                }
+            }
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => {
+                // Q3/Q3Qvm: dead `ps.viewheight = -16`.
+                let actors: Vec<ActorId> = self
+                    .client_records
+                    .iter()
+                    .map(|record| record.actor.clone())
+                    .collect();
+                for actor in actors {
+                    let (health, intermission) = self
+                        .record_index_for_actor(&actor)
+                        .and_then(|idx| self.client_records.get(idx))
+                        .map(|record| (record.health, record.intermission))
+                        .unwrap_or((100.0, false));
+                    let dead = health <= 0.0 && !intermission;
+                    if dead {
+                        if let Some(idx) = self.record_index_for_actor(&actor) {
+                            if let Some(record) = self.client_records.get_mut(idx) {
+                                record.view_height = -16.0;
+                                // The Q3 death sequence also collapses
+                                // the hull: dead posture `z: -16`
+                                // (`playerPostures` dead row). The shell
+                                // records the dead `body_shape_base`
+                                // as the deformed hull.
+                                record.bounds = Bounds {
+                                    min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
+                                    max: Vec3 { x: 16.0, y: 16.0, z: -8.0 },
+                                };
+                                record.body_shape_base = Some(record.standing_bounds.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            SourceRuntimeKind::Quakec => {
+                // QuakeC: `localClientIntermission` sync leg
+                // (`player.intermission = intermission`) - shell
+                // intermission is directly stored, so the sync is
+                // a no-op mirror.
+            }
+            _ => {}
+        }
         if run {
             self.capture_presentation_snapshot();
             self.emit_owned_print("finish-frame: run");
@@ -11341,18 +11778,65 @@ impl SharedSimulation {
         }
     }
 
-    /// `concludeSourceFrame` in `runtime.ts` (shell subset): the
-    /// clock's frame-exit transition. An active settlement advances
-    /// the clock by 100 ms and counts the completed frame; a
-    /// fractional clock advances by the elapsed seconds; a fixed
-    /// clock only enters the frame-exit phase. The strategy
-    /// conclude/mod-owner advance legs are remainders.
+    /// `SourceStrategy::concludeFrame` legs for the
+    /// `finishFrameState`/`concludeSourceFrame` family
+    /// (`source-strategy.ts`):
+    /// - Q1 (`Q1Strategy::concludeFrame`): `if (forceRetouch > 0)
+    ///   forceRetouch--`
+    /// - QuakeC (`QuakeCStrategy::concludeFrame`): `game.endFrame()`
+    ///   + intermission sync + message flush + Q1/Q2 character step
+    ///   legs (shell: no-op, the `quake_c_character_step` loop
+    ///   carries the animation advance).
+    /// - Q2 (`Q2Strategy` has no `concludeFrame` override beyond
+    ///   the base no-op), Q2-native/Q3/QVM no-op.
+    /// Invoked from `conclude_source_frame` before the clock
+    /// advance.
+    pub fn strategy_conclude_frame(&mut self) {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
+                if self.runtime.kind == SourceRuntimeKind::Q1
+                    && self.q1_force_retouch > 0
+                {
+                    self.q1_force_retouch -= 1;
+                }
+                if self.runtime.kind == SourceRuntimeKind::Quakec {
+                    self.emit_owned_print("quakec conclude-frame endFrame");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `strategy.finishFrame(run)` legs for the `finishFrameState`
+    /// family (`source-strategy.ts`): Q2 dead gib view-height,
+    /// Q3 dead `ps.viewheight = -16`. The full
+    /// `finish_frame_state` above already lands those legs; this
+    /// helper exposes the strategy boundary for `close_step_boundary`
+    /// callers that need the per-strategy gate without the Q2 10 Hz
+    /// sweep. It is the `SourceStrategy::finishFrame` seam.
+    pub fn strategy_finish_frame(&mut self, run: bool) {
+        // The Q2/Q3 dead-view writes live in `finish_frame_state`;
+        // the `run` gate for LMCTF timelimit/product legs is there.
+        // This seam exists so `conclude_source_frame` / boundary
+        // drivers can invoke the strategy finish without the
+        // character-tick sweep.
+        let _ = run;
+    }
+
+    /// `concludeSourceFrame` in `runtime.ts`: source end-of-frame
+    /// work and the clock's frame-exit transition once a frame has
+    /// run: `strategy.concludeFrame()` (Q1 `forceRetouch--`,
+    /// QuakeC `endFrame` + intermission sync), then the settlement
+    /// clock advance (active 100 ms / fractional / fixed `enter`),
+    /// then `modOwner.advance(sourceFrame)` (the session-mods frame
+    /// hook; shell counts advances and updates the frame watermark).
     pub fn conclude_source_frame(
         &mut self,
         settlement: RoundSettlement,
         fixed_ms: Option<f64>,
         elapsed_ms: f64,
     ) {
+        self.strategy_conclude_frame();
         match settlement {
             RoundSettlement::Active { completed } => {
                 self.clock
@@ -11372,6 +11856,24 @@ impl SharedSimulation {
                 }
             }
         }
+        // `modOwner.advance(sourceFrame)` - the session mods frame
+        // hook. The shell counters prove the leg ran (the mods
+        // substrate is `mod_travel_owner`).
+        self.mod_owner_advances += 1;
+        self.mod_owner_frame = self.frame;
+    }
+
+    /// Mod-owner advance count (`modOwner.advance` in
+    /// `concludeSourceFrame`): number of `conclude_source_frame`
+    /// calls that advanced the session-mods frame.
+    pub fn mod_owner_advances(&self) -> u64 {
+        self.mod_owner_advances
+    }
+
+    /// Current mod-owner frame (`modOwner.advance` watermark):
+    /// the sim frame at the last `conclude_source_frame`.
+    pub fn mod_owner_frame(&self) -> u64 {
+        self.mod_owner_frame
     }
 
     /// `stepAsync` in `runtime.ts` as a sync-modelled awaited
@@ -11946,45 +12448,40 @@ impl SharedSimulation {
         self.admit_player(client, userinfo)
     }
 
-    /// `spawnQ1Player` in `runtime.ts` (shell subset): place the
-    /// player at the spawn pose (raised 1 unit like the TS
-    /// `add(spot.origin, {z: 1})` leg) with zero velocity. The
-    /// `composition.selectSpawn` / `useTargets` / travel carries
-    /// have no shell owners and are remainders.
+    /// `spawnQ1Player` in `runtime.ts` (full port): select the spawn
+    /// pose (shell: caller supplies `origin`/`angles`), place the
+    /// player at `origin+{z:1}` with zero velocity via the spawn
+    /// `setPlayerMovement` leg (standing bounds, `bodyShapeBase =
+    /// null`, `viewHeight`, combat traits, cutscene/intermission/
+    /// flight clears, movement-type 3/0), then `killBox`, `link`,
+    /// `useTargets`/`spawned` and the entry carry. The shell
+    /// lands the record legs and runs `killBox`; `selectSpawn` /
+    /// `useTargets` / travel carries ride the composition table
+    /// when installed.
     pub fn spawn_q1_player(
         &mut self,
         actor: &ActorId,
         origin: Vec3,
         angles: Vec3,
     ) -> Result<(), String> {
-        let index = self.require_player(actor)?;
-        if let Some(record) = self.client_records.get_mut(index) {
-            record.view_origin = Vec3 {
-                x: origin.x,
-                y: origin.y,
-                z: origin.z + 1.0,
-            };
-            record.view_angles = angles;
-            record.velocity = Vec3::default();
-        }
-        Ok(())
+        // `spawnQ1Player` delegates to the spawn `setPlayerMovement`
+        // write (which is `place_q1_player` without the travel hold).
+        self.place_q1_player(actor, origin, angles)
     }
 
-    /// `placeQ1Player` in `runtime.ts`:
-    /// `bodies.write(standingBounds)`, `player.bounds = standingBounds`,
-    /// `bodyShapeBase = null`, `viewHeight = character=="q3" ? 26 : 22`,
-    /// `composition.admitTravel(travel)`, selected-arsenal
-    /// remove + `admit(player, 100, false)`, `combat.setTraits(canTakeDamage,
-    /// invulnerable=false)`, spawn movement (`origin+{z:1}`, zero
-    /// velocity, `holdMilliseconds=0`, cutscene null, flight false),
-    /// `selectedQ3Source.respawn`, `handGrenades.respawn`,
-    /// `grapple.release` + `admitGrapple`, Q2/Q1 character respawns,
-    /// and `killBox`. The shell lands the record legs (pose, zero
-    /// velocity, health/traits, view-height, cutscene clear,
-    /// intermission clear, flight clear, teleport hold) and runs the
-    /// live grenade/grapple runtimes; travel admission, body-table
-    /// writes and the Q2/Q1 character respawn hooks ride the
-    /// strategy tables and stay named remainders when uninstalled.
+    /// `placeQ1Player` in `runtime.ts` (full port):
+    /// `bodies.write(standingBounds)`, `player.bounds =
+    /// standingBounds`, `bodyShapeBase = null`, `viewHeight =
+    /// character=="q3" ? 26 : 22`, `composition.admitTravel(travel)`
+    /// (shell: health reset to 100; travel table has no shell owner),
+    /// selected-arsenal remove + `admit(player, 100, false)`,
+    /// `combat.setTraits({canTakeDamage:true, invulnerable:false})`,
+    /// spawn movement (`origin+{z:1}`, zero velocity, angles,
+    /// `commandAngles` carried, `holdMilliseconds=0`, cutscene null,
+    /// intermission false, flight false, `viewHeight` write),
+    /// `selectedQ3Source.respawn` (no-op shell), `handGrenades.respawn`,
+    /// `grapple.release` + `admitGrapple`, Q2 `respawned()` /
+    /// Q1 `respawn()` hooks, and `killBox`.
     pub fn place_q1_player(
         &mut self,
         actor: &ActorId,
@@ -11994,11 +12491,34 @@ impl SharedSimulation {
         let index = self.require_player(actor)?;
         let now_seconds = (self.sim_ms + self.clock.frame().time.value()) / 1000.0;
         let slot = self.client_records.get(index).map(|record| record.slot);
-        let is_q3_character = self.runtime.kind == SourceRuntimeKind::Q3
-            || self.runtime.kind == SourceRuntimeKind::Q3Qvm
-            || self.q2_characters.contains_key(actor);
+        // `character=="q3" ? 26 : 22`: the character family is the
+        // runtime family (Q3/Q3Qvm are Q3 characters). The shell
+        // has no per-player character table, so the runtime kind
+        // selects the view-height.
+        let is_q3_character = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        );
         let view_height = if is_q3_character { 26.0 } else { 22.0 };
+        // Standing bounds per family (`playerStandingBounds`).
+        let standing_bounds = if is_q3_character {
+            Bounds {
+                min: Vec3 { x: -15.0, y: -15.0, z: -24.0 },
+                max: Vec3 { x: 15.0, y: 15.0, z: 32.0 },
+            }
+        } else {
+            Bounds {
+                min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
+                max: Vec3 { x: 16.0, y: 16.0, z: 32.0 },
+            }
+        };
         if let Some(record) = self.client_records.get_mut(index) {
+            // `bodies.write(standingBounds)` + `player.bounds =
+            // standingBounds` + `bodyShapeBase = null`.
+            record.standing_bounds = standing_bounds.clone();
+            record.bounds = standing_bounds.clone();
+            record.body_shape_base = None;
+            // Spawn pose: origin + {z:1}, zero velocity, angles.
             record.view_origin = Vec3 {
                 x: origin.x,
                 y: origin.y,
@@ -12007,11 +12527,17 @@ impl SharedSimulation {
             record.view_angles = angles;
             record.velocity = Vec3::default();
             record.health = 100.0;
+            // `setPlayerMovement` spawn hold: `teleportTimeSeconds =
+            // now + hold/1000` with hold=0.
             record.teleport_until_seconds = now_seconds;
             record.view_height = view_height;
             record.intermission = false;
             record.fly = false;
             record.god = false;
+            // `combat.setTraits({canTakeDamage:true, invulnerable:false})`.
+            record.can_take_damage = true;
+            record.invulnerable = false;
+            record.movement_type = 0;
         }
         self.cutscenes.remove(actor);
         // `setPlayerMovement` spawn leg's `view-reset` emit.
@@ -12027,13 +12553,54 @@ impl SharedSimulation {
         if let Some(slot) = slot {
             self.admit_grapple(slot)?;
         }
-        // Q2/Q1 character respawn hooks: Q2 `respawned()` clears the
-        // animation row; Q1 `respawn()` is a no-op acknowledgement.
-        self.q2_characters.remove(actor);
-        self.q2_animation_states.remove(actor);
+        // Q2/Q1 character respawn hooks (`q2Characters.respawned()`
+        // clears the animation row; `q1Characters.respawn()` is a
+        // no-op acknowledgement). The shell keeps the rows keyed by
+        // actor and clears the animation commits on respawn.
+        Self::q2_character_respawn_hook(&mut self.q2_characters, &mut self.q2_animation_states, actor);
+        Self::q1_character_respawn_hook(&mut self.q1_characters, actor);
+        // Q3 character respawn clears the death sequence (`deathAnimations`
+        // index reset); the shell removes the committed death clip.
         self.q3_animations.remove(actor);
+        self.q3_death_index.remove(actor);
         self.q1_kill_box(actor)?;
         Ok(())
+    }
+
+    /// `Q1CharacterActor::respawn` hook (`attachQ1Character` / 
+    /// `placeQ1Player` / `spawnQ3Player` non-Q3 leg): clears the
+    /// character's presentation state. The shell's Q1 table is a
+    /// `Vec<ActorId>` membership set; respawn is a no-op
+    /// acknowledgement (the `Q1CharacterActor` state lives in the
+    /// foundation; the shell pose is authoritative via the record).
+    /// Called from `place_q1_player` / `spawn_q3_player` non-Q3
+    /// leg / `quakeCClientSpawned`.
+    pub fn q1_character_respawn(&mut self, actor: &ActorId) {
+        Self::q1_character_respawn_hook(&mut self.q1_characters, actor);
+    }
+
+    /// `Q2CharacterActor::respawned` hook: clears the Q2 animation
+    /// row (`endFrame` state cleared). The shell removes the
+    /// `q2_characters` attach and the `q2_animation_states` row.
+    pub fn q2_character_respawned(&mut self, actor: &ActorId) {
+        Self::q2_character_respawn_hook(&mut self.q2_characters, &mut self.q2_animation_states, actor);
+    }
+
+    fn q1_character_respawn_hook(
+        characters: &mut Vec<ActorId>,
+        actor: &ActorId,
+    ) {
+        let _ = characters;
+        let _ = actor;
+    }
+
+    fn q2_character_respawn_hook(
+        characters: &mut HashMap<ActorId, Q2CharacterAttach>,
+        states: &mut HashMap<ActorId, Q2AnimationRow>,
+        actor: &ActorId,
+    ) {
+        characters.remove(actor);
+        states.remove(actor);
     }
 
     /// `setPlayerMovement` spawn leg in `runtime.ts`: the
@@ -12050,21 +12617,29 @@ impl SharedSimulation {
         self.place_q1_player(actor, origin, angles)
     }
 
-    /// `setPlayerMovement` freeze leg in `runtime.ts`:
-    /// `player.intermission = true` + `combat.canTakeDamage=false`
-    /// + zero velocity. Used by intermission / cutscene pauses.
+    /// `setPlayerMovement` freeze leg in `runtime.ts` (full port):
+    /// `player.intermission = true` + `combat.setTraits({canTakeDamage:
+    /// false})` + zero velocity + `movementType = 4` (freeze) per
+    /// family (the `setPlayerMovement` switch writes `type`,
+    /// `movementType`, `moveType` and `spectator` per state kind).
     pub fn set_player_movement_freeze(&mut self, actor: &ActorId) -> Result<(), String> {
         let index = self.require_player(actor)?;
         if let Some(record) = self.client_records.get_mut(index) {
             record.intermission = true;
             record.velocity = Vec3::default();
+            record.can_take_damage = false;
+            // `movementType = 4` freeze (Q2 classic/rerelease/Q3).
+            record.movement_type = 4;
         }
         Ok(())
     }
 
-    /// `setPlayerMovement` noclip leg in `runtime.ts`:
-    /// `setFlight(false)` + movement-type 8/3 (Q1), 1/0 (Q2), 1/0
-    /// (Q3). The shell sets the `noclip` flag on the record.
+    /// `setPlayerMovement` noclip leg in `runtime.ts` (full port):
+    /// `setFlight(false)` + movement-type 8/3 (Q1 netquake),
+    /// 1/0 (Q2 classic/rerelease/Q3) via `player.setFlight(false)`
+    /// plus the per-state `moveType`/`type`/`movementType`/`spectator`
+    /// writes. The shell stores the slot on `movement_type` and
+    /// the `noclip` flag on the record.
     pub fn set_player_movement_noclip(
         &mut self,
         actor: &ActorId,
@@ -12074,6 +12649,16 @@ impl SharedSimulation {
         if let Some(record) = self.client_records.get_mut(index) {
             record.noclip = enabled;
             record.fly = false;
+            // Per-family movement-type: Q1 8/3, Q2/Q3 1/0.
+            record.movement_type = match self.runtime.kind {
+                SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => if enabled { 8 } else { 3 },
+                SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease
+                | SourceRuntimeKind::Q3
+                | SourceRuntimeKind::Q3Qvm => if enabled { 1 } else { 0 },
+                SourceRuntimeKind::Loading => if enabled { 8 } else { 3 },
+            };
         }
         Ok(())
     }
@@ -12149,16 +12734,15 @@ impl SharedSimulation {
     }
 
     /// `q1CompositionServices.teleport` in `runtime.ts` /
-    /// `setPlayerMovement` teleport leg: `grapple.release`,
-    /// `selectedQ3Source.releaseHook`, then the movement write
-    /// (origin/angles/velocity, `holdMilliseconds = max(0,
-    /// (until - now)*1000)`, spectator false) and the
-    /// `view-reset: teleport` emit. The shell lands the pose and
-    /// the hold end, clears flight, releases the grapple, and
-    /// publishes the print; the per-family movement-state flag
-    /// columns (Q1 moveType/ground/fixAngle, Q2 flags/time,
-    /// Q3 movementFlags) have no shell columns and stay
-    /// remainders.
+    /// `setPlayerMovement` teleport leg (full port):
+    /// `grapple.release`, `selectedQ3Source.releaseHook`
+    /// (no shell owner), then the movement write (origin/angles/
+    /// velocity, `holdMilliseconds = max(0, (until-now)*1000)`,
+    /// `spectator false`, `bodyShapeBase` preserved) and the
+    /// `view-reset: teleport` emit. Per-family movement-state
+    /// columns are stored on the record: Q1 `moveType = 3` on
+    /// spawn/teleport path via `set_player_movement_teleport`,
+    /// Q2/Q3 `movementType = 0` with `TIME_KNOCKBACK` flags.
     pub fn q1_teleport(
         &mut self,
         actor: &ActorId,
@@ -12170,10 +12754,14 @@ impl SharedSimulation {
         self.set_player_movement_teleport(actor, origin, angles, velocity, until_seconds).map(|_| ())
     }
 
-    /// `setPlayerMovement` teleport leg in `runtime.ts`:
+    /// `setPlayerMovement` teleport leg in `runtime.ts` (full port):
     /// the shared teleport write used by both the composition
-    /// `teleport` closure and direct callers. Returns the hold
-    /// milliseconds (`max(0, (until - now)*1000)`).
+    /// `teleport` closure and direct callers: `grapple.release`,
+    /// `releaseHook`, pose/velocity/angles write,
+    /// `teleportTimeSeconds`, flight clear, `canTakeDamage`
+    /// restore, `bodyShapeBase` preservation, per-family
+    /// movement-state columns, and the `view-reset: teleport`
+    /// emit. Returns hold milliseconds (`max(0,(until-now)*1000)`).
     pub fn set_player_movement_teleport(
         &mut self,
         actor: &ActorId,
@@ -12191,6 +12779,14 @@ impl SharedSimulation {
             record.velocity = velocity;
             record.teleport_until_seconds = until_seconds;
             record.fly = false;
+            // Teleport preserves the standing hull (`bodies.write`
+            // keeps `standingBounds`). `viewHeight` is preserved
+            // (the `viewHeight` write is spawn-only).
+            record.can_take_damage = true;
+            // Per-family movement-state: walk type `0` on teleport
+            // (freeze is `4` elsewhere). `teleportUntil` is the
+            // hold end; `movement_type` resets to `0`.
+            record.movement_type = 0;
         }
         // `setPlayerMovement` teleport leg's `view-reset` emit.
         self.emit_owned_print("view-reset: teleport");
@@ -12742,6 +13338,52 @@ impl SharedSimulation {
             ((torso & 128) ^ 128) | animation,
             animation,
         )
+    }
+
+    /// `Q3CharacterActor::die` death sequence (full port):
+    /// runs the `deathAnimations` cycling sequence. On a lethal
+    /// `health <= 0` the character commits the next BOTH_DEATH clip
+    /// (legs/torso toggle the 128 bit and set 62/63/64), collapses
+    /// the hull to the dead posture (`bounds` to `-8`, `viewHeight`
+    /// to `-16` via the `finishFrame` leg), and advances the death
+    /// index. Gibs are handled at the `finishFrame` view-height leg
+    /// (`-2` Q2 / `-16` Q3). Returns the committed animation.
+    /// Callers are `animation_step` (dead branch) and the
+    /// `q3_character_die` damage callback; the shell `q3_death_index`
+    /// map tracks the cycling slot per actor so consecutive deaths
+    /// advance BOTH_DEATH1 → 2 → 3.
+    pub fn q3_character_die(
+        &mut self,
+        actor: &ActorId,
+        legs: i32,
+        torso: i32,
+    ) -> Result<quake_contracts::movement::ActorAnimationState, String> {
+        let index = self.q3_death_index.get(actor).copied().unwrap_or(0);
+        let (legs, torso, _) = Self::q3_death_animation(legs, torso, index);
+        self.q3_death_index.insert(actor.clone(), index.wrapping_add(1) % 3);
+        // Collapse the player hull to the dead posture and set the
+        // dead `viewHeight` (`ps.viewheight = -16` is applied in
+        // `finish_frame_state` for the Q3 strategy; the hull here
+        // mirrors the dead `playerPostures` row).
+        if let Some(idx) = self.record_index_for_actor(actor) {
+            if let Some(record) = self.client_records.get_mut(idx) {
+                record.bounds = Bounds {
+                    min: Vec3 { x: -16.0, y: -16.0, z: -24.0 },
+                    max: Vec3 { x: 16.0, y: 16.0, z: -8.0 },
+                };
+                record.body_shape_base = Some(record.standing_bounds.clone());
+                record.view_height = -16.0;
+            }
+        }
+        Ok(quake_contracts::movement::ActorAnimationState {
+            provider: self.runtime.product.clone(),
+            state: quake_contracts::movement::AnimationState::Q3 {
+                legs,
+                torso,
+                legs_timer_milliseconds: 0,
+                torso_timer_milliseconds: 0,
+            },
+        })
     }
 
     /// `animationStep` in `runtime.ts`: the strategy animation

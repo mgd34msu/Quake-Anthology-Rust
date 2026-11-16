@@ -327,6 +327,209 @@ pub fn target_delay_fire(wait: f64) -> bool {
     true
 }
 
+/// `func_timer` initial schedule offset when spawnflag 1 is set:
+/// `1 + pausetime + delay + wait + (rand*2-1)*random`.
+pub fn timer_initial_schedule(pausetime: f64, delay: f64, wait: f64, rand: f64, random: f64) -> f64 {
+    1.0 + pausetime + delay + wait + (rand * 2.0 - 1.0) * random
+}
+
+/// `func_timer_think` reschedule delay: `wait + (rand*2-1)*random`.
+pub fn timer_think_delay(wait: f64, rand: f64, random: f64) -> f64 {
+    wait + (rand * 2.0 - 1.0) * random
+}
+
+/// `target_help` spawn: removed in deathmatch or with an empty message.
+pub fn help_kept(deathmatch: bool, message_empty: bool) -> bool {
+    !deathmatch && !message_empty
+}
+
+/// `trigger_key` spawn: needs both an item and a target.
+pub fn key_kept(has_item: bool, has_target: bool) -> bool {
+    has_item && has_target
+}
+
+// ---------------------------------------------------------------------------
+// `createQ2TargetModule` factory (`foundation/targets.ts`).
+// ---------------------------------------------------------------------------
+
+/// `createQ2TargetModule` spawn plan: executable spawn dispatch over the
+/// TS switch. Host executes model/solid/counter/emit/write steps; this
+/// carries the exact route plus per-class spawn decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSpawnPlan {
+    /// `worldspawn`: brush + 8 bodyque + 12 lightstyles + music.
+    WorldspawnBodyque,
+    /// Inert info classname: keep, no callbacks.
+    Info,
+    /// `info_null`: remove.
+    Remove,
+    /// `light`: styled keep vs remove (see [`light_kept`]).
+    Light { kept: bool, styled: bool },
+    /// `dynamic_light`: shadow-light spawn.
+    DynamicLight,
+    /// `target_speaker`: `None` noise is a diagnostic; else speaker setup.
+    Speaker { has_noise: bool },
+    /// `func_timer`: wait/random + flag-1 initial schedule.
+    Timer { schedules_initially: bool },
+    /// `trigger_once`/`trigger_multiple`.
+    TriggerMultiple { is_once: bool },
+    /// `trigger_relay`/`target_relay`.
+    Relay,
+    /// `trigger_teleport`: invisible trigger with teleport touch.
+    Teleport,
+    /// `target_delay`.
+    Delay,
+    /// `func_static`: brush that toggles to none.
+    Static,
+    /// Portal passthrough.
+    Portal,
+    /// `trigger_always`: fires immediately after `max(delay, 0.2)`.
+    Always,
+    /// `trigger_counter`.
+    Counter,
+    /// `trigger_key`: rejected when item/target invalid.
+    Key { kept: bool },
+    /// `target_help`: removed in deathmatch or empty message.
+    Help { kept: bool },
+    /// `target_secret`/`target_goal`.
+    SecretOrGoal { removed: bool, increments_secret: bool },
+    /// `target_changelevel`: empty map removes.
+    ChangeLevel { has_map: bool },
+    /// `target_explosion`.
+    Explosion,
+    /// `target_splash`.
+    Splash,
+    /// `target_poi` (rerelease only; classic is unhandled).
+    Poi { in_rerelease: bool },
+    /// `func_areaportal`.
+    Areaportal,
+    /// Unhandled classname: module returns `false`.
+    Unhandled,
+}
+
+/// `createQ2TargetModule` spawn dispatch (TS switch order).
+pub fn target_spawn_plan(
+    classname: &str,
+    rerelease: bool,
+    deathmatch: bool,
+    targetname_empty: bool,
+    style_styled: bool,
+    message_empty: bool,
+    has_item: bool,
+    has_target: bool,
+    has_map: bool,
+    has_noise: bool,
+) -> TargetSpawnPlan {
+    match target_spawn_route(classname, rerelease) {
+        Some(TargetSpawn::Worldspawn) => TargetSpawnPlan::WorldspawnBodyque,
+        Some(TargetSpawn::Info) => TargetSpawnPlan::Info,
+        Some(TargetSpawn::Remove) => TargetSpawnPlan::Remove,
+        Some(TargetSpawn::Light) => TargetSpawnPlan::Light {
+            kept: light_kept(targetname_empty, deathmatch),
+            styled: style_styled,
+        },
+        Some(TargetSpawn::DynamicLight) => TargetSpawnPlan::DynamicLight,
+        Some(TargetSpawn::Speaker) => TargetSpawnPlan::Speaker {
+            has_noise,
+        },
+        Some(TargetSpawn::Timer) => TargetSpawnPlan::Timer {
+            schedules_initially: false,
+        },
+        Some(TargetSpawn::TriggerMultiple) => TargetSpawnPlan::TriggerMultiple {
+            is_once: classname == "trigger_once",
+        },
+        Some(TargetSpawn::Relay) => TargetSpawnPlan::Relay,
+        Some(TargetSpawn::Teleport) => TargetSpawnPlan::Teleport,
+        Some(TargetSpawn::Delay) => TargetSpawnPlan::Delay,
+        Some(TargetSpawn::Static) => TargetSpawnPlan::Static,
+        Some(TargetSpawn::Portal) => TargetSpawnPlan::Portal,
+        Some(TargetSpawn::Always) => TargetSpawnPlan::Always,
+        Some(TargetSpawn::Counter) => TargetSpawnPlan::Counter,
+        Some(TargetSpawn::Key) => TargetSpawnPlan::Key {
+            kept: key_kept(has_item, has_target),
+        },
+        Some(TargetSpawn::Help) => TargetSpawnPlan::Help {
+            kept: help_kept(deathmatch, message_empty),
+        },
+        Some(TargetSpawn::SecretOrGoal) => TargetSpawnPlan::SecretOrGoal {
+            removed: deathmatch,
+            increments_secret: classname == "target_secret",
+        },
+        Some(TargetSpawn::ChangeLevel) => TargetSpawnPlan::ChangeLevel { has_map },
+        Some(TargetSpawn::Explosion) => TargetSpawnPlan::Explosion,
+        Some(TargetSpawn::Splash) => TargetSpawnPlan::Splash,
+        Some(TargetSpawn::Poi) => TargetSpawnPlan::Poi { in_rerelease: true },
+        Some(TargetSpawn::Areaportal) => TargetSpawnPlan::Areaportal,
+        None => {
+            // `target_poi` in classic explicitly returns `false` (unhandled).
+            if classname == "target_poi" {
+                TargetSpawnPlan::Poi { in_rerelease: false }
+            } else {
+                TargetSpawnPlan::Unhandled
+            }
+        }
+    }
+}
+
+/// Whether the module handles the classname (`spawn` returns `true`).
+pub fn target_spawn_handled(classname: &str, rerelease: bool) -> bool {
+    target_spawn_route(classname, rerelease).is_some()
+}
+
+/// `createQ2TargetModule` assembly (`targets.ts` return value).
+/// `callbacks` are the exact `targetCallbacks` think/use/touch names;
+/// `spawn` is [`target_spawn_plan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2TargetModule {
+    pub thinks: &'static [&'static str],
+    pub uses: &'static [&'static str],
+    pub touches: &'static [&'static str],
+}
+
+/// `createQ2TargetModule()` factory.
+pub fn create_q2_target_module() -> Q2TargetModule {
+    Q2TargetModule {
+        thinks: &TARGET_THINKS,
+        uses: &TARGET_USES,
+        touches: &TARGET_TOUCHES,
+    }
+}
+
+impl Q2TargetModule {
+    /// Spawn dispatch for one entity.
+    pub fn spawn_plan(
+        &self,
+        classname: &str,
+        rerelease: bool,
+        deathmatch: bool,
+        targetname_empty: bool,
+        style_styled: bool,
+        message_empty: bool,
+        has_item: bool,
+        has_target: bool,
+        has_map: bool,
+        has_noise: bool,
+    ) -> TargetSpawnPlan {
+        target_spawn_plan(
+            classname,
+            rerelease,
+            deathmatch,
+            targetname_empty,
+            style_styled,
+            message_empty,
+            has_item,
+            has_target,
+            has_map,
+            has_noise,
+        )
+    }
+
+    /// Callback registration counts (think/use/touch).
+    pub fn callback_counts(&self) -> (usize, usize, usize) {
+        (self.thinks.len(), self.uses.len(), self.touches.len())
+    }
+}
+
 #[cfg(test)]
 mod target_tests {
     use super::*;

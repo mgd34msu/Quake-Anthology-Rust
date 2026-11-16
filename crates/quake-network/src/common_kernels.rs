@@ -1787,6 +1787,48 @@ mod tests_browser_view {
 }
 
 // ---------------------------------------------------------------------------
+// Q3 state player/product surfaces. Port of
+// `src/network/q3/state/player.ts`, `entity.ts`, `product.ts`,
+// `trajectory.ts` (named APIs for the discovery-owned module; the
+// canonical storage lives in `crate::q3_state` and is reused here).
+/// `ENTITYNUM_NONE` (`player.ts`).
+pub const Q3_ENTITYNUM_NONE: i32 = 1023;
+
+/// Wire product tag name (`product.ts`). The canonical tag is
+/// `crate::q3_state::Product`; this string view keeps the named API
+/// reachable from the common-kernels surface.
+pub fn q3_product_name(product: crate::q3_state::Product) -> &'static str {
+    match product {
+        crate::q3_state::Product::Baseq3 => "baseq3",
+        crate::q3_state::Product::Missionpack => "missionpack",
+    }
+}
+
+/// Parse a product tag (`product.ts`).
+pub fn q3_product_parse(text: &str) -> Option<crate::q3_state::Product> {
+    match text {
+        "baseq3" => Some(crate::q3_state::Product::Baseq3),
+        "missionpack" => Some(crate::q3_state::Product::Missionpack),
+        _ => None,
+    }
+}
+
+/// Copy entity-state fields (`copyEntityStateFields` in `entity.ts`).
+/// Delegates to the canonical `crate::q3_state` field copy.
+pub fn copy_entity_state_fields_q3(target: &mut crate::q3_state::EntityState, source: &crate::q3_state::EntityState) {
+    crate::q3_state::copy_entity_state_fields(target, source)
+}
+
+/// Copy bot player state (`copyBotPlayerState` kernel).
+/// Requires equal products; clones all wire fields.
+pub fn copy_bot_player_state_q3(
+    destination: &mut crate::q3_state::PlayerState,
+    source: &crate::q3_state::PlayerState,
+) -> Result<(), String> {
+    crate::q3_state::copy_bot_player_state(destination, source)
+}
+
+// ---------------------------------------------------------------------------
 // Download sizes. Port of `services/downloads.ts` (`DownloadSink`
 // size/range kernels; fd staging is provider-side).
 /// Download size bound (nonnegative; protocol expectations add

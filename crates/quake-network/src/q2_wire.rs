@@ -198,6 +198,19 @@ impl Q2WireCodec {
     }
 }
 
+/// `decodeWithQ2Codec` (`codec.ts`): drives `begin`/`finish` around a
+/// codec read closure over the codec-selected wire.
+pub fn decode_with_q2_codec<T>(
+    wire: &mut Q2WireCodec,
+    bytes: &[u8],
+    read: impl FnOnce(&mut Q2WireCodec) -> Result<T, crate::q2_constants::ComError>,
+) -> Result<T, crate::q2_constants::ComError> {
+    wire.begin(bytes);
+    let result = read(wire);
+    wire.finish()?;
+    result
+}
+
 
 #[cfg(test)]
 mod tests {

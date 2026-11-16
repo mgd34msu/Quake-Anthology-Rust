@@ -300,3 +300,4 @@ pub mod q2_r1_codec;
 pub mod q2_client_messages;
 pub mod q2_rerelease_codec;
 pub mod q2_frame_codec;
+pub mod q2_codec_dispatch;

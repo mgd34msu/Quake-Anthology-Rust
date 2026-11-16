@@ -18,6 +18,7 @@ pub mod arsenal_knowledge;
 pub mod catalog;
 pub mod game_host;
 pub mod game_memory;
+pub mod info;
 pub mod library;
 pub mod movement_state;
 pub mod navigation;
