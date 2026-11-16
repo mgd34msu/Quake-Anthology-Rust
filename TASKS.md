@@ -626,6 +626,26 @@ depth + guest worlds (88); compat native-primary/qvm live
 binding classes (70); foundations FFI bodies (70); Q1 monster
 drivers (18).
 
+## Re-audit #16 (after closures batch 20, 2026-11-15) — STRICT criteria
+
+Totals (strict): ported 1,566 (73.2%), partial 571, stub 0,
+missing 1. Weighted completion 86.6%.
+Goal % = strict ported share = **73%** (app-sim read stricter
+this run: 151P→36P on grown code; invariants: missing 1,
+stub 0 across audits #13–#16).
+
+Per cluster P/Pa/S/M: q1 198/11/0/0 · q2a 81/51/0/0 ·
+q2b 56/96/0/0 · q3+rest 204/14/0/0 · compat+guest 268/7/0/0 ·
+app-sim 36/173/0/0 · app-rest+ui 85/146/0/0 ·
+world/move/render/net/bots 363/54/0/0 · foundations 275/19/0/1.
+
+Port breadth is closed: every TS file has a Rust counterpart,
+0 stubs, sole missing is types/png.d.ts (ambient declaration).
+Remaining partials are host-seam live classes + 0-test modules.
+Next phase per the user's rule (tests after all code ported):
+run the full existing suite, fix failures, add tests for
+0-test modules, then Task K (final audit + docs + exclusions).
+
 ## Re-audit #15 (after closures batches 18–19, 2026-11-15) — STRICT criteria
 
 Totals (strict): ported 1,618 (75.7%), partial 519, stub 0,
