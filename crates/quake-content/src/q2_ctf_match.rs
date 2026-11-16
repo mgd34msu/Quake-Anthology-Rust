@@ -6,7 +6,11 @@
 //! The live layer below (`Q2CtfMatch`) mirrors the `Q2CtfMatch` class;
 //! player iteration, printing, inventory and end-level wiring stay with
 //! the session, while ghost/election/ready/phase decisions are exact
-//! pure functions over explicit inputs.
+//! pure functions over explicit inputs. The states-level methods
+//! (`ready_player`, `restore_ghost`, `assign_ghost_state`, `vote_player`,
+//! `begin_election_states`, `admin_player`) additionally perform the
+//! `Q2CtfPlayerState` mutations the source class makes inline; host
+//! prints/joins/end-level calls remain with the caller, in source order.
 
 /// Ghost code base and range.
 pub const GHOST_BASE: i32 = 10000;
@@ -134,11 +138,102 @@ pub fn boot_slot(number: &str) -> Option<i32> {
     }
 }
 
+/// Match-started centerprint (`start`).
+pub const MATCH_STARTED_TEXT: &str =
+    "******************\n\nMATCH HAS STARTED!\n\n******************";
+/// Election timeout print (`checkRules`, chat).
+pub const ELECTION_TIMEOUT_TEXT: &str = "Election timed out and has been cancelled.\n";
+/// Capture-limit print (`checkRules`).
+pub const CAPTURE_LIMIT_TEXT: &str = "Capturelimit hit.\n";
+/// Pregame halt print (`ready`, chat).
+pub const MATCH_HALTED_TEXT: &str = "Match halted.\n";
+/// All-ready print (`ready`, chat).
+pub const ALL_READY_TEXT: &str = "All players are ready. Match starting.\n";
+/// Administration menu title (`admin`).
+pub const ADMIN_MENU_TITLE: &str = "Administration Menu";
+
+/// Ghost-code print, first line (`assignGhost`, chat).
+pub fn ghost_code_text(code: i32) -> String {
+    format!("Your ghost code is **** {code} ****\n")
+}
+
+/// Ghost rejoin hint, second print (`assignGhost`).
+pub fn ghost_rejoin_text(code: i32) -> String {
+    format!("If you lose connection, rejoin with your score intact by typing \"ghost {code}\".\n")
+}
+
+/// Readiness print (`ready`).
+pub fn ready_text(name: &str, ready: bool) -> String {
+    format!(
+        "{name} is {}.\n",
+        if ready { "ready" } else { "no longer ready" }
+    )
+}
+
+/// Running-vote tally print (`vote` continue branch).
+pub fn votes_text(votes: i32, needed: i32, expires: f64, now: f64) -> String {
+    format!(
+        "Votes: {votes} Needed: {needed} Time left: {}s\n",
+        ((expires - now) as i64).max(0)
+    )
+}
+
+/// Match-completed print (`end`, chat).
+pub fn match_completed_text(team1: i32, total1: i32, team2: i32, total2: i32) -> String {
+    format!(
+        "MATCH COMPLETED!\nRED TEAM: {team1} captures, {total1} points\nBLUE TEAM: {team2} captures, {total2} points\n"
+    )
+}
+
+/// Winner print (`end`, chat): captures first, then points.
+pub fn winner_text(captures: i32, points: i32) -> String {
+    let difference = win_difference(captures, points);
+    if difference == 0 {
+        "TIE GAME!\n".to_string()
+    } else {
+        format!(
+            "{} team won by {} {}!\n",
+            if difference > 0 { "RED" } else { "BLUE" },
+            difference.abs(),
+            if captures != 0 { "CAPTURES" } else { "POINTS" }
+        )
+    }
+}
+
+/// Ghost reinstatement print (`restoreGhost`).
+pub fn reinstated_text(name: &str, team: i32) -> String {
+    let team = match team {
+        1 => "RED",
+        2 => "BLUE",
+        _ => "UNKNOWN",
+    };
+    format!("{name} has been reinstated to {team} team.\n")
+}
+
+/// Admin-grant print (`admin` / passed admin election).
+pub fn admin_granted_text(name: &str) -> String {
+    format!("{name} has become an admin.\n")
+}
+
+/// Settings-changed print (`configure`).
+pub fn settings_changed_text(name: &str) -> String {
+    format!("{name} changed match settings.\n")
+}
+
+/// Warp-miss print (`warp`): the space-joined warp list.
+pub fn available_levels_text(warp_list: &[String]) -> String {
+    format!("Available levels: {}\n", warp_list.join(" "))
+}
+
 // ---------------------------------------------------------------------------
 // Live layer (`Q2CtfMatch` class).
 // ---------------------------------------------------------------------------
 
-use crate::q2_ctf::{MatchPhase, Q2CtfElection, Q2CtfGhost, Q2CtfMatchState, Q2CtfRules};
+use crate::q2_ctf::{
+    MatchPhase, Q2CtfElection, Q2CtfGhost, Q2CtfMatchState, Q2CtfPlayerState, Q2CtfRules,
+};
+use quake_contracts::identity::ActorId;
+use std::collections::HashMap;
 
 /// `match` menu/status signals produced by the check-rules tick.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -147,12 +242,29 @@ pub struct CheckRulesOutcome {
     pub capture_limit: bool,
     /// Setup expired below competition 3: reset players.
     pub reset_players: bool,
-    /// Pregame expired: start the match.
+    /// Pregame expired: start the match. The phase/clock already
+    /// advanced to game (as the source `start` runs inline); the host
+    /// still runs the player wiring via `start`.
     pub started: bool,
-    /// Game expired: end the match.
+    /// Game expired: end the match. The phase already advanced to
+    /// post; the host still snapshots totals/prints via `end`.
     pub ended: bool,
+    /// Live election expired (host prints `ELECTION_TIMEOUT_TEXT`).
+    pub election_timed_out: bool,
     /// Match-status text when `lastTime` changed.
     pub status: Option<String>,
+}
+
+/// `admin` resolution (`admin`): an admin election for non-admins,
+/// else the administration menu (`granted` marks a fresh password
+/// grant, whose print the host emits before the menu).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdminOutcome {
+    Election,
+    Menu {
+        entries: Vec<(String, String)>,
+        granted: bool,
+    },
 }
 
 /// Vote resolution signal (`vote` in `match.ts`).
@@ -202,9 +314,9 @@ impl Q2CtfMatch {
         true
     }
 
-    /// `assignGhost`: allocate a unique ghost code for a teamed player.
-    /// Returns the private score-rejoin message on success.
-    pub fn assign_ghost(
+    /// `assignGhost` allocation: retire any prior code, then probe a
+    /// unique code under the client cap. Returns the new code.
+    fn assign_ghost_code(
         &mut self,
         team: i32,
         name: &str,
@@ -212,7 +324,7 @@ impl Q2CtfMatch {
         random: f64,
         max_clients: usize,
         existing: Option<i32>,
-    ) -> Option<String> {
+    ) -> Option<i32> {
         if team == 0 {
             return None;
         }
@@ -239,9 +351,22 @@ impl Q2CtfMatch {
             base_defense: 0,
             carrier_defense: 0,
         });
-        Some(format!(
-            "Your ghost code is **** {code} ****\nIf you lose connection, rejoin with your score intact by typing \"ghost {code}\".\n"
-        ))
+        Some(code)
+    }
+
+    /// `assignGhost`: allocate a unique ghost code for a teamed player.
+    /// Returns the private score-rejoin message on success.
+    pub fn assign_ghost(
+        &mut self,
+        team: i32,
+        name: &str,
+        actor: (i32, i32),
+        random: f64,
+        max_clients: usize,
+        existing: Option<i32>,
+    ) -> Option<String> {
+        self.assign_ghost_code(team, name, actor, random, max_clients, existing)
+            .map(|code| format!("{}{}", ghost_code_text(code), ghost_rejoin_text(code)))
     }
 
     /// `syncGhost`: copy shared score/name into the ghost record.
@@ -338,18 +463,7 @@ impl Q2CtfMatch {
         self.state.total2 = totals.1;
         let captures = self.state.team1 - self.state.team2;
         let points = self.state.total1 - self.state.total2;
-        let difference = win_difference(captures, points);
-        let text = if difference == 0 {
-            "TIE GAME!\n".to_string()
-        } else {
-            format!(
-                "{} team won by {} {}!\n",
-                if difference > 0 { "RED" } else { "BLUE" },
-                difference.abs(),
-                if captures != 0 { "CAPTURES" } else { "POINTS" }
-            )
-        };
-        (captures, points, text)
+        (captures, points, winner_text(captures, points))
     }
 
     /// `beginElection`: open a match/admin/map election when eligible.
@@ -432,6 +546,7 @@ impl Q2CtfMatch {
         if let Some(election) = &self.state.election {
             if election.expires <= now {
                 self.state.election = None;
+                outcome.election_timed_out = true;
             }
         }
         if self.state.phase == MatchPhase::None {
@@ -452,9 +567,15 @@ impl Q2CtfMatch {
                     }
                 }
                 MatchPhase::Pregame => {
+                    // The source runs `start` inline before the status
+                    // line, so advance phase/clock here; the host
+                    // `start` wiring re-applies the same values.
+                    self.state.phase = MatchPhase::Game;
+                    self.state.match_time = setup_time(now, self.rules.match_minutes as f64);
                     outcome.started = true;
                 }
                 MatchPhase::Game => {
+                    self.state.phase = MatchPhase::Post;
                     outcome.ended = true;
                 }
                 _ => {}
@@ -480,27 +601,44 @@ impl Q2CtfMatch {
         }
     }
 
-    /// `admin`: password grant, else an admin election; admins get the
-    /// administration menu. Returns `(accepted, menu)`.
+    /// Administration menu entries (`admin`): labels with menu
+    /// actions; the start label follows the setup phase.
+    pub fn admin_menu_entries(&self) -> Vec<(String, String)> {
+        vec![
+            ("Settings".to_string(), "admin-settings".to_string()),
+            (
+                if self.state.phase == MatchPhase::Setup {
+                    "Force start match".to_string()
+                } else {
+                    "Switch to match setup".to_string()
+                },
+                "admin-start".to_string(),
+            ),
+            ("Cancel".to_string(), "close".to_string()),
+        ]
+    }
+
+    /// `admin`: a password grant falls through to the administration
+    /// menu, as for an existing admin; otherwise `(false, None)` and
+    /// the caller opens an admin election. The start label derives
+    /// from the phase (`menu_start_label` is retained for callers
+    /// that precomputed it).
     pub fn admin(
         &mut self,
         is_admin: bool,
         password: &str,
-        menu_start_label: &str,
+        _menu_start_label: &str,
     ) -> (bool, Option<Vec<String>>) {
-        if !is_admin
+        let granted = !is_admin
             && !password.is_empty()
             && !self.rules.admin_password.is_empty()
-            && password == self.rules.admin_password
-        {
-            return (true, None);
-        }
-        if is_admin {
-            let entries = vec![
-                "Settings".to_string(),
-                menu_start_label.to_string(),
-                "Cancel".to_string(),
-            ];
+            && password == self.rules.admin_password;
+        if is_admin || granted {
+            let entries = self
+                .admin_menu_entries()
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
             (true, Some(entries))
         } else {
             (false, None)
@@ -585,6 +723,249 @@ impl Q2CtfMatch {
         }
         boot_slot(number)
     }
+
+    /// `assignGhost` against the player state: records the allocated
+    /// code on the state (clearing it when the ghost cap is hit) and
+    /// returns the two private prints (chat code line, rejoin hint).
+    pub fn assign_ghost_state(
+        &mut self,
+        state: &mut Q2CtfPlayerState,
+        name: &str,
+        actor: &ActorId,
+        random: f64,
+        max_clients: usize,
+    ) -> Option<(String, String)> {
+        if state.team == 0 {
+            return None;
+        }
+        let existing = state.ghost_code;
+        let target = (actor.slot() as i32, actor.generation() as i32);
+        match self.assign_ghost_code(state.team, name, target, random, max_clients, existing) {
+            Some(code) => {
+                state.ghost_code = Some(code);
+                Some((ghost_code_text(code), ghost_rejoin_text(code)))
+            }
+            None => {
+                state.ghost_code = None;
+                None
+            }
+        }
+    }
+
+    /// `syncGhost`: copy the shared score/name into the ghost record;
+    /// a missing shared player (`player == None`) leaves it untouched.
+    pub fn sync_ghost_for(&mut self, state: &Q2CtfPlayerState, player: Option<(i32, &str)>) {
+        if let Some((score, name)) = player {
+            self.sync_ghost(state.ghost_code, score, name);
+        }
+    }
+
+    /// `restoreGhost`: rebind a ghost record to a rejoining player.
+    /// Clears the prior owner's code, stamps the rejoining state and
+    /// resets its spawn state. On success returns
+    /// `(team, score, print)`; the caller joins with `ghost = true`,
+    /// then writes the score, then prints (source order). An
+    /// unadmitted actor (source `ctfPlayer` throws) yields `None`.
+    pub fn restore_ghost(
+        &mut self,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        code: i32,
+        name: &str,
+        shared_player: bool,
+    ) -> Option<(i32, i32, String)> {
+        let team = states.get(actor)?.team;
+        let ghost = self
+            .state
+            .ghosts
+            .iter()
+            .find(|ghost| ghost.code == code)?
+            .clone();
+        if !self.restore_ghost_gate(team, true, shared_player) {
+            return None;
+        }
+        if let Some(old) = ghost.actor {
+            if let Some(prior) = states
+                .iter_mut()
+                .find(|(id, _)| (id.slot() as i32, id.generation() as i32) == old)
+                .map(|(_, state)| state)
+            {
+                prior.ghost_code = None;
+            }
+        }
+        let state = states.get_mut(actor)?;
+        state.ghost_code = Some(code);
+        state.spawn_state = 0;
+        if let Some(record) = self
+            .state
+            .ghosts
+            .iter_mut()
+            .find(|ghost| ghost.code == code)
+        {
+            record.actor = Some((actor.slot() as i32, actor.generation() as i32));
+        }
+        Some((ghost.team, ghost.score, reinstated_text(name, ghost.team)))
+    }
+
+    /// `ready` against the player states: the team/phase/same-value
+    /// gates run before the ready flag flips. Participants are the
+    /// teamed states. Returns `ready`'s `(accepted, halted, started)`
+    /// triple; prints use `ready_text` / `MATCH_HALTED_TEXT` /
+    /// `ALL_READY_TEXT`.
+    pub fn ready_player(
+        &mut self,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        ready: bool,
+        now: f64,
+    ) -> (bool, bool, bool) {
+        let (team, current) = match states.get(actor) {
+            Some(state) => (state.team, state.ready),
+            None => return (false, false, false),
+        };
+        if team == 0 || ready_transition(ready, self.state.phase.as_str(), current).is_none() {
+            return (false, false, false);
+        }
+        if let Some(state) = states.get_mut(actor) {
+            state.ready = ready;
+        }
+        let participants: Vec<(i32, bool)> = states
+            .values()
+            .filter(|state| state.team != 0)
+            .map(|state| (state.team, state.ready))
+            .collect();
+        self.ready(ready, current, &participants, now)
+    }
+
+    /// `beginElection` against the player states: a successfully
+    /// opened election clears every admitted player's voted flag.
+    /// `admitted_count` is the source's state-admitted player count.
+    pub fn begin_election_states(
+        &mut self,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        kind: &str,
+        target: &ActorId,
+        requester_name: &str,
+        map: &str,
+        admitted_count: usize,
+        now: f64,
+    ) -> Option<String> {
+        let target = (target.slot() as i32, target.generation() as i32);
+        let message = self.begin_election(kind, target, requester_name, map, admitted_count, now);
+        if message.is_some() {
+            for state in states.values_mut() {
+                state.voted = false;
+            }
+        }
+        message
+    }
+
+    /// `vote` against the player states: an accepted ballot marks the
+    /// voter (the tally print on `Continue` uses `votes_text` against
+    /// the still-live election). An unadmitted actor yields `None`.
+    pub fn vote_player(
+        &mut self,
+        states: &mut HashMap<ActorId, Q2CtfPlayerState>,
+        actor: &ActorId,
+        yes: bool,
+        now: f64,
+    ) -> Option<(bool, VoteAction)> {
+        let already_voted = states.get(actor)?.voted;
+        let target = (actor.slot() as i32, actor.generation() as i32);
+        let self_vote = self
+            .state
+            .election
+            .as_ref()
+            .map(|election| election.target == target)
+            .unwrap_or(false);
+        let result = self.vote(yes, self_vote, already_voted, now)?;
+        if let Some(state) = states.get_mut(actor) {
+            state.voted = true;
+        }
+        Some(result)
+    }
+
+    /// `admin` against the player state: a matching password grants
+    /// admin in place and falls through to the menu; a remaining
+    /// non-admin resolves to an admin election. On a grant the caller
+    /// prints `admin_granted_text` before showing the menu.
+    pub fn admin_player(&self, state: &mut Q2CtfPlayerState, password: &str) -> AdminOutcome {
+        let mut granted = false;
+        if !state.admin
+            && !password.is_empty()
+            && !self.rules.admin_password.is_empty()
+            && password == self.rules.admin_password
+        {
+            state.admin = true;
+            granted = true;
+        }
+        if !state.admin {
+            AdminOutcome::Election
+        } else {
+            AdminOutcome::Menu {
+                entries: self.admin_menu_entries(),
+                granted,
+            }
+        }
+    }
+
+    /// `configure` with the source admin gate: `None` is the source
+    /// `false` for non-admins; `Some(Err(_))` is its duration throw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_admin(
+        &mut self,
+        is_admin: bool,
+        match_minutes: f64,
+        setup_minutes: f64,
+        start_seconds: f64,
+        current_dmflags: i32,
+        weapons_stay: bool,
+        instant_items: bool,
+        quad_drop: bool,
+        instant_weapons: bool,
+        match_lock: bool,
+    ) -> Option<Result<(f64, i32), String>> {
+        is_admin.then(|| {
+            self.configure(
+                match_minutes,
+                setup_minutes,
+                start_seconds,
+                current_dmflags,
+                weapons_stay,
+                instant_items,
+                quad_drop,
+                instant_weapons,
+                match_lock,
+            )
+        })
+    }
+
+    /// `settingsMenu` with the source admin gate.
+    pub fn settings_menu_admin(
+        &self,
+        is_admin: bool,
+        dmflags: i32,
+    ) -> Option<(i32, i32, i32, bool, bool, bool, bool, bool)> {
+        is_admin.then(|| self.settings_menu(dmflags))
+    }
+}
+
+/// `start` per-player state reset (shared score zeroing, the
+/// centerprint and the teamed respawn wiring stay with the caller).
+pub fn reset_player_for_start(state: &mut Q2CtfPlayerState) {
+    state.spawn_state = 0;
+    state.ghost_code = None;
+    state.last_returned_flag = None;
+    state.last_fragged_carrier = None;
+    state.last_hurt_carrier = None;
+}
+
+/// Setup waiting count (`status`): teamed players not yet ready.
+pub fn waiting_count(states: &HashMap<ActorId, Q2CtfPlayerState>) -> usize {
+    states
+        .values()
+        .filter(|state| state.team != 0 && !state.ready)
+        .count()
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@
 //! The live layer below (`Q2CtfTechs`) mirrors the `Q2CtfTechs` class;
 //! inventory/entity wiring stays with the session, while pickup
 //! throttle, combat multipliers, regen cadence and spawn selection are
-//! exact pure functions over explicit inputs.
+//! exact pure functions over explicit inputs. Registration rows
+//! (`TechDefinition`) mirror `register`; the shared item module's
+//! pickup-state binding stays host-owned.
 
 /// Tech definitions: (classname, model, icon, name).
 pub const TECHS: [(&str, &str, &str, &str); 4] = [
@@ -296,12 +298,13 @@ pub fn tech_sound_cadence(tech_sound_time: f64, now: f64) -> Option<f64> {
     }
 }
 
-/// Tech death scatter velocity (`drop` with `dead`): uniform ±300 in x/y.
-/// `z` keeps the current body velocity.
+/// Tech death scatter velocity (`drop` with `dead`):
+/// `min(599, floor(random * 600)) - 300` in x/y. `z` keeps the current
+/// body velocity.
 pub fn tech_scatter(random_x: f64, random_y: f64, current_z: f64) -> [f64; 3] {
     [
-        (random_x * TECH_SCATTER_RANGE as f64).min(599.0) - TECH_SCATTER_HALF as f64,
-        (random_y * TECH_SCATTER_RANGE as f64).min(599.0) - TECH_SCATTER_HALF as f64,
+        (random_x * TECH_SCATTER_RANGE as f64).floor().min(599.0) - TECH_SCATTER_HALF as f64,
+        (random_y * TECH_SCATTER_RANGE as f64).floor().min(599.0) - TECH_SCATTER_HALF as f64,
         current_z,
     ]
 }
@@ -340,6 +343,106 @@ pub fn tech_display_name(classname: &str) -> Option<&'static str> {
     tech_name(classname)
 }
 
+/// Tech icon (`register` icon).
+pub fn tech_icon(classname: &str) -> Option<&'static str> {
+    TECHS
+        .iter()
+        .find(|(tech, _, _, _)| *tech == classname)
+        .map(|(_, _, icon, _)| *icon)
+}
+
+/// Tech inventory item (`q2:item_tech{ordinal}`).
+pub fn tech_item(classname: &str) -> Option<&'static str> {
+    match classname {
+        "item_tech1" => Some("q2:item_tech1"),
+        "item_tech2" => Some("q2:item_tech2"),
+        "item_tech3" => Some("q2:item_tech3"),
+        "item_tech4" => Some("q2:item_tech4"),
+        _ => None,
+    }
+}
+
+/// Tech ordinal 1..=4 by classname.
+pub fn tech_ordinal(classname: &str) -> Option<i32> {
+    TECHS
+        .iter()
+        .position(|(tech, _, _, _)| *tech == classname)
+        .map(|index| index as i32 + 1)
+}
+
+/// Tech pickup sound (`register` sound).
+pub const TECH_PICKUP_SOUND: &str = "items/pkup.wav";
+/// Tech item kind (`register` kind).
+pub const TECH_KIND: &str = "custom";
+/// Tech console-give policy (`register` consoleGive).
+pub const TECH_CONSOLE_GIVE: &str = "individual-only";
+/// Tech item respawn (`register` respawn).
+pub const TECH_RESPAWN: i32 = 0;
+/// Tech inventory capacity (`register` capacity).
+pub const TECH_CAPACITY: i32 = 1;
+/// Tech pickup quantity (`register` quantity).
+pub const TECH_QUANTITY: i32 = 0;
+
+/// Tech item definition (`register` row: `Q2ItemDefinition` custom
+/// variant; `pickup` is [`Q2CtfTechs::pickup`], `use` is null).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TechDefinition {
+    pub classname: &'static str,
+    pub item: &'static str,
+    pub model: &'static str,
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub sound: &'static str,
+    pub kind: &'static str,
+    pub console_give: &'static str,
+    pub rotate: bool,
+    pub respawn: i32,
+    pub capacity: i32,
+    pub quantity: i32,
+    pub coop_stay: bool,
+    pub droppable: bool,
+    pub has_use: bool,
+}
+
+/// Every tech item definition in `register` order.
+pub fn tech_definitions() -> [TechDefinition; 4] {
+    TECHS.map(|(classname, _, icon, name)| TechDefinition {
+        classname,
+        item: tech_item(classname).unwrap_or(""),
+        model: tech_model(classname).unwrap_or(""),
+        icon,
+        name,
+        sound: TECH_PICKUP_SOUND,
+        kind: TECH_KIND,
+        console_give: TECH_CONSOLE_GIVE,
+        rotate: true,
+        respawn: TECH_RESPAWN,
+        capacity: TECH_CAPACITY,
+        quantity: TECH_QUANTITY,
+        coop_stay: false,
+        droppable: true,
+        has_use: false,
+    })
+}
+
+/// Tech item definition for a classname (`None` for non-techs).
+pub fn tech_definition(classname: &str) -> Option<TechDefinition> {
+    tech_definitions()
+        .into_iter()
+        .find(|definition| definition.classname == classname)
+}
+
+/// `register` guard: duplicates and unknown classnames fail closed.
+pub fn register_tech(existing: &[&str], classname: &str) -> Result<(), String> {
+    if existing.contains(&classname) {
+        return Err(format!("Q2 item already registered: {classname}"));
+    }
+    if tech_definition(classname).is_none() {
+        return Err(format!("Unregistered CTF tech {classname}"));
+    }
+    Ok(())
+}
+
 /// `Q2CtfTechs` live class (`techs.ts`). Stateless; session state travels in
 /// `states` passed by the `Q2Ctf` orchestrator.
 pub struct Q2CtfTechs;
@@ -350,17 +453,34 @@ impl Q2CtfTechs {
         ["item_tech1", "item_tech2", "item_tech3", "item_tech4"]
     }
 
+    /// Item registration rows (`register`).
+    pub fn definitions() -> [TechDefinition; 4] {
+        tech_definitions()
+    }
+
     /// Callback names (`callbacks`: tech think family).
     pub fn think_callbacks() -> [&'static str; 2] {
         ["TechThink", "SpawnTechs"]
     }
 
-    /// `spawn`: tech classnames route to the item module.
+    /// `spawn`: shared item spawn for a tech body (custom kind, so the
+    /// instagib and no-item deathmatch filters never remove it): model
+    /// default, rotate effect, render 512, drop-to-floor in two frames.
+    /// The pickup-state binding stays with the host item authority.
     pub fn spawn(host: &mut impl Q2MpHost, actor: &ActorId) -> bool {
-        match host.entity(actor) {
-            Some(snapshot) => TECHS.iter().any(|(tech, _, _, _)| *tech == snapshot.classname),
-            None => false,
+        let Some(snapshot) = host.entity(actor) else {
+            return false;
+        };
+        let Some(definition) = tech_definition(&snapshot.classname) else {
+            return false;
+        };
+        if snapshot.model.is_empty() {
+            host.set_model(actor, definition.model);
         }
+        host.set_effects(actor, snapshot.effects | TECH_EFFECT);
+        host.set_render_flags(actor, snapshot.render_flags | TECH_RENDER);
+        host.schedule(actor, host.frame_seconds() * 2.0, crate::q2_base_items::THINK_DROP_TO_FLOOR);
+        true
     }
 
     fn has(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, ordinal: i32) -> bool {
@@ -381,7 +501,11 @@ impl Q2CtfTechs {
             host.inventory_count(player, &format!("q2:{classname}")) > 0
         });
         let now = host.now();
-        let last_message = states.get(player).map(|s| s.last_tech_message).unwrap_or(0.0);
+        // TS resolves the admitted player state (`ctfPlayer`) here and
+        // throws without one; fail closed with no pickup instead.
+        let Some(last_message) = states.get(player).map(|s| s.last_tech_message) else {
+            return false;
+        };
         match tech_pickup(setup, held, last_message, now) {
             TechPickup::Accepted => {}
             TechPickup::BlockedPhase | TechPickup::Throttled => return false,
@@ -412,9 +536,18 @@ impl Q2CtfTechs {
         spots.get(index).cloned()
     }
 
-    /// `create`: toss a fresh tech from a deathmatch spot.
+    /// `create`: toss a fresh tech from a deathmatch spot. The shared
+    /// item spawn runs first in TS (unregistered classnames throw); its
+    /// drop-to-floor think is then superseded by the `TechThink`
+    /// schedule below, so only the model default carries over here.
     fn create(host: &mut impl Q2MpHost, classname: &str, spot: &ActorId) {
         let entity = host.create(classname);
+        let Some(model) = tech_model(classname) else {
+            host.diagnostic(format!("Unregistered CTF tech {classname}"));
+            host.remove(&entity);
+            return;
+        };
+        host.set_model(&entity, model);
         host.set_spawnflags(&entity, TECH_SPAWNFLAGS);
         host.set_effects(&entity, TECH_EFFECT);
         host.set_render_flags(&entity, TECH_RENDER);
@@ -517,12 +650,32 @@ impl Q2CtfTechs {
         strength_damage(damage, Self::has(host, states, actor, 2))
     }
 
-    /// `resistance`: halved incoming damage with the tech1 hum.
+    /// `strength` with the TS nullable-actor signature: world damage
+    /// (no attacker) passes through unchanged.
+    pub fn strength_opt(host: &impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: Option<&ActorId>, damage: i32) -> i32 {
+        match actor {
+            Some(actor) => Self::strength(host, states, actor, damage),
+            None => damage,
+        }
+    }
+
+    /// Held tech classname (`ctfTech` in `presentation.ts`): first
+    /// nonzero tech inventory in table order (inventory-only).
+    pub fn held_tech(host: &impl Q2MpHost, actor: &ActorId) -> Option<&'static str> {
+        TECHS
+            .iter()
+            .find(|(classname, _, _, _)| host.inventory_count(actor, &format!("q2:{classname}")) != 0)
+            .map(|(classname, _, _, _)| *classname)
+    }
+
+    /// `resistance`: halved incoming damage with the tech1 hum (the hum
+    /// only plays when the actor still has a body).
     pub fn resistance(host: &mut impl Q2MpHost, states: &HashMap<ActorId, Q2CtfPlayerState>, actor: &ActorId, take: i32) -> i32 {
-        if take != 0 && Self::has(host, states, actor, 1) {
+        let held = Self::has(host, states, actor, 1);
+        if take != 0 && held && host.entity(actor).is_some() {
             Self::sound(host, actor, "tech1");
         }
-        resistance_damage(take, Self::has(host, states, actor, 1))
+        resistance_damage(take, held)
     }
 
     /// `haste`: time-accel ownership.
@@ -583,7 +736,9 @@ impl Q2CtfTechs {
         let (armor_kind, armor_points) = host.armor(actor);
         let armor = if armor_kind == "none" { 0 } else { armor_points };
         let Some(outcome) = tech_regen(true, regen_time, now, health, armor, sound_time) else { return; };
-        host.set_health(actor, outcome.health);
+        if outcome.health != health {
+            host.set_health(actor, outcome.health);
+        }
         if outcome.armor != armor {
             host.set_armor_points(actor, outcome.armor);
         }
