@@ -3057,3 +3057,7 @@ pub mod q2_monster_director;
 pub mod mod_selection_set;
 pub mod q1_addon_ctf_travel;
 pub mod q2_base_movers;
+pub mod q1_audit_port;
+pub mod q2_alternate_fly_live;
+pub mod q2_base_entities_live;
+pub mod q2_base_monster_defs;

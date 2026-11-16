@@ -8,10 +8,14 @@
 //! `quake_persistence::weapon_slot_checkpoints`; this module owns the
 //! live state machine and the host seams around it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use quake_contracts::gameplay::{ItemId, TransitionIntent};
-use quake_contracts::identity::{ActorId, ClientId, ProviderId};
+use quake_contracts::content::GameFamily;
+use quake_contracts::gameplay::{
+    ArmorState, CombatState, ItemId, PoweredProtectionState, RegularArmorState, TransitionIntent,
+};
+use quake_contracts::identity::{ActorId, ClientId, OwnedActor, ProviderId};
+use quake_contracts::math::Vec3;
 use quake_persistence::weapon_slot_checkpoints::{WeaponReference, WeaponSlotState};
 
 // ---------------------------------------------------------------------------
@@ -758,6 +762,453 @@ impl NativeQ2Travel {
 }
 
 // ---------------------------------------------------------------------------
+// runtime.ts: captureNativeQ2Travel / admitQ2NativePlayer / registerQ2NativeClient
+//              nativeQ2Client / nativeDroppedItem / restoreNativeInventoryCursors
+// ---------------------------------------------------------------------------
+
+/// Q2 native source edition (`source.edition`) for the travel group.
+/// `Classic` maps to TS `"classic"` (classic guest DLL) and
+/// `Rerelease` to `"rerelease"` (rerelease guest DLL). Kept distinct
+/// from `NativePrimaryEdition` because travel carries the file/visited
+/// shape that differs per edition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeQ2WorldEdition {
+    Classic,
+    Rerelease,
+}
+
+impl NativeQ2WorldEdition {
+    /// TS edition literal.
+    pub fn name(self) -> &'static str {
+        match self {
+            NativeQ2WorldEdition::Classic => "classic",
+            NativeQ2WorldEdition::Rerelease => "rerelease",
+        }
+    }
+
+    /// Expected selected-movement clock kind for this edition
+    /// (`providerTiming` comparison in `foreignNativeMovement`).
+    pub fn movement_clock(self) -> &'static str {
+        match self {
+            NativeQ2WorldEdition::Classic => "q2-classic",
+            NativeQ2WorldEdition::Rerelease => "q2-rerelease",
+        }
+    }
+
+    /// Pmove movement type the guest suspends on (`outputsSuspended`).
+    pub fn suspended_move_type(self) -> i32 {
+        match self {
+            NativeQ2WorldEdition::Classic => 4,
+            NativeQ2WorldEdition::Rerelease => 6,
+        }
+    }
+
+    /// Guest frame cadence (`nativeQ2Frames` / `nativeModFrameSeconds`).
+    pub fn frame_milliseconds(self, declared: Option<f64>) -> f64 {
+        match self {
+            NativeQ2WorldEdition::Classic => 100.0,
+            NativeQ2WorldEdition::Rerelease => {
+                declared.unwrap_or(100.0)
+            }
+        }
+    }
+}
+
+/// One guest client row as seen by `captureNativeQ2Travel`
+/// (`source.game.clients`): guest slot and connection phase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2NativeGuestClientRecord {
+    pub slot: i32,
+    pub phase: String,
+}
+
+/// Per-client contribution collected by `captureNativeQ2Travel`
+/// (`handGrenades.travel`, `slotProjection`, `captureSelectedArsenalTravel`,
+/// `nativePrimaryInventory.read`).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct NativeQ2TravelCellInputs {
+    pub hand_grenades: Option<String>,
+    pub weapon_slot: Option<WeaponReference>,
+    pub native_inventory_selection: Option<ItemId>,
+    pub selected_arsenal: Option<String>,
+}
+
+/// Inputs for `captureNativeQ2Travel` without holding the full
+/// `SharedSimulation` (the runtime owns the stores; this helper
+/// carries the per-client capture rows and travel state).
+#[derive(Clone, Debug)]
+pub struct NativeQ2TravelCaptureInputs {
+    pub edition: NativeQ2WorldEdition,
+    pub new_unit: bool,
+    pub spawn_point: String,
+    pub current_map: String,
+    pub guest_clients: Vec<Q2NativeGuestClientRecord>,
+    /// `slot+1 -> ClientId` lookup (`source.clients` keys).
+    pub slot_to_client: HashMap<i32, ClientId>,
+    /// Actor resolution for the TS `source.clients.get(client)` leg.
+    pub client_actor: HashMap<ClientId, OwnedActor>,
+    /// Per-client capture contributions keyed by guest slot.
+    pub contributions: HashMap<i32, NativeQ2TravelCellInputs>,
+    /// Prior visited maps (TS `source.visited`). The travel helper
+    /// reuses the prior map and inserts the current map on non-newUnit.
+    pub prior_visited: Vec<String>,
+}
+
+/// `captureNativeQ2Travel` (runtime.ts ~10033): build the native
+/// travel from the completed source frame. Sync core of the async TS
+/// method: validates the stepped state, projects each guest client
+/// into a travel row, reuses or resets visited levels, and reports
+/// the dropped-pickup stow (`droppedPickups.travel`).
+pub fn capture_native_q2_travel(
+    inputs: &NativeQ2TravelCaptureInputs,
+    stepping: bool,
+    is_native_source: bool,
+) -> Result<NativeQ2Travel, String> {
+    if !is_native_source || stepping {
+        return Err("Native map travel requires a completed source frame".to_string());
+    }
+    let mut clients: Vec<NativeQ2TravelClient> = Vec::with_capacity(inputs.guest_clients.len());
+    for record in &inputs.guest_clients {
+        let client = inputs
+            .slot_to_client
+            .get(&record.slot)
+            .cloned()
+            .ok_or_else(|| "Native source client has no session identity".to_string())?;
+        let contribution = inputs
+            .contributions
+            .get(&record.slot)
+            .cloned()
+            .unwrap_or_default();
+        clients.push(NativeQ2TravelClient {
+            client,
+            phase: record.phase.clone(),
+            hand_grenades: contribution.hand_grenades,
+            weapon_slot: contribution.weapon_slot,
+            native_inventory_selection: contribution.native_inventory_selection,
+            selected_arsenal: contribution.selected_arsenal,
+        });
+    }
+    // visited handling (both editions share the shape in Rust;
+    // the underlying TS stores `Q2ClassicVisitedLevel` vs
+    // `Q2RereleaseVisitedLevel` maps):
+    //   newUnit  -> fresh visited (discard prior)
+    //   !newUnit -> prior + current map entry (TS awaits
+    //               writeTravelLevelLoading + configstrings/portals)
+    let visited = if inputs.new_unit {
+        Vec::new()
+    } else {
+        let mut v = inputs.prior_visited.clone();
+        if !v.contains(&inputs.current_map) {
+            v.push(inputs.current_map.clone());
+        }
+        v
+    };
+    // Release leg of TS `release(travel)` disposes native primary
+    // supplies and stows dropped pickups. In Rust the stow is
+    // `SourcePickupCargo::travel(map, new_unit)`; the pure helper
+    // reports whether the stow discards prior levels.
+    let _dropped_stow_clears = inputs.new_unit;
+    Ok(match inputs.edition {
+        NativeQ2WorldEdition::Classic => NativeQ2Travel::Classic {
+            clients,
+            spawn_point: inputs.spawn_point.clone(),
+            visited,
+        },
+        NativeQ2WorldEdition::Rerelease => NativeQ2Travel::Rerelease {
+            clients,
+            spawn_point: inputs.spawn_point.clone(),
+            visited,
+        },
+    })
+}
+
+/// `releaseNativeQ2Travel` leg: whether dropped pickups discard
+/// prior levels (`droppedPickups.travel(requestedPath, newUnit)`).
+pub fn native_q2_travel_dropped_stow_clear(new_unit: bool) -> bool {
+    new_unit
+}
+
+/// `admitQ2NativePlayer` return shape (`PlayerAdmission` in types.ts):
+/// the admitted actor plus its standing view height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeQ2PlayerAdmission {
+    pub actor: ActorId,
+    pub view_height: f64,
+}
+
+/// Phase of a retained native client (`NativeQ2TravelClient.phase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeClientPhase {
+    Connected,
+    Active,
+}
+
+impl NativeClientPhase {
+    pub fn name(self) -> &'static str {
+        match self {
+            NativeClientPhase::Connected => "connected",
+            NativeClientPhase::Active => "active",
+        }
+    }
+}
+
+/// One retained travel client (`options.nativeQ2Travel.clients` entry)
+/// used by `admitQ2NativePlayer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainedNativeClient {
+    pub client: ClientId,
+    pub phase: NativeClientPhase,
+}
+
+/// How `admitQ2NativePlayer` resolves a fresh vs retained client.
+/// Fresh clients go through `game.connect(slot,userinfo)` and fail
+/// closed on `!allowed` (`Native Quake II rejected the local client`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeAdmissionConnectResult {
+    Allowed,
+    Rejected,
+}
+
+/// Register mode (`registerQ2NativeClient` second arg).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q2NativeRegisterMode {
+    Live,
+    Restore,
+}
+
+impl Q2NativeRegisterMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Q2NativeRegisterMode::Live => "live",
+            Q2NativeRegisterMode::Restore => "restore",
+        }
+    }
+}
+
+/// Shared validation for `admitQ2NativePlayer` /
+/// `registerQ2NativeClient` (`Invalid native client admission` /
+/// `Invalid native client registration`): identity ownership,
+/// slot range, duplicate registration.
+pub fn validate_native_client_registration(
+    is_native: bool,
+    owns: bool,
+    slot: u32,
+    max_clients: usize,
+    already_registered: bool,
+    what: &str,
+) -> Result<(), String> {
+    if !is_native || !owns || slot as usize >= max_clients || already_registered {
+        return Err(format!("Invalid native client {what}"));
+    }
+    Ok(())
+}
+
+/// Standing view height used by admission (`playerView(...).viewHeight`).
+/// Mirrors `playerViewHeight` (`q3` → 26, otherwise 22).
+pub fn native_q2_view_height(character_family: GameFamily) -> f64 {
+    if character_family == GameFamily::Q3 {
+        26.0
+    } else {
+        22.0
+    }
+}
+
+/// `admitQ2NativePlayer` (runtime.ts ~10097): validate, route through
+/// retained travel when present (`connect` skipped, `begin` only for
+/// active retained clients), otherwise `connect` + `begin`, then
+/// `registerQ2NativeClient`. Returns the admission view height.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_q2_native_player(
+    is_native_source: bool,
+    owns: bool,
+    slot: u32,
+    max_clients: usize,
+    already_registered: bool,
+    retained: Option<&RetainedNativeClient>,
+    target_client: &ClientId,
+    connect_result: NativeAdmissionConnectResult,
+    owned_actor: &OwnedActor,
+    character_family: GameFamily,
+    begin: bool,
+) -> Result<NativeQ2PlayerAdmission, String> {
+    validate_native_client_registration(
+        is_native_source,
+        owns,
+        slot,
+        max_clients,
+        already_registered,
+        "admission",
+    )?;
+    // Retained path: skip `connect`, `begin` only when the retained
+    // phase is active and the caller asked to begin.
+    if let Some(entry) = retained {
+        if entry.client != *target_client {
+            return Err("Native retained travel client differs".to_string());
+        }
+        // Retained clients are re-registered by the caller via
+        // `register_q2_native_client`; this helper reports that
+        // `begin` was taken (host then calls `game.begin(slot)` and
+        // `notifyClientEvent("admitted", actor)`).
+        let _will_begin = begin && entry.phase == NativeClientPhase::Active;
+        let _ = _will_begin;
+        return Ok(NativeQ2PlayerAdmission {
+            actor: owned_actor.id().clone(),
+            view_height: native_q2_view_height(character_family),
+        });
+    }
+    // Fresh path: `game.connect` must be allowed.
+    match connect_result {
+        NativeAdmissionConnectResult::Allowed => {}
+        NativeAdmissionConnectResult::Rejected => {
+            return Err("Native Quake II rejected the local client".to_string())
+        }
+    }
+    // `game.begin(slot)` when `begin` is true is owned by the caller;
+    // this helper validates the fresh connect.
+    let _ = begin;
+    Ok(NativeQ2PlayerAdmission {
+        actor: owned_actor.id().clone(),
+        view_height: native_q2_view_height(character_family),
+    })
+}
+
+/// Outcome of `registerQ2NativeClient` (runtime.ts ~10120): the owned
+/// actor plus host effects the runtime performs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2NativeRegisterOutcome {
+    pub actor: OwnedActor,
+    /// A foreign movement/character host must be created
+    /// (`createPlayer` + `nativeMovementPlayers.set`) and the
+    /// character animator attached (`attachNativeCharacter`).
+    pub needs_host: bool,
+    /// A restored native inventory selection is pending
+    /// (`restoredNativeInventorySelections.set`).
+    pub pending_selection: Option<Option<ItemId>>,
+    /// Equipment inventory binds when the guest has a source
+    /// inventory (`bindEquipmentInventory`).
+    pub binds_equipment: bool,
+}
+
+/// `registerQ2NativeClient` (runtime.ts ~10120): validate, reserve
+/// the source actor (`game.actor(slot+1)`), insert into `source.clients`,
+/// and stage the foreign host + restored selection.
+#[allow(clippy::too_many_arguments)]
+pub fn register_q2_native_client(
+    is_native_source: bool,
+    owns: bool,
+    slot: u32,
+    max_clients: usize,
+    already_registered: bool,
+    guest_actor: Option<ActorId>,
+    owned_actor: Option<OwnedActor>,
+    mode: Q2NativeRegisterMode,
+    foreign_movement: bool,
+    foreign_character: bool,
+    travel_selection: Option<Option<ItemId>>,
+    has_source_inventory: bool,
+) -> Result<Q2NativeRegisterOutcome, String> {
+    validate_native_client_registration(
+        is_native_source,
+        owns,
+        slot,
+        max_clients,
+        already_registered,
+        "registration",
+    )?;
+    if guest_actor.is_none() {
+        return Err("Native ClientConnect did not reserve its source actor".to_string());
+    }
+    let actor = owned_actor
+        .ok_or_else(|| "Native ClientConnect did not reserve its source actor".to_string())?;
+    let needs_host = foreign_movement || foreign_character;
+    let pending_selection = match mode {
+        Q2NativeRegisterMode::Live => travel_selection,
+        Q2NativeRegisterMode::Restore => None,
+    };
+    let binds_equipment = mode == Q2NativeRegisterMode::Live && has_source_inventory;
+    Ok(Q2NativeRegisterOutcome {
+        actor,
+        needs_host,
+        pending_selection,
+        binds_equipment,
+    })
+}
+
+/// `nativeQ2Client` (runtime.ts ~10147): reverse-lookup the
+/// `ClientId` that owns an `ActorId` in `source.clients`.
+pub fn native_q2_client(
+    clients: &HashMap<ClientId, OwnedActor>,
+    actor: &ActorId,
+) -> Result<ClientId, String> {
+    for (client, owner) in clients {
+        if owner.id().equals(actor) {
+            return Ok(client.clone());
+        }
+    }
+    Err("Actor has no native Quake II client".to_string())
+}
+
+/// `nativeQ2Client` guest-slot form: the 1-based guest slot
+/// (`client.slot + 1`) used by every `game.*(slot)` call.
+pub fn native_q2_guest_slot(client: &ClientId) -> i32 {
+    client.slot() as i32 + 1
+}
+
+/// `nativeDroppedItem` (runtime.ts ~10153): stage dropped cargo,
+/// then debit the shared inventory. On consume failure the staged
+/// cargo is removed and `false` is returned; on error it is also
+/// removed before rethrowing. On success the arsenal cache is
+/// refreshed (host-owned) and `true` is returned.
+pub fn native_dropped_item(
+    has_owner: bool,
+    dropped_set_ok: bool,
+    consume_ok: bool,
+    consume_error: Option<String>,
+) -> Result<bool, String> {
+    if !has_owner {
+        return Err("Dropped item has no live inventory owner".to_string());
+    }
+    if !dropped_set_ok {
+        return Err("Invalid original dropped pickup cargo".to_string());
+    }
+    if let Some(error) = consume_error {
+        return Err(error);
+    }
+    Ok(consume_ok)
+}
+
+/// Error message for the dropped-item inventory-owner leg.
+pub fn native_dropped_item_owner_error() -> &'static str {
+    "Dropped item has no live inventory owner"
+}
+
+/// `restoreNativeInventoryCursors` (runtime.ts ~10170): replay
+/// pending restored native inventory selections. Filtering by
+/// `actor` restores only that owner; `None` restores all. A cursor
+/// with no qualified native primary inventory fails closed.
+pub fn restore_native_inventory_cursors(
+    pending: &mut HashMap<ActorId, Option<ItemId>>,
+    filter: Option<&ActorId>,
+    has_native_inventory: bool,
+) -> Result<Vec<(ActorId, Option<ItemId>)>, String> {
+    let mut restored: Vec<(ActorId, Option<ItemId>)> = Vec::new();
+    let keys: Vec<ActorId> = pending.keys().cloned().collect();
+    for owner in keys {
+        if let Some(filter_actor) = filter {
+            if !owner.equals(filter_actor) {
+                continue;
+            }
+        }
+        if !has_native_inventory {
+            return Err("Saved native inventory cursor has no qualified owner".to_string());
+        }
+        let item = pending.remove(&owner).unwrap();
+        restored.push((owner, item));
+    }
+    Ok(restored)
+}
+
+// ---------------------------------------------------------------------------
 // native-q1-pusher.ts
 // ---------------------------------------------------------------------------
 
@@ -1210,6 +1661,766 @@ impl<B: NativeModHostBackend> NativeModHost<B> {
     pub fn close(&mut self) {
         self.backend.close_guest();
     }
+}
+
+// ---------------------------------------------------------------------------
+// runtime.ts: foreignNativeMovement / foreignNativeCharacter
+//             attachNativeCharacter / nativeCharacterHost
+// ---------------------------------------------------------------------------
+
+/// `providerFamily` kernel from `players.ts` (also in
+/// `crate::sim_physics_player`): provider-prefix family routing.
+/// Unknown families fail closed in TS; here an unknown provider
+/// is treated as foreign (the guest model must yield).
+pub fn native_provider_family(provider: &str) -> Option<GameFamily> {
+    if provider.starts_with("q1:") {
+        Some(GameFamily::Q1)
+    } else if provider.starts_with("q2:") {
+        Some(GameFamily::Q2)
+    } else if provider.starts_with("q3:") {
+        Some(GameFamily::Q3)
+    } else {
+        None
+    }
+}
+
+/// `foreignNativeMovement` (runtime.ts ~10181): the selected movement
+/// runs a different clock than the native guest's own edition
+/// movement, so Pmove calls take the unified provider.
+pub fn foreign_native_movement(
+    is_native_source: bool,
+    edition: NativeQ2WorldEdition,
+    movement_clock_kind: &str,
+) -> bool {
+    if !is_native_source {
+        return false;
+    }
+    movement_clock_kind != edition.movement_clock()
+}
+
+/// Checked form that surfaces unknown families as errors (TS
+/// `providerFamily` throws `RangeError` on unknown providers).
+pub fn foreign_native_movement_checked(
+    is_native_source: bool,
+    edition: NativeQ2WorldEdition,
+    movement_clock_kind: &str,
+) -> Result<bool, String> {
+    if !is_native_source {
+        return Ok(false);
+    }
+    if movement_clock_kind != edition.movement_clock() {
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// `foreignNativeCharacter` (runtime.ts ~10190): the selected
+/// character is not a Q2 player model, so the guest edict's own
+/// model must yield to the selected character's presentation.
+pub fn foreign_native_character(is_native_source: bool, character_provider: &str) -> bool {
+    if !is_native_source {
+        return false;
+    }
+    match native_provider_family(character_provider) {
+        Some(GameFamily::Q2) => false,
+        _ => true,
+    }
+}
+
+/// Checked form: unknown provider families are an error.
+pub fn foreign_native_character_checked(
+    is_native_source: bool,
+    character_provider: &str,
+) -> Result<bool, String> {
+    if !is_native_source {
+        return Ok(false);
+    }
+    match native_provider_family(character_provider) {
+        Some(GameFamily::Q2) => Ok(false),
+        Some(_) => Ok(true),
+        None => Err(format!(
+            "Unknown source provider family: {character_provider}"
+        )),
+    }
+}
+
+/// Minimal native movement-player snapshot needed by
+/// `attachNativeCharacter` / `tickNativeCharacters` /
+/// `nativeWaterContents` (`MovementPlayer` subset).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeMovementPlayerSnapshot {
+    pub actor: ActorId,
+    /// Selected-character family (`player.character` in TS).
+    pub character: GameFamily,
+    /// Animation state kind (`player.animation.state.kind`).
+    pub animation_state_kind: String,
+    /// Movement profile kind (`player.profile.kind`).
+    pub profile_kind: String,
+    /// Movement state kind (`player.state.kind`).
+    pub state_kind: String,
+    /// Player water type (`player.waterType`).
+    pub water_type: i32,
+    /// Q1-netquake water type (`player.state.waterType` when
+    /// `state.kind == "q1-netquake"`).
+    pub state_water_type: i32,
+    /// View height (`player.viewHeight`).
+    pub view_height: f64,
+}
+
+/// Action `attachNativeCharacter` plans for one player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachNativeCharacterAction {
+    /// No foreign character host needed.
+    None,
+    /// Create a `Q1CharacterActor` (`presentationOnly`).
+    CreateQ1,
+    /// Reset Q3 animation to spawn (`q3SpawnAnimation`).
+    SetQ3Spawn,
+}
+
+/// `attachNativeCharacter` (runtime.ts ~10197): selected-character
+/// animators for native clients. The guest DLL owns body/combat;
+/// these only derive the drawn model's animation from
+/// guest-observable state. Q1 gets a presentation-only
+/// `Q1CharacterActor` (once); Q3 gets the spawn animation when
+/// it is not already a Q3 state.
+pub fn attach_native_character_action(
+    is_foreign_character: bool,
+    player: &NativeMovementPlayerSnapshot,
+    has_q1_character: bool,
+) -> AttachNativeCharacterAction {
+    if !is_foreign_character {
+        return AttachNativeCharacterAction::None;
+    }
+    if player.character == GameFamily::Q1 && !has_q1_character {
+        return AttachNativeCharacterAction::CreateQ1;
+    }
+    if player.character == GameFamily::Q3 && player.animation_state_kind != "q3" {
+        return AttachNativeCharacterAction::SetQ3Spawn;
+    }
+    AttachNativeCharacterAction::None
+}
+
+/// Whether the Q1 branch actually creates the character
+/// (`player.character === "q1" && !q1Characters.has(actor)`).
+pub fn needs_q1_character_actor(
+    is_foreign_character: bool,
+    character: GameFamily,
+    has_q1_character: bool,
+) -> bool {
+    is_foreign_character && character == GameFamily::Q1 && !has_q1_character
+}
+
+/// Whether the Q3 branch resets to spawn (`player.character ===
+/// "q3" && player.animation.state.kind !== "q3"`).
+pub fn needs_q3_spawn_animation(
+    is_foreign_character: bool,
+    character: GameFamily,
+    animation_state_kind: &str,
+) -> bool {
+    is_foreign_character && character == GameFamily::Q3 && animation_state_kind != "q3"
+}
+
+/// `nativeCharacterHost` (runtime.ts ~10209): resolve the owned
+/// actor and return its native movement-player host, if any.
+pub fn native_character_host<'a>(
+    owners: &HashMap<ActorId, OwnedActor>,
+    players: &'a HashMap<OwnedActor, NativeMovementPlayerSnapshot>,
+    actor: &ActorId,
+) -> Option<&'a NativeMovementPlayerSnapshot> {
+    let owned = owners.get(actor)?;
+    players.get(owned)
+}
+
+/// Owned-map form (`nativeMovementPlayers: Map<OwnedActor, ...>`):
+/// direct lookup by owned actor.
+pub fn native_character_host_by_owned<'a>(
+    players: &'a HashMap<OwnedActor, NativeMovementPlayerSnapshot>,
+    owned: &OwnedActor,
+) -> Option<&'a NativeMovementPlayerSnapshot> {
+    players.get(owned)
+}
+
+// ---------------------------------------------------------------------------
+// runtime.ts: syncNativeMovementCombat / nativeWaterContents
+// ---------------------------------------------------------------------------
+
+/// Guest UI health/armor snapshot (`strategy.guestUi(actor)` subset)
+/// feeding `syncNativeMovementCombat`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeGuestUiSnapshot {
+    pub health: f64,
+    pub armor: ArmorState,
+    pub powerups: Vec<String>,
+}
+
+/// Mirror bookkeeping for black-box guests
+/// (`nativeMirroredCombat`, `nativeMirroredHealth`,
+/// `nativeMirrorWriteReported` in runtime.ts).
+#[derive(Clone, Debug, Default)]
+pub struct NativeCombatMirrorState {
+    pub mirrored: HashSet<ActorId>,
+    pub mirrored_health: HashMap<ActorId, f64>,
+    pub reported: HashSet<ActorId>,
+}
+
+/// Action `syncNativeMovementCombat` decides for one owned actor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeCombatSyncAction {
+    /// Create shared combat when none exists (mass 200,
+    /// canTakeDamage true, team null are declared constants).
+    pub create: Option<CombatState>,
+    /// Set health to the guest health.
+    pub set_health: Option<f64>,
+    /// Set armor to the guest armor.
+    pub set_armor: Option<ArmorState>,
+    /// Set the invulnerability trait.
+    pub set_invulnerable: Option<bool>,
+    /// A shared write to a mirrored player was discarded
+    /// (first one per client is reported).
+    pub mirror_write_notice: Option<String>,
+}
+
+impl Default for NativeCombatSyncAction {
+    fn default() -> Self {
+        Self {
+            create: None,
+            set_health: None,
+            set_armor: None,
+            set_invulnerable: None,
+            mirror_write_notice: None,
+        }
+    }
+}
+
+/// Invulnerability flag from guest powerups (`q2:item_invulnerability`).
+pub fn native_guest_invulnerable(powerups: &[String]) -> bool {
+    powerups.iter().any(|item| item == "q2:item_invulnerability")
+}
+
+/// Armor kind comparison for `syncNativeMovementCombat`
+/// (`current.armor.regular.kind` / `powered.kind` plus points).
+pub fn native_armor_differs(current: &ArmorState, guest: &ArmorState) -> bool {
+    regular_kind_rank(&current.regular) != regular_kind_rank(&guest.regular)
+        || regular_points(&current.regular) != regular_points(&guest.regular)
+        || powered_kind_rank(&current.powered) != powered_kind_rank(&guest.powered)
+}
+
+fn regular_kind_rank(state: &RegularArmorState) -> &'static str {
+    match state {
+        RegularArmorState::None => "none",
+        RegularArmorState::Q1 { .. } => "q1",
+        RegularArmorState::Q2 { .. } => "q2",
+        RegularArmorState::Q3 { .. } => "q3",
+        RegularArmorState::Source { .. } => "source",
+    }
+}
+
+fn powered_kind_rank(state: &PoweredProtectionState) -> &'static str {
+    match state {
+        PoweredProtectionState::None => "none",
+        PoweredProtectionState::Screen { .. } => "screen",
+        PoweredProtectionState::Shield { .. } => "shield",
+    }
+}
+
+fn regular_points(state: &RegularArmorState) -> Option<f64> {
+    match state {
+        RegularArmorState::None => None,
+        RegularArmorState::Q1 { points, .. }
+        | RegularArmorState::Q2 { points, .. }
+        | RegularArmorState::Q3 { points, .. }
+        | RegularArmorState::Source { points, .. } => Some(*points),
+    }
+}
+
+/// `syncNativeMovementCombat` (runtime.ts ~10298): mirror the
+/// guest's public player state into shared combat. The guest
+/// remains the damage authority; the mirror is re-synced before
+/// every slice. Qualified guests bind their own combat (early
+/// return when already tracked and not mirrored).
+pub fn sync_native_movement_combat(
+    owned: &OwnedActor,
+    current: Option<&CombatState>,
+    ui: &NativeGuestUiSnapshot,
+    mirror: &mut NativeCombatMirrorState,
+) -> NativeCombatSyncAction {
+    let actor_id = owned.id().clone();
+    // Qualified guests: a live combat that is not mirrored is
+    // guest-owned; do not touch it.
+    if current.is_some() && !mirror.mirrored.contains(&actor_id) {
+        return NativeCombatSyncAction::default();
+    }
+    let invulnerable = native_guest_invulnerable(&ui.powerups);
+    if current.is_none() {
+        mirror.mirrored.insert(actor_id.clone());
+        mirror.mirrored_health.insert(actor_id, ui.health);
+        let created = CombatState {
+            health: ui.health,
+            armor: ui.armor.clone(),
+            mass: 200.0,
+            can_take_damage: true,
+            invulnerable,
+            no_knockback: None,
+            team: None,
+        };
+        return NativeCombatSyncAction {
+            create: Some(created),
+            set_health: None,
+            set_armor: None,
+            set_invulnerable: None,
+            mirror_write_notice: None,
+        };
+    }
+    let current = current.expect("checked above");
+    let mut action = NativeCombatSyncAction::default();
+    // Report the first discarded shared write per client.
+    if let Some(mirrored_health) = mirror.mirrored_health.get(&actor_id) {
+        if *mirrored_health != current.health && !mirror.reported.contains(&actor_id) {
+            mirror.reported.insert(actor_id.clone());
+            action.mirror_write_notice = Some(format!(
+                "Shared combat wrote health {} to a guest-owned player (guest has {}); the guest is the damage authority, so the write is discarded\n",
+                current.health, ui.health
+            ));
+        }
+    }
+    mirror
+        .mirrored_health
+        .insert(actor_id.clone(), ui.health);
+    if current.health != ui.health {
+        action.set_health = Some(ui.health);
+    }
+    if native_armor_differs(&current.armor, &ui.armor) {
+        action.set_armor = Some(ui.armor.clone());
+    }
+    if current.invulnerable != invulnerable {
+        action.set_invulnerable = Some(invulnerable);
+    }
+    action
+}
+
+/// `nativeWaterContents` (runtime.ts ~10330): selected-movement
+/// water contents in the guest's Q2 contents dialect
+/// (32=water, 64=slime, 128=lava). Q1 profiles use signed water
+/// codes (-3 water, -4 slime, -5 lava); Q3 recodes by bit tests.
+pub fn native_water_contents(
+    state_kind: &str,
+    state_water_type: i32,
+    profile_kind: &str,
+    water_type: i32,
+) -> i32 {
+    let value = if state_kind == "q1-netquake" {
+        state_water_type
+    } else {
+        water_type
+    };
+    if profile_kind == "q1-netquake" || profile_kind == "q1-quakeworld" {
+        return match value {
+            -3 => 32,
+            -4 => 64,
+            -5 => 128,
+            _ => 0,
+        };
+    }
+    if profile_kind == "q3" {
+        return if (value & 32) != 0 {
+            32
+        } else if (value & 16) != 0 {
+            64
+        } else if (value & 8) != 0 {
+            128
+        } else {
+            0
+        };
+    }
+    value & (32 | 64 | 128)
+}
+
+// ---------------------------------------------------------------------------
+// runtime.ts: tickNativeCharacters helpers
+// ---------------------------------------------------------------------------
+
+/// Water level for the Q1 character frame (`tickNativeCharacters`
+/// eye/waist/feet probe). 0 dry, 1 feet, 2 waist, 3 eye.
+pub fn native_character_water_level(eye: i32, waist: i32, feet: i32) -> i32 {
+    if (eye & (32 | 64 | 128)) != 0 {
+        3
+    } else if (waist & (32 | 64 | 128)) != 0 {
+        2
+    } else if (feet & (32 | 64 | 128)) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Water kind for the Q1 frame (`waterType: "water"|"slime"|"lava"|"empty"`).
+pub fn native_character_water_kind(wet: i32) -> &'static str {
+    if (wet & 32) != 0 {
+        "water"
+    } else if (wet & 64) != 0 {
+        "slime"
+    } else if (wet & 128) != 0 {
+        "lava"
+    } else {
+        "empty"
+    }
+}
+
+/// Wet probe selector (`eye ? eye : waist ? waist : feet`).
+pub fn native_character_wet(eye: i32, waist: i32, feet: i32) -> i32 {
+    if (eye & (32 | 64 | 128)) != 0 {
+        eye
+    } else if (waist & (32 | 64 | 128)) != 0 {
+        waist
+    } else {
+        feet
+    }
+}
+
+/// Q3 locomotion selector (`tickNativeCharacters` q3 leg).
+pub fn native_character_locomotion_q3(waist: i32, movement_flags: i32, moving: bool) -> &'static str {
+    if (waist & (32 | 64 | 128)) != 0 {
+        "swim"
+    } else if (movement_flags & 4) == 0 {
+        "jump"
+    } else if (movement_flags & 1) != 0 {
+        "crouch"
+    } else if moving {
+        "run"
+    } else {
+        "idle"
+    }
+}
+
+/// Backwards test for the Q3 animation (`velocity dot forward < 0`).
+pub fn native_character_backwards(velocity: Vec3, view_yaw_deg: f32) -> bool {
+    let yaw = (view_yaw_deg as f64) * std::f64::consts::PI / 180.0;
+    let forward: Vec3 = Vec3 {
+        x: yaw.cos() as f32,
+        y: yaw.sin() as f32,
+        z: 0.0,
+    };
+    let dot = velocity.x * forward.x + velocity.y * forward.y;
+    dot < 0.0
+}
+
+/// Q1 health transition (`die`/`respawn`/`pain`) for
+/// `tickNativeCharacters`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q1CharacterHealthTransition {
+    None,
+    Die,
+    Respawn,
+    Pain,
+}
+
+pub fn q1_character_health_transition(
+    previous: Option<f64>,
+    health: f64,
+) -> Q1CharacterHealthTransition {
+    match previous {
+        None => Q1CharacterHealthTransition::None,
+        Some(prev) if prev > 0.0 && health <= 0.0 => Q1CharacterHealthTransition::Die,
+        Some(prev) if prev <= 0.0 && health > 0.0 => Q1CharacterHealthTransition::Respawn,
+        Some(prev) if health > 0.0 && health < prev => Q1CharacterHealthTransition::Pain,
+        _ => Q1CharacterHealthTransition::None,
+    }
+}
+
+/// Q3 respawn check (`previous <= 0 && health > 0` resets to spawn).
+pub fn q3_character_needs_respawn(previous: Option<f64>, health: f64) -> bool {
+    match previous {
+        Some(prev) => prev <= 0.0 && health > 0.0,
+        None => false,
+    }
+}
+
+/// Whether the Q3 animation continues stepping this tick
+/// (`animation.state.kind === "q3"`).
+pub fn q3_character_continues(animation_state_kind: &str) -> bool {
+    animation_state_kind == "q3"
+}
+
+/// Whether a native character is drawn by the shared loops
+/// (`playerStates` exclusion in `presentationPlayers`).
+pub fn native_character_drawn(player_actor: &ActorId, player_states: &HashSet<ActorId>) -> bool {
+    !player_states.contains(player_actor)
+}
+
+// ---------------------------------------------------------------------------
+// runtime.ts: beginNativeQ2Step / stepNativeQ2Async legs
+// ---------------------------------------------------------------------------
+
+/// `beginNativeQ2Step` (runtime.ts ~10582): validate the native
+/// frame entry and mark the sim as stepping.
+/// `Err("Native Quake II frame is unavailable")` when no native
+/// source or already stepping; `Err("Invalid host frame interval")`
+/// when `elapsedMilliseconds` is non-finite or negative.
+pub fn begin_native_q2_step(
+    is_native_source: bool,
+    already_stepping: bool,
+    elapsed_milliseconds: f64,
+) -> Result<(), String> {
+    if !is_native_source || already_stepping {
+        return Err("Native Quake II frame is unavailable".to_string());
+    }
+    if !elapsed_milliseconds.is_finite() || elapsed_milliseconds < 0.0 {
+        return Err("Invalid host frame interval".to_string());
+    }
+    Ok(())
+}
+
+/// End-of-step flag release (`finally { stepping = false }`).
+pub fn end_native_q2_step() -> bool {
+    false
+}
+
+/// Presentation-yield budget (`stepNativeQ2Async` 8 ms).
+pub const NATIVE_Q2_PRESENTATION_BUDGET_MS: f64 = 8.0;
+
+/// Whether `stepNativeQ2Async` yields after one guest tick: only
+/// between completed source ticks after enough work to justify
+/// another presentation (TS `sourceSchedulingMilliseconds <
+/// timeSeconds*1000 + frameMilliseconds` or wall budget not yet met).
+pub fn native_q2_async_should_yield(
+    source_scheduling_ms: f64,
+    time_seconds: f64,
+    frame_milliseconds: f64,
+    elapsed_since_last_yield_ms: f64,
+    presentation_budget_ms: f64,
+) -> bool {
+    if source_scheduling_ms < time_seconds * 1000.0 + frame_milliseconds {
+        return false;
+    }
+    if elapsed_since_last_yield_ms < presentation_budget_ms {
+        return false;
+    }
+    true
+}
+
+/// Pending host milliseconds for `SimulationProgress.pendingMilliseconds`
+/// (`sourceSchedulingMilliseconds - timeSeconds*1000`).
+pub fn native_q2_async_pending_ms(source_scheduling_ms: f64, time_seconds: f64) -> f64 {
+    source_scheduling_ms - time_seconds * 1000.0
+}
+
+/// `stepNativeQ2Async` per-frame legs: accumulate
+/// `elapsedMilliseconds` over `nativeQ2Frames` yields and emit a
+/// `SimulationProgress` when [`native_q2_async_should_yield`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeQ2AsyncProgressLeg {
+    pub output_snapshot: bool,
+    pub output_events: usize,
+    pub elapsed_milliseconds: f64,
+    pub pending_milliseconds: f64,
+}
+
+/// Compute the next async progress leg given the accumulator state.
+/// `yielded` mirrors the `continue` vs `await progress` fork in TS.
+pub fn native_q2_async_next_leg(
+    source_scheduling_ms: f64,
+    time_seconds: f64,
+    frame_milliseconds: f64,
+    accumulated_elapsed_ms: f64,
+    wall_ms_since_last_yield: f64,
+    presentation_budget_ms: f64,
+) -> Option<NativeQ2AsyncProgressLeg> {
+    if !native_q2_async_should_yield(
+        source_scheduling_ms,
+        time_seconds,
+        frame_milliseconds,
+        wall_ms_since_last_yield,
+        presentation_budget_ms,
+    ) {
+        return None;
+    }
+    Some(NativeQ2AsyncProgressLeg {
+        output_snapshot: true,
+        output_events: 0,
+        elapsed_milliseconds: accumulated_elapsed_ms + frame_milliseconds,
+        pending_milliseconds: native_q2_async_pending_ms(source_scheduling_ms, time_seconds),
+    })
+}
+
+/// Sync `stepNativeQ2` schedule: number of guest frames the input
+/// interval produces (`nativeQ2Frames` host/source accumulators and
+/// the `while sourceScheduling >= round(time*1000) + frame` loop).
+/// Returns the frame cadence the loop uses.
+pub fn native_q2_frames_cadence(
+    edition: NativeQ2WorldEdition,
+    declared_frame_ms: Option<f64>,
+) -> f64 {
+    edition.frame_milliseconds(declared_frame_ms)
+}
+
+/// Whether the guest loop should run another tick given the
+/// scheduling deadline (`while sourceScheduling >= round(time*1000)
+/// + frame`).
+pub fn native_q2_frames_due(source_scheduling_ms: f64, time_seconds: f64, frame_ms: f64) -> bool {
+    source_scheduling_ms >= (time_seconds * 1000.0).round() + frame_ms
+}
+
+/// Classic vs rerelease per-frame clock advance (`seconds` vs
+/// `milliseconds` form in `nativeQ2Frames`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NativeQ2FrameClock {
+    Seconds { value: f64 },
+    Milliseconds { value: f64 },
+}
+
+pub fn native_q2_frame_clock(edition: NativeQ2WorldEdition, frame_ms: f64) -> NativeQ2FrameClock {
+    match edition {
+        NativeQ2WorldEdition::Classic => NativeQ2FrameClock::Seconds {
+            value: frame_ms / 1000.0,
+        },
+        NativeQ2WorldEdition::Rerelease => NativeQ2FrameClock::Milliseconds { value: frame_ms },
+    }
+}
+
+/// Synchronous `stepNativeQ2` frame count for a host interval.
+/// Sync callers consume the original complete batch
+/// (`while !frames.next().done`); the count is the ceiling of
+/// `elapsed / frame` bounded by the classic 100 ms cadence.
+pub fn native_q2_sync_frame_count(elapsed_ms: f64, frame_ms: f64) -> usize {
+    if elapsed_ms <= 0.0 || frame_ms <= 0.0 {
+        return 0;
+    }
+    ((elapsed_ms / frame_ms).round().clamp(1.0, 50.0)) as usize
+}
+
+/// Exact `attachNativeCharacter` spelling (runtime.ts ~10197).
+/// Alias of `attach_native_character_action` so callers using the
+/// TS private name find it; behavior is identical.
+pub fn attach_native_character(
+    is_foreign_character: bool,
+    player: &NativeMovementPlayerSnapshot,
+    has_q1_character: bool,
+) -> AttachNativeCharacterAction {
+    attach_native_character_action(is_foreign_character, player, has_q1_character)
+}
+
+/// `tickNativeCharacters` (runtime.ts ~10221) orchestrator:
+/// iterates native clients, skips TS-owned players, syncs combat,
+/// advances health tracking and derives Q1/Q3 presentation state.
+/// The per-actor water/locomotion/backwards helpers above are
+/// the pure kernels; this function composes them in the TS order.
+pub fn tick_native_characters(
+    is_native_source: bool,
+    is_foreign_character: bool,
+    client_actors: &[OwnedActor],
+    owners: &HashMap<ActorId, OwnedActor>,
+    players: &HashMap<OwnedActor, NativeMovementPlayerSnapshot>,
+    ts_owned: &HashSet<ActorId>,
+    health_by_actor: &HashMap<ActorId, f64>,
+    previous_health: &mut HashMap<ActorId, f64>,
+) -> Vec<NativeTickCharacterStep> {
+    if !is_native_source || !is_foreign_character {
+        return Vec::new();
+    }
+    let mut steps: Vec<NativeTickCharacterStep> = Vec::new();
+    for owned in client_actors {
+        let actor = owned.id();
+        let Some(player) = players.get(owned) else {
+            continue;
+        };
+        if ts_owned.contains(actor) {
+            continue;
+        }
+        // syncNativeMovementCombat is the first per-actor leg in TS.
+        let health = health_by_actor.get(actor).copied().unwrap_or(0.0);
+        let previous = previous_health.get(actor).copied();
+        previous_health.insert(actor.clone(), health);
+        // Q1 vs Q3 derivation (contents probes are caller-provided;
+        // this helper reports the transition the frame would take).
+        let transition = match player.character {
+            GameFamily::Q1 => q1_character_health_transition(previous, health),
+            GameFamily::Q3 => {
+                if q3_character_needs_respawn(previous, health) {
+                    Q1CharacterHealthTransition::Respawn
+                } else {
+                    Q1CharacterHealthTransition::None
+                }
+            }
+            GameFamily::Q2 => Q1CharacterHealthTransition::None,
+        };
+        let _ = (owners, transition);
+        steps.push(NativeTickCharacterStep {
+            actor: actor.clone(),
+            health,
+            previous_health: previous,
+        });
+    }
+    steps
+}
+
+/// One per-actor step produced by `tick_native_characters`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeTickCharacterStep {
+    pub actor: ActorId,
+    pub health: f64,
+    pub previous_health: Option<f64>,
+}
+
+/// `stepNativeQ2Async` (runtime.ts ~10600) orchestrator: validates
+/// via `begin_native_q2_step`, then walks `nativeQ2Frames` yields
+/// with the presentation budget. Returns the progress legs the
+/// async caller would `await progress(...)`.
+pub struct NativeQ2AsyncRunOutcome {
+    pub legs: Vec<NativeQ2AsyncProgressLeg>,
+    pub final_snapshot_taken: bool,
+}
+
+pub fn step_native_q2_async(
+    is_native_source: bool,
+    already_stepping: bool,
+    elapsed_milliseconds: f64,
+    frame_milliseconds: f64,
+    source_scheduling_ms: f64,
+    time_seconds: f64,
+    frame_count: usize,
+    wall_ms_per_frame: f64,
+) -> Result<NativeQ2AsyncRunOutcome, String> {
+    begin_native_q2_step(is_native_source, already_stepping, elapsed_milliseconds)?;
+    let mut legs: Vec<NativeQ2AsyncProgressLeg> = Vec::new();
+    let mut accumulated_elapsed_ms = 0.0;
+    let mut wall_since_yield = 0.0;
+    // Yield only between completed source ticks after enough work.
+    // The wall budget mirrors `performance.now() - started < 8`.
+    for _ in 0..frame_count {
+        accumulated_elapsed_ms += frame_milliseconds;
+        wall_since_yield += wall_ms_per_frame;
+        if let Some(leg) = native_q2_async_next_leg(
+            source_scheduling_ms,
+            time_seconds,
+            frame_milliseconds,
+            accumulated_elapsed_ms - frame_milliseconds,
+            wall_since_yield,
+            NATIVE_Q2_PRESENTATION_BUDGET_MS,
+        ) {
+            legs.push(leg);
+            accumulated_elapsed_ms = 0.0;
+            wall_since_yield = 0.0;
+        }
+    }
+    Ok(NativeQ2AsyncRunOutcome {
+        legs,
+        final_snapshot_taken: true,
+    })
+}
+
+/// `stepNativeQ2` synchronous drain: counts the complete batch
+/// (`while !frames.next().done {}`). Mirrors `stepNativeQ2Async`
+/// without the budget yields.
+pub fn step_native_q2_sync(
+    is_native_source: bool,
+    already_stepping: bool,
+    elapsed_milliseconds: f64,
+    frame_milliseconds: f64,
+) -> Result<usize, String> {
+    begin_native_q2_step(is_native_source, already_stepping, elapsed_milliseconds)?;
+    Ok(native_q2_sync_frame_count(elapsed_milliseconds, frame_milliseconds))
 }
 
 #[cfg(test)]

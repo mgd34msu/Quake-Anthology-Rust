@@ -191,6 +191,15 @@ impl CinematicPlayback {
     /// (Theora pixel decode stays host-side, so ticks track status only).
     pub fn ogv(movie: OggMovie, frame_milliseconds: f64, width: u32, height: u32, should_loop: bool, hold: bool, wall_start: f64) -> Result<Self, String> {
         let playback = OgvPlayback::new(movie, frame_milliseconds, width, height, 0.0)?;
+        let picture = playback.current_frame().map(|frame| CinematicFrame {
+            rgba: frame.rgba,
+            width: frame.width as usize,
+            height: frame.height as usize,
+            index: frame.index,
+            loop_index: frame.loop_index,
+            source_time: frame.source_time as i64,
+            time: frame.time,
+        });
         Ok(CinematicPlayback {
             movie: Movie::Ogv(Box::new(playback)),
             clock: PlaybackClock::new(wall_start)?,
@@ -198,7 +207,7 @@ impl CinematicPlayback {
             hold,
             state: CinematicStatus::Playing,
             decoder_status: DecoderStatus::Playing,
-            picture: None,
+            picture,
             dirty: true,
             revision: 0,
             completed: false,
@@ -293,6 +302,21 @@ impl CinematicPlayback {
                         OgvStatus::Held => DecoderStatus::Held,
                         OgvStatus::Ended => DecoderStatus::Ended,
                     };
+                    if tick.changed {
+                        if let Some(frame) = playback.current_frame() {
+                            self.picture = Some(CinematicFrame {
+                                rgba: frame.rgba,
+                                width: frame.width as usize,
+                                height: frame.height as usize,
+                                index: frame.index,
+                                loop_index: frame.loop_index,
+                                source_time: frame.source_time as i64,
+                                time: frame.time,
+                            });
+                            self.revision += 1;
+                            changed = true;
+                        }
+                    }
                 }
                 Movie::Image(_) => {}
             }

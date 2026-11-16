@@ -58,7 +58,10 @@
 //! Q2-entity legs have no subsystem to land on and are named remainders
 //! on each method.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use quake_contracts::session::{
     EventAudience, NetworkEvent, SimulationEvent, SimulationEventPayload,
@@ -72,10 +75,22 @@ use quake_world::collision2::{bsp_point_contents, BspGeometry};
 use quake_world::gameplay::SharedInventoryTable;
 use quake_world::registry::SessionActorRegistry;
 
+use quake_content::monster_catalog::{
+    monster_source as catalog_monster_source, MonsterDefinitionReference as CatalogDefinition,
+    MonsterSourceDefinition,
+};
+use quake_content::q1_checkpoint::{capture_foundation, restore_foundation, FoundationCheckpoint};
 use quake_content::q1_entity_services::Q1EntityServices;
 use quake_content::q1_registration::register_foundation_callbacks;
-use quake_content::q1_runtime::Q1Foundation;
-use quake_content::q2_runtime::{MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions};
+use quake_content::q1_runtime::{Q1Foundation, Q1MonsterAdmission};
+use quake_content::q1_q2_supply::{Q1_Q2_AMMO, Q1_Q2_WEAPONS};
+use quake_content::q1_q3_supply::{Q1_Q3_AMMO, Q1_Q3_WEAPONS};
+use quake_content::q2_foundation::{q2_all_monster_definitions, Q2MonsterDefinition};
+use quake_content::q2_runtime::{
+    MockQ2Host, Q2Edition, Q2Foundation, Q2GameMode, Q2GameOptions, MonsterAdmission as Q2MonsterAdmission,
+};
+use quake_content::q3_q1_supply::q3_hipnotic_supply_profile;
+use quake_content::{q1_monster_sources, q2_monster_sources};
 use quake_guest::qc_builtins::{create_builtins, qc_host_kind, QcHostKind};
 use quake_guest::qc_machine::QcMachine;
 use quake_guest::qc_program::{load_qc_program, QcProgram};
@@ -87,8 +102,14 @@ use quake_guest::qvm_syscall_host::QvmSyscallHost;
 use quake_contracts::gameplay::TransitionIntent;
 use quake_contracts::identity::{ActorId, ClientId};
 use quake_contracts::math::Vec3;
-use quake_contracts::pickups::{PickupAmmoGrant, PickupSupplyOffer, PickupSupplyProfile};
+use quake_contracts::content::ProviderReference as ContentProviderReference;
+use quake_contracts::pickups::{
+    PickupAmmoDestination, PickupAmmoGrant, PickupOwnerPair, PickupSupplyOffer, PickupSupplyProfile,
+};
 use quake_persistence::q1_save::{Q1SaveData, Q1SaveFormat, QcTextPair};
+use quake_persistence::recipe::{
+    EnemySelection as RecipeEnemies, MonsterSelectionTarget, ProviderReference as RecipeProvider,
+};
 use quake_persistence::save_image::{
     ActorLifetime, ActorSlotCheckpoint, BodyCheckpoint, CombatCheckpoint, InventoryCheckpoint,
     ProviderCheckpoint, SaveImage, SavedActorId, SCHEMA_VERSION,
@@ -99,9 +120,24 @@ use quake_world::gameplay::{
     PickupSupplyPreview,
 };
 
+use crate::foreign_worlds::{ForeignQ1Program, ForeignQ1World, ForeignQ2World};
+use crate::guest_monsters::{
+    plan_guest_monsters, AuthoredFamily, GuestMonsterPlan, MatchMode, MonsterEdition,
+};
 use crate::guest_worlds::{
     GuestWorld, QuakeCExecution, QvmExecution, RealGuestExecution, classic_world_real,
     rerelease_world_real,
+};
+use crate::monster_admission::{MonsterAdmission, MonsterSourceStrategy};
+use crate::monster_placement::{
+    nearby_monster_placement, AuthoredMonsterPlacement, MonsterLocomotion,
+};
+use crate::monster_sources_app::create_selected_q2_monster_modules;
+use crate::monsters_sim::{
+    MonsterActivation as SimMonsterActivation, MonsterKind as SimMonsterKind,
+    MonsterPlacement as SimMonsterPlacement, SelectedMonsters as SimSelectedMonsters,
+    SelectionEntry as SimSelectionEntry, MonsterMapHost as SimMonsterMapHost,
+    SelectedMonsterBehavior as SimMonsterBehaviorTrait,
 };
 use crate::native_mod_shell::{native_mod_tick, prepare_native_mod_with_bytes, PreparedMod};
 use crate::network_family_hosts::{q1_visual, Q1EntityState, Q1SimulationSeam};
@@ -113,6 +149,13 @@ use crate::sim_foreign_strategies::{
 };
 use crate::sim_network_families::{q1_armor_bits, q1_client_powerup_bits, q1_weapon_bit};
 use crate::simulation_events::OwnedEvents;
+use quake_content::q2_entities::Q2SpawnFields;
+use quake_contracts::scene_trace::{
+    TraceContact, TraceFields, TraceHit, TraceQuery, TraceResult as SceneTraceResult, TraceShape,
+};
+use quake_movement::q1_factories::{create_q1_monster_movement, Q1MonsterMovement};
+use quake_movement::q1_monster_decisions::{MonsterServices, MonsterState, MonsterTarget, MonsterTrace};
+use quake_world::body::BodyState;
 
 /// `SimulationOptions` subset: recipe, mode, skill, seed, client cap.
 #[derive(Clone, Debug, PartialEq)]
@@ -523,6 +566,611 @@ impl GuestRunner {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Monster / foreign-world method group (runtime.ts depth).
+//
+// Ports `monsterSourceFor`, `foreignQ2Identity`/`foreignQ1Identity`/
+// `foreignAdjunctIdentity`, `createForeignQ2World`/`createForeignQ1World`/
+// `createForeignWorld`/`spawnForeignWorld`, `attachMonster`/
+// `monsterAdmission`/`prepareSelectedMonsters`, the guest-monster
+// plan/prepare/admit/run/sync/capture/restore group,
+// `captureForeignWorld`/`restoreForeignWorld` (+Q1), the begin-foreign
+// frame helpers, `createMonsterMovement`, and `selectedCreaturePickups`
+// over the existing `guest_worlds`/`guest_monsters`/`foreign_worlds`/
+// `monsters_sim`/`monster_admission`/`monster_placement`/
+// `monster_sources_app` modules. The shell derives the TS recipe
+// projections (world kind, map provider, campaign token) from the
+// `SimulationOptions` recipe/map strings and the runtime kind because
+// the full `SimulationRecipe`/`ResearchOptions` structures are not
+// carried by this shell; each helper documents its derivation.
+// ---------------------------------------------------------------------------
+
+/// `SourceRandom` stand-in for monster/foreign sources: deterministic
+/// xorshift64 with a checkpointable state (`random.checkpoint()`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonsterRandom {
+    state: u64,
+    draws: u64,
+}
+
+impl MonsterRandom {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9e3779b97f4a7c15 } else { seed },
+            draws: 0,
+        }
+    }
+
+    pub fn next_integer(&mut self) -> i32 {
+        let mut next = self.state;
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        self.state = next;
+        self.draws += 1;
+        (next & 0x7fff_ffff) as i32
+    }
+
+    pub fn checkpoint(&self) -> u64 {
+        self.state
+    }
+
+    pub fn restore(&mut self, state: u64) {
+        self.state = state;
+    }
+
+    pub fn draws(&self) -> u64 {
+        self.draws
+    }
+}
+
+/// `clock: {frame, advanced}` stand-in for monster/foreign sources.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonsterClock {
+    pub frame: u64,
+    pub time_ms: f64,
+    pub advanced: bool,
+}
+
+impl MonsterClock {
+    pub fn fresh() -> Self {
+        Self {
+            frame: 0,
+            time_ms: 0.0,
+            advanced: false,
+        }
+    }
+}
+
+/// `MonsterMission` (`content/monsters/authored.ts`) shell: `ambush`
+/// is spawnflags bit 1; the callback legs (`spawned`/`started`/
+/// `killed`/`route`/`use`/`combatRoute`/`foundTarget`) are served by
+/// `SelectedMonsters` mission calls in `monsters_sim`, not by this
+/// shell record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonsterMission {
+    pub ambush: bool,
+}
+
+impl MonsterMission {
+    pub fn new(ambush: bool) -> Self {
+        Self { ambush }
+    }
+}
+
+/// One cached selected-monster source (`SelectedMonsterSource`).
+/// Q1 holds `Q1EntityServices` (the TS `Q1EntityServices` game);
+/// Q2 holds the `Q2Foundation` built by `createSelectedQ2MonsterModules`
+/// with its pack/rerelease selection. Clocks and randoms are per
+/// provider, as in TS.
+pub enum SelectedMonsterSource {
+    Q1 {
+        reference: ContentProviderReference,
+        edition: String,
+        program: String,
+        game: Q1EntityServices,
+        clock: MonsterClock,
+        random: MonsterRandom,
+        pickup_admission: Option<SharedPickupAdmission>,
+    },
+    Q2 {
+        reference: ContentProviderReference,
+        edition: String,
+        program: String,
+        game: Q2Foundation<MockQ2Host>,
+        clock: MonsterClock,
+        random: MonsterRandom,
+        packs: Vec<String>,
+        rerelease: bool,
+    },
+}
+
+impl SelectedMonsterSource {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SelectedMonsterSource::Q1 { .. } => "q1",
+            SelectedMonsterSource::Q2 { .. } => "q2",
+        }
+    }
+
+    pub fn reference(&self) -> &ContentProviderReference {
+        match self {
+            SelectedMonsterSource::Q1 { reference, .. } => reference,
+            SelectedMonsterSource::Q2 { reference, .. } => reference,
+        }
+    }
+
+    pub fn edition(&self) -> &str {
+        match self {
+            SelectedMonsterSource::Q1 { edition, .. } => edition,
+            SelectedMonsterSource::Q2 { edition, .. } => edition,
+        }
+    }
+
+    pub fn clock(&self) -> &MonsterClock {
+        match self {
+            SelectedMonsterSource::Q1 { clock, .. } => clock,
+            SelectedMonsterSource::Q2 { clock, .. } => clock,
+        }
+    }
+
+    pub fn clock_mut(&mut self) -> &mut MonsterClock {
+        match self {
+            SelectedMonsterSource::Q1 { clock, .. } => clock,
+            SelectedMonsterSource::Q2 { clock, .. } => clock,
+        }
+    }
+
+    pub fn random(&self) -> &MonsterRandom {
+        match self {
+            SelectedMonsterSource::Q1 { random, .. } => random,
+            SelectedMonsterSource::Q2 { random, .. } => random,
+        }
+    }
+
+    pub fn random_mut(&mut self) -> &mut MonsterRandom {
+        match self {
+            SelectedMonsterSource::Q1 { random, .. } => random,
+            SelectedMonsterSource::Q2 { random, .. } => random,
+        }
+    }
+
+    pub fn entity_count(&self) -> usize {
+        match self {
+            SelectedMonsterSource::Q1 { game, .. } => game.entities.len(),
+            SelectedMonsterSource::Q2 { game, .. } => game.entity_count(),
+        }
+    }
+}
+
+/// `foreignQ2Identity` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignQ2Identity {
+    pub reference: ContentProviderReference,
+    pub edition: String,
+    pub program: String,
+}
+
+/// `foreignQ1Identity` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignQ1Identity {
+    pub reference: ContentProviderReference,
+    pub edition: String,
+    pub program: String,
+}
+
+/// `foreignAdjunctIdentity` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForeignAdjunctIdentity {
+    Q2(ForeignQ2Identity),
+    Q1(ForeignQ1Identity),
+}
+
+impl ForeignAdjunctIdentity {
+    pub fn family(&self) -> &'static str {
+        match self {
+            ForeignAdjunctIdentity::Q2(_) => "q2",
+            ForeignAdjunctIdentity::Q1(_) => "q1",
+        }
+    }
+
+    pub fn reference(&self) -> &ContentProviderReference {
+        match self {
+            ForeignAdjunctIdentity::Q2(identity) => &identity.reference,
+            ForeignAdjunctIdentity::Q1(identity) => &identity.reference,
+        }
+    }
+
+    pub fn edition(&self) -> &str {
+        match self {
+            ForeignAdjunctIdentity::Q2(identity) => &identity.edition,
+            ForeignAdjunctIdentity::Q1(identity) => &identity.edition,
+        }
+    }
+}
+
+/// Authored-family Q2 adjunct (`foreignWorld`).
+pub struct ForeignQ2Adjunct {
+    pub reference: ContentProviderReference,
+    pub edition: String,
+    pub program: String,
+    pub game: ForeignQ2World,
+    pub clock: MonsterClock,
+    pub random: MonsterRandom,
+}
+
+/// Authored-family Q1 adjunct (`foreignQ1World`) with its campaign/cvar
+/// state (TS `Q1CampaignState` + `CvarRegistry` subsets).
+pub struct ForeignQ1Adjunct {
+    pub reference: ContentProviderReference,
+    pub edition: String,
+    pub program: String,
+    pub game: ForeignQ1World,
+    pub clock: MonsterClock,
+    pub random: MonsterRandom,
+    pub flags: i64,
+    pub skill: i32,
+    pub cvars: Vec<(String, String)>,
+}
+
+/// Guest-lane adjunct foundation (`prepareGuestMonsters`): the map's
+/// authored-family program hosting selected-monster admission.
+pub enum GuestMonsterAdjunct {
+    Q1(Q1Foundation),
+    Q2(Q2Foundation<MockQ2Host>),
+}
+
+/// Saved authored monster for the shell checkpoint (mirrors
+/// `SavedAuthoredMonster` in `monster-checkpoint.ts` with slot keys).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimSavedAuthoredMonster {
+    pub slot: u32,
+    pub generation: u32,
+    pub classname: String,
+    pub source_ordinal: i32,
+    pub spawnflags: u32,
+    pub definition: CatalogDefinition,
+    pub death_target: String,
+    pub drop_item: String,
+    pub targetname: String,
+    pub target: String,
+    pub killtarget: String,
+    pub message: String,
+    pub delay: f64,
+    pub route: String,
+    pub route_goal: Option<u32>,
+    pub route_resolved: bool,
+    pub counted_death: bool,
+    pub combat_target: String,
+    pub combat_goal: Option<u32>,
+    pub stand_ground: bool,
+    pub placement: SimMonsterPlacement,
+    pub activation: SimMonsterActivation,
+}
+
+/// One selected-monster source capture (`MonsterSourceCheckpoint`
+/// shell). Q1 carries the live foundation checkpoint; Q2 carries
+/// entity/counter fingerprints because `Q2Foundation` has no live
+/// capture leg (see restores).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimMonsterSourceCapture {
+    pub provider: String,
+    pub content: String,
+    pub kind: String,
+    pub frame: u64,
+    pub time_ms: f64,
+    pub random_state: u64,
+    pub random_draws: u64,
+    pub entities: Option<FoundationCheckpoint>,
+    pub entity_count: usize,
+    pub total_monsters: u32,
+    pub killed_monsters: u32,
+}
+
+/// Shell selected-monsters checkpoint (`SelectedMonstersCheckpoint`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimMonsterCheckpoint {
+    pub authored: Vec<SimSavedAuthoredMonster>,
+    pub sources: Vec<SimMonsterSourceCapture>,
+}
+
+/// Foreign Q2 adjunct capture (frame/random/fingerprints; entity
+/// restore has no live `Q2Foundation` leg).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimForeignQ2Capture {
+    pub provider: String,
+    pub content: String,
+    pub edition: String,
+    pub program: String,
+    pub frame: u64,
+    pub time_ms: f64,
+    pub random_state: u64,
+    pub random_draws: u64,
+    pub entity_count: usize,
+    pub total_monsters: u32,
+    pub killed_monsters: u32,
+}
+
+/// Foreign Q1 adjunct capture (live foundation checkpoint + adjunct
+/// flags/skill/cvars).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimForeignQ1Capture {
+    pub provider: String,
+    pub content: String,
+    pub edition: String,
+    pub program: String,
+    pub frame: u64,
+    pub time_ms: f64,
+    pub random_state: u64,
+    pub random_draws: u64,
+    pub entities: FoundationCheckpoint,
+    pub flags: i64,
+    pub skill: i32,
+    pub cvars: Vec<(String, String)>,
+}
+
+/// `Q2MonsterAdmission` adapter: resolves the selected definition for
+/// an authored classname and records admitted replacements for the sim
+/// to admit into `SelectedMonsters` (the `admitQ2` leg).
+pub struct SimQ2MonsterAdmission {
+    table: Vec<(String, CatalogDefinition)>,
+    admitted: Rc<RefCell<Vec<AdmittedMonster>>>,
+}
+
+/// One admitted replacement observed through `Q2MonsterAdmission`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmittedMonster {
+    pub slot: u32,
+    pub generation: u32,
+    pub ordinal: i32,
+    pub classname: String,
+    pub fields: HashMap<String, String>,
+    pub definition: CatalogDefinition,
+}
+
+/// Q1 monster movement services (`Q1MonsterMoveServices` in
+/// `movement/q1/monsters.ts`): trace/contents over the installed map
+/// hull, state over a seeded table. Writes land in the table; the
+/// host drains them onto the live Q1 entity (`apply_monster_movement`)
+/// because the TS `bodies`/`physics`/`actorExecutions` owners are not
+/// carried by this shell.
+pub struct SimMonsterMovementServices {
+    hull: Option<Q1Hull>,
+    states: HashMap<String, MonsterState>,
+    random: u64,
+}
+
+impl SimMonsterMovementServices {
+    pub fn new(hull: Option<Q1Hull>, states: HashMap<String, MonsterState>, seed: u64) -> Self {
+        Self {
+            hull,
+            states,
+            random: if seed == 0 { 1 } else { seed },
+        }
+    }
+
+    pub fn states(&self) -> &HashMap<String, MonsterState> {
+        &self.states
+    }
+
+    fn vec3(origin: [f64; 3]) -> Vec3 {
+        Vec3 {
+            x: origin[0] as f32,
+            y: origin[1] as f32,
+            z: origin[2] as f32,
+        }
+    }
+}
+
+impl MonsterServices for SimMonsterMovementServices {
+    fn trace(
+        &self,
+        _actor: &str,
+        start: [f64; 3],
+        end: [f64; 3],
+        bounds: Option<&quake_movement::hull::Bounds>,
+    ) -> MonsterTrace {
+        let Some(hull) = &self.hull else {
+            return MonsterTrace {
+                fraction: 1.0,
+                all_solid: false,
+                start_solid: false,
+                end,
+                hit: false,
+            };
+        };
+        let movement_bounds = bounds.cloned().unwrap_or(quake_movement::hull::Bounds {
+            min: [0.0; 3],
+            max: [0.0; 3],
+        });
+        let contact_bounds = quake_contracts::math::Bounds {
+            min: Self::vec3(movement_bounds.min),
+            max: Self::vec3(movement_bounds.max),
+        };
+        let result = if bounds.is_none() {
+            trace_point(hull, Self::vec3(start), Self::vec3(end))
+        } else {
+            trace_hull(hull, Self::vec3(start), Self::vec3(end), &contact_bounds)
+        };
+        MonsterTrace {
+            fraction: result.fraction as f64,
+            all_solid: result.allsolid,
+            start_solid: result.startsolid,
+            end: [
+                result.endpos.x as f64,
+                result.endpos.y as f64,
+                result.endpos.z as f64,
+            ],
+            hit: result.fraction < 1.0,
+        }
+    }
+
+    fn point_contents(&self, _actor: &str, point: [f64; 3]) -> i32 {
+        let Some(hull) = &self.hull else {
+            return 0;
+        };
+        hull_point_contents(hull, Self::vec3(point))
+    }
+
+    fn read(&self, actor: &str) -> Option<MonsterState> {
+        self.states.get(actor).cloned()
+    }
+
+    fn read_target(&self, actor: &str) -> Option<MonsterTarget> {
+        self.states.get(actor).map(|state| MonsterTarget {
+            origin: state.origin,
+            absolute_bounds: state.absolute_bounds,
+        })
+    }
+
+    fn write(&mut self, actor: &str, state: MonsterState) {
+        self.states.insert(actor.to_string(), state);
+    }
+
+    fn link(&mut self, _actor: &str, _touch_triggers: bool) {}
+
+    fn next_integer(&mut self) -> i32 {
+        let mut next = self.random;
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        self.random = next;
+        (next & 0x7fff_ffff) as i32
+    }
+}
+
+/// Adapter `SelectedMonsterBehavior` recording attaches for the sim to
+/// attach into the monster source (`attachMonster`). Placement and
+/// enemy legs are served by the sim's monster admission.
+pub struct SimMonsterBehavior {
+    attached: Vec<(u32, CatalogDefinition)>,
+}
+
+impl SimMonsterBehavior {
+    pub fn new() -> Self {
+        Self {
+            attached: Vec::new(),
+        }
+    }
+
+    pub fn attached(&self) -> &[(u32, CatalogDefinition)] {
+        &self.attached
+    }
+
+    pub fn take_attached(&mut self) -> Vec<(u32, CatalogDefinition)> {
+        std::mem::take(&mut self.attached)
+    }
+}
+
+impl SimMonsterBehaviorTrait for SimMonsterBehavior {
+    fn attach(&mut self, slot: u32, definition: &CatalogDefinition) -> Result<(), String> {
+        self.attached.push((slot, definition.clone()));
+        Ok(())
+    }
+
+    fn validate_placement(
+        &self,
+        _slot: u32,
+        _definition: &CatalogDefinition,
+        _relocated: Option<quake_contracts::math::Vec3>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn placement_ready(&self, _slot: u32) -> bool {
+        true
+    }
+
+    fn enemy(&self, _slot: u32) -> Option<u32> {
+        None
+    }
+
+    fn old_enemy(&self, _slot: u32) -> Option<u32> {
+        None
+    }
+
+    fn set_route(&mut self, _slot: u32, _goal: Option<u32>, _pause_until: f64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&mut self, _slot: u32, _activator: Option<u32>) {}
+}
+
+/// Adapter `MonsterMapHost` over a frozen sim snapshot (origins,
+/// liveness, definitions). Mission legs that need live bodies are
+/// no-ops here; the sim owns the live legs.
+#[derive(Clone, Debug, Default)]
+pub struct SimMonsterHost {
+    pub origins: HashMap<u32, quake_contracts::math::Vec3>,
+    pub live: HashSet<u32>,
+    pub definitions: HashMap<u32, String>,
+    pub provider: String,
+    pub now_seconds: f64,
+    pub frame_seconds: f64,
+}
+
+impl SimMonsterMapHost for SimMonsterHost {
+    fn bodies_origin(&self, slot: u32) -> Option<quake_contracts::math::Vec3> {
+        self.origins.get(&slot).copied()
+    }
+
+    fn link_body(&mut self, _slot: u32) {}
+
+    fn set_can_take_damage(&mut self, _slot: u32, _value: bool) {}
+
+    fn now(&self) -> f64 {
+        self.now_seconds
+    }
+
+    fn frame_seconds(&self) -> f64 {
+        self.frame_seconds
+    }
+
+    fn is_live(&self, slot: u32) -> bool {
+        self.live.contains(&slot)
+    }
+
+    fn entity_classname(&self, _slot: u32) -> Option<String> {
+        None
+    }
+
+    fn entity_targetname(&self, _slot: u32) -> Option<String> {
+        None
+    }
+
+    fn pick_target(&self, _name: &str) -> Option<crate::monsters_sim::MonsterTarget> {
+        None
+    }
+
+    fn find_targets(&self, _name: &str) -> Vec<crate::monsters_sim::MonsterTarget> {
+        Vec::new()
+    }
+
+    fn targets_named(&self, _name: &str) -> Vec<crate::monsters_sim::MonsterTarget> {
+        Vec::new()
+    }
+
+    fn set_targetname(&mut self, _slot: u32, _targetname: &str) {}
+
+    fn provider(&self) -> String {
+        self.provider.clone()
+    }
+
+    fn observe_definition(&self, slot: u32) -> Option<String> {
+        self.definitions.get(&slot).cloned()
+    }
+
+    fn place_triggered(&mut self, _slot: u32) {}
+
+    fn use_targets(&mut self, _slot: u32, _attacker: Option<u32>) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn drop_monster_item(&mut self, _slot: u32, _item: &str) {}
+
+    fn emit_monster_killed(&mut self, _slot: u32, _total: u32, _found: u32) {}
+}
+
 /// Composed simulation: options plus the selected runtime and the live
 /// content/guest state that `tick` advances. `map_entities` is the
 /// installed map/BSP entity source (see `install_map_entities`); when
@@ -619,6 +1267,31 @@ pub struct SharedSimulation {
     shared_travel_applied: HashSet<ActorId>,
     travel: Option<SimulationTravel>,
     original_save_candidate: bool,
+    // Monster / foreign-world method group (runtime.ts depth):
+    // selected-monster sources per provider, mission table, authored
+    // admission, foreign adjuncts, guest-monster projection state.
+    monster_sources: HashMap<String, SelectedMonsterSource>,
+    monster_missions: HashMap<u32, MonsterMission>,
+    monster_links: HashMap<u32, MonsterLink>,
+    monster_origins: HashMap<u32, ([f64; 3], [f64; 3])>,
+    selected_monsters: Option<SimSelectedMonsters>,
+    enemies: Option<RecipeEnemies>,
+    foreign_world: Option<ForeignQ2Adjunct>,
+    foreign_q1_world: Option<ForeignQ1Adjunct>,
+    guest_adjunct: Option<GuestMonsterAdjunct>,
+    guest_plan_cache: HashMap<String, GuestMonsterPlan>,
+    guest_monster_proxy: Option<GuestMonsterProxy>,
+    guest_monsters_admitted: bool,
+    pending_guest_monster_report: Option<String>,
+    q2_admitted: Option<Rc<RefCell<Vec<AdmittedMonster>>>>,
+    monster_movement_states: HashMap<String, MonsterState>,
+}
+
+/// Live handle of one sim monster slot inside its monster source.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MonsterLink {
+    Q1(u64),
+    Q2(ActorId),
 }
 
 fn spawn_synthetic_q1(
@@ -848,6 +1521,21 @@ impl SharedSimulation {
             shared_travel_applied: HashSet::new(),
             travel: None,
             original_save_candidate: false,
+            monster_sources: HashMap::new(),
+            monster_missions: HashMap::new(),
+            monster_links: HashMap::new(),
+            monster_origins: HashMap::new(),
+            selected_monsters: None,
+            enemies: None,
+            foreign_world: None,
+            foreign_q1_world: None,
+            guest_adjunct: None,
+            guest_plan_cache: HashMap::new(),
+            guest_monster_proxy: None,
+            guest_monsters_admitted: false,
+            pending_guest_monster_report: None,
+            q2_admitted: None,
+            monster_movement_states: HashMap::new(),
         })
     }
 
@@ -2365,6 +3053,10 @@ impl SharedSimulation {
                     if let Some(mod_shell) = &mut self.native_mod {
                         native_mod_tick(mod_shell)?;
                     }
+                    self.drain_q2_admitted().ok();
+                    self.run_guest_monsters();
+                    self.begin_foreign_world_frame(self.sim_ms, true);
+                    self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
                     self.emit_owned_print("guest frame");
@@ -2384,6 +3076,8 @@ impl SharedSimulation {
                             .map_err(|e| format!("Q1 step_time failed: {e}"))?;
                         q1.game.frame_seconds = 0.016;
                     }
+                    self.begin_foreign_world_frame(self.sim_ms, true);
+                    self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
                     self.emit_owned_print(&format!(
@@ -2404,6 +3098,8 @@ impl SharedSimulation {
                         q2.host_mut().now = self.sim_ms / 1000.0;
                         q2.step(1);
                     }
+                    self.begin_foreign_world_frame(self.sim_ms, true);
+                    self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
                     self.emit_owned_print(&format!(
@@ -2473,6 +3169,8 @@ impl SharedSimulation {
                     if self.qvm_world.is_some() {
                         self.step_guest_worlds(16)?;
                     }
+                    self.begin_foreign_world_frame(self.sim_ms, true);
+                    self.begin_foreign_q1_world_frame(true);
                     self.step_client_physics(0.016);
                     self.step_foreign_frame();
                     self.emit_owned_print(&format!(
@@ -5867,6 +6565,1974 @@ pub struct QvmLocalInput {
     pub client: i32,
     pub owns_seat: bool,
     pub actor_matches: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Monster / foreign-world free helpers.
+// ---------------------------------------------------------------------------
+
+/// Lowercase hook for campaign/edition token scans.
+fn monster_slug(value: &str) -> String {
+    value.to_ascii_lowercase()
+}
+
+/// First known campaign token in `text` (TS parses the `campaign`
+/// field of the mount content id; the shell scans recipe/map strings).
+fn campaign_token(text: &str) -> Option<String> {
+    const CAMPAIGNS: &[&str] = &[
+        "xatrix", "rogue", "mg2", "n64", "baseq2", "hipnotic", "dopa", "mg1", "mg3", "ctf", "id1",
+    ];
+    let slug = monster_slug(text);
+    let mut best: Option<(usize, &str)> = None;
+    for token in CAMPAIGNS {
+        if let Some(index) = slug.find(token) {
+            if best.is_none_or(|(at, _)| index < at) {
+                best = Some((index, token));
+            }
+        }
+    }
+    best.map(|(_, token)| token.to_string())
+}
+
+/// Edition token for content strings (`rerelease` iff present).
+fn edition_token(text: &str) -> String {
+    if monster_slug(text).contains("rerelease") {
+        "rerelease".to_string()
+    } else {
+        "classic".to_string()
+    }
+}
+
+/// Parse an authored `origin`/`angle` vector (`parseVector`).
+fn parse_vector(text: &str) -> [f64; 3] {
+    let mut values = text.split_whitespace().filter_map(|part| part.parse::<f64>().ok());
+    let x = values.next().unwrap_or(0.0);
+    let y = values.next().unwrap_or(0.0);
+    let z = values.next().unwrap_or(0.0);
+    [x, y, z]
+}
+
+/// Recipe target → catalog definition (`MonsterDefinitionReference`
+/// flat form used by `monster_catalog`/`monsters_sim`).
+fn target_to_catalog(target: &MonsterSelectionTarget) -> Option<CatalogDefinition> {
+    match target {
+        MonsterSelectionTarget::Native { .. } => None,
+        MonsterSelectionTarget::Source { source, classname } => Some(CatalogDefinition {
+            content: source.content.clone(),
+            provider: source.provider.clone(),
+            classname: classname.clone(),
+        }),
+    }
+}
+
+/// `selectedMonsterDefinitions` over the recipe enemy selection.
+fn selected_catalog_definitions(selection: &RecipeEnemies) -> Vec<CatalogDefinition> {
+    let RecipeEnemies::Replace { default, by_classname } = selection else {
+        return Vec::new();
+    };
+    let mut definitions = Vec::new();
+    if let Some(definition) = target_to_catalog(default) {
+        definitions.push(definition);
+    }
+    for (_, target) in by_classname {
+        if let Some(definition) = target_to_catalog(target) {
+            definitions.push(definition);
+        }
+    }
+    definitions
+}
+
+/// Recipe selection → `monsters_sim` selection (same default/override
+/// shape; native targets become vanilla).
+fn sim_selection_of(selection: &RecipeEnemies) -> crate::monsters_sim::EnemySelection {
+    let RecipeEnemies::Replace { default, by_classname } = selection else {
+        return crate::monsters_sim::EnemySelection::default();
+    };
+    let convert = |target: &MonsterSelectionTarget| -> SimSelectionEntry {
+        match target_to_catalog(target) {
+            Some(definition) => SimSelectionEntry::Selected(definition),
+            None => SimSelectionEntry::Vanilla,
+        }
+    };
+    let mut overrides: HashMap<String, SimSelectionEntry> = HashMap::new();
+    for (classname, target) in by_classname {
+        overrides.insert(classname.clone(), convert(target));
+    }
+    crate::monsters_sim::EnemySelection {
+        default: convert(default),
+        by_classname: overrides,
+    }
+}
+
+/// Registered monster source table (`monsterSources` in
+/// `content/monsters/definitions.ts`): Q1 + Q2 base sources.
+fn monster_source_table() -> Vec<MonsterSourceDefinition> {
+    let mut table = q1_monster_sources::q1_monster_sources();
+    table.extend(q2_monster_sources::q2_monster_sources());
+    table
+}
+
+/// Intern a string for `Q2MonsterDefinition`'s `&'static str` fields.
+/// Selected Q2 contents lack these in the shell definition table, so
+/// they are interned on first lookup (one leak per classname).
+fn intern_static(value: &str) -> &'static str {
+    Box::leak(value.to_string().into_boxed_str()) as &'static str
+}
+
+/// Q2 definition for admission: the foundation table row when present,
+/// else a synthesized row (health 100) for expansion-only classnames
+/// the shell foundation does not register.
+fn q2_definition_for(classname: &str, rerelease: bool) -> Q2MonsterDefinition {
+    let table = q2_all_monster_definitions(rerelease);
+    if let Some(existing) = table.iter().find(|entry| entry.classname == classname) {
+        return existing.clone();
+    }
+    let kind = classname.strip_prefix("monster_").unwrap_or(classname);
+    Q2MonsterDefinition {
+        classname: intern_static(classname),
+        kind: intern_static(kind),
+        model: "",
+        health: 100.0,
+        gib_health: -50.0,
+        mass: 100.0,
+        bounds_min: [-16.0, -16.0, -24.0],
+        bounds_max: [16.0, 16.0, 32.0],
+        scale: 1.0,
+        initial_move: "stand",
+        has_melee: true,
+        has_ranged: true,
+        blind_fire: false,
+        skin: 0,
+        count: 0,
+        expansion: None,
+    }
+}
+
+impl Q2MonsterAdmission for SimQ2MonsterAdmission {
+    fn resolve(
+        &self,
+        classname: &str,
+        _fields: &Q2SpawnFields,
+    ) -> Option<Q2MonsterDefinition> {
+        self.table
+            .iter()
+            .find(|(name, _)| name == classname)
+            .map(|(name, _)| q2_definition_for(name, false))
+    }
+
+    fn spawn(
+        &self,
+        actor: &ActorId,
+        fields: &Q2SpawnFields,
+        definition: &Q2MonsterDefinition,
+    ) {
+        let catalog = self
+            .table
+            .iter()
+            .find(|(name, _)| name == definition.classname)
+            .map(|(_, definition)| definition.clone())
+            .unwrap_or(CatalogDefinition {
+                content: String::new(),
+                provider: "q2:monsters".to_string(),
+                classname: definition.classname.to_string(),
+            });
+        let mut values = HashMap::new();
+        for (key, value) in &fields.values {
+            values.insert(key.clone(), value.clone());
+        }
+        self.admitted.borrow_mut().push(AdmittedMonster {
+            slot: actor.slot(),
+            generation: actor.generation(),
+            ordinal: if fields.ordinal == usize::MAX {
+                -1
+            } else {
+                fields.ordinal as i32
+            },
+            classname: fields.classname.clone(),
+            fields: values,
+            definition: catalog,
+        });
+    }
+}
+
+/// `Q1_Q2_SUPPLY_PROFILE` built from the `q1-q2-supply` tables.
+fn q1_q2_profile() -> PickupSupplyProfile {
+    let row = |source: &str, destinations: &[&str]| PickupAmmoDestination {
+        source: source.to_string(),
+        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+    };
+    PickupSupplyProfile {
+        id: "composition:q1-q2-supply".to_string(),
+        ammo: Q1_Q2_AMMO
+            .iter()
+            .map(|(source, destinations)| row(source, destinations))
+            .collect(),
+        weapon_owners: Vec::new(),
+        ammo_owners: Vec::new(),
+        weapons: Q1_Q2_WEAPONS
+            .iter()
+            .map(|(source, destinations)| row(source, destinations))
+            .collect(),
+    }
+}
+
+/// `Q1_Q3_SUPPLY_PROFILE` built from the `q1-q3-supply` tables.
+fn q1_q3_profile() -> PickupSupplyProfile {
+    let row = |source: &str, destinations: &[&str]| PickupAmmoDestination {
+        source: source.to_string(),
+        destinations: destinations.iter().map(|item| (*item).to_string()).collect(),
+    };
+    PickupSupplyProfile {
+        id: "composition:q1-q3-supply".to_string(),
+        ammo: Q1_Q3_AMMO
+            .iter()
+            .map(|(source, destinations)| row(source, destinations))
+            .collect(),
+        weapon_owners: Vec::new(),
+        ammo_owners: Vec::new(),
+        weapons: Q1_Q3_WEAPONS
+            .iter()
+            .map(|(source, destinations)| row(source, destinations))
+            .collect(),
+    }
+}
+
+/// `composition:q1-creature-q1-supply` identity profile from
+/// `selectedCreaturePickups` (all destinations are the source itself).
+fn q1_creature_identity_profile() -> PickupSupplyProfile {
+    let identity = |item: &str| PickupAmmoDestination {
+        source: item.to_string(),
+        destinations: vec![item.to_string()],
+    };
+    let ammo_sources: Vec<&str> = Q1_Q3_AMMO.iter().map(|(source, _)| *source).collect();
+    PickupSupplyProfile {
+        id: "composition:q1-creature-q1-supply".to_string(),
+        ammo: ammo_sources.iter().map(|source| identity(source)).collect(),
+        weapon_owners: Vec::new(),
+        ammo_owners: Vec::new(),
+        weapons: Q1_BASE_WEAPONS
+            .iter()
+            .map(|weapon| identity(&format!("q1:weapon/{weapon}")))
+            .collect(),
+    }
+}
+
+/// Static miss trace for the monster admission seam (no map hull
+/// installed at construction time).
+fn miss_trace() -> SceneTraceResult {
+    SceneTraceResult::Q1 {
+        fields: TraceFields {
+            fraction: 1.0,
+            end: Vec3::default(),
+            start_solid: false,
+            all_solid: false,
+            contact: TraceContact::None,
+            hit: TraceHit::None,
+        },
+        in_open: true,
+        in_water: false,
+        source_plane: quake_contracts::math::Plane::default(),
+        surface_flags: None,
+        contents: Some(0),
+    }
+}
+
+/// Scene trace for the monster admission seam: collision-hull trace
+/// converted to the `scene_trace` result shape. The source plane of
+/// the collision hit is not recovered (defaults) because the hull
+/// trace does not return it.
+fn scene_trace_for(hull: Option<&Q1Hull>, query: &TraceQuery) -> SceneTraceResult {
+    let Some(hull) = hull else {
+        return miss_trace();
+    };
+    let collision = match &query.shape {
+        TraceShape::Point => trace_point(hull, query.start, query.end),
+        TraceShape::Box { bounds } | TraceShape::Capsule { bounds } => {
+            trace_hull(hull, query.start, query.end, bounds)
+        }
+    };
+    SceneTraceResult::Q1 {
+        fields: TraceFields {
+            fraction: collision.fraction,
+            end: collision.endpos,
+            start_solid: collision.startsolid,
+            all_solid: collision.allsolid,
+            contact: TraceContact::None,
+            hit: TraceHit::None,
+        },
+        in_open: collision.in_open,
+        in_water: collision.in_water,
+        source_plane: quake_contracts::math::Plane::default(),
+        surface_flags: collision.surface_flags,
+        contents: Some(collision.contents),
+    }
+}
+
+/// Live Q1 actor → movement state (`Q1MonsterMoveState` read leg).
+fn q1_actor_state(entity: &quake_content::q1_entity::Q1Actor) -> MonsterState {
+    MonsterState {
+        origin: entity.origin,
+        angles: entity.angles,
+        bounds: quake_movement::hull::Bounds {
+            min: entity.bounds_min,
+            max: entity.bounds_max,
+        },
+        absolute_bounds: quake_movement::hull::Bounds {
+            min: [
+                entity.origin[0] + entity.bounds_min[0],
+                entity.origin[1] + entity.bounds_min[1],
+                entity.origin[2] + entity.bounds_min[2],
+            ],
+            max: [
+                entity.origin[0] + entity.bounds_max[0],
+                entity.origin[1] + entity.bounds_max[1],
+                entity.origin[2] + entity.bounds_max[2],
+            ],
+        },
+        flags: entity.movement_flags,
+        on_actor_ground: entity.ground.is_some(),
+        ideal_yaw: entity.ideal_yaw,
+        yaw_speed: entity.yaw_speed,
+        enemy: entity.monster_enemy.map(|token| token.to_string()),
+    }
+}
+
+/// Movement state → live Q1 actor (`Q1MonsterMoveState` write leg).
+fn apply_q1_actor_state(entity: &mut quake_content::q1_entity::Q1Actor, state: &MonsterState) {
+    entity.origin = state.origin;
+    entity.angles = state.angles;
+    entity.movement_flags = state.flags;
+    entity.ideal_yaw = state.ideal_yaw;
+    entity.yaw_speed = state.yaw_speed;
+}
+
+/// Static default body for the monster admission seam.
+fn default_monster_body() -> BodyState {
+    BodyState {
+        origin: Vec3::default(),
+        angles: Vec3::default(),
+        velocity: Vec3::default(),
+        bounds: quake_contracts::math::Bounds {
+            min: quake_contracts::math::vec3(-16.0, -16.0, -24.0),
+            max: quake_contracts::math::vec3(16.0, 16.0, 32.0),
+        },
+        ground: None,
+    }
+}
+
+impl SharedSimulation {
+    /// Install the recipe enemy selection (`recipe.enemies`) the
+    /// monster group plans against.
+    pub fn set_enemy_selection(&mut self, enemies: Option<RecipeEnemies>) {
+        self.enemies = enemies;
+    }
+
+    /// Authored map family for admission (`options.world.kind`):
+    /// derived from the map/source/recipe strings because the shell
+    /// carries no `world.kind` record.
+    fn authored_world_kind(&self) -> &'static str {
+        let marker = monster_slug(&format!(
+            "{} {} {} {}",
+            self.options.map,
+            self.options.recipe,
+            self.map_source_name.as_deref().unwrap_or(""),
+            self.runtime.product
+        ));
+        if marker.contains("baseq3") || marker.contains("q3") {
+            "q3"
+        } else if marker.contains("baseq2") || marker.contains("xatrix") || marker.contains("mg2")
+            || marker.contains("n64") || marker.contains("q2")
+        {
+            "q2"
+        } else if marker.contains("hipnotic")
+            || marker.contains("dopa")
+            || marker.contains("mg1")
+            || marker.contains("mg3")
+            || marker.contains("ctf")
+            || marker.contains("id1")
+            || marker.contains("q1")
+        {
+            "q1"
+        } else {
+            match self.runtime.kind {
+                SourceRuntimeKind::Q2
+                | SourceRuntimeKind::Q2NativeClassic
+                | SourceRuntimeKind::Q2NativeRerelease => "q2",
+                SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => "q3",
+                _ => "q1",
+            }
+        }
+    }
+
+    /// Map entities provider family (`providerFamily` over the map
+    /// entities provider): derived from the recipe string prefix.
+    fn map_provider_family(&self) -> &'static str {
+        let recipe = monster_slug(&self.options.recipe);
+        if recipe.starts_with("q2") || recipe.contains("baseq2") || recipe.contains("xatrix") {
+            "q2"
+        } else if recipe.starts_with("q3") || recipe.contains("baseq3") {
+            "q3"
+        } else {
+            "q1"
+        }
+    }
+
+    /// Opaque map content carrying edition/campaign tokens
+    /// (`recipe.map.entities.content`).
+    fn map_content(&self) -> String {
+        self.options.recipe.clone()
+    }
+
+    /// Whether the primary source is a TS program (`tsPrimary`).
+    fn ts_primary(&self) -> bool {
+        !self.runtime.is_guest()
+    }
+
+    /// `foreignQ2Identity`: adjunct identity for a foreign Q2 map.
+    pub fn foreign_q2_identity(&self) -> Option<ForeignQ2Identity> {
+        if self.authored_world_kind() != "q2" || !self.ts_primary() {
+            return None;
+        }
+        if self.map_provider_family() == "q2" {
+            return None;
+        }
+        let content = self.map_content();
+        let haystack = format!("{} {} {}", content, self.options.map, self.runtime.product);
+        let edition = edition_token(&haystack);
+        let campaign = campaign_token(&haystack).unwrap_or_else(|| "baseq2".to_string());
+        let program = match campaign.as_str() {
+            "xatrix" => "xatrix",
+            "rogue" => "rogue",
+            "mg2" | "n64" => "mg2",
+            _ => "baseq2",
+        };
+        let edition = if edition == "rerelease" && program != "xatrix" && program != "rogue" {
+            "rerelease"
+        } else if campaign == "mg2" || campaign == "n64" {
+            "rerelease"
+        } else {
+            edition.as_str()
+        };
+        Some(ForeignQ2Identity {
+            reference: ContentProviderReference {
+                provider: format!("q2:source/{edition}/{program}"),
+                content,
+            },
+            edition: edition.to_string(),
+            program: program.to_string(),
+        })
+    }
+
+    /// `foreignQ1Identity`: adjunct identity for a foreign Q1 map.
+    pub fn foreign_q1_identity(&self) -> Option<ForeignQ1Identity> {
+        if self.authored_world_kind() != "q1" || !self.ts_primary() {
+            return None;
+        }
+        if self.map_provider_family() == "q1" {
+            return None;
+        }
+        let content = self.map_content();
+        let haystack = format!("{} {} {}", content, self.options.map, self.runtime.product);
+        let edition = edition_token(&haystack);
+        let campaign = campaign_token(&haystack).unwrap_or_else(|| "id1".to_string());
+        let program = match campaign.as_str() {
+            "hipnotic" | "rogue" | "dopa" | "mg1" | "mg3" | "ctf" => campaign.as_str(),
+            _ => "id1",
+        };
+        Some(ForeignQ1Identity {
+            reference: ContentProviderReference {
+                provider: format!("q1:source/{edition}/{program}"),
+                content,
+            },
+            edition,
+            program: program.to_string(),
+        })
+    }
+
+    /// `foreignAdjunctIdentity`: the single adjunct this launch needs.
+    pub fn foreign_adjunct_identity(&self) -> Option<ForeignAdjunctIdentity> {
+        if let Some(q2) = self.foreign_q2_identity() {
+            return Some(ForeignAdjunctIdentity::Q2(q2));
+        }
+        self.foreign_q1_identity()
+            .map(ForeignAdjunctIdentity::Q1)
+    }
+
+    /// `monsterSourceFor`: the per-provider selected-monster source,
+    /// created on first use and cached by provider. Returns the
+    /// provider key (callers read it back through
+    /// [`SharedSimulation::monster_source`]).
+    pub fn monster_source_for(&mut self, definition: &CatalogDefinition) -> Result<String, String> {
+        let provider = definition.provider.clone();
+        if self.monster_sources.contains_key(&provider) {
+            return Ok(provider);
+        }
+        let table = monster_source_table();
+        let registered = catalog_monster_source(&table, definition)?;
+        let reference = ContentProviderReference {
+            provider: provider.clone(),
+            content: definition.content.clone(),
+        };
+        let random = MonsterRandom::new(self.options.seed);
+        let source = if registered.family == "q1" {
+            let mut game = Q1EntityServices::default();
+            game.skill = i32::from(self.options.skill);
+            game.deathmatch = 0;
+            game.coop = self.options.mode == "coop";
+            game.gravity = 800.0;
+            game.max_clients = self.options.max_clients as u32;
+            register_foundation_callbacks(&mut game)?;
+            if registered.program == "mg3" {
+                let token = game.create("worldspawn", None, None);
+                game.world_token = Some(token);
+            }
+            SelectedMonsterSource::Q1 {
+                reference,
+                edition: registered.edition.clone(),
+                program: registered.program.clone(),
+                game,
+                clock: MonsterClock::fresh(),
+                random,
+                pickup_admission: Some(self.selected_creature_pickups()?),
+            }
+        } else {
+            let edition = if registered.edition == "rerelease" {
+                Q2Edition::Rerelease
+            } else {
+                Q2Edition::Classic
+            };
+            let (game, selection) = create_selected_q2_monster_modules(
+                edition,
+                &registered.program,
+                i32::from(self.options.skill),
+                self.options.max_clients as i32,
+                &self.options.map,
+            );
+            let packs = selection
+                .packs
+                .iter()
+                .map(|pack| pack.name().to_string())
+                .collect::<Vec<_>>();
+            SelectedMonsterSource::Q2 {
+                reference,
+                edition: registered.edition.clone(),
+                program: registered.program.clone(),
+                game,
+                clock: MonsterClock::fresh(),
+                random,
+                packs,
+                rerelease: selection.rerelease,
+            }
+        };
+        self.monster_sources.insert(provider.clone(), source);
+        Ok(provider)
+    }
+
+    /// Cached selected-monster source for a provider.
+    pub fn monster_source(&self, provider: &str) -> Option<&SelectedMonsterSource> {
+        self.monster_sources.get(provider)
+    }
+
+    /// `createForeignQ2World`: build the authored-family Q2 adjunct.
+    pub fn create_foreign_q2_world(&mut self) -> Result<(), String> {
+        if self.foreign_world.is_some() {
+            return Ok(());
+        }
+        let Some(identity) = self.foreign_q2_identity() else {
+            return Ok(());
+        };
+        let edition = if identity.edition == "rerelease" {
+            Q2Edition::Rerelease
+        } else {
+            Q2Edition::Classic
+        };
+        let game = ForeignQ2World::new(
+            edition,
+            &identity.program,
+            i32::from(self.options.skill),
+            self.options.max_clients as i32,
+            &self.options.map,
+            800.0,
+        );
+        self.foreign_world = Some(ForeignQ2Adjunct {
+            reference: identity.reference,
+            edition: identity.edition,
+            program: identity.program,
+            game,
+            clock: MonsterClock::fresh(),
+            random: MonsterRandom::new(self.options.seed),
+        });
+        Ok(())
+    }
+
+    /// `createForeignQ1World`: build the authored-family Q1 adjunct
+    /// with campaign flags, skill, and cvar defaults.
+    pub fn create_foreign_q1_world(&mut self) -> Result<(), String> {
+        if self.foreign_q1_world.is_some() {
+            return Ok(());
+        }
+        let Some(identity) = self.foreign_q1_identity() else {
+            return Ok(());
+        };
+        let program = match identity.program.as_str() {
+            "hipnotic" => ForeignQ1Program::Hipnotic,
+            "rogue" => ForeignQ1Program::Rogue,
+            "dopa" => ForeignQ1Program::Dopa,
+            "mg1" => ForeignQ1Program::Mg1,
+            "mg3" => ForeignQ1Program::Mg3,
+            _ => ForeignQ1Program::Id1,
+        };
+        let game = ForeignQ1World::new(
+            program,
+            i32::from(self.options.skill),
+            self.options.max_clients as u32,
+            program == ForeignQ1Program::Id1,
+        )?;
+        let cvars = vec![
+            ("skill".to_string(), self.options.skill.to_string()),
+            (
+                "deathmatch".to_string(),
+                if self.options.mode == "deathmatch" {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "coop".to_string(),
+                if self.options.mode == "coop" {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            ("teamplay".to_string(), "0".to_string()),
+            ("sv_gravity".to_string(), "800".to_string()),
+            ("sv_maxspeed".to_string(), "320".to_string()),
+            ("samelevel".to_string(), "0".to_string()),
+            ("timelimit".to_string(), "0".to_string()),
+            ("fraglimit".to_string(), "0".to_string()),
+            ("gamecfg".to_string(), "0".to_string()),
+            ("sv_cheats".to_string(), "0".to_string()),
+            ("footsteps".to_string(), "1".to_string()),
+        ];
+        self.foreign_q1_world = Some(ForeignQ1Adjunct {
+            reference: identity.reference,
+            edition: identity.edition,
+            skill: i32::from(self.options.skill),
+            program: identity.program,
+            game,
+            clock: MonsterClock::fresh(),
+            random: MonsterRandom::new(self.options.seed),
+            flags: 0,
+            cvars,
+        });
+        Ok(())
+    }
+
+    /// `createForeignWorld`: build whichever adjunct this launch needs.
+    pub fn create_foreign_world(&mut self) -> Result<(), String> {
+        self.create_foreign_q2_world()?;
+        self.create_foreign_q1_world()?;
+        Ok(())
+    }
+
+    /// `spawnForeignWorld`: spawn the primary's unclaimed authored
+    /// ordinals in the adjunct. On the Q3-primary lane, guest-monster
+    /// replacements are excluded; otherwise the adjunct foundation's
+    /// own monster admission resolves them.
+    pub fn spawn_foreign_world(
+        &mut self,
+        ordinals: &[usize],
+        text: &str,
+    ) -> Result<(), String> {
+        let guest_lane = matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm
+        );
+        if let Some(edition) = self
+            .foreign_world
+            .as_ref()
+            .map(|foreign| foreign.edition.clone())
+        {
+            let mut replaced: HashSet<usize> = HashSet::new();
+            if guest_lane {
+                let source_text = self
+                    .map_entities
+                    .clone()
+                    .unwrap_or_else(|| text.to_string());
+                if let Some(plan) = self.guest_monster_plan(&source_text, &edition)? {
+                    replaced.extend(plan.replacements.iter().map(|entry| entry.ordinal));
+                }
+            }
+            let keep: HashSet<usize> = ordinals
+                .iter()
+                .copied()
+                .filter(|ordinal| !replaced.contains(ordinal))
+                .collect();
+            if keep.is_empty() {
+                return Ok(());
+            }
+            let foreign = self.foreign_world.as_mut().expect("checked above");
+            let report = foreign
+                .game
+                .game
+                .load_with_keep(text, Some(&keep))?;
+            if !report.unsupported_classnames.is_empty() {
+                let mut unsupported = report.unsupported_classnames.clone();
+                unsupported.sort();
+                unsupported.dedup();
+                return Err(format!(
+                    "Unimplemented authored foreign spawns: {}",
+                    unsupported.join(", ")
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(edition) = self
+            .foreign_q1_world
+            .as_ref()
+            .map(|foreign| foreign.edition.clone())
+        {
+            let mut replaced: HashSet<usize> = HashSet::new();
+            if guest_lane {
+                let source_text = self
+                    .map_entities
+                    .clone()
+                    .unwrap_or_else(|| text.to_string());
+                if let Some(plan) = self.guest_monster_plan(&source_text, &edition)? {
+                    replaced.extend(plan.replacements.iter().map(|entry| entry.ordinal));
+                }
+            }
+            let keep: HashSet<usize> = ordinals
+                .iter()
+                .copied()
+                .filter(|ordinal| !replaced.contains(ordinal))
+                .collect();
+            if keep.is_empty() {
+                return Ok(());
+            }
+            let parsed = quake_formats::parse_q1_entities(text)?;
+            let map_name = self.options.map.clone();
+            let foreign = self.foreign_q1_world.as_mut().expect("checked above");
+            let report = foreign.game.game.spawn_entities(&parsed, &[], &map_name)?;
+            if !report.foreign.is_empty() {
+                let mut unsupported: Vec<String> =
+                    report.foreign.iter().map(|entry| entry.classname.clone()).collect();
+                unsupported.sort();
+                unsupported.dedup();
+                return Err(format!(
+                    "Unimplemented authored foreign spawns: {}",
+                    unsupported.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// `attachMonster`: attach one selected monster to its source and
+    /// spawn it. Idempotent for load-admitted slots: the foundation
+    /// entity already exists, only the mission is recorded.
+    pub fn attach_monster(
+        &mut self,
+        slot: u32,
+        definition: &CatalogDefinition,
+        mission: MonsterMission,
+    ) -> Result<(), String> {
+        let provider = self.monster_source_for(definition)?;
+        self.monster_missions.insert(slot, mission);
+        if self.monster_links.contains_key(&slot) {
+            return Ok(());
+        }
+        let source = self
+            .monster_sources
+            .get_mut(&provider)
+            .expect("monster source created above");
+        match source {
+            SelectedMonsterSource::Q1 { game, .. } => {
+                let token = game.create(&definition.classname, None, None);
+                if let Some(entity) = game.entity_mut(token) {
+                    entity.spawnflags = if mission.ambush { 1.0 } else { 0.0 };
+                }
+                game.spawn_entity(token)?;
+                self.monster_links.insert(slot, MonsterLink::Q1(token));
+                Ok(())
+            }
+            SelectedMonsterSource::Q2 { game, .. } => {
+                let values = vec![
+                    (
+                        "spawnflags".to_string(),
+                        if mission.ambush { "1".to_string() } else { "0".to_string() },
+                    ),
+                ];
+                let actor = game.create(&definition.classname, values);
+                self.monster_links.insert(slot, MonsterLink::Q2(actor));
+                Ok(())
+            }
+        }
+    }
+
+    /// `monsterAdmission`: the monster admission seam over the sim.
+    /// Placement validation runs locally through
+    /// [`SharedSimulation::validate_monster_placement`] (hull-backed);
+    /// this constructor returns the static hull-free seam shape.
+    pub fn monster_admission(&self) -> MonsterAdmission<'static> {
+        fn miss(_: &TraceQuery) -> SceneTraceResult {
+            miss_trace()
+        }
+        fn body(_: &ActorId) -> Option<BodyState> {
+            Some(default_monster_body())
+        }
+        MonsterAdmission {
+            requested_path: self.options.map.clone(),
+            geometry_trace: &miss,
+            body_for_actor: &body,
+        }
+    }
+
+    /// Hull-backed `validatePlacement` behavior leg
+    /// (`nearbyMonsterPlacement`): solid placements relocate the
+    /// authored encounter; obstructed placements fail with the
+    /// obstructed message. The placement write-back, door-barrier
+    /// waiting placement, and teleport staging need TS bodies /
+    /// movers / teleport state and are documented remainders.
+    pub fn validate_monster_placement(
+        &self,
+        slot: u32,
+        definition: &CatalogDefinition,
+        relocated: Option<Vec3>,
+        family: &str,
+    ) -> Result<bool, String> {
+        let origin = self
+            .monster_origins
+            .get(&slot)
+            .map(|(origin, _)| *origin)
+            .unwrap_or([0.0; 3]);
+        let body = BodyState {
+            origin: Vec3 {
+                x: origin[0] as f32,
+                y: origin[1] as f32,
+                z: origin[2] as f32,
+            },
+            angles: Vec3::default(),
+            velocity: Vec3::default(),
+            bounds: quake_contracts::math::Bounds {
+                min: quake_contracts::math::vec3(-16.0, -16.0, -24.0),
+                max: quake_contracts::math::vec3(16.0, 16.0, 32.0),
+            },
+            ground: None,
+        };
+        let owner = quake_contracts::identity::create_identity_owner("sim-monster-admission");
+        let actor = owner.actor(slot, 0);
+        let entry = crate::monster_admission::AuthoredMonster {
+            actor: actor.clone(),
+            source_ordinal: slot as i32,
+            classname: definition.classname.clone(),
+        };
+        let strategy = self.monster_source_strategy(family);
+        let trace = |query: &TraceQuery| scene_trace_for(self.map_hull.as_ref(), query);
+        let admission = MonsterAdmission {
+            requested_path: self.options.map.clone(),
+            geometry_trace: &trace,
+            body_for_actor: &|_| Some(body.clone()),
+        };
+        let probe = admission.probe(&entry, &strategy, body.bounds);
+        if !probe.solid {
+            return Ok(true);
+        }
+        let query = admission.query(&entry, &strategy);
+        let authored_origin = relocated.unwrap_or(body.origin);
+        let authored_bounds = match family {
+            "q2" => {
+                let definition_row = q2_definition_for(&definition.classname, false);
+                quake_contracts::math::Bounds {
+                    min: quake_contracts::math::vec3(
+                        definition_row.bounds_min[0] as f32,
+                        definition_row.bounds_min[1] as f32,
+                        definition_row.bounds_min[2] as f32,
+                    ),
+                    max: quake_contracts::math::vec3(
+                        definition_row.bounds_max[0] as f32,
+                        definition_row.bounds_max[1] as f32,
+                        definition_row.bounds_max[2] as f32,
+                    ),
+                }
+            }
+            _ => quake_contracts::math::Bounds {
+                min: quake_contracts::math::vec3(-16.0, -16.0, -24.0),
+                max: quake_contracts::math::vec3(16.0, 16.0, 32.0),
+            },
+        };
+        let original_medium = strategy.medium(body.origin);
+        let placement = nearby_monster_placement(
+            &body,
+            MonsterLocomotion::Walk,
+            None,
+            &query,
+            &AuthoredMonsterPlacement {
+                origin: authored_origin,
+                bounds: authored_bounds,
+                locomotion: MonsterLocomotion::Walk,
+            },
+            &trace,
+            &|origin| strategy.medium(origin) == original_medium,
+            None,
+        );
+        if placement.is_none() {
+            return Err(admission.obstructed(&entry, definition));
+        }
+        Ok(true)
+    }
+    /// Monster source strategy for one family (static legs; the
+    /// routed hull-backed legs live in
+    /// [`SharedSimulation::validate_monster_placement`]).
+    pub fn monster_source_strategy(&self, family: &str) -> MonsterSourceStrategy<'static> {
+        fn route(_: &ActorId, _: Option<&ActorId>, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn empty(_: Vec3) -> String {
+            "empty".to_string()
+        }
+        fn zero(_: Vec3) -> i32 {
+            0
+        }
+        if family == "q1" {
+            MonsterSourceStrategy::q1(&empty, &route)
+        } else {
+            MonsterSourceStrategy::q2(&zero, &route)
+        }
+    }
+
+    /// `prepareSelectedMonsters`: install selected-monster admission
+    /// over the map foundation (foreign adjunct when foreign, else
+    /// the primary Q1/Q2 foundation). Call after the map source is
+    /// installed; load-admitted replacements are drained through
+    /// [`SharedSimulation::drain_q2_admitted`] /
+    /// [`SharedSimulation::run_guest_monsters`].
+    pub fn prepare_selected_monsters(&mut self) -> Result<(), String> {
+        let Some(selection) = self.enemies.clone() else {
+            return Ok(());
+        };
+        if !matches!(selection, RecipeEnemies::Replace { .. }) {
+            return Ok(());
+        }
+        if self.selected_monsters.is_some() {
+            return Err("Selected monster admission is already prepared".to_string());
+        }
+        let family = if self.foreign_q1_world.is_some() {
+            "q1"
+        } else if self.foreign_world.is_some() {
+            "q2"
+        } else {
+            match self.runtime.kind {
+                SourceRuntimeKind::Q1 => "q1",
+                SourceRuntimeKind::Q2 => "q2",
+                _ => return Err(
+                    "Selected monster map admission currently requires a Q1 or Q2 authored map"
+                        .to_string(),
+                ),
+            }
+        };
+        self.selected_monsters = Some(SimSelectedMonsters::new());
+        for definition in selected_catalog_definitions(&selection) {
+            self.monster_source_for(&definition)?;
+        }
+        self.install_map_monster_admission(family)?;
+        Ok(())
+    }
+
+    /// Install the Q1/Q2 map monster admission hook for the resolved
+    /// map foundation (`map.game.monsterAdmission`).
+    fn install_map_monster_admission(&mut self, family: &str) -> Result<(), String> {
+        let Some(selection) = self.enemies.clone() else {
+            return Ok(());
+        };
+        let table: Vec<(String, CatalogDefinition)> = selected_catalog_definitions(&selection)
+            .into_iter()
+            .map(|definition| (definition.classname.clone(), definition))
+            .collect();
+        if family == "q1" {
+            let sim_selection = sim_selection_of(&selection);
+            let map_kind = SimMonsterKind::Q1;
+            let edition = self
+                .foreign_q1_world
+                .as_ref()
+                .map(|foreign| foreign.edition.clone())
+                .unwrap_or_else(|| "classic".to_string());
+            struct SimQ1MonsterAdmission {
+                selection: crate::monsters_sim::EnemySelection,
+                edition: String,
+                _table: Vec<(String, CatalogDefinition)>,
+            }
+            impl SimQ1MonsterAdmission {
+                fn resolve_checked(
+                    &self,
+                    classname: &str,
+                    entity: &quake_formats::Q1Entity,
+                ) -> Result<Option<String>, String> {
+                    let fields: HashMap<String, String> = entity
+                        .properties
+                        .iter()
+                        .map(|property| (property.key.clone(), property.value.clone()))
+                        .collect();
+                    Ok(crate::monsters_sim::SelectedMonsters::new()
+                        .resolve(classname, &fields, &self.selection, SimMonsterKind::Q1, &self.edition)?
+                        .map(|definition| definition.classname))
+                }
+            }
+            impl Q1MonsterAdmission for SimQ1MonsterAdmission {
+                fn resolve(
+                    &self,
+                    classname: &str,
+                    source: &quake_formats::Q1Entity,
+                ) -> Option<String> {
+                    self.resolve_checked(classname, source).ok().flatten()
+                }
+                fn spawn(
+                    &self,
+                    _game: &mut quake_content::q1_entity_services::Q1EntityServices,
+                    _token: u64,
+                    source: &quake_formats::Q1Entity,
+                    _definition: &str,
+                ) -> Result<(), String> {
+                    let classname =
+                        quake_formats::q1_entity_value(source, "classname").unwrap_or("");
+                    self.resolve_checked(classname, source)?;
+                    Ok(())
+                }
+            }
+            let hook: Box<dyn Q1MonsterAdmission> = Box::new(SimQ1MonsterAdmission {
+                selection: sim_selection,
+                edition,
+                _table: table,
+            });
+            if let Some(foreign) = &mut self.foreign_q1_world {
+                foreign.game.game.monster_admission = Some(hook);
+            } else if let Some(q1) = &mut self.q1 {
+                q1.monster_admission = Some(hook);
+            }
+        } else {
+            let shared: Rc<RefCell<Vec<AdmittedMonster>>> = Rc::new(RefCell::new(Vec::new()));
+            self.q2_admitted = Some(shared.clone());
+            let admission = SimQ2MonsterAdmission { table, admitted: shared };
+            if let Some(foreign) = &mut self.foreign_world {
+                foreign.game.game.set_monster_admission(Some(Box::new(admission)));
+            } else if let Some(q2) = &mut self.q2 {
+                q2.set_monster_admission(Some(Box::new(admission)));
+            }
+        }
+        Ok(())
+    }
+
+    /// `prepareGuestMonsters`: install selected-monster admission
+    /// over an adjunct foundation of the map's authored family for
+    /// guest worlds (native DLL / QVM / TS Q3).
+    pub fn prepare_guest_monsters(&mut self) -> Result<(), String> {
+        let Some(selection) = self.enemies.clone() else {
+            return Ok(());
+        };
+        if !matches!(selection, RecipeEnemies::Replace { .. }) {
+            return Ok(());
+        }
+        let route = source_strategy_route(&self.runtime);
+        if !route.admits_guest_monsters {
+            return Ok(());
+        }
+        if self.selected_monsters.is_some() {
+            return Err("Selected monster admission is already prepared".to_string());
+        }
+        let world_kind = self.authored_world_kind();
+        let family = if world_kind == "q1" {
+            "q1"
+        } else if world_kind == "q2" {
+            "q2"
+        } else {
+            let definitions = selected_catalog_definitions(&selection);
+            let Some(first) = definitions.iter().find(|_| true) else {
+                return Ok(());
+            };
+            if first.provider.starts_with("q1") {
+                "q1"
+            } else {
+                "q2"
+            }
+        };
+        self.selected_monsters = Some(SimSelectedMonsters::new());
+        for definition in selected_catalog_definitions(&selection) {
+            self.monster_source_for(&definition)?;
+        }
+        if family == "q1" {
+            let mut services = Q1EntityServices::default();
+            services.skill = i32::from(self.options.skill);
+            services.deathmatch = 0;
+            services.coop = self.options.mode == "coop";
+            services.gravity = 800.0;
+            services.max_clients = self.options.max_clients as u32;
+            register_foundation_callbacks(&mut services)?;
+            self.guest_adjunct = Some(GuestMonsterAdjunct::Q1(Q1Foundation::new(services)));
+        } else {
+            let edition = if self.guest_edition() == "rerelease" {
+                Q2Edition::Rerelease
+            } else {
+                Q2Edition::Classic
+            };
+            let (game, _) = create_selected_q2_monster_modules(
+                edition,
+                "baseq2",
+                i32::from(self.options.skill),
+                self.options.max_clients as i32,
+                &self.options.map,
+            );
+            self.guest_adjunct = Some(GuestMonsterAdjunct::Q2(game));
+        }
+        Ok(())
+    }
+
+    /// Whether shared TS actors can be projected into this guest
+    /// (`guestMonsterProjection`): the shell has no guest combat
+    /// profile tables, so presence of the guest world shell is the
+    /// projection bit.
+    fn guest_monster_projection(&self, _edition: &str) -> bool {
+        match self.runtime.kind {
+            SourceRuntimeKind::Q3Qvm => self.qvm_world.is_some() || self.guest_monster_proxy.is_some(),
+            SourceRuntimeKind::Q2NativeClassic | SourceRuntimeKind::Q2NativeRerelease => {
+                self.classic_world.is_some() || self.native_mod.is_some()
+            }
+            _ => true,
+        }
+    }
+
+    /// Guest edition for the authored map (`guestEdition` over
+    /// `guestMapEdition`).
+    fn guest_edition(&self) -> String {
+        let edition = monster_slug(&self.runtime.edition);
+        if edition == "classic" || edition == "rerelease" {
+            edition
+        } else {
+            self.guest_map_edition()
+        }
+    }
+
+    /// Edition semantics of the authored map for guests whose own
+    /// edition says nothing about the hosted map.
+    fn guest_map_edition(&self) -> String {
+        edition_token(&self.map_content())
+    }
+
+    /// `guestMonsterPlan`: cached replacement plan for guest entity
+    /// text (`GuestMonsterPlans.plan`).
+    pub fn guest_monster_plan(
+        &mut self,
+        text: &str,
+        edition: &str,
+    ) -> Result<Option<GuestMonsterPlan>, String> {
+        let key = format!("{edition}\u{0}{}", text.len());
+        if let Some(plan) = self.guest_plan_cache.get(&key) {
+            return Ok(Some(plan.clone()));
+        }
+        let Some(selection) = self.enemies.clone() else {
+            return Ok(None);
+        };
+        if !matches!(&selection, RecipeEnemies::Replace { .. }) {
+            return Ok(None);
+        }
+        let authored_family = match self.authored_world_kind() {
+            "q1" => AuthoredFamily::Q1,
+            "q3" => AuthoredFamily::Q3,
+            _ => AuthoredFamily::Q2,
+        };
+        let monster_edition = if edition == "rerelease" {
+            MonsterEdition::Rerelease
+        } else {
+            MonsterEdition::Classic
+        };
+        let mode = match self.options.mode.as_str() {
+            "coop" => MatchMode::Coop,
+            "deathmatch" => MatchMode::Deathmatch,
+            _ => MatchMode::Singleplayer,
+        };
+        let plan = plan_guest_monsters(
+            text,
+            monster_edition,
+            authored_family,
+            &selection,
+            i32::from(self.options.skill),
+            mode,
+            self.guest_monster_projection(edition),
+        )?;
+        self.guest_plan_cache.insert(key, plan.clone());
+        Ok(Some(plan))
+    }
+
+    /// `guestMonsterEntities`: entity text handed to the guest with
+    /// replaced monsters removed (`GuestMonsterPlans.entities`).
+    pub fn guest_monster_entities(&mut self, text: &str, edition: &str) -> Result<String, String> {
+        match self.guest_monster_plan(text, edition)? {
+            Some(plan) => Ok(plan.entities),
+            None => Ok(text.to_string()),
+        }
+    }
+
+    /// `admitGuestMonsters`: spawn TS replacements for monsters
+    /// stripped from the guest entity string. Runs once per fresh
+    /// guest spawn; restored worlds rebuild through the checkpoint.
+    pub fn admit_guest_monsters(&mut self) -> Result<(), String> {
+        let route = source_strategy_route(&self.runtime);
+        if !route.admits_guest_monsters || self.selected_monsters.is_none() {
+            return Ok(());
+        }
+        if self.guest_monsters_admitted {
+            return Ok(());
+        }
+        self.guest_monsters_admitted = true;
+        if self.guest_monster_proxy.is_none() {
+            self.guest_monster_proxy = Some(GuestMonsterProxy::new(1026));
+        }
+        let edition = self.guest_edition();
+        let text = self.map_entities.clone().unwrap_or_default();
+        let Some(plan) = self.guest_monster_plan(&text, &edition)? else {
+            return Ok(());
+        };
+        if !plan.kept.is_empty() {
+            let reasons: Vec<String> = plan
+                .kept
+                .iter()
+                .map(|entry| format!("{}: {}", entry.classname, entry.reason))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            self.pending_guest_monster_report = Some(format!(
+                "Selected enemies: {} replaced; {} guest-native ({})\n",
+                plan.replacements.len(),
+                plan.kept.len(),
+                reasons.join("; ")
+            ));
+        }
+        for replacement in plan.replacements.iter().cloned().collect::<Vec<_>>() {
+            let definition = match &replacement.definition {
+                MonsterSelectionTarget::Source { source, classname } => CatalogDefinition {
+                    content: source.content.clone(),
+                    provider: source.provider.clone(),
+                    classname: classname.clone(),
+                },
+                MonsterSelectionTarget::Native { .. } => continue,
+            };
+            let proxy_slot = match &mut self.guest_monster_proxy {
+                Some(proxy) => proxy.allocate(),
+                None => None,
+            };
+            if self.guest_monster_proxy.is_some() && proxy_slot.is_none() {
+                return Err(
+                    "Selected monster projection lost its declared combat profile".to_string(),
+                );
+            }
+            let owner = self.options.recipe.clone();
+            let label = format!("{}/{}", definition.provider, definition.classname);
+            let owned = match proxy_slot {
+                Some(slot) => self
+                    .registry
+                    .allocate_at_source(&owner, slot as u32, &label),
+                None => self.registry.allocate(&owner, &label),
+            };
+            let slot = owned.id().slot();
+            let origin = parse_vector(
+                replacement
+                    .fields
+                    .iter()
+                    .find(|(key, _)| key == "origin")
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or("0 0 0"),
+            );
+            let angle: f64 = replacement
+                .fields
+                .iter()
+                .find(|(key, _)| key == "angle")
+                .and_then(|(_, value)| value.parse().ok())
+                .unwrap_or(0.0);
+            self.monster_origins.insert(slot, (origin, [0.0, angle, 0.0]));
+            if let (Some(proxy_slot), Some(proxy)) =
+                (proxy_slot, self.guest_monster_proxy.as_mut())
+            {
+                proxy.bind(proxy_slot, slot);
+            }
+            let mut fields: HashMap<String, String> = HashMap::new();
+            for (key, value) in &replacement.fields {
+                fields.insert(key.clone(), value.clone());
+            }
+            let spawnflags: u32 = fields
+                .get("spawnflags")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let ordinal = replacement.ordinal as i32;
+            let admitted = {
+                let mut behavior = SimMonsterBehavior::new();
+                let mut host = self.sim_monster_host();
+                let selected = self.selected_monsters.as_mut().expect("checked above");
+                let result = selected.admit(
+                    &mut behavior,
+                    &mut host,
+                    slot,
+                    1,
+                    &fields,
+                    ordinal,
+                    definition.clone(),
+                    SimMonsterKind::Q2,
+                );
+                let attached = behavior.take_attached();
+                match result {
+                    Ok(()) => Some(attached),
+                    Err(error) => {
+                        self.registry.release(&owned);
+                        return Err(error);
+                    }
+                }
+            };
+            if let Some(attached) = admitted {
+                for (slot, attached_definition) in attached {
+                    self.attach_monster(
+                        slot,
+                        &attached_definition,
+                        MonsterMission::new(spawnflags & 1 != 0),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `flushGuestMonsterReport`: defer report lands on the stepped
+    /// frame so admission-time events are not lost.
+    pub fn flush_guest_monster_report(&mut self) {
+        if let Some(text) = self.pending_guest_monster_report.take() {
+            self.emit_owned_print(&text);
+        }
+    }
+
+    /// `runGuestMonsters`: one guest frame of selected-monster source
+    /// time (begin frames, step sources, sync proxies).
+    pub fn run_guest_monsters(&mut self) {
+        self.flush_guest_monster_report();
+        if self.selected_monsters.is_none() {
+            return;
+        }
+        self.begin_monster_frames(self.sim_ms.round(), true);
+        for source in self.monster_sources.values_mut() {
+            if !source.clock().advanced {
+                continue;
+            }
+            match source {
+                SelectedMonsterSource::Q1 { game, clock, .. } => {
+                    game.time = clock.time_ms / 1000.0;
+                    let _ = game.step_time(game.time);
+                }
+                SelectedMonsterSource::Q2 { game, .. } => {
+                    game.step(1);
+                }
+            }
+        }
+        self.sync_guest_monster_proxies();
+    }
+
+    /// `syncGuestMonsterProxies`: mirror TS monster bodies into QVM
+    /// proxy entity fields (classic proxies sync inside the guest
+    /// world frame). The shell has no QVM combat, so bindings are
+    /// validated but no fields are synced.
+    pub fn sync_guest_monster_proxies(&self) {
+        if self.selected_monsters.is_none() || self.guest_monster_proxy.is_none() {
+            return;
+        }
+        let proxy = self.guest_monster_proxy.as_ref().expect("checked above");
+        for slot in self.monster_links.keys() {
+            let _ = proxy.actor_for(*slot as i32);
+        }
+    }
+
+    /// Drain Q2 load-admitted replacements into `SelectedMonsters`
+    /// (`admitQ2` for Q2-map lanes). Returns admitted count.
+    pub fn drain_q2_admitted(&mut self) -> Result<usize, String> {
+        let Some(shared) = self.q2_admitted.clone() else {
+            return Ok(0);
+        };
+        let admitted: Vec<AdmittedMonster> = shared.borrow_mut().drain(..).collect();
+        let mut count = 0;
+        for entry in admitted {
+            if self
+                .selected_monsters
+                .as_ref()
+                .is_some_and(|selected| selected.attached(entry.slot))
+            {
+                continue;
+            }
+            let spawnflags: u32 = entry
+                .fields
+                .get("spawnflags")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let attached = {
+                let mut behavior = SimMonsterBehavior::new();
+                let mut host = self.sim_monster_host();
+                let selected = self.selected_monsters.as_mut().expect("checked above");
+                let result = selected.admit(
+                    &mut behavior,
+                    &mut host,
+                    entry.slot,
+                    entry.generation,
+                    &entry.fields,
+                    entry.ordinal,
+                    entry.definition.clone(),
+                    SimMonsterKind::Q2,
+                );
+                result?;
+                behavior.take_attached()
+            };
+            for (slot, definition) in attached {
+                self.attach_monster(
+                    slot,
+                    &definition,
+                    MonsterMission::new(spawnflags & 1 != 0),
+                )?;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// `captureSelectedMonsters`: shell checkpoint of authored
+    /// monsters plus per-source clocks/randoms (Q1 live foundation
+    /// checkpoints; Q2 fingerprints, see restores).
+    pub fn capture_selected_monsters(&self) -> Option<SimMonsterCheckpoint> {
+        let selected = self.selected_monsters.as_ref()?;
+        let authored = selected
+            .capture()
+            .into_iter()
+            .map(|saved| {
+                let entry = saved.entry;
+                SimSavedAuthoredMonster {
+                    slot: saved.slot,
+                    generation: saved.generation,
+                    classname: entry.classname.clone(),
+                    source_ordinal: entry.source_ordinal,
+                    spawnflags: entry.spawnflags,
+                    definition: saved.definition,
+                    death_target: entry.death_target,
+                    drop_item: entry.drop_item,
+                    targetname: entry.targetname,
+                    target: entry.target,
+                    killtarget: entry.killtarget,
+                    message: entry.message,
+                    delay: entry.delay,
+                    route: entry.route,
+                    route_goal: entry.route_goal,
+                    route_resolved: entry.route_resolved,
+                    counted_death: entry.counted_death,
+                    combat_target: entry.combat_target,
+                    combat_goal: entry.combat_goal,
+                    stand_ground: entry.stand_ground,
+                    placement: entry.placement,
+                    activation: entry.activation,
+                }
+            })
+            .collect::<Vec<_>>();
+        let sources = self
+            .monster_sources
+            .values()
+            .map(|source| {
+                let reference = source.reference();
+                let (entities, entity_count, total, killed) = match source {
+                    SelectedMonsterSource::Q1 { game, .. } => {
+                        (Some(capture_foundation(game)), game.entities.len(), 0, 0)
+                    }
+                    SelectedMonsterSource::Q2 { game, .. } => {
+                        let counters = game.counters();
+                        (
+                            None,
+                            game.entity_count(),
+                            counters.total_monsters.max(0) as u32,
+                            counters.killed_monsters.max(0) as u32,
+                        )
+                    }
+                };
+                SimMonsterSourceCapture {
+                    provider: reference.provider.clone(),
+                    content: reference.content.clone(),
+                    kind: source.kind().to_string(),
+                    frame: source.clock().frame,
+                    time_ms: source.clock().time_ms,
+                    random_state: source.random().checkpoint(),
+                    random_draws: source.random().draws(),
+                    entities,
+                    entity_count,
+                    total_monsters: total,
+                    killed_monsters: killed,
+                }
+            })
+            .collect::<Vec<_>>();
+        Some(SimMonsterCheckpoint { authored, sources })
+    }
+
+    /// `restoreSelectedMonsters`: restore authored monsters, proxy
+    /// bindings, and source checkpoints. Q2 source entity state has
+    /// no live foundation leg, so any captured Q2 source fails closed
+    /// before any state is mutated.
+    pub fn restore_selected_monsters(&mut self, saved: &SimMonsterCheckpoint) -> Result<(), String> {
+        if self.selected_monsters.is_none() {
+            return Err("Saved monsters have no selected admission".to_string());
+        }
+        for capture in &saved.sources {
+            let Some(source) = self.monster_sources.get(&capture.provider) else {
+                return Err("Saved monster source differs from selected module".to_string());
+            };
+            if source.reference().content != capture.content || source.kind() != capture.kind {
+                return Err("Saved monster source differs from selected module".to_string());
+            }
+            if capture.kind == "q2" {
+                return Err(
+                    "Q2 selected-monster source restore has no live foundation leg (Q2Foundation lacks capture/restore)"
+                        .to_string(),
+                );
+            }
+        }
+        let kind = if saved.authored.iter().any(|entry| {
+            matches!(
+                entry.placement,
+                SimMonsterPlacement::Waiting { .. }
+            ) || matches!(entry.activation, SimMonsterActivation::Dormant)
+        }) {
+            SimMonsterKind::Q2
+        } else {
+            SimMonsterKind::Q1
+        };
+        let selection = self
+            .enemies
+            .clone()
+            .map(|enemies| sim_selection_of(&enemies))
+            .unwrap_or_default();
+        let mut host = self.sim_monster_host();
+        host.definitions = saved
+            .authored
+            .iter()
+            .map(|entry| {
+                (
+                    entry.slot,
+                    format!(
+                        "{}/{}",
+                        entry.definition.provider, entry.definition.classname
+                    ),
+                )
+            })
+            .collect();
+        let entries = saved
+            .authored
+            .iter()
+            .map(|saved| crate::monsters_sim::SavedAuthoredMonster {
+                slot: saved.slot,
+                generation: saved.generation,
+                entry: crate::monsters_sim::AuthoredMonster {
+                    slot: saved.slot,
+                    generation: saved.generation,
+                    classname: saved.classname.clone(),
+                    source_ordinal: saved.source_ordinal,
+                    spawnflags: saved.spawnflags,
+                    death_target: saved.death_target.clone(),
+                    drop_item: saved.drop_item.clone(),
+                    targetname: saved.targetname.clone(),
+                    target: saved.target.clone(),
+                    killtarget: saved.killtarget.clone(),
+                    message: saved.message.clone(),
+                    delay: saved.delay,
+                    route: saved.route.clone(),
+                    route_goal: saved.route_goal,
+                    route_resolved: saved.route_resolved,
+                    counted_death: saved.counted_death,
+                    combat_target: saved.combat_target.clone(),
+                    combat_goal: saved.combat_goal,
+                    stand_ground: saved.stand_ground,
+                    placement: saved.placement.clone(),
+                    activation: saved.activation.clone(),
+                    enemy: None,
+                    old_enemy: None,
+                },
+                definition: saved.definition.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.selected_monsters
+            .as_mut()
+            .expect("checked above")
+            .restore(&mut host, &selection, &entries, kind)?;
+        for saved in &saved.authored {
+            self.monster_missions
+                .insert(saved.slot, MonsterMission::new(saved.spawnflags & 1 != 0));
+        }
+        let route = source_strategy_route(&self.runtime);
+        if route.admits_guest_monsters {
+            self.guest_monsters_admitted = true;
+            if self.guest_monster_proxy.is_none() {
+                self.guest_monster_proxy = Some(GuestMonsterProxy::new(1026));
+            }
+            for saved in &saved.authored {
+                if !self.monster_links.contains_key(&saved.slot) {
+                    continue;
+                }
+                if let Some(proxy) = &mut self.guest_monster_proxy {
+                    let Some(proxy_slot) = proxy.allocate() else {
+                        return Err(
+                            "Selected monster projection lost its declared combat profile"
+                                .to_string(),
+                        );
+                    };
+                    proxy.bind(proxy_slot, saved.slot);
+                }
+            }
+        }
+        for capture in &saved.sources {
+            let Some(source) = self.monster_sources.get_mut(&capture.provider) else {
+                return Err("Saved monster source differs from selected module".to_string());
+            };
+            source.clock_mut().frame = capture.frame;
+            source.clock_mut().time_ms = capture.time_ms;
+            source.clock_mut().advanced = false;
+            source.random_mut().restore(capture.random_state);
+            if let (SelectedMonsterSource::Q1 { game, .. }, Some(entities)) = (&mut *source, &capture.entities) {
+                restore_foundation(game, entities)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `captureForeignWorld`: foreign Q2 adjunct checkpoint.
+    pub fn capture_foreign_world(&self) -> Option<SimForeignQ2Capture> {
+        let foreign = self.foreign_world.as_ref()?;
+        let counters = foreign.game.game.counters();
+        Some(SimForeignQ2Capture {
+            provider: foreign.reference.provider.clone(),
+            content: foreign.reference.content.clone(),
+            edition: foreign.edition.clone(),
+            program: foreign.program.clone(),
+            frame: foreign.clock.frame,
+            time_ms: foreign.clock.time_ms,
+            random_state: foreign.random.checkpoint(),
+            random_draws: foreign.random.draws(),
+            entity_count: foreign.game.game.entity_count(),
+            total_monsters: counters.total_monsters.max(0) as u32,
+            killed_monsters: counters.killed_monsters.max(0) as u32,
+        })
+    }
+
+    /// `restoreForeignWorld`: validates the adjunct identity, then
+    /// fails closed: `Q2Foundation` has no live entity restore leg.
+    pub fn restore_foreign_world(&mut self, saved: &SimForeignQ2Capture) -> Result<(), String> {
+        let Some(foreign) = &self.foreign_world else {
+            return Err("Saved foreign world has no adjunct".to_string());
+        };
+        if foreign.reference.provider != saved.provider
+            || foreign.reference.content != saved.content
+            || foreign.edition != saved.edition
+            || foreign.program != saved.program
+        {
+            return Err("Saved foreign world differs from its adjunct".to_string());
+        }
+        Err("Foreign Q2 entity restore has no live foundation leg (Q2Foundation lacks capture/restore)".to_string())
+    }
+
+    /// `captureForeignQ1World`: foreign Q1 adjunct checkpoint.
+    pub fn capture_foreign_q1_world(&self) -> Option<SimForeignQ1Capture> {
+        let foreign = self.foreign_q1_world.as_ref()?;
+        Some(SimForeignQ1Capture {
+            provider: foreign.reference.provider.clone(),
+            content: foreign.reference.content.clone(),
+            edition: foreign.edition.clone(),
+            program: foreign.program.clone(),
+            frame: foreign.clock.frame,
+            time_ms: foreign.clock.time_ms,
+            random_state: foreign.random.checkpoint(),
+            random_draws: foreign.random.draws(),
+            entities: capture_foundation(&foreign.game.game.game),
+            flags: foreign.flags,
+            skill: foreign.skill,
+            cvars: foreign.cvars.clone(),
+        })
+    }
+
+    /// `restoreForeignQ1World`: restores the adjunct checkpoint.
+    pub fn restore_foreign_q1_world(&mut self, saved: &SimForeignQ1Capture) -> Result<(), String> {
+        if self.foreign_q1_world.is_none() {
+            return Err("Saved foreign Q1 world has no adjunct".to_string());
+        }
+        {
+            let foreign = self.foreign_q1_world.as_ref().expect("checked above");
+            if foreign.reference.provider != saved.provider
+                || foreign.reference.content != saved.content
+                || foreign.edition != saved.edition
+                || foreign.program != saved.program
+            {
+                return Err("Saved foreign Q1 world differs from its adjunct".to_string());
+            }
+        }
+        let foreign = self.foreign_q1_world.as_mut().expect("checked above");
+        foreign.clock.frame = saved.frame;
+        foreign.clock.time_ms = saved.time_ms;
+        foreign.clock.advanced = false;
+        foreign.random.restore(saved.random_state);
+        restore_foundation(&mut foreign.game.game.game, &saved.entities)?;
+        foreign.flags = saved.flags;
+        foreign.skill = saved.skill;
+        for (name, value) in &saved.cvars {
+            if let Some(slot) = foreign.cvars.iter_mut().find(|(key, _)| key == name) {
+                slot.1 = value.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// `beginForeignQ1WorldFrame`: advance the Q1 adjunct clock on
+    /// map boundaries (begin-frame mirrors the Q1 source leg).
+    pub fn begin_foreign_q1_world_frame(&mut self, map: bool) {
+        let Some(foreign) = &mut self.foreign_q1_world else {
+            return;
+        };
+        foreign.clock.advanced = false;
+        if !map {
+            return;
+        }
+        foreign.clock.frame += 1;
+        foreign.clock.time_ms += 16.0;
+        foreign.clock.advanced = true;
+        foreign.game.game.game.time = foreign.clock.time_ms / 1000.0;
+    }
+
+    /// `beginForeignWorldFrame`: advance the Q2 adjunct clock on its
+    /// 100/25 ms cadence. The shell ticks at 16 ms, so the frame
+    /// advances when the boundary time reaches the next frame (TS
+    /// checks exact equality on scheduled boundaries).
+    pub fn begin_foreign_world_frame(&mut self, milliseconds: f64, map: bool) {
+        let Some(foreign) = &mut self.foreign_world else {
+            return;
+        };
+        foreign.clock.advanced = false;
+        if !map {
+            return;
+        }
+        let interval = if foreign.edition == "classic" { 100.0 } else { 25.0 };
+        let next = foreign.clock.time_ms + interval;
+        if milliseconds < next {
+            return;
+        }
+        foreign.clock.frame += 1;
+        foreign.clock.time_ms = next;
+        foreign.clock.advanced = true;
+    }
+
+    /// `beginMonsterFrames`: advance monster source clocks on map
+    /// boundaries (Q1 projects every boundary, Q2 on its cadence).
+    fn begin_monster_frames(&mut self, milliseconds: f64, map: bool) {
+        for source in self.monster_sources.values_mut() {
+            let interval = match source {
+                SelectedMonsterSource::Q1 { .. } => 16.0,
+                SelectedMonsterSource::Q2 { edition, .. } => {
+                    if edition == "classic" { 100.0 } else { 25.0 }
+                }
+            };
+            source.clock_mut().advanced = false;
+            if !map {
+                continue;
+            }
+            match source {
+                SelectedMonsterSource::Q1 { clock, .. } => {
+                    clock.frame += 1;
+                    clock.time_ms += 16.0;
+                    clock.advanced = true;
+                }
+                SelectedMonsterSource::Q2 { clock, .. } => {
+                    let next = clock.time_ms + interval;
+                    if milliseconds < next {
+                        continue;
+                    }
+                    clock.frame += 1;
+                    clock.time_ms = next;
+                    clock.advanced = true;
+                }
+            }
+        }
+    }
+
+    /// `createMonsterMovement`: build the Q1 monster movement driver
+    /// over the installed hull and the live Q1 entity states.
+    pub fn create_monster_movement(&self) -> Q1MonsterMovement<SimMonsterMovementServices> {
+        let mut states: HashMap<String, MonsterState> = HashMap::new();
+        for (slot, link) in &self.monster_links {
+            match link {
+                MonsterLink::Q1(token) => {
+                    if let Some(state) = self.q1_token_state(*token) {
+                        states.insert(slot.to_string(), state);
+                    }
+                }
+                MonsterLink::Q2(_) => {}
+            }
+        }
+        for source in self.monster_sources.values() {
+            if let SelectedMonsterSource::Q1 { game, .. } = source {
+                for entity in &game.entities {
+                    states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+                }
+            }
+        }
+        if let Some(q1) = &self.q1 {
+            for entity in &q1.game.entities {
+                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+            }
+        }
+        if let Some(foreign) = &self.foreign_q1_world {
+            for entity in &foreign.game.game.game.entities {
+                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+            }
+        }
+        if let Some(GuestMonsterAdjunct::Q1(adjunct)) = &self.guest_adjunct {
+            for entity in &adjunct.game.entities {
+                states.entry(format!("{}", entity.token)).or_insert_with(|| q1_actor_state(entity));
+            }
+        }
+        create_q1_monster_movement(SimMonsterMovementServices::new(
+            self.map_hull.clone(),
+            states,
+            self.options.seed,
+        ))
+    }
+
+    /// Read the live Q1 state for one token (drain of
+    /// `apply_monster_movement`).
+    fn q1_token_state(&self, token: u64) -> Option<MonsterState> {
+        for source in self.monster_sources.values() {
+            if let SelectedMonsterSource::Q1 { game, .. } = source {
+                if let Some(entity) = game.entity(token) {
+                    return Some(q1_actor_state(entity));
+                }
+            }
+        }
+        if let Some(q1) = &self.q1 {
+            if let Some(entity) = q1.game.entity(token) {
+                return Some(q1_actor_state(entity));
+            }
+        }
+        if let Some(foreign) = &self.foreign_q1_world {
+            if let Some(entity) = foreign.game.game.game.entity(token) {
+                return Some(q1_actor_state(entity));
+            }
+        }
+        None
+    }
+
+    /// Live monster movement states (see [`SharedSimulation::create_monster_movement`]).
+    pub fn monster_movement_states(&self) -> &HashMap<String, MonsterState> {
+        &self.monster_movement_states
+    }
+
+    /// Drain movement state writes onto the live Q1 entities and
+    /// record them (`physics.bodies.write` + movement flags in TS).
+    /// Returns applied count.
+    pub fn apply_monster_movement(
+        &mut self,
+        movement: &mut Q1MonsterMovement<SimMonsterMovementServices>,
+    ) -> usize {
+        let services = movement.services();
+        let mut applied = 0;
+        for (key, state) in services.states().iter() {
+            self.monster_movement_states.insert(key.clone(), state.clone());
+            let Some(token) = key.parse::<u64>().ok() else {
+                continue;
+            };
+            let mut written = false;
+            for source in self.monster_sources.values_mut() {
+                if let SelectedMonsterSource::Q1 { game, .. } = source {
+                    if let Some(entity) = game.entity_mut(token) {
+                        apply_q1_actor_state(entity, state);
+                        written = true;
+                    }
+                }
+            }
+            if let Some(q1) = &mut self.q1 {
+                if let Some(entity) = q1.game.entity_mut(token) {
+                    apply_q1_actor_state(entity, state);
+                    written = true;
+                }
+            }
+            if let Some(foreign) = &mut self.foreign_q1_world {
+                if let Some(entity) = foreign.game.game.game.entity_mut(token) {
+                    apply_q1_actor_state(entity, state);
+                    written = true;
+                }
+            }
+            if written {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// `selectedCreaturePickups`: the creature pickup admission for a
+    /// selected arsenal family (`SharedPickupAdmission`).
+    pub fn selected_creature_pickups(&self) -> Result<SharedPickupAdmission, String> {
+        let marker = monster_slug(&format!(
+            "{} {} {}",
+            self.options.map, self.options.recipe, self.runtime.product
+        ));
+        let profile = match self.runtime.kind {
+            SourceRuntimeKind::Q3 | SourceRuntimeKind::Q3Qvm => q1_q3_profile(),
+            SourceRuntimeKind::Q2
+            | SourceRuntimeKind::Q2NativeClassic
+            | SourceRuntimeKind::Q2NativeRerelease => q1_q2_profile(),
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec if marker.contains("hipnotic") => {
+                q3_hipnotic_supply_profile()
+            }
+            SourceRuntimeKind::Q1 | SourceRuntimeKind::Quakec => {
+                q1_creature_identity_profile()
+            }
+            SourceRuntimeKind::Loading => q1_q2_profile(),
+        };
+        SharedPickupAdmission::new(profile)
+    }
+
+    /// Frozen host snapshot for `SelectedMonsters` calls.
+    fn sim_monster_host(&self) -> SimMonsterHost {
+        let mut origins: HashMap<u32, Vec3> = HashMap::new();
+        for (slot, (origin, _angles)) in &self.monster_origins {
+            origins.insert(
+                *slot,
+                Vec3 {
+                    x: origin[0] as f32,
+                    y: origin[1] as f32,
+                    z: origin[2] as f32,
+                },
+            );
+        }
+        let live: HashSet<u32> = self.monster_links.keys().copied().collect();
+        let definitions: HashMap<u32, String> = self
+            .selected_monsters
+            .as_ref()
+            .map(|selected| {
+                selected
+                    .capture()
+                    .iter()
+                    .map(|saved| {
+                        (
+                            saved.slot,
+                            format!(
+                                "{}/{}",
+                                saved.definition.provider, saved.definition.classname
+                            ),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        SimMonsterHost {
+            origins,
+            live,
+            definitions,
+            provider: self.options.recipe.clone(),
+            now_seconds: self.sim_ms / 1000.0,
+            frame_seconds: 0.1,
+        }
+    }
+// __MONSTER_CHUNK_4__
 }
 
 #[cfg(test)]

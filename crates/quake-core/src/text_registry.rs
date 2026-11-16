@@ -307,7 +307,7 @@ pub trait FreeTypeHost {
     fn release_face(&self, face: usize);
 }
 
-/// One rendered glyph bitmap.
+/// One rendered glyph bitmap (`FontGlyphBitmap` in `freetype.ts`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlyphBitmap {
     /// The pixel rows.
@@ -316,6 +316,12 @@ pub struct GlyphBitmap {
     pub pitch: usize,
     /// The bitmap height.
     pub height: usize,
+    /// The bitmap top bearing (`top`).
+    pub top: i32,
+    /// The bitmap bottom bearing (`bottom`).
+    pub bottom: i32,
+    /// The horizontal skip (`xSkip`).
+    pub x_skip: i32,
 }
 
 /// The checkpoint image (`captureCheckpoint`).
@@ -511,6 +517,9 @@ impl RendererFontRegistry {
         // allocation through registration); the order lands at +44 like the
         // TS `setInt32(index * 80 + 44, picture.material.order)`.
         let mut record = file.bytes.clone();
+        // The cache name overwrites the fixed name field (`record.fill(0,
+        // 20484)` plus the `name` write in `loadFont`).
+        write_name_field(&mut record, NAME_OFFSET, 64, name);
         // The first 255 glyphs always resolve (glyph 255 stays imageless),
         // exactly like the TS `for (index < 255)` loop.
         let mut images: Vec<Option<String>> = Vec::with_capacity(GLYPH_COUNT);
@@ -521,11 +530,16 @@ impl RendererFontRegistry {
             }
             let start = index * GLYPH_STRIDE + 48;
             let mut shader = String::new();
+            let mut terminated = false;
             for byte in &file.bytes[start..start + 32] {
                 if *byte == 0 {
+                    terminated = true;
                     break;
                 }
                 shader.push(*byte as char);
+            }
+            if !terminated {
+                return Err("Font shader name has no terminator inside fontInfo_t".to_string());
             }
             let (image, order) = (self.register_picture)(&shader);
             record[index * GLYPH_STRIDE + 44..index * GLYPH_STRIDE + 48]
@@ -671,10 +685,10 @@ impl RendererFontRegistry {
                         &mut record,
                         code as usize,
                         bitmap.height as i32,
-                        0,
-                        0,
+                        bitmap.top,
+                        bitmap.bottom,
                         bitmap.pitch as i32,
-                        bitmap.pitch as i32,
+                        bitmap.x_skip,
                         (x as f32) / 256.0,
                         (y as f32) / 256.0,
                         (bitmap.height as f32) / 256.0,

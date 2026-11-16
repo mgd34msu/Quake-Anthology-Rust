@@ -132,7 +132,7 @@ pub type Q1DieFn = Arc<dyn Fn(&mut Q1EntityServices, u64, Option<u64>) -> Result
 pub type Q1BlockedFn = Arc<dyn Fn(&mut Q1EntityServices, u64, u64) -> Result<(), String>>;
 pub type Q1SpawnFn = Arc<dyn Fn(&mut Q1EntityServices, u64) -> Result<(), String>>;
 pub type Q1DomainRegistrar = Arc<dyn Fn(&mut Q1EntityServices)>;
-pub type Q1DoorLinkFn = Arc<dyn Fn(&mut Q1EntityServices)>;
+pub type Q1DoorLinkFn = Arc<dyn Fn(&mut Q1EntityServices) -> Result<(), String>>;
 
 /// A world-host event the foundation emits (lightstyle, ambient sound,
 /// secret/achievement, intermission, teleport). `detail` carries the
@@ -227,6 +227,9 @@ pub struct ScheduledThink {
 pub struct Q1EntityServices {
     pub entities: Vec<Q1Actor>,
     index: HashMap<u64, usize>,
+    /// Per-actor body link counts (`BodyTable.linkCount` in
+    /// `world/actors/body.ts`): every `link` bumps the count.
+    body_link_counts: HashMap<u64, u32>,
     pub named: Q1CallbackRegistry,
     spawners: HashMap<String, Q1SpawnFn>,
     scheduled: Vec<ScheduledThink>,
@@ -252,7 +255,10 @@ pub struct Q1EntityServices {
     pub found_secrets: i32,
     pub force_retouch: i32,
     pub host: Arc<dyn Q1FoundationHost>,
-    /// Door linking (`linkDoors`, owned by the movers worker).
+    /// Door linking (`linkDoors`, `movers.ts`). `Q1Foundation::new`
+    /// installs the live layer's `q1_live::link_doors` here by
+    /// default, mirroring the TS `spawnEntities` leg; a composition
+    /// may replace it before spawning.
     pub door_linker: Option<Q1DoorLinkFn>,
     /// Sibling domain registration seams (movers/pickups/weapons).
     pub domain_registrars: Vec<Q1DomainRegistrar>,
@@ -268,6 +274,7 @@ impl Default for Q1EntityServices {
         Q1EntityServices {
             entities: Vec::new(),
             index: HashMap::new(),
+            body_link_counts: HashMap::new(),
             named: Q1CallbackRegistry::new(),
             spawners: HashMap::new(),
             scheduled: Vec::new(),
@@ -416,6 +423,7 @@ impl Q1EntityServices {
             self.index.insert(actor.token, i);
         }
         self.scheduled.retain(|think| think.token != token);
+        self.body_link_counts.remove(&token);
         if self.world_token == Some(token) {
             self.world_token = None;
         }
@@ -506,6 +514,7 @@ impl Q1EntityServices {
         if let Some(actor) = self.entity_mut(token) {
             actor.origin = origin;
         }
+        self.link(token);
     }
 
     pub fn set_bounds(&mut self, token: u64, min: [f64; 3], max: [f64; 3]) {
@@ -513,6 +522,23 @@ impl Q1EntityServices {
             actor.bounds_min = min;
             actor.bounds_max = max;
         }
+        self.link(token);
+    }
+
+    /// Body link (`BodyTable.link` in `world/actors/body.ts`): records
+    /// the spatial publication of the actor's body over the crate's
+    /// in-memory table. Links only bump the count (`linked` state is
+    /// the actor body itself); removing the actor clears it.
+    pub fn link(&mut self, token: u64) {
+        if !self.contains(token) {
+            return;
+        }
+        *self.body_link_counts.entry(token).or_insert(0) += 1;
+    }
+
+    /// Body link count (`BodyTable.linkCount`).
+    pub fn link_count(&self, token: u64) -> u32 {
+        self.body_link_counts.get(&token).copied().unwrap_or(0)
     }
 
     pub fn schedule(&mut self, token: u64, delay: f64, name: &str) {
@@ -550,6 +576,21 @@ impl Q1EntityServices {
             actor.think = None;
         }
         self.scheduled.retain(|t| t.token != token);
+    }
+
+    /// `resumeThinks` (`entity-services.ts`): re-arm every live think
+    /// continuation (non-`push` movement) at its stored deadline,
+    /// used after checkpoint restore.
+    pub fn resume_thinks(&mut self) {
+        let pending: Vec<(u64, f64, String)> = self
+            .entities
+            .iter()
+            .filter(|e| e.movement != "push" && e.think.is_some() && e.next_think >= 0.0)
+            .map(|e| (e.token, e.next_think, e.think.clone().unwrap_or_default()))
+            .collect();
+        for (token, due, name) in pending {
+            self.schedule_at(token, due, &name);
+        }
     }
 
     pub fn pending_thinks(&self) -> usize {
@@ -1486,14 +1527,19 @@ impl Q1EntityServices {
     }
 
     /// `spawnEntity`: registered spawner first, else the foundation table,
-    /// else `UnknownQ1SpawnError`.
+    /// else `UnknownQ1SpawnError`. Links the body on success when the
+    /// actor is still live (`if (this.live(entity)) this.link(entity)`).
     pub fn spawn_entity(&mut self, token: u64) -> Result<(), String> {
         let classname = self.classname(token);
-        if let Some(spawner) = self.spawners.get(&classname).cloned() {
-            spawner(self, token)?;
-            return Ok(());
+        let result = match self.spawners.get(&classname).cloned() {
+            Some(spawner) => spawner(self, token),
+            None => crate::q1_registration::spawn_map_actor(self, token),
+        };
+        result?;
+        if self.is_live(token) {
+            self.link(token);
         }
-        crate::q1_registration::spawn_map_actor(self, token)
+        Ok(())
     }
 
     pub fn unknown_spawn_error(classname: &str, ordinal: Option<usize>) -> String {

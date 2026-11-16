@@ -70,6 +70,7 @@ pub struct RoqPlayback {
     data: Vec<u8>,
     should_loop: bool,
     hold: bool,
+    silent: bool,
     shader: bool,
     epoch: u32,
     last_time: i32,
@@ -79,6 +80,8 @@ pub struct RoqPlayback {
     decoded_frames: i64,
     source_sample: i64,
     loop_index: i64,
+    /// Raw-stream resets observed (`beforeRawStreamReset` callback count).
+    audio_resets: usize,
     /// Collected audio events.
     pub audio_events: Vec<PlaybackAudio>,
     /// Collected developer prints.
@@ -97,6 +100,7 @@ impl RoqPlayback {
             data,
             should_loop,
             hold,
+            silent,
             shader,
             epoch,
             last_time: epoch as i32,
@@ -106,6 +110,7 @@ impl RoqPlayback {
             decoded_frames: -1,
             source_sample: 0,
             loop_index: 0,
+            audio_resets: 0,
             audio_events: Vec::new(),
             prints: Vec::new(),
             infos: Vec::new(),
@@ -132,6 +137,7 @@ impl RoqPlayback {
             data: Vec::new(),
             should_loop: false,
             hold: false,
+            silent,
             shader: false,
             epoch,
             last_time: epoch as i32,
@@ -141,6 +147,7 @@ impl RoqPlayback {
             decoded_frames: -1,
             source_sample: 0,
             loop_index: 0,
+            audio_resets: 0,
             audio_events: Vec::new(),
             prints: Vec::new(),
             infos: Vec::new(),
@@ -181,7 +188,7 @@ impl RoqPlayback {
 
     /// Rewinds with a fresh decoder and restarts.
     pub fn reset(&mut self, now: f64) -> Result<(), String> {
-        self.decoder = RoqDecoder::from_bytes(self.data.clone(), EndPolicy::CinematicLookahead, false)?;
+        self.decoder = RoqDecoder::from_bytes(self.data.clone(), EndPolicy::CinematicLookahead, self.silent)?;
         self.frame = None;
         self.pointer = None;
         self.restart(now)?;
@@ -196,7 +203,7 @@ impl RoqPlayback {
         }
         let this_time = clock_time(now)?.trunc() as i32;
         let gap = this_time.wrapping_sub(self.last_time);
-        if self.shader && gap.abs() > 100 {
+        if self.shader && gap.wrapping_abs() > 100 {
             self.epoch = self.epoch.wrapping_add(gap as u32);
         }
         let mut target = self.target_frames(now)?;
@@ -281,12 +288,24 @@ impl RoqPlayback {
         Ok(())
     }
 
-    fn silent_flag(&self) -> bool {
-        // Silent mode lives inside the decoder; playback only replays it.
-        false
+    /// Whether the playback runs silent.
+    pub fn is_silent(&self) -> bool {
+        self.silent
     }
 
-    fn next_with_audio(&mut self, _reset_before: bool, _now: f64) -> Result<RoqChunkEvent, String> {
+    /// Raw-stream resets observed (`beforeRawStreamReset` count).
+    pub fn audio_resets(&self) -> usize {
+        self.audio_resets
+    }
+
+    fn silent_flag(&self) -> bool {
+        self.silent
+    }
+
+    fn next_with_audio(&mut self, reset_before: bool, _now: f64) -> Result<RoqChunkEvent, String> {
+        if reset_before {
+            self.audio_resets += 1;
+        }
         // Audio accounting happens inside next_chunk; audio events are
         // re-read here for playback bookkeeping.
         let event = self.decoder.next_chunk()?;

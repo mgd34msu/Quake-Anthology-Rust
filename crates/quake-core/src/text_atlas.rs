@@ -299,6 +299,45 @@ pub fn compute_cap_ink(
     })
 }
 
+/// A font request (`TextFontRequest` in `atlas.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TextFontRequest {
+    /// Classic charset with an optional unicode kfont.
+    Classic {
+        /// The unicode kfont path, when present.
+        unicode_font: Option<String>,
+    },
+    /// A kfont descriptor.
+    Kfont {
+        /// The descriptor path.
+        path: String,
+    },
+    /// A TrueType atlas over one pixel size and coverage set.
+    Truetype {
+        /// The font path.
+        path: String,
+        /// The pixel size (1..=1024).
+        pixel_size: u32,
+        /// The requested codepoints.
+        codepoints: Vec<u32>,
+    },
+}
+
+/// Builds a TrueType atlas from font bytes (`parseFont` +
+/// `buildFontAtlas` in `truetype.ts`): returns
+/// (width, height, rgba, line height, glyphs). Parsing and
+/// rasterization stay caller-provided; `quake-core` must not
+/// depend on `quake-formats`.
+pub type TruetypeAtlasBuilder<'a> = dyn Fn(&[u8], &[u32], u32) -> Result<(usize, usize, Vec<u8>, f64, HashMap<u32, AtlasGlyph>), String> + 'a;
+
+fn is_unicode_scalar(codepoint: u32) -> bool {
+    codepoint <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&codepoint)
+}
+
+fn join_codepoints(codepoints: &[u32]) -> String {
+    codepoints.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
 /// Host image services for font loading (`FontImageServices`
 /// in `text/atlas.ts`): mounted-content reads and renderer image
 /// registration. File IO and FFI stay with the caller.
@@ -329,6 +368,42 @@ impl<S: FontImageServices> TextFontRegistry<S> {
         Self { services, cache: HashMap::new(), images: Vec::new(), closed: false }
     }
 
+    /// Selects the atlas for `request`, falling back to `classic`
+    /// when the requested font is absent (`TextFontRegistry.select`).
+    pub fn select(
+        &mut self,
+        request: &TextFontRequest,
+        classic: &TextAtlas,
+        decode: &impl Fn(&str, &[u8]) -> Result<(usize, usize, Vec<u8>), String>,
+        build: &TruetypeAtlasBuilder<'_>,
+    ) -> Result<TextFontSelection, String> {
+        match request {
+            TextFontRequest::Classic { unicode_font } => {
+                let unicode = match unicode_font {
+                    None => None,
+                    Some(path) => self.load_kfont(path, decode)?,
+                };
+                Ok(TextFontSelection::Classic { classic: classic.clone(), unicode })
+            }
+            TextFontRequest::Kfont { path } => {
+                let font = self.load_kfont(path, decode)?;
+                if let Some(font) = font {
+                    Ok(TextFontSelection::Atlas { font, classic: classic.clone(), fallbacks: Vec::new() })
+                } else {
+                    Ok(TextFontSelection::Classic { classic: classic.clone(), unicode: None })
+                }
+            }
+            TextFontRequest::Truetype { path, pixel_size, codepoints } => {
+                let font = self.load_truetype(path, *pixel_size, codepoints, build)?;
+                if let Some(font) = font {
+                    Ok(TextFontSelection::Atlas { font, classic: classic.clone(), fallbacks: Vec::new() })
+                } else {
+                    Ok(TextFontSelection::Classic { classic: classic.clone(), unicode: None })
+                }
+            }
+        }
+    }
+
     /// Loads a kfont atlas: parses the descriptor, reads plus
     /// decodes the named texture through `decode`, bounds-checks
     /// every glyph rectangle, and registers the image. `Ok(None)`
@@ -341,14 +416,94 @@ impl<S: FontImageServices> TextFontRegistry<S> {
         if self.closed {
             return Err("Text font registry is closed".to_string());
         }
-        if let Some(cached) = self.cache.get(path) {
+        let key = format!("kfont:{path}");
+        if let Some(cached) = self.cache.get(&key) {
             return Ok(cached.clone());
         }
         let loaded = self.load_kfont_uncached(path, decode);
         if let Ok(value) = &loaded {
-            self.cache.insert(path.to_string(), value.clone());
+            self.cache.insert(key, value.clone());
         }
         loaded
+    }
+
+    /// Loads a TrueType atlas over the sorted coverage including
+    /// space (32) and `?` (63) (`loadTrueType`): `Ok(None)` when
+    /// the font file is absent.
+    pub fn load_truetype(
+        &mut self,
+        path: &str,
+        pixel_size: u32,
+        codepoints: &[u32],
+        build: &TruetypeAtlasBuilder<'_>,
+    ) -> Result<Option<TextAtlas>, String> {
+        if self.closed {
+            return Err("Text font registry is closed".to_string());
+        }
+        if !(1..=1024).contains(&pixel_size) {
+            return Err("Invalid TrueType pixel size".to_string());
+        }
+        let mut coverage: Vec<u32> = codepoints.iter().copied().chain([32, 63]).collect();
+        coverage.sort_unstable();
+        coverage.dedup();
+        for codepoint in &coverage {
+            if !is_unicode_scalar(*codepoint) {
+                return Err("Font coverage must contain Unicode scalar values".to_string());
+            }
+        }
+        let key = format!("truetype:{path}:{pixel_size}:{}", join_codepoints(&coverage));
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let loaded = self.load_truetype_uncached(path, pixel_size, &coverage, &key, build);
+        if let Ok(value) = &loaded {
+            self.cache.insert(key, value.clone());
+        }
+        loaded
+    }
+
+    /// Loads TrueType atlases paged 128 codepoints at a time
+    /// (`loadTrueTypePages`); empty when the font file is absent.
+    /// The builder skips absent glyphs (like `buildFontAtlas`
+    /// skipping unmapped codepoints).
+    pub fn load_truetype_pages(
+        &mut self,
+        path: &str,
+        pixel_size: u32,
+        codepoints: &[u32],
+        build: &TruetypeAtlasBuilder<'_>,
+    ) -> Result<Vec<TextAtlas>, String> {
+        if self.closed {
+            return Err("Text font registry is closed".to_string());
+        }
+        if !(1..=1024).contains(&pixel_size) {
+            return Err("Invalid TrueType pixel size".to_string());
+        }
+        let Some(bytes) = self.services.read_file(path) else {
+            return Ok(Vec::new());
+        };
+        let mut coverage: Vec<u32> = Vec::new();
+        for codepoint in codepoints {
+            if !is_unicode_scalar(*codepoint) {
+                return Err("Font coverage must contain Unicode scalar values".to_string());
+            }
+            if !coverage.contains(codepoint) {
+                coverage.push(*codepoint);
+            }
+        }
+        let mut pages = Vec::new();
+        for chunk in coverage.chunks(128) {
+            let key = format!("truetype-page:{path}:{pixel_size}:{}", join_codepoints(chunk));
+            if let Some(Some(page)) = self.cache.get(&key) {
+                pages.push(page.clone());
+                continue;
+            }
+            let (width, height, pixels, line_height, glyphs) = build(&bytes, chunk, pixel_size)?;
+            let page = self.register_atlas(AtlasKind::Truetype, &key, width, height, &pixels, line_height, glyphs)?;
+            self.cache.insert(key, Some(page.clone()));
+            pages.push(page);
+        }
+        Ok(pages)
     }
 
     fn load_kfont_uncached(
@@ -390,19 +545,54 @@ impl<S: FontImageServices> TextFontRegistry<S> {
             );
         }
         let line_height = parsed.line_height as f64;
-        let cap_ink = compute_cap_ink(&pixels, level_width, &glyphs, line_height);
-        let image = self.services.register_image(path, level_width, level_height, &pixels)?;
+        self.register_atlas(AtlasKind::Kfont, path, level_width, level_height, &pixels, line_height, glyphs)
+            .map(Some)
+    }
+
+    fn load_truetype_uncached(
+        &mut self,
+        path: &str,
+        pixel_size: u32,
+        coverage: &[u32],
+        key: &str,
+        build: &TruetypeAtlasBuilder<'_>,
+    ) -> Result<Option<TextAtlas>, String> {
+        let Some(bytes) = self.services.read_file(path) else {
+            return Ok(None);
+        };
+        let (width, height, pixels, line_height, glyphs) = build(&bytes, coverage, pixel_size)?;
+        self.register_atlas(AtlasKind::Truetype, key, width, height, &pixels, line_height, glyphs)
+            .map(Some)
+    }
+
+    /// Measures the cap ink band, registers the image, and assembles
+    /// the atlas (`register` in `atlas.ts`).
+    fn register_atlas(
+        &mut self,
+        kind: AtlasKind,
+        name: &str,
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        line_height: f64,
+        glyphs: HashMap<u32, AtlasGlyph>,
+    ) -> Result<TextAtlas, String> {
+        if self.closed {
+            return Err("Text font registry is closed".to_string());
+        }
+        let cap_ink = compute_cap_ink(pixels, width, &glyphs, line_height);
+        let image = self.services.register_image(name, width, height, pixels)?;
         self.images.push(image.clone());
-        Ok(Some(TextAtlas {
-            kind: AtlasKind::Kfont,
-            name: path.to_string(),
+        Ok(TextAtlas {
+            kind,
+            name: name.to_string(),
             image_name: image,
-            image_width: level_width as f64,
-            image_height: level_height as f64,
+            image_width: width as f64,
+            image_height: height as f64,
             line_height,
             cap_ink,
             glyphs,
-        }))
+        })
     }
 
     /// Closes the registry, releasing every registered image.

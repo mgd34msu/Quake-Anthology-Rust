@@ -661,6 +661,11 @@ pub fn resolve_move_def(
     use crate::q2_base_frames::base_move;
     use crate::q2_missionpack_frames::missionpack_move;
     use crate::q2_rerelease_frames::rerelease_move;
+    if classname == "monster_boss5" {
+        if let Some(m) = missionpack_move("xatrix-boss5", name) {
+            return move_def_from_frame_move(m);
+        }
+    }
     if mp_ai::is_live_ai(classname) {
         if let Some(table) = missionpack_table_for(classname) {
             if let Some(m) = missionpack_move(table, name) {
@@ -962,6 +967,9 @@ pub fn species_stand_move(
         };
     }
     // Base `move(...)` stand handlers + floater/insane coin flips.
+    if classname == "monster_boss5" {
+        return "boss5_move_stand";
+    }
     match kind {
         "berserk" => "berserk_move_stand",
         "brain" => "brain_move_stand",
@@ -1027,6 +1035,9 @@ pub fn species_walk_move(classname: &str, kind: &str, rand: f64) -> &'static str
             "monster_medic" | "monster_medic_commander" => "medic_move_walk",
             _ => "medic_move_walk",
         };
+    }
+    if classname == "monster_boss5" {
+        return "boss5_move_forward";
     }
     match kind {
         "berserk" => "berserk_move_walk",
@@ -1107,6 +1118,13 @@ pub fn species_run_move(
             "monster_tank" | "monster_tank_commander" => "tank_move_run",
             "monster_medic" | "monster_medic_commander" => "medic_move_run",
             _ => "medic_move_run",
+        };
+    }
+    if classname == "monster_boss5" {
+        return if stand_ground {
+            "boss5_move_stand"
+        } else {
+            "boss5_move_run"
         };
     }
     match kind {
@@ -1319,6 +1337,15 @@ pub struct AttackChoiceArgs {
     pub below: bool,
     pub ready: bool,
     pub now: f64,
+    pub wet: bool,
+    pub swimming: bool,
+    pub enemy_wet: bool,
+    pub mass: f64,
+    pub lefty: bool,
+    pub visible: bool,
+    pub blind_ok: bool,
+    pub blind_delay: f64,
+    pub skill: i32,
 }
 
 impl Default for AttackChoiceArgs {
@@ -1338,6 +1365,15 @@ impl Default for AttackChoiceArgs {
             below: false,
             ready: true,
             now: 0.0,
+            wet: false,
+            swimming: false,
+            enemy_wet: false,
+            mass: 0.0,
+            lefty: false,
+            visible: false,
+            blind_ok: false,
+            blind_delay: 0.0,
+            skill: 1,
         }
     }
 }
@@ -1384,74 +1420,53 @@ pub fn dispatch_attack_move_live(
         return None;
     }
     // Missionpack live AI first (same step path for those classnames).
+    // One routine with live inputs; `attack_live_dispatch` never
+    // zero-fills slots, water, visibility, or mass.
     if mp_ai::is_live_ai(classname) {
-        return match classname {
-            "monster_gekk" => {
-                if rerelease {
-                    let (mv, _) = mp_ai::gekk_rerelease_attack(false, false, distance, rand, spawnflags, rand2);
-                    mv
-                } else {
-                    mp_ai::gekk_classic_attack(false, false, rand, distance, rand2)
-                }
-            }
-            "monster_medic" | "monster_medic_commander" => Some(mp_ai::medic_attack_move(
-                live.medic,
-                classname == "monster_medic_commander",
-                distance < 80.0,
-                live.monster_slots,
-                rand,
-                live.blocked,
-                match attack_state {
-                    AttackState::Blind => "blind",
-                    _ => "missile",
-                },
-            )),
-            "monster_carrier" => Some(mp_ai::carrier_attack_move(
-                live.bad_area,
-                attack_state == AttackState::Blind,
-                live.front,
-                live.back,
-                live.below,
-                distance,
-                live.monster_slots,
-                rand,
-                live.ready,
-            )),
-            "monster_stalker" => Some(if distance < 50.0 {
-                mp_ai::stalker_melee(rand)
-            } else {
-                "stalker_move_shoot"
-            }),
-            "monster_widow" | "monster_widow2" => {
-                let (rail, blaster) = widow_frame_bands(live.frame);
-                Some(mp_ai::widow_attack_move(
-                    match attack_state {
-                        AttackState::Blind => "blind",
-                        AttackState::Melee => "melee",
-                        _ => "missile",
-                    },
-                    live.blocked,
-                    crate::q2_widow::widow_slots_left(live.monster_slots, live.monster_used),
-                    distance,
-                    live.angered,
-                    rand,
-                    rand2,
-                    live.now,
-                    live.timestamp,
-                    live.pause_time,
-                    blaster,
-                    rail,
-                    live.bad_area,
-                ))
-            }
-            "monster_turret" => Some(if attack_state == AttackState::Blind {
-                "turret_move_fire_blind"
-            } else {
-                "turret_move_fire"
-            }),
-            "monster_fixbot" => Some(mp_ai::fixbot_attack(true, true, distance)),
-            _ => species_attack_move(classname, distance, rand),
-        };
+        return mp_ai::attack_live_dispatch(
+            classname,
+            distance,
+            rand,
+            rand2,
+            live.skill,
+            spawnflags,
+            attack_state,
+            live,
+            live.mass,
+            live.visible,
+            live.wet,
+            live.swimming,
+            live.enemy_wet,
+            live.blind_ok,
+            live.blind_delay,
+            live.lefty,
+            rerelease,
+        )
+        .move_name;
+    }
+    // Missionpack boss5 (xatrix) for classic; the rerelease boss5 runs
+    // the supertank table through the rerelease branch below.
+    if mp_ai::is_exec_species(classname) && (classname != "monster_boss5" || !rerelease) {
+        return mp_ai::attack_live_dispatch(
+            classname,
+            distance,
+            rand,
+            rand2,
+            live.skill,
+            spawnflags,
+            attack_state,
+            live,
+            live.mass,
+            live.visible,
+            live.wet,
+            live.swimming,
+            live.enemy_wet,
+            live.blind_ok,
+            live.blind_delay,
+            live.lefty,
+            rerelease,
+        )
+        .move_name;
     }
     if rr_ai::is_live(classname) && rerelease {
         return match classname {
@@ -1513,7 +1528,24 @@ pub fn dispatch_attack_move_live(
 }
 
 /// Pain move after a health drop (`monster_pain` -> species pain).
-pub fn dispatch_pain_move(classname: &str, damage: f64, rand: f64, rerelease: bool) -> Option<&'static str> {
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_pain_move(
+    classname: &str,
+    damage: f64,
+    rand: f64,
+    rerelease: bool,
+    skill: i32,
+) -> Option<&'static str> {
+    // Missionpack boss5 runs its xatrix pain bands on classic.
+    if classname == "monster_boss5" && !rerelease {
+        return Some(if damage <= 10.0 {
+            "boss5_move_pain1"
+        } else if damage <= 25.0 {
+            "boss5_move_pain2"
+        } else {
+            "boss5_move_pain3"
+        });
+    }
     if mp_ai::is_live_ai(classname) {
         return match classname {
             "monster_gekk" => Some(mp_ai::gekk_pain_move(rerelease, false, rand)),
@@ -1524,6 +1556,8 @@ pub fn dispatch_pain_move(classname: &str, damage: f64, rand: f64, rerelease: bo
             )),
             "monster_carrier" => mp_ai::carrier_pain_move(damage, rand, 1),
             "monster_fixbot" => Some(mp_ai::fixbot_pain_move(damage)),
+            "monster_widow" => mp_ai::widow_pain_move(damage, rand, skill),
+            "monster_widow2" => mp_ai::widow2_pain_move(damage, rand, skill),
             _ => species_pain_move(classname, damage, rand),
         };
     }
@@ -1573,6 +1607,10 @@ pub fn dispatch_die_move(classname: &str, damage: f64, rand: f64, rerelease: boo
             _ => species_die_move_with_rand(classname, damage, rand),
         };
     }
+    // Missionpack boss5 (`boss5.ts` `die`): xatrix death move on classic.
+    if classname == "monster_boss5" {
+        return Some("boss5_move_death");
+    }
     species_die_move_with_rand(classname, damage, rand)
 }
 
@@ -1589,8 +1627,12 @@ pub fn dispatch_sight_sound(classname: &str, kind: &str, rerelease: bool, rand: 
     if let Some(s) = species_sight(classname) {
         return Some(s.to_string());
     }
-    if mp_ai::is_live_ai(classname) {
-        return Some("monster/sight.wav".to_string());
+    if mp_ai::is_exec_species(classname) {
+        let effect = mp_ai::sight_dispatch(classname, 400.0);
+        if let Some(sound) = effect.sound {
+            return Some(sound.to_string());
+        }
+        return None;
     }
     None
 }
@@ -2371,7 +2413,20 @@ impl Q2MonsterDirector {
                 crate::q2_base_monsters::SightPlan::None => {}
             }
             if !base_handled {
-                if let Some(sound) =
+                // Missionpack sight dispatch with live mass (the widow
+                // stamps the pause clock instead of sounding).
+                if mp_ai::is_exec_species(&classname) {
+                    let mass = self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0);
+                    let effect = mp_ai::sight_dispatch(&classname, mass);
+                    if effect.clear_pause {
+                        if let Some(m) = self.monsters.get_mut(&actor) {
+                            m.pause_time = 0.0;
+                        }
+                    }
+                    if let Some(sound) = effect.sound {
+                        host.emit_sound(actor, sound);
+                    }
+                } else if let Some(sound) =
                     dispatch_sight_sound(&classname, &kind, self.edition_rerelease, rand)
                 {
                     host.emit_sound(actor, &sound);
@@ -3931,6 +3986,20 @@ impl Q2MonsterDirector {
             }
         }
         let (front, back, below) = self.carrier_direction(actor, host);
+        // Live execution inputs: water/swim from the categorize pass,
+        // visibility over the enemy eye, mass/lefty/timing from state.
+        let enemy_e = self.monsters.get(&actor).and_then(|m| m.enemy);
+        let visible = enemy_e
+            .map(|e| self.is_visible(actor, e, host))
+            .unwrap_or(false);
+        let enemy_wet = enemy_e
+            .map(|e| {
+                let eo = host.origin(e);
+                let feet = host.point_contents([eo[0], eo[1], eo[2] + 1.0]);
+                categorize_water_level(feet, feet, feet) >= 1
+            })
+            .unwrap_or(false);
+        let blind_target = self.monsters.get(&actor).map(|m| m.blind_target).unwrap_or([0.0, 0.0, 0.0]);
         let live = AttackChoiceArgs {
             monster_slots: self.monsters.get(&actor).map(|m| m.monster_slots).unwrap_or(0),
             monster_used: self.monsters.get(&actor).map(|m| m.monster_used).unwrap_or(0),
@@ -3946,6 +4015,17 @@ impl Q2MonsterDirector {
             below,
             ready: now >= self.monsters.get(&actor).map(|m| m.attack_finished).unwrap_or(0.0),
             now,
+            wet: self.monsters.get(&actor).map(|m| {
+                mp_ai::gekk_wet(m.water_level as f64, rerelease)
+            }).unwrap_or(false),
+            swimming: self.monsters.get(&actor).map(|m| m.locomotion == Locomotion::Swim).unwrap_or(false),
+            enemy_wet,
+            mass: self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0),
+            lefty: self.monsters.get(&actor).map(|m| m.lefty).unwrap_or(false),
+            visible,
+            blind_ok: blind_target != [0.0, 0.0, 0.0],
+            blind_delay: self.monsters.get(&actor).map(|m| m.blind_delay).unwrap_or(0.0),
+            skill: host.skill(),
         };
         if let Some(name) = dispatch_attack_move_live(
             &classname,
@@ -4023,6 +4103,37 @@ impl Q2MonsterDirector {
             if classname.starts_with("monster_widow") {
                 if let Some(m) = self.monsters.get_mut(&actor) {
                     m.target_anger = false;
+                }
+            }
+            // Attack lanes (`stalker.ts` / `flyer.ts` / `hover.ts`):
+            // straight/sliding plus the lefty flip, with the same draws.
+            if classname == "monster_stalker" {
+                let skill = host.skill();
+                let lefty = self.monsters.get(&actor).map(|m| m.lefty).unwrap_or(false);
+                let (word, next_lefty) = mp_ai::stalker_attack(skill, rand, rand2, lefty);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.attack_state = if word == "straight" {
+                        AttackState::Straight
+                    } else {
+                        AttackState::Sliding
+                    };
+                    m.lefty = next_lefty;
+                }
+            } else if classname == "monster_flyer" || classname == "monster_kamikaze" {
+                let skill = host.skill();
+                let (lefty, mass) = self.monsters.get(&actor).map(|m| (m.lefty, m.mass)).unwrap_or((false, 0.0));
+                let (_, lane, next) = mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, false, mass);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.attack_state = lane;
+                    m.lefty = next;
+                }
+            } else if classname == "monster_hover" || classname == "monster_daedalus" {
+                let skill = host.skill();
+                let (lefty, mass) = self.monsters.get(&actor).map(|m| (m.lefty, m.mass)).unwrap_or((false, 0.0));
+                let (_, lane, next) = mp_ai::flyer_hover_attack(&classname, skill, rand, rand2, lefty, true, mass);
+                if let Some(m) = self.monsters.get_mut(&actor) {
+                    m.attack_state = lane;
+                    m.lefty = next;
                 }
             }
         }
@@ -4179,6 +4290,85 @@ impl Q2MonsterDirector {
             }
         }
         name
+    }
+
+    /// Missionpack species pain (`boss5/carrier/fixbot/gekk/medic/`
+    /// `stalker/turret/widow/widow2/flyer/hover.ts`): full live gates
+    /// through `q2_missionpack_live_ai::pain_dispatch` (cooldown, skin,
+    /// sound, stamps). Returns false for rerelease-table species, whose
+    /// rerelease pain leg decides instead.
+    pub fn missionpack_pain(&mut self, actor: u32, damage: f64, host: &mut dyn Q2MonsterHost) -> bool {
+        let now = host.now();
+        let rerelease = self.edition_rerelease;
+        let (classname, mass, pain_time, spawnflags, medic, water_level, frame) = match self.monsters.get(&actor) {
+            Some(m) => (
+                m.classname.clone(),
+                m.mass,
+                m.pain_time,
+                m.spawnflags,
+                m.medic,
+                m.water_level as f64,
+                m.frame,
+            ),
+            None => return false,
+        };
+        if rerelease && rr_ai::is_live(&classname) {
+            return false;
+        }
+        // Gekk rage clear (`gekk.ts` `pain`): pain while raged only
+        // clears the flag.
+        if classname == "monster_gekk" && (spawnflags & 8) != 0 {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.spawnflags &= !8;
+            }
+            return true;
+        }
+        let wet = mp_ai::gekk_wet(water_level, rerelease);
+        let in_attack2 = match (
+            mp_ai::missionpack_frame_index("xatrix-boss5", "attak2_1"),
+            mp_ai::missionpack_frame_index("xatrix-boss5", "attak2_14"),
+        ) {
+            (Some(a), Some(b)) => (a..=b).contains(&frame),
+            _ => false,
+        };
+        let effect = mp_ai::pain_dispatch(
+            &classname,
+            damage,
+            host.random(),
+            host.skill(),
+            now,
+            pain_time,
+            spawnflags,
+            wet,
+            medic,
+            in_attack2,
+            mass,
+        );
+        if let Some(stamp) = effect.stamp_seconds {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.pain_time = stamp;
+            }
+        }
+        if effect.clear_manual {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.manual_steering = false;
+            }
+        }
+        if effect.clear_hold {
+            if let Some(m) = self.monsters.get_mut(&actor) {
+                m.hold_frame = false;
+            }
+        }
+        if let Some(skin) = effect.skin {
+            host.set_skin(actor, skin);
+        }
+        if let Some(name) = effect.move_name {
+            self.set_move(actor, name);
+        }
+        if let Some(sound) = effect.sound {
+            host.emit_sound(actor, sound);
+        }
+        true
     }
 
     /// Stalker blocked decision (`stalker.ts` `blocked`): ceiling detach,
@@ -4673,6 +4863,11 @@ impl Q2MonsterDirector {
                 }
                 if let Some(sound) = species_death_sound(&classname) {
                     host.emit_sound(actor, sound);
+                } else if mp_ai::is_exec_species(&classname) {
+                    let mass = self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0);
+                    if let Some(sound) = mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound {
+                        host.emit_sound(actor, sound);
+                    }
                 }
             } else {
                 // Exploding species (floater/flyer): mark dead, host removes.
@@ -4682,6 +4877,11 @@ impl Q2MonsterDirector {
                 }
                 if let Some(sound) = species_death_sound(&classname) {
                     host.emit_sound(actor, sound);
+                } else if mp_ai::is_exec_species(&classname) {
+                    let mass = self.monsters.get(&actor).map(|m| m.mass).unwrap_or(0.0);
+                    if let Some(sound) = mp_ai::die_dispatch(&classname, damage, rand, rerelease, mass).sound {
+                        host.emit_sound(actor, sound);
+                    }
                 }
             }
             return;
@@ -4762,12 +4962,20 @@ impl Q2MonsterDirector {
                     if let Some(sound) = plan.sound {
                         host.emit_sound(actor, sound);
                     }
+                } else if mp_ai::is_exec_species(&classname)
+                    && !(rerelease && rr_ai::is_live(&classname))
+                {
+                    // Missionpack species with live pain gates
+                    // (`boss5/carrier/fixbot/gekk/stalker/turret/widow/
+                    // widow2.ts`). Rerelease-table species keep the
+                    // rerelease leg below.
+                    self.missionpack_pain(actor, damage, host);
                 } else if now >= pain_time {
                     if let Some(m) = self.monsters.get_mut(&actor) {
                         m.pain_time = now + 3.0;
                     }
                     let rand = host.random();
-                    if let Some(move_name) = dispatch_pain_move(&classname, damage, rand, rerelease) {
+                    if let Some(move_name) = dispatch_pain_move(&classname, damage, rand, rerelease, host.skill()) {
                         self.set_move(actor, move_name);
                     }
                     if let Some(sound) = species_pain_sound(&classname) {

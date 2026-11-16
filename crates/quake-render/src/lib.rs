@@ -113,3 +113,5 @@ pub mod camera_application;
 pub mod material2d;
 pub mod worker_entry;
 pub mod cpu_execution;
+pub mod patch_record;
+pub mod row_worker_pump;
