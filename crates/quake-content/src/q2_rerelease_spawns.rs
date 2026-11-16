@@ -288,6 +288,381 @@ pub fn uses_lava_spawns(map_name: &str) -> bool {
     map_name.eq_ignore_ascii_case("rmine2")
 }
 
+// ---------------------------------------------------------------------------
+// Monster spawn-placement search execution
+// (`rerelease/monsters/spawn-placement.ts` `findRereleaseSpawnPoint`,
+// `checkRereleaseGroundSpawnPoint`, `dropToFloor`) plus the medic
+// spawn-grow thinks (`rerelease/monsters/base-variants/medic.ts`
+// `spawnGrow`, `spawnGrowThink`, `spawnGrowLaserThink`). Trace loops
+// run over the existing [`Q2MonsterHost`] seam and the
+// `quake-movement` `G_FixStuckObject_Generic` port (binary32 profile,
+// as in TS). The seam trace carries no bounds/plane/contents slot:
+// bounds stay carried for the host trace shape (the
+// `q2_monster_director` convention) and the movement-trace adapter
+// fills fraction/end/solid flags truthfully, leaving plane/contents/
+// hit at their seam defaults; `fix_stuck_object_generic` reads only
+// `start_solid` and `end_pos`. Entity creation stays host-side.
+// ---------------------------------------------------------------------------
+
+use crate::q2_missionpack_spawn::check_rogue_spawn_point;
+use crate::q2_monster_ai::monster_solid_mask;
+use crate::q2_monster_director::Q2MonsterHost;
+
+/// Placement drop distance (`dropToFloor`, 256).
+pub const PLACEMENT_DROP: f64 = 256.0;
+/// Placement start-solid lift (1).
+pub const PLACEMENT_START_LIFT: f64 = 1.0;
+/// Ground-check probe depth (36).
+pub const PLACEMENT_GROUND_PROBE: f64 = 36.0;
+/// Ground-check corner tolerance (18).
+pub const PLACEMENT_GROUND_TOLERANCE: f64 = 18.0;
+/// Medic spawn-grow think callback (`sourceCallbacks`).
+pub const MEDIC_SPAWNGROW_THINK: &str = "rerelease.medic.spawngrow_think";
+/// Medic spawn-grow laser think callback (`sourceCallbacks`).
+pub const MEDIC_SPAWNGROW_LASER_THINK: &str = "rerelease.medic.SpawnGro_laser_think";
+/// Medic spawn-grow model.
+pub const MEDIC_SPAWNGROW_MODEL: &str = "models/items/spawngro3/tris.md2";
+/// Medic spawn-grow beam classname (`game.create("spawngro_beam")`).
+pub const MEDIC_SPAWNGROW_BEAM_CLASSNAME: &str = "spawngro_beam";
+/// Medic spawn-grow beam skin (`0x30303030`).
+pub const MEDIC_SPAWNGROW_BEAM_SKIN: i32 = 0x30303030;
+/// Medic spawn-grow beam render flags (`128 | 512 | 64`).
+pub const MEDIC_SPAWNGROW_BEAM_FLAGS: i32 = 128 | 512 | 64;
+/// Medic spawn-grow life (`entity.wait = 1`, `timestamp = now + 1`).
+pub const MEDIC_SPAWNGROW_LIFE: f64 = 1.0;
+/// Medic spawn-grow think interval (0.1).
+pub const MEDIC_SPAWNGROW_THINK_INTERVAL: f64 = 0.1;
+/// Medic spawn-grow laser think interval (0.001).
+pub const MEDIC_SPAWNGROW_LASER_INTERVAL: f64 = 0.001;
+
+/// `Math.fround` (the TS placement module rounds through binary32).
+fn f32r(value: f64) -> f64 {
+    value as f32 as f64
+}
+
+fn f32r_vec(value: [f64; 3]) -> [f64; 3] {
+    [f32r(value[0]), f32r(value[1]), f32r(value[2])]
+}
+
+/// `dropToFloor`: a start-solid origin lifts 1 unit, then a 256-unit
+/// drop trace must land (fraction < 1, never start/all solid).
+pub fn drop_to_floor(
+    host: &dyn Q2MonsterHost,
+    origin: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+) -> Option<[f64; 3]> {
+    let _ = bounds;
+    let mask = monster_solid_mask(true);
+    let mut start = origin;
+    if host.trace_ground(start, start, 0, mask).start_solid {
+        start = [start[0], start[1], f32r(start[2] + PLACEMENT_START_LIFT)];
+    }
+    let trace = host.trace_ground(start, [start[0], start[1], f32r(start[2] - PLACEMENT_DROP)], 0, mask);
+    if trace.fraction == 1.0 || trace.all_solid || trace.start_solid {
+        None
+    } else {
+        Some(trace.end)
+    }
+}
+
+/// Seam-to-movement trace adapter (the TS inline `trace` callback in
+/// `findRereleaseSpawnPoint`). Only the fields the seam carries are
+/// filled; see the section note.
+fn placement_trace(
+    host: &dyn Q2MonsterHost,
+    from: [f64; 3],
+    end: [f64; 3],
+    mask: i32,
+) -> quake_movement::q2_types::TraceT {
+    use quake_contracts::math::{Plane, Vec3 as ContractVec3};
+    use quake_contracts::scene::BspPlane;
+    use quake_contracts::scene_trace::{TraceContact, TraceFields, TraceHit, TraceResult};
+    use quake_movement::q2_types::{plane, TraceT};
+    let trace = host.trace_ground(from, end, 0, mask);
+    let end32 = ContractVec3 { x: trace.end[0] as f32, y: trace.end[1] as f32, z: trace.end[2] as f32 };
+    TraceT {
+        all_solid: trace.all_solid,
+        start_solid: trace.start_solid,
+        fraction: trace.fraction,
+        end_pos: trace.end,
+        plane: plane(),
+        surface: None,
+        contents: 0,
+        ent: None,
+        plane2: plane(),
+        surface2: None,
+        source: TraceResult::Q2 {
+            fields: TraceFields {
+                fraction: trace.fraction as f32,
+                end: end32,
+                start_solid: trace.start_solid,
+                all_solid: trace.all_solid,
+                contact: TraceContact::None,
+                hit: TraceHit::None,
+            },
+            contents: 0,
+            surface: None,
+            source_plane: BspPlane {
+                plane: Plane { normal: ContractVec3 { x: 0.0, y: 0.0, z: 0.0 }, distance: 0.0 },
+                plane_type: 0,
+                signbits: 0,
+            },
+            secondary: None,
+        },
+    }
+}
+
+/// `findRereleaseSpawnPoint`: drop-first via [`drop_to_floor`], else
+/// `G_FixStuckObject_Generic` over the seam traces; no-good-position
+/// yields `None`, and a dropped search re-drops from the fixed
+/// origin. `max_move_up` is the TS `_maxMoveUp` (accepted, unused).
+pub fn find_rerelease_spawn_point(
+    host: &dyn Q2MonsterHost,
+    start: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+    max_move_up: f64,
+    drop: bool,
+) -> Option<[f64; 3]> {
+    let _ = max_move_up;
+    if drop {
+        if let Some(dropped) = drop_to_floor(host, start, bounds) {
+            return Some(dropped);
+        }
+    }
+    let numeric = quake_contracts::numeric::Binary32Numeric;
+    let math = quake_movement::q2_math::MovementMath::new(
+        &numeric,
+        quake_movement::q2_math::Edition::Rerelease,
+    );
+    let mask = monster_solid_mask(true);
+    let (result, fixed) = quake_movement::q2_rerelease::fix_stuck_object_generic(
+        f32r_vec(start),
+        f32r_vec(bounds.0),
+        f32r_vec(bounds.1),
+        &math,
+        &mut |from, _mins, _maxs, end| placement_trace(host, from, end, mask),
+    );
+    if result == quake_movement::q2_rerelease::StuckResultT::NoGoodPosition {
+        return None;
+    }
+    if drop {
+        drop_to_floor(host, fixed, bounds)
+    } else {
+        Some(fixed)
+    }
+}
+
+/// `checkRereleaseGroundSpawnPoint`: rogue sanity first, then the
+/// four bottom-corner contents fast path, then center and quadrant
+/// 36-unit probes within the 18-unit tolerance. `height`/`gravity`
+/// are the TS ignored parameters.
+pub fn check_rerelease_ground_spawn_point(
+    host: &dyn Q2MonsterHost,
+    origin: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+    height: f64,
+    gravity: f64,
+) -> bool {
+    let _ = (height, gravity);
+    if !check_rogue_spawn_point(host, origin, bounds, true) {
+        return false;
+    }
+    let bottom = f32r(origin[2] + bounds.0[2]);
+    let mut fast = true;
+    for x in [f32r(origin[0] + bounds.0[0]), f32r(origin[0] + bounds.1[0])] {
+        for y in [f32r(origin[1] + bounds.0[1]), f32r(origin[1] + bounds.1[1])] {
+            if host.point_contents([x, y, f32r(bottom - 1.0)]) != 1 {
+                fast = false;
+                break;
+            }
+        }
+        if !fast {
+            break;
+        }
+    }
+    if fast {
+        return true;
+    }
+    let mask = monster_solid_mask(true);
+    let start = [origin[0], origin[1], bottom];
+    let stop_z = f32r(bottom - PLACEMENT_GROUND_PROBE);
+    let trace = host.trace_ground(start, [start[0], start[1], stop_z], 0, mask);
+    if trace.fraction == 1.0 {
+        return false;
+    }
+    let center = [
+        f32r(origin[0] + f32r(f32r(bounds.0[0] + bounds.1[0]) * 0.5)),
+        f32r(origin[1] + f32r(f32r(bounds.0[1] + bounds.1[1]) * 0.5)),
+        bottom,
+    ];
+    let half = [
+        f32r(f32r(f32r(bounds.1[0] - bounds.0[0]) * 0.5) * 0.5),
+        f32r(f32r(f32r(bounds.1[1] - bounds.0[1]) * 0.5) * 0.5),
+    ];
+    for x in [f32r(center[0] - half[0]), f32r(center[0] + half[0])] {
+        for y in [f32r(center[1] - half[1]), f32r(center[1] + half[1])] {
+            let corner = host.trace_ground([x, y, bottom], [x, y, stop_z], 0, mask);
+            if corner.fraction == 1.0 || f32r(trace.end[2] - corner.end[2]) > PLACEMENT_GROUND_TOLERANCE {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Medic `spawnGrow` spawn fields the host stamps on the `spawngro`
+/// and its `spawngro_beam` (angles/spin drawn from the session
+/// rerelease random stream; schedule/link/show and the beam's first
+/// laser think follow host-side).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RereleaseSpawnGrowSpec {
+    pub model: &'static str,
+    pub angles: [f64; 3],
+    pub angular_velocity: [f64; 3],
+    pub render_flags: i32,
+    pub skin: i32,
+    /// `entity.accel = radius`.
+    pub accel: f64,
+    /// `entity.decel = radius * 2`.
+    pub decel: f64,
+    /// `max(0.001, min(8, radius / 16))`.
+    pub scale: f64,
+    pub wait: f64,
+    /// `entity.timestamp = now + 1`.
+    pub timestamp: f64,
+    pub solid: &'static str,
+    pub motion: &'static str,
+    pub schedule: f64,
+    pub think: &'static str,
+    pub beam_classname: &'static str,
+    pub beam_frame: i32,
+    pub beam_skin: i32,
+    pub beam_render_flags: i32,
+    pub beam_think: &'static str,
+}
+
+/// Medic `spawnGrow` field setup for `radius` at `now`. Draw order
+/// matches TS: three `integer(360)` angles, then three
+/// `float(280, 360) * 2` spin rates.
+pub fn rerelease_spawn_grow_spec(
+    random: &mut quake_core::q2_random::Q2RereleaseRandom,
+    radius: f64,
+    now: f64,
+) -> RereleaseSpawnGrowSpec {
+    let angles = [
+        random.integer_max(360) as f64,
+        random.integer_max(360) as f64,
+        random.integer_max(360) as f64,
+    ];
+    let angular_velocity = [
+        random.float_range(280.0, 360.0) * 2.0,
+        random.float_range(280.0, 360.0) * 2.0,
+        random.float_range(280.0, 360.0) * 2.0,
+    ];
+    RereleaseSpawnGrowSpec {
+        model: MEDIC_SPAWNGROW_MODEL,
+        angles,
+        angular_velocity,
+        render_flags: crate::q2_missionpack_spawn::SPAWNGROW_RENDER_FLAGS,
+        skin: 1,
+        accel: radius,
+        decel: radius * 2.0,
+        scale: (radius / 16.0).max(0.001).min(8.0),
+        wait: MEDIC_SPAWNGROW_LIFE,
+        timestamp: now + MEDIC_SPAWNGROW_LIFE,
+        solid: "none",
+        motion: "stationary",
+        schedule: MEDIC_SPAWNGROW_THINK_INTERVAL,
+        think: MEDIC_SPAWNGROW_THINK,
+        beam_classname: MEDIC_SPAWNGROW_BEAM_CLASSNAME,
+        beam_frame: 1,
+        beam_skin: MEDIC_SPAWNGROW_BEAM_SKIN,
+        beam_render_flags: MEDIC_SPAWNGROW_BEAM_FLAGS,
+        beam_think: MEDIC_SPAWNGROW_LASER_THINK,
+    }
+}
+
+/// Medic `spawnGrowThink` entity fields read each think.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RereleaseSpawnGrowState {
+    pub angles: [f64; 3],
+    pub angular_velocity: [f64; 3],
+    pub accel: f64,
+    pub decel: f64,
+    pub wait: f64,
+    pub timestamp: f64,
+    /// `game.entity(entity.beam) !== null`.
+    pub has_beam: bool,
+}
+
+/// One medic `spawnGrowThink` outcome. `Remove` hides and removes
+/// the beam (when present) before removing the growth; `Continue`
+/// moves, rescales, shows, and reschedules after `delay`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RereleaseSpawnGrowThinkStep {
+    Remove { remove_beam: bool },
+    Continue { angles: [f64; 3], scale: f64, alpha: f64, delay: f64 },
+}
+
+/// Medic `spawnGrowThink`: at `timestamp` the growth (and its beam)
+/// is removed; before that it spins by `angularVelocity *
+/// frameSeconds`, with `t = 1 - (now - (timestamp - wait)) / wait`,
+/// interp scale clamped to `[0.001, 16]`, and `alpha = t * t`.
+pub fn rerelease_spawn_grow_think(
+    host: &dyn Q2MonsterHost,
+    state: &RereleaseSpawnGrowState,
+) -> RereleaseSpawnGrowThinkStep {
+    let now = host.now();
+    if now >= state.timestamp {
+        return RereleaseSpawnGrowThinkStep::Remove { remove_beam: state.has_beam };
+    }
+    let frame_seconds = host.frame_seconds();
+    let angles = [
+        state.angles[0] + state.angular_velocity[0] * frame_seconds,
+        state.angles[1] + state.angular_velocity[1] * frame_seconds,
+        state.angles[2] + state.angular_velocity[2] * frame_seconds,
+    ];
+    let t = 1.0 - (now - (state.timestamp - state.wait)) / state.wait;
+    let scale = ((state.decel + t * (state.accel - state.decel)) / 16.0).max(0.001).min(16.0);
+    RereleaseSpawnGrowThinkStep::Continue {
+        angles,
+        scale,
+        alpha: t * t,
+        delay: MEDIC_SPAWNGROW_THINK_INTERVAL,
+    }
+}
+
+/// One medic `spawnGrowLaserThink` outcome: owner gone removes the
+/// beam; otherwise `pos2` is the new beam end (host links and emits
+/// the visible beam) and the think reschedules after `delay`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RereleaseSpawnGrowLaserStep {
+    Remove,
+    Continue { pos2: [f64; 3], delay: f64 },
+}
+
+/// Medic `spawnGrowLaserThink`: a random point on the sphere of
+/// radius `owner.scale * 9` around the beam origin
+/// (`theta = random * 2pi`, `phi = acos(random * 2 - 1)`).
+pub fn rerelease_spawn_grow_laser_think(
+    host: &mut dyn Q2MonsterHost,
+    beam_origin: [f64; 3],
+    owner_scale: Option<f64>,
+) -> RereleaseSpawnGrowLaserStep {
+    let Some(owner_scale) = owner_scale else {
+        return RereleaseSpawnGrowLaserStep::Remove;
+    };
+    let theta = host.random() * 2.0 * std::f64::consts::PI;
+    let phi = (host.random() * 2.0 - 1.0).acos();
+    let reach = owner_scale * 9.0;
+    let pos2 = [
+        beam_origin[0] + phi.sin() * theta.cos() * reach,
+        beam_origin[1] + phi.sin() * theta.sin() * reach,
+        beam_origin[2] + phi.cos() * reach,
+    ];
+    RereleaseSpawnGrowLaserStep::Continue { pos2, delay: MEDIC_SPAWNGROW_LASER_INTERVAL }
+}
+
 #[cfg(test)]
 mod q2_rerelease_spawns_tests {
     use super::*;

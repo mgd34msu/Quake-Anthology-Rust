@@ -39,11 +39,32 @@ pub struct SoundAsset {
     pub pcm: PcmSound,
 }
 
-/// Sound family.
+/// Sound family (`SoundFamily` in `audio/types.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SoundFamily {
-    Q3,
+    Q1,
     Q2,
+    Q3,
+}
+
+impl From<crate::types::SoundFamily> for SoundFamily {
+    fn from(family: crate::types::SoundFamily) -> Self {
+        match family {
+            crate::types::SoundFamily::Q1 => SoundFamily::Q1,
+            crate::types::SoundFamily::Q2 => SoundFamily::Q2,
+            crate::types::SoundFamily::Q3 => SoundFamily::Q3,
+        }
+    }
+}
+
+impl From<SoundFamily> for crate::types::SoundFamily {
+    fn from(family: SoundFamily) -> Self {
+        match family {
+            SoundFamily::Q1 => crate::types::SoundFamily::Q1,
+            SoundFamily::Q2 => crate::types::SoundFamily::Q2,
+            SoundFamily::Q3 => crate::types::SoundFamily::Q3,
+        }
+    }
 }
 
 /// `register` path: strip `#`, default the `sound/` prefix.
@@ -76,9 +97,6 @@ pub fn sexed_paths(base: &str, model: &str) -> (String, String) {
         format!("player/male/{name}"),
     )
 }
-
-/// Human-readable size.
-pub fn clear() {}
 
 /// Registrations retain both the selected resource and its decode policy.
 /// Port of the `SoundBank` class in `src/audio/bank.ts`.
@@ -153,6 +171,31 @@ impl SoundBank {
     /// TS default family).
     pub fn get(&self, resource: &str, family: SoundFamily) -> Option<&SoundAsset> {
         self.assets.get(&family)?.get(resource)
+    }
+
+    /// Whether `resource` is registered under `family`.
+    pub fn contains(&self, resource: &str, family: SoundFamily) -> bool {
+        self.assets.get(&family).is_some_and(|assets| assets.contains_key(resource))
+    }
+
+    /// Look up a registered asset by its source name (normalized with
+    /// [`sound_path`], matching the stored `name`). The TS bank keys by
+    /// resource only; the Rust live engine resolves presentation sound
+    /// paths through this lookup when no content mount supplied a
+    /// resource identity.
+    pub fn find_by_name(&self, name: &str, family: SoundFamily) -> Option<&SoundAsset> {
+        let path = sound_path(name);
+        self.assets.get(&family)?.values().find(|asset| asset.name == path)
+    }
+
+    /// Number of registered assets across all families.
+    pub fn len(&self) -> usize {
+        self.assets.values().map(|assets| assets.len()).sum()
+    }
+
+    /// Whether no asset is registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// `endRegistration`: sweep any asset not touched since
@@ -246,6 +289,5 @@ mod tests {
         let (first, fallback) = sexed_paths("*pl_pain1.wav", "female/model.md2");
         assert_eq!(first, "#players/female/pl_pain1.wav");
         assert_eq!(fallback, "player/male/pl_pain1.wav");
-        clear();
     }
 }

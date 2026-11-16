@@ -159,3 +159,4 @@ pub mod movement_providers;
 pub mod q3_server_world;
 pub mod gameplay_authority;
 pub mod session_barrels;
+pub mod actors;

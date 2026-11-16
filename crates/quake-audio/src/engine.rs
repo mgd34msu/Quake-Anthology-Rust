@@ -8,7 +8,15 @@
 //! The SDL output device (`platform/audio.ts`) is host-shaped; the device
 //! members `open_device`, `select_output`, `detach_output`, `pump`,
 //! `prepare_output_transfer` and `output_device_names` operate over the
-//! [`AudioDevice`] seam (buffered implementation in `quake-platform::sdl`).
+//! [`AudioDevice`] seam. [`BufferedAudioDevice`] implements that seam
+//! in-memory (mirroring the buffered `SdlAudioDevice`), so frame
+//! submission executes live without SDL.
+//!
+//! [`UnifiedAudioEngine`] is the live frame driver over this core plus
+//! a [`SoundBank`](crate::sound_bank::SoundBank): bank-resolved
+//! play/loop/static/music requests and whole-frame execution
+//! (`begin_frame` → requests → `run_frame`/`submit_frame`), mirroring
+//! how `ApplicationAudio` drives the pair in `app/bootstrap/audio.ts`.
 //!
 //! Divergences from TS worth noting:
 //! - Start voice events carry [`PcmSound`] instead of `SoundAsset`: the
@@ -26,7 +34,8 @@
 
 use crate::environments::{AudioTraceQuery, EnvironmentReverb, ReverbEnvironment};
 use crate::mixer::{AudioMixer, SourceLoopEntry, VoiceOrigin};
-use crate::music::MusicPlayer;
+use crate::music::{BoxStream, MusicPlayer, MusicVolumeMode};
+use crate::sound_bank::{open_music, ContentId, ResourceId, SoundBank};
 use crate::output::{audio_output_format, encode_output_pcm, resample_queued_pcm, AudioOutputFormat, EncodedPcm, DEFAULT_AUDIO_OUTPUT_FORMAT};
 use crate::reverb::{StereoReverb, UnderwaterFilter};
 use crate::streams::{RawAudioStream, SaveError, StreamPcm, StreamSamples};
@@ -40,7 +49,7 @@ use quake_foundation::StampSet;
 use quake_foundation::StringTable;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -119,9 +128,247 @@ pub trait AudioDeviceFactory {
     fn output_device_names(&self) -> Vec<String>;
 }
 
-/// In-memory device for tests/hosts without SDL.
+/// In-memory [`AudioDevice`] for hosts without SDL: a byte queue with
+/// the buffered `SdlAudioDevice` semantics (`platform/audio.ts`):
+/// exact queued-frame accounting, a two-second queue cap, and a
+/// logical playback clock that advances while playing (including
+/// empty-queue silence). Hosts drain the queue through
+/// [`BufferedAudioDevice::take_queued`] as their sink consumes it.
 pub struct BufferedAudioDevice {
-    pub device: Option<Box<dyn AudioDevice>>,
+    queue: VecDeque<u8>,
+    sample_rate: i64,
+    channels: u16,
+    sample_bits: u16,
+    device_name: Option<String>,
+    buffer_frames: i64,
+    max_queued_frames: i64,
+    closed: bool,
+    removed: bool,
+    elapsed_playing: Duration,
+    playing_since: Option<Instant>,
+}
+
+impl BufferedAudioDevice {
+    /// Open a buffered device (`SdlAudioDevice.open` defaults:
+    /// `buffer_frames` falls back to 1024 and must lie in 1..=32768).
+    pub fn new(
+        options: AudioDeviceOptions,
+        format: AudioOutputFormat,
+    ) -> Result<Self, AudioDeviceError> {
+        let format = audio_output_format(
+            format.sample_rate,
+            i64::from(format.channels),
+            i64::from(format.sample_bits),
+        )
+        .map_err(AudioDeviceError::Invalid)?;
+        if let Some(name) = &options.device_name {
+            if name.is_empty() || name.contains('\0') {
+                return Err(AudioDeviceError::Invalid(
+                    "Audio device name must be nonempty and contain no NUL".to_string(),
+                ));
+            }
+        }
+        let buffer_frames = options.buffer_frames.unwrap_or(1024);
+        if !(1..=32768).contains(&buffer_frames) {
+            return Err(AudioDeviceError::Invalid(
+                "Audio buffer frames must be an integer in 1..32768".to_string(),
+            ));
+        }
+        Ok(Self {
+            queue: VecDeque::new(),
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+            sample_bits: format.sample_bits,
+            device_name: options.device_name,
+            buffer_frames,
+            max_queued_frames: format.sample_rate * 2,
+            closed: false,
+            removed: false,
+            elapsed_playing: Duration::ZERO,
+            playing_since: None,
+        })
+    }
+
+    fn opened(&self) -> Result<(), String> {
+        if self.closed {
+            return Err("Audio device is closed".to_string());
+        }
+        Ok(())
+    }
+
+    fn frame_bytes(&self) -> usize {
+        usize::from(self.channels) * (usize::from(self.sample_bits) / 8)
+    }
+
+    fn playing_duration(&self) -> Duration {
+        match self.playing_since {
+            None => self.elapsed_playing,
+            Some(started) => self.elapsed_playing + started.elapsed(),
+        }
+    }
+
+    /// Mark the (named) output as no longer enumerated, mirroring
+    /// SDL's device-removed event; `pump` then detaches.
+    pub fn set_removed(&mut self, removed: bool) {
+        self.removed = removed;
+    }
+
+    /// Drain up to `frames` queued frames as raw device bytes, as a
+    /// host sink consuming the queue would.
+    pub fn take_queued(&mut self, frames: i64) -> Vec<u8> {
+        let wanted = (frames.max(0) as usize) * self.frame_bytes();
+        let count = wanted.min(self.queue.len());
+        self.queue.drain(..count).collect()
+    }
+
+    /// Bytes currently queued.
+    pub fn queued_bytes(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+impl AudioDevice for BufferedAudioDevice {
+    fn queued_frames(&self) -> Result<i64, String> {
+        self.opened()?;
+        let frame_bytes = self.frame_bytes();
+        if frame_bytes == 0 || !self.queue.len().is_multiple_of(frame_bytes) {
+            return Err("Queued audio size is not frame aligned".to_string());
+        }
+        Ok((self.queue.len() / frame_bytes) as i64)
+    }
+
+    fn playback_frames(&self) -> Result<i64, String> {
+        self.opened()?;
+        let nanos = self.playing_duration().as_nanos();
+        let frames = nanos * self.sample_rate as u128 / 1_000_000_000u128;
+        if frames > i64::MAX as u128 {
+            return Err("Playback clock exceeds safe frame positions".to_string());
+        }
+        Ok(frames as i64)
+    }
+
+    fn queue(&mut self, pcm: &EncodedPcm) -> Result<(), String> {
+        self.opened()?;
+        let bytes: Vec<u8> = match (pcm, self.sample_bits) {
+            (EncodedPcm::I16(samples), 16) => {
+                let mut bytes = Vec::with_capacity(samples.len() * 2);
+                for sample in samples {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                bytes
+            }
+            (EncodedPcm::U8(samples), 8) => samples.clone(),
+            _ => return Err("Audio samples do not match the device format".to_string()),
+        };
+        let frame_bytes = self.frame_bytes();
+        if frame_bytes == 0 || !bytes.len().is_multiple_of(frame_bytes) {
+            return Err("Audio sample count is not channel aligned".to_string());
+        }
+        let frames = (bytes.len() / frame_bytes) as i64;
+        if self.queued_frames()? + frames > self.max_queued_frames {
+            return Err("Audio queue exceeds the two-second limit".to_string());
+        }
+        self.queue.extend(bytes);
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), String> {
+        self.opened()?;
+        self.queue.clear();
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        self.opened()?;
+        if self.playing_since.is_some() {
+            self.elapsed_playing = self.playing_duration();
+            self.playing_since = None;
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.opened()?;
+        if self.playing_since.is_none() {
+            self.playing_since = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> AudioDeviceState {
+        if self.closed {
+            AudioDeviceState::Closed
+        } else if self.playing_since.is_none() {
+            AudioDeviceState::Paused
+        } else {
+            AudioDeviceState::Playing
+        }
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.device_name.clone()
+    }
+
+    fn sample_rate(&self) -> i64 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn sample_bits(&self) -> u16 {
+        self.sample_bits
+    }
+
+    fn buffer_frames(&self) -> i64 {
+        self.buffer_frames
+    }
+
+    fn max_queued_frames(&self) -> i64 {
+        self.max_queued_frames
+    }
+
+    fn removed(&self) -> Result<bool, String> {
+        self.opened()?;
+        Ok(self.device_name.is_some() && self.removed)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
+        self.playing_since = None;
+        self.queue.clear();
+        Ok(())
+    }
+}
+
+/// Factory opening [`BufferedAudioDevice`]s: the no-SDL live output
+/// path. `device_names` is the enumerated set hosts may select from;
+/// opening an unknown name fails unavailable, like the SDL backend.
+#[derive(Clone, Debug, Default)]
+pub struct BufferedAudioDeviceFactory {
+    pub device_names: Vec<String>,
+}
+
+impl AudioDeviceFactory for BufferedAudioDeviceFactory {
+    fn open(
+        &mut self,
+        options: AudioDeviceOptions,
+        format: AudioOutputFormat,
+    ) -> Result<Box<dyn AudioDevice>, AudioDeviceError> {
+        if let Some(name) = &options.device_name {
+            if !self.device_names.iter().any(|known| known == name) {
+                return Err(AudioDeviceError::Unavailable(format!(
+                    "Audio output device not found: {name}"
+                )));
+            }
+        }
+        Ok(Box::new(BufferedAudioDevice::new(options, format)?))
+    }
+
+    fn output_device_names(&self) -> Vec<String> {
+        self.device_names.clone()
+    }
 }
 
 
@@ -1570,7 +1817,9 @@ impl<'a> UnifiedAudio<'a> {
         Ok(output.iter().map(|value| encode_i16(*value)).collect())
     }
 
-    /// Pure resampling leg of `pump`; only the SDL phase calls it.
+    /// Pure resampling leg of `pump` (`mixOutput` in `audio/engine.ts`):
+    /// the output stream pulls freshly mixed source chunks on demand,
+    /// one refill per underrun, exactly like the TS refill closure.
     pub fn mix_output(&mut self, frames: i64) -> Result<Vec<i16>, String> {
         if self.format.sample_rate == i64::from(self.sample_rate)
             && !self.output_stream.initialized()
@@ -1578,23 +1827,48 @@ impl<'a> UnifiedAudio<'a> {
             self.output_source_frame += frames;
             return self.mix(frames);
         }
-        let source_sample = self.output_source_frame;
-        let source_frames = ((frames as f64 * f64::from(self.sample_rate))
-            / self.format.sample_rate as f64)
-            .ceil()
-            .max(1.0) as i64;
-        let samples = self.mix(source_frames)?;
-        self.output_source_frame += source_frames;
-        let chunk = StreamPcm {
-            samples: StreamSamples::I16(samples),
-            channels: 2,
-            sample_rate: i64::from(self.sample_rate),
-            source_sample,
-            reset_stream: false,
+        // Take the stream out so the refill closure can borrow `self`
+        // for `mix` while the stream consumes the chunks.
+        let mut stream =
+            std::mem::replace(&mut self.output_stream, RawAudioStream::new(self.format.sample_rate));
+        let sample_rate = i64::from(self.sample_rate);
+        let format_rate = self.format.sample_rate;
+        let mut failure: Option<String> = None;
+        let result = {
+            let this = &mut *self;
+            let failure = &mut failure;
+            let mut refill = move || -> Option<StreamPcm> {
+                if failure.is_some() {
+                    return None;
+                }
+                let source_sample = this.output_source_frame;
+                let source_frames = ((frames as f64 * sample_rate as f64) / format_rate as f64)
+                    .ceil()
+                    .max(1.0) as i64;
+                match this.mix(source_frames) {
+                    Ok(samples) => {
+                        this.output_source_frame += source_frames;
+                        Some(StreamPcm {
+                            samples: StreamSamples::I16(samples),
+                            channels: 2,
+                            sample_rate,
+                            source_sample,
+                            reset_stream: false,
+                        })
+                    }
+                    Err(error) => {
+                        *failure = Some(error);
+                        None
+                    }
+                }
+            };
+            stream.mix(frames, 1.0, Some(&mut refill))
         };
-        let mut chunk = Some(chunk);
-        let mut refill = move || chunk.take();
-        let output = self.output_stream.mix(frames, 1.0, Some(&mut refill))?;
+        self.output_stream = stream;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let output = result?;
         Ok(output.iter().map(|value| encode_i16(*value)).collect())
     }
 
@@ -1689,10 +1963,8 @@ impl<'a> UnifiedAudio<'a> {
         next.detached_output = self.detached_output.take();
         next.queued_pcm = std::mem::take(&mut self.queued_pcm);
         next.format = self.format;
-        // output_stream is moved by value: use mem replace of inner state
+        // The resampling stream moves verbatim (TS assigns the same object).
         next.output_stream = std::mem::replace(&mut self.output_stream, RawAudioStream::new(self.format.sample_rate));
-        // Reset source stream to match new format if needed
-        next.output_stream = next.output_stream.with_output_rate(next.format.sample_rate);
         next.output_source_frame = self.output_source_frame;
         next.paused = self.paused;
         next.output_started = self.output_started;
@@ -1724,13 +1996,29 @@ impl<'a> UnifiedAudio<'a> {
         Ok(())
     }
 
-    fn encode_and_queue(&mut self, samples: Vec<i16>) -> Result<(), String> {
-        let encoded = encode_output_pcm(&samples, &self.format)?;
-        if let Some(device) = &mut self.device {
-            device.queue(&encoded)?;
-        } else if let Some(_encoded) = encoded.as_i16() {
-            // no device: keep retained PCM for pending_output
+    /// Submission leg of `pump`: encode `samples` for the device format,
+    /// queue them, and retain exactly the device-queue tail of
+    /// old-plus-new PCM in `queued_pcm` (one allocation, as in TS).
+    fn encode_and_queue(&mut self, samples: &[i16]) -> Result<(), String> {
+        let encoded = encode_output_pcm(samples, &self.format)?;
+        let device = self
+            .device
+            .as_mut()
+            .ok_or_else(|| "Audio output is not open".to_string())?;
+        let previous = std::mem::take(&mut self.queued_pcm);
+        device.queue(&encoded)?;
+        let keep = (previous.len() + samples.len())
+            .min((device.queued_frames().unwrap_or(0) * 2).max(0) as usize);
+        let from_new = keep.min(samples.len());
+        let mut queued = vec![0i16; keep];
+        if from_new > 0 {
+            queued[keep - from_new..].copy_from_slice(&samples[samples.len() - from_new..]);
         }
+        if keep > from_new {
+            let need = keep - from_new;
+            queued[..need].copy_from_slice(&previous[previous.len() - need..]);
+        }
+        self.queued_pcm = queued;
         Ok(())
     }
 
@@ -1789,7 +2077,7 @@ impl<'a> UnifiedAudio<'a> {
             device.queue(&encoded).map_err(|m| AudioDeviceError::Invalid(m))?;
             Ok(device)
         };
-        let mut replacement: Box<dyn AudioDevice>;
+        let replacement: Box<dyn AudioDevice>;
         let mut previous_device = self.device.take();
         match open_one(factory, device_name.map(str::to_string), format, &converted, old_buffer) {
             Ok(dev) => {
@@ -1861,67 +2149,43 @@ impl<'a> UnifiedAudio<'a> {
         Ok(())
     }
 
-    fn output_removed(&mut self, device_name: &Option<String>) -> bool {
-        if device_name.is_none() {
+    /// `outputRemoved` in `audio/engine.ts`: unnamed (system-default)
+    /// outputs follow the backend's own rerouting and never count as
+    /// removed; named outputs are probed at most once per second.
+    fn output_removed(next_check: &mut Option<Instant>, device: &dyn AudioDevice) -> bool {
+        if device.device_name().is_none() {
             return false;
         }
-        if let Some(next) = self.next_removal_check {
-            if Instant::now() < next {
+        let now = Instant::now();
+        if let Some(next) = *next_check {
+            if now < next {
                 return false;
             }
         }
-        self.next_removal_check = Some(Instant::now() + Duration::from_millis(1000));
-        // Without device we cannot check; the caller only invokes when device exists.
-        // The device's removed() is checked via device directly; we mirror via queued_frames probe.
-        false
+        *next_check = Some(now + Duration::from_millis(1000));
+        device.removed().unwrap_or(false)
     }
 
-    /// `pump` in `audio/engine.ts`.
+    /// `pump` in `audio/engine.ts`. The TS removal path first retries
+    /// the system default via `selectOutput`, which needs a device
+    /// factory this signature does not carry; hosts recover by calling
+    /// [`UnifiedAudio::select_output`] after the detach this returns.
     pub fn pump(&mut self, ahead_frames: Option<i64>, measured_work_ms: f64) -> Result<i64, String> {
         self.check()?;
-        let Some(mut device) = self.device.take() else {
+        if self.device.is_none() {
             return Err("Audio output is not open".to_string());
-        };
+        }
         if self.paused {
-            self.device = Some(device);
             return Ok(0);
         }
-        // Removal check: if named device vanished, fallback or detach.
-        let is_removed = if device.device_name().is_some() {
-            match device.removed() {
-                Ok(true) => true,
-                _ => false,
-            }
-        } else {
-            false
+        let removed = {
+            let device = self.device.as_ref().unwrap().as_ref();
+            Self::output_removed(&mut self.next_removal_check, device)
         };
-        let throttled_removed = if is_removed {
-            if let Some(next) = self.next_removal_check {
-                if Instant::now() < next {
-                    false
-                } else {
-                    self.next_removal_check = Some(Instant::now() + Duration::from_millis(1000));
-                    true
-                }
-            } else {
-                self.next_removal_check = Some(Instant::now() + Duration::from_millis(1000));
-                true
-            }
-        } else {
-            false
-        };
-        if throttled_removed {
-            // Restore device for the attempted select below
-            self.device = Some(device);
-            // Try system default, else detach
-            // We need a factory to attempt reopen; if no factory is available,
-            // we detach as TS does on failure.
-            // Since we have no factory here, detach directly.
+        if removed {
             self.detach_output()?;
             return Ok(0);
         }
-        // Re-insert device for the rest of pump (we took it for borrow reasons)
-        self.device = Some(device);
 
         if !measured_work_ms.is_finite() || measured_work_ms < 0.0 {
             return Err("Invalid measured audio frame work".to_string());
@@ -1975,21 +2239,7 @@ impl<'a> UnifiedAudio<'a> {
         let frames = (target - queued_after_trim).max(0);
         if frames > 0 {
             let samples = self.mix_output(frames)?;
-            let previous = self.queued_pcm.clone();
-            let encoded = encode_output_pcm(&samples, &self.format)?;
-            self.device.as_mut().unwrap().queue(&encoded)?;
-            let keep = (previous.len() + samples.len()).min((self.device.as_ref().unwrap().queued_frames().unwrap_or(0) * 2).max(0) as usize);
-            let from_new = keep.min(samples.len());
-            let mut queued = vec![0i16; keep];
-            if from_new > 0 {
-                queued[keep - from_new..].copy_from_slice(&samples[samples.len() - from_new..]);
-            }
-            if keep > from_new {
-                let need = keep - from_new;
-                let start = previous.len() - need;
-                queued[..need].copy_from_slice(&previous[start..]);
-            }
-            self.queued_pcm = queued;
+            self.encode_and_queue(&samples)?;
         }
         let _ = self.device.as_mut().unwrap().resume();
         self.output_started = true;
@@ -2085,6 +2335,398 @@ impl<'a> UnifiedAudio<'a> {
 impl Drop for UnifiedAudio<'_> {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// One headless frame produced by [`UnifiedAudioEngine::run_frame`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioFrame {
+    /// Interleaved stereo PCM at the engine sample rate.
+    pub samples: Vec<i16>,
+    /// Frames mixed into `samples`.
+    pub frames: i64,
+    /// Engine sample clock after the mix (`UnifiedAudio::sample_clock`).
+    pub sample_clock: i64,
+    /// Voice clock after the mix (`UnifiedAudio::voice_clock`).
+    pub voice_clock: AudioVoiceClock,
+}
+
+/// One device submission produced by [`UnifiedAudioEngine::submit_frame`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSubmission {
+    /// Frames mixed and queued by this submission (`pump` result).
+    pub submitted_frames: i64,
+    /// Device queue depth after submission.
+    pub queued_frames: i64,
+    /// Engine sample clock after submission.
+    pub sample_clock: i64,
+    /// Output state after submission (`detached`/`paused`/`playing`/`closed`).
+    pub output_state: &'static str,
+}
+
+/// Live audio engine: a [`UnifiedAudio`] voice core driven over a
+/// [`SoundBank`], executing whole presentation frames (loop bracket,
+/// music update, seat mixing, output submission) the way
+/// `ApplicationAudio` drives `UnifiedAudio` + `SoundBank` in
+/// `app/bootstrap/audio.ts`. Unresolvable sounds are silence (the
+/// source `S_LoadSound` skip), never frame failures. The full
+/// [`UnifiedAudio`] surface is reachable through `Deref`/`DerefMut`
+/// and [`UnifiedAudioEngine::audio_mut`].
+pub struct UnifiedAudioEngine<'a> {
+    audio: UnifiedAudio<'a>,
+    bank: SoundBank,
+}
+
+impl<'a> UnifiedAudioEngine<'a> {
+    /// Engine with an empty sound bank.
+    pub fn new(options: UnifiedAudioOptions) -> Result<Self, String> {
+        Ok(Self {
+            audio: UnifiedAudio::new(options)?,
+            bank: SoundBank::new(),
+        })
+    }
+
+    /// Engine over a prepared sound bank.
+    pub fn with_bank(options: UnifiedAudioOptions, bank: SoundBank) -> Result<Self, String> {
+        Ok(Self {
+            audio: UnifiedAudio::new(options)?,
+            bank,
+        })
+    }
+
+    /// Engine from existing parts.
+    pub fn from_parts(audio: UnifiedAudio<'a>, bank: SoundBank) -> Self {
+        Self { audio, bank }
+    }
+
+    /// Split back into the voice core and the bank.
+    pub fn into_parts(self) -> (UnifiedAudio<'a>, SoundBank) {
+        (self.audio, self.bank)
+    }
+
+    pub fn audio(&self) -> &UnifiedAudio<'a> {
+        &self.audio
+    }
+
+    pub fn audio_mut(&mut self) -> &mut UnifiedAudio<'a> {
+        &mut self.audio
+    }
+
+    pub fn bank(&self) -> &SoundBank {
+        &self.bank
+    }
+
+    pub fn bank_mut(&mut self) -> &mut SoundBank {
+        &mut self.bank
+    }
+
+    /// `SoundBank.beginRegistration`: restart the touched set.
+    pub fn begin_registration(&mut self) {
+        self.bank.begin_registration();
+    }
+
+    /// `SoundBank.endRegistration`: sweep untouched registrations.
+    pub fn end_registration(&mut self) {
+        self.bank.end_registration();
+    }
+
+    /// `SoundBank.register` over pre-resolved bytes; `false` is the
+    /// silence result (missing/undecodable/non-mono).
+    pub fn register(
+        &mut self,
+        resource: &str,
+        name: &str,
+        bytes: &[u8],
+        family: SoundFamily,
+    ) -> bool {
+        self.bank.register(resource, name, bytes, family.into()).is_some()
+    }
+
+    /// `SoundBank.register` over an already-decoded sound.
+    pub fn register_decoded(
+        &mut self,
+        resource: &str,
+        name: &str,
+        pcm: PcmSound,
+        family: SoundFamily,
+    ) -> bool {
+        self.bank.register_decoded(resource, name, pcm, family.into()).is_some()
+    }
+
+    /// `SoundBank.registerSexedSound` over the `content.open` host step.
+    pub fn register_sexed_sound(
+        &mut self,
+        base: &str,
+        model: &str,
+        open: &mut dyn FnMut(&str) -> Option<(ResourceId, Vec<u8>)>,
+    ) -> bool {
+        self.bank.register_sexed_sound(base, model, open).is_some()
+    }
+
+    /// Resolve a registered sound by resource into an engine asset.
+    pub fn resolve(&self, resource: &str, family: SoundFamily) -> Option<SoundAsset> {
+        self.bank.get(resource, family.into()).map(|asset| SoundAsset {
+            name: asset.name.clone(),
+            pcm: asset.pcm.clone(),
+        })
+    }
+
+    /// Resolve a registered sound by source name into an engine asset.
+    pub fn resolve_named(&self, name: &str, family: SoundFamily) -> Option<SoundAsset> {
+        self.bank.find_by_name(name, family.into()).map(|asset| SoundAsset {
+            name: asset.name.clone(),
+            pcm: asset.pcm.clone(),
+        })
+    }
+
+    /// Play a bank sound resolved by resource. A miss plays nothing
+    /// and returns `Ok(0)`, matching the bank's silence contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_resource(
+        &mut self,
+        resource: &str,
+        family: SoundFamily,
+        owner: Option<ProviderId>,
+        actor: Option<ActorId>,
+        origin: SoundOrigin,
+        audience: AudioAudience,
+        channel: i64,
+        volume: f64,
+        attenuation: f64,
+    ) -> Result<i64, String> {
+        let Some(sound) = self.resolve(resource, family) else {
+            return Ok(0);
+        };
+        self.audio.play(&PlaySound {
+            owner,
+            sound,
+            family,
+            actor,
+            origin,
+            audience,
+            channel,
+            volume,
+            attenuation,
+            delay_seconds: None,
+            server_milliseconds: None,
+        })
+    }
+
+    /// Play a bank sound resolved by source name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_named(
+        &mut self,
+        name: &str,
+        family: SoundFamily,
+        owner: Option<ProviderId>,
+        actor: Option<ActorId>,
+        origin: SoundOrigin,
+        audience: AudioAudience,
+        channel: i64,
+        volume: f64,
+        attenuation: f64,
+    ) -> Result<i64, String> {
+        let Some(sound) = self.resolve_named(name, family) else {
+            return Ok(0);
+        };
+        self.audio.play(&PlaySound {
+            owner,
+            sound,
+            family,
+            actor,
+            origin,
+            audience,
+            channel,
+            volume,
+            attenuation,
+            delay_seconds: None,
+            server_milliseconds: None,
+        })
+    }
+
+    /// Start/refresh a bank loop resolved by resource.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_resource(
+        &mut self,
+        resource: &str,
+        family: SoundFamily,
+        owner: Option<ProviderId>,
+        actor: ActorId,
+        origin: SoundOrigin,
+        audience: AudioAudience,
+        volume: f64,
+        attenuation: f64,
+        velocity: Vec3,
+        frame_number: i64,
+        lifetime: LoopLifetime,
+    ) -> Result<bool, String> {
+        let Some(sound) = self.resolve(resource, family) else {
+            return Ok(false);
+        };
+        self.audio.r#loop(&LoopSound {
+            owner,
+            sound,
+            family,
+            actor,
+            origin,
+            audience,
+            volume,
+            attenuation,
+            velocity,
+            frame_number,
+            lifetime,
+        })?;
+        Ok(true)
+    }
+
+    /// Start/refresh a bank loop resolved by source name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_named(
+        &mut self,
+        name: &str,
+        family: SoundFamily,
+        owner: Option<ProviderId>,
+        actor: ActorId,
+        origin: SoundOrigin,
+        audience: AudioAudience,
+        volume: f64,
+        attenuation: f64,
+        velocity: Vec3,
+        frame_number: i64,
+        lifetime: LoopLifetime,
+    ) -> Result<bool, String> {
+        let Some(sound) = self.resolve_named(name, family) else {
+            return Ok(false);
+        };
+        self.audio.r#loop(&LoopSound {
+            owner,
+            sound,
+            family,
+            actor,
+            origin,
+            audience,
+            volume,
+            attenuation,
+            velocity,
+            frame_number,
+            lifetime,
+        })?;
+        Ok(true)
+    }
+
+    /// Add a bank static sound resolved by source name (`Ok(false)`
+    /// when unregistered or the mixer refuses it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_static_named(
+        &mut self,
+        seat: &SeatId,
+        name: &str,
+        family: SoundFamily,
+        origin: Vec3,
+        volume: f64,
+        attenuation: f64,
+        key: i64,
+    ) -> Result<bool, String> {
+        let Some(sound) = self.resolve_named(name, family) else {
+            return Ok(false);
+        };
+        self.audio.add_static_sound(seat, &sound, origin, volume, attenuation, key)
+    }
+
+    /// `SoundBank.openMusic` + `MusicPlayer.start` + `attachMusic`:
+    /// open pre-resolved music bytes and start them on `target`.
+    /// `Ok(false)` is the missing/foreign-track silence result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_music(
+        &mut self,
+        target: AudioStreamTarget,
+        bytes: Option<&[u8]>,
+        source: Option<&ContentId>,
+        actual_content: &ContentId,
+        path: &str,
+        family: SoundFamily,
+        volume_mode: MusicVolumeMode,
+    ) -> Result<bool, String> {
+        let Some(stream) = open_music(bytes, source, actual_content, path) else {
+            return Ok(false);
+        };
+        let mut player =
+            MusicPlayer::new(i64::from(self.audio.sample_rate), family, volume_mode);
+        player.start(Box::new(stream) as BoxStream, None);
+        self.audio.attach_music(target, player)?;
+        Ok(true)
+    }
+
+    /// Open the buffered (no-SDL) output so [`Self::submit_frame`]
+    /// executes live against an in-memory device queue.
+    pub fn open_buffered_output(
+        &mut self,
+        device_name: Option<String>,
+        buffer_frames: Option<i64>,
+    ) -> Result<(), String> {
+        let mut factory = BufferedAudioDeviceFactory {
+            device_names: device_name.iter().cloned().collect(),
+        };
+        self.audio.open_device(
+            AudioDeviceOptions {
+                device_name,
+                buffer_frames,
+            },
+            &mut factory,
+        )
+    }
+
+    /// Frame start: clear last frame's loops (`beginLoopFrame`).
+    /// Hosts then issue this frame's play/loop requests.
+    pub fn begin_frame(&mut self) {
+        self.audio.begin_loop_frame();
+    }
+
+    /// Execute one headless frame: publish source loops, advance
+    /// music, then mix `frames` of seat/stream/music PCM.
+    pub fn run_frame(&mut self, frames: i64) -> Result<AudioFrame, String> {
+        self.audio.end_loop_frame()?;
+        self.audio.update_music();
+        let samples = self.audio.mix(frames)?;
+        Ok(AudioFrame {
+            samples,
+            frames,
+            sample_clock: self.audio.sample_clock(),
+            voice_clock: self.audio.voice_clock(),
+        })
+    }
+
+    /// Execute one device frame: publish source loops, advance music,
+    /// then mix and submit through `pump` (lookahead-sized, encoded
+    /// for the device format, retained-tail bookkeeping included).
+    pub fn submit_frame(
+        &mut self,
+        ahead_frames: Option<i64>,
+        measured_work_ms: f64,
+    ) -> Result<AudioSubmission, String> {
+        self.audio.end_loop_frame()?;
+        self.audio.update_music();
+        let submitted_frames = self.audio.pump(ahead_frames, measured_work_ms)?;
+        Ok(AudioSubmission {
+            submitted_frames,
+            queued_frames: self.audio.queued_frames(),
+            sample_clock: self.audio.sample_clock(),
+            output_state: self.audio.output_state(),
+        })
+    }
+}
+
+impl<'a> std::ops::Deref for UnifiedAudioEngine<'a> {
+    type Target = UnifiedAudio<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.audio
+    }
+}
+
+impl<'a> std::ops::DerefMut for UnifiedAudioEngine<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.audio
     }
 }
 

@@ -22,7 +22,12 @@
 //! `take_lightmap_uploads` for the image-owning caller because this
 //! scene holds no image registry. Q2 fragment lighting, portal
 //! `prepare_views`, and shadow `shadow_model`/`prepare_shadows` run
-//! over the existing `portal`/`shadows` kernels.
+//! over the existing `portal`/`shadows` kernels. `SceneAdmission`
+//! executes the TS `WorldSurfaceAdmission` (cached traversal + world
+//! operations, cross-pass surface dedupe), and the free
+//! `prepare_entities_operations`/`prepare_scene_entity_groups` legs
+//! execute `SceneModelRenderer.prepare`/`prepareSceneEntityGroups`
+//! over the `models_prepare`/`models_renderer` seams.
 
 use crate::geometry::geometry_bounds;
 use crate::materials::compile::CompiledMaterial;
@@ -47,7 +52,7 @@ use crate::portal::{portal_camera, portal_surface_offscreen, PortalEntity, Porta
 use crate::q1_fog::{fog_scene_operations, Q1SceneFog};
 use crate::q2_sky::{q2_sky_sides, Q2SkyView};
 use crate::resources::ImageLevel;
-use crate::shadow_geometry::{shadow_material_geometry, sky_face_name};
+use crate::shadow_geometry::{shadow_finish_quad, shadow_material_geometry, sky_face_name};
 use crate::shadows::{
     shadow_caster, PreparedShadows, Q2ShadowScene, SceneLight, SceneLightProfile,
     ShadowAtlasOptions, ShadowCaster, ShadowMesh, ShadowWorldInput, StaticShadowWorld,
@@ -75,9 +80,9 @@ use crate::visibility::{
 };
 use crate::vmath::{Vec2f64, Vec3f64, Vec4f64};
 use crate::world::{
-    admit_surface, create_world_surface_admission, frontend_light_mask, legacy_surface_order_rank,
-    local_box_culled, model_face_range, patch_sphere_culled, planar_culled,
-    source_surface_order_fields, split_translucent, worldspawn_range, ModelFaceRange,
+    admit_surface, create_world_surface_admission, frontend_light_mask, is_translucent_operation,
+    legacy_surface_order_rank, local_box_culled, model_face_range, patch_sphere_culled, planar_culled,
+    source_surface_order_fields, worldspawn_range, ModelFaceRange,
     SurfaceLightKind, WorldSurfaceAdmission,
 };
 use quake_contracts::math::{Axis, Bounds, Mat4, Plane, Vec2, Vec3, Vec4};
@@ -300,6 +305,14 @@ pub struct WorldViewInput {
     pub q2_fragment_lights: Vec<crate::submissions::Q2FragmentLight>,
     pub q2_fragment_has_lights: bool,
     pub q2_fragment_atlas: Option<Rc<crate::submissions::Q2ShadowAtlas>>,
+    /// Source `r_shadows` for model surfaces (`modelShadows` in
+    /// `render/scene/world.ts`): 2 draws stencil shadow volumes (and
+    /// `prepare_view` appends the shadow-finish quad), 3 projects
+    /// RF_SHADOW_PLANE entities.
+    pub model_shadows: Option<i64>,
+    /// White image for the shadow-finish quad (`shaders.textures.white`
+    /// in `render/scene/world.ts`, caller-supplied in prepared form).
+    pub white_image: RendererImage,
 }
 
 impl WorldViewInput {
@@ -345,7 +358,51 @@ impl WorldViewInput {
             q2_fragment_lights: Vec::new(),
             q2_fragment_has_lights: false,
             q2_fragment_atlas: None,
+            model_shadows: None,
+            white_image: RendererImage { ordinal: 0 },
         }
+    }
+}
+
+/// `WorldSurfaceAdmission` in `render/scene/world.ts`: one context owns
+/// one accepted view after its camera and lights are finalized. World
+/// operations and the visibility traversal are prepared once per world
+/// and shared by the world-operation and view passes; submitted
+/// surfaces dedupe across worldspawn and brush-model emission. Worlds
+/// are keyed by `WorldScene` world id (the `world` seam identity).
+pub struct SceneAdmission {
+    /// Source scene order every admitted surface orders against.
+    pub view: SourceViewOrder,
+    surfaces: WorldSurfaceAdmission,
+    world_operations: HashMap<u32, Vec<SceneOperation>>,
+    world_visibility: HashMap<u32, VisibleWorld>,
+}
+
+/// `createWorldSurfaceAdmission(view)` in `render/scene/world.ts`.
+pub fn create_scene_admission(view: SourceViewOrder) -> SceneAdmission {
+    SceneAdmission::new(view)
+}
+
+impl SceneAdmission {
+    /// Admission for one accepted view (`createWorldSurfaceAdmission`).
+    pub fn new(view: SourceViewOrder) -> SceneAdmission {
+        SceneAdmission {
+            view,
+            surfaces: create_world_surface_admission(),
+            world_operations: HashMap::new(),
+            world_visibility: HashMap::new(),
+        }
+    }
+
+    /// Cached world operations for one world, when its world pass has
+    /// already run in this view (`worldOperations.get` in TS).
+    pub fn world_operations(&self, world_id: u32) -> Option<&[SceneOperation]> {
+        self.world_operations.get(&world_id).map(Vec::as_slice)
+    }
+
+    /// Cached traversal for one world (`worldVisibility.get` in TS).
+    pub fn world_visibility(&self, world_id: u32) -> Option<&VisibleWorld> {
+        self.world_visibility.get(&world_id)
     }
 }
 
@@ -356,6 +413,9 @@ pub struct PreparedWorldView {
     pub view_projection: Mat4,
     pub clip_plane: Option<crate::vmath::Vec4f64>,
     pub visibility_surfaces: Vec<usize>,
+    /// View clear must include stencil (`modelShadows === 2` in
+    /// `prepareView`, `render/scene/world.ts`).
+    pub stencil_clear: bool,
 }
 
 /// `WorldScene` in `render/scene/world.ts` over prepared surfaces.
@@ -594,6 +654,22 @@ impl WorldScene {
 
     fn remap(&self, surface: &WorldSurface) -> Option<&crate::material_registrations::SceneMaterialRemap> {
         self.raw_remaps.get(&surface.index)
+    }
+}
+
+/// `submit` in `prepareView` (`render/scene/world.ts`): translucent
+/// sequence groups defer, everything else submits in order.
+fn submit_split(
+    prepared: Vec<SceneOperation>,
+    operations: &mut Vec<SceneOperation>,
+    deferred: &mut Vec<SceneOperation>,
+) {
+    for operation in prepared {
+        if is_translucent_operation(&operation) {
+            deferred.push(operation);
+        } else {
+            operations.push(operation);
+        }
     }
 }
 
@@ -864,11 +940,7 @@ fn local_lights(lights: &[DynamicLight], model: &ViewModelTransform) -> Result<V
             Ok(DynamicLight {
                 origin: f64_vec_of(origin),
                 radius: light.radius / f64::from(scale),
-                color: Vec3f64 {
-                    x: light.color.x * f64::from(scale),
-                    y: light.color.y * f64::from(scale),
-                    z: light.color.z * f64::from(scale),
-                },
+                color: light.color,
                 additive: light.additive,
             })
         })
@@ -964,9 +1036,12 @@ impl WorldScene {
             return material.finished_sort;
         }
         match &surface.kind {
-            WorldSurfaceKind::Legacy { material, .. } => {
-                legacy_surface_order_rank(legacy_alpha(material), legacy_sky(material))
-            }
+            WorldSurfaceKind::Legacy {
+                material, q1_sky, ..
+            } => legacy_surface_order_rank(
+                legacy_alpha(material),
+                q1_sky.is_some() || legacy_sky(material),
+            ),
             WorldSurfaceKind::Q3 { compiled, .. } => compiled.finished.sort as f64,
         }
     }
@@ -1000,7 +1075,14 @@ impl WorldScene {
         }
         let mut admission = admission;
         let mut surfaces = self.world_visible(input);
-        if surfaces.iter().any(|surface| self.selected_material(surface).is_none()) {
+        // TS sorts when any surface carries no registered shader of its
+        // own (`surfaces.some(surface => surface.shader === null)`); a
+        // raw remap does not suppress the sort.
+        let any_shaderless = surfaces.iter().any(|surface| match &surface.kind {
+            WorldSurfaceKind::Legacy { shader, .. } => shader.is_none(),
+            WorldSurfaceKind::Q3 { shader, .. } => shader.is_none(),
+        });
+        if any_shaderless {
             let rank: HashMap<usize, usize> = surfaces
                 .iter()
                 .enumerate()
@@ -1052,6 +1134,9 @@ impl WorldScene {
     ) -> Result<Vec<SceneOperation>, String> {
         let mut admission = admission;
         let range = model_face_range(&self.model_ranges, model)?;
+        if input.q3_lights.len() > 32 {
+            return Err("Q3 world lighting supports the source 32-light mask".to_string());
+        }
         if self.q3_world && !input.no_cull {
             let box_bounds = self
                 .model_bounds
@@ -1061,11 +1146,40 @@ impl WorldScene {
                 return Ok(Vec::new());
             }
         }
-        let lights = local_lights(&input.q3_lights, transform)?;
-        let incoming = if input.q3_lights.len() == 32 {
-            -1
+        // Source-ordered Q3 inline models at unit scale transform lights
+        // by rotation only and take a 0/1 bmodel mask against the model
+        // bounds (`prepareModel` in `render/scene/world.ts`); the
+        // frontend mask then runs over the untransformed lights while
+        // surface emission projects the transformed ones.
+        let scale = model_scale(transform)?;
+        let source_inline = self.q3_world
+            && scale == 1.0
+            && input.source_view.is_some()
+            && self.model_bounds.get(model).is_some();
+        let (lights, incoming, mask_lights) = if source_inline {
+            let axis = [
+                f64_vec_of(transform.axis.forward),
+                f64_vec_of(transform.axis.left),
+                f64_vec_of(transform.axis.up),
+            ];
+            let transformed = crate::materials::dlight::transform_dlights(
+                &input.q3_lights,
+                f64_vec_of(transform.origin),
+                &axis,
+            );
+            let bounds = self.model_bounds[model];
+            let incoming =
+                i32::from(crate::materials::dlight::bmodel_dlight_mask(&transformed, &bounds) != 0);
+            (transformed, incoming, input.q3_lights.clone())
         } else {
-            ((1i64 << input.q3_lights.len()) - 1) as i32
+            let transformed = local_lights(&input.q3_lights, transform)?;
+            let incoming = if input.q3_lights.len() == 32 {
+                -1
+            } else {
+                ((1i64 << input.q3_lights.len()) - 1) as i32
+            };
+            let mask_lights = transformed.clone();
+            (transformed, incoming, mask_lights)
         };
         let mut operations = Vec::new();
         for offset in 0..range.count {
@@ -1083,7 +1197,7 @@ impl WorldScene {
             if surface.is_q3() && self.frustum_culls(surface, input, Some(transform))? {
                 continue;
             }
-            let mask = self.frontend_q3_mask(surface, incoming as f64, &lights)?;
+            let mask = self.frontend_q3_mask(surface, incoming as f64, &mask_lights)?;
             let order = self.outgoing_order(surface, input, entity, mask);
             operations.extend(self.surface_operations(
                 surface, input, Some(transform), Some(&lights), mask, order,
@@ -1199,7 +1313,7 @@ impl WorldScene {
         q1_sky: Option<Q1SkyLayers>,
         lightmap: Option<&LegacyLightmapDef>,
         model: Option<&ViewModelTransform>,
-        _order: Option<SourceSurfaceOrder>,
+        order: Option<SourceSurfaceOrder>,
     ) -> Result<Vec<SceneOperation>, String> {
         if self.selected_material(surface).is_none() && !self.raw_remaps.contains_key(&surface.index) {
             // Q2 warp surfaces without sky render nothing
@@ -1257,44 +1371,41 @@ impl WorldScene {
         } else {
             crate::submissions::CullMode::Front
         };
-        if input.world_space_batches {
+        // Portal child views keep the clip-space path (TS gates
+        // world-space emission on `camera.clip.kind === "none"`).
+        let world_space = input.world_space_batches && matches!(input.camera.clip, ClipKind::None);
+        let batches: Vec<DrawBatch> = if world_space {
             let projection = |point: Vec3f64| world_space_point(point, model, scale);
-            let batches = self.legacy_batches(
-                input,
-                material,
-                fullbright,
-                surface,
-                model,
-                cull,
-                &projection,
-            );
-            Ok(vec![SceneOperation::Group(sequence_draw_group(
-                legacy_phase(material, &input.entity_rgba),
-                batches
-                    .into_iter()
-                    .map(|batch| legacy_batch_to_draw_batch(batch, true))
-                    .collect(),
-            ))])
+            self.legacy_batches(input, material, fullbright, surface, model, cull, &projection)
+                .into_iter()
+                .map(|batch| legacy_batch_to_draw_batch(batch, true))
+                .collect()
         } else {
             let projector = create_view_projector(&input.camera, model)?;
             let projection = |point: Vec3f64| projector_point(&projector, point);
-            let batches = self.legacy_batches(
-                input,
-                material,
-                fullbright,
-                surface,
-                model,
-                cull,
-                &projection,
-            );
-            Ok(vec![SceneOperation::Group(sequence_draw_group(
-                legacy_phase(material, &input.entity_rgba),
-                batches
-                    .into_iter()
-                    .map(|batch| legacy_batch_to_draw_batch(batch, false))
-                    .collect(),
-            ))])
-        }
+            self.legacy_batches(input, material, fullbright, surface, model, cull, &projection)
+                .into_iter()
+                .map(|batch| legacy_batch_to_draw_batch(batch, false))
+                .collect()
+        };
+        // A selected shader routes through `shaderOperations` in TS:
+        // source-ordered when the view carries an order, compiled
+        // otherwise. The staged registered-material facet carries no
+        // compiled payload for legacy surfaces, so batch generation
+        // stays on the legacy seam and only the grouping follows TS.
+        let group = match self.selected_material(surface) {
+            Some(selected) => match order {
+                Some(order) => source_draw_group(selected.clone(), order, batches)?,
+                None => compiled_draw_group(
+                    crate::submissions::CompiledMaterial {
+                        finished_sort: selected.finished_sort,
+                    },
+                    batches,
+                ),
+            },
+            None => sequence_draw_group(legacy_phase(material, &input.entity_rgba), batches),
+        };
+        Ok(vec![SceneOperation::Group(group)])
     }
 
     /// `WorldScene.q1SkyBatches` in `render/scene/world.ts`: Q1 sky
@@ -2103,6 +2214,9 @@ impl WorldScene {
                 }
             };
         }
+        if input.q3_lights.len() > 32 {
+            return Err("Q3 projected lighting supports the source 32-light mask".to_string());
+        }
         if compiled.finished.iterator.kind == MaterialIteratorKind::Sky {
             return self.sky_operations(surface, input, compiled, model, order);
         }
@@ -2185,7 +2299,18 @@ impl WorldScene {
         } else {
             input.visible_surfaces.clone()
         };
-        let mut combined = self.prepare_world_operations(input, admission.as_deref_mut())?;
+        // Legacy sequence groups keep insertion order downstream, so
+        // translucent world/brush surfaces defer until opaque model
+        // and entity submission is complete; trailing (entity/model)
+        // operations are submitted unsplit, before the deferred set
+        // (`prepareView` in `render/scene/world.ts`).
+        let mut operations: Vec<SceneOperation> = Vec::new();
+        let mut deferred: Vec<SceneOperation> = Vec::new();
+        submit_split(
+            self.prepare_world_operations(input, admission.as_deref_mut())?,
+            &mut operations,
+            &mut deferred,
+        );
         for model in &input.inline_models {
             // `WorldScene.prepareView` inline child input in
             // `render/scene/world.ts`: per-model animation/entity
@@ -2196,47 +2321,240 @@ impl WorldScene {
             if let Some(entity_rgba) = model.entity_rgba {
                 child.entity_rgba = entity_rgba;
             }
-            combined.extend(self.prepare_model(
-                &child,
-                model.model,
-                &model.transform,
-                model.entity,
-                admission.as_deref_mut(),
-            )?);
+            submit_split(
+                self.prepare_model(
+                    &child,
+                    model.model,
+                    &model.transform,
+                    model.entity,
+                    admission.as_deref_mut(),
+                )?,
+                &mut operations,
+                &mut deferred,
+            );
         }
-        combined.extend(input.trailing_operations.iter().cloned());
-        let (front, deferred) = split_translucent(combined);
-        let mut scene_operations = front;
-        scene_operations.extend(deferred);
-        let finished = finish_scene_operations(&scene_operations)?;
-        let fogged = fog_scene_operations(&finished, input.q1_fog);
-        let merged = merge_draw_operations(&fogged);
-        let operations = if input.no_world_model || input.q2_fog.is_none() {
-            merged
-        } else {
-            let mut with_fog = merged;
-            with_fog.push(RenderOperation::Q2Fog {
-                camera: submissions_camera_of(&input.camera),
-                fog: input.q2_fog.unwrap(),
-                far_depth: 1.0 - 1e-6,
-                sky_drawn: self.sky_drawn(),
-            });
-            with_fog
+        operations.extend(input.trailing_operations.iter().cloned());
+        operations.extend(deferred);
+        self.build_view(input, operations, visibility_surfaces)
+    }
+
+    /// `WorldScene.visibleFor` in `render/scene/world.ts`: the cached
+    /// traversal for this admission, computed once from the retained
+    /// map (`from_decoded` scenes) over the `visible_world` seam.
+    /// Prepared-input scenes hold no map, so the caller's visible
+    /// set/masks are the traversal.
+    pub fn visible_for(
+        &self,
+        input: &WorldViewInput,
+        admission: &mut SceneAdmission,
+    ) -> Result<VisibleWorld, String> {
+        if let Some(known) = admission.world_visibility.get(&self.world_id) {
+            return Ok(known.clone());
+        }
+        let visibility = match &self.visibility {
+            Some(world) => visible_world(
+                world,
+                &input.camera,
+                &VisibilityOptions {
+                    pvs_origin: None,
+                    no_vis: false,
+                    no_cull: input.no_cull,
+                    visible_areas: None,
+                    secondary_cluster: None,
+                    q3_lights: input.q3_lights.clone(),
+                },
+            )?,
+            None => VisibleWorld {
+                leaf: -1,
+                leaves: Vec::new(),
+                surfaces: input.visible_surfaces.clone(),
+                surface_dlight_masks: input.surface_masks.clone(),
+            },
         };
+        admission
+            .world_visibility
+            .insert(self.world_id, visibility.clone());
+        Ok(visibility)
+    }
+
+    fn admitted_input(
+        &self,
+        input: &WorldViewInput,
+        admission: &SceneAdmission,
+        visibility: &VisibleWorld,
+    ) -> WorldViewInput {
+        let mut effective = input.clone();
+        effective.source_view = Some(admission.view.clone());
+        effective.visible_surfaces = visibility.surfaces.clone();
+        effective.surface_masks = visibility.surface_dlight_masks.clone();
+        effective
+    }
+
+    /// `WorldScene.prepareWorldOperations` under an admission in
+    /// `render/scene/world.ts`: world surfaces are admitted before
+    /// polygons and refentities in this view, and the prepared
+    /// operations are cached on the admission so the view pass reuses
+    /// them instead of re-emitting (repeat calls return the cache).
+    pub fn prepare_world_operations_admitted(
+        &self,
+        input: &WorldViewInput,
+        admission: &mut SceneAdmission,
+    ) -> Result<Vec<SceneOperation>, String> {
+        if input.no_world_model {
+            return Ok(Vec::new());
+        }
+        if let Some(cached) = admission.world_operations.get(&self.world_id) {
+            return Ok(cached.clone());
+        }
+        let visibility = self.visible_for(input, admission)?;
+        let effective = self.admitted_input(input, admission, &visibility);
+        let operations =
+            self.prepare_world_operations(&effective, Some(&mut admission.surfaces))?;
+        admission
+            .world_operations
+            .insert(self.world_id, operations.clone());
+        Ok(operations)
+    }
+
+    /// `WorldScene.prepareModel` under an admission in
+    /// `render/scene/world.ts`: brush surfaces already admitted by the
+    /// world pass are skipped, and surfaces order against the
+    /// admission view.
+    pub fn prepare_model_admitted(
+        &self,
+        input: &WorldViewInput,
+        model: usize,
+        transform: &ViewModelTransform,
+        entity: SourceEntityOrder,
+        admission: &mut SceneAdmission,
+    ) -> Result<Vec<SceneOperation>, String> {
+        let mut effective = input.clone();
+        effective.source_view = Some(admission.view.clone());
+        self.prepare_model(
+            &effective,
+            model,
+            transform,
+            entity,
+            Some(&mut admission.surfaces),
+        )
+    }
+
+    /// `WorldScene.prepareView` under an admission in
+    /// `render/scene/world.ts`: one accepted view shares its
+    /// traversal, world operations, and surface admissions across the
+    /// world, inline-model, and entity passes.
+    pub fn prepare_view_admitted(
+        &self,
+        input: &WorldViewInput,
+        admission: &mut SceneAdmission,
+    ) -> Result<PreparedWorldView, String> {
+        let visibility = if input.no_world_model {
+            VisibleWorld {
+                leaf: -1,
+                leaves: Vec::new(),
+                surfaces: Vec::new(),
+                surface_dlight_masks: HashMap::new(),
+            }
+        } else {
+            self.visible_for(input, admission)?
+        };
+        let mut operations: Vec<SceneOperation> = Vec::new();
+        let mut deferred: Vec<SceneOperation> = Vec::new();
+        submit_split(
+            self.prepare_world_operations_admitted(input, admission)?,
+            &mut operations,
+            &mut deferred,
+        );
+        for model in &input.inline_models {
+            let mut child = input.clone();
+            child.animation_frame = model.animation_frame;
+            child.alternate_animation = model.alternate_animation;
+            if let Some(entity_rgba) = model.entity_rgba {
+                child.entity_rgba = entity_rgba;
+            }
+            submit_split(
+                self.prepare_model_admitted(
+                    &child,
+                    model.model,
+                    &model.transform,
+                    model.entity,
+                    admission,
+                )?,
+                &mut operations,
+                &mut deferred,
+            );
+        }
+        operations.extend(input.trailing_operations.iter().cloned());
+        operations.extend(deferred);
+        self.build_view(input, operations, visibility.surfaces)
+    }
+
+    /// `prepareView` finish leg in `render/scene/world.ts`: Q2 fog
+    /// joins before finishing, the shadow-finish quad follows the
+    /// sorted draw list when stencil volumes were drawn, then Q1 fog
+    /// and batch merging run over the finished operations.
+    fn build_view(
+        &self,
+        input: &WorldViewInput,
+        mut scene_operations: Vec<SceneOperation>,
+        visibility_surfaces: Vec<usize>,
+    ) -> Result<PreparedWorldView, String> {
+        if !input.no_world_model {
+            if let Some(fog) = input.q2_fog {
+                scene_operations.push(SceneOperation::Operation(RenderOperation::Q2Fog {
+                    camera: submissions_camera_of(&input.camera),
+                    fog,
+                    far_depth: 1.0 - 1e-6,
+                    sky_drawn: self.sky_drawn(&visibility_surfaces),
+                }));
+            }
+        }
+        let sorted = finish_scene_operations(&scene_operations)?;
+        // RB_ShadowFinish runs once after the whole draw list, and
+        // only where stencil volumes were drawn.
+        let finished = if input.model_shadows == Some(2)
+            && sorted
+                .iter()
+                .any(|operation| matches!(operation, RenderOperation::ShadowVolume(_)))
+        {
+            let mut finished = sorted;
+            finished.push(RenderOperation::ShadowFinish {
+                positions: shadow_finish_quad(&input.camera.projection),
+                white_image: input.white_image,
+            });
+            finished
+        } else {
+            sorted
+        };
+        let fogged = fog_scene_operations(
+            &finished,
+            if input.no_world_model { None } else { input.q1_fog },
+        );
+        let operations = merge_draw_operations(&fogged);
         Ok(PreparedWorldView {
             scene_operations,
             operations,
             view_projection: view_projection_matrix(&input.camera),
             clip_plane: portal_clip_plane(&input.camera),
             visibility_surfaces,
+            stencil_clear: input.model_shadows == Some(2),
         })
     }
 
-    fn sky_drawn(&self) -> bool {
-        self.surfaces.iter().any(|surface| match &surface.kind {
-            WorldSurfaceKind::Legacy { material, .. } => legacy_sky(material),
-            WorldSurfaceKind::Q3 { compiled, .. } => {
-                compiled.finished.iterator.kind == MaterialIteratorKind::Sky
+    /// `skyDrawn` in `prepareView` (`render/scene/world.ts`): any
+    /// *visible* surface draws sky (shader sky iterator, or the legacy
+    /// Q2 sky flag on shader-less surfaces).
+    fn sky_drawn(&self, visible: &[usize]) -> bool {
+        visible.iter().any(|index| {
+            let Some(surface) = self.surfaces.iter().find(|surface| surface.index == *index)
+            else {
+                return false;
+            };
+            match &surface.kind {
+                WorldSurfaceKind::Legacy { material, .. } => legacy_sky(material),
+                WorldSurfaceKind::Q3 { compiled, .. } => {
+                    compiled.finished.iterator.kind == MaterialIteratorKind::Sky
+                }
             }
         })
     }
@@ -2451,12 +2769,124 @@ impl WorldScene {
         options: &crate::models_prepare::ModelSourceOptions,
     ) -> Result<Vec<SceneOperation>, String> {
         let prepared = renderer.prepare(entity, input, options)?;
-        let groups = renderer.draw_groups(&prepared, input, options)?;
-        Ok(groups
-            .into_iter()
-            .map(SceneOperation::Group)
-            .collect())
+        let groups = prepared_model_groups_execution(renderer, &prepared, input)?;
+        Ok(groups.into_iter().map(SceneOperation::Group).collect())
     }
+}
+
+/// `WorldViewInput` slice the model renderer reads, built from the
+/// world view input so one accepted view drives world and entity
+/// preparation with the same camera, time, styles, and lights.
+pub fn model_view_input(input: &WorldViewInput) -> crate::models_renderer::ModelViewInput<'_> {
+    crate::models_renderer::ModelViewInput {
+        camera: input.camera.clone(),
+        time: input.time,
+        q1_styles: Some(&input.q1_styles),
+        q2_styles: Some(&input.q2_styles),
+        lights: &input.surface_lights,
+        q3_lights: &input.q3_lights,
+        q2_fragment_lights: if input.q2_fragment_has_lights {
+            Some(&input.q2_fragment_lights)
+        } else {
+            None
+        },
+        q2_shadow_atlas: input.q2_fragment_atlas.as_deref().copied(),
+        world_space_batches: input.world_space_batches,
+        identity_light: Some(input.identity_light),
+        model_shadows: input.model_shadows,
+        no_world_model: input.no_world_model,
+    }
+}
+
+/// `preparedModelGroups` execution in `render/scene/models/prepare.ts`
+/// over the renderer's `draw`: culled-out models submit no colour
+/// surfaces, attachments recurse, and each surface draws with the
+/// options it was prepared with (`surface.options` in
+/// `SceneModelRenderer.prepare`). Draw failures propagate (TS throws
+/// `Model material was not preloaded`).
+pub fn prepared_model_groups_execution(
+    renderer: &crate::models_renderer::SceneModelRenderer,
+    prepared: &crate::models_prepare::PreparedModelEntity,
+    input: &crate::models_renderer::ModelViewInput,
+) -> Result<Vec<crate::submissions::SceneGroup>, String> {
+    fn walk(
+        renderer: &crate::models_renderer::SceneModelRenderer,
+        model: &crate::models_prepare::PreparedModelEntity,
+        input: &crate::models_renderer::ModelViewInput,
+        groups: &mut Vec<crate::submissions::SceneGroup>,
+    ) -> Result<(), String> {
+        if model.cull != crate::models_prepare::CullState::Out {
+            for surface in &model.surfaces {
+                groups.extend(renderer.draw(surface, input, &surface.options)?);
+            }
+        }
+        for attachment in &model.attachments {
+            walk(renderer, attachment, input, groups)?;
+        }
+        Ok(())
+    }
+    let mut groups = Vec::new();
+    walk(renderer, prepared, input, &mut groups)?;
+    Ok(groups)
+}
+
+/// `prepareSceneEntityGroups` in `render/scene/models/prepare.ts`:
+/// `preparedModelGroups(prepareSceneEntity(entity, context), draw)`
+/// with the renderer's draw as the material mapping.
+pub fn prepare_scene_entity_groups(
+    renderer: &crate::models_renderer::SceneModelRenderer,
+    entity: &crate::models_prepare::SceneEntity,
+    context: &crate::models_prepare::ModelPreparationContext,
+    input: &crate::models_renderer::ModelViewInput,
+) -> Result<Vec<crate::submissions::SceneGroup>, String> {
+    let prepared = crate::models_prepare::prepare_scene_entity(entity, context)?;
+    prepared_model_groups_execution(renderer, &prepared, input)
+}
+
+/// `SceneModelRenderer.prepare(entities, input, sourceOptions)` in
+/// `render/scene/models/renderer.ts`: per entity, resolve its source
+/// options once, fold per-vertex lighting through the renderer
+/// prepare, then emit prepared model groups in entity order. The
+/// result is the entity/model operation list a view submits as its
+/// trailing operations (`WorldViewInput.operations` in TS).
+pub fn prepare_entities_operations<'e>(
+    renderer: &crate::models_renderer::SceneModelRenderer,
+    entities: &[crate::models_prepare::SceneEntity<'e>],
+    input: &WorldViewInput,
+    options: &dyn Fn(&crate::models_prepare::SceneEntity<'e>) -> crate::models_prepare::ModelSourceOptions,
+) -> Result<Vec<SceneOperation>, String> {
+    let model_input = model_view_input(input);
+    let mut operations = Vec::new();
+    for entity in entities {
+        let entity_options = options(entity);
+        let prepared = renderer.prepare(entity, &model_input, &entity_options)?;
+        let groups = prepared_model_groups_execution(renderer, &prepared, &model_input)?;
+        operations.extend(groups.into_iter().map(SceneOperation::Group));
+    }
+    Ok(operations)
+}
+
+/// `SceneModelRenderer.prepareShadowCasters(entities, input, options)`
+/// in `render/scene/models/renderer.ts`: shadow casters for every
+/// entity (attachments included by the renderer walk), with source
+/// options resolved per original entity.
+pub fn prepare_entity_shadow_casters<'e>(
+    renderer: &crate::models_renderer::SceneModelRenderer,
+    entities: &[crate::models_prepare::SceneEntity<'e>],
+    input: &WorldViewInput,
+    options: &dyn Fn(&crate::models_prepare::SceneEntity<'e>) -> crate::models_prepare::ModelSourceOptions,
+) -> Result<Vec<ShadowCaster>, String> {
+    let model_input = model_view_input(input);
+    let mut casters = Vec::new();
+    for entity in entities {
+        let entity_options = options(entity);
+        casters.extend(renderer.prepare_shadow_casters(
+            std::slice::from_ref(entity),
+            &model_input,
+            &entity_options,
+        )?);
+    }
+    Ok(casters)
 }
 
 /// Fan-triangulated geometry for one Q1 brush face.

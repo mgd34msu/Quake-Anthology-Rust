@@ -341,3 +341,5 @@ pub mod app_q2client_live;
 pub mod app_component_media_live;
 pub mod app_model_loader_live;
 pub mod app_session_live;
+pub mod app_native_held_weapon_live;
+pub mod app_native_q2_client_live;

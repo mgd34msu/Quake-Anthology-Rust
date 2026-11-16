@@ -2,8 +2,10 @@
 //! Q2 player view. Port of `src/content/q2/base/player/view.ts`.
 //!
 //! The TS module mixes pure view math with host callbacks (body, combat, sound).
-//! The host-dependent inputs are parameterized here; the sound/emit side effects
-//! are left to the caller and flagged at each kernel.
+//! The kernels parameterize host inputs; the execution layer at the bottom
+//! (`q2_damage_feedback_exec` / `q2_build_view_exec` / `q2_client_effects` /
+//! `q2_client_animation`) applies the state writes and collects the
+//! `game.sound` / `host.emit` legs as event records, crate-style.
 
 use quake_core::math::{angle_vectors_rule, AngleMathRule};
 
@@ -74,6 +76,16 @@ pub fn damage_flashes(
         } else {
             0
         }
+}
+
+/// Pain sound: channel 2 (`game.sound(entity, path, 2)`).
+pub const PAIN_SOUND_CHANNEL: i32 = 2;
+/// Powerup warning beep: channel 3 (`game.sound(entity, power.sound, 3)`).
+pub const POWER_SOUND_CHANNEL: i32 = 3;
+
+/// Pain sound path: `*pain{severity}_{floor(random * 2) + 1}.wav`.
+pub fn pain_sound_path(severity: i32, random: f64) -> String {
+    format!("*pain{}_{}.wav", severity, (random * 2.0).floor() as i32 + 1)
 }
 
 /// Pain-sound severity bucket from health.
@@ -753,7 +765,8 @@ mod view_tests {
 // ---------------------------------------------------------------------------
 // Live composition (`q2BuildView` / `q2DamageFeedback` / `q2ClientEffects`
 // in `src/content/q2/base/player/view.ts`). Kernels above are reused;
-// this layer sequences state decay and loop sounds. Host emits stay seams.
+// this layer sequences state decay and loop sounds. The execution layer
+// at the bottom applies the frame/effects writes and sound/emit legs.
 // ---------------------------------------------------------------------------
 
 /// Mutable damage state (`Q2PlayerState` damage fields).
@@ -799,18 +812,21 @@ impl Default for DamageFeedbackState {
 }
 
 /// `q2DamageFeedback` outcome: flashes, next pain index, optional pain sound
-/// severity, animation frame (if re-targeted).
+/// severity and executed path (channel `PAIN_SOUND_CHANNEL`), animation
+/// frame (if re-targeted).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DamageFeedbackOutcome {
     pub flashes: i32,
     pub pain_index: i32,
     pub pain_sound_severity: Option<i32>,
+    pub pain_sound: Option<String>,
     pub pain_frame: Option<(i32, i32)>,
 }
 
 /// Port of `q2DamageFeedback`. The host supplies `now`, `health`, `random`
 /// (0..1 for pain variant) and the player origin/view for the knockback kick.
-/// The sound path is `*pain{severity}_{1|2}.wav` on channel 2.
+/// The pain sound path is executed here (`pain_sound`, channel 2); the
+/// entity frame write is `q2_damage_feedback_exec`.
 #[allow(clippy::too_many_arguments)]
 pub fn q2_damage_feedback(
     state: &mut DamageFeedbackState,
@@ -832,6 +848,7 @@ pub fn q2_damage_feedback(
             flashes,
             pain_index,
             pain_sound_severity: None,
+            pain_sound: None,
             pain_frame: None,
         };
     }
@@ -847,11 +864,12 @@ pub fn q2_damage_feedback(
     }
     let count = total.max(10.0);
     let mut pain_sound_severity = None;
+    let mut pain_sound = None;
     if now > state.pain_debounce && !state.god && state.invulnerability_until <= now {
         let severity = pain_severity(health);
         pain_sound_severity = Some(severity);
+        pain_sound = Some(pain_sound_path(severity, random));
         state.pain_debounce = now + 0.7;
-        let _ = random; // variant (`floor(rand*2)+1`) is host-side
     }
     state.damage_alpha = damage_alpha(state.damage_alpha.max(0.0), count);
     state.damage_blend = damage_blend(state.damage_blood, state.damage_armor, state.damage_power_armor, total);
@@ -871,6 +889,7 @@ pub fn q2_damage_feedback(
         flashes,
         pain_index: next_pain,
         pain_sound_severity,
+        pain_sound,
         pain_frame,
     }
 }
@@ -1009,7 +1028,8 @@ pub fn q2_build_view(
     };
     let damage_ratio = ((state.damage_time - inputs.now) / 0.5).max(0.0);
     let fall_ratio = ((state.fall_time - inputs.now) / 0.3).max(0.0);
-    if damage_ratio == 0.0 {
+    // TS resets the damage angles only in the alive branch.
+    if !state.dead && damage_ratio == 0.0 {
         state.damage_pitch = 0.0;
         state.damage_roll = 0.0;
     }
@@ -1197,4 +1217,201 @@ pub fn classic_help_update(help: ClassicHelp, game_help_changed: i32, now: f64) 
         help_icon,
         beep,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Execution layer: the TS state writes and sound/emit calls, applied over
+// the kernels above. `game.sound(entity, path, channel)` legs collect into
+// `Vec<ViewSound>`; the `game.host.emit({kind: "sound", ...})` loop legs
+// collect into `Vec<SoundEmit>` (crate event style, cf. `EnvEvent`).
+// ---------------------------------------------------------------------------
+
+/// One executed `game.sound(entity, path, channel)` call (volume and
+/// attenuation default to 1 in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewSound {
+    pub path: String,
+    pub channel: i32,
+}
+
+/// Loop action of a `host.emit` sound record (`loop: "start" | "stop"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoopAction {
+    Start,
+    Stop,
+}
+
+/// One executed `game.host.emit({ kind: "sound", ... })` loop record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundEmit {
+    pub actor: i32,
+    pub origin: [f64; 3],
+    pub path: String,
+    pub channel: i32,
+    pub volume: f64,
+    pub attenuation: f64,
+    pub reliable: bool,
+    pub loop_action: LoopAction,
+}
+
+/// `q2DamageFeedback` executed: writes `entity.frame` on pain re-target and
+/// pushes the pain sound (`game.sound(entity, path, 2)`), in TS order.
+#[allow(clippy::too_many_arguments)]
+pub fn q2_damage_feedback_exec(
+    state: &mut DamageFeedbackState,
+    frame: &mut i32,
+    sounds: &mut Vec<ViewSound>,
+    pain_index: i32,
+    animate_q2: bool,
+    ducked: bool,
+    health: f64,
+    origin: [f64; 3],
+    view_angles: [f64; 3],
+    now: f64,
+    random: f64,
+) -> DamageFeedbackOutcome {
+    let outcome = q2_damage_feedback(
+        state,
+        pain_index,
+        animate_q2,
+        ducked,
+        health,
+        origin,
+        view_angles,
+        now,
+        random,
+    );
+    if let Some((first, _)) = outcome.pain_frame {
+        *frame = first;
+    }
+    if let Some(path) = &outcome.pain_sound {
+        sounds.push(ViewSound {
+            path: path.clone(),
+            channel: PAIN_SOUND_CHANNEL,
+        });
+    }
+    outcome
+}
+
+/// Contents sample point: `game.host.pointContents(add(body.origin, offset))`.
+/// Feed the result back as `BuildViewInputs::contents`.
+pub fn view_contents_point(body_origin: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
+    [
+        body_origin[0] + offset[0],
+        body_origin[1] + offset[1],
+        body_origin[2] + offset[2],
+    ]
+}
+
+/// `q2BuildView` executed: pushes the powerup warning beep
+/// (`game.sound(entity, power.sound, 3)`) when the 3.0s window hits.
+pub fn q2_build_view_exec(
+    state: &mut BuildViewState,
+    inputs: &BuildViewInputs,
+    rules: ViewRules,
+    sounds: &mut Vec<ViewSound>,
+) -> BuildViewOutput {
+    let view = q2_build_view(state, inputs, rules);
+    if let Some(path) = view.power_sound {
+        sounds.push(ViewSound {
+            path: path.to_string(),
+            channel: POWER_SOUND_CHANNEL,
+        });
+    }
+    view
+}
+
+/// Port of `q2ClientAnimation`: gated on `animateQ2` and not gibbed; the run
+/// flag is `hypot(velocity.x, velocity.y) !== 0`. Writes `entity.frame`.
+pub fn q2_client_animation(
+    animate_q2: bool,
+    gibbed: bool,
+    state: &mut Q2AnimState,
+    frame: &mut i32,
+    grounded: bool,
+    ducked: bool,
+    velocity: [f64; 3],
+) {
+    if !animate_q2 || gibbed {
+        return;
+    }
+    let run = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt() != 0.0;
+    advance_q2_player_animation(state, frame, grounded, ducked, run);
+}
+
+/// Loop-sound execution (`q2ClientEffects` tail): on change, emits the stop
+/// record for the previous loop, stores the new loop in state, then emits
+/// the start record — TS field-for-field.
+pub fn q2_client_loop_exec(
+    loop_sound: &mut String,
+    desired: &str,
+    actor: i32,
+    origin: [f64; 3],
+    emits: &mut Vec<SoundEmit>,
+) {
+    if desired == loop_sound.as_str() {
+        return;
+    }
+    if !loop_sound.is_empty() {
+        emits.push(SoundEmit {
+            actor,
+            origin,
+            path: loop_sound.clone(),
+            channel: 0,
+            volume: 1.0,
+            attenuation: 1.0,
+            reliable: false,
+            loop_action: LoopAction::Stop,
+        });
+    }
+    *loop_sound = desired.to_string();
+    if !desired.is_empty() {
+        emits.push(SoundEmit {
+            actor,
+            origin,
+            path: desired.to_string(),
+            channel: 0,
+            volume: 1.0,
+            attenuation: 1.0,
+            reliable: false,
+            loop_action: LoopAction::Start,
+        });
+    }
+}
+
+/// Inputs for `q2_client_effects` (the `Q2CharacterContext` reads).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientEffectsInputs<'a> {
+    pub effects: Q2EffectsInput,
+    /// `game.options.edition === "rerelease"` (render-flag base 32768).
+    pub rerelease: bool,
+    pub now: f64,
+    pub water_level: i32,
+    pub water_type: i32,
+    pub weapon_name: Option<&'a str>,
+    pub weapon_loop: &'a str,
+}
+
+/// Port of `q2ClientEffects` executed: assigns `entity.effects` and
+/// `entity.renderFlags` (rerelease base included, also while dead), then
+/// runs the loop-sound stop/start emits over the stored loop state.
+pub fn q2_client_effects(
+    effects: &mut i32,
+    render_flags: &mut i32,
+    loop_sound: &mut String,
+    actor: i32,
+    origin: [f64; 3],
+    inputs: &ClientEffectsInputs<'_>,
+    emits: &mut Vec<SoundEmit>,
+) {
+    let (next_effects, flags) = q2_effects(inputs.effects, inputs.now);
+    *effects = next_effects;
+    *render_flags = (if inputs.rerelease { 32768 } else { 0 }) | flags;
+    let desired = q2_loop_sound(
+        inputs.water_level,
+        inputs.water_type,
+        inputs.weapon_name,
+        inputs.weapon_loop,
+    );
+    q2_client_loop_exec(loop_sound, desired, actor, origin, emits);
 }

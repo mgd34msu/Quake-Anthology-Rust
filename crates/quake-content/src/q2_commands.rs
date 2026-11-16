@@ -996,3 +996,719 @@ pub fn give_single_lookup(
     }
     None
 }
+
+// ---------------------------------------------------------------------------
+// Executing command bodies (`runQ2ClientCommand` + the 28 handlers in
+// `commands.ts`). Inventory/combat/health/armor writes execute through
+// the `Q2CommandLiveHost` seams; `give` also records its writes as a
+// `GiveWrite` plan. `Q2PlayerState` has no `chaseTarget`/`floodTimes`
+// fields in Rust, so the context carries them.
+// ---------------------------------------------------------------------------
+
+use crate::q2_player_rules::Q2PlayerRules;
+
+/// Per-command documentation (`q2ClientCommands[].documentation`):
+/// name, summary, usage.
+pub const CLIENT_COMMAND_DOCS: [(&str, &str, &str); 28] = [
+    ("say", "Send a chat message.", "say <message>"),
+    ("say_team", "Send chat to your team when model or skin teams are enabled.", "say_team <message>"),
+    ("players", "List connected players sorted by score.", "players"),
+    ("playerlist", "List connected players with time, ping, score, and spectator status.", "playerlist"),
+    ("score", "Toggle the scoreboard.", "score"),
+    ("help", "Toggle mission help, or show the deathmatch scoreboard.", "help"),
+    ("use", "Use an inventory item or select a weapon by name.", "use <item name>"),
+    ("drop", "Drop an inventory item by name.", "drop <item name>"),
+    ("inven", "Toggle the inventory display.", "inven"),
+    ("invnext", "Select the next usable item, or cycle chase targets.", "invnext"),
+    ("invprev", "Select the previous usable item, or cycle chase targets.", "invprev"),
+    ("invnextw", "Select the next weapon, or cycle chase targets.", "invnextw"),
+    ("invprevw", "Select the previous weapon, or cycle chase targets.", "invprevw"),
+    ("invnextp", "Select the next powerup, or cycle chase targets.", "invnextp"),
+    ("invprevp", "Select the previous powerup, or cycle chase targets.", "invprevp"),
+    ("invuse", "Use the selected inventory item.", "invuse"),
+    ("invdrop", "Drop the selected inventory item.", "invdrop"),
+    ("weapprev", "Select the previous available weapon.", "weapprev"),
+    ("weapnext", "Select the next available weapon.", "weapnext"),
+    ("weaplast", "Select the last weapon used.", "weaplast"),
+    ("kill", "Kill yourself after the five-second respawn delay.", "kill"),
+    ("putaway", "Close score, help, and inventory displays.", "putaway"),
+    ("wave", "Play a gesture: 0 flipoff, 1 salute, 2 taunt, 3 wave, 4 point.", "wave [0-4]"),
+    ("god", "Toggle invulnerability; deathmatch requires cheats.", "god"),
+    ("notarget", "Toggle monster targeting immunity; deathmatch requires cheats.", "notarget"),
+    ("noclip", "Toggle movement through walls; deathmatch requires cheats.", "noclip"),
+    ("give", "Give items, health, weapons, ammo, or armor; deathmatch requires cheats.", "give <all|health [amount]|weapons|ammo|armor|item name [amount]>"),
+    ("target", "Activate entities with the supplied target name; deathmatch requires cheats.", "target <targetname>"),
+];
+
+/// Catalog row the command bodies read (`Q2ItemModule` list/lookup rows).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandItem {
+    pub id: String,
+    pub classname: String,
+    pub name: String,
+    pub kind: String,
+    pub weapon: bool,
+    pub usable: bool,
+    pub droppable: bool,
+    pub stay_coop: bool,
+    pub quantity: i64,
+    pub capacity: i64,
+    /// `pickup` | `inventory-only` | `individual-only` | `forbidden`.
+    pub console_give: String,
+}
+
+/// Weapon definition row (`weapons.registeredDefinitions()`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandWeaponDef {
+    pub name: String,
+    pub item: String,
+    pub ammo: Option<String>,
+}
+
+/// `weapons.requestWeapon` result (TS string union; only these matter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponRequestResult {
+    Selected,
+    NoAmmo,
+    NotEnoughAmmo,
+    Other,
+}
+
+/// Connected player row for `say` routing and `listPlayers`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandPlayer {
+    pub actor: u32,
+    pub slot: i32,
+    pub name: String,
+    pub skin: String,
+    pub score: i32,
+    pub ping: i32,
+    pub entered_at: f64,
+    pub spectator: bool,
+    pub connected: bool,
+}
+
+/// One executed `give` write, recorded in execution order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GiveWrite {
+    SetHealth { value: f64 },
+    ConfigureInventory { item: String, count: i64, capacity: i64 },
+    SetRegularArmor { item: String, points: i64, normal: f64, energy: f64 },
+    Pickup { classname: String },
+    GiveAmmoCount { item: String, amount: Option<i64> },
+    SetPowerCubes { value: i32 },
+    GrantArsenal { category: String },
+    GiveSelectedItem { args: Vec<String> },
+    Print { text: String },
+}
+
+/// Host seams for the executing bodies (`Q2PlayerContext` services:
+/// hooks emit/command, host inventory/combat/callbacks, items, weapons,
+/// players chase/scoreboard/canDropCoopStayItems, game targets/create).
+/// Defaults are inert so partial hosts still compile.
+#[allow(unused_variables)]
+pub trait Q2CommandLiveHost {
+    /// `hooks.command` override; true swallows the command.
+    fn hook_command(&mut self, actor: u32, command: &str, args: &[String]) -> bool { false }
+    /// `print` helper: high-level print to the commanding actor.
+    fn print_high(&mut self, actor: u32, text: &str) {}
+    /// Chat-level print to one recipient actor.
+    fn print_chat(&mut self, actor: u32, text: &str) {}
+    /// `publishInventory` emit (host reads entries/labels itself).
+    fn publish_inventory(&mut self, actor: u32, visible: bool, selected: Option<&str>) {}
+    /// `help` event emit.
+    fn emit_help(&mut self, actor: u32, visible: bool) {}
+    /// `players.scoreboard(entity, game)`.
+    fn scoreboard(&mut self, actor: u32) {}
+    /// `players.chase(entity, game, direction)`; returns the new target.
+    fn chase(&mut self, actor: u32, direction: i32) -> Option<u32> { None }
+    /// `players.canDropCoopStayItems(game)`.
+    fn can_drop_coop_stay(&self) -> bool { false }
+    fn inventory_count(&self, actor: u32, item: &str) -> i64 { 0 }
+    /// `(count, capacity)` of one inventory entry, if present.
+    fn inventory_entry(&self, actor: u32, item: &str) -> Option<(i64, i64)> { None }
+    /// `inventory.configure` with the source-counter/int32 policy.
+    fn configure_inventory(&mut self, actor: u32, item: &str, count: i64, capacity: i64) {}
+    fn consume_inventory(&mut self, actor: u32, item: &str, quantity: i64) {}
+    fn item_lookup(&self, value: &str) -> Option<CommandItem> { None }
+    fn item_list(&self) -> Vec<CommandItem> { Vec::new() }
+    /// `items.use(actor, item, game)`.
+    fn use_item(&mut self, actor: u32, item: &str) {}
+    /// `items.drop` + `dropped.count = quantity`; true when dropped.
+    fn drop_item(&mut self, actor: u32, item: &str, quantity: i64) -> bool { false }
+    fn sync_power_armor(&mut self, actor: u32) {}
+    fn give_ammo_count(&mut self, actor: u32, item: &str, amount: Option<i64>) {}
+    fn maps_supply(&self, item: &str) -> bool { false }
+    /// `give` `pickup(classname)`: create/spawn/cancel/touch/remove.
+    fn pickup_classname(&mut self, actor: u32, classname: &str) {}
+    fn weapon_definitions(&self) -> Vec<CommandWeaponDef> { Vec::new() }
+    fn current_weapon(&self, actor: u32) -> Option<String> { None }
+    fn last_weapon(&self, actor: u32) -> Option<String> { None }
+    fn request_weapon(&mut self, actor: u32, name: &str, select_empty: bool) -> WeaponRequestResult { WeaponRequestResult::Other }
+    fn can_drop_weapon(&self, actor: u32, name: &str) -> bool { true }
+    /// `hooks.selectEmpty` (`g_select_empty`).
+    fn select_empty(&self) -> bool { false }
+    fn set_health(&mut self, actor: u32, value: f64) {}
+    fn read_health(&self, actor: u32) -> f64 { 0.0 }
+    fn set_regular_armor(&mut self, actor: u32, item: &str, points: i64, normal: f64, energy: f64) {}
+    /// `combat.setTraits(actor, { invulnerable })`.
+    fn set_invulnerable(&mut self, actor: u32, invulnerable: bool) {}
+    /// `combat.apply` self-damage (`kill`): direct delivery, no knockback.
+    fn apply_self_damage(&mut self, actor: u32, amount: f64, means: i32, flags: i32, point: [f64; 3]) {}
+    /// Combat readback: powered armor kind is not `none`.
+    fn armor_powered(&self, actor: u32) -> bool { false }
+    /// `hooks.setMovement(actor, { kind: "noclip", enabled })`.
+    fn set_noclip(&mut self, actor: u32, enabled: bool) {}
+    fn grant_selected_arsenal(&mut self, actor: u32, category: &str) -> bool { false }
+    fn give_selected_item(&mut self, actor: u32, args: &[String]) -> bool { false }
+    /// `game.targets(name)` actor ids.
+    fn targets(&self, name: &str) -> Vec<u32> { Vec::new() }
+    /// `host.callbacks.use(target, activator, caller)`.
+    fn use_callback(&mut self, target: u32, activator: u32, caller: u32) {}
+}
+
+/// Executing context (`Q2PlayerContext` + entity fields the bodies write).
+pub struct Q2CommandContext<'a> {
+    pub state: &'a mut Q2PlayerState,
+    pub chat: &'a mut ChatState,
+    pub rules: &'a Q2PlayerRules,
+    pub actor: u32,
+    pub entity_flags: i32,
+    pub entity_frame: i32,
+    pub max_health: f64,
+    pub power_cubes: i32,
+    pub ducked: bool,
+    pub mode: String,
+    /// `classic` | `rerelease`.
+    pub edition: String,
+    pub deathmatch_flags: i32,
+    pub max_clients: i32,
+    pub game_help_changed: i32,
+    pub now: f64,
+    pub body_origin: [f64; 3],
+    pub chase_target: Option<u32>,
+}
+
+impl Q2CommandContext<'_> {
+    fn rerelease(&self) -> bool { self.edition == "rerelease" }
+}
+
+fn parse_int_or_zero(value: &str) -> i64 {
+    parse_int_radix10(value).unwrap_or(0) as i64
+}
+
+fn live_print<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext, text: &str) {
+    host.print_high(ctx.actor, text);
+}
+
+fn live_publish<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext) {
+    host.publish_inventory(ctx.actor, ctx.state.show_inventory, ctx.state.selected_item.as_deref());
+}
+
+/// `select`: rank-sorted catalog cycle; clears selection when nothing fits.
+fn live_select<H: Q2CommandLiveHost>(host: &H, ctx: &mut Q2CommandContext, direction: i32, filter: ItemFilter) {
+    let mut list = host.item_list();
+    list.sort_by_key(|item| item_rank(&item.classname));
+    let len = list.len() as i64;
+    if len == 0 {
+        ctx.state.selected_item = None;
+        return;
+    }
+    let first: i64 = ctx.state.selected_item.as_ref()
+        .and_then(|sel| list.iter().position(|item| &item.id == sel))
+        .map(|i| i as i64).unwrap_or(-1);
+    for step in 1..=len {
+        let item = &list[(first + direction as i64 * step + 2 * len).rem_euclid(len) as usize];
+        let filter_ok = match filter {
+            ItemFilter::All => true,
+            ItemFilter::Weapon => item.weapon,
+            ItemFilter::Power => item.kind == "power",
+        };
+        if item.usable && host.inventory_count(ctx.actor, &item.id) > 0 && filter_ok {
+            ctx.state.selected_item = Some(item.id.clone());
+            return;
+        }
+    }
+    ctx.state.selected_item = None;
+}
+
+/// `validateSelection`.
+fn live_validate_selection<H: Q2CommandLiveHost>(host: &H, ctx: &mut Q2CommandContext) {
+    if let Some(selected) = ctx.state.selected_item.clone() {
+        if host.inventory_count(ctx.actor, &selected) == 0 {
+            live_select(host, ctx, 1, ItemFilter::All);
+        }
+    }
+}
+
+/// `use(value)` body.
+fn live_use<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, value: &str) {
+    let item = match host.item_lookup(value) {
+        None => return live_print(host, ctx, &format!("unknown item: {value}\n")),
+        Some(item) => item,
+    };
+    if !item.usable {
+        return live_print(host, ctx, "Item is not usable.\n");
+    }
+    if host.inventory_count(ctx.actor, &item.id) == 0 {
+        return live_print(host, ctx, &format!("Out of item: {}\n", item.name));
+    }
+    let weapon = host.weapon_definitions().into_iter().find(|w| w.item == item.id);
+    match weapon {
+        Some(weapon) => {
+            let select_empty = host.select_empty();
+            let result = host.request_weapon(ctx.actor, &weapon.name, select_empty);
+            if result == WeaponRequestResult::NoAmmo || result == WeaponRequestResult::NotEnoughAmmo {
+                let ammo = weapon.ammo.as_ref().and_then(|a| host.item_lookup(a)).map(|i| i.name);
+                let prefix = if result == WeaponRequestResult::NoAmmo { "No" } else { "Not enough" };
+                return live_print(host, ctx, &format!("{prefix} {} for {}.\n", ammo.as_deref().unwrap_or("ammo"), item.name));
+            }
+        }
+        None => host.use_item(ctx.actor, &item.id),
+    }
+    live_validate_selection(host, ctx);
+}
+
+/// `drop(value)` body.
+fn live_drop<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, value: &str) {
+    let item = match host.item_lookup(value) {
+        None => return live_print(host, ctx, &format!("unknown item: {value}\n")),
+        Some(item) => item,
+    };
+    if !item.droppable || (ctx.mode == "coop" && item.stay_coop && !host.can_drop_coop_stay()) {
+        return live_print(host, ctx, "Item is not dropable.\n");
+    }
+    let count = host.inventory_count(ctx.actor, &item.id);
+    if count == 0 {
+        return live_print(host, ctx, &format!("Out of item: {}\n", item.name));
+    }
+    if let Some(weapon) = host.weapon_definitions().into_iter().find(|w| w.item == item.id) {
+        if !host.can_drop_weapon(ctx.actor, &weapon.name) {
+            return live_print(host, ctx, "Can't drop current weapon\n");
+        }
+    }
+    let grenade = host.current_weapon(ctx.actor).as_deref() == Some("grenades") && item.id == "q2:ammo_grenades";
+    let quantity = if item.kind == "ammo" { item.quantity.min(count) } else { 1 };
+    if grenade && count - quantity <= 0 {
+        return live_print(host, ctx, "Can't drop current weapon\n");
+    }
+    if host.drop_item(ctx.actor, &item.id, quantity) {
+        host.consume_inventory(ctx.actor, &item.id, quantity);
+    }
+    if item.kind == "power-armor" {
+        host.sync_power_armor(ctx.actor);
+    }
+    live_validate_selection(host, ctx);
+}
+
+/// `weaponCycle(direction)` body.
+fn live_weapon_cycle<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext, direction: i32) {
+    let current = host.current_weapon(ctx.actor);
+    let definitions = host.weapon_definitions();
+    let len = definitions.len() as i64;
+    if len == 0 {
+        return;
+    }
+    let index: i64 = current.as_ref()
+        .and_then(|c| definitions.iter().position(|w| &w.name == c))
+        .map(|i| i as i64).unwrap_or(-1);
+    for step in 1..=len {
+        let weapon = &definitions[(index + direction as i64 * step + 2 * len).rem_euclid(len) as usize];
+        if host.request_weapon(ctx.actor, &weapon.name, false) == WeaponRequestResult::Selected {
+            break;
+        }
+    }
+}
+
+/// `q2ChatAllowed` executing form: prints the lock/flood reason.
+pub fn live_chat_allowed<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext) -> bool {
+    let (messages, seconds, wait) = (ctx.rules.flood_messages, ctx.rules.flood_seconds, ctx.rules.flood_wait_seconds);
+    // Sync the kernel ChatState lock with the player-state mirror.
+    ctx.chat.flood_lock_until = ctx.state.flood_lock_until;
+    let outcome = q2_chat_allowed(ctx.chat, messages, seconds, wait, ctx.now);
+    ctx.state.flood_lock_until = ctx.chat.flood_lock_until;
+    match outcome {
+        ChatOutcome::Allowed => true,
+        ChatOutcome::Locked { message, .. } | ChatOutcome::Flooded { message } => {
+            live_print(host, ctx, &message);
+            false
+        }
+    }
+}
+
+/// `say(args, teamOnly)` body. Errors when the chat actor left mid-command.
+fn live_say<H: Q2CommandLiveHost>(
+    host: &mut H, ctx: &mut Q2CommandContext, players: &[CommandPlayer], args: &[String], team_only: bool,
+) -> Result<(), String> {
+    if args.is_empty() || !live_chat_allowed(host, ctx) {
+        return Ok(());
+    }
+    let is_team = team_only && team_chat(ctx.deathmatch_flags);
+    let words = say_words(args);
+    let message = say_message(&ctx.state.name.clone(), &words, is_team);
+    let own_team = team_from_skin(ctx.deathmatch_flags, &ctx.state.skin.clone());
+    for other in players {
+        if !other.connected { continue; }
+        if is_team && team_from_skin(ctx.deathmatch_flags, &other.skin) != own_team { continue; }
+        host.print_chat(other.actor, &message);
+    }
+    if !players.iter().any(|p| p.actor == ctx.actor) {
+        return Err("Chat actor disconnected during synchronous command".to_string());
+    }
+    Ok(())
+}
+
+/// `q2CheatsAllowed` message.
+pub const CHEATS_MESSAGE: &str = "You must run the server with '+set cheats 1' to enable this command.\n";
+
+/// `q2CheatsAllowed`: rerelease gates on `maxClients > 1`, classic on
+/// deathmatch mode; either requires the cheats rule.
+pub fn live_cheats_allowed<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext) -> bool {
+    let gated = if ctx.rerelease() { ctx.max_clients > 1 } else { ctx.mode == "deathmatch" };
+    if gated && !ctx.rules.cheats {
+        live_print(host, ctx, CHEATS_MESSAGE);
+        return false;
+    }
+    true
+}
+
+/// `checkPowerArmorAfterGive` body.
+fn live_check_power_armor<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext) {
+    let fields: Vec<&str> = ctx.state.userinfo.split('\\').collect();
+    let mut automatic: i64 = -1;
+    let mut index = 1usize;
+    while index < fields.len() {
+        if fields[index] == "autoshield" {
+            automatic = fields.get(index + 1).map(|v| parse_int_or_zero(v)).unwrap_or(0);
+        }
+        index += 2;
+    }
+    let cells = host.inventory_count(ctx.actor, "q2:ammo_cells");
+    let enough = cells != 0 && (automatic < 0 || ((ctx.entity_flags & 0x4000_0000) != 0 && cells > automatic));
+    let active = host.armor_powered(ctx.actor);
+    let shield = if host.inventory_count(ctx.actor, "q2:item_power_shield") != 0 {
+        "q2:item_power_shield"
+    } else {
+        "q2:item_power_screen"
+    };
+    if (active && !enough) || (!active && automatic != -1 && enough) {
+        host.use_item(ctx.actor, shield);
+    }
+}
+
+/// Regular armor written by `give armor` / `give all`.
+pub const GIVE_ARMOR_ITEM: &str = "q2:item_armor_body";
+pub const GIVE_ARMOR_POINTS: i64 = 200;
+pub const GIVE_ARMOR_NORMAL: f64 = 0.8;
+pub const GIVE_ARMOR_ENERGY: f64 = 0.6;
+
+/// `give(args)` body: executes every write through the host and returns
+/// the writes in execution order (the executing plan).
+pub fn live_give<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, args: &[String]) -> Vec<GiveWrite> {
+    let mut plan: Vec<GiveWrite> = Vec::new();
+    let requested = args.join(" ").to_lowercase();
+    let all = requested == "all";
+    let rerelease = ctx.rerelease();
+    let catalog = host.item_list();
+    let actor = ctx.actor;
+    // `write(item, count)`: entry capacity wins over the catalog capacity.
+    let write = |host: &mut H, plan: &mut Vec<GiveWrite>, item: &CommandItem, count: i64| {
+        let capacity = host.inventory_entry(actor, &item.id).map(|(_, cap)| cap).unwrap_or(item.capacity);
+        host.configure_inventory(actor, &item.id, count, capacity);
+        plan.push(GiveWrite::ConfigureInventory { item: item.id.clone(), count, capacity });
+    };
+    if all || args.first().map(|a| a.to_lowercase()) == Some("health".to_string()) {
+        let value = if args.len() == 2 { parse_int_or_zero(&args[1]) as f64 } else { ctx.max_health };
+        host.set_health(actor, value);
+        plan.push(GiveWrite::SetHealth { value });
+        if !all { return plan; }
+    }
+    if all || requested == "weapons" {
+        if host.grant_selected_arsenal(actor, "weapons") {
+            plan.push(GiveWrite::GrantArsenal { category: "weapons".to_string() });
+        } else {
+            for item in &catalog {
+                if item.weapon && item.console_give != "inventory-only" {
+                    let count = host.inventory_count(actor, &item.id) + 1;
+                    write(host, &mut plan, item, count);
+                }
+            }
+        }
+        if !all { return plan; }
+    }
+    if all || requested == "ammo" {
+        if host.grant_selected_arsenal(actor, "ammo") {
+            plan.push(GiveWrite::GrantArsenal { category: "ammo".to_string() });
+        } else {
+            if all && rerelease {
+                host.pickup_classname(actor, "item_pack");
+                plan.push(GiveWrite::Pickup { classname: "item_pack".to_string() });
+            }
+            for item in &catalog {
+                if item.kind == "ammo" {
+                    let entry = host.inventory_entry(actor, &item.id);
+                    let count = (entry.map(|(c, _)| c).unwrap_or(0) + 1000)
+                        .min(entry.map(|(_, cap)| cap).unwrap_or(item.capacity));
+                    write(host, &mut plan, item, count);
+                }
+            }
+        }
+        if !all { return plan; }
+    }
+    if all || requested == "armor" {
+        host.set_regular_armor(actor, GIVE_ARMOR_ITEM, GIVE_ARMOR_POINTS, GIVE_ARMOR_NORMAL, GIVE_ARMOR_ENERGY);
+        plan.push(GiveWrite::SetRegularArmor { item: GIVE_ARMOR_ITEM.to_string(), points: GIVE_ARMOR_POINTS, normal: GIVE_ARMOR_NORMAL, energy: GIVE_ARMOR_ENERGY });
+        if !all { return plan; }
+    }
+    if all || (!rerelease && requested == "power shield") {
+        host.pickup_classname(actor, "item_power_shield");
+        plan.push(GiveWrite::Pickup { classname: "item_power_shield".to_string() });
+        if !all { return plan; }
+    }
+    if all {
+        for item in &catalog {
+            if item.weapon || item.kind == "ammo" || item.kind == "armor" || item.kind == "shard" || item.console_give == "inventory-only" { continue; }
+            if rerelease && (item.console_give == "forbidden" || item.console_give == "individual-only" || item.kind == "health"
+                || (item.kind == "maximum-health" && item.classname != "item_adrenaline")) { continue; }
+            write(host, &mut plan, item, if rerelease && item.kind == "key" { 8 } else { 1 });
+        }
+        if rerelease {
+            ctx.power_cubes = 0xff;
+            plan.push(GiveWrite::SetPowerCubes { value: 0xff });
+            live_check_power_armor(host, ctx);
+        }
+        return plan;
+    }
+    let first = args.first().map(|a| a.to_lowercase()).unwrap_or_default();
+    let triples: Vec<(&str, &str, &str)> = catalog.iter().map(|i| (i.name.as_str(), i.classname.as_str(), i.id.as_str())).collect();
+    let item = give_single_lookup(&triples, &requested, &first, rerelease).map(|i| catalog[i].clone());
+    let item = match item {
+        None => {
+            if host.give_selected_item(actor, args) {
+                plan.push(GiveWrite::GiveSelectedItem { args: args.to_vec() });
+            } else {
+                live_print(host, ctx, "unknown item\n");
+                plan.push(GiveWrite::Print { text: "unknown item\n".to_string() });
+            }
+            return plan;
+        }
+        Some(item) => item,
+    };
+    if rerelease && item.console_give == "forbidden" {
+        live_print(host, ctx, "Item is not giveable.\n");
+        plan.push(GiveWrite::Print { text: "Item is not giveable.\n".to_string() });
+        return plan;
+    }
+    if (item.weapon || item.kind == "ammo") && !host.maps_supply(&item.id) {
+        let mut hook_args = vec![item.id.clone()];
+        if item.kind == "ammo" && args.len() == 2 { hook_args.push(args[1].clone()); }
+        if host.give_selected_item(actor, &hook_args) {
+            plan.push(GiveWrite::GiveSelectedItem { args: hook_args });
+            return plan;
+        }
+    }
+    if item.console_give == "inventory-only" {
+        if rerelease {
+            write(host, &mut plan, &item, 1);
+        } else {
+            live_print(host, ctx, "non-pickup item\n");
+            plan.push(GiveWrite::Print { text: "non-pickup item\n".to_string() });
+        }
+    } else if item.kind == "ammo" {
+        let amount = if args.len() == 2 { Some(parse_int_or_zero(&args[1])) } else { None };
+        host.give_ammo_count(actor, &item.id, amount);
+        plan.push(GiveWrite::GiveAmmoCount { item: item.id.clone(), amount });
+    } else {
+        host.pickup_classname(actor, &item.classname);
+        plan.push(GiveWrite::Pickup { classname: item.classname.clone() });
+    }
+    plan
+}
+
+/// `cheat` handler body (`god`/`notarget`/`noclip`/`target`/`give`).
+fn live_cheat<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, args: &[String], command: &str) {
+    if !live_cheats_allowed(host, ctx) {
+        return;
+    }
+    match command {
+        "god" => {
+            ctx.state.god = !ctx.state.god;
+            ctx.entity_flags ^= FL_CHEAT_GOD;
+            let god = ctx.state.god;
+            host.set_invulnerable(ctx.actor, god);
+            if let Some(text) = cheat_message("god", god) { live_print(host, ctx, text); }
+        }
+        "notarget" => {
+            ctx.state.notarget = !ctx.state.notarget;
+            ctx.entity_flags ^= FL_CHEAT_NOTARGET;
+            if let Some(text) = cheat_message("notarget", ctx.state.notarget) { live_print(host, ctx, text); }
+        }
+        "noclip" => {
+            ctx.state.noclip = !ctx.state.noclip;
+            let noclip = ctx.state.noclip;
+            host.set_noclip(ctx.actor, noclip);
+            if let Some(text) = cheat_message("noclip", noclip) { live_print(host, ctx, text); }
+        }
+        "target" => {
+            let actor = ctx.actor;
+            for target in host.targets(&args.join(" ")) {
+                host.use_callback(target, actor, actor);
+            }
+        }
+        _ => { live_give(host, ctx, args); }
+    }
+}
+
+/// `score` handler body.
+fn live_score<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext) {
+    let mode = ctx.mode.clone();
+    let outcome = score_command(ctx.state, &mode);
+    if outcome.publish_inventory { live_publish(host, ctx); }
+    if outcome.show_scoreboard { host.scoreboard(ctx.actor); }
+}
+
+/// `showHelp` handler body (publish precedes the help toggle).
+fn live_help<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext) {
+    if ctx.mode == "deathmatch" {
+        live_score(host, ctx);
+        return;
+    }
+    ctx.state.show_inventory = false;
+    ctx.state.show_scores = false;
+    live_publish(host, ctx);
+    if ctx.edition == "classic" {
+        if ctx.state.show_help && ctx.state.game_help_changed == ctx.game_help_changed {
+            ctx.state.show_help = false;
+        } else {
+            ctx.state.show_help = true;
+            ctx.state.help_changed = 0;
+        }
+    } else {
+        ctx.state.show_help = !ctx.state.show_help;
+    }
+    host.emit_help(ctx.actor, ctx.state.show_help);
+}
+
+/// `listPlayers` handler body.
+fn live_list_players<H: Q2CommandLiveHost>(host: &mut H, ctx: &Q2CommandContext, players: &[CommandPlayer], command: &str) {
+    let rows: Vec<PlayerListRow> = players.iter().filter(|p| p.connected).map(|p| PlayerListRow {
+        slot: p.slot, score: p.score, name: p.name.clone(), entered_at: p.entered_at, ping: p.ping, spectator: p.spectator,
+    }).collect();
+    let message = format_player_list(&rows, command == "players", ctx.now);
+    live_print(host, ctx, &message);
+}
+
+/// `selectItem` handler body (chase cycling while chasing).
+fn live_select_item<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, command: &str) {
+    let direction = if command.starts_with("invnext") { 1 } else { -1 };
+    if ctx.chase_target.is_some() {
+        ctx.chase_target = host.chase(ctx.actor, direction);
+        return;
+    }
+    let filter = item_select_plan(command).map(|p| p.filter).unwrap_or(ItemFilter::All);
+    live_select(host, ctx, direction, filter);
+    if ctx.state.show_inventory { live_publish(host, ctx); }
+}
+
+/// `selectedItem` handler body (`invuse`/`invdrop`).
+fn live_selected_item<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, command: &str) {
+    let unowned = match &ctx.state.selected_item {
+        None => true,
+        Some(selected) => host.inventory_count(ctx.actor, selected) == 0,
+    };
+    if unowned {
+        live_select(host, ctx, 1, ItemFilter::All);
+    }
+    match ctx.state.selected_item.clone() {
+        None => live_print(host, ctx, selected_item_empty_message(command == "invuse")),
+        Some(selected) if command == "invuse" => live_use(host, ctx, &selected),
+        Some(selected) => live_drop(host, ctx, &selected),
+    }
+}
+
+/// `killPlayer` handler body.
+fn live_kill<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext) {
+    if (ctx.rerelease() && ctx.state.spectator) || (ctx.now - ctx.state.respawn_time) < 5.0 {
+        return;
+    }
+    ctx.state.god = false;
+    ctx.entity_flags &= !FL_CHEAT_GOD;
+    host.set_invulnerable(ctx.actor, false);
+    let health = host.read_health(ctx.actor);
+    if health <= 0.0 {
+        return;
+    }
+    host.apply_self_damage(ctx.actor, health, KILL_MEANS, KILL_FLAGS, ctx.body_origin);
+}
+
+/// `gesture` (`wave`) handler body.
+fn live_wave<H: Q2CommandLiveHost>(host: &mut H, ctx: &mut Q2CommandContext, args: &[String]) {
+    if ctx.ducked || ctx.state.animation_priority > 1 {
+        return;
+    }
+    let wave = args.first().map(|a| parse_int_radix10(a)).unwrap_or(Some(0));
+    let index = match wave {
+        Some(value) if (0..GESTURES.len() as i32).contains(&value) => value as usize,
+        _ => GESTURES.len() - 1,
+    };
+    let (name, first, last) = GESTURES[index];
+    ctx.state.animation_priority = 1;
+    ctx.entity_frame = first - 1;
+    ctx.state.animation_end = last;
+    live_print(host, ctx, &format!("{name}\n"));
+}
+
+/// Executing `runQ2ClientCommand`: hook override, intermission gate,
+/// unknown-command say fallback, then the matched handler body.
+/// Always `Ok(true)` like TS; `Err` is the say-disconnect throw.
+pub fn run_q2_client_command_live<H: Q2CommandLiveHost>(
+    host: &mut H,
+    ctx: &mut Q2CommandContext,
+    players: &[CommandPlayer],
+    intermission_playing: bool,
+    source_command: &str,
+    args: &[String],
+) -> Result<bool, String> {
+    let command = source_command.to_lowercase();
+    if host.hook_command(ctx.actor, &command, args) {
+        return Ok(true);
+    }
+    let definition = find_client_command(&command);
+    if !intermission_playing && !matches!(definition, Some((_, true))) {
+        return Ok(true);
+    }
+    let Some((name, _)) = definition else {
+        let mut words = vec![source_command.to_string()];
+        words.extend(args.iter().cloned());
+        live_say(host, ctx, players, &words, false)?;
+        return Ok(true);
+    };
+    match name {
+        "say" | "say_team" => live_say(host, ctx, players, args, name == "say_team")?,
+        "players" | "playerlist" => live_list_players(host, ctx, players, name),
+        "score" => live_score(host, ctx),
+        "help" => live_help(host, ctx),
+        "use" => live_use(host, ctx, &args.join(" ")),
+        "drop" => live_drop(host, ctx, &args.join(" ")),
+        "inven" => { inventory_command(ctx.state); live_publish(host, ctx); }
+        "invnext" | "invprev" | "invnextw" | "invprevw" | "invnextp" | "invprevp" => live_select_item(host, ctx, name),
+        "invuse" | "invdrop" => live_selected_item(host, ctx, name),
+        "weapprev" => live_weapon_cycle(host, ctx, -1),
+        "weapnext" => live_weapon_cycle(host, ctx, 1),
+        "weaplast" => {
+            if let Some(weapon) = host.last_weapon(ctx.actor) {
+                host.request_weapon(ctx.actor, &weapon, false);
+            }
+        }
+        "kill" => live_kill(host, ctx),
+        "putaway" => put_away(ctx.state),
+        "wave" => live_wave(host, ctx, args),
+        "god" | "notarget" | "noclip" | "give" | "target" => live_cheat(host, ctx, args, name),
+        _ => {}
+    }
+    Ok(true)
+}
+
+
+
+
