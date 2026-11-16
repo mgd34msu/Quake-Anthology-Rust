@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 alternate-fly live dispatch. Port of the live layer of
 //! `src/content/q2/foundation/monsters/alternate-fly-state.ts`
@@ -11,13 +10,44 @@
 //! hover sampling) and `q2_fly` (deadline/fit/mask kernels); checkpoint
 //! capture/restore stays in `q2_monster_checkpoint`. This module owns
 //! only the live factory and the steer/step services that execute over
-//! `Q2MonsterHost` / trace services.
+//! the injected [`AlternateFlyHost`] trace/random services. Director
+//! wiring (`q2_monster_director::fly_steer` is still the classic
+//! yaw-only probe) and trace `ignore` binding stay host-side.
 //!
 //! Related: `q2_monster_director` (`alternate_fly` flag on
 //! `MonsterState`, `fly_steer` is the classic yaw-only probe),
 //! `q2_monsters` (rerelease fly tuning), `q2_rogue_flyer`.
 
 use crate::q2_monster_checkpoint::SavedAlternateFlyState;
+
+/// Binary32 rounding (`alternate-fly.ts` `f = Math.fround`).
+fn f(x: f64) -> f64 {
+    (x as f32) as f64
+}
+/// TS `minimum`: `b < a ? b : a` (NaN `b` yields `a`).
+fn minimum(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+/// TS `maximum`: `a < b ? b : a`.
+fn maximum(a: f64, b: f64) -> f64 {
+    if a < b { b } else { a }
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    f(f(f(a[0] * b[0]) + f(a[1] * b[1])) + f(a[2] * b[2]))
+}
+fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+fn vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] - b[0]), f(a[1] - b[1]), f(a[2] - b[2])]
+}
+fn vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
+}
+/// Component-wise product (TS `scaled`).
+fn vscaled(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] * b[0]), f(a[1] * b[1]), f(a[2] * b[2])]
+}
 
 // ---------------------------------------------------------------------------
 // Live state factory (`alternate-fly-state.ts` `createAlternateFlyState`).
@@ -98,7 +128,8 @@ pub struct AlternateFlyInput {
 pub enum AlternateFlyResult {
     /// NaN/invalid velocity — host falls back to the shared physics step.
     Fallback,
-    /// Steered velocity (+ pitch when buzzard/medic tracking).
+    /// Steered velocity (+ pitch; `None` only on the swimming /
+    /// no-target velocity holds, `Some(0)` on the untracked main path).
     Steered {
         velocity: [f64; 3],
         pitch: Option<f64>,
@@ -121,10 +152,17 @@ pub trait AlternateFlyHost {
         let _ = (start, end, bounds, mask);
         Trace {
             fraction: 1.0,
-            end: end,
+            end,
             all_solid: false,
+            source_normal: [0.0, 0.0, 0.0],
             source_normal_z: 0.0,
         }
+    }
+    /// Shared rerelease random stream presence. `alternateFlyStep`
+    /// throws when the host provides none; hosts without the stream
+    /// return `false` so the step reports [`ALTERNATE_FLY_RANDOM_ERROR`].
+    fn has_rerelease_random(&self) -> bool {
+        true
     }
     fn point_contents(&self, point: [f64; 3]) -> i32 {
         let _ = point;
@@ -149,7 +187,36 @@ pub struct Trace {
     pub fraction: f64,
     pub end: [f64; 3],
     pub all_solid: bool,
+    /// TS `TraceResult.sourcePlane.normal` (obstruction dodge fallback).
+    pub source_normal: [f64; 3],
     pub source_normal_z: f64,
+}
+
+/// `alternateFlyStep` missing-stream throw message.
+pub const ALTERNATE_FLY_RANDOM_ERROR: &str =
+    "Rerelease alternate flying requires the shared rerelease random stream";
+/// `alternateFlyStep` `visibleEnemy` trace mask (`1 | 8 | 16`).
+pub const VISIBLE_TRACE_MASK: i32 = 1 | 8 | 16;
+/// `alternateFlyStep` enemy view-height default (`?? 22`).
+pub const DEFAULT_ENEMY_VIEW_HEIGHT: f64 = 22.0;
+
+/// `alternateFlyStep` `visibleEnemy` closure: eye-to-eye trace from
+/// `origin + viewHeight` to the enemy eye (`enemy_view_height`
+/// defaults to 22), visible iff the trace completes (`fraction === 1`).
+/// Hosts bind `ignore: actor id` inside their `trace` implementation.
+pub fn visible_enemy_by_trace(
+    host: &dyn AlternateFlyHost,
+    body_origin: [f64; 3],
+    view_height: f64,
+    enemy_origin: [f64; 3],
+    enemy_view_height: Option<f64>,
+) -> bool {
+    let start = vadd(body_origin, [0.0, 0.0, view_height]);
+    let end = vadd(
+        enemy_origin,
+        [0.0, 0.0, enemy_view_height.unwrap_or(DEFAULT_ENEMY_VIEW_HEIGHT)],
+    );
+    host.trace(start, end, None, VISIBLE_TRACE_MASK).fraction == 1.0
 }
 
 /// `steerQ2AlternateFly` over the injected host. Returns `Fallback`
@@ -159,15 +226,18 @@ pub fn steer_q2_alternate_fly(
     host: &dyn AlternateFlyHost,
 ) -> AlternateFlyResult {
     let swimming = (input.flags & 2) != 0;
-    // TS gate: swimming && waterLevel < 3 holds velocity (checked below via
-    // input.water_level); the dead branches keep the source parity intent.
-    let _ = swimming && input.water_level < 3;
-    let _ = swimming && input.state.fly_position_time == 0.0;
-    // Ideal-position refresh (flyPositionTime deadline or pinned lost).
-    let pinned_lost = input.enemy.is_some()
-        && input.state.fly_pinned
-        && !host.visible_enemy();
-    if input.state.fly_position_time <= input.now || pinned_lost {
+    // Swimming above full submersion holds the current velocity.
+    if swimming && input.water_level < 3 {
+        return AlternateFlyResult::Steered {
+            velocity: input.body_velocity,
+            pitch: None,
+        };
+    }
+    // Ideal-position refresh (deadline, or pinned with sight lost;
+    // `visible_enemy` stays short-circuited as in TS).
+    if input.state.fly_position_time <= input.now
+        || (input.enemy.is_some() && input.state.fly_pinned && !host.visible_enemy())
+    {
         input.state.fly_pinned = false;
         let offset_ms = host.time_milliseconds(3000, 10000);
         input.state.fly_position_time = crate::q2_fly::fly_deadline(input.now, offset_ms);
@@ -179,7 +249,8 @@ pub fn steer_q2_alternate_fly(
         return AlternateFlyResult::Fallback;
     }
     let mut current_speed = length;
-    // Target select
+    // Target select (`targetVelocity` only leads on the enemy branch).
+    let mut target_velocity = [0.0, 0.0, 0.0];
     let target: Option<[f64; 3]> = if let Some(pathing) = &input.state.pathing {
         Some(if pathing.traversal_pending {
             pathing.second_move_point
@@ -188,7 +259,7 @@ pub fn steer_q2_alternate_fly(
         })
     } else if let Some((e_origin, e_velocity)) = &input.enemy {
         if !input.combat_point && !input.has_sound_target && !input.lost_sight {
-            let _ = e_velocity;
+            target_velocity = *e_velocity;
             Some(*e_origin)
         } else {
             input.goal
@@ -199,18 +270,14 @@ pub fn steer_q2_alternate_fly(
     let target = match target {
         None => {
             if current_speed > 0.0 {
-                current_speed = (current_speed - input.state.fly_acceleration).max(0.0);
+                current_speed = maximum(0.0, f(current_speed - input.state.fly_acceleration));
             } else if current_speed < 0.0 {
-                current_speed = (current_speed + input.state.fly_acceleration).min(0.0);
+                current_speed = minimum(0.0, f(current_speed + input.state.fly_acceleration));
             }
-            let velocity = if (current_speed - length).abs() < 1e-12 {
+            let velocity = if current_speed == length {
                 input.body_velocity
             } else {
-                [
-                    direction[0] * current_speed,
-                    direction[1] * current_speed,
-                    direction[2] * current_speed,
-                ]
+                vscale(direction, current_speed)
             };
             return AlternateFlyResult::Steered {
                 velocity,
@@ -224,17 +291,10 @@ pub fn steer_q2_alternate_fly(
     } else if input.state.pathing.is_some() || input.combat_point || input.has_sound_target || input.lost_sight {
         target
     } else {
-        // enemy + ideal offset
-        let lead = input
-            .enemy
-            .as_ref()
-            .map(|e| [e.1[0] * 0.25, e.1[1] * 0.25, e.1[2] * 0.25])
-            .unwrap_or([0.0, 0.0, 0.0]);
-        [
-            target[0] + lead[0] + input.state.fly_ideal_position[0],
-            target[1] + lead[1] + input.state.fly_ideal_position[1],
-            target[2] + lead[2] + input.state.fly_ideal_position[2],
-        ]
+        vadd(
+            vadd(target, vscale(target_velocity, f(0.25))),
+            input.state.fly_ideal_position,
+        )
     };
     let fit = host.trace(
         target,
@@ -243,11 +303,7 @@ pub fn steer_q2_alternate_fly(
         crate::q2_alternate_fly::SOLID_MASK,
     );
     let wanted_position = if fit.all_solid { wanted_position } else { fit.end };
-    let mut difference = [
-        wanted_position[0] - input.body_origin[0],
-        wanted_position[1] - input.body_origin[1],
-        wanted_position[2] - input.body_origin[2],
-    ];
+    let mut difference = vsub(wanted_position, input.body_origin);
     if difference[2] > input.body_bounds.0[2] && difference[2] < input.body_bounds.1[2] {
         difference[2] = 0.0;
     }
@@ -255,52 +311,48 @@ pub fn steer_q2_alternate_fly(
     let mut wanted_direction = wanted_direction0;
     // ideal yaw tracking (director owns ideal_yaw when manual)
     if !input.manual_steering {
-        let to_target = [
-            target[0] - input.body_origin[0],
-            target[1] - input.body_origin[1],
-            target[2] - input.body_origin[2],
-        ];
-        let (dir, _) = crate::q2_alternate_fly::normal(to_target);
+        let (dir, _) =
+            crate::q2_alternate_fly::normal(vsub(target, input.body_origin));
         input.ideal_yaw = crate::q2_alternate_fly::yaw(dir);
     }
-    // Obstruction trace
+    // Obstruction trace; forward/right frame reused by dodge + speed.
     let accel = input.state.fly_acceleration;
-    let obstruction_end = [
-        input.body_origin[0] + wanted_direction[0] * accel,
-        input.body_origin[1] + wanted_direction[1] * accel,
-        input.body_origin[2] + wanted_direction[2] * accel,
-    ];
+    let obstruction_end = vadd(input.body_origin, vscale(wanted_direction, accel));
     let obstruction = host.trace(
         input.body_origin,
         obstruction_end,
         Some(input.body_bounds),
         crate::q2_alternate_fly::SOLID_MASK,
     );
-    if obstruction.fraction < 0.25 {
-        // Re-pick wanted direction around the obstruction (full TS
-        // branch preserved via host traces).
-        wanted_direction = match dodge_direction(input, host, &wanted_direction) {
-            Some(d) => d,
-            None => wanted_direction,
-        };
+    let pi = f(std::f64::consts::PI);
+    let angle = f(input.body_angles[1] * f(f(pi * 2.0) / 360.0));
+    let (sine, cosine) = (f(angle.sin()), f(angle.cos()));
+    let forward = [cosine, sine, -0.0];
+    let right = [sine, -cosine, -0.0];
+    if obstruction.fraction < f(0.25) {
+        wanted_direction = dodge_direction(
+            input,
+            host,
+            wanted_position,
+            wanted_direction,
+            forward,
+            right,
+            obstruction.source_normal,
+        );
     }
-    // Turn factor + slerp
+    // Turn factor + slerp (zero fly speed divides to inf/NaN as in TS;
+    // `minimum(1, ..)` then yields 1).
     let direct = (input.state.fly_thrusters && !input.state.fly_pinned)
         || input.state.pathing.is_some()
         || input.combat_point
         || input.lost_sight;
-    let dot_dw = direction[0] * wanted_direction[0]
-        + direction[1] * wanted_direction[1]
-        + direction[2] * wanted_direction[2];
-    let speed_ratio = if input.state.fly_speed != 0.0 {
-        current_speed / input.state.fly_speed
+    let turn_factor = if direct && dot(direction, wanted_direction) > 0.0 {
+        f(0.45)
     } else {
-        0.0
-    };
-    let turn_factor = if direct && dot_dw > 0.0 {
-        0.45
-    } else {
-        (0.84f32 as f64 + 0.08f32 as f64 * speed_ratio as f32 as f64).min(1.0)
+        minimum(
+            1.0,
+            f(f(0.84) + f(f(0.08) * f(current_speed / input.state.fly_speed))),
+        )
     };
     let mut final_direction =
         if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 {
@@ -314,11 +366,7 @@ pub fn steer_q2_alternate_fly(
     // Water avoidance
     let flying_flag = (input.flags & 1) != 0;
     let avoid_water = swimming || (flying_flag && input.water_level < 3);
-    let ahead = [
-        input.body_origin[0] + wanted_direction[0] * current_speed,
-        input.body_origin[1] + wanted_direction[1] * current_speed,
-        input.body_origin[2] + wanted_direction[2] * current_speed,
-    ];
+    let ahead = vadd(input.body_origin, vscale(wanted_direction, current_speed));
     let water_ahead = avoid_water && (host.point_contents(ahead) & 32) != 0;
     let bad_direction = if swimming {
         !water_ahead
@@ -339,75 +387,60 @@ pub fn steer_q2_alternate_fly(
     }
     let nonzero = direction[0] != 0.0 || direction[1] != 0.0 || direction[2] != 0.0;
     if nonzero && turn_factor > 0.0 {
-        let slerped = crate::q2_alternate_fly::slerp(direction, wanted_direction, 1.0 - turn_factor);
+        let slerped =
+            crate::q2_alternate_fly::slerp(direction, wanted_direction, f(1.0 - turn_factor));
         let (dir, _) = crate::q2_alternate_fly::normal(slerped);
         final_direction = dir;
     }
-    // Speed factor
-    let yaw_rad = (input.body_angles[1] * (std::f64::consts::PI * 2.0 / 360.0)) as f32;
-    let forward = [yaw_rad.cos() as f64, yaw_rad.sin() as f64, -0.0];
+    // Speed factor (zero fly speed divides as in TS; see turn factor).
     let mut speed_factor = if input.enemy.is_none() || direct {
         1.0
+    } else if dot(forward, wanted_direction) < -0.25 && nonzero {
+        0.0
     } else {
-        let forward_dot = forward[0] * wanted_direction[0]
-            + forward[1] * wanted_direction[1]
-            + forward[2] * wanted_direction[2];
-        if forward_dot < -0.25 && nonzero {
-            0.0
-        } else if input.state.fly_speed != 0.0 {
-            (wanted_len / input.state.fly_speed).min(1.0)
-        } else {
-            1.0
-        }
+        minimum(1.0, f(wanted_len / input.state.fly_speed))
     };
     if bad_direction {
         speed_factor = -speed_factor;
     }
-    let dot_fw = final_direction[0] * wanted_direction[0]
-        + final_direction[1] * wanted_direction[1]
-        + final_direction[2] * wanted_direction[2];
-    let mut accel_step = if dot_fw < 0.25 { accel * 2.0 } else { accel };
+    let accel_step = if dot(final_direction, wanted_direction) < f(0.25) {
+        f(accel * 2.0)
+    } else {
+        accel
+    };
     let wanted_speed = if input.manual_steering {
         0.0
     } else {
-        input.state.fly_speed * speed_factor
+        f(input.state.fly_speed * speed_factor)
     };
     if current_speed > wanted_speed {
-        current_speed = (current_speed - accel_step).max(wanted_speed);
+        current_speed = maximum(wanted_speed, f(current_speed - accel_step));
     } else if current_speed < wanted_speed {
-        current_speed = (current_speed + accel_step).min(wanted_speed);
+        current_speed = minimum(wanted_speed, f(current_speed + accel_step));
     }
     if final_direction[0].is_nan() || final_direction[1].is_nan() || final_direction[2].is_nan() || current_speed.is_nan() {
         return AlternateFlyResult::Fallback;
     }
-    // Pitch (buzzard/medic)
-    let pitch = if input.enemy.is_some() && (input.state.fly_buzzard || input.medic) {
-        let to_target = [
-            input.body_origin[0] - target[0],
-            input.body_origin[1] - target[1],
-            input.body_origin[2] - target[2],
-        ];
-        let (dir, _) = crate::q2_alternate_fly::normal(to_target);
+    // Pitch: TS `newPitch` defaults to 0 and the main path always
+    // returns it (only the swimming / no-target holds return null).
+    let mut new_pitch = 0.0;
+    if input.enemy.is_some() && (input.state.fly_buzzard || input.medic) {
+        let (dir, _) =
+            crate::q2_alternate_fly::normal(vsub(input.body_origin, target));
         let mut desired = -crate::q2_alternate_fly::pitch(dir);
-        if desired - input.body_angles[0] > 180.0 {
-            desired -= 360.0;
+        if f(desired - input.body_angles[0]) > 180.0 {
+            desired = f(desired - 360.0);
         }
-        if desired - input.body_angles[0] < -180.0 {
-            desired += 360.0;
+        if f(desired - input.body_angles[0]) < -180.0 {
+            desired = f(desired + 360.0);
         }
-        let k = input.frame_seconds * 4.0;
-        Some(input.body_angles[0] + k * (desired - input.body_angles[0]))
-    } else {
-        None
-    };
-    let velocity = [
-        final_direction[0] * current_speed,
-        final_direction[1] * current_speed,
-        final_direction[2] * current_speed,
-    ];
-    // keep accel_step used (kept for parity with TS `acceleration`)
-    let _ = accel_step;
-    AlternateFlyResult::Steered { velocity, pitch }
+        new_pitch = f(input.body_angles[0]
+            + f(f(f(input.frame_seconds) * 4.0) * f(desired - input.body_angles[0])));
+    }
+    AlternateFlyResult::Steered {
+        velocity: vscale(final_direction, current_speed),
+        pitch: Some(new_pitch),
+    }
 }
 
 /// `alternateFlyStep` over the host body write. Calls
@@ -426,36 +459,65 @@ pub fn alternate_fly_step(
     }
 }
 
+/// Body write planned by `alternateFlyStep` (`game.move`): velocity
+/// always; full angles only when the steer carried a pitch (TS moves
+/// `{ velocity, angles: { ...body.angles, x: pitch } }`, else
+/// `{ velocity }`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlternateFlyMove {
+    pub velocity: [f64; 3],
+    pub angles: Option<[f64; 3]>,
+}
+
+/// `alternateFlyStep` move plan: the missing-stream throw becomes
+/// `Err(ALTERNATE_FLY_RANDOM_ERROR)` (checked before steering, as in
+/// TS), fallback becomes `Ok(None)` (TS `false`), and a steered
+/// result becomes the [`AlternateFlyMove`] the host applies (TS
+/// `true`). Body/enemy/goal reads arrive pre-assembled in
+/// [`AlternateFlyInput`]; hosts compose `visible_enemy` from
+/// [`visible_enemy_by_trace`].
+pub fn alternate_fly_step_move(
+    input: &mut AlternateFlyInput,
+    host: &dyn AlternateFlyHost,
+) -> Result<Option<AlternateFlyMove>, &'static str> {
+    if !host.has_rerelease_random() {
+        return Err(ALTERNATE_FLY_RANDOM_ERROR);
+    }
+    match steer_q2_alternate_fly(input, host) {
+        AlternateFlyResult::Fallback => Ok(None),
+        AlternateFlyResult::Steered { velocity, pitch } => Ok(Some(AlternateFlyMove {
+            velocity,
+            angles: pitch.map(|p| [p, input.body_angles[1], input.body_angles[2]]),
+        })),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn ideal_hover(input: &AlternateFlyInput, host: &dyn AlternateFlyHost) -> [f64; 3] {
-    if input.enemy.is_none() && !input.medic {
+    // TS zero gate: (no enemy && !medic) || combat || sound || hint || pathing.
+    if !crate::q2_alternate_fly::hover_allowed(
+        input.enemy.is_some(),
+        input.medic,
+        input.combat_point,
+        input.has_sound_target,
+        input.state.hint_path,
+        input.state.pathing.is_some(),
+    ) {
         return [0.0, 0.0, 0.0];
     }
-    if input.combat_point || input.has_sound_target || input.state.hint_path || input.state.pathing.is_some() {
-        // hover_allowed gate: no combat/sound/hint/pathing
-        if !crate::q2_alternate_fly::hover_allowed(
-            input.enemy.is_some(),
-            input.medic,
-            input.combat_point,
-            input.has_sound_target,
-            input.state.hint_path,
-            input.state.pathing.is_some(),
-        ) {
-            return [0.0, 0.0, 0.0];
-        }
-    }
-    let theta = host.random_float(0.0, 2.0 * std::f64::consts::PI);
-    let one = host.random_float(0.0, 1.0);
-    let phi = if input.state.fly_above {
-        (0.7f64 + host.random_float(0.0, 0.3)).acos()
+    // One draw each for theta, phi gather, distance — in TS order.
+    let theta = host.random_float(0.0, f(2.0 * f(std::f64::consts::PI)));
+    let gather = if input.state.fly_above {
+        f(f(0.7) + host.random_float(0.0, f(0.3)))
     } else if input.state.fly_buzzard || input.medic {
-        one.acos()
+        host.random_float(0.0, 1.0)
     } else {
-        (host.random_float(-1.0, 1.0) * 0.06).acos()
+        f(host.random_float(-1.0, 1.0) * f(0.06))
     };
+    let phi = f(gather.acos());
     let distance = host.random_float(
         input.state.fly_min_distance,
         input.state.fly_max_distance,
@@ -466,53 +528,53 @@ fn ideal_hover(input: &AlternateFlyInput, host: &dyn AlternateFlyHost) -> [f64; 
 fn dodge_direction(
     input: &AlternateFlyInput,
     host: &dyn AlternateFlyHost,
-    wanted: &[f64; 3],
-) -> Option<[f64; 3]> {
-    // Lightweight probe: check top/bottom visibility, then left/right.
-    // Full symmetric branch from TS; returns None to keep wanted.
+    wanted_position: [f64; 3],
+    wanted_direction: [f64; 3],
+    forward: [f64; 3],
+    right: [f64; 3],
+    source_normal: [f64; 3],
+) -> [f64; 3] {
+    // Visibility probes run toward the wanted *position* (TS
+    // `wantedPosition`), top/bottom first, then left/right.
     let origin = input.body_origin;
     let bounds = input.body_bounds;
-    let visible = |height: f64, end_height: f64| -> bool {
-        let start = [origin[0], origin[1], origin[2] + height];
-        let end = wanted;
-        let trace1 = host.trace(start, *end, None, crate::q2_alternate_fly::SOLID_MASK);
-        let end_body = [origin[0], origin[1], origin[2] + end_height];
-        let trace2 = host.trace(origin, end_body, Some(bounds), crate::q2_alternate_fly::SOLID_MASK);
-        trace1.fraction == 1.0 && trace2.fraction == 1.0
+    let mask = crate::q2_alternate_fly::SOLID_MASK;
+    let visible_position = |height: f64, end_height: f64| -> bool {
+        let start = vadd(origin, [0.0, 0.0, height]);
+        host.trace(start, wanted_position, None, mask).fraction == 1.0
+            && host
+                .trace(
+                    origin,
+                    vadd(origin, [0.0, 0.0, end_height]),
+                    Some(bounds),
+                    mask,
+                )
+                .fraction
+                == 1.0
     };
-    let bottom = visible(bounds.0[2], bounds.0[2] - input.state.fly_acceleration);
-    let top = visible(bounds.1[2], bounds.1[2] + input.state.fly_acceleration);
-    if bottom == top {
-        let yaw_rad = (input.body_angles[1] * (std::f64::consts::PI * 2.0 / 360.0)) as f32;
-        let cos = yaw_rad.cos() as f64;
-        let sin = yaw_rad.sin() as f64;
-        let forward = [cos, sin, -0.0];
-        let right = [sin, -cos, -0.0];
-        let front = [
-            origin[0] + forward[0] * bounds.1[0],
-            origin[1] + forward[1] * bounds.1[0],
-            origin[2] + forward[2] * bounds.1[0],
-        ];
-        let side = [right[0] * bounds.1[0], right[1] * bounds.1[0], right[2] * bounds.1[0]];
-        let left_start = [front[0] - side[0], front[1] - side[1], front[2] - side[2]];
-        let right_start = [front[0] + side[0], front[1] + side[1], front[2] + side[2]];
-        let left_visible = host.trace(left_start, *wanted, None, crate::q2_alternate_fly::SOLID_MASK).fraction == 1.0;
-        let right_visible = host.trace(right_start, *wanted, None, crate::q2_alternate_fly::SOLID_MASK).fraction == 1.0;
+    let accel = input.state.fly_acceleration;
+    let bottom_visible = visible_position(bounds.0[2], f(bounds.0[2] - accel));
+    let top_visible = visible_position(bounds.1[2], f(bounds.1[2] + accel));
+    let dodged = if bottom_visible == top_visible {
+        let front = vadd(origin, vscaled(forward, bounds.1));
+        let side = vscaled(right, bounds.1);
+        let left_visible =
+            host.trace(vsub(front, side), wanted_position, None, mask).fraction == 1.0;
+        let right_visible =
+            host.trace(vadd(front, side), wanted_position, None, mask).fraction == 1.0;
         if left_visible != right_visible {
-            let (dir, _) = crate::q2_alternate_fly::normal(if right_visible {
-                [wanted[0] + right[0], wanted[1] + right[1], wanted[2] + right[2]]
+            if right_visible {
+                vadd(wanted_direction, right)
             } else {
-                [wanted[0] - right[0], wanted[1] - right[1], wanted[2] - right[2]]
-            });
-            return Some(dir);
+                vsub(wanted_direction, right)
+            }
+        } else {
+            source_normal
         }
-        return None;
-    }
-    if top {
-        let (dir, _) = crate::q2_alternate_fly::normal([wanted[0], wanted[1], wanted[2] + 1.0]);
-        Some(dir)
+    } else if top_visible {
+        vadd(wanted_direction, [0.0, 0.0, 1.0])
     } else {
-        let (dir, _) = crate::q2_alternate_fly::normal([wanted[0], wanted[1], wanted[2] - 1.0]);
-        Some(dir)
-    }
+        vsub(wanted_direction, [0.0, 0.0, 1.0])
+    };
+    crate::q2_alternate_fly::normal(dodged).0
 }
