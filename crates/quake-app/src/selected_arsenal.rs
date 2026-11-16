@@ -5,8 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use quake_contracts::identity::OwnedActor;
+use quake_contracts::movement::{ArsenalState, WeaponStepInput, WeaponStepResult};
 use quake_contracts::pickups::PickupSupplyProfile;
-use quake_world::gameplay::SelectedPickupWeapon;
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
+use quake_persistence::recipe::ProviderReference;
+use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudStatus};
 
 use crate::sim_strategy_arsenal_q1::create_selected_q1_arsenal as create_q1;
 use crate::sim_strategy_arsenal_q2::create_selected_q2_arsenal as create_q2;
@@ -496,6 +500,354 @@ pub fn prepare_selected_original_pickups(
             }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Deepened runtime legs over `SharedInventoryTable`: full `PlayerUi`
+// weapon-status grids, `grant`/`give` write-through, and the
+// `weaponStep` dispatch with host callbacks (`runtime.ts`).
+// ---------------------------------------------------------------------------
+
+/// Full `Pick<PlayerUi, "activeWeapon" | "ammo" | "items" |
+/// "weaponStatus" | "arsenalWarning">` grid (`SelectedArsenal.ui`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectedUi {
+    pub active_weapon: Option<String>,
+    pub ammo: Option<AmmoEntry>,
+    pub items: Vec<PlayerUiItem>,
+    pub weapon_status: Option<WeaponHudStatus>,
+    pub arsenal_warning: String,
+}
+
+/// `arsenalState` (`runtime.ts`) over the shared table: the selected
+/// arsenal's read wins when it has the actor, else the player's
+/// carried arsenal. Callers supply the already-materialized reads.
+pub fn arsenal_state_over_table(
+    has_selected: bool,
+    selected: Option<ArsenalState>,
+    fallback: Option<ArsenalState>,
+) -> Option<ArsenalState> {
+    if has_selected {
+        selected.or(fallback)
+    } else {
+        fallback
+    }
+}
+
+/// `grantSelectedArsenal` over `SharedInventoryTable` (`runtime.ts`):
+/// every table entry in the requested category is reset to its weapon
+/// (`1`) or ammo capacity. `native_exclusions` are host-owned items
+/// that never alias. Returns `false` when there is no arsenal.
+pub fn grant_selected_arsenal_table(
+    inventory: &mut SharedInventoryTable,
+    owned: &OwnedActor,
+    catalog: &[SelectedPickupWeapon],
+    category: &str,
+    native_exclusions: &[String],
+    has_arsenal: bool,
+) -> Result<bool, String> {
+    if !has_arsenal {
+        return Ok(false);
+    }
+    let weapons: HashSet<&str> = catalog.iter().map(|weapon| weapon.item.as_str()).collect();
+    let rows = inventory.entries(owned.id());
+    for entry in rows {
+        if native_exclusions.iter().any(|excluded| excluded == &entry.item) {
+            continue;
+        }
+        let is_weapon = weapons.contains(entry.item.as_str());
+        let wants_weapon = category == "weapons";
+        if is_weapon != wants_weapon {
+            continue;
+        }
+        let next = if wants_weapon { 1.0 } else { entry.capacity };
+        inventory.configure(
+            owned,
+            quake_world::gameplay::InventoryEntry::stack(
+                entry.item,
+                next,
+                entry.capacity.max(next.max(0.0)),
+            ),
+        )?;
+    }
+    Ok(true)
+}
+
+/// `giveSelectedItem` over `SharedInventoryTable` (`runtime.ts`):
+/// optional trailing integer quantity, holdable-first, UI-first
+/// catalog match, then supply-destination fallback. Returns
+/// `(handled, missing_mapping_message)` where the message is the
+/// `No selected-arsenal grant mapping for ...` print for weapon/ammo
+/// names without a mapping (TS still returns handled).
+pub fn give_selected_item_table(
+    inventory: &mut SharedInventoryTable,
+    owned: &OwnedActor,
+    args: &[String],
+    catalog: &[SelectedPickupWeapon],
+    profile: Option<&PickupSupplyProfile>,
+    has_arsenal: bool,
+    give_holdable: Option<&dyn Fn(&str) -> bool>,
+) -> Result<(bool, Option<String>), String> {
+    if !has_arsenal {
+        return Ok((false, None));
+    }
+    let (name, quantity) = match args.last() {
+        Some(last) if is_integer_token(last) => {
+            let requested = args[..args.len() - 1].join(" ").to_lowercase();
+            let parsed = last.parse::<f64>().unwrap_or(0.0);
+            (requested, Some(parsed))
+        }
+        _ => (args.join(" ").to_lowercase(), None),
+    };
+    if let Some(give_holdable) = give_holdable {
+        if give_holdable(&name) {
+            return Ok((true, None));
+        }
+    }
+    let normalize = |value: &str| value.to_lowercase().replace(' ', "").replace('_', "");
+    let named = catalog
+        .iter()
+        .find(|weapon| normalize(&weapon.item) == normalize(&name));
+    let named_item = named.map(|weapon| weapon.item.clone());
+    let rows = inventory.entries(owned.id());
+    let entry = rows.iter().find(|row| {
+        Some(row.item.as_str()) == named_item.as_deref()
+            || normalize(&row.item) == normalize(&name)
+            || normalize(row.item.rsplit('/').next().unwrap_or(&row.item)) == normalize(&name)
+    });
+    if let Some(row) = entry {
+        let is_weapon = catalog.iter().any(|weapon| weapon.item == row.item);
+        let next = if is_weapon { 1.0 } else { quantity.unwrap_or(row.capacity) };
+        inventory.configure(
+            owned,
+            quake_world::gameplay::InventoryEntry::stack(
+                row.item.clone(),
+                next.max(0.0),
+                row.capacity.max(next.max(0.0)),
+            ),
+        )?;
+        return Ok((true, None));
+    }
+    // Supply fallback: weapon/ammo destinations from the profile.
+    if let Some(profile) = profile {
+        let weapon = profile.weapons.iter().find(|row| row.source == name);
+        let ammo = profile.ammo.iter().find(|row| row.source == name);
+        if let Some(destinations) = weapon.map(|row| &row.destinations).or_else(|| ammo.map(|row| &row.destinations)) {
+            for destination in destinations {
+                let target = inventory
+                    .entries(owned.id())
+                    .into_iter()
+                    .find(|entry| &entry.item == destination);
+                let Some(target) = target else {
+                    return Err(format!("Selected grant destination is unavailable: {destination}"));
+                };
+                let next = if weapon.is_some() {
+                    1.0
+                } else {
+                    quantity.unwrap_or(target.capacity)
+                };
+                inventory.configure(
+                    owned,
+                    quake_world::gameplay::InventoryEntry::stack(
+                        target.item.clone(),
+                        next.max(0.0),
+                        target.capacity.max(next.max(0.0)),
+                    ),
+                )?;
+            }
+            return Ok((true, None));
+        }
+        // Weapon/ammo names without a mapping still count as handled.
+        let looks_known = name.starts_with("q1:weapon/")
+            || name.starts_with("q1:ammo/")
+            || name.starts_with("rogue:ammo/");
+        if looks_known {
+            return Ok((true, Some(format!("No selected-arsenal grant mapping for {name}\n"))));
+        }
+        return Ok((false, None));
+    }
+    Ok((false, None))
+}
+
+/// `giveSelectedItem` boolean projection (message discarded).
+pub fn give_selected_item_table_bool(
+    inventory: &mut SharedInventoryTable,
+    owned: &OwnedActor,
+    args: &[String],
+    catalog: &[SelectedPickupWeapon],
+    profile: Option<&PickupSupplyProfile>,
+    has_arsenal: bool,
+    give_holdable: Option<&dyn Fn(&str) -> bool>,
+) -> Result<bool, String> {
+    give_selected_item_table(inventory, owned, args, catalog, profile, has_arsenal, give_holdable).map(|(handled, _)| handled)
+}
+
+/// Q1 `ui` dispatch over a count closure (the full grid via the
+/// family kernel; `arsenalWarning` is `"none"` for Q1).
+pub fn q1_weapon_status_grid(
+    arsenal: &crate::sim_strategy_arsenal_q1::Q1SelectedArsenal,
+    actor: u32,
+    count: &dyn Fn(&str) -> f64,
+    source: ProviderReference,
+) -> Result<SelectedUi, String> {
+    let ui = arsenal.ui(actor, count, source)?;
+    Ok(SelectedUi {
+        active_weapon: ui.active_weapon,
+        ammo: ui.ammo,
+        items: ui.items,
+        weapon_status: ui.weapon_status,
+        arsenal_warning: ui.arsenal_warning,
+    })
+}
+
+/// Q2 `ui` dispatch over a count closure (warning `"none"` for Q2).
+pub fn q2_weapon_status_grid(
+    arsenal: &crate::sim_strategy_arsenal_q2::Q2SelectedArsenal,
+    actor: u32,
+    count: &dyn Fn(&str) -> f64,
+    source: ProviderReference,
+) -> Result<SelectedUi, String> {
+    let ui = arsenal.ui(actor, count, source)?;
+    Ok(SelectedUi {
+        active_weapon: ui.active_weapon,
+        ammo: ui.ammo,
+        items: ui.items,
+        weapon_status: ui.weapon_status,
+        arsenal_warning: ui.arsenal_warning,
+    })
+}
+
+/// Q3 `ui` dispatch over a count closure (five-second warning).
+pub fn q3_weapon_status_grid(
+    arsenal: &crate::sim_strategy_arsenal_q3::Q3SelectedArsenal,
+    actor: u32,
+    count: &dyn Fn(&str) -> f64,
+    source: ProviderReference,
+) -> Result<SelectedUi, String> {
+    let ui = arsenal.ui(actor, count, source)?;
+    Ok(SelectedUi {
+        active_weapon: ui.active_weapon,
+        ammo: ui.ammo,
+        items: ui.items,
+        weapon_status: ui.weapon_status,
+        arsenal_warning: ui.arsenal_warning,
+    })
+}
+
+/// Full `arsenalState` UI grid over the session table: selected
+/// arsenal UI wins when it has the actor, else the fallback grid.
+pub fn arsenal_ui_over_table(
+    family: ArsenalFamily,
+    has_selected: bool,
+    selected: Option<SelectedUi>,
+    fallback: SelectedUi,
+) -> SelectedUi {
+    let _ = family;
+    if has_selected {
+        selected.unwrap_or(fallback)
+    } else {
+        fallback
+    }
+}
+
+/// `weaponStep` full dispatch over the family session with host
+/// callbacks wired (`runtime.ts` `weaponStep`). The family grass
+/// sessions supply the live arsenals; the primary step is the
+/// fallback when no selected arsenal has the actor.
+pub enum SelectedWeaponSession<'a> {
+    Q1 {
+        arsenal: &'a mut crate::sim_strategy_arsenal_q1::Q1SelectedArsenal,
+        host: &'a mut crate::sim_strategy_arsenal_q1::Q1WeaponHost,
+    },
+    Q2 {
+        arsenal: &'a mut crate::sim_strategy_arsenal_q2::Q2SelectedArsenal,
+        host: &'a mut crate::sim_strategy_arsenal_q2::Q2WeaponHost,
+    },
+    Q3 {
+        arsenal: &'a mut crate::sim_strategy_arsenal_q3::Q3SelectedArsenal,
+        owned: &'a OwnedActor,
+        inventory: &'a mut SharedInventoryTable,
+        host: &'a mut crate::sim_strategy_arsenal_q3::Q3HostCallbacks,
+    },
+}
+
+impl<'a> SelectedWeaponSession<'a> {
+    /// Dispatches to the family `step` with the runtime intent.
+    pub fn step(
+        &mut self,
+        actor: u32,
+        input: &WeaponStepInput,
+        intent: Option<&quake_contracts::gameplay::ArsenalIntent>,
+    ) -> Result<WeaponStepResult, String> {
+        match self {
+            SelectedWeaponSession::Q1 { arsenal, host } => arsenal.step_full(actor, input, intent, host),
+            SelectedWeaponSession::Q2 { arsenal, host } => arsenal.step_full(actor, input, intent, host),
+            SelectedWeaponSession::Q3 {
+                arsenal,
+                owned,
+                inventory,
+                host,
+            } => arsenal.step_hosted(actor, owned, inventory, input, intent, host),
+        }
+    }
+}
+
+/// `weaponStep` primary fallback kernel: keeps the input arsenal and
+/// animation when no selected step ran (`runtime.ts` tail leg).
+pub fn primary_weapon_step_fallback(input: &WeaponStepInput) -> WeaponStepResult {
+    WeaponStepResult {
+        continuation: None,
+        arsenal: input.arsenal.clone(),
+        animation: input.animation.clone(),
+        effects: Vec::new(),
+    }
+}
+
+/// `Q3SelectedSource` host wiring helper (`runtime.ts`
+/// `new Q3SelectedArsenal({...})`): bundles the source's
+/// fire/useHoldable/advance/consume/endCommand/firingDelay seams.
+/// Equipment owns holdables when `owns_equipment` is set.
+pub fn wire_q3_selected_source<F, U, A, C, E, D>(
+    owns_equipment: bool,
+    fire: F,
+    use_holdable: U,
+    advance: A,
+    consume: C,
+    end_command: E,
+    firing_delay: D,
+) -> crate::sim_strategy_arsenal_q3::Q3HostCallbacks
+where
+    F: FnMut(u32, i32, &WeaponStepInput) + 'static,
+    U: FnMut(u32, i32, &WeaponStepInput) + 'static,
+    A: FnMut(u32, i64) + 'static,
+    C: FnMut(u32, i32) + 'static,
+    E: FnMut(u32, i64) + 'static,
+    D: Fn(u32, i64) -> i64 + 'static,
+{
+    crate::sim_strategy_arsenal_q3::Q3HostCallbacks {
+        fire: Some(Box::new(fire)),
+        use_holdable: Some(Box::new(use_holdable)),
+        equipment_advance: Some(Box::new(advance)),
+        equipment_consume: Some(Box::new(consume)),
+        equipment_end_command: Some(Box::new(end_command)),
+        firing_delay: Some(Box::new(firing_delay)),
+        owns_holdables: owns_equipment,
+        ..Default::default()
+    }
+}
+
+/// `Q3SelectedSource` equipment wiring: merges the source equipment
+/// read into the bundle (`equipment.read` + `ownsHoldables`).
+pub fn wire_q3_equipment<R>(
+    mut callbacks: crate::sim_strategy_arsenal_q3::Q3HostCallbacks,
+    read: R,
+) -> crate::sim_strategy_arsenal_q3::Q3HostCallbacks
+where
+    R: Fn(u32) -> crate::sim_strategy_arsenal_q3::Q3EquipmentFields + 'static,
+{
+    callbacks.equipment_read = Some(Box::new(read));
+    callbacks.owns_holdables = true;
+    callbacks
 }
 
 /// `bindSelectedOriginalPickups` gate (`runtime.ts`): the actor binds

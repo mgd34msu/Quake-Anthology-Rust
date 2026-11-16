@@ -351,6 +351,38 @@ impl RereleaseMonsterInstance {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Missionpack move-table transform (`rereleaseMissionPackMoves`,
+// `rereleaseMissionPackCallbacks`, `rereleaseMissionPackReplacements` from
+// `src/content/q2/rerelease/monsters/tables/missionpack.ts`): real
+// move-table transformation through `q2_overlay_moves` (rerelease DLL
+// per-frame callback substitution plus the gekk swim frame replacements),
+// superseding boolean gating. Callers fetch the transformed moves here
+// instead of branching on a flag.
+// ---------------------------------------------------------------------------
+
+pub use crate::q2_overlay_moves::{
+    has_overlay, overlay_moves_for, overlay_table, rerelease_missionpack_moves, rerelease_move_for,
+    OwnedFrame, OwnedMove,
+};
+
+/// Transformed missionpack moves for a classname (`None` when the classname
+/// has no overlay or no classic table). The returned owned moves carry the
+/// DLL callbacks / gekk swim frames; the classic tables stay untouched.
+pub fn missionpack_moves(classname: &str) -> Option<Vec<OwnedMove>> {
+    overlay_moves_for(classname)
+}
+
+/// Single transformed missionpack move (`None` when unresolved).
+pub fn missionpack_move(classname: &str, move_name: &str) -> Option<OwnedMove> {
+    rerelease_move_for(classname, move_name)
+}
+
+/// Frame count of the transformed missionpack move (0 when unresolved).
+pub fn missionpack_move_frames(classname: &str, move_name: &str) -> usize {
+    missionpack_move(classname, move_name).map(|m| m.frames.len()).unwrap_or(0)
+}
+
 /// Pickup policy: can a player pick this entity up under instanced coop?
 pub fn can_pickup(instanced: bool, picked_slots: &[i32], slot: i32) -> bool {
     !instanced || !picked_slots.contains(&slot)

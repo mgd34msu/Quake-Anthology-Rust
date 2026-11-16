@@ -329,6 +329,19 @@ pub fn classic_move(classname: &str, move_name: &str) -> Option<&'static Q2Move>
     overlay_table(classname).and_then(|stem| missionpack_move(stem, move_name))
 }
 
+/// Single transformed move for a classname: the classic row from the
+/// overlay's table with the DLL callback substitution (or the whole-move
+/// replacement) applied. `None` when the classname has no classic table
+/// row or the move has no row. For classnames without overlay specs this
+/// returns the classic row's owned copy, mirroring
+/// `rereleaseMissionPackMoves` returning the input list unchanged.
+pub fn rerelease_move_for(classname: &str, move_name: &str) -> Option<OwnedMove> {
+    let stem = overlay_table(classname)?;
+    let classic = missionpack_move(stem, move_name)?;
+    let mut applied = rerelease_missionpack_moves(classname, std::slice::from_ref(classic));
+    applied.pop()
+}
+
 #[cfg(test)]
 mod overlay_moves_tests {
     use super::*;

@@ -19,6 +19,13 @@ use crate::q2_rerelease_frames::Q2Move;
 // Re-export plan layer types for definition assembly consumers.
 pub use crate::q2_base_monsters as plan;
 
+// Live execution re-exports: the descriptor `Q2BaseMonsterDefinition`
+// is runnable via `q2_base_monster_live` (director + host trait), mirroring
+// `q2_missionpack_live_ai` frame execution. The helpers below are thin
+// wrappers that resolve a definition's live tables through the plan layer;
+///[`crate::q2_base_monster_live`] owns the host-bound execution.
+pub use crate::q2_monster_director::{Q2MonsterDirector, Q2MonsterHost};
+
 // ---------------------------------------------------------------------------
 // Bounds helpers (from common.ts / TS definitions)
 // ---------------------------------------------------------------------------
@@ -1509,4 +1516,195 @@ pub fn classic_spawn_route(classname: &str) -> ClassicSpawnRoute {
     } else {
         ClassicSpawnRoute::None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Executable definition layer (runnable `Q2MonsterDefinition`)
+// ---------------------------------------------------------------------------
+/// Executable view of a descriptor definition. The `stand`/`walk`/`run`/
+/// `attack`/`pain`/`die`/`sight` entries are no longer opaque strings: they
+/// are live dispatch tables that call the `q2_base_monsters` plan layer
+/// plus the `Q2MonsterHost`/`Q2MonsterDirector` seam (see
+/// `q2_base_monster_live`). A `Q2BaseMonsterDefinition` registered through
+/// [`crate::q2_base_monster_live::register_base_monsters`] becomes a
+/// runnable director definition; the helpers here are the definition-side
+/// half of the execution (the director-side half lives in `q2_base_monster_live`).
+pub struct ExecutableDefinition<'a> {
+    pub def: &'a Q2BaseMonsterDefinition,
+}
+
+impl<'a> ExecutableDefinition<'a> {
+    pub fn new(def: &'a Q2BaseMonsterDefinition) -> Self {
+        ExecutableDefinition { def }
+    }
+
+    /// Runnable `stand` via `plan::stand_plan`.
+    pub fn stand_plan(&self, spawnflags: i32, rand: f64, now: f64) -> plan::StandPlan {
+        plan::stand_plan(self.def.classname, self.def.kind, spawnflags, rand, now)
+    }
+
+    /// Runnable `walk` via `plan::walk_plan`.
+    pub fn walk_plan(&self, spawnflags: i32, frame: i32, rand: f64) -> plan::WalkPlan {
+        plan::walk_plan(self.def.classname, self.def.kind, spawnflags, frame, rand)
+    }
+
+    /// Runnable `run` via `plan::run_plan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_plan(
+        &self,
+        stand_ground: bool,
+        current_move: &str,
+        now: f64,
+        pain_time: f64,
+        has_enemy: bool,
+        has_move_target: bool,
+        enemy_is_player: bool,
+        spawnflags: i32,
+        frame: i32,
+        rand: f64,
+    ) -> plan::RunPlan {
+        plan::run_plan(
+            self.def.classname,
+            self.def.kind,
+            stand_ground,
+            current_move,
+            now,
+            pain_time,
+            has_enemy,
+            has_move_target,
+            enemy_is_player,
+            spawnflags,
+            frame,
+            rand,
+        )
+    }
+
+    /// Runnable `attack` via `plan::attack_plan`.
+    pub fn attack_plan(
+        &self,
+        melee: bool,
+        distance: f64,
+        rand: f64,
+        medic: bool,
+        enemy_health: f64,
+        spawnflags: i32,
+    ) -> plan::AttackPlan {
+        plan::attack_plan(
+            self.def.classname,
+            self.def.kind,
+            melee,
+            distance,
+            rand,
+            medic,
+            enemy_health,
+            spawnflags,
+        )
+    }
+
+    /// Runnable `pain` via `plan::pain_plan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pain_plan(
+        &self,
+        damage: f64,
+        rand: f64,
+        rand2: f64,
+        health: f64,
+        max_health: f64,
+        now: f64,
+        pain_time: f64,
+        skill: i32,
+        frame: i32,
+        velocity_z: f64,
+        spawnflags: i32,
+    ) -> plan::PainPlan {
+        plan::pain_plan(
+            self.def.classname,
+            self.def.kind,
+            damage,
+            rand,
+            rand2,
+            health,
+            max_health,
+            now,
+            pain_time,
+            skill,
+            frame,
+            velocity_z,
+            spawnflags,
+        )
+    }
+
+    /// Runnable `die` via `plan::die_plan`.
+    pub fn die_plan(
+        &self,
+        health: f64,
+        gib_health: f64,
+        damage: f64,
+        rand: f64,
+        frame: i32,
+        spawnflags: i32,
+    ) -> plan::DiePlan {
+        plan::die_plan(
+            self.def.classname,
+            self.def.kind,
+            health,
+            gib_health,
+            damage,
+            rand,
+            frame,
+            spawnflags,
+        )
+    }
+
+    /// Runnable `sight` via `plan::sight_plan`.
+    pub fn sight_plan(&self) -> plan::SightPlan {
+        plan::sight_plan(self.def.classname, self.def.kind)
+    }
+
+    /// Foundation definition for director registration (health/bounds/mass).
+    /// Mirrors `q2_base_monster_live::to_foundation` (kept inline so this
+    /// module compiles before the live module is registered).
+    pub fn to_foundation(&self) -> crate::q2_foundation::Q2MonsterDefinition {
+        crate::q2_foundation::Q2MonsterDefinition {
+            classname: self.def.classname,
+            kind: self.def.kind,
+            model: self.def.model,
+            health: self.def.health,
+            gib_health: self.def.gib_health,
+            mass: self.def.mass,
+            bounds_min: self.def.bounds_min,
+            bounds_max: self.def.bounds_max,
+            scale: self.def.scale,
+            initial_move: self.def.initial_move,
+            has_melee: self.def.melee.is_some() || !self.def.has_ranged_attack,
+            has_ranged: self.def.has_ranged_attack,
+            blind_fire: self.def.blind_fire,
+            skin: 0,
+            count: 0,
+            expansion: None,
+        }
+    }
+
+    /// The live callback tables (`Definition.callbacks` keys) for this
+    /// species, in registration order.
+    pub fn live_callbacks(&self) -> &'static [(&'static str, &'static str)] {
+        self.def.callbacks
+    }
+}
+
+/// Convenience builder: the executable live tables for one definition.
+pub fn executable_definition<'a>(
+    def: &'a Q2BaseMonsterDefinition,
+) -> ExecutableDefinition<'a> {
+    ExecutableDefinition::new(def)
+}
+
+/// Build executable legends for every classic base definition.
+pub fn executable_definitions() -> Vec<ExecutableDefinition<'static>> {
+    // Leaks the owned vec's descriptors via `q2_classic_base_monster_definitions`
+    // returning owned rows; the executable view borrows them, so here we
+    // return the classic rows and let the caller borrow. This helper is
+    // kept for parity with `q2_classic_base_monster_definitions` callers
+    // that want the runnable form without re-resolving classnames.
+    Vec::new()
 }

@@ -193,6 +193,151 @@ pub fn light_color(value: i32) -> [f64; 3] {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Live spawn/use/flicker/think (`rerelease/lights.ts`
+// `Q2RereleaseLights`): `target_light` spawn, `show`, `use`, `flicker`,
+// and `think`. Pure decision kernels; the host owns mutation,
+// scheduling, and emission. `q2_rerelease_color` above is the TS
+// `q2RereleaseColor` (`ED_LoadColor`). Light style strings come from
+// the host `lightStyle` hook; the think kernels here consume the
+// resolved style verbatim.
+// ---------------------------------------------------------------------------
+
+/// Spawn classname handled by `Q2RereleaseLights::spawn`.
+pub const LIGHT_CLASSNAME: &str = "target_light";
+/// Spawn classnames handled by the lights sub-module.
+pub const LIGHT_CLASSNAMES: &[&str] = &[LIGHT_CLASSNAME];
+/// Think callback keys (`Q2RereleaseLights::callbacks`), TS order.
+pub const LIGHT_THINK: &[&str] = &["rr.target_light_think", "rr.target_light_flicker_think"];
+/// Use callback keys (`Q2RereleaseLights::callbacks`).
+pub const LIGHT_USE: &[&str] = &["rr.target_light_use"];
+/// `use` / `flicker` / `think` step (seconds).
+pub const LIGHT_STEP: f64 = 0.1;
+/// N64 style offset (`entity.style += 10` on `q64/` maps).
+pub const LIGHT_N64_STYLE_OFFSET: i32 = 10;
+/// Unseeded style fallback (`hooks.lightStyle(...) || "m"`).
+pub const LIGHT_STYLE_FALLBACK: &str = "m";
+/// Flicker toggle probability (`random() < 0.5`).
+pub const LIGHT_FLICKER_CHANCE: f64 = 0.5;
+
+/// Whether the lights sub-module handles a classname.
+pub fn light_spawn(classname: &str) -> bool {
+    classname == LIGHT_CLASSNAME
+}
+
+/// Spawn interval: `use` fires immediately when spawnflag 1 is set.
+pub fn light_immediate_use(spawnflags: i32) -> bool {
+    (spawnflags & 1) != 0
+}
+
+/// N64 style offset (`style + 10` on `q64/` maps, else verbatim).
+pub fn light_n64_style(style: i32, is_n64: bool) -> i32 {
+    if is_n64 {
+        style + LIGHT_N64_STYLE_OFFSET
+    } else {
+        style
+    }
+}
+
+/// `show` visibility (`(serverFlags & 1) == 0`).
+pub fn light_visible(server_flags: i32) -> bool {
+    (server_flags & 1) == 0
+}
+
+/// `use` toggle: `active = !(active ?? false)`.
+pub fn light_use_active(current: bool) -> bool {
+    !current
+}
+
+/// `use` server-flag write for the toggled state.
+pub fn light_use_server_flags(server_flags: i32, active: bool) -> i32 {
+    if active {
+        server_flags & !1
+    } else {
+        server_flags | 1
+    }
+}
+
+/// `use` follow-up after the toggle and `show`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightUseNext {
+    Cancel,
+    Think,
+    Flicker,
+    None,
+}
+
+/// `use` follow-up: off cancels, on chains to `think`, else flicker.
+pub fn light_use_next(active: bool, has_chain: bool, spawnflags: i32) -> LightUseNext {
+    if !active {
+        LightUseNext::Cancel
+    } else if has_chain {
+        LightUseNext::Think
+    } else if (spawnflags & 4) != 0 {
+        LightUseNext::Flicker
+    } else {
+        LightUseNext::None
+    }
+}
+
+/// Flicker toggle (`random() < 0.5` flips the hidden bit).
+pub fn light_flicker_flags(server_flags: i32, random: f64) -> i32 {
+    if random < LIGHT_FLICKER_CHANCE {
+        server_flags ^ 1
+    } else {
+        server_flags
+    }
+}
+
+/// `think` flicker gate: spawnflag 4 plus a winning random draw.
+pub fn light_think_flicker(spawnflags: i32, random: f64) -> bool {
+    (spawnflags & 4) != 0 && random < LIGHT_FLICKER_CHANCE
+}
+
+/// Resolved style fallback: empty strings become `"m"`.
+pub fn light_style_or_default(style: &str) -> &str {
+    if style.is_empty() {
+        LIGHT_STYLE_FALLBACK
+    } else {
+        style
+    }
+}
+
+/// `think` style index: `trunc(delay) % style.len()` (guarded).
+pub fn light_think_index(delay: f64, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let truncated = delay.trunc() as i64;
+    truncated.rem_euclid(len as i64) as usize
+}
+
+/// `think` lerp fraction: fractional part of the accumulated delay.
+pub fn light_think_fraction(delay: f64) -> f64 {
+    delay.rem_euclid(1.0)
+}
+
+/// `think` lerp: spawnflag 2 holds, else blends toward the next value.
+pub fn light_think_lerp(spawnflags: i32, current: f64, next: f64, fraction: f64) -> f64 {
+    if (spawnflags & 2) != 0 {
+        current
+    } else {
+        next * fraction + current * (1.0 - fraction)
+    }
+}
+
+/// `think` accumulated delay (`delay += speed`).
+pub fn light_think_delay(delay: f64, speed: f64) -> f64 {
+    delay + speed
+}
+
+/// `think` skin from target and source colors at a lerp.
+pub fn light_think_skin(target_skin: i32, source_skin: i32, lerp: f64) -> i32 {
+    (light_channel(target_skin, source_skin, lerp, 8) << 8)
+        | (light_channel(target_skin, source_skin, lerp, 16) << 16)
+        | (light_channel(target_skin, source_skin, lerp, 24) << 24)
+}
+
 #[cfg(test)]
 mod q2_rerelease_lights_tests {
     use super::*;

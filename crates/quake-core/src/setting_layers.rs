@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Settings layer pure kernels.
 //! Pure core of `src/settings/layers.ts`: `effectiveSet`,
-//! `sameValue`, and `seedHigh`. `LayerStore`/`GameLayers`
-//! persistence stays host-side.
+//! `sameValue`, `seedHigh`, `detectHandEdits`, `absorbChanges`.
+//! `LayerStore`/`GameLayers` persistence lives in `settings_store`.
 
 use crate::setting_declarations::LayerFormat;
 use crate::setting_spellings::spelling_in;

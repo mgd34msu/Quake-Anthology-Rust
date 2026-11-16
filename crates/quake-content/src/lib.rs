@@ -3066,3 +3066,6 @@ pub mod composition_q2_save;
 pub mod q1_live_classes;
 pub mod q3_guest_items;
 pub mod supply_q2q3_pickup;
+pub mod q2_base_monster_live;
+pub mod q2_followers;
+pub mod q2_rerelease_q64;

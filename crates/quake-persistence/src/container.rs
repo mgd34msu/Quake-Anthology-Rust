@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! QTSAVE5 shared container framing.
-//! Port of `src/persistence/save-image.ts` (framing subset).
+//! QTSAVE shared container framing.
+//! Port of `src/persistence/save-image.ts` framing (save-image.ts
+//! `decodeSaveImage` envelope handling).
 //!
 //! Layout:
 //! ```text
@@ -8,7 +9,8 @@
 //! bytes 8..12  header length (u32 little endian)
 //! bytes 12..   header (map and content id, <= 4096 bytes), then checkpoint envelope
 //! ```
-//! Older magics QTSAVE4/QTSAVE3/QTSAVE2 are read, never written.
+//! QTSAVE4 uses the same header layout; QTSAVE3/QTSAVE2 are
+//! payload-only (no header). Older magics are read, never written.
 
 pub const MAGIC: &[u8] = b"QTSAVE5\n";
 pub const MAGIC_V4: &[u8] = b"QTSAVE4\n";
@@ -47,44 +49,58 @@ pub fn encode(header: &SaveHeader, payload: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode(data: &[u8]) -> Result<SaveContainer, String> {
-    let (header_len, payload_offset) = if data.starts_with(MAGIC) {
+    // QTSAVE5 and QTSAVE4 share the header layout (length-prefixed header).
+    if data.starts_with(MAGIC) || data.starts_with(MAGIC_V4) {
+        let is_v5 = data.starts_with(MAGIC);
         if data.len() < 12 {
-            return Err("QTSAVE5 truncated header length".to_string());
+            return Err(if is_v5 {
+                "QTSAVE5 truncated header length".to_string()
+            } else {
+                "QTSAVE4 truncated header length".to_string()
+            });
         }
         let len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
         if len > HEADER_LIMIT {
             return Err(format!("Save header exceeds {} bytes", HEADER_LIMIT));
         }
         if 12 + len > data.len() {
-            return Err("QTSAVE5 truncated header".to_string());
+            return Err(if is_v5 {
+                "QTSAVE5 truncated header".to_string()
+            } else {
+                "QTSAVE4 truncated header".to_string()
+            });
         }
-        (len, 12)
-    } else if data.starts_with(MAGIC_V4) {
-        return Err("QTSAVE4 header path not implemented in container subset".to_string());
-    } else if data.starts_with(MAGIC_V3) || data.starts_with(MAGIC_V2) {
-        return Err("QTSAVE3/QTSAVE2 payload-only path not implemented".to_string());
-    } else {
-        return Err("unsupported unified save signature/version".to_string());
-    };
-    let header_bytes = &data[payload_offset..payload_offset + header_len];
-    let header_value: serde_json::Value =
-        serde_json::from_slice(header_bytes).map_err(|e| format!("invalid save header: {}", e))?;
-    let header = SaveHeader {
-        map: header_value
-            .get("map")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        content: header_value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-    };
-    Ok(SaveContainer {
-        header,
-        payload: data[payload_offset + header_len..].to_vec(),
-    })
+        let header_bytes = &data[12..12 + len];
+        let header_value: serde_json::Value =
+            serde_json::from_slice(header_bytes).map_err(|e| format!("invalid save header: {}", e))?;
+        let header = SaveHeader {
+            map: header_value
+                .get("map")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            content: header_value
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
+        return Ok(SaveContainer {
+            header,
+            payload: data[12 + len..].to_vec(),
+        });
+    }
+    // QTSAVE3 and QTSAVE2 are payload-only (no header).
+    if data.starts_with(MAGIC_V3) || data.starts_with(MAGIC_V2) {
+        return Ok(SaveContainer {
+            header: SaveHeader {
+                map: String::new(),
+                content: String::new(),
+            },
+            payload: data[8..].to_vec(),
+        });
+    }
+    Err("unsupported unified save signature/version".to_string())
 }
 
 #[cfg(test)]

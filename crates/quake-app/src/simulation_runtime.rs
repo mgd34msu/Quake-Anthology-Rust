@@ -157,6 +157,28 @@ use quake_movement::q1_factories::{create_q1_monster_movement, Q1MonsterMovement
 use quake_movement::q1_monster_decisions::{MonsterServices, MonsterState, MonsterTarget, MonsterTrace};
 use quake_world::body::BodyState;
 
+use crate::random::{SourceRandom, SourceRandomProfile};
+use crate::sim_equipment_runtime::{HandGrenadeRuntime, HandGrenadeStepInput};
+use crate::sim_grapple_arsenal::{
+    GrappleBinding, GrappleKind, GrappleRuntime, grapple_weapon_item,
+};
+use crate::sim_native_hosts::{
+    EquipmentWeaponHandoff, SourceWeaponHandoff, WeaponHandoffKind, WeaponSlot,
+};
+use crate::weapon_slot_projection::{
+    EquipmentWeaponProjection, SourceWeaponProjection, WeaponSlotProjection,
+    project_weapon_slot,
+};
+use quake_content::q2_grapple_hooks::GrappleAnchor;
+use quake_content::q2_hand_grenade::{
+    HandGrenadeEquipmentState, HandGrenadeHost, Lifecycle as HandLifecycle,
+    Q2HandGrenadeEquipment, ThrowSpec, HAND_GRENADE_AMMO,
+};
+use quake_persistence::armor::{ArmorState, InventoryCountPolicy, PoweredProtection, RegularArmor};
+use quake_persistence::recipe::ProviderReference as PersistenceProviderReference;
+use quake_persistence::unified_frame_values::{PlayerUi, PlayerUiItem};
+use quake_persistence::weapon_slot_checkpoints::{WeaponReference, WeaponSlotState};
+
 /// `SimulationOptions` subset: recipe, mode, skill, seed, client cap.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimulationOptions {
@@ -1297,6 +1319,25 @@ pub struct SharedSimulation {
     client_outputs: HashMap<ActorId, ClientOutputRow>,
     last_sequences: HashMap<ActorId, i64>,
     qw_queue: Vec<QwGroup>,
+    // Grapple / hand-grenade / weapon-slot runtime groups (`runtime.ts`
+    // `createGrapple` / `createHandGrenades` / `bindWeaponSlot` over
+    // `sim_grapple_arsenal` + `sim_equipment_runtime` +
+    // `sim_native_hosts::WeaponSlot`): the enabled selections, the live
+    // control tables keyed by client slot, and the per-slot weapon
+    // slots. The Q1/Q2/QVM game cores behind the grapple and the Q2
+    // entity game behind the grenades have no shell owners and are
+    // remainders named on each method.
+    grapple_selection: Option<GrappleConfig>,
+    grapple: Option<GrappleRuntime>,
+    grapple_frame_time: f64,
+    grapple_frame_elapsed: f64,
+    hand_grenade_selection: Option<HandGrenadeConfig>,
+    hand_grenades: Option<HandGrenadeRuntime>,
+    equipment_frame_time: f64,
+    equipment_frame_elapsed: f64,
+    weapon_slots: HashMap<u32, WeaponSlot>,
+    native_equipment_alive: HashMap<u32, bool>,
+    pending_qvm_grapple_slots: Option<Vec<(u32, WeaponSlotState)>>,
 }
 
 /// Live handle of one sim monster slot inside its monster source.
@@ -1553,6 +1594,17 @@ impl SharedSimulation {
             client_outputs: HashMap::new(),
             last_sequences: HashMap::new(),
             qw_queue: Vec::new(),
+            grapple_selection: None,
+            grapple: None,
+            grapple_frame_time: 0.0,
+            grapple_frame_elapsed: 0.0,
+            hand_grenade_selection: None,
+            hand_grenades: None,
+            equipment_frame_time: 0.0,
+            equipment_frame_elapsed: 0.0,
+            weapon_slots: HashMap::new(),
+            native_equipment_alive: HashMap::new(),
+            pending_qvm_grapple_slots: None,
         })
     }
 
@@ -4719,6 +4771,957 @@ impl SharedSimulation {
     /// The last step's suppressed equipment input for one client.
     pub fn equipment_input(&self, slot: u32) -> Option<EquipmentInput> {
         self.equipment_inputs.get(&slot).copied()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grapple / hand-grenade / weapon-slot runtime groups (`runtime.ts`
+// `createGrapple` / `admitGrapple` / `setGrappleInput` / `grappleState` /
+// `grappleAnchor` / `sharedGrapple` / `grappleSlotHost` /
+// `initializeQvmGrapple` over `sim_grapple_arsenal` +
+// `sim_equipment_runtime`, and `createHandGrenades` / `stepHandGrenade` /
+// `handGrenadeState` / `handGrenadeInterval` over `HandGrenadeRuntime`,
+// and `bindWeaponSlot` / `hasWeaponSlot` / `requestWeapon` / `weaponSlot`
+// over `sim_native_hosts::WeaponSlot`). TS keys every table by `ActorId`;
+// the shell keys by client slot (`u32`), like `equipment_inputs`.
+// ---------------------------------------------------------------------------
+
+/// Enabled grapple selection (`GrappleSelection` in
+/// `contracts/content.ts`): mechanic, slot/offhand binding, provider
+/// and edition. `Disabled` is the absence of a [`GrappleConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrappleConfig {
+    pub kind: GrappleKind,
+    pub binding: GrappleBinding,
+    pub provider: String,
+    pub content: String,
+    pub edition: String,
+}
+
+impl GrappleConfig {
+    /// The slot-bound equipment weapon (`GrappleRuntime.weapon()`).
+    pub fn weapon(&self) -> WeaponReference {
+        WeaponReference {
+            provider: self.provider.clone(),
+            item: grapple_weapon_item(self.kind).to_string(),
+        }
+    }
+
+    /// TS mechanic spelling (`selection.mechanic`).
+    pub fn mechanic_name(&self) -> &'static str {
+        self.kind.name()
+    }
+}
+
+/// Enabled hand-grenade selection (`HandGrenadeSelection` in
+/// `contracts/content.ts`): offhand only, with the initial allowance
+/// and capacity. `Disabled` is the absence of a [`HandGrenadeConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandGrenadeConfig {
+    pub provider: String,
+    pub content: String,
+    pub edition: String,
+    pub initial_ammo: i32,
+    pub capacity: i32,
+}
+
+/// `grappleState(actor)` view (`runtime.ts`): the selected mechanic
+/// plus the per-actor tether answers. The Q1/Q2/QVM tether cores
+/// (`ThreewaveGrapple` / `Q2CtfGrappleEquipment` /
+/// `LmctfGrappleEquipment` / `QvmGrappleSource`) have no shell owner,
+/// so `hook_present` / `pulling` are always `false` and
+/// `gravity_scale` is `1.0` here; only
+/// `prediction_suppressed` lands on the live per-slot control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrappleStateView {
+    pub mechanic: &'static str,
+    pub hook_present: bool,
+    pub pulling: bool,
+    pub gravity_scale: f64,
+    pub prediction_suppressed: bool,
+}
+
+/// `sharedGrapple()` view (`contracts/equipment.ts`
+/// `SharedGrappleControl` in `runtime.ts`): the selection plus the
+/// `nativeSlot` answer (always `false` in TS). The `input` / `release`
+/// / `pulling` / `gravityScale` legs are the
+/// `SharedSimulation` methods below (they cannot borrow `self`
+/// through a returned struct in Rust).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedGrappleView {
+    pub enabled: bool,
+    pub mechanic: Option<&'static str>,
+    pub binding_slot: bool,
+}
+
+/// `grappleSlotHost()` view (`GrappleSlotHost` in
+/// `grapple-runtime.ts`): the `selected` / `available` answers the
+/// slot-bound weapon animation reads. The character-animation `frame`
+/// and the `presentation` (animation time + powerup sound) legs have
+/// no shell owner and are remainders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrappleSlotView {
+    pub selected: bool,
+    pub available: bool,
+}
+
+/// `SourceWeaponHandoff` for the shell's primary snapshot
+/// ([`PrimaryWeaponHandoff`], every `handoff()` in
+/// `source-strategy.ts` returns the `immediate` kind).
+impl SourceWeaponHandoff for PrimaryWeaponHandoff {
+    fn handoff_provider(&self) -> &str {
+        self.provider()
+    }
+    fn handoff_kind(&self) -> WeaponHandoffKind {
+        WeaponHandoffKind::Immediate
+    }
+    fn accepts(&self, item: &quake_contracts::gameplay::ItemId) -> bool {
+        self.accepts(item)
+    }
+    fn select(&mut self, item: &quake_contracts::gameplay::ItemId) -> bool {
+        self.select(item)
+    }
+    fn holster(&mut self) {
+        self.holster()
+    }
+    fn is_holstered(&self) -> bool {
+        self.is_holstered()
+    }
+    fn resume_immediate(&mut self, item: Option<&quake_contracts::gameplay::ItemId>) -> bool {
+        self.resume(item.map(String::as_str))
+    }
+}
+
+/// The equipment half of a bound [`WeaponSlot`]:
+/// `GrappleRuntime.handoff(actor)` (`grapple-runtime.ts`) as an
+/// `immediate` handoff that accepts only the grapple weapon item.
+/// The Q1 `ThreewaveWeapon` / Q2 `Q2GrappleWeapon` / Q3
+/// `q3Holstered` legs collapse to this one `holstered` flag; the
+/// weapon animations those handoffs drove have no shell owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimEquipmentHandoff {
+    weapon: WeaponReference,
+    holstered: bool,
+}
+
+impl SimEquipmentHandoff {
+    pub fn new(weapon: WeaponReference) -> Self {
+        Self { weapon, holstered: false }
+    }
+    /// The equipment weapon (`handoff().weapon`).
+    pub fn weapon(&self) -> &WeaponReference {
+        &self.weapon
+    }
+}
+
+impl SourceWeaponHandoff for SimEquipmentHandoff {
+    fn handoff_provider(&self) -> &str {
+        &self.weapon.provider
+    }
+    fn handoff_kind(&self) -> WeaponHandoffKind {
+        WeaponHandoffKind::Immediate
+    }
+    fn accepts(&self, item: &quake_contracts::gameplay::ItemId) -> bool {
+        item == &self.weapon.item
+    }
+    fn select(&mut self, item: &quake_contracts::gameplay::ItemId) -> bool {
+        if item != &self.weapon.item {
+            return false;
+        }
+        self.holstered = false;
+        true
+    }
+    fn holster(&mut self) {
+        self.holstered = true;
+    }
+    fn is_holstered(&self) -> bool {
+        self.holstered
+    }
+    fn resume_immediate(&mut self, _item: Option<&quake_contracts::gameplay::ItemId>) -> bool {
+        self.holstered = false;
+        true
+    }
+}
+
+/// `EquivmentWeaponHandoff` shape (`weapon-slot.ts`): the
+/// `EquipmentWeaponHandoff` view of [`SimEquipmentHandoff`].
+impl EquipmentWeaponHandoff for SimEquipmentHandoff {
+    fn equipment_weapon(&self) -> WeaponReference {
+        self.weapon.clone()
+    }
+    fn equipment_holster(&mut self) {
+        self.holstered = true;
+    }
+    fn equipment_is_holstered(&self) -> bool {
+        self.holstered
+    }
+    fn equipment_resume(&mut self) {
+        self.holstered = false;
+    }
+}
+
+/// `HandGrenadeHost` seam over the shell tables:
+/// `Q2EntityServices` + the shared inventory + the client records.
+/// Ammo lives in the shared inventory under
+/// `q2:ammo_grenades` (`HAND_GRENADE_AMMO`); bodies are the
+/// admitted records; the clock is the equipment frame. Projectile
+/// fire, sounds and ammo-change events have no shell owner (no
+/// entity spawner / audio) and are dropped — the action timers,
+/// edges and allowances are the live legs.
+pub struct SimHandGrenadeHost<'a> {
+    pub inventory: &'a mut SharedInventoryTable,
+    pub registry: &'a SessionActorRegistry,
+    pub records: &'a [SimClientRecord],
+    pub now: f64,
+    pub rerelease: bool,
+}
+
+impl<'a> SimHandGrenadeHost<'a> {
+    fn record(&self, actor: (i32, i32)) -> Option<&'a SimClientRecord> {
+        self.records.iter().find(|record| {
+            record.slot as i32 == actor.0
+                && record.actor.generation() as i32 == actor.1
+        })
+    }
+
+    fn owned_actor(&self, actor: (i32, i32)) -> Option<quake_contracts::identity::OwnedActor> {
+        u32::try_from(actor.0)
+            .ok()
+            .and_then(|slot| u32::try_from(actor.1).ok().and_then(|gen| self.registry.resolve_saved(slot, gen)))
+    }
+
+    fn ammo(&self, actor: (i32, i32)) -> Option<(i32, i32)> {
+        let owned = self.owned_actor(actor)?;
+        self.inventory
+            .entries(owned.id())
+            .into_iter()
+            .find(|entry| entry.item == HAND_GRENADE_AMMO)
+            .map(|entry| (entry.count as i32, entry.capacity as i32))
+    }
+}
+
+impl HandGrenadeHost for SimHandGrenadeHost<'_> {
+    fn edition_rerelease(&self) -> bool {
+        self.rerelease
+    }
+    fn now(&self) -> f64 {
+        self.now
+    }
+    fn resolve_owned(&self, actor: (i32, i32)) -> Option<(i32, i32)> {
+        (self.record(actor).is_some()).then_some(actor)
+    }
+    fn body_exists(&self, actor: (i32, i32)) -> bool {
+        self.record(actor).is_some()
+    }
+    fn inventory_has(&self, actor: (i32, i32)) -> bool {
+        self.ammo(actor).is_some()
+    }
+    fn ammo_entry(&self, actor: (i32, i32)) -> Option<(i32, i32)> {
+        self.ammo(actor)
+    }
+    fn configure_ammo(&mut self, owner: (i32, i32), count: i32, capacity: i32) {
+        let Some(owned) = self.owned_actor(owner) else { return };
+        let entry = InventoryEntry {
+            item: HAND_GRENADE_AMMO.to_string(),
+            count: count.max(0) as f64,
+            capacity: capacity.max(0) as f64,
+            count_policy: quake_world::gameplay::CountPolicy::Stack,
+        };
+        let _ = self.inventory.configure(&owned, entry);
+    }
+    fn consume_ammo(&mut self, owner: (i32, i32), count: i32) -> bool {
+        match self.ammo(owner) {
+            Some((held, capacity)) if held >= count && count >= 0 => {
+                self.configure_ammo(owner, held - count, capacity);
+                true
+            }
+            _ => false,
+        }
+    }
+    fn is_live(&self, actor: (i32, i32)) -> bool {
+        self.record(actor).is_some()
+    }
+    fn health(&self, actor: (i32, i32)) -> f64 {
+        self.record(actor).map(|record| record.health).unwrap_or(0.0)
+    }
+    /// `handGrenadeInterval` over the shell: the strategy
+    /// `equipmentDelay` (`source-strategy.ts`) is identity here.
+    /// The Q2-native `nativeEquipmentDelay` / Q3-QVM
+    /// `qvmWeapons().equipmentDelay` legs have no shell owner and
+    /// are remainders.
+    fn firing_interval(&self, seconds: f64) -> f64 {
+        seconds
+    }
+    fn ammo_changed(&mut self, _actor: (i32, i32)) {}
+    fn fire_hand_grenade(&mut self, _spec: ThrowSpec, _players_collide: bool) {}
+    fn emit_sound(&mut self, _actor: (i32, i32), _path: &str, _loop_action: &str) {}
+}
+
+impl SharedSimulation {
+    /// `createGrapple` (`runtime.ts`): store the enabled grapple
+    /// selection and install the live control table
+    /// (`GrappleRuntime` in `sim_grapple_arsenal`). Mirrors TS
+    /// `createGrapple` (`null`, deferred install): a
+    /// `q3-qvm` mechanic defers to [`SharedSimulation::initialize_qvm_grapple`]
+    /// (the async `QvmGrappleSource.create` leg has no shell
+    /// owner); every other mechanic installs immediately. The
+    /// Q1/Q2 entity games the TS constructor wires
+    /// (`Q1EntityServices` + `ThreewaveGrapple`, `Q2EntityServices`
+    /// + CTF/LMCTF cores) have no shell owner and are remainders —
+    /// the frame clocks are layered here only.
+    pub fn create_grapple(&mut self, cfg: GrappleConfig) -> Result<(), String> {
+        self.grapple_frame_time = self.sim_ms / 1000.0;
+        self.grapple_frame_elapsed = 0.0;
+        self.grapple_selection = Some(cfg.clone());
+        if cfg.kind == GrappleKind::Q3Qvm {
+            self.grapple = None;
+            return Ok(());
+        }
+        self.grapple = Some(GrappleRuntime::new());
+        self.native_equipment_alive.clear();
+        Ok(())
+    }
+
+    /// Whether a grapple control table is installed.
+    pub fn has_grapple(&self) -> bool {
+        self.grapple.is_some()
+    }
+
+    /// The enabled grapple selection, when installed.
+    pub fn grapple_selection(&self) -> Option<&GrappleConfig> {
+        self.grapple_selection.as_ref()
+    }
+
+    /// `admitGrapple` (`runtime.ts`): admit the per-slot control
+    /// (`GrappleRuntime.admit` in `sim_grapple_arsenal`), then for
+    /// `slot` bindings configure the grapple inventory item
+    /// (`count: 1, capacity: 1`) and bind the weapon slot when
+    /// missing. `q3-qvm` tethers, the Q2 weapon-animation bind
+    /// (`bindWeapon` in `grapple-runtime.ts`) and the Q1/Q2 game
+    /// `admit` legs have no shell owner and are remainders.
+    pub fn admit_grapple(&mut self, slot: u32) -> Result<(), String> {
+        let Some(cfg) = self.grapple_selection.clone() else {
+            return Ok(());
+        };
+        let admitted = self.grapple.as_mut().is_some();
+        if let Some(runtime) = self.grapple.as_mut() {
+            runtime.admit(slot as i64);
+        }
+        let _ = admitted;
+        if cfg.binding == GrappleBinding::Slot {
+            let record = self.client_record(slot).ok_or_else(|| {
+                "Actor is not an admitted player".to_string()
+            })?;
+            let actor = record.actor.clone();
+            let owned = self.registry.resolve_owned(&actor).ok_or_else(|| {
+                "Grapple owner was released".to_string()
+            })?;
+            if !self.inventory.has(&actor) {
+                self.inventory
+                    .create(&owned, Vec::new())
+                    .map_err(|err| err.to_string())?;
+            }
+            let item = grapple_weapon_item(cfg.kind).to_string();
+            self.inventory
+                .configure(
+                    &owned,
+                    InventoryEntry {
+                        item: item.clone(),
+                        count: 1.0,
+                        capacity: 1.0,
+                        count_policy: quake_world::gameplay::CountPolicy::Stack,
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+            if !self.has_weapon_slot(slot) {
+                self.bind_weapon_slot(slot, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `setGrappleInput` (`runtime.ts`): the offhand input edge.
+    /// Requires an admitted player and an `offhand` binding
+    /// (otherwise `No selected offhand grapple is available`); the
+    /// edge itself is `GrappleRuntime.input` in
+    /// `sim_grapple_arsenal` keyed by client slot. Slot-bound
+    /// grapples take their input through the weapon-slot path
+    /// (`grapple.input` in the step legs), not here.
+    pub fn set_grapple_input(&mut self, slot: u32, held: bool) -> Result<(), String> {
+        self.assert_open()?;
+        let record = self.client_record(slot).ok_or_else(|| {
+            "Actor is not an admitted player".to_string()
+        })?;
+        let _ = record;
+        if self.grapple_selection.as_ref().is_none_or(|cfg| {
+            cfg.binding != GrappleBinding::Offhand
+        }) {
+            return Err("No selected offhand grapple is available".to_string());
+        }
+        let Some(runtime) = self.grapple.as_mut() else {
+            return Err("No selected offhand grapple is available".to_string());
+        };
+        runtime.input(slot as i64, held)
+    }
+
+    /// `grappleState` (`runtime.ts`): the mechanic plus the live
+    /// per-slot answers. `None` when no grapple is selected
+    /// (mirrors the TS `null`).
+    pub fn grapple_state(&self, slot: u32) -> Option<GrappleStateView> {
+        let cfg = self.grapple_selection.as_ref()?;
+        let prediction_suppressed = self
+            .grapple
+            .as_ref()
+            .and_then(|runtime| runtime.controls.get(&(slot as i64)))
+            .map(|control| control.prediction_suppressed)
+            .unwrap_or(false);
+        Some(GrappleStateView {
+            mechanic: cfg.mechanic_name(),
+            hook_present: false,
+            pulling: false,
+            gravity_scale: 1.0,
+            prediction_suppressed,
+        })
+    }
+
+    /// `grappleAnchor` (`runtime.ts`): what the tether can grip.
+    /// Player legs land on the admitted records
+    /// (`equipmentPlayerAvailable` → `player` / `corpse`);
+    /// brush/box/world legs need the physics solid / scene link
+    /// tables and have no shell owner (always `none`).
+    pub fn grapple_anchor(&self, slot: u32) -> GrappleAnchor {
+        match self.client_record(slot) {
+            Some(record) if record.health > 0.0 => GrappleAnchor::Player,
+            Some(_) => GrappleAnchor::Corpse,
+            None => GrappleAnchor::None,
+        }
+    }
+
+    /// `sharedGrapple()` view (`runtime.ts`): the selection plus
+    /// the `nativeSlot` answer (always `false` in TS).
+    pub fn shared_grapple(&self) -> SharedGrappleView {
+        match &self.grapple_selection {
+            None => SharedGrappleView {
+                enabled: false,
+                mechanic: None,
+                binding_slot: false,
+            },
+            Some(cfg) => SharedGrappleView {
+                enabled: true,
+                mechanic: Some(cfg.mechanic_name()),
+                binding_slot: cfg.binding == GrappleBinding::Slot,
+            },
+        }
+    }
+
+    /// `sharedGrapple().input` (`runtime.ts`): delegate to
+    /// [`SharedSimulation::set_grapple_input`].
+    pub fn shared_grapple_input(&mut self, slot: u32, held: bool) -> Result<(), String> {
+        self.set_grapple_input(slot, held)
+    }
+
+    /// `sharedGrapple().release` (`runtime.ts`):
+    /// `GrappleRuntime.release` in the shell (drop the per-slot
+    /// control; the core tether release has no shell owner).
+    pub fn shared_grapple_release(&mut self, slot: u32) {
+        if let Some(runtime) = self.grapple.as_mut() {
+            runtime.release_actor(slot as i64);
+        }
+    }
+
+    /// `sharedGrapple().pulling` (`runtime.ts`).
+    pub fn shared_grapple_pulling(&self, slot: u32) -> bool {
+        self.grapple_state(slot).map(|state| state.pulling).unwrap_or(false)
+    }
+
+    /// `sharedGrapple().gravityScale` (`runtime.ts`).
+    pub fn shared_grapple_gravity(&self, slot: u32) -> f64 {
+        self.grapple_state(slot)
+            .map(|state| state.gravity_scale)
+            .unwrap_or(1.0)
+    }
+
+    /// `sharedGrapple().nativeSlot` (`runtime.ts`): always `false`.
+    pub fn shared_grapple_native_slot(&self, _mechanic: GrappleKind) -> bool {
+        false
+    }
+
+    /// `grappleSlotHost()` view (`runtime.ts`): `selected` reads
+    /// the bound weapon slot's equipment selection, `available`
+    /// reads `equipmentPlayerAvailable` (`player_available`).
+    pub fn grapple_slot_host(&self, slot: u32) -> GrappleSlotView {
+        GrappleSlotView {
+            selected: self
+                .weapon_slots
+                .get(&slot)
+                .is_some_and(|w| w.equipment_selected()),
+            available: self.player_available(slot),
+        }
+    }
+
+    /// `grappleSlotHost().frame` (`runtime.ts`): the Q2/Q3
+    /// character-animation leg (frame 2 attack melee) has no shell
+    /// owner; this is a no-op (mirrors the TS `undefined` return).
+    pub fn grapple_slot_frame(&mut self, _slot: u32, _frame: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Stash Q3 grapple / weapon-slot restore rows for
+    /// [`SharedSimulation::initialize_qvm_grapple`]
+    /// (`pendingQvmGrappleRestore` in `runtime.ts`).
+    pub fn set_pending_qvm_grapple_slots(&mut self, rows: Vec<(u32, WeaponSlotState)>) {
+        self.pending_qvm_grapple_slots = Some(rows);
+    }
+
+    /// `initializeQvmGrapple` (`runtime.ts`): install the Q3-QVM
+    /// grapple control table and land the stashed restore rows.
+    /// Without a `q3-qvm` selection this is a no-op (mirrors the
+    /// TS early return). The `QvmGrappleSource.create` artifact /
+    /// profile / mounts / targets / damage / velocity legs have no
+    /// shell owner, so the table is the controls-only
+    /// `GrappleRuntime`; without any installed QVM world the exact
+    /// TS error is returned (`Selected QVM grapple requires its
+    /// exact prepared source and host clock`).
+    pub fn initialize_qvm_grapple(&mut self) -> Result<(), String> {
+        let is_qvm = self
+            .grapple_selection
+            .as_ref()
+            .is_some_and(|cfg| cfg.kind == GrappleKind::Q3Qvm);
+        if !is_qvm {
+            return Ok(());
+        }
+        if self.qvm_game.is_none() && self.qvm_world.is_none() {
+            return Err(
+                "Selected QVM grapple requires its exact prepared source and host clock"
+                    .to_string(),
+            );
+        }
+        self.grapple = Some(GrappleRuntime::new());
+        let pending = self.pending_qvm_grapple_slots.take();
+        match pending {
+            None => {
+                let slots: Vec<u32> = self
+                    .client_records
+                    .iter()
+                    .map(|record| record.slot)
+                    .collect();
+                for slot in slots {
+                    self.admit_grapple(slot)?;
+                }
+            }
+            Some(rows) => {
+                for (slot, state) in rows {
+                    if self.client_record(slot).is_none() {
+                        return Err("Saved grapple slot actor is missing".to_string());
+                    }
+                    self.admit_grapple(slot)?;
+                    self.bind_weapon_slot(slot, Some(state))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -- hand-grenade group over `HandGrenadeRuntime` --
+
+    /// `createHandGrenades` (`runtime.ts`): install the enabled
+    /// hand-grenade runtime (`HandGrenadeRuntime` in
+    /// `sim_equipment_runtime` over `Q2HandGrenadeEquipment`).
+    /// The Q2 entity game + ballistics the TS constructor wires
+    /// (`Q2EntityServices` + `Q2Ballistics` with the
+    /// `firingInterval` / noise / dodge / ammo hooks) have no shell
+    /// owner; the equipment frame is layered here only and the
+    /// `SimHandGrenadeHost` seam serves every step.
+    pub fn create_hand_grenades(&mut self, cfg: HandGrenadeConfig) -> Result<(), String> {
+        self.equipment_frame_time = self.sim_ms / 1000.0;
+        self.equipment_frame_elapsed = 0.0;
+        let profile = if cfg.edition == "rerelease" {
+            SourceRandomProfile::Q2Rerelease
+        } else {
+            SourceRandomProfile::Classic
+        };
+        let seed = u32::try_from(self.options.seed).unwrap_or(0);
+        let random = SourceRandom::with_profile(seed, profile);
+        let controller = Q2HandGrenadeEquipment::new();
+        let runtime = HandGrenadeRuntime::new(
+            cfg.initial_ammo,
+            cfg.capacity,
+            controller,
+            random,
+        );
+        self.hand_grenade_selection = Some(cfg);
+        self.hand_grenades = Some(runtime);
+        Ok(())
+    }
+
+    /// Whether the hand-grenade runtime is installed.
+    pub fn has_hand_grenades(&self) -> bool {
+        self.hand_grenades.is_some()
+    }
+
+    /// The enabled hand-grenade selection, when installed.
+    pub fn hand_grenade_selection(&self) -> Option<&HandGrenadeConfig> {
+        self.hand_grenade_selection.as_ref()
+    }
+
+    fn effective_rerelease(&self) -> bool {
+        matches!(
+            self.runtime.kind,
+            SourceRuntimeKind::Q2NativeRerelease
+        ) || self
+            .hand_grenade_selection
+            .as_ref()
+            .is_some_and(|cfg| cfg.edition == "rerelease")
+    }
+
+    fn hand_actor(&self, slot: u32) -> Option<(i32, i32)> {
+        self.client_record(slot).map(|record| {
+            (slot as i32, record.actor.generation() as i32)
+        })
+    }
+
+    fn hand_host_borrowed<'a>(
+        inventory: &'a mut SharedInventoryTable,
+        registry: &'a SessionActorRegistry,
+        records: &'a [SimClientRecord],
+        now: f64,
+        rerelease: bool,
+    ) -> SimHandGrenadeHost<'a> {
+        SimHandGrenadeHost {
+            inventory,
+            registry,
+            records,
+            now,
+            rerelease,
+        }
+    }
+
+    /// `HandGrenadeRuntime.admit` for one client slot.
+    pub fn admit_hand_grenades(&mut self, slot: u32) -> Result<(), String> {
+        let actor = self.hand_actor(slot).ok_or_else(|| {
+            "Actor is not an admitted player".to_string()
+        })?;
+        let Some(_) = self.hand_grenades.as_mut() else {
+            return Ok(());
+        };
+        let now = self.equipment_frame_time;
+        let rerelease = self.effective_rerelease();
+        let runtime = self.hand_grenades.as_mut().expect("checked present");
+        let mut host = Self::hand_host_borrowed(
+            &mut self.inventory,
+            &self.registry,
+            &self.client_records,
+            now,
+            rerelease,
+        );
+        runtime.admit(&mut host, actor, None).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    /// `setHandGrenadeInput` (`runtime.ts`): the offhand input
+    /// edge (`HandGrenadeRuntime.input`). Requires an admitted
+    /// player; without an installed runtime the exact TS error is
+    /// returned (`Hand grenades are disabled in this recipe`).
+    pub fn set_hand_grenade_input(&mut self, slot: u32, held: bool) -> Result<(), String> {
+        self.assert_open()?;
+        let actor = self.hand_actor(slot).ok_or_else(|| {
+            "Actor is not an admitted player".to_string()
+        })?;
+        let Some(runtime) = self.hand_grenades.as_mut() else {
+            return Err("Hand grenades are disabled in this recipe".to_string());
+        };
+        runtime.input(actor, held)
+    }
+
+    /// `handGrenadeState` (`runtime.ts`): the actor's equipment
+    /// state, or `None` when no runtime / no state (mirrors the
+    /// TS `?? null`).
+    pub fn hand_grenade_state(&self, slot: u32) -> Option<HandGrenadeEquipmentState> {
+        let actor = self.hand_actor(slot)?;
+        self.hand_grenades
+            .as_ref()
+            .and_then(|runtime| runtime.controller.state(actor))
+    }
+
+    /// `handGrenadeInterval` (`runtime.ts`): the strategy
+    /// `equipmentDelay` over the shell — identity (see
+    /// `SimHandGrenadeHost::firing_interval`). `_slot` / `_provider`
+    /// are the TS `actor` / `provider` arguments.
+    pub fn hand_grenade_interval(&self, _slot: u32, _provider: &str, seconds: f64) -> f64 {
+        seconds
+    }
+
+    /// `stepHandGrenade` (`runtime.ts`): one equipment turn for an
+    /// admitted client slot. Without an installed runtime this is
+    /// a no-op (mirrors the TS `=== null` early return); an
+    /// unadmitted slot is also a no-op (mirrors the
+    /// `HandGrenadeRuntime.step` missing-control return), while an
+    /// admitted-but-unadmitted-equipment slot steps nothing
+    /// (same). The weapon-frame projection (`projectQ2Actor`),
+    /// projectile fire and the `enable` gate's spectator leg
+    /// collapse to the shell helpers; `actions` are consumed by
+    /// the equipment itself.
+    pub fn step_hand_grenade(
+        &mut self,
+        slot: u32,
+        lifecycle: crate::sim_grapple_arsenal::EquipmentLifecycle,
+    ) -> Result<(), String> {
+        if self.hand_grenades.is_none() {
+            return Ok(());
+        }
+        let Some(actor) = self.hand_actor(slot) else {
+            return Ok(());
+        };
+        let (angles, origin, spectator) = {
+            let Some(record) = self.client_record(slot) else {
+                return Ok(());
+            };
+            (
+                [record.view_angles.x as f64, record.view_angles.y as f64, record.view_angles.z as f64],
+                [record.view_origin.x as f64, record.view_origin.y as f64, record.view_origin.z as f64],
+                record
+                    .userinfo
+                    .iter()
+                    .any(|(key, value)| key == "spectator" && value == "1"),
+            )
+        };
+        let suppressed = self.equipment_input(slot).unwrap_or(EquipmentInput {
+            quad_until: 0.0,
+            quad_fire_until: 0.0,
+            haste: false,
+        });
+        let lifecycle = match lifecycle {
+            crate::sim_grapple_arsenal::EquipmentLifecycle::Alive => HandLifecycle::Alive,
+            crate::sim_grapple_arsenal::EquipmentLifecycle::Dead => HandLifecycle::Dead,
+            crate::sim_grapple_arsenal::EquipmentLifecycle::Removing => HandLifecycle::Removing,
+        };
+        let enabled = self.player_available(slot) && !spectator;
+        let input = HandGrenadeStepInput {
+            angles,
+            gravity: 800.0,
+            quad_until: suppressed.quad_until,
+            double_until: 0.0,
+            quad_fire_until: suppressed.quad_fire_until,
+            haste: suppressed.haste,
+            no_stack_double: false,
+            players_collide: true,
+            lifecycle,
+        };
+        let now = self.equipment_frame_time;
+        let rerelease = self.effective_rerelease();
+        let runtime = self.hand_grenades.as_mut().expect("checked present");
+        let mut host = Self::hand_host_borrowed(
+            &mut self.inventory,
+            &self.registry,
+            &self.client_records,
+            now,
+            rerelease,
+        );
+        let project = |angles: [f64; 3], offset: [f64; 3]| {
+            (
+                [
+                    origin[0] + offset[0],
+                    origin[1] + offset[1],
+                    origin[2] + offset[2],
+                ],
+                angles,
+            )
+        };
+        runtime
+            .step(&mut host, actor, &input, enabled, &project)
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    // -- weapon-slot group over `WeaponSlot` --
+
+    /// `bindWeaponSlot` (`runtime.ts`): bind the per-slot
+    /// [`WeaponSlot`] (`sim_native_hosts`) with the primary
+    /// [`SharedSimulation::handoff`] snapshot and, for `slot`
+    /// grapples, the [`SimEquipmentHandoff`] equipment half.
+    /// `restored` is the `WeaponSlotRestoreState` leg
+    /// (`pendingQvmGrappleRestore` slots / native travel
+    /// `holstering-primary`). Fails when the slot has no admitted
+    /// record (`Weapon slot actor retired`), when the `Loading`
+    /// source has no primary handoff (`Primary source is not
+    /// ready`), or when equipment and primary share a provider
+    /// (`Equipment and primary weapon owners overlap`).
+    pub fn bind_weapon_slot(
+        &mut self,
+        slot: u32,
+        restored: Option<WeaponSlotState>,
+    ) -> Result<(), String> {
+        let record = self.client_record(slot).ok_or_else(|| {
+            "Weapon slot actor retired".to_string()
+        })?;
+        let _ = record;
+        let primary = self.handoff(slot)?;
+        let equipment = match &self.grapple_selection {
+            Some(cfg) if cfg.binding == GrappleBinding::Slot => {
+                Some(Box::new(SimEquipmentHandoff::new(cfg.weapon())) as Box<dyn SourceWeaponHandoff>)
+            }
+            _ => None,
+        };
+        let slot_obj = WeaponSlot::new(
+            Box::new(primary),
+            true,
+            equipment,
+            restored,
+        )?;
+        self.weapon_slots.insert(slot, slot_obj);
+        Ok(())
+    }
+
+    /// `hasWeaponSlot` (`runtime.ts`).
+    pub fn has_weapon_slot(&self, slot: u32) -> bool {
+        self.weapon_slots.contains_key(&slot)
+    }
+
+    /// `requestWeapon` (`runtime.ts`): with a bound slot, the
+    /// slot's `request` + `reconcile` answer; otherwise the primary
+    /// handoff's `select` when the provider matches. Requires an
+    /// admitted player (`Actor is not an admitted player`).
+    pub fn request_weapon(&mut self, slot: u32, weapon: &WeaponReference) -> Result<bool, String> {
+        self.assert_open()?;
+        self.client_record(slot).ok_or_else(|| {
+            "Actor is not an admitted player".to_string()
+        })?;
+        if let Some(slot_obj) = self.weapon_slots.get_mut(&slot) {
+            let accepted = slot_obj.request(weapon)?;
+            slot_obj.reconcile()?;
+            return Ok(accepted);
+        }
+        let mut primary = self.handoff(slot)?;
+        Ok(weapon.provider == primary.provider() && primary.select(&weapon.item))
+    }
+
+    /// `weaponSlot` (`runtime.ts`): the
+    /// [`weapon_slot_projection::project_weapon_slot`] view of the
+    /// bound slot. Without a bound slot this is the primary view
+    /// (mirrors `slotProjection`'s early return). The native-UI /
+    /// selected-arsenal / Q3-pending legs and the model
+    /// presentations have no shell owner (no `primaryUi`
+    /// [`PlayerUi`], no source `read` presentations); the grapple
+    /// gear view-model is `None` here (the Q1/Q2/QVM weapon views
+    /// have no shell owner).
+    pub fn weapon_slot(&mut self, slot: u32) -> Result<WeaponSlotProjection, String> {
+        let record = self.client_record(slot).ok_or_else(|| {
+            "Actor is not an admitted player".to_string()
+        })?;
+        let actor = record.actor.clone();
+        let active_weapon = record.active_weapon.clone();
+        let entries = self.inventory.entries(&actor);
+        let ui = PlayerUi {
+            selected_arsenal: false,
+            native_inventory: None,
+            health: record.health,
+            armor: ArmorState {
+                regular: RegularArmor::None,
+                powered: PoweredProtection::None,
+            },
+            active_weapon: Some(active_weapon.clone()),
+            ammo: None,
+            inventory: entries
+                .iter()
+                .map(|entry| quake_persistence::armor::InventoryEntry {
+                    item: entry.item.clone(),
+                    count: entry.count,
+                    capacity: entry.capacity,
+                    count_policy: Some(InventoryCountPolicy::Stack),
+                })
+                .collect(),
+            arsenal_warning: "none".to_string(),
+            powerups: Vec::new(),
+            items: entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| PlayerUiItem {
+                    id: entry.item.clone(),
+                    label: entry.item.clone(),
+                    kind: "weapon".to_string(),
+                    source_ordinal: index as i64,
+                    owned: entry.count > 0.0,
+                    has_ammo: true,
+                    count: None,
+                    warning_count: 0.0,
+                })
+                .collect(),
+            weapon_status: None,
+        };
+        let primary = WeaponSlotProjection {
+            active: Some(WeaponReference {
+                provider: self.runtime.product.clone(),
+                item: active_weapon,
+            }),
+            pending: None,
+            ui,
+            model: None,
+        };
+        let Some(slot_obj) = self.weapon_slots.get_mut(&slot) else {
+            return Ok(primary);
+        };
+        let state = slot_obj.snapshot().clone();
+        let sources: Vec<SourceWeaponProjection> = slot_obj
+            .presentations()?
+            .into_iter()
+            .map(|source| {
+                let active = source.active.clone();
+                SourceWeaponProjection {
+                    provider: source.provider.clone(),
+                    active: active
+                        .clone()
+                        .map(|item| WeaponReference { provider: source.provider.clone(), item }),
+                    pending: None,
+                    items: source
+                        .items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| PlayerUiItem {
+                            id: item.item.clone(),
+                            label: item.item.clone(),
+                            kind: item.kind.clone(),
+                            source_ordinal: index as i64,
+                            owned: true,
+                            has_ammo: true,
+                            count: None,
+                            warning_count: 0.0,
+                        })
+                        .collect(),
+                    weapon_status: None,
+                    ammo: None,
+                    model: None,
+                }
+            })
+            .collect();
+        let equipment = match &self.grapple_selection {
+            Some(cfg) if cfg.binding == GrappleBinding::Slot => {
+                let weapon = cfg.weapon();
+                Some(EquipmentWeaponProjection {
+                    source: PersistenceProviderReference {
+                        provider: cfg.provider.clone(),
+                        content: cfg.content.clone(),
+                    },
+                    item: PlayerUiItem {
+                        id: weapon.item.clone(),
+                        label: if cfg.kind == GrappleKind::Q2Lmctf {
+                            "Hook".to_string()
+                        } else {
+                            "Grapple".to_string()
+                        },
+                        kind: "weapon".to_string(),
+                        source_ordinal: 0,
+                        owned: self.inventory.count(&actor, &weapon.item) > 0.0,
+                        has_ammo: true,
+                        count: None,
+                        warning_count: 0.0,
+                    },
+                    weapon: weapon.clone(),
+                    model: None,
+                })
+            }
+            _ => None,
+        };
+        Ok(project_weapon_slot(&state, primary, equipment, sources))
     }
 }
 

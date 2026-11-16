@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! x64 CPU run loop.
 //! Port of `src/guest/x64/cpu.ts` (`X64Cpu`, `run`, `#runGeneric`,
-//! `#execute` dispatch bridge): a persistent decode cache with
-//! program-ordered semantic blocks, callback-table instruction
-//! entries (`host-call` stops), and the `decodeCacheClears`
-//! counter. Managed-block construction lives in `x64_cache`
-//! (`DecodeCache::managed_block`); managed execution stays staged
-//! because it needs a managed processor flavor and a
-//! `SparseGuestMemory: X87Memory` adapter, both outside the x64
-//! files. The `#runManaged` kernel `executeBlock` path is therefore
-//! not wired into `run`.
+//! `#runManaged`, `#execute` dispatch bridge): a persistent decode
+//! cache with program-ordered semantic blocks, callback-table
+//! instruction entries (`host-call` stops), and the
+//! `decodeCacheClears` counter. Managed-block construction lives in
+//! `x64_cache` (`DecodeCache::managed_block`) and execution is the
+//! `X64IntegerKernel::execute_block` lane selected when the guest
+//! memory is a managed `SparseGuestMemory` (`X87Memory::is_managed`).
+//! The generic semantic-block lane remains as the fallback when the
+//! memory is not managed or no integer plan is prepared.
 
 use std::rc::Rc;
 
@@ -21,6 +21,8 @@ use crate::x64_cache::{cached_unchanged, DecodeCache, SemanticBlock};
 use crate::x64_decode::{
     canonical_address, Segment, X64Cursor, X64Error, X64Operand, X64RegisterOperand,
 };
+use crate::x64_integer_kernel::{BlockKind, X64IntegerKernel};
+use crate::x64_integer_plan::{x64_integer_block_safe, KernelOperation};
 use crate::x64_operands::{read_operand, writable_operand, write_operand};
 use crate::x64_plan::{
     execute_x64_plan, make_x64_plan, x64_lock, X64Flow, X64PlanOperation, X64SemanticPlan,
@@ -132,6 +134,96 @@ impl<'a> X64Cpu<'a> {
                 .is_some_and(|head| head.revision == revision && head.instructions.get(block_index) == Some(&start));
             if !block_valid {
                 block = None;
+            }
+            // Managed lane: when the memory reports managed (the
+            // SparseGuestMemory adapter) and blocks are allowed, try to
+            // batch up to 16 integer-prepared steps through the
+            // `X64IntegerKernel::execute_block` lane. This is the
+            // TS `#runManaged` path; a non-managed memory or a missing
+            // integer plan falls through to the generic lane below.
+            if memory.is_managed() && self.blocks_allowed() {
+                let has_integer = self
+                    .cache
+                    .get(start)
+                    .is_some_and(|entry| entry.integer.is_some() && cached_unchanged(entry, memory));
+                if has_integer {
+                    let callbacks = self.callbacks;
+                    let hooked = move |addr: u64| callbacks.is_some_and(|table| !table.instruction_unhooked(addr));
+                    // Build steps by following the integer chain. This
+                    // inlines `DecodeCache::managed_block` minus the
+                    // `retain_executable_block` guard: the generic
+                    // parity path re-validates via `cached_unchanged`
+                    // on each step and after each store via `after_store`.
+                    let mut steps = Vec::new();
+                    {
+                        let cache = &mut self.cache;
+                        let mut current = start;
+                        loop {
+                            let Some(entry) = cache.get(current) else { break };
+                            let Some(integer) = entry.integer else { break };
+                            if !cached_unchanged(entry, memory) {
+                                break;
+                            }
+                            if !cache.entry_unhooked(current, revision, &hooked) {
+                                break;
+                            }
+                            let safe = x64_integer_block_safe(&integer);
+                            steps.push(crate::x64_integer_kernel::X64IntegerStep { start: current, integer, safe });
+                            match integer.operation {
+                                KernelOperation::Branch { .. }
+                                | KernelOperation::Jump { .. }
+                                | KernelOperation::Call { .. } => break,
+                                _ => {}
+                            }
+                            if steps.len() >= 16 {
+                                break;
+                            }
+                            current = integer.original.next_ip;
+                            if !cache.get(current).is_some_and(|e| e.integer.is_some()) {
+                                break;
+                            }
+                        }
+                    }
+                    if !steps.is_empty() {
+                        let remaining = instruction_budget - instructions;
+                        let mut after_store = || true;
+                        let block_result = {
+                            let mut kernel = X64IntegerKernel::new(&mut *self.state);
+                            kernel.execute_block(&steps, remaining, return_address, memory, &mut after_store)
+                        };
+                        match block_result {
+                            Ok(result) => {
+                                instructions += result.instructions;
+                                block = None;
+                                if result.kind == BlockKind::Return {
+                                    let ip = self.state.instruction_pointer;
+                                    return GuestExecutionStop::Return { instructions, byte_offset: ip as i64 };
+                                }
+                                if instructions >= instruction_budget {
+                                    // budget exhausted — fall through to generic epilogue checks
+                                } else {
+                                    continue;
+                                }
+                            }
+                            Err(error) => {
+                                let ip = self.state.instruction_pointer;
+                                let mut stop = map_error(error, ip);
+                                // Preserve the instruction count on the stop.
+                                match &mut stop {
+                                    GuestExecutionStop::Budget { instructions: n }
+                                    | GuestExecutionStop::Return { instructions: n, .. }
+                                    | GuestExecutionStop::Halt { instructions: n, .. }
+                                    | GuestExecutionStop::HostCall { instructions: n, .. }
+                                    | GuestExecutionStop::Exception { instructions: n, .. }
+                                    | GuestExecutionStop::Unsupported { instructions: n, .. } => {
+                                        *n = instructions;
+                                    }
+                                }
+                                return stop;
+                            }
+                        }
+                    }
+                }
             }
             // Assemble a semantic block when this entry has a retained
             // plan and blocks are allowed (TS `#block` leg).

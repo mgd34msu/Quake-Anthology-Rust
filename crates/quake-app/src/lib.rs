@@ -310,3 +310,8 @@ pub mod app_mod_presentation;
 pub mod app_prepared_startup_host;
 pub mod app_q3client_overlay_services;
 pub mod sim_strategy_arsenal_q3;
+pub mod q1_client_commands;
+pub mod q3_rankings;
+pub mod qvm_scalars;
+pub mod remote_seats;
+pub mod sound_captions;

@@ -12,7 +12,15 @@
 use std::collections::HashMap;
 
 use quake_content::q2_weapon_definitions::{Q2WeaponDefinition, Q2_BASE_WEAPONS};
-use quake_world::gameplay::SelectedPickupWeapon;
+use quake_content::q2_weapons::Q2WeaponInputLive;
+use quake_contracts::gameplay::ArsenalIntent;
+use quake_contracts::identity::OwnedActor;
+use quake_contracts::movement::{ArsenalState, MovementCommand, WeaponState, WeaponStepInput, WeaponStepResult};
+use quake_contracts::protocol::UserCommand;
+use quake_contracts::time::SourceTime;
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
+use quake_persistence::recipe::ProviderReference;
+use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudStatus};
 
 use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
@@ -515,6 +523,426 @@ pub fn create_selected_q2_arsenal(
 /// `view` helper over the definition table (for callers without an arsenal).
 pub fn q2_selected_view(weapon: &str, frame: i32) -> Option<(String, i32)> {
     q2_weapon_by_name(weapon).map(|definition| (definition.view_model.to_string(), frame))
+}
+
+// ---------------------------------------------------------------------------
+// Deepened runtime legs: full `PlayerUi` grid, `SharedInventoryTable` reads,
+// and `weaponStep` host dispatch (`runtime.ts` + `arsenal/q2.ts`).
+// ---------------------------------------------------------------------------
+
+/// Host observation for `Q2SelectedArsenalOptions.observe`:
+/// the observed weapon input snapshot (`Q2WeaponInput`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2WeaponObservation {
+    pub input: Q2WeaponInputLive,
+}
+
+/// Host callbacks wired by the runtime. `observe` supplies the per-actor
+/// weapon input; `frame_seconds`/`health`/`is_live` drive the interval
+/// catch-up cadence; `edition` gates classic vs rerelease firing.
+#[derive(Default)]
+pub struct Q2WeaponHost {
+    pub observe: Option<Box<dyn Fn(u32) -> Q2WeaponObservation>>,
+    pub frame_seconds: Option<Box<dyn Fn(u32) -> f64>>,
+    pub health: Option<Box<dyn Fn(u32) -> f64>>,
+    pub is_live: Option<Box<dyn Fn(u32) -> bool>>,
+    pub edition: String,
+}
+
+impl std::fmt::Debug for Q2WeaponHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Q2WeaponHost")
+            .field("observe", &self.observe.is_some())
+            .field("frame_seconds", &self.frame_seconds.is_some())
+            .field("health", &self.health.is_some())
+            .field("is_live", &self.is_live.is_some())
+            .field("edition", &self.edition)
+            .finish()
+    }
+}
+
+/// Full `Pick<PlayerUi, ...>` grid for the Q2 family (`Q2SelectedArsenal.ui`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q2SelectedUi {
+    pub active_weapon: Option<String>,
+    pub ammo: Option<AmmoEntry>,
+    pub items: Vec<PlayerUiItem>,
+    pub weapon_status: Option<WeaponHudStatus>,
+    pub arsenal_warning: String,
+}
+
+/// Q2 display label (`q2BaseWeaponDisplayName ?? q2MissionWeaponDisplayName ?? name`).
+pub fn q2_display_label(definition: &Q2WeaponDefinition) -> String {
+    quake_content::weapon_binding_items::q2_base_weapon_display_name(definition.item)
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::weapon_status::display_name(definition.name))
+}
+
+impl Q2SelectedArsenal {
+    /// `read` over the session table (`projectQ2Arsenal` + ammo filter):
+    /// the frame/phase projection stays local, ammo comes from the table.
+    pub fn read_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable) -> Result<ArsenalState, String> {
+        let actor = owned.id().slot();
+        let state = self
+            .players
+            .get(&actor)
+            .ok_or_else(|| "Q2 player has no arsenal".to_string())?;
+        let active = state
+            .weapon
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| definition.item.to_string());
+        let pending = state
+            .pending
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| definition.item.to_string());
+        let ammo = inventory
+            .entries(owned.id())
+            .into_iter()
+            .filter(|entry| {
+                q2_weapons().iter().any(|definition| {
+                    definition.item == entry.item || definition.ammo == Some(entry.item.as_str())
+                })
+            })
+            .map(|entry| quake_contracts::gameplay::InventoryEntry {
+                item: entry.item,
+                count: entry.count as i32,
+                capacity: entry.capacity as i32,
+                count_policy: None,
+            })
+            .collect();
+        Ok(ArsenalState {
+            provider: self.provider.clone(),
+            active_weapon: active,
+            state: WeaponState::Q2 {
+                gun_frame: state.frame,
+                state: state.phase.code(),
+                pending_weapon: pending,
+                machinegun_shots: state.machinegun_shots,
+                grenade_time: SourceTime::Seconds(state.grenade_time),
+                grenade_blew_up: state.grenade_blew_up,
+            },
+            ammo,
+        })
+    }
+
+    /// `select` over the session table: ownership and the ammo gate read
+    /// the table counts.
+    pub fn select_table(&mut self, owned: &OwnedActor, inventory: &SharedInventoryTable, item: &str) -> bool {
+        let actor = owned.id().slot();
+        let Some(definition) = q2_weapon_by_item(item) else {
+            return false;
+        };
+        if inventory.count(owned.id(), definition.item) <= 0.0 {
+            return false;
+        }
+        if let Some(ammo) = definition.ammo {
+            if inventory.count(owned.id(), ammo) < definition.quantity as f64 {
+                return false;
+            }
+        }
+        if let Some(state) = self.players.get_mut(&actor) {
+            state.weapon = Some(definition.name.to_string());
+            state.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `ui` over a count closure (the `weaponStatus` grid without a
+    /// shared table): full items grid + HUD status + ammo entry.
+    pub fn ui(&self, actor: u32, count: &dyn Fn(&str) -> f64, source: ProviderReference) -> Result<Q2SelectedUi, String> {
+        let state = self
+            .players
+            .get(&actor)
+            .ok_or_else(|| "Q2 player has no arsenal".to_string())?;
+        let active = state
+            .weapon
+            .as_deref()
+            .and_then(q2_weapon_by_name);
+        let weapon_status = active.and_then(|definition| {
+            crate::weapon_status::q2_weapon_status(
+                Some(definition),
+                count,
+                ProviderReference {
+                    provider: source.provider.clone(),
+                    content: source.content.clone(),
+                },
+            )
+        });
+        let items: Vec<PlayerUiItem> = q2_weapons()
+            .iter()
+            .enumerate()
+            .map(|(index, definition)| {
+                let ammo_count = definition.ammo.map(|ammo| count(ammo));
+                PlayerUiItem {
+                    id: definition.item.to_string(),
+                    label: q2_display_label(definition),
+                    kind: "weapon".to_string(),
+                    source_ordinal: (index + 1) as i64,
+                    owned: count(definition.item) > 0.0,
+                    has_ammo: definition.ammo.is_none()
+                        || count(definition.ammo.unwrap()) >= definition.quantity as f64,
+                    count: ammo_count,
+                    warning_count: definition.warning as f64,
+                }
+            })
+            .collect();
+        Ok(Q2SelectedUi {
+            active_weapon: active.map(|definition| definition.item.to_string()),
+            ammo: active.and_then(|definition| definition.ammo).map(|ammo| AmmoEntry {
+                item: ammo.to_string(),
+                count: count(ammo),
+            }),
+            items,
+            weapon_status,
+            arsenal_warning: "none".to_string(),
+        })
+    }
+
+    /// `ui` over the session table (the runtime `arsenalState` grid).
+    pub fn ui_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable, source: ProviderReference) -> Result<Q2SelectedUi, String> {
+        let actor = owned.id().slot();
+        let count = |item: &str| inventory.count(owned.id(), item);
+        self.ui(actor, &count, source)
+    }
+
+    /// `step` full dispatch (`Q2SelectedArsenal.step` + `runtime.ts`
+    /// `weaponStep` Q2 leg): intent gate, intent-weapon request, turn
+    /// latch from the observed attack bit, early turn, live read.
+    pub fn step_full(
+        &mut self,
+        actor: u32,
+        input: &WeaponStepInput,
+        intent: Option<&ArsenalIntent>,
+        host: &mut Q2WeaponHost,
+    ) -> Result<WeaponStepResult, String> {
+        if let Some(intent) = intent {
+            if intent.provider != self.provider {
+                return Err("Arsenal intent belongs to another provider".to_string());
+            }
+            if let Some(item) = &intent.weapon {
+                if q2_weapon_by_item(item).is_some() {
+                    self.select(actor, item);
+                }
+            }
+        }
+        let before = self.read_table_summary(actor)?;
+        let observed_attack = host
+            .observe
+            .as_ref()
+            .map(|observe| observe(actor).input.attack)
+            .unwrap_or_else(|| q2_command_attack(&input.command));
+        let observed = Q2WeaponObservation {
+            input: Q2WeaponInputLive {
+                attack: observed_attack,
+                ..Q2WeaponInputLive::default()
+            },
+        };
+        // Latch: live buttons are (command & ~1) | observed attack.
+        let command_buttons = match &input.command {
+            UserCommand::Q1Netquake(command) => command.buttons as i64,
+            UserCommand::Q1Quakeworld(command) => command.buttons as i64,
+            UserCommand::Q2Classic(command) => command.buttons as i64,
+            UserCommand::Q2Rerelease(command) => command.buttons as i64,
+            UserCommand::Q3(command) => command.buttons as i64,
+        };
+        let live_buttons = (command_buttons & !1) | if observed.input.attack { 1 } else { 0 };
+        let turn = match self.turns.get_mut(&actor) {
+            Some(turn) => turn,
+            None => return Err("Selected Q2 arsenal has no command continuation".to_string()),
+        };
+        turn.buttons = live_buttons;
+        turn.latched_buttons = live_buttons;
+        if !observed.input.spectator {
+            if let Some(state) = self.players.get_mut(&actor) {
+                if state.phase != WeaponPhase::Ready && (live_buttons & 1) != 0 {
+                    state.frame = state.frame.wrapping_add(1);
+                }
+            }
+            if let Some(turn) = self.turns.get_mut(&actor) {
+                turn.weapon_thunk = (live_buttons & 1) != 0;
+            }
+        }
+        // Firing-weapon continuity (`turn.firing` vs live weapon).
+        {
+            let live_weapon = self.players.get(&actor).and_then(|state| state.weapon.clone());
+            if let Some(turn) = self.turns.get_mut(&actor) {
+                if turn.firing_weapon.as_deref() != live_weapon.as_deref() {
+                    turn.firing_weapon = None;
+                    turn.firing_credit = 0.0;
+                }
+            }
+        }
+        let is_live = host.is_live.as_ref().map(|is_live| is_live(actor)).unwrap_or(true);
+        let arsenal = if is_live {
+            self.read_table_summary(actor)?
+        } else {
+            before
+        };
+        Ok(WeaponStepResult {
+            continuation: None,
+            arsenal,
+            animation: input.animation.clone(),
+            effects: Vec::new(),
+        })
+    }
+
+    /// `frame` full leg: classic interval catch-up gated on edition,
+    /// spectator, phase and health, with the silent substep drain.
+    pub fn frame_full(&mut self, actor: u32, host: &Q2WeaponHost) {
+        let state = match self.players.get(&actor) {
+            Some(state) => state.clone(),
+            None => return,
+        };
+        let elapsed = host.frame_seconds.as_ref().map(|frame_seconds| frame_seconds(actor)).unwrap_or(0.0) as f32;
+        let health = host.health.as_ref().map(|health| health(actor)).unwrap_or(100.0);
+        let spectator = host
+            .observe
+            .as_ref()
+            .map(|observe| observe(actor).input.spectator)
+            .unwrap_or(false);
+        let classic = host.edition != "rerelease" && host.edition != "q2-rerelease";
+        let turn = match self.turns.get_mut(&actor) {
+            Some(turn) => turn,
+            None => return,
+        };
+        if turn.firing_weapon.as_deref() != state.weapon.as_deref() {
+            turn.firing_weapon = None;
+            turn.firing_credit = 0.0;
+        }
+        if classic
+            && !spectator
+            && state.phase == WeaponPhase::Firing
+            && state.weapon.is_some()
+            && health > 0.0
+        {
+            let interval = state.firing_interval;
+            if interval != elapsed {
+                if turn.firing_weapon.as_deref() != state.weapon.as_deref() {
+                    turn.firing_weapon = state.weapon.clone();
+                    turn.firing_credit = 0.0;
+                }
+                turn.firing_credit += (elapsed / interval - 1.0) as f64;
+            }
+        }
+        if let Some(state) = self.players.get_mut(&actor) {
+            let turn = match self.turns.get_mut(&actor) {
+                Some(turn) => turn,
+                None => return,
+            };
+            while turn.firing_credit >= 1.0 && state.phase == WeaponPhase::Firing {
+                turn.firing_credit -= 1.0;
+                state.frame = state.frame.wrapping_add(1);
+            }
+        }
+        if health > 0.0 {
+            if let Some(turn) = self.turns.get_mut(&actor) {
+                turn.latched_buttons = 0;
+            }
+        }
+    }
+
+    /// `handoff` holster: drops the primary to holstered. The kernel
+    /// records the holstered flag through the phase (Dropping) so
+    /// `view`/`isHolstered` read it back.
+    pub fn handoff_holster(&mut self, actor: u32) -> Result<(), String> {
+        let state = self
+            .players
+            .get_mut(&actor)
+            .ok_or_else(|| "Actor has no selected Q2 arsenal".to_string())?;
+        state.phase = WeaponPhase::Dropping;
+        Ok(())
+    }
+
+    /// `handoff` resume: unholsters and optionally selects `item`.
+    pub fn handoff_resume(&mut self, actor: u32, item: Option<&str>) -> Result<bool, String> {
+        if let Some(item) = item {
+            let definition = q2_weapon_by_item(item);
+            if definition.is_none() {
+                return Err("Weapon does not belong to selected Q2 arsenal".to_string());
+            }
+        }
+        let state = self
+            .players
+            .get_mut(&actor)
+            .ok_or_else(|| "Actor has no selected Q2 arsenal".to_string())?;
+        if state.phase == WeaponPhase::Dropping {
+            state.phase = WeaponPhase::Ready;
+        }
+        if let Some(item) = item {
+            self.select(actor, item);
+            Ok(self.read(actor).ok().and_then(|read| read.active_weapon).as_deref() == Some(item))
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Whether the handoff is holstered (phase leg).
+    pub fn handoff_is_holstered(&self, actor: u32) -> bool {
+        self.players
+            .get(&actor)
+            .map(|state| state.phase == WeaponPhase::Dropping)
+            .unwrap_or(false)
+    }
+
+    fn read_table_summary(&self, actor: u32) -> Result<ArsenalState, String> {
+        let state = self
+            .players
+            .get(&actor)
+            .ok_or_else(|| "Q2 player has no arsenal".to_string())?;
+        let active = state
+            .weapon
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| definition.item.to_string());
+        let pending = state
+            .pending
+            .as_deref()
+            .and_then(q2_weapon_by_name)
+            .map(|definition| definition.item.to_string());
+        let ammo = self
+            .inventories
+            .get(&actor)
+            .map(|inv| {
+                inv.iter()
+                    .map(|(item, count)| quake_contracts::gameplay::InventoryEntry {
+                        item: item.clone(),
+                        count: *count as i32,
+                        capacity: (*count as i32).max(0),
+                        count_policy: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ArsenalState {
+            provider: self.provider.clone(),
+            active_weapon: active,
+            state: WeaponState::Q2 {
+                gun_frame: state.frame,
+                state: state.phase.code(),
+                pending_weapon: pending,
+                machinegun_shots: state.machinegun_shots,
+                grenade_time: SourceTime::Seconds(state.grenade_time),
+                grenade_blew_up: state.grenade_blew_up,
+            },
+            ammo,
+        })
+    }
+}
+
+/// Attack bit for a movement command (Q2 `observed.input.attack` fallback).
+pub fn q2_command_attack(command: &MovementCommand) -> bool {
+    let buttons = match command {
+        UserCommand::Q1Netquake(command) => command.buttons as i64,
+        UserCommand::Q1Quakeworld(command) => command.buttons as i64,
+        UserCommand::Q2Classic(command) => command.buttons as i64,
+        UserCommand::Q2Rerelease(command) => command.buttons as i64,
+        UserCommand::Q3(command) => command.buttons as i64,
+    };
+    (buttons & 1) != 0
 }
 
 #[cfg(test)]

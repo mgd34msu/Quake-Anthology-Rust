@@ -18,7 +18,14 @@ use quake_content::q1_pickups::{better_weapon, weapon_rank};
 use quake_content::q1_travel::WEAPONS;
 use quake_content::q1_types::{is_base_weapon, weapon_bit, weapon_item as foundation_weapon_item};
 use quake_content::q1_weapons::q1_weapon_model;
-use quake_world::gameplay::SelectedPickupWeapon;
+use quake_contracts::gameplay::ArsenalIntent;
+use quake_contracts::identity::OwnedActor;
+use quake_contracts::math::Vec3;
+use quake_contracts::movement::{ActorAnimationState, ArsenalState, MovementCommand, WeaponState, WeaponStepInput, WeaponStepResult};
+use quake_contracts::protocol::UserCommand;
+use quake_world::gameplay::{SelectedPickupWeapon, SharedInventoryTable};
+use quake_persistence::recipe::ProviderReference;
+use quake_persistence::unified_frame_values::{AmmoEntry, PlayerUiItem, WeaponHudAmmo, WeaponHudStatus};
 
 use crate::sim_strategy_types::PrimaryWeaponHandoff;
 
@@ -552,6 +559,464 @@ pub fn q1_selected_catalog() -> Vec<SelectedPickupWeapon> {
 /// `view()` over `q1_weapon_model`: the view model path for the active weapon.
 pub fn q1_selected_view(weapon: &str, frame: i32) -> Option<(String, i32)> {
     q1_weapon_model(weapon).map(|path| (path.to_string(), frame))
+}
+
+// ---------------------------------------------------------------------------
+// Deepened runtime legs: full `PlayerUi` grid, `SharedInventoryTable` reads,
+// and `weaponStep` host dispatch (`runtime.ts` + `arsenal/q1.ts`).
+// ---------------------------------------------------------------------------
+
+/// Host observation for `Q1SelectedArsenalOptions.observe`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Q1WeaponObservation {
+    pub view_angles: Vec3,
+    pub water_level: i32,
+}
+
+/// Host callbacks wired by the runtime (`Q1SelectedArsenalOptions`).
+/// `observe`/`fired`/`impulse` mirror the TS seams; `None` keeps the
+/// portable kernel (zeroed observation, no animation rewrite, built-in
+/// ordinal impulse).
+#[derive(Default)]
+pub struct Q1WeaponHost {
+    /// `observe(actor)`: view/water snapshot for `weaponInput`.
+    pub observe: Option<Box<dyn Fn(u32) -> Q1WeaponObservation>>,
+    /// `fired(actor, weapon, animation)`: returns the post-fire animation.
+    pub fired: Option<Box<dyn FnMut(u32, &str, &ActorAnimationState) -> ActorAnimationState>>,
+    /// `impulse(player, value)`: returns handled-ness; `None` uses the
+    /// built-in Q1 ordinal routing.
+    pub impulse: Option<Box<dyn FnMut(u32, i32) -> bool>>,
+}
+
+impl std::fmt::Debug for Q1WeaponHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Q1WeaponHost")
+            .field("observe", &self.observe.is_some())
+            .field("fired", &self.fired.is_some())
+            .field("impulse", &self.impulse.is_some())
+            .finish()
+    }
+}
+
+/// Full `Pick<PlayerUi, ...>` grid for the Q1 family (`Q1SelectedArsenal.ui`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1SelectedUi {
+    pub active_weapon: Option<String>,
+    pub ammo: Option<AmmoEntry>,
+    pub items: Vec<PlayerUiItem>,
+    pub weapon_status: Option<WeaponHudStatus>,
+    pub arsenal_warning: String,
+}
+
+/// `q1WeaponStatus` (`arsenal/weapon-status.ts`) over a count closure:
+/// the HUD status for the player's live weapon.
+pub fn q1_weapon_status(
+    weapon: &str,
+    count: &dyn Fn(&str) -> f64,
+    has_ammo_to_start: bool,
+    source: ProviderReference,
+) -> WeaponHudStatus {
+    let item = q1_weapon_item(weapon);
+    let ammo = ammo_item(weapon);
+    let hud_ammo = match ammo {
+        None => WeaponHudAmmo::Unmetered,
+        Some(ammo) => WeaponHudAmmo::Finite {
+            item: ammo.to_string(),
+            count: count(ammo),
+            has_ammo_to_start,
+            low: false,
+        },
+    };
+    WeaponHudStatus {
+        source,
+        item,
+        label: quake_content::q1_weapon_names::q1_weapon_display_name(weapon),
+        ammo: hud_ammo,
+    }
+}
+
+/// `weaponAvailable` kernel: ammo-backed weapons need positive ammo;
+/// unmetered weapons (axe) are always available.
+pub fn q1_weapon_available(weapon: &str, count: &dyn Fn(&str) -> f64) -> bool {
+    match ammo_item(weapon) {
+        None => true,
+        Some(ammo) => count(ammo) > 0.0,
+    }
+}
+
+/// Buttons word for `pressed` (`input.command.buttons & 1`, with the Q3
+/// talk-bit veto: a Q3 command with TALK set never fires Q1 weapons).
+pub fn q1_attack_pressed(command: &MovementCommand) -> bool {
+    let buttons = match command {
+        UserCommand::Q1Netquake(command) => command.buttons as i64,
+        UserCommand::Q1Quakeworld(command) => command.buttons as i64,
+        UserCommand::Q2Classic(command) => command.buttons as i64,
+        UserCommand::Q2Rerelease(command) => command.buttons as i64,
+        UserCommand::Q3(command) => command.buttons as i64,
+    };
+    let attack = (buttons & 1) != 0;
+    let talk_veto = matches!(command, UserCommand::Q3(_)) && (buttons & 0x20) != 0;
+    attack && !talk_veto
+}
+
+/// Impulse word carried by a movement command (`"impulse" in command`).
+pub fn q1_command_impulse(command: &MovementCommand) -> i32 {
+    match command {
+        UserCommand::Q1Netquake(command) => command.impulse as i32,
+        UserCommand::Q1Quakeworld(command) => command.impulse as i32,
+        UserCommand::Q2Classic(command) => command.impulse as i32,
+        UserCommand::Q2Rerelease(_) | UserCommand::Q3(_) => 0,
+    }
+}
+
+impl Q1SelectedArsenal {
+    /// `admit` over the session `SharedInventoryTable`: materializes the
+    /// catalog rows, zeroes replaced items, then mints the continuation.
+    /// `replaced_items` are the strategy-owned ids to clear (TS
+    /// `replacedItems`); empty keeps every row.
+    pub fn admit_table(
+        &mut self,
+        owned: &OwnedActor,
+        inventory: &mut SharedInventoryTable,
+        max_health: f64,
+        replaced_items: &[String],
+    ) -> Result<Q1ArsenalState, String> {
+        let actor = owned.id().slot();
+        // Seed catalog rows first so admit/read see the shared table.
+        for weapon in q1_weapons() {
+            let item = q1_weapon_item(weapon);
+            if inventory.entries(owned.id()).iter().any(|entry| entry.item == item) {
+                continue;
+            }
+            let _ = inventory.configure(
+                owned,
+                quake_world::gameplay::InventoryEntry::stack(
+                    item.clone(),
+                    if weapon == "axe" || weapon == "shotgun" { 1.0 } else { 0.0 },
+                    1.0,
+                ),
+            );
+        }
+        let shells = "q1:ammo/shells".to_string();
+        if !inventory.entries(owned.id()).iter().any(|entry| entry.item == shells) {
+            let _ = inventory.configure(
+                owned,
+                quake_world::gameplay::InventoryEntry::stack(shells, 24.0, 100.0),
+            );
+        }
+        for entry in inventory.entries(owned.id()) {
+            if replaced_items.iter().any(|replaced| replaced == &entry.item) {
+                let _ = inventory.configure(
+                    owned,
+                    quake_world::gameplay::InventoryEntry::stack(entry.item, 0.0, entry.capacity),
+                );
+            }
+        }
+        let state = self.admit(actor, max_health)?;
+        // Mirror the admitted loadout into the shared table.
+        let inventory_pairs: Vec<(String, f64)> = self
+            .inventories
+            .get(&actor)
+            .map(|inv| inv.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
+        for (item, count) in inventory_pairs {
+            let capacity = inventory
+                .entries(owned.id())
+                .iter()
+                .find(|entry| entry.item == item)
+                .map(|entry| entry.capacity)
+                .unwrap_or(100.0);
+            let _ = inventory.configure(
+                owned,
+                quake_world::gameplay::InventoryEntry::stack(item, count.max(0.0), capacity.max(count.max(0.0))),
+            );
+        }
+        Ok(state)
+    }
+
+    /// `read` over the session table: the admitted ammo rows are the
+    /// table's weapon/ammo entries for this family.
+    pub fn read_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable) -> Result<Q1ArsenalState, String> {
+        let actor = owned.id().slot();
+        let player = self.require(actor)?;
+        if !q1_weapons().contains(&player.weapon.as_str()) {
+            return Err("Selected Q1 player has a weapon from another product".to_string());
+        }
+        let ammo: Vec<(String, f64)> = inventory
+            .entries(owned.id())
+            .into_iter()
+            .filter(|entry| {
+                q1_weapons().iter().any(|weapon| {
+                    entry.item == q1_weapon_item(weapon) || ammo_item(weapon) == Some(entry.item.as_str())
+                })
+            })
+            .map(|entry| (entry.item, entry.count))
+            .collect();
+        let is_base = WEAPONS.contains(&player.weapon.as_str());
+        Ok(Q1ArsenalState {
+            provider: self.provider.clone(),
+            active_weapon: q1_weapon_item(&player.weapon),
+            ammo,
+            frame: player.weapon_frame,
+            attack_finished: player.attack_finished,
+            source_weapon_bit: if is_base { q1_weapon_bit(&player.weapon) } else { 0 },
+        })
+    }
+
+    /// `read` as contracts `ArsenalState` (the `arsenalState` leg).
+    pub fn read_arsenal(&self, owned: &OwnedActor, inventory: &SharedInventoryTable) -> Result<ArsenalState, String> {
+        let actor = owned.id().slot();
+        let player = self.require(actor)?;
+        let ammo = inventory
+            .entries(owned.id())
+            .into_iter()
+            .filter(|entry| {
+                q1_weapons().iter().any(|weapon| {
+                    entry.item == q1_weapon_item(weapon) || ammo_item(weapon) == Some(entry.item.as_str())
+                })
+            })
+            .map(|entry| quake_contracts::gameplay::InventoryEntry {
+                item: entry.item,
+                count: entry.count as i32,
+                capacity: entry.capacity as i32,
+                count_policy: None,
+            })
+            .collect();
+        let is_base = WEAPONS.contains(&player.weapon.as_str());
+        Ok(ArsenalState {
+            provider: self.provider.clone(),
+            active_weapon: Some(q1_weapon_item(&player.weapon)),
+            state: WeaponState::Q1 {
+                frame: player.weapon_frame,
+                attack_finished_seconds: player.attack_finished as f32,
+                source_weapon: if is_base { q1_weapon_bit(&player.weapon) } else { 0 },
+            },
+            ammo,
+        })
+    }
+
+    /// `select` over the session table: ownership is the table count.
+    pub fn select_table(&mut self, owned: &OwnedActor, inventory: &SharedInventoryTable, item: &str) -> bool {
+        let actor = owned.id().slot();
+        let weapon = item.strip_prefix("q1:weapon/").unwrap_or(item);
+        if !q1_weapons().contains(&weapon) {
+            return false;
+        }
+        if inventory.count(owned.id(), &q1_weapon_item(weapon)) <= 0.0 {
+            return false;
+        }
+        if let Some(player) = self.players.get_mut(&actor) {
+            player.weapon = weapon.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `ui` over a count closure (the `weaponStatus` grid without a
+    /// shared table): full items grid + HUD status + ammo entry.
+    pub fn ui(&self, actor: u32, count: &dyn Fn(&str) -> f64, source: ProviderReference) -> Result<Q1SelectedUi, String> {
+        let player = self.require(actor)?;
+        let weapon = player.weapon.clone();
+        let ammo = ammo_item(&weapon);
+        let available = q1_weapon_available(&weapon, count);
+        let weapon_status = q1_weapon_status(&weapon, count, available, source.clone());
+        let items: Vec<PlayerUiItem> = q1_weapons()
+            .into_iter()
+            .enumerate()
+            .map(|(index, weapon)| {
+                let item = q1_weapon_item(weapon);
+                let ammo = ammo_item(weapon);
+                PlayerUiItem {
+                    id: item.clone(),
+                    label: quake_content::q1_weapon_names::q1_weapon_display_name(weapon),
+                    kind: "weapon".to_string(),
+                    source_ordinal: (index + 1) as i64,
+                    owned: count(&item) > 0.0,
+                    has_ammo: q1_weapon_available(weapon, count),
+                    count: ammo.map(|ammo| count(ammo)),
+                    warning_count: 0.0,
+                }
+            })
+            .collect();
+        Ok(Q1SelectedUi {
+            active_weapon: Some(q1_weapon_item(&weapon)),
+            ammo: ammo.map(|ammo| AmmoEntry { item: ammo.to_string(), count: count(ammo) }),
+            items,
+            weapon_status: Some(weapon_status),
+            arsenal_warning: "none".to_string(),
+        })
+    }
+
+    /// `ui` over the session table (the runtime `arsenalState` grid).
+    pub fn ui_table(&self, owned: &OwnedActor, inventory: &SharedInventoryTable, source: ProviderReference) -> Result<Q1SelectedUi, String> {
+        let actor = owned.id().slot();
+        let count = |item: &str| inventory.count(owned.id(), item);
+        self.ui(actor, &count, source)
+    }
+
+    /// `step` full dispatch (`Q1SelectedArsenal.step` + `runtime.ts`
+    /// `weaponStep` Q1 leg): intent gate, intent-weapon request,
+    /// observation, pressed gate, host-fired animation, live read.
+    pub fn step_full(
+        &mut self,
+        actor: u32,
+        input: &WeaponStepInput,
+        intent: Option<&ArsenalIntent>,
+        host: &mut Q1WeaponHost,
+    ) -> Result<WeaponStepResult, String> {
+        if let Some(intent) = intent {
+            if intent.provider != self.provider {
+                return Err("Arsenal intent belongs to a different provider".to_string());
+            }
+            if let Some(item) = intent.weapon.clone() {
+                let current = q1_weapon_item(&self.require(actor)?.weapon.clone());
+                if current != item
+                    && q1_weapons().iter().any(|weapon| q1_weapon_item(weapon) == item)
+                {
+                    self.select(actor, &item);
+                }
+            }
+        }
+        let before = self.read(actor)?;
+        let observation = host
+            .observe
+            .as_ref()
+            .map(|observe| observe(actor))
+            .unwrap_or(Q1WeaponObservation {
+                view_angles: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                water_level: 0,
+            });
+        let _ = observation;
+        let seconds = input.frame.time.to_seconds();
+        let pressed = q1_attack_pressed(&input.command);
+        let weapon = self.require(actor)?.weapon.clone();
+        // Ammo gate: metered weapons need ammo to fire (TS weaponAvailable).
+        let needs_ammo = match ammo_item(&weapon) {
+            Some(ammo) => self
+                .inventories
+                .get(&actor)
+                .and_then(|inv| inv.get(ammo))
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            None => true,
+        };
+        let fired = pressed && seconds >= self.require(actor)?.attack_finished && needs_ammo;
+        let frame_advanced = self.step(actor, seconds, fired);
+        let _ = frame_advanced;
+        if fired {
+            if let Some(ammo) = ammo_item(&weapon) {
+                if let Some(inv) = self.inventories.get_mut(&actor) {
+                    let entry = inv.entry(ammo.to_string()).or_insert(0.0);
+                    *entry = (*entry - 1.0).max(0.0);
+                }
+            }
+        }
+        let animation = if fired {
+            host.fired
+                .as_deref_mut()
+                .map(|fired| fired(actor, &weapon, &input.animation))
+                .unwrap_or_else(|| input.animation.clone())
+        } else {
+            input.animation.clone()
+        };
+        let live = self.has(actor);
+        let arsenal = if live {
+            self.read_arsenal_for_step(actor)?
+        } else {
+            let mut before_arsenal = before.clone();
+            // Live-missing fallthrough keeps the pre-step projection.
+            before_arsenal.frame = self.players.get(&actor).map(|player| player.weapon_frame).unwrap_or(before.frame);
+            ArsenalState {
+                provider: self.provider.clone(),
+                active_weapon: Some(before_arsenal.active_weapon),
+                state: WeaponState::Q1 {
+                    frame: before_arsenal.frame,
+                    attack_finished_seconds: before_arsenal.attack_finished as f32,
+                    source_weapon: before_arsenal.source_weapon_bit,
+                },
+                ammo: before_arsenal
+                    .ammo
+                    .into_iter()
+                    .map(|(item, count)| quake_contracts::gameplay::InventoryEntry {
+                        item,
+                        count: count as i32,
+                        capacity: count as i32,
+                        count_policy: None,
+                    })
+                    .collect(),
+            }
+        };
+        Ok(WeaponStepResult {
+            continuation: None,
+            arsenal,
+            animation,
+            effects: Vec::new(),
+        })
+    }
+
+    /// `impulse` with the host seam: the host override wins when present,
+    /// else the built-in ordinal routing.
+    pub fn impulse_hosted(&mut self, actor: u32, value: i32, time: f64, host: &mut Q1WeaponHost) -> bool {
+        if value == 0 {
+            return false;
+        }
+        let player = match self.players.get(&actor) {
+            Some(player) => player.clone(),
+            None => return false,
+        };
+        if time < player.attack_finished {
+            return false;
+        }
+        if let Some(impulse) = host.impulse.as_deref_mut() {
+            return impulse(actor, value);
+        }
+        self.impulse(actor, value, time)
+    }
+
+    /// `frame` over explicit seconds (the `selectedQ1Frame` cadence).
+    pub fn frame_seconds(&mut self, seconds: f64) {
+        let _ = seconds;
+        self.frame();
+    }
+
+    fn read_arsenal_for_step(&self, actor: u32) -> Result<ArsenalState, String> {
+        let player = self.require(actor)?;
+        if !q1_weapons().contains(&player.weapon.as_str()) {
+            return Err("Selected Q1 player has a weapon from another product".to_string());
+        }
+        let ammo = self
+            .inventories
+            .get(&actor)
+            .map(|inv| {
+                inv.iter()
+                    .filter(|(item, _)| {
+                        q1_weapons().iter().any(|weapon| {
+                            item.as_str() == q1_weapon_item(weapon) || ammo_item(weapon) == Some(item.as_str())
+                        })
+                    })
+                    .map(|(item, count)| quake_contracts::gameplay::InventoryEntry {
+                        item: item.clone(),
+                        count: *count as i32,
+                        capacity: (*count as i32).max(0),
+                        count_policy: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_base = WEAPONS.contains(&player.weapon.as_str());
+        Ok(ArsenalState {
+            provider: self.provider.clone(),
+            active_weapon: Some(q1_weapon_item(&player.weapon)),
+            state: WeaponState::Q1 {
+                frame: player.weapon_frame,
+                attack_finished_seconds: player.attack_finished as f32,
+                source_weapon: if is_base { q1_weapon_bit(&player.weapon) } else { 0 },
+            },
+            ammo,
+        })
+    }
 }
 
 fn ammo_name_for(weapon: &str) -> &str {

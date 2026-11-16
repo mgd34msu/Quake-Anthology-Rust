@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod controller;` to crates/quake-platform/src/lib.rs (orchestrator-owned; this task must not edit lib.rs).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! SDL GameController provider and virtual controller.
 //! Port of `src/platform/controller.ts` (`SdlControllers`,

@@ -21,6 +21,8 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::x87::{Access as X87Access, MemoryFaultInfo, X87Error, X87Memory};
+
 /// Guest access kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestAccess {
@@ -908,6 +910,53 @@ impl SparseGuestMemory {
         self.copy_chunks(&self.chunks(address, byte_length, Some(GuestAccess::Read))?, byte_length)
     }
 
+    /// `borrow` — checked live view over contiguous backing.
+    /// Port of `SparseGuestMemory.borrow` in `guest/core/memory.ts`:
+    /// requires the whole `[address, address+byteLength)` range to
+    /// sit on one contiguous backing slab (otherwise
+    /// `noncontiguous-borrow`), marks every touched backing exposed
+    /// for the retained-guard layer, and returns a copy of the bytes.
+    /// The TS DataView live-view is not expressible over owned Rust
+    /// storage, so this checked-copy form preserves the permission
+    /// and contiguity contract while `copy` covers fragmented ranges.
+    pub fn borrow(&self, address: SparseGuestAddress, byte_length: usize) -> Result<Vec<u8>, GuestMemoryFault> {
+        // `borrow` in TS uses the `write` access for permissions.
+        let chunks = self.chunks(address, byte_length, Some(GuestAccess::Write))?;
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Mark every touched backing exposed, mirroring the TS loop
+        // `for (const chunk of chunks) chunk.mapping.changes.exposed = true;`
+        for chunk in &chunks {
+            let mapping = &self.mappings[chunk.mapping_index];
+            mapping.changes.borrow_mut().exposed = true;
+        }
+        // Contiguity: every chunk must live in the same underlying
+        // storage and be contiguous in backing-offset order. This is
+        // the TS `#contiguous` check that yields `noncontiguous-borrow`.
+        let first = &chunks[0];
+        let first_mapping = &self.mappings[first.mapping_index];
+        let first_storage_id = first_mapping.storage_id;
+        let first_backing = first_mapping.backing_offset + first.offset;
+        // Single-chunk ranges are trivially contiguous.
+        let mut consumed = 0usize;
+        for chunk in &chunks {
+            let mapping = &self.mappings[chunk.mapping_index];
+            let actual = mapping.backing_offset + chunk.offset;
+            if mapping.storage_id != first_storage_id || actual != first_backing + consumed {
+                return Err(self.fault(
+                    GuestFaultReason::NoncontiguousBorrow,
+                    address.byte_offset,
+                    byte_length,
+                    "borrow",
+                    "a live view requires contiguous backing storage; use checked loads or copy for fragmented ranges",
+                ));
+            }
+            consumed += chunk.byte_length;
+        }
+        Ok(self.copy_chunks(&chunks, byte_length)?)
+    }
+
     /// `copyInto`.
     pub fn copy_into(&self, address: SparseGuestAddress, destination: &mut [u8], destination_offset: usize, byte_length: Option<usize>) -> Result<(), GuestMemoryFault> {
         let byte_length = byte_length.unwrap_or_else(|| destination.len() - destination_offset);
@@ -1534,6 +1583,51 @@ impl SparseGuestMemory {
             let _ = idx;
         }
         Ok(())
+    }
+}
+
+/// Adapter from guest `SparseGuestMemory` to the x87/x64
+/// `X87Memory` surface. The TS X64Cpu only reaches its managed
+/// `executeBlock` kernel when `SparseGuestMemory.managed(memory)`
+/// holds; the adapter makes `X87Memory::is_managed` report true
+/// for the sparse surface, which `X64Cpu::run` uses to select the
+/// managed execution lane (see `x64_cpu.rs`).
+impl X87Memory for SparseGuestMemory {
+    fn copy(&self, address: u64, byte_length: usize) -> Result<Vec<u8>, X87Error> {
+        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
+        self.copy(addr, byte_length).map_err(|fault| {
+            X87Error::MemoryFault(MemoryFaultInfo {
+                access: X87Access::Read,
+                address: fault.address,
+                byte_length: fault.byte_length as u64,
+                reason: "range includes unmapped bytes",
+            })
+        })
+    }
+    fn copy_into(&self, address: u64, destination: &mut [u8]) -> Result<(), X87Error> {
+        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
+        self.copy_into(addr, destination, 0, Some(destination.len())).map_err(|fault| {
+            X87Error::MemoryFault(MemoryFaultInfo {
+                access: X87Access::Read,
+                address: fault.address,
+                byte_length: fault.byte_length as u64,
+                reason: "range includes unmapped bytes",
+            })
+        })
+    }
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), X87Error> {
+        let addr = SparseGuestAddress { address_space: self.address_space, byte_offset: address };
+        self.write(addr, bytes).map_err(|fault| {
+            X87Error::MemoryFault(MemoryFaultInfo {
+                access: X87Access::Write,
+                address: fault.address,
+                byte_length: fault.byte_length as u64,
+                reason: "range includes unmapped bytes",
+            })
+        })
+    }
+    fn is_managed(&self) -> bool {
+        true
     }
 }
 

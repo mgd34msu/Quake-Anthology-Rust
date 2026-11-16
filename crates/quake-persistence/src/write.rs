@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! QTSAVE5 write path (v4 subset).
-//! Port of the `saveImage` writer in `src/persistence/save-image.ts`.
+//! QTSAVE5 write path.
+//! Port of the `saveImage` writer in `src/persistence/save-image.ts`
+//! (`encodeSaveImage`). The envelope is rebuilt from `SaveImage`;
+//! provider bodies ride in `raw`.
 
 use serde_json::{json, Value};
 

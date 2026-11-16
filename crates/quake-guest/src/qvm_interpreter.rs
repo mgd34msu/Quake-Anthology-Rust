@@ -1195,8 +1195,19 @@ impl QvmContinuation {
         if scope.id != self.scope_id {
             return Err("QVM cancellation scope belongs to another interpreter".to_string());
         }
+        if self.cancelled {
+            return Err("QVM cancellation scope has already been used".to_string());
+        }
+        if self.status == ContinuationStatus::Cancelled {
+            return Err("QVM cancellation scope has expired".to_string());
+        }
         self.cancelled = true;
         self.status = ContinuationStatus::Cancelled;
+        // TS `intercept` failure handler: truncate the operand stack
+        // to `operandDepth` and write `returnPC` to the frame base,
+        // returning 0. The exec-level approximation keeps `pending`
+        // empty — `run_sync`/`invoke_sync` surface `Cancelled` as 0.
+        self.pending_branch.take();
         Ok(self.status.clone())
     }
 

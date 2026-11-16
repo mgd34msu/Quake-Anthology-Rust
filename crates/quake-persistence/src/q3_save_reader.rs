@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod q3_save_reader; in crates/quake-persistence/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q3 save-reader with `SaveReader`. Port of
 //! `src/content/q3/base/game/save-reader.ts` (`readQ3Actor`/`readQ3Graph`).

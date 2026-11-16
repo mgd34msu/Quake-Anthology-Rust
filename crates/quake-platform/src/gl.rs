@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod gl;` to crates/quake-platform/src/lib.rs (orchestrator step).
 //! OpenGL procedure tables.
 //! Port of `src/platform/gl.ts` (`loadGl`, `loadGlCompiledVertexArrays`).
 //!

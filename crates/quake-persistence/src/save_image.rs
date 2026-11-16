@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! SaveImage schema 4 (subset).
+//! SaveImage schema 4.
 //! Port of `src/persistence/save-image.ts` + `src/contracts/session.ts`
-//! (`SaveImage`), `src/persistence/save-policy.ts` (policy subset).
+//! (`SaveImage`), `src/persistence/save-policy.ts`.
 //!
 //! The envelope and schema version are validated here; the
 //! provider-codec validation (`validate_provider_codecs`) decodes
 //! every provider's bytes, checks the owner/version contract for the
 //! known session providers, and runs the per-schema structural and
 //! coverage checks. Unknown guest codecs keep only the structural
-//! decode plus an encoder round-trip.
+//! decode plus an encoder round-trip. Full shared-state bodies/combat/
+//! inventories ride as `crate::world_state::FullBodyCheckpoint` /
+//! `FullCombatCheckpoint` / `FullInventoryCheckpoint` decoded from
+//! `SaveImage.raw` by `full_world_state_from_raw`.
 
 use serde_json::{json, Value};
 

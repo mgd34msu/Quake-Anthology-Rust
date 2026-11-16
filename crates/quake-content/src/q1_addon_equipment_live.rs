@@ -43,24 +43,26 @@ pub struct AnchorInfo {
 }
 
 pub trait ThreewaveHost: Send + Sync {
-    fn input(&self, actor: u64) -> ThreewaveInput;
-    fn aim(&self, actor: u64, forward: [f64; 3]) -> [f64; 3];
-    fn anchor(&self, actor: u64) -> AnchorInfo {
+    fn input(&self, game: &Q1EntityServices, actor: u64) -> ThreewaveInput;
+    fn aim(&self, game: &Q1EntityServices, actor: u64, forward: [f64; 3]) -> [f64; 3];
+    fn anchor(&self, game: &Q1EntityServices, actor: u64) -> AnchorInfo {
+        let _ = game;
+        let _ = actor;
         AnchorInfo { solid: true, centered: false, player: false }
     }
-    fn can_attach(&self, _owner: u64, _target: u64) -> bool {
+    fn can_attach(&self, _game: &Q1EntityServices, _owner: u64, _target: u64) -> bool {
         true
     }
-    fn can_pulse(&self, _owner: u64, _target: u64) -> bool {
+    fn can_pulse(&self, _game: &Q1EntityServices, _owner: u64, _target: u64) -> bool {
         true
     }
-    fn can_damage(&self, _target: u64, _owner: u64) -> bool {
+    fn can_damage(&self, _game: &Q1EntityServices, _target: u64, _owner: u64) -> bool {
         true
     }
-    fn damageable(&self, _actor: u64) -> bool {
+    fn damageable(&self, _game: &Q1EntityServices, _actor: u64) -> bool {
         true
     }
-    fn classic(&self) -> bool {
+    fn classic(&self, _game: &Q1EntityServices) -> bool {
         true
     }
 }
@@ -174,8 +176,8 @@ impl ThreewaveGrappleLive {
         }
         self.state(actor);
         let origin = game.entity(actor).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-        let forward = basis_q1(host.input(actor).view_angles).forward;
-        let direction = host.aim(actor, forward);
+        let forward = basis_q1(host.input(game, actor).view_angles).forward;
+        let direction = host.aim(game, actor, forward);
         let hook = game.create("ctf_hook", None, None);
         let shown_origin = vadd(vadd(origin, vscale(forward, 16.0)), [0.0, 0.0, 16.0]);
         let now = game.time;
@@ -196,7 +198,7 @@ impl ThreewaveGrappleLive {
         }
         emit(game, "sound", "weapons/chain1.wav", Some(actor), shown_origin);
         game.schedule(hook, HOOK_THINK, "ctf:hook_flying");
-        if host.classic() {
+        if host.classic(game) {
             for number in [3.0f64, 2.0, 1.0] {
                 let link = game.create("ctf_hook_link", None, None);
                 let (weapon, angular, angles) = threewave_link_params(number);
@@ -232,11 +234,11 @@ impl ThreewaveGrappleLive {
         }
         let hook_origin = game.entity(hook).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
         // Sky-contents check is host-bound; the registry layer emits it.
-        if !host.can_attach(owner, other) {
+        if !host.can_attach(game, owner, other) {
             return HookOutcome::Ignored;
         }
-        let target = host.anchor(other);
-        if host.damageable(other) {
+        let target = host.anchor(game, other);
+        if host.damageable(game, other) {
             emit(game, "sound", if target.player { "player/axhit1.wav" } else { "player/axhit2.wav" }, Some(hook), hook_origin);
             let _ = game.damage(other, hook, Some(owner), 10.0, "direct");
             emit(game, "particles", "73", Some(hook), hook_origin);
@@ -246,7 +248,7 @@ impl ThreewaveGrappleLive {
                 entity.angular_velocity = [0.0, 0.0, 0.0];
             }
         }
-        if !host.input(owner).held {
+        if !host.input(game, owner).held {
             self.vanish(game, hook);
             return HookOutcome::Vanished;
         }
@@ -265,7 +267,7 @@ impl ThreewaveGrappleLive {
             }
         }
         emit(game, "attach", &format!("{other}"), Some(hook), body_origin);
-        if host.classic() {
+        if host.classic(game) {
             emit(game, "sound", "weapons/chain2.wav", Some(owner), body_origin);
         }
         self.enemies.insert(hook, other);
@@ -298,15 +300,15 @@ impl ThreewaveGrappleLive {
             return HookOutcome::Vanished;
         }
         self.set_pulling(owner, true);
-        let input = host.input(owner);
-        let target = host.anchor(enemy);
+        let input = host.input(game, owner);
+        let target = host.anchor(game, enemy);
         if input.release || input.teleport_until > game.time || !target.solid {
             self.vanish(game, hook);
             return HookOutcome::Vanished;
         }
         let hook_origin = game.entity(hook).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-        if host.damageable(enemy) && host.can_pulse(owner, enemy) {
-            if !host.can_damage(enemy, owner) {
+        if host.damageable(game, enemy) && host.can_pulse(game, owner, enemy) {
+            if !host.can_damage(game, enemy, owner) {
                 self.vanish(game, hook);
                 return HookOutcome::Vanished;
             }
@@ -346,7 +348,7 @@ impl ThreewaveGrappleLive {
         let style = game.entity(hook).map(|e| e.number("style")).unwrap_or(0.0) as i32;
         let next_style = threewave_style_next(traveled, style);
         if next_style != style {
-            if host.classic() {
+            if host.classic(game) {
                 emit(game, "sound", if next_style == 2 { "weapons/chain2.wav" } else { "weapons/chain3.wav" }, Some(owner), body_origin);
             }
             if let Some(entity) = game.entity_mut(hook) {
@@ -374,7 +376,7 @@ impl ThreewaveGrappleLive {
             self.vanish(game, hook);
             return HookOutcome::Vanished;
         };
-        if !game.is_live(owner) || !hook_alive(game.time, fired) || host.input(owner).release {
+        if !game.is_live(owner) || !hook_alive(game.time, fired) || host.input(game, owner).release {
             self.vanish(game, hook);
             return HookOutcome::Vanished;
         }
@@ -400,7 +402,7 @@ impl ThreewaveGrappleLive {
         let basis = basis_q1(body_angles);
         let end = vadd(
             body_origin,
-            vadd(vscale(basis.up, if host.input(tail_token).jump { 0.0 } else { 16.0 }), vscale(basis.forward, 16.0)),
+            vadd(vscale(basis.up, if host.input(game, tail_token).jump { 0.0 } else { 16.0 }), vscale(basis.forward, 16.0)),
         );
         let origin = game.entity(head_token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
         let weapon = game.entity(link).map(|e| e.number("weapon")).unwrap_or(0.0);
@@ -606,22 +608,142 @@ pub fn threewave_character_pose(weapon_frame: u32, hook_present: bool, time_sinc
     (true, threewave_pose_frame(weapon_frame, hook_present, time_since_fired))
 }
 
-/// Field-backed grapple input (`ctf.held` / `ctf.release` / `ctf.jump` /
-/// `ctf.viewAngles` / `ctf.teleportUntil` words, held by default).
+/// `ctf/grapple.ts` `createGrapple` bindings over actor fields.
+/// Input reads `ctf.attack`/`ctf.jump`/`ctf.grappleSelected`/
+/// `ctf.viewAngles`/`ctf.teleportUntil`; teams read `ctf.team` and the
+/// `ctf.lastteam` number word. Reuses the [`crate::q1_addon_ctf`]
+/// attach/pulse/anchor kernels and [`crate::q1_live::aim_forward`].
+pub fn ctf_grapple_team(game: &Q1EntityServices, actor: u64) -> Option<&'static str> {
+    match game.entity(actor).map(|e| e.text("ctf.team")).as_deref() {
+        Some("red") => Some("red"),
+        Some("blue") => Some("blue"),
+        _ => None,
+    }
+}
+
+pub fn ctf_grapple_last_team(game: &Q1EntityServices, actor: u64) -> Option<&'static str> {
+    crate::q1_addon_ctf::ctf_number_team(
+        game.entity(actor).map(|e| e.number("ctf.lastteam")).unwrap_or(0.0) as i32,
+    )
+}
+
+/// `createGrapple` input mapping: held=attack, release=!attack&&selected.
+pub fn ctf_grapple_input(game: &Q1EntityServices, actor: u64) -> ThreewaveInput {
+    let entity = game.entity(actor);
+    let attack = entity.map(|e| e.number("ctf.attack") != 0.0).unwrap_or(false);
+    let jump = entity.map(|e| e.number("ctf.jump") != 0.0).unwrap_or(false);
+    let selected = entity.map(|e| e.number("ctf.grappleSelected") != 0.0).unwrap_or(false);
+    let view = entity.map(|e| {
+        let v = e.vector("ctf.viewAngles");
+        if e.text("ctf.viewAngles").is_empty() { e.angles } else { v }
+    }).unwrap_or([0.0, 0.0, 0.0]);
+    let teleport = entity.map(|e| e.number("ctf.teleportUntil")).unwrap_or(0.0);
+    ThreewaveInput {
+        held: attack,
+        release: !attack && selected,
+        jump,
+        view_angles: view,
+        teleport_until: teleport,
+    }
+}
+
+/// `createGrapple` anchor: solid/centered/player.
+pub fn ctf_grapple_anchor(game: &Q1EntityServices, actor: u64) -> AnchorInfo {
+    let solid = game.entity(actor).map(|e| e.solid.clone()).unwrap_or_else(|| "none".to_string());
+    let player = game.host.is_player(actor);
+    AnchorInfo {
+        solid: solid != "none",
+        centered: crate::q1_addon_ctf::ctf_anchor_centered(player, &solid),
+        player,
+    }
+}
+
+pub fn ctf_grapple_can_attach(game: &Q1EntityServices, teamplay: i32, owner: u64, target: u64) -> bool {
+    crate::q1_addon_ctf::ctf_can_attach(
+        game.host.is_player(target),
+        teamplay,
+        ctf_grapple_team(game, target),
+        ctf_grapple_last_team(game, owner),
+    )
+}
+
+pub fn ctf_grapple_can_pulse(game: &Q1EntityServices, teamplay: i32, owner: u64, target: u64) -> bool {
+    crate::q1_addon_ctf::ctf_can_pulse(
+        game.host.is_player(target),
+        teamplay,
+        ctf_grapple_last_team(game, target),
+        ctf_grapple_last_team(game, owner),
+    )
+}
+
+/// Real CTF host (`createGrapple`): teamplay passed by the orchestrator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CtfThreewaveHost {
+    pub teamplay: i32,
+}
+
+impl ThreewaveHost for CtfThreewaveHost {
+    fn input(&self, game: &Q1EntityServices, actor: u64) -> ThreewaveInput {
+        ctf_grapple_input(game, actor)
+    }
+    fn aim(&self, game: &Q1EntityServices, actor: u64, forward: [f64; 3]) -> [f64; 3] {
+        crate::q1_live::aim_forward(game, actor, forward)
+    }
+    fn anchor(&self, game: &Q1EntityServices, actor: u64) -> AnchorInfo {
+        ctf_grapple_anchor(game, actor)
+    }
+    fn can_attach(&self, game: &Q1EntityServices, owner: u64, target: u64) -> bool {
+        ctf_grapple_can_attach(game, self.teamplay, owner, target)
+    }
+    fn can_pulse(&self, game: &Q1EntityServices, owner: u64, target: u64) -> bool {
+        ctf_grapple_can_pulse(game, self.teamplay, owner, target)
+    }
+    fn can_damage(&self, game: &Q1EntityServices, target: u64, owner: u64) -> bool {
+        game.can_damage(target, owner)
+    }
+    fn damageable(&self, game: &Q1EntityServices, actor: u64) -> bool {
+        game.can_take_damage(actor)
+    }
+    fn classic(&self, game: &Q1EntityServices) -> bool {
+        !game.edition_rerelease
+    }
+}
+
+/// Field-backed host kept for compatibility: same CTF bindings with
+/// teamplay read from the world `teamplay` word (0 when absent).
 pub struct FieldThreewaveHost;
 
+fn field_teamplay(game: &Q1EntityServices) -> i32 {
+    game.world_token
+        .and_then(|t| game.entity(t))
+        .map(|e| e.number("teamplay") as i32)
+        .unwrap_or(0)
+}
+
 impl ThreewaveHost for FieldThreewaveHost {
-    fn input(&self, actor: u64) -> ThreewaveInput {
-        ThreewaveInput {
-            held: true,
-            release: false,
-            jump: false,
-            view_angles: [0.0, 0.0, 0.0],
-            teleport_until: -1.0,
-        }
+    fn input(&self, game: &Q1EntityServices, actor: u64) -> ThreewaveInput {
+        ctf_grapple_input(game, actor)
     }
-    fn aim(&self, _actor: u64, forward: [f64; 3]) -> [f64; 3] {
-        forward
+    fn aim(&self, game: &Q1EntityServices, actor: u64, forward: [f64; 3]) -> [f64; 3] {
+        crate::q1_live::aim_forward(game, actor, forward)
+    }
+    fn anchor(&self, game: &Q1EntityServices, actor: u64) -> AnchorInfo {
+        ctf_grapple_anchor(game, actor)
+    }
+    fn can_attach(&self, game: &Q1EntityServices, owner: u64, target: u64) -> bool {
+        ctf_grapple_can_attach(game, field_teamplay(game), owner, target)
+    }
+    fn can_pulse(&self, game: &Q1EntityServices, owner: u64, target: u64) -> bool {
+        ctf_grapple_can_pulse(game, field_teamplay(game), owner, target)
+    }
+    fn can_damage(&self, game: &Q1EntityServices, target: u64, owner: u64) -> bool {
+        game.can_damage(target, owner)
+    }
+    fn damageable(&self, game: &Q1EntityServices, actor: u64) -> bool {
+        game.can_take_damage(actor)
+    }
+    fn classic(&self, game: &Q1EntityServices) -> bool {
+        !game.edition_rerelease
     }
 }
 
@@ -652,7 +774,12 @@ pub fn register_threewave_live(game: &mut Q1EntityServices) -> Result<(), String
 /// Install the named continuations over a caller-owned grapple machine
 /// (the orchestrator's `ThreewaveGrapple` so hook state stays shared).
 pub fn register_threewave_live_with(game: &mut Q1EntityServices, grapple: Arc<std::sync::Mutex<ThreewaveGrappleLive>>) -> Result<(), String> {
-    let host: Arc<dyn ThreewaveHost> = Arc::new(FieldThreewaveHost);
+    register_threewave_ctf_live_with(game, grapple, field_teamplay(game))
+}
+
+/// Install the named continuations with the real CTF host for `teamplay`.
+pub fn register_threewave_ctf_live_with(game: &mut Q1EntityServices, grapple: Arc<std::sync::Mutex<ThreewaveGrappleLive>>, teamplay: i32) -> Result<(), String> {
+    let host: Arc<dyn ThreewaveHost> = Arc::new(CtfThreewaveHost { teamplay });
     let hooks: Arc<dyn ThreewaveWeaponHooks> = Arc::new(FieldWeaponHooks);
     {
         let grapple = grapple.clone();
@@ -747,10 +874,10 @@ mod q1_addon_equipment_live_tests {
     struct TestHost;
 
     impl ThreewaveHost for TestHost {
-        fn input(&self, _actor: u64) -> ThreewaveInput {
+        fn input(&self, _game: &Q1EntityServices, _actor: u64) -> ThreewaveInput {
             ThreewaveInput { held: true, release: false, jump: false, view_angles: [0.0, 0.0, 0.0], teleport_until: -1.0 }
         }
-        fn aim(&self, _actor: u64, forward: [f64; 3]) -> [f64; 3] {
+        fn aim(&self, _game: &Q1EntityServices, _actor: u64, forward: [f64; 3]) -> [f64; 3] {
             forward
         }
     }
