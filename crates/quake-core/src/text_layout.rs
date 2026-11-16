@@ -279,3 +279,185 @@ mod text_layout_tests {
         assert_eq!(COLORS[1], [1.0, 0.0, 0.0, 1.0]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Two-pass emit. Port of `drawTextLayout` / `SeatTextPresentation` in
+// `src/text/layout.ts`: measurement and draw positions come from the
+// same layout, and the emit paints the shadow pass first when
+// `shadow_offset > 0`, then the main pass. Glyph UVs and visibility
+// are caller-supplied (font/atlas stays host-side, as in `layout_text`).
+
+use crate::draw_2d::{stretch_pic, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect};
+
+/// One glyph ready to paint (`PositionedGlyph` in `src/text/layout.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    pub source_offset: usize,
+    pub rect: RectF,
+    pub uv: UvRect,
+    pub color: Color4,
+    pub visible: bool,
+}
+
+fn color4(color: [f64; 4]) -> Color4 {
+    Color4 {
+        r: color[0] as f32,
+        g: color[1] as f32,
+        b: color[2] as f32,
+        a: color[3] as f32,
+    }
+}
+
+/// Builds the paintable glyph rows: UVs and visibility come from the
+/// caller's font resolver, keyed by `(line, cell)` position.
+pub fn positioned_glyphs(
+    layout: &TextLayout,
+    uv_of: &dyn Fn(usize, usize, &PlacedCell) -> UvRect,
+    visible_of: &dyn Fn(usize, usize, &PlacedCell) -> bool,
+) -> Vec<Vec<PositionedGlyph>> {
+    layout
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(line_index, line)| {
+            line.cells
+                .iter()
+                .enumerate()
+                .map(|(cell_index, cell)| PositionedGlyph {
+                    source_offset: cell.source_offset,
+                    rect: RectF {
+                        x: cell.rect.0,
+                        y: cell.rect.1,
+                        width: cell.rect.2,
+                        height: cell.glyph_height
+                            * (layout.line_height / cell.glyph_height.max(1.0)),
+                    },
+                    uv: uv_of(line_index, cell_index, cell),
+                    color: color4(cell.color),
+                    visible: visible_of(line_index, cell_index, cell),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `drawTextLayout` in `src/text/layout.ts`: two passes over the
+/// layout's positioned glyphs. The shadow pass paints black at
+/// `shadow_offset` first; the main pass paints the laid-out colors.
+/// The sink color is reset to white at the end.
+pub fn draw_text_layout(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    layout: &TextLayout,
+    origin_x: f64,
+    origin_y: f64,
+    shadow_offset: f64,
+    picture: &PictureAsset,
+    uv_of: &dyn Fn(usize, usize, &PlacedCell) -> UvRect,
+    visible_of: &dyn Fn(usize, usize, &PlacedCell) -> bool,
+) {
+    let rows = positioned_glyphs(layout, uv_of, visible_of);
+    let pass = |sink: &mut TextCommandSink, shadow: bool| {
+        for row in &rows {
+            for glyph in row {
+                if !glyph.visible {
+                    continue;
+                }
+                sink.set_color(Some(if shadow {
+                    Color4 {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: glyph.color.a,
+                    }
+                } else {
+                    glyph.color
+                }));
+                let offset = if shadow { shadow_offset } else { 0.0 };
+                stretch_pic(
+                    sink,
+                    space,
+                    &RectF {
+                        x: origin_x + glyph.rect.x + offset,
+                        y: origin_y + glyph.rect.y + offset,
+                        width: glyph.rect.width,
+                        height: glyph.rect.height,
+                    },
+                    &glyph.uv,
+                    picture,
+                );
+            }
+        }
+    };
+    if shadow_offset > 0.0 {
+        pass(sink, true);
+    }
+    pass(sink, false);
+    sink.set_color(None);
+}
+
+/// `SeatTextPresentation` in `src/text/layout.ts`: a per-seat font
+/// binding. `draw` refuses a sink owned by a different seat.
+pub struct SeatTextPresentation {
+    seat: quake_contracts::identity::SeatId,
+    font: String,
+}
+
+impl SeatTextPresentation {
+    /// Binds one seat to one font resource name.
+    pub fn new(seat: quake_contracts::identity::SeatId, font: String) -> Self {
+        Self { seat, font }
+    }
+
+    /// The seat this presentation belongs to.
+    pub fn seat(&self) -> &quake_contracts::identity::SeatId {
+        &self.seat
+    }
+
+    /// The bound font resource.
+    pub fn font(&self) -> &str {
+        &self.font
+    }
+
+    /// Lays out text with the bound font's advance resolver.
+    pub fn layout(
+        &self,
+        options: &LayoutOptions,
+        resolve: &dyn Fn(u32) -> (f64, f64, f64),
+    ) -> Result<TextLayout, String> {
+        layout_text(options, resolve)
+    }
+
+    /// Lays out and draws, refusing a different seat's sink.
+    pub fn draw(
+        &self,
+        draw_seat: &quake_contracts::identity::SeatId,
+        sink: &mut TextCommandSink,
+        space: CoordinateSpace,
+        options: &LayoutOptions,
+        origin_x: f64,
+        origin_y: f64,
+        shadow_offset: f64,
+        picture: &PictureAsset,
+        resolve: &dyn Fn(u32) -> (f64, f64, f64),
+        uv_of: &dyn Fn(usize, usize, &PlacedCell) -> UvRect,
+        visible_of: &dyn Fn(usize, usize, &PlacedCell) -> bool,
+    ) -> Result<TextLayout, String> {
+        if !self.seat.equals(draw_seat) {
+            return Err("Text presentation belongs to a different seat".to_string());
+        }
+        let layout = self.layout(options, resolve)?;
+        draw_text_layout(
+            sink,
+            space,
+            &layout,
+            origin_x,
+            origin_y,
+            shadow_offset,
+            picture,
+            uv_of,
+            visible_of,
+        );
+        Ok(layout)
+    }
+}

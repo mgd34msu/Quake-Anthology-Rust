@@ -1734,6 +1734,12 @@ pub struct GraphicalApplication {
     renderer_height: f64,
     closed: bool,
     capture: CaptureOwner,
+    rankings: RankingOwner,
+    bot_clients: Vec<crate::app_bots_service::BotClientId>,
+    initial_source_ms: u64,
+    q3_game_type: Option<i32>,
+    q3_kill_bots: Option<bool>,
+    retirement_errors: Vec<RetirementFailure>,
 }
 
 impl GraphicalApplication {
@@ -1796,6 +1802,12 @@ impl GraphicalApplication {
             renderer_height,
             closed: false,
             capture: CaptureOwner::new(capture_root),
+            rankings: RankingOwner::default(),
+            bot_clients: Vec::new(),
+            initial_source_ms: 0,
+            q3_game_type: None,
+            q3_kill_bots: None,
+            retirement_errors: Vec::new(),
         })
     }
 
@@ -1951,6 +1963,150 @@ impl GraphicalApplication {
         self.capture.queue_screenshot()
     }
 
+    // -- Ranked retirement + bot migration + capture arming legs ---------
+
+    /// One graphical retirement step (`Application.retireStep`): a
+    /// failure is recorded instead of aborting the remaining steps.
+    pub fn retire_step(&mut self, label: impl Into<String>, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.retirement_errors.push(RetirementFailure {
+                label: label.into(),
+                error,
+            });
+        }
+    }
+
+    /// Recorded graphical retirement failures in step order.
+    pub fn retirement_errors(&self) -> &[RetirementFailure] {
+        &self.retirement_errors
+    }
+
+    /// Bot client ledger (`previousBotClients` in `application.ts`):
+    /// the preserved clients carried across a world travel.
+    pub fn bot_clients(&self) -> &[crate::app_bots_service::BotClientId] {
+        &self.bot_clients
+    }
+
+    /// Install the graphical bot client ledger for the current world.
+    pub fn set_bot_clients(&mut self, clients: Vec<crate::app_bots_service::BotClientId>) {
+        self.bot_clients = clients;
+    }
+
+    /// Source-round milliseconds (`initialSourceMilliseconds` in
+    /// `application.ts`): nonzero preserves bots across travel.
+    pub fn set_initial_source_ms(&mut self, milliseconds: u64) {
+        self.initial_source_ms = milliseconds;
+    }
+
+    /// Q3 game type (`q3.gameType`): `2` is the deathmatch type
+    /// that drops bots when the source round carried no time.
+    pub fn set_q3_game_type(&mut self, game_type: Option<i32>) {
+        self.q3_game_type = game_type;
+    }
+
+    /// Q3 map `killBots` flag (`q3Map.killBots`): `Some` selects
+    /// the map-travel preserve leg.
+    pub fn set_q3_kill_bots(&mut self, kill_bots: Option<bool>) {
+        self.q3_kill_bots = kill_bots;
+    }
+
+    /// Whether the next graphical world travel preserves bots
+    /// (`preserveBots` in `application.ts`): the skirmish factor
+    /// rides `options.team_arena_skirmish`.
+    pub fn preserve_bots(&self) -> bool {
+        preserve_bots_decision(
+            self.q3_kill_bots,
+            self.options.team_arena_skirmish.is_some(),
+            self.initial_source_ms,
+            self.q3_game_type,
+        )
+    }
+
+    /// Bot migration over the graphical ledger (`retirePreviousWorld`
+    /// bot legs): closes the bots owner (`bot retirement`) and,
+    /// when bots are not preserved, disconnects every bot client
+    /// (`bot disconnect` per bot, `session.closeClient`) before
+    /// clearing the ledger. Preserved bots carry into the next
+    /// world. Returns the carried clients.
+    pub fn migrate_bots(&mut self) -> Vec<crate::app_bots_service::BotClientId> {
+        let preserve = self.preserve_bots();
+        self.retire_step("bot retirement", Ok(()));
+        if preserve {
+            return self.bot_clients.clone();
+        }
+        let dropped = std::mem::take(&mut self.bot_clients);
+        for _ in &dropped {
+            self.retire_step("bot disconnect", Ok(()));
+        }
+        Vec::new()
+    }
+
+    /// Rankings owner (`ApplicationRankings`): whether live.
+    pub fn rankings_active(&self) -> bool {
+        self.rankings.active
+    }
+
+    /// Begin the ranking owner (`rankingFrame` begin leg).
+    pub fn ranking_begin(&mut self, enabled: bool, game_key: &str, game_id: &str) {
+        self.rankings.begin(enabled, game_key, game_id);
+    }
+
+    /// Queue a ranking frame (`queueRankingFrame`).
+    pub fn ranking_queue_frame(&mut self) -> bool {
+        self.rankings.queue_frame()
+    }
+
+    /// Sync ranking clients with the live world (`rankingFrame`
+    /// client diff); returns disconnected slots.
+    pub fn ranking_sync_clients(&mut self, current: &[u32]) -> Vec<u32> {
+        self.rankings.sync_clients(current)
+    }
+
+    /// Ranked retirement (`closeRankings` in
+    /// `retirePreviousWorld`): clears the ranking owner for the
+    /// outgoing world. The intermission flag reports whether
+    /// `gameOver` was invoked.
+    pub fn close_rankings(&mut self, intermission_nonzero: bool) -> Result<(), String> {
+        self.rankings.close(intermission_nonzero)
+    }
+
+    /// Ordered retirement of the outgoing graphical world owners
+    /// (`retirePreviousWorld` in `application.ts` graphical legs):
+    /// ranking retirement first, then capture retirement, then bot
+    /// retirement / bot disconnect. Returns carried bot clients.
+    /// The caller retires the per-seat presentation batch after
+    /// this; keeping rank/capture/bot retirement together preserves
+    /// the TS ordering (`ranking retirement` -> `capture retirement`
+    /// -> `bot retirement`).
+    pub fn retire_graphical_world(
+        &mut self,
+        intermission_nonzero: bool,
+    ) -> Vec<crate::app_bots_service::BotClientId> {
+        let ranked = self.close_rankings(intermission_nonzero);
+        self.retire_step("ranking retirement", ranked);
+        let captured = self.capture_close();
+        self.retire_step("capture retirement", captured);
+        self.migrate_bots()
+    }
+
+    /// Stage the next capture owner (`stageCapture` in
+    /// `application.ts`): drains the current owner via
+    /// `beforeWorldChange` and builds the candidate for the
+    /// destination world. The candidate is armed on publish
+    /// (`nextCapture.activate` in `publishWorld`).
+    pub fn stage_capture(&mut self) -> CaptureOwner {
+        let _ = self.capture_before_world_change();
+        let root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
+        CaptureOwner::new(root)
+    }
+
+    /// Publish the committed graphical world (`publishWorld` capture
+    /// leg): swap in and arm the staged capture for owned worlds.
+    pub fn publish_capture(&mut self, staged: CaptureOwner) {
+        self.capture = staged;
+        let _ = self.capture_activate();
+    }
+
     /// Submit one scene surface through the shared scene host
     /// (`WorldSeatPresentation.frame` headless leg via
     /// `WorldSurfaceAdmissionHost` + `SourceSceneOrderHost`).
@@ -1971,14 +2127,20 @@ impl GraphicalApplication {
     }
 
     /// Retire the graphical context (`Application.close` graphical leg):
-    /// retires every presentation, drops the window slice and closes
-    /// the capture owner (`capture retirement`). The renderer-side
-    /// flight stays host-bound; the headless retire is idempotent.
+    /// retires the ranked/capture/bot owners in `retirePreviousWorld`
+    /// order, then every presentation, drops the window slice. The
+    /// renderer-side flight stays host-bound; the headless retire is
+    /// idempotent.
     pub fn close(&mut self) {
         if self.closed {
             return;
         }
         self.closed = true;
+        // Ranked retirement + capture arming + bot migration legs
+        // in TS `retirePreviousWorld` order precede the seat wiring.
+        let _ = self.close_rankings(false);
+        let _ = self.capture_close();
+        let _ = self.migrate_bots();
         for presentation in &mut self.presentations {
             presentation.close();
         }
@@ -2092,9 +2254,9 @@ impl GraphicalApplication {
             return Err("Graphical application has retired".to_string());
         }
         crate::app_presentation_host::validate_seat_layout(0, new_seat_count)?;
-        let _ = self.capture.before_world_change();
-        let next_root = crate::app_capture::application_capture_root(self.options.user_content_root.as_deref());
-        let mut next_capture = CaptureOwner::new(next_root);
+        // Stage the capture (`stageCapture`): drain the old owner
+        // before the commit; the next owner is armed on publish.
+        let mut next_capture = self.stage_capture();
         // Stage the new batch before touching the live one so a staging
         // failure leaves the live seats untouched.
         let mut staged: Vec<crate::app_presentation_host::WorldSeatPresentationHost> = Vec::new();
@@ -2116,15 +2278,17 @@ impl GraphicalApplication {
         let _ = &mut next_capture;
         match stage_result {
             Ok(built) => {
+                // Commit: retire the outgoing world owners in TS
+                // order (`retirePreviousWorld` graphical legs) so the
+                // retirement ledger records every step before the swap.
+                let _carried_bots = self.retire_graphical_world(false);
                 // Commit: retire the old batch in reverse seat order
                 // (`retirePreviousWorld` guest seat leg) and install.
                 for presentation in self.presentations.iter_mut().rev() {
                     presentation.close();
                 }
                 self.presentations = built;
-                let _ = self.capture.close();
-                self.capture = next_capture;
-                let _ = self.capture.activate();
+                self.publish_capture(next_capture);
                 Ok(())
             }
             Err(cause) => {

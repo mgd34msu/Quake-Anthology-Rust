@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Quake II classic save folder reading.
-//! Port of the read half of `src/persistence/q2-save-folder.ts`
-//! (`readQ2ClassicFolder`, `q2ClassicFolderHeader`). The latched-cvar
-//! write path (`q2LatchedCvars`, `q2ClassicFolder`) needs the full cvar
-//! registry save-state and lands later.
+//! Quake II classic save folder reading and writing.
+//! Port of `src/persistence/q2-save-folder.ts` (`readQ2ClassicFolder`,
+//! `q2ClassicFolder`, `q2LatchedCvars`, `q2ClassicFolderHeader`,
+//! `q2FilesDigest`). The latched-cvar write path reads the cvar
+//! registry checkpoint's save-state records directly (the TS
+//! `CvarRegistry` round-trip); the `q2LatchedCvars` kernel here is
+//! the order/flag filter over those records.
 
 use crate::q2_containers::{
-    classic_portals_from, decode_q2_classic_level_metadata, decode_q2_classic_server, Q2LevelMetadata, SavedCvar,
+    classic_portal_bytes, classic_portals_from, decode_q2_classic_level_metadata,
+    decode_q2_classic_server, encode_q2_classic_level_metadata, encode_q2_classic_server,
+    Q2ClassicServerSave, Q2LevelMetadata, SavedCvar,
 };
-use crate::q2_slot_name::{parse_q2_map_command, q2_level_name};
+use crate::q2_slot_name::{parse_q2_map_command, q2_level_name, q2_save_comment};
 use crate::save_value::{decode_checkpoint_value, SaveFormatError};
 
 /// One visited level: map, level bytes, configstrings and portals.
@@ -54,9 +58,28 @@ fn err(path: &str, message: &str) -> SaveFormatError {
 /// `q2LatchedCvars`: SV_WriteServerFile's latched variables from a
 /// cvar registry checkpoint, newest registration first.
 pub fn q2_latched_cvars(record: &[u8]) -> Result<Vec<SavedCvar>, SaveFormatError> {
+    q2_latched_cvars_for_dialect(record, "q2-rerelease")
+}
+
+/// `q2LatchedCvars` for the classic dialect (`q2ClassicFolder` passes
+/// `"q2-classic"`).
+pub fn q2_latched_cvars_classic(record: &[u8]) -> Result<Vec<SavedCvar>, SaveFormatError> {
+    q2_latched_cvars_for_dialect(record, "q2-classic")
+}
+
+/// `q2LatchedCvars` over a registry checkpoint for one dialect:
+/// `restoreSaveState` checks the recorded dialect literally, then
+/// `canonicalSnapshots(Q2CvarFlag.Latch)` filters the latched flag.
+pub fn q2_latched_cvars_for_dialect(
+    record: &[u8],
+    dialect: &str,
+) -> Result<Vec<SavedCvar>, SaveFormatError> {
     let value = decode_checkpoint_value(record)?;
-    if value.get("dialect").and_then(|dialect| dialect.as_str()) != Some("q2-rerelease") {
-        return Err(err("q2.save", "save cvars do not record the q2-rerelease dialect"));
+    if value.get("dialect").and_then(|value| value.as_str()) != Some(dialect) {
+        return Err(err(
+            "q2.save",
+            &format!("save cvars do not record the {dialect} dialect"),
+        ));
     }
     let variables = value
         .get("variables")
@@ -205,6 +228,149 @@ pub fn q2_classic_folder_header(server_bytes: &[u8]) -> Result<Q2ClassicFolderHe
         spawn_point: resume.spawn_point,
         autosave: server.comment.starts_with("ENTERING "),
     })
+}
+
+/// `CS_NAME`: the level's display name, which the original puts in the
+/// save slot's comment.
+pub const CS_NAME: usize = 0;
+
+/// SV_WriteServerFile prints `Cvar too long` and skips a pair that
+/// does not fit its 128 byte fields (`fitsClassicCvar`).
+pub fn fits_classic_cvar(cvar: &SavedCvar) -> bool {
+    cvar.name.chars().count() < 127 && cvar.value.chars().count() < 127
+}
+
+/// Save-folder clock (`Date` in `q2ClassicFolderContext`, reduced to
+/// the calendar fields `q2SaveComment` prints).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q2ClassicFolderClock {
+    /// Local hour.
+    pub hour: u32,
+    /// Local minute.
+    pub minute: u32,
+    /// 1-based month.
+    pub month: u32,
+    /// Day of month.
+    pub day: u32,
+}
+
+/// `Q2ClassicFolderContext`: the map command to resume from plus the
+/// save time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q2ClassicFolderContext {
+    /// The map command to resume from (current map + spawn point).
+    pub map_command: String,
+    /// The save time.
+    pub clock: Q2ClassicFolderClock,
+}
+
+use crate::q2_classic_guest::Q2ClassicOriginalSave as GuestClassicSave;
+
+fn level_files(
+    files: &mut Vec<(String, Vec<u8>)>,
+    map: &str,
+    level: &[u8],
+    configstrings: &[(usize, String)],
+    portals: &[(usize, bool)],
+) -> Result<(), SaveFormatError> {
+    let name = q2_level_name(map).map_err(|message| err("q2.save", &message))?;
+    files.push((format!("{name}.sav"), level.to_vec()));
+    files.push((
+        format!("{name}.sv2"),
+        encode_q2_classic_level_metadata(&Q2LevelMetadata {
+            configstrings: configstrings.to_vec(),
+            portal_bytes: classic_portal_bytes(portals)?,
+        })?,
+    ));
+    Ok(())
+}
+
+/// SV_WriteServerFile plus the per-level files of `current/`
+/// (`q2ClassicFolder`). An autosave taken on entering a level carries
+/// no file for that level, because the original has not written one.
+pub fn q2_classic_folder(
+    save: &GuestClassicSave,
+    context: &Q2ClassicFolderContext,
+) -> Result<Vec<(String, Vec<u8>)>, SaveFormatError> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let level_name = save
+        .server
+        .configstrings
+        .iter()
+        .find(|(index, _)| *index as usize == CS_NAME)
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let comment = q2_save_comment(
+        &level_name,
+        save.autosave,
+        context.clock.hour,
+        context.clock.minute,
+        context.clock.month,
+        context.clock.day,
+    );
+    let latched = q2_latched_cvars_classic(&save.server.cvars)?
+        .into_iter()
+        .filter(fits_classic_cvar)
+        .collect();
+    files.push((
+        "server.ssv".to_string(),
+        encode_q2_classic_server(&Q2ClassicServerSave {
+            comment,
+            map_command: context.map_command.clone(),
+            cvars: latched,
+        })?,
+    ));
+    files.push(("game.ssv".to_string(), save.game.clone()));
+    let server_configstrings: Vec<(usize, String)> = save
+        .server
+        .configstrings
+        .iter()
+        .map(|(index, value)| (*index as usize, value.clone()))
+        .collect();
+    let server_portals: Vec<(usize, bool)> = save
+        .server
+        .portals
+        .iter()
+        .map(|(portal, open)| (*portal as usize, *open))
+        .collect();
+    if let Some(level) = &save.level {
+        level_files(&mut files, &save.map, level, &server_configstrings, &server_portals)?;
+    }
+    for visited in &save.visited_levels {
+        let configstrings: Vec<(usize, String)> = visited
+            .configstrings
+            .iter()
+            .map(|(index, value)| (*index as usize, value.clone()))
+            .collect();
+        let portals: Vec<(usize, bool)> = visited
+            .portals
+            .iter()
+            .map(|(portal, open)| (*portal as usize, *open))
+            .collect();
+        level_files(&mut files, &visited.map, &visited.level, &configstrings, &portals)?;
+    }
+    Ok(files)
+}
+
+/// Identity of a set of original files (`q2FilesDigest`): names
+/// compared without case, as the original's file system does. Each
+/// file contributes its lowercase name, a NUL, its length as u32 LE,
+/// then its bytes.
+pub fn q2_files_digest(files: &[(String, Vec<u8>)]) -> [u8; 32] {
+    let mut names: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    names.sort_by(|left, right| {
+        left.0
+            .to_lowercase()
+            .cmp(&right.0.to_lowercase())
+    });
+    let mut stream = Vec::new();
+    for (name, bytes) in names {
+        stream.extend_from_slice(name.to_lowercase().as_bytes());
+        stream.push(0);
+        stream.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        stream.extend_from_slice(bytes);
+    }
+    quake_foundation::sha256(&stream)
 }
 
 #[cfg(test)]

@@ -296,3 +296,5 @@ pub mod app_remote_seat_source;
 pub mod app_seat_hud_state;
 pub mod app_selected_weapon;
 pub mod app_startup_saves;
+pub mod net_q2_guest_hosts;
+pub mod sim_monster_navigation;

@@ -100,12 +100,23 @@ pub fn next_dynamic_slot(max_clients: i32) -> i32 {
 /// callback dispatch, spawn dispatch, and time-ordered think scheduling.
 /// Port of the live core in `entity-services.ts` / `runtime.ts` /
 /// `spawns.ts` reachable without the world/guest crates (this crate does
-/// not depend on them). World/host effects go through
-/// [`Q1FoundationHost`]: the default implementations fail closed with a
-/// named error; wiring a real `quake-world` host is an orchestrator
-/// remainder. Domain callbacks/spawns owned by sibling workers
-/// (movers/pickups/weapons) plug in through `domain_registrars` and
-/// `mover_spawn_hooks` without this file touching their kernels.
+/// not depend on them).
+///
+/// The foundation-owned host service bodies live here as methods on
+/// [`Q1EntityServices`]: `trace` (segment vs installed actor hulls —
+/// the crate's own hull data; world BSP stays a
+/// [`Q1FoundationHost`] remainder), the bodies table
+/// (`body_state`/`write_body` over the actor body), live
+/// health/armor sync (`health`/`set_health`, `armor`/`set_armor`,
+/// `can_take_damage`, `apply_damage`), and inventory grants
+/// (`give_pickup`: item/ammo/health/armor application over the
+/// crate's `inv:*` and armor ledgers, mirroring
+/// `pickups.ts` `givePickup`/`pickupTouch`). World/host effects go
+/// through [`Q1FoundationHost`]: the default implementations fail
+/// closed with a named error; wiring a real `quake-world` host is an
+/// orchestrator remainder. Domain callbacks/spawns owned by sibling
+/// workers (movers/pickups/weapons) plug in through `domain_registrars`
+/// and `mover_spawn_hooks` without this file touching their kernels.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -132,6 +143,20 @@ pub struct Q1HostEvent {
     pub detail: String,
     pub token: Option<u64>,
     pub at: [f64; 3],
+}
+
+/// Foundation-owned trace result over installed actor hulls. The
+/// ownable subset of TS `Q1Trace` (`src/content/q1/foundation/types.ts`):
+/// segment vs actor AABB `[origin+bounds_min, origin+bounds_max]`.
+/// `sky`/`inOpen`/`inWater` need world contents and stay a host
+/// remainder (no map geometry is installed in this crate).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q1Trace {
+    pub fraction: f64,
+    pub end: [f64; 3],
+    pub normal: [f64; 3],
+    pub actor: Option<u64>,
+    pub start_solid: bool,
 }
 
 /// Minimal host seam replacing TS `Q1FoundationHost`. Fails closed by
@@ -774,6 +799,690 @@ impl Q1EntityServices {
             }
         }
         Ok(())
+    }
+
+    // --- Foundation-owned host service bodies (`entity-services.ts`
+    // --- `host.trace`/`bodies`/`combat`/`inventory` over actor data
+    // --- this crate owns; world BSP / external authority stays a
+    // --- `Q1FoundationHost` remainder).
+
+    /// Body-table state (`BodyState` in `world/actors/body.ts`):
+    /// origin, angles, velocity and bounds for one actor.
+    pub fn body_state(
+        &self,
+        token: u64,
+    ) -> Option<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3])> {
+        self.entity(token)
+            .map(|e| (e.origin, e.angles, e.velocity, e.bounds_min, e.bounds_max))
+    }
+
+    /// Body-table write (`BodyTable.write`): replace the actor body.
+    pub fn write_body(
+        &mut self,
+        token: u64,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        velocity: [f64; 3],
+        bounds_min: [f64; 3],
+        bounds_max: [f64; 3],
+    ) {
+        if let Some(actor) = self.entity_mut(token) {
+            actor.origin = origin;
+            actor.angles = angles;
+            actor.velocity = velocity;
+            actor.bounds_min = bounds_min;
+            actor.bounds_max = bounds_max;
+        }
+    }
+
+    /// Live health (`combat.read(actor)?.health`): `fields["health"]`
+    /// when present, else the authored max cap (`combat.create`
+    /// initializes health from `maxHealth`). Missing actors read 0.
+    pub fn health(&self, token: u64) -> f64 {
+        match self.entity(token) {
+            None => 0.0,
+            Some(actor) => {
+                if actor.fields.contains_key("health") {
+                    actor.number("health")
+                } else {
+                    actor.max_health
+                }
+            }
+        }
+    }
+
+    /// Write live health in the crate's field ledger and emit the
+    /// `health` event the live registers observe.
+    pub fn set_health(&mut self, token: u64, health: f64) {
+        if !self.contains(token) {
+            return;
+        }
+        let at = self.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        if let Some(actor) = self.entity_mut(token) {
+            actor.fields.insert("health".to_string(), format!("{health}"));
+        }
+        self.host.emit(&Q1HostEvent {
+            kind: "health".to_string(),
+            detail: format!("{health}"),
+            token: Some(token),
+            at,
+        });
+    }
+
+    /// Live armor (`armor_points`, `armor_absorption` fields): the
+    /// regular-armor ledger the live registers read.
+    pub fn armor(&self, token: u64) -> (f64, f64) {
+        match self.entity(token) {
+            None => (0.0, 0.0),
+            Some(actor) => (
+                actor.number("armor_points"),
+                actor.number("armor_absorption"),
+            ),
+        }
+    }
+
+    /// Write live armor and emit the `armor` event.
+    pub fn set_armor(&mut self, token: u64, points: f64, absorption: f64) {
+        if !self.contains(token) {
+            return;
+        }
+        let at = self.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        if let Some(actor) = self.entity_mut(token) {
+            actor.fields.insert("armor_points".to_string(), format!("{points}"));
+            actor
+                .fields
+                .insert("armor_absorption".to_string(), format!("{absorption}"));
+        }
+        self.host.emit(&Q1HostEvent {
+            kind: "armor".to_string(),
+            detail: format!("{absorption}"),
+            token: Some(token),
+            at,
+        });
+    }
+
+    /// `canTakeDamage`: the actor's damageable flag.
+    pub fn can_take_damage(&self, token: u64) -> bool {
+        self.entity(token).map(|e| e.damageable).unwrap_or(false)
+    }
+
+    /// BSP trace over installed entity hulls (`host.trace` over this
+    /// crate's own hull data): segment vs actor AABB
+    /// `[origin+bounds_min, origin+bounds_max]`, closest first.
+    /// `ignore` skips one actor; `monsters=false` skips monster
+    /// actors. Triggers and non-solid actors never block.
+    pub fn trace(
+        &self,
+        start: [f64; 3],
+        end: [f64; 3],
+        ignore: Option<u64>,
+        monsters: bool,
+    ) -> Q1Trace {
+        let f = crate::q1_entity::f;
+        let delta = [f(end[0] - start[0]), f(end[1] - start[1]), f(end[2] - start[2])];
+        let mut best = Q1Trace {
+            fraction: 1.0,
+            end,
+            normal: [0.0, 0.0, 0.0],
+            actor: None,
+            start_solid: false,
+        };
+        for actor in &self.entities {
+            if Some(actor.token) == ignore {
+                continue;
+            }
+            if actor.solid == "none" || actor.solid == "trigger" {
+                continue;
+            }
+            if !monsters && actor.is_monster() {
+                continue;
+            }
+            let min = [
+                f(actor.origin[0] + actor.bounds_min[0]),
+                f(actor.origin[1] + actor.bounds_min[1]),
+                f(actor.origin[2] + actor.bounds_min[2]),
+            ];
+            let max = [
+                f(actor.origin[0] + actor.bounds_max[0]),
+                f(actor.origin[1] + actor.bounds_max[1]),
+                f(actor.origin[2] + actor.bounds_max[2]),
+            ];
+            let mut t_near = f64::NEG_INFINITY;
+            let mut t_far = f64::INFINITY;
+            let mut axis = 0usize;
+            let mut blocked = false;
+            for i in 0..3 {
+                let d = delta[i];
+                if d == 0.0 {
+                    if start[i] < min[i] || start[i] > max[i] {
+                        blocked = true;
+                        break;
+                    }
+                    continue;
+                }
+                let mut a = f((min[i] - start[i]) / d);
+                let mut b = f((max[i] - start[i]) / d);
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if a > t_near {
+                    t_near = a;
+                    axis = i;
+                }
+                if b < t_far {
+                    t_far = b;
+                }
+                if t_near > t_far {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked || t_far < 0.0 {
+                continue;
+            }
+            if t_near <= 0.0 {
+                return Q1Trace {
+                    fraction: 0.0,
+                    end: start,
+                    normal: [0.0, 0.0, 0.0],
+                    actor: Some(actor.token),
+                    start_solid: true,
+                };
+            }
+            if t_near >= best.fraction {
+                continue;
+            }
+            let mut normal = [0.0, 0.0, 0.0];
+            normal[axis] = if delta[axis] > 0.0 { -1.0 } else { 1.0 };
+            best = Q1Trace {
+                fraction: t_near,
+                end: [
+                    f(start[0] + delta[0] * t_near),
+                    f(start[1] + delta[1] * t_near),
+                    f(start[2] + delta[2] * t_near),
+                ],
+                normal,
+                actor: Some(actor.token),
+                start_solid: false,
+            };
+        }
+        best
+    }
+
+    /// Line of sight over installed hulls (`canDamage`-style trace
+    /// fraction 1, monsters excluded).
+    pub fn line_of_sight(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        self.trace(from, to, None, false).fraction == 1.0
+    }
+
+    /// `canDamage`: five-point trace from the inflictor origin to
+    /// the target origin (push movers test their center), monsters
+    /// excluded — exactly the TS offsets.
+    pub fn can_damage(&self, target: u64, inflictor: u64) -> bool {
+        let Some(target_body) = self.entity(target) else {
+            return false;
+        };
+        let Some(inflictor_body) = self.entity(inflictor) else {
+            return false;
+        };
+        let push = target_body.movement == "push";
+        let destination = if push {
+            [
+                target_body.origin[0] + (target_body.bounds_min[0] + target_body.bounds_max[0]) * 0.5,
+                target_body.origin[1] + (target_body.bounds_min[1] + target_body.bounds_max[1]) * 0.5,
+                target_body.origin[2] + (target_body.bounds_min[2] + target_body.bounds_max[2]) * 0.5,
+            ]
+        } else {
+            target_body.origin
+        };
+        let source_origin = inflictor_body.origin;
+        let offsets: &[[f64; 3]] = if push {
+            &[[0.0, 0.0, 0.0]]
+        } else {
+            &[
+                [0.0, 0.0, 0.0],
+                [15.0, 15.0, 0.0],
+                [-15.0, -15.0, 0.0],
+                [-15.0, 15.0, 0.0],
+                [15.0, -15.0, 0.0],
+            ]
+        };
+        for offset in offsets {
+            let hit = self.trace(
+                source_origin,
+                [
+                    destination[0] + offset[0],
+                    destination[1] + offset[1],
+                    destination[2] + offset[2],
+                ],
+                Some(inflictor),
+                false,
+            );
+            if hit.fraction == 1.0 || hit.actor == Some(target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Foundation-local damage pipeline (`damage`/`canTakeDamage`
+    /// in `entity-services.ts`): gate, armor absorption, health
+    /// write, pain/die dispatch. `damage()` stays host-routed for
+    /// an externally wired combat authority; this body applies
+    /// against data the foundation owns (health/armor ledgers).
+    pub fn apply_damage(
+        &mut self,
+        target: u64,
+        inflictor: u64,
+        attacker: Option<u64>,
+        amount: f64,
+        death_type: &str,
+    ) -> Result<(), String> {
+        let _ = inflictor;
+        let _ = death_type;
+        if !self.contains(target) || !self.can_take_damage(target) {
+            return Ok(());
+        }
+        if !amount.is_finite() {
+            return Err("Damage and knockback must be finite".to_string());
+        }
+        let f = crate::q1_entity::f;
+        let amount = f(amount);
+        let (mut points, absorption) = self.armor(target);
+        let mut take = amount;
+        if points > 0.0 && absorption > 0.0 {
+            let mut save = f(take * absorption);
+            let cap = f(points * absorption);
+            if save > cap {
+                save = cap;
+            }
+            take = f(take - save);
+            if take < 0.0 {
+                take = 0.0;
+            }
+            points = f(points - f(save / absorption));
+            if points < 0.0 {
+                points = 0.0;
+            }
+            self.set_armor(target, points, absorption);
+        }
+        let new_health = f(self.health(target) - take);
+        let died = new_health <= 0.0;
+        // TS die binding clamps lethal health at -99.
+        let final_health = if died && new_health < -99.0 {
+            -99.0
+        } else {
+            new_health
+        };
+        self.set_health(target, final_health);
+        let at = self.entity(target).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+        self.host.emit(&Q1HostEvent {
+            kind: "damage".to_string(),
+            detail: format!("{amount}"),
+            token: Some(target),
+            at,
+        });
+        if died {
+            self.dispatch_die(target, attacker)
+        } else if take > 0.0 {
+            self.dispatch_pain(target, attacker, take)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `givePickup` grant layer (`pickups.ts` `givePickup` →
+    /// `pickupTouch` → `definition.take`): item/ammo/health/armor
+    /// application over the crate's `inv:*` and armor ledgers.
+    /// Returns `false` for classnames the foundation does not define
+    /// as pickups (including `weapon_axe`/`weapon_shotgun`, which
+    /// the TS `pickupDefinition` excludes); `true` once a defined
+    /// pickup was handled (a dead player or a refusal still counts
+    /// as handled, per `givePickup`). Respawn arms `SUB_regen`
+    /// only when the pickup callbacks are registered.
+    pub fn give_pickup(&mut self, item: u64, player: u64) -> Result<bool, String> {
+        let (classname, spawnflags, origin) = match self.entity(item) {
+            None => return Ok(false),
+            Some(e) => (e.classname.clone(), e.spawnflags as i32, e.origin),
+        };
+        let known = matches!(
+            classname.as_str(),
+            "item_health"
+                | "item_armor1"
+                | "item_armor2"
+                | "item_armorInv"
+                | "item_weapon"
+                | "item_shells"
+                | "item_spikes"
+                | "item_rockets"
+                | "item_cells"
+                | "item_key1"
+                | "item_key2"
+                | "item_backpack"
+                | "item_artifact_invulnerability"
+                | "item_artifact_invisibility"
+                | "item_artifact_envirosuit"
+                | "item_artifact_super_damage"
+                | "weapon_supershotgun"
+                | "weapon_nailgun"
+                | "weapon_supernailgun"
+                | "weapon_grenadelauncher"
+                | "weapon_rocketlauncher"
+                | "weapon_lightning"
+        );
+        if !known {
+            return Ok(false);
+        }
+        // `pickupPlayer`: a dead player takes nothing.
+        if self.health(player) <= 0.0 {
+            return Ok(true);
+        }
+        if classname == "item_backpack" {
+            let (shells, nails, rockets, cells, weapon) = {
+                let actor = self.entity(item);
+                let number = |key: &str| actor.map(|e| e.number(key) as i32).unwrap_or(0);
+                (
+                    number("pack:shells"),
+                    number("pack:nails"),
+                    number("pack:rockets"),
+                    number("pack:cells"),
+                    actor.map(|e| e.text("pack:weapon")).unwrap_or_default(),
+                )
+            };
+            for (item_id, count) in [
+                ("q1:ammo/shells", shells),
+                ("q1:ammo/nails", nails),
+                ("q1:ammo/rockets", rockets),
+                ("q1:ammo/cells", cells),
+            ] {
+                if count != 0 {
+                    crate::q1_spawns2::inv_give(self, player, item_id, count);
+                }
+            }
+            if !weapon.is_empty()
+                && crate::q1_pickups2::weapon_rank(&weapon) != usize::MAX
+            {
+                crate::q1_spawns2::inv_give(self, player, &format!("q1:weapon/{weapon}"), 1);
+            }
+            self.pickup_sound(item, "weapons/lock4.wav", origin);
+            self.pickup_effect(item, origin);
+            self.remove(item)?;
+            return Ok(true);
+        }
+        if classname == "item_health" {
+            let big = (spawnflags & 1) != 0;
+            let mega = !big && (spawnflags & 2) != 0;
+            let amount = if big { 15.0 } else if mega { 100.0 } else { 25.0 };
+            // MG3's 500 mega cap has no flag on this crate; 250 stands.
+            let cap = if mega {
+                crate::q1_pickups2::MEGA_CAP as f64
+            } else {
+                self.entity(player).map(|e| e.max_health).unwrap_or(0.0)
+            };
+            if self.health(player) < cap {
+                let hi = self.health(player);
+                self.set_health(player, (hi + amount).min(cap));
+                self.pickup_message(player, "$qc_item_health");
+                self.pickup_sound(
+                    item,
+                    if big {
+                        "items/r_item1.wav"
+                    } else if mega {
+                        "items/r_item2.wav"
+                    } else {
+                        "items/health1.wav"
+                    },
+                    origin,
+                );
+                self.pickup_effect(item, origin);
+                // Classic mega arms `health_rot` instead of `SUB_regen`.
+                let rot = mega && !self.edition_rerelease && self.named.contains("health_rot");
+                if rot {
+                    self.pickup_consume(item, crate::q1_pickups2::RESPAWN_NEVER, false);
+                    if let Some(actor) = self.entity_mut(item) {
+                        actor.owner = Some(player);
+                    }
+                    self.schedule(item, crate::q1_pickups2::MEGA_ROTATE_DELAY, "health_rot");
+                } else {
+                    self.pickup_consume(item, if mega { crate::q1_pickups2::RESPAWN_MEGA } else { crate::q1_pickups2::RESPAWN_HEALTH }, false);
+                }
+                self.use_targets(item, Some(player))?;
+            }
+            return Ok(true);
+        }
+        if let Some((absorption, points, _skin)) = crate::q1_pickups2::ARMORS
+            .iter()
+            .find(|(id, _, _, _)| *id == classname)
+            .map(|(_, absorption, points, skin)| (*absorption, *points, *skin))
+        {
+            let (armor_points, armor_absorption) = self.armor(player);
+            let effective = armor_points * armor_absorption;
+            if !crate::q1_pickups2::armor_refused(effective, absorption, points) {
+                self.set_armor(player, points as f64, absorption);
+                self.pickup_message(player, "$qc_item_armor");
+                self.pickup_sound(item, "items/armor1.wav", origin);
+                self.pickup_effect(item, origin);
+                self.pickup_consume(item, crate::q1_pickups2::RESPAWN_ARMOR, false);
+                self.use_targets(item, Some(player))?;
+            }
+            return Ok(true);
+        }
+        if let Some(weapon) = classname.strip_prefix("weapon_") {
+            let owned =
+                crate::q1_spawns2::inv_count(self, player, &format!("q1:weapon/{weapon}")) > 0;
+            let leave = crate::q1_pickups::weapon_leave(self.coop, self.deathmatch);
+            if leave && owned {
+                return Ok(true);
+            }
+            crate::q1_spawns2::inv_give(self, player, &format!("q1:weapon/{weapon}"), 1);
+            if let Some(ammo) = ammo_item(weapon) {
+                crate::q1_spawns2::inv_give(
+                    self,
+                    player,
+                    ammo,
+                    crate::q1_pickups2::weapon_offer_amount(weapon),
+                );
+            }
+            let mode = self
+                .entity(player)
+                .map(|e| e.text("autoSwitch"))
+                .unwrap_or_default();
+            let mode = if mode.is_empty() { "always" } else { mode.as_str() };
+            if crate::q1_pickups2::auto_switch(mode, owned) {
+                let current = self
+                    .entity(player)
+                    .map(|e| e.text("weapon"))
+                    .unwrap_or_else(|| "shotgun".to_string());
+                let current = if current.is_empty() {
+                    "shotgun".to_string()
+                } else {
+                    current
+                };
+                let selection = if self.deathmatch == 0 { "always" } else { "better" };
+                if crate::q1_pickups2::should_select(
+                    selection,
+                    crate::q1_pickups2::weapon_rank(weapon),
+                    crate::q1_pickups2::weapon_rank(&current),
+                ) {
+                    crate::q1_selection::select_weapon_live(self, player, weapon);
+                }
+            }
+            self.pickup_message(player, "$qc_got_item");
+            self.pickup_sound(item, "weapons/pkup.wav", origin);
+            self.pickup_effect(item, origin);
+            if leave {
+                // LEAVE: the weapon stays; no hide/respawn/targets.
+                return Ok(true);
+            }
+            self.pickup_consume(item, crate::q1_pickups2::RESPAWN_WEAPON, false);
+            self.use_targets(item, Some(player))?;
+            return Ok(true);
+        }
+        // Ammo: `item_weapon` carries the precedence rockets > nails >
+        // shells; `big` is the `item_weapon` bit 8 (TS).
+        let big = if classname == "item_weapon" {
+            (spawnflags & 8) != 0
+        } else {
+            (spawnflags & 1) != 0
+        };
+        let ammo_kind: Option<&str> = match classname.as_str() {
+            "item_weapon" => {
+                if (spawnflags & 2) != 0 {
+                    Some("rockets")
+                } else if (spawnflags & 4) != 0 {
+                    Some("nails")
+                } else if (spawnflags & 1) != 0 {
+                    Some("shells")
+                } else {
+                    None
+                }
+            }
+            "item_shells" => Some("shells"),
+            "item_spikes" => Some("nails"),
+            "item_rockets" => Some("rockets"),
+            "item_cells" => Some("cells"),
+            _ => None,
+        };
+        if let Some(kind) = ammo_kind {
+            let ammo_item_id = match kind {
+                "shells" => "q1:ammo/shells",
+                "nails" => "q1:ammo/nails",
+                "rockets" => "q1:ammo/rockets",
+                _ => "q1:ammo/cells",
+            };
+            // MG3 cell amounts have no flag on this crate; base table stands.
+            let amount = crate::q1_pickups2::ammo_amount(kind, big, false).unwrap_or(0);
+            crate::q1_spawns2::inv_give(self, player, ammo_item_id, amount);
+            let message = match classname.as_str() {
+                "item_shells" => Some("$qc_shells"),
+                "item_spikes" => Some("$qc_nails"),
+                "item_rockets" => Some("$qc_rockets"),
+                "item_cells" => Some("$qc_cells"),
+                _ => None,
+            };
+            if message.is_some() {
+                self.pickup_message(player, "$qc_got_item");
+            }
+            self.pickup_sound(item, "weapons/lock4.wav", origin);
+            self.pickup_effect(item, origin);
+            let respawn = if self.deathmatch == 3 || self.deathmatch == 5 {
+                crate::q1_pickups2::RESPAWN_AMMO_DM
+            } else {
+                crate::q1_pickups2::RESPAWN_AMMO
+            };
+            self.pickup_consume(item, respawn, false);
+            self.use_targets(item, Some(player))?;
+            return Ok(true);
+        }
+        if classname == "item_key1" || classname == "item_key2" {
+            let key = if classname == "item_key1" {
+                "q1:key/silver"
+            } else {
+                "q1:key/gold"
+            };
+            crate::q1_spawns2::inv_give(self, player, key, 1);
+            self.pickup_message(player, "$qc_got_item");
+            let authored = self.entity(item).map(|e| e.number("worldtype") as i64).unwrap_or(0);
+            let world_type = if (1..=3).contains(&authored) { authored - 1 } else { 0 };
+            self.pickup_sound(
+                item,
+                if world_type == 2 {
+                    "misc/basekey.wav"
+                } else if world_type == 1 {
+                    "misc/runekey.wav"
+                } else {
+                    "misc/medkey.wav"
+                },
+                origin,
+            );
+            self.pickup_effect(item, origin);
+            if self.coop {
+                // COOP key leaves in place; targets still fire.
+                self.use_targets(item, Some(player))?;
+            } else {
+                self.pickup_consume(item, crate::q1_pickups2::RESPAWN_NEVER, false);
+                self.use_targets(item, Some(player))?;
+            }
+            return Ok(true);
+        }
+        // Artifacts: quad/pent/ring/suit. No powerup store is owned
+        // here; the grant is the `powerup` event with expiry.
+        let (powerup, sound) = match classname.as_str() {
+            "item_artifact_invulnerability" => ("invulnerability", "items/protect.wav"),
+            "item_artifact_invisibility" => ("invisibility", "items/inv1.wav"),
+            "item_artifact_envirosuit" => ("suit", "items/suit.wav"),
+            "item_artifact_super_damage" => ("quad", "items/damage.wav"),
+            _ => ("", ""),
+        };
+        if powerup.is_empty() {
+            return Ok(false);
+        }
+        let horde = self
+            .entities
+            .iter()
+            .any(|e| e.classname == "horde_manager");
+        let duration = crate::q1_pickups2::powerup_duration(powerup, horde) as f64;
+        let expires = crate::q1_entity::f(self.time + duration);
+        self.host.emit(&Q1HostEvent {
+            kind: "powerup".to_string(),
+            detail: format!("{powerup}:{expires}"),
+            token: Some(player),
+            at: origin,
+        });
+        self.pickup_message(player, "$qc_got_item");
+        self.pickup_sound(item, sound, origin);
+        self.pickup_effect(item, origin);
+        self.pickup_consume(
+            item,
+            crate::q1_pickups2::powerup_respawn(powerup),
+            true,
+        );
+        self.use_targets(item, Some(player))?;
+        Ok(true)
+    }
+
+    fn pickup_message(&self, player: u64, text: &str) {
+        self.host.emit(&Q1HostEvent {
+            kind: "message".to_string(),
+            detail: text.to_string(),
+            token: Some(player),
+            at: [0.0, 0.0, 0.0],
+        });
+    }
+
+    fn pickup_sound(&self, item: u64, sound: &str, at: [f64; 3]) {
+        self.host.emit(&Q1HostEvent {
+            kind: "sound".to_string(),
+            detail: sound.to_string(),
+            token: Some(item),
+            at,
+        });
+    }
+
+    fn pickup_effect(&self, item: u64, at: [f64; 3]) {
+        self.host.emit(&Q1HostEvent {
+            kind: "effect".to_string(),
+            detail: "pickup".to_string(),
+            token: Some(item),
+            at,
+        });
+    }
+
+    /// Hide the item and arm `SUB_regen` under the deathmatch rule
+    /// (`respawns` in `pickupTouch`); otherwise cancel its think.
+    fn pickup_consume(&mut self, item: u64, respawn: i32, artifact: bool) {
+        if let Some(actor) = self.entity_mut(item) {
+            actor.solid = "none".to_string();
+            actor.model = String::new();
+        }
+        let respawns = self.deathmatch != 0
+            && respawn > 0
+            && (self.deathmatch != 2 || artifact);
+        if respawns && self.named.contains("SUB_regen") {
+            self.schedule(item, respawn as f64, "SUB_regen");
+        } else {
+            self.cancel(item);
+        }
     }
 
     /// `spawnEntity`: registered spawner first, else the foundation table,

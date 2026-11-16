@@ -168,17 +168,52 @@ impl CinematicSlots {
         self.movies.len() + self.systems.len()
     }
 
+    /// Whether `index` holds a movie (`movies` leg in `runGuest`).
+    pub fn is_movie(&self, index: usize) -> bool {
+        self.movies.contains_key(&index)
+    }
+
+    /// Whether `index` holds a system cinematic (`systems` leg
+    /// in `runGuest`).
+    pub fn is_system(&self, index: usize) -> bool {
+        self.systems.contains_key(&index)
+    }
+
     /// Checkpoint slot validation: indices < 16, unique, sources present.
+    /// Checks duplicate source paths (`duplicate cinematic source`)
+    /// and that movie slot indices are unique and within range.
     pub fn validate_checkpoint(
         movies: &[(usize, &str)],
         sources: &HashSet<String>,
     ) -> Result<(), String> {
         let mut slots = HashSet::new();
+        let mut paths = HashSet::new();
         for (index, path) in movies {
+            if !paths.insert(path.to_string()) {
+                return Err("duplicate cinematic source".to_string());
+            }
             if *index >= MAX_CINEMATIC_SLOTS || !slots.insert(*index) || !sources.contains(*path) {
                 return Err("invalid cinematic slot or source".to_string());
             }
         }
+        Ok(())
+    }
+
+    /// Full owner validation including systems (`restoreCheckpoint`
+    /// in `cinematics.ts`): movie and system slot indices share
+    /// the 16-slot space and must be disjoint.
+    pub fn validate_owner_checkpoint(
+        movies: &[(usize, &str)],
+        systems: &[(usize, &str)],
+        sources: &HashSet<String>,
+    ) -> Result<(), String> {
+        let mut slots = HashSet::new();
+        for (index, _) in movies.iter().chain(systems.iter()) {
+            if *index >= MAX_CINEMATIC_SLOTS || !slots.insert(*index) {
+                return Err("duplicate or invalid system cinematic slot".to_string());
+            }
+        }
+        Self::validate_checkpoint(movies, sources)?;
         Ok(())
     }
 }
@@ -310,6 +345,8 @@ impl MixerLane {
 /// revision, position and loop/hold behaviour over the existing
 /// `CinematicMode` bit mapping. `tick` advances the clock,
 /// loops or holds at the duration boundary, and ends otherwise.
+/// The inner clock mirrors `PlaybackClock` in `media/playback.ts`:
+/// `elapsed = max(0, (paused_at ?? wall) - start - paused_duration)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackState {
     pub status: PlaybackStatus,
@@ -324,6 +361,14 @@ pub struct PlaybackState {
     pub shader: bool,
     pub completed: bool,
     pub closed: bool,
+    /// Clock start (first wall sample).
+    pub start_ms: i64,
+    /// Wall time when paused (freezes elapsed).
+    pub paused_at_ms: Option<i64>,
+    /// Accumulated paused wall duration.
+    pub paused_duration_ms: i64,
+    /// Loop wraps at the duration boundary (`timeline.loop`).
+    pub loop_count: u64,
 }
 
 impl PlaybackState {
@@ -342,7 +387,38 @@ impl PlaybackState {
             shader: mode.shader,
             completed: false,
             closed: false,
+            start_ms: 0,
+            paused_at_ms: None,
+            paused_duration_ms: 0,
+            loop_count: 0,
         }
+    }
+
+    /// Clock elapsed at wall `now_ms` (`PlaybackClock.sample`):
+    /// `max(0, (paused_at ?? now) - start - paused_duration)`.
+    /// Initializes `start_ms` on the first non-negative wall
+    /// sample so a zero start never inverts the subtraction.
+    pub fn elapsed_ms(&mut self, now_ms: i64) -> i64 {
+        if self.start_ms == 0 && self.position_ms == 0 && self.frame_index == 0 {
+            // First sample arms the start; a genuine wall 0 keeps start 0.
+            if now_ms > 0 {
+                self.start_ms = now_ms;
+            }
+        }
+        let sampled = self.paused_at_ms.unwrap_or(now_ms);
+        (sampled - self.start_ms - self.paused_duration_ms).max(0)
+    }
+
+    /// `playbackTimeMilliseconds` in `media/playback.ts` as a
+    /// pure view over the stored position (already clock-based).
+    pub fn playback_time_ms(&self) -> i64 {
+        self.position_ms
+    }
+
+    /// `timeline` in `media/playback.ts`: elapsed, status, loop
+    /// count and source time (headless source time == elapsed).
+    pub fn timeline(&self) -> (i64, PlaybackStatus, u64, i64) {
+        (self.position_ms, self.status, self.loop_count, self.position_ms)
     }
 
     /// `sourceStatus` in `media/playback.ts`: while playing the
@@ -356,11 +432,12 @@ impl PlaybackState {
         }
     }
 
-    /// One tick at clock `now_ms`: advances position, increments
-    /// the frame revision while playing, and either loops
-    /// (`looped`), holds (`held`) or ends (`ended`) at the
+    /// One tick at clock `now_ms`: advances the clock position,
+    /// increments the frame revision while playing, and either
+    /// loops (`looped`), holds (`held`) or ends (`ended`) at the
     /// duration boundary. Paused/held/ended/stopped states are
-    /// stable (no advance).
+    /// stable (no advance). Position is the `PlaybackClock`
+    /// elapsed (wall minus pauses), not the raw wall value.
     pub fn tick(&mut self, now_ms: i64) -> PlaybackStatus {
         if self.completed {
             return self.status;
@@ -368,18 +445,29 @@ impl PlaybackState {
         if self.status != PlaybackStatus::Playing {
             return self.status;
         }
-        self.position_ms = now_ms.max(0);
+        // Arm the clock start on the first tick so elapsed is
+        // relative rather than absolute wall time.
+        if self.frame_index == 0 && self.start_ms == 0 && self.position_ms == 0 {
+            if now_ms > 0 {
+                self.start_ms = now_ms;
+            }
+        }
+        let elapsed = self.elapsed_ms(now_ms);
+        self.position_ms = elapsed;
         self.frame_index += 1;
         self.revision += 1;
         if self.duration_ms <= 0 {
             self.status = PlaybackStatus::Ended;
             self.decoder_status = PlaybackStatus::Ended;
             self.completed = true;
+            self.paused_at_ms = Some(now_ms.max(0));
             return self.status;
         }
-        if now_ms >= self.duration_ms {
+        if elapsed >= self.duration_ms {
             if self.loop_flag {
-                self.position_ms %= self.duration_ms;
+                let wraps = (elapsed / self.duration_ms.max(1)) as u64;
+                self.loop_count += wraps;
+                self.position_ms = elapsed % self.duration_ms;
                 self.decoder_status = PlaybackStatus::Looped;
                 // The next tick reports `playing` again until the
                 // next wrap (TS `decoderStatus` stays `looped`
@@ -389,10 +477,14 @@ impl PlaybackState {
             if self.hold {
                 self.status = PlaybackStatus::Held;
                 self.decoder_status = PlaybackStatus::Held;
+                self.position_ms = self.duration_ms;
+                self.paused_at_ms = Some(now_ms.max(0));
             } else {
                 self.status = PlaybackStatus::Ended;
                 self.decoder_status = PlaybackStatus::Ended;
                 self.completed = true;
+                self.position_ms = self.duration_ms;
+                self.paused_at_ms = Some(now_ms.max(0));
             }
         } else {
             self.decoder_status = PlaybackStatus::Playing;
@@ -407,16 +499,28 @@ impl PlaybackState {
         guest_movie_status(status.name())
     }
 
-    /// `pause(paused)` in `media/playback.ts`.
+    /// `pause(paused)` in `media/playback.ts` over the stored
+    /// position (wall-free form used by callers without a clock).
     pub fn pause(&mut self, paused: bool) {
-        if paused && self.status == PlaybackStatus::Playing {
+        self.pause_with(self.start_ms + self.position_ms + self.paused_duration_ms, paused);
+    }
+
+    /// Clock-aware pause (`PlaybackClock.pause` in `media/playback.ts`):
+    /// freezing the clock accumulates `paused_duration` on resume
+    /// so elapsed does not jump across the pause.
+    pub fn pause_with(&mut self, now_ms: i64, paused: bool) {
+        let wall = now_ms.max(0);
+        if paused && self.paused_at_ms.is_none() && self.status == PlaybackStatus::Playing {
+            self.paused_at_ms = Some(wall);
             self.status = PlaybackStatus::Paused;
-        } else if !paused && self.status == PlaybackStatus::Paused {
+        } else if !paused && self.paused_at_ms.is_some() && self.status == PlaybackStatus::Paused {
+            let paused_at = self.paused_at_ms.take().unwrap();
+            self.paused_duration_ms += (wall - paused_at).max(0);
             self.status = PlaybackStatus::Playing;
         }
     }
 
-    /// `skip` in `media/playback.ts`.
+    /// `skip` in `media/playback.ts` (`finish("skipped")`).
     pub fn skip(&mut self) {
         if self.completed {
             return;
@@ -424,9 +528,10 @@ impl PlaybackState {
         self.status = PlaybackStatus::Ended;
         self.decoder_status = PlaybackStatus::Ended;
         self.completed = true;
+        self.paused_at_ms = Some(self.start_ms + self.position_ms + self.paused_duration_ms);
     }
 
-    /// `stop` in `media/playback.ts`.
+    /// `stop` in `media/playback.ts` (`finish("stopped")`).
     pub fn stop(&mut self) {
         if self.completed {
             return;
@@ -435,6 +540,7 @@ impl PlaybackState {
         self.decoder_status = PlaybackStatus::Stopped;
         self.completed = true;
         self.closed = true;
+        self.paused_at_ms = Some(self.start_ms + self.position_ms + self.paused_duration_ms);
     }
 }
 
@@ -518,11 +624,26 @@ impl CinematicOwner {
         Ok(index)
     }
 
-    /// `playGuest` movie leg (bit without `GUEST_SYSTEM`): maps
-    /// the guest bits to a mode, prepares, dedups by source path
-    /// and plays; returns `-1` for a missing/unsupported decoder
-    /// (`MissingCinematicError` leg in TS), otherwise the handle.
+    /// `playGuest` in `cinematics.ts`: the system bit (1) routes
+    /// to the system-cinematic host (headless: slot occupancy via
+    /// `CinematicSlots::insert_system`); otherwise the movie leg
+    /// maps the guest bits to a mode, prepares, dedups by source
+    /// path and plays; returns `-1` for a missing/unsupported
+    /// decoder (`MissingCinematicError` leg in TS), otherwise the
+    /// handle.
     pub fn play_guest(&mut self, path: &str, bits: i32, duration_ms: i64) -> Result<i32, String> {
+        if (bits & GUEST_SYSTEM) != 0 {
+            if self.restoring {
+                return Err("Cinematic restore has not completed".to_string());
+            }
+            if self.closed {
+                return Err("UI cinematics are closed".to_string());
+            }
+            // System leg: first free slot across movies and systems.
+            let index = self.slots.allocate().ok_or_else(|| "CIN_HandleForVideo: none free".to_string())?;
+            self.slots.insert_system(index, path)?;
+            return Ok(index as i32);
+        }
         let mode = CinematicMode::from_guest_bits(bits);
         match self.play(path, &mode, duration_ms) {
             Ok(index) => Ok(index as i32),
@@ -531,10 +652,16 @@ impl CinematicOwner {
         }
     }
 
-    /// `runGuest` for a movie handle at `now_ms`: ticks the
-    /// playback and maps the source status via
-    /// `guest_movie_status`; ends/stops the slot on `stopped`.
+    /// `runGuest` in `cinematics.ts`: system handles tick via
+    /// `guest_system_status`; movie handles tick the playback and
+    /// map via `guest_movie_status`; ends/stops the slot on
+    /// `stopped`.
     pub fn run_guest(&mut self, handle: usize, now_ms: i64) -> i32 {
+        if self.slots.is_system(handle) {
+            // Headless system cinematic: no driver, reports playing
+            // (the host would supply the live `status`).
+            return guest_system_status("playing");
+        }
         let Some(state) = self.playbacks.get_mut(&handle) else {
             return guest_status::STOPPED;
         };
@@ -552,6 +679,15 @@ impl CinematicOwner {
             self.stop(handle);
         }
         code
+    }
+
+    /// `run` in `cinematics.ts` (non-guest tick): advances the
+    /// movie playback clock one step without guest status mapping.
+    pub fn run(&mut self, handle: usize, now_ms: i64) -> PlaybackStatus {
+        let Some(state) = self.playbacks.get_mut(&handle) else {
+            return PlaybackStatus::Stopped;
+        };
+        state.tick(now_ms)
     }
 
     /// `stopGuest` in `cinematics.ts`: clears the slot and

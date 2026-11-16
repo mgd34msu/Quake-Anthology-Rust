@@ -207,6 +207,9 @@ pub enum HostingKind {
 pub struct Hosting {
     pub kind: HostingKind,
     pub port: u32,
+    /// Q1 protocol when the product hosts native over the Q1
+    /// family (the `q1Protocol` in `StartupHosting`).
+    pub q1_protocol: Option<quake_network::q1_discovery::Q1Protocol>,
 }
 
 impl Hosting {
@@ -230,12 +233,31 @@ impl Hosting {
         }
     }
 
+    /// Default Q1 protocol for a hosting product (`defaultNetQuakeProfile(15)`
+    /// in TS): Q1 non-quakeworld products host native over NetQuake.
+    fn default_q1_protocol(family: GameFamily, quakeworld: bool) -> Option<quake_network::q1_discovery::Q1Protocol> {
+        if family == GameFamily::Q1 && !quakeworld {
+            Some(quake_network::q1_discovery::Q1Protocol::NetQuake)
+        } else {
+            None
+        }
+    }
+
     /// `hosting` in `startup-selection.ts`: native/unified kinds keep the
     /// caller-supplied port; offline derives the family default.
     pub fn offline(family: GameFamily, q2_kex: bool, quakeworld: bool) -> Self {
         Hosting {
             kind: HostingKind::Offline,
             port: Self::offline_default_port(family, q2_kex, quakeworld),
+            q1_protocol: Self::default_q1_protocol(family, quakeworld),
+        }
+    }
+
+    pub fn with_kind(kind: HostingKind, port: u32, family: GameFamily, quakeworld: bool) -> Self {
+        Hosting {
+            kind,
+            port,
+            q1_protocol: Self::default_q1_protocol(family, quakeworld),
         }
     }
 
@@ -259,8 +281,26 @@ impl Hosting {
         quakeworld: bool,
     ) -> Self {
         match kind {
-            HostingKind::NativeServer | HostingKind::UnifiedServer => Hosting { kind, port },
+            HostingKind::NativeServer | HostingKind::UnifiedServer => Hosting::with_kind(kind, port, family, quakeworld),
             HostingKind::Offline => Self::offline(family, q2_kex, quakeworld),
+        }
+    }
+
+    /// Full hosting construction with an explicit Q1 protocol
+    /// (`setHosting` in `startup-selection.ts` carries `q1Protocol`
+    /// when the product hosts native).
+    pub fn with_protocol(
+        kind: HostingKind,
+        port: u32,
+        family: GameFamily,
+        quakeworld: bool,
+        q1_protocol: Option<quake_network::q1_discovery::Q1Protocol>,
+    ) -> Self {
+        let default = Self::default_q1_protocol(family, quakeworld);
+        Hosting {
+            kind,
+            port,
+            q1_protocol: q1_protocol.or(default),
         }
     }
 }
@@ -328,7 +368,9 @@ pub struct DisplaySelection {
 /// Live startup-selection draft: the `values` map plus per-character model
 /// memory and display slice from `StartupSelectionModel`. The character
 /// family is tracked separately because the `character` value carries a
-/// catalog product id (as in TS), not a family name.
+/// catalog product id (as in TS), not a family name. Hosting resolution
+/// (`hosting`/`setHosting` in `startup-selection.ts`) is owned as
+/// `hosting`; `build_options` projects it onto `ApplicationOptions.network`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrontendDraft {
     values: HashMap<FrontendField, String>,
@@ -336,6 +378,7 @@ pub struct FrontendDraft {
     display: DisplaySelection,
     display_overrides_consumed: bool,
     character_family: GameFamily,
+    hosting: Hosting,
 }
 
 impl FrontendDraft {
@@ -436,6 +479,38 @@ impl FrontendDraft {
             options.character.as_str().to_string(),
             options.character_model.clone(),
         );
+        // Hosting resolution (`hosting` in `startup-selection.ts`):
+        // derive the family from the product prefix and the Q1
+        // protocol from the options.
+        let product = options.product.as_str();
+        let family = if product.starts_with("q3-") {
+            GameFamily::Q3
+        } else if product.starts_with("q2-") {
+            GameFamily::Q2
+        } else if product.starts_with("q1-") {
+            GameFamily::Q1
+        } else {
+            GameFamily::Q1
+        };
+        let quakeworld = product.contains("quakeworld")
+            || options
+                .movement_product
+                .as_deref()
+                .is_some_and(|value| value.contains("quakeworld"));
+        let q2_kex = product.contains("kex")
+            || matches!(options.q2_protocol, Some(crate::app_options::Q2Protocol::Kex { .. }));
+        let hosting = match &options.network {
+            crate::app_options::NetworkConfig::NativeServer { port, .. }
+            | crate::app_options::NetworkConfig::Q2Server { port, .. }
+            | crate::app_options::NetworkConfig::UnifiedServer { port, .. } => {
+                let kind = match &options.network {
+                    crate::app_options::NetworkConfig::UnifiedServer { .. } => HostingKind::UnifiedServer,
+                    _ => HostingKind::NativeServer,
+                };
+                Hosting::with_protocol(kind, *port as u32, family, quakeworld, options.q1_protocol)
+            }
+            _ => Hosting::offline(family, q2_kex, quakeworld),
+        };
         FrontendDraft {
             values,
             selected_models,
@@ -446,6 +521,7 @@ impl FrontendDraft {
             },
             display_overrides_consumed: false,
             character_family: options.character,
+            hosting,
         }
     }
 
@@ -459,6 +535,30 @@ impl FrontendDraft {
 
     pub fn display_overrides_consumed(&self) -> bool {
         self.display_overrides_consumed
+    }
+
+    /// `hosting` in `startup-selection.ts`: the resolved hosting
+    /// selection (kind, port, Q1 protocol) for the current draft.
+    pub fn hosting(&self) -> &Hosting {
+        &self.hosting
+    }
+
+    /// `setHosting` in `startup-selection.ts`: validates the port,
+    /// promotes a singleplayer draft to deathmatch (Q3) or coop
+    /// (others) when a server kind is selected, and records the
+    /// new hosting. The Q1 protocol is preserved only for native
+    /// servers (`q1Protocol` leg).
+    pub fn set_hosting(&mut self, hosting: Hosting) -> Result<(), String> {
+        hosting.validate()?;
+        if hosting.kind != HostingKind::Offline && self.value(FrontendField::Mode) == "singleplayer" {
+            let promoted = match self.character_family {
+                GameFamily::Q3 => "deathmatch",
+                _ => "coop",
+            };
+            self.values.insert(FrontendField::Mode, promoted.to_string());
+        }
+        self.hosting = hosting;
+        Ok(())
     }
 
     /// `setDisplay` in `startup-selection.ts`.
@@ -565,6 +665,68 @@ impl FrontendDraft {
         Ok(())
     }
 
+    /// `for (row of rows())` validation in `resolve()` (`startup-selection.ts`):
+    /// every row's selected choice must exist and not be unavailable.
+    /// The headless draft validates the static tables directly and the
+    /// catalog-driven fields leniently (non-empty), matching the TS
+    /// availability gate without a live catalog fetch. Labels match
+    /// `rows()` (`<Label>: choose an installed option`).
+    pub fn validate_rows(&self) -> Result<(), String> {
+        fn field_label(field: FrontendField) -> &'static str {
+            match field {
+                FrontendField::Doppler => "Doppler",
+                FrontendField::Environment => "Environment",
+                FrontendField::Product => "Game / mod",
+                FrontendField::MapProduct => "Map content",
+                FrontendField::Map => "Starting map",
+                FrontendField::Movement => "Movement",
+                FrontendField::Character => "Character source",
+                FrontendField::Model => "Character model",
+                FrontendField::Skin => "Skin",
+                FrontendField::TopColor => "Shirt color",
+                FrontendField::BottomColor => "Pants color",
+                FrontendField::Weapons => "Weapons",
+                FrontendField::Enemies => "Enemies",
+                FrontendField::Grapple => "Hook",
+                FrontendField::GrappleStyle => "Hook style",
+                FrontendField::Grenades => "Offhand grenades",
+                FrontendField::Mode => "Game mode",
+                FrontendField::Rules => "Match rules",
+                FrontendField::Skill => "Difficulty",
+                FrontendField::Seats => "Local players",
+                FrontendField::Renderer => "Renderer",
+            }
+        }
+        for field in FrontendField::all() {
+            let value = self.value(field);
+            let valid = match field {
+                FrontendField::Doppler => matches!(value, "source" | "disabled"),
+                FrontendField::Environment => !value.is_empty(),
+                FrontendField::Product | FrontendField::MapProduct | FrontendField::Map => !value.is_empty(),
+                FrontendField::Movement | FrontendField::Character => !value.is_empty(),
+                FrontendField::Model => !value.is_empty(),
+                FrontendField::Skin => true, // `""` is the Default choice
+                FrontendField::TopColor | FrontendField::BottomColor => value
+                    .parse::<i64>()
+                    .is_ok_and(|color| (0..=13).contains(&color)),
+                FrontendField::Weapons => value == "native" || !value.is_empty(),
+                FrontendField::Enemies => matches!(value, "native" | "custom") || !value.is_empty(),
+                FrontendField::Grapple => matches!(value, "native" | "disabled" | "slot" | "offhand"),
+                FrontendField::GrappleStyle => !value.is_empty(),
+                FrontendField::Grenades => matches!(value, "native" | "disabled" | "enabled"),
+                FrontendField::Mode => matches!(value, "singleplayer" | "coop" | "deathmatch"),
+                FrontendField::Rules => matches!(value, "standard" | "ctf" | "lmctf" | "tag" | "deathball" | "horde"),
+                FrontendField::Skill => value.parse::<i64>().is_ok_and(|skill| (0..=3).contains(&skill)),
+                FrontendField::Seats => value.parse::<i64>().is_ok_and(|seats| (1..=4).contains(&seats)),
+                FrontendField::Renderer => matches!(value, "gl" | "cpu"),
+            };
+            if !valid {
+                return Err(format!("{}: choose an installed option", field_label(field)));
+            }
+        }
+        Ok(())
+    }
+
     /// `get options` validation in `startup-selection.ts`: mode/renderer/
     /// rules/skill must be valid before a launch resolves.
     pub fn validate_launch_settings(&self) -> Result<(), String> {
@@ -585,11 +747,31 @@ impl FrontendDraft {
         {
             return Err("Invalid startup settings".to_string());
         }
+        // Seats are part of the launch projection (1..=4) and are
+        // validated as a row but also as a settings gate.
+        let seats: i64 = self
+            .value(FrontendField::Seats)
+            .parse()
+            .map_err(|_| "Invalid startup settings".to_string())?;
+        if !(1..=4).contains(&seats) {
+            return Err("Invalid startup settings".to_string());
+        }
+        // Display must be a valid `setDisplay` shape.
+        let display = &self.display;
+        if !(1..=16384).contains(&display.width)
+            || !(1..=16384).contains(&display.height)
+            || !display.gamma.is_finite()
+            || !(0.5..=3.0).contains(&display.gamma)
+        {
+            return Err("Invalid startup settings".to_string());
+        }
         Ok(())
     }
 
     /// Project the draft onto `ApplicationOptions` (`get options` in
-    /// `startup-selection.ts`): PvP rules force deathmatch. Fails closed
+    /// `startup-selection.ts`): PvP rules force deathmatch, hosting
+    /// (including the Q1 protocol and server bind) is projected onto
+    /// `network`, and the display slice carries across. Fails closed
     /// with `Invalid startup settings` rather than emitting a partial
     /// launch.
     pub fn build_options(&self, base: &ApplicationOptions) -> Result<ApplicationOptions, String> {
@@ -635,27 +817,69 @@ impl FrontendDraft {
         if self.display_overrides_consumed {
             options.display_overrides = crate::app_options::DisplayOverrides::default();
         }
+        // Hosting resolution projection (`hosting`/`setHosting`
+        // legs): offline stays offline, native/unified servers map
+        // to the server `NetworkConfig` over the retained bind host
+        // (`0.0.0.0` when the base was offline). The Q1 protocol
+        // is carried only for native servers.
+        self.hosting.validate()?;
+        let (host, _port) = match &base.network {
+            crate::app_options::NetworkConfig::NativeServer { host, port }
+            | crate::app_options::NetworkConfig::Q2Server { host, port }
+            | crate::app_options::NetworkConfig::UnifiedServer { host, port } => {
+                (host.clone(), *port)
+            }
+            _ => ("0.0.0.0".to_string(), 0),
+        };
+        options.network = match self.hosting.kind {
+            HostingKind::Offline => crate::app_options::NetworkConfig::Offline,
+            HostingKind::NativeServer => crate::app_options::NetworkConfig::NativeServer {
+                host,
+                port: self.hosting.port as i64,
+            },
+            HostingKind::UnifiedServer => crate::app_options::NetworkConfig::UnifiedServer {
+                host,
+                port: self.hosting.port as i64,
+            },
+        };
+        if self.hosting.kind == HostingKind::NativeServer && self.hosting.q1_protocol.is_some() {
+            options.q1_protocol = self.hosting.q1_protocol;
+        }
         Ok(options)
     }
 
     /// `resolve` in `startup-selection.ts`: validate the draft rows,
     /// project `ApplicationOptions`, then overlay the executable
     /// recipe (`ExecutableRecipe` presentation `environment`/`doppler`
-    /// + QuakeWorld timing clocks + explicit rules). Hosting was
-    /// already resolved into `ApplicationOptions.network` via
-    /// [`Hosting`]; this projection is the launch authority.
+    /// + QuakeWorld timing clocks + explicit rules). Hosting is
+    /// validated and projected through [`Hosting`] in the same
+    /// call (full validation path: rows + hosting + launch
+    /// settings + doppler).
     pub fn resolve(
         &self,
         base_options: &ApplicationOptions,
         base_recipe: quake_contracts::content::ExecutableRecipe,
     ) -> Result<StartupLaunch, String> {
         // Row validation (TS `for (row of rows())` leg).
+        if let Err(reason) = self.validate_rows() {
+            return Err(reason);
+        }
+        // Hosting port validation (`setHosting` leg).
+        if let Err(reason) = self.hosting.validate() {
+            return Err(reason);
+        }
         if let Err(reason) = self.validate_launch_settings() {
             return Err(reason);
         }
         let doppler = self.value(FrontendField::Doppler);
         if doppler != "source" && doppler != "disabled" {
             return Err("Invalid Doppler selection".to_string());
+        }
+        // Environment must be a known id (`rows()` table) or a
+        // product id string; empty is a row failure already.
+        let environment = self.value(FrontendField::Environment);
+        if environment.is_empty() {
+            return Err("Environment: choose an installed option".to_string());
         }
         let mut options = self.build_options(base_options)?;
         options.explicit_rules = crate::app_options::ExplicitRules {
@@ -1183,19 +1407,22 @@ mod tests {
         assert_eq!(server.port, 12345);
         assert!(Hosting {
             kind: HostingKind::UnifiedServer,
-            port: 0
+            port: 0,
+            q1_protocol: None
         }
         .validate()
         .is_err());
         assert!(Hosting {
             kind: HostingKind::UnifiedServer,
-            port: 65536
+            port: 65536,
+            q1_protocol: None
         }
         .validate()
         .is_err());
         assert!(Hosting {
             kind: HostingKind::UnifiedServer,
-            port: 1
+            port: 1,
+            q1_protocol: None
         }
         .validate()
         .is_ok());

@@ -5,8 +5,10 @@
 //! quarantine, entity-memory provisioning, host-map assembly,
 //! invocation-depth guards, checkpoint format, and close
 //! aggregation. Live services (actors/bodies/combat/inventory/
-//! clients/engine) answer through the seam closures; the machine
-//! and slot tables are the complete in-crate behavior.
+//! clients/engine) answer through the seam closures; the
+//! machine and slot tables are the complete in-crate behavior.
+//! Field sync executes over the `ModActorWorld` seam
+//! (`refresh` / `writeThrough` legs).
 
 use std::collections::{HashMap, HashSet};
 
@@ -618,9 +620,23 @@ fn scalar_input(input: ModCallbackInput) -> Option<ModClientScalarInput> {
 // QcModProvider live legs (mod-provider.ts)
 // ---------------------------------------------------------------------
 
-/// Actor/body/combat world seam (`services.actors`, `services.bodies`,
-/// `services.combat` in TS). Genuinely host-shaped: the destination
-/// world owns actors, bodies and combat revisions.
+/// Full body state (`services.bodies.read` in TS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QcBodyState {
+    pub origin: [f32; 3],
+    pub angles: [f32; 3],
+    pub velocity: [f32; 3],
+    pub bounds: ([f32; 3], [f32; 3]),
+}
+
+/// Actor/body/combat/inventory world seam (`services.actors`,
+/// `services.bodies`, `services.combat`, `services.inventory` in
+/// TS). Genuinely host-shaped: the destination world owns
+/// actors, bodies and combat revisions. The full-state, health,
+/// and inventory legs default to the TS null legs (`read` null,
+/// `write` requiring the canonical store) so existing worlds
+/// keep compiling; the provider's refresh / write-through
+/// execution fails closed when a leg is absent.
 pub trait ModActorWorld {
     fn is_live(&self, actor: &ActorId) -> bool;
     fn resolve_owned(&self, actor: &ActorId) -> Option<ActorId>;
@@ -629,6 +645,25 @@ pub trait ModActorWorld {
     /// Body bounds `(min, max)`; `None` is a missing body.
     fn read_body(&self, actor: &ActorId) -> Option<([f32; 3], [f32; 3])>;
     fn write_body(&mut self, actor: &ActorId, bounds: ([f32; 3], [f32; 3]));
+    /// Full body state; `None` is a missing body (`bodies.read` null).
+    fn read_body_full(&self, _actor: &ActorId) -> Option<QcBodyState> {
+        None
+    }
+    /// Full body write (`bodies.write`).
+    fn write_body_full(&mut self, _actor: &ActorId, _state: QcBodyState) {}
+    /// Combat health (`combat.read`); `None` is no combat actor.
+    fn read_health(&self, _actor: &ActorId) -> Option<f32> {
+        None
+    }
+    /// Combat health write (`combat.setHealth`).
+    fn write_health(&mut self, _actor: &ActorId, _health: f32) {}
+    /// Inventory count for `item` (`inventory.entries`); `None`
+    /// means the entry does not exist.
+    fn read_inventory(&self, _actor: &ActorId, _item: &str) -> Option<f32> {
+        None
+    }
+    /// Inventory count write (`inventory.configure`).
+    fn write_inventory(&mut self, _actor: &ActorId, _item: &str, _count: f32) {}
     /// `combat.admit` plus the source-physics bind for one actor.
     fn admitted(&mut self, actor: &ActorId);
     fn pain(&mut self, actor: &ActorId);
@@ -1008,6 +1043,215 @@ impl QcModProvider {
     /// Body bounds write (`services.bodies.write`).
     pub fn write_body(&mut self, actor: &ActorId, bounds: ([f32; 3], [f32; 3])) {
         self.world.borrow_mut().write_body(actor, bounds);
+    }
+
+    /// Full body read (`services.bodies.read`).
+    pub fn read_body_full(&self, actor: &ActorId) -> Option<QcBodyState> {
+        self.world.borrow().read_body_full(actor)
+    }
+
+    /// Full body write (`services.bodies.write`).
+    pub fn write_body_full(&mut self, actor: &ActorId, state: QcBodyState) {
+        self.world.borrow_mut().write_body_full(actor, state);
+    }
+
+    fn slot_reference(&self, actor: &ActorId) -> Result<i64, QcFault> {
+        let slot = self
+            .projections
+            .borrow()
+            .projections()
+            .get(actor)
+            .copied()
+            .ok_or_else(|| self.machine.fail("Mod field sync requires a projected actor"))?;
+        Ok(self.machine.entity_reference(slot)? as i64)
+    }
+
+    /// `refresh` execution (`mod-provider.ts`): project the
+    /// canonical world state into the entity words for one
+    /// field binding. `health` / `inventory` read 0 when the
+    /// world has no store (TS `?? 0`); body vectors read the
+    /// zero vector on a missing body. Constant / private /
+    /// input / think bindings never sync. Match, classname,
+    /// userinfo, client-flags, and view-offset bindings belong
+    /// to services outside the actor/body/combat/inventory seam
+    /// and fail closed here.
+    pub fn refresh_field(
+        &mut self,
+        actor: &ActorId,
+        field: &str,
+        binding: &str,
+        item: Option<&str>,
+    ) -> Result<(), QcFault> {
+        match binding {
+            "constant" | "private" | "client-input" | "think" | "nextthink" => return Ok(()),
+            "health" => {
+                let health = self.world.borrow().read_health(actor).unwrap_or(0.0);
+                let reference = self.slot_reference(actor)?;
+                self.machine.set_entity_float(reference, field, health)?;
+            }
+            "inventory" => {
+                let item = item.unwrap_or("");
+                let count = self
+                    .world
+                    .borrow()
+                    .read_inventory(actor, item)
+                    .unwrap_or(0.0);
+                let reference = self.slot_reference(actor)?;
+                self.machine.set_entity_float(reference, field, count)?;
+            }
+            "origin" | "angles" | "velocity" | "bounds-min" | "bounds-max" => {
+                let state = self.world.borrow().read_body_full(actor);
+                let vector = match state {
+                    None => [0.0, 0.0, 0.0],
+                    Some(state) => match binding {
+                        "origin" => state.origin,
+                        "angles" => state.angles,
+                        "velocity" => state.velocity,
+                        "bounds-min" => state.bounds.0,
+                        _ => state.bounds.1,
+                    },
+                };
+                let reference = self.slot_reference(actor)?;
+                self.machine.set_entity_vector(reference, field, vector)?;
+            }
+            "team" | "score" => {
+                return Err(self
+                    .machine
+                    .fail(&format!("Mod {binding} field requires match services")));
+            }
+            "classname" => {
+                return Err(self
+                    .machine
+                    .fail("Mod classname field requires canonical actor metadata"));
+            }
+            "userinfo" => {
+                return Err(self
+                    .machine
+                    .fail("Mod userinfo field requires client services"));
+            }
+            "client-flags" => {
+                return Err(self
+                    .machine
+                    .fail("Mod client-flags field requires canonical client movement state"));
+            }
+            "view-offset" => {
+                return Err(self
+                    .machine
+                    .fail("Mod view-offset field requires its declared client output owner"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `writeThrough` execution (`mod-provider.ts`): store the
+    /// entity words back into the canonical world for one field
+    /// binding, then read the canonical value back into the
+    /// words. Missing combat / inventory / body stores fail
+    /// with the TS source texts; constant / private / input
+    /// bindings never sync; think / nextthink are scheduling
+    /// bindings handled outside the world seam and no-op here.
+    /// Match, classname, userinfo, client-flags, and view-offset
+    /// bindings belong to services outside the seam and fail
+    /// closed with their TS source texts.
+    pub fn write_through_store(
+        &mut self,
+        actor: &ActorId,
+        field: &str,
+        binding: &str,
+        item: Option<&str>,
+    ) -> Result<(), QcFault> {
+        match binding {
+            "constant" | "private" | "client-input" | "think" | "nextthink" => return Ok(()),
+            "health" => {
+                if self.world.borrow().read_health(actor).is_none() {
+                    return Err(
+                        self.machine
+                            .fail("Mod health store requires a combat actor")
+                    );
+                }
+                let reference = self.slot_reference(actor)?;
+                let value = self.machine.entity_float(reference, field)?;
+                self.world.borrow_mut().write_health(actor, value);
+                let after = self.world.borrow().read_health(actor).unwrap_or(value);
+                self.machine.set_entity_float(reference, field, after)?;
+            }
+            "inventory" => {
+                let item = item.unwrap_or("");
+                if self.world.borrow().read_inventory(actor, item).is_none() {
+                    return Err(
+                        self.machine
+                            .fail(&format!("Mod inventory store requires {item}"))
+                    );
+                }
+                let reference = self.slot_reference(actor)?;
+                let value = self.machine.entity_float(reference, field)?;
+                self.world
+                    .borrow_mut()
+                    .write_inventory(actor, item, value);
+                let after = self
+                    .world
+                    .borrow()
+                    .read_inventory(actor, item)
+                    .unwrap_or(value);
+                self.machine.set_entity_float(reference, field, after)?;
+            }
+            "origin" | "angles" | "velocity" => {
+                let Some(state) = self.world.borrow().read_body_full(actor) else {
+                    return Err(self.machine.fail("Mod body binding disappeared"));
+                };
+                let reference = self.slot_reference(actor)?;
+                let value = self.machine.entity_vector(reference, field)?;
+                let mut next = state;
+                match binding {
+                    "origin" => next.origin = value,
+                    "angles" => next.angles = value,
+                    _ => next.velocity = value,
+                }
+                self.world.borrow_mut().write_body_full(actor, next);
+            }
+            "bounds-min" | "bounds-max" => {
+                let Some(state) = self.world.borrow().read_body_full(actor) else {
+                    return Err(self.machine.fail("Mod bounds store requires a physical actor"));
+                };
+                let reference = self.slot_reference(actor)?;
+                let value = self.machine.entity_vector(reference, field)?;
+                let mut next = state;
+                if binding == "bounds-min" {
+                    next.bounds.0 = value;
+                } else {
+                    next.bounds.1 = value;
+                }
+                self.world.borrow_mut().write_body_full(actor, next);
+            }
+            "team" | "score" => {
+                return Err(self
+                    .machine
+                    .fail(&format!("Mod {binding} store requires match services")));
+            }
+            "classname" => {
+                return Err(self
+                    .machine
+                    .fail("Mod classname store requires its canonical owner"));
+            }
+            "userinfo" => {
+                return Err(self
+                    .machine
+                    .fail("Mod userinfo field requires client services"));
+            }
+            "client-flags" => {
+                return Err(self
+                    .machine
+                    .fail("Mod client-flags store requires its canonical owner"));
+            }
+            "view-offset" => {
+                return Err(self
+                    .machine
+                    .fail("Mod view-offset store requires its declared client output owner"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `invoke` in `mod-provider.ts`: guarded source callback.

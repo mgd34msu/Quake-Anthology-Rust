@@ -17,7 +17,9 @@
 //! Allocation, slot appearance and checkpoint restart are real;
 //! entity inuse, defaults, projection slots, configstrings,
 //! cvars, entity tokens and files are real. Combat revisions,
-//! event buses and scene command queues stay host-side.
+//! the entity event bus, and the scene command queue /
+//! publication are live over the guest memory and the
+//! [`LinkServices`] host seam.
 
 use crate::qvm_combat_words::{
     qvm_canonical_damage_flags, qvm_combat_words, QvmCombatCall, QvmDamageFlags,
@@ -898,6 +900,8 @@ struct ProviderShared {
     spatial_slot_of: Option<Rc<dyn Fn(u64) -> Option<usize>>>,
     entity_mirror: Option<(usize, usize, usize)>,
     link_services: Option<Rc<RefCell<dyn LinkServices>>>,
+    /// Cached materialized scene publication (`sceneState` in TS).
+    scene_state: Option<ScenePublication>,
 }
 
 /// Located game-data mirror shared with `QvmProviderSyscalls` so the
@@ -1014,6 +1018,7 @@ impl Default for ProviderShared {
             spatial_slot_of: None,
             entity_mirror: None,
             link_services: None,
+            scene_state: None,
         }
     }
 }
@@ -2150,7 +2155,9 @@ struct ProviderFrame {
     scratch: usize,
 }
 
-/// One `presentations()` entity row.
+/// One `presentations()` entity row (`presentations` in
+/// `mod-provider.ts`): live frame, origin, and angles decoded
+/// from the guest `sharedEntity_t`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresentationRow {
     pub actor: u64,
@@ -2158,6 +2165,40 @@ pub struct PresentationRow {
     pub path: String,
     pub frame: i32,
     pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// One entity entry of a materialized scene publication
+/// (`scenePublication` entities leg in `mod-provider.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneEntityEntry {
+    pub actor: u64,
+    pub slot: usize,
+    pub owned: bool,
+    pub linked: bool,
+    pub frame: i32,
+    pub origin: [f64; 3],
+    pub angles: [f64; 3],
+}
+
+/// One client entry of a materialized scene publication
+/// (`scenePublication` clients leg).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneClientEntry {
+    pub actor: u64,
+    pub slot: usize,
+}
+
+/// Materialized scene publication (`scenePublication` in
+/// `mod-provider.ts`): revision-stamped entity/client/command
+/// snapshot at one server time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePublication {
+    pub revision: u64,
+    pub server_time_ms: i64,
+    pub entities: Vec<SceneEntityEntry>,
+    pub clients: Vec<SceneClientEntry>,
+    pub commands: Vec<SceneCommandEntry>,
 }
 
 /// A guest write captured for the world seam (`Observation`).
@@ -4022,6 +4063,7 @@ impl QvmModProvider {
             .unwrap_or(f64::INFINITY);
         // Collect entity snapshots first to avoid holding the shared borrow
         // across guest-memory reads that may re-enter the provider.
+        let abi_profile = self.shared.borrow().abi_profile;
         let mut snapshots: Vec<(u64, usize, i32, i32, [f32; 3])> = Vec::new();
         for actor in &owned {
             let slot = {
@@ -4030,49 +4072,25 @@ impl QvmModProvider {
             };
             let Some(slot) = slot else { continue };
             let Ok(address) = self.entity_address(slot) else { continue };
-            // Read via the shared-entity view when available; otherwise
-            // fall back to the raw guest word read for event/eType.
-            let (event, etype, origin) = {
-                // `entity_address` is the sharedEntity_t base; event/eType
-                // live in the `s` prefix (offsets 180/184 modern).
-                let bytes = match self.guest_bytes(address, 208) {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                };
-                let read_i32 = |offset: usize| -> i32 {
-                    if offset + 4 > bytes.len() {
-                        0
-                    } else {
-                        i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-                    }
-                };
-                // Modern layout: event at 180, eType at 4? Check
-                // qvm_entity_record offsets: e_type at 4, event at 180.
-                let e_type = read_i32(4);
-                let event = read_i32(180);
-                let origin = {
-                    let read_f32 = |offset: usize| -> f32 {
-                        if offset + 4 > bytes.len() {
-                            0.0
-                        } else {
-                            f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-                        }
-                    };
-                    // origin at 40 (modern entityState_t origin).
-                    [read_f32(40), read_f32(44), read_f32(48)]
-                };
-                (event, e_type, origin)
+            // Decode the whole `sharedEntity_t` through the
+            // `qvm_shared_entity` kernel: `event` / `eType` / `origin`
+            // come from its `entityState_t` prefix and `linked` from
+            // its `r` tail, so the event bus observes the same words
+            // the guest wrote (not hand-shifted offsets).
+            let bytes = crate::qvm_shared_entity::qvm_shared_entity_bytes(abi_profile);
+            let Ok(view) = self.guest_bytes(address, bytes) else { continue };
+            let Ok(entity) = crate::qvm_shared_entity::read_qvm_shared_entity(&view, abi_profile)
+            else {
+                continue;
             };
-            // Linked gate via the `r` tail linked byte (offset 424+ in
-            // sharedEntity_t); when the mirror is absent, fall back to
-            // requiring the projection to exist (always true here).
-            // For the publish loop the TS `entity.r.linked` read is
-            // approximated by checking the linked flag word when the
-            // shared-entity mirror is present.
-            let linked = self.entity_linked(slot).unwrap_or(true);
-            if !linked {
+            if !entity.r.linked {
                 continue;
             }
+            let (event, etype, origin) = (
+                entity.s.event,
+                entity.s.e_type,
+                [entity.s.origin.x, entity.s.origin.y, entity.s.origin.z],
+            );
             snapshots.push((*actor, slot, event, etype, origin));
         }
         let now_ms = (self.seconds() * 1000.0) as i64;
@@ -4219,12 +4237,14 @@ impl QvmModProvider {
     }
 
     /// Whether the entity at `slot` is currently linked (`entity.r.linked`).
+    /// `linked` is the i32 word at the `r`-tail offset the
+    /// `qvm_shared_entity` kernel decodes (416 modern, profile-shifted
+    /// on legacy), not the `sv_flags` word after it.
     fn entity_linked(&self, slot: usize) -> Result<bool, String> {
         let address = self.entity_address(slot)?;
-        // sharedEntity_t `linked` is the first byte of the `r` tail
-        // (offset 424 modern). Read one byte; treat nonzero as linked.
-        let bytes = self.guest_bytes(address + 424, 1)?;
-        Ok(bytes.first().copied().unwrap_or(0) != 0)
+        let profile = self.shared.borrow().abi_profile;
+        let bytes = self.guest_bytes(address + entity_field_offset(profile, 416), 4)?;
+        Ok(i32::from_le_bytes(bytes[0..4].try_into().unwrap()) != 0)
     }
 
     /// `initialize`: bootstrap stores, then every declared
@@ -4530,23 +4550,45 @@ impl QvmModProvider {
         self.shared.borrow().print_log.clone()
     }
 
-    /// `presentations`: entity rows from projected slots.
+    /// `presentations`: entity rows from projected slots,
+    /// decoded live from each guest `sharedEntity_t` (frame,
+    /// current origin/angles, model path via the inline-model
+    /// `*{modelindex}` leg or `configstrings[32 + modelindex]`).
+    /// Unlinked entities, `SVF_NOCLIENT`-flagged entities,
+    /// modelindex-0 entities, and empty paths are skipped, as
+    /// in `mod-provider.ts`.
     pub fn presentations(&self) -> Result<Vec<PresentationRow>, String> {
+        self.current()?;
+        let abi_profile = self.shared.borrow().abi_profile;
+        let bytes = crate::qvm_shared_entity::qvm_shared_entity_bytes(abi_profile);
         let mut rows = Vec::new();
-        for slot in 0..1024 {
-            let Some(actor) = self.shared.borrow().projections.actor_at(slot) else {
-                continue;
-            };
-            if !self.shared.borrow().owned.contains(&actor) {
+        let owned_slots: Vec<(usize, u64)> = {
+            let shared = self.shared.borrow();
+            shared
+                .owned
+                .iter()
+                .filter_map(|actor| shared.projections.slot(*actor).map(|slot| (slot, *actor)))
+                .collect()
+        };
+        for (slot, actor) in owned_slots {
+            let address = self.entity_address(slot)?;
+            let view = self.guest_bytes(address, bytes)?;
+            let entity = crate::qvm_shared_entity::read_qvm_shared_entity(&view, abi_profile)?;
+            if !entity.r.linked || entity.r.sv_flags & 1 != 0 || entity.s.modelindex == 0 {
                 continue;
             }
-            let path = self
-                .shared
-                .borrow()
-                .configstrings
-                .get(&(32 + slot as i32))
-                .cloned()
-                .unwrap_or_default();
+            let path = match entity.r.model {
+                crate::qvm_shared_entity::QvmEntityCollisionModel::Inline { .. } => {
+                    format!("*{}", entity.s.modelindex)
+                }
+                _ => self
+                    .shared
+                    .borrow()
+                    .configstrings
+                    .get(&(32 + entity.s.modelindex))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
             if path.is_empty() {
                 continue;
             }
@@ -4554,11 +4596,131 @@ impl QvmModProvider {
                 actor,
                 slot,
                 path,
-                frame: 0,
-                origin: [0.0, 0.0, 0.0],
+                frame: entity.s.frame,
+                origin: [
+                    entity.r.current_origin.x as f64,
+                    entity.r.current_origin.y as f64,
+                    entity.r.current_origin.z as f64,
+                ],
+                angles: [
+                    entity.r.current_angles.x as f64,
+                    entity.r.current_angles.y as f64,
+                    entity.r.current_angles.z as f64,
+                ],
             });
         }
         Ok(rows)
+    }
+
+    /// `scenePublication` (`mod-provider.ts`): materialize the
+    /// qvm-scene publication at the current server time. Clean
+    /// calls at the same server time return the cached
+    /// publication; dirty calls (or a new server time) rebuild
+    /// entities/clients/commands and bump `scene_revision`.
+    /// Entities are the live, non-retired projections decoded
+    /// from guest memory; clients are the admitted client
+    /// actors in frame order; commands are the retained scene
+    /// queue snapshot. Requires the qvm-scene runtime.
+    pub fn scene_publication(&mut self) -> Result<ScenePublication, String> {
+        self.current()?;
+        if !self.frames.is_empty() {
+            return Err("Cannot read presentation during an original source call".to_string());
+        }
+        if self
+            .declaration
+            .presentation
+            .as_ref()
+            .map(|p| p.runtime.as_str())
+            != Some("qvm-scene")
+        {
+            return Err("Event-only component has no source scene publication".to_string());
+        }
+        let server_time_ms = (self.seconds() * 1000.0) as i64;
+        {
+            let shared = self.shared.borrow();
+            if !shared.scene_dirty {
+                if let Some(cached) = &shared.scene_state {
+                    if cached.server_time_ms == server_time_ms {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
+        let abi_profile = self.shared.borrow().abi_profile;
+        let bytes = crate::qvm_shared_entity::qvm_shared_entity_bytes(abi_profile);
+        let mut entities = Vec::new();
+        // TS walks every projection (`[...this.projections]`);
+        // enumerate slots through the reverse lookup since the
+        // forward table has no iterator.
+        let projected: Vec<(u64, usize)> = (0..1024)
+            .filter_map(|slot| self.shared.borrow().projections.actor_at(slot).map(|actor| (actor, slot)))
+            .collect();
+        for (actor, slot) in projected {
+            if self.shared.borrow().retired_projections.contains(&actor) {
+                continue;
+            }
+            let address = self.entity_address(slot)?;
+            let view = self.guest_bytes(address, bytes)?;
+            let entity =
+                crate::qvm_shared_entity::read_qvm_shared_entity(&view, abi_profile)?;
+            let owned = self.shared.borrow().owned.contains(&actor);
+            entities.push(SceneEntityEntry {
+                actor,
+                slot,
+                owned,
+                linked: entity.r.linked,
+                frame: entity.s.frame,
+                origin: [
+                    entity.r.current_origin.x as f64,
+                    entity.r.current_origin.y as f64,
+                    entity.r.current_origin.z as f64,
+                ],
+                angles: [
+                    entity.r.current_angles.x as f64,
+                    entity.r.current_angles.y as f64,
+                    entity.r.current_angles.z as f64,
+                ],
+            });
+        }
+        let mut clients = Vec::new();
+        let order = self.client_frame_order().unwrap_or_default();
+        for actor in order {
+            let slot = self
+                .shared
+                .borrow()
+                .client_bindings
+                .as_ref()
+                .and_then(|bindings| bindings.slot_of(actor));
+            let Some(slot) = slot else { continue };
+            let admitted = self
+                .shared
+                .borrow()
+                .client_bindings
+                .as_ref()
+                .map(|bindings| bindings.admitted(actor))
+                .unwrap_or(false);
+            if admitted {
+                clients.push(SceneClientEntry { actor, slot });
+            }
+        }
+        let revision = {
+            let mut shared = self.shared.borrow_mut();
+            shared.scene_revision += 1;
+            shared.scene_revision
+        };
+        let publication = ScenePublication {
+            revision,
+            server_time_ms,
+            entities,
+            clients,
+            commands: self.scene_commands_snapshot(),
+        };
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.scene_state = Some(publication.clone());
+            shared.scene_dirty = false;
+        }
+        Ok(publication)
     }
 
     /// `admit`: register an owned actor for combat semantics.
@@ -4696,6 +4858,8 @@ impl QvmModProvider {
     }
 
     /// Write armor through to client (`writeArmor`).
+    /// Armor is live combat state, so a successful write bumps
+    /// the combat revision like `write_health` does.
     pub fn write_armor(&mut self, actor: u64, armor: ArmorKind) -> Result<(), String> {
         let combat = self
             .declaration
@@ -4717,10 +4881,12 @@ impl QvmModProvider {
             return Err("QVM actor has no declared armor store".to_string());
         };
         match armor {
-            ArmorKind::Q3 { points, .. } => self.write_guest_i32(address + client.armor, points),
-            ArmorKind::None => self.write_guest_i32(address + client.armor, 0),
-            ArmorKind::Source { points, .. } => self.write_guest_i32(address + client.armor, points),
+            ArmorKind::Q3 { points, .. } => self.write_guest_i32(address + client.armor, points)?,
+            ArmorKind::None => self.write_guest_i32(address + client.armor, 0)?,
+            ArmorKind::Source { points, .. } => self.write_guest_i32(address + client.armor, points)?,
         }
+        self.bump_combat_revision();
+        Ok(())
     }
 
     /// `callback`: resolve a guest reaction call to its owner

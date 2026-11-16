@@ -80,7 +80,8 @@ use crate::network_family_hosts::{q1_visual, Q1EntityState, Q1SimulationSeam};
 use crate::network_hosts::PendingCommand;
 use crate::q3_server_game::{Q3GuestInit, Q3GuestModule, Q3ServerGame};
 use crate::sim_foreign_strategies::{
-    flag_mode, DeathballRules, FlagMatchRules, HordeRules, TagRules,
+    deathmatch_spawn_origins, flag_mode, DeathballRules, FlagMatchRules, HordeAction, HordeRules,
+    TagRules, FLAG_DROPPED_RETURN,
 };
 use crate::sim_network_families::{q1_armor_bits, q1_client_powerup_bits, q1_weapon_bit};
 use crate::simulation_events::OwnedEvents;
@@ -1569,6 +1570,167 @@ impl SharedSimulation {
         }
     }
 
+    /// Drive the armed foreign-match strategy once per stepped frame
+    /// (`ForeignMatchRules::tick` in `foreign-match-rules.ts`, dispatched
+    /// from `ForeignMatchHost` with `timeSeconds`, `players`, scores).
+    /// Only the loaded `ForeignComposition` is armed; Deathmatch is a
+    /// no-op (every TS strategy early-returns when inactive). Shell
+    /// inputs are the admitted client slots, the live `sim_ms` clock,
+    /// per-record health/frags/view-origin and the installed entity
+    /// lump. The shell holds no match-owned body store (ball/token/
+    /// flags), so ball/token/flag positions arrive as `None`/stale
+    /// state: Deathball still balances teams on the live clock and
+    /// applies goal scores when ball origins exist; Tag syncs the
+    /// health table and the 30-second token-return clock; Flags apply
+    /// regen heals and clear carried/dropped state for departed
+    /// carriers; Horde steps its wave state machine — bot admission is
+    /// recorded through `admission_wait`/`note_admission` without a
+    /// bot service, and survivor retirement disconnects bot slots
+    /// when the roster ever carries them.
+    fn step_foreign_frame(&mut self) {
+        let now = self.sim_ms / 1000.0;
+        match self.foreign.composition {
+            ForeignComposition::Deathmatch => {}
+            ForeignComposition::Deathball => {
+                let players: Vec<u32> = self
+                    .client_records
+                    .iter()
+                    .map(|record| record.slot)
+                    .collect();
+                let entity_lump = self.map_entities.clone().unwrap_or_default();
+                let spawns = deathmatch_spawn_origins(&entity_lump);
+                let occupied: Vec<[f64; 3]> = self
+                    .client_records
+                    .iter()
+                    .map(|record| {
+                        [
+                            record.view_origin.x as f64,
+                            record.view_origin.y as f64,
+                            record.view_origin.z as f64,
+                        ]
+                    })
+                    .collect();
+                let (scores, _reset) = self.foreign.deathball.tick(
+                    &players,
+                    now,
+                    None,
+                    None,
+                    &entity_lump,
+                    &spawns,
+                    &occupied,
+                );
+                for (slot, amount) in scores {
+                    if let Some(record) = self
+                        .client_records
+                        .iter_mut()
+                        .find(|record| record.slot == slot)
+                    {
+                        record.frags += amount;
+                    }
+                }
+            }
+            ForeignComposition::Horde => {
+                let players: Vec<u32> = self
+                    .client_records
+                    .iter()
+                    .map(|record| record.slot)
+                    .collect();
+                let live: HashSet<u32> = players.iter().copied().collect();
+                let humans_alive = self
+                    .client_records
+                    .iter()
+                    .any(|record| record.health > 0.0);
+                let max_clients = self.options.max_clients as i64;
+                let action = self.foreign.horde.tick(
+                    now,
+                    &players,
+                    &[],
+                    &HashMap::new(),
+                    humans_alive,
+                    &live,
+                    max_clients,
+                );
+                match action {
+                    HordeAction::Idle => {}
+                    HordeAction::AdmitBot => {
+                        let player_count = players.len() as i64;
+                        if !self.foreign.horde.admission_wait(player_count, now) {
+                            self.foreign.horde.note_admission(player_count, now);
+                        }
+                    }
+                    HordeAction::RetireSurvivors(slots) => {
+                        for slot in slots {
+                            let actor = self
+                                .client_records
+                                .iter()
+                                .find(|record| record.slot == slot)
+                                .map(|record| record.actor.clone());
+                            if let Some(actor) = actor {
+                                let _ = self.disconnect_player(&actor);
+                            }
+                        }
+                    }
+                }
+            }
+            ForeignComposition::Tag => {
+                let Self {
+                    foreign, client_records, ..
+                } = self;
+                let mut slots: Vec<u32> = Vec::new();
+                for record in client_records.iter() {
+                    foreign.tag.health.insert(record.slot, record.health as i32);
+                    slots.push(record.slot);
+                }
+                if foreign.tag.token_return_due(now) {
+                    foreign.tag.dropped_at = Some(now);
+                }
+                if let Some(owner) = foreign.tag.owner {
+                    if !slots.contains(&owner) {
+                        foreign.tag.owner = None;
+                        foreign.tag.count = 0;
+                    }
+                }
+            }
+            ForeignComposition::Lmctf | ForeignComposition::Ctf => {
+                let Self {
+                    foreign, client_records, ..
+                } = self;
+                let players: Vec<u32> =
+                    client_records.iter().map(|record| record.slot).collect();
+                let mut heals: Vec<(u32, i32)> = Vec::new();
+                for record in client_records.iter() {
+                    if let Some(healed) =
+                        foreign.flags.regen_heal(record.slot, now, record.health as i32)
+                    {
+                        heals.push((record.slot, healed));
+                    }
+                }
+                for (slot, healed) in heals {
+                    if let Some(record) =
+                        client_records.iter_mut().find(|record| record.slot == slot)
+                    {
+                        record.health = healed as f64;
+                    }
+                }
+                for (_, flag) in foreign.flags.flags.iter_mut() {
+                    if let Some(carrier) = flag.carrier {
+                        if !players.contains(&carrier) {
+                            flag.carrier = None;
+                            flag.actor = None;
+                            flag.dropped_at = None;
+                        }
+                    }
+                    if let Some(dropped_at) = flag.dropped_at {
+                        if now - dropped_at >= FLAG_DROPPED_RETURN {
+                            flag.actor = None;
+                            flag.dropped_at = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a guest runner is installed.
     pub fn has_guest_runner(&self) -> bool {
         self.guest.is_some()
@@ -2114,6 +2276,7 @@ impl SharedSimulation {
                         native_mod_tick(mod_shell)?;
                     }
                     self.step_client_physics(0.016);
+                    self.step_foreign_frame();
                     self.emit_owned_print("guest frame");
                 }
                 self.frame = self.frame.wrapping_add(frames);
@@ -2132,6 +2295,7 @@ impl SharedSimulation {
                         q1.game.frame_seconds = 0.016;
                     }
                     self.step_client_physics(0.016);
+                    self.step_foreign_frame();
                     self.emit_owned_print(&format!(
                         "q1 frame {} entities {}",
                         self.frame + 1,
@@ -2151,6 +2315,7 @@ impl SharedSimulation {
                         q2.step(1);
                     }
                     self.step_client_physics(0.016);
+                    self.step_foreign_frame();
                     self.emit_owned_print(&format!(
                         "q2 frame {} entities {}",
                         self.frame + 1,
@@ -2219,6 +2384,7 @@ impl SharedSimulation {
                         self.step_guest_worlds(16)?;
                     }
                     self.step_client_physics(0.016);
+                    self.step_foreign_frame();
                     self.emit_owned_print(&format!(
                         "q3 frame {} entities {}",
                         self.frame + 1,
@@ -4161,6 +4327,7 @@ impl SharedSimulation {
                 }
             }
             self.step_client_physics(0.016);
+            self.step_foreign_frame();
             self.emit_owned_print("native q2 frame");
         }
         self.stepping = false;
@@ -4247,6 +4414,7 @@ impl SharedSimulation {
                     break;
                 }
                 self.step_client_physics(0.016);
+                self.step_foreign_frame();
                 self.emit_owned_print("guest frame");
             }
         }

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! QVM interpreter shell.
 //! Port of `src/compat/qvm/interpreter.ts` (state subset).
-//! Steps delegate to the real `qvm_exec` loop.
+//! Steps delegate to the real `qvm_exec` loop. `invokeAsync` /
+//! `proceedAsync` are explicit-yield continuations
+//! (`QvmContinuation`): trap suspensions, bound function /
+//! branch / region / observation yield points, and cancellation
+//! scopes, polled without an async runtime.
 
 use crate::opcode::{parse_qvm_header, QvmProgramHeader};
 use crate::qvm_exec::QvmExec;
+use crate::qvm_operations::eval_branch;
 
 /// QVM machine: header, budget, and a live exec image.
 #[derive(Clone, Debug)]
@@ -19,6 +24,47 @@ pub struct QvmMachine {
 impl QvmMachine {
     pub fn load(bytes: &[u8], budget: u64) -> Result<Self, String> {
         Self::load_with_data(bytes, vec![0u8; 1 << 20], budget)
+    }
+
+    /// `invokeAsync` (`QvmInterpreter::invokeAsync` in
+    /// `interpreter.ts`): start an explicit-yield continuation
+    /// for ten public words (`vmMain`) or a private
+    /// `instruction_index` entry. Drive it with `step` /
+    /// `run_until_suspend`, resume traps with `resume`, and
+    /// resume yield points with `resume_yield`. No async
+    /// runtime is involved; the caller polls.
+    pub fn invoke_async(
+        image_bytes: &[u8],
+        data: Vec<u8>,
+        args: &[i32],
+        entry: usize,
+        budget: u64,
+    ) -> Result<QvmContinuation, String> {
+        QvmContinuation::start(image_bytes, data, args, entry, budget)
+    }
+
+    /// `invokeAsync(args, instructionIndex, validate)`.
+    pub fn invoke_async_validated(
+        image_bytes: &[u8],
+        data: Vec<u8>,
+        args: &[i32],
+        entry: usize,
+        budget: u64,
+        validate: Option<Box<dyn Fn() -> Result<(), String>>>,
+    ) -> Result<QvmContinuation, String> {
+        QvmContinuation::start_validated(image_bytes, data, args, entry, budget, validate)
+    }
+
+    /// `proceedAsync` (`QvmFunctionCall::proceedAsync` in
+    /// `interpreter.ts`): start the async continuation of an
+    /// intercepted function call at `entry`.
+    pub fn proceed_async(
+        image_bytes: &[u8],
+        data: Vec<u8>,
+        entry: usize,
+        budget: u64,
+    ) -> Result<QvmContinuation, String> {
+        QvmContinuation::start_proceed(image_bytes, data, entry, budget)
     }
 
     pub fn load_with_data(bytes: &[u8], data: Vec<u8>, budget: u64) -> Result<Self, String> {
@@ -83,25 +129,73 @@ pub struct QvmCancellationScope {
 
 static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Explicit yield point (`QvmFunctionCall` / `QvmBranchBinding` /
+/// `QvmRegionBinding` / `QvmFunctionObservation` in
+/// `interpreter.ts`): the byte pc at which `step` pauses.
+/// `FunctionEntry` / `Observation` resume with `Proceed`;
+/// `Branch` carries the original `evaluateQvmBranch` verdict
+/// and resumes with `Branch` to veto it; `Region` resumes with
+/// `Region` to execute or skip the marked body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum YieldPoint {
+    FunctionEntry { pc: usize },
+    Branch { pc: usize, original_taken: bool },
+    Region { entry: usize, join: usize },
+    Observation { pc: usize },
+}
+
+/// Host answer at one yield point (`proceed` / `decide` /
+/// `run` legs in `interpreter.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldChoice {
+    /// Continue with the original execution (`proceed`).
+    Proceed,
+    /// Override the branch verdict (`decide`).
+    Branch(bool),
+    /// Execute (`"execute"`) or skip to the region join (`"skip"`).
+    Region(YieldDecision),
+}
+
+/// Region execution decision (`QvmRegionBinding::run`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldDecision {
+    Execute,
+    Skip,
+}
+
 /// Continuation status: the explicit state machine mirrors the
-/// TS interpreter's `execute` generator: `Running` steps, `Suspended`
-/// parked on a host trap, `Completed` returned value, `Failed` fault,
-/// `Cancelled` scope-cancelled unwind.
+/// TS interpreter's `execute` generator: `Running` steps,
+/// `Suspended` parked on a host trap, `Paused` parked on an
+/// intercepted yield point, `Completed` returned value,
+/// `Failed` fault, `Cancelled` scope-cancelled unwind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContinuationStatus {
     Running,
     Suspended(PendingTrap),
+    Paused(YieldPoint),
     Completed(i32),
     Failed(String),
     Cancelled,
 }
 
+/// Branch opcode to its `eval_branch` name (`OP_EQ..OP_GEF`).
+fn branch_name(opcode: i32) -> Option<&'static str> {
+    [
+        "EQ", "NE", "LTI", "LEI", "GTI", "GEI", "LTU", "LEU", "GTU", "GEU", "EQF", "NEF",
+        "LTF", "LEF", "GTF", "GEF",
+    ]
+    .get((opcode - 11) as usize)
+    .copied()
+}
+
 /// Explicit continuation for `invokeAsync` / `proceedAsync`.
 /// Steps one instruction per `poll` (or drains until suspension
-/// with `run_until_suspend`), resumes with a host value via
-/// `resume`, and reports cancellation without a future executor.
-/// Synchronous `invoke` is `run_sync` (rejects suspension with the
-/// TS `"Synchronous QVM call cannot suspend"` text).
+/// with `run_until_suspend`), resumes traps with a host value
+/// via `resume`, resumes yield points with `resume_yield`, and
+/// reports cancellation without a future executor.
+/// Synchronous `invoke` is `run_sync` (rejects trap suspension
+/// with the TS `"Synchronous QVM call cannot suspend"` text;
+/// bound yield points resolve with their original verdicts).
 pub struct QvmContinuation {
     exec: QvmExec,
     status: ContinuationStatus,
@@ -115,6 +209,11 @@ pub struct QvmContinuation {
     cancelled: bool,
     failure: Option<String>,
     pending_next_pc: Option<usize>,
+    function_entries: Vec<usize>,
+    branch_points: Vec<usize>,
+    region_marks: Vec<(usize, usize)>,
+    observations: Vec<usize>,
+    pending_branch: Option<bool>,
 }
 
 impl QvmContinuation {
@@ -172,7 +271,78 @@ impl QvmContinuation {
             cancelled: false,
             failure: None,
             pending_next_pc: None,
+            function_entries: Vec::new(),
+            branch_points: Vec::new(),
+            region_marks: Vec::new(),
+            observations: Vec::new(),
+            pending_branch: None,
         })
+    }
+
+    /// Bind one function entry for intercept
+    /// (`bindFunction` scope leg). `pc` must hold `OP_ENTER`.
+    pub fn bind_function(&mut self, pc: usize) -> Result<&mut Self, String> {
+        let code = self
+            .exec
+            .code_bytes_for_continuation()
+            .ok_or_else(|| "QVM code is unavailable".to_string())?;
+        if pc >= code.len() || code[pc] != 3 {
+            return Err("QVM function entry is not an original function".to_string());
+        }
+        if !self.function_entries.contains(&pc) {
+            self.function_entries.push(pc);
+        }
+        Ok(self)
+    }
+
+    /// Bind one conditional instruction for a branch decision
+    /// (`branches` leg). `pc` must hold `OP_EQ..OP_GEF`.
+    pub fn bind_branch(&mut self, pc: usize) -> Result<&mut Self, String> {
+        let code = self
+            .exec
+            .code_bytes_for_continuation()
+            .ok_or_else(|| "QVM code is unavailable".to_string())?;
+        if pc >= code.len() || !(11..=26).contains(&(code[pc] as i32)) {
+            return Err("QVM branch requires a distinct original conditional instruction".to_string());
+        }
+        if !self.branch_points.contains(&pc) {
+            self.branch_points.push(pc);
+        }
+        Ok(self)
+    }
+
+    /// Bind one closed region `(entry, join)` (`regions` leg).
+    /// Both bounds must be instruction pcs inside the image
+    /// with `entry < join`; frame qualification stays with
+    /// `qvm_regions` / the module hook surface.
+    pub fn bind_region(&mut self, entry: usize, join: usize) -> Result<&mut Self, String> {
+        let code = self
+            .exec
+            .code_bytes_for_continuation()
+            .ok_or_else(|| "QVM code is unavailable".to_string())?;
+        if entry >= join || entry >= code.len() || join >= code.len() {
+            return Err("QVM original regions overlap".to_string());
+        }
+        if !self.region_marks.contains(&(entry, join)) {
+            self.region_marks.push((entry, join));
+        }
+        Ok(self)
+    }
+
+    /// Observe one function entry without intercepting
+    /// (`QvmFunctionObserver` leg).
+    pub fn observe_function(&mut self, pc: usize) -> Result<&mut Self, String> {
+        let code = self
+            .exec
+            .code_bytes_for_continuation()
+            .ok_or_else(|| "QVM code is unavailable".to_string())?;
+        if pc >= code.len() {
+            return Err("QVM observation pc is outside the image".to_string());
+        }
+        if !self.observations.contains(&pc) {
+            self.observations.push(pc);
+        }
+        Ok(self)
     }
 
     /// Start `proceedAsync` for an intercepted function call.
@@ -254,11 +424,58 @@ impl QvmContinuation {
         Some((number, pc + 5))
     }
 
+    /// Peek for a bound yield at the current pc.
+    /// `OP_ENTER (3)` at a bound function entry, `OP_EQ..OP_GEF
+    /// (11..26)` at a bound branch, a marked region entry, or a
+    /// bound observation park as `Paused`; unbound positions
+    /// return `None` and execute normally. The branch verdict
+    /// is the interpreter's own `eval_branch` over the top two
+    /// operand words (the same values `step_once` will use).
+    fn peek_yield(&self) -> Option<YieldPoint> {
+        let pc = self.exec.pc_value();
+        if self.function_entries.contains(&pc) {
+            return Some(YieldPoint::FunctionEntry { pc });
+        }
+        if self.branch_points.contains(&pc) {
+            let stack = self.exec.stack();
+            if stack.len() >= 2 {
+                let right = stack[stack.len() - 1];
+                let left = stack[stack.len() - 2];
+                let code = self.exec.code_bytes_for_continuation()?;
+                let opcode = *code.get(pc)? as i32;
+                if let Some(name) = branch_name(opcode) {
+                    if let Ok(original_taken) = eval_branch(name, left, right) {
+                        return Some(YieldPoint::Branch {
+                            pc,
+                            original_taken,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(&(entry, join)) = self.region_marks.iter().find(|(entry, _)| *entry == pc) {
+            return Some(YieldPoint::Region { entry, join });
+        }
+        if self.observations.contains(&pc) {
+            return Some(YieldPoint::Observation { pc });
+        }
+        None
+    }
+
     /// Step one instruction. Returns the post-step status.
     /// When the next instruction is a syscall trap the
-    /// continuation parks as `Suspended` instead of executing it.
+    /// continuation parks as `Suspended` instead of executing it;
+    /// when the current pc is a bound yield it parks as `Paused`.
+    /// A vetoed branch (`resume_yield` with a different verdict)
+    /// executes once with the original operands and rewrites the
+    /// program counter to the vetoed destination.
     pub fn step(&mut self) -> ContinuationStatus {
         if self.is_done() {
+            return self.status.clone();
+        }
+        if matches!(self.status, ContinuationStatus::Suspended(_))
+            || matches!(self.status, ContinuationStatus::Paused(_))
+        {
             return self.status.clone();
         }
         if self.steps >= self.budget {
@@ -268,6 +485,53 @@ impl QvmContinuation {
         }
         if self.cancelled {
             self.status = ContinuationStatus::Cancelled;
+            return self.status.clone();
+        }
+        // Vetoed branch: execute once (operands consume correctly)
+        // and land on the host-chosen destination.
+        if let Some(want_taken) = self.pending_branch.take() {
+            let pc = self.exec.pc_value();
+            let code = self.exec.code_bytes_for_continuation().unwrap_or(&[]).to_vec();
+            let target = if pc + 5 <= code.len() {
+                let operand = i32::from_le_bytes([
+                    code[pc + 1],
+                    code[pc + 2],
+                    code[pc + 3],
+                    code[pc + 4],
+                ]);
+                operand as usize
+            } else {
+                pc + 5
+            };
+            let fall_through = pc + 5;
+            self.steps += 1;
+            if let Err(error) = self.exec.step_once() {
+                if self.cancelled {
+                    self.status = ContinuationStatus::Cancelled;
+                } else {
+                    self.failure = Some(error.clone());
+                    self.status = ContinuationStatus::Failed(error);
+                }
+                return self.status.clone();
+            }
+            // The original verdict landed; rewrite to the vetoed
+            // destination when the host disagreed.
+            if want_taken && self.exec.pc_value() != target {
+                self.exec.set_pc(target);
+            } else if !want_taken && self.exec.pc_value() != fall_through {
+                self.exec.set_pc(fall_through);
+            }
+            if self.exec.is_halted() {
+                let result = *self.exec.stack().last().unwrap_or(&0);
+                self.status = ContinuationStatus::Completed(result);
+            } else {
+                self.status = ContinuationStatus::Running;
+            }
+            return self.status.clone();
+        }
+        // Yield gate.
+        if let Some(yield_point) = self.peek_yield() {
+            self.status = ContinuationStatus::Paused(yield_point);
             return self.status.clone();
         }
         // Suspension gate: OpCall with negative target.
@@ -305,14 +569,16 @@ impl QvmContinuation {
         self.status.clone()
     }
 
-    /// Drain until suspension / completion / failure / budget.
-    /// This is the `executeAsync` while-loop without the executor.
+    /// Drain until suspension, pause, completion, failure, or
+    /// budget. This is the `executeAsync` while-loop without
+    /// the executor.
     pub fn run_until_suspend(&mut self) -> ContinuationStatus {
         loop {
             let status = self.step();
             match status {
-                ContinuationStatus::Suspended(_) | ContinuationStatus::Completed(_)
-                | ContinuationStatus::Failed(_) | ContinuationStatus::Cancelled => {
+                ContinuationStatus::Suspended(_) | ContinuationStatus::Paused(_)
+                | ContinuationStatus::Completed(_) | ContinuationStatus::Failed(_)
+                | ContinuationStatus::Cancelled => {
                     return status;
                 }
                 ContinuationStatus::Running => continue,
@@ -338,6 +604,58 @@ impl QvmContinuation {
             return Ok(self.status.clone());
         }
         Err("QVM continuation is not suspended".to_string())
+    }
+
+    /// Resume a parked yield point with the host choice
+    /// (`proceed` / `decide` / `run` legs in `interpreter.ts`).
+    /// `Proceed` continues with the original execution; a
+    /// differing `Branch` verdict arms the one-step pc rewrite
+    /// in `step`; `Region(Skip)` jumps straight to the region
+    /// join (regions are stack-neutral, so the operand stack
+    /// needs no repair). A mismatched choice fails closed.
+    pub fn resume_yield(&mut self, choice: YieldChoice) -> Result<ContinuationStatus, String> {
+        if self.cancelled {
+            self.status = ContinuationStatus::Cancelled;
+            return Ok(self.status.clone());
+        }
+        let parked = match self.status.clone() {
+            ContinuationStatus::Paused(point) => point,
+            _ => return Err("QVM continuation is not parked on a yield point".to_string()),
+        };
+        self.validate()?;
+        match (parked, choice) {
+            (YieldPoint::FunctionEntry { .. }, YieldChoice::Proceed)
+            | (YieldPoint::Observation { .. }, YieldChoice::Proceed)
+            | (YieldPoint::Branch { .. }, YieldChoice::Proceed) => {
+                self.status = ContinuationStatus::Running;
+            }
+            (
+                YieldPoint::Branch {
+                    original_taken, ..
+                },
+                YieldChoice::Branch(taken),
+            ) => {
+                if taken != original_taken {
+                    self.pending_branch = Some(taken);
+                }
+                self.status = ContinuationStatus::Running;
+            }
+            (YieldPoint::Region { .. }, YieldChoice::Proceed)
+            | (YieldPoint::Region { .. }, YieldChoice::Region(YieldDecision::Execute)) => {
+                self.status = ContinuationStatus::Running;
+            }
+            (YieldPoint::Region { join, .. }, YieldChoice::Region(YieldDecision::Skip)) => {
+                self.exec.set_pc(join);
+                self.status = ContinuationStatus::Running;
+            }
+            _ => {
+                return Err(
+                    "QVM yield choice does not match the parked yield point".to_string(),
+                );
+            }
+        }
+        self.validate()?;
+        Ok(self.status.clone())
     }
 
     /// Resume with an error: the TS `catch` leg throws into the
@@ -367,7 +685,9 @@ impl QvmContinuation {
 
     /// Drive to completion with a synchronous host resolver.
     /// This is the sync-driven event loop for `invokeAsync`:
-    /// `Suspended` traps are answered immediately by `host`.
+    /// `Suspended` traps are answered immediately by `host`;
+    /// bound yield points resolve with their original verdicts
+    /// (TS synchronous hooks consult without suspending).
     pub fn run_sync(&mut self, host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>) -> Result<i32, String> {
         loop {
             let status = self.run_until_suspend();
@@ -379,13 +699,21 @@ impl QvmContinuation {
                     let value = host(trap)?;
                     self.resume(value)?;
                 }
+                ContinuationStatus::Paused(point) => {
+                    let choice = match point {
+                        YieldPoint::Region { .. } => YieldChoice::Region(YieldDecision::Execute),
+                        _ => YieldChoice::Proceed,
+                    };
+                    self.resume_yield(choice)?;
+                }
                 ContinuationStatus::Running => unreachable!(),
             }
         }
     }
 
-    /// `invoke` (synchronous) over this continuation: any
-    /// suspension faults with the TS synchronous text.
+    /// `invoke` (synchronous) over this continuation: any trap
+    /// suspension faults with the TS synchronous text; bound
+    /// yield points resolve with their original verdicts.
     pub fn invoke_sync(&mut self, host: &mut dyn FnMut(PendingTrap) -> Result<i32, String>) -> Result<i32, String> {
         loop {
             let status = self.step();
@@ -395,6 +723,13 @@ impl QvmContinuation {
                 ContinuationStatus::Cancelled => return Ok(0),
                 ContinuationStatus::Suspended(_) => {
                     return Err("Synchronous QVM call cannot suspend".to_string());
+                }
+                ContinuationStatus::Paused(point) => {
+                    let choice = match point {
+                        YieldPoint::Region { .. } => YieldChoice::Region(YieldDecision::Execute),
+                        _ => YieldChoice::Proceed,
+                    };
+                    self.resume_yield(choice)?;
                 }
                 ContinuationStatus::Running => continue,
             }

@@ -423,3 +423,503 @@ mod q3_font_draw_tests {
         assert_eq!(escape_color(b'1', 1.0), [1.0, 0.0, 0.0, 1.0]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Proportional/banner atlas draw. Port of `atlasPass` /
+// `proportionalText` / `bannerText` in `src/text/q3-font.ts`
+// (`drawProportionalString`, `drawCgProportionalString`,
+// `drawBannerString`, `drawCgBannerString`) onto
+// [`crate::draw_2d::TextCommandSink`], plus the `textPaint` family
+// (`textPaint`, `textPaintWithCursor`, `textPaintLimit`).
+// The legacy atlas pictures stay host-side; these emit the exact
+// rect/UV stream the TS `atlasPass` emits.
+
+use crate::draw_2d::{adjust, Color4, CoordinateSpace, PictureAsset, RectF, TextCommandSink, UvRect};
+
+fn black(alpha: f32) -> Color4 {
+    Color4 { r: 0.0, g: 0.0, b: 0.0, a: alpha }
+}
+
+/// `LegacyFonts` in `src/text/q3-font.ts`.
+#[derive(Clone, Debug)]
+pub struct LegacyFonts {
+    pub charset: PictureAsset,
+    pub proportional: PictureAsset,
+    pub glow: PictureAsset,
+    pub banner: PictureAsset,
+}
+
+/// Legacy profile (`LegacyProfile` in `q3-font.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyProfile {
+    Ui,
+    Cgame,
+}
+
+impl LegacyProfile {
+    /// Parses `"ui"` / `"cgame"`.
+    pub fn parse(text: &str) -> LegacyProfile {
+        match text {
+            "cgame" => LegacyProfile::Cgame,
+            _ => LegacyProfile::Ui,
+        }
+    }
+}
+
+/// One atlas draw command, before the sink clips it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtlasDraw {
+    pub rect: RectF,
+    pub uv: UvRect,
+}
+
+/// `atlasPass` in `src/text/q3-font.ts`: per-glyph proportional
+/// advances over one atlas picture. Returns the emitted rects so the
+/// stream can be inspected without a sink.
+pub fn atlas_pass_draws(
+    space: CoordinateSpace,
+    target: RectF,
+    picture: &PictureAsset,
+    text: &str,
+    x: f64,
+    y: f64,
+    color: Color4,
+    size: f64,
+    banner: bool,
+    profile: LegacyProfile,
+) -> (Vec<AtlasDraw>, Color4) {
+    let scale_x = crate::draw_2d::scale_x(space, target.width, target.height);
+    let vertical_scale = if profile == LegacyProfile::Cgame {
+        scale_x
+    } else {
+        crate::draw_2d::scale_y(space, target.width, target.height)
+    };
+    let position = adjust(
+        space,
+        target,
+        RectF { x, y, width: 0.0, height: 0.0 },
+    );
+    let top = if profile == LegacyProfile::Cgame {
+        ff64(y * scale_x as f64)
+    } else {
+        position.y
+    };
+    let gap = ff64(ff64((if banner { 4.0 } else { 3.0 }) * scale_x as f64) * size);
+    let height = ff64(ff64((if banner { 36.0 } else { 27.0 }) * vertical_scale as f64) * size);
+    let mut ax = position.x;
+    let mut draws = Vec::new();
+    let text = byte_text(text);
+    for byte in text.as_bytes() {
+        let code = (*byte & 127) as i64;
+        if banner && code != 32 && !(65..=90).contains(&code) {
+            continue;
+        }
+        let metric = if banner && code != 32 {
+            banner_metric(code as u8)
+        } else {
+            prop_metric(code as u8)
+        };
+        let mut aw = 0.0f64;
+        if code == 32 {
+            aw = ff64(ff64((if banner { 12.0 } else { 8.0 }) * scale_x as f64) * size);
+        } else if metric.2 != -1 {
+            aw = ff64(ff64(metric.2 as f64 * scale_x as f64) * size);
+            draws.push(AtlasDraw {
+                rect: RectF { x: ax, y: top, width: aw, height },
+                uv: UvRect {
+                    s: metric.0 as f64 / 256.0,
+                    t: metric.1 as f64 / 256.0,
+                    s2: (metric.0 + metric.2) as f64 / 256.0,
+                    t2: (metric.1 + if banner { 36 } else { 27 }) as f64 / 256.0,
+                },
+            });
+            let _ = picture;
+        } else if profile == LegacyProfile::Cgame {
+            aw = 0.0;
+        }
+        ax = ff64(ax + ff64(aw + gap));
+    }
+    (draws, color)
+}
+
+fn ff64(value: f64) -> f64 {
+    // Math.fround round-trip.
+    value as f32 as f64
+}
+
+fn emit_atlas_pass(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    picture: &PictureAsset,
+    text: &str,
+    x: f64,
+    y: f64,
+    color: Color4,
+    size: f64,
+    banner: bool,
+    profile: LegacyProfile,
+) {
+    sink.set_color(Some(color));
+    let target = RectF {
+        x: 0.0,
+        y: 0.0,
+        width: sink.target.width,
+        height: sink.target.height,
+    };
+    let (draws, _) = atlas_pass_draws(space, target, picture, text, x, y, color, size, banner, profile);
+    for draw in draws {
+        sink.stretch_pixels(&draw.rect, &draw.uv, picture);
+    }
+    sink.set_color(None);
+}
+
+/// `proportionalText` in `src/text/q3-font.ts`.
+fn proportional_text(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+    profile: LegacyProfile,
+) {
+    let text = byte_text(&options.text);
+    let size = if (options.style & UI_SMALLFONT) != 0 { 0.75 } else { 1.0 };
+    let x = aligned_x(
+        options.x as f32,
+        (proportional_string_width(&text) as f32 * size as f32) as f64 as f32,
+        options.style,
+    ) as f64;
+    let y = options.y.trunc();
+    if (options.style & UI_DROPSHADOW) != 0 {
+        emit_atlas_pass(sink, space, &fonts.proportional, &text, x + 2.0, y + 2.0, black(options.color.a), size, false, profile);
+    }
+    if (options.style & UI_INVERSE) != 0 {
+        let inverse = ff64(if profile == LegacyProfile::Cgame { 0.8 } else { 0.7 });
+        let c = options.color;
+        emit_atlas_pass(
+            sink,
+            space,
+            &fonts.proportional,
+            &text,
+            x,
+            y,
+            Color4 {
+                r: ff64(ff64(c.r as f64) * inverse) as f32,
+                g: ff64(ff64(c.g as f64) * inverse) as f32,
+                b: ff64(ff64(c.b as f64) * inverse) as f32,
+                a: c.a,
+            },
+            size,
+            false,
+            profile,
+        );
+        return;
+    }
+    emit_atlas_pass(sink, space, &fonts.proportional, &text, x, y, options.color, size, false, profile);
+    if (options.style & UI_PULSE) != 0 {
+        let p = pulse(options.time);
+        emit_atlas_pass(
+            sink,
+            space,
+            &fonts.glow,
+            &text,
+            x,
+            y,
+            Color4 { a: p, ..options.color },
+            size,
+            false,
+            profile,
+        );
+    }
+}
+
+/// `drawProportionalString` in `src/text/q3-font.ts` (ui profile).
+pub fn draw_proportional_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+) {
+    proportional_text(sink, space, fonts, options, LegacyProfile::Ui);
+}
+
+/// `drawCgProportionalString` in `src/text/q3-font.ts` (cgame profile).
+pub fn draw_cg_proportional_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+) {
+    proportional_text(sink, space, fonts, options, LegacyProfile::Cgame);
+}
+
+/// `bannerText` in `src/text/q3-font.ts`.
+fn banner_text(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+    profile: LegacyProfile,
+) {
+    let text = byte_text(&options.text);
+    let x = aligned_x(
+        options.x as f32,
+        banner_string_width(&text) as f32,
+        options.style,
+    ) as f64;
+    let y = options.y.trunc();
+    if (options.style & UI_DROPSHADOW) != 0 {
+        emit_atlas_pass(sink, space, &fonts.banner, &text, x + 2.0, y + 2.0, black(options.color.a), 1.0, true, profile);
+    }
+    emit_atlas_pass(sink, space, &fonts.banner, &text, x, y, options.color, 1.0, true, profile);
+}
+
+/// `drawBannerString` in `src/text/q3-font.ts` (ui profile).
+pub fn draw_banner_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+) {
+    banner_text(sink, space, fonts, options, LegacyProfile::Ui);
+}
+
+/// `drawCgBannerString` in `src/text/q3-font.ts` (cgame profile).
+pub fn draw_cg_banner_string(
+    sink: &mut TextCommandSink,
+    space: CoordinateSpace,
+    fonts: &LegacyFonts,
+    options: &crate::draw_2d::UiTextOptions,
+) {
+    banner_text(sink, space, fonts, options, LegacyProfile::Cgame);
+}
+
+/// `TextPaintOptions` in `src/text/q3-font.ts`.
+#[derive(Clone, Debug)]
+pub struct TextPaintOptions {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f32,
+    pub color: Color4,
+    pub text: String,
+    pub adjust: f32,
+    pub limit: i32,
+    pub style: i32,
+}
+
+/// `TextCursor` in `src/text/q3-font.ts`.
+#[derive(Clone, Copy, Debug)]
+pub struct TextCursor {
+    pub position: i32,
+    pub character: u8,
+    pub time: i32,
+}
+
+fn paint_glyph(
+    sink: &mut TextCommandSink,
+    glyph: &crate::text_registry::RegisteredGlyph,
+    x: f64,
+    baseline: f64,
+    scale: f32,
+) {
+    if glyph.image.is_some() {
+        let pic = PictureAsset::Image {
+            name: glyph.image.clone().unwrap_or_default(),
+            ordinal: 0,
+        };
+        sink.stretch_pixels(
+            &RectF {
+                x,
+                y: ff64(baseline - ff64(scale as f64 * glyph.metrics.top as f64)),
+                width: ff64(glyph.metrics.image_width as f64 * scale as f64),
+                height: ff64(glyph.metrics.image_height as f64 * scale as f64),
+            },
+            &UvRect {
+                s: glyph.metrics.s as f64,
+                t: glyph.metrics.t as f64,
+                s2: glyph.metrics.s2 as f64,
+                t2: glyph.metrics.t2 as f64,
+            },
+            &pic,
+        );
+    }
+}
+
+fn paint_text(
+    sink: &mut TextCommandSink,
+    fonts: &FontSet,
+    options: &TextPaintOptions,
+    cursor: Option<TextCursor>,
+) {
+    let text = byte_text(&options.text);
+    let font = {
+        let scale = options.scale as f64;
+        let small = f(scale) <= f(fonts.small_threshold as f64);
+        let big = if fonts.profile == "ui" {
+            f(scale) >= f(fonts.big_threshold as f64)
+        } else {
+            f(scale) > f(fonts.big_threshold as f64)
+        };
+        if small {
+            &fonts.small
+        } else if big {
+            &fonts.big
+        } else {
+            &fonts.normal
+        }
+    };
+    let scale = f(f(options.scale as f64) * font.glyph_scale as f64) as f32;
+    let maximum = if options.limit > 0 {
+        (text.len() as i32).min(options.limit.max(0))
+    } else {
+        text.len() as i32
+    };
+    let mut x = ff64(options.x);
+    let mut color = options.color;
+    let mut count = 0i32;
+    let cursor_glyph = cursor.map(|c| glyph_at(font, (c.character & 255) as usize));
+    let cursor_visible = match cursor {
+        None => false,
+        Some(c) => ((c.time / 200) & 1) == 0,
+    };
+    sink.set_color(Some(color));
+    let mut i = 0usize;
+    while i < text.len() && count < maximum {
+        if escape_at(&text, i) {
+            color = Color4 {
+                r: escape_color(text.as_bytes()[i + 1], options.color.a)[0],
+                g: escape_color(text.as_bytes()[i + 1], options.color.a)[1],
+                b: escape_color(text.as_bytes()[i + 1], options.color.a)[2],
+                a: escape_color(text.as_bytes()[i + 1], options.color.a)[3],
+            };
+            sink.set_color(Some(color));
+            i += 2;
+            continue;
+        }
+        let glyph = glyph_at(font, text.as_bytes()[i] as usize);
+        let baseline = ff64(options.y);
+        if options.style == 3 || options.style == 6 {
+            let offset = if options.style == 3 { 1.0 } else { 2.0 };
+            if glyph.image.is_some() {
+                let saved = color;
+                sink.set_color(Some(black(color.a)));
+                paint_glyph(
+                    sink,
+                    glyph,
+                    ff64(x + offset),
+                    ff64(baseline + offset),
+                    scale,
+                );
+                sink.set_color(Some(saved));
+                color = saved;
+            }
+        }
+        paint_glyph(sink, glyph, x, baseline, scale);
+        if cursor_visible && cursor.is_some_and(|c| c.position == count) {
+            if let Some(glyph) = cursor_glyph {
+                paint_glyph(sink, glyph, x, baseline, scale);
+            }
+        }
+        x = ff64(x + ff64(ff64(glyph.metrics.x_skip as f64 * scale as f64) + if cursor.is_none() { ff64(options.adjust as f64) } else { 0.0 }));
+        count += 1;
+        i += 1;
+    }
+    if cursor_visible && cursor.is_some_and(|c| c.position == maximum) {
+        if let Some(glyph) = cursor_glyph {
+            paint_glyph(sink, glyph, x, ff64(options.y), scale);
+        }
+    }
+    sink.set_color(None);
+}
+
+/// `textPaint` in `src/text/q3-font.ts`.
+pub fn text_paint(
+    sink: &mut TextCommandSink,
+    fonts: &FontSet,
+    options: &TextPaintOptions,
+) {
+    paint_text(sink, fonts, options, None);
+}
+
+/// `textPaintWithCursor` in `src/text/q3-font.ts`.
+pub fn text_paint_with_cursor(
+    sink: &mut TextCommandSink,
+    fonts: &FontSet,
+    options: &TextPaintOptions,
+    cursor: TextCursor,
+) {
+    let options = TextPaintOptions { adjust: 0.0, ..options.clone() };
+    paint_text(sink, fonts, &options, Some(cursor));
+}
+
+/// `textPaintLimit` in `src/text/q3-font.ts`: paints until the next
+/// glyph would cross `max_x`; returns the pen x (0 when clipped).
+pub fn text_paint_limit(
+    sink: &mut TextCommandSink,
+    fonts: &FontSet,
+    x: f64,
+    y: f64,
+    scale: f32,
+    color: Color4,
+    text: &str,
+    adjust: f32,
+    limit: i32,
+    max_x: f64,
+) -> f64 {
+    let text = byte_text(text);
+    let cgame_fonts = FontSet {
+        small: fonts.small.clone(),
+        normal: fonts.normal.clone(),
+        big: fonts.big.clone(),
+        profile: "cgame".to_string(),
+        small_threshold: fonts.small_threshold,
+        big_threshold: fonts.big_threshold,
+    };
+    let font = {
+        let s = scale as f64;
+        if f(s) <= f(cgame_fonts.small_threshold as f64) {
+            &cgame_fonts.small
+        } else if f(s) > f(cgame_fonts.big_threshold as f64) {
+            &cgame_fonts.big
+        } else {
+            &cgame_fonts.normal
+        }
+    };
+    let use_scale = f(f(scale as f64) * font.glyph_scale as f64) as f32;
+    let maximum = if limit > 0 {
+        (text.len() as i32).min(limit.max(0))
+    } else {
+        text.len() as i32
+    };
+    let mut pen = ff64(x);
+    let mut result = ff64(max_x);
+    let mut count = 0i32;
+    sink.set_color(Some(color));
+    let mut i = 0usize;
+    while i < text.len() && count < maximum {
+        if escape_at(&text, i) {
+            let code = text.as_bytes()[i + 1];
+            sink.set_color(Some(Color4 {
+                r: escape_color(code, color.a)[0],
+                g: escape_color(code, color.a)[1],
+                b: escape_color(code, color.a)[2],
+                a: escape_color(code, color.a)[3],
+            }));
+            i += 2;
+            continue;
+        }
+        let slice = text[i..].to_string();
+        let width = text_width(&cgame_fonts, &slice, use_scale, 1);
+        if ff64(width as f64 + pen) > ff64(max_x) {
+            result = 0.0;
+            break;
+        }
+        let glyph = glyph_at(font, text.as_bytes()[i] as usize);
+        paint_glyph(sink, glyph, pen, ff64(y), use_scale);
+        pen = ff64(pen + ff64(ff64(glyph.metrics.x_skip as f64 * use_scale as f64) + ff64(adjust as f64)));
+        result = pen;
+        count += 1;
+        i += 1;
+    }
+    sink.set_color(None);
+    result
+}

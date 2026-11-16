@@ -3,9 +3,12 @@
 //! Port of `src/persistence/save-image.ts` + `src/contracts/session.ts`
 //! (`SaveImage`), `src/persistence/save-policy.ts` (policy subset).
 //!
-//! The full TS reader validates every provider codec with versioned
-//! schemas. This subset validates the envelope and schema version,
-//! then keeps provider/guest bytes opaque.
+//! The envelope and schema version are validated here; the
+//! provider-codec validation (`validate_provider_codecs`) decodes
+//! every provider's bytes, checks the owner/version contract for the
+//! known session providers, and runs the per-schema structural and
+//! coverage checks. Unknown guest codecs keep only the structural
+//! decode plus an encoder round-trip.
 
 use serde_json::{json, Value};
 
@@ -236,6 +239,7 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
         // custom guest providers fall through to the structural check.
         match record.schema.as_str() {
             "world:source-slots" | "world:source-items" | "world:primary-protection"
+            | "world:source-cvars" | "world:simulation" | "world:bots"
             | "session:campaign-unit" | "app:component-clients" => {
                 crate::source_bytes::validate_save_provider_owner(record, "source:host").map_err(
                     |error| match error {
@@ -311,6 +315,47 @@ pub fn validate_provider_codecs(image: &SaveImage) -> Result<(), SaveFormatError
             }
             "world:simulation" => {
                 // `world:simulation` settings: must be a JSON object.
+                if !value.is_object() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "expected an object".to_string(),
+                    });
+                }
+            }
+            "world:source-cvars" => {
+                // `savedSourceCvars` in `app/bootstrap/simulation/save.ts`:
+                // the bytes must decode to the cvar registry checkpoint
+                // object (`dialect` + `variables` + `order`).
+                if !value.is_object() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "expected an object".to_string(),
+                    });
+                }
+                if value.get("dialect").and_then(|dialect| dialect.as_str()).is_none()
+                    || value.get("variables").and_then(|variables| variables.as_array()).is_none()
+                    || value.get("order").and_then(|order| order.as_array()).is_none()
+                {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "cvar checkpoint requires dialect, variables, and order".to_string(),
+                    });
+                }
+            }
+            "world:bots" => {
+                // `decodeApplicationBotsCheckpoint`: the bytes must
+                // decode to the bots checkpoint object before the
+                // transport-connection cross-checks run upstream.
+                if !value.is_object() {
+                    return Err(SaveFormatError {
+                        path: record.schema.clone(),
+                        message: "expected an object".to_string(),
+                    });
+                }
+            }
+            "session:campaign-unit" => {
+                // Campaign-unit checkpoint: an object carrying the
+                // mission progress payload.
                 if !value.is_object() {
                     return Err(SaveFormatError {
                         path: record.schema.clone(),

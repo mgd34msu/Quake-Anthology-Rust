@@ -6,7 +6,9 @@
 //! reset-confirm, scroll height, text-entry commit/cancel) plus the
 //! input/audio/video binding tables from `settings/index.ts`,
 //! `settings/bindings.ts`, `settings/services.ts`, and
-//! `settings/accessibility.ts` — over `quake_core::cvars::CvarRegistry`,
+//! `settings/accessibility.ts`, `settings/gameplay.ts`
+//! (`bindGameplaySettings`, `resetGameplaySettings`) — over
+//! `quake_core::cvars::CvarRegistry`,
 //! [`crate::ui_controller::SettingSpec`] and
 //! [`crate::settings_hosts`] kernels. The live `NativeUiController`
 //! registration stays with the host; this module owns the page plan, the
@@ -16,6 +18,7 @@
 
 use quake_contracts::common::CommandDialect;
 use quake_core::cvars::{CvarFlag, CvarRegistry, Q2CvarFlag};
+use quake_core::numeric::native_atoi;
 
 // ---------------------------------------------------------------------------
 // Menu ids (settings/index.ts, startup-menu.ts)
@@ -847,6 +850,310 @@ pub fn mask_with(mask: i64, index: usize, enabled: bool) -> i64 {
 /// Read one usage bit.
 pub fn mask_has(mask: i64, index: usize) -> bool {
     mask & IMAGETYPE_BITS[index] != 0
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay settings (`settings/gameplay.ts`: `bindGameplaySettings`,
+// `resetGameplaySettings`). The TS bindings close over the registries;
+// here the rows are descriptors plus the live helpers below (choices
+// and packed-color read/write).
+// ---------------------------------------------------------------------------
+
+/// `GameplaySettingsSource.weaponPickupPolicy` in `settings/gameplay.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponPickupPolicy {
+    Shared,
+    SourceOwned,
+}
+
+/// `GameplaySettingsSource` in `settings/gameplay.ts`: the owning
+/// registry plus an optional client registry (`client` defaults to
+/// `cvars`, `source.client ?? source.cvars`).
+pub struct GameplaySettingsSource<'a> {
+    pub cvars: &'a CvarRegistry,
+    pub client: Option<&'a CvarRegistry>,
+    pub weapon_pickup_policy: WeaponPickupPolicy,
+}
+
+impl GameplaySettingsSource<'_> {
+    /// `source.client ?? source.cvars`.
+    pub fn client_registry(&self) -> &CvarRegistry {
+        self.client.unwrap_or(self.cvars)
+    }
+}
+
+/// Q2 rerelease autoswitch choices (`gameplay.ts`).
+pub const GAMEPLAY_AUTOSWITCH_RERELEASE_CHOICES: &[(&str, &str)] = &[
+    ("0", "Smart"),
+    ("1", "Always"),
+    ("2", "Except consumable weapons"),
+    ("3", "Never"),
+];
+
+/// Q1 autoswitch choices (`gameplay.ts`).
+pub const GAMEPLAY_AUTOSWITCH_Q1_CHOICES: &[(&str, &str)] = &[
+    ("always", "Always"),
+    ("new", "New weapons"),
+    ("never", "Never"),
+];
+
+/// Quake color choices (`gameplay.ts`): ids and labels "0".."13".
+pub const GAMEPLAY_COLOR_CHOICES: &[(&str, &str)] = &[
+    ("0", "0"),
+    ("1", "1"),
+    ("2", "2"),
+    ("3", "3"),
+    ("4", "4"),
+    ("5", "5"),
+    ("6", "6"),
+    ("7", "7"),
+    ("8", "8"),
+    ("9", "9"),
+    ("10", "10"),
+    ("11", "11"),
+    ("12", "12"),
+    ("13", "13"),
+];
+
+/// Q2 weapon-hand choices (`gameplay.ts`).
+pub const GAMEPLAY_HAND_CHOICES: &[(&str, &str)] = &[
+    ("0", "Right"),
+    ("1", "Left"),
+    ("2", "Center"),
+];
+
+/// Autoswitch cvar for a dialect (`gameplay.ts`): Q3 `cg_autoswitch`,
+/// Q2 rerelease `autoswitch`, Q1 `qts_weapon_autoswitch`; Q2 classic
+/// has none.
+pub fn autoswitch_cvar(dialect: CommandDialect) -> Option<&'static str> {
+    match dialect {
+        CommandDialect::Q3 => Some("cg_autoswitch"),
+        CommandDialect::Q2Rerelease => Some("autoswitch"),
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => Some("qts_weapon_autoswitch"),
+        CommandDialect::Q2Classic => None,
+    }
+}
+
+/// Autoswitch choice table for a dialect (`gameplay.ts`): the Q2
+/// rerelease numeric table, the Q1 named table; Q3 (toggle) and Q2
+/// classic (absent) have none.
+pub fn autoswitch_choices(dialect: CommandDialect) -> Option<&'static [(&'static str, &'static str)]> {
+    match dialect {
+        CommandDialect::Q2Rerelease => Some(GAMEPLAY_AUTOSWITCH_RERELEASE_CHOICES),
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => Some(GAMEPLAY_AUTOSWITCH_Q1_CHOICES),
+        CommandDialect::Q3 | CommandDialect::Q2Classic => None,
+    }
+}
+
+/// Netquake color cvar (`gameplay.ts`): `color`, falling back to
+/// `_cl_color` when unregistered.
+pub fn gameplay_color_cvar(client: &CvarRegistry) -> &'static str {
+    if client.get("color").is_none() {
+        "_cl_color"
+    } else {
+        "color"
+    }
+}
+
+/// Netquake packed-color read (`gameplay.ts`): `min(13, (atoi >> shift)
+/// & 15)` for the shirt (`shift` 4) or pants (`shift` 0) half.
+pub fn read_gameplay_color(client: &CvarRegistry, shift: i32) -> String {
+    let name = gameplay_color_cvar(client);
+    let value = native_atoi(&client.variable_string(name));
+    ((value >> shift) & 15).min(13).to_string()
+}
+
+/// Netquake packed-color write (`gameplay.ts`): merges a "0".."13"
+/// choice into one half of the packed cvar, rejecting unknown
+/// choices like the TS `RangeError`.
+pub fn write_gameplay_color(client: &mut CvarRegistry, value: &str, shift: i32) -> Result<(), String> {
+    if !GAMEPLAY_COLOR_CHOICES.iter().any(|(id, _)| *id == value) {
+        return Err("Unknown Quake color".to_string());
+    }
+    let name = gameplay_color_cvar(client);
+    let previous = native_atoi(&client.variable_string(name));
+    let number: i32 = value.parse().unwrap_or(0);
+    let _ = client.set(name, &((previous & !(15 << shift)) | (number << shift)).to_string());
+    Ok(())
+}
+
+/// `bindGameplaySettings` (`settings/gameplay.ts`): the dialect-aware
+/// gameplay rows. Cvar rows appear only when the owner registers the
+/// name; the netquake shirt/pants rows use [`read_gameplay_color`] /
+/// [`write_gameplay_color`].
+pub fn bind_gameplay_settings(source: &GameplaySettingsSource<'_>) -> Vec<SettingBinding> {
+    let client = source.client_registry();
+    let mut settings = Vec::new();
+    for (name, label) in [
+        ("sv_autosave", "Autosave on level load"),
+        ("cg_drawGun", "Draw weapon"),
+        ("cg_simpleItems", "Simple items"),
+        ("cg_marks", "Wall marks"),
+        ("cg_drawCrosshairNames", "Target names"),
+    ] {
+        let registry = if name == "sv_autosave" { source.cvars } else { client };
+        if registry.get(name).is_some() {
+            settings.push(SettingBinding::toggle(
+                SettingBinding::cvar_id(name),
+                label,
+                SettingCategory::Accessibility,
+                None,
+            ));
+        }
+    }
+    if let Some(auto_switch) = autoswitch_cvar(client.dialect) {
+        if client.get(auto_switch).is_some() {
+            if auto_switch == "qts_weapon_autoswitch"
+                && source.weapon_pickup_policy != WeaponPickupPolicy::Shared
+            {
+                settings.push(SettingBinding::button(
+                    "ui:gameplay:source-weapon-switching",
+                    "This game controls weapon pickup switching",
+                    SettingCategory::Input,
+                    Some("Weapons".to_string()),
+                ));
+            } else if client.dialect == CommandDialect::Q3 {
+                settings.push(SettingBinding::toggle(
+                    SettingBinding::cvar_id(auto_switch),
+                    "Switch to picked-up weapons",
+                    SettingCategory::Input,
+                    Some("Weapons".to_string()),
+                ));
+            } else {
+                settings.push(SettingBinding::choice(
+                    SettingBinding::cvar_id(auto_switch),
+                    "Switch to picked-up weapons",
+                    SettingCategory::Input,
+                    Some("Weapons".to_string()),
+                ));
+            }
+        }
+    }
+    let player_name = if client.dialect == CommandDialect::Q1Netquake && client.get("name").is_none() {
+        "_cl_name"
+    } else {
+        "name"
+    };
+    let identity: Vec<(&str, &str)> = match client.dialect {
+        CommandDialect::Q3 => vec![
+            (player_name, "Player name"),
+            ("model", "Player model / skin"),
+            ("headmodel", "Head model / skin"),
+        ],
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease => vec![
+            (player_name, "Player name"),
+            ("skin", "Player skin (model/skin)"),
+        ],
+        CommandDialect::Q1Netquake | CommandDialect::Q1Quakeworld => vec![(player_name, "Player name")],
+    };
+    let maximum_length = if client.dialect == CommandDialect::Q1Netquake { 15 } else { 63 };
+    for (name, label) in identity {
+        if client.get(name).is_some() {
+            settings.push(SettingBinding::text_entry(
+                SettingBinding::cvar_id(name),
+                label,
+                SettingCategory::Network,
+                None,
+                maximum_length,
+            ));
+        }
+    }
+    match client.dialect {
+        CommandDialect::Q1Netquake => {
+            let name = gameplay_color_cvar(client);
+            if client.get(name).is_some() {
+                settings.push(SettingBinding::choice(
+                    "ui:gameplay:shirt-color",
+                    "Shirt color",
+                    SettingCategory::Network,
+                    None,
+                ));
+                settings.push(SettingBinding::choice(
+                    "ui:gameplay:pants-color",
+                    "Pants color",
+                    SettingCategory::Network,
+                    None,
+                ));
+            }
+        }
+        CommandDialect::Q1Quakeworld => {
+            for (name, label) in [("topcolor", "Shirt color"), ("bottomcolor", "Pants color")] {
+                if client.get(name).is_some() {
+                    settings.push(SettingBinding::choice(
+                        SettingBinding::cvar_id(name),
+                        label,
+                        SettingCategory::Network,
+                        None,
+                    ));
+                }
+            }
+        }
+        CommandDialect::Q2Classic | CommandDialect::Q2Rerelease => {
+            if client.get("hand").is_some() {
+                settings.push(SettingBinding::choice(
+                    SettingBinding::cvar_id("hand"),
+                    "Weapon hand",
+                    SettingCategory::Network,
+                    None,
+                ));
+            }
+            if client.get("fov").is_some() {
+                settings.push(SettingBinding::slider(
+                    SettingBinding::cvar_id("fov"),
+                    "Field of view",
+                    SettingCategory::Video,
+                    None,
+                    1.0,
+                    160.0,
+                    1.0,
+                ));
+            }
+        }
+        CommandDialect::Q3 => {}
+    }
+    settings
+}
+
+/// `resetGameplaySettings` (`settings/gameplay.ts`): restore every
+/// gameplay cvar to its recorded reset value. `client` is
+/// `source.client ?? source.cvars`; missing names are skipped. The
+/// source-weapon-switching button has no cvar and is skipped, as in
+/// `binding.id.replace("ui:settings:", "")` missing it.
+pub fn reset_gameplay_settings(
+    cvars: &mut CvarRegistry,
+    mut client: Option<&mut CvarRegistry>,
+    weapon_pickup_policy: WeaponPickupPolicy,
+) {
+    let client_ref: &CvarRegistry = match client.as_deref() {
+        Some(client) => client,
+        None => &*cvars,
+    };
+    let source = GameplaySettingsSource {
+        cvars: &*cvars,
+        client: Some(client_ref),
+        weapon_pickup_policy,
+    };
+    let bindings = bind_gameplay_settings(&source);
+    let mut plan: Vec<(bool, String, String)> = Vec::new();
+    for binding in &bindings {
+        let name = if binding.id == "ui:gameplay:shirt-color" || binding.id == "ui:gameplay:pants-color" {
+            gameplay_color_cvar(client_ref).to_string()
+        } else {
+            binding.id.strip_prefix("ui:settings:").unwrap_or(&binding.id).to_string()
+        };
+        let use_cvars = name == "sv_autosave";
+        let registry = if use_cvars { &*cvars } else { client_ref };
+        if let Some(read) = registry.get(&name) {
+            plan.push((use_cvars, name, read.reset_value));
+        }
+    }
+    for (use_cvars, name, reset_value) in plan {
+        let target: &mut CvarRegistry = match client.as_deref_mut() {
+            Some(target) if !use_cvars => target,
+            _ => cvars,
+        };
+        let _ = target.set(&name, &reset_value);
+    }
 }
 
 #[cfg(test)]

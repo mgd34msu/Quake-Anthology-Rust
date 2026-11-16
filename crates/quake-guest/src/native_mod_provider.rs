@@ -1127,11 +1127,16 @@ pub fn decode_checkpoint_snapshot(record: &ProviderCheckpoint) -> Result<Option<
 
 /// Provider lifecycle shell: `initialize` / `project` / `release` /
 /// `checkpoint` over the live dispatch leg (`advance` /
-/// `invoke_source`). `initialize` runs the declared initialize
-/// calls once and marks the provider ready; restoring skips the
-/// calls (TS `initialize(restoring)`). `project` runs the project
-/// calls for one actor; `release` drains releases in declaration
-/// order and forwards the release to host presentation.
+/// `invoke_source`). `initialize` validates every declared target
+/// (`initialize` / `project` / `release`) through
+/// `validate_call_targets`, runs the declared initialize calls
+/// once and marks the provider ready; restoring skips the calls
+/// but still validates (TS `initialize(restoring)`).
+/// `project` runs the project calls for one actor; `project_actor`
+/// additionally allocates the source slot (`pointer` allocation
+/// leg) with appearance tracking and rollback on failure;
+/// `release` drains releases in declaration order and forwards
+/// the release to host presentation.
 ///
 /// Callback-boundary tracking (`frames` / `inputScopes` in TS) is
 /// driven by the host through `enter_callback` / `open_input_scope`
@@ -1168,6 +1173,12 @@ pub struct ProviderLifecycle {
     presentation_generation: u64,
     /// Presentation fog values (`host.presentation` fog map in TS).
     presentation_fog: Vec<(ActorId, i32)>,
+    /// Reserved client rows (`declaration.clients.maximum`): new
+    /// non-client projections allocate at or above this slot.
+    clients_maximum: usize,
+    /// Projection capacity (`record.capacity` bound at the
+    /// dispatch layer): allocation fails closed past it.
+    capacity: usize,
 }
 
 impl ProviderLifecycle {
@@ -1187,6 +1198,8 @@ impl ProviderLifecycle {
             appearance_actors: Vec::new(),
             presentation_generation: 0,
             presentation_fog: Vec::new(),
+            clients_maximum: 0,
+            capacity: 65536,
         }
     }
 
@@ -1194,6 +1207,44 @@ impl ProviderLifecycle {
     /// gates the decoded snapshot against.
     pub fn set_map(&mut self, map: &str) {
         self.map = map.to_string();
+    }
+
+    /// Set the reserved client rows: new non-client projections
+    /// allocate at or above this slot (`declaration.clients.maximum`).
+    pub fn set_clients_maximum(&mut self, maximum: usize) {
+        self.clients_maximum = maximum;
+    }
+
+    pub fn clients_maximum(&self) -> usize {
+        self.clients_maximum
+    }
+
+    /// Set the projection capacity bound (`record.capacity`).
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// `initialize` target gate: every declared call in
+    /// `initialize` / `project` / `release` must resolve to an
+    /// image target before any guest code runs (TS `initialize`
+    /// tail `memory.check(target, 1, "execute")`). Unknown
+    /// exports and base overflow fail closed with the dispatch
+    /// layer's `resolve_entry` text.
+    pub fn validate_call_targets(
+        &self,
+        image_base: u64,
+        exports: &[(String, u64)],
+    ) -> Result<(), String> {
+        for lists in [&self.lists.initialize, &self.lists.project, &self.lists.release] {
+            for call in lists.iter() {
+                let _ = NativeModProvider::resolve_entry(&call.entry, image_base, exports)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn map(&self) -> &str {
@@ -1244,7 +1295,9 @@ impl ProviderLifecycle {
         }
     }
 
-    /// `initialize(restoring)`: run initialize calls unless restoring.
+    /// `initialize(restoring)`: validate every declared target,
+    /// then run initialize calls unless restoring (TS
+    /// `initialize(restoring)`).
     pub fn initialize(
         &mut self,
         runner: &mut GuestCallRunner,
@@ -1259,6 +1312,7 @@ impl ProviderLifecycle {
         if self.provider.closed() {
             return Err("Native mod provider is closed".to_string());
         }
+        self.validate_call_targets(image_base, exports)?;
         self.restoring = restoring;
         let mut results = Vec::new();
         if !restoring {
@@ -1275,6 +1329,83 @@ impl ProviderLifecycle {
         }
         self.ready = true;
         Ok(results)
+    }
+
+    /// `pointer` allocation leg (`pointer` in
+    /// `native-mod-provider.ts`): project `actor` to its source
+    /// slot, running the declaration project calls. Already
+    /// projected actors return their slot without re-running.
+    /// New slots allocate the lowest free slot at or above
+    /// `clients_maximum` below `capacity`; capacity exhaustion
+    /// fails with the TS projection-capacity text. The
+    /// `appearance` closure is the `host.presentation.signature`
+    /// leg (`None` skips appearance tracking for actors without
+    /// a source slot); a signature change marks the actor in
+    /// `appearance_actors`. A dispatch failure rolls back: the
+    /// release calls run best-effort and the fresh projection
+    /// and appearance entries are removed before propagating.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_actor(
+        &mut self,
+        actor: ActorId,
+        runner: &mut GuestCallRunner,
+        state: &mut ProcessorState,
+        memory: &mut dyn X87Memory,
+        run_slice: &mut dyn GuestCpuDrive,
+        image_base: u64,
+        exports: &[(String, u64)],
+        appearance: &dyn Fn(&ActorId) -> Option<u64>,
+        instruction_budget: u64,
+    ) -> Result<usize, String> {
+        if let Some(slot) = self.projection_of(&actor) {
+            return Ok(slot);
+        }
+        let before = appearance(&actor);
+        let mut next = self.clients_maximum;
+        while self.projections.iter().any(|(_, slot)| *slot == next) {
+            next += 1;
+        }
+        if next >= self.capacity {
+            return Err("Native actor projection capacity exceeded".to_string());
+        }
+        self.projections.push((actor.clone(), next));
+        let project_calls = self.lists.project.clone();
+        let dispatch = self.provider.advance(
+            runner,
+            state,
+            memory,
+            run_slice,
+            image_base,
+            exports,
+            &project_calls,
+            instruction_budget,
+        );
+        match dispatch {
+            Ok(_) => {
+                let after = appearance(&actor);
+                if before != after {
+                    self.mark_appearance_changed(actor);
+                }
+                Ok(next)
+            }
+            Err(error) => {
+                // Rollback (TS `pointer` catch): release calls
+                // run best-effort, then drop the fresh entries.
+                let _ = self.provider.advance(
+                    runner,
+                    state,
+                    memory,
+                    run_slice,
+                    image_base,
+                    exports,
+                    &self.lists.release.clone(),
+                    instruction_budget,
+                );
+                self.projections.retain(|(entry, _)| entry != &actor);
+                self.appearance_actors.retain(|entry| entry != &actor);
+                Err(error)
+            }
+        }
     }
 
     /// `project`: run the declaration project calls for one actor.

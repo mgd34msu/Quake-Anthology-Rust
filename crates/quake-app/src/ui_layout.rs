@@ -3,9 +3,14 @@
 //! Port of `src/ui/common/layout.ts` (`fitUi`, `uiPoint`,
 //! `contains`, `intersect`, `menuRow`): Q3 `ui_atoms.c`
 //! aspect-correct 640x480 space fitted to each seat's safe
-//! area. `transformUi` needs draw commands and is staged out.
+//! area. `transformUi` maps 640x480 commands into screen space for
+//! both the local [`UiDrawCommand`] and the full contract
+//! `UiDrawCommand` ([`transform_ui_draw_command`]).
 
 /// 2D point.
+use quake_contracts::math::Vec2 as ContractVec2;
+use quake_contracts::ui::{Rect as ContractRect, UiDrawCommand as ContractDrawCommand};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec2Point {
     pub x: f64,
@@ -100,6 +105,63 @@ pub fn transform_ui(command: &UiDrawCommand, transform: UiTransform) -> UiDrawCo
             },
             scale: scale * transform.scale,
             text: text.clone(),
+        },
+    }
+}
+
+/// `transformUi` over the full contract `UiDrawCommand`
+/// (`contracts/ui.ts`): rects, origins and text scales map into
+/// screen space while every other field (resource, tex-coords,
+/// color, font, align, shadow) is preserved, matching the TS
+/// `{ ...command }` spread.
+pub fn transform_ui_draw_command(
+    command: &ContractDrawCommand,
+    transform: UiTransform,
+) -> ContractDrawCommand {
+    let rect = |value: &ContractRect| ContractRect {
+        x: transform.x + value.x * transform.scale,
+        y: transform.y + value.y * transform.scale,
+        width: value.width * transform.scale,
+        height: value.height * transform.scale,
+    };
+    match command {
+        ContractDrawCommand::Fill { rect: value, color } => ContractDrawCommand::Fill {
+            rect: rect(value),
+            color: *color,
+        },
+        ContractDrawCommand::Image {
+            rect: value,
+            resource,
+            tex_coords,
+            color,
+        } => ContractDrawCommand::Image {
+            rect: rect(value),
+            resource: resource.clone(),
+            tex_coords: *tex_coords,
+            color: *color,
+        },
+        ContractDrawCommand::Text {
+            origin,
+            text,
+            font,
+            scale,
+            color,
+            align,
+            shadow,
+        } => ContractDrawCommand::Text {
+            origin: ContractVec2 {
+                x: (transform.x + f64::from(origin.x) * transform.scale) as f32,
+                y: (transform.y + f64::from(origin.y) * transform.scale) as f32,
+            },
+            text: text.clone(),
+            font: font.clone(),
+            scale: scale * transform.scale,
+            color: *color,
+            align: align.clone(),
+            shadow: *shadow,
+        },
+        ContractDrawCommand::Clip { rect: value } => ContractDrawCommand::Clip {
+            rect: value.as_ref().map(rect),
         },
     }
 }
