@@ -64,8 +64,9 @@ pub const MAKRON_BOUNDS_MAX: [f64; 3] = [30.0, 30.0, 90.0];
 // ---------------------------------------------------------------------------
 
 /// Pure `Q2MonsterDefinition` descriptor. Host functions (`stand`/`walk`/
-/// `run`/`attack`/`melee`/`pain`/`die`/`sight`/`search`/`initialize`/
-/// `checkAttack`/`dodge`) are represented as callback-name descriptors
+/// `run`/`attack`/`melee`/`pain`/`die`/`sight`/`search`/`idle`/
+/// `initialize`/`restore`/`afterSpawn`/`checkAttack`/`dodge`) are
+/// represented as callback-name descriptors
 /// ("move:<move>" for `move(name)`, "sound:<path>" for `sound(path)`,
 /// otherwise the source callback name); the plan layer in
 /// `q2_base_monsters.rs` interprets them. `moves` is the exact
@@ -91,6 +92,9 @@ pub struct Q2BaseMonsterDefinition {
     pub melee: Option<&'static str>,
     pub sight: Option<&'static str>,
     pub search: Option<&'static str>,
+    pub idle: Option<&'static str>,
+    pub restore: Option<&'static str>,
+    pub after_spawn: Option<&'static str>,
     pub initialize: Option<&'static str>,
     pub check_attack: Option<&'static str>,
     pub dodge: Option<&'static str>,
@@ -365,6 +369,9 @@ pub fn berserk_definition() -> Q2BaseMonsterDefinition {
         melee: Some("berserk_attack"),
         sight: Some("sound:berserk/sight.wav"),
         search: Some("sound:berserk/bersrch1.wav"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -400,6 +407,9 @@ pub fn brain_definition() -> Q2BaseMonsterDefinition {
         melee: Some("brain_attack"),
         sight: Some("sound:brain/brnsght1.wav"),
         search: Some("sound:brain/brnsrch1.wav"),
+        idle: Some("brain_idle"),
+        restore: Some("brain_bind_power_armor"),
+        after_spawn: None,
         initialize: Some("brain_initialize"),
         check_attack: None,
         dodge: Some("brain_dodge"),
@@ -435,6 +445,9 @@ pub fn chick_definition() -> Q2BaseMonsterDefinition {
         melee: Some("move:chick_move_start_slash"),
         sight: Some("sound:chick/chksght1.wav"),
         search: None,
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: Some("chick_dodge"),
@@ -470,6 +483,9 @@ pub fn flipper_definition() -> Q2BaseMonsterDefinition {
         melee: Some("move:flipper_move_attack"),
         sight: Some("sound:flipper/flpsght1.wav"),
         search: None,
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -505,6 +521,9 @@ pub fn floater_definition() -> Q2BaseMonsterDefinition {
         melee: Some("floater_melee"),
         sight: Some("sound:floater/fltsght1.wav"),
         search: None,
+        idle: Some("sound:floater/fltidle1.wav"),
+        restore: None,
+        after_spawn: None,
         initialize: Some("floater_initialize"),
         check_attack: None,
         dodge: None,
@@ -540,6 +559,9 @@ pub fn flyer_definition() -> Q2BaseMonsterDefinition {
         melee: Some("move:flyer_move_start_melee"),
         sight: Some("sound:flyer/flysght1.wav"),
         search: None,
+        idle: Some("sound:flyer/flysrch1.wav"),
+        restore: None,
+        after_spawn: None,
         initialize: Some("flyer_initialize"),
         check_attack: None,
         dodge: None,
@@ -575,6 +597,9 @@ pub fn gladiator_definition() -> Q2BaseMonsterDefinition {
         melee: Some("move:gladiator_move_attack_melee"),
         sight: Some("sound:gladiator/sight.wav"),
         search: Some("sound:gladiator/gldsrch1.wav"),
+        idle: Some("sound:gladiator/gldidle1.wav"),
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -610,6 +635,9 @@ pub fn gunner_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:gunner/sight1.wav"),
         search: Some("sound:gunner/gunsrch1.wav"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: Some("gunner_dodge"),
@@ -645,6 +673,9 @@ pub fn hover_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:hover/hovsght1.wav"),
         search: Some("hover_search"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: Some("hover_initialize"),
         check_attack: None,
         dodge: None,
@@ -680,6 +711,9 @@ pub fn create_medic_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:medic/medsght1.wav"),
         search: Some("medic_search"),
+        idle: Some("medic_idle"),
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: Some("medic_check_attack"),
         dodge: Some("medic_dodge"),
@@ -715,6 +749,9 @@ pub fn create_mutant_definition() -> Q2BaseMonsterDefinition {
         melee: Some("move:mutant_move_attack"),
         sight: Some("sound:mutant/mutsght1.wav"),
         search: Some("sound:mutant/mutsrch1.wav"),
+        idle: Some("mutant_idle"),
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: Some("mutant_check_attack"),
         dodge: None,
@@ -750,6 +787,9 @@ pub fn parasite_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:parasite/parsght1.wav"),
         search: None,
+        idle: Some("move:parasite_move_start_fidget"),
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -785,6 +825,9 @@ pub fn supertank_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: None,
         search: Some("supertank_search"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -820,6 +863,9 @@ pub fn tank_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:tank/sight1.wav"),
         search: None,
+        idle: Some("sound:tank/tnkidle1.wav"),
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: None,
         dodge: None,
@@ -855,6 +901,9 @@ pub fn tank_commander_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("sound:tank/sight1.wav"),
         search: None,
+        idle: Some("sound:tank/tnkidle1.wav"),
+        restore: None,
+        after_spawn: None,
         initialize: Some("tank_commander_initialize"),
         check_attack: None,
         dodge: None,
@@ -890,6 +939,9 @@ pub fn boss2_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: None,
         search: Some("boss2_search"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: Some("boss2_initialize"),
         check_attack: Some("boss_check_attack"),
         dodge: None,
@@ -925,6 +977,9 @@ pub fn create_jorg_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: None,
         search: Some("jorg_search"),
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: Some("jorg_initialize"),
         check_attack: Some("boss_check_attack"),
         dodge: None,
@@ -960,6 +1015,9 @@ pub fn makron_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: Some("move:makron_move_sight"),
         search: None,
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: None,
         check_attack: Some("boss_check_attack"),
         dodge: None,
@@ -995,6 +1053,9 @@ pub fn actor_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: None,
         search: None,
+        idle: None,
+        restore: None,
+        after_spawn: None,
         initialize: Some("actor_initialize"),
         check_attack: None,
         dodge: None,
@@ -1030,6 +1091,9 @@ pub fn insane_definition() -> Q2BaseMonsterDefinition {
         melee: None,
         sight: None,
         search: None,
+        idle: None,
+        restore: None,
+        after_spawn: Some("insane_after_spawn"),
         initialize: Some("insane_initialize"),
         check_attack: None,
         dodge: None,
@@ -1127,6 +1191,156 @@ pub fn definition_attack_plan(
 /// `sight` dispatch via `plan::sight_plan`.
 pub fn definition_sight_plan(def: &Q2BaseMonsterDefinition) -> plan::SightPlan {
     plan::sight_plan(def.classname, def.kind)
+}
+
+// ---------------------------------------------------------------------------
+// Live `idle` / `restore` / `afterSpawn` handlers (TS `Definition.idle`,
+// `Definition.restore`, `Definition.afterSpawn`). Pure outcome plans; the
+// host/director applies sound, move, skin and inventory effects.
+// ---------------------------------------------------------------------------
+
+/// Pure outcome of a definition `idle` handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdlePlan {
+    /// Sound path to play on the monster, when the handler plays one.
+    pub sound: Option<&'static str>,
+    /// Move to enter, when the handler calls `setMove`.
+    pub move_name: Option<&'static str>,
+    /// Medic `idle` also runs `acquire(context, false)` (patient search
+    /// without preserving the current enemy).
+    pub medic_acquire: bool,
+}
+
+/// `idle` dispatch from the descriptor. `None` when the definition has no
+/// `idle` handler (TS `hasIdle === false`). Named handlers expand to their
+/// TS bodies: brain plays `brain/brnlens1.wav` and enters
+/// `brain_move_idle`; medic plays `medic/idle.wav` and acquires a patient;
+/// mutant enters `mutant_move_idle` and plays `mutant/mutidle1.wav`.
+pub fn definition_idle_plan(def: &Q2BaseMonsterDefinition) -> Option<IdlePlan> {
+    let idle = def.idle?;
+    if let Some(path) = idle.strip_prefix("sound:") {
+        return Some(IdlePlan {
+            sound: Some(path),
+            move_name: None,
+            medic_acquire: false,
+        });
+    }
+    if let Some(name) = idle.strip_prefix("move:") {
+        return Some(IdlePlan {
+            sound: None,
+            move_name: Some(name),
+            medic_acquire: false,
+        });
+    }
+    Some(match idle {
+        "brain_idle" => IdlePlan {
+            sound: Some("brain/brnlens1.wav"),
+            move_name: Some("brain_move_idle"),
+            medic_acquire: false,
+        },
+        "medic_idle" => IdlePlan {
+            sound: Some("medic/idle.wav"),
+            move_name: None,
+            medic_acquire: true,
+        },
+        "mutant_idle" => IdlePlan {
+            sound: Some("mutant/mutidle1.wav"),
+            move_name: Some("mutant_move_idle"),
+            medic_acquire: false,
+        },
+        // Unknown named handler: host dispatches by name.
+        _ => IdlePlan {
+            sound: None,
+            move_name: None,
+            medic_acquire: false,
+        },
+    })
+}
+
+/// Insane `afterSpawn` skin (`insane.ts`): cross-mounted prisoners
+/// (`spawnflags & 8`) keep their skin; everyone else gets
+/// `floor(random() * 3)`. `None` leaves the skin untouched.
+pub fn insane_after_spawn_skin(spawnflags: i32, rand: f64) -> Option<i32> {
+    if (spawnflags & 8) != 0 {
+        None
+    } else {
+        Some((rand * 3.0).floor() as i32)
+    }
+}
+
+/// `afterSpawn` dispatch from the descriptor. Only the insane defines
+/// one; every other definition returns `None`.
+pub fn definition_after_spawn_skin(
+    def: &Q2BaseMonsterDefinition,
+    spawnflags: i32,
+    rand: f64,
+) -> Option<i32> {
+    match def.after_spawn {
+        Some("insane_after_spawn") => insane_after_spawn_skin(spawnflags, rand),
+        _ => None,
+    }
+}
+
+/// Brain power-armor inventory item (`brain.ts` `bindPowerArmor`).
+pub const BRAIN_POWER_ARMOR_ITEM: &str = "q2:monster-power";
+/// Brain power-armor cell count configured by `initialize`.
+pub const BRAIN_POWER_ARMOR_COUNT: i32 = 100;
+/// Brain power-armor cell capacity.
+pub const BRAIN_POWER_ARMOR_CAPACITY: i32 = 100;
+
+/// Pure outcome of the brain `bindPowerArmor` binding step, shared by
+/// `initialize` and `restore`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrainPowerArmorPlan {
+    pub item: &'static str,
+    /// `initialize` creates the inventory first when the actor has none.
+    pub create_inventory_if_missing: bool,
+    /// Cell count to configure (`initialize` only; `restore` never
+    /// rewrites the count).
+    pub configure_count: Option<i32>,
+    pub capacity: i32,
+    /// Powered-screen state to apply after binding (`initialize` turns
+    /// the screen on; `restore` leaves it alone).
+    pub screen: Option<bool>,
+}
+
+/// Brain `initialize` power-armor plan: create the inventory when
+/// missing, configure 100 cells, bind, then raise the screen.
+pub fn brain_initialize_plan() -> BrainPowerArmorPlan {
+    BrainPowerArmorPlan {
+        item: BRAIN_POWER_ARMOR_ITEM,
+        create_inventory_if_missing: true,
+        configure_count: Some(BRAIN_POWER_ARMOR_COUNT),
+        capacity: BRAIN_POWER_ARMOR_CAPACITY,
+        screen: Some(true),
+    }
+}
+
+/// Brain `restore` plan (`bindPowerArmor`): an actor that is already
+/// bound is a no-op (`None`); otherwise bind the cell read/write pair
+/// without touching the count or the screen.
+pub fn brain_restore_plan(already_bound: bool) -> Option<BrainPowerArmorPlan> {
+    if already_bound {
+        return None;
+    }
+    Some(BrainPowerArmorPlan {
+        item: BRAIN_POWER_ARMOR_ITEM,
+        create_inventory_if_missing: false,
+        configure_count: None,
+        capacity: BRAIN_POWER_ARMOR_CAPACITY,
+        screen: None,
+    })
+}
+
+/// `restore` dispatch from the descriptor. Only the brain defines one.
+pub fn definition_restore_plan(
+    def: &Q2BaseMonsterDefinition,
+    already_bound: bool,
+) -> Option<BrainPowerArmorPlan> {
+    match def.restore {
+        Some("brain_bind_power_armor") => brain_restore_plan(already_bound),
+        _ => None,
+    }
 }
 
 /// `pain` dispatch via `plan::pain_plan`.
@@ -1231,15 +1445,16 @@ pub fn makron_torso_next_frame(frame: i32) -> i32 {
 }
 
 /// Makron spawn yaw/velocity helper (TS `makronSpawnCallback` body):
-/// velocity `scale(normalize(direction),400)` with `z=200`, yaw from
+/// velocity `scale(normalize(direction),400)` with `z=200` (the full 3D
+/// direction is normalized before `z` is replaced), yaw from
 /// `vectorToAnglesRule(direction).y`. Pure inputs; host applies.
-pub fn makron_spawn_velocity(dir_x: f64, dir_y: f64) -> ([f64; 3], f64) {
-    let len = (dir_x * dir_x + dir_y * dir_y).sqrt();
+pub fn makron_spawn_velocity(dir: [f64; 3]) -> ([f64; 3], f64) {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if len == 0.0 {
         return ([0.0, 0.0, 200.0], 0.0);
     }
-    let nx = dir_x / len;
-    let ny = dir_y / len;
+    let nx = dir[0] / len;
+    let ny = dir[1] / len;
     ([nx * 400.0, ny * 400.0, 200.0], (ny.atan2(nx) * 180.0 / std::f64::consts::PI))
 }
 
@@ -1661,6 +1876,22 @@ impl<'a> ExecutableDefinition<'a> {
         plan::sight_plan(self.def.classname, self.def.kind)
     }
 
+    /// Runnable `idle` via [`definition_idle_plan`]; `None` when the
+    /// definition has no `idle` handler.
+    pub fn idle_plan(&self) -> Option<IdlePlan> {
+        definition_idle_plan(self.def)
+    }
+
+    /// Runnable `afterSpawn` skin via [`definition_after_spawn_skin`].
+    pub fn after_spawn_skin(&self, spawnflags: i32, rand: f64) -> Option<i32> {
+        definition_after_spawn_skin(self.def, spawnflags, rand)
+    }
+
+    /// Runnable `restore` via [`definition_restore_plan`].
+    pub fn restore_plan(&self, already_bound: bool) -> Option<BrainPowerArmorPlan> {
+        definition_restore_plan(self.def, already_bound)
+    }
+
     /// Foundation definition for director registration (health/bounds/mass).
     /// Mirrors `q2_base_monster_live::to_foundation` (kept inline so this
     /// module compiles before the live module is registered).
@@ -1699,12 +1930,24 @@ pub fn executable_definition<'a>(
     ExecutableDefinition::new(def)
 }
 
-/// Build executable legends for every classic base definition.
-pub fn executable_definitions() -> Vec<ExecutableDefinition<'static>> {
-    // Leaks the owned vec's descriptors via `q2_classic_base_monster_definitions`
-    // returning owned rows; the executable view borrows them, so here we
-    // return the classic rows and let the caller borrow. This helper is
-    // kept for parity with `q2_classic_base_monster_definitions` callers
-    // that want the runnable form without re-resolving classnames.
-    Vec::new()
+/// Owned executable definition: holds the descriptor so the borrowing
+/// [`ExecutableDefinition`] view can be taken from it at any time.
+pub struct OwnedExecutableDefinition {
+    pub def: Q2BaseMonsterDefinition,
+}
+
+impl OwnedExecutableDefinition {
+    /// Borrow the runnable view of the owned descriptor.
+    pub fn executable(&self) -> ExecutableDefinition<'_> {
+        ExecutableDefinition::new(&self.def)
+    }
+}
+
+/// Build the owned executable form of every classic base definition
+/// (the 20 rows of [`q2_classic_base_monster_definitions`]).
+pub fn executable_definitions() -> Vec<OwnedExecutableDefinition> {
+    q2_classic_base_monster_definitions()
+        .into_iter()
+        .map(|def| OwnedExecutableDefinition { def })
+        .collect()
 }
