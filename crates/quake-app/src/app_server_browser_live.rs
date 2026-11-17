@@ -18,6 +18,14 @@
 //! host supplies it through the [`KexMdnsFactory`] seam and
 //! reports found endpoints via
 //! [`StartupServerBrowser::note_kex_endpoint`].
+//!
+//! The Q3 list surface also implements
+//! `quake_network::q3_browser_view::Q3BrowserHost` (TS
+//! `Q3BrowserHost`: `q3Core.request`/`requestResult`/
+//! `releaseRequest` plus entry-status reads over the `q3Core`
+//! getter), so `Q3BrowserView` can drive this browser directly.
+//! Retained Q3 requests pass the TS `null` timeout (`Some(None)`
+//! in the core: never expires under `expire_queries`).
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -25,8 +33,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use quake_core::settings_store::ConfigStore;
 use quake_network::common_kernels::{
-    BrowserEntry, DiscoveryRequestKind, DiscoverySource, DiscoveryWire, PacketSender,
-    ServerBrowser, ServerStatus, StatusPlayer,
+    BrowserEntry, DiscoveryRequestKind, DiscoveryRequestResult, DiscoverySource, DiscoveryWire,
+    PacketSender, ServerBrowser, ServerStatus, StatusPlayer,
 };
 use quake_network::endpoint::{address_host, address_key, resolve_address, NetworkAddress};
 use quake_network::kex_discovery::{kex_discovery_query, read_kex_discovery};
@@ -37,8 +45,12 @@ use quake_network::q1_discovery::{
 };
 use quake_network::q2_connectionless::{read_q2_master_reply, read_q2_status};
 use quake_network::q2_q3::{q2_out_of_band, read_q2_out_of_band};
+use quake_network::q3_browser_view::{
+    DiscoveryResult, Q3BrowserCacheList, Q3BrowserCacheRow, Q3BrowserCacheView, Q3BrowserListState,
+};
 use quake_network::q3_discovery::{
     decode_q3_master_packet, decode_q3_server_status, q3_discovery_wire, Ipv4Address,
+    ServerStatusView,
 };
 use quake_network::transport::{network_to_socket, UdpTransport, UNIFIED_DATAGRAM_LIMITS};
 
@@ -115,6 +127,21 @@ impl BrowserSortOrder {
             BrowserSortOrder::MapZa => "map-za",
             BrowserSortOrder::PlayersMost => "players-most",
             BrowserSortOrder::PlayersFewest => "players-fewest",
+        }
+    }
+
+    /// Menu label (`browserSortOrders[].label` in
+    /// `server-browser.ts`).
+    pub fn label(self) -> &'static str {
+        match self {
+            BrowserSortOrder::PingLow => "Ping: lowest first",
+            BrowserSortOrder::PingHigh => "Ping: highest first",
+            BrowserSortOrder::NameAz => "Name: A to Z",
+            BrowserSortOrder::NameZa => "Name: Z to A",
+            BrowserSortOrder::MapAz => "Map: A to Z",
+            BrowserSortOrder::MapZa => "Map: Z to A",
+            BrowserSortOrder::PlayersMost => "Players: most first",
+            BrowserSortOrder::PlayersFewest => "Players: fewest first",
         }
     }
 
@@ -241,11 +268,11 @@ impl DiscoveryWire for ProtocolWire {
         match self {
             ProtocolWire::NetQuake => net_quake_discovery_query(),
             ProtocolWire::QuakeWorld => quake_world_discovery_query(),
-            ProtocolWire::Q2Classic => match kind {
-                // `q2DiscoveryWire` over the classic protocol (version 34).
-                DiscoveryRequestKind::Status => q2_out_of_band("status"),
-                DiscoveryRequestKind::Info => q2_out_of_band("info 34"),
-            },
+            // The browser wraps `q2DiscoveryWire` (classic,
+            // version 34) so every query, broadcasts included,
+            // sends the `status` payload regardless of kind
+            // (`StartupServerBrowser` constructor in TS).
+            ProtocolWire::Q2Classic => q2_out_of_band("status"),
             ProtocolWire::Q3 { keywords, protocol } => {
                 let kind = match kind {
                     DiscoveryRequestKind::Status => "status",
@@ -511,7 +538,9 @@ pub struct StartupServerBrowser<T: BrowserTransport = UdpBrowserTransport> {
     cached_view: Option<serde_json::Value>,
     q2_master: Option<Q2Master>,
     kex_queries: HashMap<String, i64>,
-    pending_status: HashMap<String, (BrowserProtocol, NetworkAddress)>,
+    // Insertion-ordered like the TS `Map` (`pendingStatus`):
+    // re-queueing a key keeps its original position.
+    pending_status: Vec<(String, (BrowserProtocol, NetworkAddress))>,
     rows_cache: Option<RowsCache>,
 }
 
@@ -570,7 +599,7 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             cached_view: None,
             q2_master: None,
             kex_queries: HashMap::new(),
-            pending_status: HashMap::new(),
+            pending_status: Vec::new(),
             rows_cache: None,
         };
         browser.restore_saved_state()?;
@@ -920,7 +949,9 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 )
             }
             BrowserSortOrder::PlayersMost | BrowserSortOrder::PlayersFewest => {
-                let descending = self.sort_order == BrowserSortOrder::PlayersFewest;
+                // TS: `(a - b) * (fewest ? 1 : -1)` — most first
+                // is the descending direction.
+                let descending = self.sort_order == BrowserSortOrder::PlayersMost;
                 compare_players(
                     left.status.as_ref().map(|status| status.players).unwrap_or(0),
                     right.status.as_ref().map(|status| status.players).unwrap_or(0),
@@ -966,17 +997,15 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     }
 }
 
-/// Strip Q3 color codes (`^<digit>`) from a player name for search.
+/// Strip Q3 color codes from a player name for search (TS
+/// `/\^[0-9]/g`: only `^` followed by a digit is removed; a
+/// lone or non-digit `^` is kept).
 fn strip_color(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut chars = name.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '^' {
-            if let Some(next) = chars.next() {
-                if !next.is_ascii_digit() {
-                    out.push(next);
-                }
-            }
+        if c == '^' && chars.peek().is_some_and(|next| next.is_ascii_digit()) {
+            chars.next();
         } else {
             out.push(c);
         }
@@ -1028,10 +1057,14 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
     }
 
     fn queue_status(&mut self, protocol: BrowserProtocol, address: NetworkAddress) {
-        self.pending_status.insert(
-            format!("{}:{}", protocol.name(), browser_key(&address)),
-            (protocol, address),
-        );
+        let key = format!("{}:{}", protocol.name(), browser_key(&address));
+        // `Map.set` on an existing key replaces the value but
+        // keeps the original insertion position.
+        if let Some(slot) = self.pending_status.iter_mut().find(|(queued, _)| *queued == key) {
+            slot.1 = (protocol, address);
+        } else {
+            self.pending_status.push((key, (protocol, address)));
+        }
     }
 
     /// `rememberDirect` in `server-browser.ts` (dedup, newest
@@ -1417,6 +1450,20 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         Ok(())
     }
 
+    /// `q3Core` getter in `server-browser.ts` (asserts open,
+    /// then exposes the Q3 `ServerBrowser` core).
+    pub fn q3_core(&self) -> Result<&ServerBrowser, String> {
+        self.assert_open()?;
+        Ok(self.browser(BrowserProtocol::Q3))
+    }
+
+    /// Mutable `q3Core` (the TS getter returns the core itself,
+    /// whose request surface is mutable).
+    pub fn q3_core_mut(&mut self) -> Result<&mut ServerBrowser, String> {
+        self.assert_open()?;
+        Ok(self.browser_mut(BrowserProtocol::Q3))
+    }
+
     /// `q3List` in `server-browser.ts` (addresses, pending
     /// flag, generations).
     pub fn q3_list(&mut self, source: u8) -> Result<Q3List, String> {
@@ -1467,11 +1514,16 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         self.list_resets[source as usize] += 1;
     }
 
-    /// `resolveQ3` in `server-browser.ts`.
+    /// `resolveQ3` in `server-browser.ts`: the text first
+    /// passes `directServerText`; a validation or resolve
+    /// failure yields `None` (the TS `catch` covers both),
+    /// while a retired generation still errors.
     pub fn resolve_q3(&self, text: &str) -> Result<Option<NetworkAddress>, String> {
         self.assert_open()?;
         let generation = self.generation;
-        let address = match self.resolve(text, 27960) {
+        let resolved = direct_server_text(text)
+            .and_then(|remote| self.resolve(&remote, 27960));
+        let address = match resolved {
             Ok(address) => address,
             Err(_) => {
                 self.assert_generation(generation, false)?;
@@ -1584,7 +1636,13 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         core.broadcast(&wire, transport, &addresses, now_millis());
     }
 
-    /// `requestQ3Master` in `server-browser.ts`.
+    /// `requestQ3Master` in `server-browser.ts` (sources 1
+    /// and 2 only): the query bytes are built before any state
+    /// changes, the epoch is bumped and the list cleared, then
+    /// the remote passes `directServerText` and resolves. Any
+    /// failure after the bump clears `master` when this epoch
+    /// is still current (the TS `catch`); a superseded epoch
+    /// returns silently.
     pub fn request_q3_master(
         &mut self,
         source: u8,
@@ -1593,11 +1651,14 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         keywords: &[String],
     ) -> Result<(), String> {
         self.assert_open()?;
+        if source != 1 && source != 2 {
+            return Err("Invalid Q3 browser master source".to_string());
+        }
         let generation = self.generation;
-        let wire = q3_discovery_wire(Some(keywords), Some(protocol))
-            .map_err(|error| error)?;
-        let bytes = wire.master_query().map_err(|error| error)?;
-        let epoch = self.master_epoch + 1;
+        let wire = q3_discovery_wire(Some(keywords), Some(protocol))?;
+        let bytes = wire.master_query()?;
+        self.master_epoch += 1;
+        let epoch = self.master_epoch;
         self.clear_q3(source);
         self.master = Some(Q3Master {
             source,
@@ -1605,23 +1666,33 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
             started_at: now_millis(),
             received: false,
         });
-        self.master_epoch = epoch;
-        let address = self.resolve(remote, 27950)?;
-        self.assert_generation(generation, false)?;
-        if epoch != self.master_epoch {
-            return Ok(());
+        let outcome = (|browser: &mut Self| -> Result<Option<()>, String> {
+            let remote = direct_server_text(remote)?;
+            let address = browser.resolve(&remote, 27950)?;
+            browser.assert_generation(generation, false)?;
+            if epoch != browser.master_epoch {
+                return Ok(None);
+            }
+            browser.master = Some(Q3Master {
+                source,
+                address: Some(address.clone()),
+                started_at: now_millis(),
+                received: false,
+            });
+            if !browser.transport.send(&address, &bytes) {
+                return Err("Could not send Q3 master query".to_string());
+            }
+            Ok(Some(()))
+        })(self);
+        match outcome {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if epoch == self.master_epoch {
+                    self.master = None;
+                }
+                Err(error)
+            }
         }
-        self.master = Some(Q3Master {
-            source,
-            address: Some(address.clone()),
-            started_at: now_millis(),
-            received: false,
-        });
-        if !self.transport.send(&address, &bytes) {
-            self.master = None;
-            return Err("Could not send Q3 master query".to_string());
-        }
-        Ok(())
     }
 }
 
@@ -1634,30 +1705,35 @@ pub struct Q3List {
     pub reset_generation: u64,
 }
 
-/// Address key of a JSON address row (browser-address text over
-/// the cache `address` record).
-fn address_row_key(value: &serde_json::Value) -> Option<String> {
+/// Network address from a JSON address row (the cache
+/// `address` record written by [`address_to_json`]).
+fn address_from_json(value: &serde_json::Value) -> Option<NetworkAddress> {
     let kind = value.get("kind")?.as_str()?;
-    let port = value.get("port")?.as_u64()?;
+    let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
     match kind {
         "ipv4" => {
             let host = value.get("host")?.as_array()?;
             if host.len() != 4 {
                 return None;
             }
-            let dotted = host
-                .iter()
-                .map(|part| part.as_u64().map(|n| n.to_string()).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(".");
-            Some(format!("{dotted}:{port}"))
+            let mut octets = [0u8; 4];
+            for (index, part) in host.iter().enumerate() {
+                octets[index] = u8::try_from(part.as_u64()?).ok()?;
+            }
+            Some(NetworkAddress::Ipv4 { host: octets, port })
         }
-        "ipv6" => {
-            let host = value.get("host")?.as_str()?;
-            Some(format!("[{host}]:{port}"))
-        }
+        "ipv6" => Some(NetworkAddress::Ipv6 {
+            host: value.get("host")?.as_str()?.to_string(),
+            port,
+        }),
         _ => None,
     }
+}
+
+/// Address key of a JSON address row (browser-address text over
+/// the cache `address` record).
+fn address_row_key(value: &serde_json::Value) -> Option<String> {
+    address_from_json(value).map(|address| browser_key(&address))
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,8 +1800,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 format!("Found {count} servers; querying status ({skipped} skipped)")
             };
         } else if protocol == BrowserProtocol::Q2 {
-            let host = remote.strip_prefix("udp://").unwrap_or(&remote);
-            let address = self.resolve(host, 27900)?;
+            let host = direct_server_text(remote.strip_prefix("udp://").unwrap_or(&remote))?;
+            let address = self.resolve(&host, 27900)?;
             self.assert_generation(generation, false)?;
             self.q2_master = Some(Q2Master {
                 address: address.clone(),
@@ -1787,19 +1863,18 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                 self.status = "No response from server".to_string();
             }
         }
-        // Drain pending status probes.
+        // Drain pending status probes in insertion order (TS
+        // iterates the `Map`): saturated cores keep their slot
+        // without counting toward the 4-per-poll cap.
         let mut sent = 0;
-        let mut keys: Vec<String> = self.pending_status.keys().cloned().collect();
-        keys.sort();
-        for key in keys {
-            let Some((protocol, address)) = self.pending_status.remove(&key) else {
-                continue;
-            };
+        let mut index = 0;
+        while index < self.pending_status.len() {
+            let (protocol, address) = self.pending_status[index].1.clone();
             if self.browser(protocol).pending_requests() >= 16 {
-                self.pending_status
-                    .insert(format!("{}:{}", protocol.name(), browser_key(&address)), (protocol, address));
+                index += 1;
                 continue;
             }
+            self.pending_status.remove(index);
             let wire = wire_for(protocol);
             let transport = &self.transport;
             let core = self.browsers.get_mut(&protocol).expect("browser core present");
@@ -1842,7 +1917,9 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
         {
             match read_q2_master_reply(payload) {
                 Ok(Some(addresses)) => {
-                    let mut count = 0;
+                    // TS reports the full reply length, even
+                    // when the 4096-entry cap stops the adds.
+                    let total = addresses.len();
                     for (host, port) in addresses {
                         let address = NetworkAddress::Ipv4 { host, port };
                         if self.browser(BrowserProtocol::Q2).size() >= 4096
@@ -1852,9 +1929,8 @@ impl<T: BrowserTransport> StartupServerBrowser<T> {
                         }
                         self.add_q2_master_address(address.clone());
                         self.queue_status(BrowserProtocol::Q2, address);
-                        count += 1;
                     }
-                    self.status = format!("Found {count} servers; querying status");
+                    self.status = format!("Found {total} servers; querying status");
                     return;
                 }
                 Ok(None) => {}
@@ -2086,6 +2162,8 @@ fn sanitize_status(mut status: ServerStatus) -> ServerStatus {
     status.rules = rules;
     status.name = clean(&status.name);
     status.map = clean(&status.map);
+    // Player names are only truncated here; TS cleans control
+    // characters at display time (`details`), not in `poll`.
     status.player_details = status
         .player_details
         .into_iter()
@@ -2094,9 +2172,261 @@ fn sanitize_status(mut status: ServerStatus) -> ServerStatus {
             if player.name.len() > 1024 {
                 player.name = player.name.chars().take(1024).collect();
             }
-            player.name = clean(&player.name);
             player
         })
         .collect();
     status
+}
+
+// ---------------------------------------------------------------------------
+// `Q3BrowserHost` surface (`src/network/q3/browser-view.ts`):
+// the Q3 browser view drives the shared Q3 core through
+// retained requests (`q3Core.request(address, now, kind,
+// null)`), entry-status reads, the list surface, and typed
+// cache views. The inherent methods above keep the wider,
+// menu-facing signatures; this impl adapts them. Trait
+// methods whose TS counterparts throw (`addQ3`, `removeQ3`,
+// `scanQ3` on a closed browser) panic with the TS message,
+// as the trait gives them no error channel.
+// ---------------------------------------------------------------------------
+
+/// Core `ServerStatus` to the Q3 view status (rules map to
+/// ordered pairs, players to triples; the Q3 wire protocol is
+/// 68, and stored entries carry no challenge).
+fn q3_status_view(status: &ServerStatus) -> ServerStatusView {
+    ServerStatusView {
+        challenge: String::new(),
+        name: status.name.clone(),
+        map: status.map.clone(),
+        players: status.players as i32,
+        max_players: status.max_players as i32,
+        rules: status
+            .rules
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        player_details: status
+            .player_details
+            .iter()
+            .map(|player| (player.name.clone(), player.score as i32, player.ping as i32))
+            .collect(),
+        wire_protocol: 68,
+    }
+}
+
+/// Typed cache view to the JSON view `write_q3_browser_cache`
+/// persists (`view` in `server-browser-cache.ts`).
+fn cache_view_to_json(view: &Q3BrowserCacheView) -> serde_json::Value {
+    let lists: Vec<serde_json::Value> = view
+        .lists
+        .iter()
+        .map(|list| {
+            let rows: Vec<serde_json::Value> = list
+                .rows
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "address": address_to_json(&row.address),
+                        "name": row.name,
+                        "visible": row.visible,
+                        "ping": row.ping,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "source": list.source, "rows": rows })
+        })
+        .collect();
+    serde_json::json!({ "lists": lists })
+}
+
+/// JSON cache view back to the typed view. The Rust cache
+/// reader passes `view` through unvalidated, so malformed
+/// shapes error here with the cache module's messages (the
+/// TS reader validates the view inside `readQ3BrowserCache`).
+fn cache_view_from_json(value: &serde_json::Value) -> Result<Q3BrowserCacheView, String> {
+    let lists = value
+        .get("lists")
+        .and_then(|lists| lists.as_array())
+        .ok_or_else(|| "Invalid browser cache array".to_string())?;
+    let mut output = Vec::with_capacity(lists.len());
+    for list in lists {
+        let source = list
+            .get("source")
+            .and_then(|source| source.as_i64())
+            .and_then(|source| i32::try_from(source).ok())
+            .ok_or_else(|| "Invalid browser cache integer".to_string())?;
+        let rows = list
+            .get("rows")
+            .and_then(|rows| rows.as_array())
+            .ok_or_else(|| "Invalid browser cache array".to_string())?;
+        let mut output_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let integer = |field: &str| {
+                row.get(field)
+                    .and_then(|value| value.as_i64())
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| "Invalid browser cache integer".to_string())
+            };
+            output_rows.push(Q3BrowserCacheRow {
+                address: row
+                    .get("address")
+                    .and_then(address_from_json)
+                    .ok_or_else(|| "Invalid browser cache object".to_string())?,
+                name: row
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .ok_or_else(|| "Invalid browser cache text".to_string())?
+                    .to_string(),
+                visible: integer("visible")?,
+                ping: integer("ping")?,
+            });
+        }
+        output.push(Q3BrowserCacheList {
+            source,
+            rows: output_rows,
+        });
+    }
+    Ok(Q3BrowserCacheView { lists: output })
+}
+
+impl<T: BrowserTransport> quake_network::q3_browser_view::Q3BrowserHost
+    for StartupServerBrowser<T>
+{
+    fn entry_status(&self, address: &NetworkAddress) -> Option<ServerStatusView> {
+        let entry = self.browser(BrowserProtocol::Q3).entry(address)?;
+        entry.status.as_ref().map(q3_status_view)
+    }
+
+    fn request(&mut self, address: &NetworkAddress, now: i64, kind: &str) -> Option<u64> {
+        let kind = DiscoveryRequestKind::parse(kind)?;
+        let wire = wire_for(BrowserProtocol::Q3);
+        let transport = &self.transport;
+        let core = self
+            .browsers
+            .get_mut(&BrowserProtocol::Q3)
+            .expect("browser core present");
+        // TS passes a `null` timeout (never expires), which is
+        // `Some(None)` in the core's two-level encoding.
+        core.request(&wire, transport, address.clone(), now, kind, Some(None))
+            .ok()
+            .flatten()
+    }
+
+    fn request_result(&self, handle: u64) -> Option<DiscoveryResult> {
+        match self.browser(BrowserProtocol::Q3).request_result(handle)? {
+            DiscoveryRequestResult::Pending { .. } => Some(DiscoveryResult::Pending),
+            DiscoveryRequestResult::Completed {
+                status, ping_ms, ..
+            } => Some(DiscoveryResult::Completed {
+                status: q3_status_view(&status),
+                ping_milliseconds: ping_ms,
+            }),
+            DiscoveryRequestResult::Expired { .. } => Some(DiscoveryResult::Expired),
+            DiscoveryRequestResult::Cancelled { .. } => Some(DiscoveryResult::Cancelled),
+        }
+    }
+
+    fn release_request(&mut self, handle: u64) {
+        self.browser_mut(BrowserProtocol::Q3)
+            .release_request(handle);
+    }
+
+    fn q3_list(&self, source: i32) -> Q3BrowserListState {
+        let Some(source_key) = u8::try_from(source).ok() else {
+            return Q3BrowserListState {
+                addresses: Vec::new(),
+                pending: false,
+                generation: 0,
+                reset_generation: 0,
+            };
+        };
+        let Some(want) = q3_source(source_key) else {
+            return Q3BrowserListState {
+                addresses: Vec::new(),
+                pending: false,
+                generation: 0,
+                reset_generation: 0,
+            };
+        };
+        // The inherent `q3_list` caches snapshots behind
+        // `&mut self`; the snapshot is a pure cache, so this
+        // `&self` read computes the same addresses directly.
+        let addresses = self
+            .browser(BrowserProtocol::Q3)
+            .list()
+            .into_iter()
+            .filter(|entry| entry.sources.contains(&want))
+            .map(|entry| entry.address)
+            .collect();
+        Q3BrowserListState {
+            addresses,
+            pending: self
+                .master
+                .as_ref()
+                .is_some_and(|master| master.source == source_key && !master.received),
+            generation: self.list_generations[source_key as usize] as i64,
+            reset_generation: self.list_resets[source_key as usize] as i64,
+        }
+    }
+
+    fn resolve_q3(&mut self, text: &str) -> Option<NetworkAddress> {
+        StartupServerBrowser::resolve_q3(self, text).ok().flatten()
+    }
+
+    fn add_q3(&mut self, source: i32, address: &NetworkAddress) {
+        let source = u8::try_from(source)
+            .ok()
+            .filter(|source| q3_source(*source).is_some())
+            .expect("Invalid Q3 browser source");
+        StartupServerBrowser::add_q3(self, source, address.clone())
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn remove_q3(&mut self, source: i32, address: &NetworkAddress) {
+        let source = u8::try_from(source)
+            .ok()
+            .filter(|source| q3_source(*source).is_some())
+            .expect("Invalid Q3 browser source");
+        StartupServerBrowser::remove_q3(self, source, address)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn scan_q3(&mut self) {
+        if self.closing || self.closed {
+            panic!("Server browser is closed");
+        }
+        StartupServerBrowser::scan_q3(self);
+    }
+
+    fn request_q3_master(
+        &mut self,
+        source: i32,
+        remote: &str,
+        protocol: i32,
+        keywords: &[String],
+    ) -> Result<(), String> {
+        let source = u8::try_from(source)
+            .ok()
+            .filter(|source| *source == 1 || *source == 2)
+            .ok_or_else(|| "Invalid Q3 browser master source".to_string())?;
+        StartupServerBrowser::request_q3_master(self, source, remote, protocol as i64, keywords)
+    }
+
+    fn load_q3_cache(&mut self) -> Result<Option<Q3BrowserCacheView>, String> {
+        match StartupServerBrowser::load_q3_cache(self)? {
+            Some(view) => Ok(Some(cache_view_from_json(&view)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn save_q3_cache(&mut self, view: &Q3BrowserCacheView) -> Result<(), String> {
+        StartupServerBrowser::save_q3_cache(self, cache_view_to_json(view))
+    }
+
+    fn assert_open(&self) -> Result<(), String> {
+        if self.closing || self.closed {
+            return Err("Server browser is closed".to_string());
+        }
+        Ok(())
+    }
 }
