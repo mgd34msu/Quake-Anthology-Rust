@@ -4,19 +4,20 @@
 //!
 //! Live ports of `src/app/bootstrap/player-progress.ts`
 //! (`PlayerProgressStore`, `PlayerProgressEvent`) and
-//! `src/app/bootstrap/player-progress-library.ts` (`PlayerProgressLibrary`)
-//! over the existing `player_progress_library` entry kernels. Persistence
-//! round-trips through one application-owned JSON file; an absent or
-//! unreadable file opens as empty progress, exactly like the TS store.
+//! `src/app/bootstrap/player-progress-library.ts` (`PlayerProgressLibrary`:
+//! retained store/participant providers, the `load`/`refresh` cycle with
+//! its loading, error and stale-participant states, and `entry` mapping)
+//! over the existing `player_progress_library` status/activation kernels.
+//! Persistence round-trips through one application-owned JSON file; an
+//! absent or unreadable file opens as empty progress, exactly like the
+//! TS store.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::player_progress_library::{
-    progress_activation, progress_entry, progress_status, LibraryEntry,
-};
+use crate::player_progress_library::{progress_activation, progress_status, LibraryEntry};
 
 /// Player-progress event kinds (`PlayerProgressEvent` in TS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,13 +228,15 @@ impl PlayerProgressStore {
             Ok(value) => value,
             Err(_) => return Ok(store),
         };
-        let version = value.get("version").and_then(|field| field.as_i64());
+        // JS numbers are all doubles, so `version: 2.0` passes the TS
+        // `!== 1 && !== 2` check; compare as f64 to match.
+        let version = value.get("version").and_then(|field| field.as_f64());
         let items = value.get("events").and_then(|field| field.as_array());
         let (Some(version), Some(items)) = (version, items) else {
             store.events.clear();
             return Ok(store);
         };
-        if version != 1 && version != 2 {
+        if version != 1.0 && version != 2.0 {
             store.events.clear();
             return Ok(store);
         }
@@ -321,19 +324,45 @@ impl PlayerProgressStore {
     }
 }
 
-fn kernel_event(
-    event: &PlayerProgressEvent,
-) -> crate::player_progress_library::PlayerProgressEvent {
-    crate::player_progress_library::PlayerProgressEvent {
-        kind: event.kind.name().to_string(),
-        source: event.source.clone(),
-        participant: event.participant.clone(),
-        event: event.event.clone(),
-        award: event.award.clone(),
-        map: event.map.clone(),
-        score: event.score.map(|number| number as i64),
+/// `entry` in `player-progress-library.ts`: map one event to its library
+/// row. The id is the JSON identity triple (no spaces, as
+/// `JSON.stringify` emits) and the score keeps JS number formatting
+/// (`12`, not `12.0`; fractions preserved) — the `i64` kernel in
+/// `player_progress_library` truncates both, so the live host maps here.
+fn library_entry(event: &PlayerProgressEvent) -> LibraryEntry {
+    let id = progress_identity(event);
+    let family = event.source.to_uppercase();
+    match event.kind {
+        ProgressKind::Achievement => LibraryEntry {
+            id,
+            label: event.award.clone().unwrap_or_default(),
+            detail: format!("{family} · Achievement earned"),
+        },
+        ProgressKind::LevelCompleted => LibraryEntry {
+            id,
+            label: event.map.clone().unwrap_or_default(),
+            detail: format!("{family} · Level completed"),
+        },
+        ProgressKind::MatchCompleted | ProgressKind::RankedMatch => LibraryEntry {
+            id,
+            label: event.map.clone().unwrap_or_default(),
+            detail: format!(
+                "{family} · Match completed · Score {}",
+                event.score.unwrap_or(0.0)
+            ),
+        },
     }
 }
+
+/// The retained store seam (`store: () => Promise<PlayerProgressStore>`
+/// in TS). The provider hands over the one retained store per load; this
+/// host only reads (`list`), so it never becomes a second writer.
+pub type ProgressStoreProvider = Box<dyn FnMut() -> Result<PlayerProgressStore, String>>;
+
+/// The retained participant seam (`participant: () => string` in TS,
+/// which the startup host implements by throwing when no local seat is
+/// bound; `Err` carries that throw).
+pub type ProgressParticipantProvider = Box<dyn FnMut() -> Result<String, String>>;
 
 /// `PlayerProgressLibrary` in `player-progress-library.ts`: the library
 /// menu host over one retained store. Never creates a second writer; rows
@@ -342,6 +371,8 @@ pub struct PlayerProgressLibrary {
     rows: Vec<LibraryEntry>,
     message: String,
     generation: u64,
+    store_provider: Option<ProgressStoreProvider>,
+    participant_provider: Option<ProgressParticipantProvider>,
 }
 
 impl PlayerProgressLibrary {
@@ -350,6 +381,23 @@ impl PlayerProgressLibrary {
             rows: Vec::new(),
             message: String::new(),
             generation: 0,
+            store_provider: None,
+            participant_provider: None,
+        }
+    }
+
+    /// The TS constructor: retain the store and participant providers
+    /// that `load`/`refresh` consult on every cycle.
+    pub fn with_providers(
+        store: impl FnMut() -> Result<PlayerProgressStore, String> + 'static,
+        participant: impl FnMut() -> Result<String, String> + 'static,
+    ) -> Self {
+        Self {
+            rows: Vec::new(),
+            message: String::new(),
+            generation: 0,
+            store_provider: Some(Box::new(store)),
+            participant_provider: Some(Box::new(participant)),
         }
     }
 
@@ -361,17 +409,24 @@ impl PlayerProgressLibrary {
         &self.message
     }
 
+    /// `refresh` in TS (`void this.load()`): run one load cycle and
+    /// discard its rejection, exactly like the fire-and-forget call.
+    pub fn refresh(&mut self) {
+        let _ = self.load_live();
+    }
+
     /// `load` in TS (sync): refresh the rows for `participant`.
     pub fn load(&mut self, store: &PlayerProgressStore, participant: &str) -> Result<(), String> {
         let generation = {
             self.generation += 1;
             self.generation
         };
-        let participant = participant.to_string();
+        self.rows.clear();
+        self.message = "Loading progress...".to_string();
         let rows: Vec<LibraryEntry> = store
-            .list(&participant)
+            .list(participant)
             .iter()
-            .map(|event| progress_entry(&kernel_event(event)))
+            .map(|event| library_entry(event))
             .collect();
         if generation != self.generation {
             return Ok(());
@@ -379,6 +434,78 @@ impl PlayerProgressLibrary {
         self.rows = rows;
         self.message = progress_status(&self.rows);
         Ok(())
+    }
+
+    /// The provider-driven `load` in TS: bump the generation, read the
+    /// participant (a throw here propagates before any state changes,
+    /// as in TS where it precedes the `try`), publish the loading
+    /// state, then consult the store provider. A participant that
+    /// changed across the store leg aborts silently with the loading
+    /// state retained, on both the success and the error path; a store
+    /// failure with the participant unchanged clears the rows and
+    /// reports `Cannot read progress: …`.
+    pub fn load_live(&mut self) -> Result<(), String> {
+        let (mut store_provider, mut participant_provider) =
+            match (self.store_provider.take(), self.participant_provider.take()) {
+                (Some(store), Some(participant)) => (store, participant),
+                (store, participant) => {
+                    self.store_provider = store;
+                    self.participant_provider = participant;
+                    return Err("Player progress library has no live providers".to_string());
+                }
+            };
+        let result = self.load_live_inner(&mut *store_provider, &mut *participant_provider);
+        self.store_provider = Some(store_provider);
+        self.participant_provider = Some(participant_provider);
+        result
+    }
+
+    fn load_live_inner(
+        &mut self,
+        store_provider: &mut dyn FnMut() -> Result<PlayerProgressStore, String>,
+        participant_provider: &mut dyn FnMut() -> Result<String, String>,
+    ) -> Result<(), String> {
+        self.generation += 1;
+        let generation = self.generation;
+        let participant = participant_provider()?;
+        self.rows.clear();
+        self.message = "Loading progress...".to_string();
+        // The TS stale guard, shared by the `try` and `catch` legs:
+        // `generation !== this.generation || participant !==
+        // this.participant()` short-circuits, so the participant is
+        // only re-read when the generation still matches; a throw
+        // from that re-read propagates (in TS it re-throws out of the
+        // `catch` guard), leaving the loading state in place.
+        let stale = |library: &Self,
+                     participant_provider: &mut dyn FnMut() -> Result<String, String>|
+         -> Result<bool, String> {
+            if generation != library.generation {
+                return Ok(true);
+            }
+            Ok(participant_provider()? != participant)
+        };
+        match store_provider() {
+            Ok(store) => {
+                if stale(self, participant_provider)? {
+                    return Ok(());
+                }
+                self.rows = store
+                    .list(&participant)
+                    .iter()
+                    .map(|event| library_entry(event))
+                    .collect();
+                self.message = progress_status(&self.rows);
+                Ok(())
+            }
+            Err(error) => {
+                if stale(self, participant_provider)? {
+                    return Ok(());
+                }
+                self.rows.clear();
+                self.message = format!("Cannot read progress: {error}");
+                Ok(())
+            }
+        }
     }
 
     /// `activate` in TS: show the chosen row as the status message.
