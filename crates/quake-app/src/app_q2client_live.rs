@@ -1,40 +1,65 @@
 // NEEDS-LIB-REGISTRATION: pub mod app_q2client_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q2 application-client live layer.
-//! Port of the live client half of `Q2ClientNetwork`
-//! (`src/app/bootstrap/network/q2.ts` client class) over the existing
-//! seams: the `quake_network::q2_host::Q2ClientHandshake` leg
-//! (getchallenge → challenge → connect → client_connect), the
-//! `crate::net_q2_client::Q2ClientReceiver` record dispatch (signon
-//! pages, `precache`/`cmd`/`changing`, downloads, `begin`), the
-//! `crate::net_q2_client::q2_application_layout` dialect offsets, and
-//! the `quake_network::q2_client_control` / `q2_connect` command
-//! codecs. This module owns the app facts around those kernels:
-//! admission, spawn (`new` / `begin`), string/userinfo commands,
-//! single-player move submission, acknowledged-frame view, and frame
-//! orchestration (`poll` / `submit` / `publish` / `close`).
+//! Port of `Q2ClientNetwork` (`src/app/bootstrap/network/q2.ts`
+//! client class) over the existing seams: the
+//! `quake_network::q2_host::Q2ClientHandshake` leg (getchallenge →
+//! challenge → connect → client_connect), a real
+//! `quake_network::q2_channel::Q2Channel` bound from the negotiated
+//! connect request, the `crate::net_q2_client::Q2ClientReceiver`
+//! record dispatch (signon pages, `precache`/`cmd`/`changing`,
+//! downloads, `begin`), the
+//! `quake_network::q2_client_messages::encode_q2_move` history codec
+//! (`[oldest, previous, command]`), the `q2_client_control` command
+//! codec, and the `q2_application_layout` dialect offsets. This
+//! module owns the app facts around those kernels: admission gates,
+//! spawn (`new` / `begin`), string/userinfo commands, single-player
+//! move submission with prediction callbacks, acknowledged-frame
+//! view, demo recording attach/tee, the `Q2ServerDropError` drop
+//! leg, timeout, and frame orchestration (`poll` / `submit` /
+//! `publish` / `close`).
 //!
-//! Divergences: the TS `poll`/`submit` are `async` and return
-//! `ActorCommand`s over a live datagram transport; the Rust layer is
-//! synchronous and transport-agnostic (handshake bytes and reliable
-//! control bytes are returned for the caller to send). The per-peer
-//! `Q2Channel` send/prediction/history legs stay host-side; this
-//! module tracks only the live phase, peer, acknowledgements, and
-//! queued usercmds.
+//! Divergences: the TS `poll`/`submit` are `async` and pull from a
+//! live `DatagramTransport` (the transport-owning loop lives in
+//! `crate::net_transports::Q2ClientNetwork`); this layer is
+//! synchronous and transport-agnostic — inbound datagrams are fed
+//! to `poll` and outbound datagrams are returned for the caller to
+//! send, and transport error/closed facts arrive through
+//! `transport_error` / `set_transport_closed`. The KEX LAN envelope
+//! (`lan.tick` / `lan.ready` handshake gate) stays with the
+//! transport owner. The Rust receiver kernel emits no server-data
+//! event (`svc_serverdata` arrives as `Raw` opcode 12) and never
+//! sets its own servercount/last-frame, so this layer mirrors the
+//! TS server-data side effects it can see (command reset, recording
+//! full-frame wait) from the returned records, mirrors the
+//! acknowledged frame from `Frame` records, and accepts the server
+//! generation through `note_server_count` until the receiver gains
+//! a server-data arm; `recording.seed()` likewise waits on that
+//! arm (it re-encodes the stored server-data). Receiver `close()`
+//! has no Rust counterpart yet and is modelled by the
+//! `receiver_closed` gate. `Q2ServerDropError` collapses to
+//! `String` at the `Q2DownloadSink` seam, so drop classification
+//! matches the two TS drop message shapes.
 
 use std::collections::VecDeque;
 
-use quake_network::endpoint::NetworkAddress;
-use quake_network::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
-use quake_network::q2_client_control::{
-    encode_q2_client_control, Q2ClientControl,
+use quake_network::endpoint::{same_address, NetworkAddress};
+use quake_network::q2_channel::{
+    ChannelKind, ChannelSide, Q2Channel, Q2ChannelOptions, Q2ChannelProtocol,
+    Q2ChannelProtocolKind, Q2ChannelReceive,
 };
+use quake_network::q2_client_control::{encode_q2_client_control, Q2ClientControl};
 use quake_network::q2_connect::{q2_kex_client_userinfo, ConnectProtocol};
 use quake_network::q2_host::{Q2ClientHandshake, Q2HandshakeState};
 use quake_network::q2_message::Q2Usercmd;
+use quake_network::q2_q3::read_q2_out_of_band;
+use quake_network::q2_server_messages::{
+    Q2ServerEvent, Q2ServerMessageOptions, Q2ServerRecord, ServerFrame,
+};
 
 use crate::net_q2_client::{
-    q2_application_layout, q2_signon_integer, Q2ApplicationLayout, Q2ReceiverPhase,
+    q2_application_layout, q2_signon_integer, Q2ApplicationGameState, Q2ApplicationLayout,
+    Q2ClientReceiver, Q2CommandSink, Q2DownloadSink, Q2ReceiverHost, Q2ReceiverPhase,
 };
 
 /// Application network phase (`ApplicationNetworkPhase` in `types.ts`).
@@ -70,6 +95,9 @@ impl Q2ClientLivePhase {
 /// Client timeout (`120000` ms in `Q2ClientNetwork.poll`).
 pub const Q2_TIMEOUT_MS: u64 = 120_000;
 
+/// Timeout disconnect reason (`Connection timed out` in `poll`).
+pub const Q2_TIMEOUT_MESSAGE: &str = "Connection timed out";
+
 /// Handshake retry window (`3000` ms in `Q2ClientNetwork`).
 pub const Q2_HANDSHAKE_RETRY_MS: i64 = 3000;
 
@@ -86,8 +114,14 @@ pub const Q2_NOT_CONNECTED_MESSAGE: &str = "Q2 client is not connected";
 /// `new` signon command (`command("new")` on handshake connect).
 pub const Q2_SPAWN_COMMAND: &str = "new";
 
-/// `disconnect` client command (`close` in `Q2ClientNetwork`).
+/// `disconnect` client command (`close` / drop leg).
 pub const Q2_DISCONNECT_COMMAND: &str = "disconnect";
+
+/// Recording attach gate (`recording.attach` already-owner arm).
+pub const Q2_ALREADY_RECORDING_MESSAGE: &str = "Q2 connection is already recording";
+
+/// Recording attach gate (`recording.attach` inactive arm).
+pub const Q2_RECORDING_REQUIRES_ACTIVE_MESSAGE: &str = "Recording requires an active Q2 connection";
 
 /// Admit gate (`Q2ServerNetwork` connect arm): `clients + seats >
 /// maxClients` rejects with `Server is full.`
@@ -165,57 +199,163 @@ pub fn q2_begin_command(server_count: i32) -> String {
     format!("begin {server_count}")
 }
 
-/// Client host seam (`Q2ApplicationClientHost` live subset): decoded
-/// frames/records drive the presentation, `command` encodes the
-/// submitted input into a usercmd, and lifecycle/print come back here.
+/// `Q2ServerDropError` classification (`dropOnServerError`): the
+/// typed TS error collapses to `String` at the download seam, so
+/// the two TS drop message shapes identify it.
+pub fn is_q2_server_drop_error(message: &str) -> bool {
+    message.starts_with("Couldn't load ")
+        || message.starts_with("Local map version differs from server:")
+}
+
+/// Concatenate datagram parts (`joinPackets` in `q2.ts`).
+pub fn q2_join_packets(packets: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(packets.iter().map(|packet| packet.len()).sum());
+    for packet in packets {
+        bytes.extend_from_slice(packet);
+    }
+    bytes
+}
+
+/// Recording sink seam (`DemoRecordingSink` `q2` packet leg):
+/// receives one joined `q2` message per recorded datagram.
+pub trait Q2RecordingSink {
+    fn append_q2(&mut self, message: &[u8]) -> Result<(), String>;
+}
+
+/// Client host seam (`Q2ApplicationClientHost` live subset):
+/// `command` encodes submitted input into a usercmd, decoded
+/// frames/records drive the presentation, prediction tracks the
+/// channel sequence history, and lifecycle/print come back here.
 pub trait Q2ClientLiveHost {
     /// Encode one submitted move (`host.command`).
     fn encode_command(&mut self, command: &Q2Usercmd) -> Q2Usercmd;
-    /// Publish decoded connection state to the presentation owner.
-    fn frame(&mut self, acknowledged_frame: i32);
-    /// Server records for the catch-up leg (`records`).
-    fn records(&mut self, count: usize);
-    /// Connection lost.
+    /// Server generation admitted (`host.serverData` subset).
+    fn server_data(&mut self, _server_count: i32) {}
+    /// Publish the prepared game state (`host.gameState`).
+    fn game_state(&mut self, state: Q2ApplicationGameState);
+    /// One decoded valid frame with its datagram records
+    /// (`host.frame`, fired by the receiver frame arm).
+    fn frame(&mut self, _frame: &ServerFrame, _records: &[Q2ServerRecord], _now_ms: u64) {}
+    /// All records of one datagram (`host.records`).
+    fn records(&mut self, records: &[Q2ServerRecord]);
+    /// HTTP download server from `client_connect`
+    /// (`downloads.setHttpServer`).
+    fn set_http_server(&mut self, _server: Option<&str>) {}
+    /// Move history sent under a channel sequence
+    /// (`prediction.sent`).
+    fn prediction_sent(&mut self, _sequence: u32, _command: &Q2Usercmd, _now_ms: u64) {}
+    /// Channel acknowledgement received (`prediction.acknowledged`).
+    fn prediction_acknowledged(&mut self, _sequence: u32, _now_ms: u64) {}
+    /// Connection lost (`host.disconnected`).
     fn disconnected(&mut self, reason: &str);
-    /// Server text.
+    /// Server text (`host.print`).
     fn print(&self, text: &str);
+}
+
+/// Receiver-host adapter: forwards to the live host and captures
+/// the admitted server generation for the live view.
+struct LiveReceiverHost<'a, H: Q2ClientLiveHost> {
+    host: &'a mut H,
+    server_count: Option<i32>,
+}
+
+impl<H: Q2ClientLiveHost> Q2ReceiverHost for LiveReceiverHost<'_, H> {
+    fn server_data(&mut self, server_count: i32) {
+        self.server_count = Some(server_count);
+        self.host.server_data(server_count);
+    }
+
+    fn game_state(&mut self, state: Q2ApplicationGameState) {
+        self.host.game_state(state);
+    }
+
+    fn records(&mut self, records: &[Q2ServerRecord]) {
+        self.host.records(records);
+    }
+
+    fn disconnected(&mut self, reason: &str) {
+        self.host.disconnected(reason);
+    }
+
+    fn print(&self, text: &str) {
+        self.host.print(text);
+    }
+}
+
+/// Command-sink collector (`Q2ClientReceiverSource` network leg):
+/// receiver-issued commands and resets are applied to the channel
+/// and move history once the receiver borrow ends, in issue order.
+#[derive(Default)]
+struct LiveCommandSink {
+    commands: Vec<String>,
+    reset: bool,
+    closed: bool,
+}
+
+impl Q2CommandSink for LiveCommandSink {
+    fn send_command(&mut self, text: &str) {
+        self.commands.push(text.to_string());
+    }
+
+    fn reset_commands(&mut self) {
+        self.reset = true;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+/// Recording owner (`recordingOwner` in `Q2ClientNetwork`).
+struct RecordingOwner {
+    token: u64,
+    sink: Box<dyn Q2RecordingSink>,
+    waiting_full_frame: bool,
 }
 
 /// Spawn inputs for the live Q2 client (`Q2ClientNetworkOptions`).
 pub struct Q2ClientLiveOptions {
     pub remote: NetworkAddress,
     pub protocol: Q2ChannelProtocol,
+    pub message_options: Q2ServerMessageOptions,
     pub qport: i64,
     pub userinfo: String,
     pub social_id: String,
     pub max_datagram_bytes: i64,
     pub timeout_ms: Option<u64>,
+    pub downloads: Option<Box<dyn Q2DownloadSink>>,
 }
 
-/// Q2 live client: handshake, spawn commands, view, and frame
-/// orchestration over the Q2 net/sim seams.
+/// Q2 live client: handshake, channel, receiver, spawn commands,
+/// view, and frame orchestration over the Q2 net/sim seams.
 pub struct Q2ClientLive {
     handshake: Q2ClientHandshake,
+    receiver: Q2ClientReceiver,
+    channel: Option<Q2Channel>,
     protocol: Q2ChannelProtocol,
     remote: NetworkAddress,
-    phase: Q2ClientLivePhase,
+    state: Q2ClientLivePhase,
+    receiver_closed: bool,
+    transport_closed: bool,
     peer: Option<NetworkAddress>,
     last_received: Option<u64>,
     timeout_ms: u64,
     acknowledged_frame: i32,
     server_count: Option<i32>,
-    receiver_phase: Q2ReceiverPhase,
+    previous: Q2Usercmd,
+    oldest: Q2Usercmd,
     pending_commands: VecDeque<Q2Usercmd>,
-    reliable_out: VecDeque<Vec<u8>>,
+    recording: Option<RecordingOwner>,
+    recording_token: u64,
+    max_datagram_bytes: usize,
     qport: i64,
     userinfo: String,
     social_id: String,
-    channel_ready: bool,
 }
 
 impl Q2ClientLive {
-    /// Spawn: build the handshake in the challenging phase (first
-    /// `poll_handshake` emits `getchallenge`).
+    /// Spawn: build the receiver and the handshake in the
+    /// challenging phase (first `poll` emits `getchallenge`).
     pub fn spawn(options: Q2ClientLiveOptions) -> Result<Self, String> {
         check_q2_protocol_preference(true)?;
         let userinfo = options.userinfo.clone();
@@ -232,32 +372,47 @@ impl Q2ClientLive {
             Q2_HANDSHAKE_RETRY_MS,
             move || social_id.clone(),
         )?;
+        let mut receiver =
+            Q2ClientReceiver::new(options.protocol, options.message_options, false);
+        if let Some(downloads) = options.downloads {
+            receiver = receiver.with_network_downloads(downloads);
+        }
         Ok(Self {
             handshake,
+            receiver,
+            channel: None,
             protocol: options.protocol,
             remote: options.remote,
-            phase: Q2ClientLivePhase::Challenging,
+            state: Q2ClientLivePhase::Challenging,
+            receiver_closed: false,
+            transport_closed: false,
             peer: None,
             last_received: None,
             timeout_ms: options.timeout_ms.unwrap_or(Q2_TIMEOUT_MS),
             acknowledged_frame: -1,
             server_count: None,
-            receiver_phase: Q2ReceiverPhase::Loading,
+            previous: Q2Usercmd::default(),
+            oldest: Q2Usercmd::default(),
             pending_commands: VecDeque::new(),
-            reliable_out: VecDeque::new(),
+            recording: None,
+            recording_token: 0,
+            max_datagram_bytes: max_datagram as usize,
             qport: options.qport,
             userinfo: options.userinfo,
             social_id: options.social_id,
-            channel_ready: false,
         })
     }
 
-    /// Current live phase.
+    /// Current live phase (`phase` getter): the receiver phase
+    /// once the channel is bound, unless closed/rejected.
     pub fn phase(&self) -> Q2ClientLivePhase {
-        if self.channel_ready && !self.phase.is_terminal() {
-            return q2_live_phase_from_receiver(self.receiver_phase);
+        if self.channel.is_none() || self.state.is_terminal() {
+            return self.state;
         }
-        self.phase
+        if self.receiver_closed {
+            return Q2ClientLivePhase::Closed;
+        }
+        q2_live_phase_from_receiver(self.receiver.phase())
     }
 
     /// Connected peer address, once the handshake admits it.
@@ -300,143 +455,422 @@ impl Q2ClientLive {
         &self.social_id
     }
 
-    /// Handshake retry bytes for this tick (`handshake.poll`).
-    pub fn poll_handshake(&mut self, now_ms: i64) -> Option<Vec<u8>> {
-        if self.channel_ready || self.phase.is_terminal() {
-            return None;
-        }
-        let packet = self.handshake.poll(now_ms);
-        if packet.is_some() && self.phase == Q2ClientLivePhase::Challenging {
-            // `getchallenge` is out; the connect leg follows.
-        }
-        packet
+    /// Record decoder (`reader` getter subset: the receiver owns
+    /// the kernel reader).
+    pub fn receiver(&self) -> &Q2ClientReceiver {
+        &self.receiver
     }
 
-    /// Feed one connectionless reply (`handshake.receive`); on
-    /// `client_connect` the channel binds and `new` is queued
-    /// (`command("new")` in `Q2ClientNetwork.poll`).
-    pub fn receive_oob(
+    /// Mutable record decoder.
+    pub fn receiver_mut(&mut self) -> &mut Q2ClientReceiver {
+        &mut self.receiver
+    }
+
+    /// Whether the channel is bound (`channel !== null`).
+    pub fn channel_bound(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Outgoing channel sequence, once bound.
+    pub fn outgoing_sequence(&self) -> Option<u32> {
+        self.channel.as_ref().map(|channel| channel.outgoing_sequence())
+    }
+
+    /// Note the caller-owned transport retired (`transport.closed`
+    /// in the receiver source and `close`).
+    pub fn set_transport_closed(&mut self, closed: bool) {
+        self.transport_closed = closed;
+    }
+
+    /// Transport error packet (`packet.kind === "error"` arm).
+    pub fn transport_error<H: Q2ClientLiveHost>(&self, host: &H, message: &str) {
+        host.print(&format!("{message}\n"));
+    }
+}
+
+impl Q2ClientLive {
+    /// Frame orchestration (`poll` in `Q2ClientNetwork`): emit the
+    /// handshake retry, dispatch every inbound datagram from the
+    /// remote (OOB into the handshake, sequenced bytes through the
+    /// channel and receiver under the drop leg, recording tee),
+    /// apply the timeout, prepare the pending game state, then
+    /// flush pending moves. Returns the outbound datagrams for the
+    /// caller to send; non-drop receiver/recording failures and
+    /// channel failures propagate like the TS throws.
+    pub fn poll<H: Q2ClientLiveHost>(
         &mut self,
-        from: &NetworkAddress,
-        command: &str,
-        arguments: &[String],
-        raw_payload: &[u8],
+        host: &mut H,
+        now_ms: u64,
+        packets: &[(NetworkAddress, Vec<u8>)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if self.phase().is_terminal() {
+            return Ok(Vec::new());
+        }
+        let mut outbound: Vec<Vec<u8>> = Vec::new();
+        if self.channel.is_none() {
+            if let Some(packet) = self.handshake.poll(now_ms as i64) {
+                outbound.push(packet);
+            }
+        }
+        for (from, payload) in packets {
+            if !same_address(from, &self.remote, true) {
+                continue;
+            }
+            self.last_received = Some(now_ms);
+            if let Some(message) = read_q2_out_of_band(payload) {
+                if message.command == "print" {
+                    host.print(&message.body);
+                }
+                self.handshake.receive(from, &message);
+                match &self.handshake.state {
+                    Q2HandshakeState::Connecting { .. } => {
+                        self.state = Q2ClientLivePhase::Connecting;
+                    }
+                    Q2HandshakeState::Rejected { reason } => {
+                        let reason = reason.clone();
+                        self.state = Q2ClientLivePhase::Rejected;
+                        host.disconnected(&reason);
+                    }
+                    Q2HandshakeState::Connected { request, download_server } => {
+                        if self.channel.is_none() {
+                            let request = request.clone();
+                            let download_server = download_server.clone();
+                            host.set_http_server(download_server.as_deref());
+                            let mut channel_options = Q2ChannelOptions::new(
+                                ChannelSide::Client,
+                                channel_protocol_for(&request.protocol),
+                                if request.channel_new {
+                                    ChannelKind::New
+                                } else {
+                                    ChannelKind::Old
+                                },
+                                request.qport as u16,
+                            );
+                            channel_options.payload_bytes =
+                                Some(request.payload_bytes.max(0) as usize);
+                            channel_options.max_datagram_bytes = Some(self.max_datagram_bytes);
+                            self.channel = Some(Q2Channel::new(channel_options)?);
+                            self.peer = Some(from.clone());
+                            self.state = Q2ClientLivePhase::Loading;
+                            self.command(Q2_SPAWN_COMMAND)?;
+                        }
+                    }
+                    Q2HandshakeState::Challenging { .. } => {}
+                }
+            } else if self.channel.is_some() {
+                let result = {
+                    let channel = self.channel.as_mut().expect("channel checked");
+                    channel.receive(payload, now_ms as u32)
+                };
+                if let Q2ChannelReceive::Message { acknowledged, bytes, .. } = result {
+                    host.prediction_acknowledged(acknowledged, now_ms);
+                    match self.receive_records(host, &bytes, now_ms, &mut outbound)? {
+                        true => {}
+                        // Drop leg already flushed `disconnect`.
+                        false => return Ok(outbound),
+                    }
+                }
+            }
+        }
+        let timed_out = self
+            .last_received
+            .is_some_and(|last| now_ms.saturating_sub(last) > self.timeout_ms);
+        if timed_out {
+            self.receiver_closed = true;
+            self.state = Q2ClientLivePhase::Rejected;
+            host.disconnected(Q2_TIMEOUT_MESSAGE);
+        } else if !self.prepare_game_state(host, now_ms, &mut outbound)? {
+            return Ok(outbound);
+        }
+        outbound.extend(self.send_pending(host, now_ms)?);
+        Ok(outbound)
+    }
+
+    /// Receiver dispatch under the drop leg (`dropOnServerError`
+    /// around `receiver.receive`): returns `false` when a server
+    /// drop retired the connection (the flush is in `outbound`).
+    fn receive_records<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        bytes: &[u8],
+        now_ms: u64,
+        outbound: &mut Vec<Vec<u8>>,
     ) -> Result<bool, String> {
-        if self.phase.is_terminal() {
-            return Ok(false);
+        if self.receiver_closed {
+            return Ok(true);
         }
-        self.last_received = Some(self.now_mirror());
-        let message = build_connectionless_message(command, arguments);
-        let consumed = self.handshake.receive(from, &message);
-        match &self.handshake.state {
-            Q2HandshakeState::Challenging { .. } => {
-                if self.phase == Q2ClientLivePhase::Challenging && consumed {
-                    self.phase = Q2ClientLivePhase::Connecting;
-                }
+        let (result, sink, server_count) = {
+            let mut sink = LiveCommandSink {
+                closed: self.transport_closed,
+                ..LiveCommandSink::default()
+            };
+            let mut adapter = LiveReceiverHost { host, server_count: None };
+            let result = self.receiver.receive(
+                bytes,
+                now_ms,
+                &mut adapter,
+                Some(&mut sink as &mut dyn Q2CommandSink),
+            );
+            (result, sink, adapter.server_count)
+        };
+        let records = match result {
+            Ok(records) => records,
+            Err(error) if is_q2_server_drop_error(&error) => {
+                self.drop_on_server_error(host, &error, now_ms, outbound);
+                return Ok(false);
             }
-            Q2HandshakeState::Connecting { .. } => {
-                self.phase = Q2ClientLivePhase::Connecting;
-            }
-            Q2HandshakeState::Connected { request, .. } => {
-                if !self.channel_ready {
-                    let _ = raw_payload;
-                    self.channel_ready = true;
-                    self.peer = Some(from.clone());
-                    self.phase = Q2ClientLivePhase::Loading;
-                    self.receiver_phase = Q2ReceiverPhase::Loading;
-                    let _ = request;
-                    self.queue_reliable(&encode_command(
-                        Q2_SPAWN_COMMAND,
-                        self.protocol.kind == Q2ChannelProtocolKind::Kex,
-                    ));
-                }
-            }
-            Q2HandshakeState::Rejected { reason } => {
-                let reason = reason.clone();
-                self.phase = Q2ClientLivePhase::Rejected;
-                return Ok(consumed)
-                    .map(|done| {
-                        let _ = reason;
-                        done
-                    });
-            }
+            Err(error) => return Err(error),
+        };
+        if let Some(server_count) = server_count {
+            self.server_count = Some(server_count);
         }
-        Ok(consumed)
+        self.apply_sink(sink)?;
+        self.mirror_records(host, &records, now_ms);
+        self.tee_recording(&records)?;
+        Ok(true)
     }
 
-    /// Note a channel receipt timestamp (timeout gate).
-    pub fn note_received(&mut self, now_ms: u64) {
-        self.last_received = Some(now_ms);
-    }
-
-    /// Note the server generation once `precache` admits it.
-    pub fn note_server_count(&mut self, server_count: i32) {
-        self.server_count = Some(server_count);
-        self.receiver_phase = Q2ReceiverPhase::Loading;
-    }
-
-    /// Note the acknowledged frame (prediction leg).
-    pub fn note_acknowledged(&mut self, sequence: i32) {
-        self.acknowledged_frame = sequence;
-    }
-
-    /// Note the receiver phase (signon completion).
-    pub fn note_receiver_phase(&mut self, phase: Q2ReceiverPhase) {
-        self.receiver_phase = phase;
-    }
-
-    /// String command (`command(text)`): reliable `command` control
-    /// once the channel is bound.
-    pub fn command(&mut self, text: &str) -> Result<(), String> {
-        if !self.channel_ready || self.phase.is_terminal() {
-            return Err(Q2_NOT_CONNECTED_MESSAGE.to_string());
+    /// Pending game-state preparation under the drop leg
+    /// (`dropOnServerError` around `receiver.prepareGameState`):
+    /// returns `false` when a server drop retired the connection.
+    fn prepare_game_state<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        now_ms: u64,
+        outbound: &mut Vec<Vec<u8>>,
+    ) -> Result<bool, String> {
+        if self.receiver_closed {
+            return Ok(true);
         }
-        let bytes = encode_command(text, self.protocol.kind == Q2ChannelProtocolKind::Kex);
-        self.queue_reliable(&bytes);
+        let (result, sink) = {
+            let mut sink = LiveCommandSink {
+                closed: self.transport_closed,
+                ..LiveCommandSink::default()
+            };
+            let mut adapter = LiveReceiverHost { host, server_count: None };
+            let mut sink_option: Option<&mut dyn Q2CommandSink> =
+                Some(&mut sink as &mut dyn Q2CommandSink);
+            let result = self.receiver.prepare_game_state(&mut adapter, &mut sink_option);
+            (result, sink)
+        };
+        match result {
+            Ok(()) => {
+                self.apply_sink(sink)?;
+                Ok(true)
+            }
+            Err(error) if is_q2_server_drop_error(&error) => {
+                self.drop_on_server_error(host, &error, now_ms, outbound);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Apply receiver-issued resets/commands in issue order.
+    fn apply_sink(&mut self, sink: LiveCommandSink) -> Result<(), String> {
+        if sink.reset {
+            self.reset_commands();
+        }
+        for text in &sink.commands {
+            self.command(text)?;
+        }
         Ok(())
     }
 
-    /// Userinfo command (`userinfo(text)`): KEX clients map through
+    /// Mirror the TS receiver arms the Rust kernel leaves to the
+    /// host: server-data (`Raw` opcode 12) resets the move history
+    /// and acknowledged frame; frames advance the acknowledged
+    /// frame and fire `host.frame` when valid.
+    fn mirror_records<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        records: &[Q2ServerRecord],
+        now_ms: u64,
+    ) {
+        for record in records {
+            match &record.event {
+                Q2ServerEvent::Raw { opcode: 12, .. } => {
+                    self.reset_commands();
+                    self.acknowledged_frame = -1;
+                }
+                Q2ServerEvent::Frame { frame } => {
+                    self.acknowledged_frame = if frame.valid { frame.server_frame } else { -1 };
+                    if frame.valid {
+                        host.frame(frame, records, now_ms);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Recording tee (`recordingOwner` arm in `poll`): wait for a
+    /// full (non-delta) frame after attach/server-data, skipping
+    /// invalid and delta frames meanwhile.
+    fn tee_recording(&mut self, records: &[Q2ServerRecord]) -> Result<(), String> {
+        let Some(owner) = &mut self.recording else {
+            return Ok(());
+        };
+        let mut messages: Vec<Vec<u8>> = Vec::new();
+        for record in records {
+            match &record.event {
+                Q2ServerEvent::Raw { opcode: 12, .. } => {
+                    owner.waiting_full_frame = true;
+                }
+                Q2ServerEvent::Frame { frame } => {
+                    if !frame.valid {
+                        continue;
+                    }
+                    if owner.waiting_full_frame && frame.delta_frame > 0 {
+                        continue;
+                    }
+                    owner.waiting_full_frame = false;
+                }
+                _ => {}
+            }
+            messages.push(record.raw.clone());
+        }
+        if owner.waiting_full_frame {
+            self.receiver.request_full_frame();
+            self.acknowledged_frame = -1;
+        }
+        if !messages.is_empty() {
+            let joined = q2_join_packets(&messages);
+            owner.sink.append_q2(&joined)?;
+        }
+        Ok(())
+    }
+
+    /// `Com_Error(ERR_DROP)` leg (`dropOnServerError`): tell the
+    /// server, leave it, and report the reason.
+    fn drop_on_server_error<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        reason: &str,
+        now_ms: u64,
+        outbound: &mut Vec<Vec<u8>>,
+    ) {
+        if self.channel.is_some() && !self.phase().is_terminal() {
+            let _ = self.command(Q2_DISCONNECT_COMMAND);
+            self.flush_channel(now_ms, outbound);
+        }
+        self.receiver_closed = true;
+        self.state = Q2ClientLivePhase::Rejected;
+        self.pending_commands.clear();
+        host.disconnected(reason);
+    }
+
+    /// Flush one empty unreliable datagram through the channel
+    /// (`channel.send(..., new Uint8Array(0), ...)`), collecting
+    /// the framed bytes for the caller to send.
+    fn flush_channel(&mut self, now_ms: u64, outbound: &mut Vec<Vec<u8>>) {
+        let remote = self.remote.clone();
+        if let Some(channel) = &mut self.channel {
+            let mut collected: Vec<Vec<u8>> = Vec::new();
+            let _ = channel.send(&remote, &[], now_ms as u32, &mut |_, bytes| {
+                collected.push(bytes.to_vec());
+                true
+            });
+            outbound.extend(collected);
+        }
+    }
+
+    /// Move flush (`sendPending`): encode each queued command with
+    /// its two-deep history under the outgoing sequence, report
+    /// `prediction.sent`, then keepalive when the channel is due.
+    pub fn send_pending<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        now_ms: u64,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut outbound: Vec<Vec<u8>> = Vec::new();
+        if self.channel.is_none() || self.phase().is_terminal() {
+            return Ok(outbound);
+        }
+        let remote = self.remote.clone();
+        while let Some(command) = self.pending_commands.pop_front() {
+            let sequence = self
+                .channel
+                .as_ref()
+                .expect("channel checked")
+                .outgoing_sequence();
+            let bytes = quake_network::q2_client_messages::encode_q2_move(
+                self.protocol,
+                sequence,
+                self.acknowledged_frame,
+                [self.oldest.clone(), self.previous.clone(), command.clone()],
+            )?;
+            {
+                let channel = self.channel.as_mut().expect("channel checked");
+                let mut collected: Vec<Vec<u8>> = Vec::new();
+                channel.send(&remote, &bytes, now_ms as u32, &mut |_, sent| {
+                    collected.push(sent.to_vec());
+                    true
+                })?;
+                outbound.extend(collected);
+            }
+            host.prediction_sent(sequence, &command, now_ms);
+            self.oldest = std::mem::replace(&mut self.previous, command);
+        }
+        let due = self
+            .channel
+            .as_ref()
+            .expect("channel checked")
+            .should_update(now_ms as u32);
+        if due {
+            self.flush_channel(now_ms, &mut outbound);
+        }
+        Ok(outbound)
+    }
+}
+
+impl Q2ClientLive {
+    /// String command (`command(text)`): reliable `command`
+    /// control once the channel is bound.
+    pub fn command(&mut self, text: &str) -> Result<(), String> {
+        let Some(channel) = &mut self.channel else {
+            return Err(Q2_NOT_CONNECTED_MESSAGE.to_string());
+        };
+        channel.queue_reliable(&encode_command(
+            text,
+            self.protocol.kind == Q2ChannelProtocolKind::Kex,
+        ))
+    }
+
+    /// Userinfo command (`userinfo(text)`): silently dropped
+    /// before the channel binds; KEX clients map through
     /// `q2KexClientUserinfo` before encoding.
     pub fn userinfo(&mut self, text: &str) -> Result<(), String> {
-        if !self.channel_ready || self.phase.is_terminal() {
-            return Err(Q2_NOT_CONNECTED_MESSAGE.to_string());
-        }
+        let Some(channel) = &mut self.channel else {
+            return Ok(());
+        };
         let mapped = if self.protocol.kind == Q2ChannelProtocolKind::Kex {
             q2_kex_client_userinfo(text)?
         } else {
             text.to_string()
         };
-        let bytes = encode_q2_client_control(
+        channel.queue_reliable(&encode_q2_client_control(
             &Q2ClientControl::Userinfo(mapped),
             self.protocol.kind == Q2ChannelProtocolKind::Kex,
-        );
-        self.queue_reliable(&bytes);
-        Ok(())
+        ))
     }
 
-    /// Drain queued reliable control bytes for the caller to send.
-    pub fn drain_reliable(&mut self) -> Vec<Vec<u8>> {
-        self.reliable_out.drain(..).collect()
-    }
-
-    /// Move submission (`submit`): queue usercmds while active;
-    /// single-player gate on batch size. Encoded bytes are returned
-    /// for the channel leg (host-side `encodeQ2Move`).
-    pub fn submit(&mut self, commands: &[Q2Usercmd]) -> Result<Vec<Q2Usercmd>, String> {
+    /// Move submission (`submit`): encode through the host and
+    /// queue while active; single-player gate on batch size.
+    pub fn submit<H: Q2ClientLiveHost>(
+        &mut self,
+        host: &mut H,
+        commands: &[Q2Usercmd],
+    ) -> Result<(), String> {
         if !q2_moves_allowed(self.phase()) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         check_q2_single_player(commands.len())?;
         for command in commands {
-            self.pending_commands.push_back(command.clone());
+            let encoded = host.encode_command(command);
+            self.pending_commands.push_back(encoded);
         }
-        Ok(commands.to_vec())
-    }
-
-    /// Drain queued moves in submission order (consumed next frame).
-    pub fn drain_pending(&mut self) -> Vec<Q2Usercmd> {
-        self.pending_commands.drain(..).collect()
+        Ok(())
     }
 
     /// Pending move count.
@@ -445,17 +879,25 @@ impl Q2ClientLive {
     }
 
     /// Reset prediction/history after a map change or reconnect
-    /// (`resetCommands` in `Q2ClientNetwork`).
+    /// (`resetCommands` in the receiver source).
     pub fn reset_commands(&mut self) {
+        self.previous = Q2Usercmd::default();
+        self.oldest = Q2Usercmd::default();
         self.pending_commands.clear();
-        self.acknowledged_frame = -1;
     }
 
-    /// Timeout gate (`Connection timed out` in `Q2ClientNetwork.poll`).
+    /// Note the server generation once `precache` admits it (the
+    /// receiver server-data arm is still host-side; see header).
+    pub fn note_server_count(&mut self, server_count: i32) {
+        self.server_count = Some(server_count);
+    }
+
+    /// Timeout gate (`Connection timed out` in `poll`), for
+    /// callers driving their own packet loop.
     pub fn check_timeout(&self, now_ms: u64) -> Result<(), String> {
         if let Some(last) = self.last_received {
             if now_ms.saturating_sub(last) > self.timeout_ms {
-                return Err("Connection timed out".to_string());
+                return Err(Q2_TIMEOUT_MESSAGE.to_string());
             }
         }
         Ok(())
@@ -469,31 +911,65 @@ impl Q2ClientLive {
         Ok(q2_begin_command(server_count))
     }
 
+    /// Attach a demo recording (`recording.attach`): requests a
+    /// full frame and tees recorded datagrams from `poll`.
+    /// Returns the owner token for `detach_recording`.
+    pub fn attach_recording(
+        &mut self,
+        sink: Box<dyn Q2RecordingSink>,
+    ) -> Result<u64, String> {
+        if self.recording.is_some() {
+            return Err(Q2_ALREADY_RECORDING_MESSAGE.to_string());
+        }
+        if self.phase() != Q2ClientLivePhase::Active {
+            return Err(Q2_RECORDING_REQUIRES_ACTIVE_MESSAGE.to_string());
+        }
+        self.recording_token += 1;
+        let token = self.recording_token;
+        self.recording = Some(RecordingOwner { token, sink, waiting_full_frame: true });
+        self.receiver.request_full_frame();
+        self.acknowledged_frame = -1;
+        Ok(token)
+    }
+
+    /// Detach the demo recording (the closure `attach` returns):
+    /// only the current owner retires it.
+    pub fn detach_recording(&mut self, token: u64) {
+        if self.recording.as_ref().is_some_and(|owner| owner.token == token) {
+            self.recording = None;
+        }
+    }
+
+    /// Whether a recording owner is attached.
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
     /// Remote clients never publish authoritative state.
     pub fn publish() -> Result<(), String> {
         Err(Q2_PUBLISH_MESSAGE.to_string())
     }
 
-    /// `close`: queue a `disconnect` command, then retire. The caller
-    /// sends the drained reliable bytes and flushes the channel.
-    pub fn close(&mut self) -> Vec<Vec<u8>> {
-        self.pending_commands.clear();
-        self.channel_ready = false;
-        self.phase = Q2ClientLivePhase::Closed;
-        if self.peer.is_some() {
-            let bytes =
-                encode_command(Q2_DISCONNECT_COMMAND, self.protocol.kind == Q2ChannelProtocolKind::Kex);
-            self.queue_reliable(&bytes);
+    /// `close`: retire the recording and receiver, queue a
+    /// `disconnect` command and flush it unless the transport
+    /// already retired, then close. The caller sends the returned
+    /// datagrams and closes its transport.
+    pub fn close(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        self.recording = None;
+        let phase = self.phase();
+        self.receiver_closed = true;
+        if self.transport_closed {
+            return Vec::new();
         }
-        self.reliable_out.drain(..).collect()
-    }
-
-    fn queue_reliable(&mut self, bytes: &[u8]) {
-        self.reliable_out.push_back(bytes.to_vec());
-    }
-
-    fn now_mirror(&self) -> u64 {
-        self.last_received.unwrap_or(0)
+        let mut outbound: Vec<Vec<u8>> = Vec::new();
+        if self.channel.is_some() && phase != Q2ClientLivePhase::Closed {
+            let _ = self.command(Q2_DISCONNECT_COMMAND);
+            self.flush_channel(now_ms, &mut outbound);
+        }
+        self.state = Q2ClientLivePhase::Closed;
+        self.pending_commands.clear();
+        self.transport_closed = true;
+        outbound
     }
 }
 
@@ -508,18 +984,28 @@ fn connect_protocol_for(protocol: &Q2ChannelProtocol) -> Result<ConnectProtocol,
     })
 }
 
-fn encode_command(text: &str, kex: bool) -> Vec<u8> {
-    encode_q2_client_control(&Q2ClientControl::Command(text.to_string()), kex)
+/// Channel protocol for a negotiated connect dialect (the
+/// `request.protocol` the channel binds with).
+fn channel_protocol_for(protocol: &ConnectProtocol) -> Q2ChannelProtocol {
+    match protocol {
+        ConnectProtocol::Classic => Q2ChannelProtocol::classic(),
+        ConnectProtocol::R1Q2(_) => Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::R1q2,
+            version: 35,
+        },
+        ConnectProtocol::Q2Pro(_) => Q2ChannelProtocol::q2pro(),
+        ConnectProtocol::Rerelease => Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::Rerelease,
+            version: 1038,
+        },
+        ConnectProtocol::PrivateClassic => Q2ChannelProtocol {
+            kind: Q2ChannelProtocolKind::PrivateClassic,
+            version: 4038,
+        },
+        ConnectProtocol::Kex => Q2ChannelProtocol::kex(),
+    }
 }
 
-fn build_connectionless_message(
-    command: &str,
-    arguments: &[String],
-) -> quake_network::q2_q3::Q2ConnectionlessMessage {
-    quake_network::q2_q3::Q2ConnectionlessMessage {
-        command: command.to_string(),
-        arguments: arguments.to_vec(),
-        text: command.to_string(),
-        body: String::new(),
-    }
+fn encode_command(text: &str, kex: bool) -> Vec<u8> {
+    encode_q2_client_control(&Q2ClientControl::Command(text.to_string()), kex)
 }
