@@ -1,7 +1,9 @@
 // NEEDS-LIB-REGISTRATION: add `pub mod q1_audit_port;` to lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 audit port: the named absent functions/types from the audit, ported
-//! with exact TS behavior. Covers `showTeamPrompt`,
+//! with exact TS behavior. Covers `showTeamPrompt` plus the `teams.ts`
+//! live remainder (`setTeam` / `checkTeam` / `checkTeamLock` /
+//! `spawnPoint` / `observerImpulse`),
 //! `dumpMissionPackCoordinates`, `registerHordeLoot` (public),
 //! `q1AmmoPickupSelection` / `q1WeaponPickupSelection` / `touchQ1Pickup`,
 //! `throwGibVector`, `registerOldnewProjectiles` (public),
@@ -20,6 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::q1_addon_context::Q1AddonContext;
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_entity::f;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
@@ -125,6 +128,272 @@ pub fn show_team_prompt(game: &Q1EntityServices, prompt_supported: bool, actor: 
             [0.0, 0.0, 0.0],
         );
     }
+}
+
+// ---- `teams.ts` live remainder (`addons/ctf/teams.ts`) ----
+// TS `CtfState.number/set` are `ctf.*` context player words; the combat
+// team trait is the `ctf.team` field (canonical `team:red`/`team:blue`
+// reads included). Services with no token home are `host.emit` events:
+// `team-color` (shirt:pants), `observer` (0/1), `disconnect`,
+// `invulnerable` (0), `add-score` (delta), `announce`, `respawn` (spot
+// token), `consume-impulse`, and `clear-prompt`.
+
+fn ctf_word(ctx: &Q1AddonContext, actor: u64, name: &str) -> f64 {
+    ctx.player_number(actor, &format!("ctf.{name}"))
+}
+
+fn set_ctf_word(ctx: &mut Q1AddonContext, actor: u64, name: &str, value: f64) {
+    let _ = ctx.set_player_number(actor, &format!("ctf.{name}"), value);
+}
+
+/// `CtfState.team`: plain or canonical `team:`-prefixed team trait.
+fn ctf_team_of(game: &Q1EntityServices, actor: u64) -> Option<&'static str> {
+    match text(game, actor, "ctf.team").as_str() {
+        "red" | "team:red" => Some("red"),
+        "blue" | "team:blue" => Some("blue"),
+        _ => None,
+    }
+}
+
+/// `CtfState.lastTeam`: the `lastteam` word mapped through `numberTeam`.
+fn ctf_last_team(ctx: &Q1AddonContext, actor: u64) -> Option<&'static str> {
+    crate::q1_addon_ctf::ctf_number_team(ctf_word(ctx, actor, "lastteam") as i32)
+}
+
+/// `CtfState.startMap`: the vote lobby is `start` or `ctfstart`.
+fn ctf_start_map(game: &Q1EntityServices) -> bool {
+    game.map_name == "start" || game.map_name == "ctfstart"
+}
+
+fn ctf_colors(game: &Q1EntityServices, actor: u64, shirt: i32, pants: i32) {
+    emit(game, "team-color", &format!("{shirt}:{pants}"), Some(actor), [0.0, 0.0, 0.0]);
+}
+
+fn ctf_set_observer(game: &mut Q1EntityServices, actor: u64, observer: bool) {
+    set_num(game, actor, "ctf.observer", if observer { 1.0 } else { 0.0 });
+    emit(game, "observer", if observer { "1" } else { "0" }, Some(actor), [0.0, 0.0, 0.0]);
+}
+
+/// `setTeam`: team trait, `lastteam` word, then matching shirt/pants
+/// colors (null team is color 0, a team is `teamNumber - 1`).
+pub fn set_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: u64, team: Option<&str>) {
+    set_text(game, actor, "ctf.team", team.unwrap_or(""));
+    let number = crate::q1_addon_ctf::ctf_team_number(team);
+    set_ctf_word(ctx, actor, "lastteam", number as f64);
+    let color = if team.is_none() { 0 } else { number - 1 };
+    ctf_colors(game, actor, color, color);
+}
+
+/// `checkTeam`: keep an admitted team (refreshing `lastteam`), else join
+/// the smaller side; a tie consumes one random roll (blue under 0.5).
+pub fn check_team(game: &mut Q1EntityServices, ctx: &mut Q1AddonContext, actor: u64) {
+    let current = ctf_team_of(game, actor);
+    if ctf_word(ctx, actor, "lastteam") >= 0.0 {
+        if let Some(team) = current {
+            set_ctf_word(ctx, actor, "lastteam", crate::q1_addon_ctf::ctf_team_number(Some(team)) as f64);
+            return;
+        }
+    }
+    let players: Vec<u64> = game
+        .entities
+        .iter()
+        .map(|e| e.token)
+        .filter(|token| *token != actor && game.host.is_player(*token))
+        .collect();
+    let (mut red, mut blue) = (0i32, 0i32);
+    for player in players {
+        match ctf_team_of(game, player) {
+            Some("red") => red += 1,
+            Some("blue") => blue += 1,
+            _ => {}
+        }
+    }
+    let team = if blue < red || (blue == red && game.host.random() < 0.5) { "blue" } else { "red" };
+    set_team(game, ctx, actor, Some(team));
+}
+
+/// `checkTeamLock`: per-frame team enforcement. `observer` is the
+/// services observer query and `score` the services score read, both
+/// host-bound in TS. Static-team violations kill and restore the old
+/// team (disconnecting after 4 suicides); other changes reset the
+/// score and rebalance through `checkTeam`.
+pub fn check_team_lock(
+    game: &mut Q1EntityServices,
+    ctx: &mut Q1AddonContext,
+    actor: u64,
+    teamplay: i32,
+    observer: bool,
+    score: i32,
+) {
+    if teamplay < 0 {
+        return;
+    }
+    if observer || ctf_start_map(game) {
+        if ctf_word(ctx, actor, "lastteam") != 1.0 {
+            ctf_colors(game, actor, 0, 0);
+        }
+        set_ctf_word(ctx, actor, "lastteam", 1.0);
+        return;
+    }
+    if ctf_word(ctx, actor, "stuffColor") != 0.0 {
+        set_ctf_word(ctx, actor, "stuffColor", 0.0);
+        let color = ctf_word(ctx, actor, "lastteam") as i32 - 1;
+        ctf_colors(game, actor, color, color);
+        return;
+    }
+    let current = ctf_team_of(game, actor);
+    let previous = ctf_last_team(ctx, actor);
+    if current.is_none() && ctf_word(ctx, actor, "lastteam") == 0.0 {
+        set_ctf_word(ctx, actor, "lastteam", -1.0);
+    }
+    if crate::q1_addon_ctf::ctf_team_number(current) as f64 == ctf_word(ctx, actor, "lastteam") {
+        return;
+    }
+    if (teamplay & crate::q1_addon_ctf::CTF_STATIC_TEAMS) != 0 && ctf_word(ctx, actor, "lastteam") >= 0.0 {
+        if let Some(team) = previous {
+            if ctf_word(ctx, actor, "suicideCount") > 3.0 {
+                emit(game, "disconnect", "", Some(actor), [0.0, 0.0, 0.0]);
+                return;
+            }
+            let killed = ctf_word(ctx, actor, "killed");
+            set_ctf_word(ctx, actor, "killed", if killed == 1.0 { 1.0 } else { 2.0 });
+            emit(game, "invulnerable", "0", Some(actor), [0.0, 0.0, 0.0]);
+            let _ = game.damage(actor, actor, Some(actor), 1000.0, "ctf:teamchange");
+            let suicides = ctf_word(ctx, actor, "suicideCount");
+            set_ctf_word(ctx, actor, "suicideCount", suicides + 1.0);
+            set_team(game, ctx, actor, Some(team));
+            return;
+        }
+        set_ctf_word(ctx, actor, "lastteam", -50.0);
+    }
+    if ctf_word(ctx, actor, "lastteam") > 0.0 {
+        let killed = ctf_word(ctx, actor, "killed");
+        set_ctf_word(ctx, actor, "killed", if killed == 1.0 { 1.0 } else { 2.0 });
+        let _ = game.damage(actor, actor, Some(actor), 1000.0, "ctf:teamchange");
+    }
+    emit(game, "add-score", &format!("{}", -score), Some(actor), [0.0, 0.0, 0.0]);
+    check_team(game, ctx, actor);
+}
+
+fn ctf_rotate_spawn(game: &mut Q1EntityServices, classname: &str) -> Option<u64> {
+    let spots: Vec<u64> = game.entities.iter().filter(|e| e.classname == classname).map(|e| e.token).collect();
+    if spots.is_empty() {
+        return None;
+    }
+    let key = format!("ctf.spawn.{classname}");
+    let last = game
+        .world_token
+        .map(|world| text(game, world, &key))
+        .and_then(|raw| raw.parse::<u64>().ok());
+    let next = match spots.iter().position(|spot| Some(*spot) == last) {
+        Some(index) => (index + 1) % spots.len(),
+        None => 0,
+    };
+    let spot = spots[next];
+    if let Some(world) = game.world_token {
+        set_text(game, world, &key, &spot.to_string());
+    }
+    Some(spot)
+}
+
+/// `spawnPoint`: `testplayerstart` wins; coop / non-deathmatch defers
+/// to the base spawn selector (forced); otherwise rotate through the
+/// team/vote/deathmatch spots, remembering the last spot per classname
+/// on the world (`ctf.spawn.*` fields stand in for world references).
+pub fn spawn_point(
+    game: &mut Q1EntityServices,
+    ctx: &Q1AddonContext,
+    selector: &mut crate::q1_rules::Q1SpawnSelectorState,
+    actor: u64,
+) -> Result<Option<u64>, String> {
+    if let Some(test) = game.entities.iter().find(|e| e.classname == "testplayerstart").map(|e| e.token) {
+        return Ok(Some(test));
+    }
+    if game.coop || game.deathmatch == 0 {
+        return crate::q1_rules::spawn_select_live(game, selector, true);
+    }
+    let team = ctf_team_of(game, actor);
+    let killed = ctf_word(ctx, actor, "killed");
+    let classname = if ctf_start_map(game) && killed != 0.0 {
+        "info_vote_destination"
+    } else if killed == 0.0 && team.is_some() {
+        if team == Some("red") { "info_player_team1" } else { "info_player_team2" }
+    } else {
+        "info_player_deathmatch"
+    };
+    if let Some(spot) = ctf_rotate_spawn(game, classname) {
+        return Ok(Some(spot));
+    }
+    if classname != "info_player_deathmatch" {
+        if let Some(spot) = ctf_rotate_spawn(game, "info_player_deathmatch") {
+            return Ok(Some(spot));
+        }
+    }
+    Ok(game.entities.iter().find(|e| e.classname == "info_player_start").map(|e| e.token))
+}
+
+/// `observerImpulse`: team-selection impulses 100..=104, plus legacy
+/// 1/2/3-or-jump for prompt-less observers. `impulse` is the effective
+/// input impulse (the TS forced impulse when given). Returns whether
+/// the impulse was consumed.
+#[allow(clippy::too_many_arguments)]
+pub fn observer_impulse(
+    game: &mut Q1EntityServices,
+    ctx: &mut Q1AddonContext,
+    selector: &mut crate::q1_rules::Q1SpawnSelectorState,
+    actor: u64,
+    teamplay: i32,
+    impulse: i32,
+    jump: bool,
+    prompt_supported: bool,
+    observer: bool,
+) -> Result<bool, String> {
+    let in_range = (100..=104).contains(&impulse);
+    let legacy = !prompt_supported && observer && ((1..=3).contains(&impulse) || jump);
+    if !in_range && !legacy {
+        return Ok(false);
+    }
+    if impulse == 100 && (teamplay & crate::q1_addon_ctf::CTF_STATIC_TEAMS) != 0 {
+        emit(game, "message", "$qc_ctf_teams_locked", Some(actor), [0.0, 0.0, 0.0]);
+        emit(game, "consume-impulse", "", Some(actor), [0.0, 0.0, 0.0]);
+        return Ok(true);
+    }
+    if !observer {
+        let _ = game.damage(actor, actor, Some(actor), 1000.0, "ctf:teamchange");
+    }
+    ctf_set_observer(game, actor, false);
+    set_ctf_word(ctx, actor, "killed", 0.0);
+    if impulse == 100 || impulse == 104 {
+        set_team(game, ctx, actor, None);
+        ctf_set_observer(game, actor, true);
+    } else if impulse == 1 || impulse == 101 {
+        set_team(game, ctx, actor, Some("red"));
+    } else if impulse == 2 || impulse == 102 {
+        set_team(game, ctx, actor, Some("blue"));
+    } else if impulse == 103 {
+        set_ctf_word(ctx, actor, "lastteam", -50.0);
+        check_team(game, ctx, actor);
+    }
+    emit(game, "clear-prompt", "", Some(actor), [0.0, 0.0, 0.0]);
+    if let Some(team) = ctf_last_team(ctx, actor) {
+        emit(
+            game,
+            "announce",
+            if team == "red" { "$qc_ks_joined_red" } else { "$qc_ks_joined_blue" },
+            Some(actor),
+            [0.0, 0.0, 0.0],
+        );
+    }
+    emit(game, "consume-impulse", "", Some(actor), [0.0, 0.0, 0.0]);
+    set_ctf_word(ctx, actor, "stuffColor", 1.0);
+    let spot = spawn_point(game, ctx, selector, actor)?;
+    let detail = spot.map(|token| token.to_string()).unwrap_or_default();
+    let at = spot.map(|token| origin(game, token)).unwrap_or([0.0, 0.0, 0.0]);
+    emit(game, "respawn", &detail, Some(actor), at);
+    if impulse == 100 {
+        show_team_prompt(game, prompt_supported, actor);
+    }
+    Ok(true)
 }
 
 // ---- `dumpMissionPackCoordinates` (`missionpacks/commands.ts`) ----
