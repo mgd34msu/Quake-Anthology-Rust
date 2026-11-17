@@ -11,7 +11,14 @@
 //! are reused, not re-declared. The `UnifiedAudio` engine, sound
 //! banks, and PCM streaming stay behind the [`MusicPlaybackHost`]
 //! seam; selection state, volume validation, shuffle bags, and the
-//! `music`/`cd` command parsers are real.
+//! `music`/`cd` command parsers are real. The numbered-track path
+//! carries the `CdMusic` semantics of `src/audio/music.ts` (CD
+//! remap, zero-padded candidate names, pause/resume, playing
+//! track) against that seam, and the catalog soundtrack fallbacks
+//! (`q1MusicFallback`, `musicFallback`) read the sync installed
+//! catalog.
+
+use quake_content::catalog_index::{SyncAvailability, SyncInstalledCatalog};
 
 use crate::scores::{MuzzleFlashSound, music_file_cue, shuffled_tracks, world_music_track};
 
@@ -67,7 +74,10 @@ pub fn q2_muzzle_sounds_host(
 }
 
 /// `q2MonsterMuzzleSounds` host form: `None` is an uncovered
-/// flash, `Some(vec)` a covered table (empty when silent).
+/// flash, `Some(vec)` a covered table (empty when silent). The
+/// scores kernel returns paths only, so the TS table's
+/// attenuation-0 rows (flashes 73..=77, 138, 152, and the
+/// rerelease 134) are restored here.
 pub fn q2_monster_muzzle_sounds_host(
     flash: i64,
     rand: i64,
@@ -79,7 +89,11 @@ pub fn q2_monster_muzzle_sounds_host(
         MuzzleFlashSound::Sound(path) => Some(vec![Q2EventSound {
             path: path.to_string(),
             channel: 1,
-            attenuation: 1,
+            attenuation: match flash {
+                73..=77 | 138 | 152 => 0,
+                134 if rerelease => 0,
+                _ => 1,
+            },
             volume: 1.0,
             delay_seconds: 0.0,
         }]),
@@ -168,6 +182,49 @@ pub fn remap_q2_music_track(track: i64, remastered: bool, campaign: &str) -> i64
     track
 }
 
+/// `ownTreeInstalled` in `audio/music.ts`: a fallback borrows the
+/// alternate edition's own soundtrack; a product installed only
+/// through a sibling-tree or Steam add-on copy of the selected
+/// edition's files has no soundtrack of its own to lend. The sync
+/// catalog splits the TS `userContent` record into `user_root`
+/// plus user archives, so `user_root` presence is the TS
+/// `userContent !== null` test.
+fn own_tree_installed(catalog: &SyncInstalledCatalog, expectation_id: Option<&str>) -> Option<String> {
+    let expectation_id = expectation_id?;
+    catalog
+        .products
+        .iter()
+        .find(|candidate| {
+            candidate.expectation_id == expectation_id
+                && candidate.availability == SyncAvailability::Installed
+                && (candidate.loose_root.is_some() || candidate.user_root.is_some())
+        })
+        .map(|product| product.id.clone())
+}
+
+/// `q1MusicFallback` in `audio/music.ts`: only the official
+/// original campaigns share numbered soundtracks across Q1
+/// editions. `Err` mirrors the TS `catalog.product` throw on an
+/// unknown content id.
+pub fn q1_music_fallback(content: &str, catalog: &SyncInstalledCatalog) -> Result<Option<String>, String> {
+    let selected = catalog.product(content)?;
+    let alternate = crate::scores::q1_music_fallback_alternate(&selected.expectation_id);
+    Ok(own_tree_installed(catalog, alternate))
+}
+
+/// `musicFallback` in `audio/music.ts`: supplement a classic Q2
+/// install only when its own music files do not satisfy a cue.
+pub fn music_fallback(content: &str, catalog: &SyncInstalledCatalog) -> Result<Option<String>, String> {
+    if let Some(paired) = q1_music_fallback(content, catalog)? {
+        return Ok(Some(paired));
+    }
+    let selected = catalog.product(content)?;
+    if selected.family != "q2" || selected.edition != "classic" {
+        return Ok(None);
+    }
+    Ok(own_tree_installed(catalog, Some("q2-rerelease-baseq2")))
+}
+
 /// Music source (`MusicSource` in TS).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MusicSource {
@@ -196,6 +253,10 @@ pub trait MusicPlaybackHost {
     fn set_player_volume(&mut self, volume: f64);
     /// Print a line (`this.print` in TS).
     fn print(&mut self, text: &str);
+    /// Pause the world player (`CdMusic.pause` in TS).
+    fn pause_player(&mut self) {}
+    /// Resume the world player (`CdMusic.resume` in TS).
+    fn resume_player(&mut self) {}
 }
 
 /// Outcome of a `play`/`start_track` request.
@@ -249,6 +310,8 @@ pub struct ApplicationMusicHost<H: MusicPlaybackHost> {
     gain: f64,
     controls: MusicControls,
     playing: bool,
+    paused: bool,
+    playing_track: Option<i64>,
     completed: u64,
     random_seed: u32,
 }
@@ -264,8 +327,59 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
             gain: DEFAULT_MUSIC_GAIN,
             controls: MusicControls::new(),
             playing: false,
+            paused: false,
+            playing_track: None,
             completed: 0,
             random_seed: 1,
+        }
+    }
+
+    /// Seed the shuffle stream (the injected `random` in the TS
+    /// constructor, in deterministic sync form).
+    pub fn set_random_seed(&mut self, seed: u32) {
+        self.random_seed = seed;
+    }
+
+    /// Whether a stream is started (`player.playing` in TS).
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// Whether the player is paused (`player.paused` in TS).
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// CD-remapped track now playing (`cd.playingTrack` in TS).
+    pub fn playing_track(&self) -> Option<i64> {
+        self.playing_track
+    }
+
+    /// Completed plays seam counter (`player.completedPlays`).
+    pub fn completed_plays(&self) -> u64 {
+        self.completed
+    }
+
+    /// Decoder fault report (`player.onFault` in TS `select`):
+    /// the player has already stopped itself, so only the
+    /// warning reaches the console.
+    pub fn on_fault(&mut self, message: &str) {
+        self.playing = false;
+        let text = format!("WARNING: music playback stopped: {message}\n");
+        self.host.print(&text);
+    }
+
+    /// `CdMusic.pause` in TS: unconditional.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.host.pause_player();
+    }
+
+    /// `CdMusic.resume` in TS: only while CD music is enabled.
+    pub fn resume(&mut self) {
+        if self.controls.enabled {
+            self.paused = false;
+            self.host.resume_player();
         }
     }
 
@@ -292,15 +406,20 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
     }
 
     /// `select` in TS: same content+bank keeps playback state but
-    /// refreshes fallback; otherwise stop and select fresh.
+    /// refreshes fallback (a later selection may supply or
+    /// withdraw it); otherwise stop and select fresh. The seam
+    /// carries no bank identity, so content equality is the
+    /// keep-playing test here.
     pub fn select(&mut self, source: MusicSource, has_fallback: bool) {
         if let Some(current) = &mut self.current {
-            if current.source.content == source.content && current.has_fallback == has_fallback {
+            if current.source.content == source.content {
                 current.source = source;
+                current.has_fallback = has_fallback;
                 return;
             }
         }
         self.stop();
+        self.paused = false;
         self.host.set_player_volume(self.gain);
         self.current = Some(CurrentMusic {
             source,
@@ -328,6 +447,7 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         }
         self.request += 1;
         self.playing = false;
+        self.playing_track = None;
         self.host.stop_world_music();
     }
 
@@ -371,12 +491,19 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                     out.push_str("CD music is disabled.\n");
                 } else if self.playing {
                     let track = self.current.as_ref().map(|c| c.track.as_str()).unwrap_or("");
+                    let track = match self.playing_track {
+                        Some(mapped) if mapped.to_string() != track => {
+                            format!("{track} (mapped to {mapped})")
+                        }
+                        _ => track.to_string(),
+                    };
+                    let lead = if self.paused { "Paused" } else { "Currently" };
                     let state = if self.current.as_ref().is_some_and(|c| c.looping) {
                         "looping"
                     } else {
                         "playing"
                     };
-                    out.push_str(&format!("Currently {state} track {track}\n"));
+                    out.push_str(&format!("{lead} {state} track {track}\n"));
                 } else {
                     out.push_str("Not playing.\n");
                 }
@@ -425,6 +552,18 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                 let _ = self.controls.set_remap(&tracks);
                 return String::new();
             }
+            _ => {}
+        }
+        // TS order: the no-source gate precedes play/loop argument
+        // validation and pause/resume; pause/resume stay silent
+        // with no source selected.
+        if self.current.is_none() {
+            if command != "pause" && command != "resume" {
+                return "No soundtrack source selected.\n".to_string();
+            }
+            return String::new();
+        }
+        match command.as_str() {
             "play" | "loop" => {
                 let argument = args.get(1).copied().unwrap_or("");
                 let track: i64 = if argument.chars().all(|c| c.is_ascii_digit()) && !argument.is_empty() {
@@ -437,21 +576,16 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
                 }
                 self.automatic = None;
                 self.start_track(&track.to_string(), command == "loop", true, true);
-                return String::new();
+                String::new()
             }
             "pause" => {
-                return String::new();
+                self.pause();
+                String::new()
             }
             "resume" => {
-                return String::new();
+                self.resume();
+                String::new()
             }
-            _ => {}
-        }
-        if self.current.is_none() && command != "pause" && command != "resume" {
-            return "No soundtrack source selected.\n".to_string();
-        }
-        match command.as_str() {
-            "pause" | "resume" => String::new(),
             _ => format!("Unknown cd command: {command}.\n"),
         }
     }
@@ -479,6 +613,7 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
             self.automatic = None;
             self.request += 1;
             self.playing = false;
+            self.playing_track = None;
             self.host.stop_world_music();
             return PlayOutcome::SkippedEmpty;
         }
@@ -528,6 +663,7 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         if intro.is_empty() {
             self.request += 1;
             self.playing = false;
+            self.playing_track = None;
             self.host.stop_world_music();
             return PlayOutcome::SkippedEmpty;
         }
@@ -539,56 +675,59 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         self.start_track(&cue, true, false, true)
     }
 
-    /// One shuffle-bag step (`nextAutomaticTrack` in TS).
+    /// One shuffle-bag step (`nextAutomaticTrack` in TS): refill
+    /// an empty bag, then keep shifting tracks until one starts
+    /// playing (unavailable tracks are skipped, not fatal). The
+    /// TS `this.automatic === automatic` identity guard has no
+    /// sync analogue: the seam cannot re-enter the host.
     pub fn next_automatic_track(&mut self) -> PlayOutcome {
-        let Some(bag_ready) = self.automatic.as_mut() else {
+        if self.automatic.is_none() || self.current.is_none() {
             return PlayOutcome::Noop;
-        };
-        if bag_ready.bag.is_empty() {
-            let tracks: Vec<&str> = bag_ready.tracks.iter().map(|t| t.as_str()).collect();
+        }
+        if self.automatic.as_ref().is_some_and(|a| a.bag.is_empty()) {
+            let tracks: Vec<String> = self
+                .automatic
+                .as_ref()
+                .map(|a| a.tracks.clone())
+                .unwrap_or_default();
+            let track_refs: Vec<&str> = tracks.iter().map(|t| t.as_str()).collect();
             let previous = self
                 .current
                 .as_ref()
-                .map(|current| current.track.as_str())
-                .unwrap_or("")
-                .to_string();
-            let seed = self.random_seed;
-            let mut xorshift = move || {
-                let mut x = if seed == 0 { 1 } else { seed };
+                .map(|current| current.track.clone())
+                .unwrap_or_default();
+            // Deterministic default stream; the advanced state is
+            // kept so successive bags do not repeat one shuffle.
+            let state = std::cell::Cell::new(self.random_seed.max(1));
+            let bag = shuffled_tracks(&track_refs, &previous, || {
+                let mut x = state.get();
                 x ^= x << 13;
                 x ^= x >> 17;
                 x ^= x << 5;
-                x
-            };
-            let _ = &mut xorshift;
-            let bag = {
-                // Deterministic default stream when no caller seed wheel
-                // is supplied; the exact decorrelation is the engine's.
-                let mut state = self.random_seed.max(1);
-                let mut next = move || {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    state
-                };
-                let shuffle = shuffled_tracks(&tracks, &previous, move || {
-                    (next() & 0xffff) as f64 / 65536.0
-                });
-                shuffle
-            };
+                state.set(x);
+                (x & 0xffff) as f64 / 65536.0
+            });
+            self.random_seed = state.get();
             if let Some(automatic) = &mut self.automatic {
                 automatic.bag = bag;
             }
         }
-        let Some(automatic) = &mut self.automatic else {
-            return PlayOutcome::Noop;
-        };
-        if automatic.bag.is_empty() {
-            return PlayOutcome::Noop;
+        let mut outcome = PlayOutcome::Noop;
+        while self.controls.enabled {
+            let Some(automatic) = &mut self.automatic else {
+                break;
+            };
+            if automatic.bag.is_empty() {
+                break;
+            }
+            let track = automatic.bag.remove(0);
+            let cue = music_file_cue(&track);
+            outcome = self.start_track(&cue, false, false, true);
+            if self.playing {
+                return PlayOutcome::Started;
+            }
         }
-        let track = automatic.bag.remove(0);
-        let cue = music_file_cue(&track);
-        self.start_track(&cue, false, false, true)
+        outcome
     }
 
     /// `updateAutomatic` in TS: shuffle on/off transitions and
@@ -600,7 +739,12 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         playing: bool,
         paused: bool,
     ) -> AutomaticOutcome {
-        if self.automatic.is_none() || self.current.is_none() || !self.controls.enabled || paused {
+        if self.automatic.is_none()
+            || self.current.is_none()
+            || !self.controls.enabled
+            || paused
+            || self.paused
+        {
             return AutomaticOutcome::Noop;
         }
         let family_q2 = self
@@ -674,48 +818,54 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
         };
         let numeric =
             bare.chars().all(|c| c.is_ascii_digit()) && !bare.is_empty() && (family != "q3" || numbered);
-        let mapped: Option<i64> = if !numeric {
-            None
-        } else if family == "q2" {
-            let number: i64 = bare.parse().unwrap_or(0);
-            Some(remap_q2_music_track(
-                number,
-                edition == "rerelease",
-                &campaign,
-            ))
-        } else {
-            Some(bare.parse().unwrap_or(0))
-        };
+        // TS `mapped`: the Q2 soundtrack remap (disc profiles pass
+        // through). A digit string beyond `i64` is the TS
+        // out-of-range `Number(bare)` that `CdMusic.play` rejects.
+        let parsed: Option<i64> = if numeric { bare.parse().ok() } else { None };
+        let invalid_numeric = numeric && parsed.is_none();
+        let mapped: Option<i64> = parsed.map(|number| {
+            if family == "q2" {
+                remap_q2_music_track(number, edition == "rerelease", &campaign)
+            } else {
+                number
+            }
+        });
         {
             let current = self.current.as_ref().expect("checked above");
-            if current.track == selected
+            if !invalid_numeric
+                && current.track == selected
                 && current.looping == looping
                 && self.playing
-                && mapped.is_none_or(|track| {
-                    let mapped_track = self.controls.mapped_track(track);
-                    mapped_track >= 1
-                })
+                && mapped.is_none_or(|track| self.playing_track == Some(self.controls.mapped_track(track)))
             {
                 return PlayOutcome::SkippedSameCue;
             }
         }
+        // `clearPlayback` + `current.track/looping` assignment +
+        // engine attach, in TS order. The captured `request`
+        // guards the async TS opens; sync seam calls cannot be
+        // invalidated mid-open, so it is bookkeeping only here.
         self.request += 1;
-        let request = self.request;
-        let _ = request;
+        let _request = self.request;
         self.playing = false;
+        self.playing_track = None;
         self.host.stop_world_music();
+        if let Some(current) = &mut self.current {
+            current.track = selected.to_string();
+            current.looping = looping;
+        }
         self.host.attach_world_player();
-        if let (Some(track), true) = (mapped, true) {
-            let candidate = format!("music/{}.ogg", track);
-            let mut opened = self.host.open_music(MusicTier::Primary, &candidate);
-            if !opened && has_fallback && family != "q3" {
-                opened = self.host.open_music(MusicTier::Fallback, &candidate);
+        if numeric {
+            let Some(track) = mapped.filter(|track| (0..=255).contains(track)) else {
+                // TS `CdMusic.play` throws `RangeError` here (no
+                // unavailable print, no fallback retry).
+                return PlayOutcome::Unavailable;
+            };
+            let mut played = self.cd_play(track, MusicTier::Primary);
+            if !played && has_fallback && family != "q3" {
+                played = self.cd_play(track, MusicTier::Fallback);
             }
-            if let Some(current) = &mut self.current {
-                current.track = selected.to_string();
-                current.looping = looping;
-            }
-            if opened {
+            if played {
                 self.playing = true;
                 return PlayOutcome::Started;
             }
@@ -723,33 +873,61 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
             self.host.print(&message);
             return PlayOutcome::Unavailable;
         }
-        let (intro_name, loop_name) = {
-            let tokens: Vec<&str> = selected.split_whitespace().collect();
-            let first = tokens.first().copied().unwrap_or("").trim_matches('"').to_string();
-            let second = tokens.get(1).copied().map(|t| t.trim_matches('"').to_string());
-            (first, second)
-        };
+        let tokens = music_cue_tokens(selected);
+        let intro_name = tokens.first().cloned().unwrap_or_default();
+        let loop_name = tokens.get(1).cloned();
         let intro_ok = self.open_intro(&intro_name, &family, has_fallback);
-        let loop_ok = if !intro_ok || !looping {
-            false
-        } else {
-            match &loop_name {
-                None => true,
-                Some(name) if name.is_empty() || name == &intro_name => true,
-                Some(name) => self.open_intro(name, &family, has_fallback),
-            }
-        };
-        if let Some(current) = &mut self.current {
-            current.track = selected.to_string();
-            current.looping = loop_ok;
-        }
         if !intro_ok {
             let message = format!("Music unavailable: {content}/{intro_name}\n");
             self.host.print(&message);
             return PlayOutcome::Unavailable;
         }
+        let loop_present = looping
+            && match &loop_name {
+                None => true,
+                Some(name) if name.is_empty() || *name == intro_name => true,
+                Some(name) => self.open_intro(name, &family, has_fallback),
+            };
+        if let Some(current) = &mut self.current {
+            current.looping = loop_present;
+        }
+        self.paused = false;
         self.playing = true;
         PlayOutcome::Started
+    }
+
+    /// `CdMusic.play` in `src/audio/music.ts`, against one open
+    /// tier: CD remap precedes the zero-padded candidate search.
+    /// A track remapped below 1 never opens. Success records the
+    /// remapped playing track and clears the pause (`player.start`).
+    fn cd_play(&mut self, track: i64, tier: MusicTier) -> bool {
+        if !self.controls.enabled {
+            return false;
+        }
+        let mapped = self.controls.mapped_track(track);
+        if mapped < 1 {
+            return false;
+        }
+        if self.playing_track == Some(mapped) && self.playing {
+            return true;
+        }
+        self.playing = false;
+        self.playing_track = None;
+        let number = format!("{mapped:02}");
+        let candidates = [
+            format!("music/{number}.ogg"),
+            format!("music/track{number}.ogg"),
+            format!("music/{number}.wav"),
+            format!("music/track{number}.wav"),
+        ];
+        for candidate in &candidates {
+            if self.host.open_music(tier, candidate) {
+                self.paused = false;
+                self.playing_track = Some(mapped);
+                return true;
+            }
+        }
+        false
     }
 
     /// Open one intro/loop name through the primary and fallback tiers.
@@ -793,4 +971,43 @@ impl<H: MusicPlaybackHost> ApplicationMusicHost<H> {
     ) -> String {
         world_music_track(music, sounds, family, rerelease)
     }
+}
+
+/// Cue tokenizer mirroring TS
+/// `selected.match(/"[^"]*"|\S+/g)?.map(t => t.replace(/^"|"$/g, ""))`:
+/// a quoted span (which may contain whitespace) is one token,
+/// then one leading and one trailing quote are stripped.
+fn music_cue_tokens(selected: &str) -> Vec<String> {
+    let chars: Vec<char> = selected.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].is_whitespace() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        if chars[index] == '"' {
+            if let Some(close) = chars[start + 1..].iter().position(|c| *c == '"') {
+                index = start + close + 2;
+            } else {
+                while index < chars.len() && !chars[index].is_whitespace() {
+                    index += 1;
+                }
+            }
+        } else {
+            while index < chars.len() && !chars[index].is_whitespace() {
+                index += 1;
+            }
+        }
+        let mut token: String = chars[start..index].iter().collect();
+        if let Some(stripped) = token.strip_prefix('"') {
+            token = stripped.to_string();
+        }
+        if let Some(stripped) = token.strip_suffix('"') {
+            token = stripped.to_string();
+        }
+        tokens.push(token);
+    }
+    tokens
 }
