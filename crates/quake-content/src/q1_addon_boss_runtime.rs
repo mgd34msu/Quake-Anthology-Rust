@@ -7,10 +7,14 @@
 //!
 //! The TS `Mg3Monster` extends `BaseMonster` (animation/combat owner); the
 //! Rust in-crate equivalent is a set of pure decision helpers plus the
-//! init/start lifecycle operating on `Q1EntityServices` tokens. Animation
-//! frame stepping stays in the base layer; this module provides the MG3 AI
-//! policy (vision ranges, facing, attack chances, contents damage, run
-//! knowledge) that heavy/demodog/infected/ordinary controllers share.
+//! init/start lifecycle operating on `Q1EntityServices` tokens. This module
+//! provides the MG3 AI policy (vision ranges, facing, attack chances,
+//! contents damage, run knowledge) that heavy/demodog/infected/ordinary
+//! controllers share, plus the live ghost/orb boss classes: the frame
+//! engine (`boss_play`/`boss_delay`, TS `BaseMonster.play/delay` subset over
+//! the generated tables), `registerMonsterCallbacks` wiring, and the
+//! ghost/orb spawn/pain/die/action surfaces. The MG3 run/findTarget policy
+//! itself lives in `crate::q1_monster_runtime` (`mg3_ai`/`mg3_run`).
 //!
 //! Host-bound seams: `host.trace` (actor + fraction + water), `checkClient`,
 //! `walkMove`/`moveToGoal`, body reads, and `game.world` source words. Trace
@@ -22,7 +26,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::q1_addon_bosses::{orb_nails, orb_ranged_chance, orb_waitmin, szombie_spawn_index, ORB_DAMAGE, ORB_HEALTH, SZOMBIE_HEALTH};
+use crate::q1_addon_bosses::{
+    orb_blast_aim, orb_blast_angular, orb_blast_direction, orb_blast_flight_time,
+    orb_blast_is_charged, orb_blast_muzzle, orb_blast_projected, orb_blast_spike_origin,
+    orb_blast_spike_velocity, orb_death_touch_blocked, orb_death_velocity, orb_fast4_loops,
+    orb_fast5_next_frame, orb_fast5_sliding, orb_idle_due, orb_missile_touch, orb_nails,
+    orb_pain2_loops, orb_pain_finished, orb_pain_finished_blocks, orb_pain_roll_blocks,
+    orb_ranged_chance, orb_spike_count, orb_spike_speed,
+    orb_try_attack as orb_try_attack_kernel, orb_try_attack_needs_reset, orb_waitmin,
+    szombie_spawn_index, OrbMissileTouch, OrbTryAttack,
+    ORB_BLAST_CHARGED_EFFECTS, ORB_BLAST_LAUNCH_SPEED, ORB_DAMAGE, ORB_DEATH_DAMAGE,
+    ORB_DEATH_MOVEMENT_FLAG,
+    ORB_FAR_RESET_FRAME, ORB_HEALTH, ORB_PAIN_SHELLS, ORB_SPIKE_CLASSNAME, ORB_SPIKE_MODEL,
+    SZOMBIE_HEALTH,
+};
 
 use crate::q1_addon_oldnew::{boss_phase, OLDNEW_HEALTH};
 use crate::q1_callbacks::Q1CallbackHandlers;
@@ -40,6 +57,24 @@ fn set_field(game: &mut Q1EntityServices, token: u64, name: &str, value: f64) {
     if let Some(actor) = game.entity_mut(token) {
         actor.fields.insert(name.to_string(), format!("{}", crate::q1_entity::f(value)));
     }
+}
+
+fn set_text_field(game: &mut Q1EntityServices, token: u64, name: &str, value: &str) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.fields.insert(name.to_string(), value.to_string());
+    }
+}
+
+fn origin_of(game: &Q1EntityServices, token: u64) -> [f64; 3] {
+    game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn vadd3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vscale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
 }
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -269,7 +304,7 @@ pub fn waiting_mg3_monster(game: &Q1EntityServices, token: u64, name: &str) -> b
 /// Boss controller table: token -> controller kind. The TS registry stores
 /// full `BaseMonster` objects; the Rust runtime stores kind + frame state,
 /// which is sufficient for the in-scope named callbacks.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BossKind {
     Ghost,
     Orb,
@@ -282,6 +317,46 @@ pub struct BossState {
     pub current_frame: String,
     pub next_frame: String,
     pub counted_death: bool,
+    /// TS `BaseMonster.sliding` (orb strafe state).
+    pub sliding: bool,
+}
+
+impl BossKind {
+    /// Callback prefix (`mg3:ghost` / `mg3:orb` / `mg3:szombie`).
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            BossKind::Ghost => "mg3:ghost",
+            BossKind::Orb => "mg3:orb",
+            BossKind::Szombie => "mg3:szombie",
+        }
+    }
+
+    /// TS `spec.species` (drives the `retaliate` same-classname gate).
+    pub fn species(&self) -> &'static str {
+        match self {
+            BossKind::Ghost => "army",
+            BossKind::Orb => "wizard",
+            BossKind::Szombie => "zombie",
+        }
+    }
+
+    /// TS `spec.stand`.
+    pub fn stand_frame(&self) -> &'static str {
+        match self {
+            BossKind::Ghost => "ghost_stand1",
+            BossKind::Orb => "orb_stand1",
+            BossKind::Szombie => "szombie_stand1",
+        }
+    }
+
+    /// TS `spec.run`.
+    pub fn run_frame(&self) -> &'static str {
+        match self {
+            BossKind::Ghost => "ghost_run1",
+            BossKind::Orb => "orb_run1",
+            BossKind::Szombie => "szombie_run1",
+        }
+    }
 }
 
 impl BossState {
@@ -305,6 +380,7 @@ impl BossState {
             "current_frame": self.current_frame,
             "next_frame": self.next_frame,
             "counted_death": self.counted_death,
+            "sliding": self.sliding,
         })
     }
     fn from_value(value: &serde_json::Value) -> Result<Self, String> {
@@ -323,11 +399,16 @@ impl BossState {
             .get("counted_death")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let sliding = value
+            .get("sliding")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         Ok(Self {
             kind: Self::from_kind_str(kind),
             current_frame,
             next_frame,
             counted_death,
+            sliding,
         })
     }
 }
@@ -443,19 +524,43 @@ fn boss_monsters_clear() {
     BOSS_MONSTERS_TLS.with(|m| m.borrow_mut().clear());
 }
 
+fn boss_state_get(token: u64) -> Option<BossState> {
+    BOSS_MONSTERS_TLS.with(|m| m.borrow().get(&token).cloned())
+}
+
+fn boss_state_update(token: u64, update: impl FnOnce(&mut BossState)) {
+    BOSS_MONSTERS_TLS.with(|m| {
+        if let Some(state) = m.borrow_mut().get_mut(&token) {
+            update(state);
+        }
+    });
+}
+
+/// `requireBoss` over the live boss table.
+fn require_live_boss(game: &Q1EntityServices, token: u64) -> Result<BossState, String> {
+    boss_state_get(token)
+        .ok_or_else(|| format!("Missing MG3 boss source state for {}", game.classname(token)))
+}
+
 /// `registerBossControllers` core: spawn registration + release cleanup +
 /// checkpoint extension. Returns the per-prefix registry (TS returns the map).
 pub fn register_boss_controllers(game: &mut Q1EntityServices, prefix: &str, classname: &str, kind: BossKind) -> Result<BossRegistry, String> {
     let prefix_owned = prefix.to_string();
+    // TS `registerBossControllers` also installs the MG3 startup hooks
+    // (`:start`/`:walk`); the monster callbacks are installed per boss by
+    // `register_boss_monster_callbacks`.
+    register_mg3_monster_startup(game, prefix)?;
     let kind_for_spawn = kind.clone();
     game.register_spawn(
         classname,
         Arc::new(move |game, token| {
+            // TS `BaseMonster` constructor: current/next start at `spec.stand`.
             let state = BossState {
                 kind: kind_for_spawn.clone(),
-                current_frame: String::new(),
-                next_frame: String::new(),
+                current_frame: kind_for_spawn.stand_frame().to_string(),
+                next_frame: kind_for_spawn.stand_frame().to_string(),
                 counted_death: false,
+                sliding: false,
             };
             boss_monsters_insert(token, state);
             boss_spawn(game, token, kind_for_spawn.clone())?;
@@ -481,6 +586,366 @@ pub fn boss_spawn(game: &mut Q1EntityServices, token: u64, kind: BossKind) -> Re
         BossKind::Orb => orb_spawn(game, token),
         BossKind::Szombie => szombie_spawn(game, token),
     }
+}
+
+// ---- Live frame engine (`BaseMonster.play/delay` + callbacks) ----
+//
+// TS `play` looks the frame up in the source table (falling back to the
+// base monster tables), stamps current/next + the model frame, schedules
+// `monster_frame` in 0.1s, then runs the frame operations synchronously.
+// The ghost/orb tables carry only `action` operations, dispatched here to
+// `ghost_action`/`orb_action`; other operation kinds (base-table `ai` /
+// `sound` / `solid` / `lightstyle`, e.g. the orb far-reset `wiz_run1`) are
+// a base-layer remainder and are skipped.
+
+fn boss_frame_line(kind: &BossKind, name: &str) -> Option<&'static crate::q1_monster_frames::MonsterFrameLine> {
+    let source = match kind {
+        BossKind::Ghost => crate::q1_addon_frames::ghost_frame(name),
+        BossKind::Orb => crate::q1_addon_frames::orb_frame(name),
+        BossKind::Szombie => crate::q1_addon_frames::szombie_frame(name),
+    };
+    source.or_else(|| crate::q1_monster_frames::monster_frame(name))
+}
+
+fn boss_dispatch_action(game: &mut Q1EntityServices, token: u64, kind: &BossKind, name: &str) -> Result<(), String> {
+    match kind {
+        BossKind::Ghost => ghost_action(game, token, name),
+        BossKind::Orb => orb_action(game, token, name),
+        BossKind::Szombie => Err(format!("Unknown Shub zombie action {name}")),
+    }
+}
+
+/// `play(name)`: enter a frame and run its action operations.
+pub fn boss_play(game: &mut Q1EntityServices, token: u64, name: &str) -> Result<(), String> {
+    if !game.is_live(token) {
+        return Ok(());
+    }
+    let state = require_live_boss(game, token)?;
+    let line = boss_frame_line(&state.kind, name)
+        .ok_or_else(|| format!("Missing Q1 source animation {name}"))?;
+    let frame_index = line.frame;
+    let next = line.next.to_string();
+    let operations: Vec<&'static str> = line
+        .operations
+        .iter()
+        .filter_map(|op| match op {
+            crate::q1_monster_frames::MonsterOp::Action(action) => Some(*action),
+            _ => None,
+        })
+        .collect();
+    boss_state_update(token, |state| {
+        state.current_frame = name.to_string();
+        state.next_frame = next;
+    });
+    if let Some(actor) = game.entity_mut(token) {
+        actor.frame = frame_index;
+    }
+    game.schedule(token, 0.1, &format!("{}:monster_frame", state.kind.prefix()));
+    for action in operations {
+        if !game.is_live(token) {
+            return Ok(());
+        }
+        boss_dispatch_action(game, token, &state.kind, action)?;
+    }
+    Ok(())
+}
+
+/// `delay(seconds)`: re-schedule the frame think.
+pub fn boss_delay(game: &mut Q1EntityServices, token: u64, seconds: f64) {
+    if let Some(state) = boss_state_get(token) {
+        game.schedule(token, seconds, &format!("{}:monster_frame", state.kind.prefix()));
+    }
+}
+
+/// `eye(target)`: body origin plus the `view_ofs` field when authored,
+/// else the default 25-unit view height (fish/view-height seams aside).
+pub fn boss_eye(game: &Q1EntityServices, target: u64) -> Option<[f64; 3]> {
+    let actor = game.entity(target)?;
+    let offset = if actor.fields.contains_key("view_ofs") {
+        actor.vector("view_ofs")
+    } else {
+        [0.0, 0.0, 25.0]
+    };
+    Some(vadd3(actor.origin, offset))
+}
+
+/// `face()`: aim `ideal_yaw` at the enemy origin (`changeYaw` is a host
+/// body seam; the yaw word is the observable register-layer state).
+pub fn boss_face(game: &mut Q1EntityServices, token: u64) {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if !game.contains(enemy) {
+        return;
+    }
+    let yaw = yaw_for(sub(origin_of(game, enemy), origin_of(game, token)));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.ideal_yaw = yaw;
+    }
+}
+
+/// MG3 `attackFinished(seconds)`: clears `refired`, stamps the fround clock.
+pub fn boss_attack_finished(game: &mut Q1EntityServices, token: u64, seconds: f64) {
+    let finished = crate::q1_entity::f(game.time + seconds);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_refired = false;
+        actor.monster_attack_finished = finished;
+    }
+}
+
+/// `countKill()`: counted-death gate, kill emit, source-flag clear and
+/// target use. Monster missions, the `countMonsterKill` service gate,
+/// total/found counters and the friendly-fire achievement are host
+/// remainders with no token home in this crate.
+pub fn boss_count_kill(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let Some(state) = boss_state_get(token) else {
+        return Ok(());
+    };
+    if state.counted_death {
+        return Ok(());
+    }
+    boss_state_update(token, |state| state.counted_death = true);
+    emit(game, "monster-killed", "", Some(token), origin_of(game, token));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.movement_flags &= !3;
+    }
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    game.use_targets(token, enemy)
+}
+
+/// MG3 `found(target)` + `huntTarget()`: acquire the enemy, publish the
+/// sight, stamp `show_hostile`, play the sight sound and enter the run.
+/// The game-global sight entity/time have no token home here; they ride
+/// the `sight` event + `sight_time` field, as in `mg3_found`.
+pub fn boss_found(game: &mut Q1EntityServices, token: u64, target: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(target);
+    }
+    if game.host.is_player(target) {
+        emit(game, "sight", &format!("{target}"), Some(token), origin_of(game, target));
+        set_field(game, token, "sight_time", game.time);
+    }
+    let (classname, solid, spawnflags, aflag, pain_finished) = game
+        .entity(token)
+        .map(|e| (e.classname.clone(), e.solid.clone(), e.spawnflags as i64, e.number("aflag"), e.monster_pain_finished))
+        .unwrap_or_default();
+    if classname == "monster_hell_knight" && (spawnflags & (65536 | 8388608)) != 0 && pain_finished > game.time {
+        return Ok(());
+    }
+    set_field(game, token, "show_hostile", game.time + 1.0);
+    // The enforcer branch is the only sight-sound consumer of `random()`.
+    let roll = if classname == "monster_enforcer" { game.host.random() } else { 0.0 };
+    if let Some(sound) = sight_sound(&classname, &solid, spawnflags, aflag, roll, "") {
+        emit(game, "sound", &sound, Some(token), origin_of(game, token));
+    }
+    // `huntTarget`: no live target body, no hunt.
+    if !game.contains(target) {
+        return Ok(());
+    }
+    let yaw = yaw_for(sub(origin_of(game, target), origin_of(game, token)));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_mode = "run".to_string();
+        actor.ideal_yaw = yaw;
+    }
+    if let Some(state) = boss_state_get(token) {
+        let run = state.kind.run_frame().to_string();
+        boss_state_update(token, |state| state.next_frame = run);
+    }
+    boss_delay(game, token, 0.1);
+    boss_attack_finished(game, token, 1.0);
+    Ok(())
+}
+
+/// `retaliate(attacker)`: switch to a new attacker through `found`,
+/// remembering a displaced player enemy as the old enemy.
+pub fn boss_retaliate(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    let Some(attacker) = attacker else {
+        return Ok(());
+    };
+    if attacker == token {
+        return Ok(());
+    }
+    let Some(state) = boss_state_get(token) else {
+        return Ok(());
+    };
+    if game.classname(attacker) == game.classname(token) && state.kind.species() != "army" {
+        return Ok(());
+    }
+    if game.world_token == Some(attacker) {
+        return Ok(());
+    }
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    if enemy == Some(attacker) {
+        return Ok(());
+    }
+    if let Some(enemy) = enemy {
+        if game.host.is_player(enemy) {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.monster_old_enemy = Some(enemy);
+            }
+        }
+    }
+    boss_found(game, token, attacker)
+}
+
+/// Base `use(activator)`: a live, enemy-less monster acquires a player
+/// activator and schedules `monster_found`. Monster missions and the
+/// invisibility/`notarget` observation are host remainders.
+pub fn boss_use(game: &mut Q1EntityServices, token: u64, activator: Option<u64>) -> Result<(), String> {
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    if enemy.is_some() || game.health(token) <= 0.0 {
+        return Ok(());
+    }
+    let Some(activator) = activator else {
+        return Ok(());
+    };
+    if !game.host.is_player(activator) {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(activator);
+    }
+    if let Some(state) = boss_state_get(token) {
+        game.schedule(token, 0.1, &format!("{}:monster_found", state.kind.prefix()));
+    }
+    Ok(())
+}
+
+/// Base `start()` subset for the flying ghost (no droptofloor): source
+/// flags, damageable, ideal yaw, then pause + stand. `walkMove`/link and
+/// monster missions are host remainders; the ghost never schedules this
+/// in TS (its spawn plays the stand frame directly).
+fn boss_base_start(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.movement_flags |= 32;
+        actor.damageable = true;
+        actor.ideal_yaw = actor.angles[1];
+        actor.monster_pause_until = crate::q1_entity::f(99999999.0);
+    }
+    let stand = require_live_boss(game, token)?.kind.stand_frame();
+    boss_play(game, token, stand)
+}
+
+/// `registerMonsterCallbacks` for one boss prefix (TS `registry.ts` calls
+/// it for every boss): frame/stand/start/found/pain/die/use. The szombie
+/// action surface is still unported, so its callbacks stay unregistered;
+/// `monster_route`/`boss_awake`/`monster_jump_touch` are base-layer
+/// remainders. Ghost pain is not registered either: the ghost spawn never
+/// installs a pain slot (base army pain is a base-layer remainder).
+pub fn register_boss_monster_callbacks(game: &mut Q1EntityServices, prefix: &str, kind: BossKind) -> Result<(), String> {
+    let prefix_owned = prefix.to_string();
+    game.named.register(
+        &format!("{prefix_owned}:monster_frame"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                let next = require_live_boss(game, token)?.next_frame;
+                boss_play(game, token, &next)
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{prefix_owned}:monster_stand"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            let stand_kind = kind.clone();
+            handlers.action = Some(Arc::new(move |game, token| {
+                let _ = require_live_boss(game, token)?;
+                boss_play(game, token, stand_kind.stand_frame())
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{prefix_owned}:monster_start"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            let start_kind = kind.clone();
+            let start_prefix = prefix_owned.clone();
+            handlers.action = Some(Arc::new(move |game, token| {
+                let _ = require_live_boss(game, token)?;
+                match start_kind {
+                    BossKind::Orb => {
+                        start_mg3_monster(game, token, &start_prefix);
+                        Ok(())
+                    }
+                    _ => boss_base_start(game, token),
+                }
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{prefix_owned}:monster_found"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            handlers.action = Some(Arc::new(|game, token| {
+                let _ = require_live_boss(game, token)?;
+                match game.entity(token).and_then(|e| e.monster_enemy) {
+                    Some(enemy) => boss_found(game, token, enemy),
+                    None => Ok(()),
+                }
+            }));
+            handlers
+        },
+    )?;
+    if kind == BossKind::Orb {
+        game.named.register(
+            &format!("{prefix_owned}:monster_pain"),
+            {
+                let mut handlers = Q1CallbackHandlers::none();
+                handlers.pain = Some(Arc::new(|game, token, attacker, damage| {
+                    let _ = require_live_boss(game, token)?;
+                    orb_pain_live(game, token, attacker, damage)?;
+                    // TS callback wrapper: nightmare extends the pain clock.
+                    if game.skill == 3 {
+                        let finished = game.time + 5.0;
+                        if let Some(actor) = game.entity_mut(token) {
+                            actor.monster_pain_finished = finished;
+                        }
+                    }
+                    Ok(())
+                }));
+                handlers
+            },
+        )?;
+    }
+    game.named.register(
+        &format!("{prefix_owned}:monster_die"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            let die_kind = kind.clone();
+            handlers.die = Some(Arc::new(move |game, token, attacker| {
+                let _ = require_live_boss(game, token)?;
+                match die_kind {
+                    BossKind::Ghost => ghost_die(game, token),
+                    BossKind::Orb => orb_die(game, token, attacker),
+                    BossKind::Szombie => Ok(()),
+                }
+            }));
+            handlers
+        },
+    )?;
+    game.named.register(
+        &format!("{prefix_owned}:monster_use"),
+        {
+            let mut handlers = Q1CallbackHandlers::none();
+            let use_kind = kind.clone();
+            handlers.use_ = Some(Arc::new(move |game, token, _other, activator| {
+                let _ = require_live_boss(game, token)?;
+                // The orb overrides `use` with the MG3 activator fallback.
+                let activator = if use_kind == BossKind::Orb {
+                    mg3_monster_activator(game, activator)
+                } else {
+                    activator
+                };
+                boss_use(game, token, activator)
+            }));
+            handlers
+        },
+    )?;
+    Ok(())
 }
 
 // ---- Ghost (`bosses/ghost.ts`) ----
@@ -529,9 +994,23 @@ pub fn ghost_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), String
         let wait = actor.wait;
         let forward = crate::q1_registration::forward([0.0, random_angle * 360.0, 0.0]);
         actor.dest2 = [actor.dest1[0] + forward[0] * wait, actor.dest1[1] + forward[1] * wait, actor.dest1[2] + forward[2] * wait];
+    }
+    // TS spawn plays the stand frame, then rolls the stand count.
+    boss_play(game, token, "ghost_stand1")?;
+    if let Some(actor) = game.entity_mut(token) {
         actor.count = (random_count * 5.0 + 0.5).floor() + 3.0;
     }
     Ok(())
+}
+
+/// Ghost `die`: non-damageable, touch cleared, play the rolled death frame.
+pub fn ghost_die(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.damageable = false;
+        actor.touch = None;
+    }
+    let death = game.entity(token).map(|e| e.text("ghost.death")).unwrap_or_default();
+    boss_play(game, token, &death)
 }
 
 /// Ghost `action` dispatch for its frame operations.
@@ -552,6 +1031,9 @@ pub fn ghost_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Resu
                     actor.dest2 = [actor.dest1[0] + forward[0] * wait, actor.dest1[1] + forward[1] * wait, actor.dest1[2] + forward[2] * wait];
                 }
             }
+            if count == 0.0 {
+                boss_state_update(token, |state| state.next_frame = "ghost_run1".to_string());
+            }
         }
         "ghost:ghost_run1" => {
             let (origin, dest2) = game.entity(token).map(|e| (e.origin, e.dest2)).unwrap_or(([0.0; 3], [0.0; 3]));
@@ -570,11 +1052,27 @@ pub fn ghost_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Resu
             }
         }
         "ghost:ghost_diea1" => {
+            if game.entity(token).map(|e| e.water_level).unwrap_or(0) == 3 {
+                let timer = game.create("death_bubbles", None, None);
+                let origin = origin_of(game, token);
+                if let Some(actor) = game.entity_mut(timer) {
+                    actor.owner = Some(token);
+                    actor.count = 20.0;
+                }
+                game.set_origin(timer, origin);
+                game.schedule(timer, 0.1, "mg3:ghost:death_bubbles");
+                emit(game, "sound", "player/h2odeath.wav", Some(token), origin);
+            } else {
+                let path = format!("player/death{}.wav", (game.host.random() * 4.0 + 1.5).floor() as i64);
+                set_text_field(game, token, "noise", &path);
+                emit(game, "sound", &path, Some(token), origin_of(game, token));
+            }
             if let Some(actor) = game.entity_mut(token) {
                 actor.velocity = [0.0, 0.0, 0.0];
             }
         }
         "ghost:ghost_diea11" => {
+            crate::q1_registration::spawn_teleport_fog(game, origin_of(game, token));
             game.remove(token)?;
         }
         _ => return Err(format!("Unknown ghost action {name}")),
@@ -582,10 +1080,13 @@ pub fn ghost_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Resu
     Ok(())
 }
 
-/// Ghost `touch`: first live player contact kills the ghost.
+/// Ghost `touch`: first live player contact kills the ghost (a pending
+/// pain window suppresses the kill; the leading `random()` is consumed
+/// unconditionally, as in TS).
 pub fn ghost_touch(game: &mut Q1EntityServices, token: u64, other: u64) {
     let _ = game.host.random();
-    if game.host.health_of(other) == 0.0 || !game.host.is_player(other) {
+    let pain_finished = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    if game.host.health_of(other) == 0.0 || pain_finished > game.time || !game.host.is_player(other) {
         return;
     }
     if let Some(actor) = game.entity_mut(token) {
@@ -597,6 +1098,7 @@ pub fn ghost_touch(game: &mut Q1EntityServices, token: u64, other: u64) {
 /// Register the ghost controller + touch/bubble hooks.
 pub fn register_ghost(game: &mut Q1EntityServices) -> Result<(), String> {
     register_boss_controllers(game, "mg3:ghost", "monster_ghost", BossKind::Ghost)?;
+    register_boss_monster_callbacks(game, "mg3:ghost", BossKind::Ghost)?;
     game.named.register(
         "mg3:ghost:touch",
         {
@@ -619,7 +1121,7 @@ pub fn register_ghost(game: &mut Q1EntityServices) -> Result<(), String> {
                     return Ok(());
                 }
                 let origin = game.entity(owner).map(|e| e.origin).unwrap_or([0.0; 3]);
-                emit(game, "effect", "bubble", None, [origin[0], origin[1], origin[2] + 24.0]);
+                crate::q1_base_live::spawn_bubble(game, [origin[0], origin[1], origin[2] + 24.0], [0.0, 0.0, 15.0], false);
                 let count = game.entity(token).map(|e| e.count).unwrap_or(0.0) - 1.0;
                 if let Some(actor) = game.entity_mut(token) {
                     actor.count = count;
@@ -678,21 +1180,266 @@ pub fn orb_try_attack(game: &Q1EntityServices, token: u64, range: i32, ray_block
     }
 }
 
+/// Orb `pain(attacker, damage)`: retaliate, then the pain-finished /
+/// `random * 200 > damage` gate (the roll is not consumed while the pain
+/// clock is pending), sound, the 8-second clock and `orb_pain1`.
+pub fn orb_pain_live(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>, damage: f64) -> Result<(), String> {
+    boss_retaliate(game, token, attacker)?;
+    let pain_finished = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    if orb_pain_finished_blocks(pain_finished, game.time) || orb_pain_roll_blocks(game.host.random(), damage) {
+        return Ok(());
+    }
+    emit(game, "sound", "orb/orb_pain.wav", Some(token), origin_of(game, token));
+    let finished = orb_pain_finished(game.time);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_pain_finished = finished;
+    }
+    boss_play(game, token, "orb_pain1")
+}
+
+/// Orb `die(attacker)`: counted-death gate, attacker becomes the enemy,
+/// damageable/touch cleared, kill counted, `orb_death1`.
+pub fn orb_die(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    if boss_state_get(token).map(|s| s.counted_death).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = attacker;
+        actor.damageable = false;
+        actor.touch = None;
+    }
+    boss_count_kill(game, token)?;
+    boss_play(game, token, "orb_death1")
+}
+
+/// Orb `tryAttack()` live: world-word range/visibility, the eye-to-eye
+/// trace, the ranged roll and the sliding resets, decided by the
+/// `orb_try_attack` kernel. Returns true when the missile attack starts.
+/// The chance roll is consumed only once the trace reaches the enemy.
+pub fn orb_try_attack_live(game: &mut Q1EntityServices, token: u64) -> Result<bool, String> {
+    let range = crate::q1_monster_runtime::mg3_word(game, token, "enemy_range") as i32;
+    let attack_ready = game.time >= game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
+    let enemy_visible = crate::q1_monster_runtime::mg3_word(game, token, "enemy_visible") != 0.0;
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let eyes = match enemy {
+        Some(enemy) => boss_eye(game, token).zip(boss_eye(game, enemy)),
+        None => None,
+    };
+    let trace_hits_enemy = match (enemy, eyes) {
+        (Some(enemy), Some((start, end))) => game.trace(start, end, Some(token), true).actor == Some(enemy),
+        _ => false,
+    };
+    let will_roll = attack_ready && enemy_visible && range != 3 && eyes.is_some() && trace_hits_enemy;
+    let roll = if will_roll { game.host.random() } else { 0.0 };
+    let sliding = boss_state_get(token).map(|s| s.sliding).unwrap_or(false);
+    let attack_state = game.entity(token).map(|e| e.attack_state.clone()).unwrap_or_default();
+    let outcome = orb_try_attack_kernel(attack_ready, enemy_visible, range, eyes.is_some(), trace_hits_enemy, roll, sliding);
+    // Shared reset: clear sliding, straighten, play the reset frame.
+    let reset = |game: &mut Q1EntityServices, frame: &str| -> Result<(), String> {
+        if orb_try_attack_needs_reset(sliding, &attack_state) {
+            boss_state_update(token, |state| state.sliding = false);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_state = "straight".to_string();
+            }
+            boss_play(game, token, frame)?;
+        }
+        Ok(())
+    };
+    match outcome {
+        OrbTryAttack::NotReady | OrbTryAttack::NoTarget | OrbTryAttack::ContinueSlide => Ok(false),
+        OrbTryAttack::FarReset => {
+            reset(game, ORB_FAR_RESET_FRAME)?;
+            Ok(false)
+        }
+        OrbTryAttack::TraceMiss | OrbTryAttack::Range2Reset => {
+            reset(game, "orb_run1")?;
+            Ok(false)
+        }
+        OrbTryAttack::Missile => {
+            boss_state_update(token, |state| state.sliding = false);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_state = "missile".to_string();
+            }
+            Ok(true)
+        }
+        OrbTryAttack::StartSlide => {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_state = "straight".to_string();
+            }
+            boss_state_update(token, |state| state.sliding = true);
+            boss_play(game, token, "orb_side1")?;
+            Ok(false)
+        }
+    }
+}
+
+/// Orb `idleSound`: the `waitmin`-gated `boss2/sight.wav`.
+pub fn orb_idle_sound(game: &mut Q1EntityServices, token: u64) {
+    if orb_idle_due(field(game, token, "waitmin"), game.time) {
+        set_field(game, token, "waitmin", orb_waitmin(game.time, game.host.random()));
+        emit(game, "sound", "boss2/sight.wav", Some(token), origin_of(game, token));
+    }
+}
+
+/// Orb `blast()`: the led spike fan. The muzzle basis comes from the
+/// velocity angles toward the (unprojected) target; per-spike aim jitters
+/// against that same basis, rolls consumed right/up, speed, then angular
+/// x/y/z, exactly as in TS.
+pub fn orb_blast(game: &mut Q1EntityServices, token: u64) {
+    let speed = orb_spike_speed(game.skill);
+    let mut count = orb_spike_count(game.host.random());
+    let origin = origin_of(game, token);
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let target = enemy.filter(|e| game.contains(*e)).map(|e| origin_of(game, e)).unwrap_or([0.0, 0.0, 0.0]);
+    let delta = sub(target, origin);
+    let (pitch, yaw, roll) = crate::q1_mission_weapons::velocity_angles((delta[0], delta[1], delta[2]));
+    let basis = crate::q1_types::vectors([pitch, yaw, roll]);
+    let muzzle = orb_blast_muzzle(origin, basis.forward);
+    let flight_time = orb_blast_flight_time(target, muzzle, speed);
+    let target_velocity = enemy.and_then(|e| game.entity(e)).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    let projected = orb_blast_projected(target, target_velocity, flight_time);
+    let direction = orb_blast_direction(projected, muzzle);
+    emit(game, "effect", "explosion", None, muzzle);
+    while count > 0 {
+        let aim = orb_blast_aim(direction, basis.right, basis.up, game.host.random(), game.host.random());
+        let missile = crate::q1_base_live::launch_spike(
+            game,
+            Some(token),
+            orb_blast_spike_origin(muzzle, aim),
+            vscale3(aim, ORB_BLAST_LAUNCH_SPEED),
+            "spike",
+        );
+        let velocity = orb_blast_spike_velocity(aim, speed, game.host.random());
+        let angular = orb_blast_angular(game.host.random(), game.host.random(), game.host.random());
+        let charged = orb_blast_is_charged(count);
+        if let Some(actor) = game.entity_mut(missile) {
+            actor.classname = ORB_SPIKE_CLASSNAME.to_string();
+            actor.model = ORB_SPIKE_MODEL.to_string();
+            actor.velocity = velocity;
+            actor.bounds_min = [0.0, 0.0, 0.0];
+            actor.bounds_max = [0.0, 0.0, 0.0];
+            actor.angular_velocity = angular;
+            if charged {
+                actor.effects |= ORB_BLAST_CHARGED_EFFECTS as i32;
+            }
+            actor.touch = Some("mg3:orb:missile_touch".to_string());
+        }
+        if charged {
+            set_field(game, missile, "frags", 1.0);
+        }
+        count -= 1;
+    }
+}
+
+/// Orb `action` dispatch for its frame operations. The stand/walk/run
+/// modes ride `mg3_ai`; the full MG3 `run` (which would dispatch back
+/// into `orb_try_attack_live`) is the controller remainder in
+/// `crate::q1_monster_runtime`.
+pub fn orb_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Result<(), String> {
+    match name {
+        "orb:orb_stand1" => {
+            crate::q1_monster_runtime::mg3_ai(game, token, "stand", 0.0)?;
+        }
+        "orb:orb_walk1" => {
+            crate::q1_monster_runtime::mg3_ai(game, token, "walk", 8.0)?;
+            orb_idle_sound(game, token);
+        }
+        "orb:orb_side1" => {
+            boss_face(game, token);
+            crate::q1_monster_runtime::mg3_ai(game, token, "run", 16.0)?;
+            orb_idle_sound(game, token);
+        }
+        "orb:orb_run1" => {
+            crate::q1_monster_runtime::mg3_ai(game, token, "run", 16.0)?;
+            orb_idle_sound(game, token);
+        }
+        "orb:orb_fast1" => {
+            set_field(game, token, "ammo_nails", orb_nails(game.host.random()) as f64);
+            boss_face(game, token);
+        }
+        "orb:orb_fast3" => {
+            boss_delay(game, token, 0.3);
+            boss_face(game, token);
+        }
+        "orb:orb_fast4" => {
+            boss_face(game, token);
+            orb_blast(game, token);
+            boss_delay(game, token, 0.2);
+            let nails = field(game, token, "ammo_nails") - 1.0;
+            set_field(game, token, "ammo_nails", nails);
+            if orb_fast4_loops(nails) {
+                boss_state_update(token, |state| state.next_frame = "orb_fast2".to_string());
+            }
+        }
+        "orb:orb_fast5" => {
+            boss_face(game, token);
+            boss_attack_finished(game, token, 2.0);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.attack_state = "straight".to_string();
+            }
+            let sliding = orb_fast5_sliding(
+                crate::q1_monster_runtime::mg3_word(game, token, "enemy_range"),
+                crate::q1_monster_runtime::mg3_word(game, token, "enemy_visible"),
+            );
+            let next = orb_fast5_next_frame(sliding).to_string();
+            boss_state_update(token, |state| {
+                state.sliding = sliding;
+                state.next_frame = next;
+            });
+        }
+        "orb:orb_pain1" => {
+            set_field(game, token, "ammo_shells", ORB_PAIN_SHELLS);
+            boss_delay(game, token, 0.2);
+        }
+        "orb:orb_pain2" => {
+            crate::q1_boss_effects::pain_lightning_live(game, token, [0.0, 0.0, 0.0]);
+            boss_delay(game, token, 0.3);
+            let shells = field(game, token, "ammo_shells") - 1.0;
+            set_field(game, token, "ammo_shells", shells);
+            if orb_pain2_loops(shells) {
+                boss_state_update(token, |state| state.next_frame = "orb_pain2".to_string());
+            }
+        }
+        "orb:orb_death1" => {
+            let velocity = orb_death_velocity(game.host.random(), game.host.random(), game.host.random());
+            if let Some(actor) = game.entity_mut(token) {
+                actor.velocity = velocity;
+                actor.ground = None;
+                actor.movement_flags &= !(ORB_DEATH_MOVEMENT_FLAG as i32);
+                actor.solid = "bbox".to_string();
+            }
+            game.set_bounds(token, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+            emit(game, "sound", "orb/orb_death.wav", Some(token), origin_of(game, token));
+        }
+        "orb:orb_death3" => {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.touch = Some("mg3:orb:death_touch".to_string());
+            }
+        }
+        "orb:orb_death4" => {
+            boss_delay(game, token, 9999.0);
+        }
+        _ => return Err(format!("Unknown orb action {name}")),
+    }
+    Ok(())
+}
+
 /// Register the orb controller + death/missile touch hooks.
 pub fn register_orb(game: &mut Q1EntityServices) -> Result<(), String> {
     register_boss_controllers(game, "mg3:orb", "monster_orb", BossKind::Orb)?;
+    register_boss_monster_callbacks(game, "mg3:orb", BossKind::Orb)?;
     game.named.register(
         "mg3:orb:death_touch",
         {
             let mut handlers = Q1CallbackHandlers::none();
             handlers.touch = Some(Arc::new(|game, token, other, _normal| {
                 let solid = game.entity(other).map(|e| e.solid.clone()).unwrap_or_default();
-                if solid == "trigger" || (solid == "bbox" && game.host.health_of(other) == 0.0) {
+                if orb_death_touch_blocked(&solid, game.host.health_of(other)) {
                     return Ok(());
                 }
                 let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
                 emit(game, "colored-explosion", "244,3", Some(token), origin);
-                let _ = game.radius_damage(token, Some(token), 100.0, game.world_token, "drown");
+                let _ = game.radius_damage(token, Some(token), ORB_DEATH_DAMAGE as f64, game.world_token, "drown");
                 game.remove(token)?;
                 Ok(())
             }));
@@ -704,9 +1451,8 @@ pub fn register_orb(game: &mut Q1EntityServices) -> Result<(), String> {
         {
             let mut handlers = Q1CallbackHandlers::none();
             handlers.action = Some(Arc::new(|game, token| {
-                // TS `orb:orb_pain2`: pain lightning at the origin.
-                crate::q1_boss_effects::pain_lightning_live(game, token, [0.0, 0.0, 0.0]);
-                Ok(())
+                // Direct-think alias for the TS `orb:orb_pain2` frame action.
+                orb_action(game, token, "orb:orb_pain2")
             }));
             handlers
         },
@@ -716,24 +1462,31 @@ pub fn register_orb(game: &mut Q1EntityServices) -> Result<(), String> {
         {
             let mut handlers = Q1CallbackHandlers::none();
             handlers.touch = Some(Arc::new(|game, token, other, _normal| {
-                if game.entity(token).and_then(|e| e.owner) == Some(other) {
-                    return Ok(());
-                }
-                let classname = game.classname(other);
-                if classname == "monster_orb" || classname == "monster_lava_man" || classname == "monster_super_shambler" {
-                    game.remove(token)?;
-                    return Ok(());
-                }
-                if classname == game.classname(token) || game.entity(other).map(|e| e.solid.as_str()) == Some("trigger") {
-                    return Ok(());
-                }
+                // Sky contents at the missile origin are a host remainder
+                // (no contents seam in this crate), decided as not-sky.
+                let outcome = orb_missile_touch(
+                    game.entity(token).and_then(|e| e.owner) == Some(other),
+                    &game.classname(other),
+                    &game.classname(token),
+                    game.entity(other).map(|e| e.solid.as_str()).unwrap_or(""),
+                    false,
+                    game.can_take_damage(other),
+                    field(game, token, "frags"),
+                );
                 let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-                if game.host.health_of(other) != 0.0 {
-                    emit(game, "effect", "blood", None, origin);
-                    let _ = game.damage(other, token, game.entity(token).and_then(|e| e.owner), ORB_DAMAGE as f64, "bullet");
+                match outcome {
+                    OrbMissileTouch::IgnoreOwner | OrbMissileTouch::PassThrough => Ok(()),
+                    OrbMissileTouch::RemoveSilent => game.remove(token),
+                    OrbMissileTouch::DamageAndRemove => {
+                        emit(game, "effect", "blood", None, origin);
+                        let _ = game.damage(other, token, game.entity(token).and_then(|e| e.owner), ORB_DAMAGE as f64, "bullet");
+                        game.remove(token)
+                    }
+                    OrbMissileTouch::KnightSpikeAndRemove => {
+                        emit(game, "effect", "knight-spike", None, origin);
+                        game.remove(token)
+                    }
                 }
-                game.remove(token)?;
-                Ok(())
             }));
             handlers
         },
