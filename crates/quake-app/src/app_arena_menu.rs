@@ -3,19 +3,33 @@
 //! Base arena menu live layer.
 //! Port of `src/app/bootstrap/base-arena-menu.ts` (`BaseArenaMenus`)
 //! plus `src/app/bootstrap/base-arena-select-menu.ts`
-//! (`registerArenaSelectionMenu`) and the `arenaSelection` builder
-//! from `src/app/bootstrap/base-arena-selection.ts`.
+//! (`registerArenaSelectionMenu`), the `arenaSelection` builder and
+//! `readArenaSelection` from
+//! `src/app/bootstrap/base-arena-selection.ts`, and the live
+//! `baseArenaMenu` service factory in
+//! `src/app/bootstrap/application.ts` (skill clamp, `play`
+//! validation, winner/movie result polling, progress rows,
+//! `retry`/`next`/`quit`/`reset` command plans).
 //!
 //! The host supplies the progression-backed [`ArenaSelection`], the
 //! [`BaseArenaMenuService`] snapshot actions (`play`/`retry`/`next`/
 //! `quit`/`reset`) and the UI controller. This module owns menu
 //! identity/geometry, difficulty/progress/result definitions and the
 //! `update` result-identity diff; button activation is reported as
-//! [`ArenaAction`] for the host to dispatch (open/close, service call).
+//! [`ArenaAction`] for the host to dispatch (open/close, service call),
+//! and live-service side effects as [`ArenaLiveCommand`] plans.
 
+use quake_contracts::common::{CommandContext, CommandDialect, CommandOrigin};
+use quake_contracts::identity::create_identity_owner;
+use quake_core::cvars::{CvarArchiveEntry, CvarFlag, CvarRegistry};
+use quake_core::settings_store::ConfigStore;
+
+use crate::app_settings_io::{load_cvar_archive, CvarArchiveOwner};
 use crate::arena_postgame::ArenaPodiumPlayer;
 use crate::base_arena_catalog::{BaseArena, BaseArenaCatalog};
-use crate::base_arena_progression::BaseArenaProgression;
+use crate::base_arena_progression::{
+    ArenaProgressionCatalog, ArenaProgressionResult, BaseArenaProgression,
+};
 use crate::ui_layout::Rect;
 
 /// Progress menu id (`menu:application:arena-progress`).
@@ -28,6 +42,29 @@ pub const ARENA_SKILL_MENU: &str = "menu:application:arena-skill";
 pub const ARENA_RESET_MENU: &str = "menu:application:arena-reset";
 /// Result menu id (`menu:application:arena-result`).
 pub const ARENA_RESULT_MENU: &str = "menu:application:arena-result";
+/// Library selection menu id (`menu:library:arena-selection`, the
+/// second `registerArenaSelectionMenu` call in `startup-menu.ts`).
+pub const LIBRARY_ARENA_SELECTION_MENU: &str = "menu:library:arena-selection";
+/// Saved-selection cvar (`ui_spSelection`).
+pub const UI_SP_SELECTION_CVAR: &str = "ui_spSelection";
+/// Single-player skill cvar (`g_spSkill`).
+pub const G_SP_SKILL_CVAR: &str = "g_spSkill";
+/// Medal labels in award order (`progress` in `application.ts`).
+pub const ARENA_MEDAL_LABELS: [&str; 6] = [
+    "Accuracy", "Impressive", "Excellent", "Gauntlet", "Frags", "Perfect",
+];
+
+/// Every menu `BaseArenaMenus` registers, in disposer order:
+/// selection, difficulty, progress (the root), reset, result.
+pub fn registered_menus() -> [&'static str; 5] {
+    [
+        ARENA_SELECTION_MENU,
+        ARENA_SKILL_MENU,
+        ARENA_PROGRESS_MENU,
+        ARENA_RESET_MENU,
+        ARENA_RESULT_MENU,
+    ]
+}
 
 /// One menu choice (`{ id, label }` tier row).
 #[derive(Clone, Debug, PartialEq)]
@@ -106,14 +143,10 @@ pub fn arena_selection(
     let current = if saved.is_empty() {
         None
     } else {
-        saved
-            .parse::<i64>()
-            .ok()
-            .and_then(|value| {
-                rows.iter()
-                    .find(|row| row.available && row.arena.selection == value)
-                    .map(|row| row.arena.map.clone())
-            })
+        let value = saved_selection_number(saved_selection);
+        rows.iter()
+            .find(|row| row.available && row.arena.selection as f64 == value)
+            .map(|row| row.arena.map.clone())
     }
     .or_else(|| {
         catalog
@@ -124,6 +157,88 @@ pub fn arena_selection(
     })
     .or_else(|| rows.iter().find(|row| row.available).map(|row| row.arena.map.clone()));
     ArenaSelection { tiers, rows, current }
+}
+
+/// JS `Number(savedSelection)` for the saved-selection leg: decimal
+/// floats (`"3.0"`, `"1e2"`) and `0x` hex parse, anything else is
+/// `NaN` (which never equals a row selection).
+pub fn saved_selection_number(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).map(|value| value as f64).unwrap_or(f64::NAN);
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Progression catalog over an arena catalog (the construction shared
+/// by `readArenaSelection` and the live prepare leg in
+/// `application.ts`): regular levels, total with specials, and the
+/// training/final arena numbers by case-insensitive `special`.
+pub fn progression_catalog(catalog: &BaseArenaCatalog) -> ArenaProgressionCatalog {
+    let special = |name: &str| {
+        catalog
+            .arenas
+            .iter()
+            .find(|arena| arena.special.to_lowercase() == name)
+            .map(|arena| arena.number)
+    };
+    ArenaProgressionCatalog {
+        regular_levels: catalog.regular_count,
+        training: special("training"),
+        final_level: special("final"),
+        total_levels: catalog.regular_count
+            + catalog.arenas.iter().filter(|arena| !arena.special.is_empty()).count() as i64,
+    }
+}
+
+/// Selection over restored archive entries (`readArenaSelection`
+/// core): a fresh `q3` registry under the `arena-selection` identity,
+/// progression cvars plus `ui_spSelection`, archive entries applied
+/// only where the cvar is registered, then [`arena_selection`] over
+/// the restored `ui_spSelection`. Opening/closing the configuration
+/// content and reading the catalog stay with their owners.
+pub fn arena_selection_from_entries(
+    catalog: &BaseArenaCatalog,
+    entries: &[CvarArchiveEntry],
+) -> Result<ArenaSelection, String> {
+    let owner = create_identity_owner("arena-selection");
+    let mut cvars = CvarRegistry::new(
+        CommandDialect::Q3,
+        CommandContext {
+            session: owner.session().clone(),
+            origin: CommandOrigin::ServerConsole,
+            producer: None,
+        },
+    );
+    let progress = BaseArenaProgression::new(&mut cvars, progression_catalog(catalog))?;
+    progress.cvars.register(UI_SP_SELECTION_CVAR, "", CvarFlag::Archive.as_u32());
+    let known: Vec<CvarArchiveEntry> = entries
+        .iter()
+        .filter(|entry| progress.cvars.find(&entry.name).is_some())
+        .cloned()
+        .collect();
+    for entry in &known {
+        progress.cvars.set_command_flags(&entry.name, &entry.value, "archive");
+    }
+    let saved = progress.cvars.variable_string(UI_SP_SELECTION_CVAR);
+    Ok(arena_selection(catalog, &progress, &saved))
+}
+
+/// Read the launch-profile selection (`readArenaSelection`): catalog
+/// progression restored from the `["source", content, provider]`
+/// cvar archive under `q3`, without starting a world or writing
+/// settings. The host opens the configuration content and reads the
+/// catalog (`openInitialConfigurationContent` /
+/// `readBaseArenaCatalog`), and closes the content afterwards.
+pub fn read_arena_selection(
+    catalog: &BaseArenaCatalog,
+    store: &ConfigStore,
+    source_content: &str,
+    source_provider: &str,
+) -> Result<ArenaSelection, String> {
+    let owner = CvarArchiveOwner::new("source", &[source_content, source_provider]);
+    let entries = load_cvar_archive(store, &owner, "q3");
+    arena_selection_from_entries(catalog, &entries)
 }
 
 /// Postgame snapshot the result menu renders (`BaseArenaMenuService.result`).
@@ -168,6 +283,9 @@ pub enum ArenaAction {
     NoOp,
     OpenMenu(String),
     CloseMenu,
+    /// Arena pick (`service.choose(map)` in the select menu): the
+    /// owner records the map and opens its difficulty menu.
+    Choose { map: String },
     Play { map: String, skill: i64 },
     Retry,
     Next,
@@ -180,6 +298,37 @@ pub enum ArenaAction {
 pub struct ArenaListRow {
     pub id: String,
     pub cells: Vec<String>,
+}
+
+impl ArenaListRow {
+    /// Row image (`image: null` on every arena row).
+    pub fn image(&self) -> Option<&str> {
+        None
+    }
+
+    /// Row enabled flag (`enabled: true` on every arena row).
+    pub fn enabled(&self) -> bool {
+        true
+    }
+}
+
+/// Control kind (`button` / `list` / `choice` in `UiControl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaControlKind {
+    Button,
+    List,
+    Choice,
+}
+
+impl ArenaControlKind {
+    /// TS `kind` spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArenaControlKind::Button => "button",
+            ArenaControlKind::List => "list",
+            ArenaControlKind::Choice => "choice",
+        }
+    }
 }
 
 /// One menu control (`UiControl` subset: button/list/choice rows).
@@ -196,12 +345,43 @@ pub struct ArenaControl {
     pub action: Option<ArenaAction>,
 }
 
+impl ArenaControl {
+    /// TS `kind`: list controls carry a row height, the tier control
+    /// is the choice, everything else is a button.
+    pub fn kind(&self) -> ArenaControlKind {
+        if self.row_height.is_some() {
+            ArenaControlKind::List
+        } else if self.id.ends_with(":tier") {
+            ArenaControlKind::Choice
+        } else {
+            ArenaControlKind::Button
+        }
+    }
+
+    /// TS `visible` (`visible: true` on every arena control).
+    pub fn visible(&self) -> bool {
+        true
+    }
+}
+
 /// One menu definition (`{ id, title, fullScreen, controls }`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArenaMenuDef {
     pub id: String,
     pub title: String,
     pub controls: Vec<ArenaControl>,
+}
+
+impl ArenaMenuDef {
+    /// TS `fullScreen` (`fullScreen: true` on every arena menu).
+    pub fn full_screen(&self) -> bool {
+        true
+    }
+
+    /// Find one control by id.
+    pub fn control(&self, id: &str) -> Option<&ArenaControl> {
+        self.controls.iter().find(|control| control.id == id)
+    }
 }
 
 fn button(id: &str, label: &str, y: f64, action: ArenaAction, enabled: bool) -> ArenaControl {
@@ -262,8 +442,13 @@ impl ArenaSelectState {
 
     /// Tier fallback (`selection.rows.find(map === current)?.tier ??
     /// selection.tiers[0]?.id ?? ""` when `tier` left the table).
+    /// With no selection TS keeps `tier` but recomputes `selected`
+    /// over the empty row list, clearing it.
     pub fn normalize(&mut self, selection: Option<&ArenaSelection>) {
-        let Some(selection) = selection else { return };
+        let Some(selection) = selection else {
+            self.selected = None;
+            return;
+        };
         if !selection.tiers.iter().any(|choice| choice.id == self.tier) {
             self.tier = selection
                 .rows
@@ -288,8 +473,11 @@ impl ArenaSelectState {
         }
     }
 
+    /// Current row over the filtered tier rows (`rows.find(map ===
+    /// selected)` in TS, where `rows` is tier-filtered).
     pub fn current_row<'a>(&self, selection: &'a ArenaSelection) -> Option<&'a ArenaSelectionRow> {
-        selection.rows.iter().find(|row| row.arena.map == self.selected.clone().unwrap_or_default())
+        let selected = self.selected.as_deref().unwrap_or_default();
+        self.filtered_rows(selection).into_iter().find(|row| row.arena.map == selected)
     }
 
     pub fn filtered_rows<'a>(&self, selection: &'a ArenaSelection) -> Vec<&'a ArenaSelectionRow> {
@@ -308,6 +496,22 @@ impl ArenaSelectState {
     /// `choose`: only available rows pick (`choose` in TS).
     pub fn pick(&self, selection: &ArenaSelection) -> Option<String> {
         self.current_row(selection)
+            .filter(|row| row.available)
+            .map(|row| row.arena.map.clone())
+    }
+
+    /// Play-button pick (`choose` in TS): the current row when
+    /// available.
+    pub fn choose(&self, selection: &ArenaSelection) -> Option<String> {
+        self.pick(selection)
+    }
+
+    /// List activation (`activate` on the arenas list): the named
+    /// filtered row when available, regardless of `selected`.
+    pub fn activate_row(&self, selection: &ArenaSelection, value: &str) -> Option<String> {
+        self.filtered_rows(selection)
+            .into_iter()
+            .find(|row| row.arena.map == value)
             .filter(|row| row.available)
             .map(|row| row.arena.map.clone())
     }
@@ -396,10 +600,59 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
         &mut self.select_state
     }
 
+    /// Root menu id (`BaseArenaMenus.root`).
+    pub fn root(&self) -> &'static str {
+        ARENA_PROGRESS_MENU
+    }
+
+    /// Map recorded by the last arena pick (`selectedMap` in TS).
+    pub fn selected_map(&self) -> Option<&str> {
+        self.selected_map.as_deref()
+    }
+
+    /// Menu-open hook: the selection menu resets `tier`/`selected`;
+    /// every other arena menu's `open` is a no-op in TS.
+    pub fn open_menu(&mut self, id: &str) {
+        if id == ARENA_SELECTION_MENU {
+            self.select_state.reset();
+        }
+    }
+
+    /// Menu-close hook: a no-op on every arena menu in TS.
+    pub fn close_menu(&mut self, _id: &str) {}
+
     /// Arena pick (`service.choose(map)` then open the difficulty menu).
     pub fn choose_arena(&mut self, map: &str) -> ArenaCommand {
         self.selected_map = Some(map.to_string());
         ArenaCommand::OpenMenu(ARENA_SKILL_MENU.to_string())
+    }
+
+    /// Tier choice callback (`select` on the tier control).
+    pub fn select_arena_tier(&mut self, value: &str) {
+        self.select_state.select_tier(value);
+    }
+
+    /// Arena row callback (`select` on the arenas list).
+    pub fn select_arena_row(&mut self, value: &str) {
+        self.select_state.select_row(value);
+    }
+
+    /// Play-button pick (`choose` in TS): records the current
+    /// available arena and opens the difficulty menu.
+    pub fn choose_current_arena(&mut self) -> Option<ArenaCommand> {
+        let selection = self.service.selection()?;
+        self.select_state.normalize(Some(&selection));
+        let map = self.select_state.choose(&selection)?;
+        Some(self.choose_arena(&map))
+    }
+
+    /// List activation (`activate` on the arenas list): records the
+    /// named available arena and opens the difficulty menu.
+    pub fn activate_arena_row(&mut self, value: &str) -> Option<ArenaCommand> {
+        let selection = self.service.selection()?;
+        self.select_state.normalize(Some(&selection));
+        let map = self.select_state.activate_row(&selection, value)?;
+        Some(self.choose_arena(&map))
     }
 
     /// Result diff (`update` in TS): `JSON.stringify([result, podium])`.
@@ -429,6 +682,7 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
             ArenaAction::NoOp => None,
             ArenaAction::OpenMenu(id) => Some(ArenaCommand::OpenMenu(id.clone())),
             ArenaAction::CloseMenu => Some(ArenaCommand::CloseMenu),
+            ArenaAction::Choose { map } => Some(self.choose_arena(map)),
             ArenaAction::Play { map, skill } => {
                 self.service.play(map, *skill);
                 None
@@ -539,82 +793,527 @@ impl<S: BaseArenaMenuService> ArenaMenus<S> {
     /// Selection menu definition (normalizes tier/selection like TS).
     pub fn selection_menu(&mut self) -> ArenaMenuDef {
         let selection = self.service.selection();
-        self.select_state.normalize(selection.as_ref());
-        let filtered: Vec<(String, String, bool, String)> = match &selection {
-            Some(selection) => self
-                .select_state
-                .filtered_rows(selection)
-                .into_iter()
-                .map(|row| (row.arena.map.clone(), row.arena.title.clone(), row.available, row.record.clone()))
-                .collect(),
-            None => Vec::new(),
-        };
-        let current = selection.as_ref().and_then(|selection| self.select_state.current_row(selection));
-        let current_owned = current.cloned();
-        let mut controls = Vec::new();
-        controls.push(ArenaControl {
-            id: crate::scores::arena_control_id("tier"),
-            label: "Tier".to_string(),
-            rect: Rect {
-                x: crate::scores::ARENA_LABEL_X,
-                y: crate::scores::ARENA_TIER_Y,
-                width: crate::scores::ARENA_LABEL_W,
-                height: crate::scores::ARENA_TIER_H,
-            },
-            row_height: None,
-            rows: Vec::new(),
-            selected: Some(self.select_state.tier.clone()),
-            choices: selection.as_ref().map(|selection| selection.tiers.clone()).unwrap_or_default(),
-            enabled: selection.is_some(),
-            action: None,
-        });
-        controls.push(ArenaControl {
-            id: crate::scores::arena_control_id("arenas"),
-            label: "Arenas".to_string(),
-            rect: Rect { x: 48.0, y: 124.0, width: 544.0, height: 156.0 },
-            row_height: Some(39.0),
-            rows: filtered
-                .iter()
-                .map(|(map, title, available, record)| ArenaListRow {
-                    id: map.clone(),
-                    cells: vec![title.clone(), if *available { record.clone() } else { "Locked".to_string() }],
-                })
-                .collect(),
-            selected: self.select_state.selected.clone(),
-            choices: Vec::new(),
-            enabled: !filtered.is_empty(),
-            action: None,
-        });
-        controls.push(select_label("opponents", &ArenaSelectState::opponents_label(current_owned.as_ref()), 286.0));
-        controls.push(select_label("limits", &ArenaSelectState::limits_label(current_owned.as_ref()), 318.0));
-        let play_enabled = current_owned.as_ref().is_some_and(|row| row.available);
-        controls.push(ArenaControl {
-            id: crate::scores::arena_control_id("play"),
-            label: ArenaSelectState::play_label(current_owned.as_ref()),
-            rect: Rect { x: 48.0, y: 352.0, width: 544.0, height: 30.0 },
-            row_height: None,
-            rows: Vec::new(),
-            selected: None,
-            choices: Vec::new(),
-            enabled: play_enabled,
-            action: Some(ArenaAction::OpenMenu(ARENA_SKILL_MENU.to_string())),
-        });
-        controls.push(ArenaControl {
-            id: crate::scores::arena_control_id("back"),
-            label: "Back".to_string(),
-            rect: Rect { x: 48.0, y: 390.0, width: 544.0, height: 30.0 },
-            row_height: None,
-            rows: Vec::new(),
-            selected: None,
-            choices: Vec::new(),
-            enabled: true,
-            action: Some(ArenaAction::CloseMenu),
-        });
-        ArenaMenuDef { id: ARENA_SELECTION_MENU.to_string(), title: "Choose an arena".to_string(), controls }
+        selection_menu_def(ARENA_SELECTION_MENU, &mut self.select_state, selection.as_ref())
+    }
+}
+
+/// Selection menu over an explicit snapshot
+/// (`registerArenaSelectionMenu` render leg, shared by
+/// [`ArenaMenus`] and [`ArenaSelectMenu`]). Normalizes
+/// tier/selection in `state` like TS, including the null-selection
+/// leg (tier kept, selected cleared, tier control disabled).
+pub fn selection_menu_def(id: &str, state: &mut ArenaSelectState, selection: Option<&ArenaSelection>) -> ArenaMenuDef {
+    let selection = selection.cloned();
+    state.normalize(selection.as_ref());
+    let select_state = state;
+    let filtered: Vec<(String, String, bool, String)> = match &selection {
+        Some(selection) => select_state
+            .filtered_rows(selection)
+            .into_iter()
+            .map(|row| (row.arena.map.clone(), row.arena.title.clone(), row.available, row.record.clone()))
+            .collect(),
+        None => Vec::new(),
+    };
+    let current = selection.as_ref().and_then(|selection| select_state.current_row(selection));
+    let current_owned = current.cloned();
+    let mut controls = Vec::new();
+    controls.push(ArenaControl {
+        id: crate::scores::arena_control_id("tier"),
+        label: "Tier".to_string(),
+        rect: Rect {
+            x: crate::scores::ARENA_LABEL_X,
+            y: crate::scores::ARENA_TIER_Y,
+            width: crate::scores::ARENA_LABEL_W,
+            height: crate::scores::ARENA_TIER_H,
+        },
+        row_height: None,
+        rows: Vec::new(),
+        selected: Some(select_state.tier.clone()),
+        choices: selection.as_ref().map(|selection| selection.tiers.clone()).unwrap_or_default(),
+        enabled: selection.is_some(),
+        action: None,
+    });
+    controls.push(ArenaControl {
+        id: crate::scores::arena_control_id("arenas"),
+        label: "Arenas".to_string(),
+        rect: Rect { x: 48.0, y: 124.0, width: 544.0, height: 156.0 },
+        row_height: Some(39.0),
+        rows: filtered
+            .iter()
+            .map(|(map, title, available, record)| ArenaListRow {
+                id: map.clone(),
+                cells: vec![title.clone(), if *available { record.clone() } else { "Locked".to_string() }],
+            })
+            .collect(),
+        selected: select_state.selected.clone(),
+        choices: Vec::new(),
+        enabled: !filtered.is_empty(),
+        action: None,
+    });
+    controls.push(select_label("opponents", &ArenaSelectState::opponents_label(current_owned.as_ref()), 286.0));
+    controls.push(select_label("limits", &ArenaSelectState::limits_label(current_owned.as_ref()), 318.0));
+    let play_enabled = current_owned.as_ref().is_some_and(|row| row.available);
+    controls.push(ArenaControl {
+        id: crate::scores::arena_control_id("play"),
+        label: ArenaSelectState::play_label(current_owned.as_ref()),
+        rect: Rect { x: 48.0, y: 352.0, width: 544.0, height: 30.0 },
+        row_height: None,
+        rows: Vec::new(),
+        selected: None,
+        choices: Vec::new(),
+        enabled: play_enabled,
+        action: Some(match &current_owned {
+            Some(row) if row.available => ArenaAction::Choose { map: row.arena.map.clone() },
+            _ => ArenaAction::NoOp,
+        }),
+    });
+    controls.push(ArenaControl {
+        id: crate::scores::arena_control_id("back"),
+        label: "Back".to_string(),
+        rect: Rect { x: 48.0, y: 390.0, width: 544.0, height: 30.0 },
+        row_height: None,
+        rows: Vec::new(),
+        selected: None,
+        choices: Vec::new(),
+        enabled: true,
+        action: Some(ArenaAction::CloseMenu),
+    });
+    ArenaMenuDef { id: id.to_string(), title: "Choose an arena".to_string(), controls }
+}
+
+/// Standalone selection menu (`registerArenaSelectionMenu`): one
+/// menu id bound to a read/choose service, as registered for
+/// `menu:application:arena-selection` by `BaseArenaMenus` and for
+/// `menu:library:arena-selection` by `StartupMenu`. The returned
+/// disposer in TS is the owner drop here.
+pub struct ArenaSelectMenu<S> {
+    id: String,
+    service: S,
+    state: ArenaSelectState,
+}
+
+impl<S: ArenaSelectService> ArenaSelectMenu<S> {
+    pub fn new(id: &str, service: S) -> Self {
+        Self { id: id.to_string(), service, state: ArenaSelectState::new() }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    pub fn service_mut(&mut self) -> &mut S {
+        &mut self.service
+    }
+
+    pub fn state(&self) -> &ArenaSelectState {
+        &self.state
+    }
+
+    /// Menu-open hook (`open`: `tier = ""; selected = null`).
+    pub fn open(&mut self) {
+        self.state.reset();
+    }
+
+    /// Menu-close hook: a no-op in TS.
+    pub fn close(&mut self) {}
+
+    /// Menu definition over `service.read()`.
+    pub fn menu(&mut self) -> ArenaMenuDef {
+        let selection = self.service.read();
+        selection_menu_def(&self.id.clone(), &mut self.state, selection.as_ref())
+    }
+
+    /// Tier choice callback (`select` on the tier control).
+    pub fn select_tier(&mut self, value: &str) {
+        self.state.select_tier(value);
+    }
+
+    /// Arena row callback (`select` on the arenas list).
+    pub fn select_row(&mut self, value: &str) {
+        self.state.select_row(value);
+    }
+
+    /// Play-button pick (`choose` in TS): picks the current
+    /// available arena through `service.choose`.
+    pub fn choose(&mut self) -> bool {
+        let Some(selection) = self.service.read() else { return false };
+        self.state.normalize(Some(&selection));
+        match self.state.choose(&selection) {
+            Some(map) => {
+                self.service.choose(&map);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// List activation (`activate` on the arenas list): picks the
+    /// named available arena through `service.choose`.
+    pub fn activate_row(&mut self, value: &str) -> bool {
+        let Some(selection) = self.service.read() else { return false };
+        self.state.normalize(Some(&selection));
+        match self.state.activate_row(&selection, value) {
+            Some(map) => {
+                self.service.choose(&map);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Execute one control action: `Choose` picks through the
+    /// service (which opens the owner's difficulty menu), `Back`
+    /// closes; other actions do not occur on this menu.
+    pub fn dispatch(&mut self, action: &ArenaAction) -> Option<ArenaCommand> {
+        match action {
+            ArenaAction::Choose { map } => {
+                self.service.choose(map);
+                None
+            }
+            ArenaAction::CloseMenu => Some(ArenaCommand::CloseMenu),
+            _ => None,
+        }
     }
 }
 
 /// Label whitespace: TS uses three spaces between rank/name/score.
 pub fn podium_label(rank: i64, name: &str, score: i64) -> String {
     format!("{rank}. {name}   {score}")
+}
+
+// ---------------------------------------------------------------------------
+// Full postgame presentation (`ArenaPostgamePresentation` result +
+// podium): the value `BaseArenaMenus.update` diffs by
+// `JSON.stringify([result.result, result.podium])` and the live
+// `result()` in `application.ts` polls for announcements/movies.
+// ---------------------------------------------------------------------------
+
+/// Winner announcement delay (`winnerAnnouncementAfterMilliseconds`).
+pub const WINNER_ANNOUNCEMENT_AFTER_MS: f64 = 1000.0;
+
+/// Full result-menu snapshot: progression result plus podium.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArenaPostgameMenuView {
+    pub result: ArenaProgressionResult,
+    pub podium: Vec<ArenaPodiumPlayer>,
+}
+
+impl ArenaPostgameMenuView {
+    /// Menu snapshot subset the result menu renders.
+    pub fn menu_result(&self) -> ArenaMenuResult {
+        ArenaMenuResult {
+            rank: self.result.rank,
+            next_level: self.result.next_level,
+            podium: self.podium.clone(),
+        }
+    }
+
+    /// `JSON.stringify([result.result, result.podium])` with TS key
+    /// order (`rank, completedTier, unlockedMovie, awards,
+    /// nextLevel` / `client, rank, score`).
+    pub fn identity(&self) -> String {
+        result_identity(self)
+    }
+}
+
+/// `JSON.stringify([result.result, result.podium])` equivalent.
+pub fn result_identity(view: &ArenaPostgameMenuView) -> String {
+    let awards = view
+        .result
+        .awards
+        .iter()
+        .map(|award| format!("{{\"medal\":{},\"amount\":{}}}", award.medal, award.amount))
+        .collect::<Vec<_>>()
+        .join(",");
+    let movie = match view.result.unlocked_movie {
+        Some(movie) => movie.to_string(),
+        None => "null".to_string(),
+    };
+    let podium = view
+        .podium
+        .iter()
+        .map(|player| {
+            format!("{{\"client\":{},\"rank\":{},\"score\":{}}}", player.client, player.rank, player.score)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "[{{\"rank\":{},\"completedTier\":{},\"unlockedMovie\":{},\"awards\":[{}],\"nextLevel\":{}}},[{}]]",
+        view.result.rank, view.result.completed_tier, movie, awards, view.result.next_level, podium
+    )
+}
+
+/// Result-identity diff (`BaseArenaMenus.update` over the full
+/// presentation): a new identity closes all menus and opens the
+/// result menu; no result clears the shown identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArenaResultTracker {
+    shown: Option<String>,
+}
+
+impl ArenaResultTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, view: Option<&ArenaPostgameMenuView>) -> Vec<ArenaCommand> {
+        let Some(view) = view else {
+            self.shown = None;
+            return Vec::new();
+        };
+        let identity = view.identity();
+        if self.shown.as_deref() == Some(identity.as_str()) {
+            return Vec::new();
+        }
+        self.shown = Some(identity);
+        vec![ArenaCommand::CloseAll, ArenaCommand::OpenMenu(ARENA_RESULT_MENU.to_string())]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live service factory (`baseArenaMenu` in `application.ts`): skill
+// clamp, play/retry/next/quit/reset plans, progress rows, player
+// names, and the timed winner/movie polling inside `result()`.
+// Side effects are reported as plans for the host to execute
+// (cvar write, queued seat command, quit request, admitted source
+// command); the seat stays with the host.
+// ---------------------------------------------------------------------------
+
+/// Side effect for the host (`cvars.set` / `queueCommand` /
+/// `requestQuit` / `requestedCommands.admit` in TS).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArenaLiveCommand {
+    SetCvar { name: String, value: String, force: bool },
+    QueueCommand { name: String, args: Vec<String> },
+    RequestQuit,
+    AdmitSourceCommand { name: String, args: Vec<String> },
+}
+
+/// Skill clamp (`value >= 5 ? 5 : ... : 1` in TS).
+pub fn clamp_arena_skill(value: f64) -> i64 {
+    if value >= 5.0 {
+        5
+    } else if value >= 4.0 {
+        4
+    } else if value >= 3.0 {
+        3
+    } else if value >= 2.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Current skill (`q3Source()?.host.cvars.variableValue("g_spSkill")
+/// ?? 2`, clamped): `None` when there is no Q3 source.
+pub fn arena_skill(value: Option<f64>) -> i64 {
+    clamp_arena_skill(value.unwrap_or(2.0))
+}
+
+/// Progress rows (`progress` in TS): every catalog arena by title
+/// (`Available`/`Locked`, or `Best rank {rank}, skill {skill}`),
+/// then the six medal counts. Matches the
+/// [`BaseArenaMenuService::progress`] row shape.
+pub fn arena_progress_rows(
+    catalog: &BaseArenaCatalog,
+    progress: &BaseArenaProgression,
+) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = catalog
+        .arenas
+        .iter()
+        .map(|arena| {
+            let (rank, skill) = progress.best(arena.number);
+            let value = if rank == 0 {
+                if progress.level_available(arena.number) { "Available".to_string() } else { "Locked".to_string() }
+            } else {
+                format!("Best rank {rank}, skill {skill}")
+            };
+            (arena.title.clone(), value)
+        })
+        .collect();
+    for (medal, label) in ARENA_MEDAL_LABELS.iter().enumerate() {
+        rows.push((label.to_string(), progress.award(medal as i64).to_string()));
+    }
+    rows
+}
+
+/// Play plan (`play` in TS): the arena must exist by exact map and
+/// be unlocked, and the Q3 source owner must be present; then set
+/// `g_spSkill` (forced) and queue `spmap`.
+pub fn play_plan(
+    catalog: &BaseArenaCatalog,
+    progress: &BaseArenaProgression,
+    map: &str,
+    skill: i64,
+    has_owner: bool,
+) -> Result<Vec<ArenaLiveCommand>, String> {
+    let row = catalog.arenas.iter().find(|arena| arena.map == map);
+    if row.is_none_or(|arena| !progress.level_available(arena.number)) {
+        return Err("That arena is not unlocked in this profile.".to_string());
+    }
+    if !has_owner {
+        return Err("Arena selection lost its game owner".to_string());
+    }
+    Ok(vec![
+        ArenaLiveCommand::SetCvar { name: G_SP_SKILL_CVAR.to_string(), value: skill.to_string(), force: true },
+        ArenaLiveCommand::QueueCommand { name: "spmap".to_string(), args: vec![map.to_string()] },
+    ])
+}
+
+/// Retry plan (`retry` in TS): `spmap` the current map again.
+pub fn retry_plan(map: &str) -> Vec<ArenaLiveCommand> {
+    vec![ArenaLiveCommand::QueueCommand { name: "spmap".to_string(), args: vec![map.to_string()] }]
+}
+
+/// Next plan (`next` in TS): `spmap` the arena at the progression
+/// current level, when one exists.
+pub fn next_plan(catalog: &BaseArenaCatalog, progress: &BaseArenaProgression) -> Vec<ArenaLiveCommand> {
+    match catalog.arenas.iter().find(|arena| arena.number == progress.current_level()) {
+        Some(next) => vec![ArenaLiveCommand::QueueCommand {
+            name: "spmap".to_string(),
+            args: vec![next.map.clone()],
+        }],
+        None => Vec::new(),
+    }
+}
+
+/// Quit plan (`quit` in TS: `requestQuit`).
+pub fn quit_plan() -> Vec<ArenaLiveCommand> {
+    vec![ArenaLiveCommand::RequestQuit]
+}
+
+/// Reset plan (`reset` in TS): admit the `arena-reset` source
+/// command with no arguments.
+pub fn reset_plan() -> Vec<ArenaLiveCommand> {
+    vec![ArenaLiveCommand::AdmitSourceCommand { name: "arena-reset".to_string(), args: Vec::new() }]
+}
+
+/// Player display name (`playerName` in TS): the client netname
+/// when a Q3 source resolves it, else `Player {client + 1}`.
+pub fn player_name_or_fallback(name: Option<&str>, client: i64) -> String {
+    match name {
+        Some(name) => name.to_string(),
+        None => format!("Player {}", client + 1),
+    }
+}
+
+/// Winner announcement name: netname with `/\^[0-9]/g` color codes
+/// stripped, lowercased.
+pub fn winner_announcement_name(netname: &str) -> String {
+    let chars: Vec<char> = netname.chars().collect();
+    let mut stripped = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '^' && chars.get(index + 1).is_some_and(|next| next.is_ascii_digit()) {
+            index += 2;
+        } else {
+            stripped.push(chars[index]);
+            index += 1;
+        }
+    }
+    stripped.to_lowercase()
+}
+
+/// Postgame music plan (`completeBaseArena` in TS): the
+/// presentation `musicCommand` split on spaces, queued as `music`
+/// with the remaining words.
+pub fn postgame_music_plan(music_command: &str) -> Vec<ArenaLiveCommand> {
+    vec![ArenaLiveCommand::QueueCommand {
+        name: "music".to_string(),
+        args: music_command.split(' ').skip(1).map(str::to_string).collect(),
+    }]
+}
+
+/// Timed result polling state (`announced` / `moviePlayed` beside
+/// `resultAt` in `application.ts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaResultAnnouncer {
+    announced: bool,
+    movie_played: bool,
+}
+
+impl ArenaResultAnnouncer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// New recorded result (`announced = moviePlayed = false`).
+    pub fn reset_for_result(&mut self) {
+        self.announced = false;
+        self.movie_played = false;
+    }
+
+    /// Duplicate-round result (`announced = moviePlayed = true`, so
+    /// neither the announcement nor the movie replays).
+    pub fn mark_duplicate(&mut self) {
+        self.announced = true;
+        self.movie_played = true;
+    }
+
+    pub fn announced(&self) -> bool {
+        self.announced
+    }
+
+    pub fn movie_played(&self) -> bool {
+        self.movie_played
+    }
+
+    /// One `result()` poll at `elapsed_ms` past the result:
+    /// announce the winner once after
+    /// [`WINNER_ANNOUNCEMENT_AFTER_MS`] (`youwin` on rank 1, else
+    /// `{name}_wins` for the podium winner's sanitized netname,
+    /// skipped when the name is empty), and play the unlocked tier
+    /// movie once after `5000 + max(5000, awards * 2000)` ms
+    /// (`end.RoQ` when the final tier completed, else
+    /// `tier{movie}.RoQ`). `winner_netname` is the host-resolved
+    /// netname of `podium[0]` (`None` for an empty podium or a
+    /// missing Q3 source, both `""` in TS).
+    pub fn poll(
+        &mut self,
+        view: &ArenaPostgameMenuView,
+        elapsed_ms: f64,
+        winner_netname: Option<&str>,
+        progression: &ArenaProgressionCatalog,
+    ) -> Vec<ArenaLiveCommand> {
+        let mut commands = Vec::new();
+        if !self.announced && elapsed_ms >= WINNER_ANNOUNCEMENT_AFTER_MS {
+            self.announced = true;
+            let name = match (view.podium.first(), winner_netname) {
+                (Some(_), Some(netname)) => winner_announcement_name(netname),
+                _ => String::new(),
+            };
+            if view.result.rank == 1 || !name.is_empty() {
+                let sound = if view.result.rank == 1 {
+                    "sound/player/announce/youwin.wav".to_string()
+                } else {
+                    format!("sound/player/announce/{name}_wins.wav")
+                };
+                commands.push(ArenaLiveCommand::QueueCommand { name: "play".to_string(), args: vec![sound] });
+            }
+        }
+        if !self.movie_played {
+            if let Some(movie) = view.result.unlocked_movie {
+                let delay = 5000.0 + (5000.0f64).max(view.result.awards.len() as f64 * 2000.0);
+                if elapsed_ms >= delay {
+                    self.movie_played = true;
+                    let file = if progression.final_level.is_some()
+                        && view.result.completed_tier == progression.regular_levels / 4 + 1
+                    {
+                        "end.RoQ".to_string()
+                    } else {
+                        format!("tier{movie}.RoQ")
+                    };
+                    commands.push(ArenaLiveCommand::QueueCommand {
+                        name: "cinematic".to_string(),
+                        args: vec![file],
+                    });
+                }
+            }
+        }
+        commands
+    }
 }
