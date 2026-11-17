@@ -1,28 +1,32 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_component_media_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Component presentation media live layer.
 //! Port of `src/app/bootstrap/component-media.ts`
 //! (`presentationAudioControl`, `preparePresentationAudio`,
 //! `preparePresentationShaders`, `primaryShaderControl`,
-//! `componentMediaControl`) over the existing `PresentationState`
-//! local-media legs.
+//! `componentMediaControl`) over the `PresentationState`
+//! local-media legs of `presentation-state.ts`, including the
+//! owner lifecycle those legs depend on (`bindOwner` restore
+//! handling, `finishOwnerRestore`, `refreshOwner`, `retireOwner`
+//! local music/shader replay, replicated owner admission and the
+//! local half of `restore`). The source event ring, fog, light
+//! styles, resource table and `SaveReader` parsing stay with the
+//! presentation host; emitted owner lifecycle events are returned
+//! to the caller instead of admitted to that ring.
 //!
 //! The headless `PresentationStateHost` ([`crate::app_presentation_host`])
-//! owns owner binding/retirement; this module owns the live legs the
-//! host does not: pending-local filtering, chronology ordering against
-//! retained source controls, shader-delivery reentrancy guard, replay
-//! resolution, and the two media control constructors. Audio sink and
-//! shader registry stay behind the [`ComponentMediaAudioHost`] /
-//! [`ComponentMediaAssetsHost`] seams (TS `ApplicationAudio` /
-//! `ApplicationAssets`).
+//! retains source domains and shader queues; this module owns the
+//! live legs the host does not: the owner box behind the publish
+//! gate, pending-local filtering, chronology ordering against
+//! retained source controls, shader-delivery reentrancy guard,
+//! replay resolution, and the two media control constructors.
+//! Audio sink and shader registry stay behind the
+//! [`ComponentMediaAudioHost`] / [`ComponentMediaAssetsHost`] seams
+//! (TS `ApplicationAudio` / `ApplicationAssets`).
 //!
 //! Scores kernels are reused, not re-declared:
 //! [`crate::scores::presentation_audio_control_v2`] for the audio
 //! control predicate and [`crate::scores::media_request_kind`] for
-//! request-kind validation. The [`PresentationStateHost`] owner box
-//! is reused for the publish gate; the full local-media output ring
-//! (pending, applied sequences, shader replays) lives here because
-//! the host retains only domains and shader queues.
+//! request-kind validation.
 //!
 //! Native-claim coverage note (see `submit_result` notes for the full
 //! per-file table): `native-held-weapon`, `native-q2-client`,
@@ -32,7 +36,7 @@
 //! `QAGAME_PATH`/`grapple_module_id`); their live bodies beyond those
 //! kernels are not duplicated here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use quake_contracts::presentation::{
     ComponentPresentationMediaRequest, PresentationOwner, presentation_owner_key,
@@ -59,6 +63,18 @@ pub const KIND_LOCAL_MEDIA: &str = "local-media";
 pub const KIND_SHADER_REMAP: &str = "shader-remap";
 /// Persistent music domain.
 pub const MUSIC_TRACK_DOMAIN: &str = "music:track";
+/// `retired` owner lifecycle sub-kind.
+pub const SUB_RETIRED: &str = "retired";
+/// `refreshed` owner lifecycle sub-kind.
+pub const SUB_REFRESHED: &str = "refreshed";
+
+/// Largest `Number.isSafeInteger` magnitude (owner generations).
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// `Number.isSafeInteger` over the generation counter domain.
+fn is_safe_integer(value: i64) -> bool {
+    (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value)
+}
 
 // ---------------------------------------------------------------------------
 // Event shapes
@@ -82,6 +98,14 @@ pub struct SeatMediaBatch {
     pub seat: i64,
     pub events: Vec<MediaEvent>,
     pub music: bool,
+}
+
+/// One saved owner row (`ownership.owners` entry in `restore`,
+/// fog capture excluded).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoredOwner {
+    pub token: PresentationOwner,
+    pub content: String,
 }
 
 /// One local media request (`LocalPresentationMedia` in
@@ -110,6 +134,15 @@ pub enum ShaderRemapResult {
 // Host seams
 // ---------------------------------------------------------------------------
 
+/// Delivery audience (`AudioAudience` subset used by `audio.receive`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaAudience {
+    /// World audience (the `receive` default).
+    World,
+    /// One local seat.
+    Seat(i64),
+}
+
 /// Audio sink (`ApplicationAudio` in `audio.ts`).
 pub trait ComponentMediaAudioHost {
     fn play_component_media(
@@ -120,7 +153,7 @@ pub trait ComponentMediaAudioHost {
     fn receive_media(
         &mut self,
         events: &[MediaEvent],
-        audience: &str,
+        audience: MediaAudience,
         music: bool,
     ) -> Result<(), String>;
 }
@@ -198,6 +231,56 @@ pub fn strip_shader_extension(name: &str) -> String {
     name[..end].to_string()
 }
 
+/// `Number.parseFloat`: longest valid decimal prefix after leading
+/// whitespace, `NaN` when no digits are present.
+pub fn parse_float_prefix(text: &str) -> f64 {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        index += 1;
+    }
+    if text[index..].starts_with("Infinity") {
+        return if text.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let digits_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let mut has_digits = index > digits_start;
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let fraction_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index > fraction_start {
+            has_digits = true;
+        }
+    }
+    if !has_digits {
+        return f64::NAN;
+    }
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        let mut exponent = index + 1;
+        if exponent < bytes.len() && (bytes[exponent] == b'+' || bytes[exponent] == b'-') {
+            exponent += 1;
+        }
+        let exponent_start = exponent;
+        while exponent < bytes.len() && bytes[exponent].is_ascii_digit() {
+            exponent += 1;
+        }
+        if exponent > exponent_start {
+            index = exponent;
+        }
+    }
+    text[..index].parse().unwrap_or(f64::NAN)
+}
+
 /// Persistent domain for local media (`persistentDomain` in
 /// `presentation-state.ts`, local half).
 pub fn local_persistent_domain(request: &ComponentPresentationMediaRequest) -> String {
@@ -258,6 +341,9 @@ pub struct ComponentMediaState {
     local_enabled: bool,
     delivering_shaders: bool,
     restored_through: i64,
+    restored_owner_generation: i64,
+    legacy_persistence: bool,
+    now_seconds: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -288,7 +374,44 @@ impl ComponentMediaState {
             local_enabled: false,
             delivering_shaders: false,
             restored_through: -1,
+            restored_owner_generation: 0,
+            legacy_persistence: false,
+            now_seconds: 0.0,
         }
+    }
+
+    /// Set the source clock in seconds (`now` with `kind: "seconds"`).
+    pub fn set_now_seconds(&mut self, seconds: f64) {
+        self.now_seconds = seconds;
+    }
+
+    /// Set the source clock in milliseconds (`now` with a
+    /// millisecond `SourceTime`, converted as `value / 1000`).
+    pub fn set_now_milliseconds(&mut self, milliseconds: f64) {
+        self.now_seconds = milliseconds / 1000.0;
+    }
+
+    /// Current source-clock seconds.
+    pub fn now_seconds(&self) -> f64 {
+        self.now_seconds
+    }
+
+    /// Sequence restored through (`restoredThrough`).
+    pub fn restored_through(&self) -> i64 {
+        self.restored_through
+    }
+
+    /// Whether local media delivery is enabled (`localMediaEnabled`).
+    pub fn local_media_enabled(&self) -> bool {
+        self.local_enabled
+    }
+
+    /// Persistent local media in sequence order (the local subset of
+    /// the retained `persistent` map).
+    pub fn persistent_local_media(&self) -> Vec<LocalMediaRequest> {
+        let mut persistent: Vec<LocalMediaRequest> = self.persistent.values().cloned().collect();
+        persistent.sort_by_key(|request| request.sequence);
+        persistent
     }
 
     /// Presentation sequence (`presentationSequence`).
@@ -331,28 +454,41 @@ impl ComponentMediaState {
         pending
     }
 
-    /// Enable local media (`enableLocalMedia`).
+    /// Enable local media (`enableLocalMedia`): every persistent
+    /// local is queued with `retain: false` and no current callback,
+    /// replacing any pending delivery at the same sequence.
     pub fn enable_local_media(&mut self) {
         if self.local_enabled {
             return;
         }
         self.local_enabled = true;
-        for request in self.persistent.values() {
-            if !self.local_output.iter().any(|pending| pending.sequence == request.sequence) {
-                self.local_output.push(request.clone());
+        for mut request in self.persistent_local_media() {
+            request.retain = false;
+            request.shader_replay = false;
+            self.local_current.remove(&request.sequence);
+            match self
+                .local_output
+                .iter_mut()
+                .find(|pending| pending.sequence == request.sequence)
+            {
+                Some(pending) => *pending = request,
+                None => self.local_output.push(request),
             }
         }
         self.local_output.sort_by_key(|request| request.sequence);
     }
 
     /// Publish one local media request (`publishLocalMedia`).
+    /// `current` mirrors the optional TS `() => boolean` callback as
+    /// a snapshot: `None` stores no callback, `Some` stores the
+    /// sampled value consulted by [`Self::local_media_current`].
     pub fn publish_local_media(
         &mut self,
         owner: Option<PresentationOwner>,
         content: &str,
         event: ComponentPresentationMediaRequest,
         initializing: bool,
-        current: bool,
+        current: Option<bool>,
     ) -> Result<(), String> {
         if let Some(token) = owner.as_ref() {
             let active = self
@@ -374,6 +510,10 @@ impl ComponentMediaState {
         self.enable_local_media();
         let domain = local_persistent_domain(&event);
         if initializing
+            && (owner.is_none()
+                || owner
+                    .as_ref()
+                    .is_some_and(|token| token.generation < self.restored_owner_generation))
             && self
                 .persistent
                 .values()
@@ -389,12 +529,13 @@ impl ComponentMediaState {
             owner,
             content: content.to_string(),
             sequence,
-            seconds: 0.0,
+            seconds: self.now_seconds,
             shader_replay: false,
             retain: is_shader,
         };
-        let request = request;
-        self.local_current.insert(sequence, current);
+        if let Some(current) = current {
+            self.local_current.insert(sequence, current);
+        }
         if !is_shader {
             let slot = local_persistent_slot(&request);
             self.persistent.insert(slot, request.clone());
@@ -405,11 +546,20 @@ impl ComponentMediaState {
     }
 
     /// Whether a local request is still current (`localMediaCurrent`).
+    /// The TS object-identity check against the queued delivery is
+    /// value equality here.
     pub fn local_media_current(&self, request: &LocalMediaRequest) -> bool {
-        if !self.local_output.iter().any(|pending| pending.sequence == request.sequence) {
+        let Some(stored) = self
+            .local_output
+            .iter()
+            .find(|pending| pending.sequence == request.sequence)
+        else {
+            return false;
+        };
+        if stored != request {
             return false;
         }
-        if self.local_current.get(&request.sequence).copied().unwrap_or(true) == false {
+        if self.local_current.get(&request.sequence).copied() == Some(false) {
             return false;
         }
         if let Some(owner) = &request.owner {
@@ -442,6 +592,9 @@ impl ComponentMediaState {
         let Some(index) = position else {
             return;
         };
+        if self.local_output[index] != *request {
+            return;
+        }
         let retained = self.local_output[index].clone();
         if committed && retained.retain {
             let slot = local_persistent_slot(&retained);
@@ -461,6 +614,9 @@ impl ComponentMediaState {
             .iter()
             .position(|pending| pending.sequence == request.sequence);
         let index = position?;
+        if self.local_output[index] != *request {
+            return None;
+        }
         if !self.local_output[index].shader_replay
             || !is_shader_remap(&self.local_output[index].event)
         {
@@ -493,7 +649,8 @@ impl ComponentMediaState {
                     replacement_name: original_name.clone(),
                     time_offset: 0.0,
                 },
-                owner: request.owner.clone(),
+                // The TS fallback literal carries no owner.
+                owner: None,
                 content: request.content.clone(),
                 sequence: request.sequence,
                 seconds: request.seconds,
@@ -502,7 +659,7 @@ impl ComponentMediaState {
             },
         };
         self.local_output[index] = resolved.clone();
-        self.local_current.insert(resolved.sequence, true);
+        self.local_current.remove(&resolved.sequence);
         Some(resolved)
     }
 
@@ -514,10 +671,50 @@ impl ComponentMediaState {
         Ok(())
     }
 
-    /// Bind an owner for the publish gate (`bindOwner` subset).
+    /// Bind an owner for the publish gate (`bindOwner` with
+    /// `restoring: false`).
     pub fn bind_owner(&mut self, provider: &str, content: &str) -> Result<PresentationOwner, String> {
-        if self.owners.iter().any(|entry| entry.token.provider == provider && entry.status == OwnerStatus::Active) {
-            return Err(format!("Presentation owner is already active: {provider}"));
+        self.bind_owner_restoring(provider, content, false)
+    }
+
+    /// Bind an owner (`bindOwner` in `presentation-state.ts`): a
+    /// restored entry reuses its saved token when `restoring` and
+    /// the content matches. The fog half of the legacy-save check
+    /// stays with the host; the persistent-content half runs here.
+    /// Use [`Self::close_owner`] for the returned handle's `close`.
+    pub fn bind_owner_restoring(
+        &mut self,
+        provider: &str,
+        content: &str,
+        restoring: bool,
+    ) -> Result<PresentationOwner, String> {
+        if let Some(prior) = self.owners.iter().find(|entry| entry.token.provider == provider) {
+            if prior.status == OwnerStatus::Active {
+                return Err(format!("Presentation owner is already active: {provider}"));
+            }
+            if !restoring || prior.content.as_str() != content {
+                return Err(format!("Restored presentation owner differs: {provider}"));
+            }
+        }
+        if restoring
+            && self.legacy_persistence
+            && self.persistent.values().any(|event| event.content == content)
+        {
+            return Err(format!(
+                "Legacy save has persistent presentation in component {provider}'s content without recorded ownership; primary and component output cannot be distinguished"
+            ));
+        }
+        if let Some(entry) = self
+            .owners
+            .iter_mut()
+            .find(|entry| entry.token.provider == provider)
+        {
+            entry.status = OwnerStatus::Active;
+            return Ok(entry.token.clone());
+        }
+        match self.next_generation.checked_add(1) {
+            Some(next) if is_safe_integer(next) => {}
+            _ => return Err("Presentation owner generation exhausted".to_string()),
         }
         let owner = PresentationOwner {
             provider: provider.to_string(),
@@ -530,6 +727,318 @@ impl ComponentMediaState {
             status: OwnerStatus::Active,
         });
         Ok(owner)
+    }
+
+    /// Complete an owner restore (`finishOwnerRestore`): every
+    /// saved owner must have been rebound.
+    pub fn finish_owner_restore(&mut self) -> Result<(), String> {
+        for entry in &self.owners {
+            if entry.status == OwnerStatus::Restored {
+                return Err(format!(
+                    "Saved presentation owner was not restored: {}",
+                    entry.token.provider
+                ));
+            }
+        }
+        self.legacy_persistence = false;
+        Ok(())
+    }
+
+    /// Refresh an active owner (`refreshOwner`). Returns the
+    /// emitted `presentation-owner`/`refreshed` event.
+    pub fn refresh_owner(&mut self, provider: &str) -> Result<MediaEvent, String> {
+        let entry = self
+            .owners
+            .iter()
+            .find(|entry| entry.token.provider == provider)
+            .cloned();
+        let Some(entry) = entry.filter(|entry| entry.status == OwnerStatus::Active) else {
+            return Err(format!("Presentation owner is not active: {provider}"));
+        };
+        let sequence = self.next_sequence();
+        Ok(MediaEvent {
+            kind: KIND_PRESENTATION_OWNER.to_string(),
+            sub_kind: Some(SUB_REFRESHED.to_string()),
+            sequence,
+            content: entry.content,
+            seconds: self.now_seconds,
+            owner: Some(entry.token),
+        })
+    }
+
+    /// Close a bound owner (the `bindOwner` handle's `close`): the
+    /// binding is dropped only when it still holds this token, then
+    /// the owner retires. Returns the emitted retired event.
+    pub fn close_owner(&mut self, owner: &PresentationOwner) -> Option<MediaEvent> {
+        let position = self.owners.iter().position(|entry| {
+            entry.token.provider == owner.provider
+                && same_presentation_owner(Some(&entry.token), Some(owner))
+        })?;
+        let entry = self.owners.remove(position);
+        Some(self.retire_owner(owner, &entry.content))
+    }
+
+    /// Retire an owner (`retireOwner`, local-media legs): owned
+    /// persistent locals and pending deliveries are dropped, then
+    /// the newest surviving local music replays and each removed
+    /// shader domain replays its newest surviving remap (or an
+    /// identity remap when none survives). The caller removes the
+    /// owner binding first, as in TS. Source-domain replacements,
+    /// fog re-emission and style rebuild stay host-bound, including
+    /// the `affected.has("music:track")` music-replay disjunct that
+    /// needs source persistence. Returns the emitted
+    /// `presentation-owner`/`retired` event, sequenced before the
+    /// replays as in TS.
+    pub fn retire_owner(&mut self, owner: &PresentationOwner, content: &str) -> MediaEvent {
+        let mut local_shaders: Vec<(String, LocalMediaRequest)> = Vec::new();
+        let mut local_music = false;
+        let persistent_keys: Vec<String> = self
+            .persistent
+            .iter()
+            .filter(|(_, event)| same_presentation_owner(event.owner.as_ref(), Some(owner)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut removed_persistent: Vec<LocalMediaRequest> = persistent_keys
+            .iter()
+            .filter_map(|key| self.persistent.remove(key))
+            .collect();
+        removed_persistent.sort_by_key(|event| event.sequence);
+        for event in removed_persistent {
+            if is_shader_remap(&event.event) {
+                note_retired_shader(&mut local_shaders, event);
+            } else {
+                local_music = true;
+            }
+        }
+        let mut index = 0;
+        while index < self.local_output.len() {
+            if same_presentation_owner(self.local_output[index].owner.as_ref(), Some(owner)) {
+                let event = self.local_output.remove(index);
+                self.local_current.remove(&event.sequence);
+                if is_shader_remap(&event.event) {
+                    note_retired_shader(&mut local_shaders, event);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        let sequence = self.next_sequence();
+        let retired = MediaEvent {
+            kind: KIND_PRESENTATION_OWNER.to_string(),
+            sub_kind: Some(SUB_RETIRED.to_string()),
+            sequence,
+            content: content.to_string(),
+            seconds: self.now_seconds,
+            owner: Some(owner.clone()),
+        };
+        if self.local_enabled && local_music {
+            let replacement = self
+                .persistent
+                .values()
+                .filter(|event| local_persistent_domain(&event.event) == MUSIC_TRACK_DOMAIN)
+                .max_by_key(|event| event.sequence)
+                .cloned();
+            if let Some(mut replay) = replacement {
+                replay.sequence = self.next_sequence();
+                replay.retain = false;
+                replay.shader_replay = false;
+                self.local_output.push(replay);
+            }
+        }
+        if self.local_enabled {
+            for (domain, removed) in local_shaders {
+                let replacement = self
+                    .persistent
+                    .values()
+                    .filter(|event| local_persistent_domain(&event.event) == domain)
+                    .max_by_key(|event| event.sequence)
+                    .cloned();
+                let mut request = match replacement {
+                    Some(winner) => winner,
+                    None => {
+                        let ComponentPresentationMediaRequest::ShaderRemap {
+                            original_name,
+                            ..
+                        } = &removed.event
+                        else {
+                            continue;
+                        };
+                        LocalMediaRequest {
+                            event: ComponentPresentationMediaRequest::ShaderRemap {
+                                original_name: original_name.clone(),
+                                replacement_name: original_name.clone(),
+                                time_offset: 0.0,
+                            },
+                            // The TS identity-remap literal has no owner.
+                            owner: None,
+                            content: removed.content.clone(),
+                            sequence: 0,
+                            seconds: removed.seconds,
+                            shader_replay: true,
+                            retain: false,
+                        }
+                    }
+                };
+                request.sequence = self.next_sequence();
+                request.retain = false;
+                request.shader_replay = true;
+                self.local_output.push(request);
+            }
+        }
+        self.local_output.sort_by_key(|request| request.sequence);
+        retired
+    }
+
+    /// Admit a replicated owner token (`admitReplicatedOwner`).
+    /// Returns the prior owner's retired event when one retired.
+    pub fn admit_replicated_owner(
+        &mut self,
+        token: PresentationOwner,
+        content: &str,
+    ) -> Result<Option<MediaEvent>, String> {
+        let mut retired = None;
+        if let Some(position) = self
+            .owners
+            .iter()
+            .position(|entry| entry.token.provider == token.provider)
+        {
+            let previous = self.owners[position].clone();
+            if same_presentation_owner(Some(&previous.token), Some(&token)) {
+                if previous.content.as_str() != content || previous.status != OwnerStatus::Active {
+                    return Err("Replicated presentation owner changed identity".to_string());
+                }
+                return Ok(None);
+            }
+            if token.generation <= previous.token.generation {
+                return Err("Replicated presentation activation moved backward".to_string());
+            }
+            self.owners.remove(position);
+            retired = Some(self.retire_owner(&previous.token, &previous.content));
+        }
+        let Some(next) = token.generation.checked_add(1) else {
+            return Err("Presentation owner generation exhausted".to_string());
+        };
+        self.next_generation = self.next_generation.max(next);
+        if !is_safe_integer(self.next_generation) {
+            return Err("Presentation owner generation exhausted".to_string());
+        }
+        self.owners.push(PresentationOwnerState {
+            token,
+            content: content.to_string(),
+            status: OwnerStatus::Active,
+        });
+        Ok(retired)
+    }
+
+    /// Retire a replicated owner token (`retireReplicatedOwner`):
+    /// no-op unless the bound token matches exactly.
+    pub fn retire_replicated_owner(&mut self, token: &PresentationOwner) -> Option<MediaEvent> {
+        self.close_owner(token)
+    }
+
+    /// Receive a replicated retired control (the retired leg of
+    /// `receivePresentation`): the matching binding is dropped and
+    /// the owner retires even when no binding was present. Returns
+    /// the pre-retirement presentation sequence and the re-emitted
+    /// retired event.
+    pub fn receive_owner_retired(
+        &mut self,
+        owner: &PresentationOwner,
+        content: &str,
+    ) -> (i64, MediaEvent) {
+        let sequence = self.presentation_sequence;
+        if let Some(position) = self.owners.iter().position(|entry| {
+            entry.token.provider == owner.provider
+                && same_presentation_owner(Some(&entry.token), Some(owner))
+        }) {
+            self.owners.remove(position);
+        }
+        let retired = self.retire_owner(owner, content);
+        (sequence, retired)
+    }
+
+    /// Restore saved local media (the local-media half of
+    /// `restore`): resets delivery state, rebinds saved owners as
+    /// restored and retains saved persistent locals. `None` for
+    /// `next_owner_generation` mirrors a legacy save without an
+    /// `ownership` record; saved owners are then ignored, as in TS.
+    pub fn restore_local_media(
+        &mut self,
+        presentation_sequence: i64,
+        next_owner_generation: Option<i64>,
+        owners: Vec<RestoredOwner>,
+        persistent: Vec<LocalMediaRequest>,
+    ) -> Result<(), String> {
+        self.presentation_sequence = presentation_sequence;
+        self.restored_through = presentation_sequence;
+        self.local_output.clear();
+        self.local_current.clear();
+        self.local_enabled = false;
+        self.applied_media_sequence = -1;
+        self.shader_sequences.clear();
+        self.persistent.clear();
+        self.owners.clear();
+        self.legacy_persistence = next_owner_generation.is_none();
+        self.next_generation = next_owner_generation.unwrap_or(1);
+        if !is_safe_integer(self.next_generation) {
+            return Err("Invalid presentation generation counter".to_string());
+        }
+        self.restored_owner_generation = self.next_generation;
+        if next_owner_generation.is_some() {
+            for owner in owners {
+                if owner.token.generation >= self.next_generation
+                    || self
+                        .owners
+                        .iter()
+                        .any(|entry| entry.token.provider == owner.token.provider)
+                {
+                    return Err("Invalid saved presentation owner".to_string());
+                }
+                self.owners.push(PresentationOwnerState {
+                    token: owner.token,
+                    content: owner.content,
+                    status: OwnerStatus::Restored,
+                });
+            }
+        }
+        for request in persistent {
+            if let Some(owner) = request.owner.as_ref() {
+                let saved = self
+                    .owners
+                    .iter()
+                    .find(|entry| entry.token.provider == owner.provider);
+                if !same_presentation_owner(saved.map(|entry| &entry.token), Some(owner)) {
+                    return Err("Persistent event has no saved presentation owner".to_string());
+                }
+                if saved.map(|entry| entry.content.as_str()) != Some(request.content.as_str()) {
+                    return Err(
+                        "Invalid local presentation media content or sequence".to_string()
+                    );
+                }
+            }
+            if request.sequence >= self.presentation_sequence {
+                return Err("Invalid local presentation media content or sequence".to_string());
+            }
+            let slot = local_persistent_slot(&request);
+            self.persistent.insert(slot, request);
+        }
+        Ok(())
+    }
+}
+
+/// Record one retired shader in TS `Map` order: later removals at
+/// the same domain overwrite the value, not the position.
+fn note_retired_shader(
+    local_shaders: &mut Vec<(String, LocalMediaRequest)>,
+    event: LocalMediaRequest,
+) {
+    let domain = local_persistent_domain(&event.event);
+    match local_shaders
+        .iter_mut()
+        .find(|(known, _)| *known == domain)
+    {
+        Some(entry) => entry.1 = event,
+        None => local_shaders.push((domain, event)),
     }
 }
 
@@ -570,7 +1079,6 @@ pub fn prepare_presentation_audio<A: ComponentMediaAudioHost>(
         .into_iter()
         .filter(|request| !is_shader_remap(&request.event))
         .collect();
-    let pending_sequences: HashSet<i64> = pending.iter().map(|r| r.sequence).collect();
     let filtered_source: Vec<MediaEvent> = source
         .iter()
         .filter(|event| presentation_audio_control(&event.kind, event.sub_kind.as_deref()))
@@ -590,10 +1098,13 @@ pub fn prepare_presentation_audio<A: ComponentMediaAudioHost>(
                 if event.kind != KIND_PRESENTATION_OWNER && event.sequence < state.applied_media_sequence() {
                     continue;
                 }
-                if event.kind != KIND_PRESENTATION_OWNER {
-                    state.applied_media(event.sequence);
+                let sequence = event.sequence;
+                let owner_event = event.kind == KIND_PRESENTATION_OWNER;
+                // World audience and music enabled are the TS defaults.
+                audio.receive_media(&[event], MediaAudience::World, true)?;
+                if !owner_event {
+                    state.applied_media(sequence);
                 }
-                audio.receive_media(&[event], "world", false)?;
             }
             RetainedKind::Local(request) => {
                 if request.sequence < state.applied_media_sequence() {
@@ -606,9 +1117,7 @@ pub fn prepare_presentation_audio<A: ComponentMediaAudioHost>(
                 if is_shader_remap(&request.event) {
                     continue;
                 }
-                // Local entries are re-typed as a media event for the sink.
-                let _ = pending_sequences;
-                audio.play_component_media(&request, &|| true)?;
+                audio.play_component_media(&request, &|| state.local_media_current(&request))?;
                 state.acknowledge_local_media(&request, true);
                 state.applied_media(request.sequence);
             }
@@ -621,7 +1130,7 @@ pub fn prepare_presentation_audio<A: ComponentMediaAudioHost>(
             .filter(|event| presentation_audio_control(&event.kind, event.sub_kind.as_deref()))
             .cloned()
             .collect();
-        audio.receive_media(&filtered, "seat", batch.music)?;
+        audio.receive_media(&filtered, MediaAudience::Seat(batch.seat), batch.music)?;
     }
     Ok(())
 }
@@ -750,7 +1259,8 @@ impl PrimaryShaderControl {
         if !current {
             return Ok(());
         }
-        let time_offset: f64 = offset.parse().unwrap_or(0.0);
+        let parsed = parse_float_prefix(offset);
+        let time_offset = if parsed.is_nan() { 0.0 } else { parsed };
         self.state.publish_local_media(
             None,
             &self.engine_content.clone(),
@@ -760,7 +1270,7 @@ impl PrimaryShaderControl {
                 time_offset,
             },
             initializing,
-            current,
+            Some(current),
         )?;
         prepare_presentation_shaders(&mut self.state, assets)
     }
@@ -805,13 +1315,19 @@ impl ComponentMediaControl {
         if !current {
             return Ok(());
         }
-        let use_current = is_shader_remap(&request);
+        // TS passes the current callback only for shader-remaps;
+        // other media publishes without one.
+        let publish_current = if is_shader_remap(&request) {
+            Some(current)
+        } else {
+            None
+        };
         self.state.publish_local_media(
             Some(owner),
             content,
             request.clone(),
             initializing,
-            use_current,
+            publish_current,
         )?;
         if is_shader_remap(&request) {
             prepare_presentation_shaders(&mut self.state, assets)
@@ -847,6 +1363,20 @@ pub fn pending_music_count(state: &ComponentMediaState) -> usize {
         .into_iter()
         .filter(|request| !is_shader_remap(&request.event))
         .count()
+}
+
+/// Pending shader replays queued by owner retirement (test seam).
+pub fn pending_shader_replay_count(state: &ComponentMediaState) -> usize {
+    state
+        .pending_local_media()
+        .into_iter()
+        .filter(|request| request.shader_replay)
+        .count()
+}
+
+/// Persistent local media retained across delivery (test seam).
+pub fn persistent_local_count(state: &ComponentMediaState) -> usize {
+    state.persistent_local_media().len()
 }
 
 /// All pending sequences (test seam).
