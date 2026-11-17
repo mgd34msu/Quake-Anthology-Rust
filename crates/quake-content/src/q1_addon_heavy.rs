@@ -160,6 +160,60 @@ impl HeavyKind {
             HeavyKind::RuneKnight => 1,
         }
     }
+
+    /// Definition lookup by classname (`definitions` keyed in `register`).
+    pub fn from_classname(classname: &str) -> Option<HeavyKind> {
+        match classname {
+            "monster_super_shambler" => Some(HeavyKind::SuperShambler),
+            "monster_ranged_knight" => Some(HeavyKind::RuneKnight),
+            "monster_lava_man" => Some(HeavyKind::LavaMan),
+            _ => None,
+        }
+    }
+
+    /// Spec `species` word.
+    pub fn species(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "shambler",
+            HeavyKind::RuneKnight => "hellknight",
+            HeavyKind::LavaMan => "lava-man",
+        }
+    }
+
+    /// Spec `stand` frame.
+    pub fn stand(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "supsham_stand1",
+            HeavyKind::RuneKnight => "rknight_stand1",
+            HeavyKind::LavaMan => "lavaman_idle1",
+        }
+    }
+
+    /// Spec `run` continuation (the rune knight's is an action name).
+    pub fn run_name(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "supsham_run1",
+            HeavyKind::RuneKnight => "rknight_run",
+            HeavyKind::LavaMan => "lavaman_walk1",
+        }
+    }
+
+    /// Spec `missile` continuation (frame for lava-man, actions else).
+    pub fn missile(self) -> &'static str {
+        match self {
+            HeavyKind::SuperShambler => "supsham_melee",
+            HeavyKind::RuneKnight => "rknight_magic",
+            HeavyKind::LavaMan => "lavaman_fire1",
+        }
+    }
+
+    /// Spec `melee` flag.
+    pub fn melee(self) -> bool {
+        match self {
+            HeavyKind::SuperShambler | HeavyKind::LavaMan => true,
+            HeavyKind::RuneKnight => false,
+        }
+    }
 }
 
 /// All heavy classnames wired by `registerMg3Heavy`.
@@ -262,6 +316,16 @@ fn heavy_face(game: &mut Q1EntityServices, token: u64) {
     if let Some(actor) = game.entity_mut(token) {
         actor.ideal_yaw = yaw;
     }
+}
+
+/// `Q1Mg3Heavy.require`: resolve a token to its heavy definition,
+/// failing with the TS message when no controller was spawned for it.
+/// The TS map is keyed by actor identity and only ever populated from
+/// the three registered classnames, so the classname is the key here.
+pub fn heavy_kind(game: &Q1EntityServices, token: u64) -> Result<HeavyKind, String> {
+    let classname = game.classname(token);
+    HeavyKind::from_classname(&classname)
+        .ok_or_else(|| format!("Missing MG3 heavy source controller for {classname}"))
 }
 
 /// Face toward `target` and record the yaw word.
@@ -580,6 +644,12 @@ pub fn lavaman_force_death(game: &mut Q1EntityServices, token: u64, activator: O
     heavy_set_text(game, token, "heavy.frame", "lavaman_death1");
 }
 
+/// Definition `die`: play the death sequence (the kill counting and
+/// callback teardown live in the `heavy_die` wrapper).
+pub fn lavaman_die(game: &mut Q1EntityServices, token: u64) {
+    heavy_set_text(game, token, "heavy.frame", "lavaman_death1");
+}
+
 /// `lavaman_touch`: direct 20/40 + radius 40, recoil, explosion.
 pub fn lavaman_touch(game: &mut Q1EntityServices, entity: u64, other: u64) -> Result<(), String> {
     if game.entity(entity).and_then(|e| e.owner) == Some(other) {
@@ -707,6 +777,12 @@ pub fn rune_idle(game: &mut Q1EntityServices, token: u64) {
     heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
 }
 
+/// Definition `sight`: the only heavy sight cue (50/50 roll).
+pub fn rune_sight(game: &mut Q1EntityServices, token: u64) {
+    let name = if game.host.random() < 0.5 { "rknight/sight_01.wav" } else { "rknight/sight_03.wav" };
+    heavy_emit(game, "sound", name, Some(token), heavy_origin(game, token));
+}
+
 /// Pain voice roll.
 pub fn rune_pain_sound(game: &mut Q1EntityServices, token: u64) {
     let r = game.host.random();
@@ -772,36 +848,48 @@ pub fn rune_magicb12(game: &mut Q1EntityServices, token: u64) {
     }
 }
 
-/// Scripted volley rows from the TS loops.
-pub fn rune_volley_action(game: &mut Q1EntityServices, token: u64, name: &str) {
-    heavy_face(game, token);
+/// Scripted volley rows from the TS loops (`magica8..12`,
+/// `magicb6..12`, `magicc6..11`). Returns whether `name` is one of
+/// the generated actions. The `magicc` rows do not face first.
+pub fn rune_volley_action(game: &mut Q1EntityServices, token: u64, name: &str) -> bool {
     if let Some(suffix) = name.strip_prefix("mg3_rknight:rknight_magica") {
         if let Ok(i) = suffix.parse::<i32>() {
-            rune_shot(game, token, 1.5 - (i - 8) as f64, 1);
-            return;
+            if (8..=12).contains(&i) {
+                heavy_face(game, token);
+                rune_shot(game, token, 1.5 - (i - 8) as f64, 1);
+                return true;
+            }
         }
+        return false;
     }
     if let Some(suffix) = name.strip_prefix("mg3_rknight:rknight_magicb") {
         if let Ok(i) = suffix.parse::<i32>() {
             if (7..=11).contains(&i) {
+                heavy_face(game, token);
                 rune_shot(game, token, (i - 7 - 2) as f64, 2);
-                return;
+                return true;
             }
             if i == 6 {
                 rune_magicb6(game, token);
-                return;
+                return true;
             }
             if i == 12 {
                 rune_magicb12(game, token);
-                return;
+                return true;
             }
         }
+        return false;
     }
     if let Some(suffix) = name.strip_prefix("mg3_rknight:rknight_magicc") {
         if let Ok(i) = suffix.parse::<i32>() {
-            rune_shot(game, token, (i - 6 - 2) as f64, 0);
+            if (6..=11).contains(&i) {
+                rune_shot(game, token, (i - 6 - 2) as f64, 0);
+                return true;
+            }
         }
+        return false;
     }
+    false
 }
 
 /// Rune pain: 1s window, 5s full-pain, damage-scaled roll.
@@ -1095,8 +1183,9 @@ fn super_melee(game: &mut Q1EntityServices, token: u64) {
     }
 }
 
-/// Super frame actions (`actions` table subset).
-pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) {
+/// Super frame actions (`actions` table). Returns whether `name`
+/// is one of the super-shambler definition actions.
+pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) -> bool {
     match name {
         "supsham_removechild" => super_remove_child(game, token),
         "SupCastLightning" => {
@@ -1176,8 +1265,9 @@ pub fn super_frame_action(game: &mut Q1EntityServices, token: u64, name: &str) {
         "mg3_super_shambler:supsham_magic4" => super_child_frame(game, token, 1),
         "mg3_super_shambler:supsham_magic5" => super_child_frame(game, token, 2),
         "mg3_super_shambler:supsham_magic4b" => super_child_frame(game, token, 3),
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 /// Super pain: achievements on lethal axe/fragless hits, 5s window.
@@ -1225,21 +1315,436 @@ pub fn super_die(game: &mut Q1EntityServices, token: u64) {
     heavy_set_text(game, token, "heavy.frame", "supsham_death1");
 }
 
+// ---- Runtime dispatch (`monsters/heavy/runtime.ts` overrides) ----
+// `Q1HeavyMonster` over `Mg3Monster`/`BaseMonster`: the per-kind
+// pain/die/sight/melee/attack routing the named `monster_*` callbacks
+// and frame actions call. Frame stepping itself (`monster_frame`,
+// `monster_route`, `monster_jump_touch`, `boss_awake`) and the
+// checkpoint state extension stay remainders: this crate has no
+// `registerStateExtension` seam and frame tables are stepped by the
+// live-classes layer, as with the sibling boss registers.
+
+/// `eye`: origin plus the authored `view_ofs`, else the 25 default.
+fn heavy_eye(game: &Q1EntityServices, token: u64) -> Option<[f64; 3]> {
+    game.entity(token)?;
+    let view = heavy_text(game, token, "view_ofs");
+    let z = view
+        .split_whitespace()
+        .nth(2)
+        .and_then(|word| word.parse::<f64>().ok())
+        .unwrap_or(25.0);
+    Some(heavy_vadd(heavy_origin(game, token), [0.0, 0.0, z]))
+}
+
+/// `Mg3Monster.attackFinished`: clear refired, stamp the f32 deadline.
+fn heavy_attack_finished(game: &mut Q1EntityServices, token: u64, seconds: f64) {
+    let until = f(game.time + seconds);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_refired = false;
+        actor.monster_attack_finished = until;
+    }
+}
+
+/// `sightSound` override: the rune knight's definition sight, else
+/// the Mg3 generic, whose heavy specs all carry an empty sight word
+/// (and no heavy classname hits the ogre/enforcer/hell-knight legs).
+pub fn heavy_sight_sound(game: &mut Q1EntityServices, token: u64) {
+    if heavy_kind(game, token) == Ok(HeavyKind::RuneKnight) {
+        rune_sight(game, token);
+    }
+}
+
+/// `Mg3Monster.huntTarget`: run mode, face the enemy, queue the run
+/// continuation and a one-second attack delay. The TS `delay(0.1)`
+/// frame schedule is the frame-stepping remainder noted above.
+pub fn heavy_hunt_target(game: &mut Q1EntityServices, token: u64) {
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return;
+    };
+    if game.entity(enemy).is_none() {
+        return;
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_mode = "run".to_string();
+    }
+    heavy_face(game, token);
+    if let Ok(kind) = heavy_kind(game, token) {
+        heavy_set_text(game, token, "heavy.frame", kind.run_name());
+    }
+    heavy_attack_finished(game, token, 1.0);
+}
+
+/// `Mg3Monster.found`: acquire the enemy, publish the sight, stamp
+/// `show_hostile`, play the sight cue and hunt.
+pub fn heavy_found(game: &mut Q1EntityServices, token: u64, target: u64) {
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(target);
+    }
+    if game.host.is_player(target) {
+        heavy_emit(game, "sight", &format!("{target}"), Some(token), heavy_origin(game, target));
+        heavy_set_num(game, token, "sight_time", game.time);
+    }
+    let flags = game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0);
+    let pain_until = game.entity(token).map(|e| e.monster_pain_finished).unwrap_or(0.0);
+    if game.classname(token) == "monster_hell_knight" && (flags & (65536 | 8388608)) != 0 && pain_until > game.time {
+        return;
+    }
+    heavy_set_num(game, token, "show_hostile", f(game.time + 1.0));
+    heavy_sight_sound(game, token);
+    heavy_hunt_target(game, token);
+}
+
+/// `BaseMonster.retaliate` as called by the heavy `pain` override:
+/// same-classname, self, world and current-enemy attackers are
+/// ignored; a displaced player enemy is kept as the old enemy.
+pub fn heavy_retaliate(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) {
+    let Some(attacker) = attacker else {
+        return;
+    };
+    if attacker == token {
+        return;
+    }
+    let species = heavy_kind(game, token).map(|kind| kind.species()).unwrap_or("");
+    if game.classname(attacker) == game.classname(token) && species != "army" {
+        return;
+    }
+    if game.world_token == Some(attacker) {
+        return;
+    }
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    if enemy == Some(attacker) {
+        return;
+    }
+    if let Some(enemy) = enemy {
+        if game.host.is_player(enemy) {
+            if let Some(actor) = game.entity_mut(token) {
+                actor.monster_old_enemy = Some(enemy);
+            }
+        }
+    }
+    heavy_found(game, token, attacker);
+}
+
+/// `pain` override: retaliate first, then the definition pain.
+/// The nightmare cooldown extension lives in the named handler.
+pub fn heavy_pain(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>, damage: f64) -> Result<(), String> {
+    let kind = heavy_kind(game, token)?;
+    heavy_retaliate(game, token, attacker);
+    match kind {
+        HeavyKind::LavaMan => lavaman_pain(game, token),
+        HeavyKind::RuneKnight => rune_pain(game, token, damage),
+        HeavyKind::SuperShambler => super_pain(game, token, attacker, damage),
+    }
+    Ok(())
+}
+
+fn heavy_counted_death(game: &Q1EntityServices, token: u64) -> bool {
+    heavy_text(game, token, "countedDeath") == "1"
+}
+
+/// `BaseMonster.countKill`: once-only kill count, friendly-fire
+/// achievement, movement-flag clear, then targets. No kill-count
+/// rules or monster missions are registered on this crate seam, so
+/// the TS `countMonsterKill` service keeps its default true.
+fn heavy_count_kill(game: &mut Q1EntityServices, token: u64) {
+    if heavy_counted_death(game, token) {
+        return;
+    }
+    heavy_set_text(game, token, "countedDeath", "1");
+    if let Some(world) = game.world_token {
+        let found = heavy_num(game, world, "killedMonsters") + 1.0;
+        heavy_set_num(game, world, "killedMonsters", found);
+        let total = heavy_num(game, world, "totalMonsters");
+        heavy_emit(game, "monster-killed", &format!("{total}:{found}"), Some(token), heavy_origin(game, token));
+    }
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let flags = game.entity(token).map(|e| e.movement_flags).unwrap_or(0);
+    if game.edition_rerelease && (flags & 32) != 0 {
+        if let Some(enemy) = enemy {
+            let enemy_flags = game.entity(enemy).map(|e| e.movement_flags).unwrap_or(0);
+            if enemy != token && (enemy_flags & 32) == 0 {
+                heavy_emit(game, "achievement", "ACH_FRIENDLY_FIRE", None, heavy_origin(game, token));
+            }
+        }
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.movement_flags &= !3;
+    }
+    let _ = game.use_targets(token, enemy);
+}
+
+fn heavy_definition_die(game: &mut Q1EntityServices, token: u64, kind: HeavyKind) {
+    match kind {
+        HeavyKind::LavaMan => lavaman_die(game, token),
+        HeavyKind::RuneKnight => rune_die(game, token),
+        HeavyKind::SuperShambler => super_die(game, token),
+    }
+}
+
+/// `die` override: counted-death guard, attacker becomes the enemy,
+/// health clamped at -99, callbacks torn down, kill counted, then
+/// the definition death.
+pub fn heavy_die(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    let kind = heavy_kind(game, token)?;
+    if heavy_counted_death(game, token) {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = attacker;
+    }
+    if game.host.health_of(token) < -99.0 {
+        game.set_health(token, -99.0);
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.damageable = false;
+        actor.touch = None;
+    }
+    heavy_count_kill(game, token);
+    heavy_definition_die(game, token, kind);
+    Ok(())
+}
+
+/// The `source_die` named action: the definition death directly,
+/// bypassing the `heavy_die` wrapper (no count or teardown).
+pub fn heavy_source_die(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let kind = heavy_kind(game, token)?;
+    heavy_definition_die(game, token, kind);
+    Ok(())
+}
+
+/// `use` override: the Mg3 activator substitution, then the base
+/// use gates; a valid player activator is found after 0.1s.
+pub fn heavy_use(game: &mut Q1EntityServices, token: u64, activator: Option<u64>) -> Result<(), String> {
+    heavy_kind(game, token)?;
+    let activator = crate::q1_addon_boss_runtime::mg3_monster_activator(game, activator);
+    if game.entity(token).and_then(|e| e.monster_enemy).is_some() || game.host.health_of(token) <= 0.0 {
+        return Ok(());
+    }
+    let Some(activator) = activator else {
+        return Ok(());
+    };
+    if !game.host.is_player(activator) || game.entity(activator).is_none() {
+        return Ok(());
+    }
+    let invisible = heavy_num(game, activator, "powerup_invisibility") > game.time;
+    let notarget = (game.entity(activator).map(|e| e.movement_flags).unwrap_or(0) & 128) != 0;
+    if invisible || notarget {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(activator);
+    }
+    game.schedule(token, 0.1, &format!("{HEAVY_PREFIX}:monster_found"));
+    Ok(())
+}
+
+/// `meleeAttack` override: definition melee only. The rune knight
+/// defines none, the lava-man fires, the super-shambler swings.
+pub fn heavy_melee_attack(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    match heavy_kind(game, token)? {
+        HeavyKind::LavaMan => heavy_set_text(game, token, "heavy.frame", "lavaman_fire1"),
+        HeavyKind::RuneKnight => {}
+        HeavyKind::SuperShambler => super_melee(game, token),
+    }
+    Ok(())
+}
+
+/// `Mg3Monster.checkAttack`: eye-to-eye trace must reach the enemy,
+/// melee range attacks directly, else the range chance ladder plays
+/// the missile continuation. `Q1Trace` carries no contents words, so
+/// the `inOpen && inWater` gate stays with the spike sky remainder.
+pub fn heavy_check_attack(game: &mut Q1EntityServices, token: u64, state: &mut HeavyState) -> bool {
+    let Ok(kind) = heavy_kind(game, token) else {
+        return false;
+    };
+    let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (heavy_eye(game, token), heavy_eye(game, enemy)) else {
+        return false;
+    };
+    let trace = game.trace(start, end, Some(token), true);
+    if trace.actor != Some(enemy) {
+        return false;
+    }
+    let range = crate::q1_monster_runtime::mg3_word(game, token, "enemy_range") as i32;
+    if range == 0 && kind.melee() {
+        let _ = heavy_melee_attack(game, token);
+        return true;
+    }
+    let attack_until = game.entity(token).map(|e| e.monster_attack_finished).unwrap_or(0.0);
+    if game.time < attack_until || range == 3 {
+        return false;
+    }
+    if range == 0 {
+        if let Some(actor) = game.entity_mut(token) {
+            actor.monster_attack_finished = 0.0;
+        }
+    }
+    let chance = if range == 0 {
+        0.9
+    } else if range == 1 {
+        if kind.melee() { 0.2 } else { 0.4 }
+    } else if range == 2 {
+        if kind.melee() { 0.05 } else { 0.1 }
+    } else {
+        0.0
+    };
+    if game.host.random() >= chance {
+        return false;
+    }
+    let _ = heavy_play(game, token, kind.missile(), state);
+    heavy_attack_finished(game, token, 2.0 * game.host.random());
+    true
+}
+
+/// `tryAttack` override: no heavy definition carries `attack`, so
+/// the generic Mg3 check above is always the path.
+pub fn heavy_try_attack(game: &mut Q1EntityServices, token: u64, state: &mut HeavyState) -> bool {
+    heavy_check_attack(game, token, state)
+}
+
+fn heavy_frame_line(kind: HeavyKind, name: &str) -> Option<&'static crate::q1_monster_frames::MonsterFrameLine> {
+    match kind {
+        HeavyKind::LavaMan => crate::q1_addon_frames::lavaman_frame(name),
+        HeavyKind::RuneKnight => crate::q1_addon_frames::rknight_frame(name),
+        HeavyKind::SuperShambler => crate::q1_addon_frames::supershambler_frame(name),
+    }
+}
+
+/// One definition action (`HeavyDefinition.actions`), routed by kind.
+/// Returns whether `name` belongs to that kind's action table.
+pub fn heavy_action(game: &mut Q1EntityServices, token: u64, name: &str, state: &mut HeavyState) -> bool {
+    let Ok(kind) = heavy_kind(game, token) else {
+        return false;
+    };
+    match kind {
+        HeavyKind::LavaMan => match name {
+            "lavaman_stand" => lavaman_think(game, token, "stand"),
+            "lavaman_walk" => lavaman_think(game, token, "walk"),
+            "lavaman_run" => lavaman_think(game, token, "run"),
+            "lavaman_missile(1)" => {
+                lavaman_launch(game, token, 1);
+            }
+            "lavaman_missile(2)" => {
+                lavaman_launch(game, token, 2);
+            }
+            "mg3_lavaman:lavaman_death9" => {
+                heavy_emit(game, "sound", "boss1/out1.wav", Some(token), heavy_origin(game, token));
+                heavy_emit(game, "effect", "lava-splash", Some(token), heavy_vsub(heavy_origin(game, token), [0.0, 0.0, 50.0]));
+            }
+            "mg3_lavaman:lavaman_death10" => {
+                let _ = game.remove(token);
+            }
+            _ => return false,
+        },
+        HeavyKind::RuneKnight => match name {
+            "rk_idle_sound" => rune_idle(game, token),
+            "rknight_pain_sound" => rune_pain_sound(game, token),
+            "rknight_magic" => rune_magic(game, token),
+            "rknight_run" => rune_run(game, token),
+            "rknight_melee" => rune_melee(game, token, state),
+            _ => return rune_volley_action(game, token, name),
+        },
+        HeavyKind::SuperShambler => return super_frame_action(game, token, name),
+    }
+    true
+}
+
+/// `play` override: a non-frame action name runs the action, a frame
+/// name enters the frame (op execution and the 0.1s frame schedule
+/// are the frame-stepping remainder), anything else fails closed.
+pub fn heavy_play(game: &mut Q1EntityServices, token: u64, name: &str, state: &mut HeavyState) -> Result<(), String> {
+    let kind = heavy_kind(game, token)?;
+    if !game.is_live(token) {
+        return Ok(());
+    }
+    let line = heavy_frame_line(kind, name);
+    if line.is_none() {
+        if heavy_action(game, token, name, state) {
+            return Ok(());
+        }
+        return Err(format!("Missing Q1 source animation {name}"));
+    }
+    if let Some(line) = line {
+        if let Some(actor) = game.entity_mut(token) {
+            actor.frame = line.frame;
+        }
+    }
+    heavy_set_text(game, token, "heavy.frame", name);
+    Ok(())
+}
+
 /// `registerMg3Heavy`: shared monster/startup callbacks, projectile hooks, lava callbacks, spawn wiring.
 pub fn register_mg3_heavy(game: &mut crate::q1_entity_services::Q1EntityServices) -> Result<Q1Mg3Heavy, String> {
     game.named.register(
         &format!("{HEAVY_PREFIX}:source_die"),
         {
             let mut handlers = Q1CallbackHandlers::none();
-            handlers.action = Some(Arc::new(|game, token| {
-                let _ = game.dispatch_die(token, None);
-                Ok(())
-            }));
+            handlers.action = Some(Arc::new(|game, token| heavy_source_die(game, token)));
             handlers
         },
     )?;
     register_heavy_projectiles(game)?;
     crate::q1_addon_boss_runtime::register_mg3_monster_startup(game, HEAVY_PREFIX)?;
+    // `registerMonsterCallbacks` for the heavy prefix: the callbacks
+    // `installCallbacks`/`initMg3Monster`/`startMg3Monster` name on
+    // every heavy actor. `monster_frame`/`monster_route`/
+    // `monster_jump_touch`/`boss_awake` are the frame-stepping
+    // remainder noted above the runtime dispatch section.
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_start"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            heavy_kind(game, token)?;
+            crate::q1_addon_boss_runtime::start_mg3_monster(game, token, HEAVY_PREFIX);
+            Ok(())
+        }));
+        h
+    })?;
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_stand"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            let kind = heavy_kind(game, token)?;
+            heavy_set_text(game, token, "heavy.frame", kind.stand());
+            Ok(())
+        }));
+        h
+    })?;
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_found"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            heavy_kind(game, token)?;
+            if let Some(enemy) = game.entity(token).and_then(|e| e.monster_enemy) {
+                heavy_found(game, token, enemy);
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_pain"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.pain = Some(Arc::new(|game, token, attacker, damage| {
+            heavy_pain(game, token, attacker, damage)?;
+            if game.skill == 3 {
+                let until = f(game.time + 5.0);
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.monster_pain_finished = until;
+                }
+            }
+            Ok(())
+        }));
+        h
+    })?;
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_die"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.die = Some(Arc::new(|game, token, attacker| heavy_die(game, token, attacker)));
+        h
+    })?;
+    game.named.register(&format!("{HEAVY_PREFIX}:monster_use"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, activator| heavy_use(game, token, activator)));
+        h
+    })?;
     let mut lava = Q1CallbackHandlers::none();
     lava.use_ = Some(Arc::new(|game, token, _other, activator| {
         lavaman_awake(game, token, activator);
@@ -1281,6 +1786,8 @@ fn heavy_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u6
         actor.pain = Some(format!("{HEAVY_PREFIX}:monster_pain"));
         actor.die = Some(format!("{HEAVY_PREFIX}:monster_die"));
         actor.path_end = Some(format!("{HEAVY_PREFIX}:monster_stand"));
+        actor.monster_species = Some(kind.species().to_string());
+        actor.fields.insert("source.monsterCallbackPrefix".to_string(), HEAVY_PREFIX.to_string());
         actor.fields.insert("allowPathFind".to_string(), "1".to_string());
         actor.fields.insert(
             "combat_style".to_string(),
@@ -1291,6 +1798,7 @@ fn heavy_spawn(game: &mut crate::q1_entity_services::Q1EntityServices, token: u6
             },
         );
     }
+    heavy_set_text(game, token, "heavy.frame", kind.stand());
     if kind == HeavyKind::SuperShambler {
         heavy_set_num(game, token, "frags", 0.0);
     }
