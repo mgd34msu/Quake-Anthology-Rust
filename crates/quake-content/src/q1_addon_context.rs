@@ -183,24 +183,67 @@ impl Q1AddonContext {
         }
     }
 
-    /// `initTrigger`: apply movedir/angles, make the trigger solid.
-    pub fn init_trigger(game: &mut Q1EntityServices, token: u64) {
-        let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
-        let direction = game.entity(token).map(|e| e.movedir).unwrap_or([0.0, 0.0, 0.0]);
-        let movedir = if game.entity(token).map(|e| e.fields.contains_key("movedir")).unwrap_or(false) {
-            direction
-        } else if angles != [0.0, 0.0, 0.0] || direction != [0.0, 0.0, 0.0] {
+    /// `initTrigger` body, after the removal gates: the direction is the
+    /// authored `movedir` field vector when present, else the actor
+    /// movedir; it is kept when the body angles are zero or the direction
+    /// is non-zero, else `moveDirection(angles)` supplies it. The trigger
+    /// then becomes solid with zeroed body angles.
+    fn apply_trigger_body(game: &mut Q1EntityServices, token: u64) {
+        let (angles, direction) = match game.entity(token) {
+            Some(entity) => {
+                let direction = if entity.fields.contains_key("movedir") {
+                    entity.vector("movedir")
+                } else {
+                    entity.movedir
+                };
+                (entity.angles, direction)
+            }
+            None => return,
+        };
+        let movedir = if angles == [0.0, 0.0, 0.0] || direction != [0.0, 0.0, 0.0] {
             direction
         } else {
             crate::q1_registration::movedir_of(angles)
         };
         if let Some(actor) = game.entity_mut(token) {
             actor.movedir = movedir;
-            actor.angles = [0.0, 0.0, 0.0];
             actor.solid = "trigger".to_string();
             actor.movement = "none".to_string();
             actor.model = String::new();
+            actor.angles = [0.0, 0.0, 0.0];
         }
+    }
+
+    /// `initTrigger`: coop gate (`inhibitCoop = false`, derivable from
+    /// `game.coop` alone), then the trigger body. The MG3 rune gate needs
+    /// the program; use [`Q1AddonContext::init_trigger_live`] for the
+    /// full TS method.
+    pub fn init_trigger(game: &mut Q1EntityServices, token: u64) {
+        let coop = game.coop;
+        if Self::removed_outside_coop(game, token, coop, false) {
+            return;
+        }
+        Self::apply_trigger_body(game, token);
+    }
+
+    /// Full TS `initTrigger`: `removedOutsideCoop(entity, false)` or
+    /// `removedForRunes(entity)` removes the entity and returns early;
+    /// otherwise the trigger body is applied. Campaign flags come from
+    /// the world actor's `campaign_flags` field (the `readFlags` seam).
+    pub fn init_trigger_live(&self, game: &mut Q1EntityServices, token: u64) {
+        let coop = game.coop;
+        if Self::removed_outside_coop(game, token, coop, false) {
+            return;
+        }
+        let campaign_flags = game
+            .world_token
+            .and_then(|world| game.entity(world))
+            .map(|entity| entity.number("campaign_flags") as i32)
+            .unwrap_or(0);
+        if Self::removed_for_runes(game, token, &self.program, campaign_flags) {
+            return;
+        }
+        Self::apply_trigger_body(game, token);
     }
 
     /// `removedOutsideCoop`: coop inhibits the 131072 bit, solo removes on
