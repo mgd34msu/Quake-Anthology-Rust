@@ -13,7 +13,10 @@
 //! transitions, mounted-file lookup, simulation hosts and the Q1/QW/Q2/Q3
 //! wire encoders stay with their owners; this module owns the live state
 //! (attract list, completion, busy guard, seed caching, attach/detach)
-//! and dispatch.
+//! and dispatch. Recording command handlers only stage a
+//! `DemoRecordingIntent` on the host (`RecordingHost::stage`, as in TS);
+//! `ClientDemoRecording::run_intent` executes a staged intent, mirroring
+//! the startup publish step.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -123,6 +126,16 @@ pub struct DemoCommandRegistration {
     pub name: String,
     pub summary: String,
     pub usage: String,
+    pub examples: Vec<String>,
+}
+
+/// Demo-command example derivation in TS `attach`:
+/// `usage.replace("<name>", "demo1").replace("[name ...]", "demo1 demo2 demo3")`
+/// (first occurrence each).
+fn demo_command_example(usage: &str) -> String {
+    usage
+        .replacen("<name>", "demo1", 1)
+        .replacen("[name ...]", "demo1 demo2 demo3", 1)
 }
 
 struct Latest {
@@ -177,44 +190,38 @@ impl<H: DemoCommandHost> ClientDemoCommands<H> {
     pub fn attach(&mut self) -> Vec<DemoCommandRegistration> {
         self.attached = true;
         self.handles.clear();
+        let row = |name: &str, summary: &str, usage: &str| DemoCommandRegistration {
+            name: name.to_string(),
+            summary: summary.to_string(),
+            usage: usage.to_string(),
+            examples: vec![demo_command_example(usage)],
+        };
         let mut rows = vec![
-            DemoCommandRegistration {
-                name: "playdemo".to_string(),
-                summary: "Play a recording; its file extension selects the game.".to_string(),
-                usage: "playdemo <name>".to_string(),
-            },
-            DemoCommandRegistration {
-                name: "demo".to_string(),
-                summary: "Play a Quake III recording.".to_string(),
-                usage: "demo <name>".to_string(),
-            },
-            DemoCommandRegistration {
-                name: "demomap".to_string(),
-                summary: "Play a Quake II recording.".to_string(),
-                usage: "demomap <name>".to_string(),
-            },
-            DemoCommandRegistration {
-                name: "startdemos".to_string(),
-                summary: "Set the Quake attract-mode recording list.".to_string(),
-                usage: "startdemos [name ...]".to_string(),
-            },
-            DemoCommandRegistration {
-                name: "demos".to_string(),
-                summary: "Resume the saved Quake attract list.".to_string(),
-                usage: "demos".to_string(),
-            },
-            DemoCommandRegistration {
-                name: "stopdemo".to_string(),
-                summary: "Stop the active recording and return to the menu.".to_string(),
-                usage: "stopdemo".to_string(),
-            },
+            row(
+                "playdemo",
+                "Play a recording; its file extension selects the game.",
+                "playdemo <name>",
+            ),
+            row("demo", "Play a Quake III recording.", "demo <name>"),
+            row("demomap", "Play a Quake II recording.", "demomap <name>"),
+            row(
+                "startdemos",
+                "Set the Quake attract-mode recording list.",
+                "startdemos [name ...]",
+            ),
+            row("demos", "Resume the saved Quake attract list.", "demos"),
+            row(
+                "stopdemo",
+                "Stop the active recording and return to the menu.",
+                "stopdemo",
+            ),
         ];
         if self.timedemo_available() {
-            rows.push(DemoCommandRegistration {
-                name: "timedemo".to_string(),
-                summary: "Benchmark a Quake recording.".to_string(),
-                usage: "timedemo <name>".to_string(),
-            });
+            rows.push(row(
+                "timedemo",
+                "Benchmark a Quake recording.",
+                "timedemo <name>",
+            ));
         }
         self.handles = rows
             .iter()
@@ -434,20 +441,30 @@ impl<H: DemoCommandHost> ClientDemoCommands<H> {
     /// callback reentry (TS `complete`).
     pub fn complete(&mut self, handle: u64, reason: DemoCompletion) -> Result<(), String> {
         let current = self.host.current(None);
-        let published = matches!(&current, DemoClientState::Demo { .. });
-        let is_latest = self
-            .latest
-            .as_ref()
-            .is_some_and(|latest| latest.handle == handle);
-        if !published || !is_latest || self.completed.contains(&handle) {
+        // TS: `current.kind !== "demo" || current.request !== request ||
+        // this.latestRequest !== request || completed.has(request)`.
+        let DemoClientState::Demo {
+            request: published, ..
+        } = &current
+        else {
+            return Ok(());
+        };
+        let Some(latest) = &self.latest else {
+            return Ok(());
+        };
+        if latest.handle != handle
+            || *published != latest.request
+            || self.completed.contains(&handle)
+        {
             return Ok(());
         }
+        let family = latest.request.family;
+        let source = latest.source.clone();
         self.completed.insert(handle);
         if reason == DemoCompletion::Closed || reason == DemoCompletion::Truncated {
             self.next = -1;
             return Ok(());
         }
-        let family = current.family();
         if family == DemoFamily::Q1 || family == DemoFamily::Qw {
             return self.next_demo();
         }
@@ -456,10 +473,7 @@ impl<H: DemoCommandHost> ClientDemoCommands<H> {
         }
         let text = self.host.take_completion_command(family);
         if !text.is_empty() {
-            if let Some(latest) = &self.latest {
-                let source = latest.source.clone();
-                self.host.append(&format!("{text}\n"), source);
-            }
+            self.host.append(&format!("{text}\n"), source);
         }
         Ok(())
     }
@@ -607,6 +621,9 @@ pub trait RecordingHost {
         let _ = token;
     }
     fn print(&mut self, text: &str);
+    /// Stage a recording intent for the owner's publish step (`stage`
+    /// in TS). The command handlers never execute directly.
+    fn stage(&mut self, intent: DemoRecordingIntent);
 }
 
 /// Staged recording intent (`DemoRecordingIntent` in TS).
@@ -654,6 +671,8 @@ fn identity_for(kind: &str) -> Result<DemoRecordingIdentity, String> {
 struct ActiveRecording {
     recording: DemoRecordingWriter,
     token: u64,
+    /// `recording.identity.kind` in TS (drives `stopMvd`).
+    identity_kind: String,
 }
 
 /// `ClientDemoRecording` in TS: lives on the retained client; its feed is
@@ -695,7 +714,8 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
         &self.host
     }
 
-    pub fn attach(&mut self) -> Vec<String> {
+    /// Registration rows for `attach` (TS summary/usage/examples).
+    pub fn attach(&mut self) -> Vec<DemoCommandRegistration> {
         self.attached = true;
         [
             "record",
@@ -708,7 +728,32 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
             "serverstop",
         ]
         .iter()
-        .map(|name| name.to_string())
+        .map(|name| {
+            let starts = matches!(*name, "record" | "rerecord" | "mvdrecord" | "serverrecord");
+            DemoCommandRegistration {
+                name: name.to_string(),
+                summary: match *name {
+                    "serverrecord" => "Record native Quake II server entity footage.",
+                    "mvdrecord" => "Record the hosted Quake II world as a native multiview demo.",
+                    "rerecord" => "Reconnect to the QuakeWorld server and record its signon.",
+                    "record" => "Record the current session to a demo.",
+                    _ => "Finish the current demo recording.",
+                }
+                .to_string(),
+                usage: if *name == "record" {
+                    "record [name]".to_string()
+                } else if starts {
+                    format!("{name} <name>")
+                } else {
+                    name.to_string()
+                },
+                examples: vec![if starts {
+                    format!("{name} session1")
+                } else {
+                    name.to_string()
+                }],
+            }
+        })
         .collect()
     }
 
@@ -716,8 +761,9 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
         self.attached = false;
     }
 
-    /// `handle` in TS (the `attach` closures): remote-client origins are
-    /// printed and ignored; otherwise the intent is staged synchronously.
+    /// The `attach` command closures in TS: remote-client origins are
+    /// printed and ignored; argument errors print usage; anything else
+    /// is only staged on the host (`stage`), never executed here.
     pub fn handle(
         &mut self,
         name: &str,
@@ -738,30 +784,60 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                     self.host.print("Usage: record [name]\n");
                     return Ok(());
                 }
-                self.start(args.first().cloned(), source)
+                self.host.stage(DemoRecordingIntent::Record {
+                    name: args.first().cloned(),
+                    source,
+                });
             }
             "rerecord" | "mvdrecord" | "serverrecord" => {
-                if args.len() != 1 {
+                let Some(filename) = args.first().filter(|_| args.len() == 1) else {
                     self.host.print(&format!("Usage: {name} <name>\n"));
                     return Ok(());
-                }
-                match name {
-                    "rerecord" => self.rerecord(args[0].clone(), source),
-                    "mvdrecord" => self.start_mvd(args[0].clone(), source),
-                    _ => self.start_server(args[0].clone(), source),
-                }
+                };
+                let filename = filename.clone();
+                self.host.stage(match name {
+                    "rerecord" => DemoRecordingIntent::Rerecord {
+                        name: filename,
+                        source,
+                    },
+                    "mvdrecord" => DemoRecordingIntent::MvdRecord {
+                        name: filename,
+                        source,
+                    },
+                    _ => DemoRecordingIntent::ServerRecord {
+                        name: filename,
+                        source,
+                    },
+                });
             }
-            _ => {
+            "stop" | "stoprecord" | "mvdstop" | "serverstop" => {
                 if !args.is_empty() {
                     self.host.print(&format!("Usage: {name}\n"));
                     return Ok(());
                 }
-                match name {
-                    "serverstop" => self.stop_server(),
-                    "mvdstop" => self.stop_mvd(),
-                    _ => self.stop(),
-                }
+                self.host.stage(match name {
+                    "serverstop" => DemoRecordingIntent::ServerStop { source },
+                    "mvdstop" => DemoRecordingIntent::MvdStop { source },
+                    _ => DemoRecordingIntent::Stop { source },
+                });
             }
+            // Unregistered names never reach the TS closures.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Execute one staged intent, mirroring the owner's publish-step
+    /// dispatch in TS (`publishPendingSource`).
+    pub fn run_intent(&mut self, intent: DemoRecordingIntent) -> Result<(), String> {
+        match intent {
+            DemoRecordingIntent::Record { name, source } => self.start(name, source),
+            DemoRecordingIntent::Rerecord { name, source } => self.rerecord(name, source),
+            DemoRecordingIntent::MvdRecord { name, source } => self.start_mvd(name, source),
+            DemoRecordingIntent::ServerRecord { name, source } => self.start_server(name, source),
+            DemoRecordingIntent::ServerStop { .. } => self.stop_server(),
+            DemoRecordingIntent::MvdStop { .. } => self.stop_mvd(),
+            DemoRecordingIntent::Stop { .. } => self.stop(),
         }
     }
 
@@ -781,23 +857,28 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                 true,
             );
         }
-        if !matches!(seed.identity_kind.as_str(), "q3") {
-            return Err("Usage: record <name>".to_string());
-        }
+        // Generated names must not collide: TS retries only on the
+        // filesystem's EEXIST from the exclusive create; a seed
+        // failure unlinks its file, so an existing candidate after
+        // a failed open is the collision case.
         for index in 0..10000_u32 {
             let candidate = format!("demo{index:04}");
-            let path = recording_path(&self.host.root(), &candidate, &identity)?;
-            if PathBuf::from(&path).exists() {
-                continue;
-            }
-            return DemoRecordingWriter::open(
+            match DemoRecordingWriter::open(
                 &self.host.root(),
                 &candidate,
                 &identity,
                 &seed.packets,
                 &seed.bodies,
                 false,
-            );
+            ) {
+                Ok(recording) => return Ok(recording),
+                Err(error) => {
+                    let path = recording_path(&self.host.root(), &candidate, &identity)?;
+                    if !PathBuf::from(&path).exists() {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Err("No unused demo0000–demo9999 recording name remains".to_string())
     }
@@ -850,6 +931,10 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
         self.busy = true;
         let result = (|| -> Result<(), String> {
             let seed = self.host.seed(source)?;
+            if name.is_none() && seed.identity_kind != "q3" {
+                return Err("Usage: record <name>".to_string());
+            }
+            let identity_kind = seed.identity_kind.clone();
             self.finish()?;
             let recording = self.open(name, &seed)?;
             let path = recording.path().to_string();
@@ -860,7 +945,11 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                     return Err(error);
                 }
             };
-            self.current = Some(ActiveRecording { recording, token });
+            self.current = Some(ActiveRecording {
+                recording,
+                token,
+                identity_kind,
+            });
             self.host.print(&format!("Recording {path}\n"));
             Ok(())
         })();
@@ -889,7 +978,11 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                     return Err(error);
                 }
             };
-            self.current = Some(ActiveRecording { recording, token });
+            self.current = Some(ActiveRecording {
+                recording,
+                token,
+                identity_kind: seed.identity_kind.clone(),
+            });
             self.host.print(&format!("Recording {path}\n"));
             Ok(())
         })();
@@ -920,7 +1013,11 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                     return Err(error);
                 }
             };
-            self.current_server = Some(ActiveRecording { recording, token });
+            self.current_server = Some(ActiveRecording {
+                recording,
+                token,
+                identity_kind: seed.identity_kind.clone(),
+            });
             self.host
                 .print(&format!("Recording server footage {path}\n"));
             Ok(())
@@ -996,7 +1093,11 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
                     return Err(error);
                 }
             };
-            self.current = Some(ActiveRecording { recording, token });
+            self.current = Some(ActiveRecording {
+                recording,
+                token,
+                identity_kind: seed.identity_kind.clone(),
+            });
             self.host.print(&format!("Recording {path}\n"));
             Ok(())
         })();
@@ -1004,11 +1105,12 @@ impl<H: RecordingHost> ClientDemoRecording<H> {
         result
     }
 
-    /// `stopMvd` in TS.
+    /// `stopMvd` in TS (`recording.identity.kind !== "mvd"` guard).
     pub fn stop_mvd(&mut self) -> Result<(), String> {
-        let is_mvd = self.current.as_ref().is_some_and(|active| {
-            active.recording.path().ends_with(".mvd") || active.recording.path().contains(".mvd")
-        });
+        let is_mvd = self
+            .current
+            .as_ref()
+            .is_some_and(|active| active.identity_kind == "mvd");
         if !is_mvd {
             self.host.print("Not recording a multiview demo.\n");
             return Ok(());
@@ -1391,6 +1493,7 @@ mod tests_demo {
         prints: Vec<String>,
         tokens: Vec<u64>,
         next_token: u64,
+        staged: Vec<DemoRecordingIntent>,
     }
 
     impl RecordingHost for RecordingFakeHost {
@@ -1419,6 +1522,9 @@ mod tests_demo {
         fn print(&mut self, text: &str) {
             self.prints.push(text.to_string());
         }
+        fn stage(&mut self, intent: DemoRecordingIntent) {
+            self.staged.push(intent);
+        }
     }
 
     #[test]
@@ -1430,6 +1536,7 @@ mod tests_demo {
             prints: Vec::new(),
             tokens: Vec::new(),
             next_token: 0,
+            staged: Vec::new(),
         };
         let mut recording = ClientDemoRecording::new(host);
         recording.attach();
