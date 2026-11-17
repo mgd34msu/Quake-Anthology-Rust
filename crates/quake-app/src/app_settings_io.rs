@@ -37,6 +37,7 @@ use quake_core::settings_store::{
 };
 use serde_json::Value;
 
+use crate::app_options::DisplayOverrides;
 use crate::frontend_preferences::{FrontendPreferences, MouseTuning as FrontendMouseTuning};
 use crate::music_settings::{valid_menu_track, MusicPreferences};
 
@@ -1050,9 +1051,12 @@ pub fn register_q3_renderer_cvars(cvars: &mut CvarRegistry) {
 /// ---------------------------------------------------------------------------
 // Image settings (`app/bootstrap/image-settings.ts`).
 //
-// Cvar registration, the `images.cfg` import/export, and the policy
-// kernels are real; renderer/window application (`applyDisplay`,
-// `refresh`) stays with the renderer owner.
+// Cvar registration, the `images.cfg` import/export, the policy
+// kernels, and the live `ApplicationImageSettings` IO state
+// (`open`, guarded `save`/`close`, `refreshDisplay` debounce,
+// `debugLineWidth`, `applyDisplay` size/observe kernels) are real;
+// window/renderer mutation and the `refresh` asset prepare/commit
+// stay with the renderer/assets owners.
 
 /// `images.cfg` file, relative to the settings root.
 pub const IMAGES_CFG_FILE: &str = "images.cfg";
@@ -1275,12 +1279,11 @@ fn unquote(token: &str) -> String {
     }
 }
 
-/// Execute `images.cfg` text into the registry (`ApplicationImageSettings.open`):
-/// `set[a]|set|sets|setu <name> <value>` and bare `<name> "<value>"`
-/// lines apply when the name resolves to an archived variable.
-/// Returns the number of applied lines.
-pub fn apply_images_cfg(cvars: &mut CvarRegistry, text: &str) -> usize {
-    let mut applied = 0;
+/// One `images.cfg` assignment: the name/value to execute, plus the
+/// name `open` records (`set`/`seta` record their argument, every
+/// other command records itself, as in TS).
+fn images_cfg_assignments(text: &str) -> Vec<(String, String, String)> {
+    let mut assignments = Vec::new();
     for raw in text.split(['\n', '\r']) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with("//") {
@@ -1322,16 +1325,63 @@ pub fn apply_images_cfg(cvars: &mut CvarRegistry, text: &str) -> usize {
             } else {
                 continue;
             };
-            if cvars
-                .get(&name)
-                .is_some_and(|read| (read.flags & CvarFlag::Archive.as_u32()) != 0)
-            {
-                cvars.set(&name, &value);
-                applied += 1;
-            }
+            let record = if first == "set" || first == "seta" {
+                name.clone()
+            } else {
+                tokens[0].clone()
+            };
+            assignments.push((name, value, record));
+        }
+    }
+    assignments
+}
+
+/// Execute `images.cfg` text into the registry (`ApplicationImageSettings.open`):
+/// `set[a]|set|sets|setu <name> <value>` and bare `<name> "<value>"`
+/// lines apply when the name resolves to an archived variable.
+/// Returns the number of applied lines.
+pub fn apply_images_cfg(cvars: &mut CvarRegistry, text: &str) -> usize {
+    let mut applied = 0;
+    for (name, value, _) in images_cfg_assignments(text) {
+        if cvars
+            .get(&name)
+            .is_some_and(|read| (read.flags & CvarFlag::Archive.as_u32()) != 0)
+        {
+            cvars.set(&name, &value);
+            applied += 1;
         }
     }
     applied
+}
+
+/// `open` execution with its `persisted` record: every executed
+/// command whose recorded name canonically resolves to an archived
+/// variable contributes that variable's post-execution
+/// `(name, value)`, deduplicated by name in first-seen order (the TS
+/// `loaded` map). Assignments still execute when unrecorded.
+pub fn apply_images_cfg_recorded(
+    cvars: &mut CvarRegistry,
+    text: &str,
+) -> Vec<(String, String)> {
+    let mut persisted: Vec<(String, String)> = Vec::new();
+    for (name, value, record) in images_cfg_assignments(text) {
+        if cvars
+            .get(&name)
+            .is_some_and(|read| (read.flags & CvarFlag::Archive.as_u32()) != 0)
+        {
+            cvars.set(&name, &value);
+        }
+        let canonical = cvars.canonical_name(&record);
+        if let Some(state) = cvars.get(&canonical) {
+            if (state.flags & CvarFlag::Archive.as_u32()) != 0 {
+                match persisted.iter_mut().find(|(seen, _)| *seen == state.name) {
+                    Some(entry) => entry.1 = state.value.clone(),
+                    None => persisted.push((state.name.clone(), state.value.clone())),
+                }
+            }
+        }
+    }
+    persisted
 }
 
 /// Return the stored `images.cfg` document for `store`, applying it
@@ -1369,6 +1419,358 @@ pub fn render_images_cfg(cvars: &CvarRegistry) -> String {
 /// Persist `images.cfg`.
 pub fn save_images_cfg(store: &ConfigStore, cvars: &CvarRegistry) -> std::io::Result<()> {
     store.dump_text(IMAGES_CFG_FILE, &render_images_cfg(cvars))
+}
+
+/// Display cvars whose combined value gates `applyDisplay`.
+pub const IMAGE_DISPLAY_CVARS: [&str; 4] = [
+    "r_customwidth",
+    "r_customheight",
+    "r_fullscreen",
+    "r_swapInterval",
+];
+
+/// `applyDisplay`'s display signature: values joined with `/`.
+pub fn image_display_signature(cvars: &CvarRegistry) -> String {
+    IMAGE_DISPLAY_CVARS
+        .iter()
+        .map(|name| cvar_string(cvars, name))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `r_fullscreen` as a validated flag (`"Invalid fullscreen setting"`).
+pub fn fullscreen_setting(cvars: &CvarRegistry) -> Result<bool, String> {
+    let value = cvars.variable_value("r_fullscreen");
+    if value != 0.0 && value != 1.0 {
+        return Err("Invalid fullscreen setting".to_string());
+    }
+    Ok(value == 1.0)
+}
+
+/// `r_swapInterval` as a validated flag (`"Vertical sync must be on or off"`).
+pub fn swap_interval_setting(cvars: &CvarRegistry) -> Result<f64, String> {
+    let value = cvars.variable_value("r_swapInterval") as f64;
+    if value != 0.0 && value != 1.0 {
+        return Err("Vertical sync must be on or off".to_string());
+    }
+    Ok(value)
+}
+
+/// Live `ApplicationImageSettings` IO state: the applied/saved
+/// signature bookkeeping around `images.cfg`. The registry itself
+/// (built by [`register_image_settings`]) and window/renderer
+/// mutation stay with their owners; `print` sinks receive the TS
+/// diagnostic text and window facts arrive as plain values.
+#[derive(Clone, Debug)]
+pub struct ImageSettingsIo {
+    persistence_enabled: bool,
+    applied: String,
+    saved: String,
+    saved_stable: String,
+    applied_debug_line_width: f64,
+    display_applied: String,
+    display_window: u64,
+    restored_size: Option<(f64, f64)>,
+    persisted: Vec<(String, String)>,
+    applied_values: Vec<(String, String)>,
+    display_observed: String,
+    display_changed_at: f64,
+}
+
+impl ImageSettingsIo {
+    /// Fresh state before `open` (`deferPersistence` inverts into
+    /// `persistenceEnabled`).
+    pub fn new(defer_persistence: bool) -> Self {
+        Self {
+            persistence_enabled: !defer_persistence,
+            applied: String::new(),
+            saved: String::new(),
+            saved_stable: String::new(),
+            applied_debug_line_width: 2.0,
+            display_applied: String::new(),
+            display_window: 0,
+            restored_size: None,
+            persisted: Vec::new(),
+            applied_values: Vec::new(),
+            display_observed: String::new(),
+            display_changed_at: 0.0,
+        }
+    }
+
+    /// `ApplicationImageSettings.open` IO half: execute the stored
+    /// `images.cfg` (recording `persisted` and the restored window
+    /// size), capture the saved signatures, then force the
+    /// render-worker and display overrides on top — applied but not
+    /// yet saved, exactly as in TS.
+    pub fn open(
+        store: &ConfigStore,
+        cvars: &mut CvarRegistry,
+        defer_persistence: bool,
+        render_worker: Option<bool>,
+        display_overrides: &DisplayOverrides,
+    ) -> Self {
+        let mut io = Self::new(defer_persistence);
+        if let Some(text) = store.load_text(IMAGES_CFG_FILE) {
+            io.persisted = apply_images_cfg_recorded(cvars, &text);
+            io.restored_size = Some((
+                cvars.variable_value("r_customwidth") as f64,
+                cvars.variable_value("r_customheight") as f64,
+            ));
+        }
+        let values = image_archived_values(cvars);
+        io.saved = image_signature(&values);
+        io.saved_stable = image_stable_signature(&values);
+        if let Some(worker) = render_worker {
+            cvars.set_with_force("r_smp", if worker { "1" } else { "0" }, true);
+        }
+        if let Some(width) = display_overrides.width {
+            cvars.set_with_force("r_customwidth", &format!("{width}"), true);
+        }
+        if let Some(height) = display_overrides.height {
+            cvars.set_with_force("r_customheight", &format!("{height}"), true);
+        }
+        if let Some(gamma) = display_overrides.gamma {
+            cvars.set_with_force("r_gamma", &format!("{gamma}"), true);
+        }
+        io.applied_values = image_archived_values(cvars);
+        io.applied = image_signature(&io.applied_values);
+        io
+    }
+
+    /// `enablePersistence`.
+    pub fn enable_persistence(&mut self) {
+        self.persistence_enabled = true;
+    }
+
+    pub fn persistence_enabled(&self) -> bool {
+        self.persistence_enabled
+    }
+
+    /// `persistedEntries`.
+    pub fn persisted_entries(&self) -> &[(String, String)] {
+        &self.persisted
+    }
+
+    /// Window size restored from `images.cfg`, if a document loaded.
+    pub fn restored_size(&self) -> Option<(f64, f64)> {
+        self.restored_size
+    }
+
+    /// `gamma`.
+    pub fn gamma(&self, cvars: &CvarRegistry) -> f64 {
+        cvars.variable_value("r_gamma") as f64
+    }
+
+    /// `debugLineWidth`: a positive finite cvar wins; anything else
+    /// restores the last applied width (forced) and reports once
+    /// per read.
+    pub fn debug_line_width(
+        &mut self,
+        cvars: &mut CvarRegistry,
+        print: &mut dyn FnMut(String),
+    ) -> f64 {
+        let width = cvars.variable_value("gl_debug_linewidth") as f64;
+        if width.is_finite() && width > 0.0 {
+            self.applied_debug_line_width = width;
+        } else {
+            let applied = format!("{}", self.applied_debug_line_width);
+            cvars.set_with_force("gl_debug_linewidth", &applied, true);
+            print("Debug line width must be a positive finite number.\n".to_string());
+        }
+        self.applied_debug_line_width
+    }
+
+    /// Whether `applyDisplay` must run its mutation block: a new
+    /// window (host-supplied identity, `0` before the first) or a
+    /// changed display signature.
+    pub fn display_needs_apply(&self, cvars: &CvarRegistry, window: u64) -> bool {
+        window != self.display_window || image_display_signature(cvars) != self.display_applied
+    }
+
+    /// `applyDisplay` size kernel: `r_customwidth/height` or the
+    /// window's current logical size (`0`/NaN fall back, as JS `||`),
+    /// validated as safe integers in 64..=16384
+    /// (`"Invalid saved window size"`). While windowed, a size that
+    /// still equals the restored one (and was not overridden) clamps
+    /// to the desktop bounds; fullscreen yields no size to set.
+    pub fn effective_window_size(
+        &self,
+        cvars: &CvarRegistry,
+        current: (f64, f64),
+        desktop: (f64, f64),
+        fullscreen: bool,
+        width_overridden: bool,
+        height_overridden: bool,
+    ) -> Result<Option<(f64, f64)>, String> {
+        let pick = |value: f64, fallback: f64| {
+            if value == 0.0 || value.is_nan() {
+                fallback
+            } else {
+                value
+            }
+        };
+        let width = pick(cvars.variable_value("r_customwidth") as f64, current.0);
+        let height = pick(cvars.variable_value("r_customheight") as f64, current.1);
+        if ![width, height].iter().all(|value| {
+            value.is_finite()
+                && value.fract() == 0.0
+                && (64.0..=16384.0).contains(value)
+                && (*value as i64) as f64 == *value
+        }) {
+            return Err("Invalid saved window size".to_string());
+        }
+        if fullscreen {
+            return Ok(None);
+        }
+        let restored = if self.display_applied.is_empty() {
+            self.restored_size
+        } else {
+            None
+        };
+        let restored_width = !width_overridden && restored.is_some_and(|size| size.0 == width);
+        let restored_height =
+            !height_overridden && restored.is_some_and(|size| size.1 == height);
+        Ok(Some((
+            if restored_width {
+                width.min(desktop.0)
+            } else {
+                width
+            },
+            if restored_height {
+                height.min(desktop.1)
+            } else {
+                height
+            },
+        )))
+    }
+
+    /// `applyDisplay` tail: reflect the observed window back into
+    /// the cvars (forced) and remember the resulting signature and
+    /// window identity. `swap_interval` is the renderer's live
+    /// value, read only for the GL backend.
+    pub fn observe_display(
+        &mut self,
+        cvars: &mut CvarRegistry,
+        window: u64,
+        logical_size: (f64, f64),
+        fullscreen: bool,
+        gl_backend: bool,
+        swap_interval: f64,
+    ) {
+        if !fullscreen {
+            cvars.set_with_force("r_customwidth", &format!("{}", logical_size.0), true);
+            cvars.set_with_force("r_customheight", &format!("{}", logical_size.1), true);
+        }
+        cvars.set_with_force("r_fullscreen", if fullscreen { "1" } else { "0" }, true);
+        if gl_backend {
+            cvars.set_with_force(
+                "r_swapInterval",
+                if swap_interval == 0.0 { "0" } else { "1" },
+                true,
+            );
+        }
+        self.display_applied = image_display_signature(cvars);
+        self.display_window = window;
+    }
+
+    /// `save`: writes only with persistence enabled and a changed
+    /// signature, marking saved *before* the write so a failing
+    /// disk is reported once rather than on every frame. Returns
+    /// whether the document was written.
+    pub fn save(
+        &mut self,
+        store: &ConfigStore,
+        cvars: &CvarRegistry,
+        print: &mut dyn FnMut(String),
+    ) -> bool {
+        if !self.persistence_enabled {
+            return false;
+        }
+        let values = image_archived_values(cvars);
+        let selected = image_signature(&values);
+        if selected == self.saved {
+            return false;
+        }
+        self.saved = selected;
+        self.saved_stable = image_stable_signature(&values);
+        match store.dump_text(IMAGES_CFG_FILE, &render_images_cfg(cvars)) {
+            Ok(()) => true,
+            Err(error) => {
+                print(format!("Could not save image settings: {error}\n"));
+                false
+            }
+        }
+    }
+
+    /// `close`.
+    pub fn close(
+        &mut self,
+        store: &ConfigStore,
+        cvars: &CvarRegistry,
+        print: &mut dyn FnMut(String),
+    ) -> bool {
+        self.save(store, cvars, print)
+    }
+
+    /// `refreshDisplay` save half (the host runs its `applyDisplay`
+    /// first): a changed window size is written once it has stopped
+    /// changing for 500 ms (`now_ms` is the host's frame clock);
+    /// every other setting saves at once.
+    pub fn refresh_display(
+        &mut self,
+        store: &ConfigStore,
+        cvars: &CvarRegistry,
+        now_ms: f64,
+        print: &mut dyn FnMut(String),
+    ) -> bool {
+        let values = image_archived_values(cvars);
+        let signature = image_signature(&values);
+        if signature != self.display_observed {
+            self.display_observed = signature.clone();
+            self.display_changed_at = now_ms;
+        }
+        if signature == self.saved {
+            return false;
+        }
+        if image_stable_signature(&values) != self.saved_stable
+            || now_ms - self.display_changed_at >= 500.0
+        {
+            return self.save(store, cvars, print);
+        }
+        false
+    }
+
+    /// Whether the current selection is already the applied one
+    /// (`refresh` early-out, per-assets tracking stays host-side).
+    pub fn is_applied(&self, cvars: &CvarRegistry) -> bool {
+        image_signature(&image_archived_values(cvars)) == self.applied
+    }
+
+    /// `refresh` commit tail: the selection becomes applied, its
+    /// values become the rollback set, and the document saves.
+    pub fn commit_applied(
+        &mut self,
+        store: &ConfigStore,
+        cvars: &CvarRegistry,
+        print: &mut dyn FnMut(String),
+    ) -> bool {
+        self.applied_values = image_archived_values(cvars);
+        self.applied = image_signature(&self.applied_values);
+        self.save(store, cvars, print)
+    }
+
+    /// `refresh` rejection rollback: force every applied value back.
+    pub fn rollback_applied(&self, cvars: &mut CvarRegistry) {
+        for (name, value) in &self.applied_values {
+            cvars.set_with_force(name, value, true);
+        }
+    }
+}
+
+impl Default for ImageSettingsIo {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 /// ---------------------------------------------------------------------------
