@@ -40,8 +40,12 @@ use crate::q1_addon_monsters::{
     chthon_shock, gremlin_gorge_action, gremlin_gorge_gate, gremlin_melee_damage,
     gremlin_shotgun_pellets, gremlin_steal_cap, gremlin_victim_gate, gremlin_victim_range,
 };
+use crate::q1_addon_context::{program_switches, Q1AddonContext};
+use crate::q1_audit_port::Q1SourceFinale;
 use crate::q1_backpack::rogue_base_weapon;
 use crate::q1_callbacks::Q1CallbackHandlers;
+use crate::q1_mg3_live::start_mg3_item;
+use crate::q1_registration::movedir_of;
 use crate::q1_entity::f;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use crate::q1_missionpack_live::{
@@ -146,7 +150,245 @@ fn spawnflags_of(game: &Q1EntityServices, token: u64) -> i32 {
     game.entity(token).map(|e| e.spawnflags as i32).unwrap_or(0)
 }
 
+fn world_text(game: &Q1EntityServices, key: &str) -> String {
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.text(key))
+        .unwrap_or_default()
+}
+
+fn set_world_text(game: &mut Q1EntityServices, key: &str, value: &str) {
+    if let Some(world) = game.world_token {
+        if let Some(actor) = game.entity_mut(world) {
+            actor.fields.insert(key.to_string(), value.to_string());
+        }
+    }
+}
+
+fn world_num(game: &Q1EntityServices, key: &str) -> f64 {
+    game.world_token
+        .and_then(|w| game.entity(w))
+        .map(|e| e.number(key))
+        .unwrap_or(0.0)
+}
+
+/// TS option reads with an absent-means-true default (`registered ?? true`,
+/// `officialCampaign !== false`) over the world-actor field seam.
+fn world_flag_default_true(game: &Q1EntityServices, key: &str) -> bool {
+    match game.world_token.and_then(|w| game.entity(w)) {
+        Some(world) => !world.fields.contains_key(key) || world.number(key) != 0.0,
+        None => true,
+    }
+}
+
+/// `context.services.cvar("horde")` over the world-actor seam (as in
+/// `q1_travel::addon_horde_cvar`).
+fn horde_active(game: &Q1EntityServices) -> bool {
+    world_num(game, "horde") != 0.0
+}
+
+/// `samelevel` cvar / `base.options.sameLevel` over the world-actor seam.
+fn same_level(game: &Q1EntityServices) -> bool {
+    world_num(game, "samelevel") != 0.0
+}
+
+fn vadd(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [f(a[0] + b[0]), f(a[1] + b[1]), f(a[2] + b[2])]
+}
+
+fn vscale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [f(a[0] * s), f(a[1] * s), f(a[2] * s)]
+}
+
+/// `context.initTrigger`: coop gate, MG3 rune gate, then the trigger body.
+fn init_campaign_trigger(game: &mut Q1EntityServices, program: &str, token: u64) {
+    if Q1AddonContext::removed_outside_coop(game, token, game.coop, false) {
+        return;
+    }
+    if Q1AddonContext::removed_for_runes(game, token, program, campaign_flags(game)) {
+        return;
+    }
+    Q1AddonContext::init_trigger(game, token);
+}
+
 // ---- addons/campaign.ts: registerCampaignAddons ----
+
+/// Intermission-rule `touch`: stash the trigger `endtext` for the finale
+/// stage; leaving `mgend` clears the campaign flags.
+pub fn campaign_intermission_touch(game: &mut Q1EntityServices, trigger: u64) {
+    let endtext = text(game, trigger, "endtext");
+    set_world_text(game, "addon.intermissiontext", &endtext);
+    if game.map_name == "mgend" {
+        set_campaign_flags(game, 0);
+    }
+}
+
+/// Horde rotation for the travel rule (`horde1` wraps from any other map).
+pub fn horde_next_map(map_name: &str) -> &'static str {
+    match map_name {
+        "horde1" => "horde2",
+        "horde2" => "horde3",
+        "horde3" => "horde4",
+        _ => "horde1",
+    }
+}
+
+/// Intermission-rule `begin`: completion/secret achievements, then the
+/// horde-manager gib sweep outside MG3.
+pub fn campaign_intermission_begin(game: &mut Q1EntityServices, program: &str, map: &str) {
+    if world_flag_default_true(game, "official_campaign") {
+        let complete = match game.map_name.as_str() {
+            "e5end" => Some("E5END"),
+            "mgend" => Some("MGEND"),
+            "boss" if program == "mg3" && (map == "start" || map == "map1") => Some("MG3"),
+            _ => None,
+        };
+        if let Some(complete) = complete {
+            emit(
+                game,
+                "achievement",
+                &format!("ACH_COMPLETE_{complete}"),
+                None,
+                [0.0, 0.0, 0.0],
+            );
+            if game.skill == 3 {
+                emit(
+                    game,
+                    "achievement",
+                    &format!("ACH_COMPLETE_{complete}_NIGHTMARE"),
+                    None,
+                    [0.0, 0.0, 0.0],
+                );
+            }
+        }
+    }
+    if game.map_name == "e5m6" && map == "e5sm2" {
+        emit(game, "achievement", "ACH_FIND_E5M8", None, [0.0, 0.0, 0.0]);
+    }
+    if game.map_name == "mge1m1" && map == "mge1m3" {
+        emit(game, "achievement", "ACH_FIND_MGE1M3", None, [0.0, 0.0, 0.0]);
+    }
+    if program != "mg3" {
+        let manager = game
+            .entities
+            .iter()
+            .find(|e| e.classname == "horde_manager")
+            .map(|e| e.token);
+        if let Some(manager) = manager {
+            game.cancel(manager);
+            let name = format!("{program}:campaign:gib_monster");
+            let monsters: Vec<u64> = game
+                .entities
+                .iter()
+                .filter(|e| e.text("category") == "monster")
+                .map(|e| e.token)
+                .collect();
+            for monster in monsters {
+                let delay = 0.2 + game.host.random() * 1.8;
+                game.schedule(monster, delay, &name);
+            }
+        }
+    }
+}
+
+/// Intermission-rule `finale`: stage 2 picks the episode text (or the
+/// world `endtext` / stashed intermission text) and always clears the
+/// stash; stage 3 is the shareware sell screen or the MG1 all-runes
+/// text. `None` is the TS `null` (skip the base text and travel).
+pub fn campaign_finale(
+    game: &mut Q1EntityServices,
+    program: &str,
+    stage: i32,
+) -> Option<Q1SourceFinale> {
+    if stage == 2 {
+        let registered = world_flag_default_true(game, "registered");
+        let text = match game.map_name.as_str() {
+            "e1m7" => {
+                if registered {
+                    "$qc_finale_e1".to_string()
+                } else {
+                    "$qc_finale_e1_shareware".to_string()
+                }
+            }
+            "e2m6" => "$qc_finale_e2".to_string(),
+            "e3m6" => "$qc_finale_e3".to_string(),
+            "e4m7" => "$qc_finale_e4".to_string(),
+            _ => {
+                let endtext = world_text(game, "endtext");
+                if endtext.is_empty() {
+                    world_text(game, "addon.intermissiontext")
+                } else {
+                    endtext
+                }
+            }
+        };
+        set_world_text(game, "addon.intermissiontext", "");
+        if text.is_empty() {
+            return None;
+        }
+        return Some(Q1SourceFinale::Finale { text, track: 2 });
+    }
+    if stage == 3 {
+        if !world_flag_default_true(game, "registered") {
+            return Some(Q1SourceFinale::SellScreen);
+        }
+        if program != "mg3" && (campaign_flags(game) & MG1_ALL_SIGILS) == MG1_ALL_SIGILS {
+            return Some(Q1SourceFinale::Finale {
+                text: "$qc_mg1_endtext_all_runes".to_string(),
+                track: 2,
+            });
+        }
+    }
+    None
+}
+
+/// Intermission-rule `travel`: same-level and horde rotations, the MG3
+/// Bloody Nightmare `secret2` detour, and the singleplayer `start`
+/// credits disconnect. Returns `true` when the travel was handled.
+pub fn campaign_travel(
+    game: &mut Q1EntityServices,
+    program: &str,
+    map: &str,
+    cause: Option<u64>,
+) -> bool {
+    if same_level(game) {
+        let current = game.map_name.clone();
+        emit(game, "travel", &current, cause, [0.0, 0.0, 0.0]);
+        return true;
+    }
+    if program != "mg3" && horde_active(game) {
+        let next = horde_next_map(&game.map_name);
+        emit(game, "travel", next, cause, [0.0, 0.0, 0.0]);
+        return true;
+    }
+    let flags = campaign_flags(game);
+    if program == "mg3"
+        && game.map_name == "hub"
+        && (flags & (BLOODY_ACTIVE | BLOODY_NEWGAME)) == (BLOODY_ACTIVE | BLOODY_NEWGAME)
+        && map == "secret2"
+    {
+        emit(game, "travel", "boss2", cause, [0.0, 0.0, 0.0]);
+        return true;
+    }
+    if map == "start" && !game.coop && game.deathmatch == 0 {
+        emit(
+            game,
+            "server-command",
+            "menu_credits\ndisconnect\n",
+            None,
+            [0.0, 0.0, 0.0],
+        );
+        return true;
+    }
+    false
+}
+
+/// `levelRules.travelTo`: the campaign travel rule first, else travel.
+fn travel_to(game: &mut Q1EntityServices, program: &str, map: &str, cause: Option<u64>) {
+    if !campaign_travel(game, program, map, cause) {
+        emit(game, "travel", map, cause, [0.0, 0.0, 0.0]);
+    }
+}
 
 /// Sigil touch: broadcast, sound, effect, flag write, hunger timer, targets.
 pub fn campaign_sigil_touch(
@@ -192,7 +434,7 @@ pub fn campaign_sigil_touch(
     let prev = campaign_flags(game);
     let add = if program == "mg3" { 0 } else { bits << 6 };
     set_campaign_flags(game, prev | bits | add);
-    if program != "mg3" && num(game, token, "horde") != 0.0 && (bits & 2) != 0 {
+    if program != "mg3" && horde_active(game) && (bits & 2) != 0 {
         let due = game.time + 10.0;
         let players: Vec<u64> = game
             .entities
@@ -214,60 +456,261 @@ pub fn campaign_sigil_touch(
     game.use_targets(token, Some(other))
 }
 
-/// Drop-item action: trace to floor (host remainder), hide MG3 flag-128 items.
-pub fn campaign_drop_item(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+/// Drop-item action: trace 256 down to the floor (remove when the trace
+/// starts solid or misses), land, and hide MG3 flag-128 sigils until used.
+/// The TS hull trace uses the body bounds; the Rust trace is a point trace
+/// over installed hulls, so the bounds argument has no seam here.
+pub fn campaign_drop_item(
+    game: &mut Q1EntityServices,
+    program: &str,
+    token: u64,
+) -> Result<(), String> {
     if game.entity(token).is_none() {
         return Ok(());
     }
-    let origin_v = origin(game, token);
-    emit(
-        game,
-        "trace-drop",
-        &format!("{},{},{}", f(origin_v[0]), f(origin_v[1]), f(origin_v[2])),
-        Some(token),
-        origin_v,
-    );
+    let start = vadd(origin(game, token), [0.0, 0.0, 6.0]);
+    let end = vadd(start, [0.0, 0.0, -256.0]);
+    let floor = game.trace(start, end, Some(token), true);
+    if floor.start_solid || floor.fraction == 1.0 {
+        return game.remove(token);
+    }
     if let Some(actor) = game.entity_mut(token) {
+        actor.origin = floor.end;
         actor.velocity = [0.0, 0.0, 0.0];
-        actor.ground = None;
+        actor.ground = floor.actor;
+    }
+    game.link(token);
+    if program == "mg3" && (spawnflags_of(game, token) & 128) != 0 {
+        if let Some(actor) = game.entity_mut(token) {
+            actor.model = String::new();
+            actor.solid = "none".to_string();
+        }
+        game.link(token);
     }
     Ok(())
 }
 
-/// Hub touch: damage on `noExit`, else changelevel + finale advance.
+/// Hub touch: lethal damage while exits are closed (`no_exit` is the TS
+/// `game.options.noExit` global, read over the world-actor seam), else
+/// the changelevel chain — intermission-rule touch, player-exited hook,
+/// targets, then immediate travel for flagged singleplayer exits or
+/// the deferred `hub_changelevel`.
 pub fn campaign_hub_touch(
     game: &mut Q1EntityServices,
+    program: &str,
     token: u64,
     other: u64,
 ) -> Result<(), String> {
     if !game.host.is_player(other) {
         return Ok(());
     }
-    let no_exit = game
-        .entity(token)
-        .map(|e| e.number("no_exit") as i32)
-        .unwrap_or(0);
-    let map = game.map_name.clone();
-    if no_exit == 1 || (no_exit == 2 && map != "start") {
+    let no_exit = world_num(game, "no_exit") as i32;
+    if no_exit == 1 || (no_exit == 2 && game.map_name != "start") {
         return game.damage(other, token, Some(token), 50000.0, "direct");
     }
-    emit(
-        game,
-        "changelevel",
-        &text(game, token, "map"),
-        Some(other),
-        origin(game, token),
-    );
-    // Server-command menu for the start map in non-coop singleplayer.
-    let spawnflags = spawnflags_of(game, token);
-    let endtext = text(game, token, "endtext");
-    if (spawnflags & 1) != 0 && game.deathmatch == 0 && endtext.is_empty() {
-        let target = text(game, token, "map");
-        emit(game, "travel", &target, Some(other), origin(game, token));
+    campaign_intermission_touch(game, token);
+    emit(game, "player-exited", "", Some(other), origin(game, token));
+    game.use_targets(token, Some(other))?;
+    let map = if same_level(game) {
+        game.map_name.clone()
+    } else {
+        text(game, token, "map")
+    };
+    if (spawnflags_of(game, token) & 1) != 0
+        && game.deathmatch == 0
+        && text(game, token, "endtext").is_empty()
+    {
+        travel_to(game, program, &map, Some(other));
+        return Ok(());
     }
     if let Some(actor) = game.entity_mut(token) {
         actor.touch = None;
         actor.activator = Some(other);
+    }
+    game.schedule(token, 0.1, &format!("{program}:campaign:hub_changelevel"));
+    Ok(())
+}
+
+/// Hub changelevel: begin the intermission, then advance the finale
+/// one stage for flagged exits — finale music/text, sell screen, or
+/// travel. The stage clock and base achievements stay with
+/// `q1_rules::level_begin` at the composition seam (`begin` leaves the
+/// rules at stage 1, so the advance always consults stage 2).
+pub fn campaign_hub_changelevel(
+    game: &mut Q1EntityServices,
+    program: &str,
+    token: u64,
+) -> Result<(), String> {
+    let map = text(game, token, "map");
+    let activator = game.entity(token).and_then(|e| e.activator);
+    campaign_intermission_begin(game, program, &map);
+    emit(game, "begin-intermission", &map, activator, [0.0, 0.0, 0.0]);
+    if (spawnflags_of(game, token) & 1) != 0 {
+        if game.deathmatch != 0 {
+            travel_to(game, program, &map, activator);
+            return Ok(());
+        }
+        match campaign_finale(game, program, 2) {
+            Some(Q1SourceFinale::Finale { text, track }) => {
+                emit(
+                    game,
+                    "music",
+                    &format!("{track}:3"),
+                    None,
+                    [0.0, 0.0, 0.0],
+                );
+                emit(game, "finale", &text, None, [0.0, 0.0, 0.0]);
+            }
+            Some(Q1SourceFinale::SellScreen) => {
+                emit(game, "sell-screen", "", None, [0.0, 0.0, 0.0]);
+            }
+            None => travel_to(game, program, &map, activator),
+        }
+    }
+    Ok(())
+}
+
+/// Rune-indicator use: full opacity, then targets.
+pub fn campaign_indicator_use(
+    game: &mut Q1EntityServices,
+    token: u64,
+    activator: Option<u64>,
+) -> Result<(), String> {
+    set_num(game, token, "alpha", 1.0);
+    emit(game, "alpha", "1", Some(token), [0.0, 0.0, 0.0]);
+    game.use_targets(token, activator)
+}
+
+/// Electrode touch (`mge2m2`): press as a button once, then remove
+/// every electrode target with the same `cnt` after 0.1 s.
+pub fn campaign_electrode_touch(
+    game: &mut Q1EntityServices,
+    token: u64,
+    other: u64,
+    normal: Option<[f64; 3]>,
+) -> Result<(), String> {
+    if !game.host.is_player(other) || game.host.health_of(other) <= 0.0 {
+        return Ok(());
+    }
+    let handler = game.named.touch_handler("button_touch")?;
+    handler(game, token, other, normal)?;
+    if let Some(actor) = game.entity_mut(token) {
+        actor.touch = None;
+    }
+    let cnt = num(game, token, "cnt");
+    let targets: Vec<u64> = game
+        .entities
+        .iter()
+        .filter(|e| e.classname == "mge2m2_electrode_target" && e.number("cnt") == cnt)
+        .map(|e| e.token)
+        .collect();
+    for target in targets {
+        game.schedule(target, 0.1, "SUB_Remove");
+    }
+    Ok(())
+}
+
+/// `doorUp` for the egg opener (mirrors `q1_live::door_up`, which is
+/// module-private): top doors reschedule their close, others move.
+fn campaign_door_up(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let state = game
+        .entity(token)
+        .map(|e| e.state.clone())
+        .unwrap_or_default();
+    if state == "up" {
+        return Ok(());
+    }
+    if state == "top" {
+        let (wait, spawnflags, ltime) = game
+            .entity(token)
+            .map(|e| (e.wait, e.spawnflags as i32, e.number("ltime")))
+            .unwrap_or((0.0, 0, 0.0));
+        if wait >= 0.0 && (spawnflags & 32) == 0 {
+            game.schedule_at(token, f(ltime + wait), "door_go_down");
+        }
+        return Ok(());
+    }
+    emit(
+        game,
+        "sound",
+        crate::q1_doors::door_sound(
+            game.entity(token).map(|e| e.sounds as i32).unwrap_or(0),
+            true,
+        ),
+        Some(token),
+        origin(game, token),
+    );
+    if let Some(actor) = game.entity_mut(token) {
+        actor.state = "up".to_string();
+    }
+    let (speed, pos2) = game
+        .entity(token)
+        .map(|e| (e.speed, e.pos2))
+        .unwrap_or((100.0, [0.0, 0.0, 0.0]));
+    let activator = game.entity(token).and_then(|e| e.activator);
+    game.calc_move(token, pos2, speed, "door_hit_top")?;
+    game.use_targets(token, activator)
+}
+
+/// Egg use (`mge2m2`): retarget each targeted door at `dest2` and open
+/// it at speed 500 with the close/move door sounds.
+pub fn campaign_egg_use(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    let target_name = game
+        .entity(token)
+        .map(|e| e.target.clone())
+        .unwrap_or_default();
+    for target in game.find(&target_name) {
+        if game.classname(target) != "func_door" {
+            continue;
+        }
+        if let Some(actor) = game.entity_mut(target) {
+            actor.movedir = if actor.fields.contains_key("dest2") {
+                actor.vector("dest2")
+            } else {
+                actor.dest2
+            };
+            actor.pos1 = actor.origin;
+            actor.pos2 = vadd(actor.pos1, actor.movedir);
+            actor.state = "bottom".to_string();
+            actor.speed = 500.0;
+            actor
+                .fields
+                .insert("noise1".to_string(), "doors/drclos4.wav".to_string());
+            actor
+                .fields
+                .insert("noise2".to_string(), "doors/doormv1.wav".to_string());
+        }
+        campaign_door_up(game, target)?;
+    }
+    Ok(())
+}
+
+/// Pickup fixer (`mge2m2`): latch `activated`, then point every sigil
+/// at the sigil touch only when the fixer was already activated.
+pub fn campaign_fix_pickup(
+    game: &mut Q1EntityServices,
+    program: &str,
+    token: u64,
+) -> Result<(), String> {
+    let enable = game.entity(token).map(|e| e.activated).unwrap_or(false);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.activated = true;
+    }
+    let touch = if enable {
+        Some(format!("{program}:campaign:sigil_touch"))
+    } else {
+        None
+    };
+    let runes: Vec<u64> = game
+        .entities
+        .iter()
+        .filter(|e| e.classname == "item_sigil")
+        .map(|e| e.token)
+        .collect();
+    for rune in runes {
+        if let Some(actor) = game.entity_mut(rune) {
+            actor.touch = touch.clone();
+        }
     }
     Ok(())
 }
@@ -314,7 +757,11 @@ fn spawn_item_sigil(program: String) -> crate::q1_entity_services::Q1SpawnFn {
             actor.fields.insert("netname".to_string(), netname);
             actor.solid = "trigger".to_string();
             actor.movement = "toss".to_string();
+            actor.touch = Some(format!("{program}:campaign:sigil_touch"));
             actor.original_model = model;
+            if spawned != 0 {
+                actor.use_ = Some("mg3:items:regenerate".to_string());
+            }
             actor.bounds_min = [-16.0, -16.0, -24.0];
             actor.bounds_max = [16.0, 16.0, 32.0];
         }
@@ -340,11 +787,13 @@ fn spawn_rune_indicator(program: String) -> crate::q1_entity_services::Q1SpawnFn
         if let Some(actor) = game.entity_mut(token) {
             actor.spawnflags = bit as f64;
             actor.model = format!("progs/mg1_rune{}.mdl", index + 1);
+            actor.use_ = Some(format!("{program}:campaign:indicator_use"));
         }
         let collected = (campaign_flags(game) & bit) != 0;
         if collected || active {
             game.schedule(token, 0.2, &format!("{program}:campaign:use_targets"));
         } else {
+            set_num(game, token, "alpha", 0.2);
             emit(game, "alpha", "0.2", Some(token), [0.0, 0.0, 0.0]);
         }
         Ok(())
@@ -367,6 +816,7 @@ fn spawn_bossgate(game: &mut Q1EntityServices, token: u64) -> Result<(), String>
         actor.solid = "bsp".to_string();
         actor.movement = "push".to_string();
         actor.angles = [0.0, 0.0, 0.0];
+        actor.use_ = Some("func_wall_use".to_string());
     }
     let has_target = game
         .entity(token)
@@ -378,16 +828,151 @@ fn spawn_bossgate(game: &mut Q1EntityServices, token: u64) -> Result<(), String>
     Ok(())
 }
 
+/// `mg3:start` spawn selection: singleplayer only, suppressed by a
+/// `testplayerstart`; the first `info_player_start` or an error.
+/// `Q1EntityServices` has no spawn-selector registry, so the
+/// composition calls this (and [`hub_start_selection`]) directly.
+pub fn mg3_start_selection(game: &Q1EntityServices) -> Result<Option<u64>, String> {
+    if game.coop
+        || game.deathmatch != 0
+        || game
+            .entities
+            .iter()
+            .any(|e| e.classname == "testplayerstart")
+    {
+        return Ok(None);
+    }
+    match game
+        .entities
+        .iter()
+        .find(|e| e.classname == "info_player_start")
+    {
+        Some(point) => Ok(Some(point.token)),
+        None => Err("PutClientInServer: no info_player_start on level".to_string()),
+    }
+}
+
+/// Hub spawn selection (non-MG3): respawn at the `start_N` hub point
+/// for the last collected sigil, consuming the last-sigil bits.
+pub fn hub_start_selection(game: &mut Q1EntityServices) -> Option<u64> {
+    if game.coop || game.deathmatch != 0 {
+        return None;
+    }
+    if game
+        .entities
+        .iter()
+        .any(|e| e.classname == "testplayerstart")
+    {
+        return None;
+    }
+    let pickup = mg1_last_sigil(campaign_flags(game));
+    if pickup == 0 {
+        return None;
+    }
+    let index = [1, 2, 4, 8, 16, 32]
+        .iter()
+        .position(|bit| (pickup & bit) != 0)?;
+    let netname = format!("start_{}", index + 1);
+    let point = game
+        .entities
+        .iter()
+        .find(|e| e.text("netname") == netname)
+        .map(|e| e.token)?;
+    if game.classname(point) != "info_player_start_hub" {
+        return None;
+    }
+    let flags = campaign_flags(game);
+    set_campaign_flags(game, mg1_clear_last_sigil(flags));
+    Some(point)
+}
+
+/// `spawnButton` for the electrode button (the `q1_live` button branch
+/// keys on `func_button`), honoring an authored `movedir` under the
+/// MG door-key switch; the caller overwrites the touch afterwards.
+fn spawn_electrode_button(
+    prefix: String,
+    door_keys: bool,
+) -> crate::q1_entity_services::Q1SpawnFn {
+    Arc::new(move |game, token| {
+        let at = origin(game, token);
+        let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0; 3]);
+        let authored = if door_keys {
+            match game.entity(token) {
+                Some(entity) if entity.fields.contains_key("movedir") => {
+                    let direction = entity.vector("movedir");
+                    if direction == [0.0, 0.0, 0.0] {
+                        None
+                    } else {
+                        Some(direction)
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let movedir = authored.unwrap_or_else(|| movedir_of(angles));
+        let (bmin, bmax) = game
+            .entity(token)
+            .map(|e| (e.bounds_min, e.bounds_max))
+            .unwrap_or(([0.0; 3], [0.0; 3]));
+        let size = [
+            f(bmax[0] - bmin[0]),
+            f(bmax[1] - bmin[1]),
+            f(bmax[2] - bmin[2]),
+        ];
+        let lip = {
+            let lip = num(game, token, "lip");
+            if lip != 0.0 {
+                lip
+            } else {
+                crate::q1_movers2::BUTTON_LIP
+            }
+        };
+        let pos2 = match authored {
+            Some(direction) => vadd(at, direction),
+            None => {
+                let distance =
+                    crate::q1_doors::door_distance(movedir, size, lip, game.edition_rerelease);
+                vadd(at, vscale(movedir, f(distance)))
+            }
+        };
+        if let Some(actor) = game.entity_mut(token) {
+            actor.solid = "bsp".to_string();
+            actor.movement = "push".to_string();
+            if actor.speed == 0.0 {
+                actor.speed = crate::q1_movers2::BUTTON_SPEED as f64;
+            }
+            if actor.wait == 0.0 {
+                actor.wait = crate::q1_movers2::BUTTON_WAIT;
+            }
+            actor.movedir = movedir;
+            actor.angles = [0.0, 0.0, 0.0];
+            actor.pos1 = at;
+            actor.pos2 = pos2;
+            actor.use_ = Some("button_use".to_string());
+            if actor.max_health > 0.0 {
+                actor.damageable = true;
+                actor.die = Some("button_killed".to_string());
+            } else {
+                actor.touch = Some("button_touch".to_string());
+            }
+            actor.touch = Some(format!("{prefix}electrode_touch"));
+        }
+        Ok(())
+    })
+}
+
 /// `registerCampaignAddons` composition (named callbacks + spawns).
 pub fn register_campaign_addons(game: &mut Q1EntityServices, program: &str) -> Result<(), String> {
     let prefix = format!("{program}:campaign:");
     register_named(game, &format!("{prefix}gib_monster"), {
         let mut h = Q1CallbackHandlers::none();
         h.action = Some(Arc::new(|game, token| {
-            if let Some(world) = game.world_token {
-                game.damage(token, world, Some(world), 4000.0, "direct")?;
-            }
-            Ok(())
+            let world = game
+                .world_token
+                .ok_or("Horde exit requires the source world actor")?;
+            game.damage(token, world, Some(world), 4000.0, "direct")
         }));
         h
     })?;
@@ -401,7 +986,10 @@ pub fn register_campaign_addons(game: &mut Q1EntityServices, program: &str) -> R
     })?;
     register_named(game, &format!("{prefix}drop_item"), {
         let mut h = Q1CallbackHandlers::none();
-        h.action = Some(Arc::new(|game, token| campaign_drop_item(game, token)));
+        h.action = Some(Arc::new({
+            let program = program.to_string();
+            move |game, token| campaign_drop_item(game, &program, token)
+        }));
         h
     })?;
     register_named(game, &format!("{prefix}use_targets"), {
@@ -411,10 +999,52 @@ pub fn register_campaign_addons(game: &mut Q1EntityServices, program: &str) -> R
         }));
         h
     })?;
+    register_named(game, &format!("{prefix}indicator_use"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, activator| {
+            campaign_indicator_use(game, token, activator)
+        }));
+        h
+    })?;
     register_named(game, &format!("{prefix}hub_touch"), {
         let mut h = Q1CallbackHandlers::none();
-        h.touch = Some(Arc::new(|game, token, other, _n| {
-            campaign_hub_touch(game, token, other)
+        h.touch = Some(Arc::new({
+            let program = program.to_string();
+            move |game, token, other, _n| campaign_hub_touch(game, &program, token, other)
+        }));
+        h
+    })?;
+    register_named(game, &format!("{prefix}hub_changelevel"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new({
+            let program = program.to_string();
+            move |game, token| campaign_hub_changelevel(game, &program, token)
+        }));
+        h
+    })?;
+    register_named(game, &format!("{prefix}electrode_touch"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, normal| {
+            campaign_electrode_touch(game, token, other, normal)
+        }));
+        h
+    })?;
+    register_named(game, &format!("{prefix}egg_use"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.use_ = Some(Arc::new(|game, token, _other, _activator| {
+            campaign_egg_use(game, token)
+        }));
+        h
+    })?;
+    register_named(game, &format!("{prefix}fix_pickup"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new({
+            let program = program.to_string();
+            move |game, token| campaign_fix_pickup(game, &program, token)
+        }));
+        h.use_ = Some(Arc::new({
+            let program = program.to_string();
+            move |game, token, _other, _activator| campaign_fix_pickup(game, &program, token)
         }));
         h
     })?;
@@ -431,33 +1061,76 @@ pub fn register_campaign_addons(game: &mut Q1EntityServices, program: &str) -> R
         "trigger_changelevel",
         Arc::new({
             let prefix = prefix.clone();
+            let program = program.to_string();
             move |game, token| {
                 if text(game, token, "map").is_empty() {
                     return Err("changelevel trigger doesn't have map".to_string());
                 }
-                if let Some(actor) = game.entity_mut(token) {
-                    actor.touch = Some(format!("{prefix}hub_touch"));
+                init_campaign_trigger(game, &program, token);
+                if game.is_live(token) {
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.touch = Some(format!("{prefix}hub_touch"));
+                    }
                 }
                 Ok(())
             }
         }),
     )?;
-    if program == "mg3" {
-        // Start-selection remainder: no-op registration (host selects
-        // info_player_start, erroring when absent).
-        emit(game, "spawn-select", "mg3:start", None, [0.0, 0.0, 0.0]);
-    } else {
+    // Start selection has no registry seam in `Q1EntityServices`; the
+    // composition calls `mg3_start_selection` / `hub_start_selection`.
+    if program != "mg3" {
         set_spawn(
             game,
             "hub_trigger_changelevel",
-            Arc::new(|game, token| {
-                if (campaign_flags(game) & MG1_ALL_SIGILS) != MG1_ALL_SIGILS {
-                    return game.remove(token);
+            Arc::new({
+                let prefix = prefix.clone();
+                let program = program.to_string();
+                move |game, token| {
+                    if (campaign_flags(game) & MG1_ALL_SIGILS) != MG1_ALL_SIGILS {
+                        return game.remove(token);
+                    }
+                    if text(game, token, "map").is_empty() {
+                        return Err("hub_trigger_changelevel is missing its map".to_string());
+                    }
+                    init_campaign_trigger(game, &program, token);
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.touch = Some(format!("{prefix}hub_touch"));
+                    }
+                    Ok(())
                 }
-                if text(game, token, "map").is_empty() {
-                    return Err("hub_trigger_changelevel is missing its map".to_string());
+            }),
+        )?;
+        set_spawn(game, "mge2m2_electrode_target", Arc::new(|_, _| Ok(())))?;
+        set_spawn(
+            game,
+            "mge2m2_electrode_button",
+            spawn_electrode_button(prefix.clone(), program_switches(program).door_keys),
+        )?;
+        set_spawn(
+            game,
+            "mge2m2_rune_egg_opener",
+            Arc::new({
+                let prefix = prefix.clone();
+                move |game, token| {
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.use_ = Some(format!("{prefix}egg_use"));
+                    }
+                    Ok(())
                 }
-                Ok(())
+            }),
+        )?;
+        set_spawn(
+            game,
+            "mge2m2_rune_pickup_fixer",
+            Arc::new({
+                let prefix = prefix.clone();
+                move |game, token| {
+                    if let Some(actor) = game.entity_mut(token) {
+                        actor.use_ = Some(format!("{prefix}fix_pickup"));
+                    }
+                    game.schedule(token, 0.8, &format!("{prefix}fix_pickup"));
+                    Ok(())
+                }
             }),
         )?;
     }
@@ -973,6 +1646,17 @@ pub fn register_mg3_remaining_pickups(game: &mut Q1EntityServices) -> Result<(),
             Ok(())
         }),
     )?;
+    register_named(game, &format!("{MG3_ITEM_PREFIX}bloody_start"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.action = Some(Arc::new(|game, token| {
+            if (campaign_flags(game) & BLOODY_NEWGAME) == 0 {
+                return game.remove(token);
+            }
+            start_mg3_item(game, token, "mg3");
+            Ok(())
+        }));
+        h
+    })?;
     register_named(game, &format!("{MG3_ITEM_PREFIX}bloody_touch"), {
         let mut h = Q1CallbackHandlers::none();
         h.touch = Some(Arc::new(|game, token, other, _n| {
