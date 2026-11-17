@@ -6,17 +6,23 @@
 //!
 //! The host supplies the installed-product catalog and native save
 //! layouts. This module owns directory scans, slot-folder detection,
-//! row inspection (KEX archives, Q2 folders, save headers, Q1 sources),
-//! mtime/size row caching, sorting and named-path validation over
-//! `quake_persistence` decode kernels plus `crate::native_saves`.
+//! row inspection (KEX archives, Q2 folders, save headers, sidecar-shared
+//! and Q1 source saves with simulation-settings validation), mtime/size
+//! row caching, sorting and named-path validation over `quake_persistence`
+//! decode/selection kernels plus `crate::native_saves`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use quake_persistence::kex_q2_save::parse_kex_q2_save_archive;
-use quake_persistence::q1_save::decode_saved_game;
 use quake_persistence::q2_save_folder::q2_classic_folder_header;
 use quake_persistence::save_envelope;
+use quake_persistence::save_select::{
+    select_q1_save_product, CatalogExpectation, CatalogProduct as SelectCatalogProduct,
+    InstalledCatalog as SelectCatalog,
+};
+use quake_persistence::save_sidecar::read_saved_game_file;
+use quake_persistence::simulation_save::saved_simulation_settings;
 
 /// Scan error (`Some saved games could not be read...`).
 pub const SCAN_ERROR: &str = "Some saved games could not be read. Check access and refresh.";
@@ -138,6 +144,11 @@ fn basename(path: &str) -> String {
 
 fn dirname(path: &str) -> String {
     Path::new(path).parent().map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `InstalledCatalog.product` miss (`Unknown requested content or mod: ...`).
+fn unknown_product(content: &str) -> String {
+    format!("Unknown requested content or mod: {content}")
 }
 
 /// Strip `maps/` + `.bsp` (`map.replace(/^maps\//, "").replace(/\.bsp$/, "")`).
@@ -464,7 +475,8 @@ impl StartupSaves {
 
     fn inspect_q2_folder(&self, path: &Path, id: &str, identity: Option<(f64, u64)>) -> StartupSaveRow {
         let slot = basename(&dirname(&path.to_string_lossy()));
-        let game_directory = basename(&dirname(&dirname(&path.to_string_lossy())));
+        // `<game>/save/<slot>/server.ssv` -> `<game>` (TS triple `dirname`).
+        let game_directory = basename(&dirname(&dirname(&dirname(&path.to_string_lossy()))));
         let mut label = slot.clone();
         let mut map = "Unknown map".to_string();
         let mut unavailable: Option<String> = None;
@@ -501,12 +513,7 @@ impl StartupSaves {
         let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
         // Fast path: unified header (`readSaveHeader`).
         if let Some(header) = save_envelope::read_save_header(&bytes) {
-            let product = self
-                .catalog
-                .products
-                .iter()
-                .find(|product| product.id == header.content)
-                .ok_or_else(|| NOT_INSTALLED.to_string())?;
+            let product = self.catalog.product(&header.content).ok_or_else(|| unknown_product(&header.content))?;
             row.map = strip_map_prefix(&header.map);
             row.game = product.display();
             if !product.installed {
@@ -514,62 +521,50 @@ impl StartupSaves {
             }
             return Ok(());
         }
-        // Full decode (`readSavedGame`): shared image or Q1 source save.
-        let save = decode_saved_game(&bytes).map_err(|err| err.message.clone())?;
+        // Full decode (`readSavedGame`): the sidecar-shared image while the
+        // engine sidecar still matches the original file, else the shared
+        // image or Q1 source save in the file itself.
+        let save = read_saved_game_file(path).map_err(|err| err.message.clone())?;
         match save {
             quake_persistence::q1_save::SavedGame::Shared { image } => {
                 let map = image.raw.pointer("/recipe/map/geometry/requestedPath").and_then(|value| value.as_str()).unwrap_or("");
                 let content = image.raw.pointer("/recipe/map/entities/content").and_then(|value| value.as_str()).unwrap_or("");
-                let product = self
-                    .catalog
-                    .products
-                    .iter()
-                    .find(|product| product.id == content)
-                    .ok_or_else(|| NOT_INSTALLED.to_string())?;
+                let product = self.catalog.product(content).ok_or_else(|| unknown_product(content))?;
                 row.map = strip_map_prefix(map);
                 row.game = product.display();
+                // `savedSimulationSettings` gate: an unreadable settings
+                // checkpoint lists the row unavailable with its message.
+                let _ = saved_simulation_settings(&image)?;
                 if !product.installed {
                     row.unavailable = Some(NOT_INSTALLED.to_string());
                 }
                 Ok(())
             }
             quake_persistence::q1_save::SavedGame::Q1Source { data } => {
-                // `selectQ1SaveProduct` over the save catalog (same rules).
-                let directory = basename(&dirname(&path.to_string_lossy()));
-                let wanted = format!("maps/{}.bsp", data.map.to_lowercase());
-                let mut candidates: Vec<&SaveCatalogProduct> = self
-                    .catalog
-                    .products
-                    .iter()
-                    .filter(|product| {
-                        product.family == "q1"
-                            && product.installed
-                            && product.map_paths.iter().any(|map| map.to_lowercase() == wanted)
-                    })
-                    .collect();
-                if let quake_persistence::q1_save::Q1SaveFormat::V6 { game_directories } = &data.format {
-                    let directories: Vec<&str> = game_directories.split(';').filter(|name| !name.is_empty()).collect();
-                    let valid = directories.iter().all(|name| name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
-                    let game = directories.last().map(|name| name.to_lowercase());
-                    let game = match game {
-                        Some(game) if valid && !game.is_empty() => game,
-                        _ => return Err("Invalid source save game directories.".to_string()),
-                    };
-                    candidates.retain(|product| basename(&product.content_directory).to_lowercase() == game);
-                }
-                let contextual: Vec<_> = candidates.iter().filter(|product| product.id == directory).collect();
-                let product = if contextual.len() == 1 {
-                    contextual[0]
-                } else if candidates.len() == 1 {
-                    candidates[0]
-                } else {
-                    return Err(if candidates.is_empty() {
-                        NOT_INSTALLED.to_string()
-                    } else {
-                        "Select the source game for this save; its original format does not identify the program.".to_string()
-                    });
+                // `selectQ1SaveProduct` kernel over this catalog view (the
+                // kernel `expectation.id` is this view's single `id`).
+                let catalog = SelectCatalog {
+                    products: self
+                        .catalog
+                        .products
+                        .iter()
+                        .map(|product| SelectCatalogProduct {
+                            id: product.id.clone(),
+                            expectation: CatalogExpectation {
+                                id: product.id.clone(),
+                                family: product.family.clone(),
+                                edition: product.edition.clone(),
+                                content_directory: product.content_directory.clone(),
+                            },
+                            installed: product.installed,
+                            map_paths: product.map_paths.clone(),
+                        })
+                        .collect(),
                 };
-                row.map = strip_map_prefix(&data.map);
+                let selected = select_q1_save_product(&catalog, &data, &path.to_string_lossy(), None)?;
+                let product = self.catalog.product(&selected.id).ok_or_else(|| unknown_product(&selected.id))?;
+                // TS lists the source save's own map name (no `maps/` strip).
+                row.map = data.map.clone();
                 row.game = product.display();
                 if !product.installed {
                     row.unavailable = Some(NOT_INSTALLED.to_string());
