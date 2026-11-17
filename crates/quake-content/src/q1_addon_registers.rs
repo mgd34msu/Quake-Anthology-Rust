@@ -82,12 +82,6 @@ fn num(game: &Q1EntityServices, token: u64, key: &str) -> f64 {
     game.entity(token).map(|e| e.number(key)).unwrap_or(0.0)
 }
 
-fn num_default(game: &Q1EntityServices, token: u64, key: &str, fallback: f64) -> f64 {
-    game.entity(token)
-        .map(|e| e.number_default(key, fallback))
-        .unwrap_or(fallback)
-}
-
 fn text(game: &Q1EntityServices, token: u64, key: &str) -> String {
     game.entity(token).map(|e| e.text(key)).unwrap_or_default()
 }
@@ -332,8 +326,9 @@ pub fn register_addon_base_triggers(
     {
         let mut handlers = Q1CallbackHandlers::none();
         let prog = program.clone();
+        // TS gates `multi_use` on `other`, not the activator.
         handlers.use_ = Some(Arc::new(move |game, token, other, activator| {
-            if !base_grounded(game, &prog, token, activator) {
+            if !base_grounded(game, &prog, token, other) {
                 return Ok(());
             }
             let handler = game.named.use_handler("multi_use")?;
@@ -527,8 +522,12 @@ pub fn register_addon_corpses(game: &mut Q1EntityServices, program: &str) -> Res
             return game.remove(token);
         }
         game.precaches.sound(&path);
-        let volume = num_default(game, token, "volume", 0.5);
-        let attenuation = num_default(game, token, "delay", 3.0);
+        // TS: `entity.number("volume") || 0.5`, `entity.delay || 3`
+        // (typed `delay`, and an explicit zero falls back).
+        let volume = num(game, token, "volume");
+        let volume = if volume == 0.0 { 0.5 } else { volume };
+        let delay = game.entity(token).map(|e| e.delay).unwrap_or(0.0);
+        let attenuation = if delay == 0.0 { 3.0 } else { delay };
         let origin = game
             .entity(token)
             .map(|e| e.origin)
@@ -1839,10 +1838,12 @@ pub fn register_addon_effects(game: &mut Q1EntityServices, program: &str) -> Res
                 .entity(token)
                 .map(|e| e.origin)
                 .unwrap_or([0.0, 0.0, 0.0]);
+            // TS direction: `vscale(direction, distance * -0.125)`.
+            let drift = vscale(direction, f(distance * -0.125));
             emit(
                 game,
                 "particles",
-                &format!("3|3|{}|{}|{}", 64.0, 64.0, 64.0),
+                &format!("3|3|{}|{}|{}", drift[0], drift[1], drift[2]),
                 None,
                 vadd(origin, vscale(direction, distance)),
             );
@@ -2207,9 +2208,13 @@ fn brush_push(game: &mut Q1EntityServices, token: u64) {
 }
 
 fn bob_position(game: &mut Q1EntityServices, token: u64, angle: f64) -> [f64; 3] {
-    let count = num(game, token, "count");
+    // TS `entity.count` is the typed field the spawn seeds with
+    // `360 * delay`; the fields word would restart the phase at zero.
+    let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
     let next = f(f(count + angle) % 360.0);
-    set_num(game, token, "count", next);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.count = next;
+    }
     let radians = next * (std::f64::consts::PI * 2.0 / 360.0);
     let dest = vec_field(game, token, "dest");
     let dest2 = vec_field(game, token, "dest2");
@@ -3012,20 +3017,29 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
     {
         let mut handlers = Q1CallbackHandlers::none();
         let rotate_tick = format!("{prefix}rotate_tick");
+        let rotate_tween = format!("{prefix}rotate_tween");
         handlers.action = Some(Arc::new(move |game, token| {
-            let speed = num(game, token, "speed");
+            // TS `entity.speed` is typed (spawn seeds it to 1 when on).
+            let speed = game.entity(token).map(|e| e.speed).unwrap_or(0.0);
             let distance = num(game, token, "distance");
             let next = f(speed + f(distance * game.frame_seconds)).clamp(0.0, 1.0);
-            set_num(game, token, "speed", next);
+            if let Some(actor) = game.entity_mut(token) {
+                actor.speed = next;
+            }
             if next == 0.0 {
                 set_num(game, token, "rotate.state", 0.0);
                 frame_tick_remove(game, token);
             } else if next == 1.0 {
                 set_num(game, token, "rotate.state", 2.0);
-                set_text(game, token, "addon.frameTick", &rotate_tick.clone());
+                // TS rewrites the frame-tick name to `rotate_tick`; the
+                // `step_time` phase also needs the think re-armed.
+                frame_tick_add(game, token, &rotate_tick.clone());
                 rotate_by(game, token, 1.0);
             } else {
                 rotate_by(game, token, next);
+                // TS frame ticks persist in the context list; re-arm the
+                // one-shot `step_time` think so the tween keeps running.
+                frame_tick_add(game, token, &rotate_tween.clone());
             }
             Ok(())
         }));
@@ -3052,7 +3066,6 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
                     frame_tick_remove(game, token);
                 }
             } else {
-                set_text(game, token, "addon.frameTick", &rotate_tween.clone());
                 set_num(
                     game,
                     token,
@@ -3066,9 +3079,12 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
                     "distance",
                     f(distance.abs() * if state == 0 || state == 3 { 1.0 } else { -1.0 }),
                 );
-                if state == 0 {
-                    frame_tick_add(game, token, &rotate_tween.clone());
-                }
+                // TS rewrites the frame-tick field and only `addFrameTick`s
+                // from state 0 (running ticks are already listed). Marking
+                // via `frame_tick_add` covers the field for the frame phase
+                // and re-arms the `step_time` think under the tween name,
+                // so a mid-rotation reversal actually engages the tween.
+                frame_tick_add(game, token, &rotate_tween.clone());
             }
             Ok(())
         }));
@@ -3114,7 +3130,10 @@ pub fn register_addon_brushes(game: &mut Q1EntityServices, program: &str) -> Res
             let off = (spawnflags & 1) != 0;
             set_num(game, token, "rotate.state", if off { 0.0 } else { 2.0 });
             if !off {
-                set_num(game, token, "speed", 1.0);
+                // TS seeds the typed `entity.speed` the tween integrates.
+                if let Some(actor) = game.entity_mut(token) {
+                    actor.speed = 1.0;
+                }
                 frame_tick_add(game, token, &format!("{pfx}rotate_tick"));
             }
             Ok(())
