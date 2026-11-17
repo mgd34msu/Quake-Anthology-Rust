@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Q1 composition kernels. Pure core of
-//! `src/content/composition/q1/commands.ts`, `give.ts`.
+//! Q1 composition kernels and live impulse dispatch.
+//! Port of `src/content/composition/q1/commands.ts` (`q1WeaponImpulse`,
+//! `q1CtfWeaponCycle`, `baseQ1Impulse`, private `ammunition`/`setCount`)
+//! plus the `configure` helper of `src/content/composition/q1/give.ts`.
 
 /// Weapon cycle offset: 10 -> +1, 12 -> -1.
 pub fn cycle_direction(impulse: i32) -> Option<i32> {
@@ -58,6 +60,21 @@ pub fn impulse11_flags(flags: f64) -> f64 {
 pub fn cycle_next(current: usize, direction: i32, len: usize) -> usize {
     ((current as i32 + direction).rem_euclid(len as i32)) as usize
 }
+/// Cycle probe in `q1WeaponImpulse`: `WEAPONS[(index +
+/// direction * offset + len * 2) % len]`. `current` is the
+/// `findIndex` of the player's weapon, so it is `-1` when the
+/// current weapon is not a base weapon.
+pub fn cycle_probe(current: i32, direction: i32, offset: usize, len: usize) -> usize {
+    (current + direction * offset as i32).rem_euclid(len as i32) as usize
+}
+/// `WEAPONS.findIndex(weapon => weapon === player.weapon)`: index of
+/// `weapon` in [`BASE_WEAPONS`], or `-1` when absent.
+pub fn weapon_position(weapon: Option<&str>) -> i32 {
+    match weapon.and_then(|weapon| BASE_WEAPONS.iter().position(|candidate| *candidate == weapon)) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
 /// Impulse-9 ammo table.
 pub const IMPULSE9_AMMO: [(&str, usize, usize); 4] = [
     ("q1:ammo/shells", 100, 100),
@@ -75,19 +92,27 @@ pub const BASE_WEAPONS: &[&str] = &["axe", "shotgun", "supershotgun", "nailgun",
 pub trait Q1ImpulseHost {
     fn edition_is_classic(&self) -> bool;
     fn inventory_count(&self, item: &str) -> usize;
+    /// Capacity of the existing inventory entry for `item`
+    /// (`entries(...).find(entry => entry.item === item)`), or
+    /// `None` when no such entry exists.
+    fn inventory_capacity(&self, item: &str) -> Option<usize>;
+    /// `host.inventory.configure(actor, { item, count, capacity })`.
+    fn configure_inventory(&mut self, item: &str, count: usize, capacity: usize);
     fn weapon_item(&self, weapon: &str) -> String;
     fn weapon_ammo(&self, weapon: &str) -> Option<String>;
     fn message(&mut self, text: &str);
+    /// Foundation `game.selectWeapon(actor, weapon)`, by weapon id.
     fn select_weapon(&mut self, weapon: &str) -> bool;
-    fn current_weapon_index(&self) -> Option<usize>;
-    fn set_weapon_index(&mut self, index: usize);
+    /// Composition `services.selectWeapon(actor, item)`, by item id.
+    fn select_weapon_item(&mut self, item: &str) -> bool;
+    /// `player.weapon`.
+    fn current_weapon(&self) -> Option<String>;
     fn read_flags(&self) -> f64;
     fn write_flags(&mut self, flags: f64);
     fn is_deathmatch(&self) -> bool;
     fn is_coop(&self) -> bool;
     fn cvar(&self, name: &str) -> f64;
     fn cheat_arsenal(&self) -> bool;
-    fn set_count(&mut self, item: &str, count: usize, capacity: usize);
     fn set_regular_armor(&mut self, points: usize, absorption: f64, item: &str);
     fn give_powerup(&mut self, kind: &str, duration: i32);
     fn emit_developer(&mut self, text: &str);
@@ -101,6 +126,23 @@ fn ammunition_ok<H: Q1ImpulseHost>(host: &H, weapon: &str) -> bool {
         None => return true,
     };
     ammo_ok(host.inventory_count(&ammo), weapon)
+}
+
+/// `setCount` in `commands.ts`: an existing entry keeps its own
+/// capacity (`{ ...previous, count }`); the supplied `capacity`
+/// applies only when no entry for `item` exists yet.
+pub fn set_count<H: Q1ImpulseHost>(host: &mut H, item: &str, count: usize, capacity: usize) {
+    let capacity = host.inventory_capacity(item).unwrap_or(capacity);
+    host.configure_inventory(item, count, capacity);
+}
+
+/// `configure` in `give.ts`: unlike `setCount`, the capacity grows
+/// to `max(capacity, previous capacity or 0, count)` (raw `count`)
+/// while the stored count clamps at zero.
+pub fn configure_count<H: Q1ImpulseHost>(host: &mut H, item: &str, count: i64, capacity: i64) {
+    let previous = host.inventory_capacity(item).map(|capacity| capacity as i64).unwrap_or(0);
+    let capacity = capacity.max(previous).max(count).max(0) as usize;
+    host.configure_inventory(item, count.max(0) as usize, capacity);
 }
 
 /// `q1WeaponImpulse` in `composition/q1/commands.ts`: impulses 1-8
@@ -124,18 +166,13 @@ pub fn q1_weapon_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         return true;
     }
     if let Some(direction) = cycle_direction(impulse) {
-        let current = host.current_weapon_index().unwrap_or(0);
+        let current = host.current_weapon();
+        let index = weapon_position(current.as_deref());
         for offset in 1..=BASE_WEAPONS.len() {
-            let index = cycle_next(current, direction, BASE_WEAPONS.len());
-            let weapon = BASE_WEAPONS[index];
+            let weapon = BASE_WEAPONS[cycle_probe(index, direction, offset, BASE_WEAPONS.len())];
             if ammunition_ok(host, weapon) && host.select_weapon(weapon) {
-                host.set_weapon_index(index);
                 break;
             }
-            // advance for next probe: successive cycle steps walk the
-            // ring by `direction` each iteration.
-            host.set_weapon_index(cycle_next(current, direction * offset as i32, BASE_WEAPONS.len()));
-            let _ = direction;
         }
         return true;
     }
@@ -160,8 +197,7 @@ pub fn q1_ctf_weapon_cycle<H: Q1ImpulseHost>(
         .and_then(|selected| order.iter().position(|(item, _)| item == selected))
         .unwrap_or(0);
     for step in 1..=order.len() {
-        let step_i32 = step as i32;
-        let index = ((current as i32 + if reverse { -step_i32 } else { step_i32 }).rem_euclid(order.len() as i32)) as usize;
+        let index = cycle_probe(current as i32, if reverse { -1 } else { 1 }, step, order.len());
         let (item, weapon) = &order[index];
         if host.inventory_count(item) == 0 {
             continue;
@@ -193,23 +229,23 @@ pub fn base_q1_impulse<H: Q1ImpulseHost>(host: &mut H, impulse: i32) -> bool {
         if !foreign {
             for weapon in BASE_WEAPONS {
                 let item = host.weapon_item(weapon);
-                host.set_count(&item, 1, 1);
+                set_count(host, &item, 1, 1);
             }
-            host.set_count("q1:ammo/shells", 100, 100);
-            host.set_count("q1:ammo/nails", 200, 200);
-            host.set_count("q1:ammo/rockets", 100, 100);
-            host.set_count("q1:ammo/cells", 200, 100);
+            for (item, count, capacity) in IMPULSE9_AMMO {
+                set_count(host, item, count, capacity);
+            }
         }
-        host.set_count("q1:key/silver", 1, 1);
-        host.set_count("q1:key/gold", 1, 1);
+        set_count(host, "q1:key/silver", 1, 1);
+        set_count(host, "q1:key/gold", 1, 1);
         if host.is_ctf_program() {
-            host.set_count("q1:ctf/weapon/grapple", 1, 1);
+            set_count(host, "q1:ctf/weapon/grapple", 1, 1);
         }
         if !host.edition_is_classic() && (host.selected_program() == "id1" || host.selected_program() == "ctf") {
             host.set_regular_armor(200, 0.8, "q1:item_armorInv");
         }
         if !foreign {
-            host.select_weapon("rocketlauncher");
+            let item = host.weapon_item("rocketlauncher");
+            host.select_weapon_item(&item);
         }
         return true;
     }
