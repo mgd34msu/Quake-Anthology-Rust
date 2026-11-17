@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! NEEDS-LIB-REGISTRATION: add `pub mod q1_boss_effects;` to lib.rs (orchestrator step).
 //! MG3 boss lightning pain (`src/content/q1/addons/monsters/bosses/effects.ts`
 //! `painLightning` over `addons/context.ts` `Q1AddonContext`).
 //!
 //! The TS helper reads `game.makeVectors`, `game.body`, `game.host.random`,
 //! `game.host.trace` (POINT bounds, ignore-self, monsters false),
-//! `game.sound` and `context.services.emit`. This crate has no world trace,
-//! so the pure effect (random forward, origin offset, 1000-unit end point,
-//! sound + lightning emission shape) is ported exactly and the world seams
-//! run through the [`PainLightningHost`] trait. The orchestrator wires the
-//! real trace/sound/emit; [`NullPainHost`] records them for tests.
+//! `game.sound` and `context.services.emit`. The pure effect (random
+//! forward, origin offset, 1000-unit end point, sound + lightning emission
+//! shape) is ported exactly and the world seams run through the
+//! [`PainLightningHost`] trait; [`NullPainHost`] records them for tests.
+//! The live layer below wires the seams to `Q1EntityServices`: the
+//! foundation hull trace stands in for `game.host.trace` (world BSP
+//! geometry stays a host remainder, as on `Q1Trace`).
 
 use crate::q1_entity::f;
 
@@ -135,29 +136,44 @@ impl<'a> PainLightningHost for LivePainHost<'a> {
     fn body_origin(&self, entity: u64) -> [f64; 3] {
         self.game.entity(entity).map(|e| e.origin).unwrap_or([0.0; 3])
     }
-    fn trace(&self, _start: [f64; 3], end: [f64; 3], _ignore: u64) -> [f64; 3] {
-        self.trace_hit.unwrap_or(end)
+    fn trace(&self, start: [f64; 3], end: [f64; 3], ignore: u64) -> [f64; 3] {
+        if let Some(hit) = self.trace_hit {
+            return hit;
+        }
+        // TS `game.host.trace({ start, end, bounds: POINT, ignore, monsters: false })`:
+        // the foundation segment-vs-hull trace is the POINT-bounds leg this
+        // crate owns; world BSP blockers stay a host remainder.
+        self.game.trace(start, end, Some(ignore), false).end
     }
-    fn sound(&mut self, entity: u64, name: &str, channel: &str) {
+    fn sound(&mut self, entity: u64, name: &str, _channel: &str) {
+        // TS `game.sound(entity, path, "body")` in the crate's live sound
+        // encoding (`q1_live::sound`): path detail at the emitter origin.
         self.game.host.emit(&Q1HostEvent {
             kind: "sound".to_string(),
-            detail: format!("{name}:{channel}"),
+            detail: name.to_string(),
             token: Some(entity),
             at: self.game.entity(entity).map(|e| e.origin).unwrap_or([0.0; 3]),
         });
     }
     fn emit_lightning(&mut self, actor: u64, style: i32, start: [f64; 3], end: [f64; 3]) {
+        // TS `services.emit({ kind: "lightning", actor, style, start, end })`
+        // in the encoding `q1_addon_registers` trigger_lightning uses for
+        // the same event: `style|start` detail, struck end in `at`.
         self.game.host.emit(&Q1HostEvent {
             kind: "lightning".to_string(),
-            detail: format!("{style}:{:?}:{:?}", start, end),
+            detail: format!("{style}|{}|{}|{}", start[0], start[1], start[2]),
             token: Some(actor),
-            at: start,
+            at: end,
         });
     }
 }
 
-/// Live `painLightning` over actors.
+/// Live `painLightning` over actors. A missing actor is a no-op: TS
+/// `game.body(entity)` throws there, so no bolt is emitted.
 pub fn pain_lightning_live(game: &mut Q1EntityServices, entity: u64, offset: [f64; 3]) {
+    if game.entity(entity).is_none() {
+        return;
+    }
     let mut host = LivePainHost { game, trace_hit: None };
     pain_lightning(&mut host, entity, offset);
 }
