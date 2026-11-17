@@ -7,9 +7,10 @@
 //! seat frames only sample it. Event receive/drain, owner revision
 //! tracking, particle batching (`SourceParticles` over the
 //! `particles_legacy` math), transient model batching
-//! (explosions/beams), and timed-light decay are real and tested;
-//! scene admission and rendering stay behind the [`EffectsHost`]
-//! seam.
+//! (explosions/beams, including the `beamModels` segment angles
+//! and the `explosionModel` pose), and timed-light decay are real
+//! and tested; scene admission and rendering stay behind the
+//! [`EffectsHost`] seam.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +39,15 @@ pub fn q1_beam_model(style: &str) -> Option<&'static str> {
         "grapple" => Some("progs/beam.mdl"),
         _ => None,
     }
+}
+
+/// Q2 lightning transient model (`Q2_TRANSIENT_MODELS.lightning`).
+pub const Q2_LIGHTNING_MODEL: &str = "models/proj/lightning/tris.md2";
+
+/// Whether `model` is the Q2 lightning transient (exact path
+/// equality, as `beam.model === Q2_TRANSIENT_MODELS.lightning`).
+fn is_lightning_model(model: Option<&str>) -> bool {
+    model == Some(Q2_LIGHTNING_MODEL)
 }
 
 /// Explosion kind.
@@ -1488,10 +1498,57 @@ impl ParticleBatcher {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExplosionEntry {
     pub origin: Vec3,
+    /// Euler angles in degrees (`angles` in TS).
+    pub angles: Vec3,
     pub start: f64,
     pub frames: i64,
+    /// First animation frame (`baseFrame` in TS).
+    pub base_frame: i64,
+    /// Transient model path (`path` in TS).
+    pub path: String,
     pub kind: ExplosionKind,
+    /// Render flag bits (`flags` in TS).
+    pub flags: i64,
+    /// Skin for non-poly kinds (`skin` in TS).
+    pub skin: i64,
     pub light_radius_value: f64,
+    /// Light color; `None` carries no sampled light (`light: null`).
+    pub light_color: Option<Vec3>,
+}
+
+/// Sampled explosion pose (`explosionModel` build leg in
+/// `effects.ts`, minus the asset/renderer seam): interpolated
+/// frame pair, alpha, skin, flag bits and the scaled light.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExplosionPose {
+    pub origin: Vec3,
+    /// Euler angles in degrees.
+    pub angles: Vec3,
+    /// Transient model path.
+    pub path: String,
+    /// Current frame (`baseFrame + frame + 1` in TS).
+    pub frame: i64,
+    /// Previous frame (`baseFrame + frame` in TS).
+    pub previous_frame: i64,
+    /// Interpolation weight (`1 - (fraction - frame)` in TS).
+    pub back_lerp: f64,
+    pub alpha: f64,
+    pub skin: i64,
+    /// Flag bits, with bit 32 set for poly frames >= 10.
+    pub flags: i64,
+    /// Sampled light `(radius, color)`; radius is `radius * alpha`.
+    pub light: Option<(f64, Vec3)>,
+}
+
+/// One beam model segment (`beamModels` build leg in
+/// `effects.ts`, minus the asset/renderer seam).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamSegment {
+    pub origin: Vec3,
+    /// Euler angles in degrees: pitch, yaw, roll.
+    pub angles: Vec3,
+    /// Flag bits: 8 for the lightning transient, else 0.
+    pub flags: i64,
 }
 
 /// Beam family for batching (`beam.family` in `effects.ts`).
@@ -1587,11 +1644,27 @@ impl ModelBatcher {
         }
         self.explosions.push(ExplosionEntry {
             origin,
+            angles: Vec3::default(),
             start,
             frames,
+            base_frame: 0,
+            path: String::new(),
             kind,
+            flags: 0,
+            skin: 0,
             light_radius_value,
+            light_color: None,
         });
+        true
+    }
+
+    /// Admit a full explosion descriptor (`explosions.push` in
+    /// `effects.ts`); `false` at capacity.
+    pub fn add_explosion_full(&mut self, entry: ExplosionEntry) -> bool {
+        if self.explosions.len() >= self.explosion_capacity {
+            return false;
+        }
+        self.explosions.push(entry);
         true
     }
 
@@ -1651,9 +1724,7 @@ impl ModelBatcher {
     pub fn beam_segment_plan(start: Vec3, end: Vec3, family: BeamFamily, model: Option<&str>) -> (usize, f64, f64) {
         let delta = Vec3 { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z };
         let length = (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z).sqrt() as f64;
-        let is_lightning = model.map_or(false, |path| path == "models/sprites/laser.md3"
-            || path.ends_with("lightning.md3")
-            || path.contains("lightning"));
+        let is_lightning = is_lightning_model(model);
         // Q2 lightning transient length is 35; otherwise 30.
         let model_length: f64 = if is_lightning { 35.0 } else { 30.0 };
         let beam_length: f64 = if is_lightning { length - 20.0 } else { length };
@@ -1689,7 +1760,7 @@ impl ModelBatcher {
         } else {
             Vec3 { x: (delta.x as f64 / length) as f32, y: (delta.y as f64 / length) as f32, z: (delta.z as f64 / length) as f32 }
         };
-        let is_lightning = model.map_or(false, |path| path.contains("lightning"));
+        let is_lightning = is_lightning_model(model);
         let beam_length: f64 = if is_lightning { length - 20.0 } else { length };
         let short_lightning = is_lightning && beam_length <= model_length;
         let mut origins = Vec::with_capacity(steps);
@@ -1706,6 +1777,86 @@ impl ModelBatcher {
             origins.push(origin);
         }
         origins
+    }
+
+    /// Beam pitch/yaw in degrees (`beamModels` angle leg in
+    /// `effects.ts`): yaw from `atan2(dy, dx)`, pitch from
+    /// `-atan2(dz, horizontal)`. Vertical beams use -90/90 (Q1)
+    /// or 90/270 (Q2); Q1 truncates toward zero, Q2 wraps
+    /// negatives by +360. Returns `(pitch, yaw)`.
+    pub fn beam_angles(start: Vec3, end: Vec3, family: BeamFamily) -> (f64, f64) {
+        let dx = (end.x - start.x) as f64;
+        let dy = (end.y - start.y) as f64;
+        let dz = (end.z - start.z) as f64;
+        let horizontal = dx.hypot(dy);
+        let yaw_angle = if horizontal == 0.0 {
+            0.0
+        } else {
+            dy.atan2(dx) * 180.0 / std::f64::consts::PI
+        };
+        let pitch_angle = if horizontal == 0.0 {
+            match family {
+                BeamFamily::Q1 => if dz > 0.0 { -90.0 } else { 90.0 },
+                BeamFamily::Q2 => if dz > 0.0 { 90.0 } else { 270.0 },
+            }
+        } else {
+            -dz.atan2(horizontal) * 180.0 / std::f64::consts::PI
+        };
+        let (pitch, yaw) = match family {
+            BeamFamily::Q1 => (pitch_angle.trunc(), yaw_angle.trunc()),
+            BeamFamily::Q2 => (
+                if pitch_angle < 0.0 { pitch_angle + 360.0 } else { pitch_angle },
+                if yaw_angle < 0.0 { yaw_angle + 360.0 } else { yaw_angle },
+            ),
+        };
+        (pitch, yaw)
+    }
+
+    /// Beam model segments (`beamModels` in `effects.ts`): origins
+    /// from [`Self::beam_segment_origins`] with per-segment angles
+    /// and flag bits. `rolls` supplies the already-drawn
+    /// `nextInteger % 360` roll per segment (missing entries roll
+    /// 0); passing the same rolls to a second build from a pose
+    /// origin reproduces the TS local/remote roll sharing. The
+    /// lightning transient flips to `(-pitch, yaw + 180)` unless
+    /// it collapsed to the short single segment at `end`.
+    pub fn beam_segments(
+        start: Vec3,
+        end: Vec3,
+        family: BeamFamily,
+        model: Option<&str>,
+        rolls: &[i64],
+    ) -> Vec<BeamSegment> {
+        let origins = Self::beam_segment_origins(start, end, family, model);
+        if origins.is_empty() {
+            return Vec::new();
+        }
+        let (_, _, model_length) = Self::beam_segment_plan(start, end, family, model);
+        let delta = Vec3 { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z };
+        let length = (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z).sqrt() as f64;
+        let lightning = is_lightning_model(model);
+        let beam_length = if lightning { length - 20.0 } else { length };
+        let short_lightning = lightning && beam_length <= model_length;
+        let (pitch, yaw) = Self::beam_angles(start, end, family);
+        let (angle_x, angle_y) = if lightning && !short_lightning {
+            (-pitch, yaw + 180.0)
+        } else {
+            (pitch, yaw)
+        };
+        let flags: i64 = if lightning { 8 } else { 0 };
+        origins
+            .into_iter()
+            .enumerate()
+            .map(|(segment, origin)| BeamSegment {
+                origin,
+                angles: Vec3 {
+                    x: angle_x as f32,
+                    y: angle_y as f32,
+                    z: rolls.get(segment).copied().unwrap_or(0) as f32,
+                },
+                flags,
+            })
+            .collect()
     }
 
     /// `explosionModel` frame in `effects.ts`: `fraction` is the
@@ -1731,9 +1882,56 @@ impl ModelBatcher {
                     6
                 }
             }
-            _ => 0,
+            _ => entry.skin,
         };
         (frame, alpha, skin)
+    }
+
+    /// Full explosion pose (`explosionModel` in `effects.ts`):
+    /// interpolated frame pair around `base_frame`, unclamped
+    /// alpha (the legacy [`Self::explosion_frame`] clamps), skin,
+    /// flag bits with the poly late-frame bit 32, and the sampled
+    /// light scaled by alpha.
+    pub fn explosion_pose(entry: &ExplosionEntry, now: f64) -> ExplosionPose {
+        let fraction = ((now * 1000.0).round() - (entry.start * 1000.0).round()) / 100.0;
+        let frame = fraction.floor().max(0.0) as i64;
+        let alpha = match entry.kind {
+            ExplosionKind::Flash => 1.0,
+            ExplosionKind::Misc => 1.0 - fraction / ((entry.frames - 1).max(1) as f64),
+            ExplosionKind::Poly => (16.0 - frame as f64) / 16.0,
+        };
+        let skin = match entry.kind {
+            ExplosionKind::Poly => {
+                if frame < 10 {
+                    frame >> 1
+                } else if frame < 13 {
+                    5
+                } else {
+                    6
+                }
+            }
+            _ => entry.skin,
+        };
+        let flags = entry.flags
+            | if entry.kind == ExplosionKind::Poly && frame >= 10 {
+                32
+            } else {
+                0
+            };
+        ExplosionPose {
+            origin: entry.origin,
+            angles: entry.angles,
+            path: entry.path.clone(),
+            frame: entry.base_frame + frame + 1,
+            previous_frame: entry.base_frame + frame,
+            back_lerp: 1.0 - (fraction - frame as f64),
+            alpha,
+            skin,
+            flags,
+            light: entry
+                .light_color
+                .map(|color| (entry.light_radius_value * alpha, color)),
+        }
     }
 
     /// Whether an explosion is live at `now`
@@ -1800,6 +1998,15 @@ impl ModelBatcher {
                 let (frame, alpha, skin) = Self::explosion_frame(entry, now);
                 (entry.origin, frame, alpha, skin)
             })
+            .collect()
+    }
+
+    /// Live explosion poses at `now` (`explosionModel` leg).
+    pub fn live_explosion_poses(&self, now: f64) -> Vec<ExplosionPose> {
+        self.explosions
+            .iter()
+            .filter(|entry| Self::explosion_alive(entry, now))
+            .map(|entry| Self::explosion_pose(entry, now))
             .collect()
     }
 

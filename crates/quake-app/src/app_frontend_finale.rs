@@ -7,25 +7,47 @@
 //! (`finale_stage_valid`, `finale_banner`, `finale_reveal_remaining`,
 //! `finale_start_y`, `same_presentation_owner`).
 //!
-//! Host remainders are trait seams with fail-closed errors: the Q1
-//! palette/`gfx/finale.lmp` provider plus `decodeQpic`/`indexedRenderImage`
-//! registration, `Q1MessageLocalization`, and the `Draw2D`/`SeatText`
-//! layout host stay with their owners. This module owns the live state
-//! (owner-scoped activation, banner cache, message reveal, revision
-//! guards) real behaviorally; a missing banner deactivates the overlay
-//! without failing the game, like TS.
+//! The banner `load` pipeline is live in [`LiveFinaleAssets`]: Q1
+//! family/palette validation, the `gfx/finale.lmp` open, the real
+//! `decode_qpic`, and the `indexedRenderImage` construction run here
+//! over the `quake-formats` kernels; the renderer image registry
+//! (`SceneImageRegistry`, `quake-render`) stays host-side behind
+//! [`FinaleContentHost::register_image`]. `Q1MessageLocalization`
+//! and the `Draw2D`/`SeatText` layout/draw calls likewise stay host
+//! seams. This module owns the live state (owner-scoped activation,
+//! banner cache, message reveal, state-identity and revision
+//! guards); a missing banner deactivates the overlay without
+//! failing the game, like TS.
 
 use std::collections::HashMap;
 
+use quake_contracts::content::{GameFamily, ResolvedResourceReferenceStripped};
 use quake_contracts::presentation::PresentationOwner;
+use quake_contracts::render::{
+    ImageLevel, Palette, PaletteTransparency, RenderImage, TextureFilter, TextureSampling,
+    TextureWrap,
+};
 use quake_contracts::session::{
     Q1Event, Q1IntermissionResult, SimulationPresentation, SimulationPresentationEvent,
 };
+use quake_formats::indexed::decode_qpic;
 
 use crate::scores::{
     finale_banner, finale_reveal_remaining, finale_stage_valid, finale_start_y,
     same_presentation_owner,
 };
+
+/// Mounted path of the banner picture (`"gfx/finale.lmp"` in TS).
+pub const FINALE_PICTURE_PATH: &str = "gfx/finale.lmp";
+/// `provider.family !== "q1" || provider.palette === null` in TS.
+pub const FINALE_REQUIRES_PALETTE: &str = "Quake finale requires its source palette";
+/// `picture === null` in TS.
+pub const FINALE_PICTURE_ABSENT: &str = "Quake finale picture is absent from selected content";
+/// `RangeError` from `indexedRenderImage` for a short palette.
+pub const FINALE_PALETTE_ENTRIES: &str = "A Quake palette requires 256 RGB entries";
+/// `RangeError` from `indexedRenderImage` for a level whose pixel
+/// count disagrees with its dimensions.
+pub const FINALE_LEVEL_MISMATCH: &str = "Indexed image dimensions do not match its indices";
 
 /// Prepared banner assets (`FinaleAssets` in TS).
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +62,137 @@ pub struct FinaleBanner {
 pub trait FinaleAssetsHost {
     fn load_banner(&mut self, content: &str) -> Result<FinaleBanner, String>;
     fn warn_once(&mut self, key: &str, message: &str);
+}
+
+/// Provider facts `SourceFinale.load` reads from
+/// `assets.provider(content)` in TS: the content family and its
+/// decoded palette (`None` when the family has none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinaleProvider {
+    pub family: GameFamily,
+    pub palette: Option<Palette>,
+}
+
+/// An opened mounted picture (`provider.mounts.open(...)` result in
+/// TS): raw bytes plus the resolved-resource reference the banner
+/// registration is sourced from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalePicture {
+    pub bytes: Vec<u8>,
+    pub reference: ResolvedResourceReferenceStripped,
+}
+
+/// Content host for the live `load` pipeline in [`LiveFinaleAssets`]:
+/// the `ApplicationAssets` provider lookup, its mounts, and the
+/// renderer image registry. A provider error rejects the load (and
+/// `prepare` deactivates the overlay), like the TS `await`.
+pub trait FinaleContentHost {
+    /// `await assets.provider(content)` in TS.
+    fn provider(&mut self, content: &str) -> Result<FinaleProvider, String>;
+    /// `await provider.mounts.open(path)` in TS; `None` is absent.
+    fn open_picture(&mut self, content: &str, path: &str) -> Option<FinalePicture>;
+    /// `assets.images.register(name, image, sampling, source)` in
+    /// TS; returns the renderer's image handle for
+    /// [`FinaleBanner::image`].
+    fn register_image(
+        &mut self,
+        name: &str,
+        image: RenderImage,
+        sampling: TextureSampling,
+        reference: &ResolvedResourceReferenceStripped,
+    ) -> String;
+}
+
+/// Live `ApplicationAssets` for the finale: runs the TS `load` body
+/// (Q1 family/palette gate, `gfx/finale.lmp` open, `decodeQpic`,
+/// `indexedRenderImage` with index-255 transparency, clamp/nearest
+/// registration) over a [`FinaleContentHost`]. `assets.warnOnce`
+/// stays with the assets owner, supplied as a closure here.
+pub struct LiveFinaleAssets<H, W>
+where
+    H: FinaleContentHost,
+    W: FnMut(&str, &str),
+{
+    host: H,
+    warn_once: W,
+}
+
+impl<H, W> LiveFinaleAssets<H, W>
+where
+    H: FinaleContentHost,
+    W: FnMut(&str, &str),
+{
+    pub fn new(host: H, warn_once: W) -> Self {
+        Self { host, warn_once }
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+}
+
+impl<H, W> FinaleAssetsHost for LiveFinaleAssets<H, W>
+where
+    H: FinaleContentHost,
+    W: FnMut(&str, &str),
+{
+    fn load_banner(&mut self, content: &str) -> Result<FinaleBanner, String> {
+        let provider = self.host.provider(content)?;
+        if provider.family != GameFamily::Q1 || provider.palette.is_none() {
+            return Err(FINALE_REQUIRES_PALETTE.to_string());
+        }
+        let palette = provider.palette.expect("palette checked above");
+        let picture = self
+            .host
+            .open_picture(content, FINALE_PICTURE_PATH)
+            .ok_or_else(|| FINALE_PICTURE_ABSENT.to_string())?;
+        let decoded = decode_qpic(&picture.bytes, FINALE_PICTURE_PATH)
+            .map_err(|error| error.to_string())?;
+        if palette.colors.len() != 768 {
+            return Err(FINALE_PALETTE_ENTRIES.to_string());
+        }
+        if decoded.width == 0
+            || decoded.height == 0
+            || decoded.indices.len() != decoded.width * decoded.height
+        {
+            return Err(FINALE_LEVEL_MISMATCH.to_string());
+        }
+        let level = ImageLevel {
+            width: decoded.width as i32,
+            height: decoded.height as i32,
+            pixels: decoded.indices,
+        };
+        let image = RenderImage::Indexed8 {
+            levels: vec![level],
+            palette,
+            transparency: PaletteTransparency::Index { index: 255 },
+            fullbright: None,
+            translation: None,
+        };
+        let sampling = TextureSampling {
+            wrap: TextureWrap::Clamp,
+            filter: TextureFilter::Nearest,
+        };
+        let handle = self.host.register_image(
+            FINALE_PICTURE_PATH,
+            image,
+            sampling,
+            &picture.reference,
+        );
+        Ok(FinaleBanner {
+            width: decoded.width as u64,
+            height: decoded.height as u64,
+            image: handle,
+        })
+    }
+
+    fn warn_once(&mut self, key: &str, message: &str) {
+        (self.warn_once)(key, message);
+    }
 }
 
 /// Localization seam (`Q1MessageLocalization` in TS). The default
@@ -58,6 +211,10 @@ pub trait FinaleDrawSink {
 }
 
 struct FinaleState {
+    /// State-object identity (`this.state === state` in TS): every
+    /// activation mints a fresh id, so a replacement state for the
+    /// same content never satisfies a guard captured before it.
+    id: u64,
     owner: Option<PresentationOwner>,
     content: String,
     source_text: String,
@@ -79,6 +236,7 @@ where
     prepared: Option<FinaleBanner>,
     message: String,
     revision: u64,
+    next_state_id: u64,
 }
 
 impl<A, M> SourceFinale<A, M>
@@ -95,6 +253,7 @@ where
             prepared: None,
             message: String::new(),
             revision: 0,
+            next_state_id: 0,
         }
     }
 
@@ -137,7 +296,9 @@ where
                 }
                 SimulationPresentationEvent::Q1Level { event } => {
                     if let Q1IntermissionResult::Finale { text, .. } = event {
+                        self.next_state_id += 1;
                         self.state = Some(FinaleState {
+                            id: self.next_state_id,
                             owner: source.owner.clone(),
                             content: source.content.clone(),
                             source_text: text.clone(),
@@ -149,7 +310,9 @@ where
                 SimulationPresentationEvent::Q1 { event } => {
                     if let Q1Event::Finale { text, stage } = event {
                         if finale_stage_valid(*stage) {
+                            self.next_state_id += 1;
                             self.state = Some(FinaleState {
+                                id: self.next_state_id,
                                 owner: source.owner.clone(),
                                 content: source.content.clone(),
                                 source_text: text.clone(),
@@ -174,13 +337,16 @@ where
     }
 
     /// `prepare` in TS: banner first (decoration: failure warns once
-    /// and deactivates), then localized text under revision guards.
+    /// and deactivates the captured state only), then localized text
+    /// under state-identity and revision guards.
     pub fn prepare(&mut self) {
         let Some(state) = &self.state else {
             return;
         };
         let revision = self.revision;
+        let state_id = state.id;
         let content = state.content.clone();
+        let source_text = state.source_text.clone();
         let prepared = match self.load(&content) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -188,27 +354,15 @@ where
                     &format!("finale:{content}"),
                     &format!("Finale unavailable: {error}\n"),
                 );
-                if self
-                    .state
-                    .as_ref()
-                    .is_some_and(|state| state.content == content)
-                {
+                if self.state.as_ref().is_some_and(|state| state.id == state_id) {
                     self.state = None;
                 }
                 return;
             }
         };
-        let source_text = self
-            .state
-            .as_ref()
-            .map(|state| state.source_text.clone())
-            .unwrap_or_default();
         let message = self.messages.resolve(&content, &source_text);
         if self.revision != revision
-            || self
-                .state
-                .as_ref()
-                .is_none_or(|state| state.content != content)
+            || self.state.as_ref().is_none_or(|state| state.id != state_id)
         {
             return;
         }
@@ -249,7 +403,7 @@ where
             let width = draw.measure(&line, scale);
             let x = ((draw.width() - width) / 2.0).trunc();
             draw.draw_text(&line, scale, x, y, remaining);
-            remaining -= line.len() as i64;
+            remaining -= line.chars().count() as i64;
             if remaining <= 0 {
                 break;
             }
