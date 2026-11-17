@@ -13,13 +13,19 @@
 //! create/publish/retain/prepare/command-routing lifecycle over the
 //! `native_mod_presentation` checkpoint, `component_bodies`,
 //! `app_component_scene` and `scene_publication` seams plus the
-//! `scores` ring/identity kernels.
+//! `scores` ring/identity kernels. The per-frame source context
+//! (`context` in TS: backward-time gate, qvm-scene publication
+//! selection with one-time baseline capture, and scene clock
+//! alignment) is ported over `app_component_scene`.
 
 use std::collections::{HashMap, HashSet};
 
 use quake_content::q3_refdef::RDF_NOWORLDMODEL;
 use quake_foundation::{EventCursor, EventRing};
 
+use crate::app_component_scene::{
+    select_component_scene, ComponentSceneContext, ComponentSceneSource,
+};
 use crate::component_bodies::ComponentBody;
 use crate::scores;
 
@@ -77,6 +83,43 @@ pub struct ModCheckpoint {
     pub commands: Vec<String>,
 }
 
+/// Admitted gameplay snapshot publication (`source.scene?.()` in TS):
+/// the current scene source plus its optional one-time baseline.
+#[derive(Clone, Copy, Debug)]
+pub struct ModScenePublication<'a> {
+    pub current: &'a ComponentSceneSource,
+    pub baseline: Option<&'a ComponentSceneSource>,
+}
+
+/// Source context inputs (`source.context(viewer)` facts plus the
+/// clock and view callbacks in TS `context`). `snapshot_server_time`
+/// is `None` when the source has no context for the viewer.
+#[derive(Clone, Debug)]
+pub struct ModContextInput<'a> {
+    pub source_generation: i64,
+    pub viewer_live: bool,
+    pub snapshot_server_time: Option<f64>,
+    pub direct_scene: Option<ComponentSceneContext>,
+    pub publication: Option<ModScenePublication<'a>>,
+    pub clock_now: f64,
+    pub view_origin: [f64; 3],
+    pub view_axis: Option<[[f64; 3]; 3]>,
+}
+
+/// Assembled per-frame context (TS `context` result facts).
+/// `time_ms` is the qvm-scene `timeMilliseconds`; other runtimes use
+/// `server_time` (TS `timeMilliseconds ?? snapshot.serverTime`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModContext {
+    pub server_time: f64,
+    pub frame_time_ms: f64,
+    pub time_ms: Option<f64>,
+    pub scene: Option<ComponentSceneContext>,
+    pub scene_baseline: Option<ComponentSceneContext>,
+    pub view_origin: [f64; 3],
+    pub view_axis: Option<[[f64; 3]; 3]>,
+}
+
 /// One component cgame instance (`ApplicationModPresentation`).
 pub struct ApplicationModPresentation {
     /// Source generation this instance is bound to.
@@ -108,6 +151,9 @@ pub struct ApplicationModPresentation {
     captured_bodies: Vec<ComponentBody>,
     captured_scene: bool,
     registered_commands: HashSet<String>,
+    runtime: String,
+    scene_context: Option<ComponentSceneContext>,
+    scene_baseline: Option<ComponentSceneContext>,
 }
 
 impl ApplicationModPresentation {
@@ -143,7 +189,28 @@ impl ApplicationModPresentation {
             captured_bodies: Vec::new(),
             captured_scene: false,
             registered_commands: HashSet::new(),
+            runtime: String::new(),
+            scene_context: None,
+            scene_baseline: None,
         }
+    }
+
+    /// Bind the prepared declaration runtime (`qvm-scene` /
+    /// `qvm-player-events`); the host supplies it at construction
+    /// like TS `options.source.prepared.declaration.runtime`.
+    pub fn set_runtime(&mut self, runtime: &str) {
+        self.runtime = runtime.to_string();
+    }
+
+    /// Selected scene context (`sceneContext` in TS), once a
+    /// qvm-scene `context` call has admitted one.
+    pub fn scene_context(&self) -> Option<&ComponentSceneContext> {
+        self.scene_context.as_ref()
+    }
+
+    /// One-time baseline scene (`sceneBaseline` in TS).
+    pub fn scene_baseline(&self) -> Option<&ComponentSceneContext> {
+        self.scene_baseline.as_ref()
     }
 
     /// `owns`: same source, same prepared, same owner, same
@@ -192,6 +259,92 @@ impl ApplicationModPresentation {
         self.previous_frame_time.unwrap_or(server_time)
     }
 
+    /// Assemble the per-frame source context (TS `context`):
+    /// backward-time gate for `qvm-player-events`, and for
+    /// `qvm-scene` the publication/baseline selection plus scene
+    /// clock alignment (`sceneTimeOffset ??=` and the truncated
+    /// max of scene, previous-frame and aligned clock times).
+    pub fn context(&mut self, input: ModContextInput<'_>) -> Result<ModContext, String> {
+        self.assert_current(input.source_generation, input.viewer_live)?;
+        let snapshot_server_time = input.snapshot_server_time.ok_or_else(|| {
+            "Component presentation viewer has no original source context".to_string()
+        })?;
+        let frame_time_ms = match self.previous_frame_time {
+            None => 0.0,
+            Some(previous) => snapshot_server_time - previous,
+        };
+        if frame_time_ms < 0.0 && self.runtime == "qvm-player-events" {
+            return Err("Component presentation source time moved backward".to_string());
+        }
+        if self.runtime == "qvm-scene" {
+            // TS only queries the publication when the source
+            // context carries no direct scene.
+            let publication = if input.direct_scene.is_none() {
+                input.publication
+            } else {
+                None
+            };
+            if input.direct_scene.is_none() && publication.is_none() {
+                return Err(
+                    "Scene cgame requires an admitted gameplay entity snapshot source"
+                        .to_string(),
+                );
+            }
+            if let Some(scene) = input.direct_scene {
+                self.scene_context = Some(scene);
+            } else if let Some(publication) = publication {
+                let stale = self
+                    .scene_context
+                    .as_ref()
+                    .map(|scene| scene.revision)
+                    != Some(publication.current.revision);
+                if stale {
+                    if self.scene_baseline.is_none() {
+                        if let Some(baseline) = publication.baseline {
+                            self.scene_baseline =
+                                Some(select_component_scene(baseline, &self.viewer)?);
+                        }
+                    }
+                    self.scene_context =
+                        Some(select_component_scene(publication.current, &self.viewer)?);
+                }
+            }
+            let scene = self
+                .scene_context
+                .clone()
+                .ok_or_else(|| "Component scene context is unavailable".to_string())?;
+            let server_time = scene.server_time as f64;
+            let offset = *self
+                .scene_time_offset
+                .get_or_insert(server_time - input.clock_now);
+            let time_ms = server_time
+                .max(self.previous_frame_time.unwrap_or(server_time))
+                .max(input.clock_now + offset)
+                .trunc();
+            return Ok(ModContext {
+                server_time: snapshot_server_time,
+                frame_time_ms: match self.previous_frame_time {
+                    None => 0.0,
+                    Some(previous) => time_ms - previous,
+                },
+                time_ms: Some(time_ms),
+                scene: Some(scene),
+                scene_baseline: self.scene_baseline.clone(),
+                view_origin: input.view_origin,
+                view_axis: input.view_axis,
+            });
+        }
+        Ok(ModContext {
+            server_time: snapshot_server_time,
+            frame_time_ms,
+            time_ms: None,
+            scene: input.direct_scene,
+            scene_baseline: None,
+            view_origin: input.view_origin,
+            view_axis: input.view_axis,
+        })
+    }
+
     /// Admit a HUD-visible scene (`output.scene` HUD gate): HUD scenes
     /// must carry `RDF_NOWORLDMODEL`.
     pub fn admit_hud_scene(&mut self, render_flags: i32) -> Result<(), String> {
@@ -209,8 +362,9 @@ impl ApplicationModPresentation {
     }
 
     /// Admit a HUD framebuffer command: only `set-color` /
-    /// `stretch-pic`; `set-color` also updates the HUD color and emits
-    /// the color lead-in (TS `output.command`).
+    /// `stretch-pic`; `set-color` updates the HUD color, any other
+    /// admitted command is preceded by a `set-color` lead-in with
+    /// the current HUD color (TS `output.command`).
     pub fn admit_hud_command(&mut self, kind: &str, color: [f64; 4]) -> Result<(), String> {
         if !self.has_hud {
             return Ok(());
@@ -220,6 +374,7 @@ impl ApplicationModPresentation {
         }
         if kind == "set-color" {
             self.hud_color = color;
+        } else {
             self.pending_hud.admit(OverlaySubmission::Command {
                 kind: "set-color".to_string(),
                 color: self.hud_color,
