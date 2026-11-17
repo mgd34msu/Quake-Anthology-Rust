@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Q1 decoy monster.
 //! Port of `src/content/q1/missionpacks/monsters/decoy.ts`
-//! (`decoyDefinition`): spec constants and walk cycler.
+//! (`decoyDefinition`): spec constants, walk cycler, and the live
+//! `setup`/`spawn`/`becomeDecoy` bodies.
 
 /// `decoyDefinition` spec constants.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +28,9 @@ pub const DECOY_SPEC: DecoySpec = DecoySpec {
 
 /// Decoy view offset.
 pub const DECOY_VIEW_OFFSET: [f64; 3] = [0.0, 0.0, 22.0];
+
+/// Decoy hull bounds (`helpers.ts` `hullBounds`, `setup`/`spec.bounds`).
+pub const DECOY_BOUNDS: ([f64; 3], [f64; 3]) = ([-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]);
 
 /// Walk cycler: frames 12 + walk, wrapping at 5.
 pub fn decoy_walk_frame(walkframe: i64) -> i64 {
@@ -149,6 +153,122 @@ pub fn decoy_pain_live(game: &mut Q1EntityServices, token: u64) {
 /// `decoy.ts` die wrapper: hold the stand pose.
 pub fn decoy_die_live(game: &mut Q1EntityServices, token: u64) {
     decoy_pain_live(game, token);
+}
+
+/// `play` for the spawn/become legs: frame word plus the 0.1s
+/// `hipnotic:monster_frame` think TS `BaseMonster::play` schedules.
+fn play_d(game: &mut Q1EntityServices, token: u64, frame: &str) {
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("pack.frame".to_string(), frame.to_string());
+    }
+    emit_d(game, "frame", frame, Some(token));
+    game.schedule(token, 0.1, "hipnotic:monster_frame");
+}
+
+/// `decoy.ts` `setup`: player model/hull/view offset, pinned health,
+/// first player's colormap.
+pub fn decoy_setup_live(game: &mut Q1EntityServices, token: u64) {
+    let colormap = game
+        .entities
+        .iter()
+        .map(|e| e.token)
+        .find(|t| game.host.is_player(*t))
+        .and_then(|t| game.entity(t))
+        .map(|p| p.number("colormap"))
+        .unwrap_or(0.0);
+    if let Some(a) = game.entity_mut(token) {
+        a.model = "progs/player.mdl".to_string();
+        a.bounds_min = DECOY_BOUNDS.0;
+        a.bounds_max = DECOY_BOUNDS.1;
+        a.fields.insert("view_ofs".to_string(), "0 0 22".to_string());
+        a.solid = "slidebox".to_string();
+        a.movement = "step".to_string();
+        a.max_health = DECOY_SPEC.health as f64;
+        a.fields.insert("colormap".to_string(), format!("{}", f32d(colormap)));
+    }
+    game.set_health(token, DECOY_SPEC.health as f64);
+}
+
+/// `decoy.ts` `spawn`: `setup`, framework body, view-offset re-pin.
+/// The trailing `totalMonsters--` has no counter on `Q1EntityServices`
+/// (host seam remainder, as in `q1_missionpack_species_live`).
+pub fn decoy_spawn_live(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    decoy_setup_live(game, token);
+    let spec = crate::q1_missionpack_species_live::species_by_classname("monster_decoy")
+        .ok_or_else(|| "Unknown mission pack monster monster_decoy".to_string())?;
+    crate::q1_missionpack_species_live::spawn_default(game, token, spec)?;
+    if let Some(a) = game.entity_mut(token) {
+        a.fields.insert("view_ofs".to_string(), "0 0 22".to_string());
+    }
+    Ok(())
+}
+
+/// `decoy.ts` `becomeDecoy`: create a decoy at `origin` routed to
+/// `target`. The `runtime.monsters` registry and the world
+/// `references` `ActorId` map have no in-crate home; the world leg
+/// records the token in the world actor's `hipdecoy` field.
+pub fn become_decoy_live(game: &mut Q1EntityServices, target: &str, origin: [f64; 3]) -> Result<u64, String> {
+    let token = game.create("monster_decoy", None, None);
+    if let Some(world) = game.world_token {
+        if let Some(a) = game.entity_mut(world) {
+            a.fields.insert("hipdecoy".to_string(), token.to_string());
+        }
+    }
+    decoy_setup_live(game, token);
+    if let Some(a) = game.entity_mut(token) {
+        a.origin = origin;
+        a.target = target.to_string();
+        a.monster_path = target.to_string();
+        a.fields.insert("pack.path".to_string(), target.to_string());
+        a.damageable = true;
+        a.aimed_damage = true;
+        a.ideal_yaw = a.angles[1];
+        if a.yaw_speed == 0.0 {
+            a.yaw_speed = 20.0;
+        }
+        a.use_ = Some("hipnotic:monster_use".to_string());
+        a.movement_flags |= 32;
+    }
+    let destination = game.find(target).into_iter().next();
+    if !target.is_empty() {
+        match destination {
+            Some(dest) => {
+                if let Some(a) = game.entity_mut(token) {
+                    a.fields.insert("goalentity".to_string(), dest.to_string());
+                    a.fields.insert("movetarget".to_string(), dest.to_string());
+                }
+            }
+            None => {
+                if let Some(a) = game.entity_mut(token) {
+                    a.fields.remove("goalentity");
+                    a.fields.remove("movetarget");
+                }
+            }
+        }
+        let dest_origin = destination
+            .and_then(|d| game.entity(d))
+            .map(|e| e.origin)
+            .or_else(|| game.world_token.and_then(|w| game.entity(w)).map(|e| e.origin))
+            .unwrap_or([0.0; 3]);
+        let yaw = crate::q1_types::yaw_for(crate::q1_types::vsub(dest_origin, origin));
+        if let Some(a) = game.entity_mut(token) {
+            a.ideal_yaw = yaw;
+        }
+        if destination.map(|d| game.classname(d)).as_deref() == Some("path_corner") {
+            play_d(game, token, "decoy_walk1");
+        } else if let Some(a) = game.entity_mut(token) {
+            a.monster_pause_until = 99999999.0;
+        }
+        play_d(game, token, "decoy_stand1");
+    } else {
+        if let Some(a) = game.entity_mut(token) {
+            a.monster_pause_until = 99999999.0;
+        }
+        play_d(game, token, "decoy_stand1");
+    }
+    let next_think = game.entity(token).map(|e| e.next_think).unwrap_or(0.0);
+    game.schedule(token, next_think - game.time + game.host.random() * 0.5, "hipnotic:monster_frame");
+    Ok(token)
 }
 
 #[cfg(test)]
