@@ -17,22 +17,12 @@ use std::sync::{Mutex, OnceLock};
 /// `DEMO_FILE = /\.(dem|qwd|dm2|mvd|dm_\d+)$/i`.
 pub fn is_demo_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".dem") || lower.ends_with(".qwd") || lower.ends_with(".dm2") || lower.ends_with(".mvd") {
-        return true;
-    }
-    if let Some(rest) = lower.strip_suffix(".dm_") {
-        return !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit());
-    }
-    // `.dm_<digits>` at end (case insensitive). The strip above handles
-    // the literal suffix; the full pattern is `\.(dem|...)` with extension.
-    // e.g. `demo.dm_1` or `x.dm_123.DEM` already handled; `dm_123` alone needs dot.
-    if let Some(pos) = lower.rfind(".dm_") {
-        let after = &lower[pos + 4..];
-        if !after.is_empty() && after.chars().all(|ch| ch.is_ascii_digit()) {
-            return true;
-        }
-    }
-    false
+    let Some(dot) = lower.rfind('.') else { return false };
+    let extension = &lower[dot + 1..];
+    matches!(extension, "dem" | "qwd" | "dm2" | "mvd")
+        || extension
+            .strip_prefix("dm_")
+            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// `isMissingFile` in `src/content/mounts/paths.ts`: ENOENT or ENOTDIR.
@@ -45,6 +35,7 @@ pub fn is_missing_file(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(20)
 }
 
+#[cfg(test)]
 fn is_missing_io(error: std::io::Error) -> bool {
     is_missing_file(&error)
 }
@@ -61,11 +52,7 @@ pub fn files(directory: &Path) -> Result<Vec<String>, String> {
         let entry = entry.map_err(|error| error.to_string())?;
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
         if file_type.is_file() {
-            if let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) {
-                names.push(name);
-            } else if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
+            names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
     Ok(names)
@@ -235,8 +222,8 @@ fn native_layout_for_product(
     product: &MigrationProduct,
     home: &str,
     redirect: Option<&str>,
+    reads_redirect: bool,
 ) -> Option<quake_persistence::native_config_layout::NativeConfigLayout> {
-    let reads_redirect = redirect.is_some();
     let config_product = quake_persistence::native_config_layout::NativeConfigProduct {
         family: product.expectation.family.clone(),
         edition: product.expectation.edition.clone(),
@@ -246,26 +233,35 @@ fn native_layout_for_product(
     quake_persistence::native_config_layout::native_config_layout(&config_product, home, redirect, reads_redirect)
 }
 
-/// `stockNativeConfig` for the single-product chain the migration uses:
-/// `catalog.product(engineBehavior)`, walk `baseProduct` until null, require
-/// every component in the chain. The migration calls it with `[product.id]`
-/// so the chain check is trivially satisfied; we still walk it for fidelity.
+/// `stockNativeConfig` (without `layers`, which the migration never
+/// passes): `catalog.product(engineBehavior)`, walk `baseProduct` until
+/// null, require every component in the chain. The migration calls it
+/// with `[product.id]` so the chain check is trivially satisfied; we
+/// still walk it for fidelity. An unknown product in the chain is the
+/// TS `catalog.product` throw (`Unknown requested content or mod: …`),
+/// returned as `Err`; a cycle, a missing component, or a null layout
+/// is the TS `null`, returned as `Ok(None)`. `redirect` is the raw
+/// `nativeConfigRoot`: like the TS, the write redirect is resolved
+/// here and `readsRedirect` is `redirect !== undefined`, not whether
+/// the resolved redirect is present.
 pub fn stock_native_config(
     catalog: &MigrationCatalog,
     engine_behavior: &str,
     components: &[&str],
     home: &str,
     redirect: Option<&str>,
-) -> Option<quake_persistence::native_config_layout::NativeConfigLayout> {
+) -> Result<Option<quake_persistence::native_config_layout::NativeConfigLayout>, String> {
     // Build the base-product chain.
     let mut chain: HashSet<String> = HashSet::new();
     let mut current = engine_behavior.to_string();
     loop {
         if chain.contains(&current) {
-            return None;
+            return Ok(None);
         }
         chain.insert(current.clone());
-        let product = catalog.product(&current)?;
+        let product = catalog
+            .product(&current)
+            .ok_or_else(|| format!("Unknown requested content or mod: {current}"))?;
         match &product.base_product {
             Some(base) => current = base.clone(),
             None => break,
@@ -273,13 +269,14 @@ pub fn stock_native_config(
     }
     for component in components {
         if !chain.contains(*component) {
-            return None;
+            return Ok(None);
         }
     }
-    let selected = catalog.product(engine_behavior)?;
-    let mut prod = MigrationProduct::clone(selected);
-    prod.loose_root = selected.loose_root.clone();
-    native_layout_for_product(&prod, home, redirect)
+    let selected = catalog
+        .product(engine_behavior)
+        .ok_or_else(|| format!("Unknown requested content or mod: {engine_behavior}"))?;
+    let resolved = quake_content::catalog_index::game_write_redirect(redirect, &catalog.corpus_root);
+    Ok(native_layout_for_product(selected, home, resolved.as_deref(), redirect.is_some()))
 }
 
 /// `migrateNativeData` in TS (sync `std::fs` form).
@@ -303,7 +300,7 @@ pub fn migrate_native_data(
         options.native_config_root.as_deref(),
         &catalog.corpus_root,
     );
-    let key = format!("{:?}\0{}", user_root, redirect.clone().unwrap_or_default());
+    let key = format!("{}\0{}", user_root.to_string_lossy(), redirect.unwrap_or_default());
     if done_contains(&key) {
         return Ok(());
     }
@@ -320,7 +317,15 @@ pub fn migrate_native_data(
         if !product.installed {
             continue;
         }
-        let native = stock_native_config(catalog, &product.id, &[&product.id], home, redirect.as_deref());
+        // Outside the per-product `try` in TS: an unknown product in the
+        // base chain aborts the whole migration, `null` skips the product.
+        let native = stock_native_config(
+            catalog,
+            &product.id,
+            &[&product.id],
+            home,
+            options.native_config_root.as_deref(),
+        )?;
         let Some(native) = native else { continue };
         let store = product
             .user_content_root
@@ -406,19 +411,24 @@ pub fn migrate_native_data(
                 if header.content != product_id {
                     continue;
                 }
-                // A slot name the original refuses stays where it is.
+                // A slot name the original refuses stays where it is:
+                // the TS `layout.locate(name)` throws only for the Q2
+                // layouts, whose slot paths run through
+                // `q2SaveSlotName` (`current`, separators, `..`, empty,
+                // overlong). Every other layout's `locate` is a plain
+                // `withExtension` join and never throws, so no name is
+                // refused there. The Rust `locate` is infallible, so run
+                // the Q2 validation here where the TS `try/catch` sits.
                 let slot = file_name;
-                if slotted_invalid(slot) {
+                if matches!(
+                    layout.original,
+                    Some(
+                        crate::native_saves::NativeSaveOriginal::Q2Folder
+                            | crate::native_saves::NativeSaveOriginal::Q2Pak
+                    )
+                ) && quake_persistence::q2_slot_name::q2_save_slot_name(slot).is_err()
+                {
                     continue;
-                }
-                // Q2 save slot validation mirrors `layout.locate` throwing.
-                if let Err(_invalid) = quake_persistence::q2_slot_name::q2_save_slot_name(slot) {
-                    // For q1/q3 the locate is just `withExtension` and never
-                    // invalid; for q2 it validates the slot. We already
-                    // checked `current`/separator below, so only q2 needs this.
-                    if expectation.family == "q2" {
-                        continue;
-                    }
                 }
                 let target = layout.locate(slot);
                 // `moveInto` never overwrites a different-sized destination.
@@ -436,18 +446,6 @@ pub fn migrate_native_data(
         }
     }
     Ok(())
-}
-
-/// Is `name` a refused slot name (`current` or one with a path separator)?
-/// Mirrors the `layout.locate` throw the TS catches.
-fn slotted_invalid(name: &str) -> bool {
-    if name.to_ascii_lowercase() == "current" || name.to_ascii_lowercase().strip_suffix(".sav").map(|s| s.to_ascii_lowercase()) == Some("current".to_string()) {
-        return true;
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return true;
-    }
-    name == "current" || name.eq_ignore_ascii_case("current.sav")
 }
 
 #[cfg(test)]
