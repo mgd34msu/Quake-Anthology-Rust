@@ -123,7 +123,7 @@ pub struct Q1DamageEnv<'a> {
     pub ctx: Option<&'a mut Q1AddonContext>,
     pub runes: Option<&'a mut RogueRunes>,
     pub teams: Option<&'a RogueTeams>,
-    pub players: Option<&'a MissionPackPlayers>,
+    pub players: Option<&'a mut MissionPackPlayers>,
     pub gamecfg: i32,
 }
 
@@ -154,7 +154,7 @@ impl<'a> Q1DamageEnv<'a> {
         self
     }
 
-    pub fn with_players(mut self, players: &'a MissionPackPlayers) -> Self {
+    pub fn with_players(mut self, players: &'a mut MissionPackPlayers) -> Self {
         self.players = Some(players);
         self
     }
@@ -328,7 +328,10 @@ impl Q1DamageSourceEffects {
         } else {
             f(amount)
         };
-        self.after_quad(env, req, scaled)
+        match self.after_quad(env, req, scaled) {
+            Q1DamagePrep::Continue(value) => Q1DamagePrep::Continue(f(value)),
+            Q1DamagePrep::Cancel => Q1DamagePrep::Cancel,
+        }
     }
 }
 
@@ -362,6 +365,11 @@ fn attacker_weapon(env: &Q1DamageEnv<'_>, req: &Q1DamageRequest) -> Option<Strin
 /// Lightning by bare or item id (`lightning` / `q1:weapon/lightning`).
 fn is_lightning(weapon: Option<&str>) -> bool {
     matches!(weapon, Some("lightning") | Some("q1:weapon/lightning"))
+}
+
+/// MG3 laser by bare or item id (`mg3:laser` / `q1:weapon/mg3:laser`).
+fn is_mg3_laser(weapon: Option<&str>) -> bool {
+    matches!(weapon, Some("mg3:laser") | Some("q1:weapon/mg3:laser"))
 }
 
 /// Bare weapon for the missionpack live gate (`q1:weapon/` stripped).
@@ -586,7 +594,7 @@ fn mg3_final_after_armor(
         return Some(take);
     }
     let weapon = attacker_weapon(env, req);
-    if is_lightning(weapon.as_deref()) || weapon.as_deref() == Some("mg3:laser") {
+    if is_lightning(weapon.as_deref()) || is_mg3_laser(weapon.as_deref()) {
         Some(take)
     } else {
         Some(f(take * f(0.8)))
@@ -630,7 +638,14 @@ fn mg3_lava_man_after_armor(
         return Some(take);
     }
     let weapon = attacker_weapon(env, req);
-    let scale = crate::q1_addon_heavy::lavaman_damage_scale(weapon.as_deref());
+    let weapon_ref = if is_lightning(weapon.as_deref()) {
+        Some("lightning")
+    } else if is_mg3_laser(weapon.as_deref()) {
+        Some("mg3:laser")
+    } else {
+        weapon.as_deref()
+    };
+    let scale = crate::q1_addon_heavy::lavaman_damage_scale(weapon_ref);
     Some(f(take * f(scale)))
 }
 
@@ -776,42 +791,88 @@ fn shield_hit_angle(env: &Q1DamageEnv<'_>, req: &Q1DamageRequest) -> (String, f6
     (classname, hit)
 }
 
-/// Wetsuit cancels, shield scales; other hits pass through.
+/// Wetsuit cancels; the empathy sound plays; a frontal shield hit
+/// scales and runs `shieldHit`. Other hits pass through.
 fn missionpack_player_before_quad(
     env: &mut Q1DamageEnv<'_>,
     req: &Q1DamageRequest,
     amount: f64,
 ) -> Option<Q1DamagePrep> {
-    let players = env.players.as_deref()?;
-    if !env.game.host.is_player(req.target) {
-        return Some(Q1DamagePrep::Continue(amount));
-    }
-    if players.pack == "rogue" {
-        // The shield branch needs a live inflictor body; without one
-        // (or without either body) the effect passes through.
-        if req.inflictor.is_none()
-            || env.game.entity(req.inflictor.unwrap_or(0)).is_none()
-            || env.game.entity(req.target).is_none()
-        {
+    // Immutable phase: pack gates, shield geometry, delegate verdict.
+    let (result, shield_blocked, empathy_sound) = {
+        let players = env.players.as_deref()?;
+        if !env.game.host.is_player(req.target) {
             return Some(Q1DamagePrep::Continue(amount));
         }
+        if players.pack == "rogue" {
+            // The shield branch needs a live inflictor body; without one
+            // (or without either body) the effect passes through.
+            if req.inflictor.is_none()
+                || env.game.entity(req.inflictor.unwrap_or(0)).is_none()
+                || env.game.entity(req.target).is_none()
+            {
+                return Some(Q1DamagePrep::Continue(amount));
+            }
+        }
+        let (inflictor_classname, hit_angle) = shield_hit_angle(env, req);
+        let weapon = bare_weapon(req.weapon.as_deref());
+        let result = match crate::q1_mp_player::missionpack_before_quad_live(
+            env.game,
+            players,
+            req.target,
+            amount,
+            &req.death_type,
+            &weapon,
+            &req.delivery,
+            &inflictor_classname,
+            hit_angle,
+        ) {
+            crate::q1_mp_player::QuadLive::Cancel => Q1DamagePrep::Cancel,
+            crate::q1_mp_player::QuadLive::Continue(value) => Q1DamagePrep::Continue(value),
+        };
+        // TS `MissionPackPlayers.beforeQuad` side effects the pure
+        // delegate cannot run: `shieldHit` on a blocked hit (rogue)
+        // and the empathy sound on any uncancelled hit (hipnotic).
+        let target_number = |key: &str| {
+            env.game
+                .entity(req.target)
+                .map(|entity| entity.number(key))
+                .unwrap_or(0.0)
+        };
+        let shield_blocked = players.pack == "rogue"
+            && target_number("powerup:rogue:shield") != 0.0
+            && players.shield_scale(&inflictor_classname, hit_angle).is_some();
+        let empathy_sound = players.pack == "hipnotic"
+            && matches!(result, Q1DamagePrep::Continue(_))
+            && target_number("powerup:hipnotic:empathy") != 0.0
+            && target_number("hipnotic:empathy-sound") < env.game.time;
+        (result, shield_blocked, empathy_sound)
+    };
+    if shield_blocked {
+        if let Some(players) = env.players.as_deref_mut() {
+            crate::q1_mp_player::missionpack_shield_hit_live(&mut *env.game, players, req.target);
+        }
     }
-    let (inflictor_classname, hit_angle) = shield_hit_angle(env, req);
-    let weapon = bare_weapon(req.weapon.as_deref());
-    match crate::q1_mp_player::missionpack_before_quad_live(
-        env.game,
-        players,
-        req.target,
-        amount,
-        &req.death_type,
-        &weapon,
-        &req.delivery,
-        &inflictor_classname,
-        hit_angle,
-    ) {
-        crate::q1_mp_player::QuadLive::Cancel => Some(Q1DamagePrep::Cancel),
-        crate::q1_mp_player::QuadLive::Continue(value) => Some(Q1DamagePrep::Continue(value)),
+    if empathy_sound {
+        env.game.host.emit(&Q1HostEvent {
+            kind: "sound".to_string(),
+            detail: "hipitems/empathy2.wav".to_string(),
+            token: Some(req.target),
+            at: env
+                .game
+                .entity(req.target)
+                .map(|entity| entity.origin)
+                .unwrap_or([0.0, 0.0, 0.0]),
+        });
+        let until = env.game.time + 0.5;
+        crate::q1_hipnotic_live::set_mission_number(
+            &mut *env.game,
+            req.target,
+            "hipnotic:empathy-sound",
+            until,
+        );
     }
+    Some(result)
 }
 
 /// Killer is recorded; empathy reflects half damage to the attacker.
@@ -853,7 +914,7 @@ fn missionpack_player_after_quad(
         && !inflictor_empathy;
     if empathy_hits {
         let attacker = req.attacker.unwrap_or(req.target);
-        let _ = env.game.damage(attacker, req.target, Some(req.target), reflected, "direct");
+        let _ = env.game.damage(attacker, req.target, Some(req.target), reflected, "hipnotic:empathy");
     }
     Some(Q1DamagePrep::Continue(reflected))
 }
