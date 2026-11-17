@@ -123,6 +123,7 @@ pub struct Q1Actor {
     pub mangle: [f64; 3],
     pub state: String,
     pub door_group: Vec<u64>,
+    pub trigger_bounds: Option<([f64; 3], [f64; 3])>,
     pub attack_finished: f64,
     pub activated: bool,
     pub monster_species: Option<String>,
@@ -210,6 +211,7 @@ impl Q1Actor {
             mangle: [0.0, 0.0, 0.0],
             state: "bottom".to_string(),
             door_group: Vec::new(),
+            trigger_bounds: None,
             attack_finished: 0.0,
             activated: false,
             monster_species: None,
@@ -234,7 +236,10 @@ impl Q1Actor {
         };
         if let Some(source) = source {
             for property in &source.properties {
-                actor.fields.insert(property.key.clone(), property.value.clone());
+                actor.fields.insert(
+                    property.key.clone(),
+                    crate::q1_text::q1_entity_string(&property.value),
+                );
             }
             actor.origin = crate::q1_vectors::parse_vector(&actor.text("origin"));
             actor.angles = crate::q1_vectors::source_angles(
