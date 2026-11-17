@@ -3,13 +3,21 @@
 //! Add-on library live layer.
 //! Port of `src/app/bootstrap/addon-library.ts` (`AddonLibrary`,
 //! `AddonLibraryOptions`): the `LibraryMenuService` implementation over
-//! the Quaddicted catalog — scope/status/entries, refresh with cached
-//! fallback, activate/install/import/remove routing, and the tombstone
-//! hide/purge lifecycle. Catalog parsing, dependency resolution, cache
-//! and install FS ops stay with `quake-content` / `scores` kernels; the
-//! HTTP download queue, staging swap and archive expansion stay
-//! host-bound, so `changed`/`launch` are queued as requests the host
-//! drains (`take_changed_request` / `take_launch_request`).
+//! the Quaddicted catalog — scope/status/entries, the `stop`/`create`
+//! controls, the `run` operation wrapper (closed/pending guard,
+//! cancelled reset, error-to-status), refresh with any-error cached
+//! fallback, activate/install/import/remove routing, symlink-checked
+//! directory creation (`ensureDirectory`), install cancellation
+//! checkpoints with the cached-package resolved leg, and the tombstone
+//! hide/unhide/purge lifecycle (purge also drops the cached zip).
+//! Catalog parsing, dependency resolution, cache and install FS ops
+//! stay with `quake-content` / `scores` kernels. Still host-bound: the
+//! `HttpDownloadQueue` (concurrency, progress text, per-entry cancel),
+//! the single-tree staging merge/swap, `changed()`-failure rollback,
+//! and the TLS catalog fetch (the std transport fails https closed, so
+//! refresh serves the cached catalog); `changed`/`launch` therefore
+//! stay queued as requests the host drains (`take_changed_request` /
+//! `take_launch_request`).
 
 use std::path::PathBuf;
 
@@ -202,6 +210,15 @@ impl AddonLibrary {
         "Cancel download"
     }
 
+    /// Activate the stop control (`stop.activate` in TS): mark the
+    /// current operation cancelled, abort the catalog request and
+    /// cancel the download queue. Sync port: the cancelled flag is
+    /// what the refresh/install checkpoints observe, and the queue
+    /// leg stays host-bound, so this only raises the flag.
+    pub fn stop_activate(&mut self) {
+        self.cancelled = true;
+    }
+
     /// Whether an operation is pending.
     pub fn is_pending(&self) -> bool {
         self.pending
@@ -222,16 +239,16 @@ impl AddonLibrary {
         self.launch_request.take()
     }
 
-    /// Refresh the catalog (`LibraryMenuService::refresh`): installed
-    /// add-ons are re-read, the catalog is fetched and cached, and any
-    /// failure falls back to the cached catalog (TS `run` catch).
-    pub fn refresh(&mut self) {
+    /// Run one operation under the menu guard (TS `run`): no-op while
+    /// closed or already pending, reset the cancelled flag, surface a
+    /// failure as the status text unless closed, then clear pending.
+    fn run(&mut self, operation: impl FnOnce(&mut Self) -> Result<(), String>) {
         if self.closed || self.pending {
             return;
         }
         self.cancelled = false;
         self.pending = true;
-        let result = self.refresh_inner();
+        let result = operation(self);
         if let Err(error) = result {
             if !self.closed {
                 self.message = error;
@@ -240,29 +257,28 @@ impl AddonLibrary {
         self.pending = false;
     }
 
+    /// Refresh the catalog (`LibraryMenuService::refresh`): installed
+    /// add-ons are re-read, the catalog is fetched and cached, and any
+    /// failure in that leg falls back to the cached catalog.
+    pub fn refresh(&mut self) {
+        self.run(|s| s.refresh_inner());
+    }
+
     fn refresh_inner(&mut self) -> Result<(), String> {
         self.refresh_installed()?;
         self.message = "Reading Quaddicted catalog…".to_string();
         self.skipped_rows.clear();
-        match scores::fetch_addon_catalog(QUADDICTED_URL) {
-            Ok(text) => {
-                let value: serde_json::Value =
-                    serde_json::from_str(&text).map_err(|_| "Invalid Quaddicted catalog".to_string())?;
-                let mut skipped = self.skipped_rows.clone();
-                let catalog = parse_addon_catalog(&value, &mut |reason| skipped.push(reason))?;
-                self.skipped_rows = skipped;
-                self.write_catalog_cache(&text)?;
-                self.catalog = catalog;
-            }
-            Err(error) => {
-                let Ok(cached) = self.read_catalog_cache() else {
-                    return Err(error);
-                };
-                let value: serde_json::Value =
-                    serde_json::from_str(&cached).map_err(|_| "Invalid cached add-on catalog".to_string())?;
-                self.catalog = parse_addon_catalog(&value, &mut |_| {})?;
-                self.message = "Quaddicted unavailable — showing cached catalog".to_string();
+        if let Err(error) = self.fetch_catalog() {
+            if self.closed {
                 return Ok(());
+            }
+            match self.load_cached_catalog() {
+                Ok(catalog) => {
+                    self.catalog = catalog;
+                    self.message = "Quaddicted unavailable — showing cached catalog".to_string();
+                    return Ok(());
+                }
+                Err(_) => return Err(error),
             }
         }
         let skipped = self.skipped_rows.len();
@@ -277,9 +293,36 @@ impl AddonLibrary {
         Ok(())
     }
 
-    /// Activate a menu entry (`LibraryMenuService::activate`).
+    /// Fetch, parse and cache the live catalog (the `try` leg of TS
+    /// `refresh`): any failure here triggers the cached fallback.
+    fn fetch_catalog(&mut self) -> Result<(), String> {
+        let text = scores::fetch_addon_catalog(QUADDICTED_URL)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut skipped = Vec::new();
+        let catalog = parse_addon_catalog(&value, &mut |reason| skipped.push(reason))?;
+        self.skipped_rows = skipped;
+        self.write_catalog_cache(&text)?;
+        self.catalog = catalog;
+        Ok(())
+    }
+
+    /// Read and parse the cached catalog (the catch leg of TS
+    /// `refresh`, without a skipped-row collector).
+    fn load_cached_catalog(&self) -> Result<Vec<AddonPackage>, String> {
+        let path = PathBuf::from(&self.options.root).join(".addons/quaddicted.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        parse_addon_catalog(&value, &mut |_| {})
+    }
+
+    /// Activate a menu entry (`LibraryMenuService::activate`). Only a
+    /// pending operation blocks activation outright; navigation still
+    /// applies after close, while `run`-dispatched work (launch,
+    /// install, remove) is dropped by the `run` guard when closed.
     pub fn activate(&mut self, id: &str) {
-        if self.pending || self.closed {
+        if self.pending {
             return;
         }
         if id == "back" {
@@ -289,22 +332,22 @@ impl AddonLibrary {
         }
         if id == "local-play" {
             if let Some(local) = self.selected_local.clone() {
-                let product = self.product(&local.directory);
-                self.launch_request = Some((product, local.start.clone()));
+                self.run(move |s| {
+                    let product = s.product(&local.directory);
+                    s.launch_request = Some((product, local.start.clone()));
+                    Ok(())
+                });
             }
             return;
         }
         if id == "local-remove" {
             if let Some(local) = self.selected_local.clone() {
-                self.pending = true;
-                let result = self.remove_installed(&local);
-                if let Err(error) = result {
-                    self.message = error;
-                } else {
-                    self.selected_local = None;
-                    self.message = format!("Removed {}", local.title);
-                }
-                self.pending = false;
+                self.run(move |s| {
+                    s.remove_installed(&local)?;
+                    s.selected_local = None;
+                    s.message = format!("Removed {}", local.title);
+                    Ok(())
+                });
             }
             return;
         }
@@ -317,11 +360,8 @@ impl AddonLibrary {
             self.selected_local = Some(local);
             return;
         }
-        if self.selected.is_none() {
-            self.selected = self.catalog.iter().find(|item| item.sha256 == id).cloned();
-            return;
-        }
         let Some(selected) = self.selected.clone() else {
+            self.selected = self.catalog.iter().find(|item| item.sha256 == id).cloned();
             return;
         };
         let installed = self
@@ -329,50 +369,35 @@ impl AddonLibrary {
             .iter()
             .find(|item| item.group == selected.group)
             .cloned();
-        match id {
-            "play" => {
-                if let Some(installed) = installed {
-                    let product = self.product(&installed.directory);
-                    self.launch_request = Some((product, installed.start.clone()));
-                }
+        if id == "play" {
+            if let Some(installed) = installed {
+                self.run(move |s| {
+                    let product = s.product(&installed.directory);
+                    s.launch_request = Some((product, installed.start.clone()));
+                    Ok(())
+                });
             }
-            "install" => {
-                self.pending = true;
-                let result = self.install(&selected);
-                if let Err(error) = result {
-                    self.message = error;
-                } else {
-                    self.message = format!("Installed {} — ready to play", selected.title);
-                }
-                self.pending = false;
+        } else if id == "install" {
+            self.run(move |s| s.install(&selected));
+        } else if id == "remove" {
+            if let Some(installed) = installed {
+                self.run(move |s| {
+                    s.remove_installed(&installed)?;
+                    s.message = format!("Removed {}", installed.title);
+                    Ok(())
+                });
             }
-            "remove" => {
-                if let Some(installed) = installed {
-                    self.pending = true;
-                    let result = self.remove_installed(&installed);
-                    if let Err(error) = result {
-                        self.message = error;
-                    } else {
-                        self.message = format!("Removed {}", installed.title);
-                    }
-                    self.pending = false;
-                }
-            }
-            _ => {}
         }
+    }
+
+    /// Create label (`create.label` in TS).
+    pub fn create_label(&self) -> &'static str {
+        "Import Quake ZIP"
     }
 
     /// Import a local ZIP package (`create.submit` in TS).
     pub fn create_import(&mut self, path: &str) {
-        if self.pending || self.closed {
-            return;
-        }
-        self.pending = true;
-        let result = self.import_local(path);
-        if let Err(error) = result {
-            self.message = error;
-        }
-        self.pending = false;
+        self.run(|s| s.import_local(path));
     }
 
     fn import_local(&mut self, path: &str) -> Result<(), String> {
@@ -384,12 +409,18 @@ impl AddonLibrary {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "local.zip".to_string());
-        let title = filename
-            .strip_suffix(".zip")
-            .map(|stem| stem.to_string())
-            .unwrap_or_else(|| filename.clone());
+        // TS `filename.replace(/\.zip$/i, "")`: case-insensitive strip.
+        let title = if filename.len() >= 4
+            && filename.is_char_boundary(filename.len() - 4)
+            && filename[filename.len() - 4..].eq_ignore_ascii_case(".zip")
+        {
+            filename[..filename.len() - 4].to_string()
+        } else {
+            filename.clone()
+        };
         let package = AddonPackage {
-            digest: sha256.clone(),
+            // TS `createContentDigest(sha256)`: `sha256:<hex>`.
+            digest: format!("sha256:{sha256}"),
             sha256: sha256.clone(),
             title,
             group: format!("local:{}", filename.to_lowercase()),
@@ -402,23 +433,58 @@ impl AddonLibrary {
             mappings: vec![(String::new(), Some(String::new()))],
             unavailable: None,
         };
+        self.ensure_directory(".addons")?;
         scores::write_addon_cache(&self.options.root, &sha256, &bytes)?;
         self.install(&package)
+    }
+
+    /// Cancellation checkpoint (TS closed/cancelled checks around the
+    /// download queue and staging swap).
+    fn check_install_current(&self) -> Result<(), String> {
+        if self.closed || self.cancelled {
+            Err("Add-on installation cancelled".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cached_package_path(&self, sha256: &str) -> PathBuf {
+        PathBuf::from(&self.options.root)
+            .join(".addons")
+            .join(format!("{sha256}.zip"))
+    }
+
+    /// Cached package bytes when the cache already holds this digest
+    /// (the queue `resolved` leg: content hash equals the `<sha256>`
+    /// filename), so no download is needed.
+    fn cached_package_bytes(&self, package: &AddonPackage) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.cached_package_path(&package.sha256)).ok()?;
+        (quake_foundation::sha256_hex(&bytes) == package.sha256).then_some(bytes)
     }
 
     fn install(&mut self, selected: &AddonPackage) -> Result<(), String> {
         self.refresh_installed()?;
         let packages = resolve_addon_packages(&self.catalog, selected)?;
-        // The HTTP download queue (concurrency 1, digest-resolving) and
-        // the staging swap stay host-bound; this leg owns resolution,
-        // per-package fetch/cache/install, previous-version hiding, and
-        // the changed request.
+        self.ensure_directory(".addons")?;
+        // The HTTP download queue (concurrency 1, progress text,
+        // per-entry cancel) and the single-tree staging swap stay
+        // host-bound; this leg owns resolution, the cached-resolved
+        // check, per-package fetch/cache/install with cancellation
+        // checkpoints, tombstone swap, and the changed request.
         for package in &packages {
-            let bytes = if let Some(local) = package.url.strip_prefix("file://") {
-                std::fs::read(local).map_err(|e| format!("Cannot cache add-on: {e}"))?
+            self.check_install_current()?;
+            let bytes = if package.url.starts_with("file:") {
+                // Local imports short-circuit the queue as resolved;
+                // the archive is opened from the cache copy that
+                // `importLocal` wrote before installing.
+                std::fs::read(self.cached_package_path(&package.sha256))
+                    .map_err(|e| format!("Cannot open cached add-on {}: {e}", package.title))?
+            } else if let Some(cached) = self.cached_package_bytes(package) {
+                cached
             } else {
                 scores::fetch_addon_package(&package.url)?
             };
+            self.check_install_current()?;
             if quake_foundation::sha256_hex(&bytes) != package.sha256 {
                 return Err(format!("Add-on digest mismatch: {}", package.title));
             }
@@ -434,6 +500,7 @@ impl AddonLibrary {
                 &package.mappings,
             )?;
         }
+        self.check_install_current()?;
         let directory = scores::addon_directory_name(&selected.group, &selected.sha256);
         let previous: Vec<scores::InstalledAddon> = self
             .installed
@@ -441,11 +508,15 @@ impl AddonLibrary {
             .filter(|item| item.group == selected.group && item.directory != directory)
             .cloned()
             .collect();
+        // A reinstall of the same digest clears its removal tombstone
+        // before older copies of the group are hidden.
+        self.unhide(&directory);
         for old in &previous {
             self.hide(&old.directory)?;
         }
         self.changed_request = true;
         self.refresh_installed()?;
+        self.message = format!("Installed {} — ready to play", selected.title);
         Ok(())
     }
 
@@ -457,22 +528,68 @@ impl AddonLibrary {
 
     /// Re-read installed add-ons, filtering tombstoned directories and
     /// purging hidden copies once per process (TS `readInstalled`).
+    /// Hidden copies purge from the raw directory scan so one whose
+    /// manifest no longer parses is still reclaimed; the visible list
+    /// is then read through the `scores` kernel and tightened to the
+    /// TS managed-name and lowercase-digest rules.
     fn refresh_installed(&mut self) -> Result<(), String> {
-        scores::ensure_addon_dir(&self.options.root, self.edition())?;
-        let all = scores::read_installed_addons(&self.options.root, self.edition())?;
-        let mut visible = Vec::new();
-        for item in all {
-            if self.is_hidden(&item.directory) {
-                if !self.purged {
-                    self.purge_hidden(&item.directory)?;
+        let root = self.ensure_directory(self.content_parent())?;
+        if !self.purged {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_dir && is_managed_directory(&name) && self.is_hidden(&name) {
+                        self.purge_hidden(&name);
+                    }
                 }
-                continue;
             }
-            visible.push(item);
         }
-        self.installed = visible;
+        let all = scores::read_installed_addons(&self.options.root, self.edition())?;
+        self.installed = all
+            .into_iter()
+            .filter(|item| is_managed_directory(&item.directory))
+            .filter(|item| {
+                item.sha256.len() == 64
+                    && item
+                        .sha256
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            })
+            .filter(|item| !self.is_hidden(&item.directory))
+            .collect();
         self.purged = true;
         Ok(())
+    }
+
+    /// Create a storage directory under the root, refusing symlinks
+    /// at the root and at every created part (TS `ensureDirectory`
+    /// over `containedFileParts`).
+    fn ensure_directory(&self, name: &str) -> Result<PathBuf, String> {
+        if !scores::addon_path_contained(name) {
+            return Err(
+                "File path must be relative and stay inside its storage directory".to_string(),
+            );
+        }
+        std::fs::create_dir_all(&self.options.root).map_err(|e| e.to_string())?;
+        let mut path = PathBuf::from(&self.options.root);
+        let root_meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !root_meta.is_dir() {
+            return Err("Add-on root must not be a symlink".to_string());
+        }
+        for part in name.split('/') {
+            path = path.join(part);
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !meta.is_dir() {
+                return Err("Add-on storage directory must not be a symlink".to_string());
+            }
+        }
+        Ok(path)
     }
 
     fn tombstone_path(&self, directory: &str) -> PathBuf {
@@ -500,27 +617,47 @@ impl AddonLibrary {
         Ok(())
     }
 
-    /// Delete a hidden copy and its cached zip (TS `purgeHidden`).
-    fn purge_hidden(&self, directory: &str) -> Result<(), String> {
-        scores::remove_installed_addon(&self.options.root, self.edition(), directory)
-            .unwrap_or_default();
-        let cache = PathBuf::from(&self.options.root).join(".addons");
+    /// Clear a removal tombstone (TS `rm(..., { force: true })` on the
+    /// `removed/` marker when a copy is installed again).
+    fn unhide(&self, directory: &str) {
         let _ = std::fs::remove_file(self.tombstone_path(directory));
-        let _ = std::fs::remove_dir_all(cache.join("removed"));
-        let _ = directory;
-        Ok(())
+    }
+
+    /// Delete a hidden copy, its cached zip and its tombstone (TS
+    /// `purgeHidden`). An unreadable manifest only means the cached
+    /// package is left alone, and any failure leaves the copy hidden
+    /// by its tombstone, so errors are swallowed.
+    fn purge_hidden(&self, directory: &str) {
+        let root = PathBuf::from(&self.options.root)
+            .join(self.content_parent())
+            .join(directory);
+        let sha256 = std::fs::read(root.join(".quaddicted.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| {
+                value
+                    .get("sha256")
+                    .and_then(|sha| sha.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|sha| {
+                sha.len() == 64
+                    && sha
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            });
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(sha256) = sha256 {
+            let _ = std::fs::remove_file(self.cached_package_path(&sha256));
+        }
+        let _ = std::fs::remove_file(self.tombstone_path(directory));
     }
 
     fn write_catalog_cache(&self, text: &str) -> Result<(), String> {
-        scores::ensure_addon_cache(&self.options.root)?;
-        let path = PathBuf::from(&self.options.root).join(".addons/quaddicted.json");
-        std::fs::write(&path, text).map_err(|e| format!("Cannot save add-on catalog: {e}"))?;
+        let dir = self.ensure_directory(".addons")?;
+        std::fs::write(dir.join("quaddicted.json"), text)
+            .map_err(|e| format!("Cannot save add-on catalog: {e}"))?;
         Ok(())
-    }
-
-    fn read_catalog_cache(&self) -> Result<String, String> {
-        let path = PathBuf::from(&self.options.root).join(".addons/quaddicted.json");
-        std::fs::read_to_string(&path).map_err(|_| "Cannot read cached add-on catalog".to_string())
     }
 
     /// Wait for pending work to settle (sync: no-op).
@@ -536,6 +673,22 @@ impl AddonLibrary {
         self.closed = true;
         self.cancelled = true;
     }
+}
+
+/// Managed directory name check (`readInstalled` entry filter):
+/// `qd_<20 lowercase hex>_<20 lowercase hex>`.
+fn is_managed_directory(name: &str) -> bool {
+    let hex20 = |part: &str| {
+        part.len() == 20
+            && part
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    };
+    name.len() == 44
+        && name.starts_with("qd_")
+        && name.as_bytes()[23] == b'_'
+        && hex20(&name[3..23])
+        && hex20(&name[24..44])
 }
 
 /// Single-root game directory inference (`importLocal` root check):
