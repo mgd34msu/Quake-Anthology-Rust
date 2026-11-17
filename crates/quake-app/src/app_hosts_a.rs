@@ -1352,6 +1352,33 @@ impl RecordingPacket {
     }
 }
 
+/// One recording packet with its payload (`DemoRecordingPacket` in TS).
+/// The reduced [`RecordingPacket`] + body seam above is the established
+/// host shape; this is the full TS union the writer frames.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DemoRecordingPacket {
+    Q2Server { message: Vec<u8> },
+    Mvd { message: Vec<u8> },
+    Q1 { message: Vec<u8>, view_angles: [f64; 3] },
+    Qw { record: quake_network::q1_demo::QuakeWorldDemoRecord },
+    Q2 { message: Vec<u8> },
+    Q3 { sequence: i32, message: Vec<u8> },
+}
+
+impl DemoRecordingPacket {
+    /// The TS `kind` discriminant.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            DemoRecordingPacket::Q2Server { .. } => "q2-server",
+            DemoRecordingPacket::Mvd { .. } => "mvd",
+            DemoRecordingPacket::Q1 { .. } => "q1",
+            DemoRecordingPacket::Qw { .. } => "qw",
+            DemoRecordingPacket::Q2 { .. } => "q2",
+            DemoRecordingPacket::Q3 { .. } => "q3",
+        }
+    }
+}
+
 /// `DemoRecording` in TS: ordered disk writes with a latched failure,
 /// per-kind framing, and a kind-specific footer on `stop`.
 pub struct DemoRecordingWriter {
@@ -1367,7 +1394,8 @@ pub struct DemoRecordingWriter {
 
 impl DemoRecordingWriter {
     /// `DemoRecording.open` in TS (sync): create dirs, truncate or fail on
-    /// collision, write the seed header + seed packets.
+    /// collision, write the kind header + seed packets. The Q1 header
+    /// track defaults to 0; see [`open_with_track`](Self::open_with_track).
     pub fn open(
         root: &str,
         name: &str,
@@ -1376,28 +1404,85 @@ impl DemoRecordingWriter {
         seed_bodies: &[Vec<u8>],
         replace: bool,
     ) -> Result<Self, String> {
-        if seed_packets.is_empty()
-            || seed_packets.iter().any(|p| p.kind != identity.kind)
-        {
+        Self::open_with_track(root, name, identity, seed_packets, seed_bodies, replace, 0)
+    }
+
+    /// `DemoRecording.open` with the Q1 identity `track`
+    /// (`writeNetQuakeDemoHeader(seed.identity.track)` in TS). The track
+    /// is ignored for the other kinds, as in TS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_track(
+        root: &str,
+        name: &str,
+        identity: &DemoRecordingIdentity,
+        seed_packets: &[RecordingPacket],
+        seed_bodies: &[Vec<u8>],
+        replace: bool,
+        track: i64,
+    ) -> Result<Self, String> {
+        if seed_packets.is_empty() || seed_packets.iter().any(|p| p.kind != identity.kind) {
             return Err("Recording requires matching initial source state".to_string());
         }
+        Self::open_inner(root, name, identity, replace, track, |writer| {
+            for (index, (packet, body)) in seed_packets.iter().zip(seed_bodies.iter()).enumerate()
+            {
+                writer.append_packet(packet, body, index == 0)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `DemoRecording.open` over typed seed packets (`DemoRecordingSeed`
+    /// in TS: identity + complete signon/gamestate packets).
+    pub fn open_typed(
+        root: &str,
+        name: &str,
+        identity: &DemoRecordingIdentity,
+        seed_packets: &[DemoRecordingPacket],
+        replace: bool,
+        track: i64,
+    ) -> Result<Self, String> {
+        if seed_packets.is_empty() || seed_packets.iter().any(|p| p.kind() != identity.kind) {
+            return Err("Recording requires matching initial source state".to_string());
+        }
+        Self::open_inner(root, name, identity, replace, track, |writer| {
+            for packet in seed_packets {
+                writer.append_recording_packet(packet)?;
+            }
+            Ok(())
+        })
+    }
+
+    // Shared `open` body: path, `mkdir(dirname)`, `"w"`/`"wx"` file, kind
+    // header, then the caller's seeds. A header/seed failure aborts and
+    // unlinks the truncated file (TS: "A recording that never got its
+    // seed is a truncated file, not a demo"), rethrowing the original
+    // error; the unlink's own error is ignored.
+    fn open_inner(
+        root: &str,
+        name: &str,
+        identity: &DemoRecordingIdentity,
+        replace: bool,
+        track: i64,
+        seeds: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let path = crate::demo_recording::recording_path(root, name, identity)?;
         let path_buf = PathBuf::from(&path);
         if let Some(parent) = path_buf.parent() {
             let parent: &Path = parent;
-            if !parent.as_os_str().is_empty() && !parent.exists() {
+            if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|error| format!("recording directory: {error}"))?;
             }
         }
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true);
+        options.write(true);
         if replace {
-            options.truncate(true);
+            options.create(true).truncate(true);
         } else {
             options.create_new(true);
         }
-        let mut file = options
+        let file = options
             .open(&path_buf)
             .map_err(|error| format!("recording {path}: {error}"))?;
         let mut writer = Self {
@@ -1410,87 +1495,157 @@ impl DemoRecordingWriter {
             seconds: 0.0,
             count: 0,
         };
-        let header = match writer.identity_kind.as_str() {
-            "q1" => quake_network::q1_demo::write_net_quake_demo_header(0),
-            _ => Vec::new(),
-        };
-        if !header.is_empty() {
-            writer.write_bytes(&header)?;
+        let seeded = (|| -> Result<(), String> {
+            match writer.identity_kind.as_str() {
+                "mvd" => writer.write_bytes(&quake_network::mvd::mvd_magic())?,
+                "q1" => writer.write_bytes(
+                    &quake_network::q1_demo::write_net_quake_demo_header(track),
+                )?,
+                _ => {}
+            }
+            seeds(&mut writer)
+        })();
+        if let Err(error) = seeded {
+            writer.file.take();
+            let _ = std::fs::remove_file(&path_buf);
+            return Err(error);
         }
-        for (index, (packet, body)) in seed_packets.iter().zip(seed_bodies.iter()).enumerate() {
-            writer.append_packet(packet, body, index == 0)?;
-        }
-        // `file` was moved into self above via the struct literal; reorder:
-        // (kept for clarity of the truncate/create_new contract above).
         Ok(writer)
     }
 
+    // `write` in TS: the first failure latches (`failure ??= {error}`),
+    // later writes rethrow it without touching the file. The TS partial-
+    // write loop reports a zero-length write as
+    // "Recording write made no progress".
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| "Recording is stopped".to_string())?;
-        file.write_all(bytes)
-            .map_err(|error| format!("recording write: {error}"))?;
-        self.count += 1;
-        Ok(())
+        let result = (|| -> Result<(), String> {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| "Recording is stopped".to_string())?;
+            let mut offset = 0;
+            while offset < bytes.len() {
+                match file.write(&bytes[offset..]) {
+                    Ok(0) => return Err("Recording write made no progress".to_string()),
+                    Ok(written) => offset += written,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(format!("recording write: {error}")),
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.count += 1;
+                Ok(())
+            }
+            Err(error) => {
+                if self.failure.is_none() {
+                    self.failure = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
     }
 
-    /// Frames one packet per the identity kind and appends it.
+    /// `append` in TS: frames one typed packet per the identity kind and
+    /// appends it. Framing errors (MVD length, Q3 message length) are
+    /// reported without latching a write failure, as in TS.
+    pub fn append_recording_packet(
+        &mut self,
+        packet: &DemoRecordingPacket,
+    ) -> Result<(), String> {
+        if !self.accepting {
+            return Err("Recording is stopped".to_string());
+        }
+        if packet.kind() != self.identity_kind.as_str() {
+            return Err("Recording source protocol changed".to_string());
+        }
+        let framed = match packet {
+            DemoRecordingPacket::Mvd { message } => {
+                quake_network::mvd::frame_mvd_message(message)?
+            }
+            DemoRecordingPacket::Q1 {
+                message,
+                view_angles,
+            } => {
+                self.angles = *view_angles;
+                quake_network::q1_demo::write_net_quake_demo_record(
+                    &quake_network::q1_demo::NetQuakeDemoRecord {
+                        view_angles: self.angles,
+                        message: message.clone(),
+                    },
+                )
+            }
+            DemoRecordingPacket::Qw { record } => {
+                self.seconds = record.seconds();
+                quake_network::q1_demo::write_quake_world_demo_record(record)
+            }
+            DemoRecordingPacket::Q2Server { message } | DemoRecordingPacket::Q2 { message } => {
+                quake_network::q2_demo::write_q2_demo_record(message)
+            }
+            DemoRecordingPacket::Q3 { sequence, message } => {
+                quake_network::q3_demo::encode_demo_message(
+                    &quake_network::q3_demo::DemoMessage {
+                        sequence: *sequence,
+                        payload: message.clone(),
+                    },
+                )?
+            }
+        };
+        self.write_bytes(&framed)
+    }
+
+    /// Frames one packet per the identity kind and appends it. This is
+    /// the reduced host seam; it delegates to
+    /// [`append_recording_packet`](Self::append_recording_packet). The
+    /// seam carries no Q1 view angles or QW clock, so those legs reuse
+    /// the last typed values (initially zero), advancing the QW packet
+    /// clock by the seam's established 16 ms step per packet.
     pub fn append_packet(
         &mut self,
         packet: &RecordingPacket,
         body: &[u8],
         _is_seed: bool,
     ) -> Result<(), String> {
-        if !self.accepting {
-            return Err("Recording is stopped".to_string());
-        }
-        if packet.kind != self.identity_kind.as_str() {
-            return Err("Recording source protocol changed".to_string());
-        }
-        // Angle/seconds tracking mirrors the TS `q1`/`qw` legs.
-        if packet.kind == "q1" {
-            self.angles = [body.get(0).copied().unwrap_or(0) as f64, 0.0, 0.0];
-        }
-        if packet.kind == "qw" {
-            self.seconds += 0.016;
-        }
-        let framed = match packet.kind {
-            "mvd" => {
-                let mut out = Vec::with_capacity(body.len() + 2);
-                out.extend_from_slice(&(body.len() as u16).to_le_bytes());
-                out.extend_from_slice(body);
-                out
-            }
-            "q1" => quake_network::q1_demo::write_net_quake_demo_record(
-                &quake_network::q1_demo::NetQuakeDemoRecord {
-                    view_angles: self.angles,
+        let typed = match packet.kind {
+            "mvd" => DemoRecordingPacket::Mvd {
+                message: body.to_vec(),
+            },
+            "q1" => DemoRecordingPacket::Q1 {
+                message: body.to_vec(),
+                view_angles: self.angles,
+            },
+            "qw" => DemoRecordingPacket::Qw {
+                record: quake_network::q1_demo::QuakeWorldDemoRecord::Packet {
+                    seconds: self.seconds + 0.016,
                     message: body.to_vec(),
                 },
-            ),
-            "qw" => quake_network::q1_demo::write_quake_world_demo_record(
-                &quake_network::q1_demo::QuakeWorldDemoRecord::Packet {
-                    seconds: self.seconds,
-                    message: body.to_vec(),
-                },
-            ),
-            "q2" | "q2-server" => quake_network::q2_demo::write_q2_demo_record(body),
-            "q3" => {
-                let mut out = packet.sequence.to_le_bytes().to_vec();
-                out.extend_from_slice(body);
-                out
+            },
+            "q2-server" => DemoRecordingPacket::Q2Server {
+                message: body.to_vec(),
+            },
+            "q2" => DemoRecordingPacket::Q2 {
+                message: body.to_vec(),
+            },
+            "q3" => DemoRecordingPacket::Q3 {
+                sequence: packet.sequence as i32,
+                message: body.to_vec(),
+            },
+            _ => {
+                if !self.accepting {
+                    return Err("Recording is stopped".to_string());
+                }
+                if packet.kind != self.identity_kind.as_str() {
+                    return Err("Recording source protocol changed".to_string());
+                }
+                return self.write_bytes(body);
             }
-            _ => body.to_vec(),
         };
-        if let Err(error) = self.write_bytes(&framed) {
-            self.failure = Some(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.append_recording_packet(&typed)
     }
 
     /// `stop` in TS: per-kind footer, sync, close.
@@ -1519,13 +1674,19 @@ impl DemoRecordingWriter {
             "q3" => quake_network::q3_demo::finish_demo(),
             _ => Vec::new(),
         };
-        if !footer.is_empty() {
-            let _ = self.write_bytes(&footer);
+        // TS `stop`: write the footer (even the empty `q2-server` one,
+        // which still surfaces a latched write failure), sync, and close
+        // in `finally` — the first error wins, the file always closes.
+        let mut result = self.write_bytes(&footer);
+        if result.is_ok() {
+            if let Some(file) = self.file.as_mut() {
+                result = file
+                    .sync_all()
+                    .map_err(|error| format!("recording sync: {error}"));
+            }
         }
-        if let Some(mut file) = self.file.take() {
-            file.sync_all().map_err(|error| format!("recording sync: {error}"))?;
-        }
-        Ok(self.count)
+        self.file.take();
+        result.map(|()| self.count)
     }
 
     /// `abort` in TS: close without the footer.
