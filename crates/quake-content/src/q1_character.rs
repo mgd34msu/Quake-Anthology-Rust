@@ -230,6 +230,36 @@ pub struct CharacterPresentation {
     pub weapon_visible: bool,
 }
 
+/// Alternate model layout (`Q1CharacterDefinition`); ranges are
+/// `Q1CharacterFrameRange`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterDefinition {
+    pub model: String,
+    pub stand: AnimRange,
+    pub run: AnimRange,
+    pub pain: AnimRange,
+    pub death: AnimRange,
+}
+
+/// Source pose snapshot (`Q1CharacterSourcePose`). The host refreshes
+/// `Q1CharacterActor::source_pose` before `frame`/`attack`/`pain`/
+/// `die`/`respawn`, mirroring the TS `options.sourcePose?.()` call at
+/// each entry; all-`None` is "no source pose".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CharacterSourcePose {
+    pub axe_pose: Option<bool>,
+    pub definition: Option<CharacterDefinition>,
+    /// Source-owned attack frame; `None` lets shared animation advance.
+    pub frame: Option<i32>,
+}
+
+/// Lifecycle view (`lifecycle` getter).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterLifecycle {
+    pub life: CharacterLife,
+    pub view_offset: [f64; 3],
+}
+
 /// `Q1CharacterActor`: locomotion, pain debounce, death slide, checkpoint,
 /// and respawn request over `Q1EntityServices` tokens. Animation runs on the
 /// 0.1s tick (`ANIMATION_TICK`); checkpoint encodes the same fields as TS
@@ -256,6 +286,7 @@ pub struct Q1CharacterActor {
     pub input: CharacterInput,
     pub presentation_only: bool,
     pub request_respawn_pending: bool,
+    pub source_pose: CharacterSourcePose,
 }
 
 impl Q1CharacterActor {
@@ -281,6 +312,7 @@ impl Q1CharacterActor {
             input: CharacterInput::default(),
             presentation_only: false,
             request_respawn_pending: false,
+            source_pose: CharacterSourcePose::default(),
         }
     }
 
@@ -303,12 +335,60 @@ impl Q1CharacterActor {
         self.next_animation = time + ANIMATION_TICK;
     }
 
+    pub fn lifecycle(&self) -> CharacterLifecycle {
+        CharacterLifecycle {
+            life: self.life,
+            view_offset: self.view_offset,
+        }
+    }
+
+    fn select_model(&mut self, time: f64) {
+        if self.life != CharacterLife::Alive {
+            return;
+        }
+        let model = self
+            .source_pose
+            .definition
+            .as_ref()
+            .map(|d| d.model.clone())
+            .unwrap_or_else(|| "progs/player.mdl".to_string());
+        if self.model == model {
+            return;
+        }
+        self.model = model;
+        self.animation = None;
+        self.attack_animation = false;
+        self.walk_frame = 0;
+        self.locomotion = None;
+        self.model_frame = match &self.source_pose.definition {
+            Some(d) => d.stand.first,
+            None => {
+                if self.source_pose.axe_pose.unwrap_or(self.input.axe_pose) {
+                    17
+                } else {
+                    12
+                }
+            }
+        };
+        self.next_animation = time;
+    }
+
     pub fn frame(&mut self, game: &crate::q1_entity_services::Q1EntityServices, seconds: f64, input: CharacterInput) -> CharacterPresentation {
-        let body_velocity = game.entity(self.token).map(|e| e.velocity).unwrap_or([0.0; 3]);
-        let grounded = game.entity(self.token).map(|e| e.ground.is_some()).unwrap_or(false);
+        let mut input = input;
+        if let Some(axe_pose) = self.source_pose.axe_pose {
+            input.axe_pose = axe_pose;
+        }
         let axe_pose = input.axe_pose;
         let pressed_input = (input.attack, input.jump, input.use_);
         self.input = input;
+        self.select_model(seconds);
+        let body_velocity = game.entity(self.token).map(|e| e.velocity).unwrap_or([0.0; 3]);
+        let grounded = game.entity(self.token).map(|e| e.ground.is_some()).unwrap_or(false);
+        let source_attack = self.life == CharacterLife::Alive && self.source_pose.frame.is_some();
+        if source_attack {
+            self.animation = None;
+            self.attack_animation = false;
+        }
         // Death slide: dead bodies on the ground slide along velocity.
         if !self.presentation_only && matches!(self.life, CharacterLife::Dead | CharacterLife::Respawnable) && grounded {
             let speed = dead_slide_speed(body_velocity);
@@ -319,7 +399,7 @@ impl Q1CharacterActor {
                 let _ = factor;
             }
         }
-        if seconds >= self.next_animation {
+        if seconds >= self.next_animation && !source_attack {
             self.next_animation = seconds + ANIMATION_TICK;
             if let Some(anim) = self.animation {
                 self.animation_frame += 1;
@@ -340,8 +420,19 @@ impl Q1CharacterActor {
                     self.walk_frame = 0;
                 }
                 self.locomotion = Some(locomotion.to_string());
-                let frames = locomotion_frames(running, axe_pose);
-                self.walk_frame %= frames.count;
+                let frames = match &self.source_pose.definition {
+                    Some(d) => {
+                        if running {
+                            d.run
+                        } else {
+                            d.stand
+                        }
+                    }
+                    None => locomotion_frames(running, axe_pose),
+                };
+                if frames.count != 0 {
+                    self.walk_frame %= frames.count;
+                }
                 self.model_frame = frames.first + self.walk_frame;
                 self.walk_frame += 1;
             }
@@ -358,8 +449,24 @@ impl Q1CharacterActor {
     pub fn presentation(&self) -> CharacterPresentation {
         let alive = self.life == CharacterLife::Alive;
         CharacterPresentation {
-            model: if alive && self.input.invisible { "progs/eyes.mdl".to_string() } else { self.model.clone() },
-            frame: if alive && self.input.invisible { 0 } else { self.model_frame },
+            model: if !alive {
+                self.model.clone()
+            } else if self.input.invisible {
+                "progs/eyes.mdl".to_string()
+            } else {
+                self.source_pose
+                    .definition
+                    .as_ref()
+                    .map(|d| d.model.clone())
+                    .unwrap_or_else(|| "progs/player.mdl".to_string())
+            },
+            frame: if !alive {
+                self.model_frame
+            } else if self.input.invisible {
+                0
+            } else {
+                self.source_pose.frame.unwrap_or(self.model_frame)
+            },
             view_offset: self.view_offset,
             life: self.life,
             solid: if alive { "slidebox".to_string() } else { "none".to_string() },
@@ -368,17 +475,51 @@ impl Q1CharacterActor {
         }
     }
 
-    pub fn pain(&mut self, time: f64, axe_hit: bool, inverted: bool) {
-        if self.life != CharacterLife::Alive || self.input.invisible || self.attack_animation {
+    /// Called by the selected arsenal after an admitted shot (`attack`).
+    pub fn attack(&mut self, time: f64, attack: crate::q1_types::Q1CharacterAttack) {
+        if self.life != CharacterLife::Alive {
             return;
         }
+        self.select_model(time);
+        if self.source_pose.definition.is_some() || self.source_pose.frame.is_some() {
+            self.animation = None;
+            self.attack_animation = false;
+            return;
+        }
+        let frames = match attack {
+            crate::q1_types::Q1CharacterAttack::Axe(variant) => axe_attack(variant as i32),
+            other => weapon_attack(other.kind()),
+        };
+        self.animate(
+            PlayerAnimation {
+                first: frames.first,
+                count: frames.count,
+                dead_end: false,
+            },
+            true,
+            time,
+        );
+    }
+
+    pub fn pain(&mut self, time: f64, axe_hit: bool, inverted: bool) {
+        if self.life != CharacterLife::Alive
+            || self.input.invisible
+            || self.attack_animation
+            || self.source_pose.frame.is_some()
+        {
+            return;
+        }
+        self.select_model(time);
         // Water/lava/death sounds are host remainders; the debounce is the gate.
         if self.pain_until <= time {
             self.pain_until = time + PAIN_DEBOUNCE;
             let _ = axe_hit;
             let _ = inverted;
         }
-        let frames = pain_frames(self.input.axe_pose);
+        let frames = match &self.source_pose.definition {
+            Some(d) => d.pain,
+            None => pain_frames(self.source_pose.axe_pose.unwrap_or(self.input.axe_pose)),
+        };
         self.animate(PlayerAnimation { first: frames.first, count: frames.count, dead_end: false }, false, time);
     }
 
@@ -387,6 +528,12 @@ impl Q1CharacterActor {
             return;
         }
         self.life = CharacterLife::Dying;
+        self.model = self
+            .source_pose
+            .definition
+            .as_ref()
+            .map(|d| d.model.clone())
+            .unwrap_or_else(|| "progs/player.mdl".to_string());
         self.view_offset = [0.0, 0.0, DIE_VIEW_Z];
         if gibbed(health) {
             self.model = "progs/h_player.mdl".to_string();
@@ -400,10 +547,17 @@ impl Q1CharacterActor {
             // `bubbles(20)` + `h2odeath.wav` stay host-owned; the gate is the
             // water level check above.
         }
-        let variant = if self.input.axe_pose {
-            PlayerAnimation { first: 41, count: 9, dead_end: true }
-        } else {
-            DEATH_ANIMATIONS[0]
+        let variant = match &self.source_pose.definition {
+            Some(d) => PlayerAnimation {
+                first: d.death.first,
+                count: d.death.count,
+                dead_end: true,
+            },
+            None if self.source_pose.axe_pose.unwrap_or(self.input.axe_pose) => {
+                PlayerAnimation { first: 41, count: 9, dead_end: true }
+            }
+            // Random variant (`host.random`) is a host remainder.
+            None => DEATH_ANIMATIONS[0],
         };
         self.animate(variant, false, time);
         let _ = health;
@@ -425,6 +579,16 @@ impl Q1CharacterActor {
         self.in_water = false;
         self.last_fall_speed = 0.0;
         self.request_respawn_pending = false;
+        self.select_model(time);
+    }
+
+    /// Source kill/disconnect pose (`setSuicideFrame`).
+    pub fn set_suicide_frame(&mut self) {
+        self.model_frame = 60;
+        self.life = CharacterLife::Dead;
+        self.animation = None;
+        self.attack_animation = false;
+        self.next_animation = f64::INFINITY;
     }
 
     pub fn post_move(&mut self, game: &crate::q1_entity_services::Q1EntityServices) {
