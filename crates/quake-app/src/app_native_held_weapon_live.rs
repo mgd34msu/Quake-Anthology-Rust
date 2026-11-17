@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_native_held_weapon_live; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native held-weapon live layer.
 //! Port of `NativeHeldWeapons` in
@@ -17,17 +16,29 @@
 //! `q2_weapon_attachment_unified` for the built-in Q2 table) and
 //! the hand registration from `Q3_WEAPON_HAND_GRIP`.
 //!
+//! Grip preparation (`createModelGrip` in
+//! `render/scene/models/grip.ts`) is ported live below over the
+//! contracts [`SceneEntity`]: joint grips sample
+//! `modelAttachmentTag` (MD3 tag lerp / MD5 joint pose, via the
+//! `quake-formats` tag and quaternion kernels), mesh grips trim
+//! the MD2 source to the declared vertex triple and interpolate
+//! it with `interpolateSceneMd2` after `repairFrames`
+//! (`render/scene/models/prepare.ts`). Triangle/relative-grip
+//! composition reuses the `quake-content` grip kernels
+//! (`mesh_relative_grip`, `apply_mesh_grip`, `apply_joint_grip`).
+//! [`NativeHeldAssets::create_grip`] defaults to this port and
+//! stays overridable so a render-backed grip can be substituted.
+//!
 //! Divergences: the TS cache holds `Promise`s and `attachment` is
 //! `async`; the Rust layer is synchronous and caches the settled
 //! `Result` (a failed grip preparation re-raises on every later
-//! lookup, like a cached rejected promise). `createModelGrip`
-//! (`render/scene/models/grip.ts`) stays behind the
-//! [`NativeHeldAssets::create_grip`] seam because its Rust port
-//! lives in `quake-render` over decoded format models and
-//! `quake-app` does not depend on `quake-render`; the grip value
-//! keeps the TS shape `(entity) => ModelTransform | null` (plus
-//! `Err` for the TS throws). Transform composition is ported here
-//! over the contracts [`ModelTransform`], mirroring
+//! lookup, like a cached rejected promise). The grip value keeps
+//! the TS shape `(entity) => ModelTransform | null` (plus `Err`
+//! for the TS throws). The TS MD2 `PoseLru` memo is not kept:
+//! interpolation is a pure function of the sampled frame pair,
+//! so results are identical, only recomputed. Transform
+//! composition is ported here over the contracts
+//! [`ModelTransform`], mirroring
 //! `render/scene/models/transform.ts` and `attachment.ts`.
 
 use std::collections::HashMap;
@@ -39,10 +50,17 @@ use quake_content::model_attachment::{
 use quake_content::q2_weapon_attachments::{
     q2_weapon_attachment_unified, AttachmentAnchor, GripTransform, UnifiedAttachment,
 };
+use quake_content::q2_attachments::{apply_joint_grip, apply_mesh_grip, mesh_relative_grip};
 use quake_content::q3_held_weapons::{HandGrip, Q3_WEAPON_HAND_GRIP};
-use quake_contracts::math::{Axis, Vec3};
-use quake_contracts::scene::{DecodedModel, ModelTransform, SceneEntity};
+use quake_contracts::math::{Axis, Vec3, Vec4};
+use quake_contracts::scene::{
+    DecodedModel, Md5Model, Md5SkinSelection, ModelPose, ModelTag, ModelTransform,
+    ModelVertex, Q2AliasModel, SceneEntity, SceneFlagsKind, SkeletonJointPose, SpriteModel,
+};
 use quake_core::math::{cross3, dot3, length3, scale3, sub3, vec3};
+use quake_formats::md3::{interpolate_md3_tags, Md3Tag};
+use quake_formats::md3_scene::joint_attachment_tag;
+use quake_formats::quaternion::{slerp_quaternion, Vec3f64, Vec4f64};
 
 use crate::app_settings_io::{ModelDistance, ModelReplacementPolicy};
 use crate::scores::{attachment_path, grip_key, OPACITY_DEFAULT};
@@ -350,6 +368,493 @@ pub fn inherit_held_entity(carrier: &SceneEntity, entity: &SceneEntity) -> Scene
 }
 
 // ---------------------------------------------------------------------------
+// Grip preparation (`render/scene/models/grip.ts` over the pose
+// helpers in `prepare.ts` / `transform.ts`, contracts entities).
+// ---------------------------------------------------------------------------
+
+/// `at` in `transform.ts`: checked indexing; a missing entry
+/// (including a negative TS number index) is an error.
+fn at<'a, T>(values: &'a [T], index: i32, label: &str) -> Result<&'a T, String> {
+    if index < 0 {
+        return Err(format!("Missing {label} {index}"));
+    }
+    values
+        .get(index as usize)
+        .ok_or_else(|| format!("Missing {label} {index}"))
+}
+
+/// Repaired frame selection (`repairFrames` result in
+/// `prepare.ts`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RepairedFrames {
+    pub frame: i32,
+    pub previous_frame: i32,
+    pub back_lerp: f64,
+    pub fallback: bool,
+}
+
+/// `countFrames`: brush models count as one frame, every other
+/// decoded model counts its frame list.
+fn count_frames(model: &DecodedModel) -> i32 {
+    match model {
+        DecodedModel::BrushModel { .. } => 1,
+        DecodedModel::Q1Alias { model, .. } => model.frames.len() as i32,
+        DecodedModel::Q2Alias { model, .. } => model.frames.len() as i32,
+        DecodedModel::Sprite(SpriteModel::Q1(model)) => model.frames.len() as i32,
+        DecodedModel::Sprite(SpriteModel::Q2(model)) => model.frames.len() as i32,
+        DecodedModel::Q3Mesh(model) => model.frames.len() as i32,
+        DecodedModel::Md4(model) => model.frames.len() as i32,
+        DecodedModel::Md5(model) => model.frames.len() as i32,
+    }
+}
+
+/// `repairFrames` in `prepare.ts`: validate the frame pose and
+/// repair out-of-range selections per family/model. Skeleton
+/// poses report frame zero; the Q2 `128` flag keeps the pose
+/// verbatim; Q2 MD5 replacements clamp to the source frame count.
+pub fn repair_frames(entity: &SceneEntity) -> Result<RepairedFrames, String> {
+    let (mut frame, mut previous_frame, mut back_lerp) = match &entity.pose {
+        ModelPose::Skeleton { .. } => {
+            return Ok(RepairedFrames {
+                frame: 0,
+                previous_frame: 0,
+                back_lerp: 0.0,
+                fallback: false,
+            });
+        }
+        ModelPose::Frame { frame, previous_frame, back_lerp } => {
+            (*frame, *previous_frame, *back_lerp)
+        }
+    };
+    // The TS integer checks are vacuous for the contracts `i32`
+    // frame fields; only the back-lerp finiteness check remains.
+    if !back_lerp.is_finite() {
+        return Err("Invalid scene model pose".to_string());
+    }
+    if entity.flags.kind == SceneFlagsKind::Q2 && entity.flags.bits & 128 != 0 {
+        return Ok(RepairedFrames { frame, previous_frame, back_lerp, fallback: false });
+    }
+    if let DecodedModel::Md5(model) = &entity.model {
+        if let Md5SkinSelection::Q2Md2Replacement { source_frame_count, .. } =
+            &model.skin_selection
+        {
+            let count = *source_frame_count;
+            let fallback =
+                frame < 0 || frame >= count || previous_frame < 0 || previous_frame >= count;
+            if fallback {
+                frame = 0;
+                previous_frame = 0;
+            }
+            return Ok(RepairedFrames {
+                frame,
+                previous_frame,
+                back_lerp: if frame == previous_frame { 0.0 } else { back_lerp },
+                fallback,
+            });
+        }
+    }
+    let count = count_frames(&entity.model);
+    if count == 0 {
+        return Err("Scene model has no animation frames".to_string());
+    }
+    let modulo = matches!(entity.model, DecodedModel::Sprite(SpriteModel::Q2(_)))
+        || matches!(
+            &entity.model,
+            DecodedModel::Md5(model)
+                if !matches!(model.skin_selection, Md5SkinSelection::Q1MdlReplacement { .. })
+        )
+        || (entity.flags.kind == SceneFlagsKind::Q3 && entity.flags.bits & 512 != 0);
+    if modulo {
+        // TS `%` on integers truncates toward zero, like Rust.
+        frame %= count;
+        previous_frame %= count;
+    }
+    let bad_frame = frame < 0 || frame >= count;
+    let bad_old = previous_frame < 0 || previous_frame >= count;
+    let is_q2_md2 = matches!(entity.model, DecodedModel::Q2Alias { .. });
+    if (entity.flags.kind == SceneFlagsKind::Q3 || is_q2_md2) && (bad_frame || bad_old) {
+        frame = 0;
+        previous_frame = 0;
+    } else {
+        if bad_frame {
+            frame = 0;
+        }
+        if bad_old {
+            previous_frame = 0;
+        }
+    }
+    if frame == previous_frame && !is_q2_md2 {
+        back_lerp = 0.0;
+    }
+    Ok(RepairedFrames {
+        frame,
+        previous_frame,
+        back_lerp,
+        fallback: bad_frame || bad_old,
+    })
+}
+
+/// `interpolateSceneMd2` in `prepare.ts`: Q2 stores scaled
+/// packed coordinates after interpolating translation and
+/// origin. `move` and the packed products stay in `f64` like the
+/// TS numbers; only the final positions narrow to `f32` (the TS
+/// `fround`). The TS `PoseLru` memo is dropped (pure function).
+pub fn interpolate_scene_md2(
+    model: &Q2AliasModel,
+    entity: &SceneEntity,
+    frame: i32,
+    old_frame: i32,
+    back_lerp: f64,
+    shell: bool,
+) -> Result<Vec<ModelVertex>, String> {
+    let current = at(&model.frames, frame, "MD2 frame")?;
+    let old = at(&model.frames, old_frame, "MD2 old frame")?;
+    let delta = model_local_delta(
+        &entity.transform,
+        sub3(entity.previous_origin, entity.transform.origin),
+    )?;
+    let front = 1.0 - back_lerp;
+    let move_x = back_lerp * (f64::from(delta.x) + f64::from(old.translation.x))
+        + front * f64::from(current.translation.x);
+    let move_y = back_lerp * (f64::from(delta.y) + f64::from(old.translation.y))
+        + front * f64::from(current.translation.y);
+    let move_z = back_lerp * (f64::from(delta.z) + f64::from(old.translation.z))
+        + front * f64::from(current.translation.z);
+    let compressed = &current.compressed_vertices;
+    let previous_compressed = &old.compressed_vertices;
+    let normals = &current.vertices;
+    if previous_compressed.len() != compressed.len() || normals.len() != compressed.len() {
+        return Err("MD2 frame vertex counts differ".to_string());
+    }
+    let back_x = back_lerp * f64::from(old.scale.x);
+    let back_y = back_lerp * f64::from(old.scale.y);
+    let back_z = back_lerp * f64::from(old.scale.z);
+    let front_x = front * f64::from(current.scale.x);
+    let front_y = front * f64::from(current.scale.y);
+    let front_z = front * f64::from(current.scale.z);
+    let mut result = Vec::with_capacity(compressed.len());
+    for index in 0..compressed.len() {
+        let vertex = compressed
+            .get(index)
+            .ok_or_else(|| format!("Missing MD2 vertex {index}"))?;
+        let previous = previous_compressed
+            .get(index)
+            .ok_or_else(|| format!("Missing MD2 vertex {index}"))?;
+        let normal = normals
+            .get(index)
+            .map(|vertex| vertex.normal)
+            .ok_or_else(|| format!("Missing MD2 vertex {index}"))?;
+        result.push(ModelVertex {
+            normal,
+            position: vec3(
+                (move_x
+                    + previous.position[0] * back_x
+                    + vertex.position[0] * front_x
+                    + if shell { f64::from(normal.x) * 4.0 } else { 0.0 }) as f32,
+                (move_y
+                    + previous.position[1] * back_y
+                    + vertex.position[1] * front_y
+                    + if shell { f64::from(normal.y) * 4.0 } else { 0.0 }) as f32,
+                (move_z
+                    + previous.position[2] * back_z
+                    + vertex.position[2] * front_z
+                    + if shell { f64::from(normal.z) * 4.0 } else { 0.0 }) as f32,
+            ),
+        });
+    }
+    Ok(result)
+}
+
+/// `sampleMd5Pose` in `formats/q3-model/md5.ts` over the
+/// contracts MD5 model: positions lerp toward the previous
+/// frame by `back_lerp`, orientations slerp the same way, and
+/// the current frame's joint scale is kept.
+pub fn sample_md5_pose(
+    model: &Md5Model,
+    frame: i32,
+    previous_frame: i32,
+    back_lerp: f64,
+) -> Result<Vec<SkeletonJointPose>, String> {
+    if frame < 0 || previous_frame < 0 || !back_lerp.is_finite() {
+        return Err("Invalid MD5 frame selection".to_string());
+    }
+    if model.frames.is_empty() {
+        // TS `frame % 0` is `NaN`, which `at` reports verbatim.
+        return Err("Missing MD5 frame NaN".to_string());
+    }
+    let count = model.frames.len() as i32;
+    let current = &at(&model.frames, frame % count, "MD5 frame")?.joints;
+    if back_lerp == 0.0 || frame == previous_frame {
+        return Ok(current.clone());
+    }
+    let previous = &at(&model.frames, previous_frame % count, "MD5 previous frame")?.joints;
+    current
+        .iter()
+        .enumerate()
+        .map(|(index, joint)| {
+            let old = at(previous, index as i32, "previous joint")?;
+            let widened = |value: Vec4| Vec4f64 {
+                x: f64::from(value.x),
+                y: f64::from(value.y),
+                z: f64::from(value.z),
+                w: f64::from(value.w),
+            };
+            let orientation =
+                slerp_quaternion(&widened(old.orientation), &widened(joint.orientation), back_lerp);
+            Ok(SkeletonJointPose {
+                position: vec3(
+                    (f64::from(old.position.x) * back_lerp
+                        + f64::from(joint.position.x) * (1.0 - back_lerp)) as f32,
+                    (f64::from(old.position.y) * back_lerp
+                        + f64::from(joint.position.y) * (1.0 - back_lerp)) as f32,
+                    (f64::from(old.position.z) * back_lerp
+                        + f64::from(joint.position.z) * (1.0 - back_lerp)) as f32,
+                ),
+                orientation: Vec4 {
+                    x: orientation.x as f32,
+                    y: orientation.y as f32,
+                    z: orientation.z as f32,
+                    w: orientation.w as f32,
+                },
+                scale: joint.scale,
+            })
+        })
+        .collect()
+}
+
+/// `ModelTag & { scale }` returned by `modelAttachmentTag` in
+/// `transform.ts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldModelTag {
+    pub name: String,
+    pub origin: Vec3,
+    pub axis: Axis,
+    pub scale: f64,
+}
+
+/// `interpolateMd3Tags` (`R_LerpTag` arithmetic) over contracts
+/// tags, via the `quake-formats` MD3 kernel.
+pub fn interpolate_held_md3_tags(
+    start: &ModelTag,
+    end: &ModelTag,
+    name: &str,
+    fraction: f64,
+) -> Result<ModelTag, String> {
+    let staged = |tag: &ModelTag| Md3Tag {
+        name: tag.name.clone(),
+        origin: tag.origin,
+        axes: tag.axis.clone(),
+    };
+    let tag = interpolate_md3_tags(&staged(start), &staged(end), name, fraction)?;
+    Ok(ModelTag { name: tag.name, origin: tag.origin, axis: tag.axes })
+}
+
+/// `modelAttachmentTag` in `transform.ts`: only named tags or
+/// joints present in the decoded source can attach another
+/// model. MD3 frame poses lerp the previous/current tag by
+/// `1 - backLerp` at unit scale; MD5 poses (skeleton joints
+/// verbatim, frame poses sampled) rotate the joint orientation
+/// into axes at the joint's scale. Anything else: `None`.
+pub fn model_attachment_tag(
+    entity: &SceneEntity,
+    name: &str,
+) -> Result<Option<HeldModelTag>, String> {
+    match (&entity.model, &entity.pose) {
+        (
+            DecodedModel::Q3Mesh(model),
+            ModelPose::Frame { frame, previous_frame, back_lerp },
+        ) => {
+            let find = |wanted: i32| {
+                if wanted < 0 || model.frames.is_empty() {
+                    return None;
+                }
+                let index = (wanted as usize).min(model.frames.len() - 1);
+                model.tags.get(index)?.iter().find(|tag| tag.name == name)
+            };
+            let (Some(first), Some(second)) = (find(*previous_frame), find(*frame)) else {
+                return Ok(None);
+            };
+            let tag = interpolate_held_md3_tags(first, second, name, 1.0 - back_lerp)?;
+            Ok(Some(HeldModelTag {
+                name: name.to_string(),
+                origin: tag.origin,
+                axis: tag.axis,
+                scale: 1.0,
+            }))
+        }
+        (DecodedModel::Md5(model), pose) => {
+            let Some(index) = model.joints.iter().position(|joint| joint.name == name) else {
+                return Ok(None);
+            };
+            let joints: Vec<(Vec3f64, Vec4f64, f64)> = match pose {
+                ModelPose::Skeleton { joints } => joints
+                    .iter()
+                    .map(|joint| {
+                        (
+                            Vec3f64 {
+                                x: joint.position.x,
+                                y: joint.position.y,
+                                z: joint.position.z,
+                            },
+                            Vec4f64 {
+                                x: joint.orientation.x,
+                                y: joint.orientation.y,
+                                z: joint.orientation.z,
+                                w: joint.orientation.w,
+                            },
+                            joint.scale,
+                        )
+                    })
+                    .collect(),
+                ModelPose::Frame { frame, previous_frame, back_lerp } => {
+                    sample_md5_pose(model, *frame, *previous_frame, *back_lerp)?
+                        .iter()
+                        .map(|joint| {
+                            (
+                                Vec3f64 {
+                                    x: f64::from(joint.position.x),
+                                    y: f64::from(joint.position.y),
+                                    z: f64::from(joint.position.z),
+                                },
+                                Vec4f64 {
+                                    x: f64::from(joint.orientation.x),
+                                    y: f64::from(joint.orientation.y),
+                                    z: f64::from(joint.orientation.z),
+                                    w: f64::from(joint.orientation.w),
+                                },
+                                joint.scale,
+                            )
+                        })
+                        .collect()
+                }
+            };
+            let Some((position, orientation, scale)) = joints.get(index) else {
+                return Ok(None);
+            };
+            let tag = joint_attachment_tag(name, *orientation, *position, *scale);
+            let narrow = |value: Vec3f64| {
+                vec3(value.x as f32, value.y as f32, value.z as f32)
+            };
+            Ok(Some(HeldModelTag {
+                name: tag.name,
+                origin: narrow(tag.origin),
+                axis: Axis {
+                    forward: narrow(tag.axis[0]),
+                    left: narrow(tag.axis[1]),
+                    up: narrow(tag.axis[2]),
+                },
+                scale: tag.scale,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `createModelGrip` in `render/scene/models/grip.ts`:
+/// qualified source geometry supplies the animated socket; no
+/// destination weapon pose is simulated. The reference digest
+/// must match the definition. Joint grips sample the named tag
+/// per entity (frame poses are repaired first); mesh grips
+/// require the declared MD2 source, trim every frame to the
+/// declared vertex triple, and register the reference-frame
+/// triangle against identity once, here.
+pub fn create_model_grip(
+    reference: &SceneEntity,
+    definition: &HeldAttachmentDefinition,
+) -> Result<HeldGrip, String> {
+    if reference.resource.digest != definition.digest {
+        return Err("Model attachment digest differs from its source bytes".to_string());
+    }
+    match &definition.kind {
+        HeldAttachmentKind::Joint { name } => {
+            let reference_id = reference.resource.id.clone();
+            let name = name.clone();
+            let grip = definition.grip.clone();
+            Ok(Rc::new(move |entity: &SceneEntity| {
+                if entity.resource.id != reference_id {
+                    return Err("Model attachment source changed".to_string());
+                }
+                let mut posed = entity.clone();
+                if matches!(entity.pose, ModelPose::Frame { .. }) {
+                    let repaired = repair_frames(entity)?;
+                    posed.pose = ModelPose::Frame {
+                        frame: repaired.frame,
+                        previous_frame: repaired.previous_frame,
+                        back_lerp: repaired.back_lerp,
+                    };
+                }
+                let tag = model_attachment_tag(&posed, &name)?
+                    .ok_or_else(|| format!("Source model has no attachment {name}"))?;
+                Ok(Some(apply_joint_grip(
+                    tag.origin,
+                    &tag.axis,
+                    tag.scale as f32,
+                    &grip,
+                )))
+            }))
+        }
+        HeldAttachmentKind::Mesh { reference_frame, vertices } => {
+            let DecodedModel::Q2Alias { model: source, .. } = &reference.model else {
+                return Err("Mesh attachment requires its declared MD2 source".to_string());
+            };
+            let mut trimmed = source.clone();
+            for frame in &mut trimmed.frames {
+                frame.vertices = vertices
+                    .iter()
+                    .map(|index| at(&frame.vertices.clone(), *index, "attachment vertex").cloned())
+                    .collect::<Result<_, _>>()?;
+                frame.compressed_vertices = vertices
+                    .iter()
+                    .map(|index| {
+                        at(
+                            &frame.compressed_vertices.clone(),
+                            *index,
+                            "attachment packed vertex",
+                        )
+                        .cloned()
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            let positions = &at(&trimmed.frames, *reference_frame, "attachment reference frame")?
+                .vertices;
+            let relative = mesh_relative_grip(
+                [
+                    at(positions, 0, "attachment vertex")?.position,
+                    at(positions, 1, "attachment vertex")?.position,
+                    at(positions, 2, "attachment vertex")?.position,
+                ],
+                &definition.grip,
+            )?;
+            let reference_id = reference.resource.id.clone();
+            Ok(Rc::new(move |entity: &SceneEntity| {
+                if entity.resource.id != reference_id
+                    || !matches!(entity.pose, ModelPose::Frame { .. })
+                {
+                    return Err("Mesh attachment lost its original source pose".to_string());
+                }
+                let repaired = repair_frames(entity)?;
+                let vertices = interpolate_scene_md2(
+                    &trimmed,
+                    entity,
+                    repaired.frame,
+                    repaired.previous_frame,
+                    repaired.back_lerp,
+                    false,
+                )?;
+                Ok(apply_mesh_grip(
+                    [
+                        at(&vertices, 0, "attachment vertex")?.position,
+                        at(&vertices, 1, "attachment vertex")?.position,
+                        at(&vertices, 2, "attachment vertex")?.position,
+                    ],
+                    &relative,
+                ))
+            }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Live class (`NativeHeldWeapons`).
 // ---------------------------------------------------------------------------
 
@@ -358,9 +863,10 @@ pub fn inherit_held_entity(carrier: &SceneEntity, entity: &SceneEntity) -> Scene
 /// (degenerate socket at evaluation time).
 pub type HeldGrip = Rc<dyn Fn(&SceneEntity) -> Result<Option<ModelTransform>, String>>;
 
-/// Asset seam (`NativeHeldAssets` in TS): the replacement policy,
-/// the per-content mount opener, and grip preparation
-/// (`createModelGrip`, staged — see the module note).
+/// Asset seam (`NativeHeldAssets` in TS): the replacement policy
+/// and the per-content mount opener. Grip preparation defaults
+/// to the live [`create_model_grip`] port; implementers may
+/// override it to substitute a render-backed grip.
 pub trait NativeHeldAssets {
     /// Replacement policy (`modelPolicy`).
     fn model_policy(&self) -> ModelReplacementPolicy;
@@ -373,7 +879,9 @@ pub trait NativeHeldAssets {
         &self,
         reference: &SceneEntity,
         definition: &HeldAttachmentDefinition,
-    ) -> Result<HeldGrip, String>;
+    ) -> Result<HeldGrip, String> {
+        create_model_grip(reference, definition)
+    }
 }
 
 /// `NativeHeldWeapons`: grip cache plus attachment preparation
