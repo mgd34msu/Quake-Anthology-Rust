@@ -85,7 +85,9 @@ pub fn launch_xy(rand: f64) -> f64 {
 
 // --- Live layer (missionpacks/backpacks.ts over Q1EntityServices) ---
 // `dropMissionPackBackpack` / `tossRogueBackpack` / `tossRogueWeapon` /
-// `registerRogueTossCallbacks`. Inventory lives in `inv:<item>` fields
+// `registerRogueTossCallbacks`, plus `backpackTouch` and its
+// `registerProjectileCallbacks` entry (`base:backpack_touch`) from
+// `base/projectiles.ts`. Inventory lives in `inv:<item>` fields
 // (see `q1_spawns2`); weapon selection and messages map to `host.emit`.
 
 use crate::q1_callbacks::Q1CallbackHandlers;
@@ -214,6 +216,10 @@ pub fn drop_backpack_entity(
 
 /// `dropMissionPackBackpack` (missionpacks/backpacks.ts).
 pub fn drop_mission_pack_backpack(game: &mut Q1EntityServices, player: u64, pack: &str) -> Option<u64> {
+    // TS: a missing player state or body drops nothing.
+    if game.entity(player).is_none() {
+        return None;
+    }
     let weapon = player_weapon_bp(game, player);
     let origin = game.entity(player).map(|e| e.origin).unwrap_or([0.0; 3]);
     let shells = inv_count_bp(game, player, "q1:ammo/shells");
@@ -283,7 +289,7 @@ const TOSS_AMMO: &[TossAmmo] = &[
 
 /// `tossRogueBackpack` (rogue impulse 20).
 pub fn toss_rogue_backpack(game: &mut Q1EntityServices, player: u64) -> Option<u64> {
-    if teamplay_bp(game) < 1 {
+    if teamplay_bp(game) < 1 || game.entity(player).is_none() {
         return None;
     }
     let weapon = player_weapon_bp(game, player);
@@ -311,13 +317,18 @@ pub fn toss_rogue_backpack(game: &mut Q1EntityServices, player: u64) -> Option<u
         }
     }
     if amounts.values().sum::<i32>() == 0 {
-        emit_bp(game, "message", "$qc_no_ammo_available", Some(player));
+        let text = crate::q1_missionpack_messages::mission_message_text(
+            !game.edition_rerelease,
+            "$qc_no_ammo_available",
+        );
+        emit_bp(game, "message", &text, Some(player));
         return None;
     }
     let angles = game.entity(player).map(|e| e.angles).unwrap_or([0.0; 3]);
     let forward = crate::q1_addon_ctf_live::basis_q1(angles).forward;
+    let aimed = crate::q1_live::aim_forward(game, player, forward);
     let launch_o = [origin[0], origin[1], origin[2] + 16.0];
-    let launch_v = [forward[0] * 500.0, forward[1] * 500.0, forward[2] * 500.0];
+    let launch_v = [aimed[0] * 500.0, aimed[1] * 500.0, aimed[2] * 500.0];
     let backpack = drop_backpack_entity(
         game,
         origin,
@@ -368,7 +379,7 @@ pub fn toss_weapon_def(weapon: &str) -> Option<&'static TossWeaponDef> {
 
 /// `tossRogueWeapon` (rogue impulse 21, deathmatch 1 only).
 pub fn toss_rogue_weapon(game: &mut Q1EntityServices, player: u64) -> Option<u64> {
-    if game.deathmatch != 1 || teamplay_bp(game) < 1 {
+    if game.deathmatch != 1 || teamplay_bp(game) < 1 || game.entity(player).is_none() {
         return None;
     }
     let weapon = player_weapon_bp(game, player);
@@ -376,6 +387,7 @@ pub fn toss_rogue_weapon(game: &mut Q1EntityServices, player: u64) -> Option<u64
     let origin = game.entity(player).map(|e| e.origin).unwrap_or([0.0; 3]);
     let angles = game.entity(player).map(|e| e.angles).unwrap_or([0.0; 3]);
     let forward = crate::q1_addon_ctf_live::basis_q1(angles).forward;
+    let aimed = crate::q1_live::aim_forward(game, player, forward);
     let item = game.create(def.classname, None, None);
     if let Some(a) = game.entity_mut(item) {
         a.owner = Some(player);
@@ -385,7 +397,7 @@ pub fn toss_rogue_weapon(game: &mut Q1EntityServices, player: u64) -> Option<u64
         a.movement_flags |= 256;
         a.touch = Some("rogue:tossed-weapon-touch".to_string());
         a.origin = [origin[0], origin[1], origin[2] + 16.0];
-        a.velocity = [forward[0] * 500.0, forward[1] * 500.0, forward[2] * 500.0];
+        a.velocity = [aimed[0] * 500.0, aimed[1] * 500.0, aimed[2] * 500.0];
         a.bounds_min = [-16.0, -16.0, 0.0];
         a.bounds_max = [16.0, 16.0, 56.0];
     }
@@ -408,7 +420,8 @@ pub fn enable_combos_live(game: &mut Q1EntityServices, player: u64) {
             && inv_count_bp(game, player, ammo) > 0
         {
             inv_give_bp(game, player, &weapon_item_bp(powered), 1);
-            emit_bp(game, "message", msg, Some(player));
+            let text = crate::q1_missionpack_messages::mission_message_text(!game.edition_rerelease, msg);
+            emit_bp(game, "message", &text, Some(player));
         }
     }
 }
@@ -433,10 +446,12 @@ pub fn register_rogue_toss_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         if Some(other) == owner && next_think - game.time > 119.0 {
             return Ok(());
         }
-        if game.host.health_of(other) <= 0.0 {
-            return Ok(());
-        }
-        emit_bp(game, "message", def.name, Some(other));
+        // TS has no health gate here: only player/definition/owner checks.
+        let (text, _) = crate::q1_missionpack_messages::mission_pickup_message(
+            !game.edition_rerelease,
+            def.name,
+        );
+        emit_bp(game, "message", &text, Some(other));
         emit_bp(game, "sound", "weapons/pkup.wav", Some(other));
         emit_bp(game, "pickup", "", Some(other));
         inv_give_bp(game, other, &weapon_item_bp(def.weapon), 1);
@@ -452,6 +467,203 @@ pub fn register_rogue_toss_callbacks(game: &mut Q1EntityServices) -> Result<(), 
         Ok(())
     }));
     game.named.register("rogue:tossed-weapon-touch", handlers)
+}
+
+/// Pack contents read back from the `pack:*` fields `drop_backpack_entity`
+/// wrote (TS: the `q1Creatures(game).backpacks` entry).
+struct BackpackPack {
+    weapon: Option<String>,
+    shells: i32,
+    nails: i32,
+    rockets: i32,
+    cells: i32,
+    extra: Vec<(String, i32)>,
+    selection: String,
+    avoid_lightning: bool,
+    owner_delay: f64,
+    owner: Option<u64>,
+    next_think: f64,
+}
+
+fn backpack_contents_bp(game: &Q1EntityServices, pack: u64) -> Result<BackpackPack, String> {
+    let Some(actor) = game.entity(pack) else {
+        return Err("Missing source backpack contents".to_string());
+    };
+    if !actor.fields.contains_key("pack:weapon") {
+        return Err("Missing source backpack contents".to_string());
+    }
+    let weapon_text = actor.text("pack:weapon");
+    // Rogue extras keep the TS drop order; any other stored extra follows
+    // sorted by item (the `pack:extra:*` field map is unordered).
+    let mut extra: Vec<(String, i32)> = Vec::new();
+    for item in ["rogue:ammo/lava-nails", "rogue:ammo/multi-rockets", "rogue:ammo/plasma"] {
+        let key = format!("pack:extra:{item}");
+        if actor.fields.contains_key(&key) {
+            extra.push((item.to_string(), actor.number(&key) as i32));
+        }
+    }
+    let mut rest: Vec<(String, i32)> = Vec::new();
+    for key in actor.fields.keys() {
+        let Some(item) = key.strip_prefix("pack:extra:") else {
+            continue;
+        };
+        if extra.iter().any(|(known, _)| known.as_str() == item) {
+            continue;
+        }
+        rest.push((item.to_string(), actor.number(key) as i32));
+    }
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    extra.extend(rest);
+    let avoid_lightning = match actor.fields.get("pack:avoid_lightning").map(String::as_str) {
+        Some("1") => true,
+        Some(_) => false,
+        None => game.edition_rerelease,
+    };
+    Ok(BackpackPack {
+        weapon: if weapon_text.is_empty() { None } else { Some(weapon_text) },
+        shells: actor.number("pack:shells") as i32,
+        nails: actor.number("pack:nails") as i32,
+        rockets: actor.number("pack:rockets") as i32,
+        cells: actor.number("pack:cells") as i32,
+        extra,
+        selection: actor.text("pack:selection"),
+        avoid_lightning,
+        owner_delay: actor.number("pack:owner_delay"),
+        owner: actor.owner,
+        next_think: actor.next_think,
+    })
+}
+
+/// Registered mission-pack pickup-rules pack (`q1:<pack>:pickups` world
+/// field from `registerMissionPackPickupRules`), if any.
+fn pickup_rules_pack_bp(game: &Q1EntityServices) -> Option<String> {
+    let world = game.world_token?;
+    let id = game.entity(world)?.text("pickup_rules");
+    let pack = id.strip_prefix("q1:")?.strip_suffix(":pickups")?;
+    Some(pack.to_string())
+}
+
+/// `backpackTouch` fallback rank: the six base power weapons in order,
+/// everything else 7 (`pickupRules.weaponRank` overrides).
+fn backpack_rank_bp(rules_pack: Option<&str>, weapon: &str) -> usize {
+    if let Some(pack) = rules_pack {
+        return crate::q1_missionpack_live::missionpack_weapon_rank(pack, weapon);
+    }
+    const ORDER: [&str; 6] = [
+        "lightning",
+        "rocketlauncher",
+        "supernailgun",
+        "grenadelauncher",
+        "supershotgun",
+        "nailgun",
+    ];
+    ORDER.iter().position(|w| *w == weapon).map(|i| i + 1).unwrap_or(7)
+}
+
+fn backpack_feedback_bp(game: &Q1EntityServices, pack: u64, other: u64, contents: &BackpackPack, new_weapon: bool) {
+    let text = if game.edition_rerelease {
+        // `Q1HostEvent` carries no message parts, so only the got-prefix
+        // text goes out (parts kernel: `q1_projectiles::backpack_rerelease_parts`).
+        PACK_GOT.to_string()
+    } else {
+        let extra: Vec<(&str, i64)> = contents
+            .extra
+            .iter()
+            .map(|(item, count)| (item.as_str(), *count as i64))
+            .collect();
+        crate::q1_projectiles::backpack_classic(
+            contents.weapon.as_deref(),
+            new_weapon,
+            contents.shells as i64,
+            contents.nails as i64,
+            contents.rockets as i64,
+            contents.cells as i64,
+            &extra,
+        )
+    };
+    emit_bp(game, "message", &text, Some(other));
+    emit_bp(game, "sound", PACK_SOUND, Some(other));
+    emit_bp(game, "effect", "pickup", Some(pack));
+}
+
+/// `backpackTouch` (base/projectiles.ts), direct-grant branch. The TS
+/// `pickupAdmission` cargo branch has no seam on `Q1EntityServices` yet;
+/// its selection kernels (`backpack_always` / `backpack_underwater` /
+/// `backpack_pickup_selection`) already live in `q1_projectiles`.
+pub fn backpack_touch_live(game: &mut Q1EntityServices, pack: u64, other: u64) -> Result<(), String> {
+    let contents = backpack_contents_bp(game, pack)?;
+    if game.entity(other).is_none() || !game.host.is_player(other) || game.health(other) <= 0.0 || !game.is_live(pack) {
+        return Ok(());
+    }
+    if contents.owner == Some(other)
+        && crate::q1_projectiles::backpack_owner_blocked(contents.next_think, game.time, contents.owner_delay)
+    {
+        return Ok(());
+    }
+    let weapon = contents.weapon.as_deref();
+    let new_weapon = match weapon {
+        Some(weapon) => inv_count_bp(game, other, &weapon_item_bp(weapon)) == 0,
+        None => false,
+    };
+    let had_weapon = match weapon {
+        Some(weapon) => inv_count_bp(game, other, &weapon_item_bp(weapon)) > 0,
+        None => true,
+    };
+    for (item, count) in [
+        ("q1:ammo/shells", contents.shells),
+        ("q1:ammo/nails", contents.nails),
+        ("q1:ammo/rockets", contents.rockets),
+        ("q1:ammo/cells", contents.cells),
+    ] {
+        inv_give_bp(game, other, item, count);
+    }
+    for (item, count) in &contents.extra {
+        inv_give_bp(game, other, item, *count);
+    }
+    if let Some(weapon) = weapon {
+        let item = weapon_item_bp(weapon);
+        inv_give_bp(game, other, &item, 1);
+    }
+    let current = player_weapon_bp(game, other);
+    let selected = weapon.map(str::to_string).unwrap_or_else(|| current.clone());
+    let rules_pack = pickup_rules_pack_bp(game);
+    if let Some(pack_name) = rules_pack.as_deref() {
+        // TS calls `weaponGranted` here and discards its result.
+        let _ = crate::q1_missionpack_live::missionpack_weapon_granted(game, pack_name, other, &selected);
+    }
+    backpack_feedback_bp(game, pack, other, &contents, new_weapon);
+    let mode_text = game.entity(other).map(|e| e.text("autoSwitch")).unwrap_or_default();
+    let mode: &str = if mode_text.is_empty() { "always" } else { &mode_text };
+    let auto_switch = match rules_pack.as_deref() {
+        Some(pack_name) => {
+            let attack_held = game.entity(other).map(|e| e.text("rogue.attackHeld") == "1").unwrap_or(false);
+            crate::q1_missionpack_live::missionpack_auto_switch(game, pack_name, &current, attack_held, mode, had_weapon)
+        }
+        None => !game.edition_rerelease || crate::q1_pickups2::auto_switch(mode, had_weapon),
+    };
+    if auto_switch {
+        let always = contents.selection != "rank" && !game.edition_rerelease && game.deathmatch == 0;
+        let water_level = game.entity(other).map(|e| e.water_level).unwrap_or(0);
+        let better = backpack_rank_bp(rules_pack.as_deref(), &selected)
+            < backpack_rank_bp(rules_pack.as_deref(), &current)
+            && !(contents.avoid_lightning && water_level != 0 && selected == "lightning");
+        if always || better {
+            crate::q1_selection::select_weapon_live(game, other, &selected);
+        }
+    }
+    game.remove(pack)
+}
+
+/// `registerProjectileCallbacks` backpack entry (`base:backpack_touch`).
+/// `q1_base_live::register_projectile_callbacks` still installs a no-op
+/// stub under this name; whichever registration runs first wins.
+pub fn register_backpack_touch_callbacks(game: &mut Q1EntityServices) -> Result<(), String> {
+    if game.named.contains("base:backpack_touch") {
+        return Ok(());
+    }
+    let mut handlers = Q1CallbackHandlers::none();
+    handlers.touch = Some(Arc::new(|game, pack, other, _n| backpack_touch_live(game, pack, other)));
+    game.named.register("base:backpack_touch", handlers)
 }
 
 #[cfg(test)]
