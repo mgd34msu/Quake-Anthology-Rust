@@ -6,9 +6,12 @@
 //! weapon-camera projection scaling for wide split-screen seats
 //! and first-person entity translation. Scale kernel lives in
 //! [`crate::scores::q3_weapon_scale`]; this module applies it to
-//! the live `SceneCamera` / `SceneEntity` shapes.
+//! the live `SceneCamera` / `SceneEntity` shapes. The gated
+//! admission legs are the `scene.ts` applications of these helpers
+//! (weapon-input camera, first-person-only offsets); renderer
+//! operations and frame option plumbing stay with their owners.
 
-use quake_content::q3_ref_entity::RefEntity;
+use quake_content::q3_ref_entity::{RefEntity, RF_FIRST_PERSON};
 use quake_contracts::math::Vec3;
 use quake_contracts::render::{SceneCamera, SceneClip};
 use quake_contracts::scene::SceneEntity;
@@ -19,9 +22,6 @@ use crate::scores;
 /// inside a wide split-screen seat. Portal clips and 4:3-or-narrower
 /// viewports keep the source projection.
 pub fn q3_weapon_camera(camera: &SceneCamera, split_screen: bool) -> SceneCamera {
-    if camera.viewport.height == 0.0 {
-        return camera.clone();
-    }
     let aspect = camera.viewport.width / camera.viewport.height;
     let portal = matches!(camera.clip, SceneClip::Portal { .. });
     let scale = scores::q3_weapon_scale(split_screen, aspect, portal);
@@ -29,9 +29,8 @@ pub fn q3_weapon_camera(camera: &SceneCamera, split_screen: bool) -> SceneCamera
         return camera.clone();
     }
     let mut out = camera.clone();
-    let s = scale as f32;
-    out.projection[0] *= s;
-    out.projection[5] *= s;
+    out.projection[0] = (camera.projection[0] as f64 * scale) as f32;
+    out.projection[5] = (camera.projection[5] as f64 * scale) as f32;
     out
 }
 
@@ -96,5 +95,67 @@ pub fn offset_q3_view_reference(entity: &RefEntity, delta: Option<Vec3>) -> RefE
             next.old_origin = add3(next.old_origin, delta);
             RefEntity::RailCore(next)
         }
+    }
+}
+
+/// First-person render test (`(renderFlags & 4) !== 0` in `scene.ts`).
+pub fn is_q3_first_person(render_flags: i32) -> bool {
+    render_flags & RF_FIRST_PERSON != 0
+}
+
+/// Admitted `renderFlags` for gating (`original.renderFlags` in
+/// `scene.ts`). Rust `RefPoly` geometry carries no flags, so `Poly`
+/// yields `None`; poly records are never offset either way.
+pub fn q3_ref_render_flags(entity: &RefEntity) -> Option<i32> {
+    match entity {
+        RefEntity::Model(record) => Some(record.shaded.render_flags),
+        RefEntity::Sprite(record) => Some(record.shaded.render_flags),
+        RefEntity::Beam(record) => Some(record.shaded.render_flags),
+        RefEntity::RailCore(record) => Some(record.shaded.render_flags),
+        RefEntity::Portal(record) => Some(record.render_flags),
+        RefEntity::Poly(_) => None,
+    }
+}
+
+/// Weapon-input camera (`scene.ts` `weaponInput`): split-screen
+/// scaling is admitted only for world-model views. First-person
+/// models select this camera via [`is_q3_first_person`]; everything
+/// else keeps the input camera.
+pub fn q3_weapon_input_camera(
+    camera: &SceneCamera,
+    split_screen: bool,
+    no_world_model: bool,
+) -> SceneCamera {
+    q3_weapon_camera(camera, split_screen && !no_world_model)
+}
+
+/// Admitted ref entity for rendering (`scene.ts` entity leg): the
+/// view offset applies only to first-person records in world-model
+/// views; an absent offset is the identity inside the offset.
+pub fn admit_q3_view_reference(
+    entity: &RefEntity,
+    render_flags: i32,
+    no_world_model: bool,
+    view_offset: Option<Vec3>,
+) -> RefEntity {
+    if !no_world_model && is_q3_first_person(render_flags) {
+        offset_q3_view_reference(entity, view_offset)
+    } else {
+        entity.clone()
+    }
+}
+
+/// Rendered model entity (`scene.ts` model leg): same first-person
+/// gating as the ref admission, keyed by the ref entity's flags.
+pub fn render_q3_view_entity(
+    entity: &SceneEntity,
+    render_flags: i32,
+    no_world_model: bool,
+    view_offset: Option<Vec3>,
+) -> SceneEntity {
+    if is_q3_first_person(render_flags) && !no_world_model {
+        offset_q3_view_entity(entity, view_offset)
+    } else {
+        entity.clone()
     }
 }
