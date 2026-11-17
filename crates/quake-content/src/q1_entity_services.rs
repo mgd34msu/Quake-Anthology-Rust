@@ -117,6 +117,17 @@ pub fn next_dynamic_slot(max_clients: i32) -> i32 {
 /// orchestrator remainder. Domain callbacks/spawns owned by sibling
 /// workers (movers/pickups/weapons) plug in through `domain_registrars`
 /// and `mover_spawn_hooks` without this file touching their kernels.
+/// The extension registries also live here (`set_base_team_health`,
+/// path touches, `set_gravity`/`control_player` host delegation,
+/// weapon rules/definitions/order, pickup rules, player-extension
+/// capacities, `weapon_available`/`select_weapon`/`choose_best`/
+/// `fire_registered_weapon` over the `q1_extensions` hook shapes and
+/// the actor field ledger); damage-source effects stay owned by
+/// `crate::q1_combat`. Still remaindered: the player table
+/// (`attachPlayer`/`playerFrame` and extension attach/frame
+/// dispatch), `cloneEntity` + state extensions, full `damage()`
+/// request pipeline, physics/projectile stepping, intermission/travel,
+/// and the `sound`/`message`/`effect` event helpers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,6 +144,9 @@ pub type Q1BlockedFn = Arc<dyn Fn(&mut Q1EntityServices, u64, u64) -> Result<(),
 pub type Q1SpawnFn = Arc<dyn Fn(&mut Q1EntityServices, u64) -> Result<(), String>>;
 pub type Q1DomainRegistrar = Arc<dyn Fn(&mut Q1EntityServices)>;
 pub type Q1DoorLinkFn = Arc<dyn Fn(&mut Q1EntityServices) -> Result<(), String>>;
+/// Source path-corner touch (`registerPathTouch`): `(corner, mover)`
+/// tokens; `true` claims the touch (TS `sourcePathTouch` first match).
+pub type Q1PathTouchFn = Arc<dyn Fn(&Q1EntityServices, u64, u64) -> bool>;
 
 /// A world-host event the foundation emits (lightstyle, ambient sound,
 /// secret/achievement, intermission, teleport). `detail` carries the
@@ -209,6 +223,22 @@ pub trait Q1FoundationHost: Send + Sync {
     fn clear_powerups(&self, _token: u64) -> Result<(), String> {
         Err("Q1 powerup clear requires a world host".to_string())
     }
+    /// Source gravity scale mutation (`setGravity`): movement-host seam.
+    /// The default is the TS missing-host error.
+    fn set_gravity(&self, _token: u64, _scale: f64) -> Result<(), String> {
+        Err("Q1 source gravity mutation requires the selected movement host".to_string())
+    }
+    /// Cinematic player control (`controlPlayer`, kind `cutscene`):
+    /// player-control-host seam. The default is the TS missing-host error.
+    fn control_player(
+        &self,
+        _token: u64,
+        _origin: [f64; 3],
+        _angles: [f64; 3],
+        _view_offset: [f64; 3],
+    ) -> Result<(), String> {
+        Err("Q1 cinematic requires the selected player control host".to_string())
+    }
 }
 
 /// No-op host for pure-kernel tests (random only; effects fail closed).
@@ -267,6 +297,28 @@ pub struct Q1EntityServices {
     /// Spawn sink for item_*/weapon_* classnames owned by the pickups worker.
     pub pickup_spawn_hooks: Vec<Q1SpawnFn>,
     keeping_owned_spawns: bool,
+    /// Ordinary `teamplay==1` team-health gate (`baseTeamHealth`);
+    /// Rogue combat.qc replaces it via `set_base_team_health`.
+    base_team_health: bool,
+    /// Registered source path touches in registration order
+    /// (`pathTouches`): first claimant wins.
+    path_touches: Vec<(String, Q1PathTouchFn)>,
+    /// Registered weapon rules in registration order (`weaponRules`).
+    weapon_rules: Vec<crate::q1_extensions::LiveWeaponRules>,
+    /// The single pickup-rules owner (`pickupRules`), consulted by
+    /// `give_pickup`/`pickup_consume` at the TS decision points.
+    pickup_rules: Option<crate::q1_extensions::LivePickupRules>,
+    /// Registered weapon definitions in registration order
+    /// (`registeredWeapons`); replacements keep their position.
+    registered_weapons: Vec<crate::q1_extensions::LiveWeaponDefinition>,
+    /// Registered player extensions in registration order
+    /// (`playerExtensions`); capacities resolve through
+    /// `inventory_capacity` (attach/frame dispatch lands with the
+    /// player table).
+    player_extensions: Vec<crate::q1_extensions::PlayerExtension>,
+    /// Registered best-weapon fallback order (`weaponOrder`).
+    weapon_order: Option<Vec<String>>,
+    weapon_order_owner: Option<String>,
 }
 
 impl Default for Q1EntityServices {
@@ -305,6 +357,14 @@ impl Default for Q1EntityServices {
             mover_spawn_hooks: Vec::new(),
             pickup_spawn_hooks: Vec::new(),
             keeping_owned_spawns: false,
+            base_team_health: true,
+            path_touches: Vec::new(),
+            weapon_rules: Vec::new(),
+            pickup_rules: None,
+            registered_weapons: Vec::new(),
+            player_extensions: Vec::new(),
+            weapon_order: None,
+            weapon_order_owner: None,
         }
     }
 }
@@ -339,6 +399,415 @@ impl Q1EntityServices {
             registrar(self);
         }
         Ok(())
+    }
+
+    /// `setBaseTeamHealth`: Rogue combat.qc replaces the ordinary
+    /// `teamplay==1` gate with `TeamHealthDam`.
+    pub fn set_base_team_health(&mut self, enabled: bool) {
+        self.base_team_health = enabled;
+    }
+
+    /// The `baseTeamHealth` flag (`combatContext` reads it).
+    pub fn base_team_health(&self) -> bool {
+        self.base_team_health
+    }
+
+    /// `setGravity`: delegate to the selected movement host.
+    pub fn set_gravity(&self, token: u64, scale: f64) -> Result<(), String> {
+        self.host.set_gravity(token, scale)
+    }
+
+    /// `controlPlayer` (kind `cutscene`): delegate to the selected
+    /// player-control host.
+    pub fn control_player(
+        &self,
+        token: u64,
+        origin: [f64; 3],
+        angles: [f64; 3],
+        view_offset: [f64; 3],
+    ) -> Result<(), String> {
+        self.host.control_player(token, origin, angles, view_offset)
+    }
+
+    /// `registerPathTouch`: one claimant per id.
+    pub fn register_path_touch(&mut self, id: &str, callback: Q1PathTouchFn) -> Result<(), String> {
+        if self.path_touches.iter().any(|(existing, _)| existing == id) {
+            return Err(format!("Duplicate Q1 source path touch {id}"));
+        }
+        self.path_touches.push((id.to_string(), callback));
+        Ok(())
+    }
+
+    /// `sourcePathTouch`: the first claimant wins.
+    pub fn source_path_touch(&self, corner: u64, mover: u64) -> bool {
+        for (_, callback) in &self.path_touches {
+            let callback = callback.clone();
+            if callback(self, corner, mover) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `registerWeaponRules`: ids unique; only one ruleset may own
+    /// ammunition consumption.
+    pub fn register_weapon_rules(
+        &mut self,
+        rules: crate::q1_extensions::LiveWeaponRules,
+    ) -> Result<(), String> {
+        if self.weapon_rules.iter().any(|existing| existing.id == rules.id) {
+            return Err(format!("Duplicate Q1 weapon rules: {}", rules.id));
+        }
+        if rules.consume_ammo.is_some()
+            && self.weapon_rules.iter().any(|rule| rule.consume_ammo.is_some())
+        {
+            return Err("Q1 source ammunition consumption already registered".to_string());
+        }
+        self.weapon_rules.push(rules);
+        Ok(())
+    }
+
+    /// `consumeWeaponAmmo`: the first consumption owner decides; else
+    /// the foundation ledger consume (missing entry succeeds only for
+    /// amount 0; insufficient count fails without a write).
+    pub fn consume_weapon_ammo(&mut self, player: u64, item: &str, amount: i32) -> bool {
+        let consume = self.weapon_rules.iter().find_map(|rules| rules.consume_ammo);
+        if let Some(consume) = consume {
+            return consume(self, player, item, amount);
+        }
+        let key = format!("inv:{item}");
+        let exists = self
+            .entity(player)
+            .map(|actor| actor.fields.contains_key(&key))
+            .unwrap_or(false);
+        if !exists {
+            return amount == 0;
+        }
+        let count = crate::q1_spawns2::inv_count(self, player, item);
+        if count < amount {
+            return false;
+        }
+        if let Some(actor) = self.entity_mut(player) {
+            actor.fields.insert(key, format!("{}", count - amount));
+        }
+        true
+    }
+
+    /// `weaponBeforeFire`: every ruleset's hook runs in order.
+    pub fn weapon_before_fire(&mut self, player: u64) {
+        let hooks: Vec<crate::q1_extensions::RulesBeforeFire> =
+            self.weapon_rules.iter().filter_map(|rules| rules.before_fire).collect();
+        for hook in hooks {
+            hook(self, player);
+        }
+    }
+
+    /// `weaponAttackDelay`: delays thread through every ruleset.
+    pub fn weapon_attack_delay(&self, player: u64, initial: f64) -> f64 {
+        let mut delay = initial;
+        for rules in &self.weapon_rules {
+            delay = rules.attack_delay(self, player, delay);
+        }
+        delay
+    }
+
+    /// `weaponFrameDelay`: delays thread through every ruleset.
+    pub fn weapon_frame_delay(&self, player: u64, initial: f64) -> f64 {
+        let mut delay = initial;
+        for rules in &self.weapon_rules {
+            delay = rules.frame_delay(self, player, delay);
+        }
+        delay
+    }
+
+    /// `nailSpeed`: speeds thread through every ruleset.
+    pub fn nail_speed(&self, player: u64, initial: f64) -> f64 {
+        let mut speed = initial;
+        for rules in &self.weapon_rules {
+            speed = rules.nail_speed(self, player, speed);
+        }
+        speed
+    }
+
+    /// `registerPickupRules`: a single owner.
+    pub fn register_pickup_rules(
+        &mut self,
+        rules: crate::q1_extensions::LivePickupRules,
+    ) -> Result<(), String> {
+        if let Some(existing) = &self.pickup_rules {
+            return Err(format!("Q1 pickup rules already owned by {}", existing.id));
+        }
+        self.pickup_rules = Some(rules);
+        Ok(())
+    }
+
+    /// The registered pickup rules (`pickupRules` field read).
+    pub fn pickup_rules(&self) -> Option<&crate::q1_extensions::LivePickupRules> {
+        self.pickup_rules.as_ref()
+    }
+
+    /// `registerWeapon`: base weapons and duplicates are rejected.
+    pub fn register_weapon(
+        &mut self,
+        definition: crate::q1_extensions::LiveWeaponDefinition,
+    ) -> Result<(), String> {
+        if crate::q1_types::is_base_weapon(&definition.id)
+            || self.registered_weapon(&definition.id).is_some()
+        {
+            return Err(format!("Q1 weapon already registered: {}", definition.id));
+        }
+        self.registered_weapons.push(definition);
+        Ok(())
+    }
+
+    /// `replaceWeapon`: only a base or already registered weapon can
+    /// be replaced; the registration position is kept.
+    pub fn replace_weapon(
+        &mut self,
+        definition: crate::q1_extensions::LiveWeaponDefinition,
+    ) -> Result<(), String> {
+        if !crate::q1_types::is_base_weapon(&definition.id)
+            && self.registered_weapon(&definition.id).is_none()
+        {
+            return Err(format!("No Q1 weapon to replace: {}", definition.id));
+        }
+        match self.registered_weapons.iter().position(|entry| entry.id == definition.id) {
+            Some(position) => self.registered_weapons[position] = definition,
+            None => self.registered_weapons.push(definition),
+        }
+        Ok(())
+    }
+
+    /// Registered definition lookup (`registeredWeapons.get`).
+    pub fn registered_weapon(
+        &self,
+        weapon: &str,
+    ) -> Option<&crate::q1_extensions::LiveWeaponDefinition> {
+        self.registered_weapons.iter().find(|entry| entry.id == weapon)
+    }
+
+    /// `registerWeaponOrder`: a single fallback-order owner; the
+    /// order is copied.
+    pub fn register_weapon_order(&mut self, id: &str, order: &[&str]) -> Result<(), String> {
+        if let Some(owner) = &self.weapon_order_owner {
+            return Err(format!("Q1 weapon fallback already owned by {owner}"));
+        }
+        self.weapon_order_owner = Some(id.to_string());
+        self.weapon_order = Some(order.iter().map(|weapon| weapon.to_string()).collect());
+        Ok(())
+    }
+
+    /// The registered fallback order (`weaponOrder` field read).
+    pub fn weapon_order(&self) -> Option<&[String]> {
+        self.weapon_order.as_deref()
+    }
+
+    /// `registerPlayerExtension`: ids unique.
+    pub fn register_player_extension(
+        &mut self,
+        extension: crate::q1_extensions::PlayerExtension,
+    ) -> Result<(), String> {
+        if self.player_extensions.iter().any(|existing| existing.id == extension.id) {
+            return Err(format!("Duplicate Q1 player extension: {}", extension.id));
+        }
+        self.player_extensions.push(extension);
+        Ok(())
+    }
+
+    /// `inventoryCapacity`: at most one extension may own an item's
+    /// capacity; an unattached actor has none.
+    pub fn inventory_capacity(&self, actor: u64, item: &str) -> Result<Option<u32>, String> {
+        if !self.contains(actor) {
+            return Ok(None);
+        }
+        let mut capacity: Option<u32> = None;
+        for extension in &self.player_extensions {
+            let Some(hook) = extension.capacity else { continue };
+            let Some(value) = hook(self, actor, item) else { continue };
+            if capacity.is_some() {
+                return Err(format!("Multiple Q1 capacity owners for {item}"));
+            }
+            capacity = Some(value);
+        }
+        Ok(capacity)
+    }
+
+    /// `weaponModel`: `modelFor` only with a player, else the
+    /// registered model, else the base view model (non-base
+    /// unregistered weapons fail closed like TS `weaponModel`).
+    pub fn weapon_model(&self, weapon: &str, player: Option<u64>) -> Result<String, String> {
+        if let Some(definition) = self.registered_weapon(weapon) {
+            if let Some(player) = player {
+                if let Some(model_for) = definition.model_for {
+                    return Ok(model_for(self, player));
+                }
+            }
+            return Ok(definition.model.clone());
+        }
+        match crate::q1_weapons::q1_weapon_model(weapon) {
+            Some(model) => Ok(model.to_string()),
+            None => Err(format!("Use registered Q1 weapon model for {weapon}")),
+        }
+    }
+
+    /// `weaponItem`: the registered item, else `q1:weapon/<weapon>`.
+    pub fn weapon_item(&self, weapon: &str) -> String {
+        match self.registered_weapon(weapon).and_then(|definition| definition.item.clone()) {
+            Some(item) => item,
+            None => crate::q1_types::weapon_item(weapon),
+        }
+    }
+
+    /// `weaponAmmo`: a registered definition's ammo (possibly none),
+    /// else the id1 ammunition table.
+    pub fn weapon_ammo(&self, weapon: &str) -> Option<String> {
+        match self.registered_weapon(weapon) {
+            Some(definition) => definition.ammo.clone(),
+            None => ammo_item(weapon).map(|item| item.to_string()),
+        }
+    }
+
+    /// `weaponAvailable`: owned, registered (when non-base),
+    /// availability hooks, the `best`-only lightning-in-water gate,
+    /// then the per-shot ammo count (`ammoPerShot`, else 2 for the
+    /// super weapons under `best`, else 1).
+    pub fn weapon_available(&self, player: u64, weapon: &str, purpose: &str) -> bool {
+        if crate::q1_spawns2::inv_count(self, player, &self.weapon_item(weapon)) == 0 {
+            return false;
+        }
+        let definition = self.registered_weapon(weapon);
+        if !crate::q1_types::is_base_weapon(weapon) && definition.is_none() {
+            return false;
+        }
+        if let Some(definition) = definition {
+            if !definition.available(self, player) {
+                return false;
+            }
+            if purpose == "best" {
+                if let Some(best_available) = definition.best_available {
+                    if !best_available(self, player) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if purpose == "best" && weapon == "lightning" {
+            let water_level = self.entity(player).map(|actor| actor.water_level).unwrap_or(0);
+            if water_level > 1 {
+                return false;
+            }
+        }
+        let needed = match definition.and_then(|entry| entry.ammo_per_shot) {
+            Some(per_shot) => per_shot,
+            None => {
+                if purpose == "best" && (weapon == "supernailgun" || weapon == "supershotgun") {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        match self.weapon_ammo(weapon) {
+            None => true,
+            Some(ammo) => crate::q1_spawns2::inv_count(self, player, &ammo) >= needed,
+        }
+    }
+
+    /// `selectWeapon`: owned + base-or-registered + available, then
+    /// reset the view-weapon state and emit `weapon`. Player weapon
+    /// state rides the actor field ledger (`weapon`, `weaponFrame`,
+    /// `continuousFiring`, `weaponAnimationAt`).
+    pub fn select_weapon(&mut self, player: u64, weapon: &str) -> bool {
+        if !self.contains(player) {
+            return false;
+        }
+        if crate::q1_spawns2::inv_count(self, player, &self.weapon_item(weapon)) == 0 {
+            return false;
+        }
+        if !crate::q1_types::is_base_weapon(weapon) && self.registered_weapon(weapon).is_none() {
+            return false;
+        }
+        let available = match self.registered_weapon(weapon) {
+            Some(definition) => definition.available(self, player),
+            None => true,
+        };
+        if !available {
+            return false;
+        }
+        let at = self.entity(player).map(|actor| actor.origin).unwrap_or([0.0, 0.0, 0.0]);
+        if let Some(actor) = self.entity_mut(player) {
+            actor.fields.insert("weapon".to_string(), weapon.to_string());
+            actor.fields.insert("weaponFrame".to_string(), "0".to_string());
+            actor.fields.insert("continuousFiring".to_string(), "0".to_string());
+            actor.fields.insert("weaponAnimationAt".to_string(), "-1".to_string());
+        }
+        self.host.emit(&Q1HostEvent {
+            kind: "weapon".to_string(),
+            detail: weapon.to_string(),
+            token: Some(player),
+            at,
+        });
+        true
+    }
+
+    /// `chooseBest` (`bestWeapon`): the registered fallback order,
+    /// else the id1 preference order; axe when nothing is available
+    /// (or the actor is unattached).
+    pub fn choose_best(&self, player: u64) -> String {
+        if !self.contains(player) {
+            return "axe".to_string();
+        }
+        if let Some(order) = &self.weapon_order {
+            for weapon in order {
+                if self.weapon_available(player, weapon, "best") {
+                    return weapon.clone();
+                }
+            }
+            return "axe".to_string();
+        }
+        for weapon in crate::q1_weapons::BEST_WEAPON_ORDER {
+            if self.weapon_available(player, weapon, "best") {
+                return weapon.to_string();
+            }
+        }
+        "axe".to_string()
+    }
+
+    /// `fireRegisteredWeapon`: holster, registration, health/attack
+    /// gates, best-weapon fallback on dry fire, `weaponBeforeFire`,
+    /// then the definition's fire. Timing state rides the actor
+    /// ledger (`nextWeaponFrame` while repeating, else the actor's
+    /// `attack_finished`), mirroring `q1_live::fire_base_weapon`.
+    pub fn fire_registered_weapon(&mut self, player: u64) -> Result<bool, String> {
+        let (holstered, weapon, gate) = match self.entity(player) {
+            Some(actor) => {
+                let stored = actor.text("weapon");
+                let weapon = if stored.is_empty() { "shotgun".to_string() } else { stored };
+                let gate = if actor.text("continuousFiring") == "1" {
+                    actor.number("nextWeaponFrame")
+                } else {
+                    actor.attack_finished
+                };
+                (actor.text("primaryHolstered") == "1", weapon, gate)
+            }
+            None => return Ok(false),
+        };
+        if holstered {
+            return Ok(false);
+        }
+        let Some(definition) = self.registered_weapon(&weapon).cloned() else {
+            return Err(format!("Q1 weapon source not registered: {weapon}"));
+        };
+        if self.health(player) <= 0.0 || self.time < gate {
+            return Ok(false);
+        }
+        if !self.weapon_available(player, &weapon, "fire") {
+            let best = self.choose_best(player);
+            self.select_weapon(player, &best);
+            return Ok(false);
+        }
+        self.weapon_before_fire(player);
+        Ok(definition.fire(self, player))
     }
 
     /// Slot for a map ordinal: worldspawn takes 0, others shift by maxClients.
@@ -1311,25 +1780,39 @@ impl Q1EntityServices {
         if let Some(weapon) = classname.strip_prefix("weapon_") {
             let owned =
                 crate::q1_spawns2::inv_count(self, player, &format!("q1:weapon/{weapon}")) > 0;
-            let leave = crate::q1_pickups::weapon_leave(self.coop, self.deathmatch);
+            // `weaponEligibility`: pickup-rules leave wins over coop/dm.
+            let leave = match &self.pickup_rules {
+                Some(rules) if rules.weapon_leave.is_some() => rules.weapon_leave(self),
+                _ => crate::q1_pickups::weapon_leave(self.coop, self.deathmatch),
+            };
             if leave && owned {
                 return Ok(true);
             }
             crate::q1_spawns2::inv_give(self, player, &format!("q1:weapon/{weapon}"), 1);
+            // `takeWeapon`: the granted selection may rename the weapon;
+            // the ammo grant may override the offered amount.
+            let selected = match &self.pickup_rules {
+                Some(rules) => rules.weapon_granted(self, player, weapon),
+                None => weapon.to_string(),
+            };
             if let Some(ammo) = ammo_item(weapon) {
-                crate::q1_spawns2::inv_give(
-                    self,
-                    player,
-                    ammo,
-                    crate::q1_pickups2::weapon_offer_amount(weapon),
-                );
+                let offered = crate::q1_pickups2::weapon_offer_amount(weapon);
+                let granted = match &self.pickup_rules {
+                    Some(rules) => rules.weapon_ammo_grant(self, player, weapon, offered),
+                    None => offered,
+                };
+                crate::q1_spawns2::inv_give(self, player, ammo, granted);
             }
             let mode = self
                 .entity(player)
                 .map(|e| e.text("autoSwitch"))
                 .unwrap_or_default();
             let mode = if mode.is_empty() { "always" } else { mode.as_str() };
-            if crate::q1_pickups2::auto_switch(mode, owned) {
+            let auto = match &self.pickup_rules {
+                Some(rules) if rules.auto_switch.is_some() => rules.auto_switch(self, player, owned),
+                _ => crate::q1_pickups2::auto_switch(mode, owned),
+            };
+            if auto {
                 let current = self
                     .entity(player)
                     .map(|e| e.text("weapon"))
@@ -1340,12 +1823,20 @@ impl Q1EntityServices {
                     current
                 };
                 let selection = if self.deathmatch == 0 { "always" } else { "better" };
-                if crate::q1_pickups2::should_select(
-                    selection,
-                    crate::q1_pickups2::weapon_rank(weapon),
-                    crate::q1_pickups2::weapon_rank(&current),
-                ) {
-                    crate::q1_selection::select_weapon_live(self, player, weapon);
+                // `q1WeaponPickupSelection`: rules rank wins over `rank`.
+                let pick = match &self.pickup_rules {
+                    Some(rules) if rules.weapon_rank.is_some() => {
+                        selection == "always"
+                            || rules.weapon_rank(&selected) < rules.weapon_rank(&current)
+                    }
+                    _ => crate::q1_pickups2::should_select(
+                        selection,
+                        crate::q1_pickups2::weapon_rank(&selected),
+                        crate::q1_pickups2::weapon_rank(&current),
+                    ),
+                };
+                if pick {
+                    crate::q1_selection::select_weapon_live(self, player, &selected);
                 }
             }
             self.pickup_message(player, "$qc_got_item");
@@ -1511,16 +2002,22 @@ impl Q1EntityServices {
 
     /// Hide the item and arm `SUB_regen` under the deathmatch rule
     /// (`respawns` in `pickupTouch`); otherwise cancel its think.
+    /// The pickup-rules `respawn` hook overrides the definition
+    /// seconds before the gate, exactly like `pickupTouch`.
     fn pickup_consume(&mut self, item: u64, respawn: i32, artifact: bool) {
         if let Some(actor) = self.entity_mut(item) {
             actor.solid = "none".to_string();
             actor.model = String::new();
         }
+        let effective = match &self.pickup_rules {
+            Some(rules) => rules.respawn(self, item, respawn as f64),
+            None => respawn as f64,
+        };
         let respawns = self.deathmatch != 0
-            && respawn > 0
+            && effective > 0.0
             && (self.deathmatch != 2 || artifact);
         if respawns && self.named.contains("SUB_regen") {
-            self.schedule(item, respawn as f64, "SUB_regen");
+            self.schedule(item, effective, "SUB_regen");
         } else {
             self.cancel(item);
         }
