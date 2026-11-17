@@ -28,9 +28,14 @@ pub fn unnamed_error() -> String {
 pub fn duplicate_error(name: &str) -> String {
     format!("Duplicate Q1 callback: {name}")
 }
-/// Missing handler for family.
+/// Missing handler for family. TS words the action leg
+/// `is not an action`; every other family is `is not {family}`.
 pub fn handler_error(family: &str, name: &str) -> String {
-    format!("Q1 callback is not {family}: {name}")
+    if family == "action" {
+        format!("Q1 callback is not an action: {name}")
+    } else {
+        format!("Q1 callback is not {family}: {name}")
+    }
 }
 /// Family valid.
 pub fn family_valid(family: &str) -> bool {
@@ -41,19 +46,56 @@ pub fn duplicate_registered(existing: &[&str], name: &str) -> bool {
     existing.contains(&name)
 }
 
-/// `callbackName`: a stored continuation name, or the unnamed-callback
-/// error the TS save path raises.
-pub fn callback_name(stored: &Option<String>) -> Result<Option<String>, String> {
-    match stored {
-        None => Ok(None),
-        Some(name) => Ok(Some(name.clone())),
+/// A stored continuation as the TS save path sees it: `null`, a
+/// callable without a string `q1CallbackName`, or a named callable.
+/// Live `Q1Actor` slots hold only names, so `Unnamed` is unreachable
+/// from them; it keeps the save error reachable for callers that
+/// carry foreign callables.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Q1StoredCallback {
+    Absent,
+    Unnamed,
+    Named(String),
+}
+
+impl Q1StoredCallback {
+    /// From a live name slot (`Q1Actor.touch` and kin).
+    pub fn from_name_slot(slot: &Option<String>) -> Q1StoredCallback {
+        match slot {
+            None => Q1StoredCallback::Absent,
+            Some(name) => Q1StoredCallback::Named(name.clone()),
+        }
     }
 }
+
+/// `callbackName`: null stays null, a named callable yields its name
+/// (an empty string is a string and passes), and anything else is
+/// the unnamed-callback save error.
+pub fn callback_name(stored: &Q1StoredCallback) -> Result<Option<String>, String> {
+    match stored {
+        Q1StoredCallback::Absent => Ok(None),
+        Q1StoredCallback::Unnamed => Err(unnamed_error()),
+        Q1StoredCallback::Named(name) => Ok(Some(name.clone())),
+    }
+}
+
+/// Trajectory projection handler: TS
+/// `trajectory?(game, entity, update): void`. The six sibling aliases
+/// live in `crate::q1_entity_services`; this one is defined here in
+/// the same token-plus-`Result` shape.
+pub type Q1TrajectoryFn = std::sync::Arc<
+    dyn Fn(
+        &mut crate::q1_entity_services::Q1EntityServices,
+        u64,
+        &quake_contracts::weapon_behaviors::WeaponTrajectoryUpdate,
+    ) -> Result<(), String>,
+>;
 
 /// Named QC continuations. Mirrors TS `Q1CallbackHandlers` in
 /// `src/content/q1/foundation/callbacks.ts`: only names are saved;
 /// handlers are registered by source modules.
 pub struct Q1CallbackHandlers {
+    pub trajectory: Option<Q1TrajectoryFn>,
     pub action: Option<crate::q1_entity_services::Q1ActionFn>,
     pub use_: Option<crate::q1_entity_services::Q1UseFn>,
     pub touch: Option<crate::q1_entity_services::Q1TouchFn>,
@@ -65,6 +107,7 @@ pub struct Q1CallbackHandlers {
 impl Q1CallbackHandlers {
     pub fn none() -> Q1CallbackHandlers {
         Q1CallbackHandlers {
+            trajectory: None,
             action: None,
             use_: None,
             touch: None,
@@ -187,6 +230,19 @@ impl Q1CallbackRegistry {
     pub fn blocked_handler(&self, name: &str) -> Result<crate::q1_entity_services::Q1BlockedFn, String> {
         self.require_blocked(name)?;
         Ok(self.handlers[name].blocked.clone().unwrap())
+    }
+
+    /// `projectTrajectory`: name the entity touch, then resolve its
+    /// trajectory handler under that same name. A null touch and a
+    /// known name without a trajectory handler are silent (`None`),
+    /// mirroring the TS `?.` call; an unnamed touch or an unknown
+    /// name errors. Returns the handler clone for caller dispatch,
+    /// like the `*_handler` lookups above.
+    pub fn project_trajectory(&self, touch: &Q1StoredCallback) -> Result<Option<Q1TrajectoryFn>, String> {
+        match callback_name(touch)? {
+            None => Ok(None),
+            Some(name) => Ok(self.get(&name)?.trajectory.clone()),
+        }
     }
 }
 
