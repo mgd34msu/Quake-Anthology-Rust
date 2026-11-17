@@ -3,8 +3,10 @@
 //! Frontend preference live session and seat profile.
 //!
 //! Live ports of `src/app/bootstrap/frontend-preferences.ts`
-//! (`FrontendPreferences`, `applyFrontendPreferences`,
-//! `readFrontendPreferences`, `applyFrontendInput`, `readFrontendInput`)
+//! (`FrontendPreferences` including the `bindings()` read sides and
+//! the bound `saveAudioBaseline`, `applyFrontendPreferences`,
+//! `readFrontendPreferences`, `applyFrontendInput`, `readFrontendInput`,
+//! `frontendSeatSettings`, `changedFrontendPreferences`)
 //! and `src/app/bootstrap/seat-profile.ts` (`globalTuningStore`,
 //! `loadSeatProfile`, `saveSharedTuning`) over the existing
 //! `frontend_preferences` kernels and the `app_settings_io`
@@ -19,10 +21,12 @@ use quake_core::mouse::{
     frontend_mouse_tuning, MouseTuning as CoreMouseTuning, MouseTuningOverrides,
 };
 use quake_core::seat_settings::{GlobalInputTuning, SeatSettings as CoreSeatSettings};
-use quake_core::settings_store::ConfigStore;
+use quake_core::settings_store::{AudioOutputFormat, ConfigStore};
+use quake_core::user_command::default_view_input_tuning;
 
 use crate::app_settings_io::{FrontendPreferencesStore, GLOBAL_TUNING_FILE};
 use crate::frontend_preferences::FrontendPreferences;
+use crate::music_settings::MusicPreferences;
 use crate::ui_controller::{
     audio_specs, controller_vibration_specs, mouse_motion_specs, primary_input_specs, SettingSpec,
 };
@@ -41,6 +45,41 @@ pub enum BindingGroup {
     MouseMotion,
 }
 
+/// `ControllerVibrationSettings` read side of `bindControllerVibration`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControllerVibrationValues {
+    pub controller_vibration: bool,
+    pub controller_vibration_strength: f64,
+}
+
+/// `PrimaryInputSettings` read side of `bindPrimaryInputSettings`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrimaryInputValues {
+    pub sensitivity: f64,
+    pub pitch: f64,
+    pub yaw: f64,
+    pub invert_mouse: bool,
+    pub always_run: bool,
+}
+
+/// `MouseMotionSettings` read side of `bindMouseMotionSettings`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseMotionValues {
+    pub acceleration: f64,
+    pub look_spring: bool,
+    pub look_strafe: bool,
+    pub filter: bool,
+    pub free_look: bool,
+}
+
+/// Bound audio-output owner (`AudioOutputSettings` in TS): read at
+/// save time as `(selected(), format?.read())`.
+pub type AudioOutputRead = Box<dyn Fn() -> (Option<String>, Option<AudioOutputFormat>)>;
+
+/// Bound music-settings owner (`() => MusicPreferences` in TS): read
+/// at save time.
+pub type MusicSettingsRead = Box<dyn Fn() -> MusicPreferences>;
+
 /// Live frontend-preference session: overrides plus baselines over
 /// [`FrontendPreferencesStore`], with coalesced change dispatch.
 pub struct FrontendPreferencesSession {
@@ -48,6 +87,8 @@ pub struct FrontendPreferencesSession {
     dialect: CommandDialect,
     changed_at: Option<f64>,
     pending: bool,
+    audio_output: Option<AudioOutputRead>,
+    music_settings: Option<MusicSettingsRead>,
 }
 
 impl FrontendPreferencesSession {
@@ -57,6 +98,8 @@ impl FrontendPreferencesSession {
             dialect,
             changed_at: None,
             pending: false,
+            audio_output: None,
+            music_settings: None,
         }
     }
 
@@ -95,6 +138,68 @@ impl FrontendPreferencesSession {
             specs.extend(mouse_motion_specs());
         }
         specs
+    }
+
+    /// `bindings(output, musicSettings)` in TS: store the audio-output
+    /// and music owners for `saveAudioBaseline` (`None` clears a bound
+    /// owner, like passing `undefined`), then return the binding specs.
+    pub fn bindings(
+        &mut self,
+        output: Option<AudioOutputRead>,
+        music_settings: Option<MusicSettingsRead>,
+    ) -> Vec<SettingSpec> {
+        self.audio_output = output;
+        self.music_settings = music_settings;
+        self.binding_specs()
+    }
+
+    /// `bindControllerVibration` `read` in `bindings()`: stored
+    /// overrides over the vibration baseline.
+    pub fn controller_vibration_values(&self) -> ControllerVibrationValues {
+        ControllerVibrationValues {
+            controller_vibration: self
+                .store
+                .values
+                .controller_vibration
+                .unwrap_or(self.store.vibration_baseline.0),
+            controller_vibration_strength: self
+                .store
+                .values
+                .controller_vibration_strength
+                .unwrap_or(self.store.vibration_baseline.1),
+        }
+    }
+
+    /// `bindPrimaryInputSettings` `read` in `bindings()`: stored
+    /// overrides over the mouse baseline; `alwaysRun` additionally
+    /// falls back to the dialect's `defaultViewInputTuning`.
+    pub fn primary_input_values(&self) -> PrimaryInputValues {
+        let values = &self.store.values;
+        let mouse = self.store.mouse_baseline;
+        PrimaryInputValues {
+            sensitivity: values.sensitivity.unwrap_or(mouse.sensitivity),
+            pitch: values.pitch.unwrap_or(mouse.pitch),
+            yaw: values.yaw.unwrap_or(mouse.yaw),
+            invert_mouse: values.invert_mouse.unwrap_or(mouse.invert_pitch),
+            always_run: values
+                .always_run
+                .or(self.store.always_run_baseline)
+                .unwrap_or_else(|| default_view_input_tuning(self.dialect).always_run),
+        }
+    }
+
+    /// `bindMouseMotionSettings` `read` in `bindings()`: stored
+    /// overrides over the mouse baseline.
+    pub fn mouse_motion_values(&self) -> MouseMotionValues {
+        let values = &self.store.values;
+        let mouse = self.store.mouse_baseline;
+        MouseMotionValues {
+            acceleration: values.acceleration.unwrap_or(mouse.acceleration),
+            look_spring: values.look_spring.unwrap_or(mouse.look_spring),
+            look_strafe: values.look_strafe.unwrap_or(mouse.look_strafe),
+            filter: values.filter.unwrap_or(mouse.filter),
+            free_look: values.free_look.unwrap_or(mouse.free_look),
+        }
     }
 
     /// `write` in TS (bindings): merge the patch into the overrides and
@@ -219,6 +324,21 @@ impl FrontendPreferencesSession {
             .save_audio_baseline(settings, device, format, music)
     }
 
+    /// `saveAudioBaseline(settings)` in TS: the device/format/music
+    /// owners bound by `bindings()` are read at save time; when no
+    /// owner is bound the stored document's values carry over.
+    pub fn save_audio_baseline_bound(&mut self, settings: &ConfigStore) -> std::io::Result<bool> {
+        let (device, format) = match &self.audio_output {
+            Some(read) => {
+                let (selected, format) = read();
+                (Some(selected), format)
+            }
+            None => (None, None),
+        };
+        let music = self.music_settings.as_ref().map(|read| read());
+        self.save_audio_baseline(settings, device, format, music.as_ref())
+    }
+
     pub fn store(&self) -> &FrontendPreferencesStore {
         &self.store
     }
@@ -301,16 +421,9 @@ pub fn read_frontend_input_from(
     }
 }
 
-/// `applyFrontendInput` over a concrete tuning triple: overrides are
-/// layered over the incoming tuning and `alwaysRun` is replaced.
-pub fn apply_frontend_input_to(
-    values: &FrontendPreferences,
-    mouse: CoreMouseTuning,
-    always_run: Option<bool>,
-    vibration: bool,
-    vibration_strength: f64,
-) -> (CoreMouseTuning, Option<bool>, bool, f64) {
-    let overrides = MouseTuningOverrides {
+/// Mouse fields of `frontendMouseTuning(values, mouse)` in TS.
+fn mouse_overrides(values: &FrontendPreferences) -> MouseTuningOverrides {
+    MouseTuningOverrides {
         sensitivity: values.sensitivity,
         pitch: values.pitch,
         yaw: values.yaw,
@@ -320,14 +433,120 @@ pub fn apply_frontend_input_to(
         look_strafe: values.look_strafe,
         free_look: values.free_look,
         invert_mouse: values.invert_mouse,
-    };
-    let tuning = frontend_mouse_tuning(mouse, &overrides);
+    }
+}
+
+/// `applyFrontendInput` over a concrete tuning triple: overrides are
+/// layered over the incoming tuning and `alwaysRun` is replaced.
+pub fn apply_frontend_input_to(
+    values: &FrontendPreferences,
+    mouse: CoreMouseTuning,
+    always_run: Option<bool>,
+    vibration: bool,
+    vibration_strength: f64,
+) -> (CoreMouseTuning, Option<bool>, bool, f64) {
+    let tuning = frontend_mouse_tuning(mouse, &mouse_overrides(values));
     let always_run = values.always_run.or(always_run);
     let vibration = values.controller_vibration.unwrap_or(vibration);
     let vibration_strength = values
         .controller_vibration_strength
         .unwrap_or(vibration_strength);
     (tuning, always_run, vibration, vibration_strength)
+}
+
+/// `frontendSeatSettings` in TS: the saved seat with the frontend
+/// mouse tuning laid over it; `alwaysRun`, `rumble`, and
+/// `rumbleStrength` are replaced only when defined, and every other
+/// saved field (bindings, gamepad, history, controller) is kept.
+pub fn frontend_seat_settings(
+    values: &FrontendPreferences,
+    saved: &CoreSeatSettings,
+) -> CoreSeatSettings {
+    let mut seat = saved.clone();
+    seat.mouse = frontend_mouse_tuning(saved.mouse, &mouse_overrides(values));
+    if values.always_run.is_some() {
+        seat.always_run = values.always_run;
+    }
+    if let Some(rumble) = values.controller_vibration {
+        seat.rumble = rumble;
+    }
+    if values.controller_vibration_strength.is_some() {
+        seat.rumble_strength = values.controller_vibration_strength;
+    }
+    seat
+}
+
+/// JS `Object.is` over numbers: `NaN` equals `NaN`, `-0` differs
+/// from `0`.
+fn object_is(a: f64, b: f64) -> bool {
+    if a.is_nan() && b.is_nan() {
+        return true;
+    }
+    a == b && (a != 0.0 || a.is_sign_positive() == b.is_sign_positive())
+}
+
+/// `Object.is(after, before)` negated, for `pitch`/`yaw` in
+/// `changedFrontendPreferences`.
+fn object_changed(before: Option<f64>, after: Option<f64>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => !object_is(before, after),
+        _ => before != after,
+    }
+}
+
+/// `changedFrontendPreferences` in TS: `selected` with every field
+/// that moved `before`→`after` replaced by its `after` value.
+/// `pitch`/`yaw` compare with `Object.is`; a changed `lookSpring`/
+/// `lookStrafe` is coerced with `=== true`.
+pub fn changed_frontend_preferences(
+    before: &FrontendPreferences,
+    after: &FrontendPreferences,
+    selected: &FrontendPreferences,
+) -> FrontendPreferences {
+    let mut changed = selected.clone();
+    if after.controller_vibration_strength != before.controller_vibration_strength {
+        changed.controller_vibration_strength = after.controller_vibration_strength;
+    }
+    if after.controller_vibration != before.controller_vibration {
+        changed.controller_vibration = after.controller_vibration;
+    }
+    if after.effects_volume != before.effects_volume {
+        changed.effects_volume = after.effects_volume;
+    }
+    if after.music_volume != before.music_volume {
+        changed.music_volume = after.music_volume;
+    }
+    if after.sensitivity != before.sensitivity {
+        changed.sensitivity = after.sensitivity;
+    }
+    if object_changed(before.pitch, after.pitch) {
+        changed.pitch = after.pitch;
+    }
+    if object_changed(before.yaw, after.yaw) {
+        changed.yaw = after.yaw;
+    }
+    if after.acceleration != before.acceleration {
+        changed.acceleration = after.acceleration;
+    }
+    if after.filter != before.filter {
+        changed.filter = after.filter;
+    }
+    if after.look_spring != before.look_spring {
+        changed.look_spring = Some(after.look_spring == Some(true));
+    }
+    if after.look_strafe != before.look_strafe {
+        changed.look_strafe = Some(after.look_strafe == Some(true));
+    }
+    if after.free_look != before.free_look {
+        changed.free_look = after.free_look;
+    }
+    if after.invert_mouse != before.invert_mouse {
+        changed.invert_mouse = after.invert_mouse;
+    }
+    if after.always_run != before.always_run {
+        changed.always_run = after.always_run;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
