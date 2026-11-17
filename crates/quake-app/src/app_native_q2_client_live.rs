@@ -21,18 +21,34 @@
 //! [`crate::scores::Q2_INVENTORY_SLOTS`],
 //! [`crate::scores::q2_protocol`]).
 //!
+//! Also ported here, from the sole TS consumer in
+//! `src/app/bootstrap/application.ts`: the `NativeQ2SeatClient`
+//! record and `prepareNativeQ2Seat` admission (with its HUD
+//! descriptor `frame()`), the per-frame remaining-record local
+//! service dispatch over [`NativeQ2ClientPresentation::receive`]
+//! results, the source-message fallback feeding it, and the
+//! userinfo republish when seat cvars change.
+//!
 //! Divergences: the world (`Q2NativeWorld` union in TS) is the
 //! [`NativeQ2ClientWorld`] seam with an associated player-state
 //! type (classic and rerelease states differ in TS too) and a
 //! staged entity pose (the service layer reads only
-//! origin/angles). Emitted events keep the net seam's staged
-//! [`Q2ServicePresentationEvent`] payload shape (the TS full
-//! `SimulationPresentationEvent` envelopes carry the same
-//! sequence/content/seconds the host counters consume here), and
-//! their `i32` actor fields carry `ActorId::slot()` per that seam;
-//! the full [`ActorId`] stays on the presentation itself.
-//! Configstrings use `BTreeMap` like the rest of the Q2 net layer
-//! (TS `Map` insertion order is not retained).
+//! origin/angles). Pending events carry the TS
+//! `SimulationPresentationEvent` envelope facts this layer owns
+//! (kind, sequence, content, seconds, source-entity) in
+//! [`NativeQ2PresentationEvent`], stamped at `emit` from the
+//! host's last issued sequence; the payload keeps the net seam's
+//! staged [`Q2ServicePresentationEvent`] shape, whose `i32` actor
+//! fields carry `ActorId::slot()` per that seam and whose
+//! sound/muzzleflash variants dropped the wire entity number
+//! (their source-entity stays absent here), and the full
+//! [`ActorId`] stays on the presentation itself. Configstrings
+//! use `BTreeMap` like the rest of the Q2 net layer (TS `Map`
+//! insertion order is not retained). The TS seat preparation and
+//! localized-print paths are `async`; this layer is synchronous,
+//! effects creation/preload and message localization stay behind
+//! seams, and the `AggregateError` cleanup failure collapses to
+//! one `String` like the rest of the app layer.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -46,7 +62,7 @@ use quake_contracts::protocol::Q2ProtocolIdentity;
 use quake_foundation::{EventCursor, EventRing};
 use quake_network::q2_channel::{Q2ChannelProtocol, Q2ChannelProtocolKind};
 use quake_network::q2_server_messages::{
-    Q2ServerMessageOptions, Q2ServerMessageReader, Q2ServerRecord, SvcFogData,
+    Q2ServerEvent, Q2ServerMessageOptions, Q2ServerMessageReader, Q2ServerRecord, SvcFogData,
 };
 
 use crate::net_q2_client::{
@@ -61,6 +77,42 @@ use crate::sim_guest_services::ClassicGuestMessage;
 /// requires its admitted source player`).
 pub const NATIVE_Q2_ADMISSION_MESSAGE: &str =
     "Native client presentation requires its admitted source player";
+
+/// Seat preparation admission error (`Native local player has no
+/// userinfo registry` in `prepareNativeQ2Seat`).
+pub const NATIVE_Q2_NO_USERINFO_REGISTRY_MESSAGE: &str =
+    "Native local player has no userinfo registry";
+
+/// Seat effects cleanup failure message (`Native seat effects
+/// preparation failed`, the TS `AggregateError` message).
+pub const NATIVE_Q2_SEAT_EFFECTS_FAILED_MESSAGE: &str = "Native seat effects preparation failed";
+
+/// Frame-loop guard error when the recording host no longer owns
+/// the source messages (`Native Q2 presentation lost its source
+/// message owner` in `application.ts`).
+pub const NATIVE_Q2_LOST_SOURCE_OWNER_MESSAGE: &str =
+    "Native Q2 presentation lost its source message owner";
+
+/// Frame-loop guard error when a presented seat has no native
+/// client (`Native Q2 presentation has no recipient state`).
+pub const NATIVE_Q2_NO_RECIPIENT_STATE_MESSAGE: &str =
+    "Native Q2 presentation has no recipient state";
+
+/// Console text for a source-game disconnect record
+/// (`Disconnected by the source game.\n`).
+pub const NATIVE_Q2_DISCONNECTED_MESSAGE: &str = "Disconnected by the source game.\n";
+
+/// Remaining-record dispatch error prefix (`Unsupported native
+/// Q2 local service ${event.kind}`).
+pub const NATIVE_Q2_UNSUPPORTED_SERVICE_PREFIX: &str = "Unsupported native Q2 local service ";
+
+/// Script origin name for game-issued client commands (`q2-game`,
+/// the `command-text` enqueue origin in `application.ts`).
+pub const NATIVE_Q2_GAME_COMMAND_ORIGIN: &str = "q2-game";
+
+/// Simulation client-event kind for a republished userinfo
+/// (`notifyClientEvent("userinfo", actor)`).
+pub const NATIVE_Q2_USERINFO_EVENT_KIND: &str = "userinfo";
 
 /// Edition name (`"classic" | "rerelease"`), for the scores
 /// protocol kernel and diagnostics.
@@ -128,6 +180,24 @@ pub trait NativeQ2ClientWorld {
     fn player_state(&self, slot: i32) -> Self::PlayerState;
     /// Current configstrings (`world.configstrings()`).
     fn configstrings(&self) -> Vec<(i32, String)>;
+    /// Republish the userinfo at `slot` (`world.userinfo`, the
+    /// guest `ClientUserinfoChanged` leg).
+    fn userinfo(&self, slot: i32, value: &str);
+    /// Rerelease services server frame
+    /// (`world.services.serverFrame`); only read for rerelease
+    /// worlds, as in the TS descriptor ternary.
+    fn server_frame(&self) -> i64;
+    /// Rerelease frame cadence in milliseconds
+    /// (`world.services.options.frameMilliseconds`); only read
+    /// for rerelease worlds.
+    fn frame_milliseconds(&self) -> f64;
+}
+
+/// Player-state stats projection (`playerState.stats`, the TS
+/// `readonly number[]` stat array read by the HUD frame).
+pub trait NativeQ2PlayerStats {
+    /// Stat values in wire order.
+    fn stats(&self) -> Vec<i32>;
 }
 
 /// Network wire fog as the content fog kernel's wire shape.
@@ -180,6 +250,78 @@ fn net_fog_from_target(target: &ContentQ2FogState, value: &SvcFogData) -> NetQ2F
     }
 }
 
+/// Envelope kind of a staged service event (the TS
+/// `SimulationPresentationEvent` discriminant each emit site in
+/// `q2-service-presentation.ts` / `q2-rerelease-hud-events.ts`
+/// stamps: `q2` / `q2-player` / `q2-weapon` / `q2-rerelease`).
+pub fn native_q2_event_kind(event: &Q2ServicePresentationEvent) -> &'static str {
+    match event {
+        Q2ServicePresentationEvent::Userinfo { .. } => "q2-player",
+        Q2ServicePresentationEvent::Print { .. } => "q2-player",
+        Q2ServicePresentationEvent::Centerprint { .. } => "q2",
+        Q2ServicePresentationEvent::Sound { .. } => "q2",
+        Q2ServicePresentationEvent::MonsterMuzzleflash { .. } => "q2",
+        Q2ServicePresentationEvent::Effect { .. } => "q2",
+        Q2ServicePresentationEvent::Muzzleflash { .. } => "q2-weapon",
+        Q2ServicePresentationEvent::Beam { .. } => "q2-weapon",
+        Q2ServicePresentationEvent::Fog { .. } => "q2-rerelease",
+        Q2ServicePresentationEvent::Achievement { .. } => "q2-rerelease",
+        Q2ServicePresentationEvent::HelpPath { .. } => "q2-rerelease",
+        Q2ServicePresentationEvent::Hud(_) => "q2-rerelease",
+    }
+}
+
+/// Envelope source entity of a staged service event for the
+/// player at `source_slot`, mirroring each TS emit site's
+/// `sourceEntity`: the outer `None` is an absent field (the
+/// achievement and rerelease-HUD stamps carry none), the inner
+/// `None` is the explicit `null` of temporary-entity events.
+/// Sound and muzzleflash events name the wire entity in TS, but
+/// the staged payloads dropped that number, so theirs stays
+/// absent here.
+pub fn native_q2_event_source_entity(
+    event: &Q2ServicePresentationEvent,
+    source_slot: i32,
+) -> Option<Option<i32>> {
+    match event {
+        Q2ServicePresentationEvent::Userinfo { slot, .. } => Some(Some(*slot + 1)),
+        Q2ServicePresentationEvent::Print { .. } => Some(Some(source_slot)),
+        Q2ServicePresentationEvent::Centerprint { .. } => Some(Some(source_slot)),
+        Q2ServicePresentationEvent::Fog { .. } => Some(Some(source_slot)),
+        Q2ServicePresentationEvent::HelpPath { .. } => Some(Some(source_slot)),
+        Q2ServicePresentationEvent::Effect { .. } => Some(None),
+        Q2ServicePresentationEvent::Beam { .. } => Some(None),
+        Q2ServicePresentationEvent::Sound { .. } => None,
+        Q2ServicePresentationEvent::MonsterMuzzleflash { .. } => None,
+        Q2ServicePresentationEvent::Muzzleflash { .. } => None,
+        Q2ServicePresentationEvent::Achievement { .. } => None,
+        Q2ServicePresentationEvent::Hud(_) => None,
+    }
+}
+
+/// One pending presentation event (`SimulationPresentationEvent`
+/// as the service translation emits it): the envelope facts the
+/// TS object literals stamp (`sequence`, `content`, `seconds`,
+/// `sourceEntity`) over the staged payload. The envelope `kind`
+/// is derived by [`NativeQ2PresentationEvent::kind`]; the
+/// optional `owner` / `recipient` envelope fields are never set
+/// by this translation in TS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeQ2PresentationEvent {
+    pub sequence: u64,
+    pub content: String,
+    pub seconds: f64,
+    pub source_entity: Option<Option<i32>>,
+    pub event: Q2ServicePresentationEvent,
+}
+
+impl NativeQ2PresentationEvent {
+    /// Envelope kind (`kind` in TS).
+    pub fn kind(&self) -> &'static str {
+        native_q2_event_kind(&self.event)
+    }
+}
+
 /// `NativeQ2ClientPresentation`: presentation state for one
 /// admitted native player, decoded from guest messages.
 pub struct NativeQ2ClientPresentation<W: NativeQ2ClientWorld> {
@@ -191,9 +333,10 @@ pub struct NativeQ2ClientPresentation<W: NativeQ2ClientWorld> {
     source_layout: Q2ApplicationLayout,
     reader: Q2ServerMessageReader,
     configs: BTreeMap<i32, String>,
-    pending: EventRing<Q2ServicePresentationEvent>,
+    pending: EventRing<NativeQ2PresentationEvent>,
     pending_cursor: EventCursor,
     sequence: u64,
+    issued_sequence: Option<u64>,
     counts: Vec<i32>,
     layout_text: String,
     fog_target: RefCell<ContentQ2FogState>,
@@ -239,6 +382,7 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
             pending,
             pending_cursor,
             sequence: scores::NATIVE_Q2_SEQ_INIT as u64,
+            issued_sequence: None,
             counts: Vec::new(),
             layout_text: String::new(),
             fog_target: RefCell::new(create_q2_fog()),
@@ -304,15 +448,30 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
     /// Decode and translate guest messages (`receive` in TS):
     /// service records update this presentation and emit pending
     /// events; records the service layer does not consume are
-    /// returned in order.
+    /// returned in order. The TS parameter is the byte-carrying
+    /// pick of the guest message (`Pick<ClassicGuestMessage,
+    /// "bytes">[]`), so this reads only each message's bytes and
+    /// delegates to [`Self::receive_bytes`].
     pub fn receive(
         &mut self,
         messages: &[ClassicGuestMessage],
         seconds: f64,
     ) -> Result<Vec<Q2ServerRecord>, String> {
+        let slices: Vec<&[u8]> = messages.iter().map(|message| message.bytes.as_slice()).collect();
+        self.receive_bytes(&slices, seconds)
+    }
+
+    /// Byte-slice form of [`Self::receive`] for carriers other
+    /// than [`ClassicGuestMessage`] (the rerelease guest message
+    /// carries the same `bytes` field).
+    pub fn receive_bytes(
+        &mut self,
+        messages: &[&[u8]],
+        seconds: f64,
+    ) -> Result<Vec<Q2ServerRecord>, String> {
         let mut remaining: Vec<Q2ServerRecord> = Vec::new();
-        for message in messages {
-            let records = self.reader.read(&message.bytes)?;
+        for &bytes in messages {
+            let records = self.reader.read(bytes)?;
             remaining.extend(translate_q2_service_records(
                 &records,
                 &mut self.presentation_host(seconds),
@@ -328,7 +487,7 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
 
     /// Drain pending presentation events (`takeEvents` in TS:
     /// take through the owned cursor, then retire).
-    pub fn take_events(&mut self) -> Vec<Q2ServicePresentationEvent> {
+    pub fn take_events(&mut self) -> Vec<NativeQ2PresentationEvent> {
         let taken = self.pending.take(&mut self.pending_cursor);
         self.pending.retire();
         taken
@@ -345,6 +504,7 @@ impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
             seconds,
             layout: self.source_layout,
             sequence: &mut self.sequence,
+            issued_sequence: &mut self.issued_sequence,
             configs: &mut self.configs,
             counts: &mut self.counts,
             layout_text: &mut self.layout_text,
@@ -367,10 +527,11 @@ struct NativeQ2PresentationHost<'a, W: NativeQ2ClientWorld> {
     seconds: f64,
     layout: Q2ApplicationLayout,
     sequence: &'a mut u64,
+    issued_sequence: &'a mut Option<u64>,
     configs: &'a mut BTreeMap<i32, String>,
     counts: &'a mut Vec<i32>,
     layout_text: &'a mut String,
-    pending: &'a mut EventRing<Q2ServicePresentationEvent>,
+    pending: &'a mut EventRing<NativeQ2PresentationEvent>,
     fog_target: &'a RefCell<ContentQ2FogState>,
 }
 
@@ -390,6 +551,7 @@ impl<W: NativeQ2ClientWorld> Q2ServicePresentationHost for NativeQ2PresentationH
     fn next_sequence(&mut self) -> u64 {
         let sequence = *self.sequence;
         *self.sequence += 1;
+        *self.issued_sequence = Some(sequence);
         sequence
     }
 
@@ -444,6 +606,329 @@ impl<W: NativeQ2ClientWorld> Q2ServicePresentationHost for NativeQ2PresentationH
     }
 
     fn emit(&mut self, event: Q2ServicePresentationEvent) {
-        self.pending.admit(event);
+        // Every TS emit site stamps `host.nextSequence()` inline;
+        // the net seam issues that sequence just before `emit`,
+        // so the envelope takes the last issued value (allocating
+        // one if a seam path ever emits without issuing).
+        let sequence = match self.issued_sequence.take() {
+            Some(sequence) => sequence,
+            None => {
+                let sequence = *self.sequence;
+                *self.sequence += 1;
+                sequence
+            }
+        };
+        let source_entity = native_q2_event_source_entity(&event, self.source_slot);
+        self.pending.admit(NativeQ2PresentationEvent {
+            sequence,
+            content: self.content.to_string(),
+            seconds: self.seconds,
+            source_entity,
+            event,
+        });
+    }
+}
+
+/// One native HUD frame (`NativeQ2HudFrame` in
+/// `src/ui/hud/q2-native.ts`, as the seat descriptor's `frame()`
+/// in `application.ts` builds it). The TS producer always sets
+/// `frameTimeMilliseconds`, so it is not optional here; the
+/// configstrings are a snapshot (the TS frame aliases the live
+/// map).
+pub struct NativeQ2HudFrame {
+    pub protocol: Q2ProtocolIdentity,
+    pub stats: Vec<i32>,
+    pub configstrings: BTreeMap<i32, String>,
+    pub layout: String,
+    pub inventory: Vec<i32>,
+    pub player_number: i32,
+    pub server_frame: i64,
+    pub time_milliseconds: f64,
+    pub frame_time_milliseconds: f64,
+}
+
+impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W>
+where
+    W::PlayerState: NativeQ2PlayerStats,
+{
+    /// HUD frame for this player (the descriptor `frame()`
+    /// closure in `prepareNativeQ2Seat`): the server frame is
+    /// the rerelease services frame or, for classic worlds, the
+    /// simulation snapshot frame (`classic_server_frame`); the
+    /// frame time is the classic 100 ms or the rerelease
+    /// services cadence. Only the selected branch reads the
+    /// world, as in the TS ternaries.
+    pub fn hud_frame(&self, classic_server_frame: i64, time_seconds: f64) -> NativeQ2HudFrame {
+        let server_frame = match self.world.edition() {
+            Q2ServiceEdition::Rerelease => self.world.server_frame(),
+            Q2ServiceEdition::Classic => classic_server_frame,
+        };
+        let frame_time_milliseconds = match self.world.edition() {
+            Q2ServiceEdition::Classic => 100.0,
+            Q2ServiceEdition::Rerelease => self.world.frame_milliseconds(),
+        };
+        NativeQ2HudFrame {
+            protocol: self.protocol,
+            stats: self.player_state().stats(),
+            configstrings: self.configs.clone(),
+            layout: self.layout_text.clone(),
+            inventory: self.counts.clone(),
+            player_number: self.source_slot - 1,
+            server_frame,
+            time_milliseconds: time_seconds * 1000.0,
+            frame_time_milliseconds,
+        }
+    }
+
+    /// Seat HUD descriptor over this presentation (the
+    /// `descriptor` field of `NativeQ2SeatClient`).
+    pub fn descriptor(&self) -> NativeQ2SeatDescriptor<'_, W> {
+        NativeQ2SeatDescriptor { client: self }
+    }
+}
+
+/// Seat HUD descriptor (`NativeQ2SeatClient["descriptor"]` in
+/// `application.ts`): owns the seat's effects and produces its
+/// HUD frame on demand.
+pub struct NativeQ2SeatDescriptor<'a, W: NativeQ2ClientWorld> {
+    client: &'a NativeQ2ClientPresentation<W>,
+}
+
+impl<'a, W: NativeQ2ClientWorld> NativeQ2SeatDescriptor<'a, W> {
+    /// The seat effects are owned by the seat client
+    /// (`ownsEffects: true` literal in TS).
+    pub const OWNS_EFFECTS: bool = true;
+
+    /// Presentation behind the descriptor.
+    pub fn client(&self) -> &'a NativeQ2ClientPresentation<W> {
+        self.client
+    }
+
+    /// Whether the descriptor owns its seat effects
+    /// (`ownsEffects`).
+    pub fn owns_effects(&self) -> bool {
+        Self::OWNS_EFFECTS
+    }
+}
+
+impl<'a, W: NativeQ2ClientWorld> NativeQ2SeatDescriptor<'a, W>
+where
+    W::PlayerState: NativeQ2PlayerStats,
+{
+    /// Current HUD frame (`frame()` in TS).
+    pub fn frame(&self, classic_server_frame: i64, time_seconds: f64) -> NativeQ2HudFrame {
+        self.client.hud_frame(classic_server_frame, time_seconds)
+    }
+}
+
+/// Seat cvar registry seam (`CvarRegistry` as the seat code
+/// reads it: the `CvarFlag.UserInfo` info string only).
+pub trait NativeQ2UserinfoCvars {
+    /// Current userinfo string (`cvars.infoString`).
+    fn userinfo_string(&self) -> String;
+}
+
+/// Seat effects seam (`ApplicationEffects` as seat preparation
+/// drives it: preload, then close on failure).
+pub trait NativeQ2SeatEffects {
+    /// Preload the world effects (`preloadWorldEffects`).
+    fn preload(&mut self) -> Result<(), String>;
+    /// Close the effects (`effects.close()` cleanup leg).
+    fn close(&mut self) -> Result<(), String>;
+}
+
+/// One graphical seat's native client bundle
+/// (`NativeQ2SeatClient` in `application.ts`). The TS record
+/// also carries the HUD descriptor; here it is derived on
+/// demand by [`NativeQ2ClientPresentation::descriptor`].
+pub struct NativeQ2SeatClient<W: NativeQ2ClientWorld, E, C> {
+    /// Last published userinfo (`userinfo`, mutable in TS).
+    pub userinfo: String,
+    pub cvars: C,
+    pub client: NativeQ2ClientPresentation<W>,
+    pub effects: E,
+}
+
+impl<W: NativeQ2ClientWorld, E, C: NativeQ2UserinfoCvars> NativeQ2SeatClient<W, E, C> {
+    /// Republish the seat userinfo when its cvars changed (the
+    /// per-frame `nativeQ2` loop in `application.ts`): push the
+    /// new string with the loopback address appended through
+    /// the world, notify the simulation for the still-admitted
+    /// actor, and retain the string. Returns whether a
+    /// republish happened. The TS `q2GameCallback` error wrapper
+    /// around the world call stays with the seam implementor.
+    pub fn refresh_userinfo(&mut self, notify: &mut dyn FnMut(&str, &ActorId)) -> bool {
+        let userinfo = self.cvars.userinfo_string();
+        if userinfo == self.userinfo {
+            return false;
+        }
+        let source_slot = self.client.source_slot();
+        self.client
+            .world()
+            .userinfo(source_slot, &format!("{}\\ip\\localhost", userinfo));
+        if let Some(actor) = self.client.world().actor(source_slot) {
+            notify(NATIVE_Q2_USERINFO_EVENT_KIND, &actor);
+        }
+        self.userinfo = userinfo;
+        true
+    }
+}
+
+/// Prepare one native seat client (`prepareNativeQ2Seat` in
+/// `application.ts`): no native world yields `Ok(None)` (the TS
+/// `null`), a native player without a cvar registry is the
+/// userinfo-registry error, and effects are created only after
+/// both checks and the client construction, then preloaded; a
+/// preload failure closes the effects, and a close failure on
+/// top collapses the TS `AggregateError` into one message.
+/// `client_slot` is the seat's zero-based client slot — the
+/// presentation's source slot is `client_slot + 1`, as in TS.
+pub fn prepare_native_q2_seat<W: NativeQ2ClientWorld, E: NativeQ2SeatEffects, C: NativeQ2UserinfoCvars>(
+    world: Option<W>,
+    client_slot: i32,
+    actor: ActorId,
+    content: String,
+    cvars: Option<C>,
+    create_effects: impl FnOnce() -> E,
+) -> Result<Option<NativeQ2SeatClient<W, E, C>>, String> {
+    let Some(world) = world else {
+        return Ok(None);
+    };
+    let Some(cvars) = cvars else {
+        return Err(NATIVE_Q2_NO_USERINFO_REGISTRY_MESSAGE.to_string());
+    };
+    let client = NativeQ2ClientPresentation::new(world, client_slot + 1, actor, content)?;
+    let mut effects = create_effects();
+    if let Err(error) = effects.preload() {
+        return match effects.close() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!(
+                "{}: [{}; {}]",
+                NATIVE_Q2_SEAT_EFFECTS_FAILED_MESSAGE, error, cleanup
+            )),
+        };
+    }
+    let userinfo = cvars.userinfo_string();
+    Ok(Some(NativeQ2SeatClient {
+        userinfo,
+        cvars,
+        client,
+        effects,
+    }))
+}
+
+/// Source-message selection feeding
+/// [`NativeQ2ClientPresentation::receive`] each frame (the
+/// `localMessages?.(player) ?? sourceMessages?.(player) ??
+/// rawMessages(player)` fallback in `application.ts`): the
+/// first supplied batch wins, with the raw batch as the
+/// required final leg.
+pub fn native_q2_source_messages<T>(local: Option<T>, source: Option<T>, raw: T) -> T {
+    match local {
+        Some(messages) => messages,
+        None => match source {
+            Some(messages) => messages,
+            None => raw,
+        },
+    }
+}
+
+/// TS record discriminant of a server event (`event.kind` in
+/// `src/network/q2/server-messages.ts`), for the
+/// unsupported-service error. The Rust reader has no
+/// `server-data` variant (it arrives as an undecoded record),
+/// whose name here is `raw`.
+pub fn native_q2_server_event_kind(event: &Q2ServerEvent) -> &'static str {
+    match event {
+        Q2ServerEvent::Nop => "nop",
+        Q2ServerEvent::Disconnect => "disconnect",
+        Q2ServerEvent::Reconnect => "reconnect",
+        Q2ServerEvent::LevelRestart => "level-restart",
+        Q2ServerEvent::Print { .. } => "print",
+        Q2ServerEvent::CenterPrint { .. } => "center-print",
+        Q2ServerEvent::CommandText { .. } => "command-text",
+        Q2ServerEvent::Layout { .. } => "layout",
+        Q2ServerEvent::ConfigString { .. } => "config-string",
+        Q2ServerEvent::Baseline { .. } => "baseline",
+        Q2ServerEvent::Frame { .. } => "frame",
+        Q2ServerEvent::Sound { .. } => "sound",
+        Q2ServerEvent::TemporaryEntity { .. } => "temporary-entity",
+        Q2ServerEvent::Download { .. } => "download",
+        Q2ServerEvent::Setting { .. } => "setting",
+        Q2ServerEvent::Seat { .. } => "seat",
+        Q2ServerEvent::Inventory { .. } => "inventory",
+        Q2ServerEvent::MuzzleFlash { .. } => "muzzle-flash",
+        Q2ServerEvent::Fog { .. } => "fog",
+        Q2ServerEvent::Damage { .. } => "damage",
+        Q2ServerEvent::LocalizedPrint { .. } => "localized-print",
+        Q2ServerEvent::Poi { .. } => "poi",
+        Q2ServerEvent::HelpPath { .. } => "help-path",
+        Q2ServerEvent::Achievement { .. } => "achievement",
+        Q2ServerEvent::Private { .. } => "private",
+        Q2ServerEvent::Raw { .. } => "raw",
+    }
+}
+
+/// Per-seat local services for the records the service
+/// translation did not consume (the seat console, application
+/// quit request, rerelease message localization, and client
+/// command enqueue in `application.ts`). The host is bound to
+/// one seat by its implementor, so the TS `localizeMessage`
+/// seat argument is not repeated here; game client commands
+/// carry the script origin named by
+/// [`NATIVE_Q2_GAME_COMMAND_ORIGIN`], constructed by the
+/// implementor. Localization is synchronous here (TS awaits).
+pub trait NativeQ2LocalServiceHost {
+    /// Print to the seat console (`local.console.print`).
+    fn console_print(&mut self, text: &str);
+    /// Request application quit (`this.requestQuit()`).
+    fn request_quit(&mut self);
+    /// Localize a rerelease message
+    /// (`rerelease.localizeMessage`).
+    fn localize_message(&mut self, content: &str, base: &str, args: &[String]) -> String;
+    /// Enqueue a game-issued client command
+    /// (`input.enqueueClientCommand`).
+    fn enqueue_client_command(&mut self, text: &str);
+}
+
+impl<W: NativeQ2ClientWorld> NativeQ2ClientPresentation<W> {
+    /// Dispatch the records [`Self::receive`] returned (the
+    /// per-frame loop over them in `application.ts`): `nop`
+    /// records are skipped, prints go to the seat console, a
+    /// disconnect prints the notice and requests quit, a
+    /// localized print is localized and re-printed through
+    /// [`Self::print`] at `seconds`, and command text is
+    /// enqueued as a client command; any other record is the
+    /// unsupported-service error.
+    pub fn dispatch_remaining(
+        &mut self,
+        records: &[Q2ServerRecord],
+        seconds: f64,
+        host: &mut dyn NativeQ2LocalServiceHost,
+    ) -> Result<(), String> {
+        for record in records {
+            match &record.event {
+                Q2ServerEvent::Nop => {}
+                Q2ServerEvent::Print { text, .. } => host.console_print(text),
+                Q2ServerEvent::Disconnect => {
+                    host.console_print(NATIVE_Q2_DISCONNECTED_MESSAGE);
+                    host.request_quit();
+                }
+                Q2ServerEvent::LocalizedPrint { value } => {
+                    let text =
+                        host.localize_message(self.content(), &value.base, &value.args);
+                    self.print(value.flags, &text, seconds);
+                }
+                Q2ServerEvent::CommandText { text } => host.enqueue_client_command(text),
+                other => {
+                    return Err(format!(
+                        "{}{}",
+                        NATIVE_Q2_UNSUPPORTED_SERVICE_PREFIX,
+                        native_q2_server_event_kind(other)
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
