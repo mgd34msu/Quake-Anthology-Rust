@@ -22,10 +22,22 @@
 
 use std::sync::Arc;
 
-use crate::q1_addon_boss_runtime::{boss_enemy, boss_later, boss_target};
+use crate::q1_addon_boss_runtime::{
+    boss_enemy, boss_later, boss_target, boss_world, mg3_monster_activator, spawn_shub_zombie,
+    spawn_spammer, spawn_swiper,
+};
 use crate::q1_addon_oldnew::{
-    autogun_allowed, boss_phase, final_bullet_count, final_spike_count, final_spike_speed,
-    spammer_offset, BOSS_SHOT_DAMAGE, FINAL_HEALTH, OLDNEW_HEALTH, VORTEX_DAMAGE,
+    armed_eye_origin, autogun_allowed, blast_angular, blast_direction, blast_shot_origin,
+    blast_tail, blast_velocity, blaster_damage, boss_phase, final_bullet_count, final_spike_count,
+    final_spike_speed, gib_angular, gib_lifetime, gib_model, gib_velocity, oldnew_attack_step,
+    oldnew_auto_gun_gate, oldnew_auto_gun_origin, oldnew_death15, oldnew_death_lightstyle,
+    oldnew_finish_replays_idle, oldnew_gib_origin, oldnew_gib_thrown, oldnew_pain_finished,
+    oldnew_pain_ignored, oldnew_pain_step, oldnew_spawn_bounds, oldnew_sphere_manager_maximum,
+    oldnew_walk_auto_gun, oldnew_walk_spawns_szombie, oldnew_wave_fires, spammer_offset,
+    vortex_side, BlastTouch, OldnewAttackSpawn, ARMED_EYE_FIRST_DELAY, ARMED_EYE_HEALTH,
+    BLASTER_OFFSETS, BLAST_DELAY, BLAST_TOUCH_DAMAGE, BOSS_SHOT_DAMAGE, FINAL_HEALTH,
+    OLDNEW_CHILD_BOUNDS_MAX, OLDNEW_CHILD_BOUNDS_MIN, OLDNEW_EYE_MODEL, OLDNEW_FINISH_LIGHTSTYLE,
+    OLDNEW_FINISH_MUSIC_TRACK, OLDNEW_HEALTH, OLDNEW_SPAWN_DELAY, VORTEX_DAMAGE,
 };
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_checkpoint::{captured_field_count, CHECKPOINT_FORMAT, CHECKPOINT_VERSIONS};
@@ -270,6 +282,9 @@ pub fn oldnew_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
     if game.deathmatch != 0 {
         return game.remove(token);
     }
+    // Spawnflags bit 128 selects the point hull over the spec bounds.
+    let spawnflags = game.entity(token).map(|e| e.spawnflags).unwrap_or(0.0);
+    let (bounds_min, bounds_max) = oldnew_spawn_bounds(spawnflags as i64);
     if let Some(actor) = game.entity_mut(token) {
         actor.solid = "slidebox".to_string();
         actor.movement = "step".to_string();
@@ -283,8 +298,9 @@ pub fn oldnew_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
         actor.use_ = Some(format!("{OLDNEW_PREFIX}monster_use"));
         actor.yaw_speed = 10.0;
         actor.ideal_yaw = actor.angles[1];
-        actor.bounds_min = [-128.0, -128.0, -24.0];
-        actor.bounds_max = [128.0, 128.0, 256.0];
+        actor.bounds_min = bounds_min;
+        actor.bounds_max = bounds_max;
+        actor.fields.insert("view_ofs".to_string(), "0 0 24".to_string());
         actor.monster_species = Some("oldone".to_string());
         actor.monster_mode = "stand".to_string();
     }
@@ -293,41 +309,236 @@ pub fn oldnew_spawn(game: &mut Q1EntityServices, token: u64) -> Result<(), Strin
     emit(game, "combat-set-traits", "q1:monsters", Some(token), origin(game, token));
     emit(game, "combat-set-health", &format!("{}", OLDNEW_HEALTH), Some(token), origin(game, token));
     emit(game, "monster-total", &format!("{}", game.entities.len()), Some(token), origin(game, token));
+    // `nextFrame = stand` + `delay(0.1)`: the first frame runs through
+    // the base monster-frame dispatch after the spawn delay.
+    game.schedule(token, OLDNEW_SPAWN_DELAY, "mg3:oldnew:monster_frame");
     Ok(())
 }
 
-pub fn oldnew_pain(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+/// `BaseMonster::retaliate` live seam for old/new pain: adopt the
+/// attacker as enemy (saving a displaced player enemy as `old_enemy`),
+/// skipping null/self/world/same-classname/current-enemy attackers.
+/// The `found` hunt transition itself stays with the base layer.
+fn oldnew_retaliate(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) {
+    let Some(attacker) = attacker else { return };
+    if attacker == token || Some(attacker) == game.world_token {
+        return;
+    }
+    // The species is `oldone` (not `army`), so same-classname attackers skip.
+    if game.classname(attacker) == game.classname(token) {
+        return;
+    }
     let enemy = game.entity(token).and_then(|e| e.monster_enemy);
-    let _ = enemy;
-    if num(game, token, "boss_immune") != 0.0 {
+    if enemy == Some(attacker) {
+        return;
+    }
+    if let Some(current) = enemy {
+        if game.host.is_player(current) {
+            set_ref(game, token, "old_enemy", Some(current));
+        }
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(attacker);
+    }
+}
+
+/// `Q1Oldnew::wave`: swap `target` to the named field, fire use-targets
+/// with the current activator, restore. No-op on an empty field.
+fn oldnew_wave(game: &mut Q1EntityServices, token: u64, field: &str) -> Result<(), String> {
+    let target = text(game, token, field);
+    if !oldnew_wave_fires(&target) {
         return Ok(());
     }
-    let phase = num(game, token, "boss_phase") as i32;
-    let (next, advanced) = oldnew_phase_next(phase, health(game, token), OLDNEW_HEALTH as f64);
-    if !advanced && phase != 0 {
+    let previous = game.entity(token).map(|e| e.target.clone()).unwrap_or_default();
+    let activator = game.entity(token).and_then(|e| e.activator);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.target = target;
+    }
+    let fired = game.use_targets(token, activator);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.target = previous;
+    }
+    fired
+}
+
+/// `BaseMonster::face` live seam: aim `ideal_yaw` at the enemy origin
+/// (the `changeYaw` turn itself is the host's).
+fn oldnew_face(game: &mut Q1EntityServices, token: u64) {
+    let Some(enemy) = boss_enemy(game, token) else { return };
+    let target = origin(game, enemy);
+    let from = origin(game, token);
+    let yaw = crate::q1_types::yaw_for([target[0] - from[0], target[1] - from[1], target[2] - from[2]]);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.ideal_yaw = yaw;
+    }
+}
+
+/// `Q1Oldnew::use`: `mg3MonsterActivator` resolution, then the base
+/// `use` gate (no current enemy, alive, player activator) adopts the
+/// activator as enemy and schedules `monster_found`. The
+/// invisible/notarget observation is a host remainder.
+pub fn oldnew_use(game: &mut Q1EntityServices, token: u64, activator: Option<u64>) -> Result<(), String> {
+    let activator = mg3_monster_activator(game, activator);
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    if enemy.is_some() || health(game, token) <= 0.0 {
         return Ok(());
     }
-    if phase == 0 {
-        set_num(game, token, "boss_phase", 1.0);
-    } else {
-        set_num(game, token, "boss_phase", next as f64);
+    let Some(activator) = activator else { return Ok(()) };
+    if !game.host.is_player(activator) {
+        return Ok(());
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.monster_enemy = Some(activator);
+    }
+    game.schedule(token, 0.1, "mg3:oldnew:monster_found");
+    Ok(())
+}
+
+/// `Q1Oldnew::pain`: retaliate, immune gate, then the sequential phase
+/// cascade (`oldnew_pain_step`) with eye/wave side effects, the immune
+/// latch, pain sound/clock and the `oldnew_thrash1` frame.
+pub fn oldnew_pain(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
+    oldnew_retaliate(game, token, attacker);
+    if oldnew_pain_ignored(num(game, token, "boss_immune")) {
+        return Ok(());
+    }
+    let max_hp = game.entity(token).map(|e| e.max_health).unwrap_or(OLDNEW_HEALTH as f64);
+    let step = oldnew_pain_step(num(game, token, "boss_phase") as i32, health(game, token), max_hp);
+    set_num(game, token, "boss_phase", step.phase as f64);
+    if step.spawn_eye {
+        crate::q1_addon_boss_runtime::spawn_eye(game, token);
+    }
+    if step.wave1 {
+        oldnew_wave(game, token, "wave1")?;
+    }
+    if step.wave2 {
+        oldnew_wave(game, token, "wave2")?;
+    }
+    if !step.triggered {
+        return Ok(());
     }
     set_num(game, token, "boss_immune", 1.0);
     emit(game, "sound", "orb/orb_pain.wav", Some(token), origin(game, token));
-    let pain_until = f(game.time + 2.1);
+    let pain_until = f(oldnew_pain_finished(game.time));
     if let Some(actor) = game.entity_mut(token) {
         actor.monster_pain_finished = pain_until;
     }
-    // Phase waves: eye on 1->2, then wave1/wave2 triggers.
-    match (phase, next) {
-        (1, 2) => {
-            crate::q1_addon_boss_runtime::spawn_eye(game, token);
-            emit(game, "boss-wave", "wave1", Some(token), origin(game, token));
-        }
-        (2, 3) | (3, 4) => emit(game, "boss-wave", "wave2", Some(token), origin(game, token)),
-        _ => {}
-    }
+    emit(game, "frame", "oldnew_thrash1", Some(token), origin(game, token));
     Ok(())
+}
+
+/// `Q1Oldnew::attack`: sphere-chunk cadence with the phase child
+/// rotation (`oldnew_attack_step`); spawns go through the children
+/// layer below / `q1_addon_boss_runtime`. `count` is the actor count,
+/// `cnt` the source number field, as in TS.
+pub fn oldnew_attack(game: &mut Q1EntityServices, token: u64) {
+    let count = game.entity(token).map(|e| e.count).unwrap_or(0.0) as i32;
+    let step = oldnew_attack_step(num(game, token, "boss_immune"), num(game, token, "boss_phase") as i32, count, num(game, token, "cnt") as i32);
+    match step.spawn {
+        OldnewAttackSpawn::None => {}
+        OldnewAttackSpawn::SphereChunk(maximum) => {
+            spawn_sphere_chunk_manager(game, token, maximum);
+        }
+        OldnewAttackSpawn::Spammer => {
+            spawn_spammer(game, token);
+        }
+        OldnewAttackSpawn::Swiper => {
+            spawn_swiper(game, token);
+        }
+        OldnewAttackSpawn::Vortex => {
+            spawn_vortex(game, token);
+        }
+        OldnewAttackSpawn::Blaster => spawn_blaster(game, token),
+        OldnewAttackSpawn::Eye => {
+            crate::q1_addon_boss_runtime::spawn_eye(game, token);
+        }
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.count = step.count as f64;
+    }
+    set_num(game, token, "cnt", step.cnt as f64);
+}
+
+/// `Q1Oldnew::autoGun` (the method): immune/phase/skill gate, spike
+/// sound, then the projectile `autoGun` from the side muzzle.
+pub fn oldnew_auto_gun(game: &mut Q1EntityServices, token: u64, side: i32, offset: f64, count: i32) {
+    if !oldnew_auto_gun_gate(num(game, token, "boss_immune"), count, num(game, token, "boss_phase") as i32, game.skill) {
+        return;
+    }
+    let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0; 3]);
+    let basis = crate::q1_addon_ctf_live::basis_q1(angles);
+    emit(game, "sound", "weapons/spike2.wav", Some(token), origin(game, token));
+    let muzzle = oldnew_auto_gun_origin(origin(game, token), basis.right, side as f64);
+    let _ = auto_gun(game, token, muzzle, offset);
+}
+
+/// `Q1Oldnew::action`: the frame-operation switch. Unknown names are
+/// an error, exactly as the TS `throw`.
+pub fn oldnew_action(game: &mut Q1EntityServices, token: u64, name: &str) -> Result<(), String> {
+    match name {
+        "oldnew:oldnew_idle1" => crate::q1_monster_runtime::mg3_ai(game, token, "stand", 0.0),
+        "oldnew:oldnew_walk1" => {
+            oldnew_face(game, token);
+            set_num(game, token, "boss_immune", 0.0);
+            Ok(())
+        }
+        "oldnew:oldnew_walk2" => {
+            oldnew_face(game, token);
+            Ok(())
+        }
+        "oldnew:oldnew_walk14" => {
+            oldnew_face(game, token);
+            oldnew_attack(game, token);
+            Ok(())
+        }
+        "oldnew:oldnew_walk45" => {
+            oldnew_face(game, token);
+            let _ = spawn_shub_zombie(game);
+            Ok(())
+        }
+        "oldnew:oldnew_thrash4" => {
+            crate::q1_boss_effects::pain_lightning_live(game, token, [0.0, 0.0, 100.0]);
+            Ok(())
+        }
+        "oldnew:oldnew_thrash14" => {
+            set_num(game, token, "boss_immune", 1.0);
+            let maximum = oldnew_sphere_manager_maximum(game.skill, num(game, token, "boss_phase"));
+            spawn_sphere_manager(game, token, maximum as i32);
+            Ok(())
+        }
+        "oldnew:oldnew_thrash15" => {
+            set_num(game, token, "boss_immune", 0.0);
+            Ok(())
+        }
+        "oldnew:oldnew_death1" => {
+            emit(game, "sound", "boss2/death.wav", Some(token), origin(game, token));
+            Ok(())
+        }
+        "oldnew:oldnew_death15" => {
+            let (next, loops) = oldnew_death15(num(game, token, "cnt"));
+            set_num(game, token, "cnt", next);
+            if loops {
+                emit(game, "frame", "oldnew_death1", Some(token), origin(game, token));
+            }
+            Ok(())
+        }
+        "oldnew:oldnew_death20" => oldnew_finish(game, token),
+        _ => {
+            if let Some(pattern) = oldnew_death_lightstyle(name) {
+                emit(game, "lightstyle", pattern, Some(token), origin(game, token));
+                return Ok(());
+            }
+            if let Some((side, offset, count)) = oldnew_walk_auto_gun(name) {
+                oldnew_face(game, token);
+                if oldnew_walk_spawns_szombie(name) {
+                    let _ = spawn_shub_zombie(game);
+                }
+                oldnew_auto_gun(game, token, side, offset, count);
+                return Ok(());
+            }
+            Err(format!("Unknown oldone action {name}"))
+        }
+    }
 }
 
 /// `registerOldnew` damage gate (`mg3:oldone` beforeHealth): health
@@ -346,32 +557,87 @@ pub fn oldnew_credits(game: &mut Q1EntityServices) {
     emit(game, "travel", "start", None, [0.0, 0.0, 0.0]);
 }
 
+/// `throwGibVector` (`oldnew.ts`): free gib along `direction` at
+/// 800±200 with random spin, an `ltime` stamp and a 10-20s
+/// `SUB_Remove`. Rolls run model, speed, spin x/y/z, lifetime.
+pub fn throw_gib_vector(game: &mut Q1EntityServices, origin_v: [f64; 3], direction: [f64; 3]) -> u64 {
+    let gib = game.create("gib_vector", None, None);
+    let model = gib_model(game.host.random());
+    let velocity = gib_velocity(direction, game.host.random());
+    let spin = gib_angular(game.host.random(), game.host.random(), game.host.random());
+    if let Some(actor) = game.entity_mut(gib) {
+        actor.classname = String::new();
+        actor.model = model.to_string();
+        actor.origin = origin_v;
+        actor.velocity = velocity;
+        actor.bounds_min = [0.0, 0.0, 0.0];
+        actor.bounds_max = [0.0, 0.0, 0.0];
+        actor.movement = "bounce".to_string();
+        actor.solid = "none".to_string();
+        actor.angular_velocity = spin;
+    }
+    set_num(game, gib, "ltime", game.time);
+    game.schedule(gib, gib_lifetime(game.host.random()), "SUB_Remove");
+    gib
+}
+
+/// `Q1Oldnew::finish` (`oldnew_death20`): pop sound, first-player gate,
+/// upper-hemisphere gib burst, removal, music/lightstyle, credits.
+pub fn oldnew_finish(game: &mut Q1EntityServices, token: u64) -> Result<(), String> {
+    emit(game, "sound", "boss2/pop2.wav", Some(token), origin(game, token));
+    let first_player = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
+    let first_health = first_player.map(|player| health(game, player));
+    if oldnew_finish_replays_idle(game.coop, first_health) {
+        emit(game, "frame", "oldnew_idle1", Some(token), origin(game, token));
+        return Ok(());
+    }
+    let from = origin(game, token);
+    for i in 0..100usize {
+        let raw = crate::sphere_points::sphere_point(i)?;
+        let point = [raw.x as f64, raw.y as f64, raw.z as f64];
+        if oldnew_gib_thrown(point) {
+            throw_gib_vector(game, oldnew_gib_origin(from, point), point);
+        }
+    }
+    game.remove(token)?;
+    emit(game, "music", &format!("{}:{}", OLDNEW_FINISH_MUSIC_TRACK, OLDNEW_FINISH_MUSIC_TRACK), Some(token), from);
+    emit(game, "lightstyle", OLDNEW_FINISH_LIGHTSTYLE, Some(token), from);
+    oldnew_credits(game);
+    Ok(())
+}
+
 /// `Q1Oldnew::die`: counted-death guard, immune window, children
 /// cleanup and the sphere-manager finale.
 pub fn oldnew_die(game: &mut Q1EntityServices, token: u64, attacker: Option<u64>) -> Result<(), String> {
     if num(game, token, "boss_counted") != 0.0 {
         return Ok(());
     }
-    set_num(game, token, "boss_counted", 1.0);
     if let Some(actor) = game.entity_mut(token) {
         actor.damageable = false;
         actor.touch = None;
         actor.monster_enemy = attacker;
     }
+    // `countKill`: counted-death latch, kill tally, counted-flag clear,
+    // then use-targets against the killer.
+    set_num(game, token, "boss_counted", 1.0);
+    emit(game, "monster-killed", "", Some(token), origin(game, token));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.movement_flags &= !3;
+    }
+    game.use_targets(token, attacker)?;
     set_num(game, token, "boss_immune", 1.0);
     set_num(game, token, "cnt", 0.0);
     emit(game, "frame", "oldnew_death1", Some(token), origin(game, token));
     crate::q1_addon_boss_runtime::cleanup_oldnew(game);
-    let phase = num(game, token, "boss_phase") as i32;
-    emit(game, "sphere-manager", &format!("{}", if game.skill > 2 { phase } else { 1 }), Some(token), origin(game, token));
-    oldnew_credits(game);
+    let maximum = oldnew_sphere_manager_maximum(game.skill, num(game, token, "boss_phase"));
+    spawn_sphere_manager(game, token, maximum as i32);
     Ok(())
 }
 
 pub fn register_oldnew(game: &mut Q1EntityServices) -> Result<(), String> {
     register_named(game, &format!("{OLDNEW_PREFIX}monster_pain"), {
         let mut h = Q1CallbackHandlers::none();
-        h.pain = Some(Arc::new(|game, token, _attacker, _damage| oldnew_pain(game, token)));
+        h.pain = Some(Arc::new(|game, token, attacker, _damage| oldnew_pain(game, token, attacker)));
         h
     })?;
     register_named(game, &format!("{OLDNEW_PREFIX}monster_die"), {
@@ -381,12 +647,44 @@ pub fn register_oldnew(game: &mut Q1EntityServices) -> Result<(), String> {
     })?;
     register_named(game, &format!("{OLDNEW_PREFIX}monster_use"), {
         let mut h = Q1CallbackHandlers::none();
-        h.use_ = Some(Arc::new(|game, token, _other, _activator| {
-            emit(game, "boss-use", "", Some(token), origin(game, token));
-            Ok(())
-        }));
+        h.use_ = Some(Arc::new(|game, token, _other, activator| oldnew_use(game, token, activator)));
         h
     })?;
+    // Frame-operation actions (`Q1Oldnew::action` switch).
+    for name in [
+        "oldnew:oldnew_idle1",
+        "oldnew:oldnew_walk1",
+        "oldnew:oldnew_walk2",
+        "oldnew:oldnew_walk14",
+        "oldnew:oldnew_walk21",
+        "oldnew:oldnew_walk22",
+        "oldnew:oldnew_walk23",
+        "oldnew:oldnew_walk24",
+        "oldnew:oldnew_walk25",
+        "oldnew:oldnew_walk36",
+        "oldnew:oldnew_walk37",
+        "oldnew:oldnew_walk38",
+        "oldnew:oldnew_walk39",
+        "oldnew:oldnew_walk40",
+        "oldnew:oldnew_walk45",
+        "oldnew:oldnew_thrash4",
+        "oldnew:oldnew_thrash14",
+        "oldnew:oldnew_thrash15",
+        "oldnew:oldnew_death1",
+        "oldnew:oldnew_death15",
+        "oldnew:oldnew_death16",
+        "oldnew:oldnew_death17",
+        "oldnew:oldnew_death18",
+        "oldnew:oldnew_death19",
+        "oldnew:oldnew_death20",
+    ] {
+        register_named(game, &format!("{OLDNEW_PREFIX}{name}"), {
+            let mut h = Q1CallbackHandlers::none();
+            let action_name = name.to_string();
+            h.action = Some(Arc::new(move |game, token| oldnew_action(game, token, &action_name)));
+            h
+        })?;
+    }
     // Old/new credits timer (`oldnew_credits` named action).
     register_named(game, &format!("{OLDNEW_PREFIX}oldnew_credits"), {
         let mut h = Q1CallbackHandlers::none();
@@ -493,10 +791,157 @@ pub fn register_oldnew_children_projectiles(game: &mut Q1EntityServices) -> Resu
         h.touch = Some(Arc::new(|game, token, other, _n| tdeath_boss_touch(game, token, other)));
         h
     })?;
+    // Armed-eye thinks (`blast` / `vortex_think_alt`) and their shot touch.
+    for name in ["blast", "vortex_think_alt"] {
+        register_named(game, &format!("{OLDNEW_PREFIX}{name}"), {
+            let mut h = Q1CallbackHandlers::none();
+            let think_name = name.to_string();
+            h.action = Some(Arc::new(move |game, token| blast_act(game, token, &think_name)));
+            h
+        })?;
+    }
+    register_named(game, &format!("{OLDNEW_PREFIX}blast_touch"), {
+        let mut h = Q1CallbackHandlers::none();
+        h.touch = Some(Arc::new(|game, token, other, _n| blast_touch(game, token, other)));
+        h
+    })?;
     set_spawn(game, "sphere_manager", Arc::new(spawn_sphere_manager_spawn))?;
     set_spawn(game, "sphere_chunk_manager", Arc::new(spawn_sphere_chunk_manager_spawn))?;
     set_spawn(game, "teledeath", Arc::new(spawn_boss_teledeath_spawn))?;
     Ok(())
+}
+
+/// `armedEye` (`oldnew-children.ts`): large-hull teleporter eye beside
+/// the boss with its own boss teledeath. Teleport fog / link are host
+/// seams; combat health goes through `combat-set-health`.
+fn armed_eye(game: &mut Q1EntityServices, owner: u64, offset: f64) -> u64 {
+    let child = game.create("oldnew_child", None, None);
+    let owner_origin = origin(game, owner);
+    let owner_angles = game.entity(owner).map(|e| e.angles).unwrap_or([0.0; 3]);
+    if let Some(actor) = game.entity_mut(child) {
+        actor.owner = Some(owner);
+        actor.origin = owner_origin;
+    }
+    let basis = crate::q1_addon_ctf_live::basis_q1(owner_angles);
+    let at = armed_eye_origin(owner_origin, basis.forward, basis.right, basis.up, offset);
+    if let Some(actor) = game.entity_mut(child) {
+        actor.origin = at;
+        actor.bounds_min = OLDNEW_CHILD_BOUNDS_MIN;
+        actor.bounds_max = OLDNEW_CHILD_BOUNDS_MAX;
+        actor.model = OLDNEW_EYE_MODEL.to_string();
+        actor.solid = "slidebox".to_string();
+        actor.movement = "step".to_string();
+        actor.movement_flags = 33;
+        actor.die = Some(format!("{OLDNEW_PREFIX}eye_die"));
+        actor.pain = Some(format!("{OLDNEW_PREFIX}armed_eye_pain"));
+        actor.max_health = ARMED_EYE_HEALTH;
+        actor.damageable = true;
+        actor.aimed_damage = true;
+        actor.angles = owner_angles;
+        actor.effects = 64;
+    }
+    spawn_boss_teledeath(game, at, child);
+    emit(game, "combat-set-health", &format!("{}", ARMED_EYE_HEALTH as i32), Some(child), at);
+    emit(game, "monster-total", &format!("{}", game.entities.len()), Some(child), at);
+    child
+}
+
+/// `spawnBlaster`: both armed eyes, `blast` after the warm-up.
+pub fn spawn_blaster(game: &mut Q1EntityServices, owner: u64) {
+    for offset in BLASTER_OFFSETS {
+        let eye = armed_eye(game, owner, offset);
+        set_num(game, eye, "aflag", offset);
+        if let Some(actor) = game.entity_mut(eye) {
+            actor.count = 0.0;
+            actor.damage = blaster_damage(offset);
+            actor.fields.insert("oldnew.armedThink".to_string(), "blast".to_string());
+        }
+        boss_later(game, eye, "blast", ARMED_EYE_FIRST_DELAY);
+    }
+}
+
+/// `spawnVortex`: one armed eye on the alternating side, thinking
+/// `vortex_think_alt`; the owner's `ammo_cells` flips for the next call.
+pub fn spawn_vortex(game: &mut Q1EntityServices, owner: u64) -> u64 {
+    let (side, cells) = vortex_side(num(game, owner, "ammo_cells"));
+    let eye = armed_eye(game, owner, side);
+    set_num(game, eye, "aflag", side);
+    set_num(game, owner, "ammo_cells", cells);
+    let enemy = boss_enemy(game, owner);
+    if let Some(actor) = game.entity_mut(eye) {
+        actor.count = 0.0;
+        actor.monster_enemy = enemy;
+        if let Some(enemy) = enemy {
+            actor.fields.insert("enemy".to_string(), enemy.to_string());
+        }
+        actor.fields.insert("oldnew.armedThink".to_string(), "vortex_think_alt".to_string());
+    }
+    boss_later(game, eye, "vortex_think_alt", ARMED_EYE_FIRST_DELAY);
+    eye
+}
+
+/// `blast` / `vortex_think_alt` (`oldnew-children.ts`): swinging sphere
+/// shots at the enemy (first-player fallback), rescheduled before the
+/// count tail; past 72 shots the eye damages itself by worldspawn.
+pub fn blast_act(game: &mut Q1EntityServices, token: u64, name: &str) -> Result<(), String> {
+    let needs_player = match boss_enemy(game, token) {
+        None => true,
+        Some(enemy) => !game.host.is_player(enemy),
+    };
+    if needs_player {
+        let first = game.entities.iter().find(|e| game.host.is_player(e.token)).map(|e| e.token);
+        if let Some(actor) = game.entity_mut(token) {
+            actor.monster_enemy = first;
+            if let Some(first) = first {
+                actor.fields.insert("enemy".to_string(), first.to_string());
+            }
+        }
+    }
+    let from = origin(game, token);
+    let target = boss_target(game, token);
+    let count = game.entity(token).map(|e| e.count).unwrap_or(0.0);
+    let direction = blast_direction(from, target, count, num(game, token, "aflag"));
+    let (pitch, yaw, roll) = crate::q1_mission_weapons::velocity_angles((direction[0], direction[1], direction[2]));
+    if let Some(actor) = game.entity_mut(token) {
+        actor.angles = [pitch, yaw, roll];
+    }
+    let shot = crate::q1_base_live::launch_spike(game, Some(token), blast_shot_origin(from, direction), direction, "spike");
+    let spin = blast_angular(game.host.random());
+    if let Some(actor) = game.entity_mut(shot) {
+        actor.touch = Some(format!("{OLDNEW_PREFIX}blast_touch"));
+        actor.model = "progs/rogue/sphere.mdl".to_string();
+        actor.effects = 64;
+        actor.velocity = blast_velocity(direction);
+        actor.bounds_min = [0.0, 0.0, 0.0];
+        actor.bounds_max = [0.0, 0.0, 0.0];
+        actor.angular_velocity = spin;
+    }
+    emit(game, "sound", "weapons/spike2.wav", Some(token), from);
+    boss_later(game, token, name, BLAST_DELAY);
+    let (next, self_damage) = blast_tail(count);
+    if let Some(actor) = game.entity_mut(token) {
+        actor.count = next;
+    }
+    if self_damage {
+        let world = boss_world(game, token);
+        let _ = game.damage(token, world, Some(world), 500.0, "bullet");
+    }
+    Ok(())
+}
+
+/// `blast_touch`: world/boss hits remove silently, healthy others take 15.
+pub fn blast_touch(game: &mut Q1EntityServices, token: u64, other: u64) -> Result<(), String> {
+    let owner = game.entity(token).and_then(|e| e.owner);
+    let (classname, solid) = game.entity(other).map(|e| (e.classname.clone(), e.solid.clone())).unwrap_or_default();
+    let outcome = crate::q1_addon_oldnew::blast_touch(Some(other) == game.world_token, owner == Some(other), &classname, &solid, game.host.health_of(other) != 0.0);
+    match outcome {
+        BlastTouch::PassThrough => Ok(()),
+        BlastTouch::RemoveSilent => game.remove(token),
+        BlastTouch::DamageAndRemove => {
+            let _ = game.damage(other, token, owner, BLAST_TOUCH_DAMAGE, "bullet");
+            game.remove(token)
+        }
+    }
 }
 
 /// `t_boss_touch`: player/monster touch classes.
@@ -538,6 +983,8 @@ pub fn spawn_sphere_manager(game: &mut Q1EntityServices, source: u64, maximum: i
         a.touch = Some(format!("{OLDNEW_PREFIX}sphere_mis_touch"));
     }
     // `aflag` stores the flat dot (>1 -> 1 else 0) on the manager.
+    // `actual_sphere` counts volleys down through the number field.
+    set_num(game, manager, "count", maximum as f64);
     set_num(game, manager, "aflag", 0.0);
     set_num(game, manager, "boss_phase", num(game, source, "boss_phase"));
     boss_later(game, manager, "actual_sphere", 0.1);
