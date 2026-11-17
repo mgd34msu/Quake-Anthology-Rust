@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_session_cinematic; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fullscreen cinematic session.
 //!
@@ -12,13 +11,26 @@
 //! lookup, image allocation, the PCM mixer lane, captions, and the byte
 //! decoders (`CinematicPlayback` over `quake-formats`) stay with their
 //! owners. This module owns the live state machine (prepared/active/
-//! closed), the pause clock, input skipping, frame dispatch, and the
-//! checkpoint capture/restore round-trip.
+//! closed), the pause clock, input skipping, frame dispatch (including
+//! the draw-upload completion and live PCM block/reset/pause routing),
+//! the seat timeline handed to captions, and the checkpoint
+//! capture/restore round-trip (full `readAudio` validation, eager
+//! pending-PCM `outputRate` validation, structured `readResource`
+//! identity comparison against the seam's resource-id string).
+//!
+//! Remaining host-side: deep pending-PCM field validation beyond
+//! `outputRate` happens in the audio seam's `restore_stream` (TS
+//! constructs a throwaway `RawAudioStream`); the allocated image handle
+//! is not threaded into the player factory (TS builds
+//! `FullscreenCinematic` around it); byte-format validation/dimensions
+//! stay with the factory/dimensions closures.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use quake_contracts::identity::SeatId;
+use quake_persistence::recipe::read_resource;
 use quake_persistence::save_value::SaveReader;
 
 use crate::scores::{cinematic_extension, cinematic_format, cinematic_name, cinematic_path_dir};
@@ -82,8 +94,14 @@ pub trait CinematicAudio {
         let _ = (lane, block);
         Ok(())
     }
-    fn pause_stream(&mut self, lane: &str, paused: bool, target: &str) -> Result<(), String> {
-        let _ = (lane, paused, target);
+    /// `onAudioReset` -> `stopStream` in TS.
+    fn reset_stream(&mut self, lane: &str) -> Result<(), String> {
+        let _ = lane;
+        Ok(())
+    }
+    /// `onAudioPause` -> `pauseStream` in TS.
+    fn pause_stream(&mut self, lane: &str, paused: bool) -> Result<(), String> {
+        let _ = (lane, paused);
         Ok(())
     }
 }
@@ -91,7 +109,7 @@ pub trait CinematicAudio {
 /// Captions seam (`ScreenCinematicCaptions` in TS).
 pub trait CinematicCaptions {
     fn prepare(&mut self, path: &str) -> Result<(), String>;
-    fn commands(&mut self, viewport: (u64, u64)) -> Vec<String>;
+    fn commands(&mut self, timeline: &CinematicTimeline, viewport: (u64, u64)) -> Vec<String>;
 }
 
 /// Playback seam over `CinematicPlayback`/`FullscreenCinematic` in TS.
@@ -101,7 +119,28 @@ pub trait CinematicPlayer {
     fn skip(&mut self);
     fn playback_time_ms(&self) -> f64;
     fn prepare(&mut self, width: u64, height: u64, mode: &str) -> CinematicDraw;
+    /// `CinematicPlayback.timeline` in TS. The default derives the
+    /// no-frame form (source time tracks elapsed); hosts override with
+    /// the current frame's loop/source-time.
+    fn timeline(&self) -> CinematicTimeline {
+        CinematicTimeline {
+            source: String::new(),
+            source_time_ms: self.playback_time_ms(),
+            elapsed_ms: self.playback_time_ms(),
+            loop_index: 0,
+            status: self.status(),
+        }
+    }
+    /// Completes the pending image upload of the last draw
+    /// (`FullscreenCinematicDraw.complete` in TS).
+    fn complete_draw(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn capture_checkpoint(&self) -> Value;
+    /// `FullscreenCinematic.captureCheckpoint` in TS (`{focusPaused}`).
+    fn capture_fullscreen_checkpoint(&self) -> Value {
+        serde_json::json!({ "focusPaused": false })
+    }
     fn restore_checkpoint(&mut self, value: &Value) -> Result<(), String>;
     fn close(&mut self) -> Option<String>;
 }
@@ -116,11 +155,35 @@ pub enum CinematicStatus {
     Stopped,
 }
 
+/// `CinematicTimeline` in TS (`media/types.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CinematicTimeline {
+    pub source: String,
+    pub source_time_ms: f64,
+    pub elapsed_ms: f64,
+    pub loop_index: i64,
+    pub status: CinematicStatus,
+}
+
+/// One live audio callback emitted while preparing a draw (TS
+/// `onAudio`/`onAudioReset`/`onAudioPause` during `playback.tick()`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CinematicAudioEvent {
+    Block(Value),
+    Reset,
+    Pause(bool),
+}
+
 /// One prepared draw (`FullscreenCinematic.prepare` in TS).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CinematicDraw {
     pub blank: bool,
     pub commands: Vec<String>,
+    /// Audio callbacks fired by the tick inside `prepare`, in order.
+    pub audio_events: Vec<CinematicAudioEvent>,
+    /// Whether the draw carries a pending image upload to complete
+    /// after execution (TS `draw.complete()` -> `upload?.complete()`).
+    pub has_upload: bool,
 }
 
 /// The constructed movie side: byte decoders and `FullscreenCinematic`
@@ -129,6 +192,10 @@ pub struct CinematicPrepared {
     pub format: String,
     pub bytes: Vec<u8>,
     pub resource_reference: String,
+    /// Resolved resource path (TS `path`, the playback source id).
+    pub path: String,
+    /// Owning seat (TS playback target `{kind:"seat", seat}`).
+    pub seat: SeatId,
     pub width: u64,
     pub height: u64,
     pub clock_ms: f64,
@@ -162,6 +229,7 @@ where
     request: ScreenCinematicRequest,
     path: String,
     resource_reference: String,
+    seat: SeatId,
     lane: String,
     state: CinematicState,
     clock_ms: f64,
@@ -194,6 +262,8 @@ pub fn resolve_cinematic_path(request: &ScreenCinematicRequest) -> Result<String
     Ok(cinematic_path_dir(&selected))
 }
 
+/// `readAudio` in TS: every `CinematicAudio` field is validated, not
+/// just the sample payload.
 fn validate_audio_block(value: &Value) -> Result<Value, String> {
     let record = value
         .as_object()
@@ -201,7 +271,7 @@ fn validate_audio_block(value: &Value) -> Result<Value, String> {
     let signed = record
         .get("signed")
         .and_then(|field| field.as_bool())
-        .unwrap_or(false);
+        .ok_or_else(|| "expected signed boolean".to_string())?;
     let channels = record
         .get("channels")
         .and_then(|field| field.as_i64())
@@ -223,6 +293,30 @@ fn validate_audio_block(value: &Value) -> Result<Value, String> {
     if samples.len() % channels as usize != 0 {
         return Err("PCM samples are not complete frames".to_string());
     }
+    let integer_at_least = |name: &str, minimum: i64| -> Result<(), String> {
+        match record.get(name).and_then(|field| field.as_i64()) {
+            Some(number) if number >= minimum => Ok(()),
+            _ => Err(format!("expected {name} integer >= {minimum}")),
+        }
+    };
+    let finite_field = |name: &str| -> Result<(), String> {
+        match record.get(name).and_then(|field| field.as_f64()) {
+            Some(number) if number.is_finite() => Ok(()),
+            _ => Err(format!("expected finite {name}")),
+        }
+    };
+    integer_at_least("sampleRate", 1)?;
+    integer_at_least("sourceSample", 0)?;
+    finite_field("sourceTime")?;
+    finite_field("time")?;
+    integer_at_least("loop", 0)?;
+    if record
+        .get("resetStream")
+        .and_then(|field| field.as_bool())
+        .is_none()
+    {
+        return Err("expected resetStream boolean".to_string());
+    }
     Ok(value.clone())
 }
 
@@ -235,12 +329,14 @@ where
     Cp: CinematicCaptions,
 {
     /// `CampaignCinematic.prepare` in TS.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare<M>(
         request: ScreenCinematicRequest,
         mounts: &mut M,
         images: A,
         audio: Au,
         renderer: R,
+        seat: SeatId,
         current: Box<dyn Fn() -> bool + Send>,
         captions: Option<Cp>,
         dimensions: impl FnOnce(&str, &[u8], &str) -> Result<(u64, u64), String>,
@@ -255,6 +351,7 @@ where
             images,
             audio,
             renderer,
+            seat,
             current,
             captions,
             None,
@@ -271,6 +368,7 @@ where
         images: A,
         audio: Au,
         renderer: R,
+        seat: SeatId,
         current: Box<dyn Fn() -> bool + Send>,
         captions: Option<Cp>,
         dimensions: impl FnOnce(&str, &[u8], &str) -> Result<(u64, u64), String>,
@@ -311,6 +409,7 @@ where
             images,
             audio,
             renderer,
+            seat,
             current,
             captions,
             Some(saved),
@@ -326,6 +425,7 @@ where
         mut images: A,
         audio: Au,
         renderer: R,
+        seat: SeatId,
         current: Box<dyn Fn() -> bool + Send>,
         captions: Option<Cp>,
         saved: Option<&Value>,
@@ -353,6 +453,13 @@ where
         let Some(resource) = resource else {
             return Err(format!("Missing campaign cinematic: {path}"));
         };
+        // TS compares the saved resource before the format check.
+        if let Some(value) = saved {
+            let reader = SaveReader::with_path(value, "campaign-cinematic");
+            if resource_reference_of(&reader)? != resource.reference {
+                return Err("cinematic resource changed".to_string());
+            }
+        }
         let extension = cinematic_extension(&path);
         if !cinematic_format(&extension) {
             return Err(format!("Unsupported cinematic format: {extension}"));
@@ -378,10 +485,6 @@ where
             None => (0.0, Vec::new(), false, None),
             Some(value) => {
                 let reader = SaveReader::with_path(value, "campaign-cinematic");
-                let saved_resource = resource_reference_of(&reader)?;
-                if saved_resource != resource.reference {
-                    return Err("cinematic resource changed".to_string());
-                }
                 let clock = reader
                     .field("clock")
                     .and_then(|field| field.finite())
@@ -409,6 +512,16 @@ where
                 (clock, initial, audio_started, pcm)
             }
         };
+        // TS eagerly validates the pending PCM lane by restoring it
+        // into a throwaway `RawAudioStream` keyed by its `outputRate`;
+        // the rate read is ported here, deep field validation stays
+        // with the audio seam's `restore_stream`.
+        if let Some(pcm) = &pending_pcm {
+            SaveReader::with_path(pcm, "campaign-cinematic.pcm")
+                .field("outputRate")
+                .and_then(|field| field.integer(1))
+                .map_err(|error| error.message.clone())?;
+        }
         if clock_ms < 0.0 || !clock_ms.is_finite() {
             return Err("Negative cinematic clock".to_string());
         }
@@ -420,6 +533,8 @@ where
             format: extension.clone(),
             bytes: resource.bytes.clone(),
             resource_reference: resource.reference.clone(),
+            path: path.clone(),
+            seat: seat.clone(),
             width,
             height,
             clock_ms,
@@ -427,26 +542,39 @@ where
             saved_fullscreen,
         };
         let mut player = make_player(prepared)?;
-        if let Some(value) = saved {
-            let reader = SaveReader::with_path(value, "campaign-cinematic");
-            if let Ok(field) = reader.field("fullscreen") {
-                if let Some(raw) = field.raw() {
-                    player.restore_checkpoint(raw)?;
+        let mut owned_captions = captions;
+        // TS `try { captions.prepare; assertCurrent; allocate; movie;
+        // restoreCheckpoint } catch { playback.close(); throw }`.
+        let assembled = (|| -> Result<String, String> {
+            if let Some(captions) = owned_captions.as_mut() {
+                captions_prepare(captions, &path)?;
+            }
+            if !current() {
+                return Err("Cinematic preparation belongs to a retired request".to_string());
+            }
+            let handle = images.allocate(width, height, &resource.reference)?;
+            if let Some(value) = saved {
+                let reader = SaveReader::with_path(value, "campaign-cinematic");
+                if let Ok(field) = reader.field("fullscreen") {
+                    if let Some(raw) = field.raw() {
+                        player.restore_checkpoint(raw)?;
+                    }
                 }
             }
-        }
-        let mut owned_captions = captions;
-        if let Some(captions) = owned_captions.as_mut() {
-            captions_prepare(captions, &path)?;
-        }
-        if !current() {
-            return Err("Cinematic preparation belongs to a retired request".to_string());
-        }
-        let image_handle = images.allocate(width, height, &resource.reference)?;
+            Ok(handle)
+        })();
+        let image_handle = match assembled {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = player.close();
+                return Err(error);
+            }
+        };
         Ok(Self {
             request: request.clone(),
             path: path.clone(),
             resource_reference: resource.reference.clone(),
+            seat,
             lane: next_lane(),
             state: CinematicState::Prepared,
             clock_ms,
@@ -485,12 +613,33 @@ where
         &self.image_handle
     }
 
+    pub fn seat(&self) -> &SeatId {
+        &self.seat
+    }
+
+    /// `get timeline` in TS: the shared cinematic clock is the
+    /// elapsed source; the player supplies frame loop/source-time.
+    pub fn timeline(&self) -> CinematicTimeline {
+        let mut timeline = self.player.timeline();
+        if timeline.source.is_empty() {
+            timeline.source = self.path.clone();
+        }
+        timeline.elapsed_ms = self.clock_ms;
+        timeline
+    }
+
     /// `captureCheckpoint` in TS.
     pub fn capture_checkpoint(&mut self) -> Result<Value, String> {
         if !self.is_live() {
             return Err("Cinematic checkpoint belongs to a retired request".to_string());
         }
-        let pcm = if self.ready || self.restored {
+        // TS throws when the mixer has no capture at all, even before
+        // the lane starts; only a started lane is captured live,
+        // otherwise the restored pending PCM round-trips unchanged.
+        if !self.audio.supports_stream_checkpoint() {
+            return Err("Cinematic mixer cannot checkpoint its owned PCM lane".to_string());
+        }
+        let pcm = if self.ready {
             self.audio.capture_stream(&self.lane)?
         } else {
             self.pending_pcm.clone().unwrap_or(Value::Null)
@@ -507,10 +656,7 @@ where
             "clock": self.clock_ms,
             "audioStarted": self.ready || self.audio_started,
             "playback": self.player.capture_checkpoint(),
-            "fullscreen": {
-                "image": self.image_handle,
-                "path": self.path,
-            },
+            "fullscreen": self.player.capture_fullscreen_checkpoint(),
             "initialAudio": self.initial_audio,
             "pcm": pcm,
         }))
@@ -546,7 +692,7 @@ where
             self.audio.push_audio_block(&self.lane, &block)?;
         }
         if self.player.status() == CinematicStatus::Paused {
-            self.audio.pause_stream(&self.lane, true, "world")?;
+            self.audio.pause_stream(&self.lane, true)?;
         }
         Ok(())
     }
@@ -616,17 +762,45 @@ where
         } else {
             "game"
         };
-        let draw = self.player.prepare(w, h, mode);
+        let mut draw = self.player.prepare(w, h, mode);
+        // TS audio callbacks fire inside `prepare`'s tick: before the
+        // lane is ready, blocks accumulate for `start_audio` and
+        // reset/pause are dropped; once ready they hit the mixer.
+        for event in std::mem::take(&mut draw.audio_events) {
+            match event {
+                CinematicAudioEvent::Block(block) => {
+                    if self.ready {
+                        self.audio.push_audio_block(&self.lane, &block)?;
+                    } else {
+                        self.initial_audio.push(block);
+                    }
+                }
+                CinematicAudioEvent::Reset => {
+                    if self.ready {
+                        self.audio.reset_stream(&self.lane)?;
+                    }
+                }
+                CinematicAudioEvent::Pause(paused) => {
+                    if self.ready {
+                        self.audio.pause_stream(&self.lane, paused)?;
+                    }
+                }
+            }
+        }
         if !console_open && !menu_open {
             let mut commands = vec!["draw-buffer:back:clear".to_string()];
             commands.extend(draw.commands.iter().cloned());
             if !draw.blank {
+                let timeline = self.timeline();
                 if let Some(captions) = self.captions.as_mut() {
-                    commands.extend(captions.commands((w, h)));
+                    commands.extend(captions.commands(&timeline, (w, h)));
                 }
             }
             commands.push("swap-buffers".to_string());
             self.renderer.execute(sequence, &commands);
+            if draw.has_upload {
+                self.player.complete_draw()?;
+            }
         }
         self.audio.pump();
         Ok(self.status() == CinematicStatus::Ended)
@@ -650,6 +824,12 @@ fn captions_prepare<Cp: CinematicCaptions>(captions: &mut Cp, path: &str) -> Res
     captions.prepare(path)
 }
 
+/// Saved resource identity: TS writes the structured
+/// `ResolvedResourceReference` and compares it deep-strict via
+/// `readResource`; this seam's reference is its resource-id string, so
+/// a structured saved value is validated by `read_resource` and
+/// compared by id, and a bare string (this module's own captures)
+/// compares directly.
 fn resource_reference_of(reader: &SaveReader<'_>) -> Result<String, String> {
     let field = reader
         .field("resource")
@@ -657,7 +837,9 @@ fn resource_reference_of(reader: &SaveReader<'_>) -> Result<String, String> {
     if let Some(text) = field.raw().and_then(|value| value.as_str()) {
         return Ok(text.to_string());
     }
-    Ok(String::new())
+    Ok(read_resource(&field)
+        .map_err(|error| error.message.clone())?
+        .id)
 }
 
 #[cfg(test)]
@@ -738,6 +920,8 @@ mod tests_cinematic {
             CinematicDraw {
                 blank: false,
                 commands: vec!["draw-image".to_string()],
+                audio_events: Vec::new(),
+                has_upload: false,
             }
         }
         fn capture_checkpoint(&self) -> Value {
@@ -762,7 +946,11 @@ mod tests_cinematic {
         fn prepare(&mut self, _path: &str) -> Result<(), String> {
             Ok(())
         }
-        fn commands(&mut self, _viewport: (u64, u64)) -> Vec<String> {
+        fn commands(
+            &mut self,
+            _timeline: &CinematicTimeline,
+            _viewport: (u64, u64),
+        ) -> Vec<String> {
             vec!["caption".to_string()]
         }
     }
@@ -792,6 +980,7 @@ mod tests_cinematic {
             Renderer {
                 executed: Vec::new(),
             },
+            quake_contracts::identity::create_identity_owner("cinematic-test").seat(0),
             Box::new(|| true),
             Some(Captions),
             |_format, _bytes, _path| Ok((320, 200)),
@@ -912,6 +1101,7 @@ mod tests_cinematic {
             Renderer {
                 executed: Vec::new(),
             },
+            quake_contracts::identity::create_identity_owner("cinematic-test").seat(0),
             Box::new(|| true),
             Some(Captions),
             |_format, _bytes, _path| Ok((320, 200)),
