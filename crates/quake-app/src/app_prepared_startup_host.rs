@@ -3,9 +3,11 @@
 //! Prepared-startup live-load host.
 //! Port of the live legs of `src/app/bootstrap/prepared-startup.ts`
 //! (`PreparedStartup.bindOutput` / `print` routing,
-//! `refreshRegistryOutput`, `currentContext`, `prepareClientCommands`
-//! staged publication, the `writeconfig` console gate, and the
-//! per-seat `run` binding-baseline load) over the `scores`
+//! `refreshRegistryOutput`, `currentContext`, the `allowCommand`
+//! admission gate with `noteWorldAction`, `configurationCanContinue`
+//! and `isConfigurationSource`, `prepareClientCommands` staged
+//! publication, the `writeconfig` console gate, and the per-seat
+//! `run` binding-baseline load) over the `scores`
 //! `PreparedStartup` kernel. Command buffer, cvar registries and
 //! script readers stay host-bound behind the kernel seams; this
 //! module owns output binding, context filtering, staged
@@ -28,6 +30,33 @@ pub struct SeatOrigin {
 /// Output binding handle (`bindOutput` in TS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputBinding(u64);
+
+/// Admission diagnostic channel (TS `allowCommand` print routing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionChannel {
+    /// TS `this.print`: `currentContext`-filtered, last output
+    /// binding. A filtered diagnostic for a retired seat is dropped,
+    /// exactly as the TS filtering drops it.
+    Filtered,
+    /// TS `this.options.print`: unfiltered owner print. Only the
+    /// inactive-client rejection uses it, because the filtered
+    /// print would drop text for that context.
+    Owner,
+}
+
+/// One admission diagnostic (`print` in TS `allowCommand`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionDiagnostic {
+    pub text: String,
+    pub channel: AdmissionChannel,
+}
+
+/// Admission verdict (`allowCommand` return in TS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandAdmission {
+    pub allowed: bool,
+    pub diagnostic: Option<AdmissionDiagnostic>,
+}
 
 /// Prepared-startup live host over the `scores` kernel.
 pub struct PreparedStartupHost {
@@ -143,6 +172,93 @@ impl PreparedStartupHost {
         };
         self.startup.active_seat_ids.contains(&index)
             && self.startup.seats.iter().any(|seat| seat.seat_index == index)
+    }
+
+    /// Command admission (`allowCommand` in TS), in TS order: the Q3
+    /// product map gate (filtered `Unknown command`), the
+    /// inactive-client rejection (owner print, since the filtered
+    /// print would drop that context), the deferred-command
+    /// world-action mark while pending, and — only under
+    /// `startup.restrict_shared` (TS `restrictSharedConfiguration`)
+    /// — the saved secondary-seat configuration gate. `origin` is
+    /// the already script-unwrapped base origin (see
+    /// [`SeatOrigin`]); `gate` carries the routing-owner facts the
+    /// saved-configuration gate reads.
+    pub fn allow_command(
+        &mut self,
+        origin: &SeatOrigin,
+        argv: &[String],
+        q3_map_commands: &[String],
+        gate: &scores::SeatGateInput,
+    ) -> CommandAdmission {
+        let name = argv
+            .first()
+            .map(|text| scores::startup_ascii_fold(text))
+            .unwrap_or_default();
+        if self.dialect == StartupDialect::Q3
+            && ["devmap", "spmap", "spdevmap"].contains(&name.as_str())
+            && !q3_map_commands.contains(&name)
+        {
+            return CommandAdmission {
+                allowed: false,
+                diagnostic: Some(AdmissionDiagnostic {
+                    text: format!("Unknown command \"{name}\"\n"),
+                    channel: AdmissionChannel::Filtered,
+                }),
+            };
+        }
+        if !self.current_context(origin) {
+            return CommandAdmission {
+                allowed: false,
+                diagnostic: Some(AdmissionDiagnostic {
+                    text: "Command ignored because its local client is inactive or has retired.\n"
+                        .to_string(),
+                    channel: AdmissionChannel::Owner,
+                }),
+            };
+        }
+        let (allowed, print) = self.startup.allow_command(argv, q3_map_commands, gate);
+        CommandAdmission {
+            allowed,
+            diagnostic: print.map(|text| AdmissionDiagnostic {
+                text,
+                channel: AdmissionChannel::Filtered,
+            }),
+        }
+    }
+
+    /// Mark a world action while startup work is pending
+    /// (`noteWorldAction` in TS).
+    pub fn note_world_action(&mut self) {
+        self.startup.note_world_action();
+    }
+
+    /// Whether configuration may continue (`configurationCanContinue`
+    /// in TS: no world action has interrupted the load).
+    pub fn configuration_can_continue(&self) -> bool {
+        self.startup.configuration_can_continue()
+    }
+
+    /// Whether the current startup script owns the command source
+    /// (`isConfigurationSource` in TS:
+    /// `currentStartup?.ownsSource(source) ?? false`). TS
+    /// `currentStartup` is the profile continuation's active config
+    /// when a continuation is on the stack — a continuation without
+    /// one yields `false` with no fallback to the run config — and
+    /// the run config otherwise. `profile_ownership` is `None`
+    /// without a continuation, `Some(None)` for a continuation
+    /// without an active config, and `Some(Some(owns))` for its
+    /// config verdict; `active_ownership` is the run config
+    /// verdict. Callers compute the verdicts with
+    /// `StartupConfig::owns_source` (`app_startup_config`).
+    pub fn is_configuration_source(
+        profile_ownership: Option<Option<bool>>,
+        active_ownership: Option<bool>,
+    ) -> bool {
+        match profile_ownership {
+            Some(ownership) => ownership.unwrap_or(false),
+            None => active_ownership.unwrap_or(false),
+        }
     }
 
     /// Stage client-command inputs for publication (TS
