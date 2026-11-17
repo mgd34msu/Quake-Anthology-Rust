@@ -9,7 +9,10 @@
 //! frame seam behind [`ThreewaveWeaponHooks`] — mirroring the TS host
 //! interfaces. Hook/enemy/animation continuations travel in the struct
 //! maps (the TS state maps) and are checkpointed through
-//! [`ThreewaveGrappleLive::capture`]/[`restore`].
+//! [`ThreewaveGrappleLive::capture`]/[`restore`]. The touch sky gate
+//! reads the surface flags or [`ThreewaveHost::sky`]; the TS
+//! `bodies.attach` anchor is recorded on the hook as the `ctf.anchor` /
+//! `ctf.follow` (and `ctf.followOffset`) fields.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +24,7 @@ use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use crate::q1_threewave::{
     hook_alive, hook_vanish, threewave_fire_angles, threewave_link_params, threewave_moving_frame, threewave_pose_frame,
     threewave_pull_speed, threewave_spray, threewave_style_next, HOOK_ANGULAR_Z, HOOK_FLY_SPEED, HOOK_LINK_MODEL,
-    HOOK_MODEL, HOOK_THINK, PARTICLE_SCALE, PULSE_COLOR, PULSE_COUNT, TRAIL_BACK, TRAIL_HEIGHT,
+    HOOK_MODEL, HOOK_THINK, PARTICLE_SCALE, PULSE_COLOR, PULSE_COUNT, TOUCH_COUNT, TRAIL_BACK, TRAIL_HEIGHT,
 };
 
 // ---- host / hooks seams (TS `ThreewaveGrappleHost` / `ThreewaveWeaponHooks`) ----
@@ -64,6 +67,10 @@ pub trait ThreewaveHost: Send + Sync {
     }
     fn classic(&self, _game: &Q1EntityServices) -> bool {
         true
+    }
+    /// Hook origin is in sky contents (TS `host.contents(...) === "sky"`).
+    fn sky(&self, _game: &Q1EntityServices, _hook: u64) -> bool {
+        false
     }
 }
 
@@ -141,10 +148,16 @@ impl ThreewaveGrappleLive {
         }
         let hook = self.hook(game, actor);
         if let Some(hook_token) = hook {
-            if !game.edition_rerelease {
+            if !game.edition_rerelease && game.is_live(actor) {
                 emit(game, "sound", "weapons/bounce2.wav", Some(actor), [0.0, 0.0, 0.0]);
             }
             self.enemies.remove(&hook_token);
+            // `bodies.detach(hook)`: drop the recorded anchor follow.
+            if let Some(entity) = game.entity_mut(hook_token) {
+                entity.fields.remove("ctf.anchor");
+                entity.fields.remove("ctf.follow");
+                entity.fields.remove("ctf.followOffset");
+            }
             let links: Vec<u64> = game
                 .entities
                 .iter()
@@ -196,6 +209,7 @@ impl ThreewaveGrappleLive {
             entity.angles = [pitch, yaw, 0.0];
             entity.fields.insert("ctf.fired".to_string(), format!("{}", f(now)));
         }
+        game.link(hook);
         emit(game, "sound", "weapons/chain1.wav", Some(actor), shown_origin);
         game.schedule(hook, HOOK_THINK, "ctf:hook_flying");
         if host.classic(game) {
@@ -220,6 +234,12 @@ impl ThreewaveGrappleLive {
 
     /// `touch`: anchor the hook (sky/attach gates) and start the pull.
     pub fn touch(&mut self, game: &mut Q1EntityServices, host: &dyn ThreewaveHost, hook: u64, other: u64) -> HookOutcome {
+        self.touch_surface(game, host, hook, other, 0)
+    }
+
+    /// `touch(..., surface)`: as [`touch`](Self::touch) with the touch
+    /// surface native flags; flag 4 (sky) or sky contents vanish the hook.
+    pub fn touch_surface(&mut self, game: &mut Q1EntityServices, host: &dyn ThreewaveHost, hook: u64, other: u64, surface_flags: u32) -> HookOutcome {
         let owner = game.entity(hook).and_then(|e| e.owner);
         let Some(owner) = owner else {
             self.vanish(game, hook);
@@ -233,15 +253,29 @@ impl ThreewaveGrappleLive {
             return HookOutcome::Ignored;
         }
         let hook_origin = game.entity(hook).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
-        // Sky-contents check is host-bound; the registry layer emits it.
+        if (surface_flags & 4) != 0 || host.sky(game, hook) {
+            self.vanish(game, hook);
+            return HookOutcome::Vanished;
+        }
         if !host.can_attach(game, owner, other) {
             return HookOutcome::Ignored;
         }
         let target = host.anchor(game, other);
         if host.damageable(game, other) {
-            emit(game, "sound", if target.player { "player/axhit1.wav" } else { "player/axhit2.wav" }, Some(hook), hook_origin);
+            if !target.player {
+                emit(game, "sound", "player/axhit2.wav", Some(hook), hook_origin);
+            }
             let _ = game.damage(other, hook, Some(owner), 10.0, "direct");
-            emit(game, "particles", "73", Some(hook), hook_origin);
+            if !game.is_live(hook) || !game.is_live(owner) || !game.is_live(other) {
+                if game.is_live(hook) {
+                    self.vanish(game, hook);
+                } else {
+                    self.release(game, owner);
+                }
+                return HookOutcome::Vanished;
+            }
+            let origin_now = game.entity(hook).map(|e| e.origin).unwrap_or(hook_origin);
+            emit(game, "particles", &format!("73:{}", TOUCH_COUNT), Some(hook), origin_now);
         } else {
             emit(game, "sound", "player/axhit2.wav", Some(hook), hook_origin);
             if let Some(entity) = game.entity_mut(hook) {
@@ -266,6 +300,23 @@ impl ThreewaveGrappleLive {
                 entity.velocity = velocity;
             }
         }
+        // `bodies.attach`: anchor on `other`, following its center or by
+        // the hook's translation offset from the anchor origin.
+        let hook_now = game.entity(hook).map(|e| e.origin).unwrap_or(hook_origin);
+        if let Some(entity) = game.entity_mut(hook) {
+            entity.fields.insert("ctf.anchor".to_string(), format!("{other}"));
+            if target.centered {
+                entity.fields.insert("ctf.follow".to_string(), "center".to_string());
+                entity.fields.remove("ctf.followOffset");
+            } else {
+                let offset = vsub(hook_now, body_origin);
+                entity.fields.insert("ctf.follow".to_string(), "translation".to_string());
+                entity.fields.insert(
+                    "ctf.followOffset".to_string(),
+                    format!("{} {} {}", f(offset[0]), f(offset[1]), f(offset[2])),
+                );
+            }
+        }
         emit(game, "attach", &format!("{other}"), Some(hook), body_origin);
         if host.classic(game) {
             emit(game, "sound", "weapons/chain2.wav", Some(owner), body_origin);
@@ -275,6 +326,7 @@ impl ThreewaveGrappleLive {
             entity.touch = None;
             entity.fields.insert("style".to_string(), "2".to_string());
         }
+        game.link(hook);
         game.schedule(hook, HOOK_THINK, "ctf:hook_pull");
         HookOutcome::Anchored
     }
@@ -319,7 +371,9 @@ impl ThreewaveGrappleLive {
                 return HookOutcome::Vanished;
             }
             let spray = threewave_spray(game.host.random(), game.host.random(), game.host.random());
-            emit(game, "particles", &format!("{}:{}", PULSE_COLOR, PULSE_COUNT), Some(hook), vscale(spray, PARTICLE_SCALE));
+            let _spray_direction = vscale(spray, PARTICLE_SCALE);
+            let origin_now = game.entity(hook).map(|e| e.origin).unwrap_or(hook_origin);
+            emit(game, "particles", &format!("{}:{}", PULSE_COLOR, PULSE_COUNT), Some(hook), origin_now);
         }
         let enemy_body = game
             .entity(enemy)
@@ -358,12 +412,14 @@ impl ThreewaveGrappleLive {
         if let Some(entity) = game.entity_mut(owner) {
             entity.velocity = velocity;
         }
+        game.link(owner);
         if let Some(entity) = game.entity_mut(hook) {
             entity.fields.insert(
                 "ctf.lastOrigin".to_string(),
                 format!("{} {} {}", f(body_origin[0]), f(body_origin[1]), f(body_origin[2])),
             );
         }
+        game.link(hook);
         game.schedule(hook, HOOK_THINK, "ctf:hook_pull");
         HookOutcome::Pulling
     }
@@ -393,7 +449,7 @@ impl ThreewaveGrappleLive {
             let _ = game.remove(link);
             return;
         };
-        if !game.is_live(tail_token) {
+        if !game.is_live(head_token) || !game.is_live(tail_token) {
             let _ = game.remove(link);
             return;
         }
