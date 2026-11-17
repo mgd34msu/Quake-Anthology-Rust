@@ -233,6 +233,162 @@ pub fn legacy_frame(first: usize, index: usize) -> usize {
     first + index
 }
 
+/// `armyFire` burst: 4 pellets (the 0.1 spread applies on both axes).
+pub const ARMY_FIRE_PELLETS: i32 = 4;
+/// `armyFire` attack sound, played before the enemy-body check.
+pub const ARMY_FIRE_SOUND: &str = "soldier/sattck1.wav";
+/// Entry frame `armyCheckAttack` plays and `army_atk7` refires into.
+pub const ARMY_ATTACK_FRAME: &str = "army_atk1";
+/// `dropShells` backpack contents: 5 shells, nothing else.
+pub const GRUNT_SHELLS: i64 = 5;
+
+/// `gruntAction` ordered actions per frame: `army_cdie3` drops its
+/// shells and then walks back; every other frame runs one action and
+/// a non-grunt frame runs none.
+pub fn grunt_frame_actions(name: &str) -> &'static [&'static str] {
+    match name {
+        "army_atk5" => &["army_fire"],
+        "army_atk7" => &["army_refire"],
+        "army_die3" => &["drop_shells"],
+        "army_cdie3" => &["drop_shells", "walk_back"],
+        "army_cdie2" | "army_cdie4" | "army_cdie5" | "army_cdie6" => &["walk_back"],
+        "dog_atta4" => &["dog_bite"],
+        "dog_leap2" => &["dog_leap"],
+        _ => &[],
+    }
+}
+
+/// `gruntAction` frames that face the enemy before acting.
+pub fn grunt_frame_faces(name: &str) -> bool {
+    matches!(name, "army_atk5" | "army_atk7")
+}
+
+/// `gruntAction` nightmare refire: skill 3, not yet refired, and the
+/// enemy visible.
+pub fn army_refire(skill: i64, refired: bool, visible: bool) -> bool {
+    skill == 3 && !refired && visible
+}
+
+/// `armyCheckAttack` trace gate: the eye trace must end on the enemy
+/// and not pass through open water.
+pub fn army_trace_clear(hit_enemy: bool, in_open: bool, in_water: bool) -> bool {
+    hit_enemy && !(in_open && in_water)
+}
+
+/// `armyPain` gate: still hurting (painFinished > time) blocks a replay.
+pub fn army_pain_blocked(pain_finished: f64, time: f64) -> bool {
+    pain_finished > time
+}
+
+/// `armyPain` next painFinished: time plus the rolled pause.
+pub fn army_pain_finished(time: f64, rand: f64) -> f64 {
+    time + army_pain_duration(rand)
+}
+
+/// `dogPain` sound.
+pub const DOG_PAIN_SOUND: &str = "dog/dpain1.wav";
+/// `dogBite` charge speed before the bite check.
+pub const DOG_BITE_CHARGE: i32 = 10;
+
+/// `dogBite` gate: a damageable enemy within 100 (the damage roll is
+/// `trooper_damage`).
+pub fn dog_bite_allowed(can_damage: bool, distance: f64) -> bool {
+    can_damage && distance <= DOG_BITE_RANGE
+}
+
+/// `dogCheckAttack` horizontal distance: hypot of the x/y deltas.
+pub fn dog_horizontal(dx: f64, dy: f64) -> f64 {
+    dx.hypot(dy)
+}
+
+/// `dogLeap` default touch callback: the source callback prefix, or
+/// `base` without one.
+pub fn dog_leap_touch(callback_prefix: Option<&str>) -> String {
+    format!("{}:monster_jump_touch", callback_prefix.unwrap_or("base"))
+}
+
+/// `dogLeap` movement flag cleared on takeoff.
+pub const DOG_LEAP_CLEAR_FLAG: i32 = 512;
+
+/// `dogLeap` movement flags after takeoff.
+pub fn dog_leap_flags(movement_flags: i32) -> i32 {
+    movement_flags & !DOG_LEAP_CLEAR_FLAG
+}
+
+/// `dogJumpTouch` gate source: the source jump-attack gate or a
+/// source-item start in progress.
+pub fn dog_jump_touch_gated(jump_attack_gate: bool, has_source_item_start: bool) -> bool {
+    jump_attack_gate || has_source_item_start
+}
+
+/// `dogJumpTouch` hit: damageable, past any gated cooldown, and fast;
+/// the cooldown stamp (`dog_jump_touch_cooldown`) applies only gated.
+pub fn dog_jump_touch_hit(
+    can_take_damage: bool,
+    gated: bool,
+    attack_finished: f64,
+    time: f64,
+    speed: f64,
+) -> bool {
+    can_take_damage && (!gated || attack_finished < time) && dog_jump_touch_speed(speed)
+}
+
+/// `dogJumpTouch` runs only while the dog is alive.
+pub fn dog_jump_touch_alive(health: f64) -> bool {
+    health > 0.0
+}
+
+/// `dogJumpTouch` landing delay before the run/leap frame.
+pub const DOG_JUMP_TOUCH_DELAY: f64 = 0.1;
+
+/// `legacyStarts` lookup: the sequence prefix for a species/mode/
+/// first-frame cursor (duplicate modes split on the first frame).
+pub fn legacy_grunt_start(species: &str, mode: &str, first_frame: i32) -> Option<&'static str> {
+    const ARMY: [(&str, i32, &str); 9] = [
+        ("stand", 0, "army_stand"),
+        ("walk", 90, "army_walk"),
+        ("run", 73, "army_run"),
+        ("attack", 81, "army_atk"),
+        ("pain", 40, "army_pain"),
+        ("pain", 46, "army_painb"),
+        ("pain", 60, "army_painc"),
+        ("death", 8, "army_die"),
+        ("death", 18, "army_cdie"),
+    ];
+    const DOG: [(&str, i32, &str); 9] = [
+        ("stand", 69, "dog_stand"),
+        ("walk", 78, "dog_walk"),
+        ("run", 48, "dog_run"),
+        ("attack", 0, "dog_atta"),
+        ("leap", 60, "dog_leap"),
+        ("pain", 26, "dog_pain"),
+        ("pain", 32, "dog_painb"),
+        ("death", 8, "dog_die"),
+        ("death", 17, "dog_dieb"),
+    ];
+    let table: &[(&str, i32, &str)] = match species {
+        "army" => &ARMY,
+        "dog" => &DOG,
+        _ => return None,
+    };
+    table
+        .iter()
+        .find(|(name, first, _)| *name == mode && *first == first_frame)
+        .map(|(_, _, prefix)| *prefix)
+}
+
+/// `legacyGruntFrame`: the frame a version 5 grunt or dog sequence
+/// cursor corresponds to, or None for a cursor no sequence produces.
+pub fn legacy_grunt_frame(
+    species: &str,
+    mode: &str,
+    first_frame: i32,
+    frame_index: i32,
+) -> Option<String> {
+    legacy_grunt_start(species, mode, first_frame)
+        .map(|prefix| format!("{}{}", prefix, frame_index + 1))
+}
+
 #[cfg(test)]
 mod q1_base_grunt_tests {
     use super::*;
