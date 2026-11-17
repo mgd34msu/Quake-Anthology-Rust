@@ -1428,6 +1428,9 @@ pub fn register_ordinary_addon_monsters(game: &mut crate::q1_entity_services::Q1
         game.register_spawn(
             "monster_slime",
             std::sync::Arc::new(move |game, token| {
+                // `registerSlime` spawn precaches (`ordinary/slime.ts`).
+                game.precaches.model("progs/v_spike.mdl");
+                game.precaches.sound("shalrath/attack2.wav");
                 if let Some(actor) = game.entity_mut(token) {
                     actor.fields.insert("slime".to_string(), "2".to_string());
                     actor.classname = "monster_tarbaby".to_string();
@@ -1649,7 +1652,159 @@ mod q1_addon_monsters_runtime_tests {
     }
 }
 
+// ---- Slime (`ordinary/slime.ts`) ----
+
+/// `explode`: tbaby_explode without the final BecomeExplosion — the tar
+/// sprite is a visual at origin - normalize(velocity)*8, then removal.
+pub fn slime_explode(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64) -> Result<(), String> {
+    let origin = addon_origin(game, token);
+    let velocity = game.entity(token).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    addon_emit(game, "sound", "blob/death1.wav", Some(token), origin);
+    let at = addon_vsub(origin, addon_vscale(addon_normalize(velocity), 8.0));
+    addon_emit(game, "effect", "tar-explosion", Some(token), at);
+    game.remove(token)
+}
+
+/// `slimeMissile`: blank-classname bounce spike flung at yaw+offset; the
+/// vertical speed is forced to 200 after the forward scale. The TS
+/// `references` enemy rides the `enemy` field (the shal-missile seam).
+pub fn slime_missile(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    token: u64,
+    origin: [f64; 3],
+    offset: f64,
+    program: &str,
+) -> u64 {
+    let angles = game.entity(token).map(|e| e.angles).unwrap_or([0.0, 0.0, 0.0]);
+    let enemy = game.entity(token).and_then(|e| e.monster_enemy);
+    let slime = addon_num(game, token, "slime");
+    let missile = game.create("slime_missile", None, None);
+    let forward = crate::q1_addon_ctf_live::basis_q1([angles[0], angles[1] + offset, angles[2]]).forward;
+    let mut velocity = addon_vscale(forward, SLIME_MISSILE_SPEED);
+    velocity[2] = SLIME_MISSILE_SPEED;
+    if let Some(actor) = game.entity_mut(missile) {
+        actor.classname = String::new();
+        actor.owner = Some(token);
+        if let Some(enemy) = enemy {
+            actor.fields.insert("enemy".to_string(), enemy.to_string());
+        }
+        actor.fields.insert("slime".to_string(), format!("{}", f(slime)));
+        actor.solid = "bbox".to_string();
+        actor.movement = "bounce".to_string();
+        actor.model = "progs/v_spike.mdl".to_string();
+        actor.origin = addon_vadd(origin, [0.0, 0.0, 16.0]);
+        actor.velocity = velocity;
+        actor.bounds_min = [0.0, 0.0, 0.0];
+        actor.bounds_max = [0.0, 0.0, 0.0];
+        actor.angular_velocity = [300.0, 300.0, 300.0];
+        actor.touch = Some(format!("{program}:ordinary:slime_missile_touch"));
+    }
+    game.schedule(missile, 5.0, "SUB_Remove");
+    game.link(missile);
+    missile
+}
+
+/// `tarbabyDie2` (the MG3 `tbaby_die2` action): the base tar explosion,
+/// then the monster_slime split while the `slime` counter lasts. The
+/// counter drops before the missiles read it, so children inherit slime-1.
+pub fn tarbaby_die2(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, program: &str) -> Result<(), String> {
+    game.radius_damage(token, Some(token), TARBaby_RADIUS, None, "")?;
+    let origin = addon_origin(game, token);
+    let velocity = game.entity(token).map(|e| e.velocity).unwrap_or([0.0, 0.0, 0.0]);
+    addon_emit(game, "sound", "blob/death1.wav", Some(token), origin);
+    let origin = addon_vsub(origin, addon_vscale(addon_normalize(velocity), 8.0));
+    addon_emit(game, "effect", "tar-explosion", Some(token), origin);
+    if addon_num(game, token, "slime") != 0.0 {
+        addon_set_num(game, token, "slime", addon_num(game, token, "slime") - 1.0);
+        // One `crandom` roll per offset, in TS call order.
+        let mut offset = 180.0 + 2.0 * (game.host.random() - 0.5) * 20.0;
+        if game.host.random() > 0.7 {
+            offset = 120.0 + 2.0 * (game.host.random() - 0.5) * 20.0;
+            slime_missile(game, token, origin, offset * -1.0, program);
+        }
+        let center = 2.0 * (game.host.random() - 0.5) * 20.0;
+        slime_missile(game, token, origin, center, program);
+        slime_missile(game, token, origin, offset, program);
+    }
+    game.remove(token)
+}
+
 // ---- Slime/rocket touches (`ordinary/slime.ts`, `ordinary/rocket-ogre.ts`) ----
+
+/// `slime_missile_touch`: a living other takes the radius burst; anything
+/// else hatches the carried tarbaby, paused until its start check. Health
+/// and the `q1:monsters` team trait ride host seams (`health` emit, the
+/// `team` field); damage arming waits for the start check, as in TS.
+pub fn slime_missile_touch(
+    game: &mut crate::q1_entity_services::Q1EntityServices,
+    missile: u64,
+    other: u64,
+    program: &str,
+) -> Result<(), String> {
+    if game.entity(missile).and_then(|e| e.owner) == Some(other) {
+        return Ok(());
+    }
+    if game.host.health_of(other) != 0.0 {
+        game.radius_damage(missile, Some(missile), TARBaby_RADIUS, None, "")?;
+        return slime_explode(game, missile);
+    }
+    let prefix = format!("{program}:ordinary");
+    let origin = addon_origin(game, missile);
+    let slime = addon_num(game, missile, "slime");
+    let enemy = addon_num(game, missile, "enemy") as u64;
+    let tar = game.create("monster_tarbaby", None, None);
+    let yaw = 2.0 * (game.host.random() - 0.5) * 180.0;
+    let at = addon_vadd(origin, [0.0, 0.0, 25.0]);
+    if let Some(actor) = game.entity_mut(tar) {
+        actor.fields.insert("addon.monsterClass".to_string(), "monster_tarbaby".to_string());
+        actor.origin = at;
+        actor.angles = [0.0, yaw, 0.0];
+        actor.fields.insert("slime".to_string(), format!("{}", f(slime)));
+        actor.monster_enemy = if enemy == 0 { None } else { Some(enemy) };
+        actor.ideal_yaw = yaw;
+        if actor.yaw_speed == 0.0 {
+            actor.yaw_speed = 20.0;
+        }
+        actor.fields.insert("view_ofs".to_string(), "0 0 25".to_string());
+        actor.fields.insert("team".to_string(), "q1:monsters".to_string());
+        actor.movement_flags |= 32;
+        actor.pain = Some(format!("{prefix}:monster_pain"));
+        actor.die = Some(format!("{prefix}:monster_die"));
+        actor.path_end = Some(format!("{prefix}:monster_stand"));
+        actor.fields.insert("allowPathFind".to_string(), "1".to_string());
+        actor.fields.insert("combat_style".to_string(), "2".to_string());
+        actor.fields.insert("lefty".to_string(), "1".to_string());
+        actor.fields.insert("state".to_string(), "1".to_string());
+        actor.solid = "slidebox".to_string();
+        actor.movement = "step".to_string();
+        actor.model = "progs/tarbaby.mdl".to_string();
+        actor.fields.insert("mdl".to_string(), "progs/tarbaby.mdl".to_string());
+        actor.bounds_min = [-16.0, -16.0, -24.0];
+        actor.bounds_max = [16.0, 16.0, 32.0];
+        actor.monster_pause_until = 99999999.0;
+    }
+    addon_emit(game, "health", "80", Some(tar), at);
+    game.schedule(tar, 0.1, &format!("{prefix}:slime_start_check"));
+    game.remove(missile)
+}
+
+/// `slime_start_check`: a tarbaby that cannot walk in place bursts where
+/// it hatched (`walk_blocked` is the walkMove seam, as in the infected
+/// rise); a placed one arms damage, joins the monster count, and wakes.
+pub fn slime_start_check(game: &mut crate::q1_entity_services::Q1EntityServices, token: u64, program: &str) -> Result<(), String> {
+    if addon_num(game, token, "walk_blocked") != 0.0 {
+        return slime_explode(game, token);
+    }
+    if let Some(actor) = game.entity_mut(token) {
+        actor.aimed_damage = true;
+        actor.damageable = true;
+    }
+    if let Some(world) = game.world_token {
+        addon_set_num(game, world, "totalMonsters", addon_num(game, world, "totalMonsters") + 1.0);
+    }
+    game.schedule(token, 0.1, &format!("{program}:ordinary:monster_found"));
+    Ok(())
+}
 
 /// Register slime missile + start-check + ogre missile touch hooks.
 pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityServices, program: &str) -> Result<(), String> {
@@ -1658,38 +1813,9 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
         &format!("{prefix}:slime_missile_touch"),
         {
             let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
-            let touch_prefix = prefix.clone();
+            let touch_program = program.to_string();
             handlers.touch = Some(std::sync::Arc::new(move |game, token, other, _normal| {
-                if game.entity(token).and_then(|e| e.owner) == Some(other) {
-                    return Ok(());
-                }
-                if game.host.health_of(other) != 0.0 {
-                    let target = token;
-                    let _ = game.radius_damage(target, Some(token), TARBaby_RADIUS as f64, None, "grenade");
-                    game.remove(token)?;
-                    return Ok(());
-                }
-                let tar = game.create("monster_tarbaby", None, None);
-                let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
-                let slime_text = game.entity(token).map(|e| e.text("slime")).unwrap_or_default();
-                if let Some(actor) = game.entity_mut(tar) {
-                    actor.fields.insert("addon.monsterClass".to_string(), "monster_tarbaby".to_string());
-                    actor.max_health = 80.0;
-                    actor.damageable = true;
-                    actor.aimed_damage = true;
-                    actor.solid = "slidebox".to_string();
-                    actor.movement = "step".to_string();
-                    actor.model = "progs/tarbaby.mdl".to_string();
-                    actor.origin = [origin[0], origin[1], origin[2] + 25.0];
-                    actor.bounds_min = [-16.0, -16.0, -24.0];
-                    actor.bounds_max = [16.0, 16.0, 32.0];
-                    actor.fields.insert("slime".to_string(), slime_text);
-                    actor.fields.insert("allowPathFind".to_string(), "1".to_string());
-                    actor.fields.insert("combat_style".to_string(), "2".to_string());
-                }
-                game.schedule(tar, 0.1, &format!("{touch_prefix}:slime_start_check"));
-                game.remove(token)?;
-                Ok(())
+                slime_missile_touch(game, token, other, &touch_program)
             }));
             handlers
         },
@@ -1698,10 +1824,9 @@ pub fn register_slime_and_rocket(game: &mut crate::q1_entity_services::Q1EntityS
         &format!("{prefix}:slime_start_check"),
         {
             let mut handlers = crate::q1_callbacks::Q1CallbackHandlers::none();
-            let action_prefix = prefix.clone();
+            let action_program = program.to_string();
             handlers.action = Some(std::sync::Arc::new(move |game, token| {
-                game.schedule(token, 0.1, &format!("{action_prefix}:monster_found"));
-                Ok(())
+                slime_start_check(game, token, &action_program)
             }));
             handlers
         },
