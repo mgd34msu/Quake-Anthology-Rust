@@ -3,7 +3,9 @@
 //! Startup menu live layer.
 //! Port of `src/app/bootstrap/startup-menu.ts` (`StartupMenu`,
 //! `StartupMenuOptions`, menu registration, `draw` titles,
-//! `ensureActiveMenu`, `setStatus`/`isBusy`, input guards) and
+//! `ensureActiveMenu`, `setStatus`/`isBusy`, input guards,
+//! constructor control facts for the main/library/native/
+//! hosting/options/load menus, `nativeCampaigns`) and
 //! the catalog-loading half of
 //! `src/app/bootstrap/startup-selection.ts` (`StartupSelectionModel`
 //! catalog projection: `productChoice`, `presets`,
@@ -620,9 +622,14 @@ pub enum MonsterField {
 }
 
 /// Session hosting draft (`hostDraft` + `hostPort`).
+/// `q1_protocol` carries the selected protocol version
+/// (15/666/999); the `Q1ProtocolIdentity` profile construction
+/// (`defaultNetQuakeProfile`) stays host/network-side.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostingDraft {
     pub kind: String,
+    pub port: i64,
+    pub q1_protocol: Option<i64>,
     pub port_text: String,
 }
 
@@ -630,6 +637,8 @@ impl Default for HostingDraft {
     fn default() -> Self {
         HostingDraft {
             kind: "offline".to_string(),
+            port: 27910,
+            q1_protocol: None,
             port_text: "27910".to_string(),
         }
     }
@@ -647,6 +656,8 @@ pub struct StartupMenuState {
     pub campaign_page: i64,
     pub native_family: String,
     pub native_edition: String,
+    /// Picked preset id (`nativePreset?.id` in TS).
+    pub native_preset: Option<String>,
     pub native_skill: String,
     pub native_arena: Option<String>,
     pub host: HostingDraft,
@@ -664,6 +675,7 @@ impl Default for StartupMenuState {
             campaign_page: 0,
             native_family: "q1".to_string(),
             native_edition: "classic".to_string(),
+            native_preset: None,
             native_skill: "1".to_string(),
             native_arena: None,
             host: HostingDraft::default(),
@@ -774,5 +786,715 @@ impl CatalogProduct {
             None
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Constructor control facts (`register(...)` lists in
+// `startup-menu.ts`): `button`/`back` geometry and the per-menu
+// button tables for main, library, native family/campaign/
+// difficulty, hosting, options, and load. The controller and
+// the activation callbacks stay host-bound; the state writes
+// each activation performs are the `pick_*`/`open_*`
+// transitions on [`StartupMenuState`], and `fit` truncation
+// stays with the host text measure (labels here are untruncated).
+// ---------------------------------------------------------------------------
+
+/// Menu control rectangle (`UiControl.rect` subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuRect {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// `button` rect in `startup-menu.ts` (row pitch 33, y from 114).
+pub fn button_rect(row: i64, wide: bool) -> MenuRect {
+    MenuRect {
+        x: 64,
+        y: 114 + row * 33,
+        width: if wide { 512 } else { 224 },
+        height: 29,
+    }
+}
+
+/// `menuRow` defaults in `ui/common/layout.ts` (y from 92, 28 high).
+pub fn menu_row_rect(index: i64) -> MenuRect {
+    MenuRect {
+        x: 64,
+        y: 92 + index * 28,
+        width: 512,
+        height: 28,
+    }
+}
+
+/// One startup button (`button` in `startup-menu.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuButton {
+    /// Control id (`ui:startup:{id}`).
+    pub id: String,
+    pub label: String,
+    pub rect: MenuRect,
+    pub enabled: bool,
+}
+
+/// `button` in `startup-menu.ts`: enabled unless busy.
+pub fn startup_button(busy: bool, id: &str, label: &str, row: i64, wide: bool) -> MenuButton {
+    MenuButton {
+        id: format!("ui:startup:{id}"),
+        label: label.to_string(),
+        rect: button_rect(row, wide),
+        enabled: !busy,
+    }
+}
+
+/// `back` in `startup-menu.ts`: wide button at row 9 closing the menu.
+pub fn back_button(busy: bool) -> MenuButton {
+    startup_button(busy, "back", "Back", 9, true)
+}
+
+/// All-options root (`menu:settings:root`).
+pub const SETTINGS_ROOT_MENU: &str = "menu:settings:root";
+/// Base-arena selection page (`menu:library:arena-selection`).
+pub const ARENA_SELECTION_MENU: &str = "menu:library:arena-selection";
+/// Status while base arenas load (`Loading arenas...`).
+pub const LOADING_ARENAS_STATUS: &str = "Loading arenas...";
+
+/// Library page menu id (`menu:library:{name}`).
+pub fn library_page_menu(name: &str) -> String {
+    format!("menu:library:{name}")
+}
+
+/// Library pages the constructor can register (name, label),
+/// in registration order.
+pub const LIBRARY_PAGES: [(&str, &str); 6] = [
+    ("addons", "Add-ons — Quaddicted"),
+    ("demos", "Demos"),
+    ("movies", "Movies"),
+    ("configurations", "Configurations"),
+    ("server-profiles", "Server profiles"),
+    ("player-progress", "Achievements and progress"),
+];
+
+/// Main-menu buttons: the library entry (and the quit row)
+/// depends on whether any library service was supplied.
+pub fn main_menu_buttons(busy: bool, has_libraries: bool) -> Vec<MenuButton> {
+    let mut buttons = vec![
+        startup_button(busy, "native", "Play a game", 0, false),
+        startup_button(busy, "load", "Load Game", 1, false),
+        startup_button(busy, "options", "Options", 2, false),
+    ];
+    if has_libraries {
+        buttons.push(startup_button(busy, "library", "Library", 3, false));
+    }
+    buttons.push(startup_button(busy, "quit", "Quit", if has_libraries { 4 } else { 3 }, false));
+    buttons
+}
+
+/// Library-menu buttons for the registered pages present
+/// (names from [`LIBRARY_PAGES`]), plus back.
+pub fn library_menu_buttons(busy: bool, present: &[&str]) -> Vec<MenuButton> {
+    let mut buttons: Vec<MenuButton> = LIBRARY_PAGES
+        .iter()
+        .filter(|(name, _)| present.contains(name))
+        .enumerate()
+        .map(|(index, (name, label))| {
+            startup_button(busy, &format!("library:{name}"), label, index as i64, true)
+        })
+        .collect();
+    buttons.push(back_button(busy));
+    buttons
+}
+
+/// Native family games (family, button label); the Q3 entry
+/// reads `Quake III` here, unlike [`family_label`].
+pub const NATIVE_FAMILY_GAMES: [(&str, &str); 3] =
+    [("q1", "Quake"), ("q2", "Quake II"), ("q3", "Quake III")];
+
+/// A family button is enabled when any preset offers that family.
+pub fn native_family_enabled(busy: bool, presets: &[NativePreset], family: &str) -> bool {
+    !busy && presets.iter().any(|preset| preset.family == family)
+}
+
+/// Native-family menu buttons, plus `Custom game` and back.
+pub fn native_family_buttons(busy: bool, presets: &[NativePreset]) -> Vec<MenuButton> {
+    let mut buttons: Vec<MenuButton> = NATIVE_FAMILY_GAMES
+        .iter()
+        .enumerate()
+        .map(|(index, (family, label))| MenuButton {
+            enabled: native_family_enabled(busy, presets, family),
+            ..startup_button(busy, &format!("game:{family}"), label, index as i64, true)
+        })
+        .collect();
+    buttons.push(startup_button(busy, "custom", "Custom game", 3, true));
+    buttons.push(back_button(busy));
+    buttons
+}
+
+/// `nativeCampaigns` in `startup-menu.ts`: unified by title —
+/// the edition toggle picks the variant of each title, it
+/// never changes which titles are listed.
+pub fn native_campaigns(
+    presets: &[NativePreset],
+    family: &str,
+    edition: &str,
+) -> Vec<NativePreset> {
+    let mut variants: Vec<(String, Vec<NativePreset>)> = Vec::new();
+    for preset in presets {
+        if preset.family != family {
+            continue;
+        }
+        match variants.iter_mut().find(|(label, _)| *label == preset.label) {
+            Some((_, list)) => list.push(preset.clone()),
+            None => variants.push((preset.label.clone(), vec![preset.clone()])),
+        }
+    }
+    variants
+        .into_iter()
+        .filter_map(|(_, list)| {
+            list.iter()
+                .find(|preset| preset.edition == edition)
+                .or_else(|| list.first())
+                .cloned()
+        })
+        .collect()
+}
+
+/// Whether the family offers both editions (edition toggle shown).
+pub fn campaign_has_edition_toggle(presets: &[NativePreset], family: &str) -> bool {
+    let by_family = |edition: &str| {
+        presets
+            .iter()
+            .any(|preset| preset.family == family && preset.edition == edition)
+    };
+    by_family("classic") && by_family("rerelease")
+}
+
+/// Edition toggle label (`> Classic` when current).
+pub fn edition_toggle_label(current: &str, edition: &str) -> String {
+    format!(
+        "{}{}",
+        if current == edition { "> " } else { "" },
+        if edition == "classic" { "Classic" } else { "Rerelease" }
+    )
+}
+
+/// Edition toggle rect (overrides the row-0 button rect).
+pub fn edition_toggle_rect(index: i64) -> MenuRect {
+    MenuRect {
+        x: if index == 0 { 64 } else { 328 },
+        y: 114,
+        width: 248,
+        height: 29,
+    }
+}
+
+/// Campaign page count (`Math.max(1, Math.ceil(len / perPage))`).
+pub fn campaign_pages(campaign_count: usize, has_toggle: bool) -> i64 {
+    let per_page = campaign_per_page(has_toggle);
+    ((campaign_count as i64 + per_page - 1) / per_page).max(1)
+}
+
+/// Campaign button label (unavailable suffix, before `fit`).
+pub fn preset_button_label(preset: &NativePreset) -> String {
+    format!(
+        "{}{}",
+        preset.label,
+        if preset.unavailable.is_none() { "" } else { " (unavailable)" }
+    )
+}
+
+/// `More campaigns (page/pages)` paging button label.
+pub fn more_campaigns_label(page: i64, pages: i64) -> String {
+    format!("More campaigns ({}/{pages})", page + 1)
+}
+
+/// First unavailable note drawn under the campaign list
+/// (`draw` in `startup-menu.ts`; empty reasons draw nothing).
+pub fn campaign_unavailable_note(campaigns: &[NativePreset]) -> Option<String> {
+    campaigns
+        .iter()
+        .find(|preset| preset.unavailable.is_some())
+        .and_then(|preset| preset.unavailable.clone())
+        .filter(|reason| !reason.is_empty())
+}
+
+/// Native-campaign menu buttons. Like the TS closure, this
+/// clamps `state.campaign_page` into the page range; campaign
+/// buttons come first, then the edition toggle, the paging
+/// button (when more than one page), and back.
+pub fn campaign_menu_buttons(
+    state: &mut StartupMenuState,
+    presets: &[NativePreset],
+) -> Vec<MenuButton> {
+    let has_toggle = campaign_has_edition_toggle(presets, &state.native_family);
+    let offset: i64 = if has_toggle { 1 } else { 0 };
+    let campaigns = native_campaigns(presets, &state.native_family, &state.native_edition);
+    let per_page = campaign_per_page(has_toggle);
+    let pages = campaign_pages(campaigns.len(), has_toggle);
+    state.campaign_page = state.campaign_page.min(pages - 1);
+    let start = (state.campaign_page * per_page).max(0) as usize;
+    let mut buttons: Vec<MenuButton> = campaigns
+        .iter()
+        .skip(start)
+        .take(per_page as usize)
+        .enumerate()
+        .map(|(index, preset)| MenuButton {
+            enabled: !state.busy && preset.unavailable.is_none(),
+            ..startup_button(
+                state.busy,
+                &format!("preset:{}", preset.id),
+                &preset_button_label(preset),
+                offset + index as i64,
+                true,
+            )
+        })
+        .collect();
+    if has_toggle {
+        for (index, edition) in ["classic", "rerelease"].iter().enumerate() {
+            buttons.push(MenuButton {
+                rect: edition_toggle_rect(index as i64),
+                ..startup_button(
+                    state.busy,
+                    &format!("edition-{edition}"),
+                    &edition_toggle_label(&state.native_edition, edition),
+                    0,
+                    true,
+                )
+            });
+        }
+    }
+    if pages > 1 {
+        buttons.push(startup_button(
+            state.busy,
+            "campaign-page",
+            &more_campaigns_label(state.campaign_page, pages),
+            8,
+            true,
+        ));
+    }
+    buttons.push(back_button(state.busy));
+    buttons
+}
+
+/// Result of picking a campaign preset: open difficulty
+/// directly, or load base arenas first (`q3-baseq3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CampaignPick {
+    OpenDifficulty,
+    LoadArenas,
+}
+
+/// Difficulty button label (`> Normal` when current).
+pub fn difficulty_button_label(native_skill: &str, difficulty: &CatalogChoice) -> String {
+    format!(
+        "{}{}",
+        if native_skill == difficulty.id { "> " } else { "" },
+        difficulty.label
+    )
+}
+
+/// Difficulty subtitle drawn over the difficulty menu
+/// (`draw`: Q3 shows the title alone, others add the edition).
+pub fn difficulty_subtitle(preset: &NativePreset) -> String {
+    if preset.family == "q3" {
+        preset.label.clone()
+    } else {
+        format!(
+            "{} · {}",
+            preset.label,
+            if preset.edition == "rerelease" { "Rerelease" } else { "Classic" }
+        )
+    }
+}
+
+/// Team-arena sides on the difficulty menu (side, label).
+pub const TEAM_ARENA_SIDES: [(&str, &str); 2] = [("player", "Your team"), ("opponent", "Opponent")];
+
+/// Team rows only appear for `q3-missionpack` with a
+/// team-arena service supplied.
+pub fn team_arena_rows_visible(preset_id: &str, has_team_arena: bool) -> bool {
+    preset_id == "q3-missionpack" && has_team_arena
+}
+
+/// One team-arena choice row (control facts; choices and the
+/// selected team stay with the host team-arena service).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamArenaChoiceRow {
+    pub id: String,
+    pub label: String,
+    pub rect: MenuRect,
+    pub enabled: bool,
+}
+
+/// Team-arena choice rows (`menuRow(index + 5)`, enabled unless busy).
+pub fn team_arena_choice_rows(busy: bool) -> Vec<TeamArenaChoiceRow> {
+    TEAM_ARENA_SIDES
+        .iter()
+        .enumerate()
+        .map(|(index, (side, label))| TeamArenaChoiceRow {
+            id: format!("ui:startup:team:{side}"),
+            label: label.to_string(),
+            rect: menu_row_rect(index as i64 + 5),
+            enabled: !busy,
+        })
+        .collect()
+}
+
+/// `Play` is enabled with an available preset and a play handler.
+pub fn play_preset_enabled(busy: bool, preset: &NativePreset, has_play_preset: bool) -> bool {
+    !busy && preset.unavailable.is_none() && has_play_preset
+}
+
+/// `Number(this.nativeSkill)` for the play call (empty/invalid
+/// text reads as 0, as `Number("")` does).
+pub fn play_preset_skill(native_skill: &str) -> i64 {
+    native_skill.trim().parse::<i64>().unwrap_or(0)
+}
+
+/// Difficulty-menu buttons: back alone with no picked preset,
+/// otherwise difficulties, `Play` at row 7, and back. Team
+/// choice rows are separate ([`team_arena_choice_rows`]).
+pub fn difficulty_menu_buttons(
+    state: &StartupMenuState,
+    preset: Option<&NativePreset>,
+    has_play_preset: bool,
+) -> Vec<MenuButton> {
+    let Some(preset) = preset else {
+        return vec![back_button(state.busy)];
+    };
+    let mut buttons: Vec<MenuButton> = preset
+        .difficulties
+        .iter()
+        .enumerate()
+        .map(|(index, difficulty)| MenuButton {
+            enabled: !state.busy && difficulty.unavailable.is_none(),
+            ..startup_button(
+                state.busy,
+                &format!("difficulty:{}", difficulty.id),
+                &difficulty_button_label(&state.native_skill, difficulty),
+                index as i64,
+                true,
+            )
+        })
+        .collect();
+    buttons.push(MenuButton {
+        enabled: play_preset_enabled(state.busy, preset, has_play_preset),
+        ..startup_button(state.busy, "play-preset", "Play", 7, true)
+    });
+    buttons.push(back_button(state.busy));
+    buttons
+}
+
+impl StartupMenuState {
+    /// Main `Play a game`: clear status, open the family menu.
+    pub fn open_native_family(&mut self) -> &'static str {
+        self.status.clear();
+        STARTUP_NATIVE_FAMILY_MENU
+    }
+
+    /// Main `Load Game`: reset save paging, open the load menu
+    /// (the host then refreshes saves).
+    pub fn open_load(&mut self) -> &'static str {
+        self.save_page = 0;
+        STARTUP_LOAD_MENU
+    }
+
+    /// Picking a native family: store it, reset campaign
+    /// paging and status, open the campaign menu.
+    pub fn pick_native_family(&mut self, family: &str) -> &'static str {
+        self.native_family = family.to_string();
+        self.campaign_page = 0;
+        self.status.clear();
+        STARTUP_NATIVE_CAMPAIGN_MENU
+    }
+
+    /// Family-menu `Custom game`: clear status, open the builder.
+    pub fn pick_custom_game(&mut self) -> &'static str {
+        self.status.clear();
+        STARTUP_SESSION_MENU
+    }
+
+    /// Edition toggle: store the edition, reset paging/status.
+    pub fn pick_edition(&mut self, edition: &str) {
+        self.native_edition = edition.to_string();
+        self.campaign_page = 0;
+        self.status.clear();
+    }
+
+    /// `More campaigns`: advance one page, wrapping.
+    pub fn next_campaign_page(&mut self, pages: i64) {
+        self.campaign_page = (self.campaign_page + 1) % pages.max(1);
+    }
+
+    /// Picking a campaign preset: adopt its default skill,
+    /// clear the arena, then open difficulty — except
+    /// `q3-baseq3`, which loads arenas under a busy status.
+    pub fn pick_campaign_preset(&mut self, preset: &NativePreset) -> CampaignPick {
+        self.native_preset = Some(preset.id.clone());
+        self.native_skill = preset.default_skill.clone();
+        self.native_arena = None;
+        self.status.clear();
+        if preset.id != "q3-baseq3" {
+            CampaignPick::OpenDifficulty
+        } else {
+            self.set_status(LOADING_ARENAS_STATUS, true);
+            CampaignPick::LoadArenas
+        }
+    }
+
+    /// Arenas loaded: clear the busy status, open arena selection.
+    pub fn arenas_loaded(&mut self) -> &'static str {
+        self.set_status("", false);
+        ARENA_SELECTION_MENU
+    }
+
+    /// Arena chosen: store the map, open difficulty.
+    pub fn pick_arena(&mut self, map: &str) -> &'static str {
+        self.native_arena = Some(map.to_string());
+        STARTUP_NATIVE_DIFFICULTY_MENU
+    }
+
+    /// Picking a difficulty stores its id as the native skill.
+    pub fn pick_difficulty(&mut self, id: &str) {
+        self.native_skill = id.to_string();
+    }
+
+    /// `playPreset(preset.id, Number(nativeSkill), nativeArena)`.
+    pub fn play_preset_call(&self, preset: &NativePreset) -> (String, i64, Option<String>) {
+        (
+            preset.id.clone(),
+            play_preset_skill(&self.native_skill),
+            self.native_arena.clone(),
+        )
+    }
+
+    /// `Older saves`: advance one save page, wrapping.
+    pub fn next_save_page(&mut self, pages: i64) {
+        self.save_page = (self.save_page + 1) % pages.max(1);
+    }
+}
+
+/// `resumeServerBrowser`: reopen the browser when one exists.
+pub fn resume_server_browser(has_browser: bool) -> Option<&'static str> {
+    has_browser.then_some(STARTUP_BROWSER_MENU)
+}
+
+/// `resumeDisplayOptions`: options opened under display.
+pub fn resume_display_options() -> [&'static str; 2] {
+    [STARTUP_OPTIONS_MENU, STARTUP_DISPLAY_MENU]
+}
+
+// ---------------------------------------------------------------------------
+// Hosting menu (`register(hostingMenu, ...)`): connections
+// choice, port text entry, Q1 protocol choice, the disabled
+// rules note, and apply. `setHosting` validation/application
+// stays with the draft (`app_ui_frontend::Hosting`); these are
+// the control facts and draft writes the menu performs.
+// ---------------------------------------------------------------------------
+
+/// `Connections` choices (kind, label).
+pub const HOST_KIND_CHOICES: [(&str, &str); 3] = [
+    ("offline", "Local only"),
+    ("native-server", "Native game clients"),
+    ("unified-server", "This client: mixed games"),
+];
+
+/// Accepted hosting kinds (others are ignored on select).
+pub fn host_kind_valid(kind: &str) -> bool {
+    matches!(kind, "offline" | "native-server" | "unified-server")
+}
+
+/// Port text-entry length cap (`maximumLength: 5`).
+pub const HOST_PORT_MAX_LENGTH: usize = 5;
+
+/// The port entry is enabled only while hosting (not offline).
+pub fn host_port_enabled(busy: bool, kind: &str) -> bool {
+    !busy && kind != "offline"
+}
+
+/// `Quake protocol` choices (version, label).
+pub const Q1_PROTOCOL_CHOICES: [(i64, &str); 3] =
+    [(15, "NetQuake (15)"), (666, "FitzQuake (666)"), (999, "RMQ (999)")];
+
+/// Accepted Q1 protocol select ids (others are ignored).
+pub fn q1_protocol_valid(id: &str) -> bool {
+    matches!(id, "15" | "666" | "999")
+}
+
+/// The protocol choice shows for native hosting with a
+/// Q1 protocol draft.
+pub fn q1_protocol_visible(kind: &str, has_q1_protocol: bool) -> bool {
+    kind == "native-server" && has_q1_protocol
+}
+
+/// Selected protocol id (`String(q1Protocol?.version ?? 15)`).
+pub fn q1_protocol_selected(version: Option<i64>) -> String {
+    version.unwrap_or(15).to_string()
+}
+
+/// Disabled rules-note label: singleplayer hosting coerces the
+/// mode (Q3 to deathmatch, others to co-op); anything else
+/// points at the Combat rows.
+pub fn host_mode_label(mode: &str, kind: &str, family: &str) -> &'static str {
+    if mode == "singleplayer" && kind != "offline" {
+        if family == "q3" {
+            "Uses Deathmatch. Change rules in Combat."
+        } else {
+            "Uses Co-op. Change rules in Combat."
+        }
+    } else {
+        "Choose game rules and difficulty in Combat."
+    }
+}
+
+/// Port handed to `setHosting` on apply: the draft port
+/// offline, else `Number(hostPort)` (empty text reads as 0;
+/// non-numeric text yields `None`, where `setHosting` throws).
+pub fn host_apply_port(kind: &str, draft_port: i64, port_text: &str) -> Option<i64> {
+    if kind == "offline" {
+        Some(draft_port)
+    } else {
+        let text = port_text.trim();
+        if text.is_empty() {
+            Some(0)
+        } else {
+            text.parse::<i64>().ok()
+        }
+    }
+}
+
+/// Hosting-menu buttons: the disabled rules note (row 3),
+/// `Apply` (row 4), and back. The choice/text rows above
+/// them are [`HOST_KIND_CHOICES`] and the port/protocol facts.
+pub fn hosting_menu_buttons(busy: bool, mode_label: &str) -> Vec<MenuButton> {
+    vec![
+        MenuButton {
+            enabled: false,
+            ..startup_button(busy, "host-mode", mode_label, 3, true)
+        },
+        startup_button(busy, "host-apply", "Apply", 4, true),
+        back_button(busy),
+    ]
+}
+
+impl StartupMenuState {
+    /// `Connections` select: only the three kinds stick.
+    pub fn set_host_kind(&mut self, kind: &str) {
+        if host_kind_valid(kind) {
+            self.host.kind = kind.to_string();
+        }
+    }
+
+    /// Port text entry change.
+    pub fn set_host_port_text(&mut self, value: &str) {
+        self.host.port_text = value.to_string();
+    }
+
+    /// `Quake protocol` select: 15/666/999 store the version
+    /// (profile construction stays host-side).
+    pub fn set_q1_protocol(&mut self, id: &str) {
+        if q1_protocol_valid(id) {
+            self.host.q1_protocol = id.parse::<i64>().ok();
+        }
+    }
+
+    /// Port for the apply call (see [`host_apply_port`]).
+    pub fn host_apply_port(&self) -> Option<i64> {
+        host_apply_port(&self.host.kind, self.host.port, &self.host.port_text)
+    }
+}
+
+/// Options-menu buttons: display/sound/controls always,
+/// accessibility only with an accessibility setting binding,
+/// all-options always, LLM only with an LLM service — rows
+/// keep their fixed numbers, leaving gaps when absent.
+pub fn options_menu_buttons(busy: bool, has_accessibility: bool, has_llm: bool) -> Vec<MenuButton> {
+    let mut buttons = vec![
+        startup_button(busy, "display", "Display", 0, true),
+        startup_button(busy, "sound", "Sound", 1, true),
+        startup_button(busy, "controls", "Controls", 2, true),
+    ];
+    if has_accessibility {
+        buttons.push(startup_button(busy, "accessibility", "Accessibility", 3, true));
+    }
+    buttons.push(startup_button(busy, "all-options", "All options", 4, true));
+    if has_llm {
+        buttons.push(startup_button(busy, "llm", "LLM options", 5, true));
+    }
+    buttons.push(back_button(busy));
+    buttons
+}
+
+// ---------------------------------------------------------------------------
+// Load menu (`register(loadMenu, ...)`): five saves per page
+// over the host save list (`app_startup_saves` rows mapped to
+// [`LoadSaveView`]), `Older saves` paging, refresh, back.
+// ---------------------------------------------------------------------------
+
+/// Save row subset the load menu reads (`StartupSaveRow`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadSaveView {
+    pub id: String,
+    pub label: String,
+    pub map: String,
+    pub unavailable: Option<String>,
+}
+
+/// Save button label (`{label}  -  {map}`, before `fit`).
+pub fn save_button_label(label: &str, map: &str) -> String {
+    format!("{label}  -  {map}")
+}
+
+/// Save button rect (overrides the row rect; pitch 46).
+pub fn save_row_rect(index: i64) -> MenuRect {
+    MenuRect {
+        x: 64,
+        y: 118 + index * 46,
+        width: 512,
+        height: 42,
+    }
+}
+
+/// Empty-list text drawn on the load menu (`draw`).
+pub const NO_SAVES_TEXT: (&str, &str) = ("No saved games", "Your saved games will appear here.");
+
+/// Load-menu buttons. Like the TS closure, this clamps
+/// `state.save_page`; `Older saves` (row 7) appears past one
+/// page, `Refresh` sits at row 8, then back.
+pub fn load_menu_buttons(state: &mut StartupMenuState, saves: &[LoadSaveView]) -> Vec<MenuButton> {
+    let pages = save_page_count(saves.len());
+    state.save_page = state.save_page.min(pages - 1);
+    let start = (state.save_page * 5).max(0) as usize;
+    let mut buttons: Vec<MenuButton> = saves
+        .iter()
+        .skip(start)
+        .take(5)
+        .enumerate()
+        .map(|(index, save)| MenuButton {
+            rect: save_row_rect(index as i64),
+            enabled: save.unavailable.is_none() && !state.busy,
+            ..startup_button(
+                state.busy,
+                &format!("save:{}", save.id),
+                &save_button_label(&save.label, &save.map),
+                index as i64,
+                true,
+            )
+        })
+        .collect();
+    if pages > 1 {
+        buttons.push(startup_button(state.busy, "older-saves", "Older saves", 7, true));
+    }
+    buttons.push(startup_button(state.busy, "refresh-saves", "Refresh", 8, true));
+    buttons.push(back_button(state.busy));
+    buttons
+}
+
+/// Mouse-wheel save paging (`input` load-menu leg): wheel
+/// up (`delta_y < 0`) advances, clamped to the page range.
+pub fn wheel_save_page(page: i64, row_count: usize, delta_y: i64) -> i64 {
+    let last = ((row_count as i64 + 4) / 5) - 1;
+    (page + if delta_y < 0 { 1 } else { -1 }).clamp(0, last.max(0))
 }
 
