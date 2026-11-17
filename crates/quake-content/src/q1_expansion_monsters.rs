@@ -26,60 +26,94 @@ fn monster_dragon() -> MonsterCreature { MonsterCreature { resources: vec!["prog
 
 fn monster_morph() -> MonsterCreature { MonsterCreature { resources: vec!["progs/gib1.mdl".to_string(), "progs/gib2.mdl".to_string(), "progs/gib3.mdl".to_string(), "progs/laser.mdl".to_string(), "progs/morph_az.mdl".to_string(), "progs/morph_eg.mdl".to_string(), "progs/morph_gr.mdl".to_string(), "sound/enforcer/enfire.wav".to_string(), "sound/guard/death.wav".to_string(), "sound/guard/pain1.wav".to_string(), "sound/guard/see1.wav".to_string(), "sound/player/udeath.wav".to_string()] } }
 
-fn hipnotic_source(edition: &str) -> MonsterSourceDefinition {
-    let mut source = q1_monster_sources()[if edition == "classic" { 0 } else { 1 }].clone();
-    source.provider = format!("q1:monsters/{edition}/hipnotic");
-    source.program = "hipnotic".to_string();
-    source.creatures.push(("monster_scourge".to_string(), monster_scourge()));
-    source.creatures.push(("monster_gremlin".to_string(), monster_gremlin()));
-    source.creatures.push(("monster_armagon".to_string(), monster_armagon()));
-    source.creatures.push(("monster_spikemine".to_string(), monster_spikemine()));
-    source
+/// `{ ...base, ...extra }` record spread: a later classname replaces the
+/// earlier entry in place; new classnames append in order.
+fn overlay_creatures(
+    base: Vec<(String, MonsterCreature)>,
+    extra: Vec<(String, MonsterCreature)>,
+) -> Vec<(String, MonsterCreature)> {
+    let mut out = base;
+    for (name, creature) in extra {
+        if let Some(entry) = out.iter_mut().find(|(existing, _)| *existing == name) {
+            *entry = (name, creature);
+        } else {
+            out.push((name, creature));
+        }
+    }
+    out
 }
 
-fn rogue_source(edition: &str) -> MonsterSourceDefinition {
-    let mut source = q1_monster_sources()[if edition == "classic" { 0 } else { 1 }].clone();
-    source.provider = format!("q1:monsters/{edition}/rogue");
-    source.program = "rogue".to_string();
-    source.creatures.push(("monster_eel".to_string(), monster_eel()));
-    source.creatures.push(("monster_sword".to_string(), monster_sword()));
-    source.creatures.push(("monster_wrath".to_string(), monster_wrath()));
-    source.creatures.push(("monster_mummy".to_string(), monster_mummy()));
-    source.creatures.push(("monster_super_wrath".to_string(), monster_super_wrath()));
-    source.creatures.push(("monster_lava_man".to_string(), monster_lava_man()));
-    source.creatures.push(("monster_dragon".to_string(), monster_dragon()));
-    source.creatures.push(("monster_morph".to_string(), monster_morph()));
-    source
-}
-
-/// `q1ExpansionMonsterSources`: hipnotic + rogue per edition.
-pub fn q1_expansion_monster_sources() -> Vec<MonsterSourceDefinition> {
+fn hipnotic_creatures() -> Vec<(String, MonsterCreature)> {
     vec![
-        hipnotic_source("classic"),
-        rogue_source("classic"),
-        hipnotic_source("rerelease"),
-        rogue_source("rerelease"),
+        ("monster_scourge".to_string(), monster_scourge()),
+        ("monster_gremlin".to_string(), monster_gremlin()),
+        ("monster_armagon".to_string(), monster_armagon()),
+        ("monster_spikemine".to_string(), monster_spikemine()),
     ]
 }
 
-/// `q1AddonMonsterSources`: rerelease dopa/mg1/mg3 (mg3 gains its creatures).
-pub fn q1_addon_monster_sources() -> Vec<MonsterSourceDefinition> {
-    let base = q1_monster_sources()[1].clone();
-    let mut dopa = base.clone();
-    dopa.provider = "q1:monsters/rerelease/dopa".to_string();
-    dopa.program = "dopa".to_string();
-    let mut mg1 = base.clone();
-    mg1.provider = "q1:monsters/rerelease/mg1".to_string();
-    mg1.program = "mg1".to_string();
-    let mut mg3 = base.clone();
-    mg3.provider = "q1:monsters/rerelease/mg3".to_string();
-    mg3.program = "mg3".to_string();
-    for (key, value) in crate::mg3_resources::mg3_monster_resources() {
-        if !mg3.creatures.iter().any(|(name, _)| *name == key) {
-            mg3.creatures.push((key, value));
-        }
+fn rogue_creatures() -> Vec<(String, MonsterCreature)> {
+    vec![
+        ("monster_eel".to_string(), monster_eel()),
+        ("monster_sword".to_string(), monster_sword()),
+        ("monster_wrath".to_string(), monster_wrath()),
+        ("monster_mummy".to_string(), monster_mummy()),
+        ("monster_super_wrath".to_string(), monster_super_wrath()),
+        ("monster_lava_man".to_string(), monster_lava_man()),
+        ("monster_dragon".to_string(), monster_dragon()),
+        ("monster_morph".to_string(), monster_morph()),
+    ]
+}
+
+/// `q1ExpansionMonsterSources`: hipnotic + rogue per base source, in order.
+pub fn q1_expansion_monster_sources() -> Vec<MonsterSourceDefinition> {
+    let mut sources = Vec::new();
+    for source in q1_monster_sources() {
+        let mut hipnotic = source.clone();
+        hipnotic.provider = format!("q1:monsters/{}/hipnotic", source.edition);
+        hipnotic.family = "q1".to_string();
+        hipnotic.program = "hipnotic".to_string();
+        hipnotic.creatures = overlay_creatures(source.creatures.clone(), hipnotic_creatures());
+        sources.push(hipnotic);
+        let mut rogue = source.clone();
+        rogue.provider = format!("q1:monsters/{}/rogue", source.edition);
+        rogue.family = "q1".to_string();
+        rogue.program = "rogue".to_string();
+        rogue.creatures = overlay_creatures(source.creatures.clone(), rogue_creatures());
+        sources.push(rogue);
     }
-    vec![dopa, mg1, mg3]
+    sources
+}
+
+/// `q1AddonMonsterSources`: rerelease dopa/mg1/mg3 per rerelease base
+/// source; mg3 creatures overlay the base creatures.
+pub fn q1_addon_monster_sources() -> Vec<MonsterSourceDefinition> {
+    let mut sources = Vec::new();
+    for source in q1_monster_sources()
+        .into_iter()
+        .filter(|source| source.edition == "rerelease")
+    {
+        let mut dopa = source.clone();
+        dopa.provider = "q1:monsters/rerelease/dopa".to_string();
+        dopa.family = "q1".to_string();
+        dopa.program = "dopa".to_string();
+        sources.push(dopa);
+        let mut mg1 = source.clone();
+        mg1.provider = "q1:monsters/rerelease/mg1".to_string();
+        mg1.family = "q1".to_string();
+        mg1.program = "mg1".to_string();
+        sources.push(mg1);
+        let mut mg3 = source.clone();
+        mg3.provider = "q1:monsters/rerelease/mg3".to_string();
+        mg3.family = "q1".to_string();
+        mg3.program = "mg3".to_string();
+        mg3.creatures = overlay_creatures(
+            source.creatures.clone(),
+            crate::mg3_resources::mg3_monster_resources(),
+        );
+        sources.push(mg3);
+    }
+    sources
 }
 
 #[cfg(test)]
