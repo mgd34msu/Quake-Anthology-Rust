@@ -55,6 +55,22 @@ fn set_field(game: &mut Q1EntityServices, token: u64, name: &str, value: f64) {
     }
 }
 
+/// `game.worldType`: the worldspawn `worldtype` word (0 medieval,
+/// 1 metal/rune, 2 base), read from the world actor.
+fn world_type(game: &Q1EntityServices) -> i32 {
+    game.world_token.and_then(|world| game.entity(world)).map(|e| e.number("worldtype") as i32).unwrap_or(0)
+}
+
+/// Inventory consume over the crate `inv:*` ledger (the give side is
+/// `crate::q1_spawns2::inv_give`): floor at zero, emit the consume.
+fn inv_consume(game: &mut Q1EntityServices, player: u64, item: &str, count: i32) {
+    let next = (crate::q1_spawns2::inv_count(game, player, item) - count).max(0);
+    if let Some(actor) = game.entity_mut(player) {
+        actor.fields.insert(format!("inv:{item}"), format!("{next}"));
+    }
+    emit(game, "inventory-consume", &format!("{item}:{count}"), Some(player), game.entity(player).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]));
+}
+
 /// Horde live state.
 pub struct Q1Horde {
     pub last_corpse_scan: f64,
@@ -328,6 +344,19 @@ impl Q1Horde {
         }
     }
 
+    /// `restoreKeys`: a (re)joining player receives each banked key once.
+    pub fn restore_keys(game: &mut Q1EntityServices, player: u64) {
+        let Some(manager) = Self::manager(game) else { return };
+        if game.entity(player).is_none() {
+            return;
+        }
+        for key in ["silver", "gold"] {
+            if field(game, manager, &format!("keys_{key}")) > 0.0 {
+                crate::q1_spawns2::inv_give(game, player, &format!("q1:key/{key}"), 1);
+            }
+        }
+    }
+
     /// `changeKeys`: keep the manager counts and every player's key count in step.
     pub fn change_keys(game: &mut Q1EntityServices, key: &str, delta: i64) -> Result<(), String> {
         let Some(manager) = Self::manager(game) else {
@@ -336,7 +365,15 @@ impl Q1Horde {
         let count = field(game, manager, &format!("keys_{key}")) as i64 + delta;
         set_field(game, manager, &format!("keys_{key}"), count as f64);
         if (delta == 1 && count == 1) || (delta == -1 && count == 0) {
-            emit(game, "horde-key-sync", key, None, [0.0, 0.0, 0.0]);
+            let item = format!("q1:key/{key}");
+            let players: Vec<u64> = game.entities.iter().filter(|e| game.host.is_player(e.token)).map(|e| e.token).collect();
+            for player in players {
+                if delta == 1 {
+                    crate::q1_spawns2::inv_give(game, player, &item, 1);
+                } else {
+                    inv_consume(game, player, &item, 1);
+                }
+            }
         }
         Ok(())
     }
@@ -577,9 +614,10 @@ fn register_door_touch(game: &mut Q1EntityServices) -> Result<(), String> {
         "mg1:horde:door_touch",
         {
             let mut handlers = Q1CallbackHandlers::none();
-            handlers.touch = Some(Arc::new(|game, token, other, _normal| {
+            handlers.touch = Some(Arc::new(|game, token, other, normal| {
                 if Q1Horde::manager(game).is_none() {
-                    return Ok(());
+                    let handler = game.named.touch_handler("door_touch")?;
+                    return handler(game, token, other, normal);
                 }
                 if !game.host.is_player(other) {
                     return Ok(());
@@ -605,13 +643,42 @@ fn register_door_touch(game: &mut Q1EntityServices) -> Result<(), String> {
                 if !silver && !gold {
                     return Ok(());
                 }
-                // Key inventory is host-bound; the in-crate door consumes
-                // no keys and only forwards the use when no key is required.
-                Ok(())
+                let world_type = world_type(game);
+                if (silver && crate::q1_spawns2::inv_count(game, other, "q1:key/silver") == 0) || (gold && crate::q1_spawns2::inv_count(game, other, "q1:key/gold") == 0) {
+                    let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0, 0.0, 0.0]);
+                    emit(game, "sound", if world_type == 2 { "doors/basetry.wav" } else if world_type == 1 { "doors/runetry.wav" } else { "doors/medtry.wav" }, Some(token), origin);
+                    if silver != gold {
+                        emit(game, "message", &format!("$qc_need_{}_{}", if silver { "silver" } else { "gold" }, if world_type == 2 { "keycard" } else if world_type == 1 { "runekey" } else { "key" }), Some(other), origin);
+                    }
+                    return Ok(());
+                }
+                Q1Horde::change_keys(game, if silver { "silver" } else { "gold" }, -1)?;
+                let master_group = game.entity(master).map(|e| e.door_group.clone()).unwrap_or_default();
+                let doors = if master_group.is_empty() { vec![master] } else { master_group };
+                for door in doors {
+                    if let Some(actor) = game.entity_mut(door) {
+                        actor.touch = None;
+                    }
+                }
+                let handler = game.named.use_handler("door_use")?;
+                handler(game, master, Some(other), Some(other))
             }));
             handlers
         },
     )?;
+    // `func_door` spawn: the ordinary door spawn, then the horde key touch.
+    let spawn: crate::q1_entity_services::Q1SpawnFn = Arc::new(|game, token| {
+        crate::q1_live::spawn_mover(game, token)?;
+        if let Some(actor) = game.entity_mut(token) {
+            actor.touch = Some("mg1:horde:door_touch".to_string());
+        }
+        Ok(())
+    });
+    if game.has_spawn("func_door") {
+        game.replace_spawn("func_door", spawn)?;
+    } else {
+        game.register_spawn("func_door", spawn)?;
+    }
     Ok(())
 }
 
@@ -1000,22 +1067,33 @@ fn register_loot(game: &mut Q1EntityServices) -> Result<(), String> {
 
 fn drop_key(game: &mut Q1EntityServices, token: u64, gold: bool) -> Result<(), String> {
     let name = if gold { "gold" } else { "silver" };
+    let world_type = world_type(game);
+    let metal = world_type == 1;
+    let base = world_type == 2;
+    let label = format!("{name}_{}", if metal { "runekey" } else if base { "keycard" } else { "key" });
     let item = game.create(if gold { "item_key2" } else { "item_key1" }, None, None);
     let origin = game.entity(token).map(|e| e.origin).unwrap_or([0.0; 3]);
+    let item_origin = [origin[0], origin[1], origin[2] + 32.0];
     if let Some(actor) = game.entity_mut(item) {
         actor.fields.insert("horde.key".to_string(), name.to_string());
-        actor.fields.insert("netname".to_string(), format!("$qc_{}_key", name));
+        actor.fields.insert("netname".to_string(), format!("$qc_{label}"));
+        actor.fields.insert("noise".to_string(), (if metal { "misc/runekey.wav" } else if base { "misc/basekey.wav" } else { "misc/medkey.wav" }).to_string());
+        actor.model = format!("progs/{}_{}_key.mdl", if metal { "m" } else if base { "b" } else { "w" }, if gold { "g" } else { "s" });
+        actor.target = "horde_manager".to_string();
         actor.movement = "toss".to_string();
         actor.solid = "trigger".to_string();
         actor.movement_flags = 256;
+        if !metal {
+            actor.effects = 4;
+        }
         actor.touch = Some("mg1:horde:key_touch".to_string());
-        actor.origin = [origin[0], origin[1], origin[2] + 32.0];
+        actor.origin = item_origin;
         actor.velocity = [0.0, 0.0, 255.0];
         actor.bounds_min = [-16.0, -16.0, -25.0];
         actor.bounds_max = [16.0, 16.0, 32.0];
     }
-    emit(game, "message", &format!("$qc_horde_{}_key_appears", name), None, [0.0, 0.0, 0.0]);
-    emit(game, "effect", "teleport", None, origin);
+    emit(game, "message", &format!("$qc_horde_{label}_appears"), None, [0.0, 0.0, 0.0]);
+    emit(game, "effect", "teleport", None, item_origin);
     if let Some(manager) = Q1Horde::manager(game) {
         set_field(game, manager, "key_spawned", 1.0);
     }
