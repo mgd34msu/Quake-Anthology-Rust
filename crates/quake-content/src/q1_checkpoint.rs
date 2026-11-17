@@ -79,6 +79,11 @@ pub fn valid_legacy_mode(mode: &str) -> bool {
 // ---- Live leg: `captureFoundation` / `restoreFoundation` over
 // `Q1EntityServices` (ports the TS source-state capture + restore
 // checks; shared bodies are the actor `origin`/`velocity` words here).
+// Saved-reference integrity (`saveQ1Actor`, per-family callback
+// resolution, door-group membership) rides this leg. Checkpoint
+// words with no service home yet (players, state extensions, basis,
+// monster totals, sight, intermission, legacy animations) stay a
+// remainder until `Q1EntityServices` grows those tables.
 
 use crate::q1_precache::PrecacheTables;
 
@@ -164,7 +169,7 @@ pub struct SavedEntity {
     pub source_ordinal: Option<usize>,
     pub state: SavedSourceState,
     pub fields: Vec<(String, String)>,
-    pub references: Vec<(String, Option<u64>)>,
+    pub references: Vec<(String, Option<quake_contracts::session::SavedActorId>)>,
     pub owner: Option<u64>,
     pub activator: Option<u64>,
     pub door_group: Vec<u64>,
@@ -193,7 +198,19 @@ pub struct FoundationCheckpoint {
     pub entities: Vec<SavedEntity>,
 }
 
-fn capture_state(actor: &crate::q1_entity::Q1Actor) -> SavedSourceState {
+/// `saveQ1Actor`: project a live actor handle to its saved
+/// slot/generation pair (`null` stays `None`).
+pub fn save_q1_actor(
+    actor: Option<&quake_contracts::identity::ActorId>,
+) -> Option<quake_contracts::session::SavedActorId> {
+    actor.map(|actor| quake_contracts::session::SavedActorId {
+        slot: actor.slot(),
+        generation: actor.generation(),
+    })
+}
+
+/// `captureEntitySourceState`: every captured builtin source field.
+pub fn capture_entity_source_state(actor: &crate::q1_entity::Q1Actor) -> SavedSourceState {
     SavedSourceState {
         model: actor.model.clone(),
         frame: actor.frame,
@@ -256,21 +273,24 @@ fn capture_entity(actor: &crate::q1_entity::Q1Actor) -> SavedEntity {
         (Some(dest), Some(done)) => Some((*dest, done.clone())),
         _ => None,
     };
-    let mut references: Vec<(String, Option<u64>)> = actor.references.iter().map(|(k, v)| (k.clone(), None)).collect();
-    for (key, mapped) in &mut references {
-        // `references` store host `ActorId`s; the token leg keeps the
-        // slot/generation mapping opaque, so record the key set and
-        // resolve through the same slot on restore (see restore).
-        let _ = mapped;
-        let _ = key;
-    }
+    // TS maps iterate in insertion order; the actor maps here are
+    // hash maps, so sort by key to keep checkpoints deterministic.
+    let mut references: Vec<(String, Option<quake_contracts::session::SavedActorId>)> = actor
+        .references
+        .iter()
+        .map(|(k, v)| (k.clone(), save_q1_actor(Some(v))))
+        .collect();
+    references.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut fields: Vec<(String, String)> =
+        actor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    fields.sort();
     SavedEntity {
         token: actor.token,
         slot: actor.slot,
         classname: actor.classname.clone(),
         source_ordinal: actor.source_ordinal,
-        state: capture_state(actor),
-        fields: actor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        state: capture_entity_source_state(actor),
+        fields,
         references,
         owner: actor.owner,
         activator: actor.activator,
@@ -310,6 +330,20 @@ pub fn capture_foundation(game: &crate::q1_entity_services::Q1EntityServices) ->
     }
 }
 
+/// Fallible `captureFoundation`: TS `saveEntity` throws when a move
+/// has no named completion. The infallible capture above keeps its
+/// existing callers and drops such a move instead.
+pub fn try_capture_foundation(
+    game: &crate::q1_entity_services::Q1EntityServices,
+) -> Result<FoundationCheckpoint, String> {
+    for actor in &game.entities {
+        if actor.move_destination.is_some() && actor.move_done.is_none() {
+            return Err("Q1 move has no named completion".to_string());
+        }
+    }
+    Ok(capture_foundation(game))
+}
+
 fn apply_state(actor: &mut crate::q1_entity::Q1Actor, state: &SavedSourceState) {
     actor.model = state.model.clone();
     actor.frame = state.frame;
@@ -318,7 +352,7 @@ fn apply_state(actor: &mut crate::q1_entity::Q1Actor, state: &SavedSourceState) 
     actor.solid = state.solid.clone();
     actor.movement = state.movement.clone();
     actor.target = state.target.clone();
-    actor.targetname = state.targetname.clone();
+    actor.set_targetname(state.targetname.clone());
     actor.killtarget = state.killtarget.clone();
     actor.message = state.message.clone();
     actor.delay = state.delay;
@@ -356,7 +390,8 @@ fn apply_state(actor: &mut crate::q1_entity::Q1Actor, state: &SavedSourceState) 
 
 /// `restoreFoundation`: re-attach saved actors around the existing
 /// authority tables. Never runs a spawn function. Validates format,
-/// version, edition, freshness, precaches, and callback registration.
+/// version, edition, freshness, precaches, duplicate actors,
+/// door-group membership, and per-family callback registration.
 pub fn restore_foundation(
     game: &mut crate::q1_entity_services::Q1EntityServices,
     checkpoint: &FoundationCheckpoint,
@@ -372,30 +407,41 @@ pub fn restore_foundation(
         return Err("Restore Q1 source state into a fresh provider".to_string());
     }
     game.precaches.restore(&checkpoint.precaches)?;
+    let mut seen_tokens: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for saved in &checkpoint.entities {
-        if saved.classname.is_empty() {
+        if saved.classname.is_empty() || !seen_tokens.insert(saved.token) {
             return Err("Q1 restored source-slot mismatch".to_string());
         }
-        for callback in [
-            saved.callbacks.think.as_deref(),
-            saved.callbacks.use_.as_deref(),
-            saved.callbacks.touch.as_deref(),
-            saved.callbacks.pain.as_deref(),
-            saved.callbacks.die.as_deref(),
-            saved.callbacks.blocked.as_deref(),
-            saved.callbacks.path_end.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !game.named.contains(callback) {
-                return Err(format!("Unknown Q1 saved callback: {callback}"));
+    }
+    for saved in &checkpoint.entities {
+        for door in &saved.door_group {
+            if !seen_tokens.contains(door) {
+                return Err("Saved Q1 source reference points outside source entities".to_string());
             }
         }
+        if let Some(name) = &saved.callbacks.think {
+            game.named.require_action(name)?;
+        }
+        if let Some(name) = &saved.callbacks.use_ {
+            game.named.require_use(name)?;
+        }
+        if let Some(name) = &saved.callbacks.touch {
+            game.named.require_touch(name)?;
+        }
+        if let Some(name) = &saved.callbacks.pain {
+            game.named.require_pain(name)?;
+        }
+        if let Some(name) = &saved.callbacks.die {
+            game.named.require_die(name)?;
+        }
+        if let Some(name) = &saved.callbacks.blocked {
+            game.named.require_blocked(name)?;
+        }
+        if let Some(name) = &saved.callbacks.path_end {
+            game.named.require_action(name)?;
+        }
         if let Some((_, done)) = &saved.move_done {
-            if !game.named.contains(done) {
-                return Err(format!("Unknown Q1 saved callback: {done}"));
-            }
+            game.named.require_action(done)?;
         }
     }
     for saved in &checkpoint.entities {
@@ -403,6 +449,10 @@ pub fn restore_foundation(
         if let Some(actor) = game.entity_mut(saved.token) {
             apply_state(actor, &saved.state);
             actor.fields = saved.fields.iter().cloned().collect();
+            // `saved.references` targets re-mint through the host
+            // session registry (`referenceSaved`); no identity owner
+            // is reachable in this crate, so the map stays empty
+            // here (host remainder).
             actor.owner = saved.owner;
             actor.activator = saved.activator;
             actor.door_group = saved.door_group.clone();
