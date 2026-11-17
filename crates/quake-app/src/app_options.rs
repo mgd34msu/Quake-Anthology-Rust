@@ -3,13 +3,25 @@
 //! Port of `app/bootstrap/options.ts` (`ApplicationOptions`,
 //! `parseApplicationCommand`, `applicationHelp`, `mapResourcePath`,
 //! `liveQ2Protocol`) plus `validateFieldOfView` from
-//! `app/bootstrap/shared-setting-cvars.ts` and the `+command`
-//! helpers from `app/bootstrap/startup-commands.ts`.
+//! `app/bootstrap/shared-setting-cvars.ts`, the `+command`
+//! helpers from `app/bootstrap/startup-commands.ts`,
+//! `parseWeaponBehaviorTool` from
+//! `app/bootstrap/weapon-behavior-tool-options.ts`, and the
+//! default content-root search from `content/roots.ts`
+//! (`resolveDefaultContentRoot`, `contentRootCandidates`,
+//! `steamCommonDirectories`) that `parseApplicationCommand`
+//! applies when no `--content-root` is given.
 
+use std::collections::HashMap;
 use std::path::Path;
 
+use quake_contracts::common::CommandDialect;
 use quake_contracts::content::GameFamily;
 use quake_contracts::mods::{read_mod_selection, ModSelection};
+use quake_contracts::weapon_behaviors::ProjectileRole;
+use quake_core::command_text::{
+    ascii_fold, command_separator_offset, tokenize_command, CommandTextMode,
+};
 use quake_network::q1_discovery::{default_net_quake_profile, Q1Protocol};
 
 /// `validateFieldOfView` in `app/bootstrap/shared-setting-cvars.ts`.
@@ -34,9 +46,13 @@ fn integer(value: &str, label: &str, minimum: i64, maximum: i64) -> Result<i64, 
     if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("{label} must be an integer"));
     }
-    let number: i64 = value
-        .parse()
-        .map_err(|_| format!("{label} must be an integer"))?;
+    // TS converts with `Number(value)` and rejects non-safe integers
+    // with the range error; an `i64` overflow is out of range for
+    // every bound this parser uses, so it takes the same branch.
+    let number: i64 = match value.parse() {
+        Ok(number) => number,
+        Err(_) => return Err(format!("{label} must be between {minimum} and {maximum}")),
+    };
     if number < minimum || number > maximum {
         return Err(format!("{label} must be between {minimum} and {maximum}"));
     }
@@ -50,17 +66,15 @@ fn family(value: &str) -> Result<GameFamily, String> {
 /// `mapResourcePath` in `app/bootstrap/options.ts`.
 pub fn map_resource_path(name: &str) -> Result<String, String> {
     let normalized = name.replace('\\', "/");
-    let valid = {
-        let stripped = normalized.strip_prefix("maps/").unwrap_or(&normalized);
-        let stripped = stripped.strip_suffix(".bsp").unwrap_or(stripped);
-        !stripped.is_empty()
-            && normalized
-                .split('/')
-                .all(|part| !part.is_empty() && part != "..")
-            && normalized
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
-    };
+    // TS regex `^(?:maps\/)?[a-zA-Z0-9_/-]+(?:\.bsp)?$`: the optional
+    // prefix uses only run characters, so validity is a non-empty run
+    // plus an optional `.bsp` suffix (`maps/` and `maps/.bsp` pass).
+    let core = normalized.strip_suffix(".bsp").unwrap_or(&normalized);
+    let valid = !core.is_empty()
+        && core
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-'))
+        && !normalized.split('/').any(|part| part == "..");
     if !valid {
         return Err(format!("Invalid map name: {name}"));
     }
@@ -74,6 +88,125 @@ pub fn map_resource_path(name: &str) -> Result<String, String> {
     } else {
         format!("{prefixed}.bsp")
     })
+}
+
+/// `ContentRootSearch` in `content/roots.ts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentRootSearch {
+    /// Directory of the executable (or working directory when run
+    /// from source).
+    pub own_directory: Option<String>,
+    pub home_directory: Option<String>,
+}
+
+fn search_home_directory(search: &ContentRootSearch) -> String {
+    search
+        .home_directory
+        .clone()
+        .unwrap_or_else(|| quake_content::user_data::home_directory().unwrap_or_default())
+}
+
+/// `ownDirectory` in `content/roots.ts`: the working directory when
+/// run from source (compiled hosts pass their executable directory
+/// through [`ContentRootSearch::own_directory`]).
+fn own_directory(search: &ContentRootSearch) -> String {
+    let raw = search.own_directory.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    });
+    quake_content::catalog_index::resolve_path(&raw)
+}
+
+/// `steamRootDirectories` in `content/roots.ts`.
+fn steam_root_directories(home: &str) -> Vec<String> {
+    [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ]
+    .iter()
+    .map(|suffix| {
+        quake_content::catalog_index::resolve_path(
+            &Path::new(home).join(suffix).to_string_lossy(),
+        )
+    })
+    .collect()
+}
+
+/// `steamAppsDirectories` in `content/roots.ts`: every Steam
+/// library's `steamapps` directory, main roots first, then extra
+/// libraries from each root's `libraryfolders.vdf`.
+fn steam_apps_directories(home: &str) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    let add = |candidate: String, apps: &mut Vec<String>| {
+        if !apps.contains(&candidate) {
+            apps.push(candidate);
+        }
+    };
+    for steam_root in steam_root_directories(home) {
+        let root_apps =
+            quake_content::catalog_index::resolve_path(&format!("{steam_root}/steamapps"));
+        add(root_apps.clone(), &mut apps);
+        if let Ok(vdf) = std::fs::read_to_string(format!("{root_apps}/libraryfolders.vdf")) {
+            for library in quake_content::user_data::vdf_paths(&vdf) {
+                let candidate =
+                    quake_content::catalog_index::resolve_path(&format!("{library}/steamapps"));
+                add(candidate, &mut apps);
+            }
+        }
+    }
+    apps
+}
+
+/// `steamCommonDirectories` in `content/roots.ts`: default Steam
+/// `steamapps/common` directories, including extra libraries.
+pub fn steam_common_directories(home: &str) -> Vec<String> {
+    steam_apps_directories(home)
+        .into_iter()
+        .map(|apps| quake_content::catalog_index::resolve_path(&format!("{apps}/common")))
+        .filter(|path| Path::new(path).is_dir())
+        .collect()
+}
+
+/// Search order: own folder, the folder above it, then default Steam
+/// libraries (`contentRootCandidates` in `content/roots.ts`).
+pub fn content_root_candidates(search: &ContentRootSearch, steam_only: bool) -> Vec<String> {
+    let steam = steam_common_directories(&search_home_directory(search));
+    if steam_only {
+        return steam;
+    }
+    let own = own_directory(search);
+    let parent = Path::new(&own)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_else(|| own.clone());
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in [own, parent].into_iter().chain(steam) {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// First candidate holding a game anchor; searching stops there
+/// (`resolveDefaultContentRoot` in `content/roots.ts`).
+pub fn resolve_default_content_root(search: &ContentRootSearch, steam_only: bool) -> String {
+    let candidates = content_root_candidates(search, steam_only);
+    for candidate in &candidates {
+        if quake_content::has_game_anchor(Path::new(candidate)) {
+            return candidate.clone();
+        }
+    }
+    match candidates.into_iter().next() {
+        Some(first) => first,
+        None => quake_content::catalog_index::resolve_path(
+            &Path::new(&search_home_directory(search))
+                .join(".local/share/Steam/steamapps/common")
+                .to_string_lossy(),
+        ),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,11 +536,196 @@ impl Default for ApplicationOptions {
     }
 }
 
+/// `weaponBehaviorToolHelp` in
+/// `app/bootstrap/weapon-behavior-tool-options.ts`.
+pub const WEAPON_BEHAVIOR_TOOL_HELP: &str = "Usage:\n  quake-typescript weapon-behavior inspect PRODUCT [options]\n  quake-typescript weapon-behavior declare-qvm PRODUCT --profile MOUNTED_PROFILE_JSON [options]\n  quake-typescript weapon-behavior declare-native PRODUCT --profile MOUNTED_PROFILE_JSON [options]\n  quake-typescript weapon-behavior declare PRODUCT --id NAMESPACE:ID --role ROLE --fire CALLBACK [options]\n\n  --content PATH        Installed content root\n  --user-content PATH   Writable user content root\n  --artifact PATH       Mounted program (QC descriptor/progs.dat/qwprogs.dat, vm/qagame.qvm, or native game DLL)\n  --profile PATH        Author-written mounted QVM or API2023 Windows x64 native profile with exact digest, entries and entity layout\n  --title TEXT          Display title (defaults to declaration ID)\n  --activate CALLBACK   Optional source activation callback\n  --role ROLE           rocket, grenade, nail, bolt, plasma, energy, grapple\n  --help                Show this help\n\nInspection reports actual bytecode callbacks and think assignments. It does not infer\nprojectile roles or activation gates. Declare only callbacks whose behavior you have\nestablished from the source. Declarations bind the exact current program digest.\n";
+
+/// `ToolContent` in `app/bootstrap/weapon-behavior-tool-options.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeaponBehaviorToolContent {
+    pub product: String,
+    pub corpus_root: String,
+    pub user_content_root: String,
+    pub artifact: Option<String>,
+}
+
+/// `WeaponBehaviorToolCommand` in
+/// `app/bootstrap/weapon-behavior-tool-options.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeaponBehaviorToolCommand {
+    Help,
+    Inspect {
+        content: WeaponBehaviorToolContent,
+    },
+    DeclareQvm {
+        content: WeaponBehaviorToolContent,
+        profile: String,
+    },
+    DeclareNative {
+        content: WeaponBehaviorToolContent,
+        profile: String,
+    },
+    Declare {
+        content: WeaponBehaviorToolContent,
+        id: String,
+        title: String,
+        role: ProjectileRole,
+        fire: String,
+        activate: Option<String>,
+    },
+}
+
+impl WeaponBehaviorToolCommand {
+    pub fn is_help(&self) -> bool {
+        matches!(self, WeaponBehaviorToolCommand::Help)
+    }
+    pub fn content(&self) -> Option<&WeaponBehaviorToolContent> {
+        match self {
+            WeaponBehaviorToolCommand::Help => None,
+            WeaponBehaviorToolCommand::Inspect { content }
+            | WeaponBehaviorToolCommand::DeclareQvm { content, .. }
+            | WeaponBehaviorToolCommand::DeclareNative { content, .. }
+            | WeaponBehaviorToolCommand::Declare { content, .. } => Some(content),
+        }
+    }
+}
+
+/// `behaviorId` in `app/bootstrap/weapon-behavior-tool-options.ts`:
+/// `^[^:\s]+:[^\s]+$`.
+fn behavior_id(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((namespace, id)) => {
+            !namespace.is_empty()
+                && !id.is_empty()
+                && !namespace.chars().any(char::is_whitespace)
+                && !id.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
+/// `role` in `app/bootstrap/weapon-behavior-tool-options.ts`.
+fn projectile_role(value: &str) -> Result<ProjectileRole, String> {
+    ProjectileRole::from_name(value).ok_or_else(|| format!("Invalid projectile role: {value}"))
+}
+
+/// `parseWeaponBehaviorTool` in
+/// `app/bootstrap/weapon-behavior-tool-options.ts`. `argv` is the
+/// argument list after the `weapon-behavior` verb.
+pub fn parse_weapon_behavior_tool(argv: &[String]) -> Result<WeaponBehaviorToolCommand, String> {
+    if argv.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(WeaponBehaviorToolCommand::Help);
+    }
+    let action = argv.first().map(|value| value.as_str()).unwrap_or("");
+    let product = argv.get(1).map(|value| value.as_str());
+    if !["inspect", "declare", "declare-qvm", "declare-native"].contains(&action)
+        || product.is_none_or(|product| product.starts_with("--"))
+    {
+        return Err(WEAPON_BEHAVIOR_TOOL_HELP.to_string());
+    }
+    let product = product.unwrap().to_string();
+    let mut flags: HashMap<String, String> = HashMap::new();
+    let mut index = 2usize;
+    while index < argv.len() {
+        let key = argv[index].clone();
+        let value = argv.get(index + 1).map(|value| value.as_str());
+        if ![
+            "--content",
+            "--user-content",
+            "--artifact",
+            "--id",
+            "--title",
+            "--role",
+            "--fire",
+            "--activate",
+            "--profile",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(format!("Unknown behavior option: {key}"));
+        }
+        let Some(value) = value.filter(|value| {
+            !value.starts_with("--") && !value.is_empty() && !value.contains('\0')
+        }) else {
+            return Err(format!("Missing or invalid value for {key}"));
+        };
+        if flags.insert(key.clone(), value.to_string()).is_some() {
+            return Err(format!("Repeated behavior option: {key}"));
+        }
+        index += 2;
+    }
+    let artifact = match flags.get("--artifact") {
+        Some(path) => Some(quake_content::normalize_resource_path(path)?),
+        None => None,
+    };
+    // TS resolves the default content root with no search overrides
+    // here, even when `parseApplicationCommand` received some.
+    let home = quake_content::user_data::home_directory().unwrap_or_default();
+    let content = WeaponBehaviorToolContent {
+        product,
+        corpus_root: match flags.get("--content") {
+            Some(path) => quake_content::catalog_index::resolve_path(path),
+            None => resolve_default_content_root(&ContentRootSearch::default(), false),
+        },
+        user_content_root: quake_content::catalog_index::resolve_path(
+            &flags.get("--user-content").cloned().unwrap_or_else(|| {
+                quake_content::user_data::default_user_content_root(&home)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        ),
+        artifact,
+    };
+    const DECLARATION_FLAGS: [&str; 5] = ["--id", "--title", "--role", "--fire", "--activate"];
+    if action == "declare-qvm" || action == "declare-native" {
+        let profile = flags.get("--profile");
+        if profile.is_none() || DECLARATION_FLAGS.iter().any(|key| flags.contains_key(*key)) {
+            return Err(format!(
+                "{action} requires --profile and takes identity, role and callbacks from that declaration"
+            ));
+        }
+        let profile = quake_content::normalize_resource_path(profile.unwrap())?;
+        return Ok(if action == "declare-qvm" {
+            WeaponBehaviorToolCommand::DeclareQvm { content, profile }
+        } else {
+            WeaponBehaviorToolCommand::DeclareNative { content, profile }
+        });
+    }
+    if flags.contains_key("--profile") {
+        return Err("--profile requires declare-qvm or declare-native".to_string());
+    }
+    if action == "inspect" {
+        if DECLARATION_FLAGS.iter().any(|key| flags.contains_key(*key)) {
+            return Err("Declaration options require the declare action".to_string());
+        }
+        return Ok(WeaponBehaviorToolCommand::Inspect { content });
+    }
+    let id = flags.get("--id").cloned();
+    let fire = flags.get("--fire").cloned();
+    let selected_role = flags.get("--role").cloned();
+    let activate = flags.get("--activate").cloned();
+    if id.as_deref().is_none_or(|id| !behavior_id(id))
+        || fire.is_none()
+        || selected_role.is_none()
+    {
+        return Err("Declare requires --id NAMESPACE:ID, --role ROLE and --fire CALLBACK".to_string());
+    }
+    let id = id.unwrap();
+    Ok(WeaponBehaviorToolCommand::Declare {
+        content,
+        title: flags.get("--title").cloned().unwrap_or_else(|| id.clone()),
+        role: projectile_role(&selected_role.unwrap())?,
+        fire: fire.unwrap(),
+        activate,
+        id,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ApplicationCommand {
     Help,
     Version,
-    WeaponBehavior(Vec<String>),
+    WeaponBehavior(WeaponBehaviorToolCommand),
     ListContent { corpus_root: String },
     Run(ApplicationOptions),
     Menu(ApplicationOptions),
@@ -431,11 +749,30 @@ impl ApplicationCommand {
 /// `applicationHelp` in `app/bootstrap/options.ts`.
 pub const APPLICATION_HELP: &str = "Quake\n\nUsage: bun run src/main.ts [options]\n\n  +command [arguments]       Run source startup command (use '+bind x \"+attack\"' as one shell argument)\n  --menu                     Open the startup menu (default without launch selections)\n  --preset q2-q1-q3|q1-q2     Select an initial mixed-game profile\n  --content-root PATH        Game data root (default: search own folder, its parent, then Steam)\n  --steam                    Look only in the default Steam library locations\n  --user-content-root PATH   Writable user content root (default ~/.local/share/quake-typescript/content)\n  --game PRODUCT             Installed catalog product, e.g. q2-classic-baseq2\n  --map-game PRODUCT         Select map content independently from the game module\n  --map NAME                 Map name or maps/path.bsp\n  --progs MOUNTED_PATH       Validated mounted QuakeC .dat artifact\n  --q2-game MOUNTED_PATH     Explicit Quake II game DLL (classic i386 / rerelease x64)\n  --vm-game 0|1|2            id's vm_game: 0 runs a mod's native Quake III qagame (qagamex86.dll / qagamei386.so) when it ships one\n  --weapon-behavior PRODUCT/ID  Overlay a declared projectile trajectory\n  --mod PRODUCT/ID           Enable a declared mod component (repeat to combine)\n  --movement q1|q2|q3|qw|PRODUCT  Movement family or exact installed product\n  --character q1|q2|q3       Player character provider\n  --model NAME               Character model (e.g. sarge or male)\n  --renderer cpu|gl          Renderer (default gl)\n  --render-worker 0|1       Execute rendering on a worker (default 0)\n  --gamma N                 Display gamma, 0.5 through 3 (default 1; higher is brighter)\n  --width N --height N       Window dimensions (default 960 by 600)\n  --seats N                  Local seats, 1 through 4\n  --mode singleplayer|coop|deathmatch\n  --server-profile PATH      Load validated shared server settings from JSON\n  --rules standard|ctf|lmctf|tag|deathball|horde Source match rules\n  --skill 0|1|2|3            Quake I/II gameplay difficulty\n  --bot-skill 1|2|3|4|5      Quake III bot difficulty (default 2)\n  --dedicated                Run without a window or local seats\n  -condebug                  Quake: append the console to qconsole.log in the game folder\n  --listen-unified PORT      Host the selected mixed-game recipe\n  --connect-unified ADDRESS  Join a mixed-game server\n  --listen PORT              Host the selected game's native source protocol\n  --q1-protocol 15|666|999    NetQuake host protocol (default 15; RMQ flags 130)\n  --listen-q2 PORT           Host the native Quake II source protocol\n  --bind ADDRESS             Server IP (default 0.0.0.0)\n  --lan-only                 NetQuake and Quake II KEX LAN hosts ignore non-private peers\n  --connect-q1 ADDRESS       Join a native Quake server (id1, protocols 15/666/999)\n  --connect-qw ADDRESS       Join a base QuakeWorld protocol 28 server\n  --connect-q3 ADDRESS       Join a baseq3 protocol 68 server (sv_pure 0)\n  --q2-protocol 34|35[:1904|1905]|36[:revision]|4038|1038|2023 Q2 client/server protocol (35 defaults to 1904; 36 to 1026)\n  --connect-q2 ADDRESS       Join a native Quake II server\n  --ipx-dosbox HOST[:PORT]   Use DOSBox IPXNET relay (default relay port 213)\n  --ipx-native               Require a host AF_IPX socket capability\n  --seed N                   Gameplay random seed\n  --frames N                 Close after N simulation steps\n  --hidden                   Start a hidden native window\n  --allow-load-paths         Let scripts, game modules and remote clients load a save from outside the save directory\n  --list-content             Show installed games and expansions\n  --version                  Show the application version\n  weapon-behavior --help     Inspect and author mounted source behavior declarations\n  -h, --help                 Show these options\n";
 
-fn first_token(text: &str) -> String {
-    text.split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+/// `sourceCommandText` validation in `core/commands/text.ts`: text
+/// is truncated at the first NUL and every remaining unit must be a
+/// source byte (<= 255). TS throws; this parser reports it as an
+/// error and the check also keeps `tokenize_command` (which panics
+/// on non-source text) unreachable for such input.
+fn validate_source_bytes(text: &str) -> Result<(), String> {
+    let prefix = text.split('\0').next().unwrap_or("");
+    if prefix.chars().any(|ch| ch as u32 > 255) {
+        return Err("Command text requires source bytes".to_string());
+    }
+    Ok(())
+}
+
+/// `operand` in `app/bootstrap/startup-commands.ts`.
+fn startup_operand(value: &str) -> Result<String, String> {
+    validate_source_bytes(value)?;
+    if value.contains('"') || value.contains('\r') || value.contains('\n') || value.contains('\0')
+    {
+        return Err(
+            "Startup argument cannot contain quotes or line breaks; use a quoted +command batch or exec a cfg file."
+                .to_string(),
+        );
+    }
+    Ok(format!("\"{value}\""))
 }
 
 /// `readStartupCommand` in `app/bootstrap/startup-commands.ts` (argv slice).
@@ -453,26 +790,23 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
         if next.starts_with('+') || next.starts_with("--") {
             break;
         }
-        if next.contains('"') || next.contains('\r') || next.contains('\n') || next.contains('\0')
-        {
-            return Err(
-                "Startup argument cannot contain quotes or line breaks; use a quoted +command batch or exec a cfg file."
-                    .to_string(),
-            );
-        }
         text.push(' ');
-        text.push('"');
-        text.push_str(next);
-        text.push('"');
+        text.push_str(&startup_operand(next)?);
         end += 1;
     }
-    if text.contains('\r') || text.contains('\n') || text.contains('\0') || text.contains(';') {
+    validate_source_bytes(&text)?;
+    if text.contains('\r')
+        || text.contains('\n')
+        || text.contains('\0')
+        || command_separator_offset(&text, CommandDialect::Q3) < text.len()
+    {
         return Err("Use a separate +command for each startup command.".to_string());
     }
-    let head = first_token(&text);
-    if head.is_empty() {
+    let tokens = tokenize_command(&text, CommandDialect::Q3, CommandTextMode::Source).argv;
+    if tokens.is_empty() {
         return Err("Expected +command".to_string());
     }
+    let head = ascii_fold(&tokens[0]);
     if head == "connect" {
         return Err(
             "Ordered +connect startup is unsupported; use --connect-q1, --connect-qw, --connect-q2 or --connect-q3."
@@ -480,12 +814,10 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
         );
     }
     if head == "set" {
-        let second = text
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("")
-            .trim_matches('"')
-            .to_ascii_lowercase();
+        let second = tokens
+            .get(1)
+            .map(|token| ascii_fold(token))
+            .unwrap_or_default();
         if ["game", "fs_game", "basedir", "cddir", "fs_basepath", "fs_homepath", "fs_cdpath"]
             .contains(&second.as_str())
         {
@@ -501,10 +833,14 @@ fn read_startup_command(argv: &[String], index: usize) -> Result<(String, usize)
 /// `startupRequestsWorld` in `app/bootstrap/startup-commands.ts`.
 fn startup_requests_world(lines: &[String]) -> bool {
     lines.iter().any(|line| {
-        matches!(
-            first_token(line).as_str(),
-            "map" | "devmap" | "spmap" | "spdevmap"
-        )
+        // Lines already passed `read_startup_command` source-byte
+        // validation, so tokenization cannot newly fail here.
+        let head = tokenize_command(line, CommandDialect::Q3, CommandTextMode::Source)
+            .argv
+            .first()
+            .map(|token| token.to_lowercase())
+            .unwrap_or_default();
+        ["map", "devmap", "spmap", "spdevmap"].contains(&head.as_str())
     })
 }
 
@@ -564,11 +900,21 @@ pub fn live_q2_protocol(options: &ApplicationOptions, rerelease: bool) -> Q2Prot
     }
 }
 
-/// `parseApplicationCommand` in `app/bootstrap/options.ts`.
+/// `parseApplicationCommand` in `app/bootstrap/options.ts` with
+/// the default content-root search.
 /// Unknown flags and missing values are errors, matching TS.
 pub fn parse_application_command(argv: &[String]) -> Result<ApplicationCommand, String> {
+    parse_application_command_with_search(argv, &ContentRootSearch::default())
+}
+
+/// `parseApplicationCommand` in `app/bootstrap/options.ts`.
+/// Unknown flags and missing values are errors, matching TS.
+pub fn parse_application_command_with_search(
+    argv: &[String],
+    search: &ContentRootSearch,
+) -> Result<ApplicationCommand, String> {
     if argv.first().map(|value| value.as_str()) == Some("weapon-behavior") {
-        return Ok(ApplicationCommand::WeaponBehavior(argv[1..].to_vec()));
+        return parse_weapon_behavior_tool(&argv[1..]).map(ApplicationCommand::WeaponBehavior);
     }
     #[derive(PartialEq, Eq, Clone, Copy)]
     enum RootKind {
@@ -702,11 +1048,12 @@ pub fn parse_application_command(argv: &[String]) -> Result<ApplicationCommand, 
                 }
             }
             "--user-content-root" => {
-                options.user_content_root = Some(value);
+                options.user_content_root =
+                    Some(quake_content::catalog_index::resolve_path(&value));
             }
             "--content-root" => {
                 root_kind = RootKind::Explicit;
-                root_path = value;
+                root_path = quake_content::catalog_index::resolve_path(&value);
             }
             "--map-game" => {
                 options.map_product = Some(value);
@@ -899,7 +1246,8 @@ pub fn parse_application_command(argv: &[String]) -> Result<ApplicationCommand, 
                 options.bot_skill = Some(bot_skill);
             }
             "--server-profile" => {
-                options.server_profile_path = Some(value);
+                options.server_profile_path =
+                    Some(quake_content::catalog_index::resolve_path(&value));
             }
             "--rules" => {
                 let rules = MatchRules::from_str(&value)
@@ -926,8 +1274,8 @@ pub fn parse_application_command(argv: &[String]) -> Result<ApplicationCommand, 
     }
     options.corpus_root = match root_kind {
         RootKind::Explicit => root_path.clone(),
-        RootKind::Steam => ".".to_string(),
-        RootKind::Auto => ".".to_string(),
+        RootKind::Steam => resolve_default_content_root(search, true),
+        RootKind::Auto => resolve_default_content_root(search, false),
     };
     if let Some(user_root) = &options.user_content_root {
         let user_path = Path::new(user_root);
@@ -1091,7 +1439,9 @@ mod tests {
     fn weapon_behavior_and_defaults() {
         assert_eq!(
             parse_application_command(&args(&["weapon-behavior", "--help"])),
-            Ok(ApplicationCommand::WeaponBehavior(args(&["--help"])))
+            Ok(ApplicationCommand::WeaponBehavior(
+                WeaponBehaviorToolCommand::Help
+            ))
         );
         match parse_application_command(&args(&[])) {
             Ok(ApplicationCommand::Menu(options)) => {
@@ -1190,8 +1540,8 @@ mod tests {
         assert_eq!(run(&["--bot-skill", "3"]).unwrap().bot_skill, Some(3));
         assert!(run(&["--bot-skill", "9"]).is_err());
         assert_eq!(
-            run(&["--server-profile", "profiles/a.json"]).unwrap().server_profile_path.as_deref(),
-            Some("profiles/a.json")
+            run(&["--server-profile", "profiles/a.json"]).unwrap().server_profile_path,
+            Some(quake_content::catalog_index::resolve_path("profiles/a.json"))
         );
         assert_eq!(run(&["--rules", "ctf"]).unwrap().rules, Some(MatchRules::Ctf));
         assert!(run(&["--rules", "bogus"]).is_err());
@@ -1199,7 +1549,7 @@ mod tests {
         assert!(run(&["--mode", "bogus"]).is_err());
         assert_eq!(
             run(&["--content-root", "games"]).unwrap().corpus_root,
-            "games"
+            quake_content::catalog_index::resolve_path("games")
         );
         assert!(run(&["--user-content-root", "userdata"]).is_ok());
         assert_eq!(
