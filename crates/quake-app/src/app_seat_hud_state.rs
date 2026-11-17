@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: pub mod app_seat_hud_state; in crates/quake-app/src/lib.rs
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Seat HUD state live layer.
 //! Port of `src/app/bootstrap/seat-hud-state.ts` (`SeatSourceHud`).
@@ -39,36 +38,54 @@ pub trait HudIconHost {
     fn palette_colors(&self, content: &str) -> Option<Vec<u8>>;
 }
 
-/// Icon load path (`pics/{path}.pcx`, `/` stripped).
+/// Icon load path (`path.startsWith("/") ? path.slice(1) : pics/{path}.pcx`).
 pub fn hud_icon_path(path: &str) -> String {
-    let stripped = path.strip_prefix('/').unwrap_or(path);
-    format!("pics/{stripped}.pcx")
+    match path.strip_prefix('/') {
+        Some(rest) => rest.to_string(),
+        None => format!("pics/{path}.pcx"),
+    }
 }
 
 /// Damage picture path (`pics/damage_indicator.pcx`).
 pub const DAMAGE_PICTURE_PATH: &str = "pics/damage_indicator.pcx";
 
-/// One HUD prompt (`HudPrompt` subset served by `presentation()`).
+/// One HUD prompt (`HudPrompt`: `{ action, binding: "", icon: null }` here).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudPrompt {
     pub action: String,
+    pub binding: String,
+    pub icon: Option<String>,
 }
 
-/// One inventory item (`HudInventoryItem` subset).
+impl HudPrompt {
+    /// Prompt as built by `presentation()` (`binding: ""`, `icon: null`).
+    pub fn new(action: String) -> Self {
+        Self { action, binding: String::new(), icon: None }
+    }
+}
+
+/// One inventory item (`HudInventoryItem`: `binding`/`icon` are `null` here).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudInventoryItem {
     pub id: String,
     pub label: String,
     pub count: i64,
     pub selected: bool,
+    pub binding: Option<String>,
+    pub icon: Option<String>,
 }
 
-/// One health bar (`HudHealthBar` subset).
+/// Boss-bar tint (`color: { x: 0.8, y: 0.12, z: 0.08, w: 1 }`).
+pub const HEALTH_BAR_COLOR: Vec4 = Vec4 { x: 0.8, y: 0.12, z: 0.08, w: 1.0 };
+
+/// One health bar (`HudHealthBar`: `id: boss:{slot}`, `maximum: 1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudHealthBar {
-    pub slot: i64,
+    pub id: String,
     pub label: String,
-    pub fraction: f64,
+    pub value: f64,
+    pub maximum: f64,
+    pub color: Vec4,
 }
 
 /// One help block (`Help` in TS).
@@ -134,7 +151,7 @@ pub struct HudDamageIndicator {
 /// One POI (`points()` row: hidden until its image loads).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudPointOfInterest {
-    pub key: i64,
+    pub id: i64,
     pub origin: Vec3,
     pub image: String,
     pub width: i64,
@@ -366,8 +383,10 @@ pub fn client_score_line(client: &HudClient) -> String {
 /// Unit line (`${name || map}: ${killed}/${total} kills ... m:ss`).
 pub fn unit_line(level: &HudUnitLevel) -> String {
     let name = if level.name.is_empty() { level.map.as_str() } else { level.name.as_str() };
+    // TS: `Math.floor(time / 60)` (floor div) and `Math.floor(time % 60)`
+    // (truncated remainder), padded to two columns.
     let minutes = level.time.div_euclid(60);
-    let seconds = level.time.rem_euclid(60);
+    let seconds = level.time % 60;
     format!(
         "{name}: {}/{} kills  {}/{} secrets  {minutes}:{seconds:02}",
         level.killed_monsters, level.total_monsters, level.found_secrets, level.total_secrets
@@ -400,7 +419,8 @@ pub struct SeatHudState {
     scores_held: bool,
     score_visible: bool,
     score_rows: Vec<String>,
-    clients: HashMap<i64, HudClient>,
+    // TS `Map`: insertion order, `set` on a known slot keeps its place.
+    clients: Vec<(i64, HudClient)>,
     report: Option<ReportSlot>,
     pois: Vec<PoiSlot>,
     path: Option<HudHelpPath>,
@@ -440,7 +460,7 @@ impl SeatHudState {
             scores_held: false,
             score_visible: false,
             score_rows: Vec::new(),
-            clients: HashMap::new(),
+            clients: Vec::new(),
             report: None,
             pois: Vec::new(),
             path: None,
@@ -508,8 +528,8 @@ impl SeatHudState {
             }
             self.pois[index].image = Some(image.id);
             if let Some(palette) = host.palette_colors(&content) {
-                let index = (self.pois[index].color_index.max(0) as usize) * 3;
-                let component = |offset: usize| palette.get(index + offset).copied().unwrap_or(255) as f32 / 255.0;
+                let byte = (self.pois[index].color_index.max(0) as usize) * 3;
+                let component = |offset: usize| palette.get(byte + offset).copied().unwrap_or(255) as f32 / 255.0;
                 self.pois[index].color = Vec4 { x: component(0), y: component(1), z: component(2), w: 1.0 };
             }
         }
@@ -581,7 +601,7 @@ impl SeatHudState {
             .iter()
             .filter_map(|poi| {
                 poi.image.as_ref().map(|image| HudPointOfInterest {
-                    key: poi.key,
+                    id: poi.key,
                     origin: poi.origin,
                     image: image.clone(),
                     width: poi.width,
@@ -650,6 +670,8 @@ impl SeatHudState {
                                 label: inventory_label(&entry.item, &labels),
                                 id: entry.item,
                                 count: entry.count,
+                                binding: None,
+                                icon: None,
                             })
                             .collect(),
                     )
@@ -718,7 +740,16 @@ impl SeatHudState {
                 if !visible {
                     self.bars.remove(&slot);
                 } else {
-                    self.bars.insert(slot, HudHealthBar { slot, label: name, fraction });
+                    self.bars.insert(
+                        slot,
+                        HudHealthBar {
+                            id: format!("boss:{slot}"),
+                            label: name,
+                            value: fraction,
+                            maximum: 1.0,
+                            color: HEALTH_BAR_COLOR,
+                        },
+                    );
                 }
             }
             HudEvent::HelpComputer { visible, primary, secondary, .. } => {
@@ -734,10 +765,13 @@ impl SeatHudState {
                 });
             }
             HudEvent::Q1Client { slot, client } => {
-                self.clients.insert(slot, client);
+                match self.clients.iter_mut().find(|(known, _)| *known == slot) {
+                    Some((_, known)) => *known = client,
+                    None => self.clients.push((slot, client)),
+                }
             }
             HudEvent::Q1ClientLeft { slot } => {
-                self.clients.remove(&slot);
+                self.clients.retain(|(known, _)| *known != slot);
             }
             HudEvent::Q1CtfStatus { red, blue, flags, rune_items, .. } => {
                 self.ctf = true;
@@ -872,32 +906,31 @@ impl SeatHudState {
     /// `presentation` projection (prompts/scores/help/damage at `now`).
     pub fn presentation(&self, now_ms: f64) -> HudPresentation {
         let mut prompts: Vec<HudPrompt> = if self.ctf {
-            vec![HudPrompt { action: format!("Red {} - Blue {}", self.red, self.blue) }]
+            vec![HudPrompt::new(format!("Red {} - Blue {}", self.red, self.blue))]
         } else {
             Vec::new()
         };
         if self.mission_visible && !self.objective.is_empty() {
-            prompts.push(HudPrompt { action: "New objective".to_string() });
+            prompts.push(HudPrompt::new("New objective".to_string()));
         }
         if self.ctf {
-            prompts.push(HudPrompt {
-                action: format!(
-                    "Red flag {} - Blue flag {}",
-                    ctf_flag_name(self.flags & 7),
-                    ctf_flag_name((self.flags >> 3) & 7)
-                ),
-            });
+            prompts.push(HudPrompt::new(format!(
+                "Red flag {} - Blue flag {}",
+                ctf_flag_name(self.flags & 7),
+                ctf_flag_name((self.flags >> 3) & 7)
+            )));
             for label in rune_labels(self.rune_items) {
-                prompts.push(HudPrompt { action: label.to_string() });
+                prompts.push(HudPrompt::new(label.to_string()));
             }
         }
         if self.capture_until > now_ms {
-            prompts.push(HudPrompt { action: self.capture.clone() });
+            prompts.push(HudPrompt::new(self.capture.clone()));
         }
         let scores: Option<Vec<String>> = if self.score_visible {
             Some(self.score_rows.clone())
         } else if self.scores_held && !self.clients.is_empty() {
-            let mut clients: Vec<&HudClient> = self.clients.values().collect();
+            // Stable sort: frags descending, ties keep client insertion order.
+            let mut clients: Vec<&HudClient> = self.clients.iter().map(|(_, client)| client).collect();
             clients.sort_by(|left, right| right.frags.cmp(&left.frags));
             Some(clients.into_iter().map(|client| client_score_line(client)).collect())
         } else {
@@ -910,13 +943,14 @@ impl SeatHudState {
                 continue;
             }
             let picture = match (&probe, &damage_picture) {
-                (HudDamageProbe::Directional { .. }, Some(image)) if image.width > 0 => Some(image.clone()),
+                (HudDamageProbe::Directional { .. }, Some(image)) if image.is_image && image.width > 0 => Some(image.clone()),
                 _ => None,
             };
             damage_indicators.push(HudDamageIndicator { probe, picture });
         }
-        let mut health_bars: Vec<_> = self.bars.values().cloned().collect();
-        health_bars.sort_by_key(|bar| bar.slot);
+        let mut bar_entries: Vec<_> = self.bars.iter().collect();
+        bar_entries.sort_by_key(|(slot, _)| *slot);
+        let health_bars: Vec<_> = bar_entries.into_iter().map(|(_, bar)| bar.clone()).collect();
         let help: Option<HudHelp> = if let Some(report) = &self.report {
             Some(HudHelp {
                 title: "Unit complete".to_string(),
