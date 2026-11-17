@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use quake_contracts::content::ResourceProvenance;
 use quake_content::mount_gate::MountedContent;
+use quake_content::user_data::{default_user_content_root, home_directory, user_product_directory};
 use quake_core::q3_cd_key::{Q3CdKeyState, Q3KeyBuild, Q3KeyStorage};
 use quake_foundation::{EventCursor, EventRing};
 use quake_network::services_online::{
@@ -398,36 +399,162 @@ impl Default for MountedImageReader {
 // keys.ts: ApplicationKeyProfile / ApplicationKeys
 // ---------------------------------------------------------------------------
 
-/// Loose-file key storage over a directory (`ConfigStore` in TS).
+/// `settingsPath` in TS (`core/files/atomic.ts`): `name` resolved under
+/// `root`, rejecting paths that escape it. TS throws; the infallible
+/// `Q3KeyStorage` surface maps an escape to `None` (loads) / a skipped
+/// write (dumps) instead.
+fn settings_path(root: &std::path::Path, name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let relative = std::path::Path::new(name);
+    let mut depth: i64 = 0;
+    let mut components = 0usize;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => {
+                depth += 1;
+                components += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if components == 0 || depth < 0 {
+        return None;
+    }
+    Some(root.join(relative))
+}
+
+/// `writeAtomic` in TS: write a `0o600` sibling temp file, sync it,
+/// rename over the target, sync the directory, always remove the temp.
+fn write_atomic(path: &std::path::Path, contents: &[u8]) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(".{}.{}.tmp", std::process::id(), sequence));
+    let temporary = PathBuf::from(temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(&temporary) {
+        let _ = file.write_all(contents);
+        let _ = file.sync_all();
+        drop(file);
+        if std::fs::rename(&temporary, path).is_ok() {
+            if let Ok(directory) = std::fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temporary);
+}
+
+/// Loose-file key storage over a write directory (`ConfigStore` in TS),
+/// with the read fallback `keys.ts` layers over it: loads try the write
+/// root first, then the product's loose root; dumps only ever go to the
+/// write root.
 pub struct KeyFileStore {
     root: PathBuf,
+    fallback: Option<PathBuf>,
 }
 
 impl KeyFileStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            fallback: None,
+        }
+    }
+
+    pub fn with_fallback(root: PathBuf, fallback: Option<PathBuf>) -> Self {
+        Self { root, fallback }
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
     }
 }
 
 impl Q3KeyStorage for KeyFileStore {
     fn load_text(&self, name: &str) -> Option<String> {
-        std::fs::read_to_string(self.root.join(name)).ok()
+        if let Some(path) = settings_path(&self.root, name) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                return Some(text);
+            }
+        }
+        let fallback = self.fallback.as_ref()?;
+        std::fs::read_to_string(settings_path(fallback, name)?).ok()
     }
     fn dump(&self, name: &str, contents: &str) {
-        let path = self.root.join(name);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(path) = settings_path(&self.root, name) {
+            write_atomic(&path, contents.as_bytes());
         }
-        let _ = std::fs::write(path, contents);
     }
 }
 
-/// `ApplicationKeyProfile` in TS.
+/// The `stores` helper in TS `prepare`: the write root is the product's
+/// user-content root when installed as user content, else its catalog
+/// content directory under the writable user root; the loose install
+/// root is the read fallback unless it already is the write root.
+fn key_stores(product: &KeysProduct, user_content_root: &str) -> KeyFileStore {
+    let write_root = match &product.user_root {
+        Some(root) => PathBuf::from(root),
+        None => user_product_directory(user_content_root, &product.content_directory),
+    };
+    let fallback = product.loose_root.as_ref().and_then(|loose| {
+        let loose = PathBuf::from(loose);
+        if loose == write_root {
+            None
+        } else {
+            Some(loose)
+        }
+    });
+    KeyFileStore::with_fallback(write_root, fallback)
+}
+
+/// POSIX `basename` in TS (`node:path`): trailing separators are
+/// ignored, so `a/b/` names `b`.
+fn path_basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.is_empty() {
+            String::new()
+        } else {
+            "/".to_string()
+        };
+    }
+    trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// `ApplicationKeyProfile` in TS: owns its UI view (the `modified`
+/// flag log stands in for the profile's `cvars` registry, whose
+/// `markModifiedFlags` the key state calls into) before it becomes
+/// the authorization profile.
 pub struct ApplicationKeyProfile {
     pub game_directory: String,
     pub demo_restricted: bool,
     state: Q3CdKeyState,
     base: KeyFileStore,
+    mod_store: Option<KeyFileStore>,
     modified: Arc<Mutex<Vec<u32>>>,
 }
 
@@ -436,14 +563,16 @@ impl ApplicationKeyProfile {
         game_directory: String,
         demo_restricted: bool,
         state: Q3CdKeyState,
-        base_root: PathBuf,
+        base: KeyFileStore,
+        mod_store: Option<KeyFileStore>,
         modified: Arc<Mutex<Vec<u32>>>,
     ) -> Self {
         Self {
             game_directory,
             demo_restricted,
             state,
-            base: KeyFileStore::new(base_root),
+            base,
+            mod_store,
             modified,
         }
     }
@@ -454,12 +583,33 @@ impl ApplicationKeyProfile {
             .read_ui(unique, directory, destination, None);
     }
 
-    /// `writeUi` in TS: state update + file write at the mod/base offset.
-    pub fn write_ui(&mut self, unique: i32, directory: &str, source: &[u8]) {
+    /// `writeUi` in TS: state update first (which itself marks the
+    /// archive cvar flag), then the file write to the mod store at
+    /// offset 16 for a unique mod key, else the base store at 0.
+    pub fn write_ui(
+        &mut self,
+        unique: i32,
+        directory: &str,
+        source: &[u8],
+    ) -> Result<(), String> {
         self.state.write_ui(unique, directory, source);
-        let offset = if unique == 1 && !directory.is_empty() { 16 } else { 0 };
-        self.state.write_file(&self.base, offset);
-        self.modified.lock().unwrap().push(1);
+        let use_mod = unique == 1 && !directory.is_empty();
+        if use_mod {
+            let Some(store) = &self.mod_store else {
+                return Err("Selected Q3 UI has no mod key write root".to_string());
+            };
+            self.state.write_file(store, 16);
+        } else {
+            self.state.write_file(&self.base, 0);
+        }
+        Ok(())
+    }
+
+    /// Drains the cvar flag batches the key state passed to
+    /// `markModifiedFlags` (the profile's `cvars` in TS) since the
+    /// last drain, for the host registry to apply.
+    pub fn take_modified_flags(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.modified.lock().unwrap())
     }
 
     pub fn read_authorization(&self, destination: &mut [u8]) {
@@ -468,17 +618,23 @@ impl ApplicationKeyProfile {
 
     pub fn save(&mut self) {
         self.state.write_file(&self.base, 0);
+        if let Some(store) = &self.mod_store {
+            self.state.write_file(store, 16);
+        }
     }
 }
 
-/// Q3 product facts the keys host needs (`InstalledCatalog` subset).
+/// Q3 product facts the keys host needs (`InstalledCatalog` subset:
+/// `user_root` is `userContent?.root`, `loose_root` the loose install
+/// root, mirroring `SyncCatalogProduct`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeysProduct {
     pub id: String,
     pub family: String,
     pub base_product: Option<String>,
     pub content_directory: String,
-    pub base_root: String,
+    pub user_root: Option<String>,
+    pub loose_root: Option<String>,
 }
 
 /// `ApplicationKeys` in TS.
@@ -497,13 +653,18 @@ impl ApplicationKeys {
             .ok_or_else(|| "Q3 keys have no published source profile".to_string())
     }
 
-    /// `prepare` in TS: resolve the base-product chain, load the base then
-    /// the mod key files, and build the profile.
+    /// `prepare` in TS: resolve the base-product chain, load the base
+    /// then the mod key files through each product's read-fallback
+    /// store, and build the (unpublished) profile. `demo_restricted`
+    /// is `options.q3Product?.restriction.kind === "demo"` and
+    /// `user_content_root` is `options.userContentRoot`, split out of
+    /// the TS options/catalog pair by the caller.
     pub fn prepare(
         &mut self,
         products: &[KeysProduct],
         product_id: &str,
         demo_restricted: bool,
+        user_content_root: Option<&str>,
     ) -> Result<Option<ApplicationKeyProfile>, String> {
         let product = products
             .iter()
@@ -521,43 +682,40 @@ impl ApplicationKeys {
                 .cloned()
                 .ok_or_else(|| format!("Unknown base product: {base_id}"))?;
         }
+        let writable_root = match user_content_root {
+            Some(root) => root.to_string(),
+            None => default_user_content_root(&home_directory().unwrap_or_default())
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let base_store = key_stores(&base, &writable_root);
+        let mod_store = if product.id == base.id {
+            None
+        } else {
+            Some(key_stores(&product, &writable_root))
+        };
         let modified = Arc::new(Mutex::new(Vec::new()));
         let counter = Arc::clone(&modified);
         let mut state = Q3CdKeyState::new(Box::new(move |flags: u32| {
             counter.lock().unwrap().push(flags);
         }));
-        let base_store = KeyFileStore::new(PathBuf::from(&base.base_root));
         state.read_file(&base_store);
-        let mod_store = if product.id != base.id {
-            Some(KeyFileStore::new(PathBuf::from(&product.base_root)))
-        } else {
-            None
-        };
-        if let Some(mod_store) = &mod_store {
-            state.append_file(mod_store);
+        if let Some(store) = &mod_store {
+            state.append_file(store);
         }
-        let game_directory = if product.id == base.id {
+        let game_directory = if mod_store.is_none() {
             String::new()
         } else {
-            let name = product
-                .content_directory
-                .rsplit('/')
-                .next()
-                .unwrap_or(&product.content_directory)
-                .to_string();
-            name
+            path_basename(&product.content_directory)
         };
         let profile = ApplicationKeyProfile::new(
             game_directory,
             demo_restricted,
             state,
-            PathBuf::from(base.base_root.clone()),
+            base_store,
+            mod_store,
             modified,
         );
-        // The mod store file is folded into the state above; saves go to
-        // the base store (the TS mod-store write is `16` offset on the same
-        // state, already loaded).
-        let _ = mod_store;
         Ok(Some(profile))
     }
 
