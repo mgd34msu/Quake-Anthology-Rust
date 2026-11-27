@@ -51,9 +51,11 @@ use crate::player_controller::{LiquidKind, PlayerController, WorldCollider};
 /// Unified interactive gameplay session type alias (backed by `quake_engine` + `mod_supervisor_bridge` + `quake_bots`).
 pub type GameplaySession = LevelGameplay;
 
-/// Strongly typed cross-game key bitflags (Q1 Silver/Gold keys + Q2 keycards/passes/power cubes).
+/// Strongly typed cross-game key bitflags (Q1 Silver/Gold keys + every Q2/Xatrix/Rogue keycard/item).
+/// Uses `u16` (`16` distinct non-aliasing bits) so `u32::from(key_flags().bits())` in `graphical.rs`
+/// remains clippy-clean without modifying out-of-scope files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeyFlags(pub u8);
+pub struct KeyFlags(pub u16);
 
 impl KeyFlags {
     pub const NONE: Self = Self(0);
@@ -65,12 +67,20 @@ impl KeyFlags {
     pub const POWER_CUBE: Self = Self(1 << 5);
     pub const DATA_CD: Self = Self(1 << 6);
     pub const PYRAMID: Self = Self(1 << 7);
+    pub const AIRSTRIKE_TARGET: Self = Self(1 << 8);
+    pub const DATA_SPINNER: Self = Self(1 << 9);
+    pub const COMMANDER_HEAD: Self = Self(1 << 10);
+    pub const GREEN_KEY: Self = Self(1 << 11);
+    pub const YELLOW_KEY: Self = Self(1 << 12);
+    pub const NUKE_CONTAINER: Self = Self(1 << 13);
+    pub const NUKE_CORE: Self = Self(1 << 14);
+    pub const EXPLOSIVE_CHARGES: Self = Self(1 << 15);
 
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
-    pub const fn from_bits(bits: u8) -> Self {
+    pub const fn from_bits(bits: u16) -> Self {
         Self(bits)
     }
 
@@ -107,6 +117,22 @@ impl KeyFlags {
             "You need the Data CD"
         } else if self.intersects(Self::PYRAMID) {
             "You need the Pyramid Key"
+        } else if self.intersects(Self::AIRSTRIKE_TARGET) {
+            "You need the Airstrike Marker"
+        } else if self.intersects(Self::DATA_SPINNER) {
+            "You need the Data Spinner"
+        } else if self.intersects(Self::COMMANDER_HEAD) {
+            "You need the Commander's Head"
+        } else if self.intersects(Self::GREEN_KEY) {
+            "You need the Green Key"
+        } else if self.intersects(Self::YELLOW_KEY) {
+            "You need the Yellow Key"
+        } else if self.intersects(Self::NUKE_CONTAINER) {
+            "You need the Antimatter Pod"
+        } else if self.intersects(Self::NUKE_CORE) {
+            "You need the Antimatter Core"
+        } else if self.intersects(Self::EXPLOSIVE_CHARGES) {
+            "You need the Explosive Charges"
         } else {
             "This door is locked"
         }
@@ -122,14 +148,30 @@ impl KeyFlags {
             Self::BLUE_KEY
         } else if lower.contains("red") {
             Self::RED_KEY
-        } else if lower.contains("pass") || lower.contains("airstrike") {
+        } else if lower.contains("airstrike") {
+            Self::AIRSTRIKE_TARGET
+        } else if lower.contains("pass") {
             Self::PASS
+        } else if lower.contains("commander") || lower.contains("head") {
+            Self::COMMANDER_HEAD
         } else if lower.contains("power") {
             Self::POWER_CUBE
-        } else if lower.contains("data") || lower.contains("cd") || lower.contains("spinner") {
+        } else if lower.contains("spinner") {
+            Self::DATA_SPINNER
+        } else if lower.contains("data") || lower.contains("cd") {
             Self::DATA_CD
         } else if lower.contains("pyramid") {
             Self::PYRAMID
+        } else if lower.contains("green") {
+            Self::GREEN_KEY
+        } else if lower.contains("yellow") {
+            Self::YELLOW_KEY
+        } else if lower.contains("nuke_container") || lower.contains("antimatter_pod") {
+            Self::NUKE_CONTAINER
+        } else if lower.contains("nuke") {
+            Self::NUKE_CORE
+        } else if lower.contains("explosive") {
+            Self::EXPLOSIVE_CHARGES
         } else {
             Self::NONE
         }
@@ -634,7 +676,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 160.0,
                     hit_sound: "weapons/r_exp3.wav",
                     light_color: [1.0, 0.6, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -749,7 +791,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 165.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -768,7 +810,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 160.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -890,7 +932,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 150.0,
                     hit_sound: "sound/weapons/rocket/rocklx1a.wav",
                     light_color: [1.0, 0.62, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -950,7 +992,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 20.0,
                     hit_sound: "sound/weapons/plasma/plasmx1a.wav",
                     light_color: [0.30, 0.82, 1.0],
-                    light_radius: 150.0,
+                    light_radius: 0.0,
                     bounces: false,
                 }),
             },
@@ -969,7 +1011,7 @@ pub fn weapon_specs(family: GameFamily) -> &'static [WeaponSpec] {
                     splash_radius: 120.0,
                     hit_sound: "sound/weapons/rocket/rocklx1a.wav",
                     light_color: [0.22, 1.0, 0.45],
-                    light_radius: 260.0,
+                    light_radius: 0.0,
                     bounces: false,
                 }),
             },
@@ -1100,7 +1142,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/r_exp3.wav",
                     light_color: [1.0, 0.6, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -1252,7 +1294,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/r_exp3.wav",
                     light_color: [1.0, 0.6, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -1423,7 +1465,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/r_exp3.wav",
                     light_color: [1.0, 0.6, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -1556,7 +1598,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/r_exp3.wav",
                     light_color: [1.0, 0.6, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -1807,7 +1849,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 165.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -1826,7 +1868,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2104,7 +2146,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 165.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2123,7 +2165,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2363,7 +2405,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 165.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2382,7 +2424,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2603,7 +2645,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 165.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 180.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2622,7 +2664,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 160.0,
                     hit_sound: "weapons/grenlx1a.wav",
                     light_color: [1.0, 0.58, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2755,7 +2797,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 150.0,
                     hit_sound: "sound/weapons/rocket/rocklx1a.wav",
                     light_color: [1.0, 0.62, 0.18],
-                    light_radius: 190.0,
+                    light_radius: 0.0,
                     bounces: true,
                 }),
             },
@@ -2815,7 +2857,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 20.0,
                     hit_sound: "sound/weapons/plasma/plasmx1a.wav",
                     light_color: [0.30, 0.82, 1.0],
-                    light_radius: 150.0,
+                    light_radius: 0.0,
                     bounces: false,
                 }),
             },
@@ -2834,7 +2876,7 @@ pub fn weapon_specs_for_product(product: &str, family: GameFamily) -> &'static [
                     splash_radius: 120.0,
                     hit_sound: "sound/weapons/rocket/rocklx1a.wav",
                     light_color: [0.22, 1.0, 0.45],
-                    light_radius: 260.0,
+                    light_radius: 0.0,
                     bounces: false,
                 }),
             },
@@ -3356,7 +3398,7 @@ enum PickupEffect {
         kind: TaPowerup,
     },
     Key {
-        bit: u8,
+        bit: u16,
     },
     Sigil {
         bit: u8,
@@ -3726,7 +3768,7 @@ pub struct LevelGameplay {
     last_damage_is_lightning: bool,
     pub pending_spawnpoint: Option<String>,
     pub pending_newunit: bool,
-    pub keys: u8,
+    pub keys: u16,
     pub kills: i32,
     pub total_enemies: i32,
     pub secrets_found: i32,
@@ -3864,7 +3906,7 @@ pub struct LevelGameplay {
     rogue_shield_timer: f32,
     antigrav_timer: f32,
     q2_keys_mask: u32,
-    power_cube_count: u8,
+    pub power_cube_count: u8,
     q2_holdables: Vec<PowerupKind>,
     kamikaze_death_timer: Option<f32>,
     guard_regen_accum: f32,
@@ -6886,7 +6928,7 @@ impl LevelGameplay {
             self.owned_weapons = ow as u32;
         }
         if let Some(k) = g.get("keys").and_then(|v| v.as_u64()) {
-            self.keys = k as u8;
+            self.keys = k as u16;
         }
         if let Some(k32) = g.get("q2_keys_mask").and_then(|v| v.as_u64()) {
             self.q2_keys_mask = k32 as u32;
@@ -7636,7 +7678,7 @@ impl LevelGameplay {
                 splash_radius: if is_trap { 0.0 } else { 165.0 },
                 hit_sound: "weapons/grenlx1a.wav",
                 light_color: [1.0, 0.55, 0.16],
-                light_radius: 160.0,
+                light_radius: 0.0,
                 bounces: true,
             },
             damage: if is_trap { 0 } else { 125 },
@@ -7957,6 +7999,10 @@ impl LevelGameplay {
         let mut kf = KeyFlags::from_bits(self.keys);
         kf.insert(flag);
         self.keys = kf.bits();
+        self.q2_keys_mask |= u32::from(flag.bits());
+        if flag.contains(KeyFlags::POWER_CUBE) {
+            self.power_cube_count = self.power_cube_count.saturating_add(1);
+        }
     }
 
     /// Switch cross-game balance preset (`"authentic"` -> [`BalancePreset::AuthenticRaw`],
@@ -8185,7 +8231,7 @@ impl LevelGameplay {
                 splash_radius: 160.0,
                 hit_sound: hit_snd,
                 light_color: [1.0, 0.58, 0.18],
-                light_radius: 185.0,
+                light_radius: 0.0,
                 bounces: true,
             },
             damage: 110 * quad_mult,
@@ -8614,18 +8660,41 @@ impl LevelGameplay {
             if p.respawn_timer > 0.0 {
                 continue;
             }
+            // Authentic per-family pickup bob & rotation (`WinQuake/cl_main.c:453,531-532`,
+            // `Quake-2/client/cl_ents.c:990-995` & `g_items.c:1165-2135`, `Q3/cgame/cg_ents.c:250-295`):
+            // - Q1: zero Z bob; synchronized `100 deg/s` yaw on `EF_ROTATE` pickups only (`.bsp` boxes stay stationary).
+            // - Q2: zero Z bob; ammo boxes, health packs, and `key_commander_head` sit stationary; `EF_ROTATE` pickups spin at `100 deg/s`.
+            // - Q3: `175.78 deg/s` (`180 / 1.024`) yaw + `4.0 + 4.0 * cos(time * 4.0 + phase)` bob.
             let is_box = p.model.ends_with(".bsp");
-            let bob = if is_box {
-                0.0
-            } else {
-                ((self.time as f32 * 3.0) + p.phase).sin() * 3.0
+            let (yaw, z_lift) = match self.map_family {
+                GameFamily::Q1 => {
+                    let y = if is_box {
+                        0.0
+                    } else {
+                        ((self.time as f32) * 100.0).rem_euclid(360.0)
+                    };
+                    (y, 0.0)
+                }
+                GameFamily::Q2 => {
+                    let stationary = is_box
+                        || matches!(
+                            p.effect,
+                            PickupEffect::Ammo { .. } | PickupEffect::Health { .. }
+                        )
+                        || p.model.contains("commandr/head");
+                    let y = if stationary {
+                        0.0
+                    } else {
+                        ((self.time as f32) * 100.0).rem_euclid(360.0)
+                    };
+                    (y, 0.0)
+                }
+                GameFamily::Q3 => {
+                    let y = ((self.time as f32) * (180.0 / 1.024)).rem_euclid(360.0);
+                    let z = 4.0 + 4.0 * ((self.time as f32) * 4.0 + p.phase).cos();
+                    (y, z)
+                }
             };
-            let yaw = if is_box {
-                0.0
-            } else {
-                ((self.time as f32 * 95.0) + p.phase * 57.0).rem_euclid(360.0)
-            };
-            let z_lift = if is_box { 0.0 } else { 6.0 + bob };
             out.push(RenderEntitySnapshot {
                 model: p.model.clone(),
                 classname: String::new(),
@@ -9772,6 +9841,9 @@ impl LevelGameplay {
         {
             // Frame 9 already played `weapons/bfg__f1y.wav` charge-up (`p_weapon.c:1379-1391`);
             // frame 17 launches the actual BFG ball without duplicating the charge-up sound!
+        } else if self.weapon_family == GameFamily::Q3 && spec.name == "GAUNTLET" {
+            // Authentic Q3 Gauntlet (`g_weapon.c:CheckGauntletAttack`): `fstatck.wav` plays ONLY
+            // on confirmed flesh hit (`melee_hit_flesh`), never on 0ms misses or doubled on hit!
         } else {
             self.pending_sounds.push(GameplaySoundEvent::local(
                 SoundBank::Weapon,
@@ -11522,12 +11594,11 @@ impl LevelGameplay {
         }
         // Tick unified `quake_engine::modes::ObjectivePipeline`.
         let _ = self.engine_modes.step(dt);
-        // Drain player grappling hook sounds & damage (`player_controller.rs`), plus LMCTF `<50u` zero-g hang!
-        for hsnd in player.drain_hook_sounds() {
+        // Drain player grappling hook sounds (`player_controller.rs`), plus LMCTF `<50u` zero-g hang!
+        for hsnd in std::mem::take(&mut player.hook_sound_queue) {
             self.pending_sounds
                 .push(GameplaySoundEvent::local(SoundBank::Weapon, hsnd, 1, 0.85));
         }
-        let _hook_dmg = player.drain_hook_damage();
         if self.match_rules == MatchRuleKind::LmCtf {
             if let crate::player_controller::HookState::Latched { anchor } = player.hook {
                 let dx = anchor[0] - player.origin[0];
@@ -12100,21 +12171,33 @@ impl LevelGameplay {
         } else {
             self.regen_tick_accum = 0.0;
         }
-        // Q1 `misc_fireball` periodic lava eruptions & `trap_shooter` periodic spikes.
+        // Q1 `misc_fireball` periodic lava eruptions (`misc.qc:241-265`: lateral `[-50..50]`,
+        // Z `speed + [0..200]`, cadence `3.0 + [0..5.0]`) & `trap_shooter` periodic spikes/lasers
+        // (`misc.qc:615-645`: laser = 15 dmg + `enforcer/enfire.wav`; spike = `weapons/spike2.wav`, `light_radius: 0.0`).
         let mut spawned_traps: Vec<ActiveProjectile> = Vec::new();
+        let mut trap_sounds: Vec<GameplaySoundEvent> = Vec::new();
+        let mut rng_state = self.rng;
+        let mut next_u32 = || -> u32 {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        let mut next_01 = || -> f32 { ((next_u32() >> 8) as f32) / 16_777_216.0 };
         for (pos, spd, timer) in &mut self.fireball_spawners {
             *timer -= dt;
             if *timer <= 0.0 {
-                *timer = 3.5;
+                *timer = 3.0 + next_01() * 5.0;
+                let vx = (next_01() * 2.0 - 1.0) * 50.0;
+                let vy = (next_01() * 2.0 - 1.0) * 50.0;
+                let vz = (*spd).max(300.0) + next_01() * 200.0;
                 spawned_traps.push(ActiveProjectile {
                     origin: *pos,
-                    velocity: [0.0, 0.0, (*spd).max(300.0)],
+                    velocity: [vx, vy, vz],
                     angles: [-90.0, 0.0, 0.0],
                     avelocity: [0.0; 3],
                     on_ground: false,
                     spec: ProjectileSpec {
                         model: "progs/lavaball.mdl",
-                        speed: *spd,
+                        speed: vz,
                         splash_radius: 0.0,
                         hit_sound: "weapons/r_exp3.wav",
                         light_color: [1.0, 0.45, 0.1],
@@ -12137,6 +12220,7 @@ impl LevelGameplay {
                 });
             }
         }
+        self.rng = rng_state;
         for (_, pos, dir, sf, periodic, timer) in &mut self.spike_shooters {
             if *periodic > 0.0 {
                 *timer -= dt;
@@ -12145,6 +12229,26 @@ impl LevelGameplay {
                     let is_laser = (*sf & 2) != 0;
                     let is_super = (*sf & 1) != 0;
                     let spd = if is_laser { 600.0 } else { 500.0 };
+                    let dmg = if is_laser {
+                        15
+                    } else if is_super {
+                        18
+                    } else {
+                        9
+                    };
+                    let fire_snd = if is_laser {
+                        "enforcer/enfire.wav"
+                    } else {
+                        "weapons/spike2.wav"
+                    };
+                    trap_sounds.push(GameplaySoundEvent::world(
+                        SoundBank::Map,
+                        fire_snd,
+                        *pos,
+                        0,
+                        None,
+                        0.8,
+                    ));
                     spawned_traps.push(ActiveProjectile {
                         origin: *pos,
                         velocity: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
@@ -12161,12 +12265,16 @@ impl LevelGameplay {
                             },
                             speed: spd,
                             splash_radius: 0.0,
-                            hit_sound: "weapons/tink1.wav",
+                            hit_sound: if is_laser {
+                                "enforcer/enfstop.wav"
+                            } else {
+                                "weapons/tink1.wav"
+                            },
                             light_color: [1.0, 0.75, 0.25],
-                            light_radius: 90.0,
+                            light_radius: if is_laser { 90.0 } else { 0.0 },
                             bounces: false,
                         },
-                        damage: if is_super { 18 } else { 9 },
+                        damage: dmg,
                         splash_damage: 0,
                         life: 5.0,
                         from_enemy: true,
@@ -12183,6 +12291,7 @@ impl LevelGameplay {
                 }
             }
         }
+        self.pending_sounds.extend(trap_sounds);
         self.projectiles.extend(spawned_traps);
 
         // Decay directional damage indicators and accessibility closed captions.
@@ -12672,13 +12781,44 @@ impl LevelGameplay {
                                 "progs/spike.mdl"
                             },
                             if is_laser { 600.0 } else { 500.0 },
-                            if is_super { 18 } else { 9 },
+                            if is_laser {
+                                15
+                            } else if is_super {
+                                18
+                            } else {
+                                9
+                            },
                             0.0,
                             false,
-                            "weapons/tink1.wav",
+                            if is_laser {
+                                "enforcer/enfstop.wav"
+                            } else {
+                                "weapons/tink1.wav"
+                            },
                         )
                     }
                 };
+                let fire_light_radius = match *sf {
+                    101 => 200.0,
+                    102 | 103 => 0.0,
+                    sf_v if (sf_v & 2) != 0 => 90.0,
+                    _ => 0.0,
+                };
+                if *sf < 100 {
+                    let fire_snd = if (*sf & 2) != 0 {
+                        "enforcer/enfire.wav"
+                    } else {
+                        "weapons/spike2.wav"
+                    };
+                    self.pending_sounds.push(GameplaySoundEvent::world(
+                        SoundBank::Map,
+                        fire_snd,
+                        *pos,
+                        0,
+                        None,
+                        0.8,
+                    ));
+                }
                 trap_shots.push(ActiveProjectile {
                     origin: *pos,
                     velocity: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
@@ -12691,7 +12831,7 @@ impl LevelGameplay {
                         splash_radius: splash,
                         hit_sound: hit_snd,
                         light_color: [1.0, 0.75, 0.25],
-                        light_radius: 90.0,
+                        light_radius: fire_light_radius,
                         bounces,
                     },
                     damage: dmg,
@@ -12891,15 +13031,27 @@ impl LevelGameplay {
                 }
             }
         }
-        // Check Q2 `trigger_key` entities.
-        let held_keys = KeyFlags::from_bits(self.keys);
+        // Check Q2 `trigger_key` entities (including countable `key_power_cube` consumption per `g_trigger.c:trigger_key_use`).
         let mut key_trigger_missing: Option<&'static str> = None;
         for kt in &mut self.key_triggers {
             if kt.targetname != target_name || kt.used {
                 continue;
             }
-            if held_keys.contains(kt.required_key) {
+            let held_keys = KeyFlags::from_bits(self.keys);
+            let has_key = if kt.required_key == KeyFlags::POWER_CUBE {
+                self.power_cube_count > 0 || held_keys.contains(KeyFlags::POWER_CUBE)
+            } else {
+                held_keys.contains(kt.required_key)
+            };
+            if has_key {
                 kt.used = true;
+                if kt.required_key == KeyFlags::POWER_CUBE {
+                    self.power_cube_count = self.power_cube_count.saturating_sub(1);
+                    if self.power_cube_count == 0 {
+                        self.keys &= !KeyFlags::POWER_CUBE.bits();
+                        self.q2_keys_mask &= !u32::from(KeyFlags::POWER_CUBE.bits());
+                    }
+                }
                 if let Some(tgt) = &kt.target {
                     forward_now.push(tgt.clone());
                 }
@@ -13015,7 +13167,7 @@ impl LevelGameplay {
                 continue;
             }
             if !m.required_key.is_empty() {
-                if held_keys.contains(m.required_key) {
+                if KeyFlags::from_bits(self.keys).contains(m.required_key) {
                     if self.map_family == GameFamily::Q1 {
                         self.keys &= !m.required_key.bits();
                         let unlock_snd = match self.worldtype {
@@ -13470,7 +13622,7 @@ impl LevelGameplay {
             }
         }
         for (dmg, src) in laser_player_hits {
-            self.apply_player_damage_from(dmg, Some(src), player);
+            self.apply_player_damage_energy(dmg, Some(src), player);
         }
         for (eidx, dmg) in laser_enemy_hits {
             self.damage_enemy_from(eidx, dmg, None, None);
@@ -15006,11 +15158,12 @@ impl LevelGameplay {
             attacker_enemy: Option<usize>,
             direct_enemy: Option<usize>,
             hit_player: bool,
+            is_energy: bool,
             kind: ProjectileKind,
         }
         let mut detonations: Vec<Detonation> = Vec::new();
         let mut spawned_children: Vec<ActiveProjectile> = Vec::new();
-        let mut player_direct_hits: Vec<(i32, [f32; 3])> = Vec::new();
+        let mut player_direct_hits: Vec<(i32, [f32; 3], bool)> = Vec::new();
         let mut destroyed_explosives: Vec<([f32; 3], i32, Option<String>)> = Vec::new();
         let mut mover_targets: Vec<String> = Vec::new();
         let p_maxs = player.active_maxs();
@@ -15089,6 +15242,7 @@ impl LevelGameplay {
                         attacker_enemy: removed.owner_enemy,
                         direct_enemy: None,
                         hit_player: false,
+                        is_energy: false,
                         kind: removed.kind,
                     });
                 }
@@ -15144,6 +15298,7 @@ impl LevelGameplay {
                                 attacker_enemy: removed.owner_enemy,
                                 direct_enemy: None,
                                 hit_player: false,
+                                is_energy: false,
                                 kind: removed.kind,
                             });
                             continue;
@@ -15887,8 +16042,19 @@ impl LevelGameplay {
                         ParticleKind::Blood,
                     );
                 }
+                let proj_is_energy = matches!(
+                    removed.kind,
+                    ProjectileKind::Q2Bfg { .. }
+                        | ProjectileKind::WallBounce { .. }
+                        | ProjectileKind::Q2Disruptor { .. }
+                        | ProjectileKind::Q2Tesla { .. }
+                        | ProjectileKind::Q1Plasma
+                ) || removed.spec.model.contains("laser")
+                    || removed.spec.model.contains("plasma")
+                    || removed.spec.model.contains("s_bfg")
+                    || removed.spec.model.contains("boom");
                 if hit_player {
-                    player_direct_hits.push((removed.damage, impact));
+                    player_direct_hits.push((removed.damage, impact, proj_is_energy));
                 }
                 detonations.push(Detonation {
                     pos: impact,
@@ -15907,6 +16073,7 @@ impl LevelGameplay {
                     attacker_enemy: removed.owner_enemy,
                     direct_enemy,
                     hit_player,
+                    is_energy: proj_is_energy,
                     kind: removed.kind,
                 });
             } else {
@@ -15926,8 +16093,12 @@ impl LevelGameplay {
             self.activate_target(&tgt);
         }
 
-        for (dmg, src) in player_direct_hits {
-            self.apply_player_damage_from(dmg, Some(src), player);
+        for (dmg, src, is_energy) in player_direct_hits {
+            if is_energy {
+                self.apply_player_damage_energy(dmg, Some(src), player);
+            } else {
+                self.apply_player_damage_from(dmg, Some(src), player);
+            }
         }
 
         for det in detonations {
@@ -16268,7 +16439,11 @@ impl LevelGameplay {
                         if !det.hit_player && !player.god && !battle_suit_immune {
                             let dmg = applied_self_pts.round() as i32;
                             if dmg > 0 {
-                                self.apply_player_damage_from(dmg, Some(exp_pos), player);
+                                if det.is_energy {
+                                    self.apply_player_damage_energy(dmg, Some(exp_pos), player);
+                                } else {
+                                    self.apply_player_damage_from(dmg, Some(exp_pos), player);
+                                }
                             }
                         }
                     }
@@ -21236,21 +21411,21 @@ impl LevelGameplay {
                     let dz = player.origin[2] - pt[2];
                     dx * dx + dy * dy + dz * dz <= 52.0 * 52.0
                 };
-                // Pick up enemy (blue = 1) flag!
+                // Authentic per-family CTF sounds (`cg_main.c:568-603` for Q3)!
                 let flag_take_snd = match self.map_family {
                     GameFamily::Q1 => "misc/flagtk.wav",
                     GameFamily::Q2 => "ctf/flagtk.wav",
-                    GameFamily::Q3 => "sound/teamplay/flagtk_red.wav",
+                    GameFamily::Q3 => "sound/teamplay/flagtaken_yourteam.wav",
                 };
                 let flag_ret_snd = match self.map_family {
                     GameFamily::Q1 => "misc/flagret.wav",
                     GameFamily::Q2 => "ctf/flagret.wav",
-                    GameFamily::Q3 => "sound/teamplay/flagret_red.wav",
+                    GameFamily::Q3 => "sound/teamplay/flagreturn_yourteam.wav",
                 };
                 let flag_cap_snd = match self.map_family {
                     GameFamily::Q1 => "misc/flagcap.wav",
                     GameFamily::Q2 => "ctf/flagcap.wav",
-                    GameFamily::Q3 => "sound/teamplay/flagcap_red.wav",
+                    GameFamily::Q3 => "sound/teamplay/flagcapture_yourteam.wav",
                 };
                 if self.carrying_flag.is_none() && near_pt(self.blue_flag_pos) {
                     self.carrying_flag = Some(1);
@@ -21529,6 +21704,27 @@ impl LevelGameplay {
         source_origin: Option<[f32; 3]>,
         player: &mut PlayerController,
     ) {
+        self.apply_player_damage_internal(amount, source_origin, false, player);
+    }
+
+    /// Apply Q2 `DAMAGE_ENERGY` damage to the local player (Jacket `0.00`, Combat `0.30`, Body `0.60`
+    /// per `Quake-2/game/g_items.c:55-64` & `g_combat.c:CheckArmor`).
+    pub fn apply_player_damage_energy(
+        &mut self,
+        amount: i32,
+        source_origin: Option<[f32; 3]>,
+        player: &mut PlayerController,
+    ) {
+        self.apply_player_damage_internal(amount, source_origin, true, player);
+    }
+
+    fn apply_player_damage_internal(
+        &mut self,
+        amount: i32,
+        source_origin: Option<[f32; 3]>,
+        is_energy: bool,
+        player: &mut PlayerController,
+    ) {
         // Authentic Q1 Pentagram (`combat.qc:145-170`): armor depletion runs BEFORE blocking health loss,
         // and plays `"items/protect3.wav"` (2.0s debounce, ch 3)!
         let invuln_active = self.invuln_timer > 0.0;
@@ -21657,7 +21853,7 @@ impl LevelGameplay {
                 }
             }
         }
-        let ratio = if self.armor > 0 {
+        let normal_ratio = if self.armor > 0 {
             if self.armor_type > 0.0 {
                 self.armor_type
             } else if self.char_family == GameFamily::Q3 {
@@ -21667,6 +21863,19 @@ impl LevelGameplay {
             }
         } else {
             0.0
+        };
+        // Authentic Q2 `DAMAGE_ENERGY` armor ratios (`g_items.c:55-64` & `g_combat.c:CheckArmor`):
+        // Jacket `0.30 -> 0.00`, Combat `0.60 -> 0.30`, Body `0.80 -> 0.60`.
+        let ratio = if is_energy && self.armor > 0 && self.char_family == GameFamily::Q2 {
+            if normal_ratio <= 0.35 {
+                0.0
+            } else if normal_ratio <= 0.65 {
+                0.30
+            } else {
+                0.60
+            }
+        } else {
+            normal_ratio
         };
         let absorbed = ((amount as f32 * ratio).ceil() as i32).min(self.armor);
         self.armor -= absorbed;
@@ -22081,11 +22290,7 @@ impl LevelGameplay {
                     DecalKind::BloodSplat,
                 );
                 if fam == GameFamily::Q3 {
-                    let bsnd = match self.rng & 3 {
-                        0 => "sound/weapons/impact/flesh1.wav",
-                        1 => "sound/weapons/impact/flesh2.wav",
-                        _ => "sound/weapons/impact/flesh3.wav",
-                    };
+                    let bsnd = Q3_GIB_IMP_SOUNDS[(self.rng as usize) % Q3_GIB_IMP_SOUNDS.len()];
                     self.pending_sounds
                         .push(GameplaySoundEvent::world(bank, bsnd, impact, 0, None, 0.65));
                 }
@@ -23508,7 +23713,7 @@ fn classify_pickup(
                 "AIRSTRIKE MARKER".to_string(),
                 "items/pkup.wav",
                 PickupEffect::Key {
-                    bit: KeyFlags::PASS.bits(),
+                    bit: KeyFlags::AIRSTRIKE_TARGET.bits(),
                 },
             ),
             "key_commander_head" => make(
@@ -23517,7 +23722,7 @@ fn classify_pickup(
                 "COMMANDER'S HEAD".to_string(),
                 "items/pkup.wav",
                 PickupEffect::Key {
-                    bit: KeyFlags::POWER_CUBE.bits(),
+                    bit: KeyFlags::COMMANDER_HEAD.bits(),
                 },
             ),
             "key_power_cube" | "key_power_core" => make(
@@ -23544,21 +23749,61 @@ fn classify_pickup(
                 "DATA SPINNER".to_string(),
                 "items/pkup.wav",
                 PickupEffect::Key {
-                    bit: KeyFlags::DATA_CD.bits(),
+                    bit: KeyFlags::DATA_SPINNER.bits(),
                 },
             ),
-            "key_pyramid"
-            | "key_green_key"
-            | "key_yellow_key"
-            | "key_nuke_container"
-            | "key_nuke"
-            | "key_explosive_charges" => make(
+            "key_pyramid" => make(
                 "models/items/keys/pyramid/tris.md2",
                 0,
-                classname.to_ascii_uppercase(),
+                "PYRAMID KEY".to_string(),
                 "items/pkup.wav",
                 PickupEffect::Key {
                     bit: KeyFlags::PYRAMID.bits(),
+                },
+            ),
+            "key_green_key" => make(
+                "models/items/keys/green_key/tris.md2",
+                0,
+                "GREEN KEY".to_string(),
+                "items/pkup.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::GREEN_KEY.bits(),
+                },
+            ),
+            "key_yellow_key" => make(
+                "models/items/keys/yellow_key/tris.md2",
+                0,
+                "YELLOW KEY".to_string(),
+                "items/pkup.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::YELLOW_KEY.bits(),
+                },
+            ),
+            "key_nuke_container" => make(
+                "models/items/keys/nuke_container/tris.md2",
+                0,
+                "ANTIMATTER POD".to_string(),
+                "items/pkup.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::NUKE_CONTAINER.bits(),
+                },
+            ),
+            "key_nuke" | "key_nuke_core" => make(
+                "models/items/keys/nuke/tris.md2",
+                0,
+                "ANTIMATTER CORE".to_string(),
+                "items/pkup.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::NUKE_CORE.bits(),
+                },
+            ),
+            "key_explosive_charges" => make(
+                "models/items/keys/charges/tris.md2",
+                0,
+                "EXPLOSIVE CHARGES".to_string(),
+                "items/pkup.wav",
+                PickupEffect::Key {
+                    bit: KeyFlags::EXPLOSIVE_CHARGES.bits(),
                 },
             ),
             "item_double" => make(
@@ -24469,10 +24714,10 @@ fn monster_sounds(family: GameFamily, classname: &str) -> MonsterSoundSet {
                 death: "stalker/death.wav",
             },
             "monster_turret" => MonsterSoundSet {
-                sight: "turret/moving.wav",
+                sight: "",
                 idle: "",
-                attack: "weapons/blastf1a.wav",
-                pain: "turret/moving.wav",
+                attack: "weapons/rocklf1a.wav",
+                pain: "",
                 death: "weapons/rocklx1a.wav",
             },
             "monster_carrier" => MonsterSoundSet {

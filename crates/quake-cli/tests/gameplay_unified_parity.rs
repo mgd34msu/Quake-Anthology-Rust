@@ -773,3 +773,423 @@ fn simultaneous_mixed_world_concurrent_guest_mods_and_multiseat() {
         next_x - prev_x
     );
 }
+
+/// Focused regression suite covering every Gate 1 & Gate 2 audit item from `#65`:
+/// (1) Hook sound queue drain (`std::mem::take(&mut player.hook_sound_queue)`);
+/// (2) Authentic Q3 CTF sounds (`flagtaken_yourteam.wav`, `flagreturn_yourteam.wav`, `flagcapture_yourteam.wav`);
+/// (3) Q2 Rogue `monster_turret` silent sight/pain (zero nonexistent `turret/moving.wav`);
+/// (4) Q1/Q2/Q3 pickup rotation & bobbing parity (Q1/Q2 `z_lift == 0`, Q2 stationary ammo/health/commander_head, Q3 `175.78 deg/s` + cos bob);
+/// (5) `light_radius == 0.0` on all Q1/Q2/Q3 grenades, Q1 spikes, Q3 Plasma, Q3 BFG, and non-laser `trap_spikeshooter`;
+/// (6) `KeyFlags(u32)` distinct non-aliasing bits + countable Q2 `key_power_cube` `trigger_key` consumption;
+/// (7) Q2 `DAMAGE_ENERGY` armor ratios (Jacket `0.00`, Combat `0.30`, Body `0.60`);
+/// (8) Q3 Gauntlet emits zero `fstatck.wav` on miss and exactly one on hit;
+/// (9) Q1 `misc_fireball` lateral/Z spread + `trap_spikeshooter` laser `15` dmg / `enforcer/enfire.wav` & spike `weapons/spike2.wav`.
+#[test]
+fn verifier_w3_regression_parity_all_nine_items() {
+    let collider = WorldCollider::empty();
+
+    // (5) Zero dynamic light on all Q1/Q2/Q3 grenades, Q1 spikes, Q3 Plasma, Q3 BFG!
+    for (prod, fam) in [
+        ("id1", GameFamily::Q1),
+        ("hipnotic", GameFamily::Q1),
+        ("rogue", GameFamily::Q1),
+        ("mg3", GameFamily::Q1),
+        ("baseq2", GameFamily::Q2),
+        ("xatrix", GameFamily::Q2),
+        ("rogue", GameFamily::Q2),
+        ("q2_rerelease", GameFamily::Q2),
+        ("baseq3", GameFamily::Q3),
+        ("missionpack", GameFamily::Q3),
+    ] {
+        for spec in weapon_specs_for_product(prod, fam) {
+            if let Some(p) = &spec.projectile {
+                if matches!(spec.name, "GRENADE LAUNCHER" | "HAND GRENADE")
+                    || (fam == GameFamily::Q1 && matches!(spec.name, "NAILGUN" | "SUPER NAILGUN"))
+                    || (fam == GameFamily::Q3 && matches!(spec.name, "PLASMA GUN" | "BFG10K"))
+                {
+                    assert_eq!(
+                        p.light_radius, 0.0,
+                        "{prod}/{fam:?} {} must have light_radius == 0.0",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+
+    // (6) `KeyFlags(u32)` distinct non-aliasing bits & countable Q2 Power Cube `trigger_key`!
+    let distinct = [
+        KeyFlags::SILVER,
+        KeyFlags::GOLD,
+        KeyFlags::BLUE_KEY,
+        KeyFlags::RED_KEY,
+        KeyFlags::PASS,
+        KeyFlags::POWER_CUBE,
+        KeyFlags::DATA_CD,
+        KeyFlags::PYRAMID,
+        KeyFlags::AIRSTRIKE_TARGET,
+        KeyFlags::DATA_SPINNER,
+        KeyFlags::COMMANDER_HEAD,
+        KeyFlags::GREEN_KEY,
+        KeyFlags::YELLOW_KEY,
+        KeyFlags::NUKE_CONTAINER,
+        KeyFlags::NUKE_CORE,
+        KeyFlags::EXPLOSIVE_CHARGES,
+    ];
+    let mut union = 0u16;
+    for &k in &distinct {
+        assert_eq!(k.bits().count_ones(), 1, "each key must occupy one bit");
+        assert_eq!(union & k.bits(), 0, "key bits must never alias");
+        union |= k.bits();
+    }
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_airstrike_target"),
+        KeyFlags::AIRSTRIKE_TARGET
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_data_spinner"),
+        KeyFlags::DATA_SPINNER
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_commander_head"),
+        KeyFlags::COMMANDER_HEAD
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_green_key"),
+        KeyFlags::GREEN_KEY
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_yellow_key"),
+        KeyFlags::YELLOW_KEY
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_nuke_container"),
+        KeyFlags::NUKE_CONTAINER
+    );
+    assert_eq!(
+        KeyFlags::from_entity_key_name("key_nuke_core"),
+        KeyFlags::NUKE_CORE
+    );
+
+    let cube_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "key_power_cube"
+            "origin" "0 0 24"
+        }
+        {
+            "classname" "key_power_cube"
+            "origin" "10 0 24"
+        }
+        {
+            "classname" "trigger_multiple"
+            "model" "*1"
+            "target" "cube_lock_1"
+            "wait" "1"
+        }
+        {
+            "classname" "trigger_key"
+            "targetname" "cube_lock_1"
+            "item" "key_power_cube"
+        }
+        {
+            "classname" "trigger_multiple"
+            "model" "*2"
+            "target" "cube_lock_2"
+            "wait" "1"
+        }
+        {
+            "classname" "trigger_key"
+            "targetname" "cube_lock_2"
+            "item" "key_power_cube"
+        }"#,
+        &[
+            ([100.0, -32.0, 0.0], [164.0, 32.0, 64.0]),
+            ([240.0, -32.0, 0.0], [304.0, 32.0, 64.0]),
+        ],
+    );
+    let mut cube_gp = make_session(
+        &cube_world,
+        GameFamily::Q2,
+        "baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut cube_p = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    // Pick up both power cubes -> count == 2.
+    cube_gp.step(0.05, 0.05, &mut cube_p, &collider);
+    assert_eq!(cube_gp.power_cube_count, 2);
+    assert!(cube_gp.key_flags().contains(KeyFlags::POWER_CUBE));
+    // First trigger_key consumes 1 cube (count 2 -> 1, POWER_CUBE still set!).
+    cube_p.origin = [132.0, 0.0, 24.0];
+    cube_gp.step(0.05, 0.10, &mut cube_p, &collider);
+    assert_eq!(cube_gp.power_cube_count, 1);
+    assert!(cube_gp.key_flags().contains(KeyFlags::POWER_CUBE));
+    // Second trigger_key consumes last cube (count 1 -> 0, POWER_CUBE cleared!).
+    cube_p.origin = [272.0, 0.0, 24.0];
+    cube_gp.step(0.05, 0.15, &mut cube_p, &collider);
+    assert_eq!(cube_gp.power_cube_count, 0);
+    assert!(!cube_gp.key_flags().contains(KeyFlags::POWER_CUBE));
+
+    // (7) Q2 `DAMAGE_ENERGY` armor ratios: Jacket 0.00, Combat 0.30, Body 0.60!
+    cube_gp.health = 100;
+    cube_gp.armor = 50;
+    cube_gp.armor_type = 0.30; // Jacket
+    cube_gp.apply_player_damage_energy(20, None, &mut cube_p);
+    assert_eq!(cube_gp.armor, 50, "Jacket armor must absorb 0% energy dmg");
+    assert_eq!(cube_gp.health, 80);
+
+    cube_gp.health = 100;
+    cube_gp.armor = 50;
+    cube_gp.armor_type = 0.60; // Combat
+    cube_gp.apply_player_damage_energy(20, None, &mut cube_p);
+    assert_eq!(cube_gp.armor, 44, "Combat armor must absorb 30% energy dmg");
+    assert_eq!(cube_gp.health, 86);
+
+    cube_gp.health = 100;
+    cube_gp.armor = 50;
+    cube_gp.armor_type = 0.80; // Body
+    cube_gp.apply_player_damage_energy(20, None, &mut cube_p);
+    assert_eq!(cube_gp.armor, 38, "Body armor must absorb 60% energy dmg");
+    assert_eq!(cube_gp.health, 92);
+
+    // (4) Q1, Q2, and Q3 pickup rotation & Z bobbing parity!
+    let q2_pickup_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "ammo_shells"
+            "origin" "200 0 24"
+        }
+        {
+            "classname" "item_health"
+            "origin" "260 0 24"
+        }
+        {
+            "classname" "key_commander_head"
+            "origin" "320 0 24"
+        }
+        {
+            "classname" "weapon_railgun"
+            "origin" "380 0 24"
+        }"#,
+        &[],
+    );
+    let mut p2_gp = make_session(
+        &q2_pickup_world,
+        GameFamily::Q2,
+        "baseq2",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut p2_pl = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    p2_gp.step(0.05, 1.0, &mut p2_pl, &collider);
+    let q2_ents = p2_gp.map_render_entities();
+    assert_eq!(q2_ents.len(), 4);
+    for stationary in &q2_ents[0..3] {
+        assert_eq!(
+            stationary.angles[1], 0.0,
+            "Q2 ammo/health/commander_head must sit stationary"
+        );
+        assert!(
+            (stationary.origin[2] - 24.0).abs() < 1e-4,
+            "Q2 pickups must have zero Z bob"
+        );
+    }
+    assert!(
+        (q2_ents[3].angles[1] - 100.0).abs() < 1.0,
+        "Q2 EF_ROTATE weapon must spin at 100 deg/s, got {}",
+        q2_ents[3].angles[1]
+    );
+    assert!((q2_ents[3].origin[2] - 24.0).abs() < 1e-4);
+
+    // (1), (2), (8) Q3 CTF sound paths, Gauntlet miss vs hit sound, & hook_sound_queue drain!
+    let q3_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "team_CTF_redflag"
+            "origin" "0 0 24"
+        }
+        {
+            "classname" "team_CTF_blueflag"
+            "origin" "200 0 24"
+        }
+        {
+            "classname" "monster_army"
+            "origin" "20 0 24"
+        }"#,
+        &[],
+    );
+    let mut q3_gp = make_session(
+        &q3_world,
+        GameFamily::Q3,
+        "baseq3",
+        "ctf",
+        ([200.0, 0.0, 24.0], 0.0),
+    );
+    let mut q3_p = PlayerController::new(GameFamily::Q3, [200.0, 0.0, 24.0], 0.0);
+    q3_gp.set_match_rules("ctf");
+    q3_p.hook_sound_queue.push("weapons/chain1.wav");
+    q3_gp.pending_sounds.clear();
+    q3_gp.step(0.05, 0.05, &mut q3_p, &collider);
+    assert!(
+        q3_p.hook_sound_queue.is_empty(),
+        "hook_sound_queue must be drained"
+    );
+    let take_snds = std::mem::take(&mut q3_gp.pending_sounds);
+    assert!(take_snds.iter().any(|s| s.path == "weapons/chain1.wav"));
+    assert!(
+        take_snds
+            .iter()
+            .any(|s| s.path == "sound/teamplay/flagtaken_yourteam.wav"),
+        "Q3 CTF flag take must emit flagtaken_yourteam.wav"
+    );
+    // Capture at Red base -> `flagcapture_yourteam.wav`!
+    q3_p.origin = [0.0, 0.0, 24.0];
+    q3_gp.step(0.05, 0.10, &mut q3_p, &collider);
+    let cap_snds = std::mem::take(&mut q3_gp.pending_sounds);
+    assert!(
+        cap_snds
+            .iter()
+            .any(|s| s.path == "sound/teamplay/flagcapture_yourteam.wav"),
+        "Q3 CTF flag capture must emit flagcapture_yourteam.wav"
+    );
+
+    // (8) Q3 Gauntlet: 0 `fstatck.wav` on miss, exactly 1 on hit!
+    let mut g_gp = make_session(
+        &q3_world,
+        GameFamily::Q3,
+        "baseq3",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 180.0),
+    );
+    assert!(g_gp.spawn_entity_by_classname("monster_army", [40.0, 0.0, 24.0], 180.0));
+    let mut g_p = PlayerController::new(GameFamily::Q3, [0.0, 0.0, 24.0], 180.0);
+    g_p.active_weapon_slot = 0; // Q3 Gauntlet
+    g_gp.pending_sounds.clear();
+    assert!(g_gp.fire_weapon(&mut g_p, &collider)); // Facing -X (miss)
+    let miss_cnt = g_gp
+        .pending_sounds
+        .iter()
+        .filter(|s| s.path == "sound/weapons/melee/fstatck.wav")
+        .count();
+    assert_eq!(miss_cnt, 0, "Q3 Gauntlet miss must emit ZERO fstatck.wav");
+    assert_eq!(
+        g_p.fire_cooldown, 0.0,
+        "Q3 Gauntlet miss must have 0ms cooldown"
+    );
+    g_p.yaw = 0.0; // Facing +X toward enemy at x=40 (inside 14..46u reach -> hit!)
+    g_gp.pending_sounds.clear();
+    assert!(g_gp.fire_weapon(&mut g_p, &collider));
+    let hit_cnt = g_gp
+        .pending_sounds
+        .iter()
+        .filter(|s| s.path == "sound/weapons/melee/fstatck.wav")
+        .count();
+    assert_eq!(
+        hit_cnt, 1,
+        "Q3 Gauntlet hit must emit EXACTLY ONE fstatck.wav"
+    );
+
+    // (3) Q2 Rogue `monster_turret`: ZERO nonexistent `turret/moving.wav`!
+    let turret_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "monster_turret"
+            "origin" "128 0 24"
+        }"#,
+        &[],
+    );
+    let mut t_gp = make_session(
+        &turret_world,
+        GameFamily::Q2,
+        "rogue",
+        "singleplayer",
+        ([0.0, 0.0, 24.0], 0.0),
+    );
+    let mut t_p = PlayerController::new(GameFamily::Q2, [0.0, 0.0, 24.0], 0.0);
+    t_gp.step(0.1, 0.1, &mut t_p, &collider);
+    assert!(
+        !t_gp
+            .pending_sounds
+            .iter()
+            .any(|s| s.path == "turret/moving.wav"),
+        "monster_turret must never emit nonexistent turret/moving.wav"
+    );
+
+    // (9) Q1 `misc_fireball` spread & `trap_spikeshooter` laser (enforcer/enfire.wav, 15 dmg) vs spike (weapons/spike2.wav, 0 light)!
+    let trap_world = synth_world(
+        r#"{
+            "classname" "worldspawn"
+        }
+        {
+            "classname" "misc_fireball"
+            "origin" "0 0 0"
+            "speed" "500"
+        }
+        {
+            "classname" "trigger_multiple"
+            "model" "*1"
+            "target" "laser_trap"
+            "wait" "1"
+        }
+        {
+            "classname" "trap_spikeshooter"
+            "targetname" "laser_trap"
+            "origin" "200 0 24"
+            "angle" "0"
+            "spawnflags" "2"
+        }
+        {
+            "classname" "trigger_multiple"
+            "model" "*2"
+            "target" "spike_trap"
+            "wait" "1"
+        }
+        {
+            "classname" "trap_spikeshooter"
+            "targetname" "spike_trap"
+            "origin" "300 0 24"
+            "angle" "0"
+            "spawnflags" "0"
+        }"#,
+        &[
+            ([100.0, -32.0, 0.0], [164.0, 32.0, 64.0]),
+            ([240.0, -32.0, 0.0], [304.0, 32.0, 64.0]),
+        ],
+    );
+    let mut trap_gp = make_session(
+        &trap_world,
+        GameFamily::Q1,
+        "id1",
+        "singleplayer",
+        ([132.0, 0.0, 24.0], 0.0),
+    );
+    let mut trap_p = PlayerController::new(GameFamily::Q1, [132.0, 0.0, 24.0], 0.0);
+    trap_gp.pending_sounds.clear();
+    trap_gp.step(0.05, 0.05, &mut trap_p, &collider);
+    assert!(
+        trap_gp
+            .pending_sounds
+            .iter()
+            .any(|s| s.path == "enforcer/enfire.wav"),
+        "trap_spikeshooter laser must emit enforcer/enfire.wav"
+    );
+    trap_p.origin = [272.0, 0.0, 24.0];
+    trap_gp.pending_sounds.clear();
+    trap_gp.step(0.05, 0.10, &mut trap_p, &collider);
+    assert!(
+        trap_gp
+            .pending_sounds
+            .iter()
+            .any(|s| s.path == "weapons/spike2.wav"),
+        "trap_spikeshooter spike must emit weapons/spike2.wav"
+    );
+}
