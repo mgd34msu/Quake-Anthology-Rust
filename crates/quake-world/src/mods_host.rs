@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Session mod host services.
-//! NEEDS-LIB-REGISTRATION: crates/quake-world/src/lib.rs += pub mod mods_host;
 //!
 //! Port of the host half of `src/world/session/mods.ts`
 //! (`ModHostServices`, `ModInitialization`, and the

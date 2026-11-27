@@ -1,0 +1,12 @@
+[package]
+name = "quake-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified parametric Quake spatial, physics, and simulation engine"
+
+[dependencies]
+quake-contracts = { path = "../quake-contracts" }
+quake-core = { path = "../quake-core" }
+quake-world = { path = "../quake-world" }
+quake-movement = { path = "../quake-movement" }

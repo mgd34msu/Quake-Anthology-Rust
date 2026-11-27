@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Gameplay authority live class.
 //! Port of the `GameplayAuthority` class in

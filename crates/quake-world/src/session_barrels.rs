@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Index-barrel equivalents for `src/world/{session,actors,gameplay}/index.ts`.
-//! NEEDS-LIB-REGISTRATION: crates/quake-world/src/lib.rs += pub mod session_barrels;
 //!
 //! Rust is flat-module organized, so each TS barrel is mirrored by one
 //! submodule that re-exports the canonical Rust items under the barrel

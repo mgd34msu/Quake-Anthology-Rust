@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Movement provider factories and family selection.
-//! NEEDS-LIB-REGISTRATION: crates/quake-world/src/lib.rs += pub mod movement_providers;
 //!
 //! Port of `src/movement/*/index.ts` provider selection
 //! (`createQ1MovementProvider`, `createQwMovementProvider`,

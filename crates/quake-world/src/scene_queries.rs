@@ -259,6 +259,11 @@ impl<'a> Q1SceneQueries<'a> {
             };
             envelope = swept_bounds(&missile);
         }
+        let pass_owner = query.pass_actor.as_ref().and_then(|actor| {
+            self.spatial
+                .get(actor)
+                .and_then(|linked| linked.collision.owner.clone())
+        });
         let pass_state_sized = query.pass_actor.as_ref().and_then(|actor| {
             self.spatial.get(actor).map(|linked| {
                 let bounds = linked.body.state.bounds;
@@ -287,6 +292,11 @@ impl<'a> Q1SceneQueries<'a> {
                     if same_actor(pass, owner) {
                         continue;
                     }
+                }
+            }
+            if let Some(owner) = &pass_owner {
+                if same_actor(owner, &id) {
+                    continue;
                 }
             }
             if let TracePolicy::Q1 {
@@ -1027,5 +1037,136 @@ fn with_start_solid(result: TraceResult, start_solid: bool) -> TraceResult {
             surface_flags,
             source_plane,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::{translated_body_bounds, BodyState};
+    use crate::spatial::ActorCollision;
+    use quake_contracts::identity::create_identity_owner;
+    use quake_contracts::scene_trace::{Q1MoveKind, QueryTarget, TraceShape};
+
+    #[test]
+    fn symmetric_owner_passthrough_skips_pass_actors_owner() {
+        let geom = Q1WorldGeometry {
+            planes: Vec::new(),
+            nodes: Vec::new(),
+            leaves: vec![Q1Leaf {
+                contents: -1,
+                visibility_offset: None,
+            }],
+            models: vec![Q1WorldModel {
+                bounds: Bounds {
+                    min: vec3(-512.0, -512.0, -512.0),
+                    max: vec3(512.0, 512.0, 512.0),
+                },
+                headnodes: vec![-1, -1, -1, -1],
+                faces: (0, 0),
+                visible_leaves: 0,
+            }],
+            clipnodes: Vec::new(),
+            vertices: Vec::new(),
+            edges: Vec::new(),
+            surface_edges: Vec::new(),
+            faces: Vec::new(),
+            textures: Vec::new(),
+            texture_info: Vec::new(),
+            visibility: Vec::new(),
+            brush_list: None,
+        };
+        let mut scene = Q1SceneQueries::new(
+            &geom,
+            NumericOperations::new(quake_contracts::numeric::NumericProfile::q3_binary32()),
+        );
+        let id_owner = create_identity_owner("test");
+        let shooter = id_owner.actor(1, 0);
+        let missile = id_owner.actor(2, 0);
+
+        let shooter_state = BodyState {
+            origin: vec3(0.0, 0.0, 0.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            velocity: vec3(0.0, 0.0, 0.0),
+            bounds: Bounds {
+                min: vec3(-16.0, -16.0, -24.0),
+                max: vec3(16.0, 16.0, 32.0),
+            },
+            ground: None,
+        };
+        scene
+            .link(
+                LinkedBody {
+                    actor: shooter.clone(),
+                    absolute_bounds: translated_body_bounds(&shooter_state),
+                    state: shooter_state,
+                    link_count: 1,
+                },
+                ActorCollision {
+                    family: CollisionFamily::Q1,
+                    shape: ActorCollisionShape::Box,
+                    contents: -2,
+                    owner: None,
+                    q3_owner: None,
+                    role: CollisionRole::Solid,
+                    monster: false,
+                    dead_monster: false,
+                    q1_corpse: false,
+                },
+            )
+            .unwrap();
+
+        let missile_state = BodyState {
+            origin: vec3(0.0, 0.0, 0.0),
+            angles: vec3(0.0, 0.0, 0.0),
+            velocity: vec3(1000.0, 0.0, 0.0),
+            bounds: Bounds {
+                min: vec3(0.0, 0.0, 0.0),
+                max: vec3(0.0, 0.0, 0.0),
+            },
+            ground: None,
+        };
+        scene
+            .link(
+                LinkedBody {
+                    actor: missile.clone(),
+                    absolute_bounds: translated_body_bounds(&missile_state),
+                    state: missile_state,
+                    link_count: 1,
+                },
+                ActorCollision {
+                    family: CollisionFamily::Q1,
+                    shape: ActorCollisionShape::Box,
+                    contents: -2,
+                    owner: Some(shooter.clone()),
+                    q3_owner: None,
+                    role: CollisionRole::Solid,
+                    monster: false,
+                    dead_monster: false,
+                    q1_corpse: false,
+                },
+            )
+            .unwrap();
+
+        // Tracing with pass_actor = missile must NOT collide with shooter (missile's owner).
+        let query = TraceQuery {
+            start: vec3(-20.0, 0.0, 0.0),
+            end: vec3(40.0, 0.0, 0.0),
+            shape: TraceShape::Point,
+            target: QueryTarget::World,
+            policy: TracePolicy::Q1 {
+                movement: Q1MoveKind::Normal,
+                hull: None,
+                derived: false,
+            },
+            pass_actor: Some(missile),
+        };
+        let result = scene.trace(&query);
+        assert_eq!(
+            result.fields().fraction,
+            1.0,
+            "missile trace must pass through its own owner edict"
+        );
+        assert_eq!(result.fields().hit, TraceHit::None);
     }
 }
