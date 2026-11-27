@@ -1195,7 +1195,7 @@ impl BuffSet {
                 TimedBuffState::new(duration_secs, 1.0, Some("items/airout.wav"))
             }
             TimedBuffKind::Breather => {
-                TimedBuffState::new(duration_secs, 1.0, Some("player/airout.wav"))
+                TimedBuffState::new(duration_secs, 1.0, Some("items/airout.wav"))
             }
             TimedBuffKind::Wetsuit => {
                 TimedBuffState::new(duration_secs, 1.5, Some("items/suit2.wav"))

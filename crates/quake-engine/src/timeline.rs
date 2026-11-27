@@ -20,7 +20,7 @@
 use crate::contracts::FrameTimeline;
 
 /// Maximum pause/fire frames stored inline in a `Copy` timeline specification.
-pub const MAX_INLINE_TIMELINE_FRAMES: usize = 8;
+pub const MAX_INLINE_TIMELINE_FRAMES: usize = 24;
 
 /// Discrete fixed-rate think & attack timing specification.
 #[derive(Clone, Copy, Debug, PartialEq)]

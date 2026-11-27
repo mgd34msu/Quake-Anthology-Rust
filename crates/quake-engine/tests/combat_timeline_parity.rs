@@ -920,11 +920,11 @@ fn q2_bandolier_pack_caps_breather_airout_lmctf_59hp_hook_and_rogue_weapons() {
     assert_eq!(inv.ammo.cap(ammo_pools::SLUGS), 100);
     assert_eq!(inv.ammo.cap(ammo_pools::DISRUPTOR), 200);
 
-    // Breather plays `"player/airout.wav"` warning at 3s remaining.
+    // Breather plays `"items/airout.wav"` warning at 3s remaining (`p_view.c:471`, `g_items.c:1777`).
     inv.buffs.grant_timed_default(TimedBuffKind::Breather, 3.5);
     let mut hp = 100.0;
     let tick_res = inv.tick(1.0, &mut hp, 100.0);
-    assert!(tick_res.sounds.contains(&"player/airout.wav"));
+    assert!(tick_res.sounds.contains(&"items/airout.wav"));
 
     // LMCTF Grapple hook has 59 HP shootable bolt and `<50u` zero-gravity hang!
     let mut world = UnifiedWorld::new();
@@ -1344,4 +1344,115 @@ fn single_actor_simultaneous_cross_era_arsenal_stacked_armor_buffs_and_live_proj
         "cross-era projectiles must collide and deal damage together"
     );
     assert!(targets[0].health < 300.0);
+}
+
+#[test]
+fn q2_chaingun_full_5_to_21_q3_spread_bounds_and_rogue_prox_gravity_arc() {
+    // 1. Q2 Chaingun fires on EVERY frame 5..=21 (all 17 frames!) with exact spinup boundaries:
+    //    5..=9 => 1 shot, 10..=14 => 2 shots, 15..=21 => 3 shots (`p_weapon.c:1098-1107, 1170`).
+    let cg = q2_chaingun(true, false);
+    let mut runner = TimelineRunner::new_ready(&cg.timeline);
+    let hold = TimelineInput {
+        attack_held: true,
+        attack_latched: true,
+        has_ammo: true,
+        ..Default::default()
+    };
+    let mut fired_frames = Vec::new();
+    for _ in 0..17 {
+        let evs = runner.step(&cg.timeline, &hold, 0.10);
+        for e in evs {
+            if let TimelineEvent::Fire { frame, .. } = e {
+                fired_frames.push(frame);
+            }
+        }
+    }
+    let expected_frames: Vec<u16> = (5..=21).collect();
+    assert_eq!(fired_frames, expected_frames);
+
+    let world = UnifiedWorld::new();
+    let mut inv = InventoryState::new();
+    inv.ammo.set_count(ammo_pools::BULLETS, 100);
+    let mut st = ShooterWeaponState::new(33);
+    let mut targets = Vec::new();
+    for frame in 5u16..=21u16 {
+        let fi = FireInput {
+            shooter: EntityId(1),
+            shooter_team: None,
+            origin: vec3(0.0, 0.0, 0.0),
+            view_angles: vec3(0.0, 0.0, 0.0),
+            water_level: 0,
+            time_secs: 0.0,
+            gunframe: frame,
+            throw_override: None,
+            is_hand_grenade: false,
+        };
+        let out = fire_weapon(&world, &cg, &mut inv, &mut st, &fi, &mut targets);
+        let expected_shots = match frame {
+            5..=9 => 1,
+            10..=14 => 2,
+            15..=21 => 3,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            out.ammo_consumed, expected_shots,
+            "chaingun frame {frame} must fire {expected_shots} shots"
+        );
+    }
+
+    // 2. Q3 MG (`200 / 8192`) & TA Chaingun (`600 / 8192`) polar spread bounds (`g_weapon.c:173-178`).
+    assert!(matches!(
+        q3_machinegun(false).delivery,
+        quake_engine::weapons::FireDelivery::Hitscan {
+            spread: quake_engine::weapons::SpreadLaw::PolarDualCrandom { spread },
+            ..
+        } if (spread - 200.0 / 8192.0).abs() < 1e-6
+    ));
+    assert!(matches!(
+        q3_ta_chaingun().delivery,
+        quake_engine::weapons::FireDelivery::Hitscan {
+            spread: quake_engine::weapons::SpreadLaw::PolarDualCrandom { spread },
+            ..
+        } if (spread - 600.0 / 8192.0).abs() < 1e-6
+    ));
+
+    // 3. Q2 Rogue Prox Launcher uses 800 gravity (`MOVETYPE_BOUNCE`) so mines arc down onto the floor.
+    let mut floor_world = UnifiedWorld::new();
+    add_floor(&mut floor_world, 0.0);
+    let prox = q2_rogue_prox_launcher(false);
+    inv.ammo.set_count(ammo_pools::PROX, 5);
+    let fi_prox = FireInput {
+        shooter: EntityId(1),
+        shooter_team: None,
+        origin: vec3(0.0, 0.0, 24.0),
+        view_angles: vec3(0.0, 0.0, 0.0),
+        water_level: 0,
+        time_secs: 0.0,
+        gunframe: 6,
+        throw_override: None,
+        is_hand_grenade: false,
+    };
+    let pout = fire_weapon(
+        &floor_world,
+        &prox,
+        &mut inv,
+        &mut st,
+        &fi_prox,
+        &mut targets,
+    );
+    assert_eq!(pout.spawned_projectiles[0].spec.ballistic.gravity, 800.0);
+    let mut pworld = ProjectileWorld::new();
+    let pid = pworld.spawn(pout.spawned_projectiles[0]);
+    for i in 0..10 {
+        pworld.step(&floor_world, &mut targets, i as f32 * 0.1, 0.1);
+    }
+    let mine = pworld.get(pid).expect("prox mine should stick to floor");
+    assert!(
+        mine.state.at_rest,
+        "prox mine must arc down and stick to floor"
+    );
+    assert!(
+        mine.state.origin.z <= 1.0,
+        "prox mine must land on z=0 floor"
+    );
 }

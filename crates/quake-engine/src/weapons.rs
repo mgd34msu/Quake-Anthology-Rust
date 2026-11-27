@@ -323,8 +323,8 @@ pub fn fire_weapon(
     } = def.delivery
     {
         shots_to_fire = match input.gunframe {
-            5..=10 => 1,
-            11..=14 => 2,
+            5..=9 => 1,
+            10..=14 => 2,
             15..=21 => 3,
             _ => 1,
         };
@@ -1921,7 +1921,9 @@ pub fn q2_chaingun(is_dm: bool, is_rerelease: bool) -> WeaponDef {
             61,
             64,
             &[38, 43, 51, 61],
-            &[5, 6, 10, 11, 14, 15, 18, 21],
+            &[
+                5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            ],
             qs,
         )
         .with_generic_extras(None, Some((22, 15)), Some(22)),
@@ -2600,7 +2602,7 @@ pub fn q2_rogue_prox_launcher(is_rerelease: bool) -> WeaponDef {
             acquire_homing_target: false,
             spec: Box::new(ProjectileSpec {
                 kind_name: "q2_prox_mine",
-                ballistic: straight_missile_profile(None),
+                ballistic: q1_q2_bounce_profile(800.0),
                 behavior: ProjectileBehavior::ProximityMine {
                     arm_delay_secs: 0.5,
                     trigger_radius: 96.0,
@@ -2923,7 +2925,7 @@ pub fn q3_machinegun(is_team_mode: bool) -> WeaponDef {
             knockback_per_pellet: if is_team_mode { 5.0 } else { 7.0 },
             range: 8192.0,
             spread: SpreadLaw::PolarDualCrandom {
-                spread: (200.0 * 16.0) / 8192.0,
+                spread: 200.0 / 8192.0,
             },
             flags: DamageFlags::BULLET,
             max_pierce: 1,
@@ -3503,7 +3505,7 @@ pub fn q3_ta_chaingun() -> WeaponDef {
             knockback_per_pellet: 7.0,
             range: 8192.0,
             spread: SpreadLaw::PolarDualCrandom {
-                spread: (600.0 * 16.0) / 8192.0,
+                spread: 600.0 / 8192.0,
             },
             flags: DamageFlags::BULLET,
             max_pierce: 1,
