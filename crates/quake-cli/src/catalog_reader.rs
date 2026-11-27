@@ -393,7 +393,6 @@ impl CatalogSceneAssetReader {
 
     /// Parallel multi-core asset prefetch (Item 11): reads a batch of paths concurrently
     /// across CPU cores using `std::thread::scope` and returns all found byte payloads.
-    #[allow(dead_code)]
     pub fn prefetch_paths(&self, paths: &[String]) -> HashMap<String, Vec<u8>> {
         if paths.is_empty() {
             return HashMap::new();

@@ -14,7 +14,7 @@ use quake_render::execution::{RenderViewState, RendererBackend};
 use quake_render::gl_native::NativeGlDevice;
 use quake_render::gl_renderer::GlRenderer;
 use quake_render::resources::{ImageResourceOperation, RendererResourceOwner};
-use quake_render::submissions::{DrawBatch, RenderOperation, SceneOperation};
+use quake_render::submissions::{DrawBatch, RenderOperation};
 
 /// Which renderer backend is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,7 +370,6 @@ impl DisplaySession {
     }
 
     /// Configure hardware anisotropic filtering (`1.0` Classic .. `16.0` Modern, Item 10/23).
-    #[allow(dead_code)]
     pub fn set_anisotropy(&mut self, level: f32) {
         if let ActiveRenderer::Gl(gl) = &self.renderer {
             gl.with_device_mut(|dev| dev.set_anisotropy(level));
@@ -378,7 +377,6 @@ impl DisplaySession {
     }
 
     /// Toggle hardware MSAA on OpenGL contexts (Item 10/23).
-    #[allow(dead_code)]
     pub fn set_msaa(&mut self, enabled: bool) {
         if let ActiveRenderer::Gl(gl) = &self.renderer {
             gl.with_device_mut(|dev| dev.set_msaa(enabled));
@@ -386,7 +384,6 @@ impl DisplaySession {
     }
 
     /// HiDPI pixel density scale factor (drawable / logical, Item 17).
-    #[allow(dead_code)]
     pub fn dpi_scale(&self) -> f32 {
         let (lw, _) = self.logical_size();
         if lw == 0 {
@@ -397,7 +394,6 @@ impl DisplaySession {
     }
 
     /// `Hor+` ultrawide horizontal FOV expansion preserving vertical FOV relative to 4:3 (Item 17).
-    #[allow(dead_code)]
     pub fn hor_plus_fov(base_fov_4_3: f32, width: usize, height: usize) -> f32 {
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         let half_4_3 = (base_fov_4_3.clamp(40.0, 150.0).to_radians() * 0.5).tan();
@@ -420,15 +416,6 @@ impl DisplaySession {
                 // emits `windowID == 0` on mouse clicks/motion — never drop player fire clicks!).
                 let mut routed = Vec::with_capacity(frames.len());
                 for (raw_type, target, event) in frames {
-                    if matches!(
-                        event,
-                        SdlEvent::JoystickAxis { .. }
-                            | SdlEvent::JoystickHat { .. }
-                            | SdlEvent::JoystickButton { .. }
-                            | SdlEvent::JoystickRemoved { .. }
-                    ) {
-                        continue;
-                    }
                     if quake_platform::sdl::is_targeted_event_type(raw_type)
                         && target != 0
                         && target != win_id
@@ -560,29 +547,6 @@ impl DisplaySession {
         }
     }
 
-    /// Execute one scene operation (group or immediate).
-    #[allow(dead_code)]
-    pub fn execute_scene_operation(&mut self, operation: &SceneOperation) -> Result<(), String> {
-        match operation {
-            SceneOperation::Group(group) => {
-                for op in &group.operations {
-                    match op {
-                        RenderOperation::Draw { batches } => {
-                            for batch in batches {
-                                self.draw_batch(batch)?;
-                            }
-                        }
-                        other => self.draw_immediate(other)?,
-                    }
-                }
-            }
-            SceneOperation::Operation(op) => {
-                self.draw_immediate(op)?;
-            }
-        }
-        Ok(())
-    }
-
     fn draw_immediate(&mut self, operation: &RenderOperation) -> Result<(), String> {
         match &mut self.renderer {
             ActiveRenderer::Gl(gl) => {
@@ -633,13 +597,6 @@ impl DisplaySession {
             }
         }
         Ok(())
-    }
-
-    /// Finish drawing and present to the SDL window (if attached).
-    #[allow(dead_code)]
-    pub fn finish_and_present(&mut self) -> Result<(), String> {
-        self.finish()?;
-        self.present()
     }
 
     /// Read back the current RGBA8 framebuffer (top-to-bottom).
