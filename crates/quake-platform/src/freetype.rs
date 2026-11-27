@@ -168,9 +168,7 @@ impl FreeTypeFace {
 }
 
 /// One owned face: the native address plus the font bytes that keep the
-/// face's memory alive (TS `FaceRecord`). `bytes` is write-only by design:
-/// it stays owned so the host's face can read the font memory.
-#[allow(dead_code)]
+/// face's memory alive (TS `FaceRecord`).
 struct FaceRecord {
     address: u64,
     bytes: Vec<u8>,
@@ -1063,6 +1061,14 @@ impl<H: FreeTypeHost> FreeTypeFontLibrary<H> {
             return Ok(None);
         }
         Ok(Some(face))
+    }
+
+    /// Size in bytes of the owned font buffer backing `face`, if loaded.
+    pub fn face_byte_len(&self, face: FreeTypeFace) -> Option<usize> {
+        self.faces
+            .iter()
+            .find(|(id, _)| *id == face)
+            .map(|(_, record)| record.bytes.len())
     }
 
     /// `glyphIndex`.

@@ -38,7 +38,6 @@ use crate::q1_addon_bosses::{
     ORB_SPIKE_MODEL, SZOMBIE_HEALTH,
 };
 
-use crate::q1_addon_oldnew::{boss_phase, OLDNEW_HEALTH};
 use crate::q1_callbacks::Q1CallbackHandlers;
 use crate::q1_entity_services::{Q1EntityServices, Q1HostEvent};
 use crate::q1_live_classes::Q1ShubZombie;
@@ -2761,10 +2760,4 @@ pub fn clone_boss_state(source: u64, target: u64) -> Result<(), String> {
         szombie_live_insert(live);
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-fn unused_helpers() {
-    let _ = boss_phase(1, 0.0, OLDNEW_HEALTH as f64);
-    let _ = orb_waitmin_roll(0.0, 0.0);
 }

@@ -117,31 +117,6 @@ impl SceneShaderRegistry {
         self.cinematic_programs.contains(&self.key(name))
     }
 
-    #[allow(dead_code)]
-    fn compile_implicit(&self, kind: &str) -> crate::materials::compile::CompiledMaterial {
-        use crate::materials::material_finish::{FinishImplicitShaderInput, ImplicitShaderKind};
-        let stage_kind = match kind {
-            "stencil-shadow" => ImplicitShaderKind::StencilShadow,
-            _ => ImplicitShaderKind::Default,
-        };
-        compile_implicit_material(&FinishImplicitShaderInput {
-            kind: stage_kind,
-            name: if kind == "default" {
-                "*default".to_string()
-            } else {
-                "<stencil shadow>".to_string()
-            },
-            base_image: crate::materials::material::RegisteredShaderStage::Loaded {
-                tmu: 0,
-                binding: crate::materials::material::FinishedStageBinding::RetainCurrentTexture,
-            },
-            profile: crate::materials::compile::default_shader_profile(),
-            white_image: None,
-            lightmap_index: None,
-            lightmap_image: None,
-        })
-    }
-
     /// Implicit shader for a texture/shader name with no authored
     /// program: one stage mapping the name's image (resolved through
     /// the scene texture loader), as id's `R_ImplicitShader` builds

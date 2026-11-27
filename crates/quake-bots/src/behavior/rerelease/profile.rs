@@ -266,25 +266,6 @@ fn chat_event_from(value: &serde_json::Value) -> BotChatEvent {
     }
 }
 
-#[allow(dead_code)]
-struct DummyCallbacks;
-
-impl RereleaseCallbacks for DummyCallbacks {
-    fn time(&self) -> f64 {
-        0.0
-    }
-    fn pre_think(&mut self, _name: RereleaseThinkCallback, _orders: &mut dyn RereleaseOrders) {}
-    fn post_think(&mut self, _name: RereleaseThinkCallback, _command: &BotUsercmd) {}
-    fn chat(&mut self, _event: &BotChatEvent) {}
-    fn select_weapon(&mut self, _weapon_number: i32) {}
-    fn weapon_impulse(&mut self, _weapon_number: i32) -> i32 {
-        0
-    }
-    fn human_teammate_near(&self) -> bool {
-        false
-    }
-}
-
 // The swap-dummy requires a default; constructors take C: Default.
 fn dummy_callbacks<C: Default>() -> C {
     C::default()

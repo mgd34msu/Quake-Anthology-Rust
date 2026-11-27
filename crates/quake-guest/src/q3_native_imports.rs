@@ -6,8 +6,6 @@
 //! `NativeQ3ServiceUnavailable`, `NativeQ3GameError`): engine service
 //! slots from ioquakelive `g_public.h`. Unknown slots trap explicitly;
 //! no actor ID is constructed from a guest client number.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_native_imports;` to `lib.rs`.
 
 use std::collections::HashMap;
 

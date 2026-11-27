@@ -899,8 +899,6 @@ pub struct ProviderShared {
     combat_revision: u64,
     emitted_events: Vec<EmittedSourceEvent>,
     is_scene_runtime: bool,
-    #[allow(dead_code)]
-    saved_items: Option<Vec<u8>>,
     game_data: Option<ProviderGameDataMirror>,
     leg_items: Vec<u8>,
     leg_player_events: Vec<u8>,
@@ -1028,7 +1026,6 @@ impl Default for ProviderShared {
             combat_revision: 0,
             emitted_events: Vec::new(),
             is_scene_runtime: false,
-            saved_items: None,
             game_data: None,
             leg_items: Vec::new(),
             leg_player_events: Vec::new(),
@@ -2287,13 +2284,9 @@ struct ProtectionRuntime {
 }
 
 /// One in-flight damage frame (`DamageFrame` in `mod-actors.ts`).
-#[allow(dead_code)]
 struct DamageFrame {
     target: u64,
-    amount: i32,
     health_before: i32,
-    armor_before: i32,
-    velocity_before: Option<[f32; 3]>,
     finished: bool,
     applied: i32,
     damage_flags: i32,
@@ -2385,18 +2378,14 @@ struct ItemEntry {
 }
 
 /// Live item/application state.
-#[allow(dead_code)]
 struct ItemsRuntime {
     entries: HashMap<u64, ItemEntry>,
     next_request: i64,
-    applied: HashSet<u64>,
     closed: bool,
 }
 
-#[allow(dead_code)]
 /// One player-event cursor entry.
 struct PlayerEventEntry {
-    actor: u64,
     address: usize,
     cursor: PlayerEventCursor,
 }
@@ -2413,25 +2402,14 @@ struct PlayerEventsRuntime {
 struct ClientOutputsRuntime {
     values: HashMap<u64, ProviderClientOutputs>,
     actors: HashSet<u64>,
-    #[allow(dead_code)]
     closed: bool,
 }
 
-/// One captured command/input entry.
-#[allow(dead_code)]
-struct InputCommandCapture {
-    address: usize,
-    before: QvmUserCommand,
-    inputs: Vec<String>,
-}
-
-#[allow(dead_code)]
 /// One input capture (`mod-input.ts Capture`).
 struct InputCaptureState {
     application: u64,
     changes: Vec<ProviderInputEdit>,
     consumed: Vec<Vec<String>>,
-    commands: Vec<InputCommandCapture>,
 }
 
 /// Live input runtime.
@@ -2460,7 +2438,6 @@ struct NestedAdoption {
 }
 
 /// The QVM mod provider: `QvmModule` lifecycle over projected
-#[allow(dead_code)]
 /// actors. `module` is the guest executor; `shared` is the host
 /// bytes the syscall host and the provider body agree on.
 pub struct QvmModProvider {
@@ -2469,10 +2446,8 @@ pub struct QvmModProvider {
     declaration: QvmModDeclaration,
     image: QvmImage,
     scratch: usize,
-    scratch_start: usize,
     frames: Vec<ProviderFrame>,
     pickup_contexts: usize,
-    weapon_inputs: usize,
     hooks: Vec<usize>,
     damage_frames: Vec<DamageFrame>,
     pointers: HashMap<i32, u64>,
@@ -3101,10 +3076,8 @@ impl QvmModProvider {
             declaration,
             image: image_clone,
             scratch: scratch_start,
-            scratch_start,
             frames: Vec::new(),
             pickup_contexts: 0,
-            weapon_inputs: 0,
             hooks: Vec::new(),
             damage_frames: Vec::new(),
             pointers: HashMap::new(),
@@ -3119,7 +3092,6 @@ impl QvmModProvider {
             items: ItemsRuntime {
                 entries: HashMap::new(),
                 next_request: 0,
-                applied: HashSet::new(),
                 closed: false,
             },
             player_events: PlayerEventsRuntime {
@@ -4485,8 +4457,7 @@ impl QvmModProvider {
     /// `linked` is the i32 word at the `r`-tail offset the
     /// `qvm_shared_entity` kernel decodes (416 modern, profile-shifted
     /// on legacy), not the `sv_flags` word after it.
-    #[allow(dead_code)]
-    fn entity_linked(&self, slot: usize) -> Result<bool, String> {
+    pub fn entity_linked(&self, slot: usize) -> Result<bool, String> {
         let address = self.entity_address(slot)?;
         let profile = self.shared.borrow().abi_profile;
         let bytes = self.guest_bytes(address + entity_field_offset(profile, 416), 4)?;
@@ -5367,10 +5338,7 @@ impl QvmModProvider {
         let before = self.combat_state(request.target)?;
         let frame = DamageFrame {
             target: request.target,
-            amount: request.amount,
             health_before: before.health,
-            armor_before: 0,
-            velocity_before: None,
             finished: false,
             applied: 0,
             damage_flags: request.flags,
@@ -5571,33 +5539,6 @@ impl QvmModProvider {
         Ok(())
     }
 
-    /// `fields`: storage scalars for one definition.
-    #[allow(dead_code)]
-    fn protection_fields(&self, index: usize) -> Result<Vec<ProtectionScalar>, String> {
-        let definition = &self.protection[index].definition;
-        if definition.channel == "regular" {
-            let mut fields = Vec::new();
-            if let Some(points) = &definition.points {
-                fields.push(points.clone());
-            }
-            if let Some(selection) = &definition.selection {
-                fields.push(selection.field.clone());
-            }
-            Ok(fields)
-        } else if definition.channel == "powered" {
-            let mut fields = Vec::new();
-            if let Some(cells) = &definition.cells {
-                fields.push(cells.clone());
-            }
-            if let Some(selection) = &definition.selection {
-                fields.push(selection.field.clone());
-            }
-            Ok(fields)
-        } else {
-            Err("QVM protection does not own regular armor".to_string())
-        }
-    }
-
     fn protection_eligible(&self, actor: u64) -> bool {
         let shared = self.shared.borrow();
         shared.projections.slot(actor).is_some()
@@ -5669,20 +5610,6 @@ impl QvmModProvider {
     /// Per-channel `reserve` for `initialize` (all channels).
     pub fn reserve_protection_all(&mut self) -> Result<(), String> {
         self.reserve_protection()
-    }
-
-    #[allow(dead_code)]
-    fn protection_address(
-        &mut self,
-        actor: u64,
-        field: &ProtectionScalar,
-    ) -> Result<usize, String> {
-        self.current()?;
-        if !self.protection_eligible(actor) {
-            return Err("QVM protection requires admitted source client storage".to_string());
-        }
-        let pointer = self.pointer(actor, &field.record)? as usize;
-        Ok(pointer + field.offset)
     }
 
     fn protection_scalar(&mut self, actor: u64, field: &ProtectionScalar) -> Result<f64, String> {
@@ -5770,24 +5697,6 @@ impl QvmModProvider {
                 item: Some(kind),
             })
         }
-    }
-
-    #[allow(dead_code)]
-    fn validate_protection_count(
-        &self,
-        field: &ProtectionScalar,
-        count: f64,
-    ) -> Result<(), String> {
-        let invalid = !count.is_finite()
-            || count < 0.0
-            || (field.encoding == "int32" && (count.fract() != 0.0 || count > 0x7fff_ffff as f64))
-            || (field.encoding == "float32" && !(count as f32).is_finite());
-        if invalid {
-            return Err(
-                "Protection count is not representable by its QVM source storage".to_string(),
-            );
-        }
-        Ok(())
     }
 
     /// `bindActor`: validate the live state and mark bound.
@@ -6656,14 +6565,9 @@ impl QvmModProvider {
             external_order: None,
             predictable: Vec::new(),
         };
-        self.player_events.entries.insert(
-            actor,
-            PlayerEventEntry {
-                actor,
-                address,
-                cursor,
-            },
-        );
+        self.player_events
+            .entries
+            .insert(actor, PlayerEventEntry { address, cursor });
         Ok(())
     }
 
@@ -6994,7 +6898,6 @@ impl QvmModProvider {
             application,
             changes: Vec::new(),
             consumed: Vec::new(),
-            commands: Vec::new(),
         });
         Ok(())
     }
@@ -7076,7 +6979,6 @@ impl QvmModProvider {
             application,
             changes: Vec::new(),
             consumed: Vec::new(),
-            commands: Vec::new(),
         });
         let result = run(self);
         let capture = self
@@ -7568,7 +7470,6 @@ impl QvmModProvider {
             self.player_events.entries.insert(
                 actor,
                 PlayerEventEntry {
-                    actor,
                     address,
                     cursor: cursor.clone(),
                 },

@@ -26,7 +26,7 @@ use crate::x64_integer_kernel::{BlockKind, X64IntegerKernel};
 use crate::x64_integer_plan::{x64_integer_block_safe, KernelOperation};
 use crate::x64_operands::{read_operand, writable_operand, write_operand};
 use crate::x64_plan::{
-    execute_x64_plan, make_x64_plan, x64_lock, X64Flow, X64PlanOperation, X64SemanticPlan,
+    execute_x64_plan, make_x64_plan, X64Flow, X64PlanOperation, X64SemanticPlan,
 };
 use crate::x86_alu::{AluOperation, ShiftOperation};
 use crate::x86_fast::NumericOperand;
@@ -530,17 +530,6 @@ impl<'a> X64Cpu<'a> {
             self.last_plan = Some(plan);
         }
         result.map_err(|error| map_error(error, next_ip))
-    }
-
-    #[allow(dead_code)]
-    fn lock(
-        &self,
-        lock: bool,
-        destination: Option<&X64Operand>,
-        permitted: bool,
-    ) -> Result<(), GuestExecutionStop> {
-        x64_lock(lock, destination, permitted)
-            .map_err(|_| GuestExecutionStop::Budget { instructions: 0 })
     }
 
     fn execute(
@@ -1216,11 +1205,6 @@ impl<'a> X64Cpu<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    fn last_opcode(&self, cursor: &X64Cursor<'_>) -> u8 {
-        cursor.prefix_state().opcode
-    }
-
     fn bit_op(
         &mut self,
         cursor: &mut X64Cursor<'_>,
@@ -1661,10 +1645,4 @@ fn unsupported(start: u64, op: u8) -> GuestExecutionStop {
         },
         detail: format!("Unsupported opcode 0x{op:02x}"),
     }
-}
-
-#[allow(dead_code)]
-fn _assert_types(cursor: &X64Cursor<'_>, op: u8) -> Result<X64SemanticPlan, GuestExecutionStop> {
-    let _ = (cursor, op);
-    Err(GuestExecutionStop::Budget { instructions: 0 })
 }

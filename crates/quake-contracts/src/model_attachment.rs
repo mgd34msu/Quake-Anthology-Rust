@@ -1,4 +1,3 @@
-// NEEDS-LIB-REGISTRATION: add `pub mod model_attachment;` to crates/quake-contracts/src/lib.rs (orchestrator step).
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Model attachment definitions.
 //! Port of `src/contracts/model-attachment.ts`

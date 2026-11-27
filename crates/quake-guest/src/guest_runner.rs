@@ -16,8 +16,6 @@
 //! with the continuation. Guest memory is addressed by flat byte
 //! offsets (`X87Memory`), matching the CPU engines; module identity
 //! is the runner's module string.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod guest_runner;` to `lib.rs`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -104,7 +102,6 @@ pub type HostInvoke = Rc<dyn HostCallbackInvoke>;
 #[derive(Clone)]
 pub struct GuestHostCallback {
     pub id: String,
-    #[allow(dead_code)]
     pub signature: GuestCallSignature,
     pub invoke: HostInvoke,
 }
@@ -182,10 +179,6 @@ struct CallbackEntry {
 #[derive(Clone)]
 struct AddressEntry {
     id: String,
-    #[allow(dead_code)]
-    byte_offset: u64,
-    #[allow(dead_code)]
-    signature: GuestCallSignature,
     callback: Option<GuestHostCallback>,
     accepts: Option<Rc<dyn Fn() -> bool>>,
 }
@@ -261,8 +254,6 @@ impl GuestCallbackTable {
             address,
             AddressEntry {
                 id: callback.id.clone(),
-                byte_offset: address,
-                signature: callback.signature.clone(),
                 callback: Some(callback),
                 accepts: Some(accepts),
             },
@@ -710,8 +701,6 @@ pub struct GuestCallContinuation<'a> {
 struct InlineRegion {
     entry: u64,
     join: u64,
-    #[allow(dead_code)]
-    abi: CallAbiKind,
     intercept: InlineIntercept,
     executing: Vec<(usize, u64)>,
 }
@@ -1361,7 +1350,6 @@ impl GuestCallRunner {
             InlineRegion {
                 entry,
                 join,
-                abi,
                 intercept,
                 executing: Vec::new(),
             },

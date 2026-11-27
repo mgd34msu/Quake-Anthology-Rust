@@ -135,8 +135,7 @@ pub struct PatchBlock {
 }
 
 impl PatchBlock {
-    #[allow(dead_code)]
-    fn new(bytes: Vec<u8>, address: usize) -> Self {
+    pub fn new(bytes: Vec<u8>, address: usize) -> Self {
         Self { bytes, address }
     }
     fn view_u8(&self, offset: usize) -> u8 {
@@ -187,13 +186,6 @@ impl TemporaryBlock {
         } else {
             &self.block.bytes
         }
-    }
-    #[allow(dead_code)]
-    fn bytes_mut(&mut self) -> &mut Vec<u8> {
-        if self.freed {
-            panic!("Patch allocation is no longer valid");
-        }
-        &mut self.block.bytes
     }
     fn view(&self) -> &PatchBlock {
         if self.freed {

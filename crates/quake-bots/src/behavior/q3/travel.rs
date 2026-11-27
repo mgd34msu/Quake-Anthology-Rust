@@ -316,8 +316,7 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
         (edge.id as i32) + self.offset
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn reach(&mut self, number: i32) -> Option<TravelReachability> {
+    pub fn reach(&mut self, number: i32) -> Option<TravelReachability> {
         if number == 0 {
             return None;
         }
@@ -352,8 +351,7 @@ impl<'rt, 'at> TravelGraph<'rt, 'at> {
         }
     }
 
-    #[allow(dead_code)]
-    fn outgoing(&mut self, area: i32) -> Vec<TravelReachability> {
+    pub fn outgoing(&mut self, area: i32) -> Vec<TravelReachability> {
         self.runtime
             .outgoing(self.node(area))
             .iter()

@@ -1150,26 +1150,3 @@ fn operand_width(operand: &crate::x64_integer_plan::KernelOperand) -> u32 {
         crate::x64_integer_plan::KernelOperand::Memory(memory) => memory.width,
     }
 }
-
-/// No-op memory for register-only paths (writes through the word bank
-/// never touch memory in those arms).
-#[allow(dead_code)]
-struct FlatStub;
-
-impl X87Memory for FlatStub {
-    fn copy(&self, _address: u64, _byte_length: usize) -> Result<Vec<u8>, crate::x87::X87Error> {
-        Err(crate::x87::X87Error::Unsupported)
-    }
-
-    fn copy_into(
-        &self,
-        _address: u64,
-        _destination: &mut [u8],
-    ) -> Result<(), crate::x87::X87Error> {
-        Err(crate::x87::X87Error::Unsupported)
-    }
-
-    fn write(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), crate::x87::X87Error> {
-        Err(crate::x87::X87Error::Unsupported)
-    }
-}

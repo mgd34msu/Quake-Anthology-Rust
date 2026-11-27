@@ -5,9 +5,6 @@
 //! cross-crate; every execution step goes through a caller-provided
 //! `SystemVInvoker`, same interface shape as `host.invoke` in TS).
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod system_v_runtime;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod system_v_libc;`.
-//!
 //! Guest addresses are `u64` byte offsets into a flat memory; the
 //! production binding wraps them as
 //! `GuestAddress { address_space, byte_offset }`. TLS blocks, the DTV,
@@ -188,7 +185,6 @@ pub struct LifecycleTrace {
 pub struct SystemVGuestRuntime {
     pointer_bytes: u8,
     memory: Vec<u8>,
-    #[allow(dead_code)]
     capabilities: SystemVCapabilities,
     thread_pointer: u64,
     errno_address: u64,
@@ -216,6 +212,11 @@ fn symbol_key(library: &str, name: &str, version: Option<&str>) -> String {
 
 impl SystemVGuestRuntime {
     /// Build the process: static TLS area + TCB, DTV, errno slot,
+    /// Configured System V runtime capabilities.
+    pub fn capabilities(&self) -> &SystemVCapabilities {
+        &self.capabilities
+    }
+
     /// argv/envp vectors and the empty-string-representation data symbol.
     pub fn new(
         pointer_bytes: u8,

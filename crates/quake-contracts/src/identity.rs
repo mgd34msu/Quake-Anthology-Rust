@@ -44,11 +44,6 @@ pub struct OwnedActor {
     token: u64,
 }
 
-#[allow(dead_code)]
-fn natural(value: u32, _label: &str) -> u32 {
-    value
-}
-
 /// Held by the session registry, never passed to gameplay providers.
 pub struct IdentityOwner {
     session: SessionId,

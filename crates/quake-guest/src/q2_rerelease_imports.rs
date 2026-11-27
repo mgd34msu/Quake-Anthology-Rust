@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Rerelease game import dispatch: core imports, messages, sounds,
 //! debug shapes, world text, navigation (`compat/q2/rerelease/`).
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_rerelease_imports;` to lib.rs
 
 use std::collections::HashMap;
 

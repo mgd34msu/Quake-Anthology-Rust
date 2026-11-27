@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Format service registration and scanf/vsnprintf drivers.
-//! NEEDS-LIB-REGISTRATION: add `pub mod format_services;` to
-//! `crates/quake-guest/src/lib.rs`.
 //!
 //! Port of `src/guest/runtime/common/format/services.ts`
 //! (`installWindowsFormat`, `installSystemVFormat`),

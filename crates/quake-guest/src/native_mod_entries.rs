@@ -7,8 +7,6 @@
 //! `GuestCallRunner` dispatch seam (`native_mod_provider` scalar
 //! helpers + the injected `invoke` closure that closes over
 //! `GuestCallRunner::invoke`).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_entries;` to `lib.rs`.
 
 use std::cell::RefCell;
 use std::rc::Rc;

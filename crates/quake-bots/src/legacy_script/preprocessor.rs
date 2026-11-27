@@ -1501,15 +1501,6 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
             .expect("source script pointer does not identify a live script")
     }
 
-    #[allow(dead_code)]
-    fn current_frame_mut(&mut self) -> &mut SourceFrame {
-        let id = self.source_script();
-        self.frames
-            .iter_mut()
-            .find(|frame| frame.id == id)
-            .expect("source script pointer does not identify a live script")
-    }
-
     fn source_script(&self) -> u32 {
         let null_memory = NoMemory;
         match self.memory.as_deref() {
@@ -1529,23 +1520,6 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     }
 
     fn fail(&mut self, message: &str) -> ScriptLanguageError {
-        let location = self.current_location();
-        let diagnostic = ScriptDiagnostic {
-            severity: "error".to_string(),
-            message: message.to_string(),
-            path: location.0.clone(),
-            line: location.1,
-            column: location.2,
-        };
-        self.reported.push(diagnostic.clone());
-        ScriptLanguageError {
-            diagnostic,
-            diagnostics: self.reported.clone(),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn fail_unused(&mut self, message: &str) -> ScriptLanguageError {
         let location = self.current_location();
         let diagnostic = ScriptDiagnostic {
             severity: "error".to_string(),
@@ -1949,7 +1923,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     }
 
     pub fn parse_global(&mut self) -> Result<Option<usize>, ScriptLanguageError> {
-        let mut cursor = Cursor { buffered: None };
+        let mut cursor = Cursor;
         let location = self.current_location();
         self.define_directive(&mut cursor, &location)?;
         let _memory = match self.memory {
@@ -2259,12 +2233,12 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                 return Ok(None);
             };
             if is_punctuation(&token, 51) {
-                let mut cursor = Cursor { buffered: None };
+                let mut cursor = Cursor;
                 self.directive(&mut cursor, &self.location_of(&token))?;
                 continue;
             }
             if is_punctuation(&token, 52) {
-                self.dollar_directive(&mut Cursor { buffered: None })?;
+                self.dollar_directive(&mut Cursor)?;
                 continue;
             }
             if matches!(token, ScriptToken::String { .. }) {
@@ -2287,7 +2261,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
                         token = self.snapshot_token(output);
                     }
                     Ok(Some(next_token)) => {
-                        let mut cursor = Cursor { buffered: None };
+                        let mut cursor = Cursor;
                         self.cursor_unread(&mut cursor, next_token);
                     }
                     Err(error) if !self.is_source_failure(&error) => {
@@ -2427,10 +2401,7 @@ fn is_punctuation(token: &ScriptToken, punctuation: i32) -> bool {
     matches!(token, ScriptToken::Punctuation { punctuation: value, .. } if *value == punctuation)
 }
 
-#[allow(dead_code)]
-struct Cursor {
-    buffered: Option<ScriptToken>,
-}
+struct Cursor;
 
 impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
     fn whitespace_range(&self, token: &ScriptToken) -> u32 {
@@ -2651,7 +2622,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         if tokens.len() != 1 || !matches!(tokens[0], ScriptToken::Name { .. }) {
             let invalid = tokens.first();
             if let Some(invalid) = invalid {
-                let mut cursor = Cursor { buffered: None };
+                let mut cursor = Cursor;
                 self.cursor_unread(&mut cursor, invalid.clone());
             }
             match invalid {
@@ -3352,7 +3323,7 @@ impl<'a, R: IncludeResolver> PreprocessorEngine<'a, R> {
         macro_id: usize,
         _location: &(String, i32, i32),
     ) -> Result<Vec<u32>, ScriptLanguageError> {
-        let mut cursor = Cursor { buffered: None };
+        let mut cursor = Cursor;
         let opening = self.cursor_next(&mut cursor)?;
         let opening = match opening {
             None => {

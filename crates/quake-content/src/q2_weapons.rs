@@ -1278,7 +1278,6 @@ pub struct FireQueued {
 #[derive(Clone, Debug, Default)]
 pub struct Q2WeaponsLive {
     states: HashMap<u32, Q2WeaponStateLive>,
-    #[allow(dead_code)]
     queues: HashMap<u32, Vec<FireQueued>>,
 }
 
@@ -1293,6 +1292,21 @@ impl Q2WeaponsLive {
 
     pub fn state(&self, actor: u32) -> Option<&Q2WeaponStateLive> {
         self.states.get(&actor)
+    }
+
+    /// Enqueue a pending fire action for `actor`.
+    pub fn queue_fire(&mut self, actor: u32, entry: FireQueued) {
+        self.queues.entry(actor).or_default().push(entry);
+    }
+
+    /// Pending queued fires for `actor`.
+    pub fn queued_fires(&self, actor: u32) -> &[FireQueued] {
+        self.queues.get(&actor).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Drain all pending queued fires for `actor`.
+    pub fn drain_queued_fires(&mut self, actor: u32) -> Vec<FireQueued> {
+        self.queues.remove(&actor).unwrap_or_default()
     }
 
     /// `requestWeapon` over the live state.

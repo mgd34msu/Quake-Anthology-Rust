@@ -16,8 +16,7 @@ void main() { tc = gl_MultiTexCoord0.xy; gl_Position = gl_Vertex; }
 ";
 
 /// `fragment` in `render/gl/output-gamma.ts`, extended with opt-in underwater
-/// sinusoidal pixel warp (`underwaterWarp.x > 0.0`, matching Ironwail's
-/// safe-area `warpscale_fragment_shader`).
+/// sinusoidal pixel warp (`underwaterWarp.x > 0.0`, safe-area screen warp shader).
 pub const FRAGMENT_SHADER: &str = "#version 120
 uniform sampler2D rawColor;
 uniform sampler2D gammaTable;

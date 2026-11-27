@@ -219,7 +219,6 @@ pub fn to_foundation(def: &Q2BaseMonsterDefinition) -> FoundationDef {
         model: def.model,
         health: def.health,
         gib_health: def.gib_health,
-        #[allow(dead_code)]
         mass: def.mass,
         bounds_min: def.bounds_min,
         bounds_max: def.bounds_max,
@@ -1189,14 +1188,9 @@ fn exec_eye(host: &dyn Q2MonsterHost, enemy: u32) -> [f64; 3] {
 #[derive(Clone, Debug)]
 struct ExecState {
     classname: String,
-    #[allow(dead_code)]
-    kind: String,
-    #[allow(dead_code)]
     frame: i32,
     move_name: String,
     enemy: Option<u32>,
-    #[allow(dead_code)]
-    mass: f64,
     spawnflags: i32,
     stand_ground: bool,
     pause_time: f64,
@@ -1207,11 +1201,9 @@ struct ExecState {
 fn exec_state(director: &Q2MonsterDirector, actor: u32) -> Option<ExecState> {
     director.get(actor).map(|m| ExecState {
         classname: m.classname.clone(),
-        kind: m.kind.clone(),
         frame: m.frame,
         move_name: m.current_move.name.clone(),
         enemy: m.enemy,
-        mass: m.mass,
         spawnflags: m.spawnflags,
         stand_ground: m.stand_ground,
         pause_time: m.pause_time,

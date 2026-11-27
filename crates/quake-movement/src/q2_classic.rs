@@ -14,7 +14,7 @@ use crate::q2_masks::{
     PMF_TIME_LAND, PMF_TIME_TELEPORT, PMF_TIME_WATERJUMP, SURF_SLICK,
 };
 use crate::q2_math::MovementMath;
-use crate::q2_types::{plane, ClassicPmove, CplaneT, PmTypeT};
+use crate::q2_types::{ClassicPmove, PmTypeT};
 
 /// Classic sweep state.
 struct PmlT {
@@ -26,8 +26,6 @@ struct PmlT {
     previous_origin: [f64; 3],
     frametime: f64,
     ground_surface: Option<crate::q2_types::CsurfaceT>,
-    #[allow(dead_code)]
-    ground_plane: CplaneT,
     ground_contents: i32,
     ladder: bool,
 }
@@ -36,8 +34,6 @@ struct PmlT {
 pub struct ClassicMove<'n, 't> {
     pm: ClassicPmove<'t>,
     math: MovementMath<'n>,
-    #[allow(dead_code)]
-    strafejump_hack: bool,
     flight: bool,
     speed_multiplier: f64,
     pm_airaccelerate: f64,
@@ -58,7 +54,7 @@ impl<'n, 't> ClassicMove<'n, 't> {
         pm: ClassicPmove<'t>,
         math: MovementMath<'n>,
         air_accelerate: f64,
-        strafejump: bool,
+        _strafejump: bool,
         flying: bool,
         multiplier: f64,
     ) -> ClassicPmove<'t> {
@@ -87,7 +83,6 @@ impl<'n, 't> ClassicMove<'n, 't> {
                 previous_origin: [0.0, 0.0, 0.0],
                 frametime: 0.0,
                 ground_surface: None,
-                ground_plane: plane(),
                 ground_contents: 0,
                 ladder: false,
             },
@@ -99,7 +94,6 @@ impl<'n, 't> ClassicMove<'n, 't> {
             pm_friction,
             pm_waterfriction,
             pm_waterspeed,
-            strafejump_hack: strafejump,
             flight: flying,
             speed_multiplier: multiplier,
             pm_airaccelerate: air_accelerate,
@@ -336,7 +330,6 @@ impl<'n, 't> ClassicMove<'n, 't> {
             self.pm.ground_entity = None;
         } else {
             let trace = (self.pm.trace)(self.pml.origin, self.pm.mins, self.pm.maxs, point);
-            self.pml.ground_plane = trace.plane.clone();
             self.pml.ground_surface = trace.surface.clone();
             self.pml.ground_contents = trace.contents;
             if trace.ent.is_none() || (trace.plane.normal[2] < 0.7 && !trace.start_solid) {

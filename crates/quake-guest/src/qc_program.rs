@@ -296,8 +296,6 @@ fn qc_byte_string_err(bytes: &[u8], offset: i32, source: &str) -> Result<String,
 struct Reader<'a> {
     bytes: &'a [u8],
     cursor: usize,
-    #[allow(dead_code)]
-    source: String,
 }
 
 impl Reader<'_> {
@@ -373,7 +371,6 @@ fn section<'a>(
     Ok(Reader {
         bytes: &all[offset..offset + length],
         cursor: 0,
-        source: source.to_string(),
     })
 }
 
@@ -383,11 +380,7 @@ pub fn load_qc_program(
     expected_api: Option<&QuakeCApiIdentity>,
     source: &str,
 ) -> Result<QcProgram, QcProgramError> {
-    let mut reader = Reader {
-        bytes,
-        cursor: 0,
-        source: source.to_string(),
-    };
+    let mut reader = Reader { bytes, cursor: 0 };
     // Header reads must fail as a QcProgramError, not a panic: check
     // bounds up front so the cursor helpers never panic on them.
     if bytes.len() < 8 {

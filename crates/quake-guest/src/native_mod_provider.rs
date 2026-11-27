@@ -12,8 +12,6 @@
 //! boundary against `ModHostServices` is the `cleanup` / `has_client`
 //! / `seed` / `resolve` closures that keep hosted memory, entities
 //! and presentation on the host).
-//!
-//! NEEDS-LIB-REGISTRATION: no new module for this file (registered).
 
 use std::collections::HashSet;
 

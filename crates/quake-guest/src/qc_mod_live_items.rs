@@ -7,8 +7,6 @@
 //! Validation reuses `qc_mod_items`, `qvm_mod_items`,
 //! `qvm_protection_check` and `qvm_mod_items_check`; execution is the
 //! live binding over guest memory with real inventory slots.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod qc_mod_live_items;` to `lib.rs`.
 
 use std::collections::HashMap;
 
@@ -233,12 +231,15 @@ impl QcModItemsLive {
 
 /// QVM items declaration narrow view (reuses `qvm_mod_items` validation).
 pub struct QvmModItemsLive {
-    #[allow(dead_code)]
     declaration: crate::qvm_mod_items::QvmItemsDeclaration,
     by_item: HashMap<String, crate::qvm_item_storage::QvmItemStorage>,
 }
 
 impl QvmModItemsLive {
+    pub fn declaration(&self) -> &crate::qvm_mod_items::QvmItemsDeclaration {
+        &self.declaration
+    }
+
     pub fn validate(
         declaration: &crate::qvm_mod_items::QvmItemsDeclaration,
         image: &crate::qvm_image::QvmImage,

@@ -45,7 +45,7 @@ fn fog_byte(value: f64) -> f64 {
 }
 
 /// `Q1MapFog` in `src/app/bootstrap/q1-fog.ts`
-/// (Quakespasm `Fog_Update` / `Fog_GetColor`).
+/// (vkQuake `gl_fog.c` `Fog_Update` / `Fog_GetColor`).
 #[derive(Clone, Debug)]
 pub struct Q1FogSeat {
     state: Q1FogState,

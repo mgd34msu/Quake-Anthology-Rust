@@ -7,8 +7,6 @@
 //! helpers) and the `native_mod_entries` exact-frame binding seam;
 //! canonical actor / body / combat services answer through the seam
 //! closures (`ModHostServices` wiring is the cross-crate remainder).
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_actors;` to `lib.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

@@ -3,8 +3,6 @@
 //! Port of `src/compat/q3/native/memory.ts` (`NativeGameMemory`,
 //! `readOnlyView`) and `guest-services.ts` (`writeGuestString`,
 //! `updateGuestCvar`) over the shared guest image.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_native_memory;` to `lib.rs`.
 
 /// One mapped run of the guest image: reads see the bytes; stores to a
 /// read-only run fault, as a store to those pages does in the module's

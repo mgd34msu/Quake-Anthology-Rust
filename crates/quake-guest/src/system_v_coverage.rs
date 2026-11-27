@@ -5,7 +5,7 @@
 //! `SystemVGuestRuntime` library / version admission tables from
 //! `src/guest/runtime/system-v/runtime.ts` (`libraries`).
 //!
-//! The libc bodies themselves live in `system_v_libc` (NEEDS-LIB-REGISTRATION).
+//! The libc bodies themselves live in `system_v_libc`.
 
 /// Import support kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

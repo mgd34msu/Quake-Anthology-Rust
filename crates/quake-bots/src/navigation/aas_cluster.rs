@@ -204,29 +204,6 @@ impl<'a> AasClustering<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    fn clear_cluster(&mut self, cluster: i32) {
-        for area in 1..self.world.areas_len {
-            let settings = self.world.area_settings_record(area);
-            if settings.cluster == cluster {
-                settings.cluster = 0;
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    fn remove_portals_cluster_reference(&mut self, cluster: i32) {
-        for portal_number in 1..self.world.num_portals {
-            let portal = self.world.portal_record(portal_number);
-            if portal.front_cluster == cluster {
-                portal.front_cluster = 0;
-            }
-            if portal.back_cluster == cluster {
-                portal.back_cluster = 0;
-            }
-        }
-    }
-
     fn update_portal(&mut self, area: i32, cluster_number: i32) -> bool {
         let mut portal_number = 1;
         while portal_number < self.world.num_portals {
@@ -428,27 +405,6 @@ impl<'a> AasClustering<'a> {
             area += 1;
         }
         true
-    }
-
-    #[allow(dead_code)]
-    fn number_cluster_portals(&mut self, cluster_number: i32) {
-        let (first_portal, portal_count, _) = {
-            let cluster = self.world.cluster_record(cluster_number);
-            (cluster.first_portal, cluster.portal_count, ())
-        };
-        for index in 0..portal_count {
-            let portal_index = self.world.portal_index_value(first_portal + index);
-            let portal = self.world.portal_record(portal_index);
-            let slot = if portal.front_cluster == cluster_number {
-                0
-            } else {
-                1
-            };
-            let next = self.world.cluster_record(cluster_number).area_count;
-            let portal = self.world.portal_record(portal_index);
-            portal.cluster_areas[slot] = next;
-            self.world.cluster_record(cluster_number).area_count += 1;
-        }
     }
 
     fn number_cluster_areas(&mut self, cluster_number: i32) {
@@ -713,13 +669,6 @@ impl<'a> AasClustering<'a> {
             count = count.wrapping_add(self.check_area_for_possible_portals(area));
         }
         (self.options.print)(1, &format!("\r{:>6} possible portal areas\n", count));
-    }
-
-    #[allow(dead_code)]
-    fn remove_all_portals(&mut self) {
-        for area in 1..self.world.areas_len {
-            self.world.area_settings_record(area).contents &= !CLUSTER_PORTAL;
-        }
     }
 
     fn test_portals(&mut self) -> bool {

@@ -8,9 +8,6 @@
 //! tables). `SystemVGuestRuntime` itself (ELF load, dispatch, TLS) is not
 //! part of this port.
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod system_v_libc;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod system_v_coverage;`.
-//!
 //! All functions operate on a flat guest byte slice plus `usize` byte
 //! offsets. `GuestCallValue` pointers map to offsets through
 //! [`libc_pointer_offset`]. Error reporting mirrors the TS host: `errno`

@@ -14,8 +14,6 @@
 //! string caches are sampled before/after guest calls, cvar
 //! refresh takes an explicit snapshot slice, and the movement
 //! step is an injected closure.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_classic_hosts;` to `lib.rs`.
 
 use std::collections::{HashMap, HashSet};
 

@@ -1243,36 +1243,16 @@ impl MapLocation {
         );
     }
 
-    #[allow(dead_code)]
-    fn range(&self, memory: &BotMemory) -> f32 {
-        get_f32(memory, self.allocation, 144)
-    }
-
     fn set_range(&self, memory: &mut BotMemory, value: f32) {
         set_f32(memory, self.allocation, 144, value);
-    }
-
-    #[allow(dead_code)]
-    fn weight(&self, memory: &BotMemory) -> f32 {
-        get_f32(memory, self.allocation, 148)
     }
 
     fn set_weight(&self, memory: &mut BotMemory, value: f32) {
         set_f32(memory, self.allocation, 148, value);
     }
 
-    #[allow(dead_code)]
-    fn wait(&self, memory: &BotMemory) -> f32 {
-        get_f32(memory, self.allocation, 152)
-    }
-
     fn set_wait(&self, memory: &mut BotMemory, value: f32) {
         set_f32(memory, self.allocation, 152, value);
-    }
-
-    #[allow(dead_code)]
-    fn random(&self, memory: &BotMemory) -> f32 {
-        get_f32(memory, self.allocation, 156)
     }
 
     fn set_random(&self, memory: &mut BotMemory, value: f32) {

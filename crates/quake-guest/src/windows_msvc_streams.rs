@@ -5,9 +5,6 @@
 //! streambuf get/put cursors, virtual dispatch helpers, and the
 //! integer-insertion formatter.
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod windows_msvc_streams;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod windows_crt;`.
-//!
 //! Guest addresses are `u64` flat-memory offsets. Virtual calls go
 //! through a caller-provided `MsvcInvoker` (`host.invoke` in TS);
 //! the real guest CPU runner stays cross-crate.

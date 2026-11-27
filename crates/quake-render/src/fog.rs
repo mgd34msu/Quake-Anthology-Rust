@@ -285,7 +285,7 @@ pub fn q2_fog_color(
 }
 
 /// `q1FogColor` in `materials/legacy-fog.ts`.
-/// Quakespasm divides its wire density by 64 before the fixed-function EXP2 curve.
+/// Q1 fog divides its wire density by 64 before the fixed-function EXP2 curve (`vkquake/Quake/gl_fog.c`).
 pub fn q1_fog_color(color: Vec3f64, fog: &Q1Fog, depth: f64) -> Vec3f64 {
     mix(
         color,

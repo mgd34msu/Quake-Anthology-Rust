@@ -13,8 +13,6 @@
 //! `services.combat` and `services.callbacks` and stay on the
 //! host side; `native_combat_call.rs` covers
 //! `native-combat-call.ts` argument projection and is separate.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod native_mod_combat;` to `lib.rs`.
 
 use std::collections::HashMap;
 use std::rc::Rc;

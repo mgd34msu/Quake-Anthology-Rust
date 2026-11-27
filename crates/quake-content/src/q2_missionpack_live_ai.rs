@@ -3009,13 +3009,8 @@ struct ExecState {
     pause_time: f64,
     saved_goal: Option<[f64; 3]>,
     last_sighting: [f64; 3],
-    #[allow(dead_code)]
-    old_enemy: Option<u32>,
-    #[allow(dead_code)]
     health: f64,
     max_health: f64,
-    #[allow(dead_code)]
-    gib_health: f64,
     skill: i32,
     /// Turret blind-fire point (`blindFireTarget`); `fire`/`aim` read it
     /// on blind moves.
@@ -3045,10 +3040,8 @@ fn exec_state(
         pause_time: m.pause_time,
         saved_goal: m.saved_goal,
         last_sighting: m.last_sighting,
-        old_enemy: m.old_enemy,
         health: m.health,
         max_health: m.max_health,
-        gib_health: m.gib_health,
         skill: host.skill(),
         blind_target: m.blind_target,
         yaw_speed: m.yaw_speed,

@@ -3,9 +3,6 @@
 //! Port of `src/guest/runtime/system-v/cxx.ts` (`installCxx`) and
 //! `src/guest/runtime/system-v/cxx-data.ts` (`CxxAbiData`).
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod system_v_cxx;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod system_v_libc;`.
-//!
 //! Guest addresses are `u64` flat-memory offsets. Guard bytes,
 //! exception headers, RTTI objects and vtables follow the Itanium C++
 //! ABI layouts used by TS; unsupported virtuals are named (not silent)

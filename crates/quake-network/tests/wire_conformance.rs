@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Wire-capture conformance tests against original id Software / community C
-//! reference implementations in `qsrc` (`WinQuake`, `quakespasm`, `QW`, `R1Q2`,
+//! reference implementations in `qsrc` (`WinQuake`, `vkquake`, `QW`, `R1Q2`,
 //! `KEX 2023`, `quake-iii-arena`, and DOSBox IPX).
 
 use std::io::Read;

@@ -15,14 +15,6 @@ fn f(value: f64) -> f64 {
     value as f32 as f64
 }
 
-#[allow(dead_code)]
-fn f32_value(value: f64) -> f64 {
-    if !value.is_finite() {
-        panic!("Bot observation time must be finite");
-    }
-    value as f32 as f64
-}
-
 /// Staged log stream (host file).
 pub trait BotLogStream {
     fn write(&mut self, bytes: &[u8]) -> Result<(), String>;

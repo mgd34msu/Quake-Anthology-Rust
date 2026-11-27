@@ -15,8 +15,6 @@
 //! TS order. The manager validates in TS constructor order:
 //! process mismatch, interface mismatch, missing export, then the
 //! post-entry checks.
-//!
-//! NEEDS-LIB-REGISTRATION: add `pub mod q3_native_module;` to `lib.rs`.
 
 use quake_contracts::execution::{
     GuestAddress, GuestCallResult, GuestCallValue, GuestStorage, GuestValueLayout,

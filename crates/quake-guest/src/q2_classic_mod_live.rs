@@ -16,7 +16,6 @@
 //! guest call; entry hooks go through `bind_native_mod_entry` with
 //! classic ABI signatures from `CLASSIC_Q2_ABI`.
 //
-//! NEEDS-LIB-REGISTRATION: add `pub mod q2_classic_mod_live;` to `lib.rs`.
 
 use std::collections::HashSet;
 use std::rc::Rc;

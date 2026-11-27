@@ -5,9 +5,6 @@
 //! `src/guest/elf/relocate.ts` (inspection via `crate::elf`, unwind via
 //! `crate::elf_unwind`).
 //!
-//! NEEDS-LIB-REGISTRATION: add `pub mod elf_load;` to
-//! `crates/quake-guest/src/lib.rs` next to `pub mod elf;`.
-//!
 //! The TS loader eagerly maps pages and relocates on `MappedGuestMemory`.
 //! This port keeps one flat byte image indexed by `vaddr - first_vaddr`
 //! (guest address `load_bias + vaddr`); the mapping plan (`ElfMapping`
