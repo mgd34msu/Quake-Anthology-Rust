@@ -846,7 +846,16 @@ impl OverlayBuilder {
                 .map(|g| g.w as f32)
                 .unwrap_or(f.line_height * 0.28);
             let mut cursor_x = x;
+            let mut cursor_y = y;
             for ch in text.chars() {
+                if ch == '\r' {
+                    continue;
+                }
+                if ch == '\n' {
+                    cursor_x = x;
+                    cursor_y += line_px * 1.2;
+                    continue;
+                }
                 let cp = ch as u32;
                 if ch == ' ' {
                     cursor_x += space_w * scale;
@@ -859,7 +868,7 @@ impl OverlayBuilder {
                     let v0 = g.y as f32 / f.atlas_h;
                     let u1 = (g.x + g.w) as f32 / f.atlas_w;
                     let v1 = (g.y + g.h) as f32 / f.atlas_h;
-                    self.push_quad(&f.image, cursor_x, y, gw, gh, u0, v0, u1, v1, color);
+                    self.push_quad(&f.image, cursor_x, cursor_y, gw, gh, u0, v0, u1, v1, color);
                     cursor_x += gw;
                 } else {
                     cursor_x += space_w * scale;
@@ -872,7 +881,16 @@ impl OverlayBuilder {
         let cell_w = cell_h * 0.72;
         let font_img = self.fallback_font.clone();
         let mut cursor_x = x;
+        let mut cursor_y = y;
         for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                cursor_x = x;
+                cursor_y += cell_h * 1.2;
+                continue;
+            }
             let code = if (32..=127).contains(&(ch as u32)) {
                 ch as u8
             } else {
@@ -887,7 +905,7 @@ impl OverlayBuilder {
                 let u1 = ((col + 1) * GLYPH_W) as f32 / ATLAS_W as f32;
                 let v1 = ((row + 1) * GLYPH_H) as f32 / ATLAS_H as f32;
                 self.push_quad(
-                    &font_img, cursor_x, y, cell_w, cell_h, u0, v0, u1, v1, color,
+                    &font_img, cursor_x, cursor_y, cell_w, cell_h, u0, v0, u1, v1, color,
                 );
             }
             cursor_x += cell_w;
@@ -910,7 +928,16 @@ impl OverlayBuilder {
         let cell = char_size.max(4.0);
         let draw_pass = |this: &mut Self, ox: f32, oy: f32, col: [f32; 4]| {
             let mut cx = ox;
+            let mut cy = oy;
             for ch in text.chars() {
+                if ch == '\r' {
+                    continue;
+                }
+                if ch == '\n' {
+                    cx = ox;
+                    cy += cell * 1.25;
+                    continue;
+                }
                 let code = match ch {
                     '—' | '–' => b'-',
                     c if (c as u32) < 256 => c as u8,
@@ -923,7 +950,7 @@ impl OverlayBuilder {
                     let v0 = row_i / 16.0;
                     let u1 = (col_i + 1.0) / 16.0;
                     let v1 = (row_i + 1.0) / 16.0;
-                    this.push_quad(&font.image, cx, oy, cell, cell, u0, v0, u1, v1, col);
+                    this.push_quad(&font.image, cx, cy, cell, cell, u0, v0, u1, v1, col);
                 }
                 cx += cell;
             }
@@ -1954,30 +1981,43 @@ impl OverlayUiState {
             let banner_scale = base_s * app.text_scale;
             let bx = ox + 320.0 * base_s;
             let by = oy + 18.0 * base_s;
+            let normalized_banner = self.status_banner.replace("\\n", "\n");
             if let Some(con) = hud.hud_font {
                 let char_sz = (8.0 * banner_scale).clamp(10.0, 22.0);
-                let tw = self.status_banner.chars().count() as f32 * char_sz;
-                ui.draw_conchars_text(
-                    con,
-                    bx - tw * 0.5,
-                    by,
-                    char_sz,
-                    [1.0, 1.0, 1.0, 0.95],
-                    true,
-                    &self.status_banner,
-                );
+                for (row, raw_line) in normalized_banner.lines().enumerate() {
+                    let line = raw_line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let tw = line.chars().count() as f32 * char_sz;
+                    ui.draw_conchars_text(
+                        con,
+                        bx - tw * 0.5,
+                        by + (row as f32) * (char_sz * 1.25),
+                        char_sz,
+                        [1.0, 1.0, 1.0, 0.95],
+                        true,
+                        line,
+                    );
+                }
             } else {
                 let text_px = (12.0 * banner_scale).clamp(12.0, 22.0);
-                let tw = OverlayBuilder::measure_text(title_font, text_px, &self.status_banner);
-                ui.draw_text(
-                    title_font,
-                    bx - tw * 0.5,
-                    by,
-                    text_px,
-                    [1.0, 1.0, 1.0, 0.95],
-                    true,
-                    &self.status_banner,
-                );
+                for (row, raw_line) in normalized_banner.lines().enumerate() {
+                    let line = raw_line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let tw = OverlayBuilder::measure_text(title_font, text_px, line);
+                    ui.draw_text(
+                        title_font,
+                        bx - tw * 0.5,
+                        by + (row as f32) * (text_px * 1.25),
+                        text_px,
+                        [1.0, 1.0, 1.0, 0.95],
+                        true,
+                        line,
+                    );
+                }
             }
         }
 

@@ -11346,7 +11346,13 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             };
             display.begin_view(&view_state)?;
         } else {
-            let seat_rects: Vec<Rect> = match seat_count {
+            let active_seats = if ui.menus.custom.seats != "1" {
+                ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
+            } else {
+                seat_count
+            }
+            .clamp(1, 4);
+            let seat_rects: Vec<Rect> = match active_seats {
                 2 => {
                     let hh = (display.height / 2) as f64;
                     let fw = display.width as f64;
@@ -11390,7 +11396,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                             height: hh,
                         },
                     ];
-                    if seat_count == 4 {
+                    if active_seats == 4 {
                         v.push(Rect {
                             x: hw,
                             y: 0.0,
@@ -11456,6 +11462,22 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                         display.execute_render_operation(op)?;
                     }
                 }
+            }
+            if active_seats > 1 {
+                // Restore full-window viewport before 2D screen blends and per-seat HUDs!
+                display.begin_view(&RenderViewState {
+                    viewport: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: display.width as f64,
+                        height: display.height as f64,
+                    },
+                    clear_depth: None,
+                    clear_color: None,
+                    clear_stencil: false,
+                    clip_plane: None,
+                    view_projection: None,
+                })?;
             }
         }
         // Fullscreen authentic Q2 liquid cshifts & Q2 Rerelease drowning blend (NEVER Q1 duplicate or Q3 liquid quad!).
@@ -11729,16 +11751,15 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     god: false,
                 },
             };
-            let seat_count = ui
-                .menus
-                .custom
-                .seats
-                .parse::<usize>()
-                .unwrap_or(1)
-                .clamp(1, 4);
-            if hud.in_game && !ui.is_menu() && !ui.is_console() && seat_count > 1 {
+            let active_seats = if ui.menus.custom.seats != "1" {
+                ui.menus.custom.seats.parse::<usize>().unwrap_or(seat_count)
+            } else {
+                seat_count
+            }
+            .clamp(1, 4);
+            if hud.in_game && !ui.is_menu() && !ui.is_console() && active_seats > 1 {
                 let viewports = quake_core::seats_fx_hud::compute_split_viewports(
-                    seat_count,
+                    active_seats,
                     display.width as u32,
                     display.height as u32,
                     false,
@@ -13379,6 +13400,12 @@ fn execute_console_command(
                     "immortal {}",
                     if lvl.immortal { "ON" } else { "OFF" }
                 ));
+            }
+        }
+        "intermission" => {
+            if let Some(lvl) = level.as_mut() {
+                lvl.gameplay.intermission_active = true;
+                ui.push_console("Entered intermission");
             }
         }
         "use" | "use_only" => {
