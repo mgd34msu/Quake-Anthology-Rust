@@ -763,7 +763,7 @@ fn is_swimming_mode(state: &CharacterState, profile: &MoveProfile) -> bool {
 }
 
 fn check_jump(state: &mut CharacterState, profile: &MoveProfile, want_jump: bool) -> bool {
-    if state.land_timer_ms > 0 {
+    if state.land_timer_ms > 0 && profile.land_lockout.blocks_jump() {
         return false;
     }
     if !want_jump {
@@ -837,7 +837,7 @@ fn apply_friction(
     let can_ground_friction = (state.on_ground
         && !slick
         && state.knockback_timer_ms == 0
-        && (profile.wading_rule == WadingRule::SwimAtWaist || state.water_level <= 1))
+        && state.water_level <= profile.ground_friction_max_water_level)
         || state.on_ladder;
 
     if can_ground_friction {
@@ -882,7 +882,7 @@ fn apply_friction(
         drop += control * fric * dt;
     }
 
-    if state.water_level > 0 && !state.on_ladder {
+    if state.water_level >= profile.water_friction_min_level && !state.on_ladder {
         let wl = if profile.water_friction_scales_by_level {
             state.water_level as f32
         } else {
@@ -1491,47 +1491,71 @@ fn ground_or_air_move(
         }
 
         if profile.gravity_midpoint_split {
-            let _ = step_slide_q3(
-                world,
-                state,
-                profile,
-                dt,
-                true,
-                &mut result.touched_entities,
-            );
+            if profile.air_step_slide {
+                let _ = step_slide_q3(
+                    world,
+                    state,
+                    profile,
+                    dt,
+                    true,
+                    &mut result.touched_entities,
+                );
+            } else {
+                let _ = slide_move_core(
+                    world,
+                    state,
+                    profile,
+                    dt,
+                    true,
+                    true,
+                    &mut result.touched_entities,
+                );
+            }
         } else {
             state.velocity.z -= profile.gravity * dt;
-            match profile.step_slide_mode {
-                StepSlideMode::WalkWithWallFriction => {
-                    let _ = slide_move_core(
-                        world,
-                        state,
-                        profile,
-                        dt,
-                        false,
-                        false,
-                        &mut result.touched_entities,
-                    );
-                }
-                StepSlideMode::CompareHorizontalDist => {
-                    step_slide_compare_xy(
-                        world,
-                        state,
-                        profile,
-                        dt,
-                        false,
-                        &mut result.touched_entities,
-                    );
-                }
-                StepSlideMode::StepUpAndClip => {
-                    let _ = step_slide_q3(
-                        world,
-                        state,
-                        profile,
-                        dt,
-                        false,
-                        &mut result.touched_entities,
-                    );
+            if !profile.air_step_slide {
+                let _ = slide_move_core(
+                    world,
+                    state,
+                    profile,
+                    dt,
+                    false,
+                    false,
+                    &mut result.touched_entities,
+                );
+            } else {
+                match profile.step_slide_mode {
+                    StepSlideMode::WalkWithWallFriction => {
+                        let _ = slide_move_core(
+                            world,
+                            state,
+                            profile,
+                            dt,
+                            false,
+                            false,
+                            &mut result.touched_entities,
+                        );
+                    }
+                    StepSlideMode::CompareHorizontalDist => {
+                        step_slide_compare_xy(
+                            world,
+                            state,
+                            profile,
+                            dt,
+                            false,
+                            &mut result.touched_entities,
+                        );
+                    }
+                    StepSlideMode::StepUpAndClip => {
+                        let _ = step_slide_q3(
+                            world,
+                            state,
+                            profile,
+                            dt,
+                            false,
+                            &mut result.touched_entities,
+                        );
+                    }
                 }
             }
         }
@@ -2113,6 +2137,7 @@ fn apply_land_lockout(state: &mut CharacterState, impact_vz: f32, profile: &Move
             high_vz,
             high_ms,
             require_crouch,
+            ..
         } => {
             if require_crouch && !state.crouched {
                 return;
@@ -2123,7 +2148,9 @@ fn apply_land_lockout(state: &mut CharacterState, impact_vz: f32, profile: &Move
                 state.land_timer_ms = low_ms;
             }
         }
-        LandLockoutRule::AlwaysMs { ms, require_crouch } => {
+        LandLockoutRule::AlwaysMs {
+            ms, require_crouch, ..
+        } => {
             if !require_crouch || state.crouched {
                 state.land_timer_ms = ms;
             }

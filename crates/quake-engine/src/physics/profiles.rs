@@ -31,7 +31,9 @@ impl MoveProfile {
             max_speed: 320.0,
             stop_speed: 100.0,
             ground_friction: 4.0,
+            ground_friction_max_water_level: 1,
             water_friction: 4.0,
+            water_friction_min_level: 2,
             water_friction_scales_by_level: false,
             friction_stop_snap: 0.0,
             friction_ignores_z_on_ground: true,
@@ -77,6 +79,7 @@ impl MoveProfile {
             gravity_midpoint_split: false,
             three_plane_crease_slide: false,
             step_slide_mode: StepSlideMode::WalkWithWallFriction,
+            air_step_slide: false,
             stair_snap_down: None,
             correct_all_solid_26: false,
             nudge_eighth_grid: false,
@@ -121,7 +124,9 @@ impl MoveProfile {
             max_speed: 320.0,
             stop_speed: 100.0,
             ground_friction: 4.0,
+            ground_friction_max_water_level: 1,
             water_friction: 1.0,
+            water_friction_min_level: 2,
             water_friction_scales_by_level: true,
             friction_stop_snap: 1.0,
             friction_ignores_z_on_ground: false,
@@ -164,6 +169,7 @@ impl MoveProfile {
             gravity_midpoint_split: false,
             three_plane_crease_slide: false,
             step_slide_mode: StepSlideMode::CompareHorizontalDist,
+            air_step_slide: false,
             stair_snap_down: None,
             correct_all_solid_26: false,
             nudge_eighth_grid: true,
@@ -208,7 +214,9 @@ impl MoveProfile {
             max_speed: 300.0,
             stop_speed: 100.0,
             ground_friction: 6.0,
+            ground_friction_max_water_level: 3,
             water_friction: 1.0,
+            water_friction_min_level: 1,
             water_friction_scales_by_level: true,
             friction_stop_snap: 1.0,
             friction_ignores_z_on_ground: false,
@@ -253,6 +261,7 @@ impl MoveProfile {
             gravity_midpoint_split: false,
             three_plane_crease_slide: false,
             step_slide_mode: StepSlideMode::CompareHorizontalDist,
+            air_step_slide: true,
             stair_snap_down: None,
             correct_all_solid_26: false,
             nudge_eighth_grid: false,
@@ -265,6 +274,7 @@ impl MoveProfile {
                 high_vz: -400.0,
                 high_ms: 200,
                 require_crouch: false,
+                blocks_jump: true,
             },
             trick_jump_ms: 0,
             crash_land_enabled: false,
@@ -298,6 +308,7 @@ impl MoveProfile {
         p.land_lockout = LandLockoutRule::AlwaysMs {
             ms: 128,
             require_crouch: false,
+            blocks_jump: true,
         };
         p
     }
@@ -318,6 +329,7 @@ impl MoveProfile {
         p.land_lockout = LandLockoutRule::AlwaysMs {
             ms: 128,
             require_crouch: true,
+            blocks_jump: true,
         };
         p.trick_jump_ms = 64;
         p.water_jump = WaterJumpSpec {
@@ -362,7 +374,9 @@ impl MoveProfile {
             max_speed: 320.0,
             stop_speed: 100.0,
             ground_friction: 6.0,
+            ground_friction_max_water_level: 1,
             water_friction: 1.0,
+            water_friction_min_level: 1,
             water_friction_scales_by_level: true,
             friction_stop_snap: 1.0,
             friction_ignores_z_on_ground: true,
@@ -402,6 +416,7 @@ impl MoveProfile {
             gravity_midpoint_split: true,
             three_plane_crease_slide: true,
             step_slide_mode: StepSlideMode::StepUpAndClip,
+            air_step_slide: true,
             stair_snap_down: None,
             correct_all_solid_26: true,
             nudge_eighth_grid: false,
@@ -414,6 +429,7 @@ impl MoveProfile {
                 high_vz: -200.0,
                 high_ms: 250,
                 require_crouch: false,
+                blocks_jump: false,
             },
             trick_jump_ms: 0,
             crash_land_enabled: true,

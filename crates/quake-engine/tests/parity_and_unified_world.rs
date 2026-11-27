@@ -587,6 +587,187 @@ fn q1_nq_qw_pitch_projection_water_scalar_wallfriction_and_edge_friction() {
         wn.velocity.x,
         wq.velocity.x
     );
+
+    // NQ `SV_WallFriction`: running obliquely into a vertical wall (yaw=30°, dot(n,fwd)+0.5 = -0.366 < 0)
+    // cuts tangential Y velocity during SV_WalkMove, unlike QW which slides without wall friction.
+    let mut wall_world = flat_floor_world(0.0);
+    wall_world.add_brush(PlanarBrush::from_aabb(
+        vec3(16.0, -200.0, 0.0),
+        vec3(100.0, 200.0, 128.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    let mut wf_nq = CharacterState::new(EntityId(5), vec3(0.0, 0.0, 24.0), &nq);
+    let mut wf_qw = CharacterState::new(EntityId(6), vec3(0.0, 0.0, 24.0), &qw);
+    wf_nq.on_ground = true;
+    wf_qw.on_ground = true;
+    wf_nq.velocity = vec3(100.0, 100.0, 0.0);
+    wf_qw.velocity = vec3(100.0, 100.0, 0.0);
+    let oblique = CharacterInput {
+        view_angles: vec3(0.0, 30.0, 0.0),
+        msec: 50,
+        ..Default::default()
+    };
+    step_character(&wall_world, &mut wf_nq, &oblique, &nq);
+    step_character(&wall_world, &mut wf_qw, &oblique, &qw);
+    assert!(
+        wf_nq.velocity.y < wf_qw.velocity.y - 15.0,
+        "NQ SV_WallFriction must cut tangential wall speed below QW: nq_vy={} qw_vy={}",
+        wf_nq.velocity.y,
+        wf_qw.velocity.y
+    );
+
+    // QW full-hull vs NQ point-ray edge friction over an 18u gap [10..28]:
+    // Leading edge at x = 0 + 16 = 16 falls into the gap for NQ's point ray (2x friction -> 120 u/s),
+    // while QW's 32u hull spans [0..32] across both ledges (1x friction -> 160 u/s).
+    let mut gap_world = UnifiedWorld::new();
+    gap_world.add_brush(PlanarBrush::from_aabb(
+        vec3(-200.0, -200.0, -100.0),
+        vec3(10.0, 200.0, 0.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    gap_world.add_brush(PlanarBrush::from_aabb(
+        vec3(28.0, -200.0, -100.0),
+        vec3(200.0, 200.0, 0.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    let mut ef_nq = CharacterState::new(EntityId(7), vec3(0.0, 0.0, 24.0), &nq);
+    let mut ef_qw = CharacterState::new(EntityId(8), vec3(0.0, 0.0, 24.0), &qw);
+    ef_nq.on_ground = true;
+    ef_qw.on_ground = true;
+    ef_nq.velocity = vec3(200.0, 0.0, 0.0);
+    ef_qw.velocity = vec3(200.0, 0.0, 0.0);
+    let coast = CharacterInput {
+        msec: 50,
+        ..Default::default()
+    };
+    step_character(&gap_world, &mut ef_nq, &coast, &nq);
+    step_character(&gap_world, &mut ef_qw, &coast, &qw);
+    assert!(
+        (ef_nq.velocity.x - 120.0).abs() < 1.0,
+        "NQ point-ray edge friction over 18u gap must apply 2x drag (200->120), got {}",
+        ef_nq.velocity.x
+    );
+    assert!(
+        (ef_qw.velocity.x - 160.0).abs() < 1.0,
+        "QW full-hull edge friction spanning 18u gap must apply 1x drag (200->160), got {}",
+        ef_qw.velocity.x
+    );
+
+    // Ankle-deep water (water_level == 1): NQ & QW apply ZERO water friction (only 4.0 ground drag -> 160 u/s),
+    // whereas Q2 adds 1x water friction (6.0 + 1.0 = 7.0 -> 130 u/s).
+    let mut puddle_world = flat_floor_world(0.0);
+    puddle_world.add_brush(PlanarBrush::from_aabb(
+        vec3(-500.0, -500.0, 0.0),
+        vec3(500.0, 500.0, 8.0),
+        ContentMask::WATER,
+        SurfaceFlags::NONE,
+    ));
+    let q2c = MoveProfile::q2_classic();
+    let mut p_nq = CharacterState::new(EntityId(9), vec3(0.0, 0.0, 24.0), &nq);
+    let mut p_qw = CharacterState::new(EntityId(10), vec3(0.0, 0.0, 24.0), &qw);
+    let mut p_q2 = CharacterState::new(EntityId(11), vec3(0.0, 0.0, 24.0), &q2c);
+    p_nq.on_ground = true;
+    p_qw.on_ground = true;
+    p_q2.on_ground = true;
+    p_nq.velocity.x = 200.0;
+    p_qw.velocity.x = 200.0;
+    p_q2.velocity.x = 200.0;
+    step_character(&puddle_world, &mut p_nq, &coast, &nq);
+    step_character(&puddle_world, &mut p_qw, &coast, &qw);
+    step_character(&puddle_world, &mut p_q2, &coast, &q2c);
+    assert_eq!(p_nq.water_level, 1);
+    assert_eq!(p_qw.water_level, 1);
+    assert_eq!(p_q2.water_level, 1);
+    assert!(
+        (p_nq.velocity.x - 160.0).abs() < 1.0,
+        "NQ ankle-deep puddle must NOT add water friction (200->160), got {}",
+        p_nq.velocity.x
+    );
+    assert!(
+        (p_qw.velocity.x - 160.0).abs() < 1.0,
+        "QW ankle-deep puddle must NOT add water friction (200->160), got {}",
+        p_qw.velocity.x
+    );
+    assert!(
+        (p_q2.velocity.x - 130.0).abs() < 1.0,
+        "Q2 ankle-deep puddle adds 1x water friction (200->130), got {}",
+        p_q2.velocity.x
+    );
+
+    // Airborne step-slide: QW `PM_AirMove` calls `PM_FlyMove` (no mid-air step-up over a 12u ledge),
+    // whereas Q2 `PM_AirMove` calls `PM_StepSlideMove` (steps onto the 12u ledge in mid-air).
+    let mut ledge_world = flat_floor_world(0.0);
+    ledge_world.add_brush(PlanarBrush::from_aabb(
+        vec3(20.0, -200.0, 0.0),
+        vec3(200.0, 200.0, 12.0),
+        ContentMask::SOLID,
+        SurfaceFlags::NONE,
+    ));
+    let mut air_qw = CharacterState::new(EntityId(12), vec3(0.0, 0.0, 26.0), &qw);
+    let mut air_q2 = CharacterState::new(EntityId(13), vec3(0.0, 0.0, 26.0), &q2c);
+    air_qw.velocity = vec3(300.0, 0.0, 10.0);
+    air_q2.velocity = vec3(300.0, 0.0, 10.0);
+    let air_step_in = CharacterInput {
+        forward_move: 300.0,
+        msec: 100,
+        ..Default::default()
+    };
+    step_character(&ledge_world, &mut air_qw, &air_step_in, &qw);
+    step_character(&ledge_world, &mut air_q2, &air_step_in, &q2c);
+    assert!(
+        air_qw.origin.x <= 5.0,
+        "QW airborne PM_FlyMove must NOT step up 12u ledge, got x={}",
+        air_qw.origin.x
+    );
+    assert!(
+        air_q2.origin.x > 10.0 && air_q2.origin.z >= 35.0,
+        "Q2 airborne PM_StepSlideMove must step up 12u ledge, got {:?}",
+        air_q2.origin
+    );
+}
+
+#[test]
+fn q3_land_timer_allows_immediate_strafe_rejump_unlike_q2_classic() {
+    let world = flat_floor_world(0.0);
+    let q3 = MoveProfile::q3_arena();
+    let q2c = MoveProfile::q2_classic();
+
+    // Both land from a normal jump fall (vz = -270).
+    let mut st_q3 = CharacterState::new(EntityId(20), vec3(0.0, 0.0, 26.0), &q3);
+    let mut st_q2 = CharacterState::new(EntityId(21), vec3(0.0, 0.0, 26.0), &q2c);
+    st_q3.velocity.z = -270.0;
+    st_q2.velocity.z = -270.0;
+
+    let land_in = CharacterInput {
+        msec: 20,
+        ..Default::default()
+    };
+    let r_q3 = step_character(&world, &mut st_q3, &land_in, &q3);
+    let r_q2 = step_character(&world, &mut st_q2, &land_in, &q2c);
+    assert!(r_q3.landed && st_q3.land_timer_ms == 250);
+    assert!(r_q2.landed && st_q2.land_timer_ms == 144);
+
+    // Immediately press jump on the next tick:
+    // Q3 `PM_CheckJump` NEVER blocks on PMF_TIME_LAND (strafe-jumping works!),
+    // whereas Q2 Classic `PM_CheckJump` blocks during the 144ms PMF_TIME_LAND window!
+    let rejump_in = CharacterInput {
+        jump: true,
+        msec: 20,
+        ..Default::default()
+    };
+    let j_q3 = step_character(&world, &mut st_q3, &rejump_in, &q3);
+    let j_q2 = step_character(&world, &mut st_q2, &rejump_in, &q2c);
+    assert!(
+        j_q3.jumped,
+        "Q3 PMF_TIME_LAND must NOT block immediate strafe re-jump"
+    );
+    assert!(
+        !j_q2.jumped,
+        "Q2 Classic PMF_TIME_LAND must block jump during 144ms lockout"
+    );
 }
 
 #[test]

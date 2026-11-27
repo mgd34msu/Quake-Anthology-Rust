@@ -463,23 +463,39 @@ pub enum StepSlideMode {
     StepUpAndClip,
 }
 
-/// Post-landing jump lockout timer policy (`PMF_TIME_LAND`).
+/// Post-landing timer policy (`PMF_TIME_LAND`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LandLockoutRule {
     None,
     /// Apply `high_ms` if `vz < high_vz`, else `low_ms` if `vz < low_vz`.
+    /// `blocks_jump` controls whether `PMF_TIME_LAND` blocks `PM_CheckJump`
+    /// (`true` in Q2 `pmove.c:780`, `false` in Q3 `bg_pmove.c:359-393`).
     ThresholdMs {
         low_vz: f32,
         low_ms: u32,
         high_vz: f32,
         high_ms: u32,
         require_crouch: bool,
+        blocks_jump: bool,
     },
     /// Apply fixed `ms` on every landing (optionally gated on crouch).
     AlwaysMs {
         ms: u32,
         require_crouch: bool,
+        blocks_jump: bool,
     },
+}
+
+impl LandLockoutRule {
+    #[inline]
+    pub const fn blocks_jump(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::ThresholdMs { blocks_jump, .. } | Self::AlwaysMs { blocks_jump, .. } => {
+                blocks_jump
+            }
+        }
+    }
 }
 
 /// Waterjump edge probe and velocity configuration.
@@ -551,7 +567,11 @@ pub struct MoveProfile {
     pub max_speed: f32,
     pub stop_speed: f32,
     pub ground_friction: f32,
+    /// Highest `water_level` at which ground friction still applies (`1` for NQ/QW/Q3, `3` for Q2).
+    pub ground_friction_max_water_level: u8,
     pub water_friction: f32,
+    /// Minimum `water_level` at which water friction applies (`2` for NQ/QW, `1` for Q2/Q3).
+    pub water_friction_min_level: u8,
     pub water_friction_scales_by_level: bool,
     pub friction_stop_snap: f32,
     pub friction_ignores_z_on_ground: bool,
@@ -589,6 +609,8 @@ pub struct MoveProfile {
     pub gravity_midpoint_split: bool,
     pub three_plane_crease_slide: bool,
     pub step_slide_mode: StepSlideMode,
+    /// Whether airborne movement runs step-slide (`true` for Q2/Q3) or pure slide/fly (`false` for NQ/QW).
+    pub air_step_slide: bool,
     pub stair_snap_down: Option<f32>,
     pub correct_all_solid_26: bool,
     pub nudge_eighth_grid: bool,
