@@ -3196,12 +3196,19 @@ fn load_level_hud_assets(
                 ("ION RIPPER", "pics/w_ripper.pcx"),
                 ("PLASMA BEAM", "pics/w_heatbeam.pcx"),
                 ("RAILGUN", "pics/w_railgun.pcx"),
-                ("PHALANX", "pics/w_phalanx.pcx"),
+                ("PHALANX", "pics/w_phallanx.pcx"),
                 ("BFG10K", "pics/w_bfg.pcx"),
                 ("DISRUPTOR", "pics/w_disintegrator.pcx"),
             ] {
                 if let Some(ic) = decode_q2_pcx_icon(weapon_reader, images, pic, pal.as_deref()) {
                     weapon_icons.insert(wname.to_string(), ic);
+                }
+            }
+            if !weapon_icons.contains_key("PHALANX") {
+                if let Some(ic) =
+                    decode_q2_pcx_icon(weapon_reader, images, "pics/w_phalanx.pcx", pal.as_deref())
+                {
+                    weapon_icons.insert("PHALANX".to_string(), ic);
                 }
             }
             let a_bullets =
@@ -3240,7 +3247,15 @@ fn load_level_hud_assets(
                 decode_q2_pcx_icon(weapon_reader, images, "pics/a_trap.pcx", pal.as_deref())
                     .or_else(|| a_grenades.clone());
             let a_magslug =
-                decode_q2_pcx_icon(weapon_reader, images, "pics/a_magslug.pcx", pal.as_deref())
+                decode_q2_pcx_icon(weapon_reader, images, "pics/a_mslugs.pcx", pal.as_deref())
+                    .or_else(|| {
+                        decode_q2_pcx_icon(
+                            weapon_reader,
+                            images,
+                            "pics/a_magslug.pcx",
+                            pal.as_deref(),
+                        )
+                    })
                     .or_else(|| a_slugs.clone());
             for &(wname, ic) in &[
                 ("SHOTGUN", &a_shells),
@@ -6105,26 +6120,12 @@ fn build_view_blend_batches(
 
     let mut out = Vec::new();
     // 1. Liquid submersion cshift.
+    //    NOTE: Q1 liquid/powerup/damage/bonus cshifts are composited in a single pass via
+    //    `V_CalcBlend` in `overlay_ui.rs` (`q1_eye_liquid_cshift`), so Q1 returns `None` here
+    //    and is NEVER double-drawn!
     let liq_color = match (family, liquid) {
         (_, crate::player_controller::LiquidKind::None) => None,
-        (GameFamily::Q1, crate::player_controller::LiquidKind::Water) => Some(Vec4 {
-            x: 130.0 / 255.0,
-            y: 80.0 / 255.0,
-            z: 50.0 / 255.0,
-            w: 128.0 / 255.0,
-        }),
-        (GameFamily::Q1, crate::player_controller::LiquidKind::Slime) => Some(Vec4 {
-            x: 0.0,
-            y: 25.0 / 255.0,
-            z: 5.0 / 255.0,
-            w: 150.0 / 255.0,
-        }),
-        (GameFamily::Q1, crate::player_controller::LiquidKind::Lava) => Some(Vec4 {
-            x: 1.0,
-            y: 80.0 / 255.0,
-            z: 0.0,
-            w: 150.0 / 255.0,
-        }),
+        (GameFamily::Q1, _) => None,
         (GameFamily::Q2, crate::player_controller::LiquidKind::Water) => Some(Vec4 {
             x: 0.5,
             y: 0.3,
@@ -11457,14 +11458,12 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                 }
             }
         }
-        // Fullscreen authentic Q1/Q2 liquid cshifts & Q2 Rerelease drowning blend (NEVER Q3 liquid quad!).
+        // Fullscreen authentic Q2 liquid cshifts & Q2 Rerelease drowning blend (NEVER Q1 duplicate or Q3 liquid quad!).
+        // Post-HUD output UV warp is always `0.0` so 2D HUD/Sbar is never warped (`WinQuake/gl_rmain.c`, `Quake-2/ref_gl`, `cg_view.c`;
+        // Q1 underwater surface warp runs on 3D `SURF_UNDERWATER` geometry in `scene_world.rs`).
+        display.set_underwater_warp(0.0, 0.0);
         if let Some(lvl) = &level {
             let is_rr = lvl.product.contains("rerelease") || lvl.map_product.contains("rerelease");
-            if lvl.player.eye_liquid.is_liquid() && lvl.map_family != GameFamily::Q3 {
-                display.set_underwater_warp(0.75, lvl.gameplay.level_time() as f64);
-            } else {
-                display.set_underwater_warp(0.0, 0.0);
-            }
             for tint in build_view_blend_batches(
                 lvl.map_family,
                 is_rr,
@@ -11479,8 +11478,6 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ) {
                 display.draw_batch(&tint)?;
             }
-        } else {
-            display.set_underwater_warp(0.0, 0.0);
         }
 
         // Update live 3D Turntable preview (Custom Game character/weapon/monster picker OR Q3 native HUD spinning 3D head!).
@@ -11569,11 +11566,6 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
             ui.ext_hud.damage_indicators = lvl.gameplay.damage_indicators().to_vec();
             ui.ext_hud.captions = lvl.gameplay.captions().to_vec();
             ui.ext_hud.intermission = if lvl.gameplay.intermission_active() {
-                let par = if lvl.map_family == GameFamily::Q1 && !ui.ext_hud.is_rerelease {
-                    0.0
-                } else {
-                    60.0
-                };
                 Some(crate::overlay_ui::IntermissionState {
                     map: lvl.map.clone(),
                     next_map: String::new(),
@@ -11582,7 +11574,7 @@ pub fn run_graphical(loop_: GraphicalLoop<'_>) -> Result<u64, String> {
                     secrets: lvl.gameplay.secrets_found(),
                     total_secrets: lvl.gameplay.total_secrets(),
                     elapsed_secs: lvl.gameplay.level_time(),
-                    par_secs: par,
+                    par_secs: 0.0,
                 })
             } else {
                 None
@@ -15106,5 +15098,38 @@ mod model_anim_tests {
             player_world_model_for_weapon(GameFamily::Q1, "MJOLNIR", true),
             "progs/player.mdl"
         );
+
+        // Final ledger closure: Q1 liquid cshift is never double-drawn in `build_view_blend_batches`
+        // (composited once in `V_CalcBlend`), while Q2 still emits its single liquid blend batch.
+        let dummy_white = Rc::new(RendererImage { ordinal: 1 });
+        let q1_blends = build_view_blend_batches(
+            GameFamily::Q1,
+            false,
+            crate::player_controller::LiquidKind::Water,
+            3,
+            12.0,
+            5.0,
+            0.0,
+            0.0,
+            0.0,
+            &dummy_white,
+        );
+        assert!(
+            q1_blends.is_empty(),
+            "Q1 must not emit a duplicate liquid/powerup quad before V_CalcBlend"
+        );
+        let q2_blends = build_view_blend_batches(
+            GameFamily::Q2,
+            false,
+            crate::player_controller::LiquidKind::Water,
+            3,
+            12.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &dummy_white,
+        );
+        assert_eq!(q2_blends.len(), 1);
     }
 }
